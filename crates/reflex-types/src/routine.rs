@@ -1,0 +1,772 @@
+use crate::{
+    placeholders, AppId, ParseError, Predicate, RoutineId, Selector, SlotSpec, TemplateError,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// A scroll direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    /// Towards the top.
+    Up,
+    /// Towards the bottom.
+    Down,
+    /// Towards the left.
+    Left,
+    /// Towards the right.
+    Right,
+}
+
+/// One rung of the actuation ladder, fastest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rung {
+    /// Direct API, MCP server, AppleScript or App Intent.
+    Api,
+    /// Deep link or URL scheme, and launching an app.
+    Link,
+    /// Accessibility action on a named element.
+    Ax,
+    /// Keyboard shortcut or typed text.
+    Keyboard,
+    /// Pixel click. Needs the vision backend.
+    Pixel,
+}
+
+/// What one step does. Text fields may hold `{slot}` placeholders.
+///
+/// In YAML and JSON a step action is one key, as in `press: cmd+k` or
+/// `type: "{text}"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepAction {
+    /// Call a direct API, MCP tool, AppleScript or App Intent by name.
+    Call {
+        /// Registered call name, for example `slack.chat.postMessage`.
+        name: String,
+        /// Arguments by name.
+        #[serde(default)]
+        args: BTreeMap<String, String>,
+    },
+    /// Open a URL or deep link.
+    Open(String),
+    /// Launch or bring forward an app, by short name or bundle identifier.
+    Launch(String),
+    /// Quit an app.
+    Quit(String),
+    /// Perform the press action on an element.
+    AxPress(Selector),
+    /// Give keyboard focus to an element.
+    AxFocus(Selector),
+    /// Set the value of an element.
+    AxSet {
+        /// The element.
+        target: Selector,
+        /// The new value.
+        value: String,
+    },
+    /// Press a key chord, written as [`crate::KeyChord`] parses it.
+    Press(String),
+    /// Type text into the focused element.
+    Type(String),
+    /// Pick the item with this label from the list on screen.
+    Choose(String),
+    /// Scroll the focused area.
+    Scroll {
+        /// Which way.
+        direction: Direction,
+        /// How many lines.
+        amount: u32,
+    },
+    /// Click an element by position. The position is found at run time and is
+    /// never stored.
+    Click(Selector),
+}
+
+impl StepAction {
+    /// The ladder rung this action uses.
+    pub fn rung(&self) -> Rung {
+        match self {
+            StepAction::Call { .. } => Rung::Api,
+            StepAction::Open(_) | StepAction::Launch(_) | StepAction::Quit(_) => Rung::Link,
+            StepAction::AxPress(_) | StepAction::AxFocus(_) | StepAction::AxSet { .. } => Rung::Ax,
+            StepAction::Choose(_) => Rung::Ax,
+            StepAction::Press(_) | StepAction::Type(_) | StepAction::Scroll { .. } => {
+                Rung::Keyboard
+            }
+            StepAction::Click(_) => Rung::Pixel,
+        }
+    }
+
+    /// The same action with every `{slot}` placeholder filled.
+    pub fn render(&self, slots: &crate::SlotValues) -> Result<StepAction, TemplateError> {
+        let r = |s: &str| crate::render(s, slots);
+        Ok(match self {
+            StepAction::Call { name, args } => StepAction::Call {
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|(k, v)| Ok((k.clone(), r(v)?)))
+                    .collect::<Result<_, TemplateError>>()?,
+            },
+            StepAction::Open(u) => StepAction::Open(r(u)?),
+            StepAction::Launch(a) => StepAction::Launch(r(a)?),
+            StepAction::Quit(a) => StepAction::Quit(r(a)?),
+            StepAction::AxPress(s) => StepAction::AxPress(s.render(slots)?),
+            StepAction::AxFocus(s) => StepAction::AxFocus(s.render(slots)?),
+            StepAction::AxSet { target, value } => StepAction::AxSet {
+                target: target.render(slots)?,
+                value: r(value)?,
+            },
+            StepAction::Press(k) => StepAction::Press(k.clone()),
+            StepAction::Type(t) => StepAction::Type(r(t)?),
+            StepAction::Choose(c) => StepAction::Choose(r(c)?),
+            StepAction::Scroll { direction, amount } => StepAction::Scroll {
+                direction: *direction,
+                amount: *amount,
+            },
+            StepAction::Click(s) => StepAction::Click(s.render(slots)?),
+        })
+    }
+
+    /// Every template string in the action, for placeholder validation.
+    fn templates(&self) -> Vec<&str> {
+        fn sel(s: &Selector) -> Vec<&str> {
+            [&s.title, &s.title_contains, &s.identifier]
+                .into_iter()
+                .filter_map(|f| f.as_deref())
+                .collect()
+        }
+        match self {
+            StepAction::Call { args, .. } => args.values().map(String::as_str).collect(),
+            StepAction::Open(s)
+            | StepAction::Launch(s)
+            | StepAction::Quit(s)
+            | StepAction::Type(s)
+            | StepAction::Choose(s) => vec![s],
+            StepAction::AxPress(s) | StepAction::AxFocus(s) | StepAction::Click(s) => sel(s),
+            StepAction::AxSet { target, value } => {
+                let mut v = sel(target);
+                v.push(value);
+                v
+            }
+            StepAction::Press(_) | StepAction::Scroll { .. } => Vec::new(),
+        }
+    }
+}
+
+/// How a `choose` step picks its item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChooseVia {
+    /// The item whose label equals the text.
+    Exact,
+    /// The local decision model picks among the items on screen.
+    Decide,
+}
+
+/// How a step's postcondition is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckKind {
+    /// A deterministic predicate, given in the step's `expect`.
+    Predicate,
+    /// A model call. Counted and reported as debt.
+    Model,
+    /// No check. Counted and reported as debt.
+    Unchecked,
+}
+
+/// One step of a route: an action, its postcondition and its risk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Step {
+    /// What to do.
+    #[serde(flatten)]
+    pub action: StepAction,
+    /// For a `choose` step, how the item is picked. Exact when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<ChooseVia>,
+    /// Postcondition as predicate text, with `{slot}` placeholders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<String>,
+    /// Set to `model` only when the postcondition cannot be a predicate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckKind>,
+    /// Risk label, for example `send`. A label can raise risk, never lower it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<String>,
+    /// How long the checker waits for the postcondition, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+impl Step {
+    /// A step with this action and nothing else set.
+    pub fn new(action: StepAction) -> Self {
+        Step {
+            action,
+            via: None,
+            expect: None,
+            check: None,
+            risk: None,
+            timeout_ms: None,
+        }
+    }
+
+    /// Adds a postcondition.
+    pub fn expecting(mut self, predicate: &str) -> Self {
+        self.expect = Some(predicate.to_owned());
+        self
+    }
+
+    /// Adds a risk label.
+    pub fn with_risk(mut self, risk: &str) -> Self {
+        self.risk = Some(risk.to_owned());
+        self
+    }
+
+    /// How this step is checked: by predicate when it has an `expect`, by a
+    /// model when it says so, and otherwise not at all.
+    pub fn check_kind(&self) -> CheckKind {
+        match (self.check, &self.expect) {
+            (Some(CheckKind::Model), _) => CheckKind::Model,
+            (_, Some(_)) => CheckKind::Predicate,
+            _ => CheckKind::Unchecked,
+        }
+    }
+
+    /// Parses the postcondition. Placeholders are still in place: call
+    /// [`Predicate::render`] with the slot values before evaluating.
+    pub fn predicate(&self) -> Result<Option<Predicate>, ParseError> {
+        self.expect.as_deref().map(str::parse).transpose()
+    }
+}
+
+/// One way to carry out a routine. Routes are tried in ladder order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "via", rename_all = "snake_case")]
+pub enum Route {
+    /// One direct call, no UI.
+    Api {
+        /// Registered call name.
+        call: String,
+        /// Arguments by name, with `{slot}` placeholders.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        args: BTreeMap<String, String>,
+        /// Postcondition, when the app shows the result.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect: Option<String>,
+        /// Risk label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        risk: Option<String>,
+    },
+    /// A deep link, then optional UI steps. The link opens a place and does
+    /// not write content.
+    Link {
+        /// URL template. Takes identifiers, never names.
+        open: String,
+        /// Postcondition of the link itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect: Option<String>,
+        /// Steps after the place is open.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        then: Vec<Step>,
+    },
+    /// UI steps only.
+    Ui {
+        /// The steps, in order.
+        steps: Vec<Step>,
+    },
+}
+
+impl Route {
+    /// The route as a flat list of steps.
+    pub fn steps(&self) -> Vec<Step> {
+        match self {
+            Route::Api {
+                call,
+                args,
+                expect,
+                risk,
+            } => vec![Step {
+                expect: expect.clone(),
+                risk: risk.clone(),
+                ..Step::new(StepAction::Call {
+                    name: call.clone(),
+                    args: args.clone(),
+                })
+            }],
+            Route::Link { open, expect, then } => {
+                let first = Step {
+                    expect: expect.clone(),
+                    ..Step::new(StepAction::Open(open.clone()))
+                };
+                std::iter::once(first).chain(then.iter().cloned()).collect()
+            }
+            Route::Ui { steps } => steps.clone(),
+        }
+    }
+
+    /// The ladder rung of the route. A UI route sits on the slowest rung any
+    /// of its steps needs.
+    pub fn rung(&self) -> Rung {
+        match self {
+            Route::Api { .. } => Rung::Api,
+            Route::Link { .. } => Rung::Link,
+            Route::Ui { steps } => steps
+                .iter()
+                .map(|s| s.action.rung())
+                .max()
+                .unwrap_or(Rung::Ax),
+        }
+    }
+}
+
+/// Run counters of a routine.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stats {
+    /// Times the routine ran.
+    #[serde(default)]
+    pub runs: u64,
+    /// Times every check passed.
+    #[serde(default)]
+    pub ok: u64,
+    /// Median time from request to last check, measured, in milliseconds.
+    #[serde(default)]
+    pub p50_ms: Option<u64>,
+}
+
+/// The apps and versions a routine was written or learned for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidFor {
+    /// The app.
+    pub app: AppId,
+    /// Version pattern, for example `4.x`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub versions: Option<String>,
+}
+
+/// Where a routine came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// Compiled by the learner from a verified trace.
+    #[default]
+    Learned,
+    /// Published in an app map.
+    AppMap,
+    /// From a shared library.
+    Community,
+}
+
+/// Whether a routine may act.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// Matched and logged, not executed.
+    #[default]
+    Shadow,
+    /// Matched and executed.
+    Active,
+    /// Failed a check. Not executed until it passes promotion again.
+    Demoted,
+}
+
+/// Progress of a shadow routine towards `active`.
+///
+/// Promotion needs one passing replay with a slot value different from the
+/// original trace, then two more clean runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Promotion {
+    /// A replay with a different slot value has passed.
+    #[serde(default)]
+    pub replay_ok: bool,
+    /// Clean runs since that replay.
+    #[serde(default)]
+    pub clean_runs: u32,
+}
+
+impl Promotion {
+    /// Clean runs needed after the replay.
+    pub const CLEAN_RUNS_NEEDED: u32 = 2;
+
+    /// True when the routine has earned `active`.
+    pub fn earned(&self) -> bool {
+        self.replay_ok && self.clean_runs >= Self::CLEAN_RUNS_NEEDED
+    }
+}
+
+/// Confidence thresholds of one routine for the tier 2 matcher.
+///
+/// At or above `accept` the routine fires. Below `escalate` the request goes
+/// to tier 3. In between the match is shaky: tier 3 starts in parallel and the
+/// loser is cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Thresholds {
+    /// Probability at or above which the routine fires.
+    pub accept: f32,
+    /// Probability below which the request escalates.
+    pub escalate: f32,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Thresholds {
+            accept: 0.85,
+            escalate: 0.5,
+        }
+    }
+}
+
+/// A problem found by [`Routine::validate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationIssue {
+    /// True when the routine must not be stored or run.
+    pub fatal: bool,
+    /// What is wrong.
+    pub message: String,
+}
+
+/// Steps of a routine whose check is not a deterministic predicate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Debt {
+    /// Steps checked by a model.
+    pub model_checked: usize,
+    /// Steps with no check.
+    pub unchecked: usize,
+    /// All steps, across every route.
+    pub total: usize,
+}
+
+/// A saved way to carry out a kind of request.
+///
+/// A routine stores intent, selectors and postconditions. It cannot store a
+/// coordinate: no type in it has one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Routine {
+    /// Identifier, for example `slack.dm`.
+    pub id: RoutineId,
+    /// Trigger templates with typed slots, for example
+    /// `message {person} on slack`.
+    pub triggers: Vec<String>,
+    /// Utterances that look close and must not match, for example
+    /// `read messages from {person}`.
+    #[serde(default)]
+    pub negatives: Vec<String>,
+    /// Utterances that mean the opposite, for example `close slack` for
+    /// `open slack`. At least one is expected.
+    #[serde(default)]
+    pub opposites: Vec<String>,
+    /// Slot declarations by name.
+    #[serde(default)]
+    pub slots: BTreeMap<String, SlotSpec>,
+    /// True when running it can be undone at no cost, so it may fire
+    /// mid-sentence.
+    pub reversible: bool,
+    /// Ways to carry it out. Tried in ladder order, not list order.
+    pub routes: Vec<Route>,
+    /// Run counters.
+    #[serde(default)]
+    pub stats: Stats,
+    /// The app and versions it is valid for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_for: Option<ValidFor>,
+    /// Where it came from.
+    #[serde(default)]
+    pub source: Source,
+    /// Whether it may act.
+    #[serde(default)]
+    pub status: Status,
+    /// Tier 2 confidence thresholds.
+    #[serde(default)]
+    pub thresholds: Thresholds,
+    /// Progress towards `active`.
+    #[serde(default)]
+    pub promotion: Promotion,
+}
+
+impl Routine {
+    /// Routes sorted fastest rung first. Ties keep list order.
+    pub fn routes_by_rung(&self) -> Vec<&Route> {
+        let mut routes: Vec<&Route> = self.routes.iter().collect();
+        routes.sort_by_key(|r| r.rung());
+        routes
+    }
+
+    /// Counts the steps that are not checked by a deterministic predicate.
+    pub fn debt(&self) -> Debt {
+        let mut debt = Debt::default();
+        for step in self.routes.iter().flat_map(Route::steps) {
+            debt.total += 1;
+            match step.check_kind() {
+                CheckKind::Predicate => {}
+                CheckKind::Model => debt.model_checked += 1,
+                CheckKind::Unchecked => debt.unchecked += 1,
+            }
+        }
+        debt
+    }
+
+    /// Checks the routine against the rules of the schema.
+    ///
+    /// Fatal issues: no trigger, no route, a malformed template, predicate or
+    /// key chord, a placeholder with no slot declaration, or thresholds out
+    /// of order. Non-fatal issues: no negative example, no opposite.
+    pub fn validate(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        let mut fatal = |message: String| {
+            issues.push(ValidationIssue {
+                fatal: true,
+                message,
+            })
+        };
+
+        if self.id.as_str().trim().is_empty() {
+            fatal("id is empty".into());
+        }
+        if self.triggers.is_empty() {
+            fatal("no trigger".into());
+        }
+        if self.routes.is_empty() {
+            fatal("no route".into());
+        }
+        let t = self.thresholds;
+        if !(0.0..=1.0).contains(&t.escalate)
+            || !(0.0..=1.0).contains(&t.accept)
+            || t.escalate > t.accept
+        {
+            fatal(format!(
+                "thresholds out of order: escalate {} accept {}",
+                t.escalate, t.accept
+            ));
+        }
+
+        let mut check_template = |what: &str, text: &str| match placeholders(text) {
+            Err(e) => fatal(format!("{what}: {e}")),
+            Ok(names) => {
+                for name in names.iter().filter(|n| !self.slots.contains_key(*n)) {
+                    fatal(format!("{what}: slot {name:?} is not declared"));
+                }
+            }
+        };
+        for text in self
+            .triggers
+            .iter()
+            .chain(&self.negatives)
+            .chain(&self.opposites)
+        {
+            check_template("trigger", text);
+        }
+        let steps: Vec<Step> = self.routes.iter().flat_map(Route::steps).collect();
+        for step in &steps {
+            for text in step.action.templates() {
+                check_template("step", text);
+            }
+            if let Some(expect) = &step.expect {
+                check_template("expect", expect);
+            }
+        }
+        for step in &steps {
+            if let Err(e) = step.predicate() {
+                fatal(format!("expect: {e}"));
+            }
+            if let StepAction::Press(chord) = &step.action {
+                if let Err(e) = chord.parse::<crate::KeyChord>() {
+                    fatal(format!("press: {e}"));
+                }
+            }
+        }
+
+        for (list, name) in [
+            (&self.negatives, "negative example"),
+            (&self.opposites, "opposite"),
+        ] {
+            if list.is_empty() {
+                issues.push(ValidationIssue {
+                    fatal: false,
+                    message: format!("no {name}"),
+                });
+            }
+        }
+        issues
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Missing, Resolve, SlotType};
+
+    /// The routine from section 7.1 of the specification, as written there.
+    const SPEC_YAML: &str = r#"
+id: slack.dm
+triggers:
+  - "message {person} on slack"
+  - "dm {person}"
+  - "send a message to {person}"
+negatives:
+  - "don't message {person}"
+  - "read messages from {person}"
+slots:
+  person: { type: Contact, app: slack, resolve: entity_cache }
+  text:   { type: String, missing: ask }
+reversible: false
+routes:
+  - via: api        # used when a Slack connection exists
+    call: slack.chat.postMessage
+  - via: link
+    open: "slack://user?team={person.team_id}&id={person.user_id}"
+    then:
+      - { type: "{text}" }
+      - { press: return, risk: send }
+    expect: 'window.title contains {person.name}'
+  - via: ui
+    steps:
+      - { press: cmd+k,        expect: 'focused(role=TextField)' }
+      - { type: "{person}",    expect: 'list.count > 0' }
+      - { choose: "{person}",  via: decide }
+      - { press: return,       expect: 'window.title contains {person.name}' }
+      - { type: "{text}" }
+      - { press: return,       risk: send }
+stats: { runs: 0, ok: 0, p50_ms: null }
+valid_for: { app: slack, versions: "4.x" }
+source: learned   # learned | app_map | community
+status: shadow    # shadow | active | demoted
+"#;
+
+    fn spec_routine() -> Routine {
+        serde_yaml_ng::from_str(SPEC_YAML).unwrap()
+    }
+
+    #[test]
+    fn the_spec_routine_parses_as_written() {
+        let r = spec_routine();
+        assert_eq!(r.id.as_str(), "slack.dm");
+        assert_eq!(r.triggers.len(), 3);
+        assert!(!r.reversible);
+        assert_eq!(r.status, Status::Shadow);
+        assert_eq!(r.source, Source::Learned);
+        let person = &r.slots["person"];
+        assert_eq!(person.ty, SlotType::Contact);
+        assert_eq!(person.resolve, Resolve::EntityCache);
+        assert_eq!(r.slots["text"].missing, Missing::Ask);
+        assert_eq!(r.slots["text"].resolve, Resolve::Literal);
+        assert_eq!(
+            r.valid_for.as_ref().unwrap().versions.as_deref(),
+            Some("4.x")
+        );
+
+        assert!(
+            matches!(&r.routes[0], Route::Api { call, .. } if call == "slack.chat.postMessage")
+        );
+        let link = r.routes[1].steps();
+        assert_eq!(link.len(), 3);
+        assert!(matches!(&link[0].action, StepAction::Open(u) if u.starts_with("slack://user")));
+        assert_eq!(
+            link[0].expect.as_deref(),
+            Some("window.title contains {person.name}")
+        );
+        assert_eq!(link[2].risk.as_deref(), Some("send"));
+        let ui = r.routes[2].steps();
+        assert_eq!(ui.len(), 6);
+        assert_eq!(ui[0].action, StepAction::Press("cmd+k".into()));
+        assert_eq!(ui[2].via, Some(ChooseVia::Decide));
+        assert_eq!(ui[2].action, StepAction::Choose("{person}".into()));
+    }
+
+    #[test]
+    fn routes_sort_by_rung() {
+        let r = spec_routine();
+        let rungs: Vec<Rung> = r.routes_by_rung().iter().map(|r| r.rung()).collect();
+        assert_eq!(rungs, vec![Rung::Api, Rung::Link, Rung::Keyboard]);
+    }
+
+    #[test]
+    fn yaml_and_json_round_trip() {
+        let r = spec_routine();
+        let yaml = serde_yaml_ng::to_string(&r).unwrap();
+        assert_eq!(serde_yaml_ng::from_str::<Routine>(&yaml).unwrap(), r);
+        let json = serde_json::to_string(&r).unwrap();
+        assert_eq!(serde_json::from_str::<Routine>(&json).unwrap(), r);
+    }
+
+    #[test]
+    fn the_spec_routine_is_valid_but_lacks_an_opposite() {
+        let issues = spec_routine().validate();
+        assert!(issues.iter().all(|i| !i.fatal), "{issues:?}");
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].message.contains("opposite"));
+    }
+
+    #[test]
+    fn debt_counts_steps_without_a_predicate() {
+        let debt = spec_routine().debt();
+        assert_eq!(debt.total, 10);
+        assert_eq!(debt.model_checked, 0);
+        // api call, two typed texts and two returns in each UI route, one choose.
+        assert_eq!(debt.unchecked, 6);
+    }
+
+    #[test]
+    fn validation_catches_fatal_problems() {
+        let mut r = spec_routine();
+        r.triggers.push("call {stranger}".into());
+        r.routes.push(Route::Ui {
+            steps: vec![
+                Step::new(StepAction::Press("hyper+x".into())),
+                Step::new(StepAction::Type("x".into())).expecting("not a predicate"),
+            ],
+        });
+        r.thresholds = Thresholds {
+            accept: 0.4,
+            escalate: 0.6,
+        };
+        let fatal: Vec<String> = r
+            .validate()
+            .into_iter()
+            .filter(|i| i.fatal)
+            .map(|i| i.message)
+            .collect();
+        assert_eq!(fatal.len(), 4, "{fatal:?}");
+        assert!(fatal.iter().any(|m| m.contains("stranger")));
+        assert!(fatal.iter().any(|m| m.contains("hyper")));
+        assert!(fatal.iter().any(|m| m.contains("unknown predicate")));
+        assert!(fatal.iter().any(|m| m.contains("thresholds")));
+    }
+
+    #[test]
+    fn step_actions_cover_every_rung_and_render() {
+        let slots = crate::SlotValues::from([(
+            "name".to_owned(),
+            crate::SlotValue::Text("Send".to_owned()),
+        )]);
+        let press = StepAction::AxPress(Selector::role("Button").with_title("{name}"));
+        assert_eq!(press.rung(), Rung::Ax);
+        assert_eq!(
+            press.render(&slots).unwrap(),
+            StepAction::AxPress(Selector::role("Button").with_title("Send"))
+        );
+        assert_eq!(StepAction::Click(Selector::default()).rung(), Rung::Pixel);
+        assert_eq!(StepAction::Launch("slack".into()).rung(), Rung::Link);
+        let json = serde_json::to_string(&Step::new(press).with_risk("send")).unwrap();
+        assert_eq!(
+            json,
+            r#"{"ax_press":{"role":"Button","title":"{name}"},"risk":"send"}"#
+        );
+    }
+
+    #[test]
+    fn promotion_needs_a_replay_and_two_clean_runs() {
+        let mut p = Promotion {
+            replay_ok: false,
+            clean_runs: 5,
+        };
+        assert!(!p.earned());
+        p.replay_ok = true;
+        p.clean_runs = 1;
+        assert!(!p.earned());
+        p.clean_runs = 2;
+        assert!(p.earned());
+    }
+}

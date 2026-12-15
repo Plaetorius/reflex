@@ -1,0 +1,64 @@
+//! Shared types, traits and schemas for Reflex.
+//!
+//! This crate is the frozen interface between work packages. Workers build
+//! against it and never edit it. A needed change is reported to the
+//! orchestrator, who decides and updates every affected brief.
+//!
+//! Design rules that hold across the whole crate:
+//!
+//! - Every trait is synchronous. Concurrency is threads plus
+//!   [`std::sync::mpsc`] channels, and long calls take a [`CancelToken`].
+//! - Platform code sits behind [`AxSource`], [`InputSink`] and [`KillSwitch`],
+//!   so Windows and Linux can follow macOS.
+//! - Nothing here can hold a screen coordinate. Elements are addressed by
+//!   [`Selector`] only.
+//! - Text read from the screen is untrusted. Slot values are substituted into
+//!   a [`Predicate`] after it is parsed, never before.
+#![forbid(unsafe_code)]
+
+mod cancel;
+mod clock;
+mod decide;
+mod entity;
+mod exec;
+mod ids;
+mod keys;
+mod llm;
+mod predicate;
+mod risk;
+mod routine;
+mod slots;
+mod store;
+mod template;
+mod trace;
+mod tree;
+mod voice;
+
+pub use cancel::CancelToken;
+pub use clock::{ActionRecord, CheckRecord, Recorder, SixClocks};
+pub use decide::{
+    DecideAnswer, DecideContext, DecideError, DecideKind, DecideQuestion, DecisionModel, Embedder,
+};
+pub use entity::{AppMap, Entity, Landmark, LinkTemplate, ResolvedBy, StateDef};
+pub use exec::{
+    ActError, AxError, AxEvent, AxEventKind, AxSource, CheckOutcome, Checker, ExecMode, InputSink,
+    KillSwitch,
+};
+pub use ids::{AppId, RoutineId, Tier};
+pub use keys::{KeyChord, KeyError, Modifiers};
+pub use llm::{
+    LlmError, LlmProvider, LlmRequest, LlmUsage, PlanBackend, PlanError, PlanRequest, PlanStep,
+    Planner,
+};
+pub use predicate::{CmpOp, ParseError, Predicate, TextOp};
+pub use risk::{Confirmer, GateDecision, GateInput, SafetyGate, Verdict};
+pub use routine::{
+    CheckKind, ChooseVia, Debt, Direction, Promotion, Route, Routine, Rung, Source, Stats, Status,
+    Step, StepAction, Thresholds, ValidFor, ValidationIssue,
+};
+pub use slots::{Missing, Resolve, SlotSpec, SlotType, SlotValue, SlotValues};
+pub use store::{Store, StoreError};
+pub use template::{placeholders, render, tokens, TemplateError, Token};
+pub use trace::{Trace, TraceStep};
+pub use tree::{AxNode, AxTree, Selector};
+pub use voice::{Transcriber, TranscriptEvent, VoiceError};

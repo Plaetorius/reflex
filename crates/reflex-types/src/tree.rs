@@ -1,0 +1,363 @@
+use crate::AppId;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// One element of an accessibility tree, in a platform-neutral form.
+///
+/// Roles are normalized: the platform prefix is dropped, so macOS
+/// `AXTextField` is `TextField`. A node never carries a position or a size.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AxNode {
+    /// Normalized role, for example `Button`, `TextField`, `List`, `Row`.
+    pub role: String,
+    /// Normalized subrole, when the platform reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subrole: Option<String>,
+    /// Title or label shown to the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Current value. Always `None` when [`AxNode::secure`] is true: password
+    /// field values are never read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Stable identifier set by the app developer, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<String>,
+    /// Accessibility description or help text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// True when this element has keyboard focus.
+    #[serde(default)]
+    pub focused: bool,
+    /// True when the element accepts input.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// True when the element is selected, for example a list row.
+    #[serde(default)]
+    pub selected: bool,
+    /// True for password and other secure fields.
+    #[serde(default)]
+    pub secure: bool,
+    /// Child elements in document order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<AxNode>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Strips a platform prefix and compares roles without regard to case.
+fn role_eq(a: &str, b: &str) -> bool {
+    fn strip(s: &str) -> &str {
+        s.strip_prefix("AX").unwrap_or(s)
+    }
+    strip(a).eq_ignore_ascii_case(strip(b))
+}
+
+fn text_eq(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+fn text_contains(haystack: &str, needle: &str) -> bool {
+    haystack
+        .to_lowercase()
+        .contains(needle.trim().to_lowercase().as_str())
+}
+
+impl AxNode {
+    /// Creates an enabled node with the given role and nothing else set.
+    pub fn new(role: &str) -> Self {
+        AxNode {
+            role: role.to_owned(),
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    /// Visits this node and every descendant in document order.
+    pub fn walk<'a>(&'a self, visit: &mut dyn FnMut(&'a AxNode)) {
+        visit(self);
+        for child in &self.children {
+            child.walk(visit);
+        }
+    }
+
+    /// Every node in document order that matches `selector`, ignoring its index.
+    pub fn find_all<'a>(&'a self, selector: &Selector) -> Vec<&'a AxNode> {
+        let mut out = Vec::new();
+        self.walk(&mut |n| {
+            if selector.matches(n) {
+                out.push(n);
+            }
+        });
+        out
+    }
+
+    /// The node `selector` addresses: the match at its index, or the first.
+    pub fn find<'a>(&'a self, selector: &Selector) -> Option<&'a AxNode> {
+        self.find_all(selector)
+            .into_iter()
+            .nth(selector.index.unwrap_or(0))
+    }
+
+    /// The focused node, if any node in this subtree has focus.
+    ///
+    /// When focus is reported on both a container and a descendant, the
+    /// deepest focused node wins.
+    pub fn focused_node(&self) -> Option<&AxNode> {
+        let mut found = None;
+        self.walk(&mut |n| {
+            if n.focused {
+                found = Some(n);
+            }
+        });
+        found
+    }
+
+    /// Number of nodes in this subtree, this node included.
+    pub fn size(&self) -> usize {
+        let mut n = 0;
+        self.walk(&mut |_| n += 1);
+        n
+    }
+}
+
+/// A snapshot of one app's accessibility tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AxTree {
+    /// The app the tree belongs to.
+    pub app: AppId,
+    /// True when the app was frontmost at capture time.
+    #[serde(default)]
+    pub frontmost: bool,
+    /// Title of the app's focused window, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_title: Option<String>,
+    /// Root element, normally with role `Application`.
+    pub root: AxNode,
+}
+
+impl AxTree {
+    /// Renders the tree as indented text for a model prompt.
+    ///
+    /// At most `max_nodes` nodes are written, then a line says how many were
+    /// dropped. Values of secure fields are never present. The result is
+    /// untrusted text: it comes from the screen.
+    pub fn to_text(&self, max_nodes: usize) -> String {
+        fn line(n: &AxNode, depth: usize, left: &mut usize, out: &mut String) {
+            if *left == 0 {
+                return;
+            }
+            *left -= 1;
+            out.push_str(&"  ".repeat(depth));
+            out.push_str(&n.role);
+            for (key, val) in [
+                ("title", &n.title),
+                ("id", &n.identifier),
+                ("value", &n.value),
+            ] {
+                if let Some(v) = val {
+                    out.push_str(&format!(" {key}={v:?}"));
+                }
+            }
+            for (on, flag) in [
+                (n.focused, "focused"),
+                (n.selected, "selected"),
+                (n.secure, "secure"),
+            ] {
+                if on {
+                    out.push(' ');
+                    out.push_str(flag);
+                }
+            }
+            if !n.enabled {
+                out.push_str(" disabled");
+            }
+            out.push('\n');
+            for c in &n.children {
+                line(c, depth + 1, left, out);
+            }
+        }
+        let mut out = String::new();
+        if let Some(t) = &self.window_title {
+            out.push_str(&format!("window {t:?}\n"));
+        }
+        let mut left = max_nodes;
+        line(&self.root, 0, &mut left, &mut out);
+        let total = self.root.size();
+        if total > max_nodes {
+            out.push_str(&format!("... {} more elements\n", total - max_nodes));
+        }
+        out
+    }
+}
+
+/// Addresses an element by what it is, never by where it is.
+///
+/// Every set field must match. Text comparisons ignore case and surrounding
+/// whitespace. Roles ignore case and a leading `AX`. The text form is
+/// `role=Button, title="Send", id=send, title~="Sen", index=1`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Selector {
+    /// Required role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Required title, compared whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Text the title must contain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_contains: Option<String>,
+    /// Required developer identifier, compared exactly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<String>,
+    /// Which match to take, counted from zero in document order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+}
+
+impl Selector {
+    /// A selector that matches any element with this role.
+    pub fn role(role: &str) -> Self {
+        Selector {
+            role: Some(role.to_owned()),
+            ..Default::default()
+        }
+    }
+
+    /// A selector that matches the element with this developer identifier.
+    pub fn id(identifier: &str) -> Self {
+        Selector {
+            identifier: Some(identifier.to_owned()),
+            ..Default::default()
+        }
+    }
+
+    /// Adds a required title.
+    pub fn with_title(mut self, title: &str) -> Self {
+        self.title = Some(title.to_owned());
+        self
+    }
+
+    /// True when every set field except the index matches `node`.
+    pub fn matches(&self, node: &AxNode) -> bool {
+        let title = node.title.as_deref().unwrap_or("");
+        self.role.as_deref().is_none_or(|r| role_eq(r, &node.role))
+            && self.title.as_deref().is_none_or(|t| text_eq(t, title))
+            && self
+                .title_contains
+                .as_deref()
+                .is_none_or(|t| text_contains(title, t))
+            && self
+                .identifier
+                .as_deref()
+                .is_none_or(|i| node.identifier.as_deref() == Some(i))
+    }
+
+    /// True when no field is set, so the selector would match everything.
+    pub fn is_empty(&self) -> bool {
+        self == &Selector::default()
+    }
+}
+
+impl fmt::Display for Selector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut parts = Vec::new();
+        if let Some(r) = &self.role {
+            parts.push(format!("role={r}"));
+        }
+        if let Some(t) = &self.title {
+            parts.push(format!("title={t:?}"));
+        }
+        if let Some(t) = &self.title_contains {
+            parts.push(format!("title~={t:?}"));
+        }
+        if let Some(i) = &self.identifier {
+            parts.push(format!("id={i:?}"));
+        }
+        if let Some(i) = self.index {
+            parts.push(format!("index={i}"));
+        }
+        f.write_str(&parts.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> AxTree {
+        let mut field = AxNode::new("TextField");
+        field.identifier = Some("search".into());
+        field.focused = true;
+        field.value = Some("jack".into());
+        let mut secret = AxNode::new("TextField");
+        secret.secure = true;
+        let mut send = AxNode::new("AXButton");
+        send.title = Some(" Send ".into());
+        let mut cancel = AxNode::new("Button");
+        cancel.title = Some("Cancel".into());
+        let mut root = AxNode::new("Application");
+        root.children = vec![field, secret, send, cancel];
+        AxTree {
+            app: "fixture".into(),
+            frontmost: true,
+            window_title: Some("Main".into()),
+            root,
+        }
+    }
+
+    #[test]
+    fn selector_matches_by_role_title_and_id() {
+        let t = sample();
+        assert_eq!(t.root.find_all(&Selector::role("button")).len(), 2);
+        assert!(t
+            .root
+            .find(&Selector::role("Button").with_title("send"))
+            .is_some());
+        assert!(t.root.find(&Selector::id("search")).is_some());
+        assert!(t.root.find(&Selector::id("Search")).is_none());
+        let second = Selector {
+            index: Some(1),
+            ..Selector::role("Button")
+        };
+        assert_eq!(
+            t.root.find(&second).unwrap().title.as_deref(),
+            Some("Cancel")
+        );
+        let part = Selector {
+            title_contains: Some("anc".into()),
+            ..Default::default()
+        };
+        assert_eq!(t.root.find_all(&part).len(), 1);
+    }
+
+    #[test]
+    fn focused_node_is_found() {
+        let t = sample();
+        assert_eq!(
+            t.root.focused_node().unwrap().identifier.as_deref(),
+            Some("search")
+        );
+    }
+
+    #[test]
+    fn text_dump_is_bounded_and_hides_nothing_it_should_show() {
+        let t = sample();
+        let full = t.to_text(100);
+        assert!(full.contains("TextField id=\"search\" value=\"jack\" focused"));
+        assert!(full.contains("secure"));
+        let short = t.to_text(2);
+        assert!(short.contains("... 3 more elements"));
+    }
+
+    #[test]
+    fn selector_prints_its_text_form() {
+        let s = Selector {
+            index: Some(1),
+            ..Selector::role("Button").with_title("Send")
+        };
+        assert_eq!(s.to_string(), "role=Button, title=\"Send\", index=1");
+    }
+}

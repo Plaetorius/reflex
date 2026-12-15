@@ -1,5 +1,37 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# glider
+# Reflex
 
-Created in [T3 Code](https://t3.codes).
+A realtime computer use agent for macOS. Reflex answers each request with the cheapest thing that works, and calls a cloud LLM only on a miss.
+
+**Status: early development.** Nothing here is ready to use. Dry-run is the default: real input needs an explicit flag.
+
+## How it works
+
+Two ladders. Understanding tries the cheapest tier first. Acting tries the fastest route first.
+
+| Understanding | Where | Acting |
+|---|---|---|
+| 1. Reflex: exact match on a saved routine | On the machine | 1. API, MCP, AppleScript or App Intent |
+| 2. Decide: a small local model picks among options | On the machine | 2. Deep link |
+| 3. Plan: a cloud LLM writes a typed plan | Cloud, only on a miss | 3. Accessibility action |
+| | | 4. Keyboard shortcut |
+| | | 5. Pixel click |
+
+Every step has a postcondition that is checked against the accessibility tree with no model. A safety gate built from fixed rules asks for confirmation before anything irreversible. A request the LLM solves once becomes a saved routine, so the next time it runs with no model call.
+
+## Layout
+
+See [docs/PLAN.md](docs/PLAN.md) for the work packages and [docs/DECISIONS.md](docs/DECISIONS.md) for the choices made so far.
+
+## Build
+
+```sh
+cargo test --workspace
+```
+
+Requires Rust 1.85 or later and macOS 14 or later on Apple Silicon.
+
+## License
+
+MIT. See [LICENSE](LICENSE) and [THIRD_PARTY.md](THIRD_PARTY.md).

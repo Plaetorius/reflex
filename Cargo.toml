@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/Plaetorius/reflex"
+
+[workspace.dependencies]
+reflex-types = { path = "crates/reflex-types" }
+reflex-log = { path = "crates/reflex-log" }
+reflex-ax = { path = "crates/reflex-ax" }
+reflex-act = { path = "crates/reflex-act" }
+reflex-gate = { path = "crates/reflex-gate" }
+reflex-decide = { path = "crates/reflex-decide" }
+reflex-store = { path = "crates/reflex-store" }
+reflex-match = { path = "crates/reflex-match" }
+reflex-plan = { path = "crates/reflex-plan" }
+reflex-learn = { path = "crates/reflex-learn" }
+reflex-voice = { path = "crates/reflex-voice" }
+reflex-bench = { path = "crates/reflex-bench" }
+fixture-app = { path = "crates/fixture-app" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
