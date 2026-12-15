@@ -194,3 +194,16 @@ The human's second amendment (2026-12-15). It wins over the specification and am
   4. An app is quit only if the trial launched it.
   5. Every trial run is started on purpose with an explicit flag; no default test touches a real app.
 - **Why:** routines and the accessibility reader have only been proven on an app we wrote. Real apps have deeper trees, unlabeled elements, web views and slower responses.
+
+## D30. MVP first (the human, 2026-12-15)
+
+- **What:** Scope is cut to what lets the human use Reflex daily on his own Mac soonest: push-to-talk speech, tier 1 matching, one LLM fallback, the executor without pixel clicks, the accessibility reader, the gate, hand-edited routes loaded at start, a request log, and a minimal menu-bar app. Everything else is paused and marked deferred in the plan, not deleted.
+- **Orchestrator's choices:**
+  1. **Fallback backend: Claude, text.** The human has Claude API credits, the text backend is already built against a scripted provider, and a realtime session needs another provider. The model is chosen for speed; the provider stays behind the trait.
+  2. **The user's own routes folder is trusted like the bundled maps.** The human writes those files himself; they may be active without earning promotion. Files from anywhere else stay external (D25).
+  3. **Routines without a goal are allowed in the MVP.** Relative actions (scroll, volume, new tab) have no end state that is false beforehand. They run without a goal and are done when their last check passes. A goal that compares with the state before the action is deferred.
+  4. **Pixel clicking is switched off**, not removed: a `click` step is refused by the MVP configuration.
+  5. **The binary takes typed requests too**, so it is usable before speech is wired.
+  6. **Real-app trials on Notes and Obsidian continue**, narrowed: they test in-scope packages (reader, executor, gate) on real apps, which the MVP depends on.
+- **Paused mid-work:** `reflex-decide` (llama.cpp backend and first model benchmark) and `reflex-bench`. Their crates are left compiling and their state is recorded in their READMEs.
+- **Cost:** H3 to H13 stay untested; no measured comparison exists.

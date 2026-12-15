@@ -2,6 +2,28 @@
 
 Reflex is a realtime computer use agent for macOS. It answers each request with the cheapest thing that works and calls a cloud LLM only on a miss. This plan turns the specification into work packages. The orchestrator owns it. Workers read the rules below and their own package section.
 
+## MVP first (scope change, 2026-12-15)
+
+The human changed the scope: **MVP first**. Goal: the human uses Reflex daily on his own Mac within the shortest possible time. Every package not listed here is paused. Nothing below this section is deleted; deferred parts are marked "Deferred (MVP)". The interfaces of the specification stay, so deferred packages slot in later without rewrites.
+
+| In scope | What the MVP needs from it | State |
+|---|---|---|
+| `reflex-voice` | Push-to-talk, the two-model speech setup, partials and final, behind the `Transcriber` trait | benchmark tool done; integration to build |
+| `reflex-match` | Tier 1 only: verb frames, prepare and commit, exact and fuzzy matching against routes and entity names. No decision model configured | built; tier 2 stays in the code, switched off |
+| Fallback | Any unmatched request goes to one LLM backend behind the tier 3 trait: the text backend on Claude (`reflex-plan`), the fastest to integrate | scripted provider only; real provider to build; needs the human's key |
+| `reflex-act` | Launch by bundle id, URL open, menu command through accessibility, keyboard. No pixel clicking | built; security round finishing |
+| `reflex-ax` | Tree reader, events, predicate checks | built; live on the fixture |
+| `reflex-gate` | Word rules and confirmation | built |
+| `reflex-store` | Routes and the entity cache as hand-edited YAML files loaded at start. Lists installed apps and their bundle ids. No verifier, mining or scanner | built; start-up loading of the user's folder to add |
+| `reflex-log` | Every request: the tier that handled it, the route used, time-to-done, success or failure | logger built; request log to add |
+| `reflex-app` | Minimal menu-bar app: talk key, one overlay line showing the intended outcome, a confirm prompt | to build |
+
+Hand-written content: the human names the 5 apps he uses most and the 10 people or channels he messages most. Routes and entity entries are written for those only, and he confirms each one works.
+
+Deferred (MVP): the local decision model (tier 2, `reflex-decide`), the learner (`reflex-learn`), realtime tier 3, overlay pointing and show-me mode, spoken replies, the route scanner, doc mining, the verifier, nightly re-verification, the shared registry, the Freefall comparison and the benchmark suite (`reflex-bench`). "reflex-routes" in the human's message is read as the route scanner and mining work; no package of that name exists here.
+
+MVP order of work: (1) finish the executor round; (2) Claude text provider, request log, start-up loading, speech integration and the menu-bar app in parallel; (3) wire them into one `reflex` binary that also takes typed requests, so it is usable before speech is; (4) routes and entities for the human's apps and people, each confirmed by him.
+
 ## Layout
 
 ```
@@ -170,7 +192,7 @@ Goal: the test app, following the fixture contract above.
 - Binary `fixture-app`: a native AppKit window built with `objc2`, rendering the same model, with real accessibility roles, titles and identifiers matching the contract, and the `reflexfixture` URL scheme. A script builds `Fixture.app` with an `Info.plist` that declares the scheme.
 - Acceptance: headless tests for every row of the contract table and every event. The binary builds and the bundle script produces a launchable app. A live smoke test, ignored by default, launches the bundle and quits it.
 
-### WP5 `reflex-decide`
+### WP5 `reflex-decide` — Deferred (MVP)
 
 Goal: the local decision model runtime, the embedding shortlist, and the benchmark that picks a model.
 
@@ -206,7 +228,7 @@ Goal: the executor.
 - Acceptance: tests against `FixtureWorld` for each mode, fallthrough, gate and confirmation, stop, user-activity pause, failed check, and the timing fields of the outcome. Ignored live tests against the native fixture.
 - Amendment 2: before acting, evaluate the routine's goal and each step's postcondition on fresh state; a step that is already satisfied is skipped and recorded as skipped, and a routine whose goal already holds does nothing. A step with a risk label is never skipped into: skipping only removes actions. Routes are tried fastest first by recorded time-to-done among routes that have passed their checks, the ladder order being the default. Opening an app is a direct launch by bundle id; an app already running is brought forward. A prepare call does only invisible work (hidden background launch) and tracks what it launched, so an unused prepared app is quit only when Reflex launched it during this utterance. Every request produces one request record with time-to-first-action and time-to-done.
 
-### WP13 `reflex-bench`
+### WP13 `reflex-bench` — Deferred (MVP)
 
 Goal: seven clocks per action, JSONL logs, replay and the benchmark suite. `JsonlRecorder` implements `Recorder`. A `summarize` command prints medians and p95 per path. A task-suite runner drives the executor against the fixture.
 
@@ -241,7 +263,7 @@ Goal: tier 3, in two backends chosen per app and recorded in the store, both bui
 - Provider implementations behind the trait, keys from the Keychain or the environment, and a scripted fake provider for tests. A survey of the realtime and text models available today, with their terms, comes before any provider is chosen.
 - M4 is done only when both backends run through the gate and the checker and produce learnable traces.
 
-### WP10 `reflex-learn`
+### WP10 `reflex-learn` — Deferred (MVP)
 
 Goal: trace recorder (for both tier 3 backends: each action, the accessibility state before and after it, and each check outcome), one offline LLM call that lifts a verified trace into a routine, shadow mode, promotion after a passing replay with a different slot value and two clean runs, demotion on a failed check, entity cache writes.
 
