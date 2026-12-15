@@ -158,6 +158,14 @@ pub trait LlmSession: Send {
     /// Waits up to `timeout` for the next piece of output.
     fn recv(&mut self, timeout: Duration) -> Result<SessionOutput, LlmError>;
 
+    /// Asks the provider to stop the answer in progress, after a failed
+    /// check, a stop or a cancel. Returns [`LlmError::Unsupported`] when
+    /// the provider has no such call; the caller then reads and drops the
+    /// rest of the turn.
+    fn cancel_turn(&mut self) -> Result<(), LlmError> {
+        Err(LlmError::Unsupported("cancel_turn".into()))
+    }
+
     /// Measures one network round trip on the open connection.
     fn round_trip(&mut self) -> Result<Duration, LlmError>;
 
@@ -300,6 +308,11 @@ pub trait Observer: Send + Sync {
     /// this observer returned. `None` when nothing changed or capture is not
     /// allowed. An unchanged frame is never sent.
     fn changed_frame(&self) -> Option<Frame>;
+
+    /// Forgets which frame was last returned, so the next
+    /// [`Observer::changed_frame`] returns the current screen. The planner
+    /// calls this after a reconnect: a new session has seen no frame.
+    fn forget_frames(&self) {}
 }
 
 /// What tier 3 is asked to do.

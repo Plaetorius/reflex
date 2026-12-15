@@ -43,6 +43,8 @@ pub use prompt::TurnLimits;
 pub use realtime::{RealtimePlanner, ALLOW_FRAMES_FLAG};
 pub use scripted::{split_text, LogEntry, Reactor, ScriptItem, ScriptedProvider, Sent, Turn};
 pub use text::TextPlanner;
-pub use trace::{Execution, TraceBuilder, TraceError};
-pub use validate::{slot_values, url_scheme, Rejection, Validator, DENIED_SCHEMES, WEB_SCHEMES};
+pub use trace::{Execution, TraceBuilder, TraceError, REDACTED};
+pub use validate::{
+    is_invisible_format, slot_values, url_scheme, Rejection, Validator, DENIED_SCHEMES, WEB_SCHEMES,
+};
 pub use wire::{line_schema, parse_line, LineError, WireLine};

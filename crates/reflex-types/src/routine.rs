@@ -664,12 +664,20 @@ mod tests {
 
     #[test]
     fn key_presses_that_type_a_character_are_redacted() {
-        for chord in ["a", "shift+a", "space", "7", "not a chord"] {
+        for chord in [
+            "a",
+            "shift+a",
+            "space",
+            "7",
+            "alt+space",
+            "alt+shift+e",
+            "not a chord",
+        ] {
             let press = StepAction::Press(chord.into());
             assert!(press.reveals_text(), "{chord}");
             assert_eq!(press.redacted(), StepAction::Press("<redacted>".into()));
         }
-        for chord in ["return", "cmd+k", "ctrl+a", "tab", "escape", "alt+space"] {
+        for chord in ["return", "cmd+k", "ctrl+a", "tab", "escape", "cmd+alt+e"] {
             let press = StepAction::Press(chord.into());
             assert!(!press.reveals_text(), "{chord}");
             assert_eq!(press.redacted(), press);

@@ -127,4 +127,8 @@ impl<S: FrameSource, T: Fn() -> Option<AxTree> + Send + Sync> Observer for Gated
     fn changed_frame(&self) -> Option<Frame> {
         self.gate.changed_frame()
     }
+
+    fn forget_frames(&self) {
+        self.gate.reset();
+    }
 }

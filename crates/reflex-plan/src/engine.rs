@@ -98,6 +98,10 @@ pub struct PlanStats {
     pub discarded_steps: usize,
     /// Re-plans after a failed check.
     pub replans: usize,
+    /// Turns ended early with [`reflex_types::LlmSession::cancel_turn`]
+    /// after a failed check, a stop or a cancel, instead of being read to
+    /// the end and dropped.
+    pub turns_cancelled: usize,
     /// True when a failed check came after the last allowed re-plan.
     pub replans_exhausted: bool,
     /// Model turns: commits sent.
@@ -466,7 +470,29 @@ impl Run<'_> {
         self.reconnected = Some(took);
         self.needs_drain = false;
         self.parser.finish();
+        // The new session has seen no frame: the next one must go out even
+        // if the screen is unchanged.
+        self.observer.forget_frames();
         Ok(())
+    }
+
+    /// Asks the provider to stop the turn in progress. True when it did;
+    /// then nothing of the turn is left to read. False when the provider
+    /// cannot (`Unsupported`) or the call failed: the caller falls back to
+    /// reading and dropping the rest of the turn.
+    fn try_cancel_turn(&mut self) -> bool {
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        match session.cancel_turn() {
+            Ok(()) => {
+                self.stats.turns_cancelled += 1;
+                self.parser.finish();
+                self.needs_drain = false;
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     fn resume_note(&self) -> String {
@@ -553,6 +579,7 @@ impl Run<'_> {
         let mut last = Instant::now();
         loop {
             if self.cancel.is_cancelled() {
+                self.try_cancel_turn();
                 return Err(Fail::Plan(PlanError::Llm(LlmError::Cancelled)));
             }
             match self.session()?.recv(poll) {
@@ -577,6 +604,7 @@ impl Run<'_> {
         loop {
             if self.cancel.is_cancelled() {
                 self.needs_drain = true;
+                self.try_cancel_turn();
                 return Err(Fail::Plan(PlanError::Llm(LlmError::Cancelled)));
             }
             let out = self.session()?.recv(poll);
@@ -596,9 +624,24 @@ impl Run<'_> {
                     last = Instant::now();
                     for item in self.parser.push(d.as_bytes()) {
                         lines += 1;
-                        if let Some(flow) = self.handle(item, &mut replan)? {
-                            self.needs_drain = true;
-                            return Ok(flow);
+                        match self.handle(item, &mut replan)? {
+                            None => {}
+                            // The turn is still running. Stop it if the
+                            // provider can; otherwise discard the rest of
+                            // it, here or at the start of the next request.
+                            Some(Flow::Replan(why)) => {
+                                if self.try_cancel_turn() {
+                                    return Ok(Flow::Replan(why));
+                                }
+                                replan = Some(why);
+                            }
+                            Some(flow) => {
+                                self.needs_drain = true;
+                                if matches!(flow, Flow::Stop) {
+                                    self.try_cancel_turn();
+                                }
+                                return Ok(flow);
+                            }
                         }
                     }
                 }
@@ -620,17 +663,20 @@ impl Run<'_> {
         }
     }
 
-    fn invalid(&mut self, reason: String) -> Result<Option<Flow>, Fail> {
+    /// Counts an invalid line. `to_model` goes back to the model and may
+    /// quote its own output; `safe` holds no text from the line and is what
+    /// stats and errors keep, since a caller may log them.
+    fn invalid(&mut self, to_model: String, safe: String) -> Result<Option<Flow>, Fail> {
         self.stats.invalid_lines += 1;
-        self.stats.rejections.push(reason.clone());
+        self.stats.rejections.push(safe.clone());
         if self.stats.invalid_lines >= self.cfg().max_invalid_lines {
             self.needs_drain = true;
             return Err(Fail::Plan(PlanError::Malformed(format!(
-                "{} invalid lines; last: {reason}",
+                "{} invalid lines; last: {safe}",
                 self.stats.invalid_lines
             ))));
         }
-        self.send_text(prompt::rejection_text(&reason))?;
+        self.send_text(prompt::rejection_text(&to_model))?;
         Ok(None)
     }
 
@@ -652,7 +698,7 @@ impl Run<'_> {
                 ))));
             }
             Err(_) if replan.is_some() => return Ok(None),
-            Err(e) => return self.invalid(e.to_string()),
+            Err(e) => return self.invalid(e.to_string(), e.safe_message()),
             Ok(line) => line,
         };
         if replan.is_some() {
@@ -665,7 +711,7 @@ impl Run<'_> {
             WireLine::Done => Ok(Some(Flow::Done)),
             WireLine::Reply(text) => Ok(self.show(PlanEvent::Reply(text))),
             WireLine::Annotate(a) => match self.validator.annotation(&a) {
-                Err(r) => self.invalid(r.0),
+                Err(r) => self.invalid(r.0.clone(), r.0),
                 Ok(()) => Ok(self.show(PlanEvent::Annotate(a))),
             },
             WireLine::Step(step) => {
@@ -675,7 +721,7 @@ impl Run<'_> {
                     return Ok(None);
                 }
                 if let Err(r) = self.validator.step(&step) {
-                    return self.invalid(r.0);
+                    return self.invalid(r.0.clone(), r.0);
                 }
                 let since = self.t_ref.elapsed();
                 let transport = self.stats.transport.unwrap_or_default();
@@ -684,7 +730,9 @@ impl Run<'_> {
                     transport_us: self.transport_us,
                     inference_us: Some(us(since.saturating_sub(transport))),
                 };
-                let summary = serde_json::to_string(&step.action).unwrap_or_default();
+                // Kept for a resume note after a reconnect. Redacted: the
+                // planner cannot know whether the target is secure.
+                let summary = serde_json::to_string(&step.action.redacted()).unwrap_or_default();
                 self.stats.steps += 1;
                 let index = self.stats.steps;
                 let fb = (self.on_event)(PlanEvent::Step { step, timing });
@@ -715,8 +763,7 @@ impl Run<'_> {
                             self.stats.replans_exhausted = true;
                             return Ok(Some(Flow::Stop));
                         }
-                        *replan = Some(why);
-                        Ok(None)
+                        Ok(Some(Flow::Replan(why)))
                     }
                     Feedback::NotConfirmed | Feedback::Stop => {
                         let text = prompt::feedback_text(

@@ -14,6 +14,11 @@
 //!   app's map lists, and the schemes the store records for the app's
 //!   bundle. `file`, `javascript`, `data`, `vbscript`, `about` and `blob` are
 //!   refused even when listed;
+//! - no control character in typed text, call arguments, URLs, app names,
+//!   choose labels or selector fields (`\n` alone is allowed in an
+//!   `ax_set` value, for multi-line text areas; the executor decides by
+//!   role), and no invisible direction or zero-width character in choose
+//!   labels and selector titles (see [`is_invisible_format`]);
 //! - a `call` name is one the app map lists, in a routine's API route or a
 //!   `call` step. With no app map, no call is allowed.
 //!
@@ -22,8 +27,8 @@
 //! model wrote it, placeholders included; the executor renders it.
 
 use reflex_types::{
-    Annotation, AppMap, KeyChord, PlanStep, Predicate, Route, SlotValue, SlotValues, StepAction,
-    Store,
+    Annotation, AppMap, KeyChord, KeyError, PlanStep, Predicate, Route, Selector, SlotValue,
+    SlotValues, StepAction, Store, TemplateError,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -34,8 +39,11 @@ pub const DENIED_SCHEMES: &[&str] = &["file", "javascript", "data", "vbscript", 
 /// Schemes always allowed in an `open` step.
 pub const WEB_SCHEMES: &[&str] = &["http", "https"];
 
-/// Why a step or annotation was refused. The text is safe to send back to
-/// the model and holds no secret.
+/// Why a step or annotation was refused.
+///
+/// The text names the rule, slot names and code points, never text the
+/// model wrote into a field, so it is safe both to send back to the model
+/// and to log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rejection(pub String);
 
@@ -155,12 +163,15 @@ impl Validator {
     }
 
     /// Checks one step. `Ok` when it may be handed to the caller.
+    ///
+    /// The rules for text are checked on the action as rendered with the
+    /// step's slots, so a slot value cannot bring in what a literal may not.
     pub fn step(&self, step: &PlanStep) -> Result<(), Rejection> {
         let reject = |m: String| Err(Rejection(m));
         let slots = slot_values(step);
         if let StepAction::Press(chord) = &step.action {
             if let Err(e) = chord.parse::<KeyChord>() {
-                return reject(format!("press: {e}"));
+                return reject(format!("press: {}", key_error_kind(&e)));
             }
         }
         if let Some(expect) = &step.expect {
@@ -169,13 +180,22 @@ impl Validator {
                 Err(e) => return reject(format!("expect does not parse: {}", e.message)),
             };
             if let Err(e) = predicate.render(&slots) {
-                return reject(format!("expect does not render with the step's slots: {e}"));
+                return reject(format!(
+                    "expect does not render with the step's slots: {}",
+                    template_error_kind(&e)
+                ));
             }
         }
         let rendered = match step.action.render(&slots) {
             Ok(a) => a,
-            Err(e) => return reject(format!("action does not render with the step's slots: {e}")),
+            Err(e) => {
+                return reject(format!(
+                    "action does not render with the step's slots: {}",
+                    template_error_kind(&e)
+                ))
+            }
         };
+        check_text(&rendered)?;
         match &rendered {
             StepAction::Open(url) => match url_scheme(url) {
                 None => return reject("open: the URL has no scheme".into()),
@@ -205,6 +225,139 @@ impl Validator {
         if annotation.target.is_empty() {
             return Err(Rejection("annotate: the target selector is empty".into()));
         }
+        check_selector("annotate target", &annotation.target)?;
+        if let Some(text) = &annotation.text {
+            if let Some(c) = text.chars().find(|c| c.is_control() && *c != '\n') {
+                return Err(control_rejection("annotate text", c, ""));
+            }
+        }
         Ok(())
+    }
+}
+
+/// Invisible direction and zero-width format characters: they can make a
+/// label read differently from what the safety gate's word list sees.
+///
+/// The gate's normalization (`reflex-gate`, `is_invisible`) already strips
+/// all of these before matching. The validator refuses them anyway, so such
+/// a label never reaches the gate, the executor or a trace.
+pub fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}'..='\u{200F}' | '\u{FEFF}'
+    )
+}
+
+/// The rejection for a forbidden character. Names the character by code
+/// point only, never the text around it, so the message is safe to log.
+fn control_rejection(what: &str, c: char, hint: &str) -> Rejection {
+    Rejection(format!(
+        "{what} contains the control or format character U+{:04X}{hint}",
+        u32::from(c)
+    ))
+}
+
+const RETURN_HINT: &str =
+    "; press return (or tab, escape) as a separate step with {\"press\": \"return\"}";
+
+fn no_control(what: &str, text: &str) -> Result<(), Rejection> {
+    match text.chars().find(|c| c.is_control()) {
+        Some(c) => Err(control_rejection(what, c, "")),
+        None => Ok(()),
+    }
+}
+
+fn no_control_or_invisible(what: &str, text: &str) -> Result<(), Rejection> {
+    match text
+        .chars()
+        .find(|c| c.is_control() || is_invisible_format(*c))
+    {
+        Some(c) => Err(control_rejection(what, c, "")),
+        None => Ok(()),
+    }
+}
+
+fn check_selector(what: &str, s: &Selector) -> Result<(), Rejection> {
+    for field in [&s.title, &s.title_contains].into_iter().flatten() {
+        no_control_or_invisible(&format!("{what} title"), field)?;
+    }
+    for field in [&s.role, &s.identifier].into_iter().flatten() {
+        no_control(&format!("{what} field"), field)?;
+    }
+    Ok(())
+}
+
+/// Text rules on a rendered action:
+///
+/// - `type`: no control character at all (a newline would submit a form
+///   without a `return` press reaching the gate);
+/// - `ax_set` value: no control character except `\n`, which the executor
+///   allows only in a multi-line text area, deciding by role;
+/// - `choose` labels and selector titles: no control character and no
+///   invisible direction or zero-width character;
+/// - selector roles and identifiers, `open` URLs, `launch` and `quit` names,
+///   call names and call arguments: no control character.
+fn check_text(action: &StepAction) -> Result<(), Rejection> {
+    match action {
+        StepAction::Type(text) => match text.chars().find(|c| c.is_control()) {
+            Some(c) => Err(control_rejection("type text", c, RETURN_HINT)),
+            None => Ok(()),
+        },
+        StepAction::AxSet { target, value } => {
+            check_selector("ax_set target", target)?;
+            match value.chars().find(|c| c.is_control() && *c != '\n') {
+                Some(c) => Err(control_rejection("ax_set value", c, RETURN_HINT)),
+                None => Ok(()),
+            }
+        }
+        StepAction::Choose(label) => no_control_or_invisible("choose label", label),
+        StepAction::AxPress(s) | StepAction::AxFocus(s) | StepAction::Click(s) => {
+            check_selector("target", s)
+        }
+        StepAction::Open(url) => no_control("open URL", url),
+        StepAction::Launch(name) => no_control("launch name", name),
+        StepAction::Quit(name) => no_control("quit name", name),
+        StepAction::Call { name, args } => {
+            no_control("call name", name)?;
+            for (k, v) in args {
+                no_control("call argument name", k)?;
+                no_control("call argument", v)?;
+            }
+            Ok(())
+        }
+        StepAction::Press(_) | StepAction::Scroll { .. } => Ok(()),
+    }
+}
+
+/// A key-chord error without the chord text: an unparsable chord may be a
+/// typed character.
+fn key_error_kind(e: &KeyError) -> &'static str {
+    match e {
+        KeyError::MissingKey(_) => "the chord has no key",
+        KeyError::UnknownModifier(_) => {
+            "unknown modifier (use cmd, ctrl, alt, shift)"
+        }
+        KeyError::UnknownKey(_) => {
+            "unknown key (use return, tab, space, escape, delete, up, down, left, right, home, end, pageup, pagedown, f1-f12 or one character)"
+        }
+    }
+}
+
+/// A template error without the template text, which may hold typed text.
+/// Slot and field names are kept: they are names, not values.
+fn template_error_kind(e: &TemplateError) -> String {
+    match e {
+        TemplateError::Unbalanced(_) => {
+            "unbalanced brace (write a literal brace as {{ or }})".into()
+        }
+        TemplateError::BadPlaceholder(_) => "bad placeholder (letters, digits, _ and one .)".into(),
+        TemplateError::MissingSlot(name) => format!("no value for slot {name:?}"),
+        TemplateError::MissingField { slot, field } => {
+            format!("slot {slot:?} has no field {field:?}")
+        }
+        TemplateError::EmptyOperand(_) => "a text operand is empty".into(),
+        TemplateError::UnsafeUrl(name) => {
+            format!("slot {name:?} would change the URL's scheme or host, or is not an http(s) URL")
+        }
     }
 }

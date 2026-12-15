@@ -68,6 +68,21 @@ pub enum LineError {
     },
 }
 
+impl LineError {
+    /// The error without any text copied from the line, safe to log or to
+    /// keep in stats. [`LineError`]'s `Display` may quote the line (serde
+    /// detail) and is meant only for the model.
+    pub fn safe_message(&self) -> String {
+        match self {
+            LineError::Json(_) => "line is not a JSON object".into(),
+            LineError::Shape(_) => {
+                "line has the wrong shape (not a valid step, reply, annotate or done line)".into()
+            }
+            other => other.to_string(),
+        }
+    }
+}
+
 /// Longest error detail kept, so a hostile line cannot grow an error
 /// message without limit.
 const MAX_DETAIL: usize = 200;

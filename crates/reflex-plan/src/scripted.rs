@@ -136,6 +136,9 @@ pub enum Sent {
     Input(SessionInput),
     /// A commit.
     Commit,
+    /// The caller cancelled the turn in progress (only logged when the
+    /// provider supports it, see [`ScriptedProvider::set_cancel_supported`]).
+    CancelTurn,
     /// The session was closed by the caller.
     Close,
 }
@@ -164,6 +167,7 @@ struct Shared {
     round_trip: Duration,
     usage_per_turn: LlmUsage,
     log: Vec<LogEntry>,
+    cancel_supported: bool,
     sessions: usize,
     connect_attempts: usize,
 }
@@ -215,6 +219,7 @@ impl ScriptedProvider {
                     ..LlmUsage::default()
                 },
                 log: Vec::new(),
+                cancel_supported: false,
                 sessions: 0,
                 connect_attempts: 0,
             })),
@@ -265,6 +270,22 @@ impl ScriptedProvider {
     /// Usage added to a session at each commit.
     pub fn set_usage_per_turn(&self, u: LlmUsage) {
         lock(&self.shared).usage_per_turn = u;
+    }
+
+    /// Whether sessions support [`LlmSession::cancel_turn`]. Off by
+    /// default: `cancel_turn` then returns `Unsupported`, as the trait's
+    /// default does. On: it drops the rest of the turn at once and logs
+    /// [`Sent::CancelTurn`].
+    pub fn set_cancel_supported(&self, on: bool) {
+        lock(&self.shared).cancel_supported = on;
+    }
+
+    /// Number of turns cancelled.
+    pub fn cancels(&self) -> usize {
+        self.log()
+            .iter()
+            .filter(|e| e.sent == Sent::CancelTurn)
+            .count()
     }
 
     /// Everything sent to every session, in order.
@@ -468,6 +489,19 @@ impl LlmSession for ScriptedSession {
                 }
             }
         }
+    }
+
+    fn cancel_turn(&mut self) -> Result<(), LlmError> {
+        if self.closed {
+            return Err(LlmError::Closed);
+        }
+        if !lock(&self.shared).cancel_supported {
+            return Err(LlmError::Unsupported("cancel_turn".into()));
+        }
+        self.record(Sent::CancelTurn);
+        self.pending.clear();
+        self.in_turn = false;
+        Ok(())
     }
 
     fn round_trip(&mut self) -> Result<Duration, LlmError> {
