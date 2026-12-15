@@ -207,3 +207,10 @@ The human's second amendment (2026-12-15). It wins over the specification and am
   6. **Real-app trials on Notes and Obsidian continue**, narrowed: they test in-scope packages (reader, executor, gate) on real apps, which the MVP depends on.
 - **Paused mid-work:** `reflex-decide` (llama.cpp backend and first model benchmark) and `reflex-bench`. Their crates are left compiling and their state is recorded in their READMEs.
 - **Cost:** H3 to H13 stay untested; no measured comparison exists.
+
+## D31. Fallback spend is capped locally (the human, 2026-12-15)
+
+- **What the human said:** "make sure to budget it small (i only have 50$ a month)".
+- **What:** The Claude provider keeps a local ledger of estimated cost per call and refuses to send when a limit would be passed. Defaults: $0.02 per request, $0.50 per day, $10 per month, all configurable. Worker testing against the real API is capped at $0.50 per round. No benchmark runs against the real API without asking.
+- **Why local:** the app must stop spending on its own; the provider's console limit is the authoritative backstop and the human is advised to set one there too.
+- **Limit of the guard:** it is an estimate from listed prices and the token counts the API returns.
