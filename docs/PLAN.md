@@ -26,6 +26,7 @@ From wave 3 on, workers write their own tests. The slopgate plugin that locked t
 8. Every latency or accuracy number you write in a doc or comment is either measured by a benchmark in this repo, with the command that produced it, or carries the word "target".
 9. `unsafe` needs a comment that says why it is sound. Public items are documented. `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` pass for your crate.
 10. Write a `README.md` in your crate: what it does, how to run it, how to run its tests.
+11. Live tests share one machine. Launch your own copy of the fixture (`open -n <your bundle>`), pin to its process id, send deep links only to that copy (`open -g -a <your bundle> <url>`), and quit only your own process id. Never `pkill` by name and never send a bare `open reflexfixture://...`: several packages build a fixture with the same bundle id, and the system picks any of them.
 
 ### Report format
 

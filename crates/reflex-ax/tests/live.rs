@@ -1,253 +1,529 @@
-//! Exercises MacAx and EventChecker against the native fixture app.
+//! Live tests of `MacAx` and `EventChecker` against the native fixture app.
+//!
+//! Ignored by default. Run them on purpose, one at a time:
+//!
+//! ```text
+//! CARGO_TARGET_DIR=target/reflex-ax cargo test -p reflex-ax --test live -- --ignored --test-threads=1 --nocapture
+//! ```
+//!
+//! They need the Accessibility permission for the app hosting the shell.
+//!
+//! Isolation from other packages' live tests matters here. Each package
+//! builds its own copy of `Fixture.app`, and every copy has the bundle id
+//! `dev.reflex.fixture` and the `reflexfixture` scheme. So these tests:
+//! - launch their own copy as a new instance (`open -n`) and pin `MacAx` to
+//!   that process (`MacAx::pin_process`), never "the first fixture
+//!   running";
+//! - send every deep link to that copy (`open -a <bundle> <url>`), since a
+//!   bare `open reflexfixture://...` lets LaunchServices pick any copy and
+//!   may launch a second instance;
+//! - quit only the process they launched, never `pkill -x fixture-app`;
+//! - check after each step that their process is still alive, and say so
+//!   plainly when something else killed it.
+//!
+//! No other app is launched, read or sent anything.
 
 #![cfg(target_os = "macos")]
 
-use fixture_app::{app_id, ids, titles, BUNDLE_ID};
-use objc2_app_kit::NSRunningApplication;
-use objc2_application_services::AXUIElement;
-use objc2_core_foundation::{CFString, CFType};
+use fixture_app::{app_id, ids, titles, REACTION_CELLS};
+use objc2_application_services::{AXError, AXUIElement};
+use objc2_core_foundation::{CFArray, CFRetained, CFString, CFType};
 use reflex_ax::{EventChecker, MacAx};
-use reflex_types::{AxNode, AxSource, CancelToken, CheckOutcome, Checker, Predicate};
+use reflex_types::{
+    now_unix_ms, AxError as RxError, AxEventKind, AxNode, AxSource, AxTree, CancelToken,
+    CheckOutcome, Checker, Predicate, Selector,
+};
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::ptr::{self, NonNull};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-static FIXTURE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+/// Serializes the tests: each launches and quits its own fixture.
+static SERIAL: Mutex<()> = Mutex::new(());
 
-struct FixtureGuard;
-
-impl Drop for FixtureGuard {
-    fn drop(&mut self) {
-        let _ = Command::new("pkill").args(["-x", "fixture-app"]).status();
-    }
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn require_accessibility(ax: &MacAx) {
-    assert!(
-        ax.trusted(),
-        "Accessibility permission is not granted to the process running the tests; grant it in System Settings > Privacy & Security > Accessibility to the app hosting this shell (the terminal or IDE that launched cargo), then re-run with --ignored."
-    );
+fn workspace() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("workspace root")
 }
 
-fn open_url(url: &str) {
-    let status = Command::new("open").arg(url).status().unwrap();
-    assert!(status.success(), "could not open fixture URL {url}");
-}
-
-fn start_fixture() -> FixtureGuard {
-    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let workspace = workspace.canonicalize().unwrap();
-    let bundle_output = workspace.join("target/reflex-ax/fixture-bundle");
-    let build_target = workspace.join("target/reflex-ax/fixture-build");
-    let status = Command::new(workspace.join("crates/fixture-app/scripts/bundle.sh"))
-        .arg(&bundle_output)
-        .env("CARGO_TARGET_DIR", build_target)
-        .status()
-        .unwrap();
-    assert!(
-        status.success(),
-        "could not build the native fixture bundle"
-    );
-    let guard = FixtureGuard;
-    let status = Command::new("open")
-        .arg(bundle_output.join("Fixture.app"))
-        .status()
-        .unwrap();
-    assert!(status.success(), "could not launch the native fixture");
-
-    let ax = MacAx::new();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if ax.snapshot(&app_id()).is_ok_and(|tree| {
-            tree.root
-                .find(&reflex_types::Selector::id(ids::SEARCH))
-                .is_some()
-        }) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "fixture did not become accessible"
-        );
-        thread::sleep(Duration::from_millis(100));
-    }
-    open_url("reflexfixture://reset");
-    guard
-}
-
-fn node<'a>(tree: &'a reflex_types::AxTree, id: &str) -> &'a AxNode {
-    tree.root
-        .find(&reflex_types::Selector::id(id))
-        .unwrap_or_else(|| panic!("fixture tree is missing element {id}"))
-}
-
-fn set_password_value() {
-    let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(
-        &objc2_foundation::NSString::from_str(BUNDLE_ID),
-    );
-    let app = apps.iter().find(|app| !app.isTerminated()).unwrap();
-    // SAFETY: this creates an application AX element for the running fixture process.
-    let root = unsafe { AXUIElement::new_application(app.processIdentifier()) };
-    let identifier = CFString::from_static_str("AXIdentifier");
-    let children_attribute = CFString::from_static_str("AXChildren");
-    let mut pending = vec![root];
-    while let Some(element) = pending.pop() {
-        let mut raw_identifier = std::ptr::null();
-        // SAFETY: raw_identifier is a live output pointer; on success AX returns a retained CF value.
-        let result = unsafe {
-            element.copy_attribute_value(&identifier, std::ptr::NonNull::from(&mut raw_identifier))
-        };
-        if result == objc2_application_services::AXError::Success {
-            if let Some(raw_identifier) = std::ptr::NonNull::new(raw_identifier.cast_mut()) {
-                // SAFETY: success transfers one retained CF reference, owned here exactly once.
-                let value = unsafe { objc2_core_foundation::CFRetained::from_raw(raw_identifier) };
-                if value
-                    .downcast_ref::<CFString>()
-                    .is_some_and(|value| value.to_string() == ids::PASSWORD)
-                {
-                    let password = CFString::from_str("hunter2");
-                    let password: &CFType = password.as_ref();
-                    // SAFETY: the AX attribute is writable and the CFString is a valid AXValue.
-                    let result = unsafe {
-                        element.set_attribute_value(&CFString::from_static_str("AXValue"), password)
-                    };
-                    assert_eq!(result, objc2_application_services::AXError::Success);
-                    return;
-                }
-            }
-        }
-
-        let mut raw_children = std::ptr::null();
-        // SAFETY: raw_children is a live output pointer; on success AX returns a retained CF value.
-        let result = unsafe {
-            element.copy_attribute_value(
-                &children_attribute,
-                std::ptr::NonNull::from(&mut raw_children),
+/// Builds this package's copy of the bundle once per run.
+fn bundle() -> &'static Path {
+    static BUNDLE: OnceLock<PathBuf> = OnceLock::new();
+    BUNDLE.get_or_init(|| {
+        let ws = workspace();
+        let out = ws.join("target/reflex-ax/fixture-bundle");
+        let status = Command::new(ws.join("crates/fixture-app/scripts/bundle.sh"))
+            .arg(&out)
+            .env(
+                "CARGO_TARGET_DIR",
+                ws.join("target/reflex-ax/fixture-build"),
             )
-        };
-        if result == objc2_application_services::AXError::Success {
-            if let Some(raw_children) = std::ptr::NonNull::new(raw_children.cast_mut()) {
-                // SAFETY: success transfers one retained CF reference, owned here exactly once.
-                let children = unsafe { objc2_core_foundation::CFRetained::from_raw(raw_children) };
-                if let Ok(children) = children.downcast::<objc2_core_foundation::CFArray>() {
-                    // SAFETY: AXChildren is an array of AXUIElements, which are CF objects, and each element is still checked by downcast.
-                    let children = unsafe {
-                        objc2_core_foundation::CFRetained::cast_unchecked::<
-                            objc2_core_foundation::CFArray<CFType>,
-                        >(children)
-                    };
-                    for child in children.iter() {
-                        if let Ok(child) = child.downcast::<AXUIElement>() {
-                            pending.push(child);
-                        }
-                    }
-                }
+            .status()
+            .expect("run bundle.sh");
+        assert!(status.success(), "bundle.sh failed");
+        out.join("Fixture.app")
+    })
+}
+
+fn require_accessibility() {
+    assert!(
+        MacAx::new().trusted(),
+        "Accessibility permission is not granted to the process running the tests; grant it in \
+         System Settings > Privacy & Security > Accessibility to the app hosting this shell (the \
+         terminal or IDE that launched cargo), then re-run with --ignored."
+    );
+}
+
+fn pids_of(exe: &Path) -> Vec<i32> {
+    let out = Command::new("pgrep")
+        .arg("-f")
+        .arg(exe)
+        .output()
+        .expect("run pgrep");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect()
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 sends nothing; it only asks whether the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// This package's fixture instance. Dropping it quits that process only.
+struct Fixture {
+    app: PathBuf,
+    pid: i32,
+    ax: Arc<MacAx>,
+}
+
+impl Fixture {
+    fn start() -> Fixture {
+        require_accessibility();
+        let app = bundle().to_owned();
+        let exe = app.join("Contents/MacOS/fixture-app");
+        // A leftover instance of this same copy, from an aborted run.
+        for pid in pids_of(&exe) {
+            // SAFETY: plain kill(2) on a process of our own bundle copy.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+        let status = Command::new("open")
+            .arg("-n")
+            .arg(&app)
+            .status()
+            .expect("run open");
+        assert!(status.success(), "could not launch {}", app.display());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let pid = loop {
+            if let Some(pid) = pids_of(&exe).into_iter().max() {
+                break pid;
             }
+            assert!(Instant::now() < deadline, "the fixture did not start");
+            thread::sleep(Duration::from_millis(50));
+        };
+        let ax = Arc::new(MacAx::new());
+        ax.pin_process(app_id(), pid);
+        let fixture = Fixture { app, pid, ax };
+        // Setup may poll for the window: the app needs a moment to build it.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            fixture.check_alive();
+            if fixture
+                .ax
+                .snapshot(&app_id())
+                .is_ok_and(|t| t.root.find(&Selector::id(ids::SEARCH)).is_some())
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the fixture window did not appear"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        fixture.open_url("reflexfixture://reset");
+        fixture.wait_title_is("Fixture");
+        fixture
+    }
+
+    fn check_alive(&self) {
+        assert!(
+            alive(self.pid),
+            "fixture process {} was killed by something else (another package's live test \
+             running `pkill -x fixture-app`?)",
+            self.pid
+        );
+    }
+
+    /// Sends a deep link to this copy of the fixture.
+    fn open_url(&self, url: &str) {
+        self.check_alive();
+        assert!(open_in(&self.app, url), "could not open {url}");
+    }
+
+    fn snapshot(&self) -> AxTree {
+        self.check_alive();
+        self.ax.snapshot(&app_id()).expect("snapshot")
+    }
+
+    fn wait_title_is(&self, title: &str) {
+        let p: Predicate = format!("window.title == {title:?}").parse().unwrap();
+        let outcome = EventChecker::new(self.ax.clone()).wait_for(
+            &app_id(),
+            &p,
+            Duration::from_secs(5),
+            &CancelToken::new(),
+        );
+        self.check_alive();
+        assert!(
+            outcome.passed(),
+            "window title never became {title:?}: {outcome:?}"
+        );
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // SAFETY: plain kill(2) on the process this test launched.
+        unsafe { libc::kill(self.pid, libc::SIGTERM) };
+    }
+}
+
+/// `open -g -a <bundle> <url>`: the URL goes to that bundle copy, in the
+/// background.
+fn open_in(app: &Path, url: &str) -> bool {
+    Command::new("open")
+        .arg("-g")
+        .arg("-a")
+        .arg(app)
+        .arg(url)
+        .status()
+        .expect("run open")
+        .success()
+}
+
+fn node<'a>(tree: &'a AxTree, id: &str) -> &'a AxNode {
+    tree.root
+        .find(&Selector::id(id))
+        .unwrap_or_else(|| panic!("no element with identifier {id}"))
+}
+
+fn median(mut v: Vec<Duration>) -> Duration {
+    v.sort();
+    v[v.len() / 2]
+}
+
+/// One attribute of an element, owned.
+fn copy(el: &AXUIElement, attr: &CFString) -> Option<CFRetained<CFType>> {
+    let mut out: *const CFType = ptr::null();
+    // SAFETY: `out` is a live local the call writes into; on success the
+    // value follows the Copy rule and is owned once by `CFRetained`.
+    let err = unsafe { el.copy_attribute_value(attr, NonNull::from(&mut out)) };
+    if err != AXError::Success {
+        return None;
+    }
+    // SAFETY: as above, one +1 reference taken over exactly once.
+    NonNull::new(out.cast_mut()).map(|p| unsafe { CFRetained::from_raw(p) })
+}
+
+/// Puts text into the password field through the accessibility API, so the
+/// test needs no input permission. Only the fixture process is touched.
+fn type_password_through_ax(pid: i32, secret: &str) {
+    // SAFETY: AXUIElementCreateApplication follows the Create rule; the
+    // element is released by `CFRetained` at the end of this function.
+    let root = unsafe { AXUIElement::new_application(pid) };
+    let id_attr = CFString::from_static_str("AXIdentifier");
+    let children_attr = CFString::from_static_str("AXChildren");
+    let mut pending = vec![root];
+    while let Some(el) = pending.pop() {
+        let id =
+            copy(&el, &id_attr).and_then(|v| v.downcast_ref::<CFString>().map(|s| s.to_string()));
+        if id.as_deref() == Some(ids::PASSWORD) {
+            let text = CFString::from_str(secret);
+            // SAFETY: `el` and `text` are valid; AXValue of a text field
+            // takes a CFString.
+            let err = unsafe {
+                el.set_attribute_value(&CFString::from_static_str("AXValue"), text.as_ref())
+            };
+            assert_eq!(err, AXError::Success, "could not set the password field");
+            return;
+        }
+        if let Some(children) = copy(&el, &children_attr).and_then(|v| v.downcast::<CFArray>().ok())
+        {
+            // SAFETY: AXChildren is an array of AXUIElements, which are CF
+            // objects; each item is still checked by `downcast`.
+            let children: CFRetained<CFArray<CFType>> =
+                unsafe { CFRetained::cast_unchecked(children) };
+            pending.extend(
+                children
+                    .iter()
+                    .filter_map(|c| c.downcast::<AXUIElement>().ok()),
+            );
         }
     }
-    panic!("fixture password field was not found through Accessibility");
+    panic!("password field not found through accessibility");
 }
 
 #[test]
 #[ignore]
-fn native_fixture_contract_events_checker_and_receiver_shutdown() {
-    let _serial = FIXTURE_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
-    let ax = MacAx::new();
-    require_accessibility(&ax);
-    let _fixture = start_fixture();
+fn snapshot_follows_the_fixture_contract() {
+    let _serial = serial();
+    let fx = Fixture::start();
+    let before = now_unix_ms();
+    let tree = fx.snapshot();
+    let after = now_unix_ms();
 
-    let tree = ax.snapshot(&app_id()).unwrap();
+    assert_eq!(tree.app, app_id());
     assert_eq!(tree.root.role, "Application");
-    assert!(tree
-        .window_title
-        .as_deref()
-        .is_some_and(|title| title.starts_with("Fixture")));
-    assert!(tree.captured_unix_ms > 0);
-    for (id, role, title) in [
-        (ids::WINDOW, "Window", Some("Fixture")),
-        (ids::SEARCH, "TextField", None),
-        (ids::RESULTS, "List", None),
-        (ids::MESSAGE, "TextField", None),
-        (ids::SEND, "Button", Some(titles::SEND)),
-        (ids::TRANSCRIPT, "List", None),
-        (ids::DELETE, "Button", Some(titles::DELETE)),
-        (ids::CANCEL, "Button", Some(titles::CANCEL)),
-        (ids::PASSWORD, "TextField", None),
-        (ids::MUTE, "CheckBox", Some(titles::MUTE)),
-        (ids::STATUS, "StaticText", None),
-    ] {
-        let element = node(&tree, id);
-        assert_eq!(element.role, role, "role for {id}");
+    assert_eq!(tree.window_title.as_deref(), Some("Fixture"));
+    assert!(
+        (before..=after).contains(&tree.captured_unix_ms),
+        "captured_unix_ms {} not within the call ({before}..={after})",
+        tree.captured_unix_ms
+    );
+
+    // (identifier, role, title, enabled)
+    let contract: [(&str, &str, Option<&str>, bool); 13] = [
+        (ids::WINDOW, "Window", Some("Fixture"), true),
+        (ids::SEARCH, "TextField", Some("Search"), true),
+        (ids::RESULTS, "List", None, true),
+        (ids::MESSAGE, "TextField", Some("Message"), false),
+        (ids::SEND, "Button", Some(titles::SEND), false),
+        (ids::TRANSCRIPT, "List", None, true),
+        (ids::DELETE, "Button", Some(titles::DELETE), true),
+        (ids::CANCEL, "Button", Some(titles::CANCEL), true),
+        (ids::PASSWORD, "TextField", Some("Password"), true),
+        (ids::MUTE, "CheckBox", Some(titles::MUTE), true),
+        (ids::STATUS, "StaticText", None, true),
+        (ids::REACTION, "Group", None, true),
+        (ids::REACTION_COUNT, "StaticText", None, true),
+    ];
+    for (id, role, title, enabled) in contract {
+        let n = node(&tree, id);
+        assert_eq!(n.role, role, "role of {id}");
         if let Some(title) = title {
-            assert_eq!(element.title.as_deref(), Some(title), "title for {id}");
+            assert_eq!(n.title.as_deref(), Some(title), "title of {id}");
+        }
+        assert_eq!(n.enabled, enabled, "enabled of {id}");
+    }
+    // The twelve contract elements other than the window sit directly in it.
+    let window = node(&tree, ids::WINDOW);
+    for (id, ..) in &contract[1..] {
+        assert!(
+            window
+                .children
+                .iter()
+                .any(|c| c.identifier.as_deref() == Some(*id)),
+            "{id} is not a direct child of the window"
+        );
+    }
+    assert!(node(&tree, ids::SEARCH).focused, "search starts focused");
+    assert_eq!(node(&tree, ids::MUTE).value.as_deref(), Some("0"));
+    assert_eq!(node(&tree, ids::STATUS).value.as_deref(), Some("Ready"));
+    assert_eq!(node(&tree, ids::REACTION_COUNT).value.as_deref(), Some("0"));
+
+    // The reaction grid: nine Buttons cell-0..8 directly in the group,
+    // exactly one enabled and titled Target, the rest disabled and untitled.
+    let grid = node(&tree, ids::REACTION);
+    assert_eq!(grid.children.len(), REACTION_CELLS);
+    let mut targets = 0;
+    for (i, cell) in grid.children.iter().enumerate() {
+        assert_eq!(cell.role, "Button");
+        assert_eq!(cell.identifier.as_deref(), Some(ids::cell(i).as_str()));
+        if cell.enabled {
+            targets += 1;
+            assert_eq!(cell.title.as_deref(), Some(titles::TARGET));
+        } else {
+            assert!(
+                cell.title.as_deref().unwrap_or("").is_empty(),
+                "cell-{i} has a title"
+            );
         }
     }
-    let mute_value = node(&tree, ids::MUTE).value.as_deref().unwrap();
-    assert!(mute_value == "0" || mute_value == "1");
+    assert_eq!(targets, 1, "exactly one reaction cell is the target");
 
-    set_password_value();
-    let secure_tree = ax.snapshot(&app_id()).unwrap();
-    let password = node(&secure_tree, ids::PASSWORD);
+    // The Apple menu is the system's: only its title is kept.
+    let menu_bar = tree
+        .root
+        .find(&Selector::role("MenuBar"))
+        .expect("menu bar");
+    assert!(menu_bar.children[0].children.is_empty());
+
+    // The secure field: never a value, even with text in it.
+    let password = node(&tree, ids::PASSWORD);
     assert!(password.secure);
     assert_eq!(password.value, None);
-    let mut contains_secret = false;
-    secure_tree.root.walk(&mut |element| {
-        contains_secret |= element
-            .value
-            .as_deref()
-            .is_some_and(|value| value.contains("hunter2"));
-        contains_secret |= element
-            .title
-            .as_deref()
-            .is_some_and(|title| title.contains("hunter2"));
+    type_password_through_ax(fx.pid, "hunter2");
+    let tree = fx.snapshot();
+    let password = node(&tree, ids::PASSWORD);
+    assert!(password.secure);
+    assert_eq!(password.value, None);
+    let mut leaked = false;
+    tree.root.walk(&mut |n| {
+        for text in [&n.value, &n.title, &n.description].into_iter().flatten() {
+            leaked |= text.contains("hunter2");
+        }
     });
-    assert!(!contains_secret);
-    assert!(!secure_tree.to_text(10_000).contains("hunter2"));
+    assert!(!leaked, "the password text appears in the tree");
+    assert!(!tree.to_text(100_000).contains("hunter2"));
 
-    let events = ax.subscribe(&app_id()).unwrap();
-    open_url("reflexfixture://user?id=U3");
-    let event = events.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(event.app, app_id());
-
-    open_url("reflexfixture://reset");
-    let checker = EventChecker::new(Arc::new(MacAx::new()));
-    let delayed_open = thread::spawn(|| {
-        thread::sleep(Duration::from_millis(100));
-        open_url("reflexfixture://user?id=U3");
-    });
-    let predicate: Predicate = "window.title contains Maria".parse().unwrap();
-    let outcome = checker.wait_for(
-        &app_id(),
-        &predicate,
-        Duration::from_secs(5),
-        &CancelToken::new(),
+    // Snapshot time, median of 30.
+    let times: Vec<Duration> = (0..30)
+        .map(|_| {
+            let t = Instant::now();
+            fx.snapshot();
+            t.elapsed()
+        })
+        .collect();
+    println!(
+        "measured on the native fixture on this machine: snapshot of {} nodes, median of 30 = {:?}",
+        tree.root.size(),
+        median(times)
     );
-    delayed_open.join().unwrap();
-    match outcome {
-        CheckOutcome::Passed {
-            app_response,
-            feedback,
-        } => println!(
-            "measured on the native fixture: app_response={app_response:?}, feedback={feedback:?}"
-        ),
-        other => panic!("expected checker to pass, got {other:?}"),
-    }
+}
 
-    open_url("reflexfixture://reset");
-    let before = ax.active_subscriptions();
-    let receiver = ax.subscribe(&app_id()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while ax.active_subscriptions() <= before && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
+#[test]
+#[ignore]
+fn events_arrive_with_timestamps() {
+    let _serial = serial();
+    let fx = Fixture::start();
+    let events = fx.ax.subscribe(&app_id()).expect("subscribe");
+    let sent = now_unix_ms();
+    fx.open_url("reflexfixture://user?id=U3");
+    let first = events
+        .recv_timeout(Duration::from_secs(5))
+        .expect("no notification within 5 s of the deep link");
+    let mut all = vec![first];
+    while let Ok(e) = events.recv_timeout(Duration::from_millis(300)) {
+        all.push(e);
     }
-    assert!(ax.active_subscriptions() > before);
-    drop(receiver);
-    open_url("reflexfixture://user?id=U1");
-    open_url("reflexfixture://reset");
+    let now = now_unix_ms();
+    for e in &all {
+        assert_eq!(e.app, app_id());
+        assert!(
+            (sent..=now).contains(&e.at_unix_ms),
+            "event stamped {} outside {sent}..={now}",
+            e.at_unix_ms
+        );
+    }
+    let kinds: Vec<&AxEventKind> = all.iter().map(|e| &e.kind).collect();
+    assert!(
+        kinds.contains(&&AxEventKind::TitleChanged),
+        "no TitleChanged for the new window title: {kinds:?}"
+    );
+    assert!(
+        kinds.contains(&&AxEventKind::FocusChanged),
+        "no FocusChanged for the focused message field: {kinds:?}"
+    );
+    println!(
+        "measured on the native fixture on this machine: {} events, first {} ms after `open` started: {kinds:?}",
+        all.len(),
+        all[0].at_unix_ms - sent
+    );
+}
+
+#[test]
+#[ignore]
+fn checker_passes_after_a_deep_link() {
+    let _serial = serial();
+    let fx = Fixture::start();
+    let checker = EventChecker::new(fx.ax.clone());
+    let maria: Predicate = "window.title contains Maria".parse().unwrap();
+    let (mut response, mut feedback) = (Vec::new(), Vec::new());
+    for _ in 0..10 {
+        fx.open_url("reflexfixture://reset");
+        fx.wait_title_is("Fixture");
+        let app = fx.app.clone();
+        let link = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            open_in(&app, "reflexfixture://user?id=U3")
+        });
+        let outcome = checker.wait_for(
+            &app_id(),
+            &maria,
+            Duration::from_secs(5),
+            &CancelToken::new(),
+        );
+        assert!(link.join().unwrap(), "could not open the deep link");
+        fx.check_alive();
+        match outcome {
+            CheckOutcome::Passed {
+                app_response: r,
+                feedback: f,
+            } => {
+                assert!(
+                    r >= Duration::from_millis(100),
+                    "passed before the link was sent"
+                );
+                response.push(r);
+                feedback.push(f);
+            }
+            other => panic!("expected the checker to pass, got {other:?}"),
+        }
+    }
+    let worst = feedback.iter().max().copied().unwrap();
+    println!(
+        "measured on the native fixture on this machine, 10 rounds: app_response median {:?} \
+         (includes the 100 ms pause and the `open` command), feedback median {:?}, max {worst:?}",
+        median(response),
+        median(feedback)
+    );
+}
+
+#[test]
+#[ignore]
+fn subscriptions_share_one_observer_and_end_after_the_receivers_drop() {
+    let _serial = serial();
+    let fx = Fixture::start();
+    let first = fx.ax.subscribe(&app_id()).expect("subscribe");
+    assert!(fx.ax.active_subscriptions() >= 1);
+    assert_eq!(fx.ax.observer_threads(), 1, "one observer thread per app");
+    // A second subscription joins the running observer: no new thread.
+    let t = Instant::now();
+    let second = fx.ax.subscribe(&app_id()).expect("subscribe again");
+    let join = t.elapsed();
+    assert_eq!(fx.ax.observer_threads(), 1);
+    drop(first);
+    drop(second);
+    // Dropped receivers are pruned at the next notification, and the
+    // observer thread ends when none is left.
+    fx.open_url("reflexfixture://user?id=U1");
     let deadline = Instant::now() + Duration::from_secs(3);
-    while ax.active_subscriptions() != before && Instant::now() < deadline {
+    while (fx.ax.active_subscriptions() != 0 || fx.ax.observer_threads() != 0)
+        && Instant::now() < deadline
+    {
         thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(ax.active_subscriptions(), before);
+    assert_eq!(fx.ax.active_subscriptions(), 0);
+    assert_eq!(fx.ax.observer_threads(), 0);
+    println!(
+        "measured on the native fixture on this machine: joining a running observer took {join:?}"
+    );
+}
+
+#[test]
+#[ignore]
+fn a_pinned_process_that_quits_is_not_found() {
+    let _serial = serial();
+    let fx = Fixture::start();
+    let ax = fx.ax.clone();
+    let pid = fx.pid;
+    drop(fx);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while alive(pid) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(matches!(
+        ax.snapshot(&app_id()),
+        Err(RxError::AppNotFound(_))
+    ));
 }

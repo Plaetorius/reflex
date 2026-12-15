@@ -2,14 +2,38 @@
 //!
 //! # Thread safety
 //!
-//! `MacAx` itself holds no accessibility object: only configuration and the
-//! short-name registry, behind a mutex. Every `AXUIElement` a snapshot uses
-//! is created, read and released on the calling thread, inside that call.
-//! Every subscription gets its own thread, which creates its own
-//! `AXObserver` and application element, runs a `CFRunLoop` with only that
-//! observer's source, and releases everything before it ends. No
-//! accessibility object crosses a thread boundary; only [`AxEvent`]s do,
-//! through a channel.
+//! `MacAx` itself holds no accessibility object: only configuration, the
+//! short-name registry, process pins and the subscriber lists, each behind a
+//! mutex. Every `AXUIElement` a snapshot uses is created, read and released
+//! on the calling thread, inside that call.
+//!
+//! Notifications come from one observer thread per observed app process.
+//! That thread creates its own `AXObserver` and application element, runs a
+//! `CFRunLoop` holding only that observer's source, and fans each
+//! notification out to every live subscriber of the process. A second
+//! `subscribe` to an app already observed only adds a sender: no IPC, no
+//! thread. Dropped receivers are pruned at the next notification; when none
+//! is left the thread removes its registrations and ends, and it also ends
+//! when the app quits (subscribers then see their channel close). No
+//! accessibility object crosses a thread boundary; only [`AxEvent`]s do.
+//!
+//! # Which process
+//!
+//! An app id resolves to a bundle id, then to a running process. When
+//! several instances of a bundle run (for example copies of the fixture
+//! built in different target directories), the active one is taken, else
+//! the first macOS lists; [`MacAx::pin_process`] ties an app id to one
+//! process instead.
+//!
+//! # What the walk keeps
+//!
+//! Everything under the application element, in `AXChildren` order, plus any
+//! window an app leaves out of `AXChildren`. Sheets (`Sheet`), dialogs and
+//! alerts (`Window` with subrole `Dialog`/`SystemDialog`) and their
+//! `StaticText` are kept like any other element, so the text of the dialog
+//! enclosing a node can be read from the tree. The one exception is the
+//! Apple menu (the first menu of the menu bar): it belongs to the system and
+//! lists other apps and recent documents, so only its title is kept.
 //!
 //! # Secure fields
 //!
@@ -52,6 +76,9 @@ pub struct MacAxConfig {
     /// (`AXUIElementSetMessagingTimeout`), so a hung app cannot hang
     /// Reflex. Default 250 ms.
     pub messaging_timeout: Duration,
+    /// Longest time one snapshot may spend walking. Past it the walk adds no
+    /// more elements and the tree returned is partial. Default 2 s.
+    pub snapshot_budget: Duration,
 }
 
 impl Default for MacAxConfig {
@@ -60,6 +87,7 @@ impl Default for MacAxConfig {
             max_depth: 40,
             max_nodes: 3000,
             messaging_timeout: Duration::from_millis(250),
+            snapshot_budget: Duration::from_secs(2),
         }
     }
 }
@@ -74,7 +102,9 @@ impl Default for MacAxConfig {
 pub struct MacAx {
     config: MacAxConfig,
     registry: Mutex<HashMap<String, String>>,
-    live: Arc<AtomicUsize>,
+    pinned: Mutex<HashMap<String, libc::pid_t>>,
+    hubs: Arc<Mutex<HashMap<libc::pid_t, Arc<Hub>>>>,
+    threads: Arc<AtomicUsize>,
 }
 
 impl Default for MacAx {
@@ -96,7 +126,9 @@ impl MacAx {
         MacAx {
             config,
             registry: Mutex::new(registry),
-            live: Arc::new(AtomicUsize::new(0)),
+            pinned: Mutex::new(HashMap::new()),
+            hubs: Arc::new(Mutex::new(HashMap::new())),
+            threads: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -108,25 +140,34 @@ impl MacAx {
     /// Maps a short app name (compared without regard to case) to a bundle
     /// identifier. A later call for the same name replaces the earlier one.
     pub fn register(&self, app_id: impl Into<AppId>, bundle_id: &str) {
-        let key = app_id.into().as_str().to_lowercase();
-        self.lock().insert(key, bundle_id.to_owned());
+        self.registry()
+            .insert(key(&app_id.into()), bundle_id.to_owned());
     }
 
-    /// Number of subscription threads still running. A subscription's
-    /// thread ends at the first notification after its receiver is dropped,
-    /// or when the app quits.
+    /// Number of subscriptions whose receivers were alive at the last
+    /// notification. A dropped receiver is pruned at the next notification
+    /// from its app.
     pub fn active_subscriptions(&self) -> usize {
-        self.live.load(Ordering::SeqCst)
+        lock(&self.hubs)
+            .values()
+            .map(|h| lock(&h.state).subs.len())
+            .sum()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
-        self.registry.lock().unwrap_or_else(|e| e.into_inner())
+    /// Number of observer threads running: at most one per observed app
+    /// process. A thread ends at the first notification after its last
+    /// receiver is dropped, or when the app quits.
+    pub fn observer_threads(&self) -> usize {
+        self.threads.load(Ordering::SeqCst)
+    }
+
+    fn registry(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+        lock(&self.registry)
     }
 
     /// The bundle identifier an app id stands for, if it can stand for one.
     fn bundle_id(&self, app: &AppId) -> Option<String> {
-        let key = app.as_str().trim().to_lowercase();
-        if let Some(bid) = self.lock().get(&key) {
+        if let Some(bid) = self.registry().get(&key(app)) {
             return Some(bid.clone());
         }
         // A bundle identifier is reverse-DNS: it always holds a dot.
@@ -136,24 +177,56 @@ impl MacAx {
     }
 
     /// The process of a running app.
+    ///
+    /// A pinned process wins, and only while it is alive: a dead pin is
+    /// [`RxError::AppNotFound`], never a silent switch to another instance.
+    /// Otherwise, when several instances of the bundle run, the active one
+    /// is taken, else the first one macOS lists.
     fn pid(&self, app: &AppId) -> Result<libc::pid_t, RxError> {
         let not_found = || RxError::AppNotFound(app.clone());
+        if let Some(pid) = self.pins().get(&key(app)).copied() {
+            return if alive(pid) {
+                Ok(pid)
+            } else {
+                Err(not_found())
+            };
+        }
         let bid = self.bundle_id(app).ok_or_else(not_found)?;
         let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(
             &NSString::from_str(&bid),
         );
-        running
+        let live: Vec<_> = running
             .iter()
-            .filter(|a| !a.isTerminated())
+            .filter(|a| !a.isTerminated() && a.processIdentifier() > 0)
+            .collect();
+        live.iter()
+            .find(|a| a.isActive())
+            .or_else(|| live.first())
             .map(|a| a.processIdentifier())
-            .find(|pid| *pid > 0)
             .ok_or_else(not_found)
+    }
+
+    /// Ties an app id to one process. Use it when several instances of a
+    /// bundle may run, for example copies of the fixture built in different
+    /// target directories: every snapshot and subscription for `app_id` then
+    /// reads that process and no other. When it quits, the app is not found.
+    pub fn pin_process(&self, app_id: impl Into<AppId>, pid: i32) {
+        self.pins().insert(key(&app_id.into()), pid);
+    }
+
+    /// Removes a pin set with [`MacAx::pin_process`].
+    pub fn unpin_process(&self, app_id: impl Into<AppId>) {
+        self.pins().remove(&key(&app_id.into()));
+    }
+
+    fn pins(&self) -> std::sync::MutexGuard<'_, HashMap<String, libc::pid_t>> {
+        lock(&self.pinned)
     }
 
     /// The app id for a bundle identifier: the registered short name if
     /// there is one, else the bundle identifier.
     fn app_for_bundle(&self, bid: &str) -> AppId {
-        let reg = self.lock();
+        let reg = self.registry();
         let mut names: Vec<&String> = reg
             .iter()
             .filter(|(_, b)| b.eq_ignore_ascii_case(bid))
@@ -247,8 +320,11 @@ impl AxSource for MacAx {
             left: self.config.max_nodes,
             max_depth: self.config.max_depth,
             timeout,
+            deadline: Instant::now() + self.config.snapshot_budget,
         };
-        let mut root = walk.node(&root_el, 0).map_err(|e| platform(app, e))?;
+        let mut root = walk
+            .node(&root_el, 0, false)
+            .map_err(|e| platform(app, e))?;
         root.scrub_secure();
         Ok(AxTree {
             app: app.clone(),
@@ -265,26 +341,77 @@ impl AxSource for MacAx {
         }
         let pid = self.pid(app)?;
         let (tx, rx) = mpsc::channel();
+        let mut hubs = lock(&self.hubs);
+        if let Some(hub) = hubs.get(&pid) {
+            let mut st = lock(&hub.state);
+            if st.running {
+                // The app is already observed: joining costs no IPC.
+                st.subs.push((app.clone(), tx));
+                return Ok(rx);
+            }
+        }
+        let hub = Arc::new(Hub {
+            state: Mutex::new(HubState {
+                subs: vec![(app.clone(), tx)],
+                running: true,
+            }),
+        });
+        hubs.insert(pid, Arc::clone(&hub));
+        drop(hubs);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let job = Observe {
             pid,
             app: app.clone(),
-            tx,
+            hub: Arc::clone(&hub),
+            hubs: Arc::clone(&self.hubs),
             timeout: self.timeout_secs(),
-            live: Arc::clone(&self.live),
+            threads: Arc::clone(&self.threads),
         };
-        thread::Builder::new()
+        let started = thread::Builder::new()
             .name(format!("reflex-ax-observer-{app}"))
-            .spawn(move || job.run(&ready_tx))
-            .map_err(|e| RxError::Platform(format!("cannot start the observer thread: {e}")))?;
-        match ready_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(())) => Ok(rx),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(RxError::Platform(format!(
-                "the observer for {app} did not start"
+            .spawn(move || job.run(&ready_tx));
+        let result = match started {
+            Err(e) => Err(RxError::Platform(format!(
+                "cannot start the observer thread: {e}"
             ))),
+            Ok(_) => match ready_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(())) => Ok(rx),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(RxError::Platform(format!(
+                    "the observer for {app} did not start"
+                ))),
+            },
+        };
+        if result.is_err() {
+            retire(&self.hubs, pid, &hub);
         }
+        result
     }
+}
+
+/// Locks a mutex, recovering from a panic in another thread: every state
+/// guarded here stays consistent between statements.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Marks a hub stopped, disconnects its subscribers, and removes it from
+/// the map if it is still the hub for `pid`.
+fn retire(hubs: &Mutex<HashMap<libc::pid_t, Arc<Hub>>>, pid: libc::pid_t, hub: &Arc<Hub>) {
+    let mut map = lock(hubs);
+    {
+        let mut st = lock(&hub.state);
+        st.running = false;
+        st.subs.clear();
+    }
+    if map.get(&pid).is_some_and(|h| Arc::ptr_eq(h, hub)) {
+        map.remove(&pid);
+    }
+}
+
+/// Registry and pin key of an app id: trimmed and lowercased.
+fn key(app: &AppId) -> String {
+    app.as_str().trim().to_lowercase()
 }
 
 /// An accessibility error as an [`RxError`].
@@ -366,6 +493,7 @@ struct Names {
     common: CFRetained<CFArray>,
     value: CFRetained<CFString>,
     title: CFRetained<CFString>,
+    windows: CFRetained<CFString>,
     focused_element: CFRetained<CFString>,
     focused_window: CFRetained<CFString>,
     main_window: CFRetained<CFString>,
@@ -407,6 +535,7 @@ impl Names {
             common,
             value: CFString::from_static_str("AXValue"),
             title: CFString::from_static_str("AXTitle"),
+            windows: CFString::from_static_str("AXWindows"),
             focused_element: CFString::from_static_str("AXFocusedUIElement"),
             focused_window: CFString::from_static_str("AXFocusedWindow"),
             main_window: CFString::from_static_str("AXMainWindow"),
@@ -421,12 +550,28 @@ struct Walk<'a> {
     left: usize,
     max_depth: usize,
     timeout: f32,
+    deadline: Instant,
 }
 
 fn text(v: Option<&CFRetained<CFType>>) -> Option<String> {
     v.and_then(|v| v.downcast_ref::<CFString>())
         .map(|s| s.to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// The accessibility elements of an array attribute value. Anything that is
+/// not an array, and any item that is not an element, is left out.
+fn elements(v: Option<&CFRetained<CFType>>) -> Vec<CFRetained<AXUIElement>> {
+    let Some(arr) = v.and_then(|v| v.downcast_ref::<CFArray>()) else {
+        return Vec::new();
+    };
+    // SAFETY: a CFArray from the accessibility API holds CF objects, so
+    // viewing its items as `CFType` is valid; each is still checked by
+    // `downcast`.
+    let arr: &CFArray<CFType> = unsafe { &*(arr as *const CFArray).cast() };
+    arr.iter()
+        .filter_map(|c| c.downcast::<AXUIElement>().ok())
+        .collect()
 }
 
 fn flag(v: Option<&CFRetained<CFType>>) -> Option<bool> {
@@ -477,7 +622,9 @@ fn value_text(v: &CFType, role: &str) -> Option<String> {
 }
 
 impl Walk<'_> {
-    fn node(&mut self, el: &AXUIElement, depth: usize) -> Result<AxNode, AXError> {
+    /// Reads `el` and, unless `prune` is set or the limits are reached, its
+    /// subtree.
+    fn node(&mut self, el: &AXUIElement, depth: usize, prune: bool) -> Result<AxNode, AXError> {
         self.left = self.left.saturating_sub(1);
         set_timeout(el, self.timeout);
         let attrs = copy_attrs(el, &self.names.common)?;
@@ -517,26 +664,32 @@ impl Walk<'_> {
             }
         }
 
-        if depth < self.max_depth {
-            let children = get(A_CHILDREN)
-                .and_then(|v| v.downcast_ref::<CFArray>())
-                .map(|arr| {
-                    // SAFETY: AXChildren is an array of AXUIElements, which
-                    // are CF objects; each is still checked by `downcast`.
-                    let arr: &CFArray<CFType> = unsafe { &*(arr as *const CFArray).cast() };
-                    arr.to_vec()
-                })
-                .unwrap_or_default();
-            for child in children {
-                if self.left == 0 {
+        if depth < self.max_depth && !prune {
+            let mut children: Vec<CFRetained<AXUIElement>> = elements(get(A_CHILDREN));
+            if depth == 0 {
+                // Every window, dialogs and alerts included, even one an
+                // app leaves out of its AXChildren. Sheets are children of
+                // their window and come with it.
+                if let Ok(Some(windows)) = copy_attr(el, &self.names.windows) {
+                    for w in elements(Some(&windows)) {
+                        if !children.contains(&w) {
+                            children.push(w);
+                        }
+                    }
+                }
+            }
+            let menu_bar = role == "MenuBar";
+            for (i, child) in children.iter().enumerate() {
+                if self.left == 0 || Instant::now() >= self.deadline {
                     break;
                 }
-                let Ok(child) = child.downcast::<AXUIElement>() else {
-                    continue;
-                };
+                // The first menu of the menu bar is the Apple menu. It is
+                // the system's, not the app's, and lists other apps and
+                // recent documents, so only its title is kept.
+                let prune_child = menu_bar && i == 0;
                 // A child that vanished or did not answer is left out; the
                 // rest of the tree is still useful.
-                if let Ok(n) = self.node(&child, depth + 1) {
+                if let Ok(n) = self.node(child, depth + 1, prune_child) {
                     node.children.push(n);
                 }
             }
@@ -577,21 +730,37 @@ fn kind_of(name: &str) -> AxEventKind {
     }
 }
 
-/// What a subscription thread needs.
+/// The subscribers of one observed app process.
+#[derive(Debug)]
+struct Hub {
+    state: Mutex<HubState>,
+}
+
+#[derive(Debug)]
+struct HubState {
+    /// Each subscriber's app id (several ids may name one process) and
+    /// sender. Pruned when a send fails.
+    subs: Vec<(AppId, Sender<AxEvent>)>,
+    /// False once the observer thread stops or is stopping; a stopped hub
+    /// takes no new subscriber.
+    running: bool,
+}
+
+/// What an observer thread needs.
 struct Observe {
     pid: libc::pid_t,
     app: AppId,
-    tx: Sender<AxEvent>,
+    hub: Arc<Hub>,
+    hubs: Arc<Mutex<HashMap<libc::pid_t, Arc<Hub>>>>,
     timeout: f32,
-    live: Arc<AtomicUsize>,
+    threads: Arc<AtomicUsize>,
 }
 
 /// State the observer callback reaches through `refcon`. Lives on the
-/// subscription thread's stack, which outlives the observer.
+/// observer thread's stack, which outlives the observer.
 struct Ctx {
-    app: AppId,
-    tx: Sender<AxEvent>,
-    closed: Cell<bool>,
+    hub: Arc<Hub>,
+    stop: Cell<bool>,
 }
 
 unsafe extern "C-unwind" fn on_notification(
@@ -602,25 +771,30 @@ unsafe extern "C-unwind" fn on_notification(
 ) {
     let at = Instant::now();
     let at_unix_ms = now_unix_ms();
-    // SAFETY: `refcon` is the `Ctx` the subscription thread registered with
+    // SAFETY: `refcon` is the `Ctx` the observer thread registered with
     // every notification. That thread is the only one running this
     // observer's run loop source, so the callback runs on it, and it
-    // removes the notifications and drops the observer before the `Ctx`.
+    // releases the observer before the `Ctx`.
     let Some(ctx) = (unsafe { refcon.cast::<Ctx>().as_ref() }) else {
         return;
     };
     // SAFETY: the notification name is a CFString valid for the duration of
     // the callback.
-    let name = unsafe { name.as_ref() }.to_string();
-    let event = AxEvent {
-        app: ctx.app.clone(),
-        kind: kind_of(&name),
-        at,
-        at_unix_ms,
-    };
-    if ctx.tx.send(event).is_err() {
-        // The receiver is gone: end the run loop so the thread cleans up.
-        ctx.closed.set(true);
+    let kind = kind_of(&unsafe { name.as_ref() }.to_string());
+    let mut st = lock(&ctx.hub.state);
+    st.subs.retain(|(app, tx)| {
+        tx.send(AxEvent {
+            app: app.clone(),
+            kind: kind.clone(),
+            at,
+            at_unix_ms,
+        })
+        .is_ok()
+    });
+    if st.subs.is_empty() {
+        // Every receiver is gone: stop observing this app.
+        st.running = false;
+        ctx.stop.set(true);
         if let Some(rl) = CFRunLoop::current() {
             rl.stop();
         }
@@ -637,9 +811,8 @@ fn alive(pid: libc::pid_t) -> bool {
 impl Observe {
     fn run(self, ready: &mpsc::SyncSender<Result<(), RxError>>) {
         let ctx = Ctx {
-            app: self.app.clone(),
-            tx: self.tx,
-            closed: Cell::new(false),
+            hub: Arc::clone(&self.hub),
+            stop: Cell::new(false),
         };
         let fail = |e: RxError| {
             let _ = ready.send(Err(e));
@@ -688,13 +861,12 @@ impl Observe {
         // SAFETY: the observer is valid; its source is retained here.
         let source = unsafe { observer.run_loop_source() };
         run_loop.add_source(Some(&source), mode);
-        self.live.fetch_add(1, Ordering::SeqCst);
+        self.threads.fetch_add(1, Ordering::SeqCst);
         let _ = ready.send(Ok(()));
 
         // Wait for notifications. The quarter-second slices only look at
-        // whether the receiver went away or the app quit; they never read
-        // the app's tree.
-        while !ctx.closed.get() && alive(self.pid) {
+        // whether the app quit; they never read the app's tree.
+        while !ctx.stop.get() && alive(self.pid) {
             CFRunLoop::run_in_mode(mode, 0.25, false);
         }
 
@@ -709,8 +881,10 @@ impl Observe {
         drop(source);
         drop(observer);
         drop(element);
+        // Subscribers still attached (the app quit) see their channel close.
+        retire(&self.hubs, self.pid, &self.hub);
         drop(ctx);
-        self.live.fetch_sub(1, Ordering::SeqCst);
+        self.threads.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
