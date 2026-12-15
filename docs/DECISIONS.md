@@ -182,3 +182,15 @@ The human's second amendment (2026-12-15). It wins over the specification and am
 - **No one-week study.** M0 does not gate anything and nobody waits for a week of logs. The logger stays; H1 and the real-use half of H2 are reported as untested until enough requests have been logged in normal use.
 - **Voice recordings.** The human will not record 100 commands now. The two-model setup is kept, as the voice specification says to do unless another option wins on trigger exact-match and latency together. The choice is provisional: only synthetic speech has been measured, and that cannot rank the options for a real voice and microphone.
 - **Tier 3 text backend: Claude**, on the human's API credits. The realtime backend stays unchosen: it needs a provider with a streaming speech and screen session.
+
+## D29. Real-app trials: the human's go-ahead and its limits (2026-12-15)
+
+- **What the human said:** test actions on real apps "like Obsidian or Notes to avoid overfitting on your fixture", and earlier suggested a new thread in T3 Code and a web search in Brave.
+- **Scope taken from that:** Notes, Obsidian, Brave (a search), T3 Code (a new thread). Nothing else without asking again.
+- **Limits the orchestrator sets for these trials:**
+  1. Only additive, reversible actions: bring the app forward, create a new note or thread, type a marked test line into what the trial itself created, run a search.
+  2. Never delete, send, share, move or edit anything that existed before the trial. Irreversible routines stay behind the gate and are not part of the trials.
+  3. The content of the user's notes, tabs and threads is never written to a log, a record, a test fixture or the repository. Trial records keep roles, identifiers and the trial's own text only.
+  4. An app is quit only if the trial launched it.
+  5. Every trial run is started on purpose with an explicit flag; no default test touches a real app.
+- **Why:** routines and the accessibility reader have only been proven on an app we wrote. Real apps have deeper trees, unlabeled elements, web views and slower responses.
