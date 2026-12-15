@@ -17,7 +17,9 @@
 mod model;
 mod world;
 
-pub use model::{Capabilities, Contact, Element, FixtureModel, Focus, SentMessage, CONTACTS};
+pub use model::{
+    Capabilities, Contact, Element, FixtureModel, Focus, SentMessage, CONTACTS, REACTION_CELLS,
+};
 pub use world::{FixtureWorld, LogEntry, REDACTED};
 
 /// Short app id of the fixture, as used in [`reflex_types::AppId`].
@@ -72,6 +74,18 @@ pub mod ids {
     /// position of the message in the transcript.
     pub const TRANSCRIPT_ROW_PREFIX: &str = "transcript-";
 
+    /// The reaction grid group.
+    pub const REACTION: &str = "reaction";
+    /// The reaction counter label.
+    pub const REACTION_COUNT: &str = "reaction-count";
+    /// Prefix of a reaction cell identifier, followed by its index `0..9`.
+    pub const CELL_PREFIX: &str = "cell-";
+
+    /// Identifier of reaction cell `index`, for example `cell-4`.
+    pub fn cell(index: usize) -> String {
+        format!("{CELL_PREFIX}{index}")
+    }
+
     /// Identifier of the result row for a user id, for example `result-U1`.
     pub fn result_row(user_id: &str) -> String {
         format!("{RESULT_ROW_PREFIX}{user_id}")
@@ -93,6 +107,8 @@ pub mod titles {
     pub const CANCEL: &str = "Cancel";
     /// Title of the Mute checkbox.
     pub const MUTE: &str = "Mute";
+    /// Title of the one enabled reaction cell. The others have an empty title.
+    pub const TARGET: &str = "Target";
 }
 
 /// The fixture's app id as a [`reflex_types::AppId`].

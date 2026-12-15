@@ -103,6 +103,38 @@ impl AxNode {
             .nth(selector.index.unwrap_or(0))
     }
 
+    /// Where the node [`AxNode::find`] returns sits in this subtree: the
+    /// child index to follow at each level, empty for this node itself.
+    ///
+    /// The gate assesses the node `find` returns. A sink that walks this
+    /// path acts on that same node, not on its own reading of the selector.
+    pub fn find_path(&self, selector: &Selector) -> Option<Vec<usize>> {
+        fn go(node: &AxNode, selector: &Selector, left: &mut usize, path: &mut Vec<usize>) -> bool {
+            if selector.matches(node) {
+                if *left == 0 {
+                    return true;
+                }
+                *left -= 1;
+            }
+            for (i, child) in node.children.iter().enumerate() {
+                path.push(i);
+                if go(child, selector, left, path) {
+                    return true;
+                }
+                path.pop();
+            }
+            false
+        }
+        let mut left = selector.index.unwrap_or(0);
+        let mut path = Vec::new();
+        go(self, selector, &mut left, &mut path).then_some(path)
+    }
+
+    /// The node at `path`, as [`AxNode::find_path`] returns it.
+    pub fn at_path(&self, path: &[usize]) -> Option<&AxNode> {
+        path.iter().try_fold(self, |n, &i| n.children.get(i))
+    }
+
     /// The focused node, if any node in this subtree has focus.
     ///
     /// When focus is reported on both a container and a descendant, the
@@ -304,6 +336,32 @@ impl fmt::Display for Selector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_path_addresses_the_node_find_returns() {
+        let mut a = AxNode::new("Button");
+        a.title = Some("Delete".into());
+        let mut b = AxNode::new("Button");
+        b.title = Some("Delete".into());
+        b.identifier = Some("second".into());
+        let mut group = AxNode::new("Group");
+        group.children = vec![AxNode::new("StaticText"), b];
+        let mut root = AxNode::new("Window");
+        root.children = vec![a, group];
+
+        let first = Selector::role("Button").with_title("Delete");
+        assert_eq!(root.find_path(&first), Some(vec![0]));
+        let mut second = first.clone();
+        second.index = Some(1);
+        let path = root.find_path(&second).unwrap();
+        assert_eq!(path, vec![1, 1]);
+        assert_eq!(root.at_path(&path), root.find(&second));
+        assert_eq!(root.find_path(&Selector::role("Window")), Some(vec![]));
+        let mut third = first.clone();
+        third.index = Some(2);
+        assert_eq!(root.find_path(&third), None);
+        assert_eq!(root.at_path(&[5]), None);
+    }
 
     fn sample() -> AxTree {
         let mut field = AxNode::new("TextField");

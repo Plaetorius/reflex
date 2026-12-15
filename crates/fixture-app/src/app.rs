@@ -2,7 +2,7 @@
 //! views are updated from the model, so the window and the headless world
 //! follow the same rules.
 
-use fixture_app::{ids, titles, FixtureModel, Focus, CONTACTS};
+use fixture_app::{ids, titles, FixtureModel, Focus, CONTACTS, REACTION_CELLS};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
@@ -35,6 +35,8 @@ struct Ui {
     password: Retained<NSSecureTextField>,
     mute: Retained<NSButton>,
     status: Retained<NSTextField>,
+    cells: Vec<Retained<NSButton>>,
+    reaction_count: Retained<NSTextField>,
 }
 
 #[derive(Default)]
@@ -91,6 +93,20 @@ define_class!(
             {
                 let contact = *contact;
                 self.change(|m| m.open_conversation_with(contact));
+            }
+        }
+
+        #[unsafe(method(cellPressed:))]
+        fn cell_pressed(&self, sender: Option<&AnyObject>) {
+            let tag = sender
+                .and_then(|s| s.downcast_ref::<NSControl>())
+                .map(|c| c.tag());
+            if let Some(index) = tag.and_then(|t| usize::try_from(t).ok()) {
+                self.change(|m| {
+                    // A disabled cell cannot be clicked; the model rejects it
+                    // anyway.
+                    let _ = m.press_reaction_cell(index);
+                });
             }
         }
 
@@ -323,6 +339,31 @@ impl AppDelegate {
         let results = list(ids::RESULTS, mtm);
         let transcript = list(ids::TRANSCRIPT, mtm);
 
+        let cells: Vec<Retained<NSButton>> = (0..REACTION_CELLS)
+            .map(|i| {
+                let cell = self.button("", sel!(cellPressed:), &ids::cell(i));
+                cell.setTag(i as isize);
+                fixed_width(&cell, 90.0);
+                cell
+            })
+            .collect();
+        let grid_rows: Vec<Retained<NSStackView>> = cells
+            .chunks(3)
+            .map(|row| {
+                let views: Vec<&NSView> = row.iter().map(|b| -> &NSView { b }).collect();
+                horizontal_stack(&views, mtm)
+            })
+            .collect();
+        let grid_views: Vec<&NSView> = grid_rows.iter().map(|r| -> &NSView { r }).collect();
+        let grid = vertical_stack(&grid_views, mtm);
+        // The grid is one accessibility Group; the row stacks inside are
+        // ignored, so the nine cells are its direct children.
+        grid.setAccessibilityElement(true);
+        grid.setAccessibilityRole(Some(ns_string!("AXGroup")));
+        grid.setAccessibilityIdentifier(Some(&NSString::from_str(ids::REACTION)));
+        let reaction_count = label("0", mtm);
+        reaction_count.setAccessibilityIdentifier(Some(&NSString::from_str(ids::REACTION_COUNT)));
+
         let buttons = horizontal_stack(&[&send, &delete, &cancel], mtm);
         let root = vertical_stack(
             &[
@@ -337,6 +378,9 @@ impl AppDelegate {
                 &password,
                 &mute,
                 &status,
+                &label("Reaction", mtm),
+                &grid,
+                &reaction_count,
             ],
             mtm,
         );
@@ -353,7 +397,7 @@ impl AppDelegate {
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
                 NSWindow::alloc(mtm),
-                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(400.0, 520.0)),
+                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(400.0, 680.0)),
                 NSWindowStyleMask::Titled
                     | NSWindowStyleMask::Closable
                     | NSWindowStyleMask::Miniaturizable
@@ -380,6 +424,8 @@ impl AppDelegate {
             password,
             mute,
             status,
+            cells,
+            reaction_count,
         };
         if self.ivars().ui.set(ui).is_err() {
             return;
@@ -501,6 +547,14 @@ impl AppDelegate {
             NSControlStateValueOff
         });
         ui.status.setStringValue(&NSString::from_str(m.status()));
+        for (i, cell) in ui.cells.iter().enumerate() {
+            let target = i == m.reaction_target();
+            let title = if target { titles::TARGET } else { "" };
+            cell.setTitle(&NSString::from_str(title));
+            cell.setEnabled(target);
+        }
+        ui.reaction_count
+            .setStringValue(&NSString::from_str(&m.reaction_count().to_string()));
 
         let shown: Vec<String> = ui
             .results
@@ -558,7 +612,8 @@ fn set_text(field: &NSTextField, text: &str) {
 }
 
 /// Environment variable naming a file the app appends its visible state to
-/// after every change: window title, status line and transcript length, one
+/// after every change: window title, status line, transcript length,
+/// reaction target cell and reaction count, one
 /// tab-separated line each time. Lets a test without accessibility
 /// permission check the window follows the model. The password is never
 /// written.
@@ -570,10 +625,12 @@ fn trace(m: &FixtureModel) {
         return;
     };
     let line = format!(
-        "{}\t{}\t{}\n",
+        "{}\t{}\t{}\t{}\t{}\n",
         m.window_title(),
         m.status(),
-        m.transcript().len()
+        m.transcript().len(),
+        m.reaction_target(),
+        m.reaction_count()
     );
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)

@@ -145,7 +145,23 @@ impl StepAction {
                 target: target.clone(),
                 value: MARK.to_owned(),
             },
+            // A password typed one key at a time must not be readable from
+            // the records either.
+            StepAction::Press(_) if self.reveals_text() => StepAction::Press(MARK.to_owned()),
             other => other.clone(),
+        }
+    }
+
+    /// True when the action carries text that [`StepAction::redacted`]
+    /// hides: text it writes, or a key press that types one character.
+    pub fn reveals_text(&self) -> bool {
+        match self {
+            // A chord that does not parse is treated as text: unknown is
+            // never printed.
+            StepAction::Press(chord) => chord
+                .parse::<crate::KeyChord>()
+                .map_or(true, |c| c.types_character()),
+            other => other.writes_text(),
         }
     }
 
@@ -645,6 +661,22 @@ impl Routine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_presses_that_type_a_character_are_redacted() {
+        for chord in ["a", "shift+a", "space", "7", "not a chord"] {
+            let press = StepAction::Press(chord.into());
+            assert!(press.reveals_text(), "{chord}");
+            assert_eq!(press.redacted(), StepAction::Press("<redacted>".into()));
+        }
+        for chord in ["return", "cmd+k", "ctrl+a", "tab", "escape", "alt+space"] {
+            let press = StepAction::Press(chord.into());
+            assert!(!press.reveals_text(), "{chord}");
+            assert_eq!(press.redacted(), press);
+        }
+        assert!(StepAction::Type("x".into()).reveals_text());
+        assert!(!StepAction::Open("https://example.com".into()).reveals_text());
+    }
     use crate::{Missing, Resolve, SlotType};
 
     /// The routine from section 7.1 of the specification, as written there.

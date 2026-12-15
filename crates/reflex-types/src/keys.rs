@@ -29,6 +29,15 @@ pub struct KeyChord {
     pub key: String,
 }
 
+impl KeyChord {
+    /// True when pressing the chord types one character: a single-character
+    /// key or `space`, with no `cmd`, `ctrl` or `alt` held.
+    pub fn types_character(&self) -> bool {
+        let m = &self.mods;
+        !(m.cmd || m.ctrl || m.alt) && (self.key == "space" || self.key.chars().count() == 1)
+    }
+}
+
 /// A key chord could not be parsed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum KeyError {

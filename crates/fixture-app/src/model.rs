@@ -77,6 +77,12 @@ pub enum Element {
     Mute,
     /// The status label.
     Status,
+    /// The reaction grid group.
+    Reaction,
+    /// A reaction grid cell, by index `0..9`.
+    ReactionCell(usize),
+    /// The reaction counter label.
+    ReactionCount,
 }
 
 impl Element {
@@ -94,13 +100,20 @@ impl Element {
             ids::PASSWORD => Element::Password,
             ids::MUTE => Element::Mute,
             ids::STATUS => Element::Status,
+            ids::REACTION => Element::Reaction,
+            ids::REACTION_COUNT => Element::ReactionCount,
             other => {
                 if let Some(user) = other.strip_prefix(ids::RESULT_ROW_PREFIX) {
                     Element::ResultRow(Contact::by_id(user)?)
                 } else if let Some(n) = other.strip_prefix(ids::TRANSCRIPT_ROW_PREFIX) {
                     Element::TranscriptRow(n.parse().ok()?)
                 } else {
-                    return None;
+                    let n = other.strip_prefix(ids::CELL_PREFIX)?;
+                    let i: usize = n.parse().ok()?;
+                    if i >= REACTION_CELLS {
+                        return None;
+                    }
+                    Element::ReactionCell(i)
                 }
             }
         })
@@ -226,6 +239,47 @@ pub struct FixtureModel {
     focus: Option<Focus>,
     frontmost: bool,
     status: String,
+    reaction: Reaction,
+}
+
+/// Number of cells in the reaction grid.
+pub const REACTION_CELLS: usize = 9;
+
+/// The reaction grid: where the target is, how often it was hit, and the
+/// generator that picks the next cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Reaction {
+    target: usize,
+    count: u64,
+    rng: u64,
+}
+
+impl Reaction {
+    fn from_seed(seed: u64) -> Self {
+        let mut r = Reaction {
+            target: 0,
+            count: 0,
+            rng: seed,
+        };
+        r.target = (r.next() % REACTION_CELLS as u64) as usize;
+        r
+    }
+
+    /// SplitMix64: small, deterministic and well mixed for any seed.
+    fn next(&mut self) -> u64 {
+        self.rng = self.rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Moves the target to one of the eight other cells and counts the hit.
+    fn hit(&mut self) {
+        let step = 1 + (self.next() % (REACTION_CELLS as u64 - 1)) as usize;
+        self.target = (self.target + step) % REACTION_CELLS;
+        self.count += 1;
+    }
 }
 
 impl Default for FixtureModel {
@@ -251,6 +305,7 @@ impl FixtureModel {
             focus: Some(Focus::Search),
             frontmost: true,
             status: READY.to_owned(),
+            reaction: Reaction::from_seed(0),
         }
     }
 
@@ -432,6 +487,19 @@ impl FixtureModel {
         let mut status = node("StaticText", ids::STATUS);
         status.value = Some(self.status.clone());
 
+        let mut reaction = node("Group", ids::REACTION);
+        reaction.children = (0..REACTION_CELLS)
+            .map(|i| {
+                let mut cell = node("Button", &ids::cell(i));
+                let target = i == self.reaction.target;
+                cell.title = Some(if target { titles::TARGET } else { "" }.to_owned());
+                cell.enabled = target;
+                cell
+            })
+            .collect();
+        let mut reaction_count = node("StaticText", ids::REACTION_COUNT);
+        reaction_count.value = Some(self.reaction.count.to_string());
+
         let mut window = node("Window", ids::WINDOW);
         window.title = Some(self.window_title());
         window.children = vec![
@@ -445,6 +513,8 @@ impl FixtureModel {
             password,
             mute,
             status,
+            reaction,
+            reaction_count,
         ];
 
         let mut root = AxNode::new("Application");
@@ -635,6 +705,14 @@ impl FixtureModel {
             Element::Delete => self.do_delete(),
             Element::Cancel => self.do_close(),
             Element::Mute => self.do_set_mute(!self.mute),
+            Element::ReactionCell(i) if i == self.reaction.target => {
+                self.reaction.hit();
+                self.status = format!(
+                    "Target hit {} time{}",
+                    self.reaction.count,
+                    if self.reaction.count == 1 { "" } else { "s" }
+                );
+            }
             other => return Err(ActError::Invalid(format!("{other:?} cannot be pressed"))),
         }
         Ok(())
@@ -725,7 +803,40 @@ impl FixtureModel {
         });
     }
 
-    /// Restores the initial state.
+    /// Index of the cell holding the reaction target, `0..9`.
+    pub fn reaction_target(&self) -> usize {
+        self.reaction.target
+    }
+
+    /// Number of targets hit since the last reset or reseed.
+    pub fn reaction_count(&self) -> u64 {
+        self.reaction.count
+    }
+
+    /// Resets the counter to 0 and places the target from `seed`. The same
+    /// seed always gives the same sequence of target positions.
+    pub fn set_reaction_seed(&mut self, seed: u64) {
+        let _ = self.edit(|m| {
+            m.do_reaction_seed(seed);
+            Ok(())
+        });
+    }
+
+    fn do_reaction_seed(&mut self, seed: u64) {
+        self.reaction = Reaction::from_seed(seed);
+        self.status = format!("Reaction grid seeded with {seed}");
+    }
+
+    /// Presses reaction cell `index`, as clicking it does. Only the target
+    /// is enabled: any other cell is [`ActError::Invalid`].
+    pub fn press_reaction_cell(&mut self, index: usize) -> Result<(), ActError> {
+        self.edit(|m| {
+            let (element, node) = m.resolve(&Selector::id(&ids::cell(index)))?;
+            m.do_press(element, &node)
+        })
+    }
+
+    /// Restores the initial state, the reaction grid at seed 0 included.
     pub fn reset(&mut self) {
         *self = FixtureModel::new();
     }
@@ -733,7 +844,9 @@ impl FixtureModel {
     /// Handles a URL, as the app's URL handler does.
     ///
     /// `reflexfixture://user?id=U3` opens that conversation and focuses the
-    /// message field, `reflexfixture://reset` restores the initial state, and
+    /// message field, `reflexfixture://reset` restores the initial state,
+    /// `reflexfixture://reaction?seed=7` resets the reaction counter and
+    /// places the target from that seed (missing or bad seed: 0), and
     /// any other `reflexfixture:` URL only brings the app forward. When
     /// `background` is true the app is not brought forward. A URL with
     /// another scheme is [`ActError::Unsupported`].
@@ -747,11 +860,18 @@ impl FixtureModel {
         let rest = rest.strip_prefix("//").unwrap_or(rest);
         let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
         let path = path.trim_matches('/').to_ascii_lowercase();
-        let user = query
-            .split('&')
-            .filter_map(|kv| kv.split_once('='))
-            .find(|(k, _)| *k == "id")
-            .and_then(|(_, v)| Contact::by_id(v));
+        let param = |name: &str| {
+            query
+                .split('&')
+                .filter_map(|kv| kv.split_once('='))
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_owned())
+        };
+        let user = param("id").and_then(|v| Contact::by_id(&v));
+        // A missing or unparsable seed means seed 0.
+        let seed = param("seed")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
         self.edit(|m| {
             match (path.as_str(), user) {
                 // The initial state exactly, status `Ready` included.
@@ -759,6 +879,7 @@ impl FixtureModel {
                 ("user", Some(c)) => {
                     m.do_open(c, true);
                 }
+                ("reaction", _) => m.do_reaction_seed(seed),
                 _ => {}
             }
             if !background {

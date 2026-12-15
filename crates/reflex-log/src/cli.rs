@@ -4,7 +4,7 @@
 //! text of a private request.
 
 use crate::error::{Error, Result};
-use crate::label::label_session;
+use crate::label::{label_selected, Selection};
 use crate::record::Source;
 use crate::report::{render_text, Report};
 use crate::store::{Log, Store};
@@ -22,7 +22,9 @@ COMMANDS:
     add <text>...              record one typed request (words are joined by spaces)
     capture [--source S]       record one request per stdin line until EOF;
                                S is voice or typed (default typed); blank lines are skipped
-    label                      label unlabeled requests interactively (answers from stdin)
+    label [--all]              label unlabeled requests interactively (answers from stdin);
+                               --all walks every request so wrong labels can be corrected
+    relabel <id>...            label the requests with these ids again (ids from `export`)
     report [--json]            print the H1 and H2 report as a table, or as JSON
     export                     print all records as JSONL
     help                       print this help
@@ -45,7 +47,7 @@ enum Arg {
 enum Command {
     Add(String),
     Capture(Source),
-    Label,
+    Label(Selection),
     Report { json: bool },
     Export,
     Help,
@@ -145,15 +147,41 @@ fn parse(args: &[String]) -> Result<Parsed> {
             }
             Command::Capture(source)
         }
-        "label" | "export" | "help" => {
+        "label" => {
+            no_positionals("label")?;
+            let mut selection = Selection::Unlabeled;
+            for a in &rest {
+                match a {
+                    Arg::Flag(f) if f == "--all" => selection = Selection::All,
+                    _ => return Err(usage("unknown option for `label`")),
+                }
+            }
+            Command::Label(selection)
+        }
+        "relabel" => {
+            let mut ids = Vec::new();
+            for a in rest {
+                match a {
+                    Arg::Pos(id) => ids.push(id),
+                    Arg::Flag(_) => return Err(usage("unknown option for `relabel`")),
+                }
+            }
+            if ids.is_empty() {
+                return Err(usage(
+                    "`relabel` needs at least one record id (see `export`)",
+                ));
+            }
+            Command::Label(Selection::Ids(ids))
+        }
+        "export" | "help" => {
             no_positionals(&name)?;
             if rest.iter().any(|a| matches!(a, Arg::Flag(_))) {
                 return Err(usage(&format!("unknown option for `{name}`")));
             }
-            match name.as_str() {
-                "label" => Command::Label,
-                "export" => Command::Export,
-                _ => Command::Help,
+            if name == "export" {
+                Command::Export
+            } else {
+                Command::Help
             }
         }
         "report" => {
@@ -214,9 +242,9 @@ fn execute<R: BufRead, O: Write, E: Write>(
             let _ = writeln!(err, "recorded {n} request(s)");
             Ok(())
         }
-        Command::Label => {
+        Command::Label(selection) => {
             warn_corrupt(&store.load()?, err);
-            let s = label_session(&store, stdin, out)?;
+            let s = label_selected(&store, &selection, stdin, out)?;
             writeln!(
                 out,
                 "\nlabeled {}, skipped {}, {} unlabeled left{}",
@@ -293,6 +321,20 @@ mod tests {
         assert_eq!(x.command, Command::Add("-5 degrees --file".into()));
         assert_eq!(x.file, None);
         assert_eq!(p(&[]).unwrap().command, Command::Help);
+        assert_eq!(
+            p(&["label"]).unwrap().command,
+            Command::Label(Selection::Unlabeled)
+        );
+        assert_eq!(
+            p(&["label", "--all"]).unwrap().command,
+            Command::Label(Selection::All)
+        );
+        assert_eq!(
+            p(&["relabel", "r1", "r2"]).unwrap().command,
+            Command::Label(Selection::Ids(vec!["r1".into(), "r2".into()]))
+        );
+        assert!(matches!(p(&["relabel"]), Err(Error::Usage(_))));
+        assert!(matches!(p(&["label", "--secret"]), Err(Error::Usage(_))));
     }
 
     #[test]

@@ -124,3 +124,25 @@ One entry per choice: what, why, alternatives rejected.
 
 - **What:** The human's voice specification says no audio or transcript leaves the machine. Amendment 1, written after it, says the realtime backend is sent the audio of the held utterance. The amendment wins: the utterance audio goes to tier 3 only inside a realtime session, which sends nothing unless the user enabled it (`allow_frames` is false by default and the provider is not yet chosen). Tiers 1 and 2 and speech-to-text stay fully local.
 - **Open:** Confirm with the human before the realtime backend is first switched on.
+
+## D23. One pinned Rust version
+
+- **What:** `rust-toolchain.toml` pins Rust 1.100.1 with clippy and rustfmt. CI installs from that file.
+- **Why:** CI used the newest stable (1.100.1) while the build machine had 1.93. A lint that exists only in the newer clippy failed CI on a commit that was clean locally.
+- **Rejected:** Leaving CI on `stable` (a new release can fail an unchanged commit). Pinning to the older local version (older lints, and CI images already carry the newer one).
+
+## D24. The gate judges the state that receives the input
+
+Response to the third security review (seven findings on the executor and the import).
+
+- **What:**
+  1. A keyboard, scroll or pixel action is refused when the target app is not the one that will receive it.
+  2. Typed text with a control character is invalid, in the plan validator, the executor and the macOS sink. A newline is a `return` press and must reach the gate as one.
+  3. `return` or `enter` with an unknown effect (focus in a text input, or nothing known) asks for confirmation. A fixed list of destructive chords does too.
+  4. An element action whose target does not resolve in the observed tree fails before the gate. The sink acts on the node the gate judged: one lookup (`AxNode::find`, `find_path`), no second resolver.
+  5. The executor observes again immediately before delivery and runs the gate again when the target changed since the gate judged it.
+  6. A key press that types one character is redacted like typed text when the target is secure or unknown (`StepAction::reveals_text`).
+  7. An external app map never replaces a bundled one and cannot widen what is allowed (URL schemes, tier 3 backend, link templates). Routines in an external map are `community` and `shadow`, as in D21.
+- **Why:** Each finding was a way for an action to reach an app without the gate having judged that action on that state.
+- **Cost:** Point 3 will raise the false-confirmation rate (H11) for `return` in ordinary text fields. Missed irreversible actions outrank fewer confirmations. The benchmark will report the rate.
+- **Rejected:** Letting a routine or app map mark a `return` press as safe (labels may only raise risk).

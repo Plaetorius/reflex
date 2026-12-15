@@ -5,7 +5,7 @@
 //! complete, so quitting or a crash loses at most the request in progress.
 
 use crate::error::{Error, Result};
-use crate::record::{tier_from_number, Label};
+use crate::record::{tier_from_number, tier_number, Label};
 use crate::store::Store;
 use reflex_types::RoutineId;
 use std::io::{BufRead, Write};
@@ -68,6 +68,17 @@ fn ask<R: BufRead, W: Write, T>(
     }
 }
 
+/// Which requests a labeling session walks through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selection {
+    /// Only requests without a label (the default).
+    Unlabeled,
+    /// Every request, labeled or not, so wrong labels can be corrected.
+    All,
+    /// The requests with these ids, in the order given.
+    Ids(Vec<String>),
+}
+
 /// Runs one labeling session over every unlabeled request in `store`.
 ///
 /// For each request it shows the text on `out` and asks for the tier
@@ -79,8 +90,32 @@ pub fn label_session<R: BufRead, W: Write>(
     input: &mut R,
     out: &mut W,
 ) -> Result<LabelSummary> {
+    label_selected(store, &Selection::Unlabeled, input, out)
+}
+
+/// Like [`label_session`], over the requests in `selection`.
+///
+/// For a request that already has a label, the current label is shown and
+/// a new answer replaces it; `s` keeps it unchanged. With
+/// [`Selection::Ids`], an id that matches no record is an error and nothing
+/// is asked.
+pub fn label_selected<R: BufRead, W: Write>(
+    store: &Store,
+    selection: &Selection,
+    input: &mut R,
+    out: &mut W,
+) -> Result<LabelSummary> {
     let mut log = store.load()?;
-    let ids = log.unlabeled_ids();
+    let ids = match selection {
+        Selection::Unlabeled => log.unlabeled_ids(),
+        Selection::All => log.records().map(|r| r.id.clone()).collect(),
+        Selection::Ids(ids) => {
+            if ids.iter().any(|id| log.get_mut(id).is_none()) {
+                return Err(Error::Usage("no record has that id".into()));
+            }
+            ids.clone()
+        }
+    };
     let total = ids.len();
     let mut summary = LabelSummary::default();
 
@@ -88,10 +123,15 @@ pub fn label_session<R: BufRead, W: Write>(
         write_out(out, "Nothing to label.\n")?;
         return Ok(summary);
     }
+    let what = if *selection == Selection::Unlabeled {
+        "unlabeled request(s)"
+    } else {
+        "request(s); a new answer replaces the current label, s keeps it"
+    };
     write_out(
         out,
         &format!(
-            "{total} unlabeled request(s). Tiers: 1 = reflex (exact routine trigger), \
+            "{total} {what}. Tiers: 1 = reflex (exact routine trigger), \
              2 = decide (local model picks among options), 3 = plan (cloud LLM).\n"
         ),
     )?;
@@ -109,6 +149,19 @@ pub fn label_session<R: BufRead, W: Write>(
             record.text
         );
         write_out(out, &header)?;
+        if let Some(l) = &record.label {
+            let current = format!(
+                "  current label: tier {}, routine {}, {}\n",
+                tier_number(l.tier),
+                l.routine.as_ref().map_or("(none)", |r| r.as_str()),
+                if l.reversible {
+                    "reversible"
+                } else {
+                    "not reversible"
+                }
+            );
+            write_out(out, &current)?;
+        }
 
         let tier = ask(
             input,

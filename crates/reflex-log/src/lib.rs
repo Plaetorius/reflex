@@ -24,7 +24,7 @@ mod store;
 pub mod time;
 
 pub use error::{Error, Result};
-pub use label::{label_session, LabelSummary};
+pub use label::{label_selected, label_session, LabelSummary, Selection};
 pub use record::{tier_from_number, tier_number, Label, Record, Source};
 pub use report::{render_text, Report, Verdict};
 pub use store::{CorruptLine, Log, Store};

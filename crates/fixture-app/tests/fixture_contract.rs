@@ -40,7 +40,8 @@ fn initial_snapshot_and_search_results_follow_the_contract() {
     let window = node(&tree, ids::WINDOW);
     assert_eq!(window.role, "Window");
     assert_eq!(window.title.as_deref(), Some("Fixture"));
-    assert_eq!(window.children.len(), 10);
+    // Ten original contract elements plus the reaction grid and its counter.
+    assert_eq!(window.children.len(), 12);
     for id in [
         ids::SEARCH,
         ids::RESULTS,
@@ -52,6 +53,8 @@ fn initial_snapshot_and_search_results_follow_the_contract() {
         ids::PASSWORD,
         ids::MUTE,
         ids::STATUS,
+        ids::REACTION,
+        ids::REACTION_COUNT,
     ] {
         assert_eq!(count(&tree, &Selector::id(id)), 1, "{id}");
     }

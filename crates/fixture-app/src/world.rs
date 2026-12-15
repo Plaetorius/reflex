@@ -185,6 +185,17 @@ impl FixtureWorld {
         self.lock().actual.status().to_owned()
     }
 
+    /// Index of the reaction cell holding the target, `0..9`. The cell's
+    /// identifier is `ids::cell(index)`.
+    pub fn reaction_target(&self) -> usize {
+        self.lock().actual.reaction_target()
+    }
+
+    /// Number of reaction targets hit since the last reset or reseed.
+    pub fn reaction_count(&self) -> u64 {
+        self.lock().actual.reaction_count()
+    }
+
     /// Every action `perform` was asked for, in order, with its result.
     /// Password text never appears.
     pub fn action_log(&self) -> Vec<LogEntry> {
@@ -215,6 +226,16 @@ impl FixtureWorld {
         st.projected = FixtureModel::new();
         let before = st.actual.clone();
         st.actual = FixtureModel::new();
+        emit(&mut st, &before);
+    }
+
+    /// Resets the reaction counter to 0 and places the target from `seed`,
+    /// now (no response delay). Same seed, same sequence of positions.
+    pub fn set_reaction_seed(&self, seed: u64) {
+        let mut st = self.lock();
+        st.projected.set_reaction_seed(seed);
+        let before = st.actual.clone();
+        st.actual.set_reaction_seed(seed);
         emit(&mut st, &before);
     }
 
@@ -298,6 +319,10 @@ fn changes(a: &FixtureModel, b: &FixtureModel) -> Vec<AxEventKind> {
         match old_map.get(key.as_str()) {
             None => out.push(AxEventKind::Created),
             Some(o) => {
+                // A change of `enabled` alone sends nothing: macOS has no
+                // notification for it. In this app it never changes alone
+                // (the reaction cells change title with it, the message field
+                // changes with the window title).
                 if o.title != n.title {
                     out.push(AxEventKind::TitleChanged);
                 }

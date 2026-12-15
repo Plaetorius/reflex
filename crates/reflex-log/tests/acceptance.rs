@@ -383,3 +383,299 @@ fn binary_cli_runs_commands_and_keeps_usage_errors_private() {
     }
     cleanup(&p);
 }
+
+fn run_bin(p: &Path, args: &[&str], input: &[u8]) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_reflex-log"))
+        .arg("--file")
+        .arg(p)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn export_values(p: &Path) -> Vec<Value> {
+    let out = run_bin(p, &["export"], b"");
+    assert!(out.status.success());
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn binary_capture_records_the_source_on_each_record() {
+    let p = path("sources.jsonl");
+    assert!(run_bin(
+        &p,
+        &["capture", "--source", "voice"],
+        b"spoken one\n\nspoken two\n"
+    )
+    .status
+    .success());
+    assert!(run_bin(&p, &["capture"], b"typed by default\n")
+        .status
+        .success());
+    assert!(
+        run_bin(&p, &["capture", "--source=typed"], b"typed explicitly\n")
+            .status
+            .success()
+    );
+    assert!(run_bin(&p, &["add", "added"], b"").status.success());
+    let got: Vec<(String, String)> = export_values(&p)
+        .iter()
+        .map(|v| {
+            (
+                v["text"].as_str().unwrap().to_owned(),
+                v["source"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let want = [
+        ("spoken one", "voice"),
+        ("spoken two", "voice"),
+        ("typed by default", "typed"),
+        ("typed explicitly", "typed"),
+        ("added", "typed"),
+    ];
+    assert_eq!(got.len(), want.len());
+    for ((text, source), (wt, ws)) in got.iter().zip(want) {
+        assert_eq!((text.as_str(), source.as_str()), (wt, ws));
+    }
+    let bad = run_bin(&p, &["capture", "--source", "SECRET_SRC"], b"x\n");
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&bad.stderr).contains("SECRET_SRC"));
+    assert_eq!(export_values(&p).len(), 5, "a usage error records nothing");
+    cleanup(&p);
+}
+
+#[test]
+fn corrupt_wrong_field_value_and_bad_timestamp_are_reported_and_kept() {
+    let p = path("corrupt-fields.jsonl");
+    let good = |text: &str| {
+        serde_json::to_string(&Record::at("2026-03-01T08:00:00Z", Source::Typed, text)).unwrap()
+    };
+    let wrong_tier = r#"{"id":"w1","ts":"2026-03-01T09:00:00Z","source":"typed","text":"SECRET_TIER","label":{"tier":"tier9","routine":null,"reversible":true}}"#;
+    let wrong_source = r#"{"id":"w2","ts":"2026-03-01T09:00:00Z","source":"telepathy","text":"SECRET_SOURCE","label":null}"#;
+    let wrong_type = r#"{"id":"w3","ts":"2026-03-01T09:00:00Z","source":"typed","text":"SECRET_TYPE","label":{"tier":"plan","routine":null,"reversible":"maybe"}}"#;
+    let bad_ts =
+        r#"{"id":"w4","ts":"last tuesday","source":"typed","text":"SECRET_TS","label":null}"#;
+    let local_ts = r#"{"id":"w5","ts":"2026-03-01T09:00:00+01:00","source":"typed","text":"SECRET_OFFSET","label":null}"#;
+    let content = [
+        good("first"),
+        wrong_tier.into(),
+        wrong_source.into(),
+        good("second"),
+        wrong_type.into(),
+        bad_ts.into(),
+        local_ts.into(),
+        good("third"),
+    ]
+    .join("\n")
+        + "\n";
+    fs::write(&p, &content).unwrap();
+
+    let s = Store::new(&p);
+    let mut log = s.load().unwrap();
+    let texts: Vec<&str> = log.records().map(|r| r.text.as_str()).collect();
+    assert_eq!(texts, ["first", "second", "third"]);
+    let corrupt: Vec<(usize, String)> = log.corrupt().map(|c| (c.line, c.reason.clone())).collect();
+    assert_eq!(
+        corrupt.iter().map(|c| c.0).collect::<Vec<_>>(),
+        [2, 3, 5, 6, 7]
+    );
+    for (_, reason) in &corrupt[..3] {
+        assert!(reason.contains("field"), "{reason}");
+    }
+    for (_, reason) in &corrupt[3..] {
+        assert!(reason.contains("timestamp"), "{reason}");
+    }
+    for (_, reason) in &corrupt {
+        assert!(!reason.contains("SECRET"), "{reason}");
+        assert!(!reason.contains("tier9") && !reason.contains("telepathy"));
+    }
+    assert_eq!(Report::build(&log).corrupt_lines, 5);
+
+    // The binary warns with line numbers only.
+    let report = run_bin(&p, &["report"], b"");
+    assert_eq!(report.status.code(), Some(0));
+    let err = String::from_utf8_lossy(&report.stderr);
+    for n in [2, 3, 5, 6, 7] {
+        assert!(err.contains(&format!("line {n} ")), "{err}");
+    }
+    assert!(!err.contains("SECRET") && !err.contains("tier9") && !err.contains("last tuesday"));
+
+    // A label rewrite keeps every corrupt line byte for byte.
+    let id = log.unlabeled_ids()[1].clone();
+    log.get_mut(&id).unwrap().label = Some(Label {
+        tier: Tier::Decide,
+        routine: Some("x.y".into()),
+        reversible: false,
+    });
+    s.save(&mut log).unwrap();
+    let after = fs::read_to_string(&p).unwrap();
+    for line in [wrong_tier, wrong_source, wrong_type, bad_ts, local_ts] {
+        assert!(after.lines().any(|l| l == line), "lost: {line}");
+    }
+    let log = s.load().unwrap();
+    assert_eq!(log.records().count(), 3);
+    assert_eq!(log.corrupt().count(), 5);
+    assert!(log
+        .records()
+        .any(|r| r.text == "second" && r.label.as_ref().is_some_and(|l| l.tier == Tier::Decide)));
+    cleanup(&p);
+}
+
+#[test]
+fn label_all_corrects_existing_labels_and_skip_keeps_them() {
+    use reflex_log::{label_selected, Selection};
+    let p = path("relabel-all.jsonl");
+    let s = Store::new(&p);
+    s.capture(Cursor::new(b"one\ntwo\nthree\n"), Source::Typed)
+        .unwrap();
+    label_session(
+        &s,
+        &mut Cursor::new(b"1\nwrong.routine\ny\n3\n\nn\n".to_vec()),
+        &mut Vec::new(),
+    )
+    .unwrap();
+
+    // one: corrected; two: skipped (label kept); three: labeled for the first time.
+    let mut out = Vec::new();
+    let summary = label_selected(
+        &s,
+        &Selection::All,
+        &mut Cursor::new(b"2\nright.routine\nn\ns\n1\nthree.r\ny\n".to_vec()),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            summary.labeled,
+            summary.skipped,
+            summary.quit,
+            summary.remaining
+        ),
+        (2, 1, false, 0)
+    );
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains("current label: tier 1, routine wrong.routine, reversible"),
+        "{out}"
+    );
+    assert!(
+        out.contains("current label: tier 3, routine (none), not reversible"),
+        "{out}"
+    );
+
+    let labels: Vec<(String, Tier, Option<String>, bool)> = s
+        .load()
+        .unwrap()
+        .records()
+        .map(|r| {
+            let l = r.label.as_ref().unwrap();
+            (
+                r.text.clone(),
+                l.tier,
+                l.routine.as_ref().map(|x| x.as_str().to_owned()),
+                l.reversible,
+            )
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            (
+                "one".into(),
+                Tier::Decide,
+                Some("right.routine".into()),
+                false
+            ),
+            ("two".into(), Tier::Plan, None, false),
+            ("three".into(), Tier::Reflex, Some("three.r".into()), true),
+        ]
+    );
+    assert_eq!(
+        fs::read_to_string(&p).unwrap().lines().count(),
+        3,
+        "no duplicate records"
+    );
+    cleanup(&p);
+}
+
+#[test]
+fn relabel_by_id_through_library_and_binary() {
+    use reflex_log::{label_selected, Selection};
+    let p = path("relabel-ids.jsonl");
+    let s = Store::new(&p);
+    s.capture(Cursor::new(b"alpha\nbeta\n"), Source::Voice)
+        .unwrap();
+    label_session(
+        &s,
+        &mut Cursor::new(b"1\na.r\ny\n1\nb.r\ny\n".to_vec()),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let ids: Vec<String> = s.load().unwrap().records().map(|r| r.id.clone()).collect();
+
+    // Unknown id: usage error, nothing asked, file unchanged.
+    let before = fs::read(&p).unwrap();
+    let mut out = Vec::new();
+    let err = label_selected(
+        &s,
+        &Selection::Ids(vec!["no-such-id".into()]),
+        &mut Cursor::new(b"3\n\nn\n".to_vec()),
+        &mut out,
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Usage(_)));
+    assert!(!err.to_string().contains("no-such-id"));
+    assert!(out.is_empty());
+    assert_eq!(fs::read(&p).unwrap(), before);
+
+    // Library: relabel only beta.
+    let summary = label_selected(
+        &s,
+        &Selection::Ids(vec![ids[1].clone()]),
+        &mut Cursor::new(b"3\n\nn\n".to_vec()),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!((summary.labeled, summary.quit), (1, false));
+    let tiers: Vec<Tier> = s
+        .load()
+        .unwrap()
+        .records()
+        .map(|r| r.label.as_ref().unwrap().tier)
+        .collect();
+    assert_eq!(tiers, [Tier::Reflex, Tier::Plan]);
+
+    // Binary: relabel alpha.
+    let out = run_bin(&p, &["relabel", &ids[0]], b"2\nalpha.fixed\nn\n");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v = export_values(&p);
+    assert_eq!(v[0]["label"]["tier"], "decide");
+    assert_eq!(v[0]["label"]["routine"], "alpha.fixed");
+    assert_eq!(v[0]["label"]["reversible"], false);
+    assert_eq!(v[0]["source"], "voice");
+    assert_eq!(v[1]["label"]["tier"], "plan");
+
+    // Binary: label --all, quit at once, changes nothing.
+    let before = fs::read(&p).unwrap();
+    assert!(run_bin(&p, &["label", "--all"], b"q\n").status.success());
+    assert_eq!(fs::read(&p).unwrap(), before);
+
+    let bad = run_bin(&p, &["relabel", "SECRET_ID"], b"");
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&bad.stderr).contains("SECRET_ID"));
+    cleanup(&p);
+}
