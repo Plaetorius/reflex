@@ -35,20 +35,21 @@ mod tree;
 mod voice;
 
 pub use cancel::CancelToken;
-pub use clock::{ActionRecord, CheckRecord, Recorder, SixClocks};
+pub use clock::{ActionRecord, CheckRecord, Clocks, ConfirmationRecord, Recorder};
 pub use decide::{
     DecideAnswer, DecideContext, DecideError, DecideKind, DecideQuestion, DecisionModel, Embedder,
 };
 pub use entity::{AppMap, Entity, Landmark, LinkTemplate, ResolvedBy, StateDef};
 pub use exec::{
-    ActError, AxError, AxEvent, AxEventKind, AxSource, CheckOutcome, Checker, ExecMode, InputSink,
-    KillSwitch,
+    ActError, AxError, AxEvent, AxEventKind, AxSource, CheckOutcome, Checker, ExecMode, Frame,
+    FrameSource, InputSink, KillSwitch, SpeedMode,
 };
-pub use ids::{AppId, RoutineId, Tier};
+pub use ids::{now_unix_ms, AppId, RoutineId, Tier};
 pub use keys::{KeyChord, KeyError, Modifiers};
 pub use llm::{
-    LlmError, LlmProvider, LlmRequest, LlmUsage, PlanBackend, PlanError, PlanRequest, PlanStep,
-    Planner,
+    Annotation, AnnotationKind, Capabilities, Feedback, LlmError, LlmProvider, LlmSession,
+    LlmUsage, Observer, PlanBackend, PlanError, PlanEvent, PlanRequest, PlanStep, PlanTiming,
+    Planner, SessionConfig, SessionInput, SessionOutput,
 };
 pub use predicate::{CmpOp, ParseError, Predicate, TextOp};
 pub use risk::{Confirmer, GateDecision, GateInput, SafetyGate, Verdict};
@@ -61,4 +62,4 @@ pub use store::{Store, StoreError};
 pub use template::{placeholders, render, render_url, tokens, TemplateError, Token};
 pub use trace::{Trace, TraceStep};
 pub use tree::{AxNode, AxTree, Selector};
-pub use voice::{Transcriber, TranscriptEvent, VoiceError};
+pub use voice::{AudioClip, Transcriber, TranscriptEvent, TranscriptUpdate, VoiceError};

@@ -1,1 +1,28 @@
-//! Placeholder for `reflex-ax`. See docs/PLAN.md.
+//! The accessibility layer of Reflex and its model-free checker.
+//!
+//! - [`eval`] and [`explain`]: a pure evaluator for
+//!   [`reflex_types::Predicate`] on an [`reflex_types::AxTree`].
+//! - [`EventChecker`]: a [`reflex_types::Checker`] that evaluates a
+//!   postcondition when the app reports a change, with no polling of the
+//!   tree and no model.
+//! - [`scan_url_schemes`]: reads the URL schemes every app bundle under a
+//!   directory registers.
+//! - `MacAx` (macOS only): an [`reflex_types::AxSource`] over the macOS
+//!   Accessibility API (`AXUIElement`, `AXObserver`).
+//!
+//! Everything except `MacAx` compiles on any platform. Platform code sits
+//! behind the `AxSource` trait so Windows and Linux can follow.
+
+mod checker;
+mod eval;
+mod scan;
+
+#[cfg(target_os = "macos")]
+mod mac;
+
+pub use checker::{EventChecker, DEFAULT_SLICE};
+pub use eval::{eval, explain};
+pub use scan::{scan_url_schemes, AppSchemes, ScanReport, SkippedBundle};
+
+#[cfg(target_os = "macos")]
+pub use mac::{MacAx, MacAxConfig};

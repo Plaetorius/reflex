@@ -28,6 +28,11 @@ pub enum TemplateError {
     /// The template names a slot that has no value.
     #[error("no value for slot {0:?}")]
     MissingSlot(String),
+    /// A text operand of a check is empty, in the template or after slot
+    /// values were filled in. An empty operand would decide the check by
+    /// itself, whatever is on screen.
+    #[error("empty text in a check: {0}")]
+    EmptyOperand(String),
     /// A slot that supplies a whole URL holds something other than an
     /// `http://` or `https://` address.
     #[error("slot {0:?} does not hold an http or https URL")]
@@ -160,7 +165,9 @@ fn percent_encode(value: &str, out: &mut String) {
 ///
 /// Every slot value is percent-encoded as one URI component, so a value can
 /// fill a path segment or a query value and cannot add a parameter, change
-/// the host or change the scheme. The scheme always comes from the template.
+/// the host or change the scheme. The scheme and the authority always come
+/// from the template: a slot before the end of the authority is refused, and
+/// so is a value that is empty, `.` or `..`.
 ///
 /// One exception: a template that is exactly one placeholder, as in
 /// `open: "{url}"`, takes the value whole. That value must start with
@@ -197,10 +204,40 @@ pub fn render_url(template: &str, slots: &SlotValues) -> Result<String, Template
     for token in &parts {
         match token {
             Token::Lit(l) => out.push_str(l),
-            Token::Slot { name, field } => percent_encode(&lookup(name, field)?, &mut out),
+            Token::Slot { name, field } => {
+                if !past_authority(&out) {
+                    return Err(TemplateError::UnsafeUrl(name.clone()));
+                }
+                let value = lookup(name, field)?;
+                // An empty value or a dot segment would change which path the
+                // URL names, since a URL parser resolves "." and "..".
+                if matches!(value.trim(), "" | "." | "..") {
+                    return Err(TemplateError::UnsafeUrl(name.clone()));
+                }
+                percent_encode(&value, &mut out);
+            }
         }
     }
     Ok(out)
+}
+
+/// True when the text so far fixes the scheme and, for a `scheme://` URL,
+/// the whole authority, so a slot placed after it cannot change either.
+fn past_authority(so_far: &str) -> bool {
+    let Some((scheme, rest)) = so_far.split_once(':') else {
+        return false;
+    };
+    let scheme_ok = scheme
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    match rest.strip_prefix("//") {
+        Some(after) => scheme_ok && after.contains(['/', '?', '#']),
+        None => scheme_ok,
+    }
 }
 
 #[cfg(test)]
@@ -291,11 +328,42 @@ mod tests {
             render_url("https://example.com/search?q={q}", &s).unwrap(),
             "https://example.com/search?q=a%20b%26admin%3D1%23x%2F..%2Fy"
         );
-        s.insert("host".into(), SlotValue::Text("evil.example/".into()));
+    }
+
+    #[test]
+    fn a_slot_cannot_set_the_scheme_or_the_authority() {
+        let mut s = slots();
+        s.insert("x".into(), SlotValue::Text("evil.example".into()));
+        for template in [
+            "https://{x}",
+            "https://{x}/path",
+            "https://a.{x}/",
+            "{x}://host/",
+            "{x}/a",
+        ] {
+            assert_eq!(
+                render_url(template, &s),
+                Err(TemplateError::UnsafeUrl("x".into())),
+                "{template}"
+            );
+        }
+        assert_eq!(render_url("mailto:{x}", &s).unwrap(), "mailto:evil.example");
         assert_eq!(
-            render_url("https://{host}", &s).unwrap(),
-            "https://evil.example%2F"
+            render_url("https://host/{x}", &s).unwrap(),
+            "https://host/evil.example"
         );
+    }
+
+    #[test]
+    fn empty_and_dot_values_are_refused_in_a_url() {
+        let mut s = slots();
+        for bad in ["", " ", ".", ".."] {
+            s.insert("x".into(), SlotValue::Text(bad.into()));
+            assert_eq!(
+                render_url("https://host/a/{x}/b", &s),
+                Err(TemplateError::UnsafeUrl("x".into()))
+            );
+        }
     }
 
     #[test]

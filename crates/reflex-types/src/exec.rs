@@ -17,6 +17,47 @@ pub enum ExecMode {
     Drive,
 }
 
+/// How fast the executor moves. A speed mode changes pointer speed and the
+/// pause between steps. It never changes a check, a timeout or the gate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeedMode {
+    /// Slow enough to follow by eye.
+    Deliberate,
+    /// The default.
+    #[default]
+    Balanced,
+    /// No pause beyond what the checks need.
+    Fast,
+}
+
+/// One screen frame for the realtime tier 3 backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Frame {
+    /// When the frame was captured, in Unix milliseconds.
+    pub captured_unix_ms: u64,
+    /// Width in pixels after downscaling.
+    pub width: u32,
+    /// Height in pixels after downscaling.
+    pub height: u32,
+    /// Encoded image bytes.
+    pub data: Vec<u8>,
+    /// Encoding of `data`: `jpeg` or `png`.
+    pub format: String,
+}
+
+/// Captures the screen. The platform end of the realtime backend.
+///
+/// A frame leaves the machine only inside a tier 3 session the user enabled.
+pub trait FrameSource: Send + Sync {
+    /// True when this process may capture the screen.
+    fn permitted(&self) -> bool;
+
+    /// Captures the app's window, or the whole screen when `app` is `None`,
+    /// downscaled so the longer side is at most `max_side` pixels.
+    fn capture(&self, app: Option<&AppId>, max_side: u32) -> Result<Frame, AxError>;
+}
+
 /// The accessibility layer failed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum AxError {
@@ -61,8 +102,10 @@ pub struct AxEvent {
     pub app: AppId,
     /// What changed.
     pub kind: AxEventKind,
-    /// When the notification arrived in this process.
+    /// When the notification arrived in this process, for measuring.
     pub at: Instant,
+    /// The same moment on the wall clock, in Unix milliseconds.
+    pub at_unix_ms: u64,
 }
 
 /// Reads accessibility trees and delivers change notifications.

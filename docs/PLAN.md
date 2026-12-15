@@ -36,6 +36,29 @@ Return exactly these sections: summary of what was built; files changed; how to 
 - **Predicates.** `Predicate` is parsed from text in `reflex-types`. Slot values are substituted after parsing (`Predicate::render`), so on-screen text cannot change a check. The evaluator lives in `reflex-ax`.
 - **The fixture has two faces.** `fixture-app` ships a headless model (`FixtureWorld`) that implements `AxSource` and `InputSink` in memory, and a native AppKit window driven by the same model. Headless tests run everywhere, CI included. Live tests drive the native window and need accessibility permission.
 - **Executor owns policy.** `InputSink` only delivers input. Modes, the ladder, the gate, confirmations and the kill switch are in `reflex-act`.
+- **Time is in the state.** Every tree, frame, accessibility event and transcript chunk carries a Unix-millisecond timestamp (`now_unix_ms`), and the state given to any tier includes the current time.
+- **Seven clocks.** `Clocks` holds connection, observation, transport, inference, dispatch, app response and feedback. For a tier 3 action, client time is observation plus dispatch, network time is transport, model time is inference.
+- **One provider trait for tier 3.** `LlmProvider::connect` opens one warm `LlmSession`. The text backend and the realtime backend both run on a session. A planner never posts input: each step goes back to the caller through `Planner::plan`'s callback, and the caller gates, runs and checks it and returns `Feedback`.
+- **Positioning.** Reflex is the fast, free, private layer for requests the user repeats, with a realtime model behind it for the ones they do not. Docs do not call it a cheaper Skydive, and they state plainly that a monolithic realtime model is faster on first-time visual tasks.
+
+## Amendment 1 (2026-12-15)
+
+The human amended the specification after OpenAI described how Skydive is built. Where the amendment and the original disagree, the amendment wins. What changed in this plan:
+
+| Change | Effect | Packages |
+|---|---|---|
+| 1. Tier 3 becomes realtime | Two backends chosen per app: a persistent realtime multimodal session (audio of the held utterance and change-gated, downscaled, timestamped frames in, actions out while it reasons) and the text plan over the accessibility tree. The screenshot backend is gone. Both produce a trace the learner can compile, with the accessibility state before and after each action and each check outcome | WP8, WP10, WP13 |
+| 2. Budget the network and the client | One warm connection per session. A seventh clock, connection. Targets: frame captured to sent under 30 ms, action received to input posted under 15 ms, connection ready under 1 s paid once, network round trip measured with no target | WP8, WP13 |
+| 3. Overlay that replies and points | Replies are overlay text by default. Annotations (circle, arrow, label) anchored to accessibility elements. Show-me mode never acts. Optional local spoken replies, off by default, microphone closed while speaking. Adjustable overlay colors | WP12 |
+| 4. Confirmations are latency | Track confirmations per task and false-confirmation rate. Target under 5% false confirmations with zero missed irreversible actions. Reduce false flags with deterministic context only: element role, app map risk labels (raise only), back-out buttons | WP4, WP13 |
+| 5. Recover before escalating | On a failed or timed-out check: re-read fresh state, retry once if the step is reversible and the precondition still holds, then stop, escalate and demote. Never retry an irreversible step. Log every retry | WP3 |
+| Reaction benchmark | Moving-target click test: clicks per minute and median see-to-click time per tier and backend | WP13, WP14 |
+| Action speed modes | Deliberate, Balanced (default), Fast. They change pointer speed and the pause between steps, never the checks | WP3 |
+| Open-mic | Out of scope. Push-to-talk stays | WP11 |
+
+New hypotheses H9 (realtime tier 3 reaches first action in under 1 s on novel tasks), H10 (one retry recovers at least half of failed checks) and H11 (false confirmations under 5% with zero missed irreversible actions) are tracked with the others.
+
+Ask the human before any run that streams real screen frames to a provider outside the fixture app, and for which realtime provider and keys to use. On 2026-12-15 the human chose: survey the available realtime and text models first, decide after.
 
 ## The fixture contract
 
@@ -101,6 +124,7 @@ Goal: the deterministic safety gate, `WordGate`, implementing `SafetyGate`.
 - Back-out buttons (Cancel, No, Close and translations) never ask, when the whole normalized label is a back-out word. "Cancel subscription" still confirms.
 - Extra words from configuration can only add confirmations. There is no allow list.
 - Whole-word matching, so "postpone" does not match "post".
+- Amendment 1, change 4: fewer false confirmations, with deterministic context only. The role of the element counts (`GateInput::target_role`): a text field named "Reply to" is not a send, and focusing or typing into a non-secure text input whose label holds a risk word does not confirm by that word alone. A model never lowers risk, and a missed risky action always outranks a saved confirmation.
 - Acceptance: table-driven tests for each rule, homoglyph and zero-width evasion cases, every language, false-positive cases, and a property test that adding words or raising the score never turns Confirm into Allow.
 - Freefall's `src/freefall/decide/local.py` is reference reading. If code is ported, keep its MIT notice beside the code and report it so `THIRD_PARTY.md` can list it.
 
@@ -149,13 +173,21 @@ Goal: the executor.
 
 - `Executor` runs a routine or a stream of plan steps: orders routes by rung, renders slots, asks the gate, asks the `Confirmer` on Confirm, delivers through an `InputSink`, waits on the `Checker`, records to a `Recorder`.
 - Modes: dry-run (default, the sink is never called), background, drive. Drive pauses while the user is active. A stop request aborts. Live modes refuse to start when `KillSwitch::can_monitor` is false.
-- A route whose first action is `Unsupported` falls through to the next rung. A failed check stops the routine and returns an outcome that tells the caller to escalate and demote.
+- A route whose first action is `Unsupported` falls through to the next rung.
+- Recovery (amendment 1, change 5). On a failed or timed-out check: re-read fresh state. If the postcondition now holds, the step passed late. Otherwise retry the step once, only when it is reversible (the gate allowed it without confirmation and it declares no risk) and the precondition still holds (the fresh state equals the state captured just before the step, so the action had no effect). If it fails again, stop the routine and return an outcome that tells the caller to escalate one tier and demote. An irreversible step is never retried. Every retry is recorded.
+- Speed modes: `SpeedMode` sets pointer speed and the pause between steps. It never changes a check, a timeout or the gate.
+- Every record carries the seven clocks, the gate decision, the confirmation when one was shown, and the retry count. Typed text is recorded redacted when the target is secure or unknown.
 - `MacInput` implementing `InputSink` with CGEvent and AX actions, and `MacKillSwitch` with an event tap for Esc twice.
 - Acceptance: tests against `FixtureWorld` for each mode, fallthrough, gate and confirmation, stop, user-activity pause, failed check, and the timing fields of the outcome. Ignored live tests against the native fixture.
 
 ### WP13 `reflex-bench`
 
-Goal: six clocks per action, JSONL logs, replay and the benchmark suite. `JsonlRecorder` implements `Recorder`. A `summarize` command prints medians and p95 per path. A task-suite runner drives the executor against the fixture.
+Goal: seven clocks per action, JSONL logs, replay and the benchmark suite. `JsonlRecorder` implements `Recorder`. A `summarize` command prints medians and p95 per path. A task-suite runner drives the executor against the fixture.
+
+- For every tier 3 action, client, network and model time are reported separately, and connection time once per session.
+- Confirmation metrics per task and per app: confirmations shown, and false-confirmation rate against labels in the task suite (which steps are truly irreversible). Missed irreversible actions are counted and must be zero.
+- Reaction benchmark: a moving-target click test, reporting clicks per minute and median see-to-click time, per tier and per backend.
+- Failure injection for H10: make 50 checks fail on the fixture and report how many one retry recovers.
 
 ### WP9 `maps/`
 
@@ -170,11 +202,18 @@ Goal: tier 1 streaming matcher over live partial transcripts, tier 2 routing thr
 
 ### WP8 `reflex-plan`
 
-Goal: tier 3. `Planner` built on `LlmProvider`, constrained typed-plan output parsed incrementally so steps stream, text and vision backends chosen per app, provider implementations behind the trait with keys from the Keychain or the environment, and a scripted fake provider for tests.
+Goal: tier 3, in two backends chosen per app and recorded in the store, both built on the one `LlmProvider` trait.
+
+- Text plan first: an LLM over the accessibility tree returns a typed plan as constrained output, parsed incrementally so each step reaches the caller as soon as it is complete.
+- Then the realtime session: one persistent session that takes the audio of the held utterance and screen frames and returns actions while it reasons. Frames are change-gated, downscaled and timestamped, and an unchanged frame is never sent.
+- One warm connection opened at session start, with its time reported as the connection clock. Network round trip measured per run.
+- The planner never posts input. Every step goes to the caller, which gates, runs and checks it.
+- Provider implementations behind the trait, keys from the Keychain or the environment, and a scripted fake provider for tests. A survey of the realtime and text models available today, with their terms, comes before any provider is chosen.
+- M4 is done only when both backends run through the gate and the checker and produce learnable traces.
 
 ### WP10 `reflex-learn`
 
-Goal: trace recorder, one offline LLM call that lifts a verified trace into a routine, shadow mode, promotion after a passing replay with a different slot value and two clean runs, demotion on a failed check, entity cache writes.
+Goal: trace recorder (for both tier 3 backends: each action, the accessibility state before and after it, and each check outcome), one offline LLM call that lifts a verified trace into a routine, shadow mode, promotion after a passing replay with a different slot value and two clean runs, demotion on a failed check, entity cache writes.
 
 ### WP11 `reflex-voice`
 
@@ -192,6 +231,12 @@ Goal: push-to-talk and local speech-to-text behind `Transcriber`. English only, 
 
 Goal: the `reflex` binary and menu-bar app: overlay showing the next action, confirmations with countdown, settings, history.
 
+- Replies appear as text on the overlay by default.
+- The overlay can point and annotate: circle, arrow, label, each anchored to an accessibility element so it follows the window.
+- Show-me mode: the agent explains and points and never acts.
+- Optional spoken replies, off by default, generated locally with no network call. The microphone is closed while the agent speaks.
+- Overlay text and background colors are adjustable.
+
 ## Milestones and what blocks them
 
 | Milestone | Content | Needs the human |
@@ -200,9 +245,9 @@ Goal: the `reflex` binary and menu-bar app: overlay showing the next action, con
 | M1 Hands | WP1 to 4, 13, 14 | Accessibility permission for live runs |
 | M2 Reflex | WP6, WP7 tier 1, WP9 | No |
 | M3 Decide | WP5, rest of WP7 | Approval to download model weights |
-| M4 Plan | WP8 | API keys for real calls |
+| M4 Plan | WP8, text backend then realtime backend | Provider choice and API keys for real calls, and a go-ahead before real screen frames are streamed |
 | M5 Learn | WP10 | API keys for real calls |
-| M6 Product | WP11, WP12 | Microphone permission, signing identity |
-| M7 Compare | Section 14 of the specification | Real apps, keys, and a go-ahead to send real input |
+| M6 Product | WP11, WP12, with overlay replies, pointing, show-me mode and optional local speech | Microphone permission, signing identity |
+| M7 Compare | Section 14 of the specification, plus the reaction benchmark and the two confirmation metrics | Real apps, keys, and a go-ahead to send real input |
 
 The human asked for everything that does not need the week of data to be built now. M0's verdict is still owed before the product is trusted.

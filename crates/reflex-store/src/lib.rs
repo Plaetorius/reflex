@@ -1,1 +1,35 @@
-//! Placeholder for `reflex-store`. See docs/PLAN.md.
+//! Local store for Reflex.
+//!
+//! [`SqliteStore`] implements [`reflex_types::Store`] on one SQLite file
+//! (decision D5). It holds:
+//!
+//! - **Routines**, stored whole as JSON with indexed `id`, `status` and `app`
+//!   columns, plus the last [`KEPT_DURATIONS`] durations of passing runs so
+//!   `stats.p50_ms` is a real median.
+//! - **The entity cache**: names the user says mapped to app identifiers.
+//!   Lookup is a plain, case-insensitive, exact string match on the trimmed
+//!   name. No model and no fuzzy matching. Two entries with the same name and
+//!   app but different identifiers are both kept (stored ambiguity) and come
+//!   back most recently used first.
+//! - **App maps**, stored whole as JSON. Their routines stay inside the map.
+//!   [`SqliteStore::all_routines`] gives the combined view.
+//! - The per-app tier 3 backend and the URL schemes installed apps register.
+//!
+//! Nothing here can hold a screen coordinate: the shared types have no field
+//! for one and the schema adds none. Nothing leaves the machine.
+//!
+//! The [`yaml`](parse_yaml) functions parse and validate hand-written app maps
+//! and routines without a database; [`SqliteStore::load_dir`] loads a whole
+//! directory of them. YAML is untrusted: see [`Trust`] and [`apply_trust`].
+#![forbid(unsafe_code)]
+
+mod schema;
+mod sqlite;
+mod yaml;
+
+pub use schema::SCHEMA_VERSION;
+pub use sqlite::{default_path, SqliteStore, KEPT_DURATIONS};
+pub use yaml::{
+    apply_trust, check_doc, parse_yaml, parse_yaml_file, parse_yaml_file_with_trust, FileIssue,
+    LoadReport, ParsedFile, Trust, YamlDoc,
+};

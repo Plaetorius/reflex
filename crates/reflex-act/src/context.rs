@@ -1,0 +1,59 @@
+//! What the caller tells the executor about the request.
+
+use reflex_types::{AppId, Clocks, RoutineId, Tier};
+
+/// The request a routine or a plan step belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunContext {
+    /// Identifier shared by every action of the request.
+    pub request_id: String,
+    /// The request text. Stays on the machine.
+    pub request: String,
+    /// The understanding tier that produced the routine or step.
+    pub tier: Tier,
+    /// The routine, when the actions come from one. `run_routine` uses the
+    /// routine's own id when this is `None`.
+    pub routine: Option<RoutineId>,
+    /// The target app. When `None`, `run_routine` uses the routine's
+    /// `valid_for.app`, and otherwise the frontmost app.
+    pub app: Option<AppId>,
+    /// Clocks the caller measured before handing the work over:
+    /// `connection_us`, `observation_us`, `transport_us` and
+    /// `inference_us`. They are copied into the first record of a
+    /// `run_routine` call, and into the record of every `run_step` call.
+    /// The executor fills `dispatch_us`, `app_response_us` and
+    /// `feedback_us` itself and ignores those fields here.
+    pub upstream: Clocks,
+}
+
+impl RunContext {
+    /// A context with no routine, no app and no upstream clocks.
+    pub fn new(request_id: impl Into<String>, request: impl Into<String>, tier: Tier) -> Self {
+        RunContext {
+            request_id: request_id.into(),
+            request: request.into(),
+            tier,
+            routine: None,
+            app: None,
+            upstream: Clocks::default(),
+        }
+    }
+
+    /// Sets the target app.
+    pub fn with_app(mut self, app: impl Into<AppId>) -> Self {
+        self.app = Some(app.into());
+        self
+    }
+
+    /// Sets the routine id.
+    pub fn with_routine(mut self, routine: impl Into<RoutineId>) -> Self {
+        self.routine = Some(routine.into());
+        self
+    }
+
+    /// Sets the clocks measured upstream.
+    pub fn with_upstream(mut self, clocks: Clocks) -> Self {
+        self.upstream = clocks;
+        self
+    }
+}

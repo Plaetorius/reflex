@@ -537,8 +537,8 @@ impl Routine {
     /// Fatal issues: no trigger, no route, a malformed template, predicate or
     /// key chord, a placeholder with no slot declaration, thresholds out of
     /// order, a routine marked reversible that has a step with a declared
-    /// risk (it would fire mid-sentence), and a learned routine that is
-    /// active without having earned promotion. Non-fatal issues: no negative
+    /// risk (it would fire mid-sentence), and a learned or community routine
+    /// that is active without having earned promotion. Non-fatal issues: no negative
     /// example, no opposite.
     ///
     /// A routine from outside the process is untrusted. Validation does not
@@ -617,11 +617,14 @@ impl Routine {
                 ));
             }
         }
+        // Only a routine shipped in an app map may be active without having
+        // earned it. Whoever imports a file sets `source` from where the file
+        // came from, never from what the file says.
         if self.status == Status::Active
-            && self.source == Source::Learned
+            && self.source != Source::AppMap
             && !self.promotion.earned()
         {
-            fatal("learned routine is active without having earned promotion".into());
+            fatal("routine is active without having earned promotion".into());
         }
 
         for (list, name) in [
@@ -805,6 +808,11 @@ status: shadow    # shadow | active | demoted
         };
         assert!(r.validate().iter().all(|i| !i.fatal));
         r.promotion = Promotion::default();
+        r.source = Source::Community;
+        assert!(r
+            .validate()
+            .iter()
+            .any(|i| i.fatal && i.message.contains("earned")));
         r.source = Source::AppMap;
         assert!(r.validate().iter().all(|i| !i.fatal));
     }

@@ -1,6 +1,6 @@
 [package]
 name = "reflex-act"
-description = "Placeholder, owned by a work package. See docs/PLAN.md."
+description = "The Reflex executor: actuation ladder, safety gate and confirmations, modes, checks, recovery and records."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,17 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+reflex-types.workspace = true
+reflex-ax.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+
+[dev-dependencies]
+reflex-gate.workspace = true
+fixture-app.workspace = true
 
 [lints]
 workspace = true

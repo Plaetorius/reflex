@@ -1,1 +1,39 @@
-//! Placeholder for `reflex-gate`. See docs/PLAN.md.
+//! The deterministic safety gate of Reflex.
+//!
+//! [`WordGate`] implements [`reflex_types::SafetyGate`]. It decides whether an
+//! action runs at once or after a confirmation with a short countdown, from a
+//! multilingual list of words for irreversible actions, the routine's
+//! declared risk, the secure-field flag and an advisory score. No model is
+//! involved, so text injected on screen cannot steer a model into opening the
+//! gate. All text is untrusted and goes through [`normalize`] first.
+//!
+//! What is scanned for risk words:
+//!
+//! - `target_label`, for every action;
+//! - selector `title`, `title_contains` and `identifier` of `AxPress`,
+//!   `AxFocus`, `AxSet` and `Click`;
+//! - the URL of `Open`, after `%XX` escapes are decoded;
+//! - the name of a `Call`, its argument keys, and its argument values except
+//!   under free-text keys ([`FREE_TEXT_KEYS`]: `text`, `body`, `message` and
+//!   similar), whose values are message content like typed text;
+//! - the item of `Choose`.
+//!
+//! Not scanned: text written by `Type` and the value of `AxSet` (a message may
+//! say "send" freely), key chords of `Press` (the `delete` key is not a
+//! delete action; the button a `return` lands on arrives as `target_label`),
+//! and the app name of `Launch` and `Quit`. Quitting an app is not on the
+//! specification's list and is not treated as risky: macOS apps ask before
+//! dropping unsaved work. A declared risk still confirms any of these.
+//!
+//! Identifiers, call names, argument keys and values, and URLs are also read
+//! split at case changes, so `slack.chat.postMessage` contains `post`. Labels
+//! are not, so `PayPal` does not read as `pay`.
+#![forbid(unsafe_code)]
+
+mod gate;
+mod normalize;
+mod words;
+
+pub use gate::{WordGate, DEFAULT_ADVISORY_THRESHOLD, DEFAULT_COUNTDOWN_MS};
+pub use normalize::{normalize, normalize_joined};
+pub use words::{Concept, Lang, BACK_OUT_WORDS, FREE_TEXT_KEYS, RISK_WORDS};

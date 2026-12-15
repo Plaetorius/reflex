@@ -1,0 +1,102 @@
+//! Schema and migrations.
+//!
+//! `schema_version` holds one row with the number of migrations applied.
+//! Opening a database applies the missing ones, in order, inside one
+//! immediate transaction, so two processes opening the same file at once
+//! cannot both migrate. To change the schema, append a migration to
+//! [`MIGRATIONS`]; never edit one that has shipped.
+
+use crate::sqlite::engine;
+use reflex_types::StoreError;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+
+/// Migration 1: the initial schema.
+const V1: &str = "
+CREATE TABLE routines (
+    id     TEXT PRIMARY KEY NOT NULL,
+    status TEXT NOT NULL,
+    app    TEXT,
+    body   TEXT NOT NULL
+);
+CREATE INDEX routines_status ON routines (status);
+CREATE INDEX routines_app ON routines (app);
+
+CREATE TABLE run_durations (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    routine_id TEXT NOT NULL,
+    elapsed_ms INTEGER NOT NULL
+);
+CREATE INDEX run_durations_routine ON run_durations (routine_id, seq);
+
+CREATE TABLE entities (
+    seq       INTEGER PRIMARY KEY AUTOINCREMENT,
+    name_key  TEXT NOT NULL,
+    app       TEXT NOT NULL,
+    kind      TEXT NOT NULL,
+    ids_key   TEXT NOT NULL,
+    last_used TEXT,
+    body      TEXT NOT NULL,
+    UNIQUE (name_key, app, kind, ids_key)
+);
+CREATE INDEX entities_last_used ON entities (last_used);
+
+CREATE TABLE app_maps (
+    app       TEXT PRIMARY KEY NOT NULL,
+    bundle_id TEXT NOT NULL,
+    body      TEXT NOT NULL
+);
+CREATE INDEX app_maps_bundle ON app_maps (bundle_id);
+
+CREATE TABLE plan_backends (
+    app     TEXT PRIMARY KEY NOT NULL,
+    backend TEXT NOT NULL
+);
+
+CREATE TABLE url_schemes (
+    scheme    TEXT NOT NULL,
+    bundle_id TEXT NOT NULL,
+    PRIMARY KEY (scheme, bundle_id)
+);
+CREATE INDEX url_schemes_bundle ON url_schemes (bundle_id);
+";
+
+/// Every migration, in order. Migration `i` takes the schema from version
+/// `i` to `i + 1`.
+const MIGRATIONS: &[&str] = &[V1];
+
+/// The schema version this build creates and understands.
+pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+
+/// Brings the database up to [`SCHEMA_VERSION`]. Returns the version found
+/// before migrating.
+pub(crate) fn migrate(conn: &mut Connection) -> Result<i64, StoreError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(engine)?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")
+        .map_err(engine)?;
+    let found: Option<i64> = tx
+        .query_row("SELECT version FROM schema_version", [], |r| r.get(0))
+        .optional()
+        .map_err(engine)?;
+    let found = match found {
+        Some(v) => v,
+        None => {
+            tx.execute("INSERT INTO schema_version (version) VALUES (0)", [])
+                .map_err(engine)?;
+            0
+        }
+    };
+    if found > SCHEMA_VERSION {
+        return Err(StoreError::Engine(format!(
+            "database schema version {found} is newer than this build ({SCHEMA_VERSION})"
+        )));
+    }
+    for (done, sql) in MIGRATIONS.iter().enumerate().skip(found.max(0) as usize) {
+        tx.execute_batch(sql).map_err(engine)?;
+        tx.execute("UPDATE schema_version SET version = ?1", [done as i64 + 1])
+            .map_err(engine)?;
+    }
+    tx.commit().map_err(engine)?;
+    Ok(found)
+}

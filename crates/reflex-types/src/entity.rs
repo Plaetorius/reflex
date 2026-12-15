@@ -87,9 +87,9 @@ pub struct AppMap {
     /// URL schemes the app registers, without `://`.
     #[serde(default)]
     pub url_schemes: Vec<String>,
-    /// Which tier 3 backend the app needs.
-    #[serde(default)]
-    pub plan_backend: PlanBackend,
+    /// Which tier 3 backend the app needs. `None` when the map does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_backend: Option<PlanBackend>,
     /// Kinds of entity the app has.
     #[serde(default)]
     pub entities: Vec<SlotType>,

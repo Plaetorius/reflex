@@ -1,6 +1,6 @@
 [package]
 name = "reflex-gate"
-description = "Placeholder, owned by a work package. See docs/PLAN.md."
+description = "Deterministic safety gate: a normalized multilingual word list of irreversible actions."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+reflex-types.workspace = true
+unicode-normalization = "0.1"
 
 [lints]
 workspace = true

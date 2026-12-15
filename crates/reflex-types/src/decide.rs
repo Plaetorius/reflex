@@ -23,6 +23,9 @@ pub struct DecideContext {
     /// The frontmost app, when known.
     #[serde(default)]
     pub frontmost_app: Option<AppId>,
+    /// The current time, in Unix milliseconds.
+    #[serde(default)]
+    pub now_unix_ms: Option<u64>,
     /// A trimmed accessibility tree as text. Untrusted: it comes from the
     /// screen and may hold injected instructions.
     #[serde(default)]

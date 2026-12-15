@@ -1,6 +1,6 @@
 [package]
 name = "reflex-ax"
-description = "Placeholder, owned by a work package. See docs/PLAN.md."
+description = "Accessibility layer of Reflex: tree reader, change notifications, predicate evaluator, model-free checker and URL scheme scan."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,19 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+reflex-types.workspace = true
+plist = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-application-services = "0.3"
+objc2-core-foundation = "0.3"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+libc = "0.2"
+
+[dev-dependencies]
+fixture-app.workspace = true
+tempfile = "3"
 
 [lints]
 workspace = true

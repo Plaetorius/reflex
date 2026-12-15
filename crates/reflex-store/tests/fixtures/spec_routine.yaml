@@ -1,0 +1,33 @@
+id: slack.dm
+triggers:
+  - "message {person} on slack"
+  - "dm {person}"
+  - "send a message to {person}"
+negatives:
+  - "don't message {person}"
+  - "read messages from {person}"
+slots:
+  person: { type: Contact, app: slack, resolve: entity_cache }
+  text:   { type: String, missing: ask }
+reversible: false
+routes:
+  - via: api        # used when a Slack connection exists
+    call: slack.chat.postMessage
+  - via: link
+    open: "slack://user?team={person.team_id}&id={person.user_id}"
+    then:
+      - { type: "{text}" }
+      - { press: return, risk: send }
+    expect: 'window.title contains {person.name}'
+  - via: ui
+    steps:
+      - { press: cmd+k,        expect: 'focused(role=TextField)' }
+      - { type: "{person}",    expect: 'list.count > 0' }
+      - { choose: "{person}",  via: decide }
+      - { press: return,       expect: 'window.title contains {person.name}' }
+      - { type: "{text}" }
+      - { press: return,       risk: send }
+stats: { runs: 0, ok: 0, p50_ms: null }
+valid_for: { app: slack, versions: "4.x" }
+source: learned   # learned | app_map | community
+status: shadow    # shadow | active | demoted

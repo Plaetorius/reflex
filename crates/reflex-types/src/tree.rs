@@ -144,6 +144,9 @@ impl AxNode {
 pub struct AxTree {
     /// The app the tree belongs to.
     pub app: AppId,
+    /// When the tree was read, in Unix milliseconds. Zero when unknown.
+    #[serde(default)]
+    pub captured_unix_ms: u64,
     /// True when the app was frontmost at capture time.
     #[serde(default)]
     pub frontmost: bool,
@@ -317,6 +320,7 @@ mod tests {
         root.children = vec![field, secret, send, cancel];
         AxTree {
             app: "fixture".into(),
+            captured_unix_ms: 0,
             frontmost: true,
             window_title: Some("Main".into()),
             root,

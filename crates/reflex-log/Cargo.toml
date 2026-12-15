@@ -1,6 +1,6 @@
 [package]
 name = "reflex-log"
-description = "Placeholder, owned by a work package. See docs/PLAN.md."
+description = "Local request logger and labeling CLI that measures hypotheses H1 and H2 for Reflex."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+reflex-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "reflex-plan"
-description = "Placeholder, owned by a work package. See docs/PLAN.md."
+description = "Tier 3: a cloud model behind one session trait, as a text plan backend and a realtime backend. No provider is wired yet."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+reflex-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

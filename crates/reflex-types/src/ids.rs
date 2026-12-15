@@ -47,6 +47,17 @@ string_id!(
     AppId
 );
 
+/// The current wall-clock time in Unix milliseconds.
+///
+/// Every frame, tree, accessibility event and transcript chunk passed to a
+/// tier carries a timestamp from this clock.
+pub fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
 /// The understanding tier that resolved a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

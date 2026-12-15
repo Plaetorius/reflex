@@ -1,13 +1,33 @@
 [package]
 name = "reflex-decide"
-description = "Placeholder, owned by a work package. See docs/PLAN.md."
+description = "Tier 2 of Reflex: the local decision model runtime, the embedding shortlist and the model benchmark."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# Real local backend: candle (pure Rust) running a quantized GGUF model from a
+# local path, on Metal when available. Off by default so the default build and
+# CI need no native toolchain and no weights. Nothing in it downloads.
+candle = ["dep:candle-core", "dep:candle-transformers", "dep:tokenizers"]
+
 [dependencies]
+reflex-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+candle-core = { version = "0.11.1", features = ["metal"], optional = true }
+candle-transformers = { version = "0.11.1", features = ["metal"], optional = true }
+# No default features: that drops the `http` feature, so the tokenizer can
+# only be read from a local file and never fetched from the Hub.
+tokenizers = { version = "0.22", default-features = false, features = ["onig"], optional = true }
+
+[[bin]]
+name = "reflex-decide-bench"
+path = "src/bin/reflex-decide-bench.rs"
 
 [lints]
 workspace = true

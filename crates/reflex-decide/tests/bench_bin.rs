@@ -1,0 +1,61 @@
+//! Verifies the command-line behavior of the reflex-decide benchmark binary.
+
+use serde_json::Value;
+use std::fs;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const BENCH: &str = env!("CARGO_BIN_EXE_reflex-decide-bench");
+
+fn fresh_temp_dir() -> std::path::PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "reflex-decide-bench-test-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir(&path).unwrap();
+    path
+}
+
+#[test]
+fn default_benchmark_runs_and_writes_json_report() {
+    let dir = fresh_temp_dir();
+    let json_path = dir.join("report.json");
+    let output = Command::new(BENCH)
+        .arg("--json")
+        .arg(&json_path)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("FAKE model"));
+    assert!(stdout.contains("overall"));
+
+    let report: Value = serde_json::from_slice(&fs::read(&json_path).unwrap()).unwrap();
+    assert_eq!(report["model"], "fake-decider");
+    assert!(report["overall"]["n"].as_u64().unwrap() >= 60);
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unknown_argument_exits_with_usage_error_code() {
+    let output = Command::new(BENCH).arg("--nope").output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[cfg(not(feature = "candle"))]
+#[test]
+fn model_argument_without_candle_reports_feature_requirement() {
+    let output = Command::new(BENCH)
+        .args(["--model", "/nonexistent.gguf"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("candle"));
+}

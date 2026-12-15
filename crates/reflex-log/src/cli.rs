@@ -1,0 +1,312 @@
+//! Command-line front end, kept in the library so it can be tested in process.
+//!
+//! Usage errors never echo the arguments, because an argument can be the
+//! text of a private request.
+
+use crate::error::{Error, Result};
+use crate::label::label_session;
+use crate::record::Source;
+use crate::report::{render_text, Report};
+use crate::store::{Log, Store};
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+/// The help text.
+pub const USAGE: &str = "\
+reflex-log: record your requests locally and label them to test H1 and H2.
+
+USAGE:
+    reflex-log [--file <path>] <command> [options]
+
+COMMANDS:
+    add <text>...              record one typed request (words are joined by spaces)
+    capture [--source S]       record one request per stdin line until EOF;
+                               S is voice or typed (default typed); blank lines are skipped
+    label                      label unlabeled requests interactively (answers from stdin)
+    report [--json]            print the H1 and H2 report as a table, or as JSON
+    export                     print all records as JSONL
+    help                       print this help
+
+OPTIONS:
+    --file <path>              log file (default:
+                               ~/Library/Application Support/Reflex/requests.jsonl)
+    --                         end of options: everything after is text, for `add -5 degrees`
+
+Nothing leaves this machine.
+";
+
+#[derive(Debug)]
+enum Arg {
+    Flag(String),
+    Pos(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Add(String),
+    Capture(Source),
+    Label,
+    Report { json: bool },
+    Export,
+    Help,
+}
+
+#[derive(Debug)]
+struct Parsed {
+    file: Option<PathBuf>,
+    command: Command,
+}
+
+fn usage(msg: &str) -> Error {
+    Error::Usage(format!("{msg} (run `reflex-log help`)"))
+}
+
+fn parse(args: &[String]) -> Result<Parsed> {
+    let mut file = None;
+    let mut items = Vec::new();
+    let mut it = args.iter();
+    let mut options_done = false;
+    while let Some(a) = it.next() {
+        if options_done {
+            items.push(Arg::Pos(a.clone()));
+        } else if a == "--" {
+            options_done = true;
+        } else if a == "--file" {
+            let v = it.next().ok_or_else(|| usage("--file needs a path"))?;
+            file = Some(PathBuf::from(v));
+        } else if let Some(v) = a.strip_prefix("--file=") {
+            file = Some(PathBuf::from(v));
+        } else if a == "-h" || a == "--help" {
+            items.push(Arg::Pos("help".into()));
+        } else if a.len() > 1 && a.starts_with('-') {
+            items.push(Arg::Flag(a.clone()));
+        } else {
+            items.push(Arg::Pos(a.clone()));
+        }
+    }
+
+    let mut items = items.into_iter();
+    let name = match items.next() {
+        None => {
+            return Ok(Parsed {
+                file,
+                command: Command::Help,
+            })
+        }
+        Some(Arg::Pos(n)) => n,
+        Some(Arg::Flag(_)) => return Err(usage("unknown option before the command")),
+    };
+    let rest: Vec<Arg> = items.collect();
+
+    let no_positionals = |cmd: &str| -> Result<()> {
+        if rest.iter().any(|a| matches!(a, Arg::Pos(_))) {
+            Err(usage(&format!("`{cmd}` takes no arguments")))
+        } else {
+            Ok(())
+        }
+    };
+
+    let command = match name.as_str() {
+        "add" => {
+            let mut words = Vec::new();
+            for a in rest {
+                match a {
+                    Arg::Pos(w) => words.push(w),
+                    Arg::Flag(_) => {
+                        return Err(usage(
+                            "unknown option for `add`; put text that starts with '-' after --",
+                        ))
+                    }
+                }
+            }
+            let text = words.join(" ");
+            if text.trim().is_empty() {
+                return Err(usage("`add` needs the request text"));
+            }
+            Command::Add(text)
+        }
+        "capture" => {
+            let mut source = Source::Typed;
+            let mut flags = rest.iter();
+            while let Some(a) = flags.next() {
+                match a {
+                    Arg::Flag(f) if f == "--source" => match flags.next() {
+                        Some(Arg::Pos(v)) => source = v.parse()?,
+                        _ => return Err(usage("--source needs voice or typed")),
+                    },
+                    Arg::Flag(f) if f.starts_with("--source=") => {
+                        source = f["--source=".len()..].parse()?;
+                    }
+                    Arg::Flag(_) => return Err(usage("unknown option for `capture`")),
+                    Arg::Pos(_) => {
+                        return Err(usage("`capture` reads requests from stdin, not arguments"))
+                    }
+                }
+            }
+            Command::Capture(source)
+        }
+        "label" | "export" | "help" => {
+            no_positionals(&name)?;
+            if rest.iter().any(|a| matches!(a, Arg::Flag(_))) {
+                return Err(usage(&format!("unknown option for `{name}`")));
+            }
+            match name.as_str() {
+                "label" => Command::Label,
+                "export" => Command::Export,
+                _ => Command::Help,
+            }
+        }
+        "report" => {
+            no_positionals("report")?;
+            let mut json = false;
+            for a in &rest {
+                match a {
+                    Arg::Flag(f) if f == "--json" => json = true,
+                    _ => return Err(usage("unknown option for `report`")),
+                }
+            }
+            Command::Report { json }
+        }
+        _ => return Err(usage("unknown command")),
+    };
+    Ok(Parsed { file, command })
+}
+
+fn warn_corrupt<E: Write>(log: &Log, err: &mut E) {
+    for c in log.corrupt() {
+        let _ = writeln!(
+            err,
+            "warning: line {} skipped: {} (the line is kept in the file)",
+            c.line, c.reason
+        );
+    }
+}
+
+fn out_err(e: std::io::Error) -> Error {
+    Error::Io {
+        op: "write",
+        path: "<stdout>".into(),
+        source: e,
+    }
+}
+
+fn execute<R: BufRead, O: Write, E: Write>(
+    parsed: Parsed,
+    stdin: &mut R,
+    out: &mut O,
+    err: &mut E,
+) -> Result<()> {
+    if parsed.command == Command::Help {
+        return out.write_all(USAGE.as_bytes()).map_err(out_err);
+    }
+    let store = match parsed.file {
+        Some(p) => Store::new(p),
+        None => Store::new(Store::default_path()?),
+    };
+    match parsed.command {
+        Command::Help => Ok(()),
+        Command::Add(text) => {
+            let rec = store.add(Source::Typed, &text)?;
+            writeln!(out, "recorded {}", rec.id).map_err(out_err)
+        }
+        Command::Capture(source) => {
+            let n = store.capture(stdin, source)?;
+            let _ = writeln!(err, "recorded {n} request(s)");
+            Ok(())
+        }
+        Command::Label => {
+            warn_corrupt(&store.load()?, err);
+            let s = label_session(&store, stdin, out)?;
+            writeln!(
+                out,
+                "\nlabeled {}, skipped {}, {} unlabeled left{}",
+                s.labeled,
+                s.skipped,
+                s.remaining,
+                if s.quit { " (quit)" } else { "" }
+            )
+            .map_err(out_err)
+        }
+        Command::Report { json } => {
+            let log = store.load()?;
+            warn_corrupt(&log, err);
+            let report = Report::build(&log);
+            let text = if json {
+                report.to_json() + "\n"
+            } else {
+                render_text(&report)
+            };
+            out.write_all(text.as_bytes()).map_err(out_err)
+        }
+        Command::Export => {
+            let log = store.load()?;
+            warn_corrupt(&log, err);
+            log.export(out).map(|_| ())
+        }
+    }
+}
+
+/// Runs the CLI with `args` (without the program name) and returns the exit
+/// code: 0 on success, 2 on a usage error, 1 on any other error.
+pub fn run<R: BufRead, O: Write, E: Write>(
+    args: &[String],
+    stdin: &mut R,
+    out: &mut O,
+    err: &mut E,
+) -> i32 {
+    let result = parse(args).and_then(|p| execute(p, stdin, out, err));
+    let _ = out.flush();
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            let _ = writeln!(err, "reflex-log: {e}");
+            if matches!(e, Error::Usage(_)) {
+                2
+            } else {
+                1
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(args: &[&str]) -> Result<Parsed> {
+        parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn parses_commands_and_global_file() {
+        let x = p(&["--file", "/tmp/x", "add", "open", "slack"]).unwrap();
+        assert_eq!(x.file, Some(PathBuf::from("/tmp/x")));
+        assert_eq!(x.command, Command::Add("open slack".into()));
+        let x = p(&["report", "--json", "--file=/tmp/y"]).unwrap();
+        assert_eq!(x.file, Some(PathBuf::from("/tmp/y")));
+        assert_eq!(x.command, Command::Report { json: true });
+        let x = p(&["capture", "--source", "voice"]).unwrap();
+        assert_eq!(x.command, Command::Capture(Source::Voice));
+        let x = p(&["capture", "--source=typed"]).unwrap();
+        assert_eq!(x.command, Command::Capture(Source::Typed));
+        let x = p(&["add", "--", "-5", "degrees", "--file"]).unwrap();
+        assert_eq!(x.command, Command::Add("-5 degrees --file".into()));
+        assert_eq!(x.file, None);
+        assert_eq!(p(&[]).unwrap().command, Command::Help);
+    }
+
+    #[test]
+    fn usage_errors_do_not_echo_arguments() {
+        for args in [
+            &["dm jack about the secret"][..],
+            &["add", "-secret"][..],
+            &["capture", "--source", "secret"][..],
+            &["report", "secret"][..],
+            &["add"][..],
+        ] {
+            let e = p(args).unwrap_err();
+            assert!(matches!(e, Error::Usage(_)), "{args:?}");
+            assert!(!e.to_string().contains("secret"), "{e}");
+        }
+    }
+}

@@ -1,0 +1,123 @@
+//! The realtime backend: one persistent multimodal session that takes the
+//! held utterance's audio and change-gated screen frames.
+
+use crate::engine::{Core, PlanStats, PlannerConfig};
+use reflex_types::{
+    CancelToken, Feedback, LlmError, LlmProvider, LlmUsage, Observer, PlanBackend, PlanError,
+    PlanEvent, PlanRequest, Planner, Store,
+};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Tier 3 on a realtime multimodal session. Same parser, validator and
+/// feedback loop as [`crate::TextPlanner`], plus:
+///
+/// - It refuses to plan unless [`PlannerConfig::allow_frames`] is true
+///   ([`PlanError::MissingInput`] naming the flag), before anything is sent.
+///   Frames never leave the machine by default.
+/// - It needs a provider whose sessions take frames, and audio when the
+///   request carries audio; otherwise `PlanError::Llm(Unsupported)`.
+/// - Per request it sends the request audio (the held utterance, once, and
+///   no other audio), the turn text, and a frame from
+///   [`Observer::changed_frame`] when one is returned; after each step's
+///   feedback it asks for a changed frame again. It never sends a frame the
+///   observer did not return, so with a [`crate::ChangeGate`] an unchanged
+///   frame is never sent. Capture-to-sent time of each frame is in
+///   [`PlanStats::frames`].
+/// - The session stays open across `plan` calls. If it drops, the planner
+///   reconnects once per request and reports the time in
+///   [`PlanStats::reconnect_time`] and [`RealtimePlanner::connection_time`].
+///
+/// Connection is explicit, as for the text planner: `plan` without a session
+/// returns [`PlanError::NotConnected`].
+pub struct RealtimePlanner {
+    core: Core,
+}
+
+/// The name of the flag that lets frames leave the machine.
+pub const ALLOW_FRAMES_FLAG: &str = "PlannerConfig::allow_frames";
+
+impl RealtimePlanner {
+    /// A planner on this provider. Nothing is opened until `connect`.
+    pub fn new(provider: Arc<dyn LlmProvider>, config: PlannerConfig) -> Self {
+        RealtimePlanner {
+            core: Core::new(provider, config, PlanBackend::Realtime),
+        }
+    }
+
+    /// Uses the store for the app map, when a request carries none, and
+    /// for the URL schemes it records for the target app.
+    pub fn with_store(mut self, store: Arc<dyn Store>) -> Self {
+        self.core.store = Some(store);
+        self
+    }
+
+    /// What happened during the last `plan` call.
+    pub fn last_stats(&self) -> PlanStats {
+        self.core.last_stats()
+    }
+
+    /// How long the last connect or reconnect took.
+    pub fn connection_time(&self) -> Option<Duration> {
+        self.core.connection_time()
+    }
+
+    /// True while a session is open.
+    pub fn is_connected(&self) -> bool {
+        self.core.connected()
+    }
+
+    /// Closes the session.
+    pub fn disconnect(&self) {
+        self.core.disconnect();
+    }
+
+    /// The settings.
+    pub fn config(&self) -> &PlannerConfig {
+        &self.core.config
+    }
+
+    fn require_frames(&self) -> Result<(), PlanError> {
+        if !self.core.provider.capabilities().frames {
+            return Err(PlanError::Llm(LlmError::Unsupported(format!(
+                "{} does not take screen frames",
+                self.core.provider.name()
+            ))));
+        }
+        Ok(())
+    }
+}
+
+impl Planner for RealtimePlanner {
+    fn backend(&self) -> PlanBackend {
+        PlanBackend::Realtime
+    }
+
+    fn connect(&self, cancel: &CancelToken) -> Result<Duration, PlanError> {
+        self.require_frames()?;
+        self.core.connect(cancel)
+    }
+
+    fn plan(
+        &self,
+        request: &PlanRequest,
+        observer: &dyn Observer,
+        cancel: &CancelToken,
+        on_event: &mut dyn FnMut(PlanEvent) -> Feedback,
+    ) -> Result<LlmUsage, PlanError> {
+        if !self.core.config.allow_frames {
+            return Err(PlanError::MissingInput(format!(
+                "{ALLOW_FRAMES_FLAG} is false: the realtime backend sends screen frames, which \
+                 never leave the machine unless the user enables it"
+            )));
+        }
+        self.require_frames()?;
+        if request.audio.is_some() && !self.core.provider.capabilities().audio {
+            return Err(PlanError::Llm(LlmError::Unsupported(format!(
+                "{} does not take audio",
+                self.core.provider.name()
+            ))));
+        }
+        self.core.run(request, observer, cancel, on_event, true)
+    }
+}

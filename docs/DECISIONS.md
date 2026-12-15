@@ -18,6 +18,7 @@ One entry per choice: what, why, alternatives rejected.
 - **What:** No default provider. Tier 3 is written against the `LlmProvider` trait. Decided by the human on 2026-12-15.
 - **Why:** The human asked for it to be agnostic of the AI provider.
 - **Consequence:** WP8 ships more than one provider implementation and a fake. Which keys to use for real runs is still open.
+- **Update, same day:** After amendment 1 the human chose to have the available realtime and text models surveyed first and to pick a provider after. Tier 3 is built against the trait and a scripted fake until then.
 
 ## D4. M0 does not block the build
 
@@ -79,3 +80,47 @@ One entry per choice: what, why, alternatives rejected.
 
 - **What:** The human specified the design on 2026-12-15: `nvidia/parakeet_realtime_eou_120m-v1` for live partials and end of utterance, NVIDIA Parakeet TDT 0.6B v2 for the final transcript, both through Core ML, behind the single `Transcriber` trait. `TranscriptEvent` gained `EndOfUtterance`.
 - **Open:** The choice is confirmed or replaced by the WP11 benchmark on this Mac. The two-model setup stays unless another option wins on trigger exact-match and latency together.
+
+## D15. Amendment 1: realtime tier 3 behind one session trait
+
+- **What:** `LlmProvider` has one method that matters, `connect`, which opens a warm `LlmSession` (send text, audio or frames; commit; receive deltas; measure a round trip). Both tier 3 backends run on it. `PlanBackend` is `Text` or `Realtime`. The screenshot backend is removed. `Planner::plan` streams `PlanEvent`s (step, reply, annotation) to a callback that returns `Feedback`, so the model learns what became of each step.
+- **Why:** The amendment asks for one provider trait and one warm connection per session. A request and response provider is a session that makes one call per turn, so a single trait covers both, and the connection clock is measured the same way for each.
+- **Rejected:** Two traits, one for request and response and one for realtime. It would be two things for the rest of the code to know about.
+
+## D16. The planner never acts
+
+- **What:** A planner returns steps. The caller runs each through the gate, the executor and the checker. The realtime model has no path to the input APIs.
+- **Why:** Stated in amendment 1, and it keeps the gate and the checker on every path. It is also what makes a realtime run produce the same trace as a text run.
+
+## D17. When a step may be retried
+
+- **What:** After a failed or timed-out check the executor reads fresh state. If the postcondition now holds, the step passed late. It retries once only when the step is reversible, meaning the gate allowed it without confirmation and it declares no risk, and the fresh state equals the state captured just before the step.
+- **Why:** The amendment says to retry when "the precondition still holds". Comparing against the state before the step is a deterministic reading of that, and it stops a retry from typing text twice into a field that did change.
+- **Rejected:** Retrying whenever the routine is marked reversible. A reversible routine can still double-type.
+
+## D18. No default tier 3 backend in the types
+
+- **What:** `PlanBackend` has no default and `AppMap::plan_backend` is optional. The order is: the record in the store, then the app map, then the realtime backend when one is configured and the user enabled it, otherwise text.
+- **Why:** The realtime backend sends screen frames off the machine. That must never happen by a default in a type.
+
+## D19. Local model runtime: llama.cpp is to be added beside candle
+
+- **What:** WP5 implemented candle, the only one of the three runtimes that built on this machine without extra tools. The human approved installing cmake on 2026-12-15 so llama.cpp bindings can be built and compared.
+- **Why:** Every 2B to 4B candidate found is built on Qwen3.5, which candle does not implement. Published GGUF files exist for them.
+- **Open:** The runtime choice is made on measured latency once both run. No model has been run or measured yet.
+
+## D20. Tests and the slopgate hook
+
+- **What:** The human's slopgate plugin had tests written by a separate test writer and banned new Markdown files. Workers in the first two waves got their tests through that writer. On 2026-12-15 the human said to remove slopgate where it gets in the way, so it is disabled for this project (in the local, uncommitted settings). From the third wave on, workers write their own tests.
+- **Why:** The hook blocked the READMEs the specification requires, and each worker needed several correction passes on generated tests.
+- **Consequence:** Orchestrator review of tests matters more. Two generated test files were edited by the orchestrator after the hook was disabled: mechanical lint fixes in `reflex-gate/tests/gate.rs`, and in `reflex-store/tests/store_acceptance.rs` a renamed enum variant plus assertions that encoded the old import rule replaced by D21.
+
+## D21. A routine's source comes from the import channel
+
+- **What:** On import, `source` is set from where the file came from and never from the file. Bundled files get `app_map`. Anything else gets `community` and is forced to `shadow`. Only an `app_map` routine may be `active` without having earned promotion.
+- **Why:** A security review pointed out that a file could declare itself an app map and so skip promotion.
+
+## D22. Audio and tier 3
+
+- **What:** The human's voice specification says no audio or transcript leaves the machine. Amendment 1, written after it, says the realtime backend is sent the audio of the held utterance. The amendment wins: the utterance audio goes to tier 3 only inside a realtime session, which sends nothing unless the user enabled it (`allow_frames` is false by default and the provider is not yet chosen). Tiers 1 and 2 and speech-to-text stay fully local.
+- **Open:** Confirm with the human before the realtime backend is first switched on.

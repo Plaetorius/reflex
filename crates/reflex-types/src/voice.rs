@@ -1,16 +1,9 @@
 use std::sync::mpsc::Receiver;
 use thiserror::Error;
 
-/// One update of the live transcript.
-///
-/// For each utterance the order is: zero or more `Partial`, then one
-/// `EndOfUtterance`, then one `Final`. While the key stays held a new
-/// utterance may follow.
-///
-/// A partial may only trigger a reversible action. An irreversible action
-/// waits for the final transcript.
+/// What one transcript event says.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TranscriptEvent {
+pub enum TranscriptUpdate {
     /// The transcript of the current utterance so far. It replaces the
     /// previous partial and may still change.
     Partial(String),
@@ -19,6 +12,33 @@ pub enum TranscriptEvent {
     EndOfUtterance,
     /// The transcript of the whole utterance. It will not change.
     Final(String),
+}
+
+/// One update of the live transcript, with its time.
+///
+/// For each utterance the order is: zero or more `Partial`, then one
+/// `EndOfUtterance`, then one `Final`. While the key stays held a new
+/// utterance may follow.
+///
+/// A partial may only trigger a reversible action. An irreversible action
+/// waits for the final transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptEvent {
+    /// When the audio this event reflects ended, in Unix milliseconds.
+    pub at_unix_ms: u64,
+    /// What the event says.
+    pub update: TranscriptUpdate,
+}
+
+/// The audio of one held utterance: 16-bit mono PCM.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AudioClip {
+    /// When the first sample was captured, in Unix milliseconds.
+    pub started_unix_ms: u64,
+    /// Samples per second.
+    pub sample_rate: u32,
+    /// The samples.
+    pub samples: Vec<i16>,
 }
 
 /// Speech-to-text failed.
@@ -51,4 +71,10 @@ pub trait Transcriber: Send + Sync {
     /// Closes the microphone, on push-to-talk up. An utterance in progress
     /// still gets its `EndOfUtterance` and `Final`, then the channel closes.
     fn stop(&self);
+
+    /// The audio of the most recent held utterance, kept in memory only.
+    /// The realtime tier 3 backend is sent this and nothing else: in
+    /// push-to-talk mode no other audio exists. `None` before the first
+    /// utterance.
+    fn last_utterance_audio(&self) -> Option<AudioClip>;
 }

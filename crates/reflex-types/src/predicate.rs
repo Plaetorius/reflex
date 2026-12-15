@@ -569,10 +569,20 @@ impl fmt::Display for Predicate {
     }
 }
 
+/// Renders one text operand and refuses an empty result.
+fn operand(text: &str, slots: &SlotValues) -> Result<String, TemplateError> {
+    let rendered = render(text, slots)?;
+    if rendered.trim().is_empty() {
+        return Err(TemplateError::EmptyOperand(text.to_owned()));
+    }
+    Ok(rendered)
+}
+
 impl Selector {
-    /// Fills `{slot}` placeholders in the selector's text fields.
+    /// Fills `{slot}` placeholders in the selector's text fields. A field
+    /// that renders to nothing is an error.
     pub fn render(&self, slots: &SlotValues) -> Result<Selector, TemplateError> {
-        let fill = |field: &Option<String>| field.as_deref().map(|t| render(t, slots)).transpose();
+        let fill = |field: &Option<String>| field.as_deref().map(|t| operand(t, slots)).transpose();
         Ok(Selector {
             role: self.role.clone(),
             title: fill(&self.title)?,
@@ -588,23 +598,27 @@ impl Predicate {
     ///
     /// Substitution happens on the parsed tree, so a value such as
     /// `x" || exists(role=Button` stays plain text.
+    ///
+    /// A text operand that renders to nothing is an error, not a false
+    /// check: under a negation a false check would pass. Always render a
+    /// predicate before evaluating it, even one with no placeholder.
     pub fn render(&self, slots: &SlotValues) -> Result<Predicate, TemplateError> {
         Ok(match self {
             Predicate::Focused(s) => Predicate::Focused(s.render(slots)?),
             Predicate::Exists(s) => Predicate::Exists(s.render(slots)?),
-            Predicate::Frontmost(a) => Predicate::Frontmost(AppId(render(a.as_str(), slots)?)),
+            Predicate::Frontmost(a) => Predicate::Frontmost(AppId(operand(a.as_str(), slots)?)),
             Predicate::WindowTitle { op, text } => Predicate::WindowTitle {
                 op: *op,
-                text: render(text, slots)?,
+                text: operand(text, slots)?,
             },
             Predicate::FocusedValue { op, text } => Predicate::FocusedValue {
                 op: *op,
-                text: render(text, slots)?,
+                text: operand(text, slots)?,
             },
             Predicate::Value { target, op, text } => Predicate::Value {
                 target: target.render(slots)?,
                 op: *op,
-                text: render(text, slots)?,
+                text: operand(text, slots)?,
             },
             Predicate::Count { target, op, n } => Predicate::Count {
                 target: target.render(slots)?,
@@ -796,6 +810,24 @@ mod tests {
             .unwrap_err()
             .message
             .contains("too long"));
+    }
+
+    #[test]
+    fn an_empty_operand_is_an_error_even_under_negation() {
+        let empty = SlotValues::from([("x".to_owned(), SlotValue::Text("  ".to_owned()))]);
+        for text in [
+            "window.title contains {x}",
+            "!(window.title contains {x})",
+            "count(title~={x}) == 0",
+            "focused.value starts_with \"\"",
+            "exists(title={x})",
+        ] {
+            let err = p(text).render(&empty).unwrap_err();
+            assert!(
+                matches!(err, TemplateError::EmptyOperand(_)),
+                "{text}: {err}"
+            );
+        }
     }
 
     #[test]

@@ -1,40 +1,82 @@
-use crate::{AppId, AppMap, AxTree, CancelToken, CheckKind, ChooseVia, Step, StepAction};
+use crate::{
+    AppId, AppMap, AudioClip, AxTree, CancelToken, CheckKind, ChooseVia, Frame, Selector, Step,
+    StepAction,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::time::Duration;
 use thiserror::Error;
 
-/// Which tier 3 backend an app needs. Chosen per app, not by failure.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Which tier 3 backend an app uses. Chosen per app, not by failure, and
+/// recorded in the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanBackend {
-    /// The accessibility tree as text. For apps with a usable tree.
-    #[default]
+    /// An LLM over the accessibility tree returns a typed plan. For apps
+    /// whose tree is good enough.
     Text,
-    /// A screenshot. For apps without one.
-    Vision,
+    /// One persistent session to a realtime multimodal model that takes
+    /// audio and screen frames continuously and returns actions while it
+    /// reasons. For novel and visual tasks.
+    Realtime,
 }
 
-/// One request to a cloud LLM, provider-neutral.
+/// What a provider's sessions accept besides text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    /// The session accepts audio.
+    pub audio: bool,
+    /// The session accepts screen frames.
+    pub frames: bool,
+}
+
+/// How a session is set up.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LlmRequest {
-    /// System instructions.
+pub struct SessionConfig {
+    /// System instructions for the whole session.
     pub system: String,
-    /// The user turn.
-    pub user: String,
-    /// A PNG screenshot, for the vision backend.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_png: Option<Vec<u8>>,
-    /// Upper bound on output tokens.
+    /// Upper bound on output tokens per turn.
     pub max_tokens: u32,
-    /// JSON Schema the output must follow, when the provider can constrain it.
+    /// JSON Schema each output line must follow, when the provider can
+    /// constrain output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub json_schema: Option<serde_json::Value>,
+}
+
+/// One thing sent into a session. Everything carries its time.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionInput {
+    /// Text: the request, or state such as an accessibility tree.
+    Text {
+        /// When the text was produced, in Unix milliseconds.
+        at_unix_ms: u64,
+        /// The text.
+        text: String,
+    },
+    /// The audio of the held utterance, and only that.
+    Audio(AudioClip),
+    /// A screen frame. Callers send a frame only when it differs from the
+    /// last one sent.
+    Frame(Frame),
+}
+
+/// One thing a session returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionOutput {
+    /// A piece of output text, as it arrives.
+    Delta(String),
+    /// The model finished its turn.
+    TurnDone,
+    /// Nothing arrived within the timeout.
+    Idle,
+    /// The session is closed.
+    Closed,
 }
 
 /// What one or more LLM calls cost.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct LlmUsage {
-    /// Number of calls.
+    /// Number of model turns.
     pub calls: u32,
     /// Input tokens.
     pub tokens_in: u64,
@@ -64,36 +106,66 @@ pub enum LlmError {
     /// No API key was found in the Keychain or the environment.
     #[error("no API key for provider {0}")]
     NoKey(String),
-    /// The provider cannot take this request, for example an image.
+    /// The provider cannot take this input, for example a frame.
     #[error("provider cannot do this: {0}")]
     Unsupported(String),
     /// The call was cancelled.
     #[error("cancelled")]
     Cancelled,
+    /// The session is closed.
+    #[error("session is closed")]
+    Closed,
     /// The network or the provider failed. The message never holds a key.
     #[error("provider error: {0}")]
     Provider(String),
 }
 
-/// A cloud LLM behind a provider-neutral interface.
+/// A cloud model behind one provider-neutral interface. The single trait
+/// tier 3 talks to, for both backends.
 ///
-/// Keys come from the macOS Keychain or the environment and are never written
-/// to disk or to a log.
+/// A provider that only offers request and response is still a session: it
+/// keeps one warm connection and makes one call per turn on it.
+///
+/// Keys come from the macOS Keychain or the environment and are never
+/// written to disk or to a log.
 pub trait LlmProvider: Send + Sync {
-    /// Provider and model, for logs, for example `anthropic/claude-opus-5-5`.
+    /// Provider and model, for logs, for example `acme/realtime-1`.
     fn name(&self) -> &str;
 
-    /// True when the provider accepts an image.
-    fn supports_vision(&self) -> bool;
+    /// What sessions of this provider accept besides text.
+    fn capabilities(&self) -> Capabilities;
 
-    /// Runs one request and streams the output text. `on_delta` is called
-    /// with each piece of text as it arrives.
-    fn complete(
+    /// Opens one warm, persistent session. Called once when a Reflex session
+    /// starts, never per utterance. The time this takes is the connection
+    /// clock.
+    fn connect(
         &self,
-        request: &LlmRequest,
+        config: &SessionConfig,
         cancel: &CancelToken,
-        on_delta: &mut dyn FnMut(&str),
-    ) -> Result<LlmUsage, LlmError>;
+    ) -> Result<Box<dyn LlmSession>, LlmError>;
+}
+
+/// One open session with a cloud model.
+pub trait LlmSession: Send {
+    /// Sends input. Returns [`LlmError::Unsupported`] for a kind of input
+    /// the provider does not accept.
+    fn send(&mut self, input: SessionInput) -> Result<(), LlmError>;
+
+    /// Ends the turn: the model should now answer what it has been sent.
+    /// A realtime session may already be answering.
+    fn commit(&mut self) -> Result<(), LlmError>;
+
+    /// Waits up to `timeout` for the next piece of output.
+    fn recv(&mut self, timeout: Duration) -> Result<SessionOutput, LlmError>;
+
+    /// Measures one network round trip on the open connection.
+    fn round_trip(&mut self) -> Result<Duration, LlmError>;
+
+    /// What the session has cost so far.
+    fn usage(&self) -> LlmUsage;
+
+    /// Closes the session. Further calls return [`LlmError::Closed`].
+    fn close(&mut self);
 }
 
 /// One step of a typed plan from tier 3.
@@ -136,26 +208,121 @@ impl PlanStep {
     }
 }
 
-/// What tier 3 is asked to plan.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PlanRequest {
-    /// The user's request, or the part tiers 1 and 2 could not resolve.
-    pub request: String,
-    /// The target app, when known.
+/// The shape of an overlay annotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotationKind {
+    /// A circle around the element.
+    Circle,
+    /// An arrow pointing at the element.
+    Arrow,
+    /// A text label beside the element.
+    Label,
+}
+
+/// Something the overlay draws to point at part of an app.
+///
+/// An annotation is anchored to an accessibility element, never to a
+/// coordinate, so it follows the window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Annotation {
+    /// The shape.
+    pub kind: AnnotationKind,
+    /// The app the element belongs to, when it is not the frontmost one.
     #[serde(default)]
     pub app: Option<AppId>,
+    /// The element it is anchored to.
+    pub target: Selector,
+    /// Text shown with it.
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+/// Where the time of one tier 3 action went before it reached the client.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanTiming {
+    /// Client: from the state being captured to it being sent.
+    #[serde(default)]
+    pub observation_us: Option<u64>,
+    /// Network: the round trip, measured on the session.
+    #[serde(default)]
+    pub transport_us: Option<u64>,
+    /// Model: from the input arriving to the action being complete, with the
+    /// network time taken out.
+    #[serde(default)]
+    pub inference_us: Option<u64>,
+}
+
+/// One thing tier 3 produces while it works.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanEvent {
+    /// An action to gate, run and check.
+    Step {
+        /// The step.
+        step: PlanStep,
+        /// Where its time went.
+        #[serde(default)]
+        timing: PlanTiming,
+    },
+    /// Text for the overlay: the agent's reply.
+    Reply(String),
+    /// Something for the overlay to draw.
+    Annotate(Annotation),
+}
+
+/// What became of a plan event, told back to the planner so the model knows
+/// before it goes on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Feedback {
+    /// The step ran and its check passed, or a reply or annotation was shown.
+    Ok,
+    /// The step ran and its check failed, after one retry where one was
+    /// allowed. The text says what was expected and what was seen.
+    CheckFailed(String),
+    /// The safety gate asked for a confirmation and it was not given.
+    NotConfirmed,
+    /// The step was not run: dry run or show-me mode.
+    NotRun,
+    /// Stop planning: the user stopped the agent, or the request is done.
+    Stop,
+}
+
+/// Fresh state for a planner while it works. Supplied by the caller, which
+/// knows the target app.
+pub trait Observer: Send + Sync {
+    /// The app's tree now, with its capture time. `None` when it cannot be
+    /// read.
+    fn tree(&self) -> Option<AxTree>;
+
+    /// A screen frame, only when the screen changed since the last frame
+    /// this observer returned. `None` when nothing changed or capture is not
+    /// allowed. An unchanged frame is never sent.
+    fn changed_frame(&self) -> Option<Frame>;
+}
+
+/// What tier 3 is asked to do.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanRequest {
+    /// The user's request, or the part tiers 1 and 2 could not resolve.
+    /// Empty when the request is only in `audio`.
+    pub request: String,
+    /// The current time, in Unix milliseconds.
+    pub now_unix_ms: u64,
+    /// The target app, when known.
+    pub app: Option<AppId>,
     /// Which backend to use for this app.
-    #[serde(default)]
     pub backend: PlanBackend,
-    /// The app's tree, for the text backend. Untrusted.
-    #[serde(default)]
-    pub tree: Option<AxTree>,
-    /// A PNG screenshot, for the vision backend. Untrusted.
-    #[serde(default)]
-    pub screenshot_png: Option<Vec<u8>>,
+    /// The audio of the held utterance, for the realtime backend. No other
+    /// audio is ever sent.
+    pub audio: Option<AudioClip>,
     /// The app's map, when there is one. Untrusted.
-    #[serde(default)]
     pub app_map: Option<AppMap>,
+    /// Show-me mode: the agent explains and points and never acts. The
+    /// planner must produce only replies and annotations, and the caller
+    /// runs no step whatever the planner produces.
+    pub show_only: bool,
 }
 
 /// Tier 3 failed.
@@ -170,17 +337,34 @@ pub enum PlanError {
     /// The request needs something the backend was not given.
     #[error("missing input: {0}")]
     MissingInput(String),
+    /// No session is open. Call [`Planner::connect`] first.
+    #[error("no open session")]
+    NotConnected,
 }
 
-/// Tier 3: turns a request into a typed plan with a cloud LLM.
+/// Tier 3: turns a request into actions with a cloud model.
+///
+/// A planner never posts input. Every step it produces goes back to the
+/// caller, which runs it through the safety gate, the executor and the
+/// checker.
 pub trait Planner: Send + Sync {
-    /// Plans the request and streams the steps. `on_step` is called with each
-    /// step as soon as it is complete, so the executor can gate and run it
-    /// while the rest is still arriving.
+    /// The backend this planner implements.
+    fn backend(&self) -> PlanBackend;
+
+    /// Opens the warm session, once, when a Reflex session starts. Returns
+    /// how long it took: the connection clock.
+    fn connect(&self, cancel: &CancelToken) -> Result<Duration, PlanError>;
+
+    /// Works on the request and streams events. `on_event` is called with
+    /// each event as soon as it is complete, so a step can be gated and run
+    /// while the model is still reasoning. Its return value tells the model
+    /// what became of the event. The planner reads fresh state from
+    /// `observer` between steps.
     fn plan(
         &self,
         request: &PlanRequest,
+        observer: &dyn Observer,
         cancel: &CancelToken,
-        on_step: &mut dyn FnMut(PlanStep),
+        on_event: &mut dyn FnMut(PlanEvent) -> Feedback,
     ) -> Result<LlmUsage, PlanError>;
 }

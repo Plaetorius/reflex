@@ -23,6 +23,10 @@ pub struct GateInput {
     /// of the button to press, or of the default button when the action is a
     /// `return` key press.
     pub target_label: Option<String>,
+    /// Normalized role of the element the action lands on, when it is known,
+    /// for example `Button` or `TextField`. Deterministic context: a text
+    /// field named "Reply to" is not a send.
+    pub target_role: Option<String>,
     /// Whether the element that receives the input is a secure field.
     /// `None` means it is not known, for example because the tree could not
     /// be read. The gate treats unknown as secure for actions that write
@@ -42,6 +46,7 @@ impl GateInput {
         GateInput {
             action,
             target_label: None,
+            target_role: None,
             target_secure: None,
             declared_risk: None,
             advisory_score: None,

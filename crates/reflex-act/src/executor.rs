@@ -1,0 +1,167 @@
+//! The executor: policy over an input sink.
+
+use crate::{ExecConfig, RunContext, RunOutcome, StepOutcome};
+use reflex_types::{
+    AxSource, CancelToken, Checker, Confirmer, ExecMode, Feedback, InputSink, KillSwitch, PlanStep,
+    Recorder, Routine, SafetyGate, SlotValues, SpeedMode, Step,
+};
+use std::sync::Arc;
+
+/// Carries out routines and plan steps: picks the route, asks the gate,
+/// confirms, delivers, checks, recovers, records and paces.
+///
+/// Built from trait objects, so it is `Send + Sync` and one executor can be
+/// shared between threads behind an `Arc`. See the crate documentation for
+/// the step engine in order.
+pub struct Executor {
+    pub(crate) sink: Arc<dyn InputSink>,
+    pub(crate) source: Arc<dyn AxSource>,
+    pub(crate) checker: Arc<dyn Checker>,
+    pub(crate) gate: Arc<dyn SafetyGate>,
+    pub(crate) confirmer: Arc<dyn Confirmer>,
+    pub(crate) kill: Arc<dyn KillSwitch>,
+    pub(crate) recorder: Option<Arc<dyn Recorder>>,
+    pub(crate) mode: ExecMode,
+    pub(crate) speed: SpeedMode,
+    pub(crate) config: ExecConfig,
+}
+
+impl std::fmt::Debug for Executor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Executor")
+            .field("mode", &self.mode)
+            .field("speed", &self.speed)
+            .field("config", &self.config)
+            .field("recorder", &self.recorder.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Builds an [`Executor`]. Mode defaults to [`ExecMode::DryRun`], speed to
+/// [`SpeedMode::Balanced`], configuration to [`ExecConfig::default`], and
+/// there is no recorder.
+pub struct ExecutorBuilder {
+    exec: Executor,
+}
+
+impl ExecutorBuilder {
+    /// Sets the execution mode. Live modes need a kill switch that can
+    /// monitor and a trusted accessibility source, or every run is refused.
+    pub fn mode(mut self, mode: ExecMode) -> Self {
+        self.exec.mode = mode;
+        self
+    }
+
+    /// Sets the speed mode.
+    pub fn speed(mut self, speed: SpeedMode) -> Self {
+        self.exec.speed = speed;
+        self
+    }
+
+    /// Sets the recorder that receives one record per step.
+    pub fn recorder(mut self, recorder: Arc<dyn Recorder>) -> Self {
+        self.exec.recorder = Some(recorder);
+        self
+    }
+
+    /// Sets the durations.
+    pub fn config(mut self, config: ExecConfig) -> Self {
+        self.exec.config = config;
+        self
+    }
+
+    /// The executor.
+    pub fn build(self) -> Executor {
+        self.exec
+    }
+}
+
+impl Executor {
+    /// Starts a builder from the six parts every executor needs.
+    pub fn builder(
+        sink: Arc<dyn InputSink>,
+        source: Arc<dyn AxSource>,
+        checker: Arc<dyn Checker>,
+        gate: Arc<dyn SafetyGate>,
+        confirmer: Arc<dyn Confirmer>,
+        kill: Arc<dyn KillSwitch>,
+    ) -> ExecutorBuilder {
+        ExecutorBuilder {
+            exec: Executor {
+                sink,
+                source,
+                checker,
+                gate,
+                confirmer,
+                kill,
+                recorder: None,
+                mode: ExecMode::default(),
+                speed: SpeedMode::default(),
+                config: ExecConfig::default(),
+            },
+        }
+    }
+
+    /// The execution mode.
+    pub fn mode(&self) -> ExecMode {
+        self.mode
+    }
+
+    /// The speed mode.
+    pub fn speed(&self) -> SpeedMode {
+        self.speed
+    }
+
+    /// The durations in use.
+    pub fn config(&self) -> &ExecConfig {
+        &self.config
+    }
+
+    /// Runs a routine: tries its routes in ladder order, commits to the
+    /// first that exists, and runs its steps through the step engine.
+    ///
+    /// Refuses a routine with a fatal [`Routine::validate`] issue. Does not
+    /// look at [`Routine::status`]: the caller decides about shadow
+    /// routines.
+    pub fn run_routine(
+        &self,
+        routine: &Routine,
+        slots: &SlotValues,
+        ctx: &RunContext,
+        cancel: &CancelToken,
+    ) -> RunOutcome {
+        crate::engine::run_routine(self, routine, slots, ctx, cancel)
+    }
+
+    /// Runs one streamed step, for tier 3. `index` is the step's position in
+    /// the plan, from zero. The record is sent to the recorder.
+    pub fn run_step(
+        &self,
+        step: &Step,
+        slots: &SlotValues,
+        ctx: &RunContext,
+        index: usize,
+        cancel: &CancelToken,
+    ) -> StepOutcome {
+        crate::engine::run_step(self, step, slots, ctx, index, cancel)
+    }
+
+    /// Runs a tier 3 [`PlanStep`] (its slots are plain text values) and
+    /// returns the outcome with the [`Feedback`] to hand back to the planner.
+    pub fn run_plan_step(
+        &self,
+        plan: &PlanStep,
+        ctx: &RunContext,
+        index: usize,
+        cancel: &CancelToken,
+    ) -> (StepOutcome, Feedback) {
+        let slots: SlotValues = plan
+            .slots
+            .iter()
+            .map(|(k, v)| (k.clone(), reflex_types::SlotValue::Text(v.clone())))
+            .collect();
+        let outcome = self.run_step(&plan.to_step(), &slots, ctx, index, cancel);
+        let feedback = outcome.feedback();
+        (outcome, feedback)
+    }
+}

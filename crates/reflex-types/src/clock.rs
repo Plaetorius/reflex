@@ -1,20 +1,30 @@
 use crate::{ExecMode, GateDecision, LlmUsage, RoutineId, Rung, StepAction, Tier};
 use serde::{Deserialize, Serialize};
 
-/// The six clocks of one action, in microseconds. A clock that did not run is
-/// `None`, which is different from zero.
+/// The seven clocks of one action, in microseconds. A clock that did not run
+/// is `None`, which is different from zero.
+///
+/// For a tier 3 action the clocks split the time three ways: client
+/// (`observation_us` and `dispatch_us`), network (`transport_us`) and model
+/// (`inference_us`), so a slow run can be attributed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SixClocks {
-    /// Reading the state the decision needs: transcript, tree or screenshot.
+pub struct Clocks {
+    /// Time to an open, ready tier 3 session. Paid once per session, and set
+    /// only on the first action after the session opened.
+    #[serde(default)]
+    pub connection_us: Option<u64>,
+    /// Client: reading the state the decision needs, up to the moment it is
+    /// sent. Transcript, tree, or a screen frame from capture to sent.
     #[serde(default)]
     pub observation_us: Option<u64>,
-    /// Moving the request to the model and the answer back.
+    /// Network: moving the request to the model and the answer back.
     #[serde(default)]
     pub transport_us: Option<u64>,
-    /// Deciding: matcher, local model or cloud model.
+    /// Model: deciding. Matcher, local model or cloud model.
     #[serde(default)]
     pub inference_us: Option<u64>,
-    /// From the decision to the input leaving this process, gate included.
+    /// Client: from the decision, or the action arriving from tier 3, to the
+    /// input leaving this process, gate included.
     #[serde(default)]
     pub dispatch_us: Option<u64>,
     /// From the input leaving to the app reporting the change. Outside our
@@ -26,9 +36,11 @@ pub struct SixClocks {
     pub feedback_us: Option<u64>,
 }
 
-impl SixClocks {
-    /// Time before the app starts responding: every clock except app response
-    /// and feedback. `None` when no clock ran.
+impl Clocks {
+    /// Time before the app starts responding: observation, transport,
+    /// inference and dispatch. Connection is paid once per session and is
+    /// reported on its own, as are app response and feedback. `None` when no
+    /// clock ran.
     pub fn before_app_us(&self) -> Option<u64> {
         let parts = [
             self.observation_us,
@@ -52,6 +64,17 @@ pub struct CheckRecord {
     pub kind: crate::CheckKind,
     /// True when the check passed.
     pub passed: bool,
+}
+
+/// What happened when a confirmation was shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmationRecord {
+    /// True when the user said yes.
+    pub approved: bool,
+    /// Time from the confirmation appearing to the answer, in milliseconds.
+    /// `None` when the countdown ran out.
+    #[serde(default)]
+    pub answered_after_ms: Option<u64>,
 }
 
 /// One line of the benchmark log: one action of one request.
@@ -80,13 +103,21 @@ pub struct ActionRecord {
     /// The execution mode.
     pub mode: ExecMode,
     /// The six clocks.
-    pub clocks: SixClocks,
+    pub clocks: Clocks,
     /// The check, when the step ran.
     #[serde(default)]
     pub check: Option<CheckRecord>,
     /// The gate's decision.
     #[serde(default)]
     pub gate: Option<GateDecision>,
+    /// The confirmation, when one was shown. A confirmation is latency: the
+    /// benchmark counts them per task and per app.
+    #[serde(default)]
+    pub confirmation: Option<ConfirmationRecord>,
+    /// Times the step was retried on fresh state after a failed check. Zero
+    /// or one.
+    #[serde(default)]
+    pub retries: u32,
     /// Model usage attributed to this action.
     #[serde(default)]
     pub usage: LlmUsage,
@@ -112,15 +143,16 @@ mod tests {
 
     #[test]
     fn before_app_sums_only_our_own_clocks() {
-        let c = SixClocks {
+        let c = Clocks {
             observation_us: Some(100),
             inference_us: Some(40),
             dispatch_us: Some(10),
+            connection_us: Some(700_000),
             app_response_us: Some(90_000),
             feedback_us: Some(500),
             ..Default::default()
         };
         assert_eq!(c.before_app_us(), Some(150));
-        assert_eq!(SixClocks::default().before_app_us(), None);
+        assert_eq!(Clocks::default().before_app_us(), None);
     }
 }

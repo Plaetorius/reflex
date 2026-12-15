@@ -1,4 +1,4 @@
-use crate::{AppId, AppMap, Entity, PlanBackend, Routine, RoutineId, SlotType, Status};
+use crate::{AppId, AppMap, Entity, PlanBackend, Promotion, Routine, RoutineId, SlotType, Status};
 use thiserror::Error;
 
 /// The local store failed.
@@ -32,6 +32,17 @@ pub trait Store: Send + Sync {
 
     /// Removes a routine. True when it existed.
     fn delete_routine(&self, id: &RoutineId) -> Result<bool, StoreError>;
+
+    /// Every routine in the routine table plus the routines inside every app
+    /// map, or only those with the given status, ordered by id. On an id
+    /// clash the routine table wins. This is the matcher's view.
+    fn all_routines(&self, status: Option<Status>) -> Result<Vec<Routine>, StoreError>;
+
+    /// Sets a routine's status.
+    fn set_status(&self, id: &RoutineId, status: Status) -> Result<(), StoreError>;
+
+    /// Sets a routine's progress towards `active`.
+    fn set_promotion(&self, id: &RoutineId, promotion: Promotion) -> Result<(), StoreError>;
 
     /// Records one run: bumps `runs`, bumps `ok` when it passed, and updates
     /// the measured median with `elapsed_ms`.

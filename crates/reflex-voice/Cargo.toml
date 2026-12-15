@@ -1,13 +1,33 @@
 [package]
 name = "reflex-voice"
-description = "Placeholder, owned by a work package. See docs/PLAN.md."
+description = "Local speech-to-text for Reflex behind the Transcriber trait, plus the speech model benchmark."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "reflex-voice-bench"
+path = "src/bin/reflex-voice-bench/main.rs"
+
+[features]
+default = []
+# Microphone capture for `reflex-voice-bench record` (cpal, CoreAudio).
+record = ["dep:cpal"]
+# Moonshine v2 Medium Streaming through the official Moonshine Voice C library
+# (ONNX Runtime, CPU). Needs MOONSHINE_DIR at build time; see README.md.
+moonshine = []
 
 [dependencies]
+reflex-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+hound = "3.5"
+libc = "0.2"
+cpal = { version = "0.15", optional = true }
 
 [lints]
 workspace = true
