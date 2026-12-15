@@ -16,11 +16,22 @@
 //!   above the routine's `accept` threshold, over confirmation questions
 //!   labeled "no";
 //! - latency p50, p95 and max of each `decide` call, in milliseconds.
+//!
+//! Every run can be made twice: unrestricted, and restricted to the verb
+//! frame of each question (amendment 2, see [`crate::frame`]). A question's
+//! frame is the one whose verb or alias starts the request, written in the
+//! data as `frame`; confirmation questions are never restricted. The
+//! restricted run also reports how many options the frame removed and how
+//! often the fallback to the unrestricted question fired.
 
-use crate::question::{confirm_question, intent_question, slot_question, CONFIRM_YES};
+use crate::frame::{
+    decide_intent, decide_slot, intent_question_in, slot_question_in, Fallback, FramedIntent,
+    FramedSlot, TypedCandidate,
+};
+use crate::question::{confirm_question, CONFIRM_YES};
 use reflex_types::{
-    AppId, CancelToken, DecideContext, DecideKind, DecideQuestion, DecisionModel, Route, Routine,
-    RoutineId, Thresholds,
+    AppId, CancelToken, DecideContext, DecideKind, DecideQuestion, DecisionModel, ObjectType,
+    Route, Routine, RoutineId, Thresholds, VerbFrame,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -32,6 +43,9 @@ use thiserror::Error;
 pub const SEED_ROUTINES: &str = include_str!("../data/routines.json");
 /// The seed labeled question set shipped with the crate.
 pub const SEED_QUESTIONS: &str = include_str!("../data/questions.jsonl");
+/// The verb frames the seed set is labeled with: a copy of the frames that
+/// ship in `reflex-match`, which this crate cannot depend on.
+pub const SEED_FRAMES: &str = include_str!("../data/frames.json");
 
 /// The expected answer label of an intent question that matches no routine.
 pub const EXPECT_NONE: &str = "none";
@@ -50,6 +64,9 @@ pub enum BenchError {
     /// The routine catalog is not valid JSON of the expected shape.
     #[error("routine catalog: {0}")]
     Routines(serde_json::Error),
+    /// The frame list is not valid JSON of the expected shape.
+    #[error("frames: {0}")]
+    Frames(serde_json::Error),
     /// A question line is not valid JSON of the expected shape.
     #[error("question line {line}: {source}")]
     Parse {
@@ -84,6 +101,9 @@ pub struct CatalogRoutine {
     /// Tier 2 thresholds. Defaults when absent.
     #[serde(default)]
     pub thresholds: Option<Thresholds>,
+    /// The verb frame the routine belongs to, when it has one.
+    #[serde(default)]
+    pub verb: Option<String>,
 }
 
 impl CatalogRoutine {
@@ -104,6 +124,8 @@ impl CatalogRoutine {
             status: Default::default(),
             thresholds: self.thresholds.unwrap_or_default(),
             promotion: Default::default(),
+            goal: None,
+            verb: self.verb.clone(),
         }
     }
 }
@@ -112,6 +134,11 @@ impl CatalogRoutine {
 pub fn parse_routines(json: &str) -> Result<Vec<Routine>, BenchError> {
     let list: Vec<CatalogRoutine> = serde_json::from_str(json).map_err(BenchError::Routines)?;
     Ok(list.iter().map(CatalogRoutine::to_routine).collect())
+}
+
+/// Parses a frame list: a JSON array of [`VerbFrame`].
+pub fn parse_frames(json: &str) -> Result<Vec<VerbFrame>, BenchError> {
+    serde_json::from_str(json).map_err(BenchError::Frames)
 }
 
 /// One labeled question as written in the JSONL file.
@@ -137,6 +164,9 @@ pub enum LabeledQuestion {
         /// Why this case is in the set.
         #[serde(default)]
         note: Option<String>,
+        /// The verb frame of the request's leading verb, if any.
+        #[serde(default)]
+        frame: Option<String>,
     },
     /// Which candidate fills a slot.
     Slot {
@@ -150,6 +180,10 @@ pub enum LabeledQuestion {
         candidates: Vec<String>,
         /// The expected candidate, verbatim.
         expected: String,
+        /// The kind of object of each candidate, when known. Empty means
+        /// unknown for every candidate.
+        #[serde(default)]
+        candidate_types: Vec<ObjectType>,
         /// Frontmost app.
         #[serde(default)]
         frontmost_app: Option<String>,
@@ -159,6 +193,9 @@ pub enum LabeledQuestion {
         /// Why this case is in the set.
         #[serde(default)]
         note: Option<String>,
+        /// The verb frame of the request's leading verb, if any.
+        #[serde(default)]
+        frame: Option<String>,
     },
     /// Whether a routine's trigger really matches.
     Confirm {
@@ -182,6 +219,9 @@ pub enum LabeledQuestion {
         /// Why this case is in the set.
         #[serde(default)]
         note: Option<String>,
+        /// The verb frame of the request's leading verb, if any.
+        #[serde(default)]
+        frame: Option<String>,
     },
 }
 
@@ -199,6 +239,63 @@ pub struct PreparedQuestion {
     pub option_routines: Vec<Option<RoutineId>>,
     /// Accept threshold of the routine behind each option, where there is one.
     pub accept: Vec<Option<f32>>,
+    /// The question under its verb frame, for intent and slot questions
+    /// that have one. Option indexes of the answer are those of `question`.
+    pub framed: Option<Framed>,
+}
+
+/// An intent or slot question built under its verb frame.
+#[derive(Debug, Clone)]
+pub enum Framed {
+    /// An intent question.
+    Intent(FramedIntent),
+    /// A slot question.
+    Slot(FramedSlot),
+}
+
+impl Framed {
+    /// Options of the question asked first under the frame: the restricted
+    /// one, or the unrestricted one when the frame kept nothing.
+    pub fn first_options(&self) -> usize {
+        match self {
+            Framed::Intent(f) => f
+                .restricted
+                .as_ref()
+                .unwrap_or(&f.unrestricted)
+                .question
+                .options
+                .len(),
+            Framed::Slot(f) => f
+                .restricted
+                .as_ref()
+                .unwrap_or(&f.unrestricted)
+                .options
+                .len(),
+        }
+    }
+
+    /// True when the frame removed at least one option.
+    pub fn narrowed(&self) -> bool {
+        match self {
+            Framed::Intent(f) => f.restricted.as_ref() != Some(&f.unrestricted),
+            Framed::Slot(f) => f.restricted.as_ref() != Some(&f.unrestricted),
+        }
+    }
+
+    /// True when the frame removed the option at `expected` (an index into
+    /// the unrestricted options). "None of these" is never removed.
+    pub fn hides(&self, expected: usize) -> bool {
+        match self {
+            Framed::Intent(f) => match f.unrestricted.routine_at(expected) {
+                None => false,
+                Some(id) => !f
+                    .restricted
+                    .as_ref()
+                    .is_some_and(|r| r.routine_ids.contains(id)),
+            },
+            Framed::Slot(f) => !f.kept.contains(&expected),
+        }
+    }
 }
 
 fn ctx(app: &Option<String>, tree: &Option<String>) -> DecideContext {
@@ -211,12 +308,27 @@ fn ctx(app: &Option<String>, tree: &Option<String>) -> DecideContext {
 }
 
 /// Builds every question through the question builders and checks that
-/// each has a valid expected option.
+/// each has a valid expected option. A question's `frame` must name one of
+/// `frames` by its verb.
 pub fn prepare(
     routines: &[Routine],
+    frames: &[VerbFrame],
     questions: &[LabeledQuestion],
 ) -> Result<Vec<PreparedQuestion>, BenchError> {
     let by_id: BTreeMap<&str, &Routine> = routines.iter().map(|r| (r.id.as_str(), r)).collect();
+    let frame_of = |id: &str, name: &Option<String>| -> Result<Option<&VerbFrame>, BenchError> {
+        name.as_ref()
+            .map(|n| {
+                frames
+                    .iter()
+                    .find(|f| &f.verb == n)
+                    .ok_or_else(|| BenchError::Invalid {
+                        id: id.to_owned(),
+                        message: format!("unknown frame {n:?}"),
+                    })
+            })
+            .transpose()
+    };
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::with_capacity(questions.len());
     for q in questions {
@@ -240,6 +352,7 @@ pub fn prepare(
                 expected,
                 frontmost_app,
                 tree_text,
+                frame,
                 ..
             } => {
                 let rs = shortlist
@@ -251,7 +364,13 @@ pub fn prepare(
                             .ok_or_else(|| invalid(id, format!("unknown routine {r:?}")))
                     })
                     .collect::<Result<Vec<&Routine>, _>>()?;
-                let iq = intent_question(request, &rs, &ctx(frontmost_app, tree_text));
+                let fi = intent_question_in(
+                    request,
+                    &rs,
+                    frame_of(id, frame)?,
+                    &ctx(frontmost_app, tree_text),
+                );
+                let iq = fi.unrestricted.clone();
                 let expected = if expected == EXPECT_NONE {
                     iq.none_index
                 } else {
@@ -274,6 +393,7 @@ pub fn prepare(
                     expected,
                     option_routines,
                     accept,
+                    framed: frame.is_some().then_some(Framed::Intent(fi)),
                 }
             }
             LabeledQuestion::Slot {
@@ -284,10 +404,32 @@ pub fn prepare(
                 expected,
                 frontmost_app,
                 tree_text,
+                frame,
+                candidate_types,
                 ..
             } => {
-                let question =
-                    slot_question(request, slot, candidates, &ctx(frontmost_app, tree_text));
+                if !candidate_types.is_empty() && candidate_types.len() != candidates.len() {
+                    return Err(invalid(
+                        id,
+                        "candidate_types and candidates differ in length".into(),
+                    ));
+                }
+                let typed: Vec<TypedCandidate> = candidates
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| TypedCandidate {
+                        text: c.clone(),
+                        object: candidate_types.get(i).copied(),
+                    })
+                    .collect();
+                let fs = slot_question_in(
+                    request,
+                    slot,
+                    &typed,
+                    frame_of(id, frame)?,
+                    &ctx(frontmost_app, tree_text),
+                );
+                let question = fs.unrestricted.clone();
                 let expected = candidates
                     .iter()
                     .position(|c| c == expected)
@@ -299,6 +441,7 @@ pub fn prepare(
                     expected,
                     option_routines: vec![None; n],
                     accept: vec![None; n],
+                    framed: frame.is_some().then_some(Framed::Slot(fs)),
                 }
             }
             LabeledQuestion::Confirm {
@@ -337,6 +480,7 @@ pub fn prepare(
                     expected,
                     option_routines: vec![Some(r.id.clone()), None],
                     accept: vec![Some(r.thresholds.accept), None],
+                    framed: None,
                 }
             }
         };
@@ -368,6 +512,7 @@ pub fn parse_questions(jsonl: &str) -> Result<Vec<LabeledQuestion>, BenchError> 
 pub fn seed_set() -> Result<Vec<PreparedQuestion>, BenchError> {
     prepare(
         &parse_routines(SEED_ROUTINES)?,
+        &parse_frames(SEED_FRAMES)?,
         &parse_questions(SEED_QUESTIONS)?,
     )
 }
@@ -379,10 +524,20 @@ fn read(path: &Path) -> Result<String, BenchError> {
     })
 }
 
-/// Loads and prepares a set from a routine catalog and a JSONL file.
-pub fn load_set(routines: &Path, questions: &Path) -> Result<Vec<PreparedQuestion>, BenchError> {
+/// Loads and prepares a set from a routine catalog, a frame list and a
+/// JSONL file. With no frame list, the seed frames are used.
+pub fn load_set(
+    routines: &Path,
+    frames: Option<&Path>,
+    questions: &Path,
+) -> Result<Vec<PreparedQuestion>, BenchError> {
+    let frames = match frames {
+        Some(p) => parse_frames(&read(p)?)?,
+        None => parse_frames(SEED_FRAMES)?,
+    };
     prepare(
         &parse_routines(&read(routines)?)?,
+        &frames,
         &parse_questions(&read(questions)?)?,
     )
 }
@@ -442,6 +597,9 @@ pub struct BenchReport {
     pub model: String,
     /// What produced the numbers. Fake models say so here.
     pub note: String,
+    /// How the questions were asked.
+    #[serde(default)]
+    pub mode: RunMode,
     /// All questions.
     pub overall: Tally,
     /// Per kind: `intent`, `slot`, `confirm`.
@@ -456,8 +614,66 @@ pub struct BenchReport {
     pub errors: usize,
     /// Latency of every call, errors included.
     pub latency: Latency,
+    /// Latency per kind: prompts differ in length by kind.
+    #[serde(default)]
+    pub latency_per_kind: BTreeMap<String, Latency>,
+    /// Model load time in milliseconds, when the caller measured it.
+    #[serde(default)]
+    pub load_ms: Option<f64>,
+    /// Untimed warm-up calls made before the run, and their total time in
+    /// milliseconds (the first call pays one-off GPU setup).
+    #[serde(default)]
+    pub warmup: Option<Warmup>,
+    /// Questions in the set (before `--repeat`).
+    #[serde(default)]
+    pub set_size: usize,
+    /// The command that produced the report, when the caller records it.
+    #[serde(default)]
+    pub command: Option<String>,
     /// The questions missed.
     pub misses: Vec<Miss>,
+    /// In a restricted run, what the frame did, per kind (`intent`,
+    /// `slot`). Empty otherwise.
+    #[serde(default)]
+    pub restriction: BTreeMap<String, RestrictionStats>,
+    /// The restricted run of the same model and set, when both were run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restricted: Option<Box<BenchReport>>,
+}
+
+/// Untimed warm-up calls.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Warmup {
+    /// Calls made.
+    pub calls: usize,
+    /// Total time of those calls, in milliseconds.
+    pub total_ms: f64,
+}
+
+/// Makes `calls` untimed calls with the first questions of `set`, so that
+/// one-off setup (Metal pipeline compilation, page faults on mapped
+/// weights) is not counted in the run's percentiles.
+pub fn warm_up(model: &dyn DecisionModel, set: &[PreparedQuestion], calls: usize) -> Warmup {
+    let start = Instant::now();
+    let mut made = 0;
+    let calls = if set.is_empty() { 0 } else { calls };
+    for pq in set.iter().cycle().take(calls) {
+        let _ = model.decide(&pq.question, &CancelToken::new());
+        made += 1;
+    }
+    Warmup {
+        calls: made,
+        total_ms: start.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+fn latency_of(mut times: Vec<f64>) -> Latency {
+    times.sort_by(f64::total_cmp);
+    Latency {
+        p50_ms: percentile(&times, 50.0),
+        p95_ms: percentile(&times, 95.0),
+        max_ms: times.last().copied().unwrap_or(0.0),
+    }
 }
 
 fn kind_key(kind: DecideKind) -> &'static str {
@@ -485,22 +701,131 @@ pub fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[rank.clamp(1, sorted.len()) - 1]
 }
 
-/// Runs every question once through `model` and scores the answers.
+/// How a run asks its questions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunMode {
+    /// Every question over all its options.
+    #[default]
+    Unrestricted,
+    /// Intent and slot questions with a frame are restricted to it, with the
+    /// fallback of [`crate::frame`]. Confirmation questions are unchanged.
+    Restricted,
+}
+
+/// What the verb-frame restriction did, for one kind of question.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RestrictionStats {
+    /// Questions of this kind with a frame.
+    pub framed: usize,
+    /// Of those, questions where the frame removed at least one option.
+    pub narrowed: usize,
+    /// Mean options of the unrestricted question, over framed questions.
+    pub mean_options_unrestricted: f64,
+    /// Mean options of the first question asked under the frame (the
+    /// restricted one, "none of these" included), over framed questions.
+    pub mean_options_restricted: f64,
+    /// Fallbacks because the frame kept no option.
+    pub fallback_empty: usize,
+    /// Fallbacks because the model answered "none of these" to the
+    /// restricted question.
+    pub fallback_none: usize,
+    /// Fallbacks over framed questions.
+    pub fallback_rate: Rate,
+    /// Questions whose expected option the frame removed, and how many of
+    /// them were still answered correctly thanks to the fallback.
+    pub hidden: Rate,
+    /// Model calls made for framed questions.
+    pub model_calls: usize,
+}
+
+/// Runs every question once through `model`, unrestricted, and scores the
+/// answers.
 pub fn run(model: &dyn DecisionModel, set: &[PreparedQuestion], note: &str) -> BenchReport {
+    run_mode(model, set, note, RunMode::Unrestricted)
+}
+
+/// Runs both modes and returns the unrestricted report with the restricted
+/// one attached as [`BenchReport::restricted`].
+pub fn run_both(model: &dyn DecisionModel, set: &[PreparedQuestion], note: &str) -> BenchReport {
+    let mut r = run_mode(model, set, note, RunMode::Unrestricted);
+    r.restricted = Some(Box::new(run_mode(model, set, note, RunMode::Restricted)));
+    r
+}
+
+struct Outcome {
+    chosen: Result<(usize, f32), String>,
+    fallback: Option<Fallback>,
+    calls: usize,
+}
+
+fn ask(model: &dyn DecisionModel, pq: &PreparedQuestion, mode: RunMode) -> Outcome {
+    let cancel = CancelToken::new();
+    let n = pq.question.options.len();
+    let framed = match mode {
+        RunMode::Restricted => pq.framed.as_ref(),
+        RunMode::Unrestricted => None,
+    };
+    let answer = match framed {
+        Some(Framed::Intent(f)) => decide_intent(model, f, &cancel),
+        Some(Framed::Slot(f)) => decide_slot(model, f, &cancel),
+        None => {
+            let chosen = match model.decide(&pq.question, &cancel) {
+                Ok(a) if a.probs.len() == n => {
+                    a.best().ok_or_else(|| "error: no answer".to_owned())
+                }
+                Ok(a) => Err(format!("error: {} probabilities", a.probs.len())),
+                Err(e) => Err(format!("error: {e}")),
+            };
+            return Outcome {
+                chosen,
+                fallback: None,
+                calls: 1,
+            };
+        }
+    };
+    match answer {
+        Ok(a) => Outcome {
+            chosen: Ok((a.option, a.prob)),
+            fallback: a.fallback,
+            calls: a.calls,
+        },
+        Err(e) => Outcome {
+            chosen: Err(format!("error: {e}")),
+            fallback: None,
+            calls: 1,
+        },
+    }
+}
+
+/// Runs every question once through `model` in `mode` and scores the
+/// answers. Latency is that of the whole decision, fallback included.
+pub fn run_mode(
+    model: &dyn DecisionModel,
+    set: &[PreparedQuestion],
+    note: &str,
+    mode: RunMode,
+) -> BenchReport {
     let mut overall = Tally::default();
     let mut per_kind: BTreeMap<String, Tally> = BTreeMap::new();
     let mut wrong_fire = Rate::default();
     let mut false_yes = Rate::default();
     let mut errors = 0;
     let mut times = Vec::with_capacity(set.len());
+    let mut kind_times: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut misses = Vec::new();
+    let mut restriction: BTreeMap<String, RestrictionStats> = BTreeMap::new();
 
     for pq in set {
         let kind = pq.question.kind;
-        let cancel = CancelToken::new();
         let start = Instant::now();
-        let result = model.decide(&pq.question, &cancel);
-        times.push(start.elapsed().as_secs_f64() * 1000.0);
+        let outcome = ask(model, pq, mode);
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        times.push(ms);
+        kind_times
+            .entry(kind_key(kind).to_owned())
+            .or_default()
+            .push(ms);
 
         let slice = per_kind.entry(kind_key(kind).to_owned()).or_default();
         slice.n += 1;
@@ -512,36 +837,41 @@ pub fn run(model: &dyn DecisionModel, set: &[PreparedQuestion], note: &str) -> B
             false_yes.n += 1;
         }
         let expected_text = pq.question.options[pq.expected].clone();
+        let correct = matches!(outcome.chosen, Ok((c, _)) if c == pq.expected);
 
-        let answer = match result {
-            Ok(a) if a.probs.len() == pq.question.options.len() => a,
-            Ok(a) => {
+        if let (RunMode::Restricted, Some(f)) = (mode, &pq.framed) {
+            let st = restriction.entry(kind_key(kind).to_owned()).or_default();
+            st.framed += 1;
+            st.narrowed += usize::from(f.narrowed());
+            st.mean_options_unrestricted += pq.question.options.len() as f64;
+            st.mean_options_restricted += f.first_options() as f64;
+            match outcome.fallback {
+                Some(Fallback::EmptyRestriction) => st.fallback_empty += 1,
+                Some(Fallback::AnsweredNone) => st.fallback_none += 1,
+                None => {}
+            }
+            if f.hides(pq.expected) {
+                st.hidden.n += 1;
+                st.hidden.count += usize::from(correct);
+            }
+            st.model_calls += outcome.calls;
+        }
+
+        let (chosen, prob) = match outcome.chosen {
+            Ok(c) => c,
+            Err(got) => {
                 errors += 1;
                 misses.push(Miss {
                     id: pq.id.clone(),
                     kind,
                     expected: expected_text,
-                    got: format!("error: {} probabilities", a.probs.len()),
-                    prob: None,
-                });
-                continue;
-            }
-            Err(e) => {
-                errors += 1;
-                misses.push(Miss {
-                    id: pq.id.clone(),
-                    kind,
-                    expected: expected_text,
-                    got: format!("error: {e}"),
+                    got,
                     prob: None,
                 });
                 continue;
             }
         };
-        let Some((chosen, prob)) = answer.best() else {
-            continue;
-        };
-        if chosen == pq.expected {
+        if correct {
             slice.correct += 1;
             overall.correct += 1;
             continue;
@@ -574,21 +904,38 @@ pub fn run(model: &dyn DecisionModel, set: &[PreparedQuestion], note: &str) -> B
     }
     wrong_fire.rate = ratio(wrong_fire.count, wrong_fire.n);
     false_yes.rate = ratio(false_yes.count, false_yes.n);
-    times.sort_by(f64::total_cmp);
+    for st in restriction.values_mut() {
+        let n = st.framed.max(1) as f64;
+        st.mean_options_unrestricted /= n;
+        st.mean_options_restricted /= n;
+        st.fallback_rate = Rate {
+            count: st.fallback_empty + st.fallback_none,
+            n: st.framed,
+            rate: ratio(st.fallback_empty + st.fallback_none, st.framed),
+        };
+        st.hidden.rate = ratio(st.hidden.count, st.hidden.n);
+    }
     BenchReport {
         model: model.name().to_owned(),
         note: note.to_owned(),
+        mode,
         overall,
         per_kind,
         wrong_fire,
         false_yes,
         errors,
-        latency: Latency {
-            p50_ms: percentile(&times, 50.0),
-            p95_ms: percentile(&times, 95.0),
-            max_ms: times.last().copied().unwrap_or(0.0),
-        },
+        latency: latency_of(times),
+        latency_per_kind: kind_times
+            .into_iter()
+            .map(|(k, v)| (k, latency_of(v)))
+            .collect(),
+        restriction,
+        load_ms: None,
+        warmup: None,
+        set_size: set.len(),
+        command: None,
         misses,
+        restricted: None,
     }
 }
 
@@ -600,6 +947,11 @@ impl BenchReport {
         if !self.note.is_empty() {
             s.push_str(&format!("note:  {}\n", self.note));
         }
+        let mode = match self.mode {
+            RunMode::Unrestricted => "unrestricted",
+            RunMode::Restricted => "restricted to the verb frame",
+        };
+        s.push_str(&format!("mode:  {mode}\n"));
         s.push_str(&format!(
             "{:<14} {:>5} {:>8} {:>9}\n",
             "slice", "n", "correct", "accuracy"
@@ -634,6 +986,29 @@ impl BenchReport {
             "latency ms     p50 {:.3}  p95 {:.3}  max {:.3}\n",
             self.latency.p50_ms, self.latency.p95_ms, self.latency.max_ms
         ));
+        for (k, l) in &self.latency_per_kind {
+            s.push_str(&format!(
+                "  {:<12} p50 {:.3}  p95 {:.3}  max {:.3}\n",
+                k, l.p50_ms, l.p95_ms, l.max_ms
+            ));
+        }
+        for (k, r) in &self.restriction {
+            s.push_str(&format!(
+                "frame {:<8} framed {} narrowed {} options {:.2} -> {:.2}  fallbacks {} \
+                 (empty {}, none {})  hidden {} recovered {}  model calls {}\n",
+                k,
+                r.framed,
+                r.narrowed,
+                r.mean_options_unrestricted,
+                r.mean_options_restricted,
+                r.fallback_rate.count,
+                r.fallback_empty,
+                r.fallback_none,
+                r.hidden.n,
+                r.hidden.count,
+                r.model_calls
+            ));
+        }
         for m in &self.misses {
             s.push_str(&format!(
                 "miss {:<12} {:<8} expected {:?} got {:?}{}\n",
@@ -644,6 +1019,54 @@ impl BenchReport {
                 m.prob.map(|p| format!(" p={p:.2}")).unwrap_or_default()
             ));
         }
+        if let Some(r) = &self.restricted {
+            s.push('\n');
+            s.push_str(&r.to_table());
+            s.push_str(&self.comparison(r));
+        }
+        s
+    }
+
+    /// Side-by-side summary of this run and `other`.
+    fn comparison(&self, other: &BenchReport) -> String {
+        let pct = |t: Option<&Tally>| {
+            t.map(|t| format!("{:.1}%", t.accuracy * 100.0))
+                .unwrap_or_else(|| "-".into())
+        };
+        let mut s = format!("\n{:<22} {:>14} {:>14}\n", "", "unrestricted", "restricted");
+        let mut row = |name: &str, a: String, b: String| {
+            s.push_str(&format!("{name:<22} {a:>14} {b:>14}\n"));
+        };
+        row(
+            "accuracy",
+            pct(Some(&self.overall)),
+            pct(Some(&other.overall)),
+        );
+        for k in ["intent", "slot", "confirm"] {
+            row(
+                &format!("accuracy {k}"),
+                pct(self.per_kind.get(k)),
+                pct(other.per_kind.get(k)),
+            );
+        }
+        let rate = |r: &Rate| format!("{}/{}", r.count, r.n);
+        row(
+            "wrong fires",
+            rate(&self.wrong_fire),
+            rate(&other.wrong_fire),
+        );
+        row("false yes", rate(&self.false_yes), rate(&other.false_yes));
+        let ms = |v: f64| format!("{v:.1} ms");
+        row(
+            "latency p50",
+            ms(self.latency.p50_ms),
+            ms(other.latency.p50_ms),
+        );
+        row(
+            "latency p95",
+            ms(self.latency.p95_ms),
+            ms(other.latency.p95_ms),
+        );
         s
     }
 
@@ -685,6 +1108,7 @@ mod tests {
     fn tiny() -> Vec<PreparedQuestion> {
         prepare(
             &parse_routines(TINY_ROUTINES).unwrap(),
+            &parse_frames(SEED_FRAMES).unwrap(),
             &parse_questions(TINY_QUESTIONS).unwrap(),
         )
         .unwrap()
@@ -772,8 +1196,14 @@ mod tests {
             ] {
                 assert!((x - y).abs() < 1e-9, "{x} {y}");
             }
+            for (k, la) in &a.latency_per_kind {
+                let lb = &b.latency_per_kind[k];
+                assert!((la.p50_ms - lb.p50_ms).abs() < 1e-9);
+                assert!((la.p95_ms - lb.p95_ms).abs() < 1e-9);
+            }
             let mut a = a.clone();
             a.latency = b.latency.clone();
+            a.latency_per_kind = b.latency_per_kind.clone();
             assert_eq!(&a, b);
         };
         same(&back, &r);
@@ -789,6 +1219,21 @@ mod tests {
     }
 
     #[test]
+    fn warm_up_and_per_kind_latency() {
+        let set = tiny();
+        let w = warm_up(&FakeDecider::new(), &set, 7);
+        assert_eq!(w.calls, 7);
+        assert_eq!(warm_up(&FakeDecider::new(), &[], 3).calls, 0);
+        let r = run(&FakeDecider::new(), &set, "");
+        assert_eq!(r.set_size, 5);
+        assert_eq!(
+            r.latency_per_kind.keys().collect::<Vec<_>>(),
+            vec!["confirm", "intent", "slot"]
+        );
+        assert!(r.load_ms.is_none() && r.warmup.is_none() && r.command.is_none());
+    }
+
+    #[test]
     fn percentiles() {
         let v: Vec<f64> = (1..=100).map(f64::from).collect();
         assert_eq!(percentile(&v, 50.0), 50.0);
@@ -800,6 +1245,7 @@ mod tests {
     #[test]
     fn invalid_questions_are_rejected() {
         let routines = parse_routines(TINY_ROUTINES).unwrap();
+        let frames = parse_frames(SEED_FRAMES).unwrap();
         for bad in [
             r#"{"kind":"intent","id":"x","request":"r","shortlist":["nope"],"expected":"none"}"#,
             r#"{"kind":"intent","id":"x","request":"r","shortlist":["slack.open"],"expected":"slack.close"}"#,
@@ -807,16 +1253,18 @@ mod tests {
             r#"{"kind":"slot","id":"x","request":"r","slot":"p","candidates":["a"],"expected":"a"}"#,
             r#"{"kind":"confirm","id":"x","request":"r","routine":"slack.open","expected":"maybe"}"#,
             r#"{"kind":"confirm","id":"x","request":"r","routine":"slack.open","trigger":3,"expected":"no"}"#,
+            r#"{"kind":"intent","id":"x","request":"r","shortlist":["slack.open"],"expected":"none","frame":"juggle"}"#,
+            r#"{"kind":"slot","id":"x","request":"r","slot":"p","candidates":["a","b"],"expected":"a","candidate_types":["app"]}"#,
         ] {
             let qs = parse_questions(bad).unwrap();
-            assert!(prepare(&routines, &qs).is_err(), "{bad}");
+            assert!(prepare(&routines, &frames, &qs).is_err(), "{bad}");
         }
         let dup = format!(
             "{}\n{}",
             r#"{"kind":"slot","id":"x","request":"r","slot":"p","candidates":["a","b"],"expected":"a"}"#,
             r#"{"kind":"slot","id":"x","request":"r","slot":"p","candidates":["a","b"],"expected":"a"}"#
         );
-        assert!(prepare(&routines, &parse_questions(&dup).unwrap()).is_err());
+        assert!(prepare(&routines, &frames, &parse_questions(&dup).unwrap()).is_err());
         assert!(matches!(
             parse_questions("{not json"),
             Err(BenchError::Parse { line: 1, .. })
@@ -833,7 +1281,7 @@ mod tests {
         let raw = parse_questions(SEED_QUESTIONS).unwrap();
         let set = seed_set().unwrap();
         assert_eq!(raw.len(), set.len());
-        assert!(set.len() >= 60, "only {} questions", set.len());
+        assert!(set.len() >= 300, "only {} questions", set.len());
         let count = |k: DecideKind| set.iter().filter(|q| q.question.kind == k).count();
         assert!(count(DecideKind::Intent) >= 20);
         assert!(count(DecideKind::Slot) >= 10);
@@ -858,6 +1306,37 @@ mod tests {
             &|q| matches!(q, LabeledQuestion::Slot { candidates, .. }
             if candidates.iter().filter(|c| c.starts_with("Jack")).count() >= 2)
         ));
+        // Every routine of a frame names a known frame, and the frame data
+        // covers the verbs the specification requires.
+        let frames = parse_frames(SEED_FRAMES).unwrap();
+        for v in [
+            "open",
+            "show",
+            "switch to",
+            "close",
+            "quit",
+            "search",
+            "find",
+            "play",
+            "pause",
+            "type",
+            "message",
+            "send",
+            "reply",
+            "delete",
+        ] {
+            assert!(frames.iter().any(|f| f.verb == v), "{v}");
+        }
+        for r in &routines {
+            if let Some(v) = &r.verb {
+                assert!(frames.iter().any(|f| &f.verb == v), "{}: {v}", r.id);
+            }
+        }
+        // Some slot questions mix object types, so the frame narrows them.
+        assert!(set
+            .iter()
+            .filter(|q| q.question.kind == DecideKind::Slot)
+            .any(|q| q.framed.as_ref().is_some_and(Framed::narrowed)));
     }
 
     #[test]
@@ -874,5 +1353,93 @@ mod tests {
         // The fake is a keyword heuristic, so it is not perfect; it must still
         // beat chance clearly, or the set or the fake is broken.
         assert!(r.overall.accuracy > 0.6, "{}", r.to_table());
+    }
+
+    const FRAMED_ROUTINES: &str = r#"[
+        {"id": "slack.open", "triggers": ["open slack"], "verb": "open"},
+        {"id": "slack.close", "triggers": ["close slack"], "verb": "close"},
+        {"id": "system.mute", "triggers": ["mute"]}
+    ]"#;
+
+    const FRAMED_QUESTIONS: &str = r##"
+{"kind":"intent","id":"i1","request":"open slack","shortlist":["slack.close","slack.open","system.mute"],"expected":"slack.open","frame":"open"}
+{"kind":"intent","id":"i2","request":"mute","shortlist":["slack.open","system.mute"],"expected":"system.mute"}
+{"kind":"intent","id":"i3","request":"open slack","shortlist":["slack.close","system.mute"],"expected":"none","frame":"open"}
+{"kind":"slot","id":"s1","request":"quit slack","slot":"object","candidates":["#slack","Slack"],"candidate_types":["conversation","app"],"expected":"Slack","frame":"quit"}
+{"kind":"slot","id":"s2","request":"find the song","slot":"object","candidates":["song.mp3","song.txt"],"candidate_types":["media","file"],"expected":"song.mp3","frame":"find"}
+{"kind":"confirm","id":"c1","request":"open slack","routine":"slack.open","expected":"yes","frame":"open"}
+"##;
+
+    fn framed_set() -> Vec<PreparedQuestion> {
+        prepare(
+            &parse_routines(FRAMED_ROUTINES).unwrap(),
+            &parse_frames(SEED_FRAMES).unwrap(),
+            &parse_questions(FRAMED_QUESTIONS).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn unrestricted_mode_ignores_frames() {
+        let set = framed_set();
+        let a = run(&first_option(), &set, "");
+        assert_eq!(a.mode, RunMode::Unrestricted);
+        assert!(a.restriction.is_empty());
+        // First option everywhere: only s2 (song.mp3) and c1 (yes) are right.
+        assert_eq!(a.overall.correct, 2, "{}", a.to_table());
+    }
+
+    #[test]
+    fn restricted_mode_counts_options_fallbacks_and_hidden_answers() {
+        let set = framed_set();
+        // Always picks the first option: under the frame that is the right
+        // routine for i1, "none" for i3 (empty restriction), Slack for s1,
+        // and song.txt for s2, where the frame hid the answer and "none" was
+        // not chosen.
+        let r = run_mode(&first_option(), &set, "", RunMode::Restricted);
+        assert_eq!(r.mode, RunMode::Restricted);
+        let i = &r.restriction["intent"];
+        assert_eq!((i.framed, i.narrowed), (2, 2));
+        // i1: 4 options -> 2 (slack.open, none); i3: 3 -> 3 (empty, asked
+        // unrestricted).
+        assert!((i.mean_options_unrestricted - 3.5).abs() < 1e-9);
+        assert!((i.mean_options_restricted - 2.5).abs() < 1e-9);
+        assert_eq!((i.fallback_empty, i.fallback_none), (1, 0));
+        assert_eq!(i.fallback_rate.count, 1);
+        assert_eq!(i.model_calls, 2);
+        let sl = &r.restriction["slot"];
+        assert_eq!((sl.framed, sl.narrowed), (2, 2));
+        assert_eq!((sl.hidden.n, sl.hidden.count), (1, 0));
+        assert!(!r.restriction.contains_key("confirm"));
+        // i1 right; i2 (no frame) picks slack.open: wrong; i3 falls back
+        // and picks slack.close: wrong; s1 right; s2 wrong; c1 right.
+        assert_eq!(r.overall.correct, 3, "{}", r.to_table());
+
+        // A model that answers "none" whenever it is offered falls back and
+        // recovers the hidden answer.
+        let none_first = FakeDecider::from_fn(|q| {
+            let n = q.options.len();
+            let mut probs = vec![0.0; n];
+            let none = q.options.iter().position(|o| o == crate::NONE_OF_THESE);
+            probs[none.unwrap_or(0)] = 1.0;
+            Ok(DecideAnswer { probs })
+        });
+        let r = run_mode(&none_first, &set, "", RunMode::Restricted);
+        let sl = &r.restriction["slot"];
+        assert_eq!(sl.fallback_none, 2);
+        assert_eq!(sl.model_calls, 4);
+        assert_eq!((sl.hidden.n, sl.hidden.count), (1, 1));
+    }
+
+    #[test]
+    fn both_modes_are_reported_together() {
+        let r = run_both(&FakeDecider::new(), &framed_set(), "");
+        let back: BenchReport = serde_json::from_str(&r.to_json()).unwrap();
+        let restricted = back.restricted.expect("restricted run in the JSON");
+        assert_eq!(restricted.mode, RunMode::Restricted);
+        assert!(!restricted.restriction.is_empty());
+        let table = r.to_table();
+        assert!(table.contains("unrestricted") && table.contains("restricted to the verb frame"));
+        assert!(table.contains("accuracy intent"));
     }
 }

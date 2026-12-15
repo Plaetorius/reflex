@@ -1,7 +1,8 @@
 //! Embedding shortlist of routine candidates.
 
 use crate::embed::cosine;
-use reflex_types::{tokens, DecideError, Embedder, Routine, RoutineId, Token};
+use crate::frame::verb_in_frame;
+use reflex_types::{tokens, DecideError, Embedder, Routine, RoutineId, Token, VerbFrame};
 
 /// The word a slot placeholder is replaced with before a trigger is embedded.
 ///
@@ -22,6 +23,7 @@ pub struct Candidate {
 
 struct Entry {
     id: RoutineId,
+    verb: Option<String>,
     vectors: Vec<Vec<f32>>,
 }
 
@@ -62,6 +64,7 @@ impl<E: Embedder> Shortlist<E> {
                 .collect::<Result<Vec<_>, _>>()?;
             entries.push(Entry {
                 id: r.id.clone(),
+                verb: r.verb.clone(),
                 vectors,
             });
         }
@@ -89,9 +92,28 @@ impl<E: Embedder> Shortlist<E> {
     /// `k` is clamped to the number of routines. Ties keep the order the
     /// routines were given in. A routine with no trigger scores -1.
     pub fn top_k(&self, text: &str, k: usize) -> Result<Vec<Candidate>, DecideError> {
+        self.top_k_in(text, k, None)
+    }
+
+    /// [`Shortlist::top_k`] among the routines of a verb frame only
+    /// (amendment 2): a routine is kept when its `verb` names the frame.
+    /// `k` is clamped to the number of routines kept. With no frame this is
+    /// [`Shortlist::top_k`]. An empty result means no routine fits the
+    /// frame: the caller falls back to the unrestricted shortlist (see
+    /// [`crate::frame`]).
+    pub fn top_k_in(
+        &self,
+        text: &str,
+        k: usize,
+        frame: Option<&VerbFrame>,
+    ) -> Result<Vec<Candidate>, DecideError> {
         let q = self.embedder.embed(text)?;
-        let mut all: Vec<Candidate> = self
+        let entries: Vec<&Entry> = self
             .entries
+            .iter()
+            .filter(|e| frame.is_none_or(|f| verb_in_frame(e.verb.as_deref(), f)))
+            .collect();
+        let mut all: Vec<Candidate> = entries
             .iter()
             .map(|e| {
                 let (trigger, score) = e
@@ -110,7 +132,7 @@ impl<E: Embedder> Shortlist<E> {
             .collect();
         // Stable sort: equal scores keep routine order.
         all.sort_by(|a, b| b.score.total_cmp(&a.score));
-        all.truncate(k.min(self.entries.len()));
+        all.truncate(k.min(entries.len()));
         Ok(all)
     }
 }
@@ -151,6 +173,8 @@ pub(crate) mod tests {
             status: Default::default(),
             thresholds: Default::default(),
             promotion: Default::default(),
+            goal: None,
+            verb: None,
         }
     }
 
@@ -244,6 +268,42 @@ pub(crate) mod tests {
             s.top_k("open slack", 5).unwrap()[0].id.as_str(),
             "finder.open"
         );
+    }
+
+    #[test]
+    fn top_k_in_keeps_only_the_frame() {
+        let mut cat = catalog();
+        for r in &mut cat {
+            r.verb = match r.id.as_str() {
+                "slack.open" => Some("open".into()),
+                "slack.close" => Some("close".into()),
+                "slack.dm" => Some("message".into()),
+                _ => None,
+            };
+        }
+        let s = Shortlist::build(HashEmbedder::default(), &cat).unwrap();
+        let close = VerbFrame {
+            verb: "close".into(),
+            aliases: vec!["shut".into()],
+            objects: vec![reflex_types::ObjectType::App],
+            required_slots: vec![],
+            risk: reflex_types::RiskClass::Reversible,
+        };
+        let top = s.top_k_in("close slack", 5, Some(&close)).unwrap();
+        assert_eq!(ids(&top), vec!["slack.close"]);
+        // The open/close neighbour is gone under the frame, and back without it.
+        assert_eq!(
+            s.top_k_in("close slack", 2, None).unwrap(),
+            s.top_k("close slack", 2).unwrap()
+        );
+        let play = VerbFrame {
+            verb: "play".into(),
+            ..close.clone()
+        };
+        assert!(s
+            .top_k_in("close slack", 5, Some(&play))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

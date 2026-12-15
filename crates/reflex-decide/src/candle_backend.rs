@@ -9,7 +9,8 @@
 //! Nothing here downloads: the model and the tokenizer are files the caller
 //! names. The tokenizer crate is built without its `http` feature.
 
-use crate::logit::LogitBackend;
+use crate::logit::{LogitBackend, PromptTemplate};
+use crate::question::Prompt;
 use candle_core::quantized::gguf_file;
 use candle_core::{Device, Tensor};
 use candle_transformers::models::{quantized_llama, quantized_qwen3};
@@ -27,17 +28,6 @@ pub enum CandleDevice {
     /// device is available.
     #[default]
     Metal,
-}
-
-/// How the prompt is wrapped before tokenization.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum PromptTemplate {
-    /// The prompt as is, for base models.
-    Raw,
-    /// A ChatML user turn followed by an open assistant turn with an empty
-    /// think block, as Qwen3 chat models expect when not thinking.
-    #[default]
-    ChatMl,
 }
 
 /// Options for [`CandleBackend::load`].
@@ -153,15 +143,6 @@ impl CandleBackend {
             name: format!("candle:{file_name}:{device_name}"),
         })
     }
-
-    fn wrap(&self, prompt: &str) -> String {
-        match self.options.template {
-            PromptTemplate::Raw => prompt.to_owned(),
-            PromptTemplate::ChatMl => format!(
-                "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-            ),
-        }
-    }
 }
 
 /// Token ids that spell `label` as one token, with and without a leading
@@ -195,7 +176,7 @@ impl LogitBackend for CandleBackend {
 
     fn option_logits(
         &self,
-        prompt: &str,
+        prompt: &Prompt,
         labels: &[&str],
         cancel: &CancelToken,
     ) -> Result<Vec<f32>, DecideError> {
@@ -206,7 +187,7 @@ impl LogitBackend for CandleBackend {
         let inner = &mut *inner;
         let enc = inner
             .tokenizer
-            .encode(self.wrap(prompt).as_str(), false)
+            .encode(self.options.template.apply(prompt).as_str(), false)
             .map_err(runtime("tokenize"))?;
         let ids = enc.get_ids();
         if ids.is_empty() {

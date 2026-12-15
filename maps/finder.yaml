@@ -1,0 +1,206 @@
+# App map of the macOS Finder (macOS 14 and later).
+#
+# Sources (read 2026-12-15):
+# - Keyboard shortcuts, Finder section: https://support.apple.com/en-us/102650
+#   Shift-Command-D Desktop, Option-Command-L Downloads, Shift-Command-O
+#   Documents, Shift-Command-U Utilities.
+# - Sidebar menu titles "View > Hide Sidebar, or View > Show Sidebar":
+#   https://support.apple.com/guide/mac-help/customize-the-finder-sidebar-on-mac-mchl83c9e8b8/mac
+# - file: URLs: RFC 8089 (https://www.rfc-editor.org/rfc/rfc8089). The
+#   executor opens them with `/usr/bin/open -u`, which hands a folder URL to
+#   Finder.
+# - Bundle id com.apple.finder: well known, but not stated on an Apple page
+#   that was found. Apple's method is to read CFBundleIdentifier
+#   (https://support.apple.com/guide/deployment/get-the-bundle-id-for-a-mac-app-dep0af2cd611/web);
+#   that was not done here, since the real app is not inspected.
+#
+# Left out on purpose: Shift-Command-A (Applications) and Shift-Command-Period
+# (hidden files) are not on Apple's pages. Amendment 2 (a goal is checked
+# before acting and a satisfied step is skipped) also rules out every
+# shortcut whose end state the grammar cannot state: Home (its title is the
+# user name), Go to Folder, new and close window, new folder, Move to Trash
+# and Empty Trash.
+#
+# Folder window titles are English and unverified, so every routine whose
+# goal reads one is `shadow`.
+
+app: finder
+bundle_id: com.apple.finder
+names: [Finder]
+url_schemes: []
+entities: [Folder, File]
+
+links:
+  - { name: applications, url: "file:///Applications/" }
+  - { name: utilities, url: "file:///Applications/Utilities/" }
+
+landmarks:
+  - { name: downloads, shortcut: cmd+alt+l }
+  - { name: desktop, shortcut: cmd+shift+d }
+  - { name: documents, shortcut: cmd+shift+o }
+  - { name: utilities, shortcut: cmd+shift+u }
+
+routines:
+  - id: finder.open
+    verb: open
+    triggers:
+      - "open finder"
+      - "switch to finder"
+      - "bring up finder"
+    negatives:
+      - "open a new finder window"
+      - "close the finder window"
+      - "open finder settings"
+    goal: 'frontmost(finder)'
+    reversible: true
+    status: active
+    valid_for: { app: finder }
+    routes:
+      - via: ui # direct launch by bundle id (link rung)
+        steps:
+          - { launch: com.apple.finder, expect: 'frontmost(finder)' }
+
+  - id: finder.go_applications
+    verb: open
+    triggers:
+      - "open the applications folder"
+      - "show my applications folder in finder"
+    negatives:
+      - "open the utilities folder"
+      - "quit all applications"
+    goal: 'frontmost(finder) && window.title == "Applications"'
+    reversible: true
+    # unverified: needs a live check (the window title of the folder)
+    status: shadow
+    valid_for: { app: finder }
+    routes:
+      - via: link # fixed file: URL; it brings Finder forward itself
+        open: "file:///Applications/"
+        expect: 'frontmost(finder) && window.title == "Applications"'
+
+  - id: finder.go_utilities
+    verb: open
+    triggers:
+      - "open the utilities folder"
+      - "show utilities in finder"
+    negatives:
+      - "open the applications folder"
+      - "open activity monitor"
+    goal: 'frontmost(finder) && window.title == "Utilities"'
+    reversible: true
+    # unverified: needs a live check (the window title of the folder)
+    status: shadow
+    valid_for: { app: finder }
+    routes:
+      - via: link
+        open: "file:///Applications/Utilities/"
+        expect: 'frontmost(finder) && window.title == "Utilities"'
+      - via: ui # Shift-Command-U, documented
+        steps:
+          - { launch: com.apple.finder, expect: 'frontmost(finder)' }
+          - { press: cmd+shift+u, expect: 'window.title == "Utilities"' }
+
+  - id: finder.go_downloads
+    verb: open
+    triggers:
+      - "open my downloads folder"
+      - "show downloads in finder"
+      - "go to downloads"
+    negatives:
+      - "show my safari downloads"
+      - "open my documents folder"
+      - "delete my downloads"
+    goal: 'frontmost(finder) && window.title == "Downloads"'
+    reversible: true
+    # unverified: needs a live check (the window title of the folder)
+    status: shadow
+    valid_for: { app: finder }
+    routes:
+      - via: ui
+        steps:
+          - { launch: com.apple.finder, expect: 'frontmost(finder)' }
+          - { press: cmd+alt+l, expect: 'window.title == "Downloads"' }
+
+  - id: finder.go_desktop
+    verb: open
+    triggers:
+      - "open my desktop folder"
+      - "show the desktop folder in finder"
+    negatives:
+      - "show the desktop"
+      - "change my desktop wallpaper"
+    goal: 'frontmost(finder) && window.title == "Desktop"'
+    reversible: true
+    # unverified: needs a live check (the window title of the folder)
+    status: shadow
+    valid_for: { app: finder }
+    routes:
+      - via: ui
+        steps:
+          - { launch: com.apple.finder, expect: 'frontmost(finder)' }
+          - { press: cmd+shift+d, expect: 'window.title == "Desktop"' }
+
+  - id: finder.go_documents
+    verb: open
+    triggers:
+      - "open my documents folder"
+      - "show documents in finder"
+      - "go to documents"
+    negatives:
+      - "open my downloads folder"
+      - "open my recent documents"
+    goal: 'frontmost(finder) && window.title == "Documents"'
+    reversible: true
+    # unverified: needs a live check (the window title of the folder)
+    status: shadow
+    valid_for: { app: finder }
+    routes:
+      - via: ui
+        steps:
+          - { launch: com.apple.finder, expect: 'frontmost(finder)' }
+          - { press: cmd+shift+o, expect: 'window.title == "Documents"' }
+
+  - id: finder.show_sidebar
+    verb: show
+    triggers:
+      - "show the finder sidebar"
+      - "turn on the sidebar in finder"
+    negatives:
+      - "hide the finder sidebar"
+      - "customize the finder sidebar"
+    opposites:
+      - "hide the finder sidebar"
+    # The View menu offers "Hide Sidebar" exactly when the sidebar shows.
+    goal: 'exists(role=MenuItem, title="Hide Sidebar")'
+    reversible: true
+    # unverified: needs a live check (menu items in the accessibility tree)
+    status: shadow
+    valid_for: { app: finder }
+    routes:
+      - via: ui
+        steps:
+          - { launch: com.apple.finder, expect: 'frontmost(finder)' }
+          - ax_press: { role: MenuItem, title: "Show Sidebar" }
+            expect: 'exists(role=MenuItem, title="Hide Sidebar")'
+
+  - id: finder.hide_sidebar
+    verb: close
+    triggers:
+      - "hide the finder sidebar"
+      - "turn off the sidebar in finder"
+    negatives:
+      - "show the finder sidebar"
+      - "remove an item from the finder sidebar"
+    opposites:
+      - "show the finder sidebar"
+    goal: 'exists(role=MenuItem, title="Show Sidebar")'
+    reversible: true
+    # unverified: needs a live check (menu items in the accessibility tree)
+    status: shadow
+    valid_for: { app: finder }
+    routes:
+      - via: ui
+        steps:
+          - { launch: com.apple.finder, expect: 'frontmost(finder)' }
+          - ax_press: { role: MenuItem, title: "Hide Sidebar" }
+            expect: 'exists(role=MenuItem, title="Show Sidebar")'

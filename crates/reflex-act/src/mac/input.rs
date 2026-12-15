@@ -1,9 +1,16 @@
 //! [`MacInput`]: the macOS [`InputSink`].
 
-use super::ax::{self, Element};
+use super::ax::{self, Element, Mirror};
 use super::ffi;
 use super::keys;
-use reflex_types::{ActError, AppId, Direction, InputSink, KeyChord, StepAction};
+use crate::resolve;
+use crate::AppControl;
+use objc2_app_kit::{
+    NSApplicationActivationOptions, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration,
+};
+use objc2_foundation::NSString;
+use reflex_ax::MacAxConfig;
+use reflex_types::{ActError, AppId, Direction, InputSink, KeyChord, Selector, StepAction};
 use std::collections::{BTreeMap, HashMap};
 use std::process::Command;
 use std::sync::{Arc, RwLock};
@@ -35,13 +42,25 @@ pub trait CallHandler: Send + Sync {
 ///   An unknown scheme is `Unsupported`.
 /// - `launch` and `quit`: by bundle id, resolved from the short name through
 ///   a small registry (`fixture` is `dev.reflex.fixture`; a name containing
-///   a dot is taken as a bundle id). Unknown names are `Unsupported`. Quit
-///   asks the app to terminate normally and never forces it.
-/// - `ax_press`, `ax_focus`, `ax_set`, `choose`: on the element found by
-///   walking the target app's tree. Work in background.
+///   a dot is taken as a bundle id). Unknown names are `Unsupported`.
+///   Launch is a direct LaunchServices launch by bundle id; an app that is
+///   already running is brought forward instead. Quit asks the app to
+///   terminate normally and never forces it.
+/// - `ax_press`, `ax_focus`, `ax_set`, `choose`: on the element found in a
+///   mirror of the tree `reflex_ax::MacAx` builds (same root, walk order,
+///   limits and role normalization), with [`reflex_types::AxNode::find_path`]
+///   for a selector, so the sink acts on the node the gate judged. Right
+///   before acting, the element's role, title, identifier and secure state
+///   are read again and the action is refused if they no longer match the
+///   node that was resolved. Work in background.
 /// - `press` and `type`: keyboard events. In background they go to the
 ///   target process only (`CGEventPostToPid`); in drive mode to the HID
-///   level. Text is sent as Unicode strings, not guessed key codes.
+///   level, and only after checking, right before each event, that the
+///   focused application's pid is the target's; otherwise nothing more is
+///   posted. Text is sent as Unicode strings, not guessed key codes.
+/// - Text with a control character is refused before anything is sent:
+///   always for `type`, and for `ax_set` except a newline into a
+///   multi-line text area (`AXTextArea`).
 /// - `scroll`: scroll-wheel events in lines.
 /// - `click`: `Unsupported` (pixel clicks need the vision backend).
 ///
@@ -49,6 +68,7 @@ pub trait CallHandler: Send + Sync {
 pub struct MacInput {
     bundles: RwLock<HashMap<String, String>>,
     calls: Option<Arc<dyn CallHandler>>,
+    ax: MacAxConfig,
 }
 
 impl Default for MacInput {
@@ -74,7 +94,15 @@ impl MacInput {
         MacInput {
             bundles: RwLock::new(bundles),
             calls: None,
+            ax: MacAxConfig::default(),
         }
+    }
+
+    /// Uses the same tree limits and timeout as the `MacAx` that feeds the
+    /// gate. They must match, or paths would point at different nodes.
+    pub fn with_ax_config(mut self, config: MacAxConfig) -> Self {
+        self.ax = config;
+        self
     }
 
     /// Plugs in the handler for `call` actions.
@@ -114,19 +142,55 @@ impl MacInput {
         let bundle = self
             .bundle_id(app)
             .ok_or_else(|| ActError::Unsupported(format!("unknown app {app:?}")))?;
-        let apps = objc2_app_kit::NSRunningApplication::runningApplicationsWithBundleIdentifier(
-            &objc2_foundation::NSString::from_str(&bundle),
-        );
-        apps.iter()
+        self.running(&bundle)
+            .iter()
             .map(|a| a.processIdentifier())
             .find(|pid| *pid > 0)
             .ok_or_else(|| ActError::NotFound(format!("{app} is not running")))
     }
 
-    fn app_element(&self, app: Option<&AppId>) -> Result<(i32, Element), ActError> {
+    fn mirror(&self, app: Option<&AppId>) -> Result<Mirror, ActError> {
         let app = app.ok_or_else(|| ActError::Invalid("no target app given".into()))?;
         let pid = self.pid(app.as_str())?;
-        Ok((pid, Element::application(pid)?))
+        let root = Element::application(pid, self.ax.messaging_timeout.as_secs_f32())?;
+        Mirror::read(root, &self.ax)
+    }
+
+    /// Resolves `path` in the mirror and re-reads the element's identity.
+    /// Refuses when the element changed between the walk and now.
+    fn checked<'m>(mirror: &'m Mirror, path: &[usize]) -> Result<&'m Element, ActError> {
+        let node = mirror
+            .root
+            .at_path(path)
+            .ok_or_else(|| ActError::NotFound("the resolved element is gone".into()))?;
+        let element = mirror
+            .element(path)
+            .ok_or_else(|| ActError::NotFound("the resolved element is gone".into()))?;
+        let now = element.identity()?;
+        let same = now.role == node.role
+            && now.title == node.title
+            && now.identifier == node.identifier
+            && now.secure == node.secure;
+        if !same {
+            return Err(ActError::NotFound(format!(
+                "the {} changed after it was resolved; not acting on it",
+                node.role
+            )));
+        }
+        Ok(element)
+    }
+
+    fn by_selector(
+        &self,
+        app: Option<&AppId>,
+        sel: &Selector,
+    ) -> Result<(Mirror, Vec<usize>), ActError> {
+        let mirror = self.mirror(app)?;
+        let path = mirror
+            .root
+            .find_path(sel)
+            .ok_or_else(|| ActError::NotFound(format!("{sel}")))?;
+        Ok((mirror, path))
     }
 
     fn open(&self, url: &str, background: bool) -> Result<(), ActError> {
@@ -152,28 +216,60 @@ impl MacInput {
         })
     }
 
+    fn running(&self, bundle: &str) -> Vec<objc2::rc::Retained<NSRunningApplication>> {
+        NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(bundle))
+            .iter()
+            .filter(|a| !a.isTerminated())
+            .collect()
+    }
+
+    /// Direct launch by bundle id through LaunchServices
+    /// (`NSWorkspace openApplicationAtURL:configuration:completionHandler:`),
+    /// never by display name and never through Spotlight or the Dock. The
+    /// app is located with `URLForApplicationWithBundleIdentifier:`.
+    /// `promptsUserIfNeeded` is off, so no system prompt can appear.
+    fn open_app(&self, bundle: &str, activates: bool, hides: bool) -> Result<(), ActError> {
+        let workspace = NSWorkspace::sharedWorkspace();
+        let url = workspace
+            .URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle))
+            .ok_or_else(|| ActError::Unsupported(format!("no app with bundle id {bundle}")))?;
+        let config = NSWorkspaceOpenConfiguration::configuration();
+        config.setActivates(activates);
+        config.setHides(hides);
+        config.setAddsToRecentItems(false);
+        config.setPromptsUserIfNeeded(false);
+        config.setCreatesNewApplicationInstance(false);
+        // The launch is asynchronous. Without a completion handler a
+        // failure is not reported here; the next snapshot shows whether the
+        // app came up.
+        workspace.openApplicationAtURL_configuration_completionHandler(&url, &config, None);
+        Ok(())
+    }
+
+    /// `launch`: when the app is running, brings its windows forward
+    /// (`unhide`, then `activateWithOptions(ActivateAllWindows)`; in
+    /// background mode only `unhide`, focus stays put). Otherwise a direct
+    /// launch by bundle id, activating it unless in background mode.
     fn launch(&self, name: &str, background: bool) -> Result<(), ActError> {
         let bundle = self
             .bundle_id(name)
             .ok_or_else(|| ActError::Unsupported(format!("unknown app {name:?}")))?;
-        let mut cmd = Command::new("/usr/bin/open");
-        if background {
-            cmd.arg("-g");
+        let running = self.running(&bundle);
+        if let Some(app) = running.first() {
+            app.unhide();
+            if !background {
+                app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+            }
+            return Ok(());
         }
-        cmd.arg("-b").arg(&bundle);
-        run(cmd, || {
-            ActError::Unsupported(format!("no app with bundle id {bundle}"))
-        })
+        self.open_app(&bundle, !background, false)
     }
 
     fn quit(&self, name: &str) -> Result<(), ActError> {
         let bundle = self
             .bundle_id(name)
             .ok_or_else(|| ActError::Unsupported(format!("unknown app {name:?}")))?;
-        let apps = objc2_app_kit::NSRunningApplication::runningApplicationsWithBundleIdentifier(
-            &objc2_foundation::NSString::from_str(&bundle),
-        );
-        for app in apps.iter() {
+        for app in self.running(&bundle) {
             // Normal termination: the app may ask to save. Never forced.
             app.terminate();
         }
@@ -186,21 +282,25 @@ impl MacInput {
         background: bool,
         events: &[ffi::CGEventRef],
     ) -> Result<(), ActError> {
-        let pid = if background {
-            let app = app.ok_or_else(|| {
-                ActError::Invalid("background keyboard input needs a target app".into())
-            })?;
-            Some(self.pid(app.as_str())?)
-        } else {
-            None
-        };
+        let app =
+            app.ok_or_else(|| ActError::Invalid("keyboard input needs a target app".into()))?;
+        let pid = self.pid(app.as_str())?;
+        let timeout = self.ax.messaging_timeout.as_secs_f32();
         for &ev in events {
+            if !background && ax::focused_app_pid(timeout) != Some(pid) {
+                // Drive mode posts at the HID level, where the event goes to
+                // whichever app is frontmost. Checked before every event.
+                return Err(ActError::Invalid(format!(
+                    "{app} is not frontmost: refusing to post input another app would receive"
+                )));
+            }
             // SAFETY: each event is a valid, owned CGEvent created by
             // `Events`, alive until `Events` is dropped by the caller.
             unsafe {
-                match pid {
-                    Some(pid) => ffi::CGEventPostToPid(pid, ev),
-                    None => ffi::CGEventPost(ffi::kCGHIDEventTap, ev),
+                if background {
+                    ffi::CGEventPostToPid(pid, ev);
+                } else {
+                    ffi::CGEventPost(ffi::kCGHIDEventTap, ev);
                 }
             }
         }
@@ -360,20 +460,29 @@ impl InputSink for MacInput {
             StepAction::Launch(name) => self.launch(name, background),
             StepAction::Quit(name) => self.quit(name),
             StepAction::AxPress(sel) => {
-                let (_, el) = self.app_element(app)?;
-                ax::find(&el, sel)?.perform("AXPress")
+                let (mirror, path) = self.by_selector(app, sel)?;
+                Self::checked(&mirror, &path)?.perform("AXPress")
             }
             StepAction::AxFocus(sel) => {
-                let (_, el) = self.app_element(app)?;
-                ax::find(&el, sel)?.focus()
+                let (mirror, path) = self.by_selector(app, sel)?;
+                Self::checked(&mirror, &path)?.focus()
             }
             StepAction::AxSet { target, value } => {
-                let (_, el) = self.app_element(app)?;
-                ax::find(&el, target)?.set_value(value)
+                let (mirror, path) = self.by_selector(app, target)?;
+                let element = Self::checked(&mirror, &path)?;
+                // Multi-line only when the platform says `AXTextArea`.
+                let role = element.raw_role();
+                let role = role.as_deref().map(|r| r.strip_prefix("AX").unwrap_or(r));
+                if let Some(problem) = resolve::control_char_problem(action, role) {
+                    return Err(ActError::Invalid(problem));
+                }
+                element.set_value(value)
             }
             StepAction::Choose(label) => {
-                let (_, el) = self.app_element(app)?;
-                let item = ax::find_choice(&el, label)?;
+                let mirror = self.mirror(app)?;
+                let path = resolve::choice_path(&mirror.root, label)
+                    .ok_or_else(|| ActError::NotFound(format!("no item {label:?}")))?;
+                let item = Self::checked(&mirror, &path)?;
                 match item.perform("AXPress") {
                     Err(ActError::Unsupported(_)) => item.select(),
                     other => other,
@@ -388,6 +497,9 @@ impl InputSink for MacInput {
                 self.keyboard(app, background, &events.list)
             }
             StepAction::Type(text) => {
+                if let Some(problem) = resolve::control_char_problem(action, None) {
+                    return Err(ActError::Invalid(problem));
+                }
                 let mut events = Events::new()?;
                 events.text(text)?;
                 self.keyboard(app, background, &events.list)
@@ -401,5 +513,32 @@ impl InputSink for MacInput {
                 "pixel clicks need the vision backend".into(),
             )),
         }
+    }
+}
+
+/// PREPARE on macOS. The hidden launch is
+/// `NSWorkspace openApplicationAtURL:configuration:completionHandler:` with
+/// an `NSWorkspaceOpenConfiguration` where `activates = NO` (the frontmost
+/// app keeps focus), `hides = YES` (no window shows), `addsToRecentItems =
+/// NO`, `promptsUserIfNeeded = NO` and `createsNewApplicationInstance =
+/// NO`. Not verified live: this machine's test process has no
+/// Accessibility permission, so no live test ran.
+impl AppControl for MacInput {
+    fn is_running(&self, app: &AppId) -> Result<bool, ActError> {
+        let bundle = self
+            .bundle_id(app.as_str())
+            .ok_or_else(|| ActError::Unsupported(format!("unknown app {app}")))?;
+        Ok(!self.running(&bundle).is_empty())
+    }
+
+    fn launch_hidden(&self, app: &AppId) -> Result<(), ActError> {
+        let bundle = self
+            .bundle_id(app.as_str())
+            .ok_or_else(|| ActError::Unsupported(format!("unknown app {app}")))?;
+        self.open_app(&bundle, false, true)
+    }
+
+    fn quit(&self, app: &AppId) -> Result<(), ActError> {
+        MacInput::quit(self, app.as_str())
     }
 }

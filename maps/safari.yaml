@@ -1,0 +1,80 @@
+# App map of Safari for macOS.
+#
+# Sources (read 2026-12-15):
+# - Keyboard shortcuts:
+#   https://support.apple.com/guide/safari/keyboard-shortcuts-and-gestures-cpsh003/mac
+#   Command-W close the active tab, Shift-Command-T reopen the last tab you
+#   closed, Command-L select the Smart Search field, Command-[ back,
+#   Command-] forward, Shift-Command-R open Reader, Esc close Reader,
+#   Shift-Command-\ show tab overview.
+# - Bundle id com.apple.Safari: well known, not stated on an Apple page that
+#   was found.
+#
+# Left out on purpose:
+# - Opening a URL: an `open` step with an https URL goes to the default
+#   browser, which may not be Safari, and `x-safari-https:` is not documented
+#   by Apple. Typing into the Smart Search field works, but its goal cannot
+#   be stated: by default Safari shows only the site's domain there, not the
+#   URL, and the window title is the page title.
+# - Tabs, back, forward and Reader: amendment 2 checks the goal before acting
+#   and skips satisfied steps. These shortcuts have no end state the grammar
+#   can state, so a routine for them would either never run or never finish.
+#   The shortcuts stay listed as landmarks for tier 3.
+
+app: safari
+bundle_id: com.apple.Safari
+names: [Safari]
+url_schemes: []
+entities: [Url]
+
+landmarks:
+  - { name: smart_search_field, shortcut: cmd+l }
+  - { name: close_tab, shortcut: cmd+w }
+  - { name: reopen_tab, shortcut: cmd+shift+t }
+  - { name: back, shortcut: "cmd+[" }
+  - { name: forward, shortcut: "cmd+]" }
+  - { name: reader, shortcut: cmd+shift+r }
+  - { name: tab_overview, shortcut: 'cmd+shift+\' }
+
+routines:
+  - id: safari.open
+    verb: open
+    triggers:
+      - "open safari"
+      - "launch safari"
+      - "switch to safari"
+    negatives:
+      - "quit safari"
+      - "open safari settings"
+      - "open apple.com in safari"
+    opposites:
+      - "quit safari"
+    goal: 'frontmost(safari)'
+    reversible: true
+    status: active
+    valid_for: { app: safari }
+    routes:
+      - via: ui # direct launch by bundle id (link rung)
+        steps:
+          - { launch: com.apple.Safari, expect: 'frontmost(safari)' }
+
+  - id: safari.quit
+    verb: quit
+    triggers:
+      - "quit safari"
+      - "close safari"
+    negatives:
+      - "open safari"
+      - "close this safari tab"
+    opposites:
+      - "open safari"
+    # Closest true statement: the grammar cannot say "not running".
+    goal: '!frontmost(safari)'
+    reversible: true # Safari can reopen its windows; macOS asks before losing work
+    # unverified: needs a live check (how the checker reads an app that quit)
+    status: shadow
+    valid_for: { app: safari }
+    routes:
+      - via: ui
+        steps:
+          - { quit: com.apple.Safari, expect: '!frontmost(safari)' }

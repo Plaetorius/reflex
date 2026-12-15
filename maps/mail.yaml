@@ -1,0 +1,164 @@
+# App map of Apple Mail for macOS.
+#
+# Sources (read 2026-12-15):
+# - Keyboard shortcuts:
+#   https://support.apple.com/guide/mail/keyboard-shortcuts-mlhlb94f262b/mac
+#   Command-N start a new email, Shift-Command-D send emails, Shift-Command-N
+#   get new emails, Command-R reply, Shift-Command-R reply all, Shift-Command-F
+#   forward, Shift-Command-U mark as read or unread, Control-Command-A archive.
+# - Bundle id: "The Mail application—com.apple.mail",
+#   https://developer.apple.com/documentation/quartz/bundle-identifiers
+# - message: scheme, provisional IANA registration naming Apple Mail:
+#   https://www.iana.org/assignments/uri-schemes/prov/message
+# - mailto: RFC 6068, https://www.rfc-editor.org/rfc/rfc6068
+#
+# Left out on purpose:
+# - delete, flag, go to Inbox and search are not on Apple's Mail page.
+# - mailto: links. An `open` step goes to the default mail app, which may
+#   not be Mail, and the URL renderer percent-encodes the "@" of an address
+#   slot, which RFC 6068 section 2 does not allow (see maps/README.md).
+# - message: links. The entity cache holds no message ids.
+# - Send, get new mail, mark read or unread, archive. Amendment 2 checks a
+#   routine's goal before acting, and the grammar cannot state "the email
+#   left" or "this email is archived": the closest true statements (the
+#   compose window is gone, Mail is frontmost) usually hold before acting,
+#   so the routine would do nothing. Sending stays a tier 3 action with the
+#   gate. Shift-Command-D is kept as a landmark.
+#
+# Routines on the selected email act on whatever Mail has selected, so their
+# triggers say "this email".
+
+app: mail
+bundle_id: com.apple.mail
+names: [Mail, Apple Mail]
+url_schemes: [mailto, message]
+entities: [Contact]
+
+landmarks:
+  - { name: new_message, shortcut: cmd+n }
+  - { name: send, shortcut: cmd+shift+d }
+  - { name: get_new_mail, shortcut: cmd+shift+n }
+  - { name: archive, shortcut: cmd+ctrl+a }
+
+routines:
+  - id: mail.open
+    verb: open
+    triggers:
+      - "open mail"
+      - "open my email"
+      - "switch to apple mail"
+    negatives:
+      - "quit mail"
+      - "write a new email"
+      - "open mail settings"
+    opposites:
+      - "quit mail"
+    goal: 'frontmost(mail)'
+    reversible: true
+    status: active
+    valid_for: { app: mail }
+    routes:
+      - via: ui # direct launch by bundle id (link rung)
+        steps:
+          - { launch: com.apple.mail, expect: 'frontmost(mail)' }
+
+  - id: mail.quit
+    verb: quit
+    triggers:
+      - "quit mail"
+      - "close apple mail"
+    negatives:
+      - "open mail"
+      - "close this email"
+    opposites:
+      - "open mail"
+    # Closest true statement: the grammar cannot say "not running".
+    goal: '!frontmost(mail)'
+    reversible: true # Mail keeps drafts and asks before losing work
+    # unverified: needs a live check (how the checker reads an app that quit)
+    status: shadow
+    valid_for: { app: mail }
+    routes:
+      - via: ui
+        steps:
+          - { quit: com.apple.mail, expect: '!frontmost(mail)' }
+
+  - id: mail.new_message
+    verb: open
+    triggers:
+      - "write a new email"
+      - "compose a new message in mail"
+      - "start a new email"
+    negatives:
+      - "send this email"
+      - "reply to this email"
+      - "open mail"
+    # A fresh compose window is titled "New Message" until it has a subject.
+    goal: 'frontmost(mail) && window.title == "New Message"'
+    reversible: true # an unsent draft window
+    # unverified: needs a live check (the compose window's title)
+    status: shadow
+    valid_for: { app: mail }
+    routes:
+      - via: ui
+        steps:
+          - { launch: com.apple.mail, expect: 'frontmost(mail)' }
+          - { press: cmd+n, expect: 'window.title == "New Message"' }
+
+  - id: mail.reply
+    verb: reply
+    triggers:
+      - "reply to this email"
+      - "answer this email"
+    negatives:
+      - "reply all to this email"
+      - "forward this email"
+      - "send this email"
+    goal: 'frontmost(mail) && window.title starts_with "Re:"'
+    reversible: true # opens an unsent reply
+    # unverified: needs a live check (the reply window's title)
+    status: shadow
+    valid_for: { app: mail }
+    routes:
+      - via: ui
+        steps:
+          - { launch: com.apple.mail, expect: 'frontmost(mail)' }
+          - { press: cmd+r, expect: 'window.title starts_with "Re:"' }
+
+  - id: mail.reply_all
+    verb: reply
+    triggers:
+      - "reply all to this email"
+      - "reply to everyone on this email"
+    negatives:
+      - "reply to this email"
+      - "forward this email"
+    goal: 'frontmost(mail) && window.title starts_with "Re:"'
+    reversible: true # opens an unsent reply
+    # unverified: needs a live check (the reply window's title)
+    status: shadow
+    valid_for: { app: mail }
+    routes:
+      - via: ui
+        steps:
+          - { launch: com.apple.mail, expect: 'frontmost(mail)' }
+          - { press: cmd+shift+r, expect: 'window.title starts_with "Re:"' }
+
+  - id: mail.forward
+    verb: reply # answers a received email, like reply; it sends nothing
+    triggers:
+      - "forward this email"
+      - "pass this email on"
+    negatives:
+      - "reply to this email"
+      - "go forward in safari"
+    goal: 'frontmost(mail) && window.title starts_with "Fwd:"'
+    reversible: true # opens an unsent forward
+    # unverified: needs a live check (the forward window's title)
+    status: shadow
+    valid_for: { app: mail }
+    routes:
+      - via: ui
+        steps:
+          - { launch: com.apple.mail, expect: 'frontmost(mail)' }
+          - { press: cmd+shift+f, expect: 'window.title starts_with "Fwd:"' }

@@ -21,6 +21,7 @@ mod clock;
 mod decide;
 mod entity;
 mod exec;
+mod frame;
 mod ids;
 mod keys;
 mod llm;
@@ -35,7 +36,7 @@ mod tree;
 mod voice;
 
 pub use cancel::CancelToken;
-pub use clock::{ActionRecord, CheckRecord, Clocks, ConfirmationRecord, Recorder};
+pub use clock::{ActionRecord, CheckRecord, Clocks, ConfirmationRecord, Recorder, RequestRecord};
 pub use decide::{
     DecideAnswer, DecideContext, DecideError, DecideKind, DecideQuestion, DecisionModel, Embedder,
 };
@@ -44,6 +45,7 @@ pub use exec::{
     ActError, AxError, AxEvent, AxEventKind, AxSource, CheckOutcome, Checker, ExecMode, Frame,
     FrameSource, InputSink, KillSwitch, SpeedMode,
 };
+pub use frame::{ObjectType, RiskClass, VerbFrame};
 pub use ids::{now_unix_ms, AppId, RoutineId, Tier};
 pub use keys::{KeyChord, KeyError, Modifiers};
 pub use llm::{
@@ -54,8 +56,8 @@ pub use llm::{
 pub use predicate::{CmpOp, ParseError, Predicate, TextOp};
 pub use risk::{Confirmer, GateDecision, GateInput, SafetyGate, Verdict};
 pub use routine::{
-    CheckKind, ChooseVia, Debt, Direction, Promotion, Route, Routine, Rung, Source, Stats, Status,
-    Step, StepAction, Thresholds, ValidFor, ValidationIssue,
+    CheckKind, ChooseVia, Debt, Direction, Promotion, Route, RouteStats, Routine, Rung, Source,
+    Stats, Status, Step, StepAction, Thresholds, ValidFor, ValidationIssue,
 };
 pub use slots::{Missing, Resolve, SlotSpec, SlotType, SlotValue, SlotValues};
 pub use store::{Store, StoreError};

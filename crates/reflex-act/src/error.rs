@@ -29,9 +29,20 @@ pub enum ExecError {
     /// The routine has fatal validation issues and was not run.
     #[error("routine is invalid: {}", .0.join("; "))]
     InvalidRoutine(Vec<String>),
+    /// The action posts input to whatever app is frontmost (a keyboard,
+    /// scroll or pixel action in drive mode) and the target app was not
+    /// frontmost in the state the gate judged, or that state could not be
+    /// read. Nothing was delivered. Bring the app forward with an explicit
+    /// earlier step (`launch`), or use background mode.
+    #[error("{0} is not frontmost: drive-mode input would reach another app")]
+    NotFrontmost(reflex_types::AppId),
     /// A live mode needs a target app and none was given or frontmost.
     #[error("no target app: none was given and the frontmost app is unknown")]
     NoTargetApp,
+    /// PREPARE was refused: the routine or its verb frame is irreversible,
+    /// so nothing is prepared before the end of the utterance and the gate.
+    #[error("nothing is prepared for {0}")]
+    PrepareRefused(String),
 }
 
 impl ExecError {

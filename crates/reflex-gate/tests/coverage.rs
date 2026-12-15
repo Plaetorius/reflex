@@ -64,8 +64,19 @@ fn ordinary_button_titles_allow() {
         "e-mail",
         "Done. Next",
     ] {
-        assert_eq!(decide(button(title)), GateDecision::allow(), "{title}");
+        // The window was read and no dialog encloses the button.
+        let input = GateInput {
+            context: Some(String::new()),
+            ..GateInput::new(button(title))
+        };
+        assert_eq!(
+            WordGate::new().assess(&input),
+            GateDecision::allow(),
+            "{title}"
+        );
     }
+    // An affirmative whose dialog text is unknown could be the OK of a delete.
+    assert_eq!(decide(button("OK")).reasons, ["context:unknown"]);
 }
 
 #[test]
@@ -163,8 +174,10 @@ fn secure_field_rules_depend_on_action_and_known_state() {
         );
     }
     for action in [
-        StepAction::Press("return".into()),
-        StepAction::AxPress(Selector::id("ok")),
+        // Not `return` or an unlabeled press: those confirm on their own
+        // (`submit:unknown-effect`, `unknown-target`).
+        StepAction::Press("tab".into()),
+        StepAction::AxPress(Selector::default().with_title("Next")),
         StepAction::Open("reflexfixture://reset".into()),
     ] {
         assert_eq!(

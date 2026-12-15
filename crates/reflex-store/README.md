@@ -71,6 +71,40 @@ can share one file.
   bundle's schemes (an empty list removes it). `apps_for_scheme` ignores case
   and returns bundle ids sorted.
 
+### Time-to-done per route (amendment 2)
+
+`goal`, `verb` and `stats.routes` are stored with the routine and round-trip
+through SQLite and YAML. Per-route results live in their own tables, keyed by
+routine id and route key (`link#0`, `ui#1`, from `Routine::route_key`), so
+routines inside app maps (every bundled routine) are measured too. Every
+read (`routine`, `routines`, `all_routines`, `app_map`, `app_maps`) fills
+`stats.routes` from them.
+
+- `record_route_run(id, route_key, ok, done_ms)` (inherent, not on the
+  trait) records one run of one route and returns its `RouteStats`. `runs`
+  and `ok` count every run. `done_p50_ms` is the median of the last 50
+  (`KEPT_ROUTE_TIMES`) successful times **since the route's last failure**,
+  and stays unset until there are 3 (`RouteStats::PROVEN_AFTER`) of them.
+- **A failure costs a proven route its place.** It clears the route's kept
+  times, so `proven_ms()` is `None` at once and the ladder order applies
+  again until the route has succeeded three times in a row. The counters
+  stay true counts. `NotFound` for an unknown routine or route key.
+- `time_to_done_by_app()` (inherent) gives, per app and route kind (`api`,
+  `link`, `ui`), the routes, runs, successes and the median of their kept
+  successful times, for reports. The app is the map's app for a map routine,
+  `valid_for` otherwise, `None` when there is neither.
+- Imports never bring route evidence: `stats` (with `routes`) is reset. On a
+  re-import, or any write of a routine or map, the records of a route whose
+  definition changed under its key, or that disappeared, are dropped (a
+  changed route proves itself again); unchanged routes keep theirs. Deleting
+  a routine forgets its records.
+- `record_run` (the routine-level counters and `p50_ms`) is unchanged and
+  still works on the routine table only.
+
+A routine with no `goal` gets the validation warning `no goal` in the load
+report, bundled or external alike; it is never fatal here (the maps test
+enforces goals for bundled files). A goal that does not parse is fatal.
+
 ### YAML loading
 
 `load_dir_with_trust(dir, trust)` reads every `*.yaml` / `*.yml` under `dir`,
@@ -100,8 +134,19 @@ YAML is untrusted. A routine's trust fields (`source`, `status`, `stats`,
 | routine id of an `app_map` routine | n/a | refused |
 | landmarks, states, risk labels, UI routes | kept | kept |
 
+App ids, display names and bundle ids are compared after trimming and
+lowercasing. An external map whose app id equals a bundled app id or a
+bundled display name, or whose bundle id is a bundled one, is refused. The
+order of arrival does not matter: storing a bundled map re-checks every
+external map in the same transaction (a conflicting one is deleted, one that
+only shares display names loses them, each noted), and `app_map` / `app_maps`
+apply the same exclusions again when reading.
+
 Every change or drop is a warning in the load report, so an import is
-explainable. Risk labels are kept because they can only raise risk.
+explainable. When a bundled map arrives, a stored community routine with
+the id of one of its routines is deleted, and so is a routine with such an id
+inside a stored external map (in the same transaction, with a note); a
+learned routine with that id is kept but hidden on every read. Risk labels are kept because they can only raise risk.
 Landmarks and states are kept because they describe the app and cannot widen
 what Reflex may do; every step is still checked. An external map for an app
 with no bundled map is stored as external with these limits: refusing it
@@ -130,7 +175,7 @@ work without a database, for other packages and tests.
 
 ## Schema
 
-Version 2. `schema_version` holds one row with the number of migrations
+Version 3. `schema_version` holds one row with the number of migrations
 applied; opening applies missing ones inside one immediate transaction and
 refuses a database newer than the build. Add a migration by appending to
 `MIGRATIONS` in `src/schema.rs`.
@@ -143,6 +188,8 @@ refuses a database newer than the build. Add a migration by appending to
 | `entities` | `seq`, `name_key`, `app`, `kind`, `ids_key` (canonical JSON of the sorted ids), `last_used`, `body` (JSON) | PK `seq`; unique (`name_key`, `app`, `kind`, `ids_key`); index `last_used` |
 | `app_maps` | `app`, `bundle_id`, `body` (JSON), `provenance` (`bundled` or `external`; migration 2, existing rows become `external`) | PK `app`; index `bundle_id`; index `provenance` |
 | `plan_backends` | `app`, `backend` | PK `app` |
+| `route_stats` | `routine_id`, `route_key`, `app`, `kind`, `runs`, `ok`, `done_p50_ms` (migration 3) | PK (`routine_id`, `route_key`); index (`app`, `kind`) |
+| `route_times` | `seq`, `routine_id`, `route_key`, `done_ms` (migration 3) | PK `seq` (autoincrement); index (`routine_id`, `route_key`, `seq`); last 50 successes since the last failure |
 | `url_schemes` | `scheme` (lowercase), `bundle_id` | PK (`scheme`, `bundle_id`); index `bundle_id` |
 
 ## Tests

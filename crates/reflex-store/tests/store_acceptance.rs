@@ -63,7 +63,8 @@ fn fatal(mut r: Routine) -> Routine {
 fn routine_trait_methods_validation_status_and_delete() {
     let store = SqliteStore::open_in_memory().unwrap();
     let r = spec();
-    assert_eq!(store.put_routine_checked(&r).unwrap().len(), 1);
+    // The spec routine predates goals: "no goal" and "no opposite".
+    assert_eq!(store.put_routine_checked(&r).unwrap().len(), 2);
     assert!(store.routine(&id("absent")).unwrap().is_none());
     assert_eq!(store.routine(&r.id).unwrap(), Some(r.clone()));
     assert!(matches!(
@@ -343,7 +344,7 @@ fn yaml_parse_validate_and_load_dir_report_files() {
     assert!("return".parse::<reflex_types::KeyChord>().is_ok());
     let doc = parse_yaml(SPEC).unwrap();
     let (warnings, errors) = check_doc(Path::new("spec.yaml"), &doc);
-    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings.len(), 2);
     assert!(errors.is_empty());
     let dir = tempdir().unwrap();
     let mut m = map("yamlapp", "org.yamlapp");
@@ -390,8 +391,9 @@ fn yaml_parse_validate_and_load_dir_report_files() {
     assert_eq!(report.maps, vec![app("yamlapp")]);
     assert_eq!(report.routines.len(), 3);
     assert_eq!(report.files.len(), 4);
-    // Five validation warnings (no opposite), and eleven trust notes: the
-    // map's plan backend, and the API and link routes of five routines.
+    // Ten validation warnings (no opposite, no goal, for five routines), and
+    // eleven trust notes: the map's plan backend, and the API and link
+    // routes of five routines.
     let validation = report
         .warnings
         .iter()
@@ -408,7 +410,7 @@ fn yaml_parse_validate_and_load_dir_report_files() {
         .warnings
         .iter()
         .any(|w| w.message.contains("plan_backend")));
-    assert_eq!(report.warnings.len(), 16);
+    assert_eq!(report.warnings.len(), 21);
     assert_eq!(report.errors.len(), 2);
     assert!(report
         .errors
@@ -462,6 +464,15 @@ fn trust_overrides_file_routines_and_validation_runs_after_overrides() {
         runs: 7,
         ok: 7,
         p50_ms: Some(5),
+        // A file cannot bring per-route evidence either.
+        routes: BTreeMap::from([(
+            "ui#0".to_owned(),
+            reflex_types::RouteStats {
+                runs: 5,
+                ok: 5,
+                done_p50_ms: Some(9),
+            },
+        )]),
     };
     mapped.promotion = Promotion {
         replay_ok: true,
@@ -482,6 +493,15 @@ fn trust_overrides_file_routines_and_validation_runs_after_overrides() {
         runs: 7,
         ok: 7,
         p50_ms: Some(5),
+        // A file cannot bring per-route evidence either.
+        routes: BTreeMap::from([(
+            "ui#0".to_owned(),
+            reflex_types::RouteStats {
+                runs: 5,
+                ok: 5,
+                done_p50_ms: Some(9),
+            },
+        )]),
     };
     standalone.promotion = Promotion {
         replay_ok: true,

@@ -1,0 +1,18 @@
+[
+  {"verb": "open", "aliases": ["launch", "bring up", "start"], "objects": ["app", "conversation", "tab", "file", "folder", "url", "settings_pane"], "required_slots": ["object"], "risk": "reversible"},
+  {"verb": "show", "aliases": ["display", "check"], "objects": ["app", "window", "file", "folder", "conversation", "settings_pane", "media"], "required_slots": ["object"], "risk": "reversible"},
+  {"verb": "switch to", "aliases": ["go to", "change to", "jump to"], "objects": ["app", "window", "tab", "conversation"], "required_slots": ["object"], "risk": "reversible"},
+  {"verb": "close", "aliases": ["shut", "dismiss"], "objects": ["app", "window", "tab", "file", "conversation"], "required_slots": ["object"], "risk": "reversible"},
+  {"verb": "quit", "aliases": ["exit"], "objects": ["app"], "required_slots": ["object"], "risk": "reversible"},
+  {"verb": "search", "aliases": ["look up", "google", "search for"], "objects": ["text"], "required_slots": ["query"], "risk": "reversible"},
+  {"verb": "find", "aliases": ["locate"], "objects": ["file", "folder", "text"], "required_slots": ["query"], "risk": "reversible"},
+  {"verb": "play", "aliases": ["resume", "put on"], "objects": ["media"], "required_slots": [], "risk": "reversible"},
+  {"verb": "pause", "aliases": ["hold"], "objects": ["media"], "required_slots": [], "risk": "reversible"},
+  {"verb": "type", "aliases": ["write", "enter"], "objects": ["text"], "required_slots": ["text"], "risk": "reversible"},
+  {"verb": "message", "aliases": ["dm", "text", "email", "write to", "write an email to"], "objects": ["conversation", "text"], "required_slots": ["person"], "risk": "irreversible"},
+  {"verb": "send", "aliases": ["send a message to", "send an email to"], "objects": ["conversation", "message", "text", "file"], "required_slots": ["person"], "risk": "irreversible"},
+  {"verb": "reply", "aliases": ["respond", "answer"], "objects": ["conversation", "message", "text"], "required_slots": ["text"], "risk": "irreversible"},
+  {"verb": "delete", "aliases": ["remove", "erase", "trash"], "objects": ["message", "file", "folder", "conversation", "tab"], "required_slots": ["object"], "risk": "irreversible"},
+  {"verb": "pay", "aliases": ["transfer"], "objects": ["text"], "required_slots": ["object"], "risk": "irreversible"},
+  {"verb": "post", "aliases": ["publish", "tweet"], "objects": ["message", "text"], "required_slots": ["text"], "risk": "irreversible"}
+]

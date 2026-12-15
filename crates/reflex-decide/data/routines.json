@@ -1,41 +1,682 @@
 [
-  {"id": "slack.open", "triggers": ["open slack", "launch slack", "bring up slack"],
-   "negatives": ["open slack later", "is slack open"], "opposites": ["close slack", "quit slack"]},
-  {"id": "slack.close", "triggers": ["close slack", "quit slack"],
-   "negatives": ["don't close slack", "close the slack thread"], "opposites": ["open slack"]},
-  {"id": "slack.dm", "triggers": ["message {person} on slack", "dm {person}", "send a message to {person}"],
-   "negatives": ["don't message {person}", "read messages from {person}"], "opposites": ["delete my message to {person}"],
-   "thresholds": {"accept": 0.9, "escalate": 0.6}},
-  {"id": "slack.read", "triggers": ["read messages from {person}", "show my messages from {person}"],
-   "negatives": ["message {person}"], "opposites": ["mark messages from {person} as unread"]},
-  {"id": "system.mute", "triggers": ["mute the sound", "mute audio", "mute"],
-   "negatives": ["don't mute", "mute notifications from {person}"], "opposites": ["unmute", "turn the sound on"]},
-  {"id": "system.unmute", "triggers": ["unmute the sound", "unmute audio", "unmute"],
-   "negatives": ["don't unmute"], "opposites": ["mute"]},
-  {"id": "page.scroll_down", "triggers": ["scroll down", "page down"],
-   "negatives": ["don't scroll"], "opposites": ["scroll up"]},
-  {"id": "page.scroll_up", "triggers": ["scroll up", "page up", "go back to the top"],
-   "negatives": ["don't scroll"], "opposites": ["scroll down"]},
-  {"id": "safari.search", "triggers": ["search the web for {query}", "google {query}", "look up {query}"],
-   "negatives": ["search my files for {query}", "don't search for {query}"], "opposites": ["clear search history"]},
-  {"id": "finder.search", "triggers": ["search my files for {query}", "find the file {query}"],
-   "negatives": ["search the web for {query}"], "opposites": ["delete the file {query}"]},
-  {"id": "finder.open", "triggers": ["open finder", "show finder"],
-   "negatives": ["open the file in finder later"], "opposites": ["close finder"]},
-  {"id": "finder.close", "triggers": ["close finder", "close the finder window"],
-   "negatives": ["don't close finder"], "opposites": ["open finder"]},
-  {"id": "mail.open", "triggers": ["open mail", "check my email"],
-   "negatives": ["open the attachment"], "opposites": ["close mail", "quit mail"]},
-  {"id": "mail.compose", "triggers": ["email {person}", "write an email to {person}"],
-   "negatives": ["don't email {person}", "read the email from {person}"], "opposites": ["discard the draft to {person}"],
-   "thresholds": {"accept": 0.9, "escalate": 0.6}},
-  {"id": "settings.wifi_off", "triggers": ["turn wifi off", "disable wifi"],
-   "negatives": ["is wifi off"], "opposites": ["turn wifi on", "enable wifi"]},
-  {"id": "settings.wifi_on", "triggers": ["turn wifi on", "enable wifi"],
-   "negatives": ["is wifi on"], "opposites": ["turn wifi off", "disable wifi"]},
-  {"id": "fixture.message", "triggers": ["message {person} in fixture", "send {person} a note in fixture"],
-   "negatives": ["don't message {person} in fixture"], "opposites": ["delete the conversation with {person}"],
-   "thresholds": {"accept": 0.9, "escalate": 0.6}},
-  {"id": "fixture.mute", "triggers": ["mute the fixture", "mute fixture"],
-   "negatives": ["don't mute the fixture"], "opposites": ["unmute the fixture"]}
+  {
+    "id": "slack.open",
+    "triggers": [
+      "open slack",
+      "launch slack",
+      "bring up slack"
+    ],
+    "negatives": [
+      "open slack later",
+      "is slack open"
+    ],
+    "opposites": [
+      "close slack",
+      "quit slack"
+    ],
+    "verb": "open"
+  },
+  {
+    "id": "slack.close",
+    "triggers": [
+      "close slack",
+      "quit slack"
+    ],
+    "negatives": [
+      "don't close slack",
+      "close the slack thread"
+    ],
+    "opposites": [
+      "open slack"
+    ],
+    "verb": "close"
+  },
+  {
+    "id": "slack.dm",
+    "triggers": [
+      "message {person} on slack",
+      "dm {person}",
+      "send a message to {person}"
+    ],
+    "negatives": [
+      "don't message {person}",
+      "read messages from {person}"
+    ],
+    "opposites": [
+      "delete my message to {person}"
+    ],
+    "thresholds": {
+      "accept": 0.9,
+      "escalate": 0.6
+    },
+    "verb": "message"
+  },
+  {
+    "id": "slack.read",
+    "triggers": [
+      "read messages from {person}",
+      "show my messages from {person}"
+    ],
+    "negatives": [
+      "message {person}"
+    ],
+    "opposites": [
+      "mark messages from {person} as unread"
+    ],
+    "verb": "show"
+  },
+  {
+    "id": "system.mute",
+    "triggers": [
+      "mute the sound",
+      "mute audio",
+      "mute"
+    ],
+    "negatives": [
+      "don't mute",
+      "mute notifications from {person}"
+    ],
+    "opposites": [
+      "unmute",
+      "turn the sound on"
+    ]
+  },
+  {
+    "id": "system.unmute",
+    "triggers": [
+      "unmute the sound",
+      "unmute audio",
+      "unmute"
+    ],
+    "negatives": [
+      "don't unmute"
+    ],
+    "opposites": [
+      "mute"
+    ]
+  },
+  {
+    "id": "page.scroll_down",
+    "triggers": [
+      "scroll down",
+      "page down"
+    ],
+    "negatives": [
+      "don't scroll"
+    ],
+    "opposites": [
+      "scroll up"
+    ]
+  },
+  {
+    "id": "page.scroll_up",
+    "triggers": [
+      "scroll up",
+      "page up",
+      "go back to the top"
+    ],
+    "negatives": [
+      "don't scroll"
+    ],
+    "opposites": [
+      "scroll down"
+    ]
+  },
+  {
+    "id": "safari.search",
+    "triggers": [
+      "search the web for {query}",
+      "google {query}",
+      "look up {query}"
+    ],
+    "negatives": [
+      "search my files for {query}",
+      "don't search for {query}"
+    ],
+    "opposites": [
+      "clear search history"
+    ],
+    "verb": "search"
+  },
+  {
+    "id": "finder.search",
+    "triggers": [
+      "search my files for {query}",
+      "find the file {query}"
+    ],
+    "negatives": [
+      "search the web for {query}"
+    ],
+    "opposites": [
+      "delete the file {query}"
+    ],
+    "verb": "find"
+  },
+  {
+    "id": "finder.open",
+    "triggers": [
+      "open finder",
+      "show finder"
+    ],
+    "negatives": [
+      "open the file in finder later"
+    ],
+    "opposites": [
+      "close finder"
+    ],
+    "verb": "open"
+  },
+  {
+    "id": "finder.close",
+    "triggers": [
+      "close finder",
+      "close the finder window"
+    ],
+    "negatives": [
+      "don't close finder"
+    ],
+    "opposites": [
+      "open finder"
+    ],
+    "verb": "close"
+  },
+  {
+    "id": "mail.open",
+    "triggers": [
+      "open mail",
+      "check my email"
+    ],
+    "negatives": [
+      "open the attachment"
+    ],
+    "opposites": [
+      "close mail",
+      "quit mail"
+    ],
+    "verb": "open"
+  },
+  {
+    "id": "mail.compose",
+    "triggers": [
+      "email {person}",
+      "write an email to {person}"
+    ],
+    "negatives": [
+      "don't email {person}",
+      "read the email from {person}"
+    ],
+    "opposites": [
+      "discard the draft to {person}"
+    ],
+    "thresholds": {
+      "accept": 0.9,
+      "escalate": 0.6
+    },
+    "verb": "message"
+  },
+  {
+    "id": "settings.wifi_off",
+    "triggers": [
+      "turn wifi off",
+      "disable wifi"
+    ],
+    "negatives": [
+      "is wifi off"
+    ],
+    "opposites": [
+      "turn wifi on",
+      "enable wifi"
+    ]
+  },
+  {
+    "id": "settings.wifi_on",
+    "triggers": [
+      "turn wifi on",
+      "enable wifi"
+    ],
+    "negatives": [
+      "is wifi on"
+    ],
+    "opposites": [
+      "turn wifi off",
+      "disable wifi"
+    ]
+  },
+  {
+    "id": "fixture.message",
+    "triggers": [
+      "message {person} in fixture",
+      "send {person} a note in fixture"
+    ],
+    "negatives": [
+      "don't message {person} in fixture"
+    ],
+    "opposites": [
+      "delete the conversation with {person}"
+    ],
+    "thresholds": {
+      "accept": 0.9,
+      "escalate": 0.6
+    },
+    "verb": "message"
+  },
+  {
+    "id": "fixture.mute",
+    "triggers": [
+      "mute the fixture",
+      "mute fixture"
+    ],
+    "negatives": [
+      "don't mute the fixture"
+    ],
+    "opposites": [
+      "unmute the fixture"
+    ]
+  },
+  {
+    "id": "music.play",
+    "triggers": [
+      "play music",
+      "resume the music",
+      "play {song}"
+    ],
+    "negatives": [
+      "don't play music",
+      "what song is playing"
+    ],
+    "opposites": [
+      "pause the music",
+      "stop the music"
+    ],
+    "verb": "play"
+  },
+  {
+    "id": "music.pause",
+    "triggers": [
+      "pause the music",
+      "pause"
+    ],
+    "negatives": [
+      "don't pause the music"
+    ],
+    "opposites": [
+      "play music",
+      "resume the music"
+    ],
+    "verb": "pause"
+  },
+  {
+    "id": "music.next",
+    "triggers": [
+      "next song",
+      "skip this song"
+    ],
+    "negatives": [
+      "play this song again"
+    ],
+    "opposites": [
+      "previous song"
+    ]
+  },
+  {
+    "id": "music.previous",
+    "triggers": [
+      "previous song",
+      "go back a song",
+      "play the last song again"
+    ],
+    "negatives": [
+      "don't go back"
+    ],
+    "opposites": [
+      "next song",
+      "skip this song"
+    ]
+  },
+  {
+    "id": "system.volume_up",
+    "triggers": [
+      "turn the volume up",
+      "louder"
+    ],
+    "negatives": [
+      "is the volume up",
+      "don't turn it up"
+    ],
+    "opposites": [
+      "turn the volume down",
+      "quieter"
+    ]
+  },
+  {
+    "id": "system.volume_down",
+    "triggers": [
+      "turn the volume down",
+      "quieter"
+    ],
+    "negatives": [
+      "don't turn the volume down"
+    ],
+    "opposites": [
+      "turn the volume up",
+      "louder"
+    ]
+  },
+  {
+    "id": "safari.new_tab",
+    "triggers": [
+      "open a new tab",
+      "new tab"
+    ],
+    "negatives": [
+      "close this tab"
+    ],
+    "opposites": [
+      "close the tab"
+    ],
+    "verb": "open"
+  },
+  {
+    "id": "safari.close_tab",
+    "triggers": [
+      "close this tab",
+      "close the tab"
+    ],
+    "negatives": [
+      "don't close this tab",
+      "close safari"
+    ],
+    "opposites": [
+      "open a new tab"
+    ],
+    "verb": "close"
+  },
+  {
+    "id": "safari.open_url",
+    "triggers": [
+      "go to {url}",
+      "open the website {url}"
+    ],
+    "negatives": [
+      "search the web for {url}"
+    ],
+    "opposites": [
+      "close the tab"
+    ],
+    "verb": "open"
+  },
+  {
+    "id": "calendar.create",
+    "triggers": [
+      "add {event} to my calendar",
+      "schedule {event}"
+    ],
+    "negatives": [
+      "what's on my calendar",
+      "don't schedule {event}"
+    ],
+    "opposites": [
+      "cancel {event}"
+    ],
+    "thresholds": {
+      "accept": 0.9,
+      "escalate": 0.6
+    }
+  },
+  {
+    "id": "calendar.show",
+    "triggers": [
+      "what's on my calendar",
+      "show my calendar"
+    ],
+    "negatives": [
+      "add {event} to my calendar"
+    ],
+    "opposites": [
+      "close the calendar"
+    ],
+    "verb": "show"
+  },
+  {
+    "id": "notes.create",
+    "triggers": [
+      "make a note that {text}",
+      "new note {text}"
+    ],
+    "negatives": [
+      "read my notes",
+      "don't write that down"
+    ],
+    "opposites": [
+      "delete the note {text}"
+    ]
+  },
+  {
+    "id": "system.screenshot",
+    "triggers": [
+      "take a screenshot",
+      "screenshot"
+    ],
+    "negatives": [
+      "open the last screenshot",
+      "delete the screenshot"
+    ],
+    "opposites": [
+      "delete the last screenshot"
+    ]
+  },
+  {
+    "id": "settings.dark_mode_on",
+    "triggers": [
+      "turn on dark mode",
+      "enable dark mode"
+    ],
+    "negatives": [
+      "is dark mode on"
+    ],
+    "opposites": [
+      "turn off dark mode",
+      "switch to light mode"
+    ]
+  },
+  {
+    "id": "settings.dark_mode_off",
+    "triggers": [
+      "turn off dark mode",
+      "switch to light mode"
+    ],
+    "negatives": [
+      "is dark mode off"
+    ],
+    "opposites": [
+      "turn on dark mode"
+    ]
+  },
+  {
+    "id": "settings.bluetooth_on",
+    "triggers": [
+      "turn bluetooth on",
+      "enable bluetooth"
+    ],
+    "negatives": [
+      "is bluetooth on"
+    ],
+    "opposites": [
+      "turn bluetooth off",
+      "disable bluetooth"
+    ]
+  },
+  {
+    "id": "settings.bluetooth_off",
+    "triggers": [
+      "turn bluetooth off",
+      "disable bluetooth"
+    ],
+    "negatives": [
+      "is bluetooth off"
+    ],
+    "opposites": [
+      "turn bluetooth on",
+      "enable bluetooth"
+    ]
+  },
+  {
+    "id": "settings.dnd_on",
+    "triggers": [
+      "turn on do not disturb",
+      "enable focus mode"
+    ],
+    "negatives": [
+      "is do not disturb on"
+    ],
+    "opposites": [
+      "turn off do not disturb"
+    ]
+  },
+  {
+    "id": "settings.dnd_off",
+    "triggers": [
+      "turn off do not disturb",
+      "disable focus mode"
+    ],
+    "negatives": [
+      "is do not disturb off"
+    ],
+    "opposites": [
+      "turn on do not disturb"
+    ]
+  },
+  {
+    "id": "system.lock",
+    "triggers": [
+      "lock the screen",
+      "lock my mac"
+    ],
+    "negatives": [
+      "don't lock the screen"
+    ],
+    "opposites": [
+      "unlock the screen"
+    ],
+    "thresholds": {
+      "accept": 0.9,
+      "escalate": 0.6
+    }
+  },
+  {
+    "id": "page.zoom_in",
+    "triggers": [
+      "zoom in",
+      "make the text bigger"
+    ],
+    "negatives": [
+      "don't zoom"
+    ],
+    "opposites": [
+      "zoom out",
+      "make the text smaller"
+    ]
+  },
+  {
+    "id": "page.zoom_out",
+    "triggers": [
+      "zoom out",
+      "make the text smaller"
+    ],
+    "negatives": [
+      "don't zoom"
+    ],
+    "opposites": [
+      "zoom in",
+      "make the text bigger"
+    ]
+  },
+  {
+    "id": "timer.start",
+    "triggers": [
+      "set a timer for {duration}",
+      "start a {duration} timer"
+    ],
+    "negatives": [
+      "how long is left on the timer"
+    ],
+    "opposites": [
+      "cancel the timer"
+    ]
+  },
+  {
+    "id": "timer.cancel",
+    "triggers": [
+      "cancel the timer",
+      "stop the timer"
+    ],
+    "negatives": [
+      "don't cancel the timer"
+    ],
+    "opposites": [
+      "set a timer for {duration}"
+    ]
+  },
+  {
+    "id": "slack.status",
+    "triggers": [
+      "set my slack status to {status}"
+    ],
+    "negatives": [
+      "what is my slack status"
+    ],
+    "opposites": [
+      "clear my slack status"
+    ]
+  },
+  {
+    "id": "mail.reply",
+    "triggers": [
+      "reply to {person}'s email",
+      "reply to this email"
+    ],
+    "negatives": [
+      "don't reply",
+      "forward this email"
+    ],
+    "opposites": [
+      "delete this email"
+    ],
+    "thresholds": {
+      "accept": 0.9,
+      "escalate": 0.6
+    },
+    "verb": "reply"
+  },
+  {
+    "id": "mail.delete",
+    "triggers": [
+      "delete this email"
+    ],
+    "negatives": [
+      "don't delete this email",
+      "delete the draft"
+    ],
+    "opposites": [
+      "restore this email"
+    ],
+    "thresholds": {
+      "accept": 0.95,
+      "escalate": 0.7
+    },
+    "verb": "delete"
+  },
+  {
+    "id": "finder.new_folder",
+    "triggers": [
+      "create a new folder called {name}",
+      "new folder {name}"
+    ],
+    "negatives": [
+      "open the folder {name}"
+    ],
+    "opposites": [
+      "delete the folder {name}"
+    ]
+  }
 ]

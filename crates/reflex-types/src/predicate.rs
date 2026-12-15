@@ -620,6 +620,60 @@ impl Predicate {
         }
     }
 
+    /// [`Predicate::redacted`], and in addition every other text in the
+    /// predicate (a window title, a selector's title or identifier) that
+    /// contains one of `secrets` is replaced by the marker.
+    ///
+    /// The comparison is on the texts themselves, before printing, so a
+    /// secret holding a quote or a backslash is found too. Empty secrets
+    /// are ignored.
+    pub fn redacted_of(&self, secrets: &[&str]) -> Predicate {
+        const MARK: &str = "<redacted>";
+        let hit = |t: &str| secrets.iter().any(|s| !s.is_empty() && t.contains(s));
+        let text = |t: &String| if hit(t) { MARK.to_owned() } else { t.clone() };
+        let sel = |s: &Selector| {
+            let mut s = s.clone();
+            for field in [&mut s.title, &mut s.title_contains, &mut s.identifier] {
+                if field.as_deref().is_some_and(hit) {
+                    *field = Some(MARK.to_owned());
+                }
+            }
+            s
+        };
+        match self.redacted() {
+            Predicate::Focused(s) => Predicate::Focused(sel(&s)),
+            Predicate::Exists(s) => Predicate::Exists(sel(&s)),
+            Predicate::WindowTitle { op, text: t } => Predicate::WindowTitle { op, text: text(&t) },
+            Predicate::Value {
+                target,
+                op,
+                text: t,
+            } => Predicate::Value {
+                target: sel(&target),
+                op,
+                text: t,
+            },
+            Predicate::Count { target, op, n } => Predicate::Count {
+                target: sel(&target),
+                op,
+                n,
+            },
+            Predicate::ChildCount { target, op, n } => Predicate::ChildCount {
+                target: sel(&target),
+                op,
+                n,
+            },
+            Predicate::All(ps) => {
+                Predicate::All(ps.iter().map(|p| p.redacted_of(secrets)).collect())
+            }
+            Predicate::Any(ps) => {
+                Predicate::Any(ps.iter().map(|p| p.redacted_of(secrets)).collect())
+            }
+            Predicate::Not(p) => Predicate::Not(Box::new(p.redacted_of(secrets))),
+            other @ (Predicate::Frontmost(_) | Predicate::FocusedValue { .. }) => other,
+        }
+    }
+
     /// Fills `{slot}` placeholders in every text leaf.
     ///
     /// Substitution happens on the parsed tree, so a value such as
@@ -676,6 +730,35 @@ impl Predicate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacted_of_hides_a_secret_in_any_text() {
+        let secret = "hun\"ter\\2";
+        let mut by_title = Selector::role("Button").with_title(&format!("Copy {secret}"));
+        by_title.identifier = Some(secret.to_owned());
+        let p = Predicate::Any(vec![
+            Predicate::Exists(by_title),
+            Predicate::WindowTitle {
+                op: TextOp::Contains,
+                text: format!("Vault {secret}"),
+            },
+            Predicate::Value {
+                target: Selector::role("TextField").with_title(secret),
+                op: TextOp::Equals,
+                text: "other".into(),
+            },
+            Predicate::Exists(Selector::role("Button").with_title("Send")),
+        ]);
+        let shown = p.redacted_of(&[secret, ""]).to_string();
+        assert!(
+            !shown.contains("ter") && !shown.contains("other"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("Send") && !shown.contains("Vault"),
+            "{shown}"
+        );
+    }
 
     #[test]
     fn redacted_hides_value_operands_whatever_their_escaping() {

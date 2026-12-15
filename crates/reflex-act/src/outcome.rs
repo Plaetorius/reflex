@@ -2,9 +2,13 @@
 
 use crate::ExecError;
 use reflex_types::{
-    ActionRecord, AxTree, CheckKind, ConfirmationRecord, Feedback, PlanStep, Rung, TraceStep,
+    placeholders, ActionRecord, AxTree, CheckKind, ConfirmationRecord, Feedback, PlanStep,
+    Predicate, RequestRecord, Rung, StepAction, TraceStep,
 };
 use std::time::Duration;
+
+/// Marker that replaces revealed text.
+pub(crate) const REDACTED: &str = "<redacted>";
 
 /// How one step ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +32,10 @@ pub enum StepStatus {
     Failed(ExecError),
     /// The stop key, the cancel token or the user stopped it.
     Stopped,
+    /// The step's postcondition already held on fresh state, so nothing
+    /// was done: no gate, no input (amendment 2). Only a step with a
+    /// deterministic predicate check and no risk label is ever skipped.
+    Skipped,
 }
 
 /// The result of one step: its status, its record and the state around it.
@@ -61,9 +69,23 @@ pub struct StepOutcome {
     pub confirm_wait: Duration,
     /// Pause added after the step by the speed mode.
     pub pace: Duration,
-    /// Plain notes on what happened: retries, late passes, a check kind this
-    /// executor cannot run. Never holds typed text.
+    /// Plain notes on what happened: retries, late passes, re-gates, a check
+    /// kind this executor cannot run. Never holds typed text.
     pub notes: Vec<String>,
+    /// True when the action reveals text (typed text, a value, or a key
+    /// press that types a character) and its target was secure or unknown,
+    /// so the record, the confirmation and the trace hold `<redacted>`.
+    pub redacted: bool,
+    /// Dry run only: the element the action addresses was not found in the
+    /// snapshot (or there was none). A live mode fails such a step as
+    /// not found instead.
+    pub unresolved: bool,
+    /// Times the gate ran again because the state changed between the gate
+    /// and delivery.
+    pub regates: u32,
+    /// When the first delivery of this step returned, Unix milliseconds.
+    /// The request's time-to-first-action is the earliest of these.
+    pub delivered_unix_ms: Option<u64>,
 }
 
 impl StepOutcome {
@@ -82,7 +104,7 @@ impl StepOutcome {
     /// the planner can try another way.
     pub fn feedback(&self) -> Feedback {
         match &self.status {
-            StepStatus::Done => Feedback::Ok,
+            StepStatus::Done | StepStatus::Skipped => Feedback::Ok,
             StepStatus::DryRun => Feedback::NotRun,
             StepStatus::NotConfirmed => Feedback::NotConfirmed,
             StepStatus::CheckFailed { explanation } => Feedback::CheckFailed(explanation.clone()),
@@ -96,9 +118,32 @@ impl StepOutcome {
     /// before and after, the check record and the clocks.
     ///
     /// `check_passed` is true only when a check ran and passed.
+    ///
+    /// When the step was redacted (it revealed text into a secure or unknown
+    /// target), the plan step's action is redacted too, and so is every slot
+    /// value the action's text uses, so the trace never holds the secret.
     pub fn to_trace_step(&self, plan: &PlanStep) -> TraceStep {
+        let mut step = plan.clone();
+        if self.redacted {
+            let used = slots_used(&plan.action);
+            let mut secrets: Vec<String> = written_text(&plan.action).into_iter().collect();
+            for (name, value) in step.slots.iter_mut() {
+                if used.as_ref().is_none_or(|u| u.contains(name)) {
+                    secrets.push(std::mem::replace(value, REDACTED.to_owned()));
+                }
+            }
+            step.action = plan.action.redacted();
+            // The expectation may name the secret too; it is kept only in
+            // its redacted form.
+            let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+            step.expect = plan.expect.as_deref().and_then(|e| {
+                e.parse::<Predicate>()
+                    .ok()
+                    .map(|p| p.redacted_of(&secrets).to_string())
+            });
+        }
         TraceStep {
-            step: plan.clone(),
+            step,
             before: self.before.clone(),
             after: self.after.clone(),
             check: self.record.check.clone(),
@@ -130,6 +175,12 @@ pub enum RunStatus {
     /// No route exists: every route was skipped. See
     /// [`RunOutcome::skipped`].
     NoRoute,
+    /// Every step passed, but the routine's goal does not hold
+    /// afterwards. A failed run (amendment 2).
+    GoalNotReached {
+        /// Expected versus seen, for the goal.
+        explanation: String,
+    },
 }
 
 /// The route a run committed to.
@@ -173,7 +224,7 @@ pub struct RunOutcome {
     pub status: RunStatus,
     /// The route it committed to, if any.
     pub route: Option<RouteUsed>,
-    /// Routes skipped before it, in ladder order, with the reason.
+    /// Routes skipped before it, in the order tried, with the reason.
     pub skipped: Vec<RouteSkip>,
     /// One outcome per step of the committed route that was attempted.
     pub steps: Vec<StepOutcome>,
@@ -189,6 +240,25 @@ pub struct RunOutcome {
     /// Steps that declared a model check (debt). This executor runs no
     /// model: they were treated as unchecked.
     pub model_checked: usize,
+    /// The result of the committed route, for the caller to fold into
+    /// `Stats.routes` under `key`. `None` in dry run and when no route
+    /// was committed to. The executor never writes to the store.
+    pub route_result: Option<RouteResult>,
+    /// The request record that was sent to `Recorder::record_request`.
+    pub request: Option<RequestRecord>,
+}
+
+/// How the committed route did, for `Stats.routes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteResult {
+    /// `Routine::route_key` of the route, for example `link#0`.
+    pub key: String,
+    /// Position of the route in `Routine::routes`.
+    pub index: usize,
+    /// True when every step passed and the goal, when declared, held.
+    pub ok: bool,
+    /// From the end of the request to the goal being true, when it was.
+    pub time_to_done_ms: Option<u64>,
 }
 
 impl RunOutcome {
@@ -208,4 +278,51 @@ impl RunOutcome {
         self.unchecked = unchecked;
         self.model_checked = model;
     }
+}
+
+/// The text an action writes: typed text or a set value, template or
+/// rendered, as given. A press of one character is hidden by
+/// [`StepAction::redacted`] and [`Predicate::redacted`]; a single letter
+/// is not searched for in other texts, where it would hide every word.
+pub(crate) fn written_text(action: &StepAction) -> Option<String> {
+    match action {
+        StepAction::Type(t) | StepAction::AxSet { value: t, .. } => Some(t.clone()),
+        _ => None,
+    }
+}
+
+/// The slots the action's written text uses, or `None` when the template
+/// does not parse (then every slot counts as used).
+pub(crate) fn slots_used(action: &StepAction) -> Option<Vec<String>> {
+    match written_text(action) {
+        Some(t) => placeholders(&t).ok(),
+        None => Some(Vec::new()),
+    }
+}
+
+/// Every text that may hold the secret of a step that wrote into a secure
+/// or unknown target: the written text as templated and as rendered, and
+/// the values of the slots it used.
+pub(crate) fn secrets_of(
+    template: &StepAction,
+    rendered: &StepAction,
+    slots: &reflex_types::SlotValues,
+) -> Vec<String> {
+    let mut out: Vec<String> = [written_text(template), written_text(rendered)]
+        .into_iter()
+        .flatten()
+        .collect();
+    let used = slots_used(template);
+    for (name, value) in slots {
+        if used.as_ref().is_none_or(|u| u.contains(name)) {
+            out.push(value.display().to_owned());
+            if let reflex_types::SlotValue::Entity(e) = value {
+                out.extend(e.ids.values().cloned());
+            }
+        }
+    }
+    out.retain(|s| !s.is_empty());
+    out.sort();
+    out.dedup();
+    out
 }

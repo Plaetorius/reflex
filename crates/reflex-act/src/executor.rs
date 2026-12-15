@@ -1,6 +1,6 @@
 //! The executor: policy over an input sink.
 
-use crate::{ExecConfig, RunContext, RunOutcome, StepOutcome};
+use crate::{AppControl, ExecConfig, RunContext, RunOutcome, StepOutcome};
 use reflex_types::{
     AxSource, CancelToken, Checker, Confirmer, ExecMode, Feedback, InputSink, KillSwitch, PlanStep,
     Recorder, Routine, SafetyGate, SlotValues, SpeedMode, Step,
@@ -21,6 +21,7 @@ pub struct Executor {
     pub(crate) confirmer: Arc<dyn Confirmer>,
     pub(crate) kill: Arc<dyn KillSwitch>,
     pub(crate) recorder: Option<Arc<dyn Recorder>>,
+    pub(crate) apps: Option<Arc<dyn AppControl>>,
     pub(crate) mode: ExecMode,
     pub(crate) speed: SpeedMode,
     pub(crate) config: ExecConfig,
@@ -64,6 +65,13 @@ impl ExecutorBuilder {
         self
     }
 
+    /// Sets the app control PREPARE launches and quits through. Without
+    /// one, [`Executor::prepare`] answers `Unsupported`.
+    pub fn apps(mut self, apps: Arc<dyn AppControl>) -> Self {
+        self.exec.apps = Some(apps);
+        self
+    }
+
     /// Sets the durations.
     pub fn config(mut self, config: ExecConfig) -> Self {
         self.exec.config = config;
@@ -95,6 +103,7 @@ impl Executor {
                 confirmer,
                 kill,
                 recorder: None,
+                apps: None,
                 mode: ExecMode::default(),
                 speed: SpeedMode::default(),
                 config: ExecConfig::default(),
@@ -117,7 +126,8 @@ impl Executor {
         &self.config
     }
 
-    /// Runs a routine: tries its routes in ladder order, commits to the
+    /// Runs a routine: evaluates its goal, tries its routes in
+    /// `Routine::routes_by_time_to_done` order, commits to the
     /// first that exists, and runs its steps through the step engine.
     ///
     /// Refuses a routine with a fatal [`Routine::validate`] issue. Does not
@@ -163,5 +173,21 @@ impl Executor {
         let outcome = self.run_step(&plan.to_step(), &slots, ctx, index, cancel);
         let feedback = outcome.feedback();
         (outcome, feedback)
+    }
+
+    /// Ends a streamed plan: sends one [`reflex_types::RequestRecord`] for
+    /// the request in `ctx` to the recorder and returns it. In a live mode
+    /// `goal`, when given, is waited for with the checker; its passing is
+    /// the done time. Without a goal the request is done when every step
+    /// passed (or was skipped), at the moment of this call. Time counts
+    /// from `ctx.request_end_unix_ms`, or from this call when it is `None`.
+    pub fn finish_plan(
+        &self,
+        ctx: &RunContext,
+        steps: &[StepOutcome],
+        goal: Option<&reflex_types::Predicate>,
+        cancel: &CancelToken,
+    ) -> reflex_types::RequestRecord {
+        crate::engine::finish_plan(self, ctx, steps, goal, cancel)
     }
 }

@@ -13,12 +13,16 @@ fn assess(action: StepAction) -> GateDecision {
 fn press(label: Option<&str>) -> GateInput {
     let mut input = GateInput::new(StepAction::Press("return".into()));
     input.target_label = label.map(str::to_owned);
+    // `return` lands on a default button whose label is known, so the word
+    // rules decide (an unknown role would be `submit:unknown-effect`).
+    input.target_role = Some("Button".into());
     input.target_secure = Some(false);
     input
 }
 fn label_input(action: StepAction, label: &str) -> GateInput {
     let mut i = GateInput::new(action);
     i.target_label = Some(label.into());
+    i.target_role = Some("Button".into());
     i.target_secure = Some(false);
     i
 }
@@ -121,7 +125,7 @@ fn every_concept_language_group_has_handwritten_positive() {
         (Concept::Password, Lang::Pt, "Senha"),
         (Concept::Password, Lang::It, "Password"),
         (Concept::Credentials, Lang::En, "Credentials"),
-        (Concept::Credentials, Lang::Fr, "Identifiant"),
+        (Concept::Credentials, Lang::Fr, "Identifiants"),
         (Concept::Credentials, Lang::Es, "Credenciales"),
         (Concept::Credentials, Lang::De, "Anmeldedaten"),
         (Concept::Credentials, Lang::Pt, "Credenciais"),
@@ -391,7 +395,7 @@ fn settings_declared_advisory_secure_and_reason_order() {
         ]
     );
     assert_eq!(d.countdown_ms, 3000);
-    let mut i = GateInput::new(StepAction::Press("return".into()));
+    let mut i = GateInput::new(StepAction::Press("tab".into()));
     i.target_secure = Some(false);
     i.declared_risk = Some("  ".into());
     assert_eq!(WordGate::new().assess(&i).reasons, ["declared"]);
@@ -400,7 +404,7 @@ fn settings_declared_advisory_secure_and_reason_order() {
     i.declared_risk = Some(String::new());
     assert_eq!(WordGate::new().assess(&i), GateDecision::allow());
     for score in [0.5, 0.8, f32::INFINITY, f32::NAN] {
-        let mut i = GateInput::new(StepAction::Press("return".into()));
+        let mut i = GateInput::new(StepAction::Press("tab".into()));
         i.target_secure = Some(false);
         i.advisory_score = Some(score);
         assert!(
@@ -417,11 +421,13 @@ fn settings_declared_advisory_secure_and_reason_order() {
     }
     let mut i = GateInput::new(StepAction::Press("return".into()));
     i.target_label = Some("Send".into());
+    i.target_role = Some("Button".into());
     i.target_secure = Some(false);
     assert_eq!(WordGate::new().assess(&i).reasons, ["word:send"]);
+    // Return with nothing known about its target may send: it confirms.
     assert_eq!(
-        assess(StepAction::Press("return".into())),
-        GateDecision::allow()
+        assess(StepAction::Press("return".into())).reasons,
+        ["submit:unknown-effect"]
     );
 }
 
@@ -480,12 +486,18 @@ fn extras_and_back_out_rules() {
             .reasons,
         ["extra:close"]
     );
+    // Return with nothing known about its target confirms.
     assert_eq!(
         assess(StepAction::Press("return".into())).verdict,
-        Verdict::Allow
+        Verdict::Confirm
     );
+    // Return on a default button labeled Cancel is a back-out press: the
+    // advisory score is set aside, as for a click on that button.
     let mut i = press(Some("Cancel"));
     i.advisory_score = Some(0.9);
+    assert_eq!(WordGate::new().assess(&i).reasons, ["back-out:cancel"]);
+    // Return with an unknown role is not a press of a known element.
+    i.target_role = None;
     assert_eq!(WordGate::new().assess(&i).verdict, Verdict::Confirm);
 }
 
@@ -506,11 +518,12 @@ fn ordinary_labels_and_monotonicity() {
         "Avanti",
         "Pays",
     ] {
-        assert_eq!(
-            assess(StepAction::Press(s.into())),
-            GateDecision::allow(),
-            "{s}"
-        );
+        // The window was read and no dialog encloses the button.
+        let input = GateInput {
+            context: Some(String::new()),
+            ..GateInput::new(StepAction::AxPress(Selector::default().with_title(s)))
+        };
+        assert_eq!(WordGate::new().assess(&input), GateDecision::allow(), "{s}");
     }
     let mut i = GateInput::new(StepAction::Type("Send it now and pay later".into()));
     i.target_secure = Some(false);

@@ -1,15 +1,21 @@
 //! Runs the tier 2 benchmark on a decision model and writes a JSON report.
 //!
 //! With no `--model` it runs the deterministic fake, and says so in the
-//! report: its numbers measure the harness, not a model. With the `candle`
-//! feature and `--model <gguf> --tokenizer <tokenizer.json>` it runs a real
-//! local model read from disk. Nothing here downloads anything.
+//! report: its numbers measure the harness, not a model. With `--model
+//! <gguf>` it runs a real local model read from disk, through llama.cpp
+//! (`--runtime llama`, needs the `llama` feature) or candle (`--runtime
+//! candle`, needs the `candle` feature and `--tokenizer`). Nothing here
+//! downloads anything.
+//!
+//! By default every question is asked twice, unrestricted and restricted to
+//! its verb frame, and both results are reported (`--restriction`).
 
-use reflex_decide::bench::{load_set, run, seed_set, PreparedQuestion};
-use reflex_decide::FakeDecider;
+use reflex_decide::bench::{load_set, run_mode, seed_set, warm_up, PreparedQuestion, RunMode};
+use reflex_decide::{FakeDecider, PromptStyle, PromptTemplate};
 use reflex_types::DecisionModel;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Instant;
 
 const USAGE: &str = "\
 usage: reflex-decide-bench [options]
@@ -18,11 +24,19 @@ usage: reflex-decide-bench [options]
                         (default: <temp dir>/reflex-decide-bench.json)
   --routines <path>     routine catalog (default: the seed set built in)
   --questions <path>    labeled JSONL questions (default: the seed set built in)
+  --frames <path>       verb frames the questions name (default: built in)
+  --restriction <mode>  off | on | both (default both): ask unrestricted,
+                        restricted to the verb frame, or both
   --repeat <n>          run the whole set n times (default 1)
-  --model <path>        local GGUF model (needs the `candle` feature)
-  --tokenizer <path>    tokenizer.json for the model (needs `candle`)
-  --template <name>     raw | chatml (default chatml, with `candle`)
+  --model <path>        local GGUF model
+  --runtime <name>      llama | candle (default llama)
+  --tokenizer <path>    tokenizer.json for the model (candle only)
+  --template <name>     raw | chatml (default chatml)
+  --style <name>        letter | slot (default letter; slot is the
+                        SII-Decision answer-slot format)
+  --prefix-cache        reuse the KV cache of the common prompt prefix (llama)
   --cpu                 run the model on the CPU instead of Metal
+  --warmup <n>          untimed calls before the run (default 3 with a model)
   --temperature <t>     softmax temperature for the logit decider (default 1)
   -h, --help            this text
 ";
@@ -32,11 +46,17 @@ struct Args {
     json: Option<PathBuf>,
     routines: Option<PathBuf>,
     questions: Option<PathBuf>,
+    frames: Option<PathBuf>,
+    restriction: Vec<RunMode>,
     repeat: usize,
     model: Option<PathBuf>,
+    runtime: Option<String>,
     tokenizer: Option<PathBuf>,
-    template: Option<String>,
+    template: PromptTemplate,
+    style: PromptStyle,
+    prefix_cache: bool,
     cpu: bool,
+    warmup: Option<usize>,
     temperature: f32,
 }
 
@@ -44,6 +64,7 @@ fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         repeat: 1,
         temperature: 1.0,
+        restriction: vec![RunMode::Unrestricted, RunMode::Restricted],
         ..Default::default()
     };
     let mut it = std::env::args().skip(1);
@@ -53,9 +74,33 @@ fn parse_args() -> Result<Args, String> {
             "--json" => a.json = Some(value("--json")?.into()),
             "--routines" => a.routines = Some(value("--routines")?.into()),
             "--questions" => a.questions = Some(value("--questions")?.into()),
+            "--frames" => a.frames = Some(value("--frames")?.into()),
+            "--restriction" => {
+                a.restriction = match value("--restriction")?.as_str() {
+                    "off" => vec![RunMode::Unrestricted],
+                    "on" => vec![RunMode::Restricted],
+                    "both" => vec![RunMode::Unrestricted, RunMode::Restricted],
+                    other => return Err(format!("unknown restriction mode {other:?}")),
+                }
+            }
             "--model" => a.model = Some(value("--model")?.into()),
+            "--runtime" => a.runtime = Some(value("--runtime")?),
             "--tokenizer" => a.tokenizer = Some(value("--tokenizer")?.into()),
-            "--template" => a.template = Some(value("--template")?),
+            "--template" => {
+                a.template = match value("--template")?.as_str() {
+                    "raw" => PromptTemplate::Raw,
+                    "chatml" => PromptTemplate::ChatMl,
+                    other => return Err(format!("unknown template {other:?}")),
+                }
+            }
+            "--style" => {
+                a.style = match value("--style")?.as_str() {
+                    "letter" => PromptStyle::Letter,
+                    "slot" => PromptStyle::AnswerSlot,
+                    other => return Err(format!("unknown style {other:?}")),
+                }
+            }
+            "--prefix-cache" => a.prefix_cache = true,
             "--cpu" => a.cpu = true,
             "--repeat" => {
                 a.repeat = value("--repeat")?
@@ -64,6 +109,13 @@ fn parse_args() -> Result<Args, String> {
                 if a.repeat == 0 {
                     return Err("--repeat must be at least 1".into());
                 }
+            }
+            "--warmup" => {
+                a.warmup = Some(
+                    value("--warmup")?
+                        .parse()
+                        .map_err(|e| format!("--warmup: {e}"))?,
+                )
             }
             "--temperature" => {
                 a.temperature = value("--temperature")?
@@ -80,46 +132,64 @@ fn parse_args() -> Result<Args, String> {
     Ok(a)
 }
 
+type Loaded = Box<dyn DecisionModel>;
+
+#[cfg(feature = "llama")]
+fn load_llama(a: &Args, model: &std::path::Path) -> Result<Loaded, String> {
+    use reflex_decide::{LlamaCppBackend, LlamaOptions, LogitDecider};
+    let options = LlamaOptions {
+        gpu_layers: if a.cpu { 0 } else { u32::MAX },
+        template: a.template,
+        prefix_cache: a.prefix_cache,
+        ..Default::default()
+    };
+    let backend = LlamaCppBackend::load(model, options).map_err(|e| e.to_string())?;
+    Ok(Box::new(
+        LogitDecider::new(backend)
+            .with_temperature(a.temperature)
+            .with_style(a.style),
+    ))
+}
+
+#[cfg(not(feature = "llama"))]
+fn load_llama(_a: &Args, _model: &std::path::Path) -> Result<Loaded, String> {
+    Err(
+        "this binary was built without the `llama` feature; rebuild with \
+         `--features llama` to run a model on llama.cpp, or use `--runtime candle` \
+         with `--features candle`"
+            .into(),
+    )
+}
+
 #[cfg(feature = "candle")]
-fn real_model(
-    a: &Args,
-    model: &std::path::Path,
-) -> Result<(Box<dyn DecisionModel>, String), String> {
-    use reflex_decide::{CandleBackend, CandleDevice, CandleOptions, LogitDecider, PromptTemplate};
+fn load_candle(a: &Args, model: &std::path::Path) -> Result<Loaded, String> {
+    use reflex_decide::{CandleBackend, CandleDevice, CandleOptions, LogitDecider};
     let tokenizer = a
         .tokenizer
         .as_ref()
-        .ok_or("--model needs --tokenizer <tokenizer.json>")?;
-    let template = match a.template.as_deref().unwrap_or("chatml") {
-        "raw" => PromptTemplate::Raw,
-        "chatml" => PromptTemplate::ChatMl,
-        other => return Err(format!("unknown template {other:?}")),
-    };
+        .ok_or("--runtime candle needs --tokenizer <tokenizer.json>")?;
     let options = CandleOptions {
         device: if a.cpu {
             CandleDevice::Cpu
         } else {
             CandleDevice::Metal
         },
-        template,
+        template: a.template,
         ..Default::default()
     };
     let backend = CandleBackend::load(model, tokenizer, options).map_err(|e| e.to_string())?;
-    let decider = LogitDecider::new(backend).with_temperature(a.temperature);
-    Ok((
-        Box::new(decider),
-        "real local model, measured by this run".to_owned(),
+    Ok(Box::new(
+        LogitDecider::new(backend)
+            .with_temperature(a.temperature)
+            .with_style(a.style),
     ))
 }
 
 #[cfg(not(feature = "candle"))]
-fn real_model(
-    _a: &Args,
-    _model: &std::path::Path,
-) -> Result<(Box<dyn DecisionModel>, String), String> {
+fn load_candle(_a: &Args, _model: &std::path::Path) -> Result<Loaded, String> {
     Err(
         "this binary was built without the `candle` feature; rebuild with \
-         `--features candle` to run a real model"
+         `--features candle` to run a model on candle"
             .into(),
     )
 }
@@ -138,7 +208,7 @@ fn main() -> ExitCode {
     };
 
     let set: Vec<PreparedQuestion> = match (&args.routines, &args.questions) {
-        (Some(r), Some(q)) => load_set(r, q),
+        (Some(r), Some(q)) => load_set(r, args.frames.as_deref(), q),
         _ => seed_set(),
     }
     .unwrap_or_else(|e| {
@@ -146,14 +216,26 @@ fn main() -> ExitCode {
         std::process::exit(2);
     });
 
-    let (model, note): (Box<dyn DecisionModel>, String) = match &args.model {
-        Some(path) => match real_model(&args, path) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::from(2);
+    let mut load_ms = None;
+    let (model, note): (Loaded, String) = match &args.model {
+        Some(path) => {
+            let start = Instant::now();
+            let loaded = match args.runtime.as_deref().unwrap_or("llama") {
+                "llama" => load_llama(&args, path),
+                "candle" => load_candle(&args, path),
+                other => Err(format!("unknown runtime {other:?}")),
+            };
+            match loaded {
+                Ok(m) => {
+                    load_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+                    (m, "real local model, measured by this run".to_owned())
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
             }
-        },
+        }
         None => (
             Box::new(FakeDecider::new()),
             "FAKE model (keyword heuristic): these numbers measure the harness, not a \
@@ -162,8 +244,28 @@ fn main() -> ExitCode {
         ),
     };
 
+    let warmup_calls = args
+        .warmup
+        .unwrap_or(if args.model.is_some() { 3 } else { 0 });
+    let warmup = (warmup_calls > 0).then(|| warm_up(model.as_ref(), &set, warmup_calls));
+
     let repeated: Vec<PreparedQuestion> = (0..args.repeat).flat_map(|_| set.clone()).collect();
-    let report = run(model.as_ref(), &repeated, &note);
+    let command = std::iter::once("reflex-decide-bench".to_owned())
+        .chain(std::env::args().skip(1))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut reports = args.restriction.iter().map(|&mode| {
+        let mut r = run_mode(model.as_ref(), &repeated, &note, mode);
+        r.set_size = set.len();
+        r.load_ms = load_ms;
+        r.warmup = warmup.clone();
+        r.command = Some(command.clone());
+        r
+    });
+    let Some(mut report) = reports.next() else {
+        return ExitCode::FAILURE;
+    };
+    report.restricted = reports.next().map(Box::new);
     print!("{}", report.to_table());
 
     let path = args

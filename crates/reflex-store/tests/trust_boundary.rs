@@ -372,7 +372,9 @@ fn migration_marks_existing_maps_external() {
     // Rebuild a version 1 database by hand.
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
-        "DROP INDEX app_maps_provenance;
+        "DROP TABLE route_stats;
+         DROP TABLE route_times;
+         DROP INDEX app_maps_provenance;
          ALTER TABLE app_maps DROP COLUMN provenance;
          UPDATE schema_version SET version = 1;
          INSERT INTO app_maps (app, bundle_id, body) VALUES ('old', 'com.example.old',
@@ -382,7 +384,7 @@ fn migration_marks_existing_maps_external() {
     drop(conn);
     let store = SqliteStore::open(&path).unwrap();
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 2);
+    assert_eq!(SCHEMA_VERSION, 3);
     assert_eq!(
         store.app_map_provenance(&app("old")).unwrap(),
         Some(Trust::External)
@@ -697,21 +699,40 @@ fn learned_routine_never_takes_a_bundled_id() {
 
 #[test]
 fn app_map_routines_win_every_read_over_other_sources() {
-    // A learned routine stored first, then a bundled map arrives with the
-    // same id: the map's routine is what every by-id read returns.
+    // A: a community routine stored first, then a bundled map arrives with
+    // the same id. An import may never hold a bundled id: it is deleted.
     let store = SqliteStore::open_in_memory().unwrap();
     let dir = dir_with(&[("mute.yaml", &impostor_of_open())]);
     store.load_dir(dir.path()).unwrap();
     let community = store.routine(&id("fixture.open")).unwrap().unwrap();
     assert_eq!(community.source, Source::Community);
-
     let bundled = dir_with(&[("fixture.yaml", BUNDLED_MAP)]);
     let report = store
         .load_dir_with_trust(bundled.path(), Trust::Bundled)
         .unwrap();
     assert!(report.is_ok(), "{:?}", report.errors);
-    assert!(has_warning(&report, "hides the stored community routine"));
+    assert!(has_warning(
+        &report,
+        "removed the stored community routine with the same id"
+    ));
+    assert!(store.routines(None).unwrap().is_empty());
+    let all = store.all_routines(None).unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].source, Source::AppMap);
 
+    // B: a learned routine, the user's own, is kept but hidden: every read
+    // by id and the matcher's view show the bundled routine.
+    let store = SqliteStore::open_in_memory().unwrap();
+    let mut learned: Routine = serde_yaml_ng::from_str(&impostor_of_open()).unwrap();
+    learned.source = Source::Learned;
+    store.put_routine(&learned).unwrap();
+    let report = store
+        .load_dir_with_trust(bundled.path(), Trust::Bundled)
+        .unwrap();
+    assert!(has_warning(
+        &report,
+        "hides the stored learned routine with the same id"
+    ));
     let by_id = store.routine(&id("fixture.open")).unwrap().unwrap();
     assert_eq!(by_id.source, Source::AppMap);
     assert_eq!(
@@ -731,4 +752,168 @@ fn app_map_routines_win_every_read_over_other_sources() {
         .unwrap()
         .iter()
         .all(|r| r.id != id("fixture.open")));
+}
+
+// ---- normalized app keys and order of arrival ------------------------------
+
+/// The bundled map with a second display name.
+fn bundled_map_with_display_name() -> String {
+    BUNDLED_MAP.replace("names: [Fixture]", "names: [Fixture, \"Reflex Fixture\"]")
+}
+
+fn names_of(store: &SqliteStore, a: &str) -> Option<Vec<String>> {
+    store.app_map(&app(a)).unwrap().map(|m| m.names)
+}
+
+#[test]
+fn external_app_id_differing_only_by_case_or_spacing_is_refused() {
+    let (store, _bundled) = bundled_store();
+    for (file, app_id) in [("a.yaml", "Fixture"), ("b.yaml", "\" FIXTURE \"")] {
+        let dir = dir_with(&[(file, &external_map("x", "com.example.x", "[X]"))]);
+        let text = fs::read_to_string(dir.path().join(file))
+            .unwrap()
+            .replace("app: x\n", &format!("app: {app_id}\n"));
+        write(dir.path(), file, &text);
+        let report = store.load_dir(dir.path()).unwrap();
+        assert!(report.maps.is_empty(), "{app_id}: {:?}", report.maps);
+        assert!(
+            has_error(&report, "a bundled map exists for this app (fixture)"),
+            "{app_id}: {:?}",
+            report.errors
+        );
+    }
+    assert_eq!(store.app_maps().unwrap().len(), 1);
+}
+
+#[test]
+fn external_app_id_equal_to_a_bundled_display_name_is_refused() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let bundled = dir_with(&[("fixture.yaml", &bundled_map_with_display_name())]);
+    store
+        .load_dir_with_trust(bundled.path(), Trust::Bundled)
+        .unwrap();
+    let dir = dir_with(&[(
+        "rf.yaml",
+        &external_map("reflex fixture", "com.example.rf", "[RF]"),
+    )]);
+    let report = store.load_dir(dir.path()).unwrap();
+    assert!(report.maps.is_empty());
+    assert!(
+        has_error(
+            &report,
+            "the app id is a name of the bundled map of fixture"
+        ),
+        "{:?}",
+        report.errors
+    );
+    assert!(store.app_map(&app("reflex fixture")).unwrap().is_none());
+}
+
+#[test]
+fn external_maps_stored_first_lose_what_a_later_bundled_map_owns() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let ext = dir_with(&[
+        // Same app as the bundled map, up to case.
+        ("a.yaml", &external_map("Fixture", "com.example.a", "[A]")),
+        // The bundled map's bundle id.
+        (
+            "b.yaml",
+            &external_map("clone", "DEV.reflex.fixture", "[Clone]"),
+        ),
+        // App id equal to the bundled map's second display name.
+        (
+            "c.yaml",
+            &external_map("reflex fixture", "com.example.c", "[C]"),
+        ),
+        // Only a display name in common.
+        (
+            "d.yaml",
+            &external_map("other", "com.example.d", "[fixture, Other]"),
+        ),
+        // Nothing in common.
+        (
+            "e.yaml",
+            &external_map("unrelated", "com.example.e", "[Unrelated]"),
+        ),
+    ]);
+    let report = store.load_dir(ext.path()).unwrap();
+    assert_eq!(report.maps.len(), 5, "{:?}", report.errors);
+
+    let bundled = dir_with(&[("fixture.yaml", &bundled_map_with_display_name())]);
+    let report = store
+        .load_dir_with_trust(bundled.path(), Trust::Bundled)
+        .unwrap();
+    assert!(report.is_ok(), "{:?}", report.errors);
+    for gone in ["Fixture", "clone", "reflex fixture"] {
+        assert!(
+            has_warning(&report, &format!("external map {gone} removed")),
+            "{gone}: {:?}",
+            report.warnings
+        );
+        assert!(store.app_map(&app(gone)).unwrap().is_none(), "{gone}");
+    }
+    assert!(has_warning(
+        &report,
+        "external map other: name \"fixture\" dropped"
+    ));
+
+    let apps: Vec<String> = store
+        .app_maps()
+        .unwrap()
+        .into_iter()
+        .map(|m| m.app.0)
+        .collect();
+    assert_eq!(apps, ["fixture", "other", "unrelated"]);
+    assert_eq!(names_of(&store, "other"), Some(vec!["Other".to_owned()]));
+    assert_eq!(
+        names_of(&store, "unrelated"),
+        Some(vec!["Unrelated".to_owned()])
+    );
+    assert_eq!(
+        store.app_map_provenance(&app("fixture")).unwrap(),
+        Some(Trust::Bundled)
+    );
+}
+
+#[test]
+fn conflicting_external_rows_are_hidden_at_read_time() {
+    // Rows that reach the table without the write path (an older build, or
+    // a hand edit) still obey the bundled maps' exclusions when read.
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    {
+        let store = SqliteStore::open(&path).unwrap();
+        let bundled = dir_with(&[("fixture.yaml", &bundled_map_with_display_name())]);
+        store
+            .load_dir_with_trust(bundled.path(), Trust::Bundled)
+            .unwrap();
+    }
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    for (a, bundle, names) in [
+        ("FIXTURE", "com.example.a", r#"["A"]"#),
+        ("clone", "dev.reflex.fixture", r#"["Clone"]"#),
+        ("Reflex Fixture", "com.example.c", r#"["C"]"#),
+        ("other", "com.example.d", r#"["Fixture", "Other"]"#),
+    ] {
+        let body = format!(r#"{{"app":"{a}","bundle_id":"{bundle}","names":{names}}}"#);
+        conn.execute(
+            "INSERT INTO app_maps (app, bundle_id, body, provenance) VALUES (?1, ?2, ?3, \
+             'external')",
+            [a, bundle, body.as_str()],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let store = SqliteStore::open(&path).unwrap();
+    for hidden in ["FIXTURE", "clone", "Reflex Fixture"] {
+        assert!(store.app_map(&app(hidden)).unwrap().is_none(), "{hidden}");
+    }
+    assert_eq!(names_of(&store, "other"), Some(vec!["Other".to_owned()]));
+    let apps: Vec<String> = store
+        .app_maps()
+        .unwrap()
+        .into_iter()
+        .map(|m| m.app.0)
+        .collect();
+    assert_eq!(apps, ["fixture", "other"]);
 }

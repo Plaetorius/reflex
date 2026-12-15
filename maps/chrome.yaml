@@ -1,0 +1,98 @@
+# App map of Google Chrome for macOS.
+#
+# Sources (read 2026-12-15):
+# - Keyboard shortcuts, Mac section: https://support.google.com/chrome/answer/157179
+#   ⌘ + t new tab, ⌘ + w close tab, ⌘ + Shift + t reopen closed tabs,
+#   ⌘ + Shift + n new Incognito window, ⌘ + l jump to the address bar,
+#   ⌘ + [ back, ⌘ + ] forward.
+# - Bundle id com.google.Chrome, used as the plist and profile identifier in
+#   the Chrome Enterprise Mac quick start:
+#   https://support.google.com/chrome/a/answer/9020077
+#
+# Left out on purpose: an `open` step with an https URL goes to the default
+# browser, which may not be Chrome, so no routine opens a URL by link. New
+# tab, close tab, reopen tab, Incognito, back and forward have no end state
+# the grammar can state, and amendment 2 checks the goal before acting, so
+# they stay landmarks for tier 3 only.
+
+app: chrome
+bundle_id: com.google.Chrome
+names: [Chrome, Google Chrome]
+url_schemes: []
+entities: [Url]
+
+landmarks:
+  - { name: address_bar, shortcut: cmd+l }
+  - { name: new_tab, shortcut: cmd+t }
+  - { name: close_tab, shortcut: cmd+w }
+  - { name: reopen_tab, shortcut: cmd+shift+t }
+  - { name: incognito_window, shortcut: cmd+shift+n }
+
+routines:
+  - id: chrome.open
+    verb: open
+    triggers:
+      - "open chrome"
+      - "launch google chrome"
+      - "switch to chrome"
+    negatives:
+      - "quit chrome"
+      - "open chrome settings"
+      - "open a new chrome tab"
+    opposites:
+      - "quit chrome"
+    goal: 'frontmost(chrome)'
+    reversible: true
+    status: active
+    valid_for: { app: chrome }
+    routes:
+      - via: ui # direct launch by bundle id (link rung)
+        steps:
+          - { launch: com.google.Chrome, expect: 'frontmost(chrome)' }
+
+  - id: chrome.quit
+    verb: quit
+    triggers:
+      - "quit chrome"
+      - "close google chrome"
+    negatives:
+      - "open chrome"
+      - "close this chrome tab"
+    opposites:
+      - "open chrome"
+    # Closest true statement: the grammar cannot say "not running".
+    goal: '!frontmost(chrome)'
+    reversible: true # Chrome can restore its tabs; macOS asks before losing work
+    # unverified: needs a live check (how the checker reads an app that quit)
+    status: shadow
+    valid_for: { app: chrome }
+    routes:
+      - via: ui
+        steps:
+          - { quit: com.google.Chrome, expect: '!frontmost(chrome)' }
+
+  - id: chrome.open_url
+    verb: open
+    triggers:
+      - "open {url} in chrome"
+      - "go to {url} in chrome"
+    negatives:
+      - "open {url} in safari"
+      - "bookmark {url} in chrome"
+    slots:
+      url: { type: Url, resolve: literal, missing: ask }
+    # The address bar shows the address it loaded. Unverified: Chrome may
+    # hide the scheme, so a spoken "example.com" matches but a full
+    # "https://example.com" might not.
+    goal: 'frontmost(chrome) && value(role=TextField) contains "{url}" && !focused(role=TextField)'
+    reversible: true
+    # unverified: needs a live check (the address bar's role, focus and value)
+    status: shadow
+    valid_for: { app: chrome }
+    routes:
+      - via: ui
+        steps:
+          - { launch: com.google.Chrome, expect: 'frontmost(chrome)' }
+          - { press: cmd+l, expect: 'focused(role=TextField)' }
+          - { type: "{url}", expect: 'focused.value contains "{url}"' }
+          - { press: return, expect: 'frontmost(chrome) && !focused(role=TextField)' }

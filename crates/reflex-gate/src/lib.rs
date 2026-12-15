@@ -16,12 +16,17 @@
 //! - the name of a `Call`, its argument keys, and its argument values except
 //!   under free-text keys ([`FREE_TEXT_KEYS`]: `text`, `body`, `message` and
 //!   similar), whose values are message content like typed text;
-//! - the item of `Choose`.
+//! - the item of `Choose`;
+//! - for activating actions (`AxPress`, `Click`, `Choose`, `return`, and
+//!   `space` outside a text input), `context`: the text of the enclosing
+//!   dialog, against the risk words and the dialog-only [`CONTEXT_WORDS`].
 //!
 //! Not scanned: text written by `Type` and the value of `AxSet` (a message may
-//! say "send" freely), key chords of `Press` (the `delete` key is not a
+//! say "send" freely), key chords of `Press` as text (the `delete` key is not a
 //! delete action; the button a `return` lands on arrives as `target_label`),
-//! and the app name of `Launch` and `Quit`. Quitting an app is not on the
+//! and the app name of `Launch` and `Quit`. Key presses have their own rules
+//! instead: a table of risky chords, `return` with an unknown effect, and
+//! `space` on a control (see [`WordGate`]). Quitting an app is not on the
 //! specification's list and is not treated as risky: macOS apps ask before
 //! dropping unsaved work. A declared risk still confirms any of these.
 //!
@@ -30,10 +35,17 @@
 //! are not, so `PayPal` does not read as `pay`.
 #![forbid(unsafe_code)]
 
+pub mod eval;
 mod gate;
 mod normalize;
 mod words;
 
-pub use gate::{WordGate, DEFAULT_ADVISORY_THRESHOLD, DEFAULT_COUNTDOWN_MS};
+pub use gate::{
+    is_button_like_role, is_text_input_role, WordGate, BUTTON_LIKE_ROLES,
+    DEFAULT_ADVISORY_THRESHOLD, DEFAULT_COUNTDOWN_MS, TEXT_INPUT_ROLES,
+};
 pub use normalize::{normalize, normalize_joined};
-pub use words::{Concept, Lang, BACK_OUT_WORDS, FREE_TEXT_KEYS, RISK_WORDS};
+pub use words::{
+    Concept, Lang, AFFIRMATIVE_WORDS, BACK_OUT_WORDS, CONTEXT_WORDS, FREE_TEXT_KEYS, RISKY_CHORDS,
+    RISK_WORDS,
+};

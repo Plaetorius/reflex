@@ -70,9 +70,39 @@ ALTER TABLE app_maps ADD COLUMN provenance TEXT NOT NULL DEFAULT 'external';
 CREATE INDEX app_maps_provenance ON app_maps (provenance);
 ";
 
+/// Migration 3 (amendment 2): time-to-done per route.
+///
+/// `route_stats` holds the counters and median of each route of a routine,
+/// keyed by routine id and `Routine::route_key`, with the app and route kind
+/// for the per-app view. `route_times` keeps the time-to-done of the last
+/// successful runs of each route since its last failure, from which the
+/// median is computed. Both are keyed by routine id, so routines that live
+/// inside app maps are measured too.
+const V3: &str = "
+CREATE TABLE route_stats (
+    routine_id  TEXT NOT NULL,
+    route_key   TEXT NOT NULL,
+    app         TEXT,
+    kind        TEXT NOT NULL,
+    runs        INTEGER NOT NULL,
+    ok          INTEGER NOT NULL,
+    done_p50_ms INTEGER,
+    PRIMARY KEY (routine_id, route_key)
+);
+CREATE INDEX route_stats_app ON route_stats (app, kind);
+
+CREATE TABLE route_times (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    routine_id TEXT NOT NULL,
+    route_key  TEXT NOT NULL,
+    done_ms    INTEGER NOT NULL
+);
+CREATE INDEX route_times_route ON route_times (routine_id, route_key, seq);
+";
+
 /// Every migration, in order. Migration `i` takes the schema from version
 /// `i` to `i + 1`.
-const MIGRATIONS: &[&str] = &[V1, V2];
+const MIGRATIONS: &[&str] = &[V1, V2, V3];
 
 /// The schema version this build creates and understands.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;

@@ -48,7 +48,7 @@ fn unknown_argument_exits_with_usage_error_code() {
     assert_eq!(output.status.code(), Some(2));
 }
 
-#[cfg(not(feature = "candle"))]
+#[cfg(not(any(feature = "candle", feature = "llama")))]
 #[test]
 fn model_argument_without_candle_reports_feature_requirement() {
     let output = Command::new(BENCH)

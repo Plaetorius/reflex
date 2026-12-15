@@ -3,13 +3,13 @@
 use crate::schema;
 use crate::yaml::{trust_map, Trust, TrustNote};
 use reflex_types::{
-    AppId, AppMap, Entity, PlanBackend, Promotion, Routine, RoutineId, SlotType, Source, Stats,
-    Status, Store, StoreError, ValidationIssue,
+    AppId, AppMap, Entity, PlanBackend, Promotion, Route, RouteStats, Routine, RoutineId, SlotType,
+    Source, Stats, Status, Store, StoreError, ValidationIssue,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -17,6 +17,31 @@ use std::time::Duration;
 
 /// How many durations of passing runs are kept per routine for the median.
 pub const KEPT_DURATIONS: usize = 50;
+
+/// How many successful time-to-done values are kept per route, since its
+/// last failure, for the median in [`RouteStats::done_p50_ms`].
+pub const KEPT_ROUTE_TIMES: usize = 50;
+
+/// Median time-to-done of one route kind in one app, for reports. See
+/// [`SqliteStore::time_to_done_by_app`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppRouteTimes {
+    /// The app: the map's app for a map routine, `valid_for` for a stored
+    /// routine, `None` when the routine names no app.
+    pub app: Option<AppId>,
+    /// The route kind: `api`, `link` or `ui`.
+    pub kind: String,
+    /// How many routes of this kind have records.
+    pub routes: usize,
+    /// Runs of those routes.
+    pub runs: u64,
+    /// Successful runs of those routes.
+    pub ok: u64,
+    /// Median of the kept successful times of those routes (each route's
+    /// times since its last failure), in milliseconds. `None` when none are
+    /// kept.
+    pub done_p50_ms: Option<u64>,
+}
 
 /// How long a write waits for another connection's lock before failing.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -191,7 +216,25 @@ impl SqliteStore {
             if trust == Trust::External {
                 restrict_external_map(c, &mut map, &mut notes)?;
             } else {
-                note_shadowed_table_routines(c, &map, &mut notes)?;
+                settle_table_routines(c, &map, &mut notes)?;
+            }
+            let old_map: Option<String> = c
+                .query_row(
+                    "SELECT body FROM app_maps WHERE app = ?1",
+                    [map.app.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(engine)?;
+            if let Some(old) = old_map {
+                let old: AppMap = from_json(&old)?;
+                for r in &old.routines {
+                    let new = map.routines.iter().find(|n| n.id == r.id);
+                    drop_changed_routes(c, r, new)?;
+                }
+            }
+            for r in &mut map.routines {
+                r.stats.routes.clear();
             }
             c.execute(
                 "INSERT INTO app_maps (app, bundle_id, body, provenance) VALUES (?1, ?2, ?3, ?4)
@@ -206,9 +249,128 @@ impl SqliteStore {
                 ],
             )
             .map_err(engine)?;
+            if trust == Trust::Bundled {
+                reevaluate_external_maps(c, &mut notes)?;
+            }
             Ok(())
         })?;
         Ok(notes)
+    }
+
+    /// Records one run of one route of a routine (amendment 2): `route_key`
+    /// as [`Routine::route_key`] gives it, `ok` when every check passed and
+    /// the goal held, and the time-to-done in milliseconds. Returns the
+    /// route's updated stats. Not on the [`Store`] trait.
+    ///
+    /// Works for routines in the routine table and inside app maps (the
+    /// routine a by-id read shows). `NotFound` for an unknown routine or a
+    /// key that names none of its routes.
+    ///
+    /// `runs` and `ok` count every run. `done_p50_ms` is the median of the
+    /// last [`KEPT_ROUTE_TIMES`] successful times **since the route's last
+    /// failure**, and stays `None` until there are
+    /// [`RouteStats::PROVEN_AFTER`] of them. A failure therefore clears the
+    /// kept times: a proven route loses its place at once and must succeed
+    /// three times in a row again before its time can put it ahead of the
+    /// ladder order ([`RouteStats::proven_ms`]).
+    pub fn record_route_run(
+        &self,
+        id: &RoutineId,
+        route_key: &str,
+        ok: bool,
+        done_ms: u64,
+    ) -> Result<RouteStats, StoreError> {
+        self.write(|c| {
+            let (routine, app) = resolve_routine(c, id)?.ok_or_else(|| not_found_routine(id))?;
+            if !route_keys(&routine).iter().any(|(k, _)| k == route_key) {
+                return Err(StoreError::NotFound(format!(
+                    "route {route_key} of routine {id}"
+                )));
+            }
+            let mut rs = all_route_stats(c)?
+                .get(id)
+                .and_then(|m| m.get(route_key).copied())
+                .unwrap_or_default();
+            rs.runs += 1;
+            if ok {
+                rs.ok += 1;
+                c.execute(
+                    "INSERT INTO route_times (routine_id, route_key, done_ms) VALUES (?1, ?2, ?3)",
+                    params![
+                        id.as_str(),
+                        route_key,
+                        i64::try_from(done_ms).unwrap_or(i64::MAX)
+                    ],
+                )
+                .map_err(engine)?;
+                c.execute(
+                    "DELETE FROM route_times WHERE routine_id = ?1 AND route_key = ?2
+                     AND seq NOT IN (SELECT seq FROM route_times
+                         WHERE routine_id = ?1 AND route_key = ?2 ORDER BY seq DESC LIMIT ?3)",
+                    params![id.as_str(), route_key, KEPT_ROUTE_TIMES as i64],
+                )
+                .map_err(engine)?;
+                let times = route_times(c, id, route_key)?;
+                rs.done_p50_ms = if times.len() as u64 >= RouteStats::PROVEN_AFTER {
+                    median(times)
+                } else {
+                    None
+                };
+            } else {
+                c.execute(
+                    "DELETE FROM route_times WHERE routine_id = ?1 AND route_key = ?2",
+                    params![id.as_str(), route_key],
+                )
+                .map_err(engine)?;
+                rs.done_p50_ms = None;
+            }
+            upsert_route_stats(c, id, route_key, app.as_ref().map(AppId::as_str), &rs)?;
+            Ok(rs)
+        })
+    }
+
+    /// Median time-to-done per app and route kind, for reports, ordered by
+    /// app (`None` first) then kind. Not on the [`Store`] trait.
+    pub fn time_to_done_by_app(&self) -> Result<Vec<AppRouteTimes>, StoreError> {
+        let conn = self.conn();
+        let groups: Vec<(Option<String>, String, i64, i64, i64)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT app, kind, count(*), sum(runs), sum(ok) FROM route_stats
+                     GROUP BY app, kind ORDER BY app, kind",
+                )
+                .map_err(engine)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .map_err(engine)?;
+            rows.collect::<Result<_, _>>().map_err(engine)?
+        };
+        let mut out = Vec::new();
+        for (app, kind, routes, runs, ok) in groups {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT t.done_ms FROM route_times t JOIN route_stats s
+                     ON s.routine_id = t.routine_id AND s.route_key = t.route_key
+                     WHERE s.app IS ?1 AND s.kind = ?2",
+                )
+                .map_err(engine)?;
+            let times = stmt
+                .query_map(params![app, kind], |r| r.get::<_, i64>(0))
+                .map_err(engine)?
+                .map(|v| v.map(|v| v.max(0) as u64).map_err(engine))
+                .collect::<Result<Vec<u64>, _>>()?;
+            out.push(AppRouteTimes {
+                app: app.map(AppId::from),
+                kind,
+                routes: routes.max(0) as usize,
+                runs: runs.max(0) as u64,
+                ok: ok.max(0) as u64,
+                done_p50_ms: median(times),
+            });
+        }
+        Ok(out)
     }
 
     /// Whether the stored map of this app is bundled or external.
@@ -236,6 +398,18 @@ impl SqliteStore {
             write_routine(c, &r)
         })
     }
+}
+
+/// The kept successful times of one route.
+fn route_times(c: &Connection, id: &RoutineId, key: &str) -> Result<Vec<u64>, StoreError> {
+    let mut stmt = c
+        .prepare("SELECT done_ms FROM route_times WHERE routine_id = ?1 AND route_key = ?2")
+        .map_err(engine)?;
+    let rows = stmt
+        .query_map(params![id.as_str(), key], |r| r.get::<_, i64>(0))
+        .map_err(engine)?;
+    rows.map(|v| v.map(|v| v.max(0) as u64).map_err(engine))
+        .collect()
 }
 
 fn not_found_routine(id: &RoutineId) -> StoreError {
@@ -295,7 +469,22 @@ pub(crate) fn check_routine(r: &Routine) -> Result<Vec<ValidationIssue>, StoreEr
     }
 }
 
+/// Writes a routine to the routine table. Its per-route stats go to the
+/// `route_stats` table, not the body: the evidence of a route whose
+/// definition changed since the stored version is dropped (a changed route
+/// proves itself again), and the entries `r` carries are stored as given.
 fn write_routine(c: &Connection, r: &Routine) -> Result<(), StoreError> {
+    if let Some(old) = read_routine(c, &r.id)? {
+        drop_changed_routes(c, &old, Some(r))?;
+    }
+    let app = r.valid_for.as_ref().map(|v| v.app.as_str().to_owned());
+    let keys: HashSet<String> = route_keys(r).into_iter().map(|(k, _)| k).collect();
+    for (key, rs) in r.stats.routes.iter().filter(|(k, _)| keys.contains(*k)) {
+        upsert_route_stats(c, &r.id, key, app.as_deref(), rs)?;
+    }
+    let mut body = r.clone();
+    body.stats.routes.clear();
+    let r = &body;
     c.execute(
         "INSERT INTO routines (id, status, app, body) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (id) DO UPDATE
@@ -309,6 +498,181 @@ fn write_routine(c: &Connection, r: &Routine) -> Result<(), StoreError> {
     )
     .map_err(engine)?;
     Ok(())
+}
+
+/// Every route of `r` with its key in [`Stats::routes`].
+fn route_keys(r: &Routine) -> Vec<(String, &Route)> {
+    (0..r.routes.len())
+        .filter_map(|i| r.route_key(i).map(|k| (k, &r.routes[i])))
+        .collect()
+}
+
+/// The kind of a route key: `ui` for `ui#1`.
+fn route_kind(key: &str) -> &str {
+    key.split('#').next().unwrap_or(key)
+}
+
+fn forget_route(c: &Connection, id: &RoutineId, key: &str) -> Result<(), StoreError> {
+    for table in ["route_stats", "route_times"] {
+        c.execute(
+            &format!("DELETE FROM {table} WHERE routine_id = ?1 AND route_key = ?2"),
+            params![id.as_str(), key],
+        )
+        .map_err(engine)?;
+    }
+    Ok(())
+}
+
+/// Forgets every route record of a routine id.
+fn forget_routine_routes(c: &Connection, id: &RoutineId) -> Result<(), StoreError> {
+    for table in ["route_stats", "route_times"] {
+        c.execute(
+            &format!("DELETE FROM {table} WHERE routine_id = ?1"),
+            [id.as_str()],
+        )
+        .map_err(engine)?;
+    }
+    Ok(())
+}
+
+/// Drops the records of every route of `old` that `new` lacks or defines
+/// differently under the same key.
+fn drop_changed_routes(
+    c: &Connection,
+    old: &Routine,
+    new: Option<&Routine>,
+) -> Result<(), StoreError> {
+    let kept: HashMap<String, &Route> = new
+        .map(route_keys)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    for (key, route) in route_keys(old) {
+        if kept.get(&key) != Some(&route) {
+            forget_route(c, &old.id, &key)?;
+        }
+    }
+    Ok(())
+}
+
+fn upsert_route_stats(
+    c: &Connection,
+    id: &RoutineId,
+    key: &str,
+    app: Option<&str>,
+    rs: &RouteStats,
+) -> Result<(), StoreError> {
+    let int = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+    c.execute(
+        "INSERT INTO route_stats (routine_id, route_key, app, kind, runs, ok, done_p50_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (routine_id, route_key) DO UPDATE
+         SET app = excluded.app, kind = excluded.kind, runs = excluded.runs,
+             ok = excluded.ok, done_p50_ms = excluded.done_p50_ms",
+        params![
+            id.as_str(),
+            key,
+            app,
+            route_kind(key),
+            int(rs.runs),
+            int(rs.ok),
+            rs.done_p50_ms.map(int)
+        ],
+    )
+    .map_err(engine)?;
+    Ok(())
+}
+
+/// Every stored route record, by routine id then route key.
+fn all_route_stats(
+    c: &Connection,
+) -> Result<HashMap<RoutineId, BTreeMap<String, RouteStats>>, StoreError> {
+    let mut stmt = c
+        .prepare("SELECT routine_id, route_key, runs, ok, done_p50_ms FROM route_stats")
+        .map_err(engine)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+            ))
+        })
+        .map_err(engine)?;
+    let mut out: HashMap<RoutineId, BTreeMap<String, RouteStats>> = HashMap::new();
+    for row in rows {
+        let (id, key, runs, ok, p50) = row.map_err(engine)?;
+        out.entry(RoutineId::from(id)).or_default().insert(
+            key,
+            RouteStats {
+                runs: runs.max(0) as u64,
+                ok: ok.max(0) as u64,
+                done_p50_ms: p50.map(|v| v.max(0) as u64),
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// Puts the stored route records into the routine's `stats.routes`.
+fn overlay_routes(r: &mut Routine, all: &HashMap<RoutineId, BTreeMap<String, RouteStats>>) {
+    if let Some(routes) = all.get(&r.id) {
+        for (key, rs) in routes {
+            r.stats.routes.insert(key.clone(), *rs);
+        }
+    }
+}
+
+/// Every routine inside a stored map that reads would show, by id, with the
+/// map's app: bundled maps first, then external ones (after their limits).
+fn all_map_routines(c: &Connection) -> Result<BTreeMap<RoutineId, (AppId, Routine)>, StoreError> {
+    let mut out = bundled_map_routines(c)?;
+    let idx = BundledIndex::load(c)?;
+    let rows: Vec<(String, String)> = {
+        let mut stmt = c
+            .prepare(
+                "SELECT body, provenance FROM app_maps WHERE provenance <> 'bundled' ORDER BY app",
+            )
+            .map_err(engine)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(engine)?;
+        rows.collect::<Result<_, _>>().map_err(engine)?
+    };
+    for (body, prov) in rows {
+        if let Some(map) = stored_map(&body, &prov, &idx)? {
+            for r in map.routines {
+                out.entry(r.id.clone()).or_insert((map.app.clone(), r));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The routine a by-id read shows, with the app its route records belong
+/// to: the routine-table entry, except that a bundled map's routine wins
+/// over a non-app-map entry; otherwise a map routine.
+fn resolve_routine(
+    c: &Connection,
+    id: &RoutineId,
+) -> Result<Option<(Routine, Option<AppId>)>, StoreError> {
+    let table = read_routine(c, id)?;
+    if let Some(r) = &table {
+        if r.source == Source::AppMap {
+            let app = r.valid_for.as_ref().map(|v| v.app.clone());
+            return Ok(Some((r.clone(), app)));
+        }
+        if let Some((app, m)) = bundled_map_routines(c)?.remove(id) {
+            return Ok(Some((m, Some(app))));
+        }
+        let app = r.valid_for.as_ref().map(|v| v.app.clone());
+        return Ok(Some((r.clone(), app)));
+    }
+    Ok(all_map_routines(c)?
+        .remove(id)
+        .map(|(app, r)| (r, Some(app))))
 }
 
 fn read_routine(c: &Connection, id: &RoutineId) -> Result<Option<Routine>, StoreError> {
@@ -397,56 +761,170 @@ fn merge_import(
     Ok(incoming)
 }
 
-/// The store-side limits on an external map: it may not replace a bundled
-/// map or take a bundled bundle identifier, and loses names a bundled map
-/// uses.
+/// What the bundled maps own, every key normalized with [`name_key`]: app
+/// ids, display names and bundle ids, each with the bundled app that owns it.
+struct BundledIndex {
+    /// App ids and display names.
+    taken: HashMap<String, AppId>,
+    /// Bundle identifiers.
+    bundle_ids: HashMap<String, AppId>,
+}
+
+impl BundledIndex {
+    fn load(c: &Connection) -> Result<Self, StoreError> {
+        let maps: Vec<AppMap> = bodies(
+            c,
+            "SELECT body FROM app_maps WHERE provenance = 'bundled' ORDER BY app",
+            [],
+        )?;
+        let mut idx = BundledIndex {
+            taken: HashMap::new(),
+            bundle_ids: HashMap::new(),
+        };
+        for m in maps {
+            idx.taken
+                .entry(name_key(m.app.as_str()))
+                .or_insert(m.app.clone());
+            for n in &m.names {
+                idx.taken.entry(name_key(n)).or_insert(m.app.clone());
+            }
+            idx.bundle_ids
+                .entry(name_key(&m.bundle_id))
+                .or_insert(m.app.clone());
+        }
+        Ok(idx)
+    }
+
+    /// Applies the bundled maps' exclusions to an external map: `Err` with
+    /// the reason when the map must not exist at all (its app id is a bundled
+    /// app id or display name, or its bundle id is a bundled one), otherwise
+    /// drops its display names a bundled map owns and notes each.
+    fn restrict(&self, map: &mut AppMap, notes: &mut Vec<TrustNote>) -> Result<(), String> {
+        let key = name_key(map.app.as_str());
+        if let Some(owner) = self.taken.get(&key) {
+            return Err(if name_key(owner.as_str()) == key {
+                format!(
+                    "app map {}: a bundled map exists for this app ({owner}); an external map \
+                     cannot replace or modify it",
+                    map.app
+                )
+            } else {
+                format!(
+                    "app map {}: the app id is a name of the bundled map of {owner}",
+                    map.app
+                )
+            });
+        }
+        if let Some(owner) = self.bundle_ids.get(&name_key(&map.bundle_id)) {
+            return Err(format!(
+                "app map {}: bundle id {} belongs to the bundled map of {owner}",
+                map.app, map.bundle_id
+            ));
+        }
+        let names = std::mem::take(&mut map.names);
+        for name in names {
+            match self.taken.get(&name_key(&name)) {
+                Some(owner) => notes.push(TrustNote {
+                    routine: None,
+                    message: format!(
+                        "name {name:?} dropped: the bundled map of {owner} already uses it"
+                    ),
+                }),
+                None => map.names.push(name),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The store-side limits on an external map being stored: it may not take
+/// a bundled app id, display name or bundle id, nor the id of an app-map
+/// routine, and loses the display names a bundled map owns.
 fn restrict_external_map(
     c: &Connection,
     map: &mut AppMap,
     notes: &mut Vec<TrustNote>,
 ) -> Result<(), StoreError> {
-    let mut bundled: Vec<(String, String, String)> = Vec::new();
-    {
-        let mut stmt = c
-            .prepare("SELECT app, bundle_id, body FROM app_maps WHERE provenance = 'bundled'")
-            .map_err(engine)?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .map_err(engine)?;
-        for row in rows {
-            bundled.push(row.map_err(engine)?);
-        }
-    }
-    let mut taken: HashSet<String> = HashSet::new();
-    for (app, bundle_id, body) in &bundled {
-        if app == map.app.as_str() {
-            return Err(StoreError::Invalid(format!(
-                "app map {}: a bundled map exists for this app; an external map cannot replace                  or modify it",
-                map.app
-            )));
-        }
-        if bundle_id.eq_ignore_ascii_case(map.bundle_id.trim()) {
-            return Err(StoreError::Invalid(format!(
-                "app map {}: bundle id {} belongs to the bundled map of {app}",
-                map.app, map.bundle_id
-            )));
-        }
-        let other: AppMap = from_json(body)?;
-        taken.insert(name_key(app));
-        taken.extend(other.names.iter().map(|n| name_key(n)));
-    }
+    BundledIndex::load(c)?
+        .restrict(map, notes)
+        .map_err(StoreError::Invalid)?;
     for r in &map.routines {
         guard_app_map_id(c, r)?;
     }
-    let names = std::mem::take(&mut map.names);
-    for name in names {
-        if taken.contains(&name_key(&name)) {
-            notes.push(TrustNote {
-                routine: None,
-                message: format!("name {name:?} dropped: a bundled map already uses it"),
-            });
-        } else {
-            map.names.push(name);
+    Ok(())
+}
+
+/// After a bundled map is stored, in the same transaction: every external
+/// map that now conflicts with a bundled map loses what it took. One that
+/// shares an app id, a display name as app id, or a bundle id with a bundled
+/// map is deleted; one that only shares display names loses those names.
+fn reevaluate_external_maps(c: &Connection, notes: &mut Vec<TrustNote>) -> Result<(), StoreError> {
+    let idx = BundledIndex::load(c)?;
+    let mut app_map_ids: HashSet<RoutineId> = bundled_map_routines(c)?.into_keys().collect();
+    let table: Vec<Routine> = bodies(c, "SELECT body FROM routines", [])?;
+    app_map_ids.extend(
+        table
+            .into_iter()
+            .filter(|r| r.source == Source::AppMap)
+            .map(|r| r.id),
+    );
+    let rows: Vec<(String, String)> = {
+        let mut stmt = c
+            .prepare("SELECT app, body FROM app_maps WHERE provenance <> 'bundled' ORDER BY app")
+            .map_err(engine)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(engine)?;
+        rows.collect::<Result<_, _>>().map_err(engine)?
+    };
+    for (app, body) in rows {
+        let mut map: AppMap = from_json(&body)?;
+        let mut dropped = Vec::new();
+        match idx.restrict(&mut map, &mut dropped) {
+            Err(reason) => {
+                c.execute("DELETE FROM app_maps WHERE app = ?1", [&app])
+                    .map_err(engine)?;
+                for r in &map.routines {
+                    if !app_map_ids.contains(&r.id) {
+                        forget_routine_routes(c, &r.id)?;
+                    }
+                }
+                notes.push(TrustNote {
+                    routine: None,
+                    message: format!("external map {app} removed: {reason}"),
+                });
+            }
+            Ok(()) => {
+                let routines = std::mem::take(&mut map.routines);
+                for r in routines {
+                    if app_map_ids.contains(&r.id) {
+                        // Its records were made under the external routine:
+                        // the bundled one proves itself afresh.
+                        forget_routine_routes(c, &r.id)?;
+                        dropped.push(TrustNote {
+                            routine: Some(r.id.clone()),
+                            message: format!(
+                                "routine {} removed: the id belongs to a bundled routine",
+                                r.id
+                            ),
+                        });
+                    } else {
+                        map.routines.push(r);
+                    }
+                }
+                if dropped.is_empty() {
+                    continue;
+                }
+                c.execute(
+                    "UPDATE app_maps SET body = ?1 WHERE app = ?2",
+                    params![to_json(&map)?, app],
+                )
+                .map_err(engine)?;
+                notes.extend(dropped.into_iter().map(|n| TrustNote {
+                    routine: n.routine,
+                    message: format!("external map {app}: {}", n.message),
+                }));
+            }
         }
     }
     Ok(())
@@ -495,37 +973,59 @@ fn guard_app_map_id(c: &Connection, r: &Routine) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Notes the stored routines of another source that a bundled map's routine
-/// now hides, so a bundled import is explainable.
-fn note_shadowed_table_routines(
+/// Settles the stored routines of another source that share an id with a
+/// routine of the bundled map being stored, noting each: a community
+/// (imported) routine is deleted, with its records, since an external import
+/// may never hold a bundled id; a learned routine, the user's own, is kept
+/// but hidden by the bundled routine on every read.
+fn settle_table_routines(
     c: &Connection,
     map: &AppMap,
     notes: &mut Vec<TrustNote>,
 ) -> Result<(), StoreError> {
     for r in &map.routines {
-        if let Some(old) = read_routine(c, &r.id)? {
-            if old.source != Source::AppMap {
-                notes.push(TrustNote {
-                    routine: Some(r.id.clone()),
-                    message: format!(
-                        "hides the stored {} routine with the same id",
-                        enum_text(&old.source)?
-                    ),
-                });
+        let Some(old) = read_routine(c, &r.id)? else {
+            continue;
+        };
+        let message = match old.source {
+            Source::AppMap => continue,
+            Source::Community => {
+                c.execute("DELETE FROM routines WHERE id = ?1", [r.id.as_str()])
+                    .map_err(engine)?;
+                c.execute(
+                    "DELETE FROM run_durations WHERE routine_id = ?1",
+                    [r.id.as_str()],
+                )
+                .map_err(engine)?;
+                forget_routine_routes(c, &r.id)?;
+                "removed the stored community routine with the same id".to_owned()
             }
-        }
+            Source::Learned => "hides the stored learned routine with the same id".to_owned(),
+        };
+        notes.push(TrustNote {
+            routine: Some(r.id.clone()),
+            message,
+        });
     }
     Ok(())
 }
 
-/// Reads a stored map, applying the external trust rules again to an
-/// external one (rows from before provenance was stored are external).
-fn stored_map(body: &str, provenance: &str) -> Result<AppMap, StoreError> {
+/// Reads a stored map. An external one (rows from before provenance was
+/// stored are external) gets the external trust rules and the bundled maps'
+/// exclusions again; `None` when the exclusions say it must not exist.
+fn stored_map(
+    body: &str,
+    provenance: &str,
+    bundled: &BundledIndex,
+) -> Result<Option<AppMap>, StoreError> {
     let mut map: AppMap = from_json(body)?;
     if Trust::from_stored(provenance) == Trust::External {
         trust_map(&mut map, Trust::External);
+        if bundled.restrict(&mut map, &mut Vec::new()).is_err() {
+            return Ok(None);
+        }
     }
-    Ok(map)
+    Ok(Some(map))
 }
 
 fn validate_map(map: &AppMap) -> Result<(), StoreError> {
@@ -604,25 +1104,39 @@ impl Store for SqliteStore {
     /// routine is returned. Imports and `put_routine` refuse such ids; this
     /// covers rows written before that rule, and learned routines that a
     /// later bundled map hides.
+    ///
+    /// Only routines in the routine table are returned here; `stats.routes`
+    /// holds the recorded per-route results.
     fn routine(&self, id: &RoutineId) -> Result<Option<Routine>, StoreError> {
         let conn = self.conn();
-        match read_routine(&conn, id)? {
-            Some(r) if r.source != Source::AppMap => Ok(Some(
+        let found = match read_routine(&conn, id)? {
+            Some(r) if r.source != Source::AppMap => Some(
                 bundled_map_routines(&conn)?
                     .remove(id)
                     .map_or(r, |(_, mapped)| mapped),
-            )),
-            other => Ok(other),
-        }
+            ),
+            other => other,
+        };
+        let Some(mut r) = found else {
+            return Ok(None);
+        };
+        overlay_routes(&mut r, &all_route_stats(&conn)?);
+        Ok(Some(r))
     }
 
     fn routines(&self, status: Option<Status>) -> Result<Vec<Routine>, StoreError> {
         let status = status.as_ref().map(enum_text).transpose()?;
-        bodies(
-            &self.conn(),
+        let conn = self.conn();
+        let mut out: Vec<Routine> = bodies(
+            &conn,
             "SELECT body FROM routines WHERE (?1 IS NULL OR status = ?1) ORDER BY id",
             [status],
-        )
+        )?;
+        let records = all_route_stats(&conn)?;
+        for r in &mut out {
+            overlay_routes(r, &records);
+        }
+        Ok(out)
     }
 
     fn delete_routine(&self, id: &RoutineId) -> Result<bool, StoreError> {
@@ -635,6 +1149,9 @@ impl Store for SqliteStore {
             let n = c
                 .execute("DELETE FROM routines WHERE id = ?1", [id.as_str()])
                 .map_err(engine)?;
+            if n > 0 && !all_map_routines(c)?.contains_key(id) {
+                forget_routine_routes(c, id)?;
+            }
             Ok(n > 0)
         })
     }
@@ -749,11 +1266,12 @@ impl Store for SqliteStore {
         self.put_app_map_with_trust(map, Trust::External).map(drop)
     }
 
-    /// An external map comes back with the external limits applied, whatever
-    /// its stored body holds.
+    /// An external map comes back with the external limits and the bundled
+    /// maps' exclusions applied, whatever its stored body holds, and not at
+    /// all when it conflicts with a bundled map.
     fn app_map(&self, app: &AppId) -> Result<Option<AppMap>, StoreError> {
-        let row: Option<(String, String)> = self
-            .conn()
+        let conn = self.conn();
+        let row: Option<(String, String)> = conn
             .query_row(
                 "SELECT body, provenance FROM app_maps WHERE app = ?1",
                 [app.as_str()],
@@ -761,22 +1279,40 @@ impl Store for SqliteStore {
             )
             .optional()
             .map_err(engine)?;
-        row.map(|(body, prov)| stored_map(&body, &prov)).transpose()
+        let Some((body, prov)) = row else {
+            return Ok(None);
+        };
+        let mut map = stored_map(&body, &prov, &BundledIndex::load(&conn)?)?;
+        if let Some(map) = &mut map {
+            let records = all_route_stats(&conn)?;
+            for r in &mut map.routines {
+                overlay_routes(r, &records);
+            }
+        }
+        Ok(map)
     }
 
     fn app_maps(&self) -> Result<Vec<AppMap>, StoreError> {
         let conn = self.conn();
+        let bundled = BundledIndex::load(&conn)?;
         let mut stmt = conn
             .prepare("SELECT body, provenance FROM app_maps ORDER BY app")
             .map_err(engine)?;
         let rows = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
             .map_err(engine)?;
-        rows.map(|row| {
+        let records = all_route_stats(&conn)?;
+        let mut out = Vec::new();
+        for row in rows {
             let (body, prov) = row.map_err(engine)?;
-            stored_map(&body, &prov)
-        })
-        .collect()
+            if let Some(mut map) = stored_map(&body, &prov, &bundled)? {
+                for r in &mut map.routines {
+                    overlay_routes(r, &records);
+                }
+                out.push(map);
+            }
+        }
+        Ok(out)
     }
 
     /// The explicit record set by [`Store::set_plan_backend`] when there is

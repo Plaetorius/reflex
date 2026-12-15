@@ -24,6 +24,11 @@ pub struct RunContext {
     /// The executor fills `dispatch_us`, `app_response_us` and
     /// `feedback_us` itself and ignores those fields here.
     pub upstream: Clocks,
+    /// When the user's request ended (end-of-utterance signal, or typed
+    /// text submitted), Unix milliseconds. Time-to-done and
+    /// time-to-first-action count from here. When `None`, the moment the
+    /// executor was called is used, which hides the time spent upstream.
+    pub request_end_unix_ms: Option<u64>,
 }
 
 impl RunContext {
@@ -36,7 +41,14 @@ impl RunContext {
             routine: None,
             app: None,
             upstream: Clocks::default(),
+            request_end_unix_ms: None,
         }
+    }
+
+    /// Sets when the user's request ended, Unix milliseconds.
+    pub fn with_request_end(mut self, unix_ms: u64) -> Self {
+        self.request_end_unix_ms = Some(unix_ms);
+        self
     }
 
     /// Sets the target app.

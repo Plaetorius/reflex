@@ -85,6 +85,8 @@ extern "C" {
     pub fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
     pub fn CFStringGetTypeID() -> CFTypeID;
     pub fn CFArrayGetTypeID() -> CFTypeID;
+    pub fn CFBooleanGetTypeID() -> CFTypeID;
+    pub fn CFBooleanGetValue(boolean: CFTypeRef) -> Boolean;
 
     pub fn CFStringCreateWithBytes(
         alloc: CFAllocatorRef,
@@ -121,6 +123,8 @@ extern "C" {
 extern "C" {
     pub fn AXIsProcessTrusted() -> Boolean;
     pub fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+    pub fn AXUIElementCreateSystemWide() -> AXUIElementRef;
+    pub fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXErrorCode;
     pub fn AXUIElementCopyAttributeValue(
         element: AXUIElementRef,
         attribute: CFStringRef,

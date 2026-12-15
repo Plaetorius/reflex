@@ -35,6 +35,8 @@ fn routine() -> Routine {
             ("text".to_owned(), slot(SlotType::String)),
         ]),
         reversible: false,
+        goal: None,
+        verb: None,
         routes: vec![Route::Ui {
             steps: vec![
                 step(StepAction::Press("cmd+k".into()), "focused(id=search)"),

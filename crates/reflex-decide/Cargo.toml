@@ -13,6 +13,10 @@ default = []
 # local path, on Metal when available. Off by default so the default build and
 # CI need no native toolchain and no weights. Nothing in it downloads.
 candle = ["dep:candle-core", "dep:candle-transformers", "dep:tokenizers"]
+# Real local backend: llama.cpp through the llama-cpp-2 binding, running a
+# GGUF model from a local path on Metal. Off by default: it builds llama.cpp
+# from source and needs `cmake` and a C++ toolchain. Nothing in it downloads.
+llama = ["dep:llama-cpp-2"]
 
 [dependencies]
 reflex-types.workspace = true
@@ -24,6 +28,9 @@ candle-transformers = { version = "0.11.1", features = ["metal"], optional = tru
 # No default features: that drops the `http` feature, so the tokenizer can
 # only be read from a local file and never fetched from the Hub.
 tokenizers = { version = "0.22", default-features = false, features = ["onig"], optional = true }
+# No default features: they turn on OpenMP, which Apple clang does not ship,
+# and llama.cpp's `common` library, which this crate does not use.
+llama-cpp-2 = { version = "0.1.161", default-features = false, features = ["metal"], optional = true }
 
 [[bin]]
 name = "reflex-decide-bench"

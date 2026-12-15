@@ -1,0 +1,368 @@
+# App map of System Settings on macOS 14 and later.
+#
+# The x-apple.systempreferences scheme is NOT documented by Apple. Apple
+# engineers call it unsupported and say no list of supported pane ids
+# exists (https://developer.apple.com/forums/thread/761314,
+# https://developer.apple.com/forums/thread/739223). The pane ids below are
+# the macOS 13+ ids (old com.apple.preference.* ids changed with the
+# Ventura redesign) from community lists, cited per pane:
+#   [B] https://github.com/bvanpeski/SystemPreferences/blob/main/macos_preferencepanes-Ventura.md
+#       (checked against macOS 14.2; ids from Sidebar.plist and the binary)
+#   [H] https://hexnode.com/mobile-device-management/help/script-to-manage-preference-panes-on-macos-ventura
+#   [R] https://gist.github.com/rmcdongit/f66ff91e0dad78d4d6346a75ded4b751
+#   [J] https://github.com/jaywcjlove/SystemSettings-URLs-macOS
+# Read 2026-12-15. Every pane routine is `shadow`: the scheme is
+# undocumented, and the goal (amendment 2) reads the pane's window title,
+# which has not been checked live. English titles; Apple may write "Wi-Fi"
+# with a non-breaking hyphen (U+2011). Left out: Lock Screen and the Privacy > Accessibility
+# anchor (sources disagree), Passwords (secrets are never touched).
+#
+# Bundle id com.apple.systempreferences: medium confidence. Apple's device
+# management docs use it as a payload type, not as the app's bundle id
+# (https://developer.apple.com/documentation/devicemanagement/systempreferences);
+# a forum post reports Finder showing it for System Settings.app
+# (https://www.macscripter.net/t/-/74147).
+#
+# No routine here changes a setting. Opening a pane is reversible.
+
+app: system_settings
+bundle_id: com.apple.systempreferences
+names: [System Settings, System Preferences, Settings]
+url_schemes: [x-apple.systempreferences]
+entities: [Setting]
+
+links:
+  - { name: wifi, url: "x-apple.systempreferences:com.apple.wifi-settings-extension" } # medium: R gives com.apple.Network-Settings.extension?Wi-Fi instead; [B,H]
+  - { name: bluetooth, url: "x-apple.systempreferences:com.apple.BluetoothSettings" } # high; [B,H,R]
+  - { name: network, url: "x-apple.systempreferences:com.apple.Network-Settings.extension" } # high; [B,H,R]
+  - { name: sound, url: "x-apple.systempreferences:com.apple.Sound-Settings.extension" } # high; [B,H,R]
+  - { name: displays, url: "x-apple.systempreferences:com.apple.Displays-Settings.extension" } # high; [B,H,R]
+  - { name: notifications, url: "x-apple.systempreferences:com.apple.Notifications-Settings.extension" } # high; [B,H,R]
+  - { name: focus, url: "x-apple.systempreferences:com.apple.Focus-Settings.extension" } # medium-high; [B,H]
+  - { name: battery, url: "x-apple.systempreferences:com.apple.Battery-Settings.extension" } # high; [B,H,R]
+  - { name: keyboard, url: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension" } # high; [B,H,R]
+  - { name: trackpad, url: "x-apple.systempreferences:com.apple.Trackpad-Settings.extension" } # high; [B,H,R]
+  - { name: appearance, url: "x-apple.systempreferences:com.apple.Appearance-Settings.extension" } # high; [B,R]
+  - { name: desktop_dock, url: "x-apple.systempreferences:com.apple.Desktop-Settings.extension" } # high; [B,H,R]
+  - { name: privacy_security, url: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension" } # high; [B,J,R]
+  - { name: software_update, url: "x-apple.systempreferences:com.apple.Software-Update-Settings.extension" } # high; [B,H,R]
+
+routines:
+  - id: system_settings.open
+    verb: open
+    triggers:
+      - "open system settings"
+      - "launch system preferences"
+      - "show my mac settings"
+    negatives:
+      - "quit system settings"
+      - "change my settings back"
+      - "open slack settings"
+    opposites:
+      - "quit system settings"
+    goal: 'frontmost(system_settings)'
+    reversible: true
+    status: active
+    valid_for: { app: system_settings }
+    routes:
+      - via: ui # launch by bundle id is the link rung
+        steps:
+          - { launch: com.apple.systempreferences, expect: 'frontmost(system_settings)' }
+
+  - id: system_settings.quit
+    verb: quit
+    triggers:
+      - "quit system settings"
+      - "close system preferences"
+    negatives:
+      - "open system settings"
+      - "close the finder window"
+    opposites:
+      - "open system settings"
+    # Closest true statement: the grammar cannot say "not running".
+    goal: '!frontmost(system_settings)'
+    reversible: true
+    # unverified: needs a live check (how the checker reads an app that quit)
+    status: shadow
+    valid_for: { app: system_settings }
+    routes:
+      - via: ui
+        steps:
+          - { quit: com.apple.systempreferences, expect: '!frontmost(system_settings)' }
+
+  - id: system_settings.wifi
+    verb: open
+    triggers:
+      - "open wi-fi settings"
+      - "show the wifi settings"
+      - "go to wi-fi preferences"
+    negatives:
+      - "turn off wi-fi"
+      - "turn on wi-fi"
+      - "open network settings"
+    goal: 'frontmost(system_settings) && window.title contains "Wi-Fi"'
+    reversible: true
+    # unverified: needs a live check (undocumented scheme; the pane's window
+    # title)
+    status: shadow
+    valid_for: { app: system_settings }
+    routes:
+      - via: link # medium: R gives com.apple.Network-Settings.extension?Wi-Fi instead; sources [B], [H]
+        open: "x-apple.systempreferences:com.apple.wifi-settings-extension"
+        expect: 'frontmost(system_settings) && window.title contains "Wi-Fi"'
+
+  - id: system_settings.bluetooth
+    verb: open
+    triggers:
+      - "open bluetooth settings"
+      - "show bluetooth preferences"
+    negatives:
+      - "turn off bluetooth"
+      - "turn on bluetooth"
+      - "connect my headphones over bluetooth"
+    goal: 'frontmost(system_settings) && window.title contains "Bluetooth"'
+    reversible: true
+    # unverified: needs a live check (undocumented scheme; the pane's window
+    # title)
+    status: shadow
+    valid_for: { app: system_settings }
+    routes:
+      - via: link # high; sources [B], [H], [R]
+        open: "x-apple.systempreferences:com.apple.BluetoothSettings"
+        expect: 'frontmost(system_settings) && window.title contains "Bluetooth"'
+
+  - id: system_settings.network
+    verb: open
+    triggers:
+      - "open network settings"
+      - "show my network preferences"
+    negatives:
+      - "open wi-fi settings"
+      - "disconnect from the network"
+    goal: 'frontmost(system_settings) && window.title contains "Network"'
+    reversible: true
+    # unverified: needs a live check (undocumented scheme; the pane's window
+    # title)
+    status: shadow
+    valid_for: { app: system_settings }
+    routes:
+      - via: link # high; sources [B], [H], [R]
+        open: "x-apple.systempreferences:com.apple.Network-Settings.extension"
+        expect: 'frontmost(system_settings) && window.title contains "Network"'
+
+  - id: system_settings.sound
+    verb: open
+    triggers:
+      - "open sound settings"
+      - "show the sound preferences"
+    negatives:
+      - "mute the sound"
+      - "turn the volume up"
+      - "open notification settings"
+    goal: 'frontmost(system_settings) && window.title contains "Sound"'
+    reversible: true
+    # unverified: needs a live check (undocumented scheme; the pane's window
+    # title)
+    status: shadow
+    valid_for: { app: system_settings }
+    routes:
+      - via: link # high; sources [B], [H], [R]
+        open: "x-apple.systempreferences:com.apple.Sound-Settings.extension"
+        expect: 'frontmost(system_settings) && window.title contains "Sound"'
+
+  - id: system_settings.displays
+    verb: open
+    triggers:
+      - "open display settings"
+      - "show the displays preferences"
+    negatives:
+      - "turn the brightness down"
+      - "change my wallpaper"
+      - "open appearance settings"
+    goal: 'frontmost(system_settings) && window.title contains "Displays"'
+    reversible: true
+    # unverified: needs a live check (undocumented scheme; the pane's window
+    # title)
+    status: shadow
+    valid_for: { app: system_settings }
+    routes:
+      - via: link # high; sources [B], [H], [R]
+        open: "x-apple.systempreferences:com.apple.Displays-Settings.extension"
+        expect: 'frontmost(system_settings) && window.title contains "Displays"'
+
+  - id: system_settings.notifications
+    verb: open
+    triggers:
+      - "open notification settings"
+      - "show notifications preferences"
+    negatives:
+      - "turn off notifications"
+      - "show my notifications"
+      - "open focus settings"
+    goal: 'frontmost(system_settings) && window.title contains "Notifications"'
+    reversible: true
+    # unverified: needs a live check (undocumented scheme; the pane's window
+    # title)
+    status: shadow
+    valid_for: { app: system_settings }
+    routes:
+      - via: link # high; sources [B], [H], [R]
+        open: "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
+        expect: 'frontmost(system_settings) && window.title contains "Notifications"'
+
+  - id: system_settings.focus
+    verb: open
+    triggers:
+      - "open focus settings"
+      - "show the focus preferences"
+    negatives:
+      - "turn on do not disturb"
+      - "turn off focus"
+      - "open notification settings"
+    goal: 'frontmost(system_settings) && window.title contains "Focus"'
+    reversible: true
+    # unverified: needs a live check (undocumented scheme; the pane's window
+    # title)
+    status: shadow
+    valid_for: { app: system_settings }
+    routes:
+      - via: link # medium-high; sources [B], [H]
+        open: "x-apple.systempreferences:com.apple.Focus-Settings.extension"
+        expect: 'frontmost(system_settings) && window.title contains "Focus"'
+
+  - id: system_settings.battery
+    verb: open
+    triggers:
+      - "open battery settings"
+      - "show battery preferences"
+    negatives:
+      - "how much battery is left"
+      - "turn on low power mode"
+    goal: 'frontmost(system_settings) && window.title contains "Battery"'
+    reversible: true
+    # unverified: needs a live check (undocumented scheme; the pane's window
+    # title)
+    status: shadow
+    valid_for: { app: system_settings }
+    routes:
+      - via: link # high; sources [B], [H], [R]
+        open: "x-apple.systempreferences:com.apple.Battery-Settings.extension"
+        expect: 'frontmost(system_settings) && window.title contains "Battery"'
+
+  - id: system_settings.keyboard
+    verb: open
+    triggers:
+      - "open keyboard settings"
+      - "show the keyboard preferences"
+    negatives:
+      - "open trackpad settings"
+      - "show keyboard shortcuts for slack"
+    goal: 'frontmost(system_settings) && window.title contains "Keyboard"'
+    reversible: true
+    # unverified: needs a live check (undocumented scheme; the pane's window
+    # title)
+    status: shadow
+    valid_for: { app: system_settings }
+    routes:
+      - via: link # high; sources [B], [H], [R]
+        open: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension"
+        expect: 'frontmost(system_settings) && window.title contains "Keyboard"'
+
+  - id: system_settings.trackpad
+    verb: open
+    triggers:
+      - "open trackpad settings"
+      - "show the trackpad preferences"
+    negatives:
+      - "open keyboard settings"
+      - "turn on tap to click"
+    goal: 'frontmost(system_settings) && window.title contains "Trackpad"'
+    reversible: true
+    # unverified: needs a live check (undocumented scheme; the pane's window
+    # title)
+    status: shadow
+    valid_for: { app: system_settings }
+    routes:
+      - via: link # high; sources [B], [H], [R]
+        open: "x-apple.systempreferences:com.apple.Trackpad-Settings.extension"
+        expect: 'frontmost(system_settings) && window.title contains "Trackpad"'
+
+  - id: system_settings.appearance
+    verb: open
+    triggers:
+      - "open appearance settings"
+      - "show the appearance preferences"
+    negatives:
+      - "turn on dark mode"
+      - "turn off dark mode"
+      - "open display settings"
+    goal: 'frontmost(system_settings) && window.title contains "Appearance"'
+    reversible: true
+    # unverified: needs a live check (undocumented scheme; the pane's window
+    # title)
+    status: shadow
+    valid_for: { app: system_settings }
+    routes:
+      - via: link # high; sources [B], [R]
+        open: "x-apple.systempreferences:com.apple.Appearance-Settings.extension"
+        expect: 'frontmost(system_settings) && window.title contains "Appearance"'
+
+  - id: system_settings.desktop_dock
+    verb: open
+    triggers:
+      - "open desktop and dock settings"
+      - "show the dock preferences"
+    negatives:
+      - "hide the dock"
+      - "show the desktop"
+      - "open my desktop folder"
+    goal: 'frontmost(system_settings) && window.title contains "Desktop & Dock"'
+    reversible: true
+    # unverified: needs a live check (undocumented scheme; the pane's window
+    # title)
+    status: shadow
+    valid_for: { app: system_settings }
+    routes:
+      - via: link # high; sources [B], [H], [R]
+        open: "x-apple.systempreferences:com.apple.Desktop-Settings.extension"
+        expect: 'frontmost(system_settings) && window.title contains "Desktop & Dock"'
+
+  - id: system_settings.privacy_security
+    verb: open
+    triggers:
+      - "open privacy and security settings"
+      - "show the privacy settings"
+    negatives:
+      - "turn off location services"
+      - "open safari privacy report"
+      - "show my passwords"
+    goal: 'frontmost(system_settings) && window.title contains "Privacy & Security"'
+    reversible: true
+    # unverified: needs a live check (undocumented scheme; the pane's window
+    # title)
+    status: shadow
+    valid_for: { app: system_settings }
+    routes:
+      - via: link # high; sources [B], [J], [R]
+        open: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+        expect: 'frontmost(system_settings) && window.title contains "Privacy & Security"'
+
+  - id: system_settings.software_update
+    verb: open
+    triggers:
+      - "open software update settings"
+      - "check for macos updates"
+    negatives:
+      - "install the update now"
+      - "turn off automatic updates"
+      - "check for new email"
+    goal: 'frontmost(system_settings) && window.title contains "Software Update"'
+    reversible: true
+    # unverified: needs a live check (undocumented scheme; the pane's window
+    # title)
+    status: shadow
+    valid_for: { app: system_settings }
+    routes:
+      - via: link # high; sources [B], [H], [R]
+        open: "x-apple.systempreferences:com.apple.Software-Update-Settings.extension"
+        expect: 'frontmost(system_settings) && window.title contains "Software Update"'

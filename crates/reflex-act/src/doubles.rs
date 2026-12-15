@@ -2,7 +2,7 @@
 //! always answers the same, a kill switch with settable flags and a recorder
 //! that keeps records in memory.
 
-use reflex_types::{ActionRecord, Confirmer, GateDecision, KillSwitch, Recorder};
+use reflex_types::{ActionRecord, Confirmer, GateDecision, KillSwitch, Recorder, RequestRecord};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -152,6 +152,7 @@ impl KillSwitch for ManualKillSwitch {
 #[derive(Debug, Default)]
 pub struct MemoryRecorder {
     records: Mutex<Vec<ActionRecord>>,
+    requests: Mutex<Vec<RequestRecord>>,
 }
 
 impl MemoryRecorder {
@@ -175,14 +176,24 @@ impl MemoryRecorder {
         self.len() == 0
     }
 
-    /// Forgets every record.
+    /// A copy of every request record so far, in order.
+    pub fn requests(&self) -> Vec<RequestRecord> {
+        lock(&self.requests).clone()
+    }
+
+    /// Forgets every record and request record.
     pub fn clear(&self) {
         lock(&self.records).clear();
+        lock(&self.requests).clear();
     }
 }
 
 impl Recorder for MemoryRecorder {
     fn record(&self, record: &ActionRecord) {
         lock(&self.records).push(record.clone());
+    }
+
+    fn record_request(&self, record: &RequestRecord) {
+        lock(&self.requests).push(record.clone());
     }
 }

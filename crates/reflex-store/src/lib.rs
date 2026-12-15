@@ -30,7 +30,7 @@ mod sqlite;
 mod yaml;
 
 pub use schema::SCHEMA_VERSION;
-pub use sqlite::{default_path, SqliteStore, KEPT_DURATIONS};
+pub use sqlite::{default_path, AppRouteTimes, SqliteStore, KEPT_DURATIONS, KEPT_ROUTE_TIMES};
 pub use yaml::{
     apply_trust, check_doc, parse_yaml, parse_yaml_file, parse_yaml_file_with_trust, FileIssue,
     LoadReport, ParsedFile, Trust, TrustNote, YamlDoc, MAX_FILES, MAX_FILE_BYTES,

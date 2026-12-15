@@ -16,22 +16,32 @@
 //! 2. **Render.** The action and the postcondition are filled with slot
 //!    values. A render error fails the step; it is never retried.
 //! 3. **Observe.** The target app's tree is read (also in dry run, when the
-//!    source is trusted). The element the action lands on gives the gate
-//!    its label, role and secure flag: the addressed node for `ax_press`,
-//!    `ax_focus`, `ax_set` and `click`, the focused node for `type` and
-//!    `press`, the row with that title for `choose`. For a `press` whose
-//!    focus is in a text field the label stays unknown: the tree has no
-//!    reliable "default button" on every app.
-//! 4. **Gate.** On `Confirm`, the [`reflex_types::Confirmer`] is asked with a
-//!    short sentence (typed text redacted when the target is secure or
+//!    source is trusted). In a routine run, a step with a predicate check
+//!    and no risk label whose postcondition already holds is
+//!    [`StepStatus::Skipped`]: no gate, no input (amendment 2).
+//! 4. **Resolve and refuse.** One resolver finds the node the action lands
+//!    on: the addressed node for `ax_press`, `ax_focus`, `ax_set` and
+//!    `click`, the focused node for `type` and `press`, the row with that
+//!    title for `choose`. Before the gate, a live run refuses an element
+//!    action whose target is not in the snapshot (`NotFound`), text with a
+//!    control character (`Invalid`), and drive-mode keyboard, scroll or
+//!    pixel input when the target is not frontmost
+//!    ([`ExecError::NotFrontmost`]). The gate is given the node's role and
+//!    secure state, a label only when it is known, and the text of the
+//!    dialog around the node.
+//! 5. **Gate.** On `Confirm`, the [`reflex_types::Confirmer`] is asked with a
+//!    short sentence (revealed text redacted when the target is secure or
 //!    unknown). No means the step is [`StepStatus::NotConfirmed`] and the
 //!    routine stops, with no escalation and no demotion. Dry run records
-//!    the decision and never asks.
-//! 5. **Deliver.** Dry run never calls the sink. Background calls
-//!    `perform(app, action, true)`, drive `perform(app, action, false)`.
-//!    Live modes refuse to start when the kill switch cannot monitor
-//!    ([`reflex_types::ActError::NoKillSwitch`]) or the source is not trusted
-//!    ([`reflex_types::AxError::NotTrusted`]).
+//!    the decision and never asks. Right before delivery the target is read
+//!    again; if its identity changed the gate runs again, at most
+//!    [`ExecConfig::max_regates`] times.
+//!    Delivery: dry run never calls the sink. Background calls
+//!    `perform(app, action, true)`, drive `perform(app, action, false)`,
+//!    with a selector pinned to the gated node. Live modes refuse to start
+//!    when the kill switch cannot monitor
+//!    ([`reflex_types::ActError::NoKillSwitch`]) or the source is not
+//!    trusted ([`reflex_types::AxError::NotTrusted`]).
 //! 6. **Check.** A predicate is waited for with the step's `timeout_ms` or
 //!    [`ExecConfig::check_timeout`]. An unchecked step is recorded as debt.
 //!    A step that declares `check: model` is also recorded as debt with kind
@@ -57,18 +67,21 @@ mod engine;
 mod error;
 mod executor;
 mod outcome;
+mod prepare;
+mod resolve;
 
 #[cfg(target_os = "macos")]
 pub mod mac;
 
 pub use config::{
     ExecConfig, Pauses, DEFAULT_BALANCED_PAUSE, DEFAULT_CHECK_TIMEOUT, DEFAULT_DELIBERATE_PAUSE,
-    DEFAULT_POLL, DEFAULT_USER_IDLE_WINDOW,
+    DEFAULT_MAX_REGATES, DEFAULT_POLL, DEFAULT_USER_IDLE_WINDOW,
 };
 pub use context::RunContext;
 pub use doubles::{AutoConfirmer, ManualKillSwitch, MemoryRecorder};
 pub use error::ExecError;
 pub use executor::{Executor, ExecutorBuilder};
 pub use outcome::{
-    RouteSkip, RouteUsed, RunOutcome, RunStatus, SkipReason, StepOutcome, StepStatus,
+    RouteResult, RouteSkip, RouteUsed, RunOutcome, RunStatus, SkipReason, StepOutcome, StepStatus,
 };
+pub use prepare::{AppControl, Preparation, PrepareFor, Prepared};

@@ -1,4 +1,4 @@
-use crate::{ExecMode, GateDecision, LlmUsage, RoutineId, Rung, StepAction, Tier};
+use crate::{AppId, ExecMode, GateDecision, LlmUsage, RoutineId, Rung, StepAction, Tier};
 use serde::{Deserialize, Serialize};
 
 /// The seven clocks of one action, in microseconds. A clock that did not run
@@ -124,6 +124,10 @@ pub struct ActionRecord {
     /// Local decision model calls attributed to this action.
     #[serde(default)]
     pub local_model_calls: u32,
+    /// True when the step's postcondition already held, so nothing was
+    /// done (amendment 2).
+    #[serde(default)]
+    pub skipped: bool,
     /// True when the action ran and its check passed, or was logged in dry run.
     pub ok: bool,
     /// The error, when it failed.
@@ -135,6 +139,69 @@ pub struct ActionRecord {
 pub trait Recorder: Send + Sync {
     /// Stores the record. Must not block the caller for long.
     fn record(&self, record: &ActionRecord);
+
+    /// Stores the summary of one request. Does nothing by default.
+    fn record_request(&self, _record: &RequestRecord) {}
+}
+
+/// One request from end to end, for the north-star metric (amendment 2).
+///
+/// Time-to-done runs from the end of the user's request to the goal's
+/// postcondition being true. Time-to-first-action is kept as a secondary
+/// number.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestRecord {
+    /// Joins this record to the action records of the request.
+    pub request_id: String,
+    /// The request as understood. Never holds text typed into a secure
+    /// field.
+    pub request: String,
+    /// The tier that answered.
+    pub tier: Tier,
+    /// The routine that ran, when one did.
+    #[serde(default)]
+    pub routine: Option<RoutineId>,
+    /// The app acted on.
+    #[serde(default)]
+    pub app: Option<AppId>,
+    /// The route that reached the goal, by [`crate::Routine::route_key`].
+    #[serde(default)]
+    pub route: Option<String>,
+    /// When the user's request ended: the end-of-utterance signal, or the
+    /// submission of typed text. Unix milliseconds.
+    pub request_end_unix_ms: u64,
+    /// When the first visible action was delivered. `None` when nothing
+    /// was done, for example because the goal already held.
+    #[serde(default)]
+    pub first_action_unix_ms: Option<u64>,
+    /// When the goal was observed true. `None` when it never was.
+    #[serde(default)]
+    pub done_unix_ms: Option<u64>,
+    /// Steps that ran.
+    #[serde(default)]
+    pub steps_run: u32,
+    /// Steps skipped because they were already satisfied or made redundant.
+    #[serde(default)]
+    pub steps_skipped: u32,
+    /// Confirmations shown.
+    #[serde(default)]
+    pub confirmations: u32,
+    /// Whether the request reached its goal.
+    pub ok: bool,
+}
+
+impl RequestRecord {
+    /// Time-to-done in milliseconds, when the goal was reached.
+    pub fn time_to_done_ms(&self) -> Option<u64> {
+        self.done_unix_ms
+            .map(|t| t.saturating_sub(self.request_end_unix_ms))
+    }
+
+    /// Time-to-first-action in milliseconds, when something was done.
+    pub fn time_to_first_action_ms(&self) -> Option<u64> {
+        self.first_action_unix_ms
+            .map(|t| t.saturating_sub(self.request_end_unix_ms))
+    }
 }
 
 #[cfg(test)]

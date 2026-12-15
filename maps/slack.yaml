@@ -1,0 +1,168 @@
+# App map of the Slack desktop app for macOS.
+#
+# Sources (read 2026-12-15):
+# - Deep links: https://docs.slack.dev/interactivity/deep-linking
+#   slack://open, slack://open?team=, slack://channel?team=&id=,
+#   slack://user?team=&id=, slack://file?team=&id=. IDs only, never names.
+# - Bundle id (the "domain" Slack uses for .plist and .mobileconfig files):
+#   https://slack.com/help/articles/11906214948755-Manage-desktop-app-configurations
+# - Mac keyboard shortcuts:
+#   https://slack.com/help/articles/201374536-Slack-keyboard-shortcuts
+#
+# Entities from the entity cache must carry these ids:
+#   Channel: team_id, channel_id      Contact: team_id, user_id
+#
+# Amendment 2: every routine has a goal, checked before acting, and a step
+# whose check already holds is skipped. A keyboard shortcut whose only
+# possible check is "Slack is frontmost" would therefore never run, so
+# shortcut-only routines (search, browse DMs, activity, back, forward, mark
+# all read) are left out: the grammar cannot state their end state.
+#
+# Nothing in this file was run against the real app. Only `slack.open` is
+# `active`. The deep-link routines are `shadow`: their goal reads Slack's
+# window title, which has not been checked live.
+
+app: slack
+bundle_id: com.tinyspeck.slackmacgap
+names: [Slack]
+url_schemes: [slack]
+entities: [Channel, Contact]
+
+links:
+  # https://docs.slack.dev/interactivity/deep-linking
+  - { name: open, url: "slack://open" }
+  - { name: workspace, url: "slack://open?team={team_id}" }
+  - { name: channel, url: "slack://channel?team={team_id}&id={channel_id}" }
+  - { name: dm, url: "slack://user?team={team_id}&id={user_id}" }
+  - { name: file, url: "slack://file?team={team_id}&id={file_id}" }
+
+landmarks:
+  # https://slack.com/help/articles/201374536-Slack-keyboard-shortcuts
+  - { name: search, shortcut: cmd+g } # "Start a search: ⌘K or ⌘G"
+  - { name: direct_messages, shortcut: cmd+shift+k } # "Browse DMs"
+  - { name: activity, shortcut: cmd+shift+m } # "Open the Activity view"
+
+routines:
+  - id: slack.open
+    verb: open
+    triggers:
+      - "open slack"
+      - "launch slack"
+      - "switch to slack"
+    negatives:
+      - "quit slack"
+      - "open slack settings"
+      - "is slack open"
+    opposites:
+      - "quit slack"
+    goal: 'frontmost(slack)'
+    reversible: true
+    status: active
+    valid_for: { app: slack }
+    routes:
+      - via: ui # direct launch by bundle id (link rung)
+        steps:
+          - { launch: com.tinyspeck.slackmacgap, expect: 'frontmost(slack)' }
+
+  - id: slack.quit
+    verb: quit
+    triggers:
+      - "quit slack"
+      - "close slack"
+      - "exit slack"
+    negatives:
+      - "open slack"
+      - "close this slack channel"
+      - "leave the slack channel"
+    opposites:
+      - "open slack"
+    # Closest true statement: the grammar cannot say "not running", and a
+    # Slack running in the background already satisfies this goal.
+    goal: '!frontmost(slack)'
+    reversible: true # relaunching restores it; macOS apps ask before losing work
+    # unverified: needs a live check (how the checker reads an app that quit)
+    status: shadow
+    valid_for: { app: slack }
+    routes:
+      - via: ui
+        steps:
+          - { quit: com.tinyspeck.slackmacgap, expect: '!frontmost(slack)' }
+
+  - id: slack.open_channel
+    verb: open
+    triggers:
+      - "open the {channel} channel in slack"
+      - "go to channel {channel} on slack"
+      - "show me slack channel {channel}"
+    negatives:
+      - "leave the {channel} channel in slack"
+      - "mute the {channel} channel in slack"
+      - "post in {channel} on slack"
+    slots:
+      channel: { type: Channel, app: slack, resolve: entity_cache, missing: ask }
+    goal: 'frontmost(slack) && window.title contains "{channel}"'
+    reversible: true
+    # unverified: needs a live check (that Slack's window title holds the
+    # channel name; the deep link itself is documented)
+    status: shadow
+    valid_for: { app: slack }
+    routes:
+      - via: link # the link opens Slack too: no launch step in front of it
+        open: "slack://channel?team={channel.team_id}&id={channel.channel_id}"
+        expect: 'frontmost(slack) && window.title contains "{channel}"'
+
+  - id: slack.open_dm
+    verb: open
+    triggers:
+      - "open my slack dm with {person}"
+      - "open my direct messages with {person} on slack"
+      - "show my slack conversation with {person}"
+    negatives:
+      - "send a slack message to {person}"
+      - "call {person} on slack"
+      - "block {person} on slack"
+    slots:
+      person: { type: Contact, app: slack, resolve: entity_cache, missing: ask }
+    goal: 'frontmost(slack) && window.title contains "{person}"'
+    reversible: true
+    # unverified: needs a live check (that Slack's window title holds the
+    # person's name; the deep link itself is documented)
+    status: shadow
+    valid_for: { app: slack }
+    routes:
+      - via: link
+        open: "slack://user?team={person.team_id}&id={person.user_id}"
+        expect: 'frontmost(slack) && window.title contains "{person}"'
+
+  - id: slack.send_dm
+    verb: send
+    triggers:
+      - "send a slack message to {person} saying {text}"
+      - "slack {person} {text}"
+      - "dm {person} on slack {text}"
+      - "tell {person} on slack {text}"
+    negatives:
+      - "open my slack dm with {person}"
+      - "read my slack messages from {person}"
+      - "don't message {person} on slack"
+      - "draft a slack message to {person}"
+    slots:
+      person: { type: Contact, app: slack, resolve: entity_cache, missing: ask }
+      text: { type: String, resolve: literal, missing: ask }
+    # Closest true statement: the conversation shows an element titled with
+    # the text. It cannot say "a new message", so an identical earlier
+    # message already satisfies it.
+    goal: 'window.title contains "{person}" && exists(title~="{text}")'
+    reversible: false
+    # unverified: needs a live check (that the deep link leaves focus in the
+    # composer, that its value is readable, and how sent messages appear in
+    # the accessibility tree)
+    status: shadow
+    valid_for: { app: slack }
+    routes:
+      - via: link
+        open: "slack://user?team={person.team_id}&id={person.user_id}"
+        expect: 'frontmost(slack) && window.title contains "{person}"'
+        then:
+          - { type: "{text}", expect: 'focused.value contains "{text}"' }
+          - { press: return, risk: send, expect: 'exists(title~="{text}") && !(focused.value contains "{text}")' }

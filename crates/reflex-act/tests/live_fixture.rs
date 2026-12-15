@@ -126,6 +126,8 @@ fn maria_routine() -> Routine {
             ),
         ]),
         reversible: false,
+        goal: None,
+        verb: None,
         routes: vec![
             Route::Api {
                 call: "fixture.send_message".into(),

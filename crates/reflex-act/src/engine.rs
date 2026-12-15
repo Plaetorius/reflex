@@ -3,23 +3,31 @@
 //! One engine serves both entry points: [`run_routine`] walks the ladder and
 //! feeds the committed route's steps to [`execute`]; [`run_step`] feeds it
 //! one streamed tier 3 step.
+//!
+//! The rule that ties the safety pieces together: the gate always judges
+//! the state that receives the input. Before delivery the engine reads the
+//! target again, and when the element, the focus or the frontmost state
+//! changed it runs the gate again on the fresh state. The sink then gets a
+//! selector pinned to the exact node the gate judged.
 
+use crate::outcome::{secrets_of, REDACTED};
+use crate::resolve::{
+    control_char_problem, dialog_context, landing_path, pinned_action, press_label, selector_of,
+    target_kind, TargetKind,
+};
 use crate::{
     ExecError, Executor, RouteSkip, RouteUsed, RunContext, RunOutcome, RunStatus, SkipReason,
     StepOutcome, StepStatus,
 };
 use reflex_types::{
     ActError, ActionRecord, AppId, AxError, AxNode, AxTree, CancelToken, CheckKind, CheckOutcome,
-    CheckRecord, Clocks, ConfirmationRecord, ExecMode, GateDecision, GateInput, Predicate, Routine,
-    Rung, SlotValues, Step, StepAction, TemplateError, Verdict,
+    CheckRecord, Clocks, ConfirmationRecord, ExecMode, GateDecision, GateInput, Predicate,
+    RequestRecord, Routine, Rung, SlotValues, Step, StepAction, TemplateError, Verdict,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-
-/// Marker that replaces typed text in descriptions and explanations.
-const REDACTED: &str = "<redacted>";
 
 /// Where one step sits and what it inherits from its caller.
 struct StepCtx<'a> {
@@ -32,6 +40,9 @@ struct StepCtx<'a> {
     upstream: Clocks,
     /// Whether to pace after this step.
     pace_after: bool,
+    /// Whether a step whose postcondition already holds may be skipped:
+    /// true in a routine run, false for a streamed plan step.
+    may_skip: bool,
 }
 
 /// A step with its placeholders filled.
@@ -51,6 +62,26 @@ fn prepare(step: &Step, slots: &SlotValues) -> Result<Prepared, ExecError> {
 
 fn is_live(exec: &Executor) -> bool {
     exec.mode != ExecMode::DryRun
+}
+
+/// True when the action reaches whatever app is frontmost: keyboard,
+/// scroll and pixel input in drive mode goes to the HID level, not to the
+/// target process.
+fn posts_to_frontmost(exec: &Executor, action: &StepAction) -> bool {
+    exec.mode == ExecMode::Drive
+        && matches!(
+            action,
+            StepAction::Press(_)
+                | StepAction::Type(_)
+                | StepAction::Scroll { .. }
+                | StepAction::Click(_)
+        )
+}
+
+/// True when the gate's judgement depends on the target's state, so the
+/// state is read again just before delivery.
+fn depends_on_state(exec: &Executor, action: &StepAction) -> bool {
+    target_kind(action) != TargetKind::None || posts_to_frontmost(exec, action)
 }
 
 /// Live modes need the stop key and the accessibility permission.
@@ -120,79 +151,122 @@ fn observe(exec: &Executor, app: Option<&AppId>) -> Option<AxTree> {
     exec.source.snapshot(app).ok()
 }
 
-fn role_is(node: &AxNode, roles: &[&str]) -> bool {
-    let role = node.role.strip_prefix("AX").unwrap_or(&node.role);
-    roles.iter().any(|r| role.eq_ignore_ascii_case(r))
+/// Role, title, identifier, secure and enabled state of a node.
+type NodeIdentity = (String, Option<String>, Option<String>, bool, bool);
+
+/// The identity of what an action lands on, compared between the gate and
+/// delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Identity {
+    /// Whether the app was frontmost, when that decides where input goes.
+    frontmost: Option<bool>,
+    /// Path of the target node (the focused node for `press` and `type`).
+    path: Option<Vec<usize>>,
+    /// Role, title, identifier, secure and enabled state of that node.
+    node: Option<NodeIdentity>,
+    /// Text of the dialog around the node, as the gate saw it.
+    context: Option<String>,
 }
 
-fn is_text_input(node: &AxNode) -> bool {
-    node.secure
-        || role_is(
-            node,
-            &[
-                "TextField",
-                "TextArea",
-                "SearchField",
-                "ComboBox",
-                "SecureTextField",
-            ],
-        )
+/// One gate decision and everything it was made on.
+struct Gated {
+    path: Option<Vec<usize>>,
+    node: Option<AxNode>,
+    input: GateInput,
+    decision: GateDecision,
+    identity: Identity,
 }
 
-fn same_text(a: &str, b: &str) -> bool {
-    a.trim().to_lowercase() == b.trim().to_lowercase()
-}
-
-/// The row or item titled `label`: a list-like row first, any node second.
-fn find_choice<'a>(root: &'a AxNode, label: &str) -> Option<&'a AxNode> {
-    let titled = |n: &AxNode| n.title.as_deref().is_some_and(|t| same_text(t, label));
-    let mut row = None;
-    let mut any = None;
-    root.walk(&mut |n| {
-        if titled(n) {
-            if row.is_none() && role_is(n, &["Row", "Cell", "MenuItem", "Outline", "ListItem"]) {
-                row = Some(n);
-            }
-            if any.is_none() {
-                any = Some(n);
-            }
-        }
-    });
-    row.or(any)
-}
-
-/// The element an action lands on, when the tree shows it.
-fn target_node<'a>(tree: &'a AxTree, action: &StepAction) -> Option<&'a AxNode> {
-    match action {
-        StepAction::AxPress(s)
-        | StepAction::AxFocus(s)
-        | StepAction::Click(s)
-        | StepAction::AxSet { target: s, .. } => tree.root.find(s),
-        StepAction::Type(_) | StepAction::Press(_) => tree.root.focused_node(),
-        StepAction::Choose(label) => find_choice(&tree.root, label),
-        StepAction::Call { .. }
-        | StepAction::Open(_)
-        | StepAction::Launch(_)
-        | StepAction::Quit(_)
-        | StepAction::Scroll { .. } => None,
-    }
-}
-
-fn gate_input(step: &Step, action: &StepAction, node: Option<&AxNode>) -> GateInput {
-    // A key press with focus in a text field may land on a default button
-    // the tree does not name, so its label stays unknown.
+fn gate_input(
+    step: &Step,
+    action: &StepAction,
+    node: Option<&AxNode>,
+    context: Option<String>,
+) -> GateInput {
     let label = match action {
-        StepAction::Press(_) if node.is_some_and(is_text_input) => None,
+        // Only when the press activates a known element is its title the
+        // effect; otherwise the label stays unknown.
+        StepAction::Press(chord) => press_label(chord, node),
         _ => node.and_then(|n| n.title.clone()),
     };
     GateInput {
         action: action.clone(),
         target_label: label,
+        // No node (no focus, no snapshot) means unknown: never a guess.
         target_role: node.map(|n| n.role.clone()),
         target_secure: node.map(|n| n.secure),
         declared_risk: step.risk.clone(),
         advisory_score: None,
+        // The dialog around the target, so "OK" in "Delete everything?"
+        // is judged with its question.
+        context,
     }
+}
+
+fn describe_target(action: &StepAction) -> String {
+    match (action, selector_of(action)) {
+        (StepAction::Choose(label), _) => format!("no item titled {label:?}"),
+        (_, Some(sel)) => sel.to_string(),
+        _ => "the target".to_owned(),
+    }
+}
+
+/// Resolves the action on `tree`, applies the refusals that come before the
+/// gate, and asks the gate.
+///
+/// Refused before the gate, with nothing delivered: in a live mode an
+/// element-targeting action whose element is not in the tree (or with no
+/// tree); text with a control character; in drive mode a keyboard, scroll
+/// or pixel action while the target app is not frontmost (or unknown).
+fn assess(
+    exec: &Executor,
+    step: &Step,
+    action: &StepAction,
+    tree: Option<&AxTree>,
+    app: Option<&AppId>,
+) -> Result<Gated, ExecError> {
+    let kind = target_kind(action);
+    let path = tree.and_then(|t| landing_path(&t.root, action));
+    let node = match (tree, &path) {
+        (Some(t), Some(p)) => t.root.at_path(p).cloned(),
+        _ => None,
+    };
+    if is_live(exec) && kind == TargetKind::Element && node.is_none() {
+        return Err(ActError::NotFound(describe_target(action)).into());
+    }
+    if let Some(problem) = control_char_problem(action, node.as_ref().map(|n| n.role.as_str())) {
+        return Err(ActError::Invalid(problem).into());
+    }
+    let frontmost_matters = posts_to_frontmost(exec, action);
+    if frontmost_matters && !tree.is_some_and(|t| t.frontmost) {
+        let app = app.cloned().unwrap_or_else(|| AppId::from("unknown"));
+        return Err(ExecError::NotFrontmost(app));
+    }
+    // `None` only when the window could not be read.
+    let context = tree.and_then(|t| dialog_context(&t.root, path.as_deref()));
+    let input = gate_input(step, action, node.as_ref(), context);
+    let decision = exec.gate.assess(&input);
+    let identity = Identity {
+        frontmost: frontmost_matters.then(|| tree.is_some_and(|t| t.frontmost)),
+        path: path.clone().filter(|_| kind != TargetKind::None),
+        node: node.as_ref().map(|n| {
+            (
+                n.role.clone(),
+                n.title.clone(),
+                n.identifier.clone(),
+                n.secure,
+                n.enabled,
+            )
+        }),
+        context: input.context.clone(),
+    };
+    Ok(Gated {
+        path,
+        node,
+        input,
+        decision,
+        identity,
+    })
 }
 
 /// A short plain sentence for a confirmation.
@@ -228,10 +302,17 @@ fn describe(
         StepAction::AxSet { target, value } => {
             format!("Set {} to {}", name(format!("[{target}]")), text(value))
         }
-        StepAction::Press(chord) => match node.and_then(|n| n.title.clone()) {
-            Some(t) => format!("Press {chord} in \"{t}\""),
-            None => format!("Press {chord}"),
-        },
+        StepAction::Press(chord) => {
+            let key = if redact {
+                REDACTED.to_owned()
+            } else {
+                chord.clone()
+            };
+            match node.and_then(|n| n.title.clone()) {
+                Some(t) => format!("Press {key} in \"{t}\""),
+                None => format!("Press {key}"),
+            }
+        }
         StepAction::Type(t) => format!(
             "Type {} into {}",
             text(t),
@@ -320,9 +401,19 @@ struct Draft<'a> {
     check_timeout: Option<Duration>,
     user_pause: Duration,
     confirm_wait: Duration,
+    /// Snapshots taken after the gate to re-check the target. Reported in
+    /// `observation_us`, kept out of `dispatch_us`.
+    extra_observation: Duration,
     pace: Duration,
     notes: Vec<String>,
     mode: ExecMode,
+    unresolved: bool,
+    regates: u32,
+    /// Texts that may hold what the step writes, hidden from every printed
+    /// predicate and error when `redact` is set.
+    secrets: Vec<String>,
+    /// When the first delivery returned.
+    delivered_unix_ms: Option<u64>,
 }
 
 impl<'a> Draft<'a> {
@@ -334,7 +425,7 @@ impl<'a> Draft<'a> {
             ts_unix_ms: reflex_types::now_unix_ms(),
             action: step.action.clone(),
             // Until the target is known its secure state is unknown.
-            redact: step.action.writes_text(),
+            redact: step.action.reveals_text(),
             gate: None,
             confirmation: None,
             clocks: Clocks {
@@ -353,49 +444,113 @@ impl<'a> Draft<'a> {
             check_timeout: None,
             user_pause: Duration::ZERO,
             confirm_wait: Duration::ZERO,
+            extra_observation: Duration::ZERO,
             pace: Duration::ZERO,
             notes: Vec::new(),
             mode: exec.mode,
+            unresolved: false,
+            regates: 0,
+            secrets: Vec::new(),
+            delivered_unix_ms: None,
         }
     }
 
-    /// Time since the engine took the step, without waits for the user.
+    /// Takes a gate decision: the decision itself and whether what the
+    /// action reveals must be redacted (secure or unknown target).
+    fn take_gate(&mut self, gated: &Gated) {
+        self.gate = Some(gated.decision.clone());
+        self.redact = self.action.reveals_text() && gated.input.target_secure != Some(false);
+    }
+
+    /// Time since the engine took the step, without waits for the user and
+    /// without the re-observation reported in `observation_us`.
     fn dispatch(&self) -> u64 {
         micros(
             self.started
                 .elapsed()
                 .saturating_sub(self.user_pause)
-                .saturating_sub(self.confirm_wait),
+                .saturating_sub(self.confirm_wait)
+                .saturating_sub(self.extra_observation),
         )
     }
 
-    /// Replaces the typed text in `s` when the target is secure or unknown.
+    /// A predicate as recorded. When the step may have written into a secure
+    /// or unknown target, every element-value operand is hidden at the typed
+    /// level ([`Predicate::redacted`]), so no escaped form of the text is
+    /// printed.
+    fn predicate_text(&self, p: &Predicate) -> String {
+        if self.redact {
+            self.hidden(p).to_string()
+        } else {
+            p.to_string()
+        }
+    }
+
+    /// Why the postcondition does not hold in `tree`. When the step may have
+    /// written into a secure or unknown target, the values on screen are not
+    /// described (one of them may hold the text), only the redacted
+    /// predicate.
+    fn explain(&self, p: &Predicate, tree: Result<&AxTree, String>) -> String {
+        match tree {
+            Ok(_) if self.redact => format!(
+                "expected {}; values on screen are not shown after writing into a secure or \
+                 unknown target",
+                self.hidden(p)
+            ),
+            Ok(tree) => reflex_ax::explain(p, tree),
+            Err(e) => format!(
+                "expected {}; the tree could not be read{e}",
+                self.predicate_text(p)
+            ),
+        }
+    }
+
+    /// `p` with every value operand hidden, and every other text that
+    /// holds one of the step's secrets.
+    fn hidden(&self, p: &Predicate) -> Predicate {
+        let secrets: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
+        p.redacted_of(&secrets)
+    }
+
+    /// Second layer for error text: replaces every secret in `s`, as
+    /// written and as `Debug` would escape it, when the target is secure or
+    /// unknown. Printed predicates are redacted at the typed level first
+    /// ([`Draft::predicate_text`]).
     fn scrub(&self, s: String) -> String {
         if !self.redact {
             return s;
         }
-        match &self.action {
-            StepAction::Type(t) | StepAction::AxSet { value: t, .. } if !t.is_empty() => {
-                s.replace(t.as_str(), REDACTED)
-            }
-            _ => s,
-        }
+        self.secrets.iter().fold(s, |s, secret| {
+            let quoted = format!("{secret:?}");
+            let escaped = &quoted[1..quoted.len() - 1];
+            s.replace(secret.as_str(), REDACTED)
+                .replace(escaped, REDACTED)
+        })
     }
 
-    fn finish(self, status: StepStatus) -> StepOutcome {
-        let ok = matches!(status, StepStatus::Done | StepStatus::DryRun);
+    fn finish(mut self, status: StepStatus) -> StepOutcome {
+        let ok = matches!(
+            status,
+            StepStatus::Done | StepStatus::DryRun | StepStatus::Skipped
+        );
+        let skipped = status == StepStatus::Skipped;
         let error = match &status {
-            StepStatus::Done | StepStatus::DryRun => None,
+            StepStatus::Done | StepStatus::DryRun | StepStatus::Skipped => None,
             StepStatus::NotConfirmed => Some("not confirmed".to_owned()),
             StepStatus::CheckFailed { explanation } => Some(explanation.clone()),
             StepStatus::Failed(e) => Some(self.scrub(e.to_string())),
             StepStatus::Stopped => Some(ActError::Stopped.to_string()),
         };
-        let action = if self.redact && self.action.writes_text() {
+        let redacted = self.redact && self.action.reveals_text();
+        let action = if redacted {
             self.action.redacted()
         } else {
             self.action.clone()
         };
+        if !self.extra_observation.is_zero() {
+            let up = self.clocks.observation_us.unwrap_or(0);
+            self.clocks.observation_us = Some(up.saturating_add(micros(self.extra_observation)));
+        }
         let record = ActionRecord {
             request_id: self.sc.ctx.request_id.clone(),
             ts_unix_ms: self.ts_unix_ms,
@@ -415,6 +570,7 @@ impl<'a> Draft<'a> {
             local_model_calls: 0,
             ok,
             error,
+            skipped,
         };
         StepOutcome {
             status,
@@ -428,8 +584,59 @@ impl<'a> Draft<'a> {
             confirm_wait: self.confirm_wait,
             pace: self.pace,
             notes: self.notes,
+            redacted,
+            unresolved: self.unresolved,
+            regates: self.regates,
+            delivered_unix_ms: self.delivered_unix_ms,
         }
     }
+}
+
+/// Shows a confirmation for `gated` and records it. Returns the answer.
+fn ask(exec: &Executor, d: &mut Draft<'_>, gated: &Gated, app: Option<&AppId>) -> bool {
+    let text = describe(&d.action, gated.node.as_ref(), d.redact, app);
+    let asked = Instant::now();
+    let approved = exec.confirmer.confirm(&text, &gated.decision);
+    let waited = asked.elapsed();
+    d.confirm_wait += waited;
+    let ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+    // A no that came at or after the countdown is the countdown running out.
+    let timed_out =
+        !approved && gated.decision.countdown_ms > 0 && ms >= gated.decision.countdown_ms;
+    d.confirmation = Some(ConfirmationRecord {
+        approved,
+        answered_after_ms: (!timed_out).then_some(ms),
+    });
+    approved
+}
+
+/// The last stop check and user-activity wait before input leaves.
+fn before_delivery(exec: &Executor, cancel: &CancelToken, d: &mut Draft<'_>) -> Option<StepStatus> {
+    if stop_requested(exec, cancel) {
+        return Some(StepStatus::Stopped);
+    }
+    match wait_user_idle(exec, cancel) {
+        Some(p) => {
+            d.user_pause += p;
+            None
+        }
+        None => Some(StepStatus::Stopped),
+    }
+}
+
+/// Reads the target again and assesses it. Time goes to the observation
+/// clock.
+fn reobserve(
+    exec: &Executor,
+    step: &Step,
+    app: &AppId,
+    d: &mut Draft<'_>,
+) -> (Option<AxTree>, Result<Gated, ExecError>) {
+    let t = Instant::now();
+    let fresh = exec.source.snapshot(app).ok();
+    d.extra_observation += t.elapsed();
+    let gated = assess(exec, step, &d.action, fresh.as_ref(), Some(app));
+    (fresh, gated)
 }
 
 /// Runs one step through the whole engine. Does not record: the caller
@@ -458,59 +665,131 @@ fn execute(
         Err(e) => return d.finish(StepStatus::Failed(e)),
     };
     d.action = prepared.action.clone();
+    d.secrets = secrets_of(&step.action, &prepared.action, slots);
 
-    // c. Observe.
-    d.before = observe(exec, sc.app);
-    let node = d
-        .before
-        .as_ref()
-        .and_then(|t| target_node(t, &prepared.action));
-    let input = gate_input(step, &prepared.action, node);
-    d.redact = prepared.action.writes_text() && input.target_secure != Some(false);
-
-    // d. Gate.
-    let decision = exec.gate.assess(&input);
-    d.gate = Some(decision.clone());
-    if !is_live(exec) {
-        return d.finish(StepStatus::DryRun);
-    }
-    if decision.verdict == Verdict::Confirm {
-        let text = describe(&prepared.action, node, d.redact, sc.app);
-        let asked = Instant::now();
-        let approved = exec.confirmer.confirm(&text, &decision);
-        d.confirm_wait = asked.elapsed();
-        let ms = u64::try_from(d.confirm_wait.as_millis()).unwrap_or(u64::MAX);
-        // A no that came at or after the countdown is the countdown running out.
-        let timed_out = !approved && decision.countdown_ms > 0 && ms >= decision.countdown_ms;
-        d.confirmation = Some(ConfirmationRecord {
-            approved,
-            answered_after_ms: (!timed_out).then_some(ms),
-        });
-        if !approved {
-            return d.finish(StepStatus::NotConfirmed);
+    // c. Observe. A step whose deterministic postcondition already holds
+    // is skipped: nothing to gate, nothing delivered (amendment 2). A step
+    // with a risk label always runs, gated: its effect may not be visible
+    // in the predicate (a second message with the same text).
+    let mut state = observe(exec, sc.app);
+    if let (true, CheckKind::Predicate, Some(predicate), Some(tree), None) = (
+        sc.may_skip,
+        step.check_kind(),
+        &prepared.predicate,
+        &state,
+        &step.risk,
+    ) {
+        if reflex_ax::eval(predicate, tree) {
+            d.check = Some(CheckRecord {
+                predicate: d.predicate_text(predicate),
+                kind: CheckKind::Predicate,
+                passed: true,
+            });
+            d.notes
+                .push("already satisfied on fresh state: skipped, nothing delivered".to_owned());
+            d.before = state;
+            return d.finish(StepStatus::Skipped);
         }
     }
 
-    // e. Deliver.
+    // Resolve the target, refuse what must not reach the gate.
+    let mut gated = match assess(exec, step, &d.action, state.as_ref(), sc.app) {
+        Ok(g) => g,
+        Err(e) => {
+            d.before = state;
+            return d.finish(StepStatus::Failed(e));
+        }
+    };
+
+    // d. Gate.
+    d.take_gate(&gated);
+    if !is_live(exec) {
+        if target_kind(&d.action) == TargetKind::Element && gated.path.is_none() {
+            d.unresolved = true;
+            d.notes.push(format!(
+                "unresolved: {} is not in the snapshot; a live run would fail as not found",
+                describe_target(&d.action)
+            ));
+        }
+        d.before = state;
+        return d.finish(StepStatus::DryRun);
+    }
+    if gated.decision.verdict == Verdict::Confirm && !ask(exec, &mut d, &gated, sc.app) {
+        d.before = state;
+        return d.finish(StepStatus::NotConfirmed);
+    }
+
+    // e. Deliver, after making sure the gate judged the state that receives
+    // the input.
     let Some(app) = sc.app else {
         return d.finish(StepStatus::Failed(ExecError::NoTargetApp));
     };
-    let background = exec.mode == ExecMode::Background;
-    if let Some(status) = before_delivery(exec, cancel, &mut d) {
-        return d.finish(status);
+    loop {
+        if let Some(status) = before_delivery(exec, cancel, &mut d) {
+            d.before = state;
+            return d.finish(status);
+        }
+        if !depends_on_state(exec, &d.action) {
+            break;
+        }
+        let (fresh, next) = reobserve(exec, step, app, &mut d);
+        let next = match next {
+            Ok(g) => g,
+            Err(e) => {
+                d.before = fresh;
+                return d.finish(StepStatus::Failed(e));
+            }
+        };
+        if next.identity == gated.identity {
+            state = fresh;
+            break;
+        }
+        if d.regates >= exec.config.max_regates {
+            d.notes.push(format!(
+                "the target kept changing between the gate and delivery; gave up after {} re-gates",
+                d.regates
+            ));
+            d.before = fresh;
+            return d.finish(StepStatus::Stopped);
+        }
+        d.regates += 1;
+        d.notes.push(
+            "the target changed between the gate and delivery: the gate ran again".to_owned(),
+        );
+        gated = next;
+        state = fresh;
+        d.take_gate(&gated);
+        if gated.decision.verdict == Verdict::Confirm && !ask(exec, &mut d, &gated, Some(app)) {
+            d.before = state;
+            return d.finish(StepStatus::NotConfirmed);
+        }
     }
-    let delivered = exec.sink.perform(Some(app), &prepared.action, background);
+    let delivered = match (&state, &gated.path) {
+        (Some(tree), Some(path)) if target_kind(&d.action) == TargetKind::Element => {
+            pinned_action(tree, &d.action, path)
+        }
+        _ => d.action.clone(),
+    };
+    d.before = state;
+    let background = exec.mode == ExecMode::Background;
+    let result = exec.sink.perform(Some(app), &delivered, background);
     d.clocks.dispatch_us = Some(d.dispatch());
-    if let Err(e) = delivered {
+    if let Err(e) = result {
         return d.finish(StepStatus::Failed(e.into()));
     }
     d.deliveries += 1;
+    d.delivered_unix_ms = Some(reflex_types::now_unix_ms());
 
     // f. Check, and g. recover.
     let kind = step.check_kind();
     let status = match (kind, &prepared.predicate) {
         (CheckKind::Predicate, Some(predicate)) => {
-            check_and_recover(exec, step, &prepared, predicate, app, cancel, &mut d)
+            let target = Delivery {
+                action: &delivered,
+                identity: &gated.identity,
+                allowed: gated.decision.verdict == Verdict::Allow,
+            };
+            check_and_recover(exec, step, &target, predicate, app, cancel, &mut d)
         }
         _ => {
             if kind == CheckKind::Model {
@@ -524,7 +803,7 @@ fn execute(
                 predicate: prepared
                     .predicate
                     .as_ref()
-                    .map(|p| d.scrub(p.to_string()))
+                    .map(|p| d.predicate_text(p))
                     .unwrap_or_default(),
                 kind,
                 passed: false,
@@ -544,18 +823,12 @@ fn execute(
     d.finish(status)
 }
 
-/// The last stop check and user-activity wait before input leaves.
-fn before_delivery(exec: &Executor, cancel: &CancelToken, d: &mut Draft<'_>) -> Option<StepStatus> {
-    if stop_requested(exec, cancel) {
-        return Some(StepStatus::Stopped);
-    }
-    match wait_user_idle(exec, cancel) {
-        Some(p) => {
-            d.user_pause += p;
-            None
-        }
-        None => Some(StepStatus::Stopped),
-    }
+/// What was delivered, for a retry.
+struct Delivery<'a> {
+    action: &'a StepAction,
+    identity: &'a Identity,
+    /// The gate allowed it without confirmation.
+    allowed: bool,
 }
 
 /// Waits for the postcondition; on a timeout or error reads fresh state,
@@ -563,7 +836,7 @@ fn before_delivery(exec: &Executor, cancel: &CancelToken, d: &mut Draft<'_>) -> 
 fn check_and_recover(
     exec: &Executor,
     step: &Step,
-    prepared: &Prepared,
+    delivery: &Delivery<'_>,
     predicate: &Predicate,
     app: &AppId,
     cancel: &CancelToken,
@@ -575,7 +848,7 @@ fn check_and_recover(
         .unwrap_or(exec.config.check_timeout);
     d.check_timeout = Some(timeout);
     let record = |d: &Draft<'_>, passed: bool| CheckRecord {
-        predicate: d.scrub(predicate.to_string()),
+        predicate: d.predicate_text(predicate),
         kind: CheckKind::Predicate,
         passed,
     };
@@ -614,10 +887,8 @@ fn check_and_recover(
             return StepStatus::Done;
         }
 
-        let reversible = d.retries == 0
-            && d.confirmation.is_none()
-            && step.risk.is_none()
-            && d.gate.as_ref().is_some_and(|g| g.verdict == Verdict::Allow);
+        let reversible =
+            d.retries == 0 && delivery.allowed && d.confirmation.is_none() && step.risk.is_none();
         if reversible && same_state(d.before.as_ref(), fresh_tree) {
             d.retries = 1;
             d.notes.push(format!(
@@ -628,10 +899,22 @@ fn check_and_recover(
                 d.after = fresh.ok();
                 return status;
             }
-            let background = exec.mode == ExecMode::Background;
-            if let Err(e) = exec.sink.perform(Some(app), &prepared.action, background) {
+            // The retry goes out only onto the state the gate judged.
+            let (again, gated) = reobserve(exec, step, app, d);
+            if !gated.is_ok_and(|g| &g.identity == delivery.identity) {
+                d.notes
+                    .push("the target changed before the retry: not retried".to_owned());
                 d.check = Some(record(d, false));
-                d.after = fresh.ok();
+                let seen = d.explain(predicate, again.as_ref().ok_or_else(String::new));
+                d.after = again;
+                return StepStatus::CheckFailed {
+                    explanation: d.scrub(format!("{failure}: {seen}")),
+                };
+            }
+            let background = exec.mode == ExecMode::Background;
+            if let Err(e) = exec.sink.perform(Some(app), delivery.action, background) {
+                d.check = Some(record(d, false));
+                d.after = again;
                 return StepStatus::Failed(e.into());
             }
             d.deliveries += 1;
@@ -639,10 +922,7 @@ fn check_and_recover(
             continue;
         }
 
-        let seen = match &fresh {
-            Ok(tree) => reflex_ax::explain(predicate, tree),
-            Err(e) => format!("expected {predicate}; the tree could not be read: {e}"),
-        };
+        let seen = d.explain(predicate, fresh.as_ref().map_err(|e| format!(": {e}")));
         let explanation = d.scrub(format!("{failure}: {seen}"));
         d.check = Some(record(d, false));
         d.after = fresh.ok();
@@ -684,9 +964,12 @@ fn finish_run(mut out: RunOutcome, status: RunStatus, start: Instant) -> RunOutc
         RunStatus::Done | RunStatus::DryRun | RunStatus::NotConfirmed | RunStatus::Stopped => {
             (false, false)
         }
-        RunStatus::CheckFailed { .. } => (true, true),
+        RunStatus::CheckFailed { .. } | RunStatus::GoalNotReached { .. } => (true, true),
         RunStatus::NoRoute => (true, false),
         RunStatus::Failed(e) if e.is_refusal() => (false, false),
+        // The app is in the background: a state of the world, not a fault
+        // of the routine or the tier.
+        RunStatus::Failed(ExecError::NotFrontmost(_)) => (false, false),
         // The routine addresses an element that is not there: it is stale.
         RunStatus::Failed(ExecError::Act(ActError::NotFound(_))) => (true, true),
         RunStatus::Failed(_) => (true, false),
@@ -699,6 +982,13 @@ fn finish_run(mut out: RunOutcome, status: RunStatus, start: Instant) -> RunOutc
     out
 }
 
+/// What `run_routine_inner` found out besides the outcome.
+struct RunFacts {
+    app: Option<AppId>,
+    /// When the goal (or, without a goal, the last step) was seen done.
+    done_unix_ms: Option<u64>,
+}
+
 pub(crate) fn run_routine(
     exec: &Executor,
     routine: &Routine,
@@ -706,6 +996,107 @@ pub(crate) fn run_routine(
     ctx: &RunContext,
     cancel: &CancelToken,
 ) -> RunOutcome {
+    let request_end = ctx
+        .request_end_unix_ms
+        .unwrap_or_else(reflex_types::now_unix_ms);
+    let (mut out, facts) = run_routine_inner(exec, routine, slots, ctx, cancel);
+    let ok = out.status == RunStatus::Done;
+    let done = facts.done_unix_ms.filter(|_| ok);
+    let route_key = out.route.and_then(|r| routine.route_key(r.index));
+    if is_live(exec) {
+        if let (Some(r), Some(key)) = (out.route, route_key.clone()) {
+            out.route_result = Some(crate::RouteResult {
+                key,
+                index: r.index,
+                ok,
+                time_to_done_ms: done.map(|d| d.saturating_sub(request_end)),
+            });
+        }
+    }
+    let skipped_steps = out
+        .steps
+        .iter()
+        .filter(|s| s.status == StepStatus::Skipped)
+        .count();
+    let confirmations = out
+        .steps
+        .iter()
+        .filter(|s| s.record.confirmation.is_some())
+        .count()
+        + out
+            .skipped
+            .iter()
+            .filter(|s| s.confirmation.is_some())
+            .count();
+    let request = RequestRecord {
+        request_id: ctx.request_id.clone(),
+        request: ctx.request.clone(),
+        tier: ctx.tier,
+        routine: Some(ctx.routine.clone().unwrap_or_else(|| routine.id.clone())),
+        app: facts.app,
+        route: route_key,
+        request_end_unix_ms: request_end,
+        first_action_unix_ms: out.steps.iter().filter_map(|s| s.delivered_unix_ms).min(),
+        done_unix_ms: done,
+        steps_run: count(out.steps.len() - skipped_steps),
+        steps_skipped: count(skipped_steps),
+        confirmations: count(confirmations),
+        ok,
+    };
+    if let Some(r) = &exec.recorder {
+        r.record_request(&request);
+    }
+    out.request = Some(request);
+    out
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// Every step of `steps` as skipped, nothing delivered: the routine's goal
+/// already holds.
+fn skip_all(
+    exec: &Executor,
+    steps: &[Step],
+    slots: &SlotValues,
+    sc: &StepCtx<'_>,
+    state: &AxTree,
+) -> Vec<StepOutcome> {
+    steps
+        .iter()
+        .enumerate()
+        .map(|(i, step)| {
+            let sc = StepCtx {
+                index: i,
+                routine: sc.routine.clone(),
+                upstream: if i == 0 {
+                    sc.upstream
+                } else {
+                    Clocks::default()
+                },
+                ..*sc
+            };
+            let mut d = Draft::new(exec, step, &sc);
+            if let Ok(p) = prepare(step, slots) {
+                d.secrets = secrets_of(&step.action, &p.action, slots);
+                d.action = p.action;
+            }
+            d.notes
+                .push("the routine's goal already holds: skipped, nothing delivered".to_owned());
+            d.before = Some(state.clone());
+            d.finish(StepStatus::Skipped)
+        })
+        .collect()
+}
+
+fn run_routine_inner(
+    exec: &Executor,
+    routine: &Routine,
+    slots: &SlotValues,
+    ctx: &RunContext,
+    cancel: &CancelToken,
+) -> (RunOutcome, RunFacts) {
     let start = Instant::now();
     let out = RunOutcome {
         status: RunStatus::Done,
@@ -717,6 +1108,12 @@ pub(crate) fn run_routine(
         demote: false,
         unchecked: 0,
         model_checked: 0,
+        route_result: None,
+        request: None,
+    };
+    let mut facts = RunFacts {
+        app: None,
+        done_unix_ms: None,
     };
     let fatal: Vec<String> = routine
         .validate()
@@ -725,29 +1122,61 @@ pub(crate) fn run_routine(
         .map(|i| i.message)
         .collect();
     if !fatal.is_empty() {
-        return finish_run(
-            out,
-            RunStatus::Failed(ExecError::InvalidRoutine(fatal)),
-            start,
-        );
+        let status = RunStatus::Failed(ExecError::InvalidRoutine(fatal));
+        return (finish_run(out, status, start), facts);
     }
     if let Err(e) = preflight(exec) {
-        return finish_run(out, RunStatus::Failed(e), start);
+        return (finish_run(out, RunStatus::Failed(e), start), facts);
     }
     let app = target_app(exec, ctx, Some(routine));
+    facts.app = app.clone();
     if is_live(exec) && app.is_none() {
-        return finish_run(out, RunStatus::Failed(ExecError::NoTargetApp), start);
+        let status = RunStatus::Failed(ExecError::NoTargetApp);
+        return (finish_run(out, status, start), facts);
     }
+    // Validation refuses a goal that does not parse.
+    let goal = routine.goal_predicate().and_then(Result::ok);
     let routine_id = ctx.routine.clone().or_else(|| Some(routine.id.clone()));
     let mut out = out;
     let mut upstream = Some(ctx.upstream);
 
-    'routes: for route in routine.routes_by_rung() {
-        let index = routine
-            .routes
-            .iter()
-            .position(|r| std::ptr::eq(r, route))
-            .unwrap_or_default();
+    // The goal is evaluated before anything is done. When it already
+    // holds, the first route that exists is reported with every step
+    // skipped.
+    if let (Some(goal), Some(tree)) = (&goal, observe(exec, app.as_ref())) {
+        if reflex_ax::eval(goal, &tree) {
+            let first = routine
+                .routes_by_time_to_done()
+                .into_iter()
+                .find(|&i| missing_slot(&routine.routes[i].steps(), slots).is_none());
+            if let Some(index) = first {
+                let route = &routine.routes[index];
+                let sc = StepCtx {
+                    ctx,
+                    app: app.as_ref(),
+                    routine: routine_id.clone(),
+                    index: 0,
+                    rung: route.rung(),
+                    upstream: ctx.upstream,
+                    pace_after: false,
+                    may_skip: true,
+                };
+                out.steps = skip_all(exec, &route.steps(), slots, &sc, &tree);
+                for o in &out.steps {
+                    send(exec, &o.record);
+                }
+                out.route = Some(RouteUsed {
+                    index,
+                    rung: route.rung(),
+                });
+            }
+            facts.done_unix_ms = Some(reflex_types::now_unix_ms());
+            return (finish_run(out, RunStatus::Done, start), facts);
+        }
+    }
+
+    'routes: for index in routine.routes_by_time_to_done() {
+        let route = &routine.routes[index];
         let rung = route.rung();
         let steps = route.steps();
         if let Some(reason) = missing_slot(&steps, slots) {
@@ -769,6 +1198,7 @@ pub(crate) fn run_routine(
                 rung,
                 upstream: upstream.unwrap_or_default(),
                 pace_after: i < last,
+                may_skip: true,
             };
             let outcome = execute(exec, step, slots, &sc, cancel);
             if i == 0 {
@@ -777,7 +1207,9 @@ pub(crate) fn run_routine(
                 {
                     // The route's first action had no effect: the route does
                     // not exist. Nothing was delivered, so falling through
-                    // repeats nothing.
+                    // repeats nothing. A confirmation given for it is not
+                    // carried to the next route: that route's action is a
+                    // different one and is confirmed on its own.
                     out.skipped.push(RouteSkip {
                         index,
                         rung,
@@ -793,22 +1225,70 @@ pub(crate) fn run_routine(
             let status = outcome.status.clone();
             out.steps.push(outcome);
             let end = match status {
-                StepStatus::Done | StepStatus::DryRun => continue,
+                StepStatus::Done | StepStatus::DryRun | StepStatus::Skipped => continue,
                 StepStatus::NotConfirmed => RunStatus::NotConfirmed,
                 StepStatus::CheckFailed { explanation } => RunStatus::CheckFailed { explanation },
                 StepStatus::Failed(e) => RunStatus::Failed(e),
                 StepStatus::Stopped => RunStatus::Stopped,
             };
-            return finish_run(out, end, start);
+            return (finish_run(out, end, start), facts);
         }
-        let end = if is_live(exec) {
-            RunStatus::Done
-        } else {
-            RunStatus::DryRun
+        if !is_live(exec) {
+            return (finish_run(out, RunStatus::DryRun, start), facts);
+        }
+        // The goal, when declared, decides: its passing ends time-to-done.
+        let end = match (&goal, &app) {
+            (Some(goal), Some(app)) => {
+                let timeout = exec.config.check_timeout;
+                match wait_check(exec, app, goal, timeout, cancel) {
+                    CheckOutcome::Passed { .. } => {
+                        facts.done_unix_ms = Some(reflex_types::now_unix_ms());
+                        RunStatus::Done
+                    }
+                    CheckOutcome::Cancelled => RunStatus::Stopped,
+                    other => {
+                        let seen = match exec.source.snapshot(app) {
+                            Ok(tree) => goal_explanation(&out, goal, &tree),
+                            Err(e) => format!("the tree could not be read: {e}"),
+                        };
+                        RunStatus::GoalNotReached {
+                            explanation: format!("goal {}: {seen}", describe_check(&other)),
+                        }
+                    }
+                }
+            }
+            _ => {
+                facts.done_unix_ms = Some(reflex_types::now_unix_ms());
+                RunStatus::Done
+            }
         };
-        return finish_run(out, end, start);
+        return (finish_run(out, end, start), facts);
     }
-    finish_run(out, RunStatus::NoRoute, start)
+    (finish_run(out, RunStatus::NoRoute, start), facts)
+}
+
+/// Why the goal does not hold. When a step of the run revealed text into a
+/// secure or unknown target, the goal is printed redacted and the values on
+/// screen are not described.
+fn goal_explanation(out: &RunOutcome, goal: &Predicate, tree: &AxTree) -> String {
+    if out.steps.iter().any(|s| s.redacted) {
+        format!(
+            "expected {}; values on screen are not shown after writing into a secure or \
+             unknown target",
+            goal.redacted()
+        )
+    } else {
+        reflex_ax::explain(goal, tree)
+    }
+}
+
+fn describe_check(outcome: &CheckOutcome) -> String {
+    match outcome {
+        CheckOutcome::Passed { .. } => "held".to_owned(),
+        CheckOutcome::TimedOut => "did not hold in time".to_owned(),
+        CheckOutcome::Cancelled => "check cancelled".to_owned(),
+        CheckOutcome::Error(e) => format!("could not be checked ({e})"),
+    }
 }
 
 pub(crate) fn run_step(
@@ -828,6 +1308,7 @@ pub(crate) fn run_step(
         rung: step.action.rung(),
         upstream: ctx.upstream,
         pace_after: true,
+        may_skip: false,
     };
     let refusal = preflight(exec)
         .err()
@@ -839,4 +1320,61 @@ pub(crate) fn run_step(
     let outcome = execute(exec, step, slots, &sc, cancel);
     send(exec, &outcome.record);
     outcome
+}
+
+pub(crate) fn finish_plan(
+    exec: &Executor,
+    ctx: &RunContext,
+    steps: &[StepOutcome],
+    goal: Option<&Predicate>,
+    cancel: &CancelToken,
+) -> RequestRecord {
+    let request_end = ctx
+        .request_end_unix_ms
+        .unwrap_or_else(reflex_types::now_unix_ms);
+    let app = target_app(exec, ctx, None);
+    let steps_ok = !steps.is_empty()
+        && steps
+            .iter()
+            .all(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped));
+    let done = match (is_live(exec) && steps_ok, goal, &app) {
+        (false, _, _) => None,
+        (true, Some(goal), Some(app)) => {
+            match wait_check(exec, app, goal, exec.config.check_timeout, cancel) {
+                CheckOutcome::Passed { .. } => Some(reflex_types::now_unix_ms()),
+                _ => None,
+            }
+        }
+        // A goal with no app to read cannot be checked.
+        (true, Some(_), None) => None,
+        (true, None, _) => Some(reflex_types::now_unix_ms()),
+    };
+    let skipped = steps
+        .iter()
+        .filter(|s| s.status == StepStatus::Skipped)
+        .count();
+    let request = RequestRecord {
+        request_id: ctx.request_id.clone(),
+        request: ctx.request.clone(),
+        tier: ctx.tier,
+        routine: ctx.routine.clone(),
+        app,
+        route: None,
+        request_end_unix_ms: request_end,
+        first_action_unix_ms: steps.iter().filter_map(|s| s.delivered_unix_ms).min(),
+        done_unix_ms: done,
+        steps_run: count(steps.len() - skipped),
+        steps_skipped: count(skipped),
+        confirmations: count(
+            steps
+                .iter()
+                .filter(|s| s.record.confirmation.is_some())
+                .count(),
+        ),
+        ok: done.is_some(),
+    };
+    if let Some(r) = &exec.recorder {
+        r.record_request(&request);
+    }
+    request
 }

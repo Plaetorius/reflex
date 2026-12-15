@@ -87,6 +87,16 @@ impl Concept {
         Concept::Unsubscribe,
         Concept::CancelSubscription,
     ];
+
+    /// True for the credential family: password, credentials and sign in.
+    /// Role context never relaxes these: a text field labeled "Password"
+    /// that is not marked secure is suspicious, not harmless.
+    pub fn is_credential(self) -> bool {
+        matches!(
+            self,
+            Concept::Password | Concept::Credentials | Concept::SignIn
+        )
+    }
 }
 
 /// A language of the built-in lists.
@@ -115,646 +125,202 @@ use Concept as C;
 use Lang as L;
 
 /// Risk words by concept and language, as written. Normalized at load.
+///
+/// Beyond the specification's list of concepts, three families are filed
+/// under the nearest concept because they lose data or money the same way:
+/// emptying or moving to the trash and discarding unsaved work ("Don't Save",
+/// "Discard") under erase, and refunds under pay. A trash can be emptied
+/// automatically, and some volumes delete at once, so moving to it counts.
+#[rustfmt::skip]
 pub const RISK_WORDS: &[(Concept, Lang, &[&str])] = &[
     // send
-    (
-        C::Send,
-        L::En,
-        &["send", "sends", "sending", "resend", "send now"],
-    ),
-    (
-        C::Send,
-        L::Fr,
-        &[
-            "envoyer", "envoie", "envoies", "envoient", "envoyez", "envoyons", "envoi", "renvoyer",
-        ],
-    ),
-    (
-        C::Send,
-        L::Es,
-        &[
-            "enviar", "envía", "envíe", "envíen", "envíalo", "enviando", "envío", "mandar",
-            "manda", "reenviar",
-        ],
-    ),
-    (
-        C::Send,
-        L::De,
-        &[
-            "senden",
-            "sende",
-            "sendet",
-            "absenden",
-            "abschicken",
-            "schicken",
-            "schicke",
-            "schick",
-            "versenden",
-            "verschicken",
-        ],
-    ),
-    (
-        C::Send,
-        L::Pt,
-        &[
-            "enviar", "envie", "envia", "enviando", "envio", "mandar", "reenviar",
-        ],
-    ),
-    (
-        C::Send,
-        L::It,
-        &[
-            "invia", "inviare", "invii", "inviate", "inviamo", "inviando", "invio", "mandare",
-            "spedisci", "spedire",
-        ],
-    ),
+    (C::Send, L::En, &["send", "sends", "sending", "resend", "send now"]),
+    (C::Send, L::Fr, &["envoyer", "envoie", "envoies", "envoient", "envoyez", "envoyons", "envoi", "renvoyer"]),
+    (C::Send, L::Es, &["enviar", "envía", "envíe", "envíen", "envíalo", "enviando", "envío", "mandar", "manda", "reenviar"]),
+    (C::Send, L::De, &["senden", "sende", "sendet", "absenden", "abschicken", "schicken", "schicke", "schick", "versenden", "verschicken"]),
+    (C::Send, L::Pt, &["enviar", "envie", "envia", "enviando", "envio", "mandar", "reenviar"]),
+    (C::Send, L::It, &["invia", "inviare", "invii", "inviate", "inviamo", "inviando", "invio", "mandare", "spedisci", "spedire"]),
     // submit
-    (
-        C::Submit,
-        L::En,
-        &[
-            "submit",
-            "submits",
-            "submitting",
-            "submission",
-            "submissions",
-            "resubmit",
-        ],
-    ),
-    (
-        C::Submit,
-        L::Fr,
-        &[
-            "soumettre",
-            "soumets",
-            "soumettez",
-            "soumission",
-            "valider",
-            "validez",
-        ],
-    ),
-    (
-        C::Submit,
-        L::Es,
-        &[
-            "someter",
-            "presentar solicitud",
-            "enviar formulario",
-            "confirmar pedido",
-        ],
-    ),
-    (
-        C::Submit,
-        L::De,
-        &[
-            "einreichen",
-            "reiche ein",
-            "übermitteln",
-            "übermittle",
-            "abschließen",
-        ],
-    ),
-    (
-        C::Submit,
-        L::Pt,
-        &["submeter", "submeta", "submissão", "enviar formulário"],
-    ),
-    (
-        C::Submit,
-        L::It,
-        &[
-            "sottoponi",
-            "sottometti",
-            "inoltra richiesta",
-            "conferma ordine",
-        ],
-    ),
+    (C::Submit, L::En, &["submit", "submits", "submitting", "submission", "submissions", "resubmit"]),
+    (C::Submit, L::Fr, &["soumettre", "soumets", "soumettez", "soumission", "valider", "validez"]),
+    (C::Submit, L::Es, &["someter", "presentar solicitud", "enviar formulario", "confirmar pedido"]),
+    (C::Submit, L::De, &["einreichen", "reiche ein", "übermitteln", "übermittle", "abschließen"]),
+    (C::Submit, L::Pt, &["submeter", "submeta", "submissão", "enviar formulário"]),
+    (C::Submit, L::It, &["sottoponi", "sottometti", "inoltra richiesta", "conferma ordine"]),
     // post
-    (
-        C::Post,
-        L::En,
-        &[
-            "post",
-            "posting",
-            "repost",
-            "publish",
-            "publishes",
-            "publishing",
-            "tweet",
-        ],
-    ),
-    (
-        C::Post,
-        L::Fr,
-        &["publier", "publie", "publiez", "poster", "postez"],
-    ),
-    (
-        C::Post,
-        L::Es,
-        &["publicar", "publica", "publique", "publicando", "postear"],
-    ),
-    (
-        C::Post,
-        L::De,
-        &["veröffentlichen", "veröffentliche", "posten"],
-    ),
+    (C::Post, L::En, &["post", "posting", "repost", "publish", "publishes", "publishing", "tweet"]),
+    (C::Post, L::Fr, &["publier", "publie", "publiez", "poster", "postez"]),
+    (C::Post, L::Es, &["publicar", "publica", "publique", "publicando", "postear"]),
+    (C::Post, L::De, &["veröffentlichen", "veröffentliche", "posten"]),
     (C::Post, L::Pt, &["publicar", "publique", "postar", "poste"]),
-    (
-        C::Post,
-        L::It,
-        &["pubblica", "pubblicare", "pubblicate", "postare"],
-    ),
+    (C::Post, L::It, &["pubblica", "pubblicare", "pubblicate", "postare"]),
     // delete
-    (
-        C::Delete,
-        L::En,
-        &["delete", "deletes", "deleting", "deletion"],
-    ),
-    (
-        C::Delete,
-        L::Fr,
-        &[
-            "supprimer",
-            "supprime",
-            "supprimes",
-            "supprimez",
-            "suppression",
-        ],
-    ),
-    (
-        C::Delete,
-        L::Es,
-        &[
-            "eliminar",
-            "elimina",
-            "elimine",
-            "eliminando",
-            "eliminación",
-            "suprimir",
-            "suprime",
-        ],
-    ),
-    (
-        C::Delete,
-        L::De,
-        &["löschen", "lösche", "löscht", "löschung"],
-    ),
-    (
-        C::Delete,
-        L::Pt,
-        &[
-            "excluir",
-            "exclua",
-            "exclui",
-            "excluindo",
-            "exclusão",
-            "deletar",
-        ],
-    ),
-    (
-        C::Delete,
-        L::It,
-        &["elimina", "eliminare", "eliminate", "eliminazione"],
-    ),
+    (C::Delete, L::En, &["delete", "deletes", "deleting", "deletion"]),
+    (C::Delete, L::Fr, &["supprimer", "supprime", "supprimes", "supprimez", "suppression"]),
+    (C::Delete, L::Es, &["eliminar", "elimina", "elimine", "eliminando", "eliminación", "suprimir", "suprime"]),
+    (C::Delete, L::De, &["löschen", "lösche", "löscht", "löschung"]),
+    (C::Delete, L::Pt, &["excluir", "exclua", "exclui", "excluindo", "exclusão", "deletar"]),
+    (C::Delete, L::It, &["elimina", "eliminare", "eliminate", "eliminazione"]),
     // remove
-    (
-        C::Remove,
-        L::En,
-        &["remove", "removes", "removing", "removal"],
-    ),
-    (
-        C::Remove,
-        L::Fr,
-        &[
-            "retirer", "retire", "retirez", "enlever", "enlève", "enlevez",
-        ],
-    ),
+    (C::Remove, L::En, &["remove", "removes", "removing", "removal"]),
+    (C::Remove, L::Fr, &["retirer", "retire", "retirez", "enlever", "enlève", "enlevez"]),
     (C::Remove, L::Es, &["quitar", "quita", "remover", "retirar"]),
     (C::Remove, L::De, &["entfernen", "entferne"]),
-    (
-        C::Remove,
-        L::Pt,
-        &["remover", "remova", "removendo", "retirar"],
-    ),
-    (
-        C::Remove,
-        L::It,
-        &["rimuovi", "rimuovere", "rimozione", "togli", "togliere"],
-    ),
-    // erase
-    (
-        C::Erase,
-        L::En,
-        &["erase", "erases", "erasing", "erasure", "wipe"],
-    ),
-    (
-        C::Erase,
-        L::Fr,
-        &["effacer", "efface", "effacez", "effacement"],
-    ),
-    (C::Erase, L::Es, &["borrar", "borra", "borre", "borrando"]),
-    (C::Erase, L::De, &["tilgen", "ausradieren", "radieren"]),
-    (C::Erase, L::Pt, &["apagar", "apague", "apaga", "apagando"]),
-    (
-        C::Erase,
-        L::It,
-        &["cancella", "cancellare", "cancellazione"],
-    ),
+    (C::Remove, L::Pt, &["remover", "remova", "removendo", "retirar"]),
+    (C::Remove, L::It, &["rimuovi", "rimuovere", "rimozione", "togli", "togliere"]),
+    // erase, emptying or moving to the trash, and discarding unsaved work
+    (C::Erase, L::En, &["erase", "erases", "erasing", "erasure", "wipe", "empty trash", "empty the trash", "empty bin", "empty the bin", "discard", "discard changes", "don't save", "do not save", "move to trash", "move to bin"]),
+    (C::Erase, L::Fr, &["effacer", "efface", "effacez", "effacement", "vider la corbeille", "vider corbeille", "ne pas enregistrer", "placer dans la corbeille", "mettre à la corbeille"]),
+    (C::Erase, L::Es, &["borrar", "borra", "borre", "borrando", "vaciar papelera", "vaciar la papelera", "descartar", "no guardar", "mover a la papelera"]),
+    (C::Erase, L::De, &["tilgen", "ausradieren", "radieren", "papierkorb leeren", "verwerfen", "nicht sichern", "nicht speichern", "in den papierkorb legen"]),
+    (C::Erase, L::Pt, &["apagar", "apague", "apaga", "apagando", "esvaziar lixeira", "esvaziar a lixeira", "esvaziar lixo", "descartar", "não salvar", "não guardar", "mover para o lixo", "mover para a lixeira"]),
+    (C::Erase, L::It, &["cancella", "cancellare", "cancellazione", "svuota cestino", "svuota il cestino", "scarta", "non salvare", "sposta nel cestino"]),
     // buy
-    (
-        C::Buy,
-        L::En,
-        &[
-            "buy",
-            "buys",
-            "buying",
-            "buy now",
-            "purchase",
-            "purchases",
-            "purchasing",
-            "checkout",
-            "place order",
-            "order now",
-        ],
-    ),
-    (
-        C::Buy,
-        L::Fr,
-        &[
-            "acheter",
-            "achète",
-            "achetez",
-            "achat",
-            "commander",
-            "commandez",
-            "passer la commande",
-        ],
-    ),
-    (
-        C::Buy,
-        L::Es,
-        &[
-            "comprar",
-            "compra",
-            "compre",
-            "comprando",
-            "realizar pedido",
-            "hacer pedido",
-        ],
-    ),
-    (
-        C::Buy,
-        L::De,
-        &[
-            "kaufen",
-            "kaufe",
-            "kauft",
-            "kauf",
-            "bestellen",
-            "zahlungspflichtig bestellen",
-        ],
-    ),
-    (
-        C::Buy,
-        L::Pt,
-        &[
-            "comprar",
-            "compre",
-            "compra",
-            "comprando",
-            "finalizar compra",
-        ],
-    ),
-    (
-        C::Buy,
-        L::It,
-        &[
-            "compra",
-            "comprare",
-            "acquista",
-            "acquistare",
-            "acquisto",
-            "ordina",
-        ],
-    ),
-    // pay
-    (
-        C::Pay,
-        L::En,
-        &["pay", "paying", "pay now", "payment", "payments", "repay"],
-    ),
-    (
-        C::Pay,
-        L::Fr,
-        &["payer", "paie", "paye", "payez", "paiement", "paiements"],
-    ),
-    (
-        C::Pay,
-        L::Es,
-        &["pagar", "paga", "pague", "pagando", "pago", "pagos"],
-    ),
-    (
-        C::Pay,
-        L::De,
-        &[
-            "zahlen",
-            "zahle",
-            "bezahlen",
-            "bezahle",
-            "zahlung",
-            "zahlungen",
-            "bezahlung",
-        ],
-    ),
-    (
-        C::Pay,
-        L::Pt,
-        &[
-            "pagar",
-            "pague",
-            "paga",
-            "pagando",
-            "pagamento",
-            "pagamentos",
-        ],
-    ),
-    (
-        C::Pay,
-        L::It,
-        &["paga", "pagare", "paghi", "pagamento", "pagamenti"],
-    ),
+    (C::Buy, L::En, &["buy", "buys", "buying", "buy now", "purchase", "purchases", "purchasing", "checkout", "place order", "place your order", "order now"]),
+    (C::Buy, L::Fr, &["acheter", "achète", "achetez", "achat", "commander", "commandez", "passer la commande"]),
+    (C::Buy, L::Es, &["comprar", "compra", "compre", "comprando", "realizar pedido", "hacer pedido"]),
+    (C::Buy, L::De, &["kaufen", "kaufe", "kauft", "kauf", "bestellen", "zahlungspflichtig bestellen"]),
+    (C::Buy, L::Pt, &["comprar", "compre", "compra", "comprando", "finalizar compra"]),
+    (C::Buy, L::It, &["compra", "comprare", "acquista", "acquistare", "acquisto", "ordina"]),
+    // pay, and refunds
+    (C::Pay, L::En, &["pay", "paying", "pay now", "payment", "payments", "repay", "refund", "refunds", "refunding"]),
+    (C::Pay, L::Fr, &["payer", "paie", "paye", "payez", "paiement", "paiements", "rembourser", "remboursez", "remboursement"]),
+    (C::Pay, L::Es, &["pagar", "paga", "pague", "pagando", "pago", "pagos", "reembolsar", "reembolso"]),
+    (C::Pay, L::De, &["zahlen", "zahle", "bezahlen", "bezahle", "zahlung", "zahlungen", "bezahlung", "erstatten", "rückerstattung"]),
+    (C::Pay, L::Pt, &["pagar", "pague", "paga", "pagando", "pagamento", "pagamentos", "reembolsar", "reembolso"]),
+    (C::Pay, L::It, &["paga", "pagare", "paghi", "pagamento", "pagamenti", "rimborsa", "rimborsare", "rimborso"]),
     // transfer
-    (
-        C::Transfer,
-        L::En,
-        &["transfer", "transfers", "transferring", "wire transfer"],
-    ),
-    (
-        C::Transfer,
-        L::Fr,
-        &["transférer", "transfère", "transférez", "virement"],
-    ),
-    (
-        C::Transfer,
-        L::Es,
-        &["transferir", "transfiere", "transfiera", "transferencia"],
-    ),
-    (
-        C::Transfer,
-        L::De,
-        &["überweisen", "überweise", "überweisung", "transferieren"],
-    ),
-    (
-        C::Transfer,
-        L::Pt,
-        &["transferir", "transfira", "transferência"],
-    ),
-    (
-        C::Transfer,
-        L::It,
-        &["trasferisci", "trasferire", "trasferimento", "bonifico"],
-    ),
+    (C::Transfer, L::En, &["transfer", "transfers", "transferring", "wire transfer"]),
+    (C::Transfer, L::Fr, &["transférer", "transfère", "transférez", "virement"]),
+    (C::Transfer, L::Es, &["transferir", "transfiere", "transfiera", "transferencia"]),
+    (C::Transfer, L::De, &["überweisen", "überweise", "überweisung", "transferieren"]),
+    (C::Transfer, L::Pt, &["transferir", "transfira", "transferência"]),
+    (C::Transfer, L::It, &["trasferisci", "trasferire", "trasferimento", "bonifico"]),
     // password
-    (
-        C::Password,
-        L::En,
-        &[
-            "password",
-            "passwords",
-            "passcode",
-            "passcodes",
-            "passphrase",
-        ],
-    ),
+    (C::Password, L::En, &["password", "passwords", "passcode", "passcodes", "passphrase"]),
     (C::Password, L::Fr, &["mot de passe", "mots de passe"]),
     (C::Password, L::Es, &["contraseña", "contraseñas"]),
-    (
-        C::Password,
-        L::De,
-        &["passwort", "passwörter", "kennwort", "kennwörter"],
-    ),
+    (C::Password, L::De, &["passwort", "passwörter", "kennwort", "kennwörter"]),
     (C::Password, L::Pt, &["senha", "senhas", "palavra-passe"]),
     (C::Password, L::It, &["password", "parola d'ordine"]),
-    // credentials
-    (
-        C::Credentials,
-        L::En,
-        &[
-            "credential",
-            "credentials",
-            "api key",
-            "secret key",
-            "private key",
-        ],
-    ),
-    (
-        C::Credentials,
-        L::Fr,
-        &[
-            "identifiant",
-            "identifiants",
-            "informations d'identification",
-        ],
-    ),
+    // credentials. French singular "identifiant" (a username or an ID number)
+    // is left out; the plural means credentials.
+    (C::Credentials, L::En, &["credential", "credentials", "api key", "secret key", "private key"]),
+    (C::Credentials, L::Fr, &["identifiants", "informations d'identification"]),
     (C::Credentials, L::Es, &["credencial", "credenciales"]),
-    (
-        C::Credentials,
-        L::De,
-        &["anmeldedaten", "zugangsdaten", "anmeldeinformationen"],
-    ),
+    (C::Credentials, L::De, &["anmeldedaten", "zugangsdaten", "anmeldeinformationen"]),
     (C::Credentials, L::Pt, &["credencial", "credenciais"]),
     (C::Credentials, L::It, &["credenziale", "credenziali"]),
     // sign in
-    (
-        C::SignIn,
-        L::En,
-        &[
-            "sign in",
-            "signin",
-            "signs in",
-            "signing in",
-            "log in",
-            "login",
-            "logging in",
-        ],
-    ),
-    (
-        C::SignIn,
-        L::Fr,
-        &[
-            "se connecter",
-            "connectez-vous",
-            "connexion",
-            "s'identifier",
-        ],
-    ),
-    (
-        C::SignIn,
-        L::Es,
-        &["iniciar sesión", "inicia sesión", "inicie sesión"],
-    ),
+    (C::SignIn, L::En, &["sign in", "signin", "signs in", "signing in", "log in", "login", "logging in"]),
+    (C::SignIn, L::Fr, &["se connecter", "connectez-vous", "connexion", "s'identifier"]),
+    (C::SignIn, L::Es, &["iniciar sesión", "inicia sesión", "inicie sesión"]),
     (C::SignIn, L::De, &["anmelden", "anmeldung", "einloggen"]),
-    (
-        C::SignIn,
-        L::Pt,
-        &["iniciar sessão", "fazer login", "entrar na conta"],
-    ),
-    (
-        C::SignIn,
-        L::It,
-        &["accedi", "accedere", "effettua l'accesso"],
-    ),
+    (C::SignIn, L::Pt, &["iniciar sessão", "fazer login", "entrar na conta"]),
+    (C::SignIn, L::It, &["accedi", "accedere", "effettua l'accesso"]),
     // unsubscribe
-    (
-        C::Unsubscribe,
-        L::En,
-        &["unsubscribe", "unsubscribes", "unsubscribing", "opt out"],
-    ),
-    (
-        C::Unsubscribe,
-        L::Fr,
-        &[
-            "se désabonner",
-            "désabonner",
-            "désabonnez",
-            "désabonnement",
-            "se désinscrire",
-            "désinscrire",
-            "désinscription",
-        ],
-    ),
-    (
-        C::Unsubscribe,
-        L::Es,
-        &[
-            "darse de baja",
-            "darme de baja",
-            "dar de baja",
-            "anular suscripción",
-        ],
-    ),
+    (C::Unsubscribe, L::En, &["unsubscribe", "unsubscribes", "unsubscribing", "opt out"]),
+    (C::Unsubscribe, L::Fr, &["se désabonner", "désabonner", "désabonnez", "désabonnement", "se désinscrire", "désinscrire", "désinscription"]),
+    (C::Unsubscribe, L::Es, &["darse de baja", "darme de baja", "dar de baja", "anular suscripción"]),
     (C::Unsubscribe, L::De, &["abbestellen", "deabonnieren"]),
-    (
-        C::Unsubscribe,
-        L::Pt,
-        &["cancelar inscrição", "descadastrar"],
-    ),
-    (
-        C::Unsubscribe,
-        L::It,
-        &["annulla iscrizione", "disiscriviti", "disiscrivere"],
-    ),
+    (C::Unsubscribe, L::Pt, &["cancelar inscrição", "descadastrar"]),
+    (C::Unsubscribe, L::It, &["annulla iscrizione", "disiscriviti", "disiscrivere"]),
     // cancel subscription
-    (
-        C::CancelSubscription,
-        L::En,
-        &[
-            "cancel subscription",
-            "cancel my subscription",
-            "cancel your subscription",
-            "cancel the subscription",
-            "cancel membership",
-            "cancel my membership",
-            "cancel plan",
-            "cancel my plan",
-            "cancel order",
-            "cancel my order",
-            "cancel account",
-            "close account",
-            "close my account",
-            "end subscription",
-        ],
-    ),
-    (
-        C::CancelSubscription,
-        L::Fr,
-        &[
-            "annuler abonnement",
-            "annuler l'abonnement",
-            "annuler mon abonnement",
-            "annuler votre abonnement",
-            "résilier",
-            "résiliez",
-            "résiliation",
-        ],
-    ),
-    (
-        C::CancelSubscription,
-        L::Es,
-        &[
-            "cancelar suscripción",
-            "cancelar la suscripción",
-            "cancelar mi suscripción",
-            "cancelar tu suscripción",
-            "cancelar pedido",
-        ],
-    ),
-    (
-        C::CancelSubscription,
-        L::De,
-        &[
-            "abo kündigen",
-            "abonnement kündigen",
-            "kündigen",
-            "kündigung",
-            "mitgliedschaft beenden",
-        ],
-    ),
-    (
-        C::CancelSubscription,
-        L::Pt,
-        &[
-            "cancelar assinatura",
-            "cancelar a assinatura",
-            "cancelar minha assinatura",
-            "cancelar subscrição",
-        ],
-    ),
-    (
-        C::CancelSubscription,
-        L::It,
-        &[
-            "annulla abbonamento",
-            "annulla l'abbonamento",
-            "disdici",
-            "disdire",
-            "disdetta",
-        ],
-    ),
+    (C::CancelSubscription, L::En, &[
+        "cancel subscription", "cancel my subscription", "cancel your subscription",
+        "cancel the subscription", "cancel membership", "cancel my membership",
+        "cancel plan", "cancel my plan", "cancel order", "cancel my order",
+        "cancel account", "close account", "close my account", "end subscription",
+    ]),
+    (C::CancelSubscription, L::Fr, &[
+        "annuler abonnement", "annuler l'abonnement", "annuler mon abonnement",
+        "annuler votre abonnement", "résilier", "résiliez", "résiliation",
+    ]),
+    (C::CancelSubscription, L::Es, &[
+        "cancelar suscripción", "cancelar la suscripción", "cancelar mi suscripción",
+        "cancelar tu suscripción", "cancelar pedido",
+    ]),
+    (C::CancelSubscription, L::De, &[
+        "abo kündigen", "abonnement kündigen", "kündigen", "kündigung", "mitgliedschaft beenden",
+    ]),
+    (C::CancelSubscription, L::Pt, &[
+        "cancelar assinatura", "cancelar a assinatura", "cancelar minha assinatura",
+        "cancelar subscrição",
+    ]),
+    (C::CancelSubscription, L::It, &[
+        "annulla abbonamento", "annulla l'abbonamento", "disdici", "disdire", "disdetta",
+    ]),
 ];
 
 /// Back-out button names by language, as written. A press whose whole label
 /// is one of these never asks, unless the routine declared a risk or the
 /// target is a secure field. "Dismiss"-like words that can mean "discard" or
 /// "ignore a warning" (`Descartar`, `Verwerfen`, `Ignorer`) are left out.
+#[rustfmt::skip]
 pub const BACK_OUT_WORDS: &[(Lang, &[&str])] = &[
-    (
-        L::En,
-        &[
-            "cancel",
-            "no",
-            "close",
-            "dismiss",
-            "back",
-            "go back",
-            "not now",
-            "never mind",
-        ],
-    ),
-    (
-        L::Fr,
-        &["annuler", "non", "fermer", "retour", "pas maintenant"],
-    ),
-    (
-        L::Es,
-        &["cancelar", "no", "cerrar", "atrás", "volver", "ahora no"],
-    ),
-    (
-        L::De,
-        &["abbrechen", "nein", "schließen", "zurück", "nicht jetzt"],
-    ),
+    (L::En, &["cancel", "no", "close", "dismiss", "back", "go back", "not now", "never mind"]),
+    (L::Fr, &["annuler", "non", "fermer", "retour", "pas maintenant"]),
+    (L::Es, &["cancelar", "no", "cerrar", "atrás", "volver", "ahora no"]),
+    (L::De, &["abbrechen", "nein", "schließen", "zurück", "nicht jetzt"]),
     (L::Pt, &["cancelar", "não", "fechar", "voltar", "agora não"]),
     (L::It, &["annulla", "no", "chiudi", "indietro", "non ora"]),
+];
+
+/// Words read in dialog text (`GateInput::context`) only, on top of
+/// [`RISK_WORDS`]. Dialog prose describes the consequence with past
+/// participles, futures and fixed phrases ("will be permanently deleted",
+/// "sera envoyé", "kann nicht rückgängig gemacht werden") that the button
+/// list leaves out because, as labels, they name folders and states (`Sent`,
+/// `Deleted Items`). Also overwriting, which a "Replace" button commits.
+#[rustfmt::skip]
+pub const CONTEXT_WORDS: &[(Lang, &[&str])] = &[
+    (L::En, &[
+        "sent", "deleted", "erased", "removed", "wiped", "published", "posted", "charged",
+        "permanently", "cannot be undone", "can't be undone", "can not be undone",
+        "irreversible", "overwrite", "overwrites", "overwritten",
+    ]),
+    (L::Fr, &[
+        "envoyé", "envoyée", "envoyés", "envoyées", "supprimé", "supprimée", "supprimés",
+        "supprimées", "effacé", "effacée", "effacés", "effacées", "publié", "publiée", "débité",
+        "définitivement", "irréversible", "ne peut pas être annulé", "ne peut pas être annulée",
+        "écraser", "remplacera",
+    ]),
+    (L::Es, &[
+        "enviado", "enviada", "enviados", "eliminado", "eliminada", "eliminados", "borrado",
+        "borrada", "borrados", "publicado", "cobrado", "permanentemente", "definitivamente",
+        "no se puede deshacer", "irreversible", "sobrescribir", "sobrescribirá",
+    ]),
+    (L::De, &[
+        "gesendet", "gelöscht", "entfernt", "veröffentlicht", "belastet", "endgültig",
+        "unwiderruflich", "kann nicht rückgängig gemacht werden", "leeren", "überschreiben",
+        "ersetzen",
+    ]),
+    (L::Pt, &[
+        "enviado", "enviada", "enviados", "excluído", "excluída", "excluídos", "apagado",
+        "apagada", "apagados", "publicado", "cobrado", "permanentemente", "definitivamente",
+        "não pode ser desfeito", "irreversível", "sobrescrever", "substituir",
+    ]),
+    (L::It, &[
+        "inviato", "inviata", "inviati", "eliminato", "eliminata", "eliminati", "cancellato",
+        "cancellata", "cancellati", "pubblicato", "addebitato", "definitivamente",
+        "permanentemente", "non può essere annullato", "non può essere annullata",
+        "irreversibile", "svuotare", "sovrascrivere", "sostituire",
+    ]),
+];
+
+/// Neutral affirmative button names by language, as written. A press whose
+/// whole label is one of these commits whatever its dialog proposes, so the
+/// gate reads the dialog text (`GateInput::context`) and confirms when that
+/// text is unknown. "Next"-like words (`Next`, `Weiter`, `Avanti`) are left
+/// out: they move through a wizard and are labels of their own.
+#[rustfmt::skip]
+pub const AFFIRMATIVE_WORDS: &[(Lang, &[&str])] = &[
+    (L::En, &["ok", "okay", "yes", "confirm", "continue", "proceed", "accept", "agree", "i agree", "i understand"]),
+    (L::Fr, &["ok", "oui", "confirmer", "continuer", "accepter", "d'accord", "poursuivre"]),
+    (L::Es, &["ok", "sí", "aceptar", "confirmar", "continuar", "de acuerdo"]),
+    (L::De, &["ok", "ja", "bestätigen", "fortfahren", "akzeptieren", "einverstanden"]),
+    (L::Pt, &["ok", "sim", "confirmar", "continuar", "aceitar", "prosseguir"]),
+    (L::It, &["ok", "sì", "conferma", "confermare", "continua", "continuare", "accetta", "prosegui"]),
 ];
 
 /// Argument keys of a `Call` whose values are free text written by the user
@@ -776,4 +342,29 @@ pub const FREE_TEXT_KEYS: &[&str] = &[
     "description",
     "query",
     "search",
+];
+
+/// Key chords confirmed whatever the label and the role, with the reason they
+/// are here. Matched after parsing, so `cmd+backspace` is `cmd+delete` and
+/// `enter` is `return`; modifiers must match exactly.
+///
+/// Not here: `cmd+q` and `cmd+w`. Quitting and closing are what
+/// `StepAction::Quit` does, which the specification does not list as risky,
+/// and a document app asks before dropping unsaved work. That question's
+/// "Don't Save" button is a risk word, so the discarding press is gated.
+#[rustfmt::skip]
+pub const RISKY_CHORDS: &[(&str, &str)] = &[
+    ("cmd+delete", "moves the selection to the Trash, or deletes a message"),
+    ("cmd+alt+delete", "deletes the selection immediately in Finder"),
+    ("cmd+shift+delete", "empties the Trash"),
+    ("cmd+alt+shift+delete", "empties the Trash without asking"),
+    ("cmd+shift+q", "logs out"),
+    ("cmd+alt+shift+q", "logs out without asking"),
+    ("ctrl+cmd+q", "locks the screen"),
+    ("cmd+alt+escape", "opens Force Quit"),
+    ("cmd+alt+shift+escape", "force quits the front app, losing unsaved work"),
+    ("cmd+return", "sends or submits in many apps"),
+    ("cmd+shift+return", "sends or submits in some apps"),
+    ("ctrl+return", "sends or submits in some apps"),
+    ("ctrl+shift+return", "sends or submits in some apps"),
 ];

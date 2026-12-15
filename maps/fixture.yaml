@@ -1,0 +1,347 @@
+# App map of the Reflex test app (crates/fixture-app), written against the
+# fixture contract in docs/PLAN.md and crates/fixture-app/README.md.
+#
+# Every routine here is `active`: each route was run end to end against the
+# headless FixtureWorld through the real Executor (see maps/README.md,
+# "Verification"). Every step carries a deterministic check.
+#
+# The reaction grid is a benchmark surface, not a routine, so it has no
+# routine here. The password field is never targeted.
+
+app: fixture
+bundle_id: dev.reflex.fixture
+names: [Fixture, the fixture, fixture app]
+url_schemes: [reflexfixture]
+entities: [Contact]
+
+links:
+  - { name: conversation, url: "reflexfixture://user?id={user_id}" }
+  - { name: reset, url: "reflexfixture://reset" }
+
+landmarks:
+  - { name: search, selector: { role: TextField, identifier: search }, shortcut: cmd+k }
+  - { name: results, selector: { role: List, identifier: results } }
+  - { name: message, selector: { role: TextField, identifier: message } }
+  - { name: send, selector: { role: Button, identifier: send } }
+  - { name: transcript, selector: { role: List, identifier: transcript } }
+  - { name: delete, selector: { role: Button, identifier: delete } }
+  - { name: cancel, selector: { role: Button, identifier: cancel }, shortcut: escape }
+  - { name: mute, selector: { role: CheckBox, identifier: mute } }
+  - { name: status, selector: { role: StaticText, identifier: status } }
+
+states:
+  - { name: conversation_open, detect: 'window.title starts_with "Fixture - "' }
+  - { name: no_conversation, detect: 'window.title == "Fixture"' }
+  - { name: muted, detect: 'value(id=mute) == "1"' }
+  - { name: unmuted, detect: 'value(id=mute) == "0"' }
+
+routines:
+  # ---------------------------------------------------------------- search
+  - id: fixture.search_contacts
+    verb: search
+    triggers:
+      - "search for {query} in fixture"
+      - "find contact {query} in fixture"
+      - "look up {query} in the fixture app"
+      - "search fixture contacts"
+    negatives:
+      - "clear the fixture search"
+      - "message {query} in fixture"
+      - "open the fixture conversation with {query}"
+    opposites:
+      - "clear the fixture search"
+    slots:
+      query: { type: String, resolve: literal, missing: ask }
+    goal: 'value(id=search) == "{query}"'
+    reversible: true
+    status: active
+    valid_for: { app: fixture }
+    routes:
+      - via: ui # accessibility only
+        steps:
+          - { ax_focus: { identifier: search }, expect: 'focused(id=search)' }
+          - ax_set: { target: { identifier: search }, value: "{query}" }
+            expect: 'value(id=search) == "{query}"'
+      - via: ui # keyboard shortcut from the contract
+        steps:
+          - { press: cmd+k, expect: 'focused(id=search)' }
+          - ax_set: { target: { identifier: search }, value: "{query}" }
+            expect: 'value(id=search) == "{query}"'
+
+  - id: fixture.clear_search
+    verb: type
+    triggers:
+      - "clear the fixture search"
+      - "empty the search box in fixture"
+      - "wipe the fixture search field"
+    negatives:
+      - "search for jack in fixture"
+      - "clear the fixture conversation"
+      - "reset the fixture app"
+    opposites:
+      - "search fixture contacts"
+    # Closest true statement: the grammar has no "value is empty", and a
+    # search with no match also shows no results.
+    goal: 'children(id=results) == 0'
+    reversible: true
+    status: active
+    valid_for: { app: fixture }
+    routes:
+      - via: ui
+        steps:
+          - ax_set: { target: { identifier: search }, value: "" }
+            # An empty search shows no results (contract).
+            expect: 'children(id=results) == 0'
+
+  # ---------------------------------------------------------- conversation
+  - id: fixture.open_conversation
+    verb: open
+    triggers:
+      - "open the fixture conversation with {person}"
+      - "go to my chat with {person} in fixture"
+      - "show {person} in fixture"
+      - "open a fixture conversation"
+    negatives:
+      - "close the fixture conversation"
+      - "message {person} in fixture"
+      - "delete my fixture messages with {person}"
+    opposites:
+      - "close the fixture conversation"
+    slots:
+      person: { type: Contact, app: fixture, resolve: entity_cache, missing: ask }
+    goal: 'window.title == "Fixture - {person}"'
+    reversible: true
+    status: active
+    valid_for: { app: fixture }
+    routes:
+      - via: link
+        open: "reflexfixture://user?id={person.user_id}"
+        expect: 'window.title == "Fixture - {person.name}"'
+      - via: ui # accessibility only; needs the full contact name
+        steps:
+          - ax_set: { target: { identifier: search }, value: "{person}" }
+            expect: 'exists(role=Row, title="{person}")'
+          - ax_press: { role: Row, title: "{person}" }
+            expect: 'window.title == "Fixture - {person}"'
+      - via: ui # keyboard; return opens the single result
+        steps:
+          - { press: cmd+k, expect: 'focused(id=search)' }
+          - ax_set: { target: { identifier: search }, value: "{person}" }
+            expect: 'count(role=Row, title~="{person}") >= 1'
+          - { press: return, expect: 'window.title contains "{person}"' }
+
+  - id: fixture.close_conversation
+    verb: close
+    triggers:
+      - "close the fixture conversation"
+      - "leave this conversation in fixture"
+      - "exit the chat in fixture"
+    negatives:
+      - "open a fixture conversation"
+      - "quit the fixture app"
+      - "delete the fixture conversation with maria"
+    opposites:
+      - "open a fixture conversation"
+    goal: 'window.title == "Fixture"'
+    reversible: true
+    status: active
+    valid_for: { app: fixture }
+    routes:
+      - via: ui
+        steps:
+          - { ax_press: { identifier: cancel }, expect: 'window.title == "Fixture"' }
+      - via: ui
+        steps:
+          - { press: escape, expect: 'window.title == "Fixture"' }
+
+  - id: fixture.send_message
+    verb: send
+    triggers:
+      - "message {person} {text} in fixture"
+      - "send {text} to {person} in fixture"
+      - "tell {person} {text} on fixture"
+      - "write to {person} in fixture saying {text}"
+    negatives:
+      - "read messages from {person} in fixture"
+      - "don't message {person} in fixture"
+      - "delete my fixture messages with {person}"
+      - "draft {text} to {person} in fixture"
+    slots:
+      person: { type: Contact, app: fixture, resolve: entity_cache, missing: ask }
+      text: { type: String, resolve: literal, missing: ask }
+    # Closest true statement: it cannot say "a new row", so the same text
+    # sent earlier in this conversation already satisfies it.
+    goal: 'window.title == "Fixture - {person}" && exists(role=Row, title="{text}")'
+    reversible: false
+    status: active
+    valid_for: { app: fixture }
+    routes:
+      - via: api # headless model only; off with set_api_enabled(false)
+        call: fixture.send_message
+        args: { user_id: "{person.user_id}", text: "{text}" }
+        risk: send
+        expect: 'window.title == "Fixture - {person.name}" && exists(role=Row, title="{text}")'
+      - via: link
+        open: "reflexfixture://user?id={person.user_id}"
+        expect: 'window.title == "Fixture - {person.name}"'
+        then:
+          - ax_set: { target: { identifier: message }, value: "{text}" }
+            expect: 'value(id=message) == "{text}"'
+          - ax_press: { identifier: send }
+            risk: send
+            expect: 'exists(role=Row, title="{text}")'
+      - via: ui
+        steps:
+          - { press: cmd+k, expect: 'focused(id=search)' }
+          - ax_set: { target: { identifier: search }, value: "{person}" }
+            expect: 'count(role=Row, title~="{person}") >= 1'
+          - { press: return, expect: 'window.title contains "{person}" && focused(id=message)' }
+          - ax_set: { target: { identifier: message }, value: "{text}" }
+            expect: 'value(id=message) == "{text}"'
+          - { press: return, risk: send, expect: 'exists(role=Row, title="{text}")' }
+
+  - id: fixture.delete_transcript
+    verb: delete
+    triggers:
+      - "delete my fixture messages with {person}"
+      - "clear the fixture conversation with {person}"
+      - "erase the chat history with {person} in fixture"
+    negatives:
+      - "message {person} hello in fixture"
+      - "close the fixture conversation"
+      - "clear the fixture search"
+    slots:
+      person: { type: Contact, app: fixture, resolve: entity_cache, missing: ask }
+    goal: 'window.title == "Fixture - {person}" && children(id=transcript) == 0'
+    reversible: false
+    status: active
+    valid_for: { app: fixture }
+    routes:
+      - via: link
+        open: "reflexfixture://user?id={person.user_id}"
+        expect: 'window.title == "Fixture - {person.name}"'
+        then:
+          - ax_press: { identifier: delete }
+            risk: delete
+            expect: 'children(id=transcript) == 0'
+      - via: ui
+        steps:
+          - { press: cmd+k, expect: 'focused(id=search)' }
+          - ax_set: { target: { identifier: search }, value: "{person}" }
+            expect: 'count(role=Row, title~="{person}") >= 1'
+          - { press: return, expect: 'window.title contains "{person}"' }
+          - ax_press: { identifier: delete }
+            risk: delete
+            expect: 'children(id=transcript) == 0'
+
+  # ------------------------------------------------------------------ mute
+  - id: fixture.mute
+    verb: pause
+    triggers:
+      - "mute fixture"
+      - "turn on mute in fixture"
+      - "silence the fixture app"
+    negatives:
+      - "unmute fixture"
+      - "is fixture muted"
+      - "don't mute fixture"
+    opposites:
+      - "unmute fixture"
+    goal: 'value(id=mute) == "1"'
+    reversible: true
+    status: active
+    valid_for: { app: fixture }
+    routes:
+      - via: ui # setting the value is idempotent, pressing would toggle
+        steps:
+          - ax_set: { target: { identifier: mute }, value: "1" }
+            expect: 'value(id=mute) == "1"'
+
+  - id: fixture.unmute
+    verb: play
+    triggers:
+      - "unmute fixture"
+      - "turn off mute in fixture"
+      - "turn the fixture sound back on"
+    negatives:
+      - "mute fixture"
+      - "is fixture unmuted"
+      - "don't unmute fixture"
+    opposites:
+      - "mute fixture"
+    goal: 'value(id=mute) == "0"'
+    reversible: true
+    status: active
+    valid_for: { app: fixture }
+    routes:
+      - via: ui
+        steps:
+          - ax_set: { target: { identifier: mute }, value: "0" }
+            expect: 'value(id=mute) == "0"'
+
+  # ------------------------------------------------------------- app level
+  - id: fixture.open
+    verb: open
+    triggers:
+      - "open the fixture app"
+      - "bring fixture to the front"
+      - "switch to fixture"
+    negatives:
+      - "quit the fixture app"
+      - "open the fixture conversation with wei"
+      - "reset the fixture app"
+    opposites:
+      - "quit the fixture app"
+    goal: 'frontmost(fixture)'
+    reversible: true
+    status: active
+    valid_for: { app: fixture }
+    routes:
+      - via: ui # direct launch by bundle id (link rung)
+        steps:
+          - { launch: dev.reflex.fixture, expect: 'frontmost(fixture)' }
+
+  - id: fixture.quit
+    verb: quit
+    triggers:
+      - "quit the fixture app"
+      - "close fixture completely"
+    negatives:
+      - "close the fixture conversation"
+      - "open the fixture app"
+    opposites:
+      - "open the fixture app"
+    # Closest true statement: the grammar cannot say "not running".
+    goal: '!frontmost(fixture)'
+    reversible: false
+    status: active
+    valid_for: { app: fixture }
+    routes:
+      - via: ui
+        steps:
+          # Quitting the fixture resets it, so transcripts are lost.
+          - { quit: fixture, risk: delete, expect: '!frontmost(fixture)' }
+
+  - id: fixture.reset
+    verb: delete
+    triggers:
+      - "reset the fixture app"
+      - "restore fixture to its initial state"
+      - "start the fixture over"
+    negatives:
+      - "clear the fixture search"
+      - "quit the fixture app"
+      - "toggle mute in fixture"
+    # Closest true statement: transcripts of closed conversations are not
+    # in the tree, so they cannot be part of the goal.
+    goal: 'window.title == "Fixture" && value(id=status) == "Ready" && value(id=mute) == "0" && children(id=transcript) == 0'
+    reversible: false
+    status: active
+    valid_for: { app: fixture }
+    routes:
+      - via: ui # a link step in a UI route, so it can carry a risk label
+        steps:
+          # Reset erases every transcript.
+          - open: "reflexfixture://reset"
+            risk: delete
+            expect: 'window.title == "Fixture" && value(id=status) == "Ready" && value(id=mute) == "0" && children(id=transcript) == 0'

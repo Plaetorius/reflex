@@ -39,17 +39,141 @@ read as `pay`). URLs have `%XX` escapes decoded first.
 | Rule | Reason in `GateDecision::reasons` | Effect |
 |---|---|---|
 | `target_secure == Some(true)` | `secure-field` | Confirm |
-| `target_secure == None` and the action writes text (`Type`, `AxSet`) | `secure-unknown` | Confirm |
 | `declared_risk` is a non-empty string, whatever it says | `declared:<label>` (or `declared` if it normalizes to nothing) | Confirm |
+| `Press` of a chord in the risky chord table | `chord:<chord>` | Confirm |
+| `Press` of a chord that does not parse | `chord:unparsed` | Confirm |
+| `Press` of `return`/`enter`, any modifiers, unless the role is `SearchField`, or a button-like role with a known `target_label` | `submit:unknown-effect` | Confirm |
+| `Press` of `space` outside a text input with no known `target_label`; `AxPress`, `Click` or `Choose` with no label, title or item text | `unknown-target` | Confirm |
+| A press of a known element whose every label is a neutral affirmative (`OK`, `Yes`, `Continue`, `Oui`, `Ja`, ...) and `context` is `None` | `context:unknown` | Confirm |
+| `target_secure == None` and the action writes text (`Type`, `AxSet`) | `secure-unknown` | Confirm |
 | `advisory_score` at or above the threshold (default 0.5), or NaN | `advisory:0.80`, `advisory:nan` | Confirm |
 | A built-in risk word or phrase appears in scanned text | `word:<word>` | Confirm |
-| A configured extra word appears in scanned text | `extra:<word>` | Confirm |
-| `AxPress`, `Click` or `Choose` whose every label is, as a whole, a back-out word | `back-out:<label>` | Allow, unless `secure-field`, `declared` or `extra` fired |
+| For an activating action, a risk word or a dialog-only word appears in `context` | `context:<word>` | Confirm |
+| A configured extra word appears in scanned text, or in `context` for an activating action | `extra:<word>` | Confirm |
+| Back-out (below) | `back-out:<label>` | Allow |
+| Role context (below) | `role-context:<word>` | Allow |
 | Nothing fired | none | Allow |
 
 `countdown_ms` is the configured countdown (default 3000) on Confirm and 0 on
-Allow. Reasons appear in the order secure-field, declared, secure-unknown,
-advisory, word, extra.
+Allow. Reasons appear in the order of the table.
+
+### The two exceptions that lower a verdict
+
+Every rule only adds confirmations, with exactly two exceptions, where extra
+deterministic context lowers a verdict that built-in words or the advisory
+score would otherwise raise. Neither exception ever sets aside `secure-field`
+(`Some(true)`), a declared risk, a configured extra word, `chord:`,
+`submit:unknown-effect`, `unknown-target` or `context:unknown`. So on-screen text alone (a label,
+a role, an item name) can never trigger either one once a risk is declared.
+
+**Back-out.** When the action is `AxPress`, `Click`, `Choose`, or `return` or
+`space` on a button-like role with a known `target_label`, and every label
+it carries (selector `title`, `title_contains`, the `Choose` item and
+`target_label`) is, as a whole, a back-out word (en `cancel`, `no`, `close`,
+`dismiss`, `back`, `go back`, `not now`, `never mind`; fr `annuler`, `non`,
+`fermer`, `retour`; es `cancelar`, `cerrar`, `atrás`, `volver`; de
+`abbrechen`, `nein`, `schließen`, `zurück`; pt `cancelar`, `não`, `fechar`,
+`voltar`; it `annulla`, `chiudi`, `indietro`, and a few more in
+`src/words.rs`), built-in word matches (from an identifier such as
+`delete-dialog-cancel`, say) and the advisory score are set aside. Identifiers
+do not count as labels, so a screen label "Cancel" on a button the routine
+addresses as "Delete" still confirms, and "Cancel subscription" is not a whole
+back-out word. Back-out also sets aside risk words in the dialog text, so
+"Cancel" in a "Delete permanently?" dialog is allowed.
+
+**Role context.** Typing into a field named "Reply to" is not a send. All of
+these must hold:
+
+- `target_role` is a text input: `TextField`, `TextArea`, `SearchField` or
+  `ComboBox` (ignoring case and a leading `AX`). An unknown role relaxes
+  nothing.
+- `target_secure` is `Some(false)`. Unknown relaxes nothing.
+- The action is `AxFocus`, `Type`, `AxSet`, or a `Press` of an editing key
+  (`tab`, `escape`, `delete`, `space`, arrows, `home`, `end`, page keys) or of
+  a single character, with no `cmd`, `ctrl` or `alt`. Never `return`.
+- Every built-in word was found in a label only (`target_label`, selector
+  `title` or `title_contains`), not in an identifier, URL, call name or call
+  argument.
+- No word is in the credential family (password, credentials, sign in): a
+  text field labeled "Password" that is not marked secure is suspicious, so it
+  still confirms.
+- Nothing else fired: no declared risk, no advisory score at or above the
+  threshold, no extra word, no structural reason.
+
+### Dialog text
+
+`GateInput::context` is the text (title and static texts) of the dialog,
+sheet or alert enclosing the target, filled by the executor. It can only raise
+risk. It is read for activating actions only: `AxPress`, `Click`, `Choose`,
+any `return`, and `space` outside a text input. Each risk word found there is
+reported as `context:<word>`. Typing, setting a value or focusing a field
+inside a dialog commits nothing, so the dialog text is not read for those, and
+role context is unaffected by it; the button that commits is read with the
+dialog text.
+
+Dialog prose states the consequence with forms the button list leaves out
+because, as labels, they name folders and states (`Sent`, `Deleted Items`):
+past participles, futures and fixed phrases ("will be permanently deleted",
+"sera envoyé", "kann nicht rückgängig gemacht werden"), and overwriting.
+`CONTEXT_WORDS` in `src/words.rs` lists them per language; they are matched in
+dialog text only.
+
+A neutral affirmative (`AFFIRMATIVE_WORDS`: en `ok`, `yes`, `confirm`,
+`continue`, `proceed`, `accept`, `agree`; fr `oui`, `confirmer`, `continuer`;
+es `sí`, `aceptar`, `confirmar`; de `ja`, `bestätigen`, `fortfahren`; pt `sim`,
+`confirmar`, `continuar`; it `sì`, `conferma`, `continua`, and a few more)
+commits whatever its dialog proposes. When every label of the pressed element
+is one, and `context` is `None`, the gate cannot tell "no dialog" from "dialog
+not read", so it confirms with `context:unknown`: a missed delete outranks a
+confirmation on a harmless OK. The executor passes `Some("")` when it read the
+window and found no enclosing dialog, and then a neutral affirmative is
+allowed. "Next"-like labels (`Next`, `Weiter`, `Avanti`) are not affirmatives.
+
+Still blind: a label that is neither risky nor a neutral affirmative (say
+"Apply") in a destructive dialog whose text could not be read.
+
+### Keys and unknown targets
+
+`return` submits whatever has focus, so a `Press` of `return` or `enter` (any
+modifiers) confirms with `submit:unknown-effect` unless one of two narrow
+cases holds. Neither misses an irreversible action: in a `SearchField`, return
+runs a search, which can be run again; on a button-like role (`Button`,
+`MenuItem`, `MenuButton`, `PopUpButton`, `CheckBox`, `RadioButton`, `Link`,
+`Tab`, `DisclosureTriangle`, `Row`, `Cell`) with a known `target_label`, return
+presses that element, and the word rules read its label exactly as for a
+click. A text input with a known label still confirms: in a message box,
+return sends whatever the default button says.
+
+`space` types in a text input (role context may relax it there) and presses
+anything else: then the word rules read `target_label`, and with no label it
+confirms with `unknown-target`.
+
+An `AxPress`, `Click` or `Choose` with nothing to read (no `target_label`, no
+selector title or `title_contains`, an empty item) confirms with
+`unknown-target`, whatever the role: an unlabeled toolbar icon can be a trash
+can.
+
+Risky chords, confirmed whatever the label and role (`src/words.rs`,
+`RISKY_CHORDS`; matched after parsing, so `cmd+backspace` is `cmd+delete`):
+
+| Chord | Why |
+|---|---|
+| `cmd+delete` | moves the selection to the Trash, or deletes a message |
+| `cmd+alt+delete` | deletes the selection immediately in Finder |
+| `cmd+shift+delete` | empties the Trash |
+| `cmd+alt+shift+delete` | empties the Trash without asking |
+| `cmd+shift+q` | logs out |
+| `cmd+alt+shift+q` | logs out without asking |
+| `ctrl+cmd+q` | locks the screen |
+| `cmd+alt+escape` | opens Force Quit |
+| `cmd+alt+shift+escape` | force quits the front app |
+| `cmd+return`, `cmd+shift+return`, `ctrl+return`, `ctrl+shift+return` | send or submit in many apps |
+
+`cmd+q` and `cmd+w` are not in the table. They do what `StepAction::Quit` and
+closing a window do, which the specification does not list as risky, and a
+document app asks before dropping unsaved work. The "Don't Save" / "Discard"
+button of that question is in the word list in all six languages, so the step
+that actually loses work is gated.
 
 ### What is scanned
 
@@ -63,29 +187,9 @@ advisory, word, extra.
 | `Call` argument values | yes, except under free-text keys (`text`, `body`, `message`, `msg`, `content`, `comment`, `caption`, `subject`, `title`, `note`, `notes`, `description`, `query`, `search`) |
 | `Choose` item | yes |
 | `Type` text, `AxSet` value | no: a message may say "send" freely |
-| `Press` chord | no: the `delete` key is not a delete action; the button `return` lands on arrives as `target_label` |
+| `Press` chord | not as text (the `delete` key is not a delete action); see the key rules above. The button `return` lands on arrives as `target_label` |
 | `Launch` / `Quit` app name | no: quitting is not on the specification's list, and macOS apps ask before dropping unsaved work |
 | `declared_risk` | not word-scanned: any non-empty value already confirms |
-
-### Back-out buttons
-
-Back-out labels (en `cancel`, `no`, `close`, `dismiss`, `back`, `go back`,
-`not now`, `never mind`; fr `annuler`, `non`, `fermer`, `retour`; es
-`cancelar`, `cerrar`, `atrás`, `volver`; de `abbrechen`, `nein`, `schließen`,
-`zurück`; pt `cancelar`, `não`, `fechar`, `voltar`; it `annulla`, `chiudi`,
-`indietro`, and a few more in `src/words.rs`) only count when the whole
-normalized label is one of them, so "Cancel subscription" still confirms.
-
-Every label the action carries (selector `title`, `title_contains`, the
-`Choose` item and `target_label`) must be a back-out word; identifiers do not
-count as labels. So a screen label "Cancel" on a button the routine addresses
-as "Delete" still confirms.
-
-When the back-out rule applies, built-in word matches (for example from an
-identifier such as `delete-dialog-cancel`) and the advisory score are set
-aside. A declared risk, `target_secure == Some(true)` and configured extra
-words are not: an untrusted on-screen label must not suppress a risk the
-routine or the user declared.
 
 ### Word list
 
@@ -95,7 +199,18 @@ credentials, sign in, unsubscribe, cancel subscription) and language (English,
 French, Spanish, German, Portuguese, Italian), with common inflections spelled
 out. Entries are normalized when the gate is built and matched as whole words
 or whole phrases: `post` does not match `postpone`, `password` does not match
-`Passwordless`, and `payment` and `repay` are listed explicitly.
+`Passwordless`, and `payment` and `repay` are listed explicitly. Beyond the
+specification's concepts, the list also gates emptying or moving to the
+trash, discarding unsaved work ("Don't Save", "Discard") and refunds. French
+singular `identifiant` (a username field) is left out; the plural
+`identifiants` (credentials) stays.
+
+### Verb frames (amendment 2)
+
+A verb frame's risk class never reaches the gate as trust. An irreversible
+frame (send, delete, pay, post) arrives, if at all, as `declared_risk`, which
+only raises: any non-empty value confirms, whatever the label, role or dialog
+says, and neither exception can set it aside.
 
 ### Configuration
 
@@ -109,6 +224,33 @@ let gate = WordGate::new()
 
 There is no allow list and no way to remove a built-in word.
 
+## Evaluation set (H11)
+
+`eval/cases.txt` holds hand-written gate inputs (action, target label, role,
+secure state, declared risk, dialog text) drawn from realistic UI in the six languages,
+each labeled irreversible or not by reading the UI it describes. It includes
+hard cases on purpose: text fields named after risky verbs, "Send feedback",
+"Delete" as a table header, "Post" as a noun, "Remove filter", "Pay" in a nav
+link, sign-in links, unlabeled icons, destructive chords. The format is
+described at the top of the file.
+
+Lines marked `blind` are irreversible actions whose only visible text says
+nothing about the risk: a button that is neither risky nor a neutral
+affirmative, in a destructive dialog whose text could not be read. They are
+counted apart, and each has an in-scope twin with the dialog text.
+
+```sh
+CARGO_TARGET_DIR=target/reflex-gate cargo run -p reflex-gate --example eval
+```
+
+prints the table: inputs, irreversible, reversible, confirmed, missed, false
+confirmations and the false-confirmation rate per language, in scope and
+blind, the share of false confirmations caused only by `context:unknown`,
+then every miss and every false confirmation. The rate is measured on
+this hand-written set, not on real use. The test
+`evaluation_set_has_no_missed_irreversible_input` fails on any missed in-scope
+irreversible input.
+
 ## Tests
 
 From the workspace root:
@@ -120,10 +262,21 @@ cargo fmt -p reflex-gate -- --check
 ```
 
 Unit tests for the normalization pipeline live in `src/normalize.rs`.
-Integration tests in `tests/gate.rs` and `tests/coverage.rs` cover each rule,
-evasions, all 14 concepts in all 6 languages, false positives, and a generated
-monotonicity property (extra words, a declared risk, a higher score or a less
-certain secure state never turn Confirm into Allow).
+Integration tests:
+
+- `tests/gate.rs`, `tests/coverage.rs`: each word rule, evasions, all 14
+  concepts in all 6 languages, false positives, back-out.
+- `tests/role_and_eval.rs`: role context and where it never applies, the two
+  exceptions against a declared risk, the evaluation set (zero missed
+  irreversible inputs), and a generated monotonicity property over roles and
+  dialog text: extra words, a declared risk, a higher advisory score, a more
+  secure state (`Some(false)`, then `None`, then `Some(true)`) or risky dialog
+  text never turn Confirm into Allow.
+- `tests/structural.rs`: `return` and `space`, the risky chord table, and
+  activations with an unknown target.
+- `tests/context.rs`: dialog text, back-out in a risky dialog, neutral
+  affirmatives with unknown dialog text, the "Save changes?" sheet, and verb
+  frame risk classes arriving as declared risks (amendment 2).
 
 ## Third-party code
 

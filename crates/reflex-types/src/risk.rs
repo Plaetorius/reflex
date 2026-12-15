@@ -27,6 +27,15 @@ pub struct GateInput {
     /// for example `Button` or `TextField`. Deterministic context: a text
     /// field named "Reply to" is not a send.
     pub target_role: Option<String>,
+    /// Text of the dialog, sheet or alert that encloses the target: its
+    /// title and static text. Deterministic context that can only raise
+    /// risk: "OK" in a dialog that says "Delete permanently?" is a delete.
+    ///
+    /// `None` means unknown: the window could not be read. `Some("")` means
+    /// the window was read and the target sits in no dialog. The gate
+    /// treats unknown as risky for a bare "OK", so the two must not be
+    /// mixed up.
+    pub context: Option<String>,
     /// Whether the element that receives the input is a secure field.
     /// `None` means it is not known, for example because the tree could not
     /// be read. The gate treats unknown as secure for actions that write
@@ -47,6 +56,7 @@ impl GateInput {
             action,
             target_label: None,
             target_role: None,
+            context: None,
             target_secure: None,
             declared_risk: None,
             advisory_score: None,

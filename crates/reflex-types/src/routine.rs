@@ -375,6 +375,38 @@ pub struct Stats {
     /// Median time from request to last check, measured, in milliseconds.
     #[serde(default)]
     pub p50_ms: Option<u64>,
+    /// Results per route, keyed by [`Routine::route_key`]. Amendment 2: the
+    /// fastest route that has passed its checks is tried first.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub routes: BTreeMap<String, RouteStats>,
+}
+
+/// How one route of a routine has done.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteStats {
+    /// Times the route was run.
+    #[serde(default)]
+    pub runs: u64,
+    /// Runs where every check passed and the goal held.
+    #[serde(default)]
+    pub ok: u64,
+    /// Median time-to-done of the successful runs, in milliseconds: from
+    /// the end of the request to the goal being true.
+    #[serde(default)]
+    pub done_p50_ms: Option<u64>,
+}
+
+impl RouteStats {
+    /// Successful runs a route needs before its measured time may put it
+    /// ahead of the default ladder order.
+    pub const PROVEN_AFTER: u64 = 3;
+
+    /// The measured time-to-done, when the route has proven itself.
+    pub fn proven_ms(&self) -> Option<u64> {
+        (self.ok >= Self::PROVEN_AFTER)
+            .then_some(self.done_p50_ms)
+            .flatten()
+    }
 }
 
 /// The apps and versions a routine was written or learned for.
@@ -501,6 +533,15 @@ pub struct Routine {
     /// Slot declarations by name.
     #[serde(default)]
     pub slots: BTreeMap<String, SlotSpec>,
+    /// The goal state as predicate text: what is true when the routine is
+    /// done. Amendment 2: it is evaluated before acting (a routine whose
+    /// goal already holds does nothing) and it ends the time-to-done clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    /// The verb frame the routine belongs to, by the frame's verb, for
+    /// example `open` or `send`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verb: Option<String>,
     /// True when running it can be undone at no cost, so it may fire
     /// mid-sentence.
     pub reversible: bool,
@@ -532,6 +573,45 @@ impl Routine {
         let mut routes: Vec<&Route> = self.routes.iter().collect();
         routes.sort_by_key(|r| r.rung());
         routes
+    }
+
+    /// The key of route `index` in [`Stats::routes`]: its kind and its
+    /// position among the routes of that kind, for example `ui#1`. It stays
+    /// the same when a route of another kind is added.
+    pub fn route_key(&self, index: usize) -> Option<String> {
+        let kind = |r: &Route| match r {
+            Route::Api { .. } => "api",
+            Route::Link { .. } => "link",
+            Route::Ui { .. } => "ui",
+        };
+        let route = self.routes.get(index)?;
+        let nth = self.routes[..index]
+            .iter()
+            .filter(|r| kind(r) == kind(route))
+            .count();
+        Some(format!("{}#{nth}", kind(route)))
+    }
+
+    /// Route indexes in the order to try them: routes with a proven
+    /// time-to-done first, fastest first, then the rest in ladder order.
+    /// The ladder is the default order only (amendment 2).
+    pub fn routes_by_time_to_done(&self) -> Vec<usize> {
+        let proven = |i: usize| {
+            self.route_key(i)
+                .and_then(|k| self.stats.routes.get(&k))
+                .and_then(RouteStats::proven_ms)
+        };
+        let mut order: Vec<usize> = (0..self.routes.len()).collect();
+        order.sort_by_key(|&i| match proven(i) {
+            Some(ms) => (0, ms, self.routes[i].rung()),
+            None => (1, 0, self.routes[i].rung()),
+        });
+        order
+    }
+
+    /// The goal as a predicate, when the routine declares one.
+    pub fn goal_predicate(&self) -> Option<Result<Predicate, ParseError>> {
+        self.goal.as_deref().map(str::parse)
     }
 
     /// Counts the steps that are not checked by a deterministic predicate.
@@ -605,6 +685,9 @@ impl Routine {
         {
             check_template("trigger", text);
         }
+        if let Some(goal) = &self.goal {
+            check_template("goal", goal);
+        }
         let steps: Vec<Step> = self.routes.iter().flat_map(Route::steps).collect();
         for step in &steps {
             for text in step.action.templates() {
@@ -625,6 +708,10 @@ impl Routine {
             }
         }
 
+        if let Some(Err(e)) = self.goal_predicate() {
+            fatal(format!("goal: {e}"));
+        }
+
         if self.reversible {
             if let Some(step) = steps.iter().find(|s| s.risk.is_some()) {
                 fatal(format!(
@@ -643,6 +730,12 @@ impl Routine {
             fatal("routine is active without having earned promotion".into());
         }
 
+        if self.goal.is_none() {
+            issues.push(ValidationIssue {
+                fatal: false,
+                message: "no goal".into(),
+            });
+        }
         for (list, name) in [
             (&self.negatives, "negative example"),
             (&self.opposites, "opposite"),
@@ -661,6 +754,47 @@ impl Routine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_proven_faster_route_goes_first_and_the_ladder_is_the_default() {
+        let mut r: Routine = serde_json::from_str(
+            r#"{"id":"open-dm","triggers":["open dm"],"reversible":true,
+                "goal":"exists(role=Window)",
+                "routes":[{"via":"link","open":"slack://x"},
+                          {"via":"ui","steps":[{"press":"cmd+k"}]},
+                          {"via":"ui","steps":[{"press":"cmd+t"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(r.route_key(0).as_deref(), Some("link#0"));
+        assert_eq!(r.route_key(2).as_deref(), Some("ui#1"));
+        assert_eq!(r.route_key(3), None);
+        assert_eq!(r.routes_by_time_to_done(), vec![0, 1, 2]);
+        assert!(r.validate().iter().all(|i| !i.fatal));
+
+        let fast = RouteStats {
+            runs: 3,
+            ok: 3,
+            done_p50_ms: Some(120),
+        };
+        r.stats.routes.insert("ui#1".into(), fast);
+        assert_eq!(r.routes_by_time_to_done(), vec![2, 0, 1]);
+        // Not proven yet: two successes do not reorder.
+        r.stats
+            .routes
+            .insert("ui#1".into(), RouteStats { ok: 2, ..fast });
+        assert_eq!(r.routes_by_time_to_done(), vec![0, 1, 2]);
+
+        r.goal = Some("nonsense(".into());
+        assert!(r
+            .validate()
+            .iter()
+            .any(|i| i.fatal && i.message.starts_with("goal")));
+        r.goal = None;
+        assert!(r
+            .validate()
+            .iter()
+            .any(|i| !i.fatal && i.message == "no goal"));
+    }
 
     #[test]
     fn key_presses_that_type_a_character_are_redacted() {
@@ -784,8 +918,9 @@ status: shadow    # shadow | active | demoted
     fn the_spec_routine_is_valid_but_lacks_an_opposite() {
         let issues = spec_routine().validate();
         assert!(issues.iter().all(|i| !i.fatal), "{issues:?}");
-        assert_eq!(issues.len(), 1);
-        assert!(issues[0].message.contains("opposite"));
+        // The routine in the specification predates goals (amendment 2).
+        let messages: Vec<&str> = issues.iter().map(|i| i.message.as_str()).collect();
+        assert_eq!(messages, ["no goal", "no opposite"]);
     }
 
     #[test]

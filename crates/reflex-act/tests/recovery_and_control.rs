@@ -215,6 +215,8 @@ fn link_routine() -> Routine {
             ),
         ]),
         reversible: false,
+        goal: None,
+        verb: None,
         routes: vec![
             Route::Api {
                 call: "fixture.send_message".into(),
@@ -513,7 +515,8 @@ fn pause_clocks_dry_run_pace_and_run_step_records_are_preserved() {
     assert_eq!(result.status, StepStatus::Done);
     assert!(result.user_pause >= Duration::from_millis(250));
     assert!(result.record.clocks.dispatch_us.unwrap() < 250_000);
-    assert_eq!(result.record.clocks.observation_us, Some(111));
+    // Upstream observation plus the engine's re-observation before delivery.
+    assert!(result.record.clocks.observation_us.unwrap() >= 111);
     assert_eq!(result.record.clocks.connection_us, Some(444));
 
     let world = Arc::new(FixtureWorld::new());
@@ -569,9 +572,12 @@ fn routine_records_keep_order_upstream_clocks_and_rung() {
     );
     let mut routine = link_routine();
     routine.routes = vec![Route::Ui {
+        // Neither postcondition holds up front, so neither step is skipped
+        // (amendment 2): `tab` moves focus off the search field, `cmd+k`
+        // brings it back.
         steps: vec![
+            step(StepAction::Press("tab".into()), "!(focused(id=search))"),
             step(StepAction::Press("cmd+k".into()), "focused(id=search)"),
-            step(StepAction::Press("return".into()), "focused(id=search)"),
         ],
     }];
     let upstream = Clocks {
@@ -596,7 +602,8 @@ fn routine_records_keep_order_upstream_clocks_and_rung() {
         assert_eq!(record.tier, Tier::Reflex);
         assert_eq!(record.rung, Rung::Keyboard);
     }
-    assert_eq!(records[0].clocks.observation_us, Some(111));
+    // Upstream observation plus the engine's re-observation before delivery.
+    assert!(records[0].clocks.observation_us.unwrap() >= 111);
     assert!(records
         .iter()
         .all(|record| record.clocks.dispatch_us.is_some()));

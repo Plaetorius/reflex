@@ -85,6 +85,8 @@ fn routine() -> Routine {
             ),
         ]),
         reversible: false,
+        goal: None,
+        verb: None,
         routes: vec![
             Route::Api {
                 call: SEND_MESSAGE_CALL.into(),
@@ -171,10 +173,14 @@ fn maria_routine_validates_and_dry_run_is_recorded_without_delivery() {
         .skipped
         .iter()
         .all(|s| matches!(s.reason, SkipReason::MissingSlot(_))));
-    assert!(out
-        .steps
+    // Amendment 2: the search field starts focused, so `cmd+k` (expecting
+    // `focused(id=search)`) is already satisfied and skipped, ungated.
+    assert_eq!(out.steps[0].status, StepStatus::Skipped);
+    assert!(out.steps[0].record.skipped && out.steps[0].record.gate.is_none());
+    assert!(out.steps[1..]
         .iter()
         .all(|s| s.status == StepStatus::DryRun && s.deliveries == 0 && s.record.gate.is_some()));
+    assert!(out.steps.iter().all(|s| s.deliveries == 0));
     assert_eq!(rec.len(), 5);
     assert!(rec
         .records()

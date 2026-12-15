@@ -4,64 +4,102 @@
 //! with its timing. The executor side fills each step's state before and
 //! after, its check record, retry flag and clocks. No I/O.
 
+use crate::validate::slot_values;
 use reflex_types::{
-    tokens, AppId, AxTree, CheckRecord, Clocks, Entity, LlmUsage, PlanBackend, PlanStep,
-    PlanTiming, StepAction, Token, Trace, TraceStep,
+    render, tokens, AppId, AxTree, CheckRecord, Clocks, Entity, LlmUsage, PlanBackend, PlanStep,
+    PlanTiming, Predicate, StepAction, Token, Trace, TraceStep,
 };
 use thiserror::Error;
 
 /// Marker that replaces typed text and slot values in a trace.
 pub const REDACTED: &str = "<redacted>";
 
-/// The text a step writes, as written by the model (with placeholders).
-fn written_text(action: &StepAction) -> Option<&str> {
-    match action {
-        StepAction::Type(t) => Some(t),
-        StepAction::AxSet { value, .. } => Some(value),
-        _ => None,
-    }
-}
-
 /// Removes text that may have gone into a secure field, keeping what the
-/// learner needs to compile a routine.
+/// learner needs to compile a routine. Called unless the executor reported
+/// the target as not secure.
 ///
-/// - When the written text is placeholders only (`type: "{password}"`), the
-///   template is kept, so the learner still sees which slot fills the
-///   field, and the values of those slots are replaced by [`REDACTED`].
-/// - Otherwise the action is replaced by [`StepAction::redacted`] and the
-///   slots it used are redacted too. A key press that types one character
-///   is redacted the same way.
-/// - Any redacted value is also removed from the rendered predicate text of
-///   the check record.
+/// The secrets of a step are its written text as the model wrote it, that
+/// text rendered with the slots, and the value of every slot it uses (for a
+/// key press that types a character, the chord). Then:
+///
+/// - Placeholder-only text (`type: "{password}"`) keeps its template, so the
+///   learner still sees which slot fills the field; the slots it uses, and
+///   any other slot whose value holds a secret, become [`REDACTED`]. The
+///   step's `expect` stays the unrendered template, and the check record
+///   holds that template instead of the rendered predicate.
+/// - Any other text: the action becomes [`StepAction::redacted`], every slot
+///   value becomes [`REDACTED`], and `expect` and the check record hold the
+///   predicate with [`Predicate::redacted`] applied.
+/// - In every predicate kept, any text leaf (operand, selector field, app)
+///   that contains a secret is replaced by the marker. This works on the
+///   parsed predicate, so quoting and escaping cannot hide a secret. A
+///   predicate that does not parse is replaced by the marker whole.
 fn redact_secret_text(mut step: PlanStep, check: &mut Option<CheckRecord>) -> PlanStep {
     if !step.action.reveals_text() {
         return step;
     }
-    let parts = written_text(&step.action).map(tokens);
-    let (keep_template, used): (bool, Vec<String>) = match parts {
-        Some(Ok(toks)) => (
-            !toks.is_empty() && toks.iter().all(|t| matches!(t, Token::Slot { .. })),
-            toks.into_iter()
-                .filter_map(|t| match t {
-                    Token::Slot { name, .. } => Some(name),
-                    Token::Lit(_) => None,
-                })
-                .collect(),
-        ),
-        // A press, or text that does not parse as a template.
-        _ => (false, Vec::new()),
+    let written = match &step.action {
+        StepAction::Type(t) => Some(t.clone()),
+        StepAction::AxSet { value, .. } => Some(value.clone()),
+        StepAction::Press(chord) => Some(chord.clone()),
+        _ => None,
     };
-    if !keep_template {
-        step.action = step.action.redacted();
+    let toks = match &step.action {
+        StepAction::Type(_) | StepAction::AxSet { .. } => {
+            written.as_deref().map(tokens).and_then(Result::ok)
+        }
+        _ => None,
+    };
+    let keep_template = toks
+        .as_ref()
+        .is_some_and(|t| !t.is_empty() && t.iter().all(|t| matches!(t, Token::Slot { .. })));
+    let used: Vec<String> = toks
+        .iter()
+        .flatten()
+        .filter_map(|t| match t {
+            Token::Slot { name, .. } => Some(name.clone()),
+            Token::Lit(_) => None,
+        })
+        .collect();
+
+    let mut secrets: Vec<String> = Vec::new();
+    if let Some(w) = &written {
+        // A placeholder-only template holds no secret itself, and it must
+        // survive in `expect`, where it names the same slots.
+        if !keep_template {
+            secrets.push(w.clone());
+        }
+        if let Ok(rendered) = render(w, &slot_values(&step)) {
+            secrets.push(rendered);
+        }
     }
-    for name in &used {
-        if let Some(value) = step.slots.get_mut(name) {
-            let secret = std::mem::replace(value, REDACTED.to_owned());
-            if let Some(c) = check.as_mut() {
-                if !secret.is_empty() {
-                    c.predicate = c.predicate.replace(&secret, REDACTED);
-                }
+    secrets.extend(used.iter().filter_map(|n| step.slots.get(n).cloned()));
+    secrets.retain(|s| !s.is_empty() && s != REDACTED);
+
+    if keep_template {
+        for (name, value) in step.slots.iter_mut() {
+            if used.contains(name) || secrets.iter().any(|s| value.contains(s.as_str())) {
+                *value = REDACTED.to_owned();
             }
+        }
+    } else {
+        step.action = step.action.redacted();
+        for value in step.slots.values_mut() {
+            *value = REDACTED.to_owned();
+        }
+    }
+
+    // Parsed and masked on the typed texts, never edited as printed text.
+    let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let clean = |text: &str| -> String {
+        text.parse::<Predicate>()
+            .map(|p| p.redacted_of(&secrets).to_string())
+            .unwrap_or_else(|_| REDACTED.to_owned())
+    };
+    step.expect = step.expect.as_deref().map(clean);
+    if let Some(c) = check.as_mut() {
+        if !c.predicate.is_empty() {
+            c.predicate = clean(&c.predicate);
         }
     }
     step

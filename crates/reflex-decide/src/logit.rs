@@ -1,6 +1,6 @@
 //! The "read option logits" decision model.
 
-use crate::question::render_prompt;
+use crate::question::{build_prompt, Prompt, PromptStyle};
 use reflex_types::{CancelToken, DecideAnswer, DecideError, DecideQuestion, DecisionModel};
 use std::sync::Mutex;
 
@@ -14,6 +14,31 @@ pub const LABELS: [&str; 26] = [
 pub const MIN_OPTIONS: usize = 2;
 /// Most options a question may have: one per label.
 pub const MAX_OPTIONS: usize = LABELS.len();
+
+/// How a backend wraps a [`Prompt`] into the text it tokenizes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PromptTemplate {
+    /// The user turn and the assistant prefix as is, for base models.
+    Raw,
+    /// A ChatML user turn, then an assistant turn opened with an empty think
+    /// block and the prompt's assistant prefix. This is the generation prompt
+    /// of the Qwen3 and Qwen3.5 chat templates with thinking disabled.
+    #[default]
+    ChatMl,
+}
+
+impl PromptTemplate {
+    /// The text to tokenize.
+    pub fn apply(&self, prompt: &Prompt) -> String {
+        match self {
+            PromptTemplate::Raw => prompt.text(),
+            PromptTemplate::ChatMl => format!(
+                "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n{}",
+                prompt.user, prompt.assistant_prefix
+            ),
+        }
+    }
+}
 
 /// A local model that can score candidate next tokens.
 ///
@@ -29,7 +54,7 @@ pub trait LogitBackend: Send + Sync {
     /// One next-token logit per label, in label order.
     fn option_logits(
         &self,
-        prompt: &str,
+        prompt: &Prompt,
         labels: &[&str],
         cancel: &CancelToken,
     ) -> Result<Vec<f32>, DecideError>;
@@ -51,7 +76,7 @@ pub fn softmax(logits: &[f32], temperature: f32) -> Vec<f32> {
 /// A [`DecisionModel`] that reads option probabilities from a local model's
 /// next-token logits, with no decoding and no prose.
 ///
-/// The prompt (built by [`render_prompt`]) lists the options as `A.`, `B.`,
+/// The prompt (built by [`build_prompt`]) lists the options as `A.`, `B.`,
 /// ... and ends at `Answer:`. The backend returns the logit of each label as
 /// the next token; a softmax over those labels only gives the answer. This
 /// is the no-training approach of SemIf, and also fits decision models that
@@ -60,6 +85,7 @@ pub struct LogitDecider<B: LogitBackend> {
     backend: B,
     name: String,
     temperature: f32,
+    style: PromptStyle,
 }
 
 impl<B: LogitBackend> LogitDecider<B> {
@@ -70,7 +96,15 @@ impl<B: LogitBackend> LogitDecider<B> {
             backend,
             name,
             temperature: 1.0,
+            style: PromptStyle::Letter,
         }
+    }
+
+    /// Sets how the prompt asks for the label. [`PromptStyle::AnswerSlot`]
+    /// suits models trained on that format, such as SII-Decision.
+    pub fn with_style(mut self, style: PromptStyle) -> Self {
+        self.style = style;
+        self
     }
 
     /// Sets the softmax temperature, for calibration fitted on labeled
@@ -109,7 +143,7 @@ impl<B: LogitBackend> DecisionModel for LogitDecider<B> {
             return Err(DecideError::Cancelled);
         }
         let labels = &LABELS[..n];
-        let prompt = render_prompt(question, labels);
+        let prompt = build_prompt(question, labels, self.style);
         let logits = self.backend.option_logits(&prompt, labels, cancel)?;
         if cancel.is_cancelled() {
             return Err(DecideError::Cancelled);
@@ -138,7 +172,8 @@ impl<B: LogitBackend> DecisionModel for LogitDecider<B> {
 
 type LogitFn = dyn Fn(&str, &[&str]) -> Result<Vec<f32>, DecideError> + Send + Sync;
 
-/// A scripted [`LogitBackend`] for tests. It records every prompt it sees.
+/// A scripted [`LogitBackend`] for tests. It records every prompt it sees, as
+/// [`Prompt::text`].
 pub struct FakeLogitBackend {
     script: Box<LogitFn>,
     prompts: Mutex<Vec<String>>,
@@ -178,17 +213,18 @@ impl LogitBackend for FakeLogitBackend {
 
     fn option_logits(
         &self,
-        prompt: &str,
+        prompt: &Prompt,
         labels: &[&str],
         cancel: &CancelToken,
     ) -> Result<Vec<f32>, DecideError> {
         if cancel.is_cancelled() {
             return Err(DecideError::Cancelled);
         }
+        let text = prompt.text();
         if let Ok(mut p) = self.prompts.lock() {
-            p.push(prompt.to_owned());
+            p.push(text.clone());
         }
-        (self.script)(prompt, labels)
+        (self.script)(&text, labels)
     }
 }
 
@@ -275,6 +311,37 @@ mod tests {
         let d = LogitDecider::new(backend);
         d.decide(&question(3), &CancelToken::new()).unwrap();
         assert_eq!(d.backend().prompts().len(), 1);
+    }
+
+    #[test]
+    fn templates_wrap_the_prompt() {
+        let p = Prompt {
+            user: "Q".into(),
+            assistant_prefix: "The correct answer is (".into(),
+        };
+        assert_eq!(PromptTemplate::Raw.apply(&p), "QThe correct answer is (");
+        assert_eq!(
+            PromptTemplate::ChatMl.apply(&p),
+            "<|im_start|>user\nQ<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nThe correct answer is ("
+        );
+    }
+
+    #[test]
+    fn the_style_reaches_the_backend() {
+        let d = LogitDecider::new(FakeLogitBackend::from_fn(|prompt, _| {
+            assert!(prompt.ends_with(crate::question::ANSWER_CUE));
+            assert!(prompt.contains("(B) option 1"));
+            Ok(vec![0.0, 1.0])
+        }))
+        .with_style(PromptStyle::AnswerSlot);
+        assert_eq!(
+            d.decide(&question(2), &CancelToken::new())
+                .unwrap()
+                .best()
+                .unwrap()
+                .0,
+            1
+        );
     }
 
     #[test]

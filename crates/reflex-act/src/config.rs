@@ -14,6 +14,10 @@ pub const DEFAULT_USER_IDLE_WINDOW: Duration = Duration::from_millis(500);
 /// activity: 20 ms.
 pub const DEFAULT_POLL: Duration = Duration::from_millis(20);
 
+/// Most times the gate runs again when the state keeps changing between the
+/// gate and delivery, before the step gives up as stopped: 3.
+pub const DEFAULT_MAX_REGATES: u32 = 3;
+
 /// Pause after a step in [`SpeedMode::Balanced`]: 150 ms.
 pub const DEFAULT_BALANCED_PAUSE: Duration = Duration::from_millis(150);
 
@@ -68,6 +72,9 @@ pub struct ExecConfig {
     pub poll: Duration,
     /// Pause between steps per speed mode.
     pub pauses: Pauses,
+    /// Most re-gates per step when the state changes between the gate and
+    /// delivery. One more change and the step is stopped.
+    pub max_regates: u32,
 }
 
 impl Default for ExecConfig {
@@ -77,6 +84,7 @@ impl Default for ExecConfig {
             user_idle_window: DEFAULT_USER_IDLE_WINDOW,
             poll: DEFAULT_POLL,
             pauses: Pauses::default(),
+            max_regates: DEFAULT_MAX_REGATES,
         }
     }
 }
