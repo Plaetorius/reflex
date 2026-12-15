@@ -1,0 +1,207 @@
+//! Edit distance and a phonetic key, for names only.
+//!
+//! The key is American Soundex (a letter, then digit codes for consonant
+//! classes, vowels dropped, repeats collapsed) with two changes that matter
+//! for spoken names:
+//!
+//! - The whole word is coded, not cut to four characters, so `slack` and
+//!   `slackbot` differ.
+//! - A few spellings are folded before coding so that the first letter
+//!   follows the sound: `ph` is `f`, `kn` and `gn` at the start are `n`,
+//!   `wr` is `r`, and `c` before `a`, `o`, `u` or a consonant is `k`
+//!   (`Cate`/`Kate`, `Chris`/`Kris`).
+//!
+//! Written here instead of pulled from a crate: it is forty lines, and the
+//! two changes above are the part that matters for this use.
+//!
+//! [`similarity`] combines the two. Two words are similar when the edit
+//! distance is small for their length and either the first letter or the
+//! phonetic key agrees. The score is below 1 for anything but an exact
+//! match, so a fuzzy hit always ranks under an exact one.
+
+/// Optimal string alignment distance (Levenshtein with adjacent
+/// transpositions), on characters.
+pub fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let (n, m) = (a.len(), b.len());
+    let mut d = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut v = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                v = v.min(d[i - 2][j - 2] + 1);
+            }
+            d[i][j] = v;
+        }
+    }
+    d[n][m]
+}
+
+fn fold_spelling(word: &str) -> Vec<char> {
+    let mut s: Vec<char> = word
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if s.len() >= 2 {
+        match (s[0], s[1]) {
+            ('k', 'n') | ('g', 'n') | ('w', 'r') => {
+                s.remove(0);
+            }
+            ('p', 'h') => {
+                s.splice(0..2, ['f']);
+            }
+            ('c', next) if !matches!(next, 'e' | 'i' | 'y') => s[0] = 'k',
+            _ => {}
+        }
+    }
+    s
+}
+
+fn code(c: char) -> Option<char> {
+    Some(match c {
+        'b' | 'f' | 'p' | 'v' => '1',
+        'c' | 'g' | 'j' | 'k' | 'q' | 's' | 'x' | 'z' => '2',
+        'd' | 't' => '3',
+        'l' => '4',
+        'm' | 'n' => '5',
+        'r' => '6',
+        _ => return None,
+    })
+}
+
+/// The phonetic key of a word. Empty for a word with no ASCII letter.
+pub fn phonetic_key(word: &str) -> String {
+    let s = fold_spelling(word);
+    let Some(&first) = s.first() else {
+        return String::new();
+    };
+    let mut key = String::new();
+    key.push(first.to_ascii_uppercase());
+    let mut last = code(first);
+    for &c in &s[1..] {
+        match c {
+            // `h` and `w` do not separate two equal codes.
+            'h' | 'w' => {}
+            _ => {
+                let cur = code(c);
+                if let Some(d) = cur {
+                    if cur != last {
+                        key.push(d);
+                    }
+                }
+                last = cur;
+            }
+        }
+    }
+    key
+}
+
+/// Largest edit distance accepted on spelling alone, by the length of the
+/// longer word.
+fn max_edits(len: usize) -> usize {
+    match len {
+        0..=2 => 0,
+        3..=5 => 1,
+        _ => 2,
+    }
+}
+
+/// How alike a heard word is to a known name, in `(0, 1]`, or `None` when
+/// they are not alike.
+///
+/// - Exact: 1.0.
+/// - Otherwise, with `d` the edit distance and `bound` 0, 1 or 2 by length:
+///   accepted when `d <= bound` and the first letters agree, or when
+///   `d <= bound + 1` and the phonetic keys agree. The score is
+///   `1 - 0.06 d`, minus 0.04 more when the keys differ.
+///
+/// So `slag` for `slack` is 0.88 (two edits, same key), `jon` for `john` is
+/// 0.94 (one edit, same key), `black` for `slack` is rejected (first letter
+/// and key differ).
+pub fn similarity(heard: &str, name: &str) -> Option<f32> {
+    if heard == name {
+        return Some(1.0);
+    }
+    if heard.is_empty() || name.is_empty() {
+        return None;
+    }
+    let d = edit_distance(heard, name);
+    let bound = max_edits(heard.chars().count().max(name.chars().count()));
+    let same_key = phonetic_key(heard) == phonetic_key(name);
+    let same_first = heard.chars().next() == name.chars().next();
+    let ok = (d <= bound && same_first) || (same_key && d <= bound + 1);
+    if !ok || d == 0 {
+        return None;
+    }
+    let mut score = 1.0 - 0.06 * d as f32;
+    if !same_key {
+        score -= 0.04;
+    }
+    Some(score)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distance() {
+        assert_eq!(edit_distance("", ""), 0);
+        assert_eq!(edit_distance("abc", ""), 3);
+        assert_eq!(edit_distance("slag", "slack"), 2);
+        assert_eq!(edit_distance("jon", "john"), 1);
+        assert_eq!(edit_distance("teh", "the"), 1);
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
+    }
+
+    #[test]
+    fn keys() {
+        assert_eq!(phonetic_key("slack"), phonetic_key("slag"));
+        assert_eq!(phonetic_key("john"), phonetic_key("jon"));
+        assert_eq!(phonetic_key("sean"), phonetic_key("shawn"));
+        assert_eq!(phonetic_key("kate"), phonetic_key("cate"));
+        assert_eq!(phonetic_key("phil"), phonetic_key("fill"));
+        assert_eq!(phonetic_key("knight"), phonetic_key("night"));
+        assert_eq!(phonetic_key("robert"), "R163");
+        assert_eq!(phonetic_key("tymczak"), "T522");
+        assert_ne!(phonetic_key("slack"), phonetic_key("black"));
+        assert_ne!(phonetic_key("slack"), phonetic_key("slackbot"));
+        assert_eq!(phonetic_key("123"), "");
+    }
+
+    #[test]
+    fn similar_names() {
+        assert_eq!(similarity("slack", "slack"), Some(1.0));
+        let slag = similarity("slag", "slack").unwrap();
+        assert!((slag - 0.88).abs() < 1e-6);
+        let jon = similarity("jon", "john").unwrap();
+        assert!((jon - 0.94).abs() < 1e-6);
+        assert!(similarity("shawn", "sean").is_some());
+        assert!(similarity("marya", "maria").is_some());
+        assert!(similarity("saffari", "safari").is_some());
+        // A fuzzy hit is always below an exact one.
+        assert!(slag < 1.0 && jon < 1.0);
+    }
+
+    #[test]
+    fn dissimilar_names() {
+        assert_eq!(similarity("black", "slack"), None);
+        assert_eq!(similarity("mail", "slack"), None);
+        assert_eq!(similarity("jack", "john"), None);
+        assert_eq!(similarity("wei", "maria"), None);
+        // Two-letter words only match exactly.
+        assert_eq!(similarity("on", "of"), None);
+        assert_eq!(similarity("", "slack"), None);
+    }
+}

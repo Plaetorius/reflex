@@ -1,0 +1,274 @@
+// Hand-written labeled utterances for the reflex-match H2 harness. Not a real user's requests.
+// expected: the routine that should act, or null. slots: expected slot values when it fires.
+{"id": "u001", "text": "open slack", "expected": "slack.open", "slots": {}, "tags": ["exact"]}
+{"id": "u002", "text": "launch slack", "expected": "slack.open", "slots": {}, "tags": ["exact"]}
+{"id": "u003", "text": "bring up slack", "expected": "slack.open", "slots": {}, "tags": ["exact"]}
+{"id": "u004", "text": "close slack", "expected": "slack.close", "slots": {}, "tags": ["exact"]}
+{"id": "u005", "text": "quit slack", "expected": "slack.close", "slots": {}, "tags": ["exact"]}
+{"id": "u006", "text": "message jack smith on slack", "expected": "slack.dm", "slots": {"person": "Jack Smith"}, "tags": ["exact"]}
+{"id": "u007", "text": "dm wei chen", "expected": "slack.dm", "slots": {"person": "Wei Chen"}, "tags": ["exact"]}
+{"id": "u008", "text": "send a message to maria", "expected": "slack.dm", "slots": {"person": "Maria"}, "tags": ["exact"]}
+{"id": "u009", "text": "dm priya", "expected": "slack.dm", "slots": {"person": "Priya"}, "tags": ["exact"]}
+{"id": "u010", "text": "message john on slack", "expected": "slack.dm", "slots": {"person": "John"}, "tags": ["exact"]}
+{"id": "u011", "text": "read messages from wei", "expected": "slack.read", "slots": {"person": "Wei"}, "tags": ["exact"]}
+{"id": "u012", "text": "show my messages from jack jones", "expected": "slack.read", "slots": {"person": "Jack Jones"}, "tags": ["exact"]}
+{"id": "u013", "text": "mute the sound", "expected": "system.mute", "slots": {}, "tags": ["exact"]}
+{"id": "u014", "text": "mute audio", "expected": "system.mute", "slots": {}, "tags": ["exact"]}
+{"id": "u015", "text": "mute", "expected": "system.mute", "slots": {}, "tags": ["exact"]}
+{"id": "u016", "text": "unmute the sound", "expected": "system.unmute", "slots": {}, "tags": ["exact"]}
+{"id": "u017", "text": "unmute audio", "expected": "system.unmute", "slots": {}, "tags": ["exact"]}
+{"id": "u018", "text": "unmute", "expected": "system.unmute", "slots": {}, "tags": ["exact"]}
+{"id": "u019", "text": "scroll down", "expected": "page.scroll_down", "slots": {}, "tags": ["exact"]}
+{"id": "u020", "text": "page down", "expected": "page.scroll_down", "slots": {}, "tags": ["exact"]}
+{"id": "u021", "text": "scroll up", "expected": "page.scroll_up", "slots": {}, "tags": ["exact"]}
+{"id": "u022", "text": "page up", "expected": "page.scroll_up", "slots": {}, "tags": ["exact"]}
+{"id": "u023", "text": "go back to the top", "expected": "page.scroll_up", "slots": {}, "tags": ["exact"]}
+{"id": "u024", "text": "search the web for rust lifetimes", "expected": "safari.search", "slots": {"query": "rust lifetimes"}, "tags": ["exact"]}
+{"id": "u025", "text": "google best pizza near me", "expected": "safari.search", "slots": {"query": "best pizza near me"}, "tags": ["exact"]}
+{"id": "u026", "text": "look up the weather in paris", "expected": "safari.search", "slots": {"query": "the weather in paris"}, "tags": ["exact"]}
+{"id": "u027", "text": "search my files for tax return", "expected": "finder.search", "slots": {"query": "tax return"}, "tags": ["exact"]}
+{"id": "u028", "text": "find the file budget 2026", "expected": "finder.search", "slots": {"query": "budget 2026"}, "tags": ["exact"]}
+{"id": "u029", "text": "open finder", "expected": "finder.open", "slots": {}, "tags": ["exact"]}
+{"id": "u030", "text": "show finder", "expected": "finder.open", "slots": {}, "tags": ["exact"]}
+{"id": "u031", "text": "close finder", "expected": "finder.close", "slots": {}, "tags": ["exact"]}
+{"id": "u032", "text": "close the finder window", "expected": "finder.close", "slots": {}, "tags": ["exact"]}
+{"id": "u033", "text": "open mail", "expected": "mail.open", "slots": {}, "tags": ["exact"]}
+{"id": "u034", "text": "check my email", "expected": "mail.open", "slots": {}, "tags": ["exact"]}
+{"id": "u035", "text": "email maria garcia", "expected": "mail.compose", "slots": {"person": "Maria Garcia"}, "tags": ["exact"]}
+{"id": "u036", "text": "write an email to wei chen", "expected": "mail.compose", "slots": {"person": "Wei Chen"}, "tags": ["exact"]}
+{"id": "u037", "text": "turn wifi off", "expected": "settings.wifi_off", "slots": {}, "tags": ["exact"]}
+{"id": "u038", "text": "disable wifi", "expected": "settings.wifi_off", "slots": {}, "tags": ["exact"]}
+{"id": "u039", "text": "turn wifi on", "expected": "settings.wifi_on", "slots": {}, "tags": ["exact"]}
+{"id": "u040", "text": "enable wifi", "expected": "settings.wifi_on", "slots": {}, "tags": ["exact"]}
+{"id": "u041", "text": "message maria garcia in fixture", "expected": "fixture.message", "slots": {"person": "Maria Garcia"}, "tags": ["exact"]}
+{"id": "u042", "text": "send wei chen a note in fixture", "expected": "fixture.message", "slots": {"person": "Wei Chen"}, "tags": ["exact"]}
+{"id": "u043", "text": "mute the fixture", "expected": "fixture.mute", "slots": {}, "tags": ["exact"]}
+{"id": "u044", "text": "mute fixture", "expected": "fixture.mute", "slots": {}, "tags": ["exact"]}
+{"id": "u045", "text": "turn the volume up", "expected": "system.volume_up", "slots": {}, "tags": ["exact"]}
+{"id": "u046", "text": "volume up", "expected": "system.volume_up", "slots": {}, "tags": ["exact"]}
+{"id": "u047", "text": "louder", "expected": "system.volume_up", "slots": {}, "tags": ["exact"]}
+{"id": "u048", "text": "turn the volume down", "expected": "system.volume_down", "slots": {}, "tags": ["exact"]}
+{"id": "u049", "text": "volume down", "expected": "system.volume_down", "slots": {}, "tags": ["exact"]}
+{"id": "u050", "text": "quieter", "expected": "system.volume_down", "slots": {}, "tags": ["exact"]}
+{"id": "u051", "text": "turn on do not disturb", "expected": "system.dnd_on", "slots": {}, "tags": ["exact"]}
+{"id": "u052", "text": "enable do not disturb", "expected": "system.dnd_on", "slots": {}, "tags": ["exact"]}
+{"id": "u053", "text": "turn off do not disturb", "expected": "system.dnd_off", "slots": {}, "tags": ["exact"]}
+{"id": "u054", "text": "disable do not disturb", "expected": "system.dnd_off", "slots": {}, "tags": ["exact"]}
+{"id": "u055", "text": "play music", "expected": "music.play", "slots": {}, "tags": ["exact"]}
+{"id": "u056", "text": "resume the music", "expected": "music.play", "slots": {}, "tags": ["exact"]}
+{"id": "u057", "text": "pause the music", "expected": "music.pause", "slots": {}, "tags": ["exact"]}
+{"id": "u058", "text": "pause music", "expected": "music.pause", "slots": {}, "tags": ["exact"]}
+{"id": "u059", "text": "stop the music", "expected": "music.pause", "slots": {}, "tags": ["exact"]}
+{"id": "u060", "text": "next song", "expected": "music.next", "slots": {}, "tags": ["exact"]}
+{"id": "u061", "text": "skip this song", "expected": "music.next", "slots": {}, "tags": ["exact"]}
+{"id": "u062", "text": "play bohemian rhapsody on spotify", "expected": "music.play_song", "slots": {"song": "bohemian rhapsody"}, "tags": ["exact"]}
+{"id": "u063", "text": "put on some jazz", "expected": "music.play_song", "slots": {"song": "some jazz"}, "tags": ["exact"]}
+{"id": "u064", "text": "open safari", "expected": "safari.open", "slots": {}, "tags": ["exact"]}
+{"id": "u065", "text": "launch safari", "expected": "safari.open", "slots": {}, "tags": ["exact"]}
+{"id": "u066", "text": "close safari", "expected": "safari.close", "slots": {}, "tags": ["exact"]}
+{"id": "u067", "text": "quit safari", "expected": "safari.close", "slots": {}, "tags": ["exact"]}
+{"id": "u068", "text": "open a new tab", "expected": "safari.new_tab", "slots": {}, "tags": ["exact"]}
+{"id": "u069", "text": "new tab", "expected": "safari.new_tab", "slots": {}, "tags": ["exact"]}
+{"id": "u070", "text": "close this tab", "expected": "safari.close_tab", "slots": {}, "tags": ["exact"]}
+{"id": "u071", "text": "close the tab", "expected": "safari.close_tab", "slots": {}, "tags": ["exact"]}
+{"id": "u072", "text": "go to general on slack", "expected": "slack.channel", "slots": {"channel": "general"}, "tags": ["exact"]}
+{"id": "u073", "text": "open the design channel", "expected": "slack.channel", "slots": {"channel": "design"}, "tags": ["exact"]}
+{"id": "u074", "text": "set my slack status to away", "expected": "slack.status_away", "slots": {}, "tags": ["exact"]}
+{"id": "u075", "text": "set me as away on slack", "expected": "slack.status_away", "slots": {}, "tags": ["exact"]}
+{"id": "u076", "text": "set my slack status to active", "expected": "slack.status_active", "slots": {}, "tags": ["exact"]}
+{"id": "u077", "text": "set me as active on slack", "expected": "slack.status_active", "slots": {}, "tags": ["exact"]}
+{"id": "u078", "text": "open calendar", "expected": "calendar.open", "slots": {}, "tags": ["exact"]}
+{"id": "u079", "text": "show my calendar", "expected": "calendar.open", "slots": {}, "tags": ["exact"]}
+{"id": "u080", "text": "open downloads", "expected": "finder.downloads", "slots": {}, "tags": ["exact"]}
+{"id": "u081", "text": "show my downloads", "expected": "finder.downloads", "slots": {}, "tags": ["exact"]}
+{"id": "u082", "text": "lock the screen", "expected": "system.lock", "slots": {}, "tags": ["exact"]}
+{"id": "u083", "text": "lock my mac", "expected": "system.lock", "slots": {}, "tags": ["exact"]}
+{"id": "u084", "text": "mute my microphone", "expected": "zoom.mute_mic", "slots": {}, "tags": ["exact"]}
+{"id": "u085", "text": "mute my mic", "expected": "zoom.mute_mic", "slots": {}, "tags": ["exact"]}
+{"id": "u086", "text": "unmute my microphone", "expected": "zoom.unmute_mic", "slots": {}, "tags": ["exact"]}
+{"id": "u087", "text": "unmute my mic", "expected": "zoom.unmute_mic", "slots": {}, "tags": ["exact"]}
+{"id": "u088", "text": "um open slack please", "expected": "slack.open", "slots": {}, "tags": ["filler"]}
+{"id": "u089", "text": "could you mute the sound", "expected": "system.mute", "slots": {}, "tags": ["filler"]}
+{"id": "u090", "text": "hey reflex scroll down", "expected": "page.scroll_down", "slots": {}, "tags": ["filler"]}
+{"id": "u091", "text": "uh, can you turn wifi off for me", "expected": "settings.wifi_off", "slots": {}, "tags": ["filler"]}
+{"id": "u092", "text": "please close finder", "expected": "finder.close", "slots": {}, "tags": ["filler"]}
+{"id": "u093", "text": "okay so open safari now", "expected": "safari.open", "slots": {}, "tags": ["filler"]}
+{"id": "u094", "text": "I want to open mail", "expected": "mail.open", "slots": {}, "tags": ["filler"]}
+{"id": "u095", "text": "go ahead and lock the screen", "expected": "system.lock", "slots": {}, "tags": ["filler"]}
+{"id": "u096", "text": "Mute. The. Sound!", "expected": "system.mute", "slots": {}, "tags": ["filler"]}
+{"id": "u097", "text": "could you please dm jack smith", "expected": "slack.dm", "slots": {"person": "Jack Smith"}, "tags": ["filler"]}
+{"id": "u098", "text": "um uh next song", "expected": "music.next", "slots": {}, "tags": ["filler"]}
+{"id": "u099", "text": "would you turn the volume down please", "expected": "system.volume_down", "slots": {}, "tags": ["filler"]}
+{"id": "u100", "text": "hey, pause the music, thanks", "expected": "music.pause", "slots": {}, "tags": ["filler"]}
+{"id": "u101", "text": "just unmute", "expected": "system.unmute", "slots": {}, "tags": ["filler"]}
+{"id": "u102", "text": "Turn Wi-Fi off", "expected": "settings.wifi_off", "slots": {}, "tags": ["filler"]}
+{"id": "u103", "text": "can you email wei chen", "expected": "mail.compose", "slots": {"person": "Wei Chen"}, "tags": ["filler"]}
+{"id": "u104", "text": "I'd like to open calendar", "expected": "calendar.open", "slots": {}, "tags": ["filler"]}
+{"id": "u105", "text": "so, um, scroll up", "expected": "page.scroll_up", "slots": {}, "tags": ["filler"]}
+{"id": "u106", "text": "hmm open downloads", "expected": "finder.downloads", "slots": {}, "tags": ["filler"]}
+{"id": "u107", "text": "please search the web for cheap flights", "expected": "safari.search", "slots": {"query": "cheap flights"}, "tags": ["filler"]}
+{"id": "u108", "text": "open slag", "expected": "slack.open", "slots": {}, "tags": ["fuzzy"]}
+{"id": "u109", "text": "launch slak", "expected": "slack.open", "slots": {}, "tags": ["fuzzy"]}
+{"id": "u110", "text": "open saffari", "expected": "safari.open", "slots": {}, "tags": ["fuzzy"]}
+{"id": "u111", "text": "close safary", "expected": "safari.close", "slots": {}, "tags": ["fuzzy"]}
+{"id": "u112", "text": "open findr", "expected": "finder.open", "slots": {}, "tags": ["fuzzy"]}
+{"id": "u113", "text": "open calender", "expected": "calendar.open", "slots": {}, "tags": ["fuzzy"]}
+{"id": "u114", "text": "mute the fixtur", "expected": "fixture.mute", "slots": {}, "tags": ["fuzzy"]}
+{"id": "u115", "text": "message jon on slack", "expected": "slack.dm", "slots": {"person": "John"}, "tags": ["fuzzy"]}
+{"id": "u116", "text": "dm shawn", "expected": "slack.dm", "slots": {"person": "Sean"}, "tags": ["fuzzy"]}
+{"id": "u117", "text": "dm marya", "expected": "slack.dm", "slots": {"person": "Maria"}, "tags": ["fuzzy"]}
+{"id": "u118", "text": "dm priyah", "expected": "slack.dm", "slots": {"person": "Priya"}, "tags": ["fuzzy"]}
+{"id": "u119", "text": "message jack smyth on slack", "expected": "slack.dm", "slots": {"person": "Jack Smith"}, "tags": ["fuzzy"]}
+{"id": "u120", "text": "read messages from way", "expected": "slack.read", "slots": {}, "tags": ["fuzzy"]}
+{"id": "u121", "text": "go to generl on slack", "expected": "slack.channel", "slots": {"channel": "general"}, "tags": ["fuzzy"]}
+{"id": "u122", "text": "open the desine channel", "expected": "slack.channel", "slots": {"channel": "design"}, "tags": ["fuzzy"]}
+{"id": "u123", "text": "email maria garsia", "expected": "mail.compose", "slots": {"person": "Maria Garcia"}, "tags": ["fuzzy"]}
+{"id": "u124", "text": "message wei chenn in fixture", "expected": "fixture.message", "slots": {"person": "Wei Chen"}, "tags": ["fuzzy"]}
+{"id": "u125", "text": "close slak", "expected": "slack.close", "slots": {}, "tags": ["fuzzy"]}
+{"id": "u126", "text": "open mial", "expected": "mail.open", "slots": {}, "tags": ["fuzzy"]}
+{"id": "u127", "text": "quit slac", "expected": "slack.close", "slots": {}, "tags": ["fuzzy"]}
+{"id": "u128", "text": "don't open slack", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u129", "text": "do not mute", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u130", "text": "never mute the sound", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u131", "text": "please don't scroll down", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u132", "text": "don't message jack smith on slack", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u133", "text": "I don't want to open safari", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u134", "text": "don't turn wifi off", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u135", "text": "do not lock the screen", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u136", "text": "don't stop the music", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u137", "text": "don't take a screenshot", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u138", "text": "don't email john", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u139", "text": "no don't open finder", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u140", "text": "never open mail", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u141", "text": "do not close safari", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u142", "text": "don't google cats", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u143", "text": "don't search the web for cats", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u144", "text": "don't turn on do not disturb", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u145", "text": "don't unmute", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u146", "text": "do not dm wei chen", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u147", "text": "don't play music", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u148", "text": "dont close slack", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u149", "text": "don't mute the fixture", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u150", "text": "never message maria garcia in fixture", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u151", "text": "do not open a new tab", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u152", "text": "don't scroll up", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u153", "text": "I don't want to unmute my mic", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u154", "text": "not now, don't open calendar", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u155", "text": "never lock my mac", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u156", "text": "don't skip this song", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u157", "text": "do not turn the volume up", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u158", "text": "stop, don't mute", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u159", "text": "don't set my slack status to away", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u160", "text": "un mute", "expected": "system.unmute", "slots": {}, "tags": ["negation"]}
+{"id": "u161", "text": "don't open the design channel", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u162", "text": "never send a message to jack smith", "expected": null, "slots": {}, "tags": ["negation"]}
+{"id": "u163", "text": "unmute the fixture", "expected": null, "slots": {}, "tags": ["opposite"]}
+{"id": "u164", "text": "unlock the screen", "expected": null, "slots": {}, "tags": ["opposite"]}
+{"id": "u165", "text": "close calendar", "expected": null, "slots": {}, "tags": ["opposite"]}
+{"id": "u166", "text": "close downloads", "expected": null, "slots": {}, "tags": ["opposite"]}
+{"id": "u167", "text": "close mail", "expected": null, "slots": {}, "tags": ["opposite"]}
+{"id": "u168", "text": "turn the sound on", "expected": null, "slots": {}, "tags": ["opposite"]}
+{"id": "u169", "text": "previous song", "expected": null, "slots": {}, "tags": ["opposite"]}
+{"id": "u170", "text": "delete my message to jack smith", "expected": null, "slots": {}, "tags": ["opposite"]}
+{"id": "u171", "text": "mark messages from wei as unread", "expected": null, "slots": {}, "tags": ["opposite"]}
+{"id": "u172", "text": "clear search history", "expected": null, "slots": {}, "tags": ["opposite"]}
+{"id": "u173", "text": "discard the draft to john", "expected": null, "slots": {}, "tags": ["opposite"]}
+{"id": "u174", "text": "delete the conversation with wei chen", "expected": null, "slots": {}, "tags": ["opposite"]}
+{"id": "u175", "text": "unmute the sound", "expected": "system.unmute", "slots": {}, "tags": ["opposite"]}
+{"id": "u176", "text": "turn wifi on", "expected": "settings.wifi_on", "slots": {}, "tags": ["opposite"]}
+{"id": "u177", "text": "scroll up", "expected": "page.scroll_up", "slots": {}, "tags": ["opposite"]}
+{"id": "u178", "text": "turn off do not disturb", "expected": "system.dnd_off", "slots": {}, "tags": ["opposite"]}
+{"id": "u179", "text": "unmute my mic", "expected": "zoom.unmute_mic", "slots": {}, "tags": ["opposite"]}
+{"id": "u180", "text": "set me as active on slack", "expected": "slack.status_active", "slots": {}, "tags": ["opposite"]}
+{"id": "u181", "text": "close safari", "expected": "safari.close", "slots": {}, "tags": ["opposite"]}
+{"id": "u182", "text": "disable wifi", "expected": "settings.wifi_off", "slots": {}, "tags": ["opposite"]}
+{"id": "u183", "text": "open slack later", "expected": null, "slots": {}, "tags": ["near_miss"]}
+{"id": "u184", "text": "is slack open", "expected": null, "slots": {}, "tags": ["near_miss"]}
+{"id": "u185", "text": "close the slack thread", "expected": null, "slots": {}, "tags": ["near_miss"]}
+{"id": "u186", "text": "mute notifications", "expected": null, "slots": {}, "tags": ["near_miss"]}
+{"id": "u187", "text": "is wifi off", "expected": null, "slots": {}, "tags": ["near_miss"]}
+{"id": "u188", "text": "open the attachment", "expected": null, "slots": {}, "tags": ["near_miss"]}
+{"id": "u189", "text": "read the email from john", "expected": null, "slots": {}, "tags": ["near_miss"]}
+{"id": "u190", "text": "open black", "expected": null, "slots": {}, "tags": ["near_miss"]}
+{"id": "u191", "text": "open flack", "expected": null, "slots": {}, "tags": ["near_miss"]}
+{"id": "u192", "text": "is the volume up", "expected": null, "slots": {}, "tags": ["near_miss"]}
+{"id": "u193", "text": "what is the next song", "expected": null, "slots": {}, "tags": ["near_miss"]}
+{"id": "u194", "text": "open safari later", "expected": null, "slots": {}, "tags": ["near_miss"]}
+{"id": "u195", "text": "open the file in finder later", "expected": null, "slots": {}, "tags": ["near_miss"]}
+{"id": "u196", "text": "is do not disturb on", "expected": null, "slots": {}, "tags": ["near_miss"]}
+{"id": "u197", "text": "open calendar later", "expected": null, "slots": {}, "tags": ["near_miss"]}
+{"id": "u198", "text": "mute the fixture please", "expected": "fixture.mute", "slots": {}, "tags": ["diverge"]}
+{"id": "u199", "text": "mute my microphone", "expected": "zoom.mute_mic", "slots": {}, "tags": ["diverge"]}
+{"id": "u200", "text": "open slack, no wait, open safari", "expected": "safari.open", "slots": {}, "tags": ["diverge"]}
+{"id": "u201", "text": "open slack and message jack", "expected": "slack.dm", "slots": {}, "tags": ["diverge"]}
+{"id": "u202", "text": "mute the sound for an hour", "expected": null, "slots": {}, "tags": ["diverge"]}
+{"id": "u203", "text": "scroll down to the bottom of the page", "expected": "page.scroll_down", "slots": {}, "tags": ["diverge"]}
+{"id": "u204", "text": "open finder and show my downloads", "expected": "finder.downloads", "slots": {}, "tags": ["diverge"]}
+{"id": "u205", "text": "turn the volume up a little", "expected": "system.volume_up", "slots": {}, "tags": ["diverge"]}
+{"id": "u206", "text": "open mail and write to john", "expected": "mail.compose", "slots": {}, "tags": ["diverge"]}
+{"id": "u207", "text": "dm jack smith about lunch", "expected": "slack.dm", "slots": {"person": "Jack Smith"}, "tags": ["diverge"]}
+{"id": "u208", "text": "close slack forever", "expected": null, "slots": {}, "tags": ["diverge"]}
+{"id": "u209", "text": "open safari and google cats", "expected": "safari.search", "slots": {"query": "cats"}, "tags": ["diverge"]}
+{"id": "u210", "text": "lock the screen in five minutes", "expected": null, "slots": {}, "tags": ["diverge"]}
+{"id": "u211", "text": "scroll down no scroll up", "expected": "page.scroll_up", "slots": {}, "tags": ["diverge"]}
+{"id": "u212", "text": "open downloads folder in finder", "expected": "finder.downloads", "slots": {}, "tags": ["diverge"]}
+{"id": "u213", "text": "can you bring slack up", "expected": "slack.open", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u214", "text": "shut slack", "expected": "slack.close", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u215", "text": "silence the sound", "expected": "system.mute", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u216", "text": "send jack smith a message on slack", "expected": "slack.dm", "slots": {"person": "Jack Smith"}, "tags": ["paraphrase"]}
+{"id": "u217", "text": "turn off the wifi", "expected": "settings.wifi_off", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u218", "text": "switch wifi on", "expected": "settings.wifi_on", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u219", "text": "show me my calendar", "expected": "calendar.open", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u220", "text": "skip to the next song", "expected": "music.next", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u221", "text": "make it louder", "expected": "system.volume_up", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u222", "text": "search for rust tutorials on the web", "expected": "safari.search", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u223", "text": "look for the file called invoice", "expected": "finder.search", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u224", "text": "quit the finder", "expected": "finder.close", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u225", "text": "start playing music", "expected": "music.play", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u226", "text": "pause the song", "expected": "music.pause", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u227", "text": "open up safari", "expected": "safari.open", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u228", "text": "open a tab", "expected": "safari.new_tab", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u229", "text": "write maria garcia an email", "expected": "mail.compose", "slots": {"person": "Maria Garcia"}, "tags": ["paraphrase"]}
+{"id": "u230", "text": "show messages from wei", "expected": "slack.read", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u231", "text": "go up to the top of the page", "expected": "page.scroll_up", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u232", "text": "lock my computer", "expected": "system.lock", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u233", "text": "enable the do not disturb mode", "expected": "system.dnd_on", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u234", "text": "switch my slack status to away", "expected": "slack.status_away", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u235", "text": "mute the microphone", "expected": "zoom.mute_mic", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u236", "text": "open my downloads", "expected": "finder.downloads", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u237", "text": "check email", "expected": "mail.open", "slots": {}, "tags": ["paraphrase"]}
+{"id": "u238", "text": "what's the weather tomorrow", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u239", "text": "tell me a joke", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u240", "text": "how are you", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u241", "text": "set a timer for ten minutes", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u242", "text": "open the pod bay doors", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u243", "text": "book a flight to paris", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u244", "text": "thanks", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u245", "text": "never mind", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u246", "text": "hello", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u247", "text": "what time is it", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u248", "text": "order a pizza", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u249", "text": "remind me to call mom", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u250", "text": "translate hello into french", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u251", "text": "who won the game last night", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u252", "text": "close the window", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u253", "text": "open twitter", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u254", "text": "launch photoshop", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u255", "text": "delete all my files", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u256", "text": "send the email", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u257", "text": "empty the trash", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u258", "text": "restart my mac", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u259", "text": "shut down", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u260", "text": "rename this file", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u261", "text": "what's on my screen", "expected": null, "slots": {}, "tags": ["none"]}
+{"id": "u262", "text": "new note", "expected": null, "slots": {}, "tags": ["shadow"], "shadow": "notes.new"}
+{"id": "u263", "text": "create a note", "expected": null, "slots": {}, "tags": ["shadow"], "shadow": "notes.new"}
+{"id": "u264", "text": "take a screenshot", "expected": null, "slots": {}, "tags": ["shadow"], "shadow": "system.screenshot"}
+{"id": "u265", "text": "screenshot", "expected": null, "slots": {}, "tags": ["shadow"], "shadow": "system.screenshot"}
+{"id": "u266", "text": "um take a screenshot please", "expected": null, "slots": {}, "tags": ["shadow"], "shadow": "system.screenshot"}
+{"id": "u267", "text": "dm jack", "expected": "slack.dm", "slots": {}, "tags": ["ambiguous"]}
+{"id": "u268", "text": "message jack on slack", "expected": "slack.dm", "slots": {}, "tags": ["ambiguous"]}
+{"id": "u269", "text": "send a message to jack", "expected": "slack.dm", "slots": {}, "tags": ["ambiguous"]}
+{"id": "u270", "text": "email jon", "expected": "mail.compose", "slots": {}, "tags": ["ambiguous"]}
+{"id": "u271", "text": "read messages from jack", "expected": "slack.read", "slots": {}, "tags": ["ambiguous"]}
+{"id": "u272", "text": "message jake on slack", "expected": "slack.dm", "slots": {}, "tags": ["ambiguous"]}

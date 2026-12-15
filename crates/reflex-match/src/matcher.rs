@@ -1,0 +1,1519 @@
+//! The streaming matcher: transcript events in, routing decisions out.
+//!
+//! Prepare early, commit late (amendment 2):
+//!
+//! - On a partial transcript only invisible work is decided: the intended
+//!   outcome sentence, narrowed candidates, entities resolved to ids, deep
+//!   links built, the tier 3 connection opened (when no trigger fits), and
+//!   the target app launched hidden. An irreversible frame or routine
+//!   prepares nothing with an external effect: no launch, no connection.
+//! - The commit, the visible action, is decided once, at the
+//!   end-of-utterance signal ([`TranscriptUpdate::EndOfUtterance`] or
+//!   [`Matcher::on_key_release`], whichever comes first), when tier 1
+//!   resolves every clause of the request confidently and none is
+//!   irreversible. Anything else waits for the final transcript, where
+//!   tier 2 and tier 3 may run.
+//! - When the final transcript changes a request already committed, a
+//!   correction names the opposite routine, or says that none is known.
+//! - Apps launched hidden for this utterance and not used by the request
+//!   are listed in a release decision.
+
+use crate::candidates::{CandidateItem, CandidateSource};
+use crate::decision::{Action, Decision, Prepare, RaceReport, ShadowHit, Stage, Undo};
+use crate::entities::EntityLookup;
+use crate::escalate::{
+    Clock, EscalateError, Escalation, EscalationRequest, Escalator, SystemClock,
+};
+use crate::frames::Frames;
+use crate::normalize::{is_negation, normalize};
+use crate::plan::{cuts, only_opens_app, route_opens_app, sentence};
+use crate::tier1::{PendingSlot, Tier1, Tier1Match, Tier1Outcome, Tier1Result};
+use crate::EntityResolver;
+use reflex_decide::{confirm_question, intent_question, slot_question, Shortlist, CONFIRM_YES};
+use reflex_types::{
+    render_url, AppId, CancelToken, DecideAnswer, DecideContext, DecideError, DecisionModel,
+    Embedder, ObjectType, Resolve, RiskClass, Route, Routine, RoutineId, SlotValue, SlotValues,
+    Status, Store, StoreError, Tier, TranscriptEvent, TranscriptUpdate,
+};
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use thiserror::Error;
+
+/// Settings of the matcher.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchConfig {
+    /// Two candidates whose confidence differs by less than this are
+    /// ambiguous. Default 0.05.
+    pub ambiguity_margin: f32,
+    /// Routines put to the decision model in one intent question, at most.
+    /// Default 5.
+    pub shortlist_k: usize,
+    /// Restrict the tier 2 shortlist to routines of the verb frame the
+    /// request starts with. Default true.
+    pub restrict_to_frame: bool,
+    /// A partial with no trigger match and at least this many words opens
+    /// the tier 3 connection. Default 3.
+    pub connect_after_words: usize,
+}
+
+impl Default for MatchConfig {
+    fn default() -> Self {
+        MatchConfig {
+            ambiguity_margin: 0.05,
+            shortlist_k: 5,
+            restrict_to_frame: true,
+            connect_after_words: 3,
+        }
+    }
+}
+
+/// The matcher failed.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum MatchError {
+    /// The store failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// The embedder failed while building or using the shortlist.
+    #[error("shortlist: {0}")]
+    Shortlist(DecideError),
+}
+
+/// An [`Embedder`] behind an `Arc`, so the shortlist can hold any embedder.
+#[derive(Clone)]
+pub struct SharedEmbedder(pub Arc<dyn Embedder>);
+
+impl Embedder for SharedEmbedder {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn embed(&self, text: &str) -> Result<Vec<f32>, DecideError> {
+        self.0.embed(text)
+    }
+}
+
+#[derive(Debug, Default)]
+struct Utterance {
+    start: Option<u64>,
+    last_partial: String,
+    /// End of the request: the first end-of-utterance signal.
+    end: Option<u64>,
+    /// What was committed at the end signal: routine and slots per fire.
+    committed: Option<Vec<(RoutineId, SlotValues)>>,
+    /// Keys of prepare and intended decisions already sent.
+    sent: HashSet<String>,
+    /// Apps prepared with a hidden launch: app and bundle id.
+    launched: Vec<(AppId, String)>,
+}
+
+/// One step of a request resolved by tier 1 alone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Intent {
+    /// The routine.
+    pub routine: RoutineId,
+    /// Its slot values.
+    pub slots: SlotValues,
+    /// True when every slot is filled.
+    pub complete: bool,
+    /// True when it must be treated as irreversible.
+    pub irreversible: bool,
+    /// Why it is dropped from the request, when a later step makes it
+    /// redundant.
+    pub dropped: Option<String>,
+}
+
+/// One clause of a resolved request.
+struct Clause {
+    words: Vec<String>,
+    result: Tier1Result,
+}
+
+/// Consumes transcript events and typed requests, returns routing decisions.
+///
+/// It never executes anything. See the crate documentation for the rules.
+pub struct Matcher {
+    tier1: Tier1,
+    config: MatchConfig,
+    bundles: HashMap<String, String>,
+    decider: Option<Arc<dyn DecisionModel>>,
+    shortlist: Option<Shortlist<SharedEmbedder>>,
+    escalator: Option<Arc<dyn Escalator>>,
+    clock: Arc<dyn Clock>,
+    frontmost_app: Option<AppId>,
+    utt: Utterance,
+}
+
+impl std::fmt::Debug for Matcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Matcher")
+            .field("routines", &self.tier1.len())
+            .field(
+                "decider",
+                &self.decider.as_ref().map(|d| d.name().to_owned()),
+            )
+            .field("escalator", &self.escalator.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Label of an entity in a slot question: name and identifiers.
+fn entity_label(e: &reflex_types::Entity) -> String {
+    let ids: Vec<String> = e.ids.iter().map(|(k, v)| format!("{k} {v}")).collect();
+    if ids.is_empty() {
+        e.name.clone()
+    } else {
+        format!("{} ({})", e.name, ids.join(", "))
+    }
+}
+
+fn slot_key(slots: &SlotValues) -> String {
+    let mut k = String::new();
+    for (name, v) in slots {
+        k.push_str(&format!("|{name}="));
+        match v {
+            SlotValue::Text(t) => k.push_str(t),
+            SlotValue::Entity(e) => {
+                k.push_str(&e.name);
+                for (f, id) in &e.ids {
+                    k.push_str(&format!(",{f}:{id}"));
+                }
+            }
+        }
+    }
+    k
+}
+
+/// Facts shared by every decision about one request.
+struct Req<'a> {
+    text: &'a str,
+    words: Vec<String>,
+    at: u64,
+    start: u64,
+    end: Option<u64>,
+    stage: Stage,
+    shadow: Vec<ShadowHit>,
+    clause: usize,
+    clauses: usize,
+}
+
+impl Matcher {
+    /// A matcher over these routines. With a store, `entity_cache` slots are
+    /// resolved through its entity cache and its app maps give display names
+    /// and bundle ids; without one, entity slots stay unresolved.
+    pub fn new(
+        routines: Vec<Routine>,
+        store: Option<Arc<dyn Store>>,
+        config: MatchConfig,
+    ) -> Result<Self, MatchError> {
+        Self::build(routines, store, None, Frames::default(), config)
+    }
+
+    /// A matcher over every routine in the store (the routine table and the
+    /// app maps' routines), with the store's entity cache.
+    pub fn from_store(store: Arc<dyn Store>, config: MatchConfig) -> Result<Self, MatchError> {
+        let routines = store.all_routines(None)?;
+        Self::new(routines, Some(store), config)
+    }
+
+    /// A matcher with every input given: routines, the store, a source of
+    /// candidates (installed apps, tabs, recent files) and the verb frames.
+    pub fn build(
+        routines: Vec<Routine>,
+        store: Option<Arc<dyn Store>>,
+        candidates: Option<&dyn CandidateSource>,
+        frames: Frames,
+        config: MatchConfig,
+    ) -> Result<Self, MatchError> {
+        let mut names: Vec<CandidateItem> = Vec::new();
+        if let Some(src) = candidates {
+            for o in [
+                ObjectType::App,
+                ObjectType::Tab,
+                ObjectType::File,
+                ObjectType::Folder,
+                ObjectType::SettingsPane,
+                ObjectType::Window,
+                ObjectType::Media,
+            ] {
+                names.extend(src.candidates(o));
+            }
+        }
+        let resolver = match &store {
+            Some(s) => {
+                for map in s.app_maps()? {
+                    names.push(CandidateItem::app(map.app.as_str(), &map.bundle_id));
+                    for n in &map.names {
+                        names.push(CandidateItem::app(n, &map.bundle_id));
+                    }
+                }
+                EntityResolver::new(s.clone(), config.ambiguity_margin)?
+            }
+            None => EntityResolver::empty(),
+        };
+        let mut bundles = HashMap::new();
+        for n in &names {
+            if let Some(b) = &n.bundle_id {
+                bundles
+                    .entry(n.name.to_lowercase())
+                    .or_insert_with(|| b.clone());
+            }
+        }
+        Ok(Matcher {
+            tier1: Tier1::new(routines, &names, resolver, frames, config.ambiguity_margin),
+            config,
+            bundles,
+            decider: None,
+            shortlist: None,
+            escalator: None,
+            clock: Arc::new(SystemClock),
+            frontmost_app: None,
+            utt: Utterance::default(),
+        })
+    }
+
+    /// Adds tier 2: the decision model and the embedder of the shortlist.
+    /// The shortlist holds the active routines.
+    pub fn with_decider(
+        mut self,
+        model: Arc<dyn DecisionModel>,
+        embedder: Arc<dyn Embedder>,
+    ) -> Result<Self, MatchError> {
+        let active: Vec<Routine> = self
+            .tier1
+            .routines()
+            .filter(|r| r.status == Status::Active)
+            .cloned()
+            .collect();
+        self.shortlist = Some(
+            Shortlist::build(SharedEmbedder(embedder), &active).map_err(MatchError::Shortlist)?,
+        );
+        self.decider = Some(model);
+        Ok(self)
+    }
+
+    /// Adds tier 3. Without one, decisions that need tier 3 carry
+    /// [`Action::Escalate`] and the caller starts it.
+    pub fn with_escalator(mut self, escalator: Arc<dyn Escalator>) -> Self {
+        self.escalator = Some(escalator);
+        self
+    }
+
+    /// Replaces the clock that stamps decisions made after a model call.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Sets the frontmost app, given to the decision model as context.
+    pub fn set_frontmost_app(&mut self, app: Option<AppId>) {
+        self.frontmost_app = app;
+    }
+
+    /// The tier 1 engine, for direct matching and benchmarks.
+    pub fn tier1(&self) -> &Tier1 {
+        &self.tier1
+    }
+
+    /// The settings.
+    pub fn config(&self) -> &MatchConfig {
+        &self.config
+    }
+
+    /// Changes whether the tier 2 shortlist is restricted to the request's
+    /// verb frame.
+    pub fn set_restrict_to_frame(&mut self, on: bool) {
+        self.config.restrict_to_frame = on;
+    }
+
+    /// Handles one transcript event.
+    pub fn on_event(&mut self, event: &TranscriptEvent) -> Result<Vec<Decision>, MatchError> {
+        let at = event.at_unix_ms;
+        self.utt.start.get_or_insert(at);
+        match &event.update {
+            TranscriptUpdate::Partial(text) => self.on_partial(text, at),
+            TranscriptUpdate::EndOfUtterance => self.on_end(at),
+            TranscriptUpdate::Final(text) => {
+                let out = self.on_final(text, at);
+                self.utt = Utterance::default();
+                out
+            }
+        }
+    }
+
+    /// The push-to-talk key was released: an end-of-utterance signal. Only
+    /// the first end signal of an utterance counts.
+    pub fn on_key_release(&mut self, at_unix_ms: u64) -> Result<Vec<Decision>, MatchError> {
+        self.utt.start.get_or_insert(at_unix_ms);
+        self.on_end(at_unix_ms)
+    }
+
+    /// Handles a typed request: resolved and committed at once, with no
+    /// preparation. An utterance in progress is not affected.
+    pub fn on_typed(&mut self, text: &str, at_unix_ms: u64) -> Result<Vec<Decision>, MatchError> {
+        self.resolve_and_route(text, at_unix_ms, at_unix_ms, at_unix_ms, Stage::Typed)
+    }
+
+    /// Reads events until the channel closes and sends every decision.
+    /// Stops early when the decision receiver is gone or on an error.
+    pub fn run(
+        &mut self,
+        events: Receiver<TranscriptEvent>,
+        decisions: Sender<Decision>,
+    ) -> Result<(), MatchError> {
+        for event in events {
+            for d in self.on_event(&event)? {
+                if decisions.send(d).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn start(&self, at: u64) -> u64 {
+        self.utt.start.unwrap_or(at)
+    }
+
+    // ----- Resolving a request into clauses -----
+
+    /// Resolves words into clauses: the whole request when tier 1 matches
+    /// it, otherwise the first cut at clause joints whose every clause
+    /// tier 1 matches (a clause that names no app may borrow the app of the
+    /// clause before it), otherwise the whole request.
+    fn clauses(&self, words: &[String]) -> Result<Vec<Clause>, MatchError> {
+        let whole = self.tier1.match_words(words.to_vec())?;
+        if whole.confident().is_some() {
+            return Ok(vec![Clause {
+                words: words.to_vec(),
+                result: whole,
+            }]);
+        }
+        'cuts: for cut in cuts(words) {
+            let mut out: Vec<Clause> = Vec::new();
+            for part in cut {
+                let mut r = self.tier1.match_words(part.clone())?;
+                let mut used = part.clone();
+                if r.confident().is_none() {
+                    let app = out
+                        .last()
+                        .and_then(|c| c.result.confident())
+                        .and_then(|m| m.app.clone());
+                    let Some(app) = app else { continue 'cuts };
+                    let mut found = false;
+                    for joint in ["on", "in"] {
+                        let mut w = part.clone();
+                        w.push(joint.into());
+                        w.push(app.to_string());
+                        let r2 = self.tier1.match_words(w.clone())?;
+                        if r2.confident().is_some() {
+                            r = r2;
+                            used = w;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        continue 'cuts;
+                    }
+                }
+                out.push(Clause {
+                    words: used,
+                    result: r,
+                });
+            }
+            return Ok(out);
+        }
+        Ok(vec![Clause {
+            words: words.to_vec(),
+            result: whole,
+        }])
+    }
+
+    /// For each clause, why it is redundant, if it is: an "open X" clause
+    /// before a clause whose fastest route opens X itself, or a repeat of an
+    /// earlier clause.
+    fn redundant(&self, clauses: &[Clause]) -> Vec<Option<String>> {
+        let matches: Vec<Option<&Tier1Match>> =
+            clauses.iter().map(|c| c.result.confident()).collect();
+        let mut out = vec![None; clauses.len()];
+        for (i, m) in matches.iter().enumerate() {
+            let Some(m) = m else { continue };
+            if matches[..i]
+                .iter()
+                .flatten()
+                .any(|p| p.routine == m.routine && p.slots == m.slots)
+            {
+                out[i] = Some(format!("{} already asked for earlier", m.routine));
+                continue;
+            }
+            let Some(r) = self.tier1.routine(&m.routine) else {
+                continue;
+            };
+            if !only_opens_app(r, self.tier1.frames()) {
+                continue;
+            }
+            let later = matches[i + 1..].iter().flatten().find(|n| {
+                n.routine != m.routine
+                    && n.app.is_some()
+                    && n.app == m.app
+                    && self.tier1.routine(&n.routine).is_some_and(route_opens_app)
+            });
+            if let Some(n) = later {
+                out[i] = Some(format!(
+                    "{}'s fastest route opens {} itself",
+                    n.routine,
+                    m.app.as_ref().map(AppId::as_str).unwrap_or_default()
+                ));
+            }
+        }
+        out
+    }
+
+    /// The steps tier 1 resolves a text into, in order, with the redundant
+    /// ones marked. Clauses tier 1 does not resolve confidently are left
+    /// out. Pure: the utterance state is not touched.
+    pub fn resolve_intents(&self, text: &str) -> Result<Vec<Intent>, MatchError> {
+        let clauses = self.clauses(&normalize(text))?;
+        let dropped = self.redundant(&clauses);
+        Ok(clauses
+            .iter()
+            .zip(dropped)
+            .filter_map(|(c, d)| {
+                c.result.confident().map(|m| Intent {
+                    routine: m.routine.clone(),
+                    slots: m.slots.clone(),
+                    complete: m.complete(),
+                    irreversible: m.irreversible,
+                    dropped: d,
+                })
+            })
+            .collect())
+    }
+
+    // ----- Partials: prepare only -----
+
+    fn send_once(&mut self, key: String) -> bool {
+        self.utt.sent.insert(key)
+    }
+
+    fn prepare(
+        &self,
+        req: &Req<'_>,
+        routine: Option<RoutineId>,
+        p: Prepare,
+        conf: f32,
+    ) -> Decision {
+        self.decision(
+            req,
+            Tier::Reflex,
+            Action::Prepare(p),
+            routine,
+            SlotValues::new(),
+            conf,
+            "prepare on a partial transcript: invisible".into(),
+        )
+    }
+
+    fn bundle_of(&self, app: &AppId) -> Option<String> {
+        self.bundles.get(&app.as_str().to_lowercase()).cloned()
+    }
+
+    fn on_partial(&mut self, text: &str, at: u64) -> Result<Vec<Decision>, MatchError> {
+        self.utt.last_partial = text.to_owned();
+        if self.utt.end.is_some() {
+            return Ok(Vec::new());
+        }
+        let words = normalize(text);
+        let negated = words.iter().any(|w| is_negation(w));
+        let clauses = self.clauses(&words)?;
+        let start = self.start(at);
+        let mut out = Vec::new();
+        let n = clauses.len();
+        let irreversible_verb = clauses.iter().any(|c| {
+            c.result
+                .frame
+                .as_ref()
+                .is_some_and(|f| f.risk == RiskClass::Irreversible)
+        });
+        let dropped = self.redundant(&clauses);
+        for (i, c) in clauses.iter().enumerate() {
+            let req = Req {
+                text,
+                words: c.words.clone(),
+                at,
+                start,
+                end: None,
+                stage: Stage::Partial,
+                shadow: Vec::new(),
+                clause: i,
+                clauses: n,
+            };
+            match &c.result.outcome {
+                Tier1Outcome::Match(m) => {
+                    let Some(routine) = self.tier1.routine(&m.routine).cloned() else {
+                        continue;
+                    };
+                    let key = format!("intent:{}{}", m.routine, slot_key(&m.slots));
+                    if self.send_once(key) {
+                        out.push(self.decision(
+                            &req,
+                            Tier::Reflex,
+                            Action::Intended {
+                                sentence: sentence(&routine, &m.slots),
+                            },
+                            Some(m.routine.clone()),
+                            SlotValues::new(),
+                            m.confidence,
+                            format!("intent recognized on a partial: {}", m.describe()),
+                        ));
+                    }
+                    for (slot, v) in &m.slots {
+                        if let SlotValue::Entity(e) = v {
+                            let key = format!("entity:{}:{slot}{}", m.routine, slot_key(&m.slots));
+                            if self.send_once(key) {
+                                out.push(self.prepare(
+                                    &req,
+                                    Some(m.routine.clone()),
+                                    Prepare::Entity {
+                                        routine: m.routine.clone(),
+                                        slot: slot.clone(),
+                                        entity: e.clone(),
+                                    },
+                                    m.confidence,
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(url) = first_link(&routine, &m.slots) {
+                        if self.send_once(format!("link:{url}")) {
+                            out.push(self.prepare(
+                                &req,
+                                Some(m.routine.clone()),
+                                Prepare::DeepLink {
+                                    routine: m.routine.clone(),
+                                    url,
+                                },
+                                m.confidence,
+                            ));
+                        }
+                    }
+                    // A hidden launch has an external effect: never for an
+                    // irreversible frame or routine, never on a negated
+                    // request, never for a step made redundant.
+                    let launch_ok =
+                        !m.irreversible && !irreversible_verb && !negated && dropped[i].is_none();
+                    if let (true, Some(app)) = (launch_ok, &m.app) {
+                        if let Some(bundle) = self.bundle_of(app) {
+                            if !self.utt.launched.iter().any(|(_, b)| *b == bundle) {
+                                self.utt.launched.push((app.clone(), bundle.clone()));
+                                out.push(self.prepare(
+                                    &req,
+                                    Some(m.routine.clone()),
+                                    Prepare::LaunchHidden {
+                                        app: app.clone(),
+                                        bundle_id: bundle,
+                                    },
+                                    m.confidence,
+                                ));
+                            }
+                        }
+                    }
+                }
+                Tier1Outcome::Ambiguous(ms) => {
+                    let ids: Vec<RoutineId> = ms.iter().map(|m| m.routine.clone()).collect();
+                    let key = format!("cand:{ids:?}");
+                    if self.send_once(key) {
+                        out.push(self.prepare(
+                            &req,
+                            None,
+                            Prepare::Candidates { routines: ids },
+                            0.0,
+                        ));
+                    }
+                }
+                Tier1Outcome::Weak(m) => {
+                    let key = format!("cand:{}", m.routine);
+                    if self.send_once(key) {
+                        out.push(self.prepare(
+                            &req,
+                            None,
+                            Prepare::Candidates {
+                                routines: vec![m.routine.clone()],
+                            },
+                            m.confidence,
+                        ));
+                    }
+                }
+                Tier1Outcome::NoMatch => {
+                    let long = c.words.len() >= self.config.connect_after_words;
+                    if long && !irreversible_verb && !negated && self.send_once("connect".into()) {
+                        out.push(self.prepare(&req, None, Prepare::ConnectTier3, 0.0));
+                    }
+                }
+                Tier1Outcome::Vetoed { .. } | Tier1Outcome::MissingObject { .. } => {}
+            }
+        }
+        Ok(out)
+    }
+
+    // ----- End of utterance: commit -----
+
+    fn on_end(&mut self, at: u64) -> Result<Vec<Decision>, MatchError> {
+        if self.utt.end.is_some() {
+            return Ok(Vec::new());
+        }
+        self.utt.end = Some(at);
+        let text = self.utt.last_partial.clone();
+        let words = normalize(&text);
+        if words.is_empty() {
+            return Ok(Vec::new());
+        }
+        let clauses = self.clauses(&words)?;
+        // Commit only when tier 1 resolved every clause completely and none
+        // is irreversible. Everything else waits for the final transcript.
+        let all_ready = clauses.iter().all(|c| {
+            c.result
+                .confident()
+                .is_some_and(|m| m.complete() && !m.irreversible)
+        });
+        if !all_ready {
+            return Ok(Vec::new());
+        }
+        let start = self.start(at);
+        let mut out =
+            self.commit_clauses(&text, &clauses, at, start, Some(at), Stage::EndOfUtterance)?;
+        self.utt.committed = Some(
+            out.iter()
+                .filter(|d| d.fires())
+                .filter_map(|d| d.routine.clone().map(|r| (r, d.slots.clone())))
+                .collect(),
+        );
+        let release = self.release(&text, &out, at, start, Some(at), Stage::EndOfUtterance);
+        out.extend(release);
+        Ok(out)
+    }
+
+    /// Decisions for resolved clauses: skip the redundant ones, settle the
+    /// others.
+    fn commit_clauses(
+        &self,
+        text: &str,
+        clauses: &[Clause],
+        at: u64,
+        start: u64,
+        end: Option<u64>,
+        stage: Stage,
+    ) -> Result<Vec<Decision>, MatchError> {
+        let dropped = self.redundant(clauses);
+        let n = clauses.len();
+        let mut out = Vec::new();
+        for (i, c) in clauses.iter().enumerate() {
+            let req = Req {
+                text,
+                words: c.words.clone(),
+                at,
+                start,
+                end,
+                stage,
+                shadow: c.result.shadow.iter().map(Tier1Match::shadow_hit).collect(),
+                clause: i,
+                clauses: n,
+            };
+            if let (Some(reason), Some(m)) = (&dropped[i], c.result.confident()) {
+                out.push(self.decision(
+                    &req,
+                    Tier::Reflex,
+                    Action::Skip {
+                        reason: reason.clone(),
+                    },
+                    Some(m.routine.clone()),
+                    m.slots.clone(),
+                    m.confidence,
+                    format!("dropped from the resolved request: {reason}"),
+                ));
+                continue;
+            }
+            out.push(self.route(&req, c.result.clone())?);
+        }
+        Ok(out)
+    }
+
+    /// The release decision for apps launched hidden and not used.
+    fn release(
+        &self,
+        text: &str,
+        decisions: &[Decision],
+        at: u64,
+        start: u64,
+        end: Option<u64>,
+        stage: Stage,
+    ) -> Option<Decision> {
+        let used: HashSet<AppId> = decisions
+            .iter()
+            .filter(|d| d.fires())
+            .filter_map(|d| d.routine.as_ref())
+            .filter_map(|r| self.tier1.routine(r))
+            .filter_map(|r| r.valid_for.as_ref().map(|v| v.app.clone()))
+            .collect();
+        let unused: Vec<String> = self
+            .utt
+            .launched
+            .iter()
+            .filter(|(app, _)| !used.contains(app))
+            .map(|(_, b)| b.clone())
+            .collect();
+        if unused.is_empty() {
+            return None;
+        }
+        let req = Req {
+            text,
+            words: Vec::new(),
+            at,
+            start,
+            end,
+            stage,
+            shadow: Vec::new(),
+            clause: 0,
+            clauses: 1,
+        };
+        Some(self.decision(
+            &req,
+            Tier::Reflex,
+            Action::Release { bundle_ids: unused },
+            None,
+            SlotValues::new(),
+            1.0,
+            "apps launched hidden for this utterance that the request does not use".into(),
+        ))
+    }
+
+    // ----- Final transcript -----
+
+    fn on_final(&mut self, text: &str, at: u64) -> Result<Vec<Decision>, MatchError> {
+        let start = self.start(at);
+        let end = self.utt.end.unwrap_or(at);
+        let Some(committed) = self.utt.committed.take() else {
+            let mut out = self.resolve_and_route(text, at, start, end, Stage::Final)?;
+            let release = self.release(text, &out, at, start, Some(end), Stage::Final);
+            out.extend(release);
+            return Ok(out);
+        };
+        let words = normalize(text);
+        let clauses = self.clauses(&words)?;
+        let now: Vec<(RoutineId, SlotValues)> = {
+            let dropped = self.redundant(&clauses);
+            clauses
+                .iter()
+                .zip(&dropped)
+                .filter(|(_, d)| d.is_none())
+                .filter_map(|(c, _)| c.result.confident())
+                .filter(|m| m.complete())
+                .map(|m| (m.routine.clone(), m.slots.clone()))
+                .collect()
+        };
+        let req = Req {
+            text,
+            words: words.clone(),
+            at,
+            start,
+            end: Some(end),
+            stage: Stage::Final,
+            shadow: Vec::new(),
+            clause: 0,
+            clauses: 1,
+        };
+        if now == committed {
+            return Ok(vec![self.decision(
+                &req,
+                Tier::Reflex,
+                Action::Confirmed,
+                committed.first().map(|(r, _)| r.clone()),
+                committed
+                    .first()
+                    .map(|(_, s)| s.clone())
+                    .unwrap_or_default(),
+                1.0,
+                "the final transcript agrees with what was committed at the end of the utterance"
+                    .into(),
+            )]);
+        }
+        let mut out = Vec::new();
+        for (fired, slots) in committed.iter().filter(|c| !now.contains(c)) {
+            let undo = self.tier1.opposite_of(fired, slots)?;
+            let explanation = match &undo {
+                Some((m, via)) => format!(
+                    "the final transcript contradicts {fired} committed at the end of the \
+                     utterance; undo with {} (its opposite {via:?})",
+                    m.routine
+                ),
+                None => format!(
+                    "the final transcript contradicts {fired} committed at the end of the \
+                     utterance; no opposite routine is known, so it cannot be undone automatically"
+                ),
+            };
+            out.push(self.decision(
+                &req,
+                Tier::Reflex,
+                Action::Correct {
+                    fired: fired.clone(),
+                    undo: undo.map(|(m, via)| Undo {
+                        routine: m.routine,
+                        slots: m.slots,
+                        via,
+                    }),
+                },
+                Some(fired.clone()),
+                slots.clone(),
+                1.0,
+                explanation,
+            ));
+        }
+        let fresh = self.resolve_and_route(text, at, start, end, Stage::Final)?;
+        // A step committed already and still wanted is not run twice.
+        out.extend(fresh.into_iter().map(|mut d| {
+            let again = d.fires()
+                && d.routine
+                    .as_ref()
+                    .is_some_and(|r| committed.contains(&(r.clone(), d.slots.clone())));
+            if again {
+                d.action = Action::Confirmed;
+                d.explanation = format!("already committed: {}", d.explanation);
+            }
+            d
+        }));
+        Ok(out)
+    }
+
+    /// The full pipeline on a final transcript or typed request: clauses,
+    /// then tier 1, tier 2 and tier 3 per clause.
+    fn resolve_and_route(
+        &self,
+        text: &str,
+        at: u64,
+        start: u64,
+        end: u64,
+        stage: Stage,
+    ) -> Result<Vec<Decision>, MatchError> {
+        let words = normalize(text);
+        let clauses = self.clauses(&words)?;
+        self.commit_clauses(text, &clauses, at, start, Some(end), stage)
+    }
+
+    /// One clause through the tiers.
+    fn route(&self, req: &Req<'_>, r: Tier1Result) -> Result<Decision, MatchError> {
+        let frame = r.frame.clone();
+        match r.outcome {
+            Tier1Outcome::Match(m) => {
+                let why = format!("tier 1: {}", m.describe());
+                self.settle(
+                    req,
+                    Tier::Reflex,
+                    m.routine.clone(),
+                    m.slots,
+                    m.pending,
+                    m.confidence,
+                    why,
+                )
+            }
+            Tier1Outcome::Vetoed { routine, rule } => Ok(self.decision(
+                req,
+                Tier::Reflex,
+                Action::Nothing,
+                None,
+                SlotValues::new(),
+                1.0,
+                format!("tier 1: {routine} vetoed: {rule}"),
+            )),
+            Tier1Outcome::MissingObject { verb, slot } => Ok(self.decision(
+                req,
+                Tier::Reflex,
+                Action::Ask {
+                    slot: slot.clone(),
+                    heard: None,
+                    candidates: Vec::new(),
+                },
+                None,
+                SlotValues::new(),
+                1.0,
+                format!("tier 1: verb {verb:?} with nothing after it; ask for {slot:?} only"),
+            )),
+            Tier1Outcome::Weak(m) => {
+                let why = format!(
+                    "tier 1: {} is below its accept threshold {:.2}",
+                    m.describe(),
+                    m.accept
+                );
+                self.tier2(req, frame.map(|f| f.verb), vec![m.routine], why)
+            }
+            Tier1Outcome::Ambiguous(ms) => {
+                let names: Vec<String> = ms
+                    .iter()
+                    .map(|m| format!("{} ({:.2})", m.routine, m.confidence))
+                    .collect();
+                let why = format!("tier 1: ambiguous between {}", names.join(", "));
+                self.tier2(
+                    req,
+                    frame.map(|f| f.verb),
+                    ms.into_iter().map(|m| m.routine).collect(),
+                    why,
+                )
+            }
+            Tier1Outcome::NoMatch => {
+                if req.words.is_empty() {
+                    return Ok(self.decision(
+                        req,
+                        Tier::Reflex,
+                        Action::Nothing,
+                        None,
+                        SlotValues::new(),
+                        1.0,
+                        "empty request".into(),
+                    ));
+                }
+                self.tier2(
+                    req,
+                    frame.map(|f| f.verb),
+                    Vec::new(),
+                    "tier 1: no trigger matched".into(),
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decision(
+        &self,
+        req: &Req<'_>,
+        tier: Tier,
+        action: Action,
+        routine: Option<RoutineId>,
+        slots: SlotValues,
+        confidence: f32,
+        explanation: String,
+    ) -> Decision {
+        let decided_at = if tier == Tier::Reflex {
+            req.at
+        } else {
+            self.clock.now_unix_ms()
+        };
+        let route = match (&action, &routine) {
+            (Action::Fire, Some(id)) => self.tier1.routine(id).and_then(|r| {
+                r.routes_by_time_to_done()
+                    .first()
+                    .and_then(|&i| r.route_key(i))
+            }),
+            _ => None,
+        };
+        Decision {
+            tier,
+            action,
+            routine,
+            slots,
+            route,
+            clause: req.clause,
+            clauses: req.clauses,
+            confidence,
+            stage: req.stage,
+            utterance_start_unix_ms: req.start,
+            request_end_unix_ms: req.end,
+            decided_at_unix_ms: decided_at,
+            explanation,
+            would_have_fired: req.shadow.clone(),
+            race: None,
+        }
+    }
+
+    fn context(&self, req: &Req<'_>) -> DecideContext {
+        DecideContext {
+            request: req.text.to_owned(),
+            frontmost_app: self.frontmost_app.clone(),
+            now_unix_ms: Some(req.at),
+            tree_text: None,
+        }
+    }
+
+    /// Turns a known routine with its slots into a decision: fire when every
+    /// slot is filled, otherwise settle the first open slot (a slot question
+    /// for several entities, tier 3 for an unknown one, the user for a
+    /// missing one).
+    #[allow(clippy::too_many_arguments)]
+    fn settle(
+        &self,
+        req: &Req<'_>,
+        mut tier: Tier,
+        routine: RoutineId,
+        mut slots: SlotValues,
+        pending: Vec<PendingSlot>,
+        mut confidence: f32,
+        mut why: String,
+    ) -> Result<Decision, MatchError> {
+        let accept = self
+            .tier1
+            .routine(&routine)
+            .map_or(1.0, |r| r.thresholds.accept);
+        for p in pending {
+            let (slot, heard, candidates) = match p {
+                PendingSlot::Ambiguous {
+                    slot,
+                    heard,
+                    candidates,
+                } => {
+                    if let Some((i, p)) = self.choose_entity(req, &slot, &candidates, accept) {
+                        tier = Tier::Decide;
+                        confidence = confidence.min(p);
+                        why.push_str(&format!(
+                            "; tier 2 chose {:?} for slot {slot:?} with probability {p:.2}",
+                            entity_label(&candidates[i])
+                        ));
+                        slots.insert(slot, SlotValue::Entity(candidates[i].clone()));
+                        continue;
+                    }
+                    if self.decider.is_some() {
+                        tier = Tier::Decide;
+                    }
+                    why.push_str(&format!(
+                        "; {} cached entities fit {heard:?} for slot {slot:?}, ask the user",
+                        candidates.len()
+                    ));
+                    (slot, Some(heard), candidates)
+                }
+                PendingSlot::NotFound { slot, heard } => {
+                    why.push_str(&format!(
+                        "; no cached entity for {heard:?} in slot {slot:?}, tier 3 can look it up"
+                    ));
+                    return Ok(self.escalate(req, Some(routine), confidence, why, None));
+                }
+                PendingSlot::Missing { slot } => {
+                    why.push_str(&format!("; slot {slot:?} is missing, ask for it only"));
+                    (slot, None, Vec::new())
+                }
+                PendingSlot::AskAlways { slot, heard } => {
+                    why.push_str(&format!("; slot {slot:?} is always asked"));
+                    (slot, Some(heard), Vec::new())
+                }
+            };
+            return Ok(self.decision(
+                req,
+                tier,
+                Action::Ask {
+                    slot,
+                    heard,
+                    candidates,
+                },
+                Some(routine),
+                slots,
+                confidence,
+                why,
+            ));
+        }
+        Ok(self.decision(
+            req,
+            tier,
+            Action::Fire,
+            Some(routine),
+            slots,
+            confidence,
+            why,
+        ))
+    }
+
+    /// Asks the decision model which entity fills a slot. The answer counts
+    /// when its probability reaches the routine's `accept` threshold.
+    fn choose_entity(
+        &self,
+        req: &Req<'_>,
+        slot: &str,
+        candidates: &[reflex_types::Entity],
+        accept: f32,
+    ) -> Option<(usize, f32)> {
+        let decider = self.decider.as_ref()?;
+        if candidates.len() < 2 {
+            return None;
+        }
+        let labels: Vec<String> = candidates.iter().map(entity_label).collect();
+        let q = slot_question(req.text, slot, &labels, &self.context(req));
+        let (i, p) = decider.decide(&q, &CancelToken::new()).ok()?.best()?;
+        (p >= accept && i < candidates.len()).then_some((i, p))
+    }
+
+    /// Tier 3, through the escalator when there is one.
+    fn escalate(
+        &self,
+        req: &Req<'_>,
+        hint: Option<RoutineId>,
+        confidence: f32,
+        mut why: String,
+        race: Option<RaceReport>,
+    ) -> Decision {
+        let action = match &self.escalator {
+            None => Action::Escalate,
+            Some(e) => match e.escalate(&self.escalation_request(req, hint), &CancelToken::new()) {
+                Ok(esc) => Action::Planned(esc),
+                Err(err) => {
+                    why.push_str(&format!("; tier 3: {err}"));
+                    Action::Escalate
+                }
+            },
+        };
+        let mut d = self.decision(
+            req,
+            Tier::Plan,
+            action,
+            None,
+            SlotValues::new(),
+            confidence,
+            why,
+        );
+        d.race = race;
+        d
+    }
+
+    fn escalation_request(&self, req: &Req<'_>, hint: Option<RoutineId>) -> EscalationRequest {
+        EscalationRequest {
+            text: req.text.to_owned(),
+            utterance_start_unix_ms: req.start,
+            now_unix_ms: req.at,
+            hint,
+        }
+    }
+
+    /// The routines put to the decision model for a text: `hints` first,
+    /// then the shortlist. With `restrict` and a verb frame, only routines
+    /// of that frame (falling back to all when the frame has none).
+    pub fn shortlist_for(
+        &self,
+        text: &str,
+        hints: Vec<RoutineId>,
+        restrict: bool,
+    ) -> Result<Vec<RoutineId>, MatchError> {
+        let Some(shortlist) = &self.shortlist else {
+            return Ok(hints);
+        };
+        let k = self.config.shortlist_k.max(1);
+        let frame = self
+            .tier1
+            .frames()
+            .leading(&normalize(text))
+            .map(|h| h.frame.verb);
+        let in_frame = |id: &RoutineId| -> bool {
+            let Some(verb) = &frame else { return true };
+            self.tier1
+                .routine(id)
+                .and_then(|r| self.tier1.frames().of_routine(r))
+                .is_some_and(|f| &f.verb == verb)
+        };
+        let all = shortlist
+            .top_k(text, shortlist.len())
+            .map_err(MatchError::Shortlist)?;
+        let restricted = restrict && frame.is_some() && all.iter().any(|c| in_frame(&c.id));
+        let mut ids = hints;
+        for c in all {
+            if ids.len() >= k {
+                break;
+            }
+            if (!restricted || in_frame(&c.id)) && !ids.contains(&c.id) {
+                ids.push(c.id);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// The routine tier 2 picks for a text and its probability, with or
+    /// without the frame restriction. For benchmarks: no thresholds, no
+    /// guard, no slots.
+    pub fn tier2_pick(
+        &self,
+        text: &str,
+        restrict: bool,
+    ) -> Result<Option<(RoutineId, f32)>, MatchError> {
+        let Some(decider) = &self.decider else {
+            return Ok(None);
+        };
+        let ids = self.shortlist_for(text, Vec::new(), restrict)?;
+        let routines: Vec<&Routine> = ids.iter().filter_map(|id| self.tier1.routine(id)).collect();
+        let iq = intent_question(text, &routines, &DecideContext::default());
+        let Ok(answer) = decider.decide(&iq.question, &CancelToken::new()) else {
+            return Ok(None);
+        };
+        Ok(answer
+            .best()
+            .and_then(|(i, p)| iq.routine_at(i).cloned().map(|id| (id, p))))
+    }
+
+    /// Tier 2: shortlist, intent question, thresholds.
+    fn tier2(
+        &self,
+        req: &Req<'_>,
+        frame: Option<String>,
+        hints: Vec<RoutineId>,
+        mut why: String,
+    ) -> Result<Decision, MatchError> {
+        let Some(decider) = &self.decider else {
+            why.push_str("; no decision model");
+            return Ok(self.escalate(req, hints.into_iter().next(), 0.0, why, None));
+        };
+        let ids = self.shortlist_for(req.text, hints, self.config.restrict_to_frame)?;
+        if let (Some(f), true) = (&frame, self.config.restrict_to_frame) {
+            why.push_str(&format!("; shortlist restricted to the {f:?} frame"));
+        }
+        let routines: Vec<&Routine> = ids
+            .iter()
+            .filter_map(|id| self.tier1.routine(id))
+            .filter(|r| r.status == Status::Active)
+            .collect();
+        let iq = intent_question(req.text, &routines, &self.context(req));
+        let answer = match decider.decide(&iq.question, &CancelToken::new()) {
+            Ok(a) => a,
+            Err(e) => {
+                why.push_str(&format!("; tier 2 failed: {e}"));
+                return Ok(self.escalate(req, None, 0.0, why, None));
+            }
+        };
+        let Some((idx, p)) = answer.best() else {
+            why.push_str("; tier 2 gave no answer");
+            return Ok(self.escalate(req, None, 0.0, why, None));
+        };
+        let Some(id) = iq.routine_at(idx).cloned() else {
+            why.push_str(&format!("; tier 2: none of these ({p:.2})"));
+            return Ok(self.escalate(req, None, 0.0, why, None));
+        };
+        if let Some(reason) = self.tier1.guard_blocks(&id, &req.words) {
+            why.push_str(&format!(
+                "; tier 2 picked {id} ({p:.2}) but it is blocked: {reason}"
+            ));
+            return Ok(self.escalate(req, None, p, why, None));
+        }
+        let Some(routine) = self.tier1.routine(&id) else {
+            return Ok(self.escalate(req, None, p, why, None));
+        };
+        let th = routine.thresholds;
+        why.push_str(&format!("; tier 2 picked {id} with probability {p:.2}"));
+        if p >= th.accept {
+            why.push_str(&format!(" (accept {:.2})", th.accept));
+            return self.tier2_fire(req, routine, p, why, None);
+        }
+        if p < th.escalate {
+            why.push_str(&format!(", below escalate {:.2}", th.escalate));
+            return Ok(self.escalate(req, Some(id), p, why, None));
+        }
+        why.push_str(&format!(
+            ", shaky (between {:.2} and {:.2}): confirm question raced against tier 3",
+            th.escalate, th.accept
+        ));
+        self.race(req, routine, decider.clone(), p, why)
+    }
+
+    /// A routine chosen by tier 2: find its slots, then settle.
+    fn tier2_fire(
+        &self,
+        req: &Req<'_>,
+        routine: &Routine,
+        p: f32,
+        why: String,
+        race: Option<RaceReport>,
+    ) -> Result<Decision, MatchError> {
+        let (slots, pending) = self.slots_from_paraphrase(routine, &req.words)?;
+        let mut d = self.settle(
+            req,
+            Tier::Decide,
+            routine.id.clone(),
+            slots,
+            pending,
+            p,
+            why,
+        )?;
+        d.race = race;
+        Ok(d)
+    }
+
+    /// Slot values of a routine for a request that matched none of its
+    /// triggers: entity slots are found by scanning the request for cached
+    /// names; other slots cannot be placed and count as missing.
+    fn slots_from_paraphrase(
+        &self,
+        routine: &Routine,
+        words: &[String],
+    ) -> Result<(SlotValues, Vec<PendingSlot>), MatchError> {
+        let mut slots = SlotValues::new();
+        let mut pending = Vec::new();
+        let resolver = self.tier1.resolver();
+        for (name, spec) in &routine.slots {
+            if !self.tier1.needs(&routine.id, name) {
+                continue;
+            }
+            let span = match spec.resolve {
+                Resolve::EntityCache => resolver
+                    .find_in(words, spec.app.as_ref(), spec.ty)
+                    .into_iter()
+                    .next(),
+                _ => None,
+            };
+            let Some(span) = span else {
+                pending.push(PendingSlot::Missing { slot: name.clone() });
+                continue;
+            };
+            match resolver.resolve(&span, spec.app.as_ref(), spec.ty, true)? {
+                EntityLookup::Resolved(e, _) => {
+                    slots.insert(name.clone(), SlotValue::Entity(e));
+                }
+                EntityLookup::Ambiguous(candidates) => pending.push(PendingSlot::Ambiguous {
+                    slot: name.clone(),
+                    heard: span.join(" "),
+                    candidates,
+                }),
+                EntityLookup::NotFound => pending.push(PendingSlot::NotFound {
+                    slot: name.clone(),
+                    heard: span.join(" "),
+                }),
+            }
+        }
+        Ok((slots, pending))
+    }
+
+    /// A shaky tier 2 match: tier 3 starts on one thread while the decision
+    /// model answers a confirmation question on another. The first
+    /// confident answer wins and the other is cancelled.
+    fn race(
+        &self,
+        req: &Req<'_>,
+        routine: &Routine,
+        decider: Arc<dyn DecisionModel>,
+        p: f32,
+        mut why: String,
+    ) -> Result<Decision, MatchError> {
+        enum Msg {
+            T2(Result<DecideAnswer, DecideError>),
+            T3(Result<Escalation, EscalateError>),
+        }
+        let trigger = routine.triggers.first().cloned().unwrap_or_default();
+        let q = confirm_question(
+            req.text,
+            &trigger,
+            &routine.negatives,
+            &routine.opposites,
+            &self.context(req),
+        );
+        let accept = routine.thresholds.accept;
+        let c2 = CancelToken::new();
+        let c3 = CancelToken::new();
+        let esc_req = self.escalation_request(req, Some(routine.id.clone()));
+
+        let (winner, t3_result, yes) = std::thread::scope(|s| {
+            let (tx, rx) = mpsc::channel::<Msg>();
+            if let Some(e) = &self.escalator {
+                let (tx, c3, esc_req) = (tx.clone(), c3.clone(), &esc_req);
+                s.spawn(move || {
+                    let _ = tx.send(Msg::T3(e.escalate(esc_req, &c3)));
+                });
+            }
+            {
+                let (tx, c2, q) = (tx.clone(), c2.clone(), &q);
+                s.spawn(move || {
+                    let _ = tx.send(Msg::T2(decider.decide(q, &c2)));
+                });
+            }
+            drop(tx);
+            let mut t2_done = false;
+            let mut t3_done = self.escalator.is_none();
+            let mut yes: Option<f32> = None;
+            let mut t3: Option<Result<Escalation, EscalateError>> = None;
+            let mut winner = None;
+            for msg in rx.iter() {
+                match msg {
+                    Msg::T2(r) => {
+                        t2_done = true;
+                        yes = r.ok().and_then(|a| a.probs.get(CONFIRM_YES).copied());
+                        if yes.is_some_and(|y| y >= accept) {
+                            winner = Some(Tier::Decide);
+                            c3.cancel();
+                            break;
+                        }
+                    }
+                    Msg::T3(r) => {
+                        t3_done = true;
+                        if r.is_ok() {
+                            winner = Some(Tier::Plan);
+                            c2.cancel();
+                        }
+                        t3 = Some(r);
+                        if winner.is_some() {
+                            break;
+                        }
+                    }
+                }
+                if t2_done && t3_done {
+                    break;
+                }
+            }
+            (winner, t3, yes)
+            // The scope joins both threads here. The loser was cancelled and
+            // returns at its next poll.
+        });
+        let report = RaceReport {
+            winner,
+            tier2_cancelled: c2.is_cancelled(),
+            tier3_cancelled: c3.is_cancelled(),
+        };
+        match (winner, t3_result) {
+            (Some(Tier::Decide), _) => {
+                why.push_str(&format!(
+                    "; confirmed yes with probability {:.2}",
+                    yes.unwrap_or_default()
+                ));
+                self.tier2_fire(req, routine, yes.unwrap_or(p), why, Some(report))
+            }
+            (Some(_), Some(Ok(esc))) => {
+                why.push_str("; tier 3 was confident first");
+                let mut d = self.decision(
+                    req,
+                    Tier::Plan,
+                    Action::Planned(esc),
+                    None,
+                    SlotValues::new(),
+                    p,
+                    why,
+                );
+                d.race = Some(report);
+                Ok(d)
+            }
+            (_, t3_result) => {
+                match yes {
+                    Some(y) => why.push_str(&format!("; confirmation not confident ({y:.2})")),
+                    None => why.push_str("; confirmation failed"),
+                }
+                if let Some(Err(e)) = &t3_result {
+                    why.push_str(&format!("; tier 3: {e}"));
+                }
+                let mut d = self.decision(
+                    req,
+                    Tier::Plan,
+                    Action::Escalate,
+                    None,
+                    SlotValues::new(),
+                    p,
+                    why,
+                );
+                d.race = Some(report);
+                Ok(d)
+            }
+        }
+    }
+}
+
+/// The deep link of the routine's first link route, rendered, when every
+/// slot it needs is filled.
+fn first_link(routine: &Routine, slots: &SlotValues) -> Option<String> {
+    routine
+        .routes_by_time_to_done()
+        .into_iter()
+        .find_map(|i| match &routine.routes[i] {
+            Route::Link { open, .. } => render_url(open, slots).ok(),
+            _ => None,
+        })
+}
+
+/// Normalized words of a text, as the matcher sees them.
+pub fn words(text: &str) -> Vec<String> {
+    normalize(text)
+}

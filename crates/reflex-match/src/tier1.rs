@@ -1,0 +1,710 @@
+//! Tier 1: exact and fuzzy matching of an utterance against routine
+//! triggers, with no model and no network.
+//!
+//! Rules, in the order they apply:
+//!
+//! 1. The utterance is normalized ([`crate::normalize`]). Its leading verb
+//!    selects a verb frame ([`crate::frames`]), if one fits.
+//! 2. A trigger matches when it lines up with every word of the utterance.
+//!    Literal words match exactly, except that a literal that is a known
+//!    name (an app, a cached entity, a candidate from the
+//!    [`crate::CandidateSource`]) may match fuzzily, and under a frame only
+//!    names of the frame's object types may. Slots take one or more words.
+//! 3. Vetoes. A match is dropped when a negation word sits inside a slot,
+//!    when the utterance starts like one of the routine's negative examples,
+//!    or when it matches one of the routine's opposites.
+//! 4. If nothing matched and the utterance holds a negation word, the
+//!    negations are removed and the triggers tried again. A match there is
+//!    reported as vetoed by that negation: `don't open slack` names
+//!    `slack.open` and never acts on it.
+//! 5. Slots are resolved: literal text, or the entity cache for
+//!    `entity_cache` slots (fuzzily only when the frame allows the slot's
+//!    type). A slot is needed when the matched trigger or a route uses it;
+//!    a needed slot that is missing is asked for, or drops the routine when
+//!    its spec says `fail`.
+//! 6. Ranking: by confidence, then by the number of literal words (greedy
+//!    longest match). Another routine within the ambiguity margin with at
+//!    least as many literal words makes the result ambiguous.
+//! 7. The best match is confident when its confidence reaches its routine's
+//!    `accept` threshold.
+//! 8. An utterance that is only a frame's verb (`open`, `message`) asks for
+//!    the frame's first required slot.
+
+use crate::candidates::CandidateItem;
+use crate::decision::ShadowHit;
+use crate::entities::{EntityLookup, EntityResolver};
+use crate::frames::{frame_allows, Frames};
+use crate::normalize::{is_negation, normalize, without_negations};
+use crate::template::{align, Alignment, FuzzyHit, Part, Template, Vocabulary};
+use reflex_types::{
+    placeholders, render, AppId, Entity, Missing, ObjectType, Resolve, RiskClass, Routine,
+    RoutineId, SlotType, SlotValue, SlotValues, Status, StoreError, VerbFrame,
+};
+use std::collections::HashSet;
+
+/// A slot that tier 1 could not fill by itself.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PendingSlot {
+    /// The utterance has no words for it and its spec says to ask.
+    Missing {
+        /// The slot.
+        slot: String,
+    },
+    /// Its spec says to always ask the user.
+    AskAlways {
+        /// The slot.
+        slot: String,
+        /// The words heard for it.
+        heard: String,
+    },
+    /// Several cached entities fit.
+    Ambiguous {
+        /// The slot.
+        slot: String,
+        /// The words heard for it.
+        heard: String,
+        /// The entities, best first.
+        candidates: Vec<Entity>,
+    },
+    /// No cached entity fits.
+    NotFound {
+        /// The slot.
+        slot: String,
+        /// The words heard for it.
+        heard: String,
+    },
+}
+
+impl PendingSlot {
+    /// The slot name.
+    pub fn slot(&self) -> &str {
+        match self {
+            PendingSlot::Missing { slot }
+            | PendingSlot::AskAlways { slot, .. }
+            | PendingSlot::Ambiguous { slot, .. }
+            | PendingSlot::NotFound { slot, .. } => slot,
+        }
+    }
+}
+
+/// One routine that lined up with the utterance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tier1Match {
+    /// The routine.
+    pub routine: RoutineId,
+    /// Its status.
+    pub status: Status,
+    /// True when it must be treated as irreversible: the routine says so,
+    /// its frame is irreversible, or the utterance's verb is.
+    pub irreversible: bool,
+    /// The app it is valid for.
+    pub app: Option<AppId>,
+    /// The verb frame selected by the utterance, if any.
+    pub frame: Option<String>,
+    /// The trigger that matched, as written.
+    pub trigger: String,
+    /// Its index in the routine's triggers.
+    pub trigger_index: usize,
+    /// Product of the word scores and the entity scores: 1 for an exact
+    /// match, lower for every fuzzy word or name.
+    pub confidence: f32,
+    /// The routine's `accept` threshold.
+    pub accept: f32,
+    /// Literal words matched.
+    pub literals: usize,
+    /// Slots filled.
+    pub slots: SlotValues,
+    /// Slots not filled.
+    pub pending: Vec<PendingSlot>,
+    /// Words matched fuzzily.
+    pub fuzzy: Vec<FuzzyHit>,
+}
+
+impl Tier1Match {
+    /// True when every slot is filled.
+    pub fn complete(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// One line on how it matched.
+    pub fn describe(&self) -> String {
+        let mut s = format!(
+            "trigger {:?} of {} matched {}",
+            self.trigger,
+            self.routine,
+            if self.fuzzy.is_empty() {
+                "exactly".to_owned()
+            } else {
+                format!("with confidence {:.2}", self.confidence)
+            }
+        );
+        for f in &self.fuzzy {
+            s.push_str(&format!(" ({:?} heard as {:?})", f.heard, f.name));
+        }
+        s
+    }
+
+    /// The shadow log entry for it.
+    pub fn shadow_hit(&self) -> ShadowHit {
+        ShadowHit {
+            routine: self.routine.clone(),
+            slots: self.slots.clone(),
+            confidence: self.confidence,
+            trigger: self.trigger.clone(),
+        }
+    }
+}
+
+/// What tier 1 made of an utterance, among active routines.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tier1Outcome {
+    /// One routine, at or above its `accept` threshold, with no rival.
+    Match(Tier1Match),
+    /// One routine, below its `accept` threshold.
+    Weak(Tier1Match),
+    /// Several routines within the ambiguity margin, best first.
+    Ambiguous(Vec<Tier1Match>),
+    /// A routine's trigger is in the utterance but a rule vetoes it.
+    Vetoed {
+        /// The routine.
+        routine: RoutineId,
+        /// Which rule, in words.
+        rule: String,
+    },
+    /// The utterance is a frame's verb with nothing after it.
+    MissingObject {
+        /// The frame's verb.
+        verb: String,
+        /// The required slot to ask for.
+        slot: String,
+    },
+    /// Nothing matched.
+    NoMatch,
+}
+
+/// Tier 1's answer for one utterance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tier1Result {
+    /// The normalized words.
+    pub words: Vec<String>,
+    /// The verb frame selected by the leading words.
+    pub frame: Option<VerbFrame>,
+    /// The outcome among active routines.
+    pub outcome: Tier1Outcome,
+    /// Shadow and demoted routines that would have matched confidently.
+    pub shadow: Vec<Tier1Match>,
+}
+
+impl Tier1Result {
+    /// The confident match, if any.
+    pub fn confident(&self) -> Option<&Tier1Match> {
+        match &self.outcome {
+            Tier1Outcome::Match(m) => Some(m),
+            _ => None,
+        }
+    }
+}
+
+/// A routine with its templates compiled.
+#[derive(Debug, Clone)]
+pub(crate) struct Compiled {
+    pub routine: Routine,
+    pub triggers: Vec<Template>,
+    pub negatives: Vec<Template>,
+    pub opposites: Vec<Template>,
+    /// Slots used by a route.
+    pub route_slots: HashSet<String>,
+    /// Slots used by a trigger or a route: what a paraphrase must fill.
+    pub needed: HashSet<String>,
+    /// Treated as irreversible (routine or frame says so).
+    pub irreversible: bool,
+}
+
+/// Every string inside a JSON value.
+fn strings(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::String(s) => out.push(s.clone()),
+        serde_json::Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
+        serde_json::Value::Object(o) => o.values().for_each(|x| strings(x, out)),
+        _ => {}
+    }
+}
+
+fn slots_in(texts: &[String]) -> HashSet<String> {
+    texts
+        .iter()
+        .filter_map(|t| placeholders(t).ok())
+        .flatten()
+        .collect()
+}
+
+impl Compiled {
+    fn new(routine: Routine, frames: &Frames) -> Self {
+        let compile = |list: &[String]| list.iter().filter_map(|t| Template::compile(t)).collect();
+        let mut route_texts = Vec::new();
+        if let Ok(v) = serde_json::to_value(&routine.routes) {
+            strings(&v, &mut route_texts);
+        }
+        let route_slots = slots_in(&route_texts);
+        let mut needed = slots_in(&routine.triggers);
+        needed.extend(route_slots.iter().cloned());
+        Compiled {
+            triggers: routine
+                .triggers
+                .iter()
+                .map(|t| {
+                    Template::compile(t).unwrap_or(Template {
+                        text: t.clone(),
+                        parts: Vec::new(),
+                    })
+                })
+                .collect(),
+            negatives: compile(&routine.negatives),
+            opposites: compile(&routine.opposites),
+            route_slots,
+            needed,
+            irreversible: frames.irreversible(&routine),
+            routine,
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.routine.status == Status::Active
+    }
+}
+
+/// The object type of a cached entity, for the vocabulary.
+fn object_of(kind: SlotType) -> ObjectType {
+    match kind {
+        SlotType::Contact | SlotType::Channel => ObjectType::Conversation,
+        SlotType::App => ObjectType::App,
+        SlotType::File => ObjectType::File,
+        SlotType::Folder => ObjectType::Folder,
+        SlotType::Url => ObjectType::Url,
+        SlotType::Setting => ObjectType::SettingsPane,
+        SlotType::String | SlotType::Number => ObjectType::Text,
+    }
+}
+
+/// The tier 1 matcher over a fixed set of routines.
+#[derive(Debug, Clone)]
+pub struct Tier1 {
+    routines: Vec<Compiled>,
+    vocab: Vocabulary,
+    resolver: EntityResolver,
+    frames: Frames,
+    margin: f32,
+}
+
+enum Candidate {
+    Ok(Tier1Match),
+    Vetoed(String),
+}
+
+impl Tier1 {
+    /// Compiles the routines. `names` are candidates whose names may be
+    /// matched fuzzily (installed apps, open tabs, recent files, app map
+    /// display names). Each routine's `valid_for.app`, each slot's app and
+    /// each cached entity name are added to them.
+    pub fn new(
+        routines: Vec<Routine>,
+        names: &[CandidateItem],
+        resolver: EntityResolver,
+        frames: Frames,
+        margin: f32,
+    ) -> Self {
+        let mut vocab = Vocabulary::default();
+        for n in names {
+            vocab.add(&n.name, n.object);
+        }
+        for r in &routines {
+            if let Some(v) = &r.valid_for {
+                vocab.add(v.app.as_str(), ObjectType::App);
+            }
+            for spec in r.slots.values() {
+                if let Some(app) = &spec.app {
+                    vocab.add(app.as_str(), ObjectType::App);
+                }
+            }
+        }
+        for (name, kind) in resolver.names() {
+            vocab.add(name, object_of(kind));
+        }
+        Tier1 {
+            routines: routines
+                .into_iter()
+                .map(|r| Compiled::new(r, &frames))
+                .collect(),
+            vocab,
+            resolver,
+            frames,
+            margin,
+        }
+    }
+
+    /// Number of routines loaded, of any status.
+    pub fn len(&self) -> usize {
+        self.routines.len()
+    }
+
+    /// True when no routine is loaded.
+    pub fn is_empty(&self) -> bool {
+        self.routines.is_empty()
+    }
+
+    fn compiled(&self, id: &RoutineId) -> Option<&Compiled> {
+        self.routines.iter().find(|c| &c.routine.id == id)
+    }
+
+    /// The routine with this id.
+    pub fn routine(&self, id: &RoutineId) -> Option<&Routine> {
+        self.compiled(id).map(|c| &c.routine)
+    }
+
+    /// True when the routine must be treated as irreversible.
+    pub fn irreversible(&self, id: &RoutineId) -> bool {
+        self.compiled(id).is_none_or(|c| c.irreversible)
+    }
+
+    /// True when a request phrased differently from every trigger must fill
+    /// the slot: a trigger or a route uses it.
+    pub fn needs(&self, routine: &RoutineId, slot: &str) -> bool {
+        self.compiled(routine)
+            .is_some_and(|c| c.needed.contains(slot))
+    }
+
+    /// Every routine, of any status.
+    pub fn routines(&self) -> impl Iterator<Item = &Routine> {
+        self.routines.iter().map(|c| &c.routine)
+    }
+
+    /// The entity resolver.
+    pub fn resolver(&self) -> &EntityResolver {
+        &self.resolver
+    }
+
+    /// The verb frames.
+    pub fn frames(&self) -> &Frames {
+        &self.frames
+    }
+
+    /// The ambiguity margin.
+    pub fn margin(&self) -> f32 {
+        self.margin
+    }
+
+    /// Matches a text.
+    pub fn match_text(&self, text: &str) -> Result<Tier1Result, StoreError> {
+        self.match_words(normalize(text))
+    }
+
+    /// Matches normalized words.
+    pub fn match_words(&self, words: Vec<String>) -> Result<Tier1Result, StoreError> {
+        let frame = self.frames.leading(&words);
+        if words.is_empty() {
+            return Ok(Tier1Result {
+                words,
+                frame: None,
+                outcome: Tier1Outcome::NoMatch,
+                shadow: Vec::new(),
+            });
+        }
+        let verb = frame.as_ref().map(|h| &h.frame);
+        let mut active = Vec::new();
+        let mut inactive = Vec::new();
+        let mut vetoes: Vec<(RoutineId, String)> = Vec::new();
+        for c in &self.routines {
+            match self.candidate(c, &words, verb)? {
+                Some(Candidate::Ok(m)) if c.active() => active.push(m),
+                Some(Candidate::Ok(m)) => inactive.push(m),
+                Some(Candidate::Vetoed(rule)) if c.active() => {
+                    vetoes.push((c.routine.id.clone(), rule))
+                }
+                _ => {}
+            }
+        }
+
+        let shadow = inactive
+            .into_iter()
+            .filter(|m| m.confidence >= m.accept)
+            .collect();
+
+        let outcome = if !active.is_empty() {
+            self.rank(active)
+        } else if let Some((routine, rule)) = vetoes.into_iter().next() {
+            Tier1Outcome::Vetoed { routine, rule }
+        } else if let Some(v) = self.negated(&words)? {
+            v
+        } else if let Some(h) = frame.as_ref().filter(|h| h.words == words.len()) {
+            Tier1Outcome::MissingObject {
+                verb: h.frame.verb.clone(),
+                slot: h
+                    .frame
+                    .required_slots
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "object".to_owned()),
+            }
+        } else {
+            Tier1Outcome::NoMatch
+        };
+        Ok(Tier1Result {
+            words,
+            frame: frame.map(|h| h.frame),
+            outcome,
+            shadow,
+        })
+    }
+
+    /// Ranks the matches of active routines.
+    fn rank(&self, mut matches: Vec<Tier1Match>) -> Tier1Outcome {
+        matches.sort_by(|a, b| {
+            b.confidence
+                .total_cmp(&a.confidence)
+                .then(b.literals.cmp(&a.literals))
+        });
+        let best = &matches[0];
+        let rivals: Vec<Tier1Match> = matches[1..]
+            .iter()
+            .filter(|m| {
+                m.routine != best.routine
+                    && best.confidence - m.confidence < self.margin
+                    && m.literals >= best.literals
+            })
+            .cloned()
+            .collect();
+        if !rivals.is_empty() {
+            let mut all = vec![best.clone()];
+            all.extend(rivals);
+            return Tier1Outcome::Ambiguous(all);
+        }
+        let best = matches.swap_remove(0);
+        if best.confidence >= best.accept {
+            Tier1Outcome::Match(best)
+        } else {
+            Tier1Outcome::Weak(best)
+        }
+    }
+
+    /// When the words hold a negation and, once it is removed, an active
+    /// routine's trigger matches, the outcome is a veto of that routine.
+    fn negated(&self, words: &[String]) -> Result<Option<Tier1Outcome>, StoreError> {
+        let Some(neg) = words.iter().find(|w| is_negation(w)) else {
+            return Ok(None);
+        };
+        let stripped = without_negations(words);
+        if stripped.is_empty() || stripped.len() == words.len() {
+            return Ok(None);
+        }
+        for c in self.routines.iter().filter(|c| c.active()) {
+            for t in &c.triggers {
+                if align(t, &stripped, &self.vocab, false, None).is_some() {
+                    return Ok(Some(Tier1Outcome::Vetoed {
+                        routine: c.routine.id.clone(),
+                        rule: format!("negation {neg:?} negates trigger {:?}", t.text),
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The best match of one routine, or its veto.
+    fn candidate(
+        &self,
+        c: &Compiled,
+        words: &[String],
+        frame: Option<&VerbFrame>,
+    ) -> Result<Option<Candidate>, StoreError> {
+        let allowed = frame.map(|f| f.objects.as_slice());
+        let mut best: Option<(usize, Alignment)> = None;
+        for (i, t) in c.triggers.iter().enumerate() {
+            if let Some(a) = align(t, words, &self.vocab, false, allowed) {
+                let better = best.as_ref().is_none_or(|(_, b)| {
+                    a.conf > b.conf || (a.conf == b.conf && a.literals > b.literals)
+                });
+                if better {
+                    best = Some((i, a));
+                }
+            }
+        }
+        let Some((ti, a)) = best else {
+            return Ok(None);
+        };
+        let template = &c.triggers[ti];
+        let trigger = &template.text;
+
+        // Vetoes.
+        for (slot, range) in &a.captures {
+            if let Some(n) = words[range.clone()].iter().find(|w| is_negation(w)) {
+                return Ok(Some(Candidate::Vetoed(format!(
+                    "negation {n:?} inside slot {slot:?} of trigger {trigger:?}"
+                ))));
+            }
+        }
+        if let Some(neg) = c
+            .negatives
+            .iter()
+            .find(|t| align(t, words, &self.vocab, true, None).is_some())
+        {
+            return Ok(Some(Candidate::Vetoed(format!(
+                "negative example {:?} of {}",
+                neg.text, c.routine.id
+            ))));
+        }
+        if let Some(opp) = c
+            .opposites
+            .iter()
+            .find(|t| align(t, words, &self.vocab, false, None).is_some())
+        {
+            return Ok(Some(Candidate::Vetoed(format!(
+                "opposite {:?} of {}",
+                opp.text, c.routine.id
+            ))));
+        }
+
+        // Slots. A slot is needed when this trigger or a route uses it.
+        let in_trigger: HashSet<&str> = template
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Slot(s) => Some(s.as_str()),
+                Part::Lit(_) => None,
+            })
+            .collect();
+        let mut slots = SlotValues::new();
+        let mut pending = Vec::new();
+        let mut conf = a.conf;
+        for (name, spec) in &c.routine.slots {
+            let heard: Vec<String> = a
+                .captures
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, r)| words[r.clone()].to_vec())
+                .unwrap_or_default();
+            if heard.is_empty() {
+                if !in_trigger.contains(name.as_str()) && !c.route_slots.contains(name) {
+                    continue;
+                }
+                match spec.missing {
+                    Missing::Ask => pending.push(PendingSlot::Missing { slot: name.clone() }),
+                    Missing::Fail => return Ok(None),
+                }
+                continue;
+            }
+            let text = heard.join(" ");
+            match spec.resolve {
+                Resolve::Literal | Resolve::Decide => {
+                    slots.insert(name.clone(), SlotValue::Text(text));
+                }
+                Resolve::Ask => pending.push(PendingSlot::AskAlways {
+                    slot: name.clone(),
+                    heard: text,
+                }),
+                Resolve::EntityCache => {
+                    // Under a frame, names of other object types match
+                    // exactly only.
+                    let fuzzy = frame.is_none_or(|f| frame_allows(f, spec.ty));
+                    match self
+                        .resolver
+                        .resolve(&heard, spec.app.as_ref(), spec.ty, fuzzy)?
+                    {
+                        EntityLookup::Resolved(e, s) => {
+                            conf *= s;
+                            slots.insert(name.clone(), SlotValue::Entity(e));
+                        }
+                        EntityLookup::Ambiguous(candidates) => {
+                            pending.push(PendingSlot::Ambiguous {
+                                slot: name.clone(),
+                                heard: text,
+                                candidates,
+                            })
+                        }
+                        EntityLookup::NotFound => pending.push(PendingSlot::NotFound {
+                            slot: name.clone(),
+                            heard: text,
+                        }),
+                    }
+                }
+            }
+        }
+        let irreversible =
+            c.irreversible || frame.is_some_and(|f| f.risk == RiskClass::Irreversible);
+        Ok(Some(Candidate::Ok(Tier1Match {
+            routine: c.routine.id.clone(),
+            status: c.routine.status,
+            irreversible,
+            app: c.routine.valid_for.as_ref().map(|v| v.app.clone()),
+            frame: frame.map(|f| f.verb.clone()),
+            trigger: trigger.clone(),
+            trigger_index: ti,
+            confidence: conf,
+            accept: c.routine.thresholds.accept,
+            literals: a.literals,
+            slots,
+            pending,
+            fuzzy: a.fuzzy,
+        })))
+    }
+
+    /// The active routine that undoes `fired`: the first of its opposites,
+    /// rendered with its slot values, that tier 1 matches confidently.
+    pub fn opposite_of(
+        &self,
+        fired: &RoutineId,
+        slots: &SlotValues,
+    ) -> Result<Option<(Tier1Match, String)>, StoreError> {
+        let Some(c) = self.compiled(fired) else {
+            return Ok(None);
+        };
+        for opp in &c.routine.opposites {
+            let Ok(text) = render(opp, slots) else {
+                continue;
+            };
+            if let Tier1Outcome::Match(m) = self.match_text(&text)?.outcome {
+                if m.complete() && &m.routine != fired {
+                    return Ok(Some((m, opp.clone())));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Why tier 2 must not act on the routine for these words, if it must
+    /// not: a negation that is not a literal word of any of its triggers, a
+    /// match with one of its opposites, a request that starts like one of
+    /// its negative examples, or a request that names another app.
+    /// Applies whatever the model says.
+    pub fn guard_blocks(&self, routine: &RoutineId, words: &[String]) -> Option<String> {
+        let c = self.compiled(routine)?;
+        for w in words.iter().filter(|w| is_negation(w)) {
+            let in_trigger = c
+                .triggers
+                .iter()
+                .any(|t| t.literals().any(|l| l == w.as_str()));
+            if !in_trigger {
+                return Some(format!("negation {w:?} in the request"));
+            }
+        }
+        if let Some(t) = c
+            .opposites
+            .iter()
+            .find(|t| align(t, words, &self.vocab, false, None).is_some())
+        {
+            return Some(format!("request matches opposite {:?}", t.text));
+        }
+        if let Some(t) = c
+            .negatives
+            .iter()
+            .find(|t| align(t, words, &self.vocab, true, None).is_some())
+        {
+            return Some(format!("request starts like negative example {:?}", t.text));
+        }
+        // The request names an app other than the routine's.
+        let app = c.routine.valid_for.as_ref().map(|v| v.app.as_str());
+        words
+            .iter()
+            .find(|w| self.vocab.is_app(w) && Some(w.as_str()) != app)
+            .map(|w| format!("request names the app {w:?}, the routine is for {app:?}"))
+    }
+}

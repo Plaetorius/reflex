@@ -1,6 +1,6 @@
 [package]
 name = "reflex-match"
-description = "Placeholder, owned by a work package. See docs/PLAN.md."
+description = "Tier 1 streaming matcher over live transcripts, tier 2 routing through the local decision model, thresholds and parallel escalation."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,18 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+reflex-types.workspace = true
+reflex-decide.workspace = true
+# The matcher only uses the `Store` trait. The real store is needed by the
+# H2 benchmark binary, which loads the routines and the entity cache into it.
+reflex-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[[bin]]
+name = "reflex-match-bench"
+path = "src/bin/reflex-match-bench.rs"
 
 [lints]
 workspace = true
