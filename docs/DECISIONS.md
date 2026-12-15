@@ -146,3 +146,16 @@ Response to the third security review (seven findings on the executor and the im
 - **Why:** Each finding was a way for an action to reach an app without the gate having judged that action on that state.
 - **Cost:** Point 3 will raise the false-confirmation rate (H11) for `return` in ordinary text fields. Missed irreversible actions outrank fewer confirmations. The benchmark will report the rate.
 - **Rejected:** Letting a routine or app map mark a `return` press as safe (labels may only raise risk).
+
+## D25. App map provenance and the external import boundary
+
+- **What:** Every app map is stored with its provenance, `bundled` or `external`. An external file can never widen what Reflex may do. Its URL schemes, tier 3 backend, link templates, and routes with a direct call or a URL are dropped at import, each one reported. It can never replace a bundled map, take a bundled bundle id or display name, or take the id of an `app_map` routine. No other source, learned included, overrides an `app_map` routine, at import or at read. Re-imports keep measured stats. A bundled file can lower a routine's status, and can raise it only with a changed definition. Imports never follow symbolic links and read files of at most 1 MiB.
+- **Why:** A security review showed that an external map could replace a bundled map, add URL schemes to the allowlist, switch an app to the realtime backend, and have its routines labelled `app_map`.
+- **Open:** The `Store` trait cannot hold an item pending the user's approval, so such items are dropped, not kept for approval. The trait's `put_app_map` stores a map as external; trusted code calls `put_app_map_with_trust`.
+
+## D26. The gate after amendment 1, and what H11 looks like today
+
+- **What:** Role context: a risk word found only in the label of a non-secure text input does not confirm a focus or a typing action. The password family is never relaxed. `return` and `enter` with an unknown effect confirm; they stay allowed in a `SearchField` or on a button with a known, harmless label. A fixed table of destructive chords confirms. An activating action with nothing to read confirms. Moving to a trash counts as irreversible.
+- **Measured** (`cargo run -p reflex-gate --example eval`, hand-written set of 261 inputs, not real use): 0 of 128 in-scope irreversible inputs missed; 27 of 129 reversible inputs confirmed, 20.9%, against a target under 5%.
+- **Known hole:** A plain "OK" or "Confirm" button in a destructive dialog is allowed, because the gate is not given the dialog's text. Four such inputs are in the set and all four are missed. They are counted apart. By the kill rule of H11 (any missed irreversible action) this must be closed before H11 can pass: the gate input needs the text of the enclosing dialog.
+- **Rejected:** Relaxing links, tabs and column headers by role (an "Unsubscribe" link would be missed).

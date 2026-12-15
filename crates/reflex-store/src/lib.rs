@@ -12,7 +12,9 @@
 //!   app but different identifiers are both kept (stored ambiguity) and come
 //!   back most recently used first.
 //! - **App maps**, stored whole as JSON. Their routines stay inside the map.
-//!   [`SqliteStore::all_routines`] gives the combined view.
+//!   [`Store::all_routines`](reflex_types::Store::all_routines) gives the
+//!   combined view, in which an app-map routine is never overridden by
+//!   another source.
 //! - The per-app tier 3 backend and the URL schemes installed apps register.
 //!
 //! Nothing here can hold a screen coordinate: the shared types have no field
@@ -31,5 +33,5 @@ pub use schema::SCHEMA_VERSION;
 pub use sqlite::{default_path, SqliteStore, KEPT_DURATIONS};
 pub use yaml::{
     apply_trust, check_doc, parse_yaml, parse_yaml_file, parse_yaml_file_with_trust, FileIssue,
-    LoadReport, ParsedFile, Trust, YamlDoc,
+    LoadReport, ParsedFile, Trust, TrustNote, YamlDoc, MAX_FILES, MAX_FILE_BYTES,
 };

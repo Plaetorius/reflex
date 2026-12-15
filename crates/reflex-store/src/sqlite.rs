@@ -1,9 +1,10 @@
 //! The SQLite implementation of [`Store`].
 
 use crate::schema;
+use crate::yaml::{trust_map, Trust, TrustNote};
 use reflex_types::{
-    AppId, AppMap, Entity, PlanBackend, Promotion, Routine, RoutineId, SlotType, Source, Status,
-    Store, StoreError, ValidationIssue,
+    AppId, AppMap, Entity, PlanBackend, Promotion, Routine, RoutineId, SlotType, Source, Stats,
+    Status, Store, StoreError, ValidationIssue,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::de::DeserializeOwned;
@@ -126,16 +127,102 @@ impl SqliteStore {
         routine: &Routine,
     ) -> Result<Vec<ValidationIssue>, StoreError> {
         let warnings = check_routine(routine)?;
-        self.write(|c| write_routine(c, routine))?;
+        self.write(|c| {
+            guard_app_map_id(c, routine)?;
+            write_routine(c, routine)
+        })?;
         Ok(warnings)
     }
 
-    /// Stores several already-valid routines in one transaction. All or none.
-    pub(crate) fn put_routines(&self, routines: &[Routine]) -> Result<(), StoreError> {
+    /// Stores routines read from files, in one transaction: all or none.
+    /// The routines should already have been through
+    /// [`crate::apply_trust`] with the same `trust`.
+    ///
+    /// An import never replaces a routine of another source: a learned
+    /// routine, or a bundled one under an external import, is kept and the
+    /// import fails with `Invalid`. Replacing a routine of the same source
+    /// (a re-import) keeps its measured `stats`, so they are never
+    /// downgraded, and:
+    ///
+    /// - external: when the definition is unchanged, keeps status and
+    ///   promotion; when it changed, the routine starts again in shadow with
+    ///   no promotion, since what was earned was earned by other routes.
+    /// - bundled: keeps promotion; the file can always lower the status, and
+    ///   can raise it only together with a changed definition, so a routine
+    ///   demoted at run time stays demoted across restarts until it is fixed.
+    pub fn put_imported_routines(
+        &self,
+        routines: &[Routine],
+        trust: Trust,
+    ) -> Result<(), StoreError> {
         for r in routines {
             check_routine(r)?;
         }
-        self.write(|c| routines.iter().try_for_each(|r| write_routine(c, r)))
+        self.write(|c| {
+            for r in routines {
+                guard_app_map_id(c, r)?;
+                let merged = merge_import(read_routine(c, &r.id)?, r.clone(), trust)?;
+                check_routine(&merged)?;
+                write_routine(c, &merged)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Stores an app map with the given provenance, after applying the trust
+    /// rules of [`crate::apply_trust`] to it. Returns what was changed or
+    /// dropped. [`Store::put_app_map`] is this with [`Trust::External`].
+    ///
+    /// An external map is refused with `Invalid` when a bundled map exists
+    /// for the same app, or when a bundled map of another app has the same
+    /// bundle identifier. Its display names that a bundled map already uses
+    /// (as a name or an app id) are dropped, so it cannot capture "open
+    /// Slack". An external map for an app with no bundled map is stored as
+    /// external, with those limits.
+    pub fn put_app_map_with_trust(
+        &self,
+        map: &AppMap,
+        trust: Trust,
+    ) -> Result<Vec<TrustNote>, StoreError> {
+        let mut map = map.clone();
+        let mut notes = trust_map(&mut map, trust);
+        validate_map(&map)?;
+        self.write(|c| {
+            if trust == Trust::External {
+                restrict_external_map(c, &mut map, &mut notes)?;
+            } else {
+                note_shadowed_table_routines(c, &map, &mut notes)?;
+            }
+            c.execute(
+                "INSERT INTO app_maps (app, bundle_id, body, provenance) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (app) DO UPDATE
+                 SET bundle_id = excluded.bundle_id, body = excluded.body,
+                     provenance = excluded.provenance",
+                params![
+                    map.app.as_str(),
+                    map.bundle_id,
+                    to_json(&map)?,
+                    trust.as_str()
+                ],
+            )
+            .map_err(engine)?;
+            Ok(())
+        })?;
+        Ok(notes)
+    }
+
+    /// Whether the stored map of this app is bundled or external.
+    pub fn app_map_provenance(&self, app: &AppId) -> Result<Option<Trust>, StoreError> {
+        let text: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT provenance FROM app_maps WHERE app = ?1",
+                [app.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(engine)?;
+        Ok(text.as_deref().map(Trust::from_stored))
     }
 
     fn modify_routine(
@@ -264,6 +351,183 @@ fn median(mut values: Vec<u64>) -> Option<u64> {
     }
 }
 
+/// The part of a routine an author writes: everything but the trust fields.
+fn definition(r: &Routine) -> Routine {
+    Routine {
+        stats: Stats::default(),
+        promotion: Promotion::default(),
+        status: Status::default(),
+        ..r.clone()
+    }
+}
+
+/// Merges an imported routine with the stored one of the same id. See
+/// [`SqliteStore::put_imported_routines`].
+fn merge_import(
+    stored: Option<Routine>,
+    mut incoming: Routine,
+    trust: Trust,
+) -> Result<Routine, StoreError> {
+    let Some(old) = stored else {
+        return Ok(incoming);
+    };
+    if old.source != incoming.source {
+        return Err(StoreError::Invalid(format!(
+            "routine {:?}: the id is taken by a {} routine, which an import never replaces",
+            incoming.id.as_str(),
+            enum_text(&old.source)?
+        )));
+    }
+    let unchanged = definition(&old) == definition(&incoming);
+    incoming.stats = old.stats.clone();
+    match trust {
+        Trust::External => {
+            if unchanged {
+                incoming.status = old.status;
+                incoming.promotion = old.promotion;
+            }
+        }
+        Trust::Bundled => {
+            incoming.promotion = old.promotion;
+            if unchanged && incoming.status == Status::Active {
+                incoming.status = old.status;
+            }
+        }
+    }
+    Ok(incoming)
+}
+
+/// The store-side limits on an external map: it may not replace a bundled
+/// map or take a bundled bundle identifier, and loses names a bundled map
+/// uses.
+fn restrict_external_map(
+    c: &Connection,
+    map: &mut AppMap,
+    notes: &mut Vec<TrustNote>,
+) -> Result<(), StoreError> {
+    let mut bundled: Vec<(String, String, String)> = Vec::new();
+    {
+        let mut stmt = c
+            .prepare("SELECT app, bundle_id, body FROM app_maps WHERE provenance = 'bundled'")
+            .map_err(engine)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(engine)?;
+        for row in rows {
+            bundled.push(row.map_err(engine)?);
+        }
+    }
+    let mut taken: HashSet<String> = HashSet::new();
+    for (app, bundle_id, body) in &bundled {
+        if app == map.app.as_str() {
+            return Err(StoreError::Invalid(format!(
+                "app map {}: a bundled map exists for this app; an external map cannot replace                  or modify it",
+                map.app
+            )));
+        }
+        if bundle_id.eq_ignore_ascii_case(map.bundle_id.trim()) {
+            return Err(StoreError::Invalid(format!(
+                "app map {}: bundle id {} belongs to the bundled map of {app}",
+                map.app, map.bundle_id
+            )));
+        }
+        let other: AppMap = from_json(body)?;
+        taken.insert(name_key(app));
+        taken.extend(other.names.iter().map(|n| name_key(n)));
+    }
+    for r in &map.routines {
+        guard_app_map_id(c, r)?;
+    }
+    let names = std::mem::take(&mut map.names);
+    for name in names {
+        if taken.contains(&name_key(&name)) {
+            notes.push(TrustNote {
+                routine: None,
+                message: format!("name {name:?} dropped: a bundled map already uses it"),
+            });
+        } else {
+            map.names.push(name);
+        }
+    }
+    Ok(())
+}
+
+/// Every routine inside a bundled app map, by id, with the map's app. The
+/// first map in app order wins a clash.
+fn bundled_map_routines(
+    c: &Connection,
+) -> Result<BTreeMap<RoutineId, (AppId, Routine)>, StoreError> {
+    let maps: Vec<AppMap> = bodies(
+        c,
+        "SELECT body FROM app_maps WHERE provenance = 'bundled' ORDER BY app",
+        [],
+    )?;
+    let mut out = BTreeMap::new();
+    for map in maps {
+        for r in map.routines {
+            out.entry(r.id.clone()).or_insert((map.app.clone(), r));
+        }
+    }
+    Ok(out)
+}
+
+/// Refuses a routine that is not an app-map routine when its id belongs to
+/// an app-map routine: one inside a bundled map, or a stored routine with
+/// source `app_map`. Learned, community and external routines can never take
+/// a bundled id, so they can never stand in for a bundled routine.
+fn guard_app_map_id(c: &Connection, r: &Routine) -> Result<(), StoreError> {
+    if r.source == Source::AppMap {
+        return Ok(());
+    }
+    let refuse = |owner: String| {
+        Err(StoreError::Invalid(format!(
+            "routine {:?}: the id belongs to {owner}; a {} routine can never use it",
+            r.id.as_str(),
+            enum_text(&r.source).unwrap_or_default()
+        )))
+    };
+    if let Some((app, _)) = bundled_map_routines(c)?.get(&r.id) {
+        return refuse(format!("a routine of the bundled {app} map"));
+    }
+    if read_routine(c, &r.id)?.is_some_and(|old| old.source == Source::AppMap) {
+        return refuse("a bundled routine".to_owned());
+    }
+    Ok(())
+}
+
+/// Notes the stored routines of another source that a bundled map's routine
+/// now hides, so a bundled import is explainable.
+fn note_shadowed_table_routines(
+    c: &Connection,
+    map: &AppMap,
+    notes: &mut Vec<TrustNote>,
+) -> Result<(), StoreError> {
+    for r in &map.routines {
+        if let Some(old) = read_routine(c, &r.id)? {
+            if old.source != Source::AppMap {
+                notes.push(TrustNote {
+                    routine: Some(r.id.clone()),
+                    message: format!(
+                        "hides the stored {} routine with the same id",
+                        enum_text(&old.source)?
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads a stored map, applying the external trust rules again to an
+/// external one (rows from before provenance was stored are external).
+fn stored_map(body: &str, provenance: &str) -> Result<AppMap, StoreError> {
+    let mut map: AppMap = from_json(body)?;
+    if Trust::from_stored(provenance) == Trust::External {
+        trust_map(&mut map, Trust::External);
+    }
+    Ok(map)
+}
+
 fn validate_map(map: &AppMap) -> Result<(), StoreError> {
     map.routines
         .iter()
@@ -271,6 +535,12 @@ fn validate_map(map: &AppMap) -> Result<(), StoreError> {
 }
 
 impl Store for SqliteStore {
+    /// Validates and stores the routine as given. This is the learner's
+    /// path: trust fields are taken as given, and `validate` still refuses an
+    /// active routine that has not earned promotion unless it is an app-map
+    /// routine. A routine that is not an app-map routine can never take the
+    /// id of an app-map routine (`Invalid`). Untrusted files go through
+    /// [`SqliteStore::load_dir`].
     fn put_routine(&self, routine: &Routine) -> Result<(), StoreError> {
         self.put_routine_checked(routine).map(drop)
     }
@@ -294,20 +564,34 @@ impl Store for SqliteStore {
     /// The routine table plus the routines of every app map, ordered by id.
     ///
     ///
-    /// A routine-table entry wins over a map routine with the same id. Map
-    /// routines come back with `source` set to [`Source::AppMap`]. The
+    /// A routine-table entry wins over a map routine with the same id, except
+    /// that nothing but an app-map routine overrides an app-map routine. Map
+    /// routines keep the source their import gave them: `app_map` from a
+    /// bundled map, `community` (and `shadow`) from an external one. The
     /// status filter applies after that precedence, so a demoted table entry
-    /// hides an active map routine of the same id.
+    /// hides an active map routine of the same id. Between maps, a bundled
+    /// map's routine wins over an external map's routine of the same id.
     fn all_routines(&self, status: Option<Status>) -> Result<Vec<Routine>, StoreError> {
         let mut by_id: BTreeMap<RoutineId, Routine> = BTreeMap::new();
-        for map in self.app_maps()? {
-            for mut r in map.routines {
-                r.source = Source::AppMap;
-                by_id.insert(r.id.clone(), r);
+        let maps = self.app_maps()?;
+        for map in &maps {
+            for r in &map.routines {
+                let keep_bundled = by_id
+                    .get(&r.id)
+                    .is_some_and(|prev| prev.source == Source::AppMap);
+                if !keep_bundled {
+                    by_id.insert(r.id.clone(), r.clone());
+                }
             }
         }
         for r in self.routines(None)? {
-            by_id.insert(r.id.clone(), r);
+            // A non-app-map entry never overrides an app-map routine.
+            let hides_app_map = by_id
+                .get(&r.id)
+                .is_some_and(|prev| prev.source == Source::AppMap && r.source != Source::AppMap);
+            if !hides_app_map {
+                by_id.insert(r.id.clone(), r);
+            }
         }
         Ok(by_id
             .into_values()
@@ -315,8 +599,21 @@ impl Store for SqliteStore {
             .collect())
     }
 
+    /// The routine-table entry, except that a non-app-map entry never
+    /// stands in for a bundled map's routine of the same id: then the map's
+    /// routine is returned. Imports and `put_routine` refuse such ids; this
+    /// covers rows written before that rule, and learned routines that a
+    /// later bundled map hides.
     fn routine(&self, id: &RoutineId) -> Result<Option<Routine>, StoreError> {
-        read_routine(&self.conn(), id)
+        let conn = self.conn();
+        match read_routine(&conn, id)? {
+            Some(r) if r.source != Source::AppMap => Ok(Some(
+                bundled_map_routines(&conn)?
+                    .remove(id)
+                    .map_or(r, |(_, mapped)| mapped),
+            )),
+            other => Ok(other),
+        }
     }
 
     fn routines(&self, status: Option<Status>) -> Result<Vec<Routine>, StoreError> {
@@ -444,40 +741,47 @@ impl Store for SqliteStore {
         })
     }
 
+    /// Stores the map as **external**: the trait cannot say where a map came
+    /// from, so it gets the restrictive reading. Code that ships a trusted
+    /// map uses [`SqliteStore::put_app_map_with_trust`] with
+    /// [`Trust::Bundled`].
     fn put_app_map(&self, map: &AppMap) -> Result<(), StoreError> {
-        validate_map(map)?;
-        let body = to_json(map)?;
-        self.write(|c| {
-            c.execute(
-                "INSERT INTO app_maps (app, bundle_id, body) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (app) DO UPDATE
-                 SET bundle_id = excluded.bundle_id, body = excluded.body",
-                params![map.app.as_str(), map.bundle_id, body],
-            )
-            .map_err(engine)?;
-            Ok(())
-        })
+        self.put_app_map_with_trust(map, Trust::External).map(drop)
     }
 
+    /// An external map comes back with the external limits applied, whatever
+    /// its stored body holds.
     fn app_map(&self, app: &AppId) -> Result<Option<AppMap>, StoreError> {
-        let body: Option<String> = self
+        let row: Option<(String, String)> = self
             .conn()
             .query_row(
-                "SELECT body FROM app_maps WHERE app = ?1",
+                "SELECT body, provenance FROM app_maps WHERE app = ?1",
                 [app.as_str()],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(engine)?;
-        body.as_deref().map(from_json).transpose()
+        row.map(|(body, prov)| stored_map(&body, &prov)).transpose()
     }
 
     fn app_maps(&self) -> Result<Vec<AppMap>, StoreError> {
-        bodies(&self.conn(), "SELECT body FROM app_maps ORDER BY app", [])
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare("SELECT body, provenance FROM app_maps ORDER BY app")
+            .map_err(engine)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(engine)?;
+        rows.map(|row| {
+            let (body, prov) = row.map_err(engine)?;
+            stored_map(&body, &prov)
+        })
+        .collect()
     }
 
     /// The explicit record set by [`Store::set_plan_backend`] when there is
-    /// one, else the `plan_backend` of the app's map, else `None`.
+    /// one, else the `plan_backend` of the app's **bundled** map, else
+    /// `None`. An external map never chooses the backend.
     fn plan_backend(&self, app: &AppId) -> Result<Option<PlanBackend>, StoreError> {
         let explicit: Option<String> = self
             .conn()
@@ -490,7 +794,22 @@ impl Store for SqliteStore {
             .map_err(engine)?;
         match explicit {
             Some(text) => enum_from_text(text).map(Some),
-            None => Ok(self.app_map(app)?.and_then(|m| m.plan_backend)),
+            None => {
+                let body: Option<String> = self
+                    .conn()
+                    .query_row(
+                        "SELECT body FROM app_maps WHERE app = ?1 AND provenance = 'bundled'",
+                        [app.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(engine)?;
+                Ok(body
+                    .as_deref()
+                    .map(from_json::<AppMap>)
+                    .transpose()?
+                    .and_then(|m| m.plan_backend))
+            }
         }
     }
 

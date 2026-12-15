@@ -58,6 +58,14 @@ const NAMED: &[&str] = &[
     "pageup", "pagedown",
 ];
 
+/// False for control characters, whitespace, and invisible format
+/// characters (zero-width, direction marks, byte order mark).
+fn is_visible_key(c: char) -> bool {
+    !(c.is_control()
+        || c.is_whitespace()
+        || matches!(c, '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'))
+}
+
 fn canonical_key(raw: &str) -> Option<String> {
     let k = raw.to_lowercase();
     let k = match k.as_str() {
@@ -66,8 +74,14 @@ fn canonical_key(raw: &str) -> Option<String> {
         "backspace" => "delete",
         other => other,
     };
-    if NAMED.contains(&k) || k.chars().count() == 1 {
+    if NAMED.contains(&k) {
         return Some(k.to_owned());
+    }
+    let mut chars = k.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        // A one-character key is a visible character. A newline here would
+        // be a `return` press the safety gate reads as an ordinary key.
+        return is_visible_key(c).then(|| k.to_owned());
     }
     if let Some(n) = k.strip_prefix('f') {
         if matches!(n.parse::<u8>(), Ok(1..=12)) {
@@ -131,6 +145,22 @@ impl fmt::Display for KeyChord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_and_invisible_characters_are_not_keys() {
+        for bad in [
+            "cmd+\u{1b}",
+            "\u{7}",
+            "shift+\u{200b}",
+            "\u{202e}",
+            "alt+\u{0}",
+            "\u{feff}",
+        ] {
+            assert!(bad.parse::<KeyChord>().is_err(), "{bad:?}");
+        }
+        assert!("cmd+\n".parse::<KeyChord>().is_err());
+        assert!("é".parse::<KeyChord>().is_ok());
+    }
 
     #[test]
     fn parses_and_prints() {

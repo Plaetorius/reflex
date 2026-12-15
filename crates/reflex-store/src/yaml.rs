@@ -10,59 +10,200 @@
 //! [`parse_yaml`], [`apply_trust`], [`check_doc`] and
 //! [`parse_yaml_file_with_trust`].
 //!
-//! YAML files are untrusted input. Whatever a file says, every routine read
-//! from it starts with default `stats` and `promotion`, and routines inside a
-//! map have `source: app_map`. How much else is believed depends on
-//! [`Trust`].
+//! YAML files are untrusted input. The trust fields of a routine (`source`,
+//! `status`, `stats`, `promotion`) are never read from the file: they come
+//! from the import channel, given as a [`Trust`] (decision D21). An external
+//! file can never widen what Reflex may do: see [`apply_trust`].
 
 use crate::sqlite::{engine, SqliteStore};
 use reflex_types::{
-    AppId, AppMap, KeyChord, Predicate, Promotion, Routine, RoutineId, Source, Stats, Status,
-    Store, StoreError,
+    AppId, AppMap, KeyChord, Predicate, Promotion, Route, Routine, RoutineId, Source, Stats,
+    Status, Step, StepAction, StoreError,
 };
 use serde_yaml_ng::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// How far the content of a YAML file is believed.
+/// The largest YAML file read, in bytes (1 MiB). Larger files are refused
+/// without being read past this limit.
+pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
+
+/// The most YAML files one [`SqliteStore::load_dir_with_trust`] call reads.
+/// Past this the walk stops and the report says so.
+pub const MAX_FILES: usize = 10_000;
+
+/// Where a YAML file comes from, which decides how far it is believed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Trust {
-    /// Shipped with Reflex, in this repository's `maps/` directory. The
-    /// `status` written in the file is kept.
+    /// Shipped with Reflex, in this repository's `maps/` directory. Its
+    /// routines get `source: app_map` and keep the `status` written in the
+    /// file. A bundled map is stored as it is written.
     Bundled,
-    /// Anything else. Every routine is forced to `status: shadow`, so it is
-    /// matched and logged but never executed until it earns promotion, and a
-    /// standalone routine gets `source: community`.
+    /// Anything else. Its routines get `source: community` and
+    /// `status: shadow`, and lose every route that needs approval (a direct
+    /// call or a URL). An external map loses its URL schemes, plan backend
+    /// and link templates, and can never replace a bundled map.
     #[default]
     External,
 }
 
-/// Overrides the self-declared trust fields of every routine in `doc`.
-///
-/// Always: `stats` and `promotion` reset to their defaults, and routines
-/// inside a map get `source = AppMap`. Under [`Trust::External`] every
-/// routine also gets `status = Shadow`, and standalone routines get
-/// `source = Community`. Under [`Trust::Bundled`] the status is kept and a
-/// standalone routine gets `source = AppMap`, since it ships with Reflex.
-/// The source a file declares for itself is never kept.
-pub fn apply_trust(doc: &mut YamlDoc, trust: Trust) {
-    let (routines, in_map) = match doc {
-        YamlDoc::Map(map) => (&mut map.routines, true),
-        YamlDoc::Routines(rs) => (rs, false),
-    };
-    for r in routines {
-        r.stats = Stats::default();
-        r.promotion = Promotion::default();
-        // The source says where the file came from. It is never read from
-        // the file itself.
-        r.source = if in_map || trust == Trust::Bundled {
-            Source::AppMap
+impl Trust {
+    /// The provenance text stored with an app map.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Trust::Bundled => "bundled",
+            Trust::External => "external",
+        }
+    }
+
+    /// Reads a stored provenance. Anything unknown is external.
+    pub(crate) fn from_stored(text: &str) -> Trust {
+        if text == "bundled" {
+            Trust::Bundled
         } else {
-            Source::Community
+            Trust::External
+        }
+    }
+}
+
+/// Something [`apply_trust`] changed or dropped, so an import is explainable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustNote {
+    /// The routine concerned, when the change is inside one.
+    pub routine: Option<RoutineId>,
+    /// What was changed or dropped, and why.
+    pub message: String,
+}
+
+impl TrustNote {
+    pub(crate) fn into_issue(self, file: &Path) -> FileIssue {
+        FileIssue {
+            file: file.to_owned(),
+            routine: self.routine,
+            message: self.message,
+        }
+    }
+}
+
+/// What in a route needs the user's approval before an imported routine may
+/// use it: a direct call or a URL. `None` when the route is UI only.
+fn needs_approval(route: &Route) -> Option<String> {
+    fn step(s: &Step) -> Option<String> {
+        match &s.action {
+            StepAction::Call { name, .. } => Some(format!("call {name}")),
+            StepAction::Open(url) => Some(format!("URL {url}")),
+            _ => None,
+        }
+    }
+    match route {
+        Route::Api { call, .. } => Some(format!("call {call}")),
+        Route::Link { open, .. } => Some(format!("URL {open}")),
+        Route::Ui { steps } => steps.iter().find_map(step),
+    }
+}
+
+/// Applies the trust rules to one routine.
+fn trust_routine(r: &mut Routine, trust: Trust, notes: &mut Vec<TrustNote>) {
+    let id = r.id.clone();
+    let mut note = |message: String| {
+        notes.push(TrustNote {
+            routine: Some(id.clone()),
+            message,
+        })
+    };
+    r.stats = Stats::default();
+    r.promotion = Promotion::default();
+    match trust {
+        Trust::Bundled => r.source = Source::AppMap,
+        Trust::External => {
+            r.source = Source::Community;
+            if r.status != Status::Shadow {
+                note(format!(
+                    "status {:?} ignored: an external routine starts in shadow",
+                    r.status
+                ));
+                r.status = Status::Shadow;
+            }
+            let routes = std::mem::take(&mut r.routes);
+            for route in routes {
+                match needs_approval(&route) {
+                    Some(what) => note(format!(
+                        "route via {:?} dropped: it uses {what}, which an external file cannot \
+                         grant",
+                        route.rung()
+                    )),
+                    None => r.routes.push(route),
+                }
+            }
+        }
+    }
+}
+
+/// Applies the trust rules to an app map and its routines.
+pub(crate) fn trust_map(map: &mut AppMap, trust: Trust) -> Vec<TrustNote> {
+    let mut notes = Vec::new();
+    if trust == Trust::External {
+        let mut note = |message: String| {
+            notes.push(TrustNote {
+                routine: None,
+                message,
+            })
         };
-        if trust == Trust::External {
-            r.status = Status::Shadow;
+        if !map.url_schemes.is_empty() {
+            note(format!(
+                "url_schemes {:?} ignored: an external map cannot add URL schemes",
+                map.url_schemes
+            ));
+            map.url_schemes.clear();
+        }
+        if let Some(backend) = map.plan_backend.take() {
+            note(format!(
+                "plan_backend {backend:?} ignored: an external map cannot choose the tier 3 \
+                 backend"
+            ));
+        }
+        for link in std::mem::take(&mut map.links) {
+            note(format!(
+                "link {} ({}) dropped: link templates from an external map need the user's \
+                 approval",
+                link.name, link.url
+            ));
+        }
+    }
+    for r in &mut map.routines {
+        trust_routine(r, trust, &mut notes);
+    }
+    notes
+}
+
+/// Overrides every field of `doc` that a file must not decide for itself,
+/// and returns what was changed or dropped.
+///
+/// Whatever the trust, every routine gets default `stats` and `promotion`;
+/// the `source` a file declares is never kept.
+///
+/// - [`Trust::Bundled`]: routines get `source = AppMap` and keep their
+///   status. Nothing else changes.
+/// - [`Trust::External`], in a map file or a routine file alike: routines
+///   get `source = Community` and `status = Shadow`, and every route that
+///   uses a direct call or opens a URL is dropped, since those need the
+///   user's approval and the store has no way to hold an item pending. An
+///   external map also loses its `url_schemes`, `plan_backend` and `links`.
+///   Risk labels, landmarks, states and UI routes are kept: they cannot
+///   widen what Reflex may do, and every step is still checked.
+///
+/// The function is idempotent.
+pub fn apply_trust(doc: &mut YamlDoc, trust: Trust) -> Vec<TrustNote> {
+    match doc {
+        YamlDoc::Map(map) => trust_map(map, trust),
+        YamlDoc::Routines(rs) => {
+            let mut notes = Vec::new();
+            for r in rs {
+                trust_routine(r, trust, &mut notes);
+            }
+            notes
         }
     }
 }
@@ -76,6 +217,16 @@ pub enum YamlDoc {
     Routines(Vec<Routine>),
 }
 
+impl YamlDoc {
+    /// Every routine in the document.
+    fn routines(&self) -> &[Routine] {
+        match self {
+            YamlDoc::Map(map) => &map.routines,
+            YamlDoc::Routines(rs) => rs,
+        }
+    }
+}
+
 /// A problem with one file, or with one routine in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileIssue {
@@ -85,6 +236,16 @@ pub struct FileIssue {
     pub routine: Option<RoutineId>,
     /// What is wrong.
     pub message: String,
+}
+
+impl FileIssue {
+    fn new(file: &Path, message: String) -> Self {
+        FileIssue {
+            file: file.to_owned(),
+            routine: None,
+            message,
+        }
+    }
 }
 
 impl fmt::Display for FileIssue {
@@ -101,9 +262,9 @@ impl fmt::Display for FileIssue {
 pub struct ParsedFile {
     /// The file.
     pub path: PathBuf,
-    /// Its content.
+    /// Its content, after [`apply_trust`].
     pub doc: YamlDoc,
-    /// Non-fatal issues.
+    /// Non-fatal issues, and what the trust rules changed or dropped.
     pub warnings: Vec<FileIssue>,
 }
 
@@ -117,7 +278,8 @@ pub struct LoadReport {
     /// Routines stored in the routine table, from routine and list files.
     /// Routines inside maps are not listed here: they stay in their map.
     pub routines: Vec<RoutineId>,
-    /// Non-fatal issues of loaded files.
+    /// Non-fatal issues of loaded files, what the trust rules changed or
+    /// dropped, and entries that were skipped (symbolic links).
     pub warnings: Vec<FileIssue>,
     /// Files that were not loaded, and why. A file with any error is not
     /// loaded at all.
@@ -167,33 +329,29 @@ pub fn check_doc(path: &Path, doc: &YamlDoc) -> (Vec<FileIssue>, Vec<FileIssue>)
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
 
-    let routines = match doc {
-        YamlDoc::Routines(rs) => rs.as_slice(),
-        YamlDoc::Map(map) => {
-            if map.app.as_str().trim().is_empty() {
-                errors.push(issue(None, "app is empty".into()));
-            }
-            if map.bundle_id.trim().is_empty() {
-                errors.push(issue(None, "bundle_id is empty".into()));
-            }
-            for lm in &map.landmarks {
-                if let Some(chord) = &lm.shortcut {
-                    if let Err(e) = chord.parse::<KeyChord>() {
-                        errors.push(issue(None, format!("landmark {}: shortcut: {e}", lm.name)));
-                    }
-                }
-            }
-            for st in &map.states {
-                if let Err(e) = st.detect.parse::<Predicate>() {
-                    errors.push(issue(None, format!("state {}: detect: {e}", st.name)));
-                }
-            }
-            map.routines.as_slice()
+    if let YamlDoc::Map(map) = doc {
+        if map.app.as_str().trim().is_empty() {
+            errors.push(issue(None, "app is empty".into()));
         }
-    };
+        if map.bundle_id.trim().is_empty() {
+            errors.push(issue(None, "bundle_id is empty".into()));
+        }
+        for lm in &map.landmarks {
+            if let Some(chord) = &lm.shortcut {
+                if let Err(e) = chord.parse::<KeyChord>() {
+                    errors.push(issue(None, format!("landmark {}: shortcut: {e}", lm.name)));
+                }
+            }
+        }
+        for st in &map.states {
+            if let Err(e) = st.detect.parse::<Predicate>() {
+                errors.push(issue(None, format!("state {}: detect: {e}", st.name)));
+            }
+        }
+    }
 
     let mut seen = HashSet::new();
-    for r in routines {
+    for r in doc.routines() {
         if !seen.insert(&r.id) {
             errors.push(issue(Some(&r.id), "duplicate routine id in file".into()));
         }
@@ -208,6 +366,48 @@ pub fn check_doc(path: &Path, doc: &YamlDoc) -> (Vec<FileIssue>, Vec<FileIssue>)
     (warnings, errors)
 }
 
+/// Reads a regular file of at most [`MAX_FILE_BYTES`], refusing symbolic
+/// links, files that change between the check and the read, and (on Unix)
+/// files with other hard links, so a read cannot leave the directory it was
+/// pointed at.
+fn read_limited(path: &Path) -> Result<String, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("cannot read: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err("is a symbolic link; links are never followed".into());
+    }
+    if !meta.is_file() {
+        return Err("is not a regular file".into());
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(format!(
+            "is {} bytes, over the {MAX_FILE_BYTES} byte limit",
+            meta.len()
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot read: {e}"))?;
+    let opened = file.metadata().map_err(|e| format!("cannot read: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+            return Err("changed while being opened".into());
+        }
+        if opened.nlink() > 1 {
+            return Err("has other hard links; it may live outside the directory".into());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = opened;
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read: {e}"))?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(format!("grew past the {MAX_FILE_BYTES} byte limit"));
+    }
+    String::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))
+}
+
 /// [`parse_yaml_file_with_trust`] with [`Trust::External`].
 pub fn parse_yaml_file(path: &Path) -> Result<ParsedFile, Vec<FileIssue>> {
     parse_yaml_file_with_trust(path, Trust::External)
@@ -216,26 +416,22 @@ pub fn parse_yaml_file(path: &Path) -> Result<ParsedFile, Vec<FileIssue>> {
 /// Reads and parses one file, applies [`apply_trust`], then validates the
 /// result with [`check_doc`]. Any error rejects the whole file.
 ///
-/// Validation runs after the trust overrides, so it checks what would be
-/// stored: for example a bundled standalone `learned` routine marked
-/// `active` is rejected, because its promotion was reset.
+/// The file must be a regular file of at most [`MAX_FILE_BYTES`]; a symbolic
+/// link is refused. Validation runs after the trust overrides, so it checks
+/// what would be stored: an external routine left with no route is
+/// rejected. What the trust rules changed or dropped is in the warnings.
 pub fn parse_yaml_file_with_trust(path: &Path, trust: Trust) -> Result<ParsedFile, Vec<FileIssue>> {
-    let fail = |message: String| {
-        vec![FileIssue {
-            file: path.to_owned(),
-            routine: None,
-            message,
-        }]
-    };
-    let text = std::fs::read_to_string(path).map_err(|e| fail(format!("cannot read: {e}")))?;
-    let mut doc = parse_yaml(&text).map_err(fail)?;
-    apply_trust(&mut doc, trust);
+    let text = read_limited(path).map_err(|m| vec![FileIssue::new(path, m)])?;
+    let mut doc = parse_yaml(&text).map_err(|m| vec![FileIssue::new(path, m)])?;
+    let notes = apply_trust(&mut doc, trust);
     let (warnings, errors) = check_doc(path, &doc);
     if errors.is_empty() {
+        let mut all: Vec<FileIssue> = notes.into_iter().map(|n| n.into_issue(path)).collect();
+        all.extend(warnings);
         Ok(ParsedFile {
             path: path.to_owned(),
             doc,
-            warnings,
+            warnings: all,
         })
     } else {
         Err(errors)
@@ -248,33 +444,52 @@ fn is_yaml(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"))
 }
 
+/// What the directory walk found.
+#[derive(Default)]
+struct Walk {
+    files: Vec<PathBuf>,
+    warnings: Vec<FileIssue>,
+    errors: Vec<FileIssue>,
+}
+
 /// Collects YAML files under `dir`, sorted, recursing into subdirectories.
-/// Symlinked directories are not followed.
-fn collect(dir: &Path, files: &mut Vec<PathBuf>, errors: &mut Vec<FileIssue>) {
+/// Symbolic links are never followed, to a file or a directory: a link to a
+/// directory or a YAML file is reported as a warning and skipped.
+fn collect(dir: &Path, walk: &mut Walk) {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
-            errors.push(FileIssue {
-                file: dir.to_owned(),
-                routine: None,
-                message: format!("cannot read directory: {e}"),
-            });
+            walk.errors
+                .push(FileIssue::new(dir, format!("cannot read directory: {e}")));
             return;
         }
     };
-    let mut paths: Vec<(PathBuf, bool)> = entries
+    let mut paths: Vec<(PathBuf, Option<std::fs::FileType>)> = entries
         .filter_map(Result::ok)
-        .map(|e| {
-            let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
-            (e.path(), is_dir)
-        })
+        .map(|e| (e.path(), e.file_type().ok()))
         .collect();
-    paths.sort();
-    for (path, is_dir) in paths {
-        if is_dir {
-            collect(&path, files, errors);
-        } else if is_yaml(&path) && path.is_file() {
-            files.push(path);
+    paths.sort_by(|a, b| a.0.cmp(&b.0));
+    for (path, kind) in paths {
+        let Some(kind) = kind else { continue };
+        if kind.is_symlink() {
+            let target_is_dir = std::fs::metadata(&path).is_ok_and(|m| m.is_dir());
+            if target_is_dir || is_yaml(&path) {
+                walk.warnings.push(FileIssue::new(
+                    &path,
+                    "symbolic link skipped: links are never followed".into(),
+                ));
+            }
+        } else if kind.is_dir() {
+            collect(&path, walk);
+        } else if kind.is_file() && is_yaml(&path) {
+            if walk.files.len() >= MAX_FILES {
+                walk.errors.push(FileIssue::new(
+                    &path,
+                    format!("not read: the limit of {MAX_FILES} files was reached"),
+                ));
+                return;
+            }
+            walk.files.push(path);
         }
     }
 }
@@ -289,25 +504,36 @@ impl SqliteStore {
     /// Loads every `*.yaml` and `*.yml` file under `dir`, recursively, in
     /// path order.
     ///
-    /// Maps go to the app map table, routine and list files to the routine
-    /// table. A file with any fatal issue is not loaded at all and is listed
-    /// in [`LoadReport::errors`]; the other files still load. Fails only when
+    /// Maps go to the app map table (see
+    /// [`SqliteStore::put_app_map_with_trust`]), routine and list files to
+    /// the routine table (see [`SqliteStore::put_imported_routines`]). A file
+    /// with any fatal issue is not loaded at all and is listed in
+    /// [`LoadReport::errors`]; the other files still load. Fails only when
     /// `dir` itself cannot be read.
     ///
-    /// Every file goes through [`parse_yaml_file_with_trust`] with `trust`,
-    /// so stored routines carry the overrides of [`apply_trust`]. Use
-    /// [`Trust::Bundled`] only for the `maps/` directory shipped with Reflex.
+    /// Every file goes through [`parse_yaml_file_with_trust`] with `trust`.
+    /// Symbolic links are never followed, files over [`MAX_FILE_BYTES`] are
+    /// refused, and at most [`MAX_FILES`] files are read. A routine id that
+    /// an earlier file of the same load already brought is an error for the
+    /// later file, which is not loaded: the first file in path order wins and
+    /// nothing is silently replaced. Use [`Trust::Bundled`] only for the
+    /// `maps/` directory shipped with Reflex.
     pub fn load_dir_with_trust(&self, dir: &Path, trust: Trust) -> Result<LoadReport, StoreError> {
         if !dir.is_dir() {
             return Err(StoreError::NotFound(format!("directory {}", dir.display())));
         }
         std::fs::read_dir(dir).map_err(|e| engine(format!("{}: {e}", dir.display())))?;
 
-        let mut report = LoadReport::default();
-        let mut files = Vec::new();
-        collect(dir, &mut files, &mut report.errors);
+        let mut walk = Walk::default();
+        collect(dir, &mut walk);
+        let mut report = LoadReport {
+            warnings: walk.warnings,
+            errors: walk.errors,
+            ..LoadReport::default()
+        };
+        let mut loaded: HashMap<RoutineId, PathBuf> = HashMap::new();
 
-        for path in files {
+        for path in walk.files {
             let parsed = match parse_yaml_file_with_trust(&path, trust) {
                 Ok(p) => p,
                 Err(errs) => {
@@ -315,24 +541,46 @@ impl SqliteStore {
                     continue;
                 }
             };
+            let clashes: Vec<FileIssue> = parsed
+                .doc
+                .routines()
+                .iter()
+                .filter_map(|r| {
+                    loaded.get(&r.id).map(|first| FileIssue {
+                        file: path.clone(),
+                        routine: Some(r.id.clone()),
+                        message: format!(
+                            "duplicate routine id: already loaded from {}",
+                            first.display()
+                        ),
+                    })
+                })
+                .collect();
+            if !clashes.is_empty() {
+                report.errors.extend(clashes);
+                continue;
+            }
             let stored = match &parsed.doc {
                 YamlDoc::Map(map) => self
-                    .put_app_map(map)
-                    .map(|()| report.maps.push(map.app.clone())),
-                YamlDoc::Routines(rs) => self
-                    .put_routines(rs)
-                    .map(|()| report.routines.extend(rs.iter().map(|r| r.id.clone()))),
+                    .put_app_map_with_trust(map, trust)
+                    .inspect(|_| report.maps.push(map.app.clone())),
+                YamlDoc::Routines(rs) => self.put_imported_routines(rs, trust).map(|()| {
+                    report.routines.extend(rs.iter().map(|r| r.id.clone()));
+                    Vec::new()
+                }),
             };
             match stored {
-                Ok(()) => {
-                    report.files.push(path);
+                Ok(notes) => {
+                    for r in parsed.doc.routines() {
+                        loaded.insert(r.id.clone(), path.clone());
+                    }
                     report.warnings.extend(parsed.warnings);
+                    report
+                        .warnings
+                        .extend(notes.into_iter().map(|n| n.into_issue(&path)));
+                    report.files.push(path);
                 }
-                Err(e) => report.errors.push(FileIssue {
-                    file: path,
-                    routine: None,
-                    message: e.to_string(),
-                }),
+                Err(e) => report.errors.push(FileIssue::new(&path, e.to_string())),
             }
         }
         Ok(report)

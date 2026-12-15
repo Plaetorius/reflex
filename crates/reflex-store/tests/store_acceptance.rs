@@ -247,8 +247,12 @@ fn app_maps_backends_combined_routines_schemes_and_rejection() {
     let mut mapped = spec();
     mapped.id = id("map.only");
     m.routines.push(mapped.clone());
-    store.put_app_map(&m).unwrap();
-    assert_eq!(store.app_map(&app("slack")).unwrap(), Some(m.clone()));
+    // A trusted map is stored as written, except that its routines take
+    // their source from the import channel (D21).
+    store.put_app_map_with_trust(&m, Trust::Bundled).unwrap();
+    let mut expected = m.clone();
+    expected.routines[0].source = Source::AppMap;
+    assert_eq!(store.app_map(&app("slack")).unwrap(), Some(expected));
     assert_eq!(store.app_maps().unwrap()[0].app, app("slack"));
     assert_eq!(
         store.plan_backend(&app("slack")).unwrap(),
@@ -269,26 +273,43 @@ fn app_maps_backends_combined_routines_schemes_and_rejection() {
         .all(|r| r.id != id("map.only")));
     let mut replacement_map = m.clone();
     replacement_map.bundle_id = "com.slack.updated".into();
-    store.put_app_map(&replacement_map).unwrap();
+    store
+        .put_app_map_with_trust(&replacement_map, Trust::Bundled)
+        .unwrap();
     assert_eq!(
         store.app_map(&app("slack")).unwrap().unwrap().bundle_id,
         "com.slack.updated"
     );
     assert_eq!(store.all_routines(None).unwrap()[0].source, Source::AppMap);
+    // A learned routine can never take the id of a bundled map's routine.
     let mut table = mapped.clone();
     table.status = Status::Demoted;
-    store.put_routine(&table).unwrap();
+    assert!(matches!(
+        store.put_routine(&table),
+        Err(StoreError::Invalid(m)) if m.contains("bundled")
+    ));
     assert!(store
         .routines(None)
         .unwrap()
         .iter()
-        .any(|r| r.id == id("map.only")));
-    assert_eq!(store.all_routines(None).unwrap()[0].status, Status::Demoted);
+        .all(|r| r.id != id("map.only")));
+    // Over an external map's routine, the routine table still wins.
+    let mut ext_map = map("ext", "com.ext");
+    let mut ext_routine = spec();
+    ext_routine.id = id("ext.only");
+    ext_map.routines.push(ext_routine.clone());
+    store.put_app_map(&ext_map).unwrap();
+    let mut table = ext_routine;
+    table.status = Status::Demoted;
+    store.put_routine(&table).unwrap();
+    let combined = store.all_routines(None).unwrap();
+    let ext = combined.iter().find(|r| r.id == id("ext.only")).unwrap();
+    assert_eq!((ext.source, ext.status), (Source::Learned, Status::Demoted));
     assert!(!store
-        .all_routines(Some(Status::Active))
+        .all_routines(Some(Status::Shadow))
         .unwrap()
         .iter()
-        .any(|r| r.id == id("map.only")));
+        .any(|r| r.id == id("ext.only")));
     assert!(matches!(
         store.put_app_map(&AppMap {
             routines: vec![fatal(spec())],
@@ -369,7 +390,25 @@ fn yaml_parse_validate_and_load_dir_report_files() {
     assert_eq!(report.maps, vec![app("yamlapp")]);
     assert_eq!(report.routines.len(), 3);
     assert_eq!(report.files.len(), 4);
-    assert_eq!(report.warnings.len(), 5);
+    // Five validation warnings (no opposite), and eleven trust notes: the
+    // map's plan backend, and the API and link routes of five routines.
+    let validation = report
+        .warnings
+        .iter()
+        .filter(|w| w.message.contains("opposite"))
+        .count();
+    let dropped_routes = report
+        .warnings
+        .iter()
+        .filter(|w| w.message.contains("route via"))
+        .count();
+    assert_eq!(validation, 5);
+    assert_eq!(dropped_routes, 10);
+    assert!(report
+        .warnings
+        .iter()
+        .any(|w| w.message.contains("plan_backend")));
+    assert_eq!(report.warnings.len(), 16);
     assert_eq!(report.errors.len(), 2);
     assert!(report
         .errors
@@ -470,7 +509,8 @@ fn trust_overrides_file_routines_and_validation_runs_after_overrides() {
         .unwrap()
         .unwrap()
         .routines;
-    assert_eq!(app_routines[0].source, Source::AppMap);
+    // An external map does not make its routines app-map routines.
+    assert_eq!(app_routines[0].source, Source::Community);
     assert_eq!(app_routines[0].status, Status::Shadow);
     assert_eq!(app_routines[0].stats, reflex_types::Stats::default());
     assert_eq!(app_routines[0].promotion, Promotion::default());
@@ -480,7 +520,7 @@ fn trust_overrides_file_routines_and_validation_runs_after_overrides() {
         .into_iter()
         .find(|r| r.id == id("trust.map"))
         .unwrap();
-    assert_eq!(combined.source, Source::AppMap);
+    assert_eq!(combined.source, Source::Community);
     for rid in [id("trust.standalone"), id("trust.list")] {
         let routine = external_store.routine(&rid).unwrap().unwrap();
         assert_eq!(routine.source, Source::Community);

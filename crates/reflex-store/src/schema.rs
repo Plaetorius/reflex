@@ -60,9 +60,19 @@ CREATE TABLE url_schemes (
 CREATE INDEX url_schemes_bundle ON url_schemes (bundle_id);
 ";
 
+/// Migration 2: provenance of every app map, `bundled` or `external`.
+///
+/// Rows written before this migration cannot be told apart, so they become
+/// `external`: the restrictive reading. Re-importing the bundled maps marks
+/// them `bundled` again.
+const V2: &str = "
+ALTER TABLE app_maps ADD COLUMN provenance TEXT NOT NULL DEFAULT 'external';
+CREATE INDEX app_maps_provenance ON app_maps (provenance);
+";
+
 /// Every migration, in order. Migration `i` takes the schema from version
 /// `i` to `i + 1`.
-const MIGRATIONS: &[&str] = &[V1];
+const MIGRATIONS: &[&str] = &[V1, V2];
 
 /// The schema version this build creates and understands.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;

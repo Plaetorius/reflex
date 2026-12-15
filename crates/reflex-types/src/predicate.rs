@@ -594,6 +594,32 @@ impl Selector {
 }
 
 impl Predicate {
+    /// The predicate with every text it compares an element's value against
+    /// replaced by a marker.
+    ///
+    /// Records and traces hold this form when the step wrote into a secure
+    /// field or one whose state is unknown: the check of a typed password
+    /// names the password. Hiding the operand at this level does not depend
+    /// on how the text is escaped when the predicate is printed.
+    pub fn redacted(&self) -> Predicate {
+        const MARK: &str = "<redacted>";
+        match self {
+            Predicate::FocusedValue { op, .. } => Predicate::FocusedValue {
+                op: *op,
+                text: MARK.to_owned(),
+            },
+            Predicate::Value { target, op, .. } => Predicate::Value {
+                target: target.clone(),
+                op: *op,
+                text: MARK.to_owned(),
+            },
+            Predicate::All(ps) => Predicate::All(ps.iter().map(Predicate::redacted).collect()),
+            Predicate::Any(ps) => Predicate::Any(ps.iter().map(Predicate::redacted).collect()),
+            Predicate::Not(p) => Predicate::Not(Box::new(p.redacted())),
+            other => other.clone(),
+        }
+    }
+
     /// Fills `{slot}` placeholders in every text leaf.
     ///
     /// Substitution happens on the parsed tree, so a value such as
@@ -650,6 +676,29 @@ impl Predicate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacted_hides_value_operands_whatever_their_escaping() {
+        let secret = "hun\"ter2".to_owned();
+        let p = Predicate::All(vec![
+            Predicate::FocusedValue {
+                op: TextOp::Equals,
+                text: secret.clone(),
+            },
+            Predicate::Not(Box::new(Predicate::Value {
+                target: Selector::id("pw"),
+                op: TextOp::Contains,
+                text: secret,
+            })),
+            Predicate::Exists(Selector::role("Button")),
+        ]);
+        let shown = p.redacted().to_string();
+        assert!(!shown.contains("ter2"), "{shown}");
+        assert!(
+            shown.contains("<redacted>") && shown.contains("Button"),
+            "{shown}"
+        );
+    }
     use crate::SlotValue;
 
     fn p(s: &str) -> Predicate {
