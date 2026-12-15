@@ -23,8 +23,11 @@ pub struct GateInput {
     /// of the button to press, or of the default button when the action is a
     /// `return` key press.
     pub target_label: Option<String>,
-    /// True when the element that receives the input is a secure field.
-    pub target_secure: bool,
+    /// Whether the element that receives the input is a secure field.
+    /// `None` means it is not known, for example because the tree could not
+    /// be read. The gate treats unknown as secure for actions that write
+    /// text (`type` and `ax_set`), so a failed read cannot open the gate.
+    pub target_secure: Option<bool>,
     /// Risk label from the routine, plan or app map. Can only raise risk.
     pub declared_risk: Option<String>,
     /// Risk score from a model, from 0 to 1. Advisory: it can raise risk and
@@ -33,12 +36,13 @@ pub struct GateInput {
 }
 
 impl GateInput {
-    /// Input for an action with nothing else known about it.
+    /// Input for an action with nothing else known about it. The secure
+    /// state starts unknown.
     pub fn new(action: StepAction) -> Self {
         GateInput {
             action,
             target_label: None,
-            target_secure: false,
+            target_secure: None,
             declared_risk: None,
             advisory_score: None,
         }

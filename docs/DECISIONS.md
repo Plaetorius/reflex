@@ -63,3 +63,19 @@ One entry per choice: what, why, alternatives rejected.
 
 - **What:** `serde_yaml_ng`.
 - **Why:** `serde_yaml` is no longer maintained. `serde_yaml_ng` is a maintained continuation with the same interface.
+
+## D12. Security hardening of the shared types
+
+- **What:** After an automated review of the first commit: slot values in `open` URLs are percent-encoded and a slot that supplies a whole URL must be http or https; `contains` and `starts_with` are false for an empty right side; the predicate parser bounds nesting and input length; `GateInput::target_secure` is `Option<bool>` and unknown counts as secure for actions that write text; `StepAction::redacted` exists for records; secure values are never printed and can be scrubbed; a reversible routine with a risky step and an unearned active learned routine are fatal validation issues.
+- **Why:** Slot values, app maps, plans and on-screen text are untrusted. Each of these was a way for untrusted text to open a URL of its choosing, pass a check vacuously, crash the parser, skip the gate, or put a password in a log.
+- **Rejected:** Rejecting empty operands at render time. It would turn a missing value into an error far from the check, where returning false fails the step in the normal way.
+
+## D13. Import trust for routines and maps
+
+- **What:** The YAML loader takes a trust level. Maps bundled in this repository keep the status written in the file. Anything else is forced to `shadow`. Stats and promotion are always reset on import.
+- **Why:** A map is untrusted input, yet M2 needs the bundled hand-written routines to run. Trust comes from where the file is, not from what it says about itself.
+
+## D14. Speech-to-text: two models behind one trait
+
+- **What:** The human specified the design on 2026-12-15: `nvidia/parakeet_realtime_eou_120m-v1` for live partials and end of utterance, NVIDIA Parakeet TDT 0.6B v2 for the final transcript, both through Core ML, behind the single `Transcriber` trait. `TranscriptEvent` gained `EndOfUtterance`.
+- **Open:** The choice is confirmed or replaced by the WP11 benchmark on this Mac. The two-model setup stays unless another option wins on trigger exact-match and latency together.

@@ -70,7 +70,10 @@ pub struct ActionRecord {
     pub routine: Option<RoutineId>,
     /// Position of the step in its route or plan, from zero.
     pub step_index: usize,
-    /// The rendered action. Typed text is included, so logs stay local.
+    /// The rendered action. Whoever builds the record passes
+    /// [`StepAction::redacted`] when the target is a secure field or its
+    /// state is unknown, so a typed password is never recorded. Other typed
+    /// text is included, which is one reason these logs stay on the machine.
     pub action: StepAction,
     /// The ladder rung used.
     pub rung: Rung,

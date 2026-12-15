@@ -28,6 +28,10 @@ pub enum TemplateError {
     /// The template names a slot that has no value.
     #[error("no value for slot {0:?}")]
     MissingSlot(String),
+    /// A slot that supplies a whole URL holds something other than an
+    /// `http://` or `https://` address.
+    #[error("slot {0:?} does not hold an http or https URL")]
+    UnsafeUrl(String),
     /// The slot has a value, and that value has no such field.
     #[error("slot {slot:?} has no field {field:?}")]
     MissingField {
@@ -138,6 +142,67 @@ pub fn render(template: &str, slots: &SlotValues) -> Result<String, TemplateErro
     Ok(out)
 }
 
+/// Schemes a slot may supply when it holds a whole URL.
+const WHOLE_URL_SCHEMES: &[&str] = &["http://", "https://"];
+
+fn percent_encode(value: &str, out: &mut String) {
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char);
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+}
+
+/// Substitutes slot values into a URL template.
+///
+/// Every slot value is percent-encoded as one URI component, so a value can
+/// fill a path segment or a query value and cannot add a parameter, change
+/// the host or change the scheme. The scheme always comes from the template.
+///
+/// One exception: a template that is exactly one placeholder, as in
+/// `open: "{url}"`, takes the value whole. That value must start with
+/// `http://` or `https://`, so a slot can never produce a `file:`,
+/// `javascript:` or app-scheme URL on its own.
+pub fn render_url(template: &str, slots: &SlotValues) -> Result<String, TemplateError> {
+    let parts = tokens(template)?;
+    let lookup = |name: &str, field: &Option<String>| -> Result<String, TemplateError> {
+        let value = slots
+            .get(name)
+            .ok_or_else(|| TemplateError::MissingSlot(name.to_owned()))?;
+        match field {
+            None => Ok(value.display().to_owned()),
+            Some(f) => {
+                value
+                    .field(f)
+                    .map(str::to_owned)
+                    .ok_or_else(|| TemplateError::MissingField {
+                        slot: name.to_owned(),
+                        field: f.clone(),
+                    })
+            }
+        }
+    };
+    if let [Token::Slot { name, field }] = parts.as_slice() {
+        let whole = lookup(name, field)?;
+        let lower = whole.trim().to_lowercase();
+        if !WHOLE_URL_SCHEMES.iter().any(|s| lower.starts_with(s)) {
+            return Err(TemplateError::UnsafeUrl(name.clone()));
+        }
+        return Ok(whole.trim().to_owned());
+    }
+    let mut out = String::new();
+    for token in &parts {
+        match token {
+            Token::Lit(l) => out.push_str(l),
+            Token::Slot { name, field } => percent_encode(&lookup(name, field)?, &mut out),
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,6 +277,50 @@ mod tests {
             tokens("{a.b.c}"),
             Err(TemplateError::BadPlaceholder(_))
         ));
+    }
+
+    #[test]
+    fn url_slots_are_encoded_as_one_component() {
+        let mut s = slots();
+        assert_eq!(
+            render_url("slack://user?team={person.team_id}&id={person.user_id}", &s).unwrap(),
+            "slack://user?team=T123&id=U456"
+        );
+        s.insert("q".into(), SlotValue::Text("a b&admin=1#x/../y".into()));
+        assert_eq!(
+            render_url("https://example.com/search?q={q}", &s).unwrap(),
+            "https://example.com/search?q=a%20b%26admin%3D1%23x%2F..%2Fy"
+        );
+        s.insert("host".into(), SlotValue::Text("evil.example/".into()));
+        assert_eq!(
+            render_url("https://{host}", &s).unwrap(),
+            "https://evil.example%2F"
+        );
+    }
+
+    #[test]
+    fn a_whole_url_slot_must_be_http_or_https() {
+        let mut s = slots();
+        s.insert(
+            "url".into(),
+            SlotValue::Text(" https://example.com/a?b=c ".into()),
+        );
+        assert_eq!(
+            render_url("{url}", &s).unwrap(),
+            "https://example.com/a?b=c"
+        );
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "slack://x",
+            "example.com",
+        ] {
+            s.insert("url".into(), SlotValue::Text(bad.into()));
+            assert_eq!(
+                render_url("{url}", &s),
+                Err(TemplateError::UnsafeUrl("url".into()))
+            );
+        }
     }
 
     #[test]

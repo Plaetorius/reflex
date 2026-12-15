@@ -17,8 +17,15 @@ pub enum TextOp {
 
 impl TextOp {
     /// Applies the comparison, ignoring case and surrounding whitespace.
+    ///
+    /// `Contains` and `StartsWith` are false when the right side is empty.
     pub fn test(self, left: &str, right: &str) -> bool {
         let (l, r) = (left.trim().to_lowercase(), right.trim().to_lowercase());
+        // An empty right side would make contains and starts_with true for
+        // any text, so a slot that rendered to nothing would pass every check.
+        if r.is_empty() && self != TextOp::Equals {
+            return false;
+        }
         match self {
             TextOp::Contains => l.contains(&r),
             TextOp::Equals => l == r,
@@ -177,14 +184,24 @@ pub struct ParseError {
     pub input: String,
 }
 
+/// Longest predicate text accepted, in bytes.
+const MAX_INPUT: usize = 4096;
+/// Deepest nesting of `!` and parentheses accepted.
+const MAX_DEPTH: usize = 32;
+
 struct Parser<'a> {
     input: &'a str,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(input: &'a str) -> Self {
-        Parser { input, pos: 0 }
+        Parser {
+            input,
+            pos: 0,
+            depth: 0,
+        }
     }
 
     fn rest(&self) -> &'a str {
@@ -419,15 +436,23 @@ impl<'a> Parser<'a> {
     }
 
     fn unary(&mut self) -> Result<Predicate, ParseError> {
-        if self.eat("!") {
-            return Ok(Predicate::Not(Box::new(self.unary()?)));
+        // Predicate text can come from an app map or a model, so nesting is
+        // bounded: the parser recurses once per `!` and per parenthesis.
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return self.err("nested too deeply");
         }
-        if self.eat("(") {
+        let parsed = if self.eat("!") {
+            Predicate::Not(Box::new(self.unary()?))
+        } else if self.eat("(") {
             let inner = self.or()?;
             self.expect(")")?;
-            return Ok(inner);
-        }
-        self.atom()
+            inner
+        } else {
+            self.atom()?
+        };
+        self.depth -= 1;
+        Ok(parsed)
     }
 
     fn and(&mut self) -> Result<Predicate, ParseError> {
@@ -469,6 +494,9 @@ impl FromStr for Predicate {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let mut p = Parser::new(s);
+        if s.len() > MAX_INPUT {
+            return p.err("predicate text is too long");
+        }
         let pred = p.or()?;
         p.finish(pred)
     }
@@ -748,6 +776,34 @@ mod tests {
         assert_eq!(json, "\"list.count > 0\"");
         assert_eq!(serde_json::from_str::<Predicate>(&json).unwrap(), pred);
         assert!(serde_json::from_str::<Predicate>("\"nope\"").is_err());
+    }
+
+    #[test]
+    fn nesting_and_length_are_bounded() {
+        let deep = format!("{}exists(id=a){}", "(".repeat(40), ")".repeat(40));
+        assert!(deep
+            .parse::<Predicate>()
+            .unwrap_err()
+            .message
+            .contains("deeply"));
+        let bangs = format!("{}exists(id=a)", "!".repeat(100_000));
+        assert!(bangs.parse::<Predicate>().is_err());
+        let ok = format!("{}exists(id=a){}", "(".repeat(20), ")".repeat(20));
+        assert!(ok.parse::<Predicate>().is_ok());
+        let long = format!("window.title contains \"{}\"", "a".repeat(5000));
+        assert!(long
+            .parse::<Predicate>()
+            .unwrap_err()
+            .message
+            .contains("too long"));
+    }
+
+    #[test]
+    fn an_empty_operand_never_passes() {
+        assert!(!TextOp::Contains.test("anything", ""));
+        assert!(!TextOp::StartsWith.test("anything", "  "));
+        assert!(TextOp::Equals.test("", ""));
+        assert!(!TextOp::Equals.test("x", ""));
     }
 
     #[test]

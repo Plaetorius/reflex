@@ -58,7 +58,7 @@ pub use routine::{
 };
 pub use slots::{Missing, Resolve, SlotSpec, SlotType, SlotValue, SlotValues};
 pub use store::{Store, StoreError};
-pub use template::{placeholders, render, tokens, TemplateError, Token};
+pub use template::{placeholders, render, render_url, tokens, TemplateError, Token};
 pub use trace::{Trace, TraceStep};
 pub use tree::{AxNode, AxTree, Selector};
 pub use voice::{Transcriber, TranscriptEvent, VoiceError};

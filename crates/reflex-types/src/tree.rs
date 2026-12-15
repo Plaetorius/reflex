@@ -60,9 +60,11 @@ fn text_eq(a: &str, b: &str) -> bool {
 }
 
 fn text_contains(haystack: &str, needle: &str) -> bool {
-    haystack
-        .to_lowercase()
-        .contains(needle.trim().to_lowercase().as_str())
+    // An empty needle matches nothing, so an empty slot cannot select everything.
+    !needle.trim().is_empty()
+        && haystack
+            .to_lowercase()
+            .contains(needle.trim().to_lowercase().as_str())
 }
 
 impl AxNode {
@@ -115,6 +117,20 @@ impl AxNode {
         found
     }
 
+    /// Clears the value of every secure node in this subtree.
+    ///
+    /// Sources call this on a tree before handing it out, and so does anything
+    /// that reads a tree from outside the process, so the rule that secure
+    /// values are never read holds whatever produced the tree.
+    pub fn scrub_secure(&mut self) {
+        if self.secure {
+            self.value = None;
+        }
+        for child in &mut self.children {
+            child.scrub_secure();
+        }
+    }
+
     /// Number of nodes in this subtree, this node included.
     pub fn size(&self) -> usize {
         let mut n = 0;
@@ -152,11 +168,10 @@ impl AxTree {
             *left -= 1;
             out.push_str(&"  ".repeat(depth));
             out.push_str(&n.role);
-            for (key, val) in [
-                ("title", &n.title),
-                ("id", &n.identifier),
-                ("value", &n.value),
-            ] {
+            // A secure node must have no value. Should a source get that
+            // wrong, the value is still never written.
+            let value = if n.secure { &None } else { &n.value };
+            for (key, val) in [("title", &n.title), ("id", &n.identifier), ("value", value)] {
                 if let Some(v) = val {
                     out.push_str(&format!(" {key}={v:?}"));
                 }
@@ -350,6 +365,26 @@ mod tests {
         assert!(full.contains("secure"));
         let short = t.to_text(2);
         assert!(short.contains("... 3 more elements"));
+    }
+
+    #[test]
+    fn secure_values_are_never_printed_and_can_be_scrubbed() {
+        let mut t = sample();
+        t.root.children[1].value = Some("hunter2".into());
+        assert!(!t.to_text(100).contains("hunter2"));
+        t.root.scrub_secure();
+        assert_eq!(t.root.children[1].value, None);
+        assert_eq!(t.root.children[0].value.as_deref(), Some("jack"));
+    }
+
+    #[test]
+    fn an_empty_title_contains_matches_nothing() {
+        let t = sample();
+        let empty = Selector {
+            title_contains: Some(" ".into()),
+            ..Default::default()
+        };
+        assert!(t.root.find_all(&empty).is_empty());
     }
 
     #[test]

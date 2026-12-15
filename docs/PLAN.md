@@ -76,7 +76,7 @@ Status values: todo, running, review, done.
 | 7 | `reflex-match` | M2, M3 | 5, 6 | 3 |
 | 8 | `reflex-plan` | M4 | 1, 2 | 3 |
 | 10 | `reflex-learn` | M5 | 7, 8 | 4 |
-| 11 | `reflex-voice` | M6 | 1 | 4 |
+| 11 | `reflex-voice` | M6 | 1 | 1 (benchmark first) |
 | 12 | `reflex-app` | M6 | 3, 7 | 5 |
 
 Packages in the same wave run in parallel. WP2 and WP3 wait for the fixture so their integration tests have something to drive.
@@ -165,6 +165,9 @@ Goal: hand-written app maps and at least 20 routines for Slack, Finder, Safari o
 
 Goal: tier 1 streaming matcher over live partial transcripts, tier 2 routing through the decision model, thresholds, and parallel escalation with cancellation. H2 harness: 200 labeled utterances against 40 routines.
 
+- Partials may only trigger reversible routines. Irreversible ones wait for the final transcript.
+- Partials are matched against routine triggers and entity names fuzzily and phonetically, so "slag" still hits "Slack". Specified by the human on 2026-12-15.
+
 ### WP8 `reflex-plan`
 
 Goal: tier 3. `Planner` built on `LlmProvider`, constrained typed-plan output parsed incrementally so steps stream, text and vision backends chosen per app, provider implementations behind the trait with keys from the Keychain or the environment, and a scripted fake provider for tests.
@@ -175,7 +178,15 @@ Goal: trace recorder, one offline LLM call that lifts a verified trace into a ro
 
 ### WP11 `reflex-voice`
 
-Goal: push-to-talk and local speech-to-text with partial transcripts behind `Transcriber`, with a benchmark of options.
+Goal: push-to-talk and local speech-to-text behind `Transcriber`. English only, local, macOS on Apple Silicon. Specified by the human on 2026-12-15.
+
+- Two models. Live partials and end of utterance: `nvidia/parakeet_realtime_eou_120m-v1`, feeding tier 1. Final transcript: NVIDIA Parakeet TDT 0.6B v2, run on the full utterance once the end-of-utterance token fires, feeding tiers 2 and 3.
+- Push-to-talk first. The microphone is open only while the key is held.
+- One Rust trait, `Transcriber`: partials, an end-of-utterance event, a final transcript. Nothing else in the codebase knows which model is behind it.
+- Both models run through Core ML on the Neural Engine. A minimal Swift shim behind the trait is allowed. No Python at runtime.
+- No audio or transcript leaves the machine. Nothing is written to disk unless logging is switched on.
+- **First task, before any integration: a benchmark on this Mac.** 100 spoken commands of the kind we target. Per option: word error rate, exact-match rate on trigger phrases, time to first partial, time from end of speech to final transcript, memory, CPU. Options: the two-model setup, Parakeet Unified 0.6B alone, Moonshine v2 Medium (MIT, ONNX, CPU). Pick by the numbers and log it in `docs/DECISIONS.md`. Keep the two-model setup unless another option wins on trigger exact-match and latency together.
+- Before starting, verify each model's name, availability and license on its Hugging Face card, and flag anything that blocks commercial use.
 
 ### WP12 `reflex-app`
 

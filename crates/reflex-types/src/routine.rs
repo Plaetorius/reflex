@@ -100,6 +100,9 @@ impl StepAction {
     }
 
     /// The same action with every `{slot}` placeholder filled.
+    ///
+    /// URLs render through [`crate::render_url`], which percent-encodes each
+    /// slot value.
     pub fn render(&self, slots: &crate::SlotValues) -> Result<StepAction, TemplateError> {
         let r = |s: &str| crate::render(s, slots);
         Ok(match self {
@@ -110,7 +113,7 @@ impl StepAction {
                     .map(|(k, v)| Ok((k.clone(), r(v)?)))
                     .collect::<Result<_, TemplateError>>()?,
             },
-            StepAction::Open(u) => StepAction::Open(r(u)?),
+            StepAction::Open(u) => StepAction::Open(crate::render_url(u, slots)?),
             StepAction::Launch(a) => StepAction::Launch(r(a)?),
             StepAction::Quit(a) => StepAction::Quit(r(a)?),
             StepAction::AxPress(s) => StepAction::AxPress(s.render(slots)?),
@@ -128,6 +131,27 @@ impl StepAction {
             },
             StepAction::Click(s) => StepAction::Click(s.render(slots)?),
         })
+    }
+
+    /// The action with any text it writes replaced by a marker.
+    ///
+    /// Logs and records hold this form whenever the target is a secure field
+    /// or its state is unknown, so a typed password is never written down.
+    pub fn redacted(&self) -> StepAction {
+        const MARK: &str = "<redacted>";
+        match self {
+            StepAction::Type(_) => StepAction::Type(MARK.to_owned()),
+            StepAction::AxSet { target, .. } => StepAction::AxSet {
+                target: target.clone(),
+                value: MARK.to_owned(),
+            },
+            other => other.clone(),
+        }
+    }
+
+    /// True when the action writes text into an element.
+    pub fn writes_text(&self) -> bool {
+        matches!(self, StepAction::Type(_) | StepAction::AxSet { .. })
     }
 
     /// Every template string in the action, for placeholder validation.
@@ -511,8 +535,15 @@ impl Routine {
     /// Checks the routine against the rules of the schema.
     ///
     /// Fatal issues: no trigger, no route, a malformed template, predicate or
-    /// key chord, a placeholder with no slot declaration, or thresholds out
-    /// of order. Non-fatal issues: no negative example, no opposite.
+    /// key chord, a placeholder with no slot declaration, thresholds out of
+    /// order, a routine marked reversible that has a step with a declared
+    /// risk (it would fire mid-sentence), and a learned routine that is
+    /// active without having earned promotion. Non-fatal issues: no negative
+    /// example, no opposite.
+    ///
+    /// A routine from outside the process is untrusted. Validation does not
+    /// make its `status`, `stats` or `promotion` true: whoever imports one
+    /// sets those itself.
     pub fn validate(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
         let mut fatal = |message: String| {
@@ -576,6 +607,21 @@ impl Routine {
                     fatal(format!("press: {e}"));
                 }
             }
+        }
+
+        if self.reversible {
+            if let Some(step) = steps.iter().find(|s| s.risk.is_some()) {
+                fatal(format!(
+                    "marked reversible but a step declares risk {:?}",
+                    step.risk.as_deref().unwrap_or_default()
+                ));
+            }
+        }
+        if self.status == Status::Active
+            && self.source == Source::Learned
+            && !self.promotion.earned()
+        {
+            fatal("learned routine is active without having earned promotion".into());
         }
 
         for (list, name) in [
@@ -733,6 +779,45 @@ status: shadow    # shadow | active | demoted
         assert!(fatal.iter().any(|m| m.contains("hyper")));
         assert!(fatal.iter().any(|m| m.contains("unknown predicate")));
         assert!(fatal.iter().any(|m| m.contains("thresholds")));
+    }
+
+    #[test]
+    fn a_reversible_routine_cannot_hold_a_risky_step() {
+        let mut r = spec_routine();
+        r.reversible = true;
+        assert!(r
+            .validate()
+            .iter()
+            .any(|i| i.fatal && i.message.contains("reversible")));
+    }
+
+    #[test]
+    fn a_learned_routine_cannot_be_active_unearned() {
+        let mut r = spec_routine();
+        r.status = Status::Active;
+        assert!(r
+            .validate()
+            .iter()
+            .any(|i| i.fatal && i.message.contains("earned")));
+        r.promotion = Promotion {
+            replay_ok: true,
+            clean_runs: 2,
+        };
+        assert!(r.validate().iter().all(|i| !i.fatal));
+        r.promotion = Promotion::default();
+        r.source = Source::AppMap;
+        assert!(r.validate().iter().all(|i| !i.fatal));
+    }
+
+    #[test]
+    fn redaction_hides_written_text_only() {
+        assert_eq!(
+            StepAction::Type("hunter2".into()).redacted(),
+            StepAction::Type("<redacted>".into())
+        );
+        let press = StepAction::Press("return".into());
+        assert_eq!(press.redacted(), press);
+        assert!(StepAction::Type(String::new()).writes_text() && !press.writes_text());
     }
 
     #[test]
