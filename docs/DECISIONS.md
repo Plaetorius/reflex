@@ -186,7 +186,7 @@ The human's second amendment (2026-12-15). It wins over the specification and am
 ## D29. Real-app trials: the human's go-ahead and its limits (2026-12-15)
 
 - **What the human said:** test actions on real apps "like Obsidian or Notes to avoid overfitting on your fixture", and earlier suggested a new thread in T3 Code and a web search in Brave.
-- **Scope taken from that:** Notes, Obsidian, Brave (a search), T3 Code (a new thread). Nothing else without asking again.
+- **Scope taken from that:** Notes and Obsidian first. The human then said to "avoid using brave at first", so Brave and T3 Code wait until the first two have been tried. Nothing else without asking again.
 - **Limits the orchestrator sets for these trials:**
   1. Only additive, reversible actions: bring the app forward, create a new note or thread, type a marked test line into what the trial itself created, run a search.
   2. Never delete, send, share, move or edit anything that existed before the trial. Irreversible routines stay behind the gate and are not part of the trials.
