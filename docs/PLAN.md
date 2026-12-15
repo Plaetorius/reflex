@@ -18,7 +18,7 @@ The human changed the scope: **MVP first**. Goal: the human uses Reflex daily on
 | `reflex-log` | Every request: the tier that handled it, the route used, time-to-done, success or failure | logger built; request log to add |
 | `reflex-app` | Minimal menu-bar app: talk key, one overlay line showing the intended outcome, a confirm prompt | to build |
 
-Hand-written content: the human names the 5 apps he uses most and the 10 people or channels he messages most. Routes and entity entries are written for those only, and he confirms each one works.
+Hand-written content (as changed by the human on 2026-12-15): Notes and Obsidian first. Reflex finds installed apps itself; the human is not asked for app names. People and channels, and so messaging routes and entity entries, are deferred.
 
 Deferred (MVP): the local decision model (tier 2, `reflex-decide`), the learner (`reflex-learn`), realtime tier 3, overlay pointing and show-me mode, spoken replies, the route scanner, doc mining, the verifier, nightly re-verification, the shared registry, the Freefall comparison and the benchmark suite (`reflex-bench`). "reflex-routes" in the human's message is read as the route scanner and mining work; no package of that name exists here.
 
@@ -48,6 +48,7 @@ From wave 3 on, workers write their own tests. The slopgate plugin that locked t
 8. Every latency or accuracy number you write in a doc or comment is either measured by a benchmark in this repo, with the command that produced it, or carries the word "target".
 9. `unsafe` needs a comment that says why it is sound. Public items are documented. `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` pass for your crate.
 10. Write a `README.md` in your crate: what it does, how to run it, how to run its tests.
+12. Run tests only when necessary (the human, 2026-12-15): run the tests of what you changed, once, when the change is complete. No repeated full-suite runs, no re-runs to confirm a pass, no mutation re-runs unless the brief asks. Report what you did not run.
 11. Live tests share one machine. Launch your own copy of the fixture (`open -n <your bundle>`), pin to its process id, send deep links only to that copy (`open -g -a <your bundle> <url>`), and quit only your own process id. Never `pkill` by name and never send a bare `open reflexfixture://...`: several packages build a fixture with the same bundle id, and the system picks any of them.
 
 ### Report format

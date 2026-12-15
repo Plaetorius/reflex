@@ -214,3 +214,9 @@ The human's second amendment (2026-12-15). It wins over the specification and am
 - **What:** The Claude provider keeps a local ledger of estimated cost per call and refuses to send when a limit would be passed. Defaults: $0.02 per request, $0.50 per day, $10 per month, all configurable. Worker testing against the real API is capped at $0.50 per round. No benchmark runs against the real API without asking.
 - **Why local:** the app must stop spending on its own; the provider's console limit is the authoritative backstop and the human is advised to set one there too.
 - **Limit of the guard:** it is an estimate from listed prices and the token counts the API returns.
+
+## D32. MVP content: Notes and Obsidian; people deferred; fewer test runs (the human, 2026-12-15)
+
+- **Apps:** Reflex finds installed apps itself. Routes are written and tried on Notes and Obsidian first.
+- **People and channels:** deferred. No entity entries and no messaging routes for now.
+- **Tests:** run only when necessary. Workers run the tests of what they changed, once. The orchestrator verifies a batch once before pushing, not every commit.
