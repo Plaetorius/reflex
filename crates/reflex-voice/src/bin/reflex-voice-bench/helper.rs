@@ -75,6 +75,7 @@ pub fn parse_line(line: &str) -> Ev {
         Some("eou") => Ev::Transcript(TranscriptUpdate::EndOfUtterance),
         Some("final") => Ev::Transcript(TranscriptUpdate::Final(text())),
         Some("done") => Ev::Done,
+        Some("trace") => Ev::Trace(v.clone()),
         Some("usage") => {
             let f = |k: &str| v.get(k).and_then(|x| x.as_f64());
             let u = |k: &str| v.get(k).and_then(|x| x.as_u64());
@@ -341,6 +342,10 @@ mod tests {
             Ev::Transcript(TranscriptUpdate::Final("open slack".into()))
         );
         assert_eq!(parse_line(r#"{"ev":"done"}"#), Ev::Done);
+        assert!(matches!(
+            parse_line(r#"{"ev":"trace","audio_ms":160.0}"#),
+            Ev::Trace(v) if v["audio_ms"] == 160.0
+        ));
         assert_eq!(
             parse_line(
                 r#"{"ev":"usage","user_s":1.5,"sys_s":0.25,"max_rss_bytes":100,"peak_phys_footprint_bytes":200}"#

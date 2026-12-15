@@ -90,6 +90,10 @@ pub struct UtteranceResult {
     pub eou_ms: Vec<f64>,
     /// Every final.
     pub finals: Vec<Timed>,
+    /// Diagnostics the option sent, each with the ms after key down it was
+    /// received (`t_ms`) merged in.
+    #[serde(default)]
+    pub traces: Vec<serde_json::Value>,
     /// Key up, ms after key down.
     pub key_up_ms: f64,
     /// First non-empty partial minus speech start, ms.
@@ -169,6 +173,14 @@ pub struct Summary {
     pub trigger_in_partial_rate: f64,
     /// Share of utterances whose final matches the whole reference.
     pub sentence_exact_match_rate: f64,
+    /// Share of utterances whose end-of-utterance event came before key up
+    /// (the model's own end-of-utterance detection fired).
+    #[serde(default)]
+    pub eou_before_key_up_rate: f64,
+    /// Share of utterances that produced more than one non-empty final
+    /// (end-of-utterance fired inside the command, splitting it).
+    #[serde(default)]
+    pub split_rate: f64,
     /// Time to first partial, from start of speech.
     pub first_partial: Latency,
     /// Time until a partial contains the trigger phrase, from start of speech.
@@ -254,6 +266,7 @@ fn run_one(
         partials: Vec::new(),
         eou_ms: Vec::new(),
         finals: Vec::new(),
+        traces: Vec::new(),
         key_up_ms: 0.0,
         first_partial_ms: None,
         trigger_in_partial_ms: None,
@@ -348,6 +361,14 @@ fn run_one(
                     t_ms,
                     text: f.clone(),
                 });
+            }
+            Ev::Trace(v) => {
+                let mut v = v.clone();
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("ev");
+                    o.insert("t_ms".into(), serde_json::json!(t_ms));
+                }
+                r.traces.push(v);
             }
             _ => {}
         }
@@ -458,6 +479,14 @@ fn summarize(
         trigger_exact_match_rate: rate(&|r| r.trigger_match),
         trigger_in_partial_rate: rate(&|r| r.trigger_match_in_partial),
         sentence_exact_match_rate: rate(&|r| r.sentence_match),
+        eou_before_key_up_rate: rate(&|r| r.eou_ms.first().is_some_and(|&e| e < r.key_up_ms)),
+        split_rate: rate(&|r| {
+            r.finals
+                .iter()
+                .filter(|f| !f.text.trim().is_empty())
+                .count()
+                > 1
+        }),
         first_partial: Latency::of(results.iter().map(|r| r.first_partial_ms)),
         trigger_in_partial: Latency::of(results.iter().map(|r| r.trigger_in_partial_ms)),
         final_after_speech_end: Latency::of(results.iter().map(|r| r.final_after_speech_end_ms)),
@@ -516,6 +545,14 @@ pub fn table(summaries: &[Summary]) -> String {
         (
             "sentence exact match",
             Box::new(|s| format!("{:.1}%", s.sentence_exact_match_rate * 100.0)),
+        ),
+        (
+            "EOU before key up",
+            Box::new(|s| format!("{:.1}%", s.eou_before_key_up_rate * 100.0)),
+        ),
+        (
+            "split into >1 final",
+            Box::new(|s| format!("{:.1}%", s.split_rate * 100.0)),
         ),
         (
             "first partial p50 / p95 ms",

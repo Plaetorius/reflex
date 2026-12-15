@@ -22,6 +22,10 @@
 //     {"ev":"eou"}                    end of utterance (model token or key up)
 //     {"ev":"final","text":"..."}     transcript of the segment that just ended
 //     {"ev":"done"}                   all events for this utterance were sent
+//     {"ev":"trace",...}              diagnostics sent just before a new partial: audio_ms
+//                                     (audio received since key down), proc_ms (model time
+//                                     for the last step) and, for two-model, where the model
+//                                     aligned its first and newest tokens in the audio
 //     {"ev":"usage","user_s":F,"sys_s":F,"max_rss_bytes":N,"phys_footprint_bytes":N,"peak_phys_footprint_bytes":N}
 //     {"ev":"error","message":"..."}
 //
@@ -140,7 +144,12 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
     // Audio of the current segment (since begin or the last end of utterance).
     var segment: [Float] = []
     var lastPartial = ""
-    var finalizedSegment = false
+    // Samples received since key down, and the value at the last streaming reset
+    // (token timestamps from FluidAudio count from that reset).
+    var utteranceSamples = 0
+    var streamStartSamples = 0
+    var finalsThisUtterance = 0
+    var lastTokenCount = 0
     let state = NSLock()
     var eouFired = false
 
@@ -170,6 +179,10 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
     func begin() async throws {
         await eou.reset()
         segment.removeAll()
+        utteranceSamples = 0
+        streamStartSamples = 0
+        finalsThisUtterance = 0
+        lastTokenCount = 0
         state.withLock {
             lastPartial = ""
             eouFired = false
@@ -190,12 +203,29 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
             text = try await tdt.transcribe(padded, decoderState: &decoderState).text
         }
         out.send(["ev": "final", "text": text])
+        finalsThisUtterance += 1
     }
 
     func audio(_ samples: [Float]) async throws {
         segment.append(contentsOf: samples)
+        utteranceSamples += samples.count
         guard let buf = pcmBuffer(samples) else { throw NSError(domain: "reflex", code: 1) }
+        let t = Date()
         _ = try await eou.process(audioBuffer: buf)
+        let procMs = Date().timeIntervalSince(t) * 1000
+        // Trace where partial latency goes: audio received so far, compute time of this
+        // step, and where the model aligned the newest token in the audio.
+        let ts = await eou.getTokenTimestampsMs()
+        if ts.count != lastTokenCount {
+            lastTokenCount = ts.count
+            var trace: [String: Any] = [
+                "ev": "trace", "audio_ms": Double(utteranceSamples) / 16.0, "proc_ms": procMs, "tokens": ts.count,
+            ]
+            let offset = Double(streamStartSamples) / 16.0
+            if let first = ts.first { trace["first_token_audio_ms"] = offset + Double(first) }
+            if let last = ts.last { trace["last_token_audio_ms"] = offset + Double(last) }
+            out.send(trace)
+        }
         let fired = state.withLock {
             let f = eouFired
             eouFired = false
@@ -205,16 +235,19 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
             try await finalizeSegment()
             // The next utterance while the key is held starts from fresh streaming state.
             await eou.reset()
+            streamStartSamples = utteranceSamples
+            lastTokenCount = 0
         }
     }
 
     func end() async throws {
         // Flush the streaming model so the last partial covers all audio.
         _ = try await eou.finish()
-        // Only finalize if this segment holds audio that has not been finalized.
-        // A segment that already ended on an EOU token and has no more audio
-        // gets no second final.
-        if !segment.isEmpty {
+        // Finalize the open segment unless an end-of-utterance token already
+        // finalized this utterance and nothing was said since (only silence
+        // before key up): that would send a second, empty final.
+        let saidMore = state.withLock { !lastPartial.isEmpty }
+        if !segment.isEmpty && (finalsThisUtterance == 0 || saidMore) {
             try await finalizeSegment()
         }
         await eou.reset()
@@ -225,6 +258,7 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
 final class UnifiedEngine: Engine, @unchecked Sendable {
     let mgr: StreamingUnifiedAsrManager
     var lastPartial = ""
+    var utteranceSamples = 0
 
     init(dir: URL) async throws {
         let cfg = MLModelConfiguration()
@@ -238,15 +272,20 @@ final class UnifiedEngine: Engine, @unchecked Sendable {
     func begin() async throws {
         try await mgr.reset()
         lastPartial = ""
+        utteranceSamples = 0
     }
 
     func audio(_ samples: [Float]) async throws {
         guard let buf = pcmBuffer(samples) else { throw NSError(domain: "reflex", code: 1) }
+        utteranceSamples += samples.count
+        let t = Date()
         try await mgr.appendAudio(buf)
         try await mgr.processBufferedAudio()
+        let procMs = Date().timeIntervalSince(t) * 1000
         let text = await mgr.getPartialTranscript()
         if text != lastPartial && !text.isEmpty {
             lastPartial = text
+            out.send(["ev": "trace", "audio_ms": Double(utteranceSamples) / 16.0, "proc_ms": procMs])
             out.send(["ev": "partial", "text": text])
         }
     }

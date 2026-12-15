@@ -29,12 +29,12 @@ USAGE:
       Resumable: commands already in DIR/manifest.jsonl are skipped.
       --only re-records the listed ids.
 
-  reflex-voice-bench synth --out DIR [--count N] [--voice NAME] [--only ids]
+  reflex-voice-bench synth --out DIR [--count N] [--voice NAME] [--only ids] [--tail-ms 500] [--noise-dbfs -60]
       Make synthetic recordings with macOS `say` (smoke tests only, never the benchmark).
 
   reflex-voice-bench run --audio DIR --option NAME --out RESULTS.json
                          [--chunk-ms 80] [--speed 1.0] [--limit N] [--only ids]
-                         [--models DIR] [--helper PATH] [--eou-debounce-ms 1280]
+                         [--models DIR] [--helper PATH] [--eou-debounce-ms 320]
       Play every recording in DIR through one option as if live.
       Writes RESULTS.json (summary) and RESULTS.utterances.jsonl (one line per recording).
       Options: two-model, unified, moonshine (needs --features moonshine), fake.
@@ -157,13 +157,25 @@ fn cmd_record(_: &Args) -> Result<(), String> {
 }
 
 /// Synthetic speech with macOS `say`. 300 ms of silence is added before the
-/// speech and 500 ms after it, to look like a push-to-talk take where the key
+/// speech and `--tail-ms` (default 500 ms) after it, to look like a push-to-talk take where the key
 /// goes up a moment after the last word.
 fn cmd_synth(args: &Args) -> Result<(), String> {
     let dir = PathBuf::from(args.value("--out").ok_or("synth needs --out DIR")?);
     check_outside_repo(&dir)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let voice = args.value("--voice").unwrap_or_else(|| "Samantha".into());
+    let tail_ms: u32 = args
+        .value("--tail-ms")
+        .map(|v| v.parse().map_err(|e| format!("--tail-ms: {e}")))
+        .transpose()?
+        .unwrap_or(500)
+        .min(10_000);
+    // Optional white noise over the whole take (fixed seed), since digital
+    // silence is unlike any microphone.
+    let noise_dbfs: Option<f64> = args
+        .value("--noise-dbfs")
+        .map(|v| v.parse().map_err(|e| format!("--noise-dbfs: {e}")))
+        .transpose()?;
     let all = commands::builtin();
     let only = args.list("--only");
     let picked: Vec<_> = if !only.is_empty() {
@@ -202,7 +214,17 @@ fn cmd_synth(args: &Args) -> Result<(), String> {
         let _ = std::fs::remove_file(&raw);
         let mut samples = vec![0.0f32; 4_800];
         samples.extend(speech);
-        samples.extend(vec![0.0f32; 8_000]);
+        samples.extend(vec![0.0f32; tail_ms as usize * 16]);
+        if let Some(db) = noise_dbfs {
+            // RMS of uniform noise in [-a, a] is a / sqrt(3).
+            let amp = 10f64.powf(db / 20.0) * 3f64.sqrt();
+            let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+            for s in &mut samples {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let u = (seed >> 11) as f64 / (1u64 << 53) as f64;
+                *s += (amp * (2.0 * u - 1.0)) as f32;
+            }
+        }
         let file = format!("{}.wav", c.id);
         reflex_voice::audio::write_wav_16k(&dir.join(&file), &samples)
             .map_err(|e| e.to_string())?;
@@ -213,7 +235,10 @@ fn cmd_synth(args: &Args) -> Result<(), String> {
                 file,
                 text: c.text.clone(),
                 trigger: c.trigger.clone(),
-                source: format!("synthetic:say:{voice}"),
+                source: match noise_dbfs {
+                    Some(db) => format!("synthetic:say:{voice}+noise{db}dBFS"),
+                    None => format!("synthetic:say:{voice}"),
+                },
                 duration_s: samples.len() as f64 / 16_000.0,
             },
         );
@@ -248,7 +273,7 @@ fn make_option(
                         .map_err(|e| format!("--eou-debounce-ms: {e}"))
                 })
                 .transpose()?
-                .unwrap_or(1280);
+                .unwrap_or(320);
             Ok(Box::new(helper::HelperOption::spawn(
                 &helper_path,
                 helper::HelperMode::TwoModel {

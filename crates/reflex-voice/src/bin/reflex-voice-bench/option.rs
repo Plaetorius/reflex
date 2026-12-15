@@ -16,6 +16,9 @@ pub enum Ev {
     Transcript(TranscriptUpdate),
     /// Every event for the current utterance has been sent.
     Done,
+    /// Diagnostics from the option (where latency goes), kept verbatim in
+    /// the per-utterance results.
+    Trace(serde_json::Value),
     /// Resource usage of the process that runs the models.
     Usage(Usage),
     /// The option failed. The text is shown to the human.
