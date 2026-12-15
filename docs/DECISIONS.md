@@ -176,3 +176,9 @@ The human's second amendment (2026-12-15). It wins over the specification and am
   - Opening the tier 3 connection during PREPARE sends no request content: no text, audio or frame before commit.
   - Skipping a satisfied step never skips a gate: a skipped step performs no action, so there is nothing to gate, and the steps that do run are gated as before.
 - **Cost:** the hidden background launch is a real side effect on the machine (a process starts). It is invisible but not free, and it is logged.
+
+## D28. The human's choices on 2026-12-15: go fast
+
+- **No one-week study.** M0 does not gate anything and nobody waits for a week of logs. The logger stays; H1 and the real-use half of H2 are reported as untested until enough requests have been logged in normal use.
+- **Voice recordings.** The human will not record 100 commands now. The two-model setup is kept, as the voice specification says to do unless another option wins on trigger exact-match and latency together. The choice is provisional: only synthetic speech has been measured, and that cannot rank the options for a real voice and microphone.
+- **Tier 3 text backend: Claude**, on the human's API credits. The realtime backend stays unchosen: it needs a provider with a streaming speech and screen session.
