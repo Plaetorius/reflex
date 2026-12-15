@@ -62,6 +62,25 @@ New hypotheses H9 (realtime tier 3 reaches first action in under 1 s on novel ta
 
 Ask the human before any run that streams real screen frames to a provider outside the fixture app, and for which realtime provider and keys to use. On 2026-12-15 the human chose: survey the available realtime and text models first, decide after.
 
+## Amendment 2 (2026-12-15)
+
+Applies on top of amendment 1 and wins over it and the specification where they disagree.
+
+Principle: optimize time-to-done, not time-to-first-action. Skydive minimizes the time per step. Reflex minimizes the number of steps.
+
+| Change | Effect | Packages |
+|---|---|---|
+| 1. Metric | The north-star metric is time-to-done: from the end of the user's request to the goal's postcondition being true. Time-to-first-action is still logged. Ranking, tuning and every comparison, the one with Freefall included, use time-to-done | types, WP13, WP3 |
+| 2. Goals, not recipes | Every routine declares a goal state. Before acting, the executor evaluates which steps are already satisfied and skips them. "Open X" when X is running brings its window forward. The full request is resolved into intents before any route is chosen, and a step made redundant by a later step's route is dropped (a deep link into a conversation already opens the app) | types, WP3, WP7, WP9 |
+| 3. Route choice | The actuation ladder is only the default order. Time-to-done is recorded per route and per app, and the fastest route that has passed its checks is chosen. Opening an app is a direct launch by bundle id | types, WP3, WP6, WP9 |
+| 4. Verb frames | The leading verb selects a frame: allowed object types, required slots and a risk class. Frames ship for at least open, show, switch to, close, quit, search, find, play, pause, type, message, send, reply, delete. "open" takes an app, conversation, tab, file, folder, URL or settings pane. After the verb, speech matching and the tier 2 choice are restricted to the frame's object types (installed apps, open tabs, entity cache, recent files). Tier 2 accuracy is reported with and without the restriction. An utterance that ends with a required slot empty asks for that slot only | types, WP7, WP5 |
+| 5. Prepare early, commit late | On partial transcripts only PREPARE is allowed: narrow candidates, resolve entities to ids, build deep links, open the tier 3 connection, launch the target app hidden in the background. PREPARE is invisible: no window comes forward, no focus change, no input posted, nothing sent to an external service except opening the tier 3 connection. A prepared app that turns out unused is quit only if Reflex launched it during this utterance; an app that was already running is never quit. COMMIT, the visible action, happens at the end-of-utterance signal, on the route with the lowest time-to-done for the full resolved request. Irreversible frames (send, delete, pay, post) prepare nothing with an external effect and always wait for end of utterance plus the safety gate | WP7, WP3, WP8, WP11, WP12 |
+| 6. Feedback | On intent recognition the overlay shows the intended outcome immediately, before and independent of any action | WP12, WP7 |
+
+Change 5 replaces every earlier rule about acting mid-sentence, including section 5.1 of the specification ("a match on a reversible routine fires immediately") and the rule in this plan that partials may trigger reversible routines. Nothing visible happens before the end of the utterance.
+
+New hypotheses: H12 (on the 15 repeated compound tasks, Reflex's median time-to-done is at least 3 times lower than Freefall's; kill under 1.5 times) and H13 (prepare-then-commit gives a lower median time-to-done than both act-on-first-match and wait-then-start, on 30 two-clause requests; kill: no gain over wait-then-start).
+
 ## The fixture contract
 
 Every package tests against this. App id `fixture`, bundle id `dev.reflex.fixture`, URL scheme `reflexfixture`.
@@ -160,6 +179,7 @@ Goal: the local decision model runtime, the embedding shortlist, and the benchma
 - Research first: verify which candidates from the specification exist and under which license today. Record what was found and what was not.
 - No model weights in the repo. Tests never download. A run that downloads weights is a separate, explicit command.
 - Acceptance: unit tests on fakes, the harness runs end to end on the fake model, and a written model survey with sources.
+- Amendment 2: the benchmark reports tier 2 accuracy with and without the verb-frame restriction of the candidate list.
 
 ### WP2 `reflex-ax`
 
@@ -183,6 +203,7 @@ Goal: the executor.
 - Every record carries the seven clocks, the gate decision, the confirmation when one was shown, and the retry count. Typed text is recorded redacted when the target is secure or unknown.
 - `MacInput` implementing `InputSink` with CGEvent and AX actions, and `MacKillSwitch` with an event tap for Esc twice.
 - Acceptance: tests against `FixtureWorld` for each mode, fallthrough, gate and confirmation, stop, user-activity pause, failed check, and the timing fields of the outcome. Ignored live tests against the native fixture.
+- Amendment 2: before acting, evaluate the routine's goal and each step's postcondition on fresh state; a step that is already satisfied is skipped and recorded as skipped, and a routine whose goal already holds does nothing. A step with a risk label is never skipped into: skipping only removes actions. Routes are tried fastest first by recorded time-to-done among routes that have passed their checks, the ladder order being the default. Opening an app is a direct launch by bundle id; an app already running is brought forward. A prepare call does only invisible work (hidden background launch) and tracks what it launched, so an unused prepared app is quit only when Reflex launched it during this utterance. Every request produces one request record with time-to-first-action and time-to-done.
 
 ### WP13 `reflex-bench`
 
@@ -192,16 +213,20 @@ Goal: seven clocks per action, JSONL logs, replay and the benchmark suite. `Json
 - Confirmation metrics per task and per app: confirmations shown, and false-confirmation rate against labels in the task suite (which steps are truly irreversible). Missed irreversible actions are counted and must be zero.
 - Reaction benchmark: a moving-target click test, reporting clicks per minute and median see-to-click time, per tier and per backend.
 - Failure injection for H10: make 50 checks fail on the fixture and report how many one retry recovers.
+- Amendment 2: time-to-done (end of request to goal true) is the headline number of every table, per task, per route and per app; time-to-first-action is a secondary column. Compound tasks (15 repeated ones for H12) and the 30 two-clause requests for H13 are part of the suite.
 
 ### WP9 `maps/`
 
 Goal: hand-written app maps and at least 20 routines for Slack, Finder, Safari or Chrome, Mail and System Settings, plus the fixture. Each routine has negatives and an opposite. All load through `reflex-store` and validate with no fatal issue.
 
+Amendment 2: every routine declares a goal state and a verb frame. "Open" routines launch by bundle id.
+
 ### WP7 `reflex-match`
 
 Goal: tier 1 streaming matcher over live partial transcripts, tier 2 routing through the decision model, thresholds, and parallel escalation with cancellation. H2 harness: 200 labeled utterances against 40 routines.
 
-- Partials may only trigger reversible routines. Irreversible ones wait for the final transcript.
+- Amendment 2: partials only PREPARE, invisibly. COMMIT happens at the end-of-utterance signal. Irreversible frames prepare nothing with an external effect. This replaces the earlier rule that a reversible routine may fire on a partial.
+- Amendment 2: verb frames restrict matching and the tier 2 choice to the frame's object types; a missing required slot is asked for alone; the whole request is resolved into intents before a route is chosen, and redundant steps are dropped. H13 harness: 30 two-clause requests under three policies (prepare-then-commit, act-on-first-match, wait-then-start).
 - Partials are matched against routine triggers and entity names fuzzily and phonetically, so "slag" still hits "Slack". Specified by the human on 2026-12-15.
 
 ### WP8 `reflex-plan`
@@ -240,6 +265,7 @@ Goal: the `reflex` binary and menu-bar app: overlay showing the next action, con
 - Show-me mode: the agent explains and points and never acts.
 - Optional spoken replies, off by default, generated locally with no network call. The microphone is closed while the agent speaks.
 - Overlay text and background colors are adjustable.
+- Amendment 2: on intent recognition the overlay shows the intended outcome at once, before and independent of any action. Nothing visible other than the overlay happens before the end of the utterance.
 
 ## Milestones and what blocks them
 

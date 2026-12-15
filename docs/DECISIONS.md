@@ -159,3 +159,20 @@ Response to the third security review (seven findings on the executor and the im
 - **Measured** (`cargo run -p reflex-gate --example eval`, hand-written set of 261 inputs, not real use): 0 of 128 in-scope irreversible inputs missed; 27 of 129 reversible inputs confirmed, 20.9%, against a target under 5%.
 - **Known hole:** A plain "OK" or "Confirm" button in a destructive dialog is allowed, because the gate is not given the dialog's text. Four such inputs are in the set and all four are missed. They are counted apart. By the kill rule of H11 (any missed irreversible action) this must be closed before H11 can pass: the gate input needs the text of the enclosing dialog.
 - **Rejected:** Relaxing links, tabs and column headers by role (an "Unsubscribe" link would be missed).
+
+## D27. Amendment 2: time-to-done, goals, verb frames, prepare then commit
+
+The human's second amendment (2026-12-15). It wins over the specification and amendment 1.
+
+- **What changes in the shared types:**
+  1. A routine has a `goal` (predicate text) and a `verb` (the frame it belongs to). A routine without a goal is reported by validation; a bundled routine without one fails the maps test.
+  2. `Stats` holds per-route results (`runs`, `ok`, median time-to-done), and `Routine::routes_by_time_to_done` orders routes by them. A route counts as proven after 3 checked successes with no failure in between being required; until then the ladder order stands.
+  3. `RequestRecord` carries the end of the request, the first action and the moment the goal became true. `Recorder::record_request` stores it. `ActionRecord` has `skipped`.
+  4. `VerbFrame`, `ObjectType` and `RiskClass` describe frames. The frames themselves ship in `reflex-match`.
+- **What changes in behaviour:** nothing visible happens on a partial transcript. Partials only prepare. The visible action happens at the end-of-utterance signal. This replaces the earlier rule that a reversible routine fires mid-sentence (specification 5.1) and the correction logic that rule needed.
+- **Why (the human's):** Skydive minimizes time per step; Reflex minimizes the number of steps. The metric that matters to the user is how long until the thing is done.
+- **Orchestrator's choices, open to correction:**
+  - "End-of-utterance signal" is the `EndOfUtterance` transcript event, or key release in push-to-talk, whichever comes first. Commit uses the text available then; if the final transcript from the larger model differs in a way that changes the resolved request, a reversible commit is corrected through its opposite, and an irreversible frame always waits for the final transcript as well as the gate. The human's text says "end of utterance plus the safety gate"; waiting for the final transcript too is the stricter reading, kept because the streaming model is the less accurate one.
+  - Opening the tier 3 connection during PREPARE sends no request content: no text, audio or frame before commit.
+  - Skipping a satisfied step never skips a gate: a skipped step performs no action, so there is nothing to gate, and the steps that do run are gated as before.
+- **Cost:** the hidden background launch is a real side effect on the machine (a process starts). It is invisible but not free, and it is logged.
