@@ -23,19 +23,25 @@ public enum CatShape {
         var shape = CGPath(roundedRect: headRect, cornerWidth: 7.6, cornerHeight: 7.2, transform: nil)
         for (side, angle) in [(-1.0, earLeft), (1.0, earRight)] as [(CGFloat, CGFloat)] {
             let h = 6.4 * earPerk
+            // Only the tip moves, turned about the middle of the base:
+            // positive angles fold it out and down. The two base corners
+            // stay inside the head, so the ear never comes away from it.
+            let pivot = CGPoint(x: side * 5.5, y: 4.6)
+            let deg = max(-30, min(60, angle))
+            let a = -side * deg * .pi / 180
+            // A folded ear also lies lower, so its tip stays over the head
+            // and never sticks out as a spike beside it.
+            let fold = 1 - 0.4 * max(0, deg) / 45
+            let dx = side * 2.1 * fold, dy = h * fold
+            let tip = CGPoint(x: pivot.x + dx * cos(a) - dy * sin(a), y: pivot.y + dx * sin(a) + dy * cos(a))
             let tri = CGMutablePath()
             tri.move(to: CGPoint(x: side * 8.6, y: 1.8))
-            tri.addLine(to: CGPoint(x: side * 7.6, y: 4.6 + h))
+            tri.addLine(to: tip)
             tri.addLine(to: CGPoint(x: side * 2.0, y: 6.6))
             tri.closeSubpath()
             // Rounded tips: the triangle with its own round-joined stroke.
             let soft = tri.union(tri.copy(strokingWithWidth: 1.6, lineCap: .round, lineJoin: .round, miterLimit: 1))
-            // Turned about its base: positive angles fold it out and down.
-            let pivot = CGPoint(x: side * 5.5, y: 4.6)
-            var t = CGAffineTransform(translationX: pivot.x, y: pivot.y)
-                .rotated(by: -side * angle * .pi / 180)
-                .translatedBy(x: -pivot.x, y: -pivot.y)
-            if let ear = soft.copy(using: &t) { shape = shape.union(ear) }
+            shape = shape.union(soft)
         }
         return shape
     }
