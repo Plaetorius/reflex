@@ -189,6 +189,21 @@ enum RenderUI {
             let sv = SettingsView(model: settings, toggleLogin: { _ in }, solidBackground: true)
                 .environment(\.colorScheme, scheme)
             if write(swiftUI: sv, to: dir.appendingPathComponent("settings-\(schemeName).png")) { written += 1 }
+            // The yarn ball's row with its Preview button, on and off, as an
+            // AppKit hosting view (the switch draws there).
+            for on in [true, false] {
+                let row = YarnBallRow(on: .constant(on), preview: {})
+                    .frame(width: 480).padding(12)
+                    .background(scheme == .dark ? Color(white: 0.16) : Color(white: 0.96))
+                    .environment(\.colorScheme, scheme)
+                let host = NSHostingView(rootView: row)
+                host.frame = NSRect(origin: .zero, size: host.fittingSize)
+                host.layoutSubtreeIfNeeded()
+                if write(view: host, appearance: appearance, dark: scheme == .dark,
+                         to: dir.appendingPathComponent("settings-yarn-row-\(on ? "on" : "off")-\(schemeName).png")) {
+                    written += 1
+                }
+            }
         }
         print("render-ui: wrote \(written) files to \(dir.path)")
         return 0

@@ -41,6 +41,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Reflex's own pointer, a yarn ball: shows where the engine acts.
     /// Drawn only.
     private let ghost = GhostCursorWindow()
+    /// Settings' preview of the yarn ball, and its next step.
+    private var yarnPreview = YarnPreview()
+    private var yarnPreviewTimer: Timer?
     /// A click on the menu's note line does this (the microphone line).
     private var noteAction: LineAction?
     private let typePanel = TypePanel()
@@ -138,6 +141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         onboarding.onShowPill = { [weak self] in self?.setPillShown(true) }
         settingsWindow.onAsk = { [weak self] in self?.send(.getSettings) }
         settingsWindow.onPractice = { [weak self] in self?.openPractice() }
+        settingsWindow.onPreviewYarn = { [weak self] in self?.previewYarn() }
         practice.send = { [weak self] m in self?.send(m) }
         settingsWindow.onChange = { [weak self] c in self?.send(.setSetting(c)) }
         // The same paths as the menu: Real input is checked for permissions.
@@ -353,6 +357,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func send(_ m: ShellMessage) {
         diagnostics.sent(m, at: Date())
         engine?.send(m)
+    }
+
+    // MARK: Yarn ball preview
+
+    /// Settings' "Preview": the yarn ball rolls to three made-up spots on
+    /// the pill's display (tied to the cat when the pill is shown, else the
+    /// free ball from the pointer), a pat at each, then reels back. Shell
+    /// only: no engine message, no app read, no input.
+    private func previewYarn() {
+        let prefs = MotionPrefs(defaults: .standard)
+        guard prefs.showCursor, let screen = ghost.previewScreen else { return }
+        yarnPreview.start(in: screen.visibleFrame, now: CACurrentMediaTime())
+        runYarnPreview()
+    }
+
+    private func runYarnPreview() {
+        yarnPreviewTimer?.invalidate()
+        yarnPreviewTimer = nil
+        let prefs = MotionPrefs(defaults: .standard)
+        guard prefs.showCursor else {
+            // Turned off meanwhile.
+            stopYarnPreview()
+            return ghost.hide()
+        }
+        let reduced = prefs.reduced(systemReduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        for e in yarnPreview.due(now: CACurrentMediaTime()) {
+            switch e {
+            case .point(let step): ghost.point(to: step.point, action: .press, label: step.label, reduced: reduced)
+            case .hide: ghost.hide()
+            }
+        }
+        guard let next = yarnPreview.nextAt else { return }
+        yarnPreviewTimer = Timer.scheduledTimer(withTimeInterval: max(next - CACurrentMediaTime(), 0) + 0.005,
+                                                repeats: false) { [weak self] _ in self?.runYarnPreview() }
+    }
+
+    private func stopYarnPreview() {
+        yarnPreview.cancel()
+        yarnPreviewTimer?.invalidate()
+        yarnPreviewTimer = nil
     }
 
     @objc private func copyDiagnostics() {
@@ -701,6 +745,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             refreshPermissionLine()
         case .settings(let s): settingsWindow.received(s)
         case .pointer(let p):
+            // The engine's own pointer takes over from a preview.
+            stopYarnPreview()
             // Visual only: the engine acts through accessibility.
             let prefs = MotionPrefs(defaults: .standard)
             if prefs.showCursor {

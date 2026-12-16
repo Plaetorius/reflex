@@ -282,3 +282,56 @@ final class YarnPointerTests: XCTestCase {
         XCTAssertEqual(Yarn.emergeScale(distance: .nan), 1)
     }
 }
+
+final class YarnPreviewTests: XCTestCase {
+    private let visible = CGRect(x: 0, y: 40, width: 1440, height: 820)
+
+    func testThreeSpotsOnTheDisplayThenHide() {
+        let steps = YarnPreview.steps(in: visible)
+        XCTAssertEqual(steps.map(\.label), ["Send", "Search", nil])
+        XCTAssertEqual(steps.map(\.at), [0, YarnPreview.interval, 2 * YarnPreview.interval])
+        for s in steps { XCTAssertTrue(visible.contains(s.point)) }
+        // Upper right, centre left, lower right.
+        XCTAssertGreaterThan(steps[0].point.x, visible.midX)
+        XCTAssertGreaterThan(steps[0].point.y, visible.midY)
+        XCTAssertLessThan(steps[1].point.x, visible.midX)
+        XCTAssertGreaterThan(steps[2].point.x, visible.midX)
+        XCTAssertLessThan(steps[2].point.y, visible.midY)
+        // On another display, the spots are on it.
+        let other = CGRect(x: 1440, y: 0, width: 1920, height: 1050)
+        for s in YarnPreview.steps(in: other) { XCTAssertTrue(other.contains(s.point)) }
+    }
+
+    func testTheSequenceFiresInOrderAndEnds() {
+        var p = YarnPreview()
+        XCTAssertFalse(p.running)
+        XCTAssertEqual(p.due(now: 5), [])
+        p.start(in: visible, now: 10)
+        XCTAssertTrue(p.running)
+        let steps = YarnPreview.steps(in: visible)
+        XCTAssertEqual(p.due(now: 10), [.point(steps[0])])
+        XCTAssertEqual(p.due(now: 10.5), [])
+        XCTAssertEqual(p.nextAt!, 10 + YarnPreview.interval, accuracy: 1e-9)
+        XCTAssertEqual(p.due(now: 10 + YarnPreview.interval), [.point(steps[1])])
+        // A late tick catches up, in order, hide last.
+        XCTAssertEqual(p.due(now: 20), [.point(steps[2]), .hide])
+        XCTAssertFalse(p.running)
+        XCTAssertNil(p.nextAt)
+        XCTAssertEqual(p.due(now: 30), [])
+    }
+
+    func testCancelAndRestart() {
+        var p = YarnPreview()
+        p.start(in: visible, now: 0)
+        _ = p.due(now: 1)
+        // A real pointer from the engine: nothing more, not even the hide.
+        p.cancel()
+        XCTAssertFalse(p.running)
+        XCTAssertEqual(p.due(now: 10), [])
+        // Pressing again restarts from the first spot.
+        p.start(in: visible, now: 20)
+        _ = p.due(now: 21)
+        p.start(in: visible, now: 22)
+        XCTAssertEqual(p.due(now: 22), [.point(YarnPreview.steps(in: visible)[0])])
+    }
+}

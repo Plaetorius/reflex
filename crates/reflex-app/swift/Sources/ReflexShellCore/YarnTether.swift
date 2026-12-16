@@ -401,3 +401,86 @@ extension Yarn {
         return 0.3 + 0.7 * u * u * (3 - 2 * u)
     }
 }
+
+/// Settings' "Preview" for the yarn ball: shell only. It talks to no
+/// engine, reads nothing from any app and sends no input: the ball rolls
+/// to three made-up spots on a display in turn, a press pat at each,
+/// `interval` apart, then is hidden (reeled back into the cat). Starting
+/// again restarts it; a real `pointer` from the engine cancels it.
+public struct YarnPreview: Equatable, Sendable {
+    public struct Step: Equatable, Sendable {
+        /// Seconds after the start.
+        public let at: Double
+        /// Where the ball goes (AppKit space).
+        public let point: CGPoint
+        public let label: String?
+    }
+
+    public enum Event: Equatable, Sendable {
+        case point(Step)
+        case hide
+    }
+
+    public static let interval: Double = 0.9
+    /// When the ball is hidden, after the last spot's pat.
+    public static let hideAt: Double = interval * 3
+
+    /// Upper right ("Send"), centre left ("Search"), lower right (no
+    /// label), inside `visible` (a display's visible frame).
+    public static func steps(in visible: CGRect) -> [Step] {
+        func at(_ fx: CGFloat, _ fy: CGFloat) -> CGPoint {
+            CGPoint(x: (visible.minX + visible.width * fx).rounded(), y: (visible.minY + visible.height * fy).rounded())
+        }
+        return [
+            Step(at: 0, point: at(0.78, 0.78), label: "Send"),
+            Step(at: interval, point: at(0.24, 0.52), label: "Search"),
+            Step(at: interval * 2, point: at(0.80, 0.26), label: nil),
+        ]
+    }
+
+    public private(set) var steps: [Step] = []
+    private var startedAt: Double?
+    private var next = 0
+    private var hidden = false
+
+    public init() {}
+
+    public var running: Bool { startedAt != nil }
+
+    /// Starts (or restarts) on the display whose visible frame is `visible`.
+    public mutating func start(in visible: CGRect, now: Double) {
+        steps = YarnPreview.steps(in: visible)
+        startedAt = now
+        next = 0
+        hidden = false
+    }
+
+    /// Stops; nothing more is due (the ball stays with whoever moves it
+    /// next, e.g. the engine's real `pointer`).
+    public mutating func cancel() {
+        startedAt = nil
+        steps = []
+    }
+
+    /// Everything due by `now`, in order; the run ends with `.hide`.
+    public mutating func due(now: Double) -> [Event] {
+        guard let s = startedAt else { return [] }
+        var out: [Event] = []
+        while next < steps.count, now - s >= steps[next].at - 1e-9 {
+            out.append(.point(steps[next]))
+            next += 1
+        }
+        if next == steps.count, !hidden, now - s >= YarnPreview.hideAt - 1e-9 {
+            hidden = true
+            out.append(.hide)
+            startedAt = nil
+        }
+        return out
+    }
+
+    /// When the next event is due (absolute time); nil when not running.
+    public var nextAt: Double? {
+        guard let s = startedAt else { return nil }
+        return s + (next < steps.count ? steps[next].at : YarnPreview.hideAt)
+    }
+}

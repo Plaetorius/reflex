@@ -69,6 +69,8 @@ final class SettingsModel: ObservableObject {
     var onPress: (Permission) -> Void = { _ in }
     /// Voice practice… next to the recordings count.
     var onPractice: () -> Void = {}
+    /// Preview the yarn ball (shell only: no engine, no app, no input).
+    var onPreviewYarn: () -> Void = {}
 
     init(center: PermissionCenter) { self.center = center }
 }
@@ -92,6 +94,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     var onPractice: () -> Void {
         get { model.onPractice }
         set { model.onPractice = newValue }
+    }
+    var onPreviewYarn: () -> Void {
+        get { model.onPreviewYarn }
+        set { model.onPreviewYarn = newValue }
     }
     var onPress: (Permission) -> Void {
         get { model.onPress }
@@ -275,10 +281,7 @@ struct SettingsView: View {
                         .disabled(model.loginItem == .notFound)
                 }
             }
-            SettingsRow(symbol: "cursorarrow.motionlines", tint: Brand.glow, title: "Show Reflex's yarn ball when it acts",
-                        detail: "A ball of yarn rolls to what Reflex acts on. It never moves your own pointer.") {
-                Toggle("", isOn: $model.motion.showCursor).toggleStyle(.switch).labelsHidden()
-            }
+            YarnBallRow(on: $model.motion.showCursor, preview: { model.onPreviewYarn() })
             SettingsRow(symbol: "face.smiling", tint: Color(red: 0.62, green: 0.52, blue: 0.98), title: "Show Reflex's face",
                         detail: "A small face in the pill that shows what Reflex is doing.") {
                 Toggle("", isOn: $model.motion.showFace).toggleStyle(.switch).labelsHidden()
@@ -387,6 +390,29 @@ struct SettingsSection<Content: View>: View {
 
 /// One setting: a tinted symbol, a title and a line, the control on the
 /// right. The same card as the onboarding's permission rows.
+/// "Show Reflex's yarn ball when it acts", with its Preview button
+/// (disabled while the toggle is off).
+struct YarnBallRow: View {
+    @Binding var on: Bool
+    let preview: () -> Void
+
+    var body: some View {
+        SettingsRow(symbol: "cursorarrow.motionlines", tint: Brand.glow, title: "Show Reflex's yarn ball when it acts",
+                    detail: "A ball of yarn rolls to what Reflex acts on. It never moves your own pointer.") {
+            HStack(spacing: 8) {
+                // Shell only: three made-up spots, no app touched.
+                Button("Preview") { preview() }
+                    .buttonStyle(SmallCapsule(prominent: false))
+                    .disabled(!on)
+                    // The capsule style does not dim itself when disabled.
+                    .opacity(on ? 1 : 0.4)
+                    .help("Rolls the yarn ball to three spots on the screen. Touches no app.")
+                Toggle("", isOn: $on).toggleStyle(.switch).labelsHidden()
+            }
+        }
+    }
+}
+
 struct SettingsRow<Control: View>: View {
     let symbol: String
     let tint: Color

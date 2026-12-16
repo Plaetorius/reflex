@@ -255,8 +255,16 @@ final class GhostCursorWindow {
     func point(at target: PointerTarget, reduced: Bool) {
         let screens = NSScreen.screens
         guard let main = screens.first else { return }
+        let to = GhostCursor.tip(of: target, mainHeight: main.frame.height, screens: screens.map(\.frame))
+        point(to: to, action: target.action, label: GhostCursor.label(target), reduced: reduced)
+    }
+
+    /// Rolls to `to` (AppKit space): for the engine's targets and for the
+    /// Settings preview's made-up spots.
+    func point(to: CGPoint, action: PointerAction, label: String?, reduced: Bool) {
+        let screens = NSScreen.screens
+        guard let main = screens.first else { return }
         let frames = screens.map(\.frame)
-        let to = GhostCursor.tip(of: target, mainHeight: main.frame.height, screens: frames)
         let t = now
         let onScreen = frames.first { $0.contains(to) } ?? main.frame
         if run.showing && onScreen != screen {
@@ -268,7 +276,7 @@ final class GhostCursorWindow {
         let was = run.showing
         if let chin = anchor?(0) { side = to.x >= chin.x ? 1 : -1 }
         let a = anchor?(side)
-        run.point(to: to, action: target.action, anchor: a, pointer: NSEvent.mouseLocation, screens: frames,
+        run.point(to: to, action: action, anchor: a, pointer: NSEvent.mouseLocation, screens: frames,
                   reduced: reduced, now: t)
         guard let from = run.position else { return }
         if !was {
@@ -288,7 +296,7 @@ final class GhostCursorWindow {
         } else if run.mode == .free, !reduced, tail == nil {
             tail = YarnString(head: from, side: to.x >= from.x ? -1 : 1, floorDepth: Yarn.radius)
         }
-        view.label = GhostCursor.label(target)
+        view.label = label
         var pts = [from, to]
         if run.mode == .tethered, let a { pts.append(a) }
         fit(pts, reset: !was)
@@ -305,6 +313,14 @@ final class GhostCursorWindow {
         guard panel.isVisible else { return }
         run.hide(anchor: anchor?(side), now: now)
         startTimer()
+    }
+
+    /// The display the ball would use now: the pill's when it is shown,
+    /// else the one under the pointer.
+    var previewScreen: NSScreen? {
+        if let a = anchor?(0), let s = NSScreen.screens.first(where: { $0.frame.contains(a) }) { return s }
+        let m = NSEvent.mouseLocation
+        return NSScreen.screens.first { $0.frame.contains(m) } ?? NSScreen.main
     }
 
     /// The pill moved, resized, showed or hid: follow it.
