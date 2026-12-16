@@ -222,6 +222,10 @@ impl StoreLoader for DiskLoader {
             .map_err(|e| e.to_string())
     }
 
+    fn menu_item_path(&self, id: &reflex_types::RoutineId) -> Option<Vec<String>> {
+        self.store.menu_item_path(id)
+    }
+
     fn add_menu_scan(
         &self,
         bundle_id: &str,
@@ -442,6 +446,10 @@ impl StoreLoader for FixtureLoader {
             .map_err(|e| e.to_string())
     }
 
+    fn menu_item_path(&self, id: &reflex_types::RoutineId) -> Option<Vec<String>> {
+        self.store.menu_item_path(id)
+    }
+
     fn add_menu_scan(
         &self,
         bundle_id: &str,
@@ -539,6 +547,7 @@ pub fn fixture_parts(
         tier2: Default::default(),
         spend: None,
         show_me: false,
+        pixel: Default::default(),
         press: Default::default(),
         local_time: None,
         speed: SpeedMode::Fast,
@@ -738,6 +747,7 @@ pub fn mac_parts(
         tier2: Default::default(),
         spend: None,
         show_me: false,
+        pixel: Default::default(),
         press: Default::default(),
         local_time: None,
         speed: SpeedMode::Balanced,

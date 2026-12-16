@@ -394,7 +394,7 @@ fn migration_marks_existing_maps_external() {
     drop(conn);
     let store = SqliteStore::open(&path).unwrap();
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 10);
+    assert_eq!(SCHEMA_VERSION, 11);
     assert_eq!(
         store.app_map_provenance(&app("old")).unwrap(),
         Some(Trust::External)

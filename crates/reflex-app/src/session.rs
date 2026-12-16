@@ -154,6 +154,13 @@ pub trait StoreLoader: Send + Sync {
         Vec::new()
     }
 
+    /// The menu path of a menu routine read from an app's menus, top menu
+    /// first (`SqliteStore::menu_item_path`): `["View", "Zoom In"]`.
+    /// `None` by default, and for a scan stored without paths.
+    fn menu_item_path(&self, _id: &RoutineId) -> Option<Vec<String>> {
+        None
+    }
+
     /// The version and time (Unix ms) of the last menu scan of an app
     /// (`SqliteStore::menu_scan_state`). By default no app has one.
     fn menu_scan_state(&self, _bundle_id: &str) -> Result<Option<(String, u64)>, String> {
@@ -487,6 +494,9 @@ pub struct Parts {
     /// its path with no position (`annotate_menu`). Reads frames as the
     /// cursor does; never in a dry run.
     pub show_me: bool,
+    /// The executor's pixel route (config `pixel_route`, off by default):
+    /// switched on only with a pointer to click with.
+    pub pixel: PixelParts,
     /// Short presses: ask when unsure, sound exemplars, the release tail
     /// (see [`crate::press`]).
     pub press: crate::press::PressParts,
@@ -518,6 +528,16 @@ pub struct PointerParts {
     /// Reads an element's frame on screen (`MacAx` on macOS). `None`: no
     /// hint has a frame, so nothing is sent.
     pub frames: Option<Arc<dyn reflex_ax::FrameReader>>,
+}
+
+/// The pixel route (see [`Parts::pixel`]). Default: off, no pointer.
+#[derive(Clone, Default)]
+pub struct PixelParts {
+    /// Config `pixel_route`.
+    pub enabled: bool,
+    /// Posts the click and reads what is under a point (`MacPointer`,
+    /// ignoring the shell's own windows). `None`: the route stays off.
+    pub pointer: Option<Arc<dyn reflex_act::Pointer>>,
 }
 
 /// Whether pointers may be sent now (a request is running) and whether
@@ -1018,6 +1038,11 @@ fn build_executor(
     }
     if let Some(q) = &parts.quick {
         b = b.quick(q.clone());
+    }
+    // The pixel route only with a pointer; off by default.
+    match (&parts.pixel.pointer, parts.pixel.enabled) {
+        (Some(p), true) => b = b.pixel_route(true).pointer(p.clone()),
+        _ => b = b.pixel_route(false),
     }
     if parts.pointer.enabled || parts.show_me {
         let (events, state) = (pointer.0.clone(), pointer.1.clone());
@@ -2539,6 +2564,12 @@ impl Session {
         };
         let steps = route.steps();
         let is_menu = crate::menus::is_menu_routine(routine);
+        // A menu routine read from the app's menus: its full path, as
+        // stored with the scan ("View", "Zoom In"); else its item title.
+        let stored = is_menu
+            .then(|| self.parts.loader.menu_item_path(&routine.id))
+            .flatten()
+            .filter(|p| !p.is_empty());
         let menu = steps
             .iter()
             .enumerate()
@@ -2552,7 +2583,8 @@ impl Session {
                     .flat_map(|r| r.steps())
                     .find_map(|s| menu_path_of(&s.action, is_menu))?;
                 is_menu.then(|| (steps.len().saturating_sub(1), path))
-            });
+            })
+            .map(|(i, path)| (i, stored.clone().unwrap_or(path)));
         let Ok(mut st) = self.pointer.lock() else {
             return;
         };
@@ -5960,6 +5992,34 @@ mod tests {
         assert!(on_screen_target(&corrected(TermSource::OnScreen, vec![]), true).is_some());
         assert!(on_screen_target(&corrected(TermSource::OnScreen, vec![]), false).is_none());
         assert!(on_screen_target(&corrected(TermSource::Entity, vec![0]), true).is_none());
+    }
+
+    #[test]
+    fn the_pixel_route_is_off_by_default_and_needs_a_pointer() {
+        let parts = || {
+            crate::setup::fixture_parts(
+                Arc::new(fixture_app::FixtureWorld::new()),
+                ExecMode::Drive,
+                Arc::new(Yes::default()),
+                Arc::new(reflex_act::MemoryRecorder::new()),
+            )
+            .unwrap()
+        };
+        assert!(!crate::config::Config::default().pixel_route);
+        let s = Session::new(parts(), Arc::new(|_| {})).unwrap();
+        assert!(!s.exec.pixel_route());
+        // Switched on with no pointer to click with: still off.
+        let mut p = parts();
+        p.pixel.enabled = true;
+        let s = Session::new(p, Arc::new(|_| {})).unwrap();
+        assert!(!s.exec.pixel_route());
+        let mut p = parts();
+        p.pixel = PixelParts {
+            enabled: true,
+            pointer: Some(Arc::new(reflex_act::FakePointer::default())),
+        };
+        let s = Session::new(p, Arc::new(|_| {})).unwrap();
+        assert!(s.exec.pixel_route());
     }
 
     #[test]

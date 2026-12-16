@@ -223,9 +223,17 @@ CREATE TABLE mined_routines (
 );
 ";
 
+/// Version 11: the menu path of each stored menu routine (JSON, titles
+/// from the top-level menu down to the item, e.g. `["View", "Zoom In"]`;
+/// never positions). `NULL` for a routine stored before, or stored without
+/// a scan's paths.
+const V11: &str = "
+ALTER TABLE menu_routines ADD COLUMN path TEXT;
+";
+
 /// Every migration, in order. Migration `i` takes the schema from version
 /// `i` to `i + 1`.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11];
 
 /// The schema version this build creates and understands.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;

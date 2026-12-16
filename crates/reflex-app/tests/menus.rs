@@ -886,6 +886,8 @@ fn a_routine_for_an_updated_app_in_the_background_is_held_back() {
 
 #[test]
 fn show_me_names_a_menu_command_as_text_and_never_its_position() {
+    // The full path stored with the scan ("Edit › Focus Search Field"),
+    // even when the shortcut runs.
     let mut h = harness(|p| p.show_me = true);
     h.typed(FOCUS);
     assert_eq!(h.pressed(), vec!["cmd+k".to_string()]);
@@ -899,7 +901,11 @@ fn show_me_names_a_menu_command_as_text_and_never_its_position() {
         .collect();
     assert_eq!(
         menu,
-        vec![(vec!["Focus Search Field".to_string()], 2, 2)],
+        vec![(
+            vec!["Edit".to_string(), "Focus Search Field".to_string()],
+            2,
+            2
+        )],
         "{events:?}"
     );
     // No position for a menu command, and the annotation is cleared.

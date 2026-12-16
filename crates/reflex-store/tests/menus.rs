@@ -855,3 +855,93 @@ fn a_scan_stored_without_its_shortcuts_gets_no_standard_commands() {
     .unwrap();
     assert!(!standard_of_notes(&s).is_empty());
 }
+
+#[test]
+fn a_scan_keeps_each_items_menu_path_across_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db.sqlite");
+    let s = store_with_notes(&db);
+    let scan = menu_routines_with_skipped(&notes(), &menu());
+    let sidebar = RoutineId::from("menu.com.example.notes.view.show_sidebar");
+    assert_eq!(
+        scan.paths.get(&sidebar),
+        Some(&vec!["View".to_owned(), "Show Sidebar".to_owned()])
+    );
+    // A path for every routine made, none for an item left out.
+    assert_eq!(scan.paths.len(), scan.routines.len());
+    assert!(scan.routines.iter().all(|r| scan.paths.contains_key(&r.id)));
+    s.add_menu_scan("com.example.Notes", "1", &scan).unwrap();
+    let path = |s: &SqliteStore, id: &str| s.menu_item_path(&RoutineId::from(id));
+    assert_eq!(
+        path(&s, "menu.com.example.notes.view.show_sidebar"),
+        Some(vec!["View".to_owned(), "Show Sidebar".to_owned()])
+    );
+    drop(s);
+
+    // A new process: the path is read back from disk, titles only.
+    let s = store_with_notes(&db);
+    assert_eq!(
+        path(&s, "menu.com.example.notes.view.show_sidebar"),
+        Some(vec!["View".to_owned(), "Show Sidebar".to_owned()])
+    );
+    assert_eq!(
+        path(&s, "menu.com.example.notes.file.new_note"),
+        Some(vec!["File".to_owned(), "New Note".to_owned()])
+    );
+    // Not a stored menu routine: an item left out, a standard window
+    // command, an unknown id.
+    assert_eq!(path(&s, "menu.com.example.notes.file.delete_note"), None);
+    assert!(ids(&s)
+        .iter()
+        .any(|i| i.starts_with("menu.com.example.notes.standard.")));
+    assert_eq!(path(&s, "menu.com.example.notes.standard.minimize"), None);
+    assert_eq!(path(&s, "no.such.routine"), None);
+
+    // Routines stored without a scan have no path.
+    let rs = menu_routines(&notes(), &menu());
+    s.add_menu_routines("com.example.Notes", "2", &rs).unwrap();
+    assert_eq!(path(&s, "menu.com.example.notes.view.show_sidebar"), None);
+    // Forgotten with the app's scan.
+    s.add_menu_scan("com.example.Notes", "3", &scan).unwrap();
+    assert!(path(&s, "menu.com.example.notes.view.show_sidebar").is_some());
+    s.forget_menu_routines("com.example.Notes").unwrap();
+    assert_eq!(path(&s, "menu.com.example.notes.view.show_sidebar"), None);
+}
+
+#[test]
+fn a_scan_saved_before_paths_were_kept_still_loads_without_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db.sqlite");
+    let s = store_with_notes(&db);
+    let scan = menu_routines_with_skipped(&notes(), &menu());
+    let n = s.add_menu_scan("com.example.Notes", "1", &scan).unwrap();
+    drop(s);
+    // Back to schema 10: the menu routines as an older build saved them.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE menu_routines DROP COLUMN path;
+         UPDATE schema_version SET version = 10;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let s = SqliteStore::open(&db).unwrap();
+    let report = s
+        .load_at_start(&Startup {
+            installed_apps: vec![notes()],
+            ..Startup::default()
+        })
+        .unwrap();
+    assert_eq!(report.generated_menu, n);
+    assert!(ids(&s).contains(&"menu.com.example.notes.view.show_sidebar".to_owned()));
+    assert_eq!(
+        s.menu_item_path(&RoutineId::from("menu.com.example.notes.view.show_sidebar")),
+        None
+    );
+    // The next scan stores it.
+    s.add_menu_scan("com.example.Notes", "2", &scan).unwrap();
+    assert_eq!(
+        s.menu_item_path(&RoutineId::from("menu.com.example.notes.view.show_sidebar")),
+        Some(vec!["View".to_owned(), "Show Sidebar".to_owned()])
+    );
+}

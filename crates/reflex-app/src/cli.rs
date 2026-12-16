@@ -775,6 +775,27 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
     }
 }
 
+/// The pixel route for `serve` (config `pixel_route`, off by default): on
+/// this Mac a `MacPointer` that leaves out the windows of the shell that
+/// started the engine (its parent process: Reflex's drawn pointer is one of
+/// them and never takes a click). Off for the fixture target.
+fn pixel_parts(target: Target, enabled: bool) -> crate::session::PixelParts {
+    if !enabled || target != Target::Mac {
+        return crate::session::PixelParts::default();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: getppid has no preconditions and cannot fail.
+        let shell = unsafe { libc::getppid() };
+        crate::session::PixelParts {
+            enabled: true,
+            pointer: Some(Arc::new(reflex_act::mac::MacPointer::new().ignoring(shell))),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    crate::session::PixelParts::default()
+}
+
 /// When speech starts, shown in the hello and by `doctor`.
 pub const SPEECH_GAP: &str = "speech start: the microphone starts at key down; see the reflex-voice capture line for the time to the first sample";
 
@@ -784,6 +805,7 @@ fn serve_command(o: &Options) -> i32 {
     let target = o.target;
     let show_cursor = config.show_cursor;
     let show_me = config.show_me;
+    let pixel_route = config.pixel_route;
     let sound_match = config.sound_match_enabled;
     let pins = o.pins.clone();
     let mut notes = Vec::new();
@@ -992,6 +1014,7 @@ fn serve_command(o: &Options) -> i32 {
         // The drawn cursor: only `serve` has a shell to draw it.
         parts.pointer.enabled = show_cursor;
         parts.show_me = show_me;
+        parts.pixel = pixel_parts(target, pixel_route);
         parts.press = crate::press::PressParts {
             exemplar_file: paths::support_dir().map(|d| d.join(crate::press::EXEMPLAR_FILE)),
             sound_match,

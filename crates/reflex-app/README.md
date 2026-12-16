@@ -656,6 +656,7 @@ project_dirs: []              # e.g. ["~/code/myapp"]: project terms when the wi
 log_text: true                # false: logs keep routine, outcome and timings, never the request text
 keep_audio: false             # true: keep each talk-key press (WAV + transcript) in recordings/, this Mac only
 show_cursor: true             # false: no element position is read, no `pointer` is sent
+pixel_route: false            # true: click at an element's position when nothing else reaches it (not yet tried; keep off)
 show_me: false                # true: before each live step, annotate the control it presses; a menu command is named as text
 sound_match_enabled: false    # true: keep sound exemplars (vectors only) of short commands and let the recognizer use them
 speed_mode: balanced          # pause after each passed step: deliberate 0.6 s | balanced 0.15 s | fast none; checks unchanged
@@ -1016,8 +1017,9 @@ control the session sends `annotate` (its frame, title and the step: "Send
 · 1 of 3" in the shell), from the same hints as the drawn cursor (frames
 are read when either is on). A menu command is never pointed at: before
 the run the session sends `annotate_menu` with its path ("View › Week" in
-the pill; a menu routine read from the app's menus is named by its item's
-title, also when its shortcut runs). `annotate_clear` ends the request when
+the pill; a menu routine read from the app's menus is named by the path
+stored with its scan, `SqliteStore::menu_item_path`, also when its
+shortcut runs, or by its item's title for a scan stored without paths). `annotate_clear` ends the request when
 anything was annotated. Dry runs send nothing and read no frame.
 
 ### Short spoken commands
@@ -1190,9 +1192,10 @@ No test opens a window, registers a hotkey, or touches a real app.
 
 ## Not built (deferred)
 
-The full menu path for menu routines read from an app's menus (show-me
-names the item alone: the store keeps no parent menu title), anything
-specific to people,
+The pixel route is wired but off (`pixel_route: false`): when on, the
+executor clicks through a `MacPointer` that leaves out the windows of the
+shell that started `serve` (its parent process, where Reflex's drawn
+pointer lives). Anything specific to people,
 channels or messaging beyond what the matcher passes through.
 
 ## Which copy of an app is used

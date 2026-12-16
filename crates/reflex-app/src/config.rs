@@ -424,6 +424,11 @@ pub struct Config {
     /// earlier presses (vectors only, never audio; on this Mac only), and
     /// ask "Did you say ...?" when unsure. Off by default.
     pub sound_match_enabled: bool,
+    /// The executor's pixel route (a click at an element's position when
+    /// no other route reaches it), with Reflex's own drawn pointer window
+    /// left out of the check of what is under the point. Off by default;
+    /// not to be switched on until it has been tried.
+    pub pixel_route: bool,
 }
 
 impl Config {
@@ -461,6 +466,7 @@ impl Default for Config {
             background_mode: false,
             show_me: false,
             sound_match_enabled: false,
+            pixel_route: false,
         }
     }
 }
@@ -550,6 +556,10 @@ show_me: false
 # (numbers computed from the sound, never the audio; kept on this Mac), and
 # ask \"Did you say ...?\" when the match is unsure.
 sound_match_enabled: false
+
+# Click at an element's position when no other way reaches it (the pixel
+# route). Off until it has been tried on real apps.
+pixel_route: false
 
 # Routines read from each app's menu bar, so a request works in an app with
 # no hand-written map. Off until it has run on real apps: when false, no

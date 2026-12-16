@@ -299,9 +299,16 @@ its path, a reserved shortcut (`cmd+q`, `cmd+shift/option+w`,
 routines (schema 8, replacing the app's earlier rows; only well-formed menu
 routines) and the shortcut of every item, kept or left out
 (`MenuRoutines::shortcuts`, schema 9 `menu_scans.shortcuts`: the chord and
-which standard command the item clearly is, never the title).
+which standard command the item clearly is, never the title), and the menu
+path of each routine (`MenuRoutines::paths`, schema 11
+`menu_routines.path`: titles from the top-level menu down to the item,
+e.g. `["View", "Zoom In"]`, never positions).
+`menu_item_path(&RoutineId) -> Option<Vec<String>>` reads it back, so the
+app can show "View › Zoom In"; `None` for a routine that is not a stored
+menu routine, or one saved without a path (before schema 11, or through
+`add_menu_routines`): such scans still load.
 `add_menu_routines(bundle, version, routines)` stores the routines only,
-and the app then gets no standard window commands;
+and the app then gets no standard window commands nor menu paths;
 `menu_scan_state`, `forget_menu_routines`; they load with the generated
 routines at every start, after hand-written, open and quit routines, which
 keep any trigger a menu routine also has.

@@ -301,6 +301,11 @@ pub struct MenuRoutines {
     /// its title: what [`crate::standard_window_routines`] needs to know
     /// that a chord is taken. Stored by [`SqliteStore::add_menu_scan`].
     pub shortcuts: Vec<ScannedShortcut>,
+    /// The menu path of every routine made, by id: titles from the
+    /// top-level menu down to the item (`["View", "Zoom In"]`), never
+    /// positions. Stored by [`SqliteStore::add_menu_scan`] and read back
+    /// with [`SqliteStore::menu_item_path`].
+    pub paths: BTreeMap<RoutineId, Vec<String>>,
 }
 
 impl MenuSkip {
@@ -676,6 +681,8 @@ pub fn menu_routines_with_skipped(app: &InstalledApp, items: &[MenuItem]) -> Men
                 .push((item.path.clone(), MenuSkip::AmbiguousTitle));
             continue;
         }
+        out.paths
+            .insert(RoutineId::from(id.clone()), item.path.clone());
         out.routines.push(Routine {
             id: RoutineId::from(id),
             triggers: vec![trigger.clone()],
@@ -700,6 +707,12 @@ pub fn menu_routines_with_skipped(app: &InstalledApp, items: &[MenuItem]) -> Men
     }
     out.shortcuts = scanned_shortcuts(items, &out.skipped);
     out
+}
+
+/// A path that may be stored: a menu and an item at least, every title
+/// non-empty.
+fn usable_path(path: &[String]) -> bool {
+    path.len() >= 2 && path.iter().all(|t| !t.trim().is_empty())
 }
 
 /// True when `r` is a menu routine of `key` (a lowercased bundle id) as
@@ -791,15 +804,23 @@ impl SqliteStore {
     /// routines as [`SqliteStore::add_menu_routines`] does, and the
     /// shortcuts of every item, kept or left out
     /// ([`MenuRoutines::shortcuts`]), which the standard window commands
-    /// need ([`crate::standard_window_routines`]). Returns how many
-    /// routines were stored.
+    /// need ([`crate::standard_window_routines`]), and the menu path of
+    /// each routine ([`MenuRoutines::paths`], read back with
+    /// [`SqliteStore::menu_item_path`]). Returns how many routines were
+    /// stored.
     pub fn add_menu_scan(
         &self,
         bundle_id: &str,
         version: &str,
         scan: &MenuRoutines,
     ) -> Result<usize, StoreError> {
-        self.store_menu_scan(bundle_id, version, &scan.routines, Some(&scan.shortcuts))
+        self.store_menu_scan(
+            bundle_id,
+            version,
+            &scan.routines,
+            Some(&scan.shortcuts),
+            Some(&scan.paths),
+        )
     }
 
     /// Stores the menu routines of one app, replacing every earlier one of
@@ -820,7 +841,7 @@ impl SqliteStore {
         version: &str,
         routines: &[Routine],
     ) -> Result<usize, StoreError> {
-        self.store_menu_scan(bundle_id, version, routines, None)
+        self.store_menu_scan(bundle_id, version, routines, None, None)
     }
 
     fn store_menu_scan(
@@ -829,6 +850,7 @@ impl SqliteStore {
         version: &str,
         routines: &[Routine],
         shortcuts: Option<&[ScannedShortcut]>,
+        paths: Option<&BTreeMap<RoutineId, Vec<String>>>,
     ) -> Result<usize, StoreError> {
         let key = bundle_id.trim().to_lowercase();
         if key.is_empty() {
@@ -845,9 +867,16 @@ impl SqliteStore {
                 .map_err(engine)?;
             for r in &good {
                 let body = serde_json::to_string(r).map_err(engine)?;
+                let path = paths
+                    .and_then(|p| p.get(&r.id))
+                    .filter(|p| usable_path(p))
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(engine)?;
                 c.execute(
-                    "INSERT OR REPLACE INTO menu_routines (bundle_id, id, body) VALUES (?1, ?2, ?3)",
-                    params![key, r.id.as_str(), body],
+                    "INSERT OR REPLACE INTO menu_routines (bundle_id, id, body, path)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![key, r.id.as_str(), body, path],
                 )
                 .map_err(engine)?;
             }
@@ -868,6 +897,26 @@ impl SqliteStore {
         })?;
         self.regenerate()?;
         Ok(n)
+    }
+
+    /// The menu path of a stored menu routine: titles from the top-level
+    /// menu down to the item (`["View", "Zoom In"]`), for showing
+    /// "View › Zoom In". `None` when the routine is not a stored menu
+    /// routine, was stored without a path (before schema 11, or through
+    /// [`SqliteStore::add_menu_routines`]), or its record no longer reads.
+    pub fn menu_item_path(&self, id: &RoutineId) -> Option<Vec<String>> {
+        let json: String = self
+            .conn()
+            .query_row(
+                "SELECT path FROM menu_routines WHERE id = ?1 AND path IS NOT NULL",
+                [id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()??;
+        serde_json::from_str::<Vec<String>>(&json)
+            .ok()
+            .filter(|p| usable_path(p))
     }
 
     /// The stored shortcuts of every scanned app, by lowercased bundle id:
