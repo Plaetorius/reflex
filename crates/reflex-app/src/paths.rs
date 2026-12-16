@@ -27,6 +27,12 @@ pub fn config_file() -> Option<PathBuf> {
     support_dir().map(|d| d.join("config.yaml"))
 }
 
+/// Kept talk-key presses (config `keep_audio`): a WAV and a line in
+/// `index.jsonl` each. Only on this Mac.
+pub fn recordings_dir() -> Option<PathBuf> {
+    support_dir().map(|d| d.join("recordings"))
+}
+
 /// The user's own routes: every `*.yaml` in this folder is loaded at start.
 pub fn routes_dir() -> Option<PathBuf> {
     support_dir().map(|d| d.join("routes"))

@@ -42,6 +42,9 @@ Commands:
   phrases export [--out <path>]
                     the phrases that may ship (D39), and the ones held back
                     and why; writes the file only with --out, sends nothing
+  recordings path   where kept presses are (config keep_audio: true)
+  recordings count  how many presses are kept
+  recordings clear  delete them (says how many first)
   menus <app>       read the app's menu bar now and store its routines: counts,
                     skipped items and why, time taken (the app must run)
   menus forget <app>
@@ -199,6 +202,7 @@ pub fn load_config() -> Config {
             );
             Config {
                 log_text: false,
+                keep_audio: false,
                 start_mode: StartMode::Dry,
                 ..Config::default()
             }
@@ -487,6 +491,20 @@ pub fn main(args: &[String]) -> i32 {
                 }
             }
         }
+        "recordings" => {
+            let Some(dir) = paths::recordings_dir() else {
+                eprintln!("reflex recordings: no support folder (HOME is not set)");
+                return 1;
+            };
+            let mut out = std::io::stdout().lock();
+            match recordings_command(&dir, &o.command[1..], &mut out) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("reflex recordings: {e}");
+                    1
+                }
+            }
+        }
         "log" => {
             let Some(path) = paths::log_file() else {
                 eprintln!("reflex log: no request log (HOME is not set)");
@@ -508,6 +526,52 @@ pub fn main(args: &[String]) -> i32 {
     }
 }
 
+/// The kept presses in `dir`: one WAV each.
+fn recordings_in(dir: &std::path::Path) -> Result<usize, String> {
+    match std::fs::read_dir(dir) {
+        Ok(rd) => Ok(rd
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "wav"))
+            .count()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// `reflex recordings path|count|clear` on the folder `dir`. `clear`
+/// prints how many presses it deletes, then deletes every file in the
+/// folder (the WAVs and the index); the folder itself stays.
+pub fn recordings_command(
+    dir: &std::path::Path,
+    args: &[String],
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let io = |e: std::io::Error| e.to_string();
+    match args.first().map(String::as_str) {
+        Some("path") => writeln!(out, "{}", dir.display()).map_err(io),
+        Some("count") => {
+            let n = recordings_in(dir)?;
+            writeln!(out, "{n} recordings").map_err(io)
+        }
+        Some("clear") => {
+            let n = recordings_in(dir)?;
+            writeln!(out, "deleting {n} recordings").map_err(io)?;
+            let entries = match std::fs::read_dir(dir) {
+                Ok(rd) => rd.filter_map(Result::ok).collect::<Vec<_>>(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(e.to_string()),
+            };
+            for e in entries {
+                if e.file_type().is_ok_and(|t| t.is_file()) {
+                    std::fs::remove_file(e.path()).map_err(io)?;
+                }
+            }
+            writeln!(out, "deleted").map_err(io)
+        }
+        _ => Err("use: reflex recordings path|count|clear".into()),
+    }
+}
+
 /// The speech parts of a session, and what to tell the user about them.
 #[derive(Default)]
 struct Speech {
@@ -516,6 +580,8 @@ struct Speech {
     sound_wait: Option<crate::session::SoundWait>,
     ready: Option<Box<dyn FnOnce() -> Result<u64, String> + Send>>,
     notes: Vec<String>,
+    /// Gives the recognizer the command phrases.
+    phrases: Option<crate::session::PhraseSink>,
     /// The status line for the menu. Speech is optional: a missing helper,
     /// missing models or no microphone permission is a status, never an
     /// error at start.
@@ -523,19 +589,73 @@ struct Speech {
 }
 
 #[cfg(target_os = "macos")]
-fn speech() -> Speech {
-    speech_from(reflex_voice::TranscriberConfig::default())
+fn speech(keep_audio: bool) -> Speech {
+    speech_from(reflex_voice::TranscriberConfig {
+        keep_audio_dir: keep_audio.then(paths::recordings_dir).flatten(),
+        ..reflex_voice::TranscriberConfig::default()
+    })
+}
+
+/// The file the recognizer needs to prefer known phrases, in the models
+/// folder.
+pub const PHRASE_MODEL: &str = "parakeet-tdt-0.6b-v2-coreml/RNNTJoint.mlmodelc";
+
+/// The command that fetches [`PHRASE_MODEL`].
+pub const PHRASE_MODEL_COMMAND: &str = "crates/reflex-voice/scripts/download-models.sh tdt";
+
+/// Whether the models folder has [`PHRASE_MODEL`].
+pub fn phrase_model_present(models: &std::path::Path) -> bool {
+    models.join(PHRASE_MODEL).exists()
+}
+
+/// Whether the hello says presses are kept, and how.
+pub fn keep_audio_note(keep_audio: bool) -> Option<String> {
+    keep_audio.then(|| {
+        "keeping audio: each talk-key press and its transcript are saved in the \
+         recordings folder on this Mac; nothing is uploaded (keep_audio in config.yaml)"
+            .to_owned()
+    })
 }
 
 #[cfg(target_os = "macos")]
 fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
     use crate::protocol::{SpeechInfo, SpeechState};
     use reflex_voice::LocalTranscriber;
+    let models = config
+        .models_dir
+        .clone()
+        .or_else(|| reflex_voice::locate::models_dir().ok());
+    let phrase_model = models.as_deref().is_some_and(phrase_model_present);
     match LocalTranscriber::new(config) {
         Ok(t) => {
             let t = Arc::new(t);
             let (errors, ready, sounds) = (t.clone(), t.clone(), t.clone());
+            let mut notes = vec![SPEECH_GAP.into()];
+            let phrases: Option<crate::session::PhraseSink> = if phrase_model {
+                let p = t.clone();
+                Some(Arc::new(move |list: Vec<String>| {
+                    let n = list.len();
+                    p.set_phrases(list);
+                    // Reports when the recognizer uses them (the count only).
+                    let until = std::time::Instant::now() + Duration::from_secs(180);
+                    while std::time::Instant::now() < until {
+                        if let Some((count, ms)) = p.phrases_ready() {
+                            eprintln!("phrases ready: {count} of {n} (prepared in {ms:.0} ms)");
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }))
+            } else {
+                // Recognition works as before, without preferred phrases.
+                eprintln!("phrases off: {PHRASE_MODEL} missing; run {PHRASE_MODEL_COMMAND}");
+                notes.push(format!(
+                    "phrase preference off: a model file is missing (run {PHRASE_MODEL_COMMAND})"
+                ));
+                None
+            };
             Speech {
+                phrases,
                 transcriber: Some(t),
                 error: Some(Arc::new(move || errors.take_error())),
                 sound_wait: Some(Arc::new(move |d| sounds.wait_utterance_sound(d))),
@@ -544,7 +664,7 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
                         .wait_ready(Duration::from_secs(120))
                         .map_err(|e| e.to_string())
                 })),
-                notes: vec![SPEECH_GAP.into()],
+                notes,
                 status: Some(SpeechInfo {
                     state: SpeechState::Loading,
                     line: "Speech: loading models".into(),
@@ -582,7 +702,7 @@ fn serve_command(o: &Options) -> i32 {
     };
     #[cfg(target_os = "macos")]
     let sp = if target == Target::Mac {
-        speech()
+        speech(config.keep_audio)
     } else {
         fixture_speech()
     };
@@ -594,9 +714,13 @@ fn serve_command(o: &Options) -> i32 {
         sound_wait,
         ready: speech_ready,
         notes: speech_notes,
+        phrases,
         status: speech_status,
     } = sp;
     notes.extend(speech_notes);
+    if target == Target::Mac {
+        notes.extend(keep_audio_note(config.keep_audio));
+    }
     let fb = fallback::build(&config.fallback);
     let has_fallback = config.fallback.provider != crate::config::FallbackProvider::None;
     if has_fallback {
@@ -673,6 +797,7 @@ fn serve_command(o: &Options) -> i32 {
             }
         };
         parts.transcriber = transcriber;
+        parts.phrases = phrases;
         parts.speech_error = speech_error;
         parts.sound_wait = sound_wait;
         parts.planner = planner;
@@ -1189,6 +1314,36 @@ mod tests {
         let status = sp.status.unwrap();
         assert_eq!(status.state, crate::protocol::SpeechState::Unavailable);
         assert!(sp.notes.iter().any(|n| n.contains("typed requests work")));
+    }
+
+    #[test]
+    fn recordings_path_count_and_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = dir.path().join("recordings");
+        let run = |a: &[&str]| {
+            let mut out = Vec::new();
+            recordings_command(&rec, &args(a), &mut out).map(|_| String::from_utf8(out).unwrap())
+        };
+        assert_eq!(run(&["count"]).unwrap(), "0 recordings\n");
+        assert_eq!(run(&["path"]).unwrap(), format!("{}\n", rec.display()));
+        std::fs::create_dir(&rec).unwrap();
+        for f in ["a-0001.wav", "a-0002.wav", "index.jsonl"] {
+            std::fs::write(rec.join(f), b"x").unwrap();
+        }
+        assert_eq!(run(&["count"]).unwrap(), "2 recordings\n");
+        assert_eq!(run(&["clear"]).unwrap(), "deleting 2 recordings\ndeleted\n");
+        assert_eq!(std::fs::read_dir(&rec).unwrap().count(), 0);
+        assert!(run(&["bogus"]).is_err());
+    }
+
+    #[test]
+    fn keeping_audio_is_off_by_default_and_said_when_on() {
+        assert!(!Config::default().keep_audio);
+        assert!(Config::parse("keep_audio: true").unwrap().keep_audio);
+        assert_eq!(keep_audio_note(false), None);
+        assert!(keep_audio_note(true)
+            .unwrap()
+            .contains("nothing is uploaded"));
     }
 
     #[test]

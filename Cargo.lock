@@ -1934,6 +1934,7 @@ dependencies = [
  "objc2-application-services",
  "objc2-core-foundation",
  "objc2-foundation",
+ "objc2-security",
  "plist",
  "reflex-types",
  "tempfile",

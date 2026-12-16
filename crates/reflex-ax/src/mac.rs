@@ -80,7 +80,7 @@
 use crate::eval::{judge_with, Facts, RunningFacts, Truth};
 use crate::locate::{locate, Cuts, Identity, Refusal};
 use crate::menus::{leaves, skips_contents, Keys, RawItem, RawMenu, MAX_DEPTH};
-use crate::signing::{accepts_copy, signature_of, Signature};
+use crate::signing::{process_meets, verified_requirement, ProcessIdentity};
 use crate::walk::{
     cut_paths, fill_value, node_of, walk, Cut, CutReason, Element, Focus, Limits, Read,
 };
@@ -157,11 +157,12 @@ pub struct MacAx {
     /// Verified bundle locations, canonical, by bundle identifier in lower
     /// case (see [`MacAx::register_at`]).
     verified: Mutex<HashMap<String, PathBuf>>,
-    /// Signatures of verified copies, by path.
-    signatures: Mutex<HashMap<PathBuf, Signature>>,
-    /// Whether the copy a process runs from counts, by (pid, path): the
-    /// signature check runs once per process.
-    accepted: Mutex<HashMap<(i32, PathBuf), bool>>,
+    /// The code requirement other copies must meet, by verified path
+    /// (`None`: the verified copy has no usable team; exact path only).
+    requirements: Mutex<HashMap<PathBuf, Option<String>>>,
+    /// Whether a running process counts, by process identity (pid and
+    /// start time): the signature check runs once per process.
+    accepted: Mutex<HashMap<ProcessIdentity, bool>>,
     hubs: Arc<Mutex<HashMap<libc::pid_t, Arc<Hub>>>>,
     threads: Arc<AtomicUsize>,
     /// Processes already asked to build their full tree (see
@@ -190,7 +191,7 @@ impl MacAx {
             registry: Mutex::new(registry),
             pinned: Mutex::new(HashMap::new()),
             verified: Mutex::new(HashMap::new()),
-            signatures: Mutex::new(HashMap::new()),
+            requirements: Mutex::new(HashMap::new()),
             accepted: Mutex::new(HashMap::new()),
             hubs: Arc::new(Mutex::new(HashMap::new())),
             threads: Arc::new(AtomicUsize::new(0)),
@@ -214,14 +215,16 @@ impl MacAx {
     /// and ties the bundle to one verified copy: the `.app` folder at
     /// `path`. From then on a running process of that bundle counts as the
     /// app only when the bundle it was started from, with symlinks resolved,
-    /// is that folder, or when that bundle is validly signed (checked
-    /// strictly) by the same non-empty Team Identifier as the verified copy
-    /// and has the same bundle identifier: a self-updating app that runs
-    /// from a versioned folder beside its launcher (Discord) counts; an
-    /// ad-hoc signed, unsigned or other team's copy does not, and an app
-    /// with no team keeps the exact-path rule (see [`crate::copy_is_accepted`]).
-    /// The signature check runs once per process and path. Otherwise the
-    /// rule is the executor's (`MacInput::register_at` in reflex-act):
+    /// is that folder, or when the process itself meets the code requirement
+    /// built from the verified copy: Apple-anchored signature, the verified
+    /// copy's Team Identifier in the leaf certificate, and the bundle
+    /// identifier as signing identifier (see [`crate::process_is_accepted`]
+    /// and the rule in `signing.rs`). A self-updating app that runs from a
+    /// versioned folder beside its launcher (Discord) counts; an ad-hoc,
+    /// unsigned, self-signed or other team's copy does not, and an app with
+    /// no team keeps the exact-path rule. The check runs once per process
+    /// (pid and start time). Otherwise the rule is the executor's
+    /// (`MacInput::register_at` in reflex-act):
     ///
     /// - if any process of the bundle runs from another copy (a second copy
     ///   in Downloads or a build folder, a translocated copy), or from a
@@ -244,26 +247,34 @@ impl MacAx {
         self.register(app_id, bundle_id);
         lock(&self.verified).insert(bundle_id.trim().to_lowercase(), canonical(path));
         lock(&self.accepted).clear();
+        lock(&self.requirements).clear();
     }
 
     /// Whether process `pid`, running bundle `bid` from `path`, counts as
     /// the app whose verified copy is at `verified` (the rule of
-    /// [`MacAx::register_at`]); cached per (pid, path).
+    /// [`MacAx::register_at`]); cached per process (pid and start time).
     fn accepts(&self, bid: &str, verified: &Path, pid: i32, path: &Path) -> bool {
         if path == verified {
             return true;
         }
-        let key = (pid, path.to_path_buf());
+        // The process identity: a pid reused by a new process is another
+        // key, and a process gone or replaced during the check is refused.
+        let Some(key) = ProcessIdentity::of(pid) else {
+            return false;
+        };
         if let Some(&ok) = lock(&self.accepted).get(&key) {
             return ok;
         }
-        let ver = lock(&self.signatures).get(verified).cloned();
-        let ver = ver.unwrap_or_else(|| {
-            let s = signature_of(verified);
-            lock(&self.signatures).insert(verified.to_path_buf(), s.clone());
-            s
+        let req = lock(&self.requirements).get(verified).cloned();
+        let req = req.unwrap_or_else(|| {
+            let r = verified_requirement(bid, verified);
+            lock(&self.requirements).insert(verified.to_path_buf(), r.clone());
+            r
         });
-        let ok = accepts_copy(bid, verified, &ver, path, &signature_of(path));
+        let ok = req.is_some_and(|r| process_meets(pid, bid, &r));
+        if ProcessIdentity::of(pid) != Some(key) {
+            return false;
+        }
         lock(&self.accepted).insert(key, ok);
         ok
     }

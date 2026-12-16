@@ -483,11 +483,13 @@ risk-labelled step was delivered, no end escalates.
   `register_at(app, bundle_id, path)` gives an app the catalogue's
   verified location: launches open that exact bundle folder, URL opens go
   to it, and a process of the bundle counts as the app only when its
-  bundle URL, canonicalised, is that path, or its bundle is a copy
-  `reflex_ax::copy_is_accepted` accepts (strictly valid signature, same
-  non-empty Team ID as the verified copy, same bundle id: Discord runs
-  from its own update folder). That check reads two signatures (about
-  0.5 s) and is cached per process and path; `register_at` and
+  bundle URL, canonicalised, is that path, or the process itself is one
+  `reflex_ax::process_is_accepted` accepts (it meets the requirement built
+  from the verified copy: valid signature, same non-empty Team ID, same
+  bundle id; Discord runs from its own update folder). That check reads
+  signatures (about 0.5 s) and is cached by process identity (pid and
+  start time: a reused pid is checked again); a process whose identity
+  cannot be read is refused unless it runs from the exact path; `register_at` and
   `MacInput::warm_copy_checks(app)` run it off the caller's thread, so a
   timed step finds the answer ready. If any process of the bundle runs
   from any other copy, the app is refused (`ExecError::UnverifiedApp`,

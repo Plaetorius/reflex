@@ -499,6 +499,7 @@ pub fn fixture_parts(
         picker: None,
         confirm_memory: None,
         menus: crate::menus::MenuParts::default(),
+        phrases: None,
     })
 }
 
@@ -638,6 +639,7 @@ pub fn mac_parts(
             background: true,
             version: None,
         },
+        phrases: None,
     }
 }
 

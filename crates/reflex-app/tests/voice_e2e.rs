@@ -245,7 +245,7 @@ fn spoken_requests_reach_a_decision_in_dry_run() {
              (crates/reflex-voice/scripts/download-models.sh eou tdt)",
         );
     };
-    let _ = models;
+    let phrase_model = reflex_app::cli::phrase_model_present(&models);
     if let Err(e) = reflex_voice::locate::locate_helper() {
         return skip(&format!("speech helper not built: {e}"));
     }
@@ -312,7 +312,24 @@ fn spoken_requests_reach_a_decision_in_dry_run() {
         }
     }
 
+    // The recognizer was given the command phrases (a count, never the
+    // phrases), and uses them before the first press.
     let mut report = Vec::new();
+    if phrase_model {
+        assert!(
+            engine.stderr_has("phrases ready: ", Duration::from_secs(120)),
+            "the phrases were never in use (stderr: {:?})",
+            engine.stderr.lock().unwrap()
+        );
+    } else {
+        assert!(engine.stderr_has("phrases off: ", Duration::from_secs(5)));
+    }
+    for l in engine.stderr.lock().unwrap().iter() {
+        if l.starts_with("phrases") {
+            report.push(l.clone());
+        }
+    }
+
     let mut wrong = Vec::new();
     for (c, len) in CASES.iter().zip(&lengths) {
         let before = last_record(home.path());

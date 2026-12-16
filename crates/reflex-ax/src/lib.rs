@@ -47,4 +47,4 @@ pub use walk::{Cut, CutReason};
 #[cfg(target_os = "macos")]
 pub use mac::{front_pid, LocateError, MacAx, MacAxConfig, MacElement, MacSubscription};
 #[cfg(target_os = "macos")]
-pub use signing::copy_is_accepted;
+pub use signing::{copy_is_accepted, process_is_accepted, ProcessIdentity};

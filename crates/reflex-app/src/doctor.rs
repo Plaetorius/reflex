@@ -51,6 +51,23 @@ pub fn speech_checks() -> Vec<Check> {
                 format!("{} (both present)", d.display()),
             ),
             check("Speech start", true, crate::cli::SPEECH_GAP),
+            if crate::cli::phrase_model_present(&d) {
+                check(
+                    "Phrases",
+                    true,
+                    "the recognizer prefers the command phrases of your routines",
+                )
+            } else {
+                check(
+                    "Phrases",
+                    true,
+                    format!(
+                        "off (recognition works without): {} is missing; run {}",
+                        crate::cli::PHRASE_MODEL,
+                        crate::cli::PHRASE_MODEL_COMMAND
+                    ),
+                )
+            },
         ],
         (helper, models) => {
             let mut why = Vec::new();
@@ -189,6 +206,16 @@ pub fn checks(config: &Config) -> Vec<Check> {
     ));
     out.push(check("Spend", true, fallback::spend_line()));
     out.extend(speech_checks());
+    out.push(check(
+        "Keep audio",
+        true,
+        if config.keep_audio {
+            "on: each talk-key press and its transcript are kept in the recordings folder \
+             on this Mac, nothing is uploaded (`reflex recordings count|clear`)"
+        } else {
+            "off"
+        },
+    ));
     let shown = |p: Option<std::path::PathBuf>| {
         p.map(|p| {
             let state = if p.exists() { "" } else { " (not created yet)" };

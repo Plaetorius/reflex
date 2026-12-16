@@ -613,9 +613,25 @@ overlay:
 confirm_countdown_ms: 8000    # when the gate gives no countdown
 project_dirs: []              # e.g. ["~/code/myapp"]: project terms when the window title names one
 log_text: true                # false: logs keep routine, outcome and timings, never the request text
+keep_audio: false             # true: keep each talk-key press (WAV + transcript) in recordings/, this Mac only
 menus:
   enabled: false              # true: read app menus and use their routines (off until it has run on real apps)
 ```
+
+With `keep_audio: true` each press is saved in the support folder's
+`recordings` folder (nothing is uploaded; an unreadable config keeps it
+off). The hello and `reflex doctor` say so. `reflex recordings
+path|count|clear` shows the folder, counts the presses, and deletes them
+(after saying how many).
+
+At start and after every change of the routines (reload, learned phrase,
+menu scan) the recognizer gets the command phrases to prefer: the yes and
+no answer words, every trigger of every active routine without a slot,
+then the generated app routines' open, quit, close, switch to, go back to
+and bare-name triggers (every app's first phrasing before any app's
+second), then learned phrases; deduplicated, at most 500. Only the count is
+logged. Without `RNNTJoint.mlmodelc` (`download-models.sh tdt`) recognition
+runs as before and `doctor` says how to fetch it.
 
 `REFLEX_HOME` moves the whole support folder (config, routes, entities,
 store, log). The tests use it.

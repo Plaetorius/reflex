@@ -12,7 +12,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::NSObjectProtocol;
 use objc2_foundation::{NSString, NSURL};
-use reflex_ax::MacAxConfig;
+use reflex_ax::{MacAxConfig, ProcessIdentity};
 use reflex_types::{
     ActError, AppId, AxNode, AxSource, AxTree, Direction, InputSink, KeyChord, Selector, StepAction,
 };
@@ -63,10 +63,12 @@ fn launch_from(pin: &Pin, bundle: &str) -> (LaunchFrom, bool) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NotVerified;
 
-/// Whether process `pid`, started from the bundle at `candidate`, counts as
-/// the app whose verified copy is at `verified` though the paths differ
-/// (`reflex_ax::copy_is_accepted`: a strictly valid signature of the same
-/// non-empty team, same bundle id). Arguments: pid, verified, candidate.
+/// Whether the running process `pid`, started from the bundle at
+/// `candidate`, counts as the app whose verified copy is at `verified`
+/// though the paths differ: the process itself meets the requirement built
+/// from the verified copy (`reflex_ax::process_is_accepted`: same non-empty
+/// team, same bundle id, valid signature). Arguments: pid, verified,
+/// candidate.
 type Accepts<'a> = &'a dyn Fn(i32, &Path, &Path) -> bool;
 
 /// Whether a process from `path` counts under the verified location `v`:
@@ -119,18 +121,31 @@ fn verified_ok(pin: &Pin, pid: i32, path: Option<&Path>, accept: Accepts<'_>) ->
         .is_none_or(|v| from_verified(v, pid, path, accept))
 }
 
-/// Answers of the signature rule, by process and bundle path: the first
-/// check of a copy reads two signatures (about 0.5 s), later ones are a
-/// lookup. A process that restarts has a new pid and is checked again.
-type AcceptedCache = Arc<Mutex<HashMap<(i32, PathBuf), bool>>>;
+/// Answers of the process rule, by process identity (pid and start time)
+/// and verified copy: the first check of a process reads signatures (about
+/// 0.5 s), later ones are a lookup. A pid reused by another process has
+/// another identity, so it is never trusted from the cache.
+type AcceptedCache = Arc<Mutex<HashMap<(ProcessIdentity, PathBuf), bool>>>;
 
-/// The signature rule for `bundle`, cached in `cache`.
-fn accepted_cached(cache: &AcceptedCache, bundle: &str, pid: i32, v: &Path, p: &Path) -> bool {
-    let key = (pid, p.to_path_buf());
+/// The process rule for `pid`, cached in `cache` under its identity, read
+/// now by `identity`. A process whose identity cannot be read is refused
+/// (the exact verified path is accepted before this is asked). `check`
+/// answers for an identity not in the cache.
+fn accepted_cached(
+    cache: &AcceptedCache,
+    pid: i32,
+    verified: &Path,
+    identity: impl Fn(i32) -> Option<ProcessIdentity>,
+    check: impl Fn(ProcessIdentity) -> bool,
+) -> bool {
+    let Some(id) = identity(pid) else {
+        return false;
+    };
+    let key = (id, verified.to_path_buf());
     if let Some(&ok) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return ok;
     }
-    let ok = reflex_ax::copy_is_accepted(bundle, v, p);
+    let ok = check(id);
     cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -138,9 +153,18 @@ fn accepted_cached(cache: &AcceptedCache, bundle: &str, pid: i32, v: &Path, p: &
     ok
 }
 
+/// [`accepted_cached`] with the real reads: the process's identity, and
+/// `reflex_ax::process_is_accepted` (which checks the identity again before
+/// and after, so a pid reused meanwhile is refused).
+fn process_accepted(cache: &AcceptedCache, bundle: &str, pid: i32, v: &Path, p: &Path) -> bool {
+    accepted_cached(cache, pid, v, ProcessIdentity::of, |id| {
+        reflex_ax::process_is_accepted(bundle, v, id, Some(p))
+    })
+}
+
 /// Checks, off the caller's thread, every running process of `bundle` that
 /// runs from a copy other than `verified`, so a later lookup in a timed
-/// step finds the answer cached. Reads signatures on disk only: nothing is
+/// step finds the answer cached. Reads signatures only: nothing is
 /// launched, activated or sent.
 fn warm_in_background(cache: AcceptedCache, bundle: String, verified: PathBuf) {
     let spawned = std::thread::Builder::new()
@@ -156,7 +180,7 @@ fn warm_in_background(cache: AcceptedCache, bundle: String, verified: PathBuf) {
                 .collect();
             for (pid, path) in procs {
                 if let Some(p) = path.filter(|p| *p != verified) {
-                    accepted_cached(&cache, &bundle, pid, &verified, &p);
+                    process_accepted(&cache, &bundle, pid, &verified, &p);
                 }
             }
         });
@@ -267,7 +291,7 @@ pub struct MacInput {
     activation_hook: Option<ActivationHook>,
     activation_timeout: Duration,
     launch_timeout: Duration,
-    /// The signature rule's answers (see [`accepted_cached`]).
+    /// The process rule's answers, by process identity (see [`accepted_cached`]).
     accepted: AcceptedCache,
 }
 
@@ -390,13 +414,15 @@ impl MacInput {
     /// - a launch opens that exact folder (`NSWorkspace openApplicationAtURL`
     ///   with its URL), never whatever copy LaunchServices names for the id;
     /// - a running process of the bundle counts as the app only when its
-    ///   bundle URL, canonicalised, is that path, or when that bundle is a
-    ///   copy `reflex_ax::copy_is_accepted` accepts: a strictly valid
-    ///   signature by the same non-empty Team ID as the verified copy, with
-    ///   the same bundle id (a self-updating app that runs from its own
-    ///   versioned folder, as Discord does). The signature check is cached
-    ///   per process and path, and run off the caller's thread here and in
-    ///   [`Self::warm_copy_checks`]. If any process of the bundle runs from
+    ///   bundle URL, canonicalised, is that path, or when the process
+    ///   itself is one `reflex_ax::process_is_accepted` accepts: it meets
+    ///   the requirement built from the verified copy (valid signature, the
+    ///   same non-empty Team ID, the same bundle id; a self-updating app
+    ///   that runs from its own versioned folder, as Discord does). The
+    ///   answer is cached by process identity (pid and start time, so a
+    ///   reused pid is checked again); a process whose identity cannot be
+    ///   read is refused. The check runs off the caller's thread here and
+    ///   in [`Self::warm_copy_checks`]. If any process of the bundle runs from
     ///   another copy (a second copy in Downloads or a build folder, an
     ///   unsigned, ad-hoc or other team's copy, or a translocated copy
     ///   under `/private/var/folders` that fails that check),
@@ -433,10 +459,10 @@ impl MacInput {
         warm_in_background(self.accepted.clone(), bundle, verified);
     }
 
-    /// The signature rule for a process of `app`'s bundle, cached.
+    /// The process rule for a process of `app`'s bundle, cached by identity.
     fn accepts(&self, bundle: &str) -> impl Fn(i32, &Path, &Path) -> bool + '_ {
         let bundle = bundle.to_owned();
-        move |pid, v, p| accepted_cached(&self.accepted, &bundle, pid, v, p)
+        move |pid, v, p| process_accepted(&self.accepted, &bundle, pid, v, p)
     }
 
     /// The verified location of `app`, when one was registered.
@@ -1372,7 +1398,7 @@ mod tests {
         ));
     }
 
-    // ----- Copies accepted by signature (`reflex_ax::copy_is_accepted`) -----
+    // ----- Processes accepted by signature (`reflex_ax::process_is_accepted`) -----
 
     const DISCORD: &str = "/Applications/Discord.app";
     const UPDATED: &str =
@@ -1452,6 +1478,85 @@ mod tests {
         assert_eq!(
             seen.into_inner(),
             vec![(24, PathBuf::from(DISCORD), PathBuf::from(OTHER_TEAM))]
+        );
+    }
+
+    // ----- The cache, by process identity -----
+
+    use super::{accepted_cached, AcceptedCache};
+    use reflex_ax::ProcessIdentity;
+    use std::cell::Cell;
+
+    fn id(pid: i32, started_us: u64) -> ProcessIdentity {
+        ProcessIdentity { pid, started_us }
+    }
+
+    #[test]
+    fn a_recycled_pid_with_another_start_time_is_not_trusted_from_the_cache() {
+        let cache = AcceptedCache::default();
+        let checks = Cell::new(0);
+        let v = Path::new(DISCORD);
+        // The accepted process 30, started at t=1.
+        let first = accepted_cached(
+            &cache,
+            30,
+            v,
+            |p| Some(id(p, 1)),
+            |_| {
+                checks.set(checks.get() + 1);
+                true
+            },
+        );
+        assert!(first);
+        // Asked again: from the cache.
+        assert!(accepted_cached(
+            &cache,
+            30,
+            v,
+            |p| Some(id(p, 1)),
+            |_| panic!("cached")
+        ));
+        // Pid 30 now names another process, started at t=2: checked again,
+        // and refused by its own check.
+        let reused = accepted_cached(
+            &cache,
+            30,
+            v,
+            |p| Some(id(p, 2)),
+            |got| {
+                assert_eq!(got, id(30, 2));
+                checks.set(checks.get() + 1);
+                false
+            },
+        );
+        assert!(!reused);
+        assert_eq!(checks.get(), 2);
+    }
+
+    #[test]
+    fn an_unreadable_process_identity_is_refused() {
+        let cache = AcceptedCache::default();
+        let v = Path::new(DISCORD);
+        assert!(!accepted_cached(
+            &cache,
+            31,
+            v,
+            |_| None,
+            |_| panic!("not asked")
+        ));
+        assert!(cache.lock().unwrap().is_empty(), "nothing cached");
+    }
+
+    #[test]
+    fn the_exact_path_passes_even_with_an_unreadable_identity() {
+        // The process rule (which reads the identity) is never asked for the
+        // verified path itself.
+        let pin = discord();
+        let refuse_all = |_: i32, _: &Path, _: &Path| -> bool { false };
+        assert!(verified_ok(&pin, 32, Some(Path::new(DISCORD)), &refuse_all));
+        assert_eq!(
+            counted(&pin, vec![proc(32, DISCORD)], &refuse_all),
+            Ok(vec![32])
         );
     }
 }

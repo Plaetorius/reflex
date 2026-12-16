@@ -50,7 +50,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What a load of the routes found, for `reflex routes` and the menu.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -218,6 +218,103 @@ pub type OnLoad = Arc<dyn Fn(&dyn Store, &[reflex_store::InstalledApp]) + Send +
 /// Reads, and clears, the cause of a failed press of the talk key.
 pub type SpeechError = Arc<dyn Fn() -> Option<reflex_types::VoiceError> + Send + Sync>;
 
+/// Gives the recognizer the command phrases it should prefer (see
+/// [`command_phrases`]). Called at start and after every change of the
+/// routines; must return quickly.
+pub type PhraseSink = Arc<dyn Fn(Vec<String>) + Send + Sync>;
+
+/// The most phrases the recognizer is given.
+pub const MAX_PHRASES: usize = 500;
+
+/// The phrasings of a generated open or quit routine given to the
+/// recognizer, in order: every app's "open X" before any app's "quit X",
+/// and so on. The bare name (`None`) last. Other phrasings ("launch X")
+/// are left out: the cap goes to the ones said most.
+const APP_PHRASINGS: &[Option<&str>] = &[
+    Some("open "),
+    Some("quit "),
+    Some("close "),
+    Some("switch to "),
+    Some("go back to "),
+    None,
+];
+
+/// The phrases the recognizer should prefer, best first, deduplicated
+/// (case ignored) and capped at [`MAX_PHRASES`]: the bare yes and no words
+/// that answer a prompt; every trigger of every active routine without a
+/// slot (hand-written first, then the generated open and quit routines,
+/// whose triggers already hold every phrasing and spoken name the matcher
+/// accepts; only [`APP_PHRASINGS`] are kept, every app's first phrasing
+/// before any app's second); then the learned phrases of such routines. A routine with a slot gives nothing, not even its
+/// literal words.
+pub fn command_phrases<'a>(
+    routines: impl Iterator<Item = &'a Routine>,
+    learned: impl Iterator<Item = (&'a String, &'a RoutineId)>,
+) -> Vec<String> {
+    let generated = |id: &RoutineId| {
+        let id = id.as_str();
+        id.starts_with("open.") || id.starts_with("quit.")
+    };
+    let mut slotless: HashMap<&RoutineId, bool> = HashMap::new();
+    let (mut hand, mut auto) = (Vec::new(), Vec::new());
+    for r in routines {
+        let ok = r.status == reflex_types::Status::Active && r.slots.is_empty();
+        slotless.insert(&r.id, ok);
+        if !ok {
+            continue;
+        }
+        let triggers = r.triggers.iter().filter(|t| !t.contains('{'));
+        if !generated(&r.id) {
+            hand.extend(triggers.cloned());
+            continue;
+        }
+        for t in triggers {
+            if let Some(rank) = app_phrasing(t) {
+                auto.push((rank, t.clone()));
+            }
+        }
+    }
+    // Stable: within a phrasing, the routines' own order.
+    auto.sort_by_key(|(rank, _)| *rank);
+    let auto = auto.into_iter().map(|(_, t)| t);
+    let mut learned: Vec<String> = learned
+        .filter(|(p, id)| !p.contains('{') && slotless.get(id).copied().unwrap_or(false))
+        .map(|(p, _)| p.clone())
+        .collect();
+    learned.sort();
+    let answers = [
+        "yes", "yeah", "yep", "confirm", "do it", "go ahead", "ok", "okay",
+    ]
+    .into_iter()
+    .chain(["no", "nope", "cancel", "stop", "don't"])
+    .map(str::to_owned);
+    let mut seen = HashSet::new();
+    answers
+        .chain(hand)
+        .chain(auto)
+        .chain(learned)
+        .map(|p| p.trim().to_owned())
+        .filter(|p| !p.is_empty() && seen.insert(p.to_lowercase()))
+        .take(MAX_PHRASES)
+        .collect()
+}
+
+/// The rank in [`APP_PHRASINGS`] of a generated routine's trigger; `None`
+/// for a phrasing left out. The bare name is a trigger with none of the
+/// open or quit verbs.
+fn app_phrasing(trigger: &str) -> Option<usize> {
+    let lower = trigger.to_lowercase();
+    let starts = |v: &str| lower.starts_with(&format!("{v} "));
+    let verb = reflex_store::OPEN_PHRASINGS
+        .iter()
+        .chain(&["quit", "close", "exit"])
+        .any(|v| starts(v));
+    APP_PHRASINGS.iter().position(|p| match p {
+        Some(p) => lower.starts_with(p),
+        None => !verb,
+    })
+}
+
 /// Waits up to a timeout for the vectors of the last utterance.
 pub type SoundWait = Arc<dyn Fn(Duration) -> Option<reflex_types::UtteranceSound> + Send + Sync>;
 
@@ -282,6 +379,8 @@ pub struct Parts {
     pub vocab: Option<crate::vocab::VocabParts>,
     /// Routines read from app menus (see [`crate::menus`]).
     pub menus: crate::menus::MenuParts,
+    /// Where the command phrases go (the recognizer). `None`: nowhere.
+    pub phrases: Option<PhraseSink>,
 }
 
 /// Stops the request in progress from any thread.
@@ -775,6 +874,25 @@ impl Session {
             .into_iter()
             .map(|p| (p.phrase, p.routine))
             .collect();
+        self.publish_phrases();
+    }
+
+    /// Gives the recognizer the command phrases of the routines in use
+    /// (after every load, reload, menu scan and learned phrase). Logs the
+    /// count, never the phrases. Sent from a background thread: the
+    /// session never waits on the recognizer.
+    fn publish_phrases(&self) {
+        let Some(sink) = self.parts.phrases.clone() else {
+            return;
+        };
+        let started = Instant::now();
+        let list = command_phrases(self.matcher.tier1().routines(), self.learned.iter());
+        eprintln!(
+            "phrases: {} for the recognizer (built in {} ms)",
+            list.len(),
+            started.elapsed().as_millis()
+        );
+        std::thread::spawn(move || sink(list));
     }
 
     /// The countdown of a prompt the session asks itself; 0 lets the
@@ -3735,5 +3853,108 @@ mod undo_tests {
         );
         assert!(safe("fixture.unmute"));
         assert!(safe("fixture.mute"));
+    }
+}
+
+/// The command phrases the recognizer is given.
+#[cfg(test)]
+mod phrase_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct No;
+
+    impl reflex_types::Confirmer for No {
+        fn confirm(&self, _d: &str, _g: &reflex_types::GateDecision) -> bool {
+            false
+        }
+    }
+
+    fn session(sink: Option<PhraseSink>) -> Session {
+        let mut parts = crate::setup::fixture_parts(
+            Arc::new(fixture_app::FixtureWorld::new()),
+            ExecMode::DryRun,
+            Arc::new(No),
+            Arc::new(reflex_act::MemoryRecorder::new()),
+        )
+        .unwrap();
+        parts.phrases = sink;
+        Session::new(parts, Arc::new(|_| {})).unwrap()
+    }
+
+    #[test]
+    fn slotless_active_triggers_and_the_answer_words_only() {
+        let s = session(None);
+        let tier1 = s.matcher.tier1();
+        let list = command_phrases(tier1.routines(), std::iter::empty());
+        // The answers come first.
+        assert_eq!(&list[..2], &["yes".to_owned(), "yeah".to_owned()]);
+        assert!(list.iter().any(|p| p == "don't"));
+        for r in tier1.routines() {
+            let ok = r.status == reflex_types::Status::Active && r.slots.is_empty();
+            for t in &r.triggers {
+                let has = list.iter().any(|p| p.eq_ignore_ascii_case(t.trim()));
+                if ok && !t.contains('{') {
+                    assert!(has, "{t} of {}", r.id);
+                }
+            }
+        }
+        // Nothing with a slot, not even its literal part.
+        assert!(list.iter().all(|p| !p.contains('{')));
+        let send = tier1
+            .routine(&RoutineId::from("fixture.send_message"))
+            .unwrap();
+        assert!(!send.slots.is_empty());
+        for t in &send.triggers {
+            let literal = t.split('{').next().unwrap().trim();
+            assert!(
+                !list.iter().any(|p| p == literal),
+                "{literal:?} of a slot trigger"
+            );
+        }
+        // Deduplicated, case ignored.
+        let mut seen = HashSet::new();
+        assert!(list.iter().all(|p| seen.insert(p.to_lowercase())));
+    }
+
+    #[test]
+    fn the_list_is_capped_and_learned_phrases_need_a_slotless_routine() {
+        let s = session(None);
+        let tier1 = s.matcher.tier1();
+        let mute = RoutineId::from("fixture.mute");
+        let send = RoutineId::from("fixture.send_message");
+        let learned = [
+            ("hush the fixture".to_owned(), mute.clone()),
+            ("tell {contact} {message}".to_owned(), send.clone()),
+            ("ping maria".to_owned(), send),
+        ];
+        let list = command_phrases(tier1.routines(), learned.iter().map(|(p, r)| (p, r)));
+        assert!(list.iter().any(|p| p == "hush the fixture"));
+        assert!(!list.iter().any(|p| p == "ping maria"));
+
+        let mut many = tier1.routine(&mute).unwrap().clone();
+        many.triggers = (0..3 * MAX_PHRASES).map(|i| format!("mute {i}")).collect();
+        let list = command_phrases(std::iter::once(&many), std::iter::empty());
+        assert_eq!(list.len(), MAX_PHRASES);
+    }
+
+    #[test]
+    fn the_phrases_are_given_at_start_and_after_a_reload() {
+        let got: Arc<Mutex<Vec<usize>>> = Arc::default();
+        let g = got.clone();
+        let mut s = session(Some(Arc::new(move |l: Vec<String>| {
+            g.lock().unwrap().push(l.len())
+        })));
+        let wait = |n: usize| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while got.lock().unwrap().len() < n && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            got.lock().unwrap().clone()
+        };
+        let first = wait(1);
+        assert!(first[0] > 13, "{first:?}");
+        s.handle(Input::Reload);
+        assert_eq!(wait(2).len(), 2);
     }
 }

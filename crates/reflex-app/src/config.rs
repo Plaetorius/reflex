@@ -378,6 +378,10 @@ pub struct Config {
     /// in actions redacted, and no correction record and no entity name is
     /// written. What the session learns in memory is not affected.
     pub log_text: bool,
+    /// Keep each talk-key press's audio and transcript in the support
+    /// folder's `recordings` folder, on this Mac only (nothing is
+    /// uploaded), to measure and improve recognition. Off by default.
+    pub keep_audio: bool,
 }
 
 impl Config {
@@ -407,6 +411,7 @@ impl Default for Config {
             project_dirs: Vec::new(),
             menus: Menus::default(),
             log_text: true,
+            keep_audio: false,
         }
     }
 }
@@ -465,6 +470,12 @@ project_dirs: []
 # Phrases Reflex learns are still saved in reflex.sqlite either way; see
 # them with `reflex phrases list`, remove them with `reflex phrases forget`.
 log_text: true
+
+# Keep each talk-key press: its audio (a WAV) and its transcript, in the
+# recordings folder beside this file. On this Mac only; nothing is uploaded.
+# For measuring recognition with your own voice. `reflex recordings count`
+# and `reflex recordings clear` show and delete them.
+keep_audio: false
 
 # Routines read from each app's menu bar, so a request works in an app with
 # no hand-written map. Off until it has run on real apps: when false, no
