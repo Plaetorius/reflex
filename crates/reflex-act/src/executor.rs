@@ -1,6 +1,7 @@
 //! The executor: policy over an input sink.
 
 use crate::{AppControl, ExecConfig, ExecError, RunContext, RunOutcome, StepOutcome};
+use reflex_ax::QuickCheck;
 use reflex_types::{
     AxSource, CancelToken, Checker, Confirmer, ExecMode, Feedback, InputSink, KillSwitch, PlanStep,
     Recorder, Routine, SafetyGate, SlotValues, SpeedMode, Step,
@@ -22,6 +23,9 @@ pub struct Executor {
     pub(crate) kill: Arc<dyn KillSwitch>,
     pub(crate) recorder: Option<Arc<dyn Recorder>>,
     pub(crate) apps: Option<Arc<dyn AppControl>>,
+    /// Answers tree-free facts (which app is in front) when the app's tree
+    /// cannot be read. Without one, the source's front app name is used.
+    pub(crate) quick: Option<Arc<dyn QuickCheck>>,
     pub(crate) mode: ExecMode,
     pub(crate) speed: SpeedMode,
     pub(crate) config: ExecConfig,
@@ -34,6 +38,7 @@ impl std::fmt::Debug for Executor {
             .field("speed", &self.speed)
             .field("config", &self.config)
             .field("recorder", &self.recorder.is_some())
+            .field("quick", &self.quick.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -72,6 +77,17 @@ impl ExecutorBuilder {
         self
     }
 
+    /// Sets the reader that answers checks from facts that need no tree,
+    /// for one pinned process: `reflex_ax::MacAx` implements it. A check on
+    /// which app is in front is then judged from the system's front process
+    /// even while the app does not answer accessibility (a cold start).
+    /// Without one, the front app's name from the [`AxSource`] is compared
+    /// with the app instead, which cannot tell two instances apart.
+    pub fn quick(mut self, quick: Arc<dyn QuickCheck>) -> Self {
+        self.exec.quick = Some(quick);
+        self
+    }
+
     /// Sets the durations.
     pub fn config(mut self, config: ExecConfig) -> Self {
         self.exec.config = config;
@@ -104,6 +120,7 @@ impl Executor {
                 kill,
                 recorder: None,
                 apps: None,
+                quick: None,
                 mode: ExecMode::default(),
                 speed: SpeedMode::default(),
                 config: ExecConfig::default(),

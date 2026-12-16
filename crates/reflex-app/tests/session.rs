@@ -574,3 +574,78 @@ fn a_typed_line_and_the_same_final_give_the_same_decision_and_deliveries() {
         assert_eq!(typed.recorder.requests().len(), 1);
     }
 }
+
+/// A reader for an app that does not answer accessibility yet (a cold
+/// start): every read fails.
+struct ColdApp;
+
+impl reflex_types::AxSource for ColdApp {
+    fn trusted(&self) -> bool {
+        true
+    }
+    fn frontmost(&self) -> Result<reflex_types::AppId, reflex_types::AxError> {
+        Err(reflex_types::AxError::AppNotFound("fixture".into()))
+    }
+    fn snapshot(
+        &self,
+        app: &reflex_types::AppId,
+    ) -> Result<reflex_types::AxTree, reflex_types::AxError> {
+        Err(reflex_types::AxError::AppNotFound(app.clone()))
+    }
+    fn subscribe(
+        &self,
+        app: &reflex_types::AppId,
+    ) -> Result<Receiver<reflex_types::AxEvent>, reflex_types::AxError> {
+        Err(reflex_types::AxError::AppNotFound(app.clone()))
+    }
+}
+
+/// The system's front process: the fixture is not in front when first
+/// asked (before the launch), and is from then on.
+#[derive(Default)]
+struct FrontAfterFirstLook(AtomicUsize);
+
+impl reflex_ax::QuickCheck for FrontAfterFirstLook {
+    fn quick_check(
+        &self,
+        _app: &reflex_types::AppId,
+        _p: &reflex_types::Predicate,
+    ) -> Option<Result<bool, reflex_types::AxError>> {
+        Some(Ok(self.0.fetch_add(1, Ordering::SeqCst) > 0))
+    }
+}
+
+fn cold_start(quick: Option<Arc<FrontAfterFirstLook>>) -> H {
+    harness(ExecMode::Drive, Answer::new(false), move |p| {
+        let cold: Arc<dyn reflex_types::AxSource> = Arc::new(ColdApp);
+        p.checker = Arc::new(reflex_ax::EventChecker::new(cold.clone()));
+        p.source = cold;
+        p.exec_config.check_timeout = Duration::from_millis(300);
+        p.quick = quick.map(|q| q as Arc<dyn reflex_ax::QuickCheck>);
+    })
+}
+
+#[test]
+fn a_quick_checker_in_parts_reaches_the_executor() {
+    // With it: the launch is judged from the system's front process while
+    // the app answers nothing.
+    let quick = Arc::new(FrontAfterFirstLook::default());
+    let mut h = cold_start(Some(quick.clone()));
+    h.session
+        .handle(Input::Typed("open the fixture app".into()));
+    assert!(
+        matches!(h.last_status(), Some(Status::Done { .. })),
+        "{:?}",
+        h.events()
+    );
+    assert!(quick.0.load(Ordering::SeqCst) >= 1, "the executor asked it");
+    // Without it: the same launch cannot be judged.
+    let mut h = cold_start(None);
+    h.session
+        .handle(Input::Typed("open the fixture app".into()));
+    assert!(
+        !matches!(h.last_status(), Some(Status::Done { .. })),
+        "{:?}",
+        h.events()
+    );
+}

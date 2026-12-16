@@ -99,6 +99,16 @@ pub struct TalkKeyInfo {
     pub keycode: u16,
 }
 
+/// The engine process's own permissions, read in that process (the shell's
+/// view can differ: macOS grants each executable separately).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Permissions {
+    /// Accessibility: reading and acting on apps.
+    pub accessibility: bool,
+    /// Input Monitoring: watching Esc twice to stop.
+    pub input_monitoring: bool,
+}
+
 /// The shortcut that brings up the command field, from `config.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandKeyInfo {
@@ -173,6 +183,10 @@ pub enum Out {
         /// The request log, for "Open log".
         #[serde(default, skip_serializing_if = "Option::is_none")]
         log_file: Option<String>,
+        /// The engine process's permissions at start (added in version 1,
+        /// optional).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permissions: Option<Permissions>,
         /// Speech status at start (added in version 1, optional: a shell
         /// that ignores it still gets the same text in `notes`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -272,6 +286,12 @@ pub enum Out {
     },
     /// Last message before the engine exits.
     Bye,
+    /// The answer to [`In::CheckPermissions`]: the engine process's
+    /// permissions, read at that moment. Added in version 1.
+    Permissions {
+        /// What the engine process has.
+        permissions: Permissions,
+    },
     /// The speech status changed (models loaded, or failed to). Added in
     /// version 1; a `notice` with the same line is sent too, for a shell
     /// that does not know this message.
@@ -330,6 +350,9 @@ pub enum In {
     },
     /// Ask for the spend figures.
     Spend,
+    /// Ask the engine to read its own permissions again; answered with
+    /// [`Out::Permissions`] in any state. Never prompts. Added in version 1.
+    CheckPermissions,
     /// Stop the engine.
     Quit,
 }
@@ -419,6 +442,51 @@ mod tests {
             "yes is required"
         );
         assert!(decode("not json").is_err());
+    }
+
+    #[test]
+    fn permissions_messages_have_the_shapes_the_shell_decodes() {
+        let p = |a, i| Permissions {
+            accessibility: a,
+            input_monitoring: i,
+        };
+        assert_eq!(
+            encode(&Out::Permissions {
+                permissions: p(false, true)
+            }),
+            r#"{"type":"permissions","permissions":{"accessibility":false,"input_monitoring":true}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Out>(r#"{"type":"permissions","permissions":{"accessibility":true,"input_monitoring":false}}"#).ok(),
+            Some(Out::Permissions {
+                permissions: p(true, false)
+            })
+        );
+        assert_eq!(
+            decode(r#"{"type":"check_permissions"}"#),
+            Ok(In::CheckPermissions)
+        );
+        assert_eq!(
+            serde_json::to_string(&In::CheckPermissions).unwrap(),
+            r#"{"type":"check_permissions"}"#
+        );
+        // In the hello, and optional there.
+        let hello = r#"{"type":"hello","protocol":1,"version":"0","mode":"dry_run","talk_key":{"name":"right_option","keycode":61},"overlay":{"position":"top","linger_ms":2500},"permissions":{"accessibility":true,"input_monitoring":false}}"#;
+        match serde_json::from_str::<Out>(hello) {
+            Ok(Out::Hello { permissions, .. }) => assert_eq!(permissions, Some(p(true, false))),
+            other => panic!("{other:?}"),
+        }
+        let old = hello.replace(
+            r#","permissions":{"accessibility":true,"input_monitoring":false}"#,
+            "",
+        );
+        assert!(matches!(
+            serde_json::from_str::<Out>(&old),
+            Ok(Out::Hello {
+                permissions: None,
+                ..
+            })
+        ));
     }
 
     #[test]

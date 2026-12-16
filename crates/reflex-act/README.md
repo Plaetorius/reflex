@@ -305,6 +305,17 @@ false` or `unknown (read only in part)`), the record keeping the kind
 only. Also on a partial tree: no dialog context, and a missing target is
 `TargetUnknown`; the step notes say `partial`.
 
+**Unanswered reads.** A source error while a step or goal is checked (the
+app "did not answer", is not registered yet, has no window yet: a cold
+start) is unknown, not a failed check: the check is tried again until the
+step's own timeout and then fails with the last reason ("could not be read
+within N ms: …"). No permission and several unpinned instances end it at
+once, as does the stop key. A check built only from `frontmost` is judged
+without the tree: through `ExecutorBuilder::quick` (`reflex_ax::MacAx`,
+the system's front process against the app's pinned one) or, without it,
+the source's front app name, so a launch step passes as soon as the app is
+in front. Any check that needs the tree passes only on a tree.
+
 ## MVP configuration (D30)
 
 - **Pixel clicks off.** `ExecConfig::allow_click` is `false` by default: a

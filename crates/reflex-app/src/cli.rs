@@ -531,6 +531,7 @@ fn serve_command(o: &Options) -> i32 {
             .then(|| Box::new(fallback::spend_line) as Box<dyn Fn() -> String + Send>),
         speech_ready,
         speech: speech_status,
+        permissions: Some(Arc::new(crate::doctor::ProcessPermissions)),
     };
     let planner = fb.planner;
     let (vocab_planner, forms) = (fb.vocab_planner, fb.forms);

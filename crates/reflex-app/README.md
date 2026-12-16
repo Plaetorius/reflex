@@ -76,24 +76,68 @@ For development without a bundle: run `swift run --package-path
 crates/reflex-app/swift` with `REFLEX_ENGINE` set to the path of a built
 `reflex`.
 
-### The command field
+### Onboarding
 
-The command field is the main way to give Reflex a request.
+On the first run, a window walks through five steps with Back and
+Continue:
 
-1. Press **Option+Space** anywhere (or choose Type a request… in the menu).
-   A field appears centred near the top of the active screen, ready for
-   typing.
-2. Type the request ("open notes") and press **Return**. The field closes
-   and the request goes to the engine. **Esc** closes the field without
-   sending anything, and so does Option+Space again or a click elsewhere.
+1. **Welcome.** What Reflex does, and that everything runs on this Mac.
+2. **Permissions.** One row per permission, with its state, re-checked
+   every second. Allow shows the macOS prompt; when macOS will not ask
+   again, the button opens the System Settings pane. Continue is enabled
+   once the required ones are granted. Skip for now leaves Reflex in dry
+   run only.
+3. **Reopen Reflex.** Only when a permission was granted during this run:
+   a grant reaches the engine only after Reflex is reopened. The button
+   stops the engine, quits, and opens Reflex again. The onboarding resumes
+   at the next step.
+4. **Try it.** Type "open calendar" in the pill and see the result line.
+   It explains Dry run and Real input, the REAL indicator, and Esc twice.
+   A "Turn on Real input" button is there as an explicit choice. It is
+   never the default button.
+5. **Done.** Where the menu-bar item is.
+
+The step and whether the onboarding is finished are kept in UserDefaults.
+After that, the onboarding shows by itself only when a required permission
+is missing. Permissions… and Show onboarding again in the menu bring it
+back. The onboarding never turns on Real input by itself.
+
+### The request pill and the command field
+
+The command field is the main way to give Reflex a request. By default it
+is the **request pill**: a small capsule with "Type a request" that stays
+on screen, on every Space and over full-screen apps. It starts at the
+bottom centre of the main screen, above the Dock. Drag it by its background
+to move it, and Reflex remembers the spot. On macOS 26 and later it is
+Liquid Glass (`NSGlassEffectView`). Earlier versions draw a vibrancy view
+of the same shape.
+
+The pill does not take focus just by being there. Click its field or press
+**Option+Space** to type.
+
+1. Type the request ("open notes") and press **Return**. The keyboard goes
+   back to the app that was in front, then the request goes to the
+   engine.
+2. **Esc** clears the field and gives the keyboard back. Option+Space again
+   does the same.
 3. **Up** and **Down** recall recent lines. They are kept in memory only,
    never written to disk, and gone when Reflex quits.
 
+The pill's DRY or REAL badge mirrors the mode. It is not a switch. The
+result of a request appears in a line attached above the pill: the
+intended outcome, then "Done", "Failed: why", or in dry run "Dry run: would
+open Obsidian. Turn on Real input in the menu to act." The confirm prompt
+is still its own panel.
+
+Show request pill in the menu turns the pill off. Option+Space then brings
+up the same field near the top of the active screen, gone after Return or
+Esc, and results show on the top overlay.
+
 The field is a non-activating panel. It takes your typing, but the app that
 was in front stays in front, and that app is what the request acts on.
-When you press Return, the panel closes and stops being the key window
-before the line is sent. Input the engine delivers can never land in the
-field.
+When you press Return, the panel is ordered out and stops being the key
+window before the line is sent. The pill comes back after that, unfocused.
+Input the engine delivers can never land in the field.
 
 If the engine is not running, the field says so and offers Restart engine.
 It sends nothing and never acts on its own.
@@ -115,11 +159,13 @@ one, the shell uses Option+Space.
 - **Menu-bar item**: `Rx`. It reads `● Rx` while listening and turns red as
   `Rx REAL` while real input is on (the visible indicator). It shows
   `(off)` when the engine is not running.
-- **Menu**: the state line, the speech status (for example "Speech: off (no
-  speech helper); typing works"), the last note, Dry run / Real input, Type
-  a request… with its shortcut, Stop, Undo last correction, Edit last
-  transcript…, Reload routes, Open routes folder, Open log, the fallback's
-  spend figures (when a fallback is configured), Quit. Restart engine
+- **Menu**: the state line, a warning line when a required permission is
+  missing (it opens Permissions…), the speech status (for example "Speech:
+  off (no speech helper); typing works"), the last note, Dry run / Real
+  input, Type a request… with its shortcut, Show request pill, Stop, Undo
+  last correction, Edit last transcript…, Reload routes, Open routes
+  folder, Open log, the fallback's spend figures (when a fallback is
+  configured), Permissions…, Show onboarding again, Quit. Restart engine
   appears when the engine has exited.
 - **Talk key** (speech, optional): hold it to talk (default Right Option).
   The engine opens the microphone on key down and ends the utterance on key
@@ -127,7 +173,8 @@ one, the shell uses Option+Space.
   (Option+e and so on), so the utterance is dropped. Right Option is the
   default because on its own it types nothing and no common shortcut uses
   the right-hand copy alone. Set it with `talk_key` in config.yaml.
-- **Overlay**: one line near the top centre of the main screen. It is
+- **Overlay** (when the pill is hidden; otherwise the line above the pill):
+  one line near the top centre of the main screen. It is
   borderless, never takes focus, lets clicks through, and floats above
   other windows. It shows the live partial, then the intended outcome as
   soon as the request is recognized (before any action), then the result
@@ -151,18 +198,31 @@ speech shows as the speech line in the menu, never as an alert.
 
 ### Dry run and real input
 
-Dry run is the default. In dry run the engine shows what it would do (the
-overlay's intended outcome, "would …" steps) and sends no input to any app.
-To turn real input on, choose **Real input** in the menu, or set
-`start_mode: real` in config.yaml. While it is on, the menu-bar item reads
+Dry run is the default. In dry run the engine shows what it would do and
+sends no input to any app. The result line says so: "Dry run: would open
+Obsidian. Turn on Real input in the menu to act." To turn real input on,
+choose **Real input** in the menu, or set `start_mode: real` in
+config.yaml. Choosing Real input first checks Accessibility and Input
+Monitoring. If one is missing, Reflex shows the macOS prompt for it, says
+what to allow, opens Permissions…, and stays in dry run. A request that
+fails because a permission is missing shows the same guidance instead of
+the engine's raw refusal. While it is on, the menu-bar item reads
 `Rx REAL` in red and its tooltip says "Reflex: real input is ON". Choose
 **Dry run** to turn it off. Esc twice stops a running request.
 
 ### Permissions macOS will ask for
 
 Everything runs inside the one bundle, `dev.reflex.app`, so each permission
-is granted to Reflex.app once. Because the bundle is ad-hoc signed, macOS
-may ask again after a rebuild.
+is granted to Reflex.app once. The engine and the speech helper are plain
+child processes of the shell, and macOS attributes their checks to
+Reflex.app. The exception is launching `Contents/MacOS/ReflexShell` from a
+terminal: then the terminal is responsible, and its permissions apply.
+
+The bundle is ad-hoc signed. Its designated requirement is the code hash,
+so each rebuild is a different app to macOS. A grant made to an earlier
+build can still show as on in System Settings but no longer apply. Turn
+Reflex off and on again in the list, or remove it with the minus button and
+allow it again, then reopen Reflex.
 
 | Permission | When | Why |
 |---|---|---|
@@ -171,7 +231,8 @@ may ask again after a rebuild.
 | Microphone | speech only | The speech helper, only while the talk key is held. Audio stays in memory and never leaves the Mac. Typed use never asks. |
 
 For typed use in dry run, Accessibility is the only one. The command-field
-shortcut needs none.
+shortcut needs none. Reflex does not capture the screen, send Apple Events
+to other apps, or read contacts or calendars, so it never asks for those.
 
 `reflex doctor` shows the state of each (run from a terminal, it reports
 on the terminal). It does not read the microphone state: reading it needs
@@ -186,7 +247,9 @@ resign key, send path into a recorder. Nothing is sent to the engine or to
 any app. It prints the front app (`lsappinfo front`, from a fresh process)
 before, during and after, one `selfcheck:` line per fact, then quits.
 `REFLEX_SHELL_SELF_CHECK=engine` also starts the engine, waits for its
-hello and prints the menu lines. Only the hello is exchanged.
+hello and prints the menu lines. Only the hello is exchanged. Both print
+the shell's permission states. The self-check uses the pop-up form and
+does not show the onboarding.
 
 ```sh
 REFLEX_SHELL_SELF_CHECK=1 target/reflex-app/Reflex.app/Contents/MacOS/ReflexShell
@@ -273,13 +336,17 @@ network. The reference is `src/protocol.rs`, and the shell's copy is
 `swift/Sources/ReflexProtocol`.
 
 The engine speaks first, and its hello carries the protocol version (now
-`1`). A shell that does not know the version stops the child.
+`1`). A shell that does not know the version stops the child. Fields and
+messages marked as added in version 1 (`command_key`, `permissions`,
+`speech`, `check_permissions`) are backward compatible: optional in the
+hello, and an older shell ignores unknown fields and message types, so the
+version stays `1`.
 
 Engine to shell:
 
 | type | fields | meaning |
 |---|---|---|
-| `hello` | `protocol`, `version`, `mode` (`dry_run`/`real`), `talk_key` {`name`, `keycode`}, `command_key`? {`name`, `keycode`, `modifiers` [`command`/`option`/`control`/`shift`]}, `overlay` {`position`, `linger_ms`}, `spend`?, `notes`, `routes_dir`?, `log_file`?, `speech`? {`state` (`off`/`loading`/`ready`/`unavailable`), `line`} | first line |
+| `hello` | `protocol`, `version`, `mode` (`dry_run`/`real`), `talk_key` {`name`, `keycode`}, `command_key`? {`name`, `keycode`, `modifiers` [`command`/`option`/`control`/`shift`]}, `overlay` {`position`, `linger_ms`}, `spend`?, `notes`, `routes_dir`?, `log_file`?, `permissions`? {`accessibility`, `input_monitoring`} (the engine process's own, read at start), `speech`? {`state` (`off`/`loading`/`ready`/`unavailable`), `line`} | first line |
 | `status` | `state` (`idle`/`listening`/`working`/`done`/`failed`/`stopped`), `line`, `ms`?, `dry_run`, `reason`? | state changed; `line` is ready to show |
 | `partial` | `text` | live transcript |
 | `corrected` | `text`, `parts` [{`text`, `heard`?}] | the final transcript after vocabulary correction; a part with `heard` was corrected (the shell underlines it) |
@@ -292,6 +359,7 @@ Engine to shell:
 | `spend` | `line` | fallback spend figures |
 | `error` | `message` | a line from the shell could not be used |
 | `bye` | | last line |
+| `permissions` | `permissions` {`accessibility`, `input_monitoring`} | answer to `check_permissions`: the engine process's own permissions, read at that moment |
 | `speech` | `state`, `line` | the speech status changed (models loaded or failed); a `notice` with the same line is sent too. Speech is optional: typed requests work in every state |
 
 Shell to engine: `hello` {`protocol`} (optional), `typed` {`text`},
@@ -299,7 +367,13 @@ Shell to engine: `hello` {`protocol`} (optional), `typed` {`text`},
 (stop the request and decline any open prompt), `set_mode` {`mode`},
 `reload`, `undo` (revert the last correction), `edit` {`text`} (the user
 corrected the last transcript: learned as a user correction, then run),
-`spend`, `quit`. Closing stdin is the same as `quit`.
+`spend`, `check_permissions` (answered with `permissions` in any state,
+mid-request included, read afresh and never prompting), `quit`. Closing
+stdin is the same as `quit`.
+
+The permissions are the engine process's own (`AXIsProcessTrusted` and
+the Input Monitoring preflight, as `reflex doctor` reads them): macOS
+grants each executable separately, so the shell's own view can differ.
 
 ```
 < {"type":"hello","protocol":1,"version":"0.1.0","mode":"dry_run","talk_key":{"name":"right_option","keycode":61},"overlay":{"position":"top","linger_ms":2500},"notes":[]}
@@ -328,9 +402,11 @@ swift test --package-path crates/reflex-app/swift --scratch-path target/reflex-a
   prompt.
 - `tests/serve.rs`: the protocol both ways with a fake shell on two pipes.
 - The Swift tests cover message decoding (and the encoding of the shell's
-  messages), and the command field's state: the close, resign key, send
-  order on submit, nothing sent while the engine is down, history recall,
-  the shortcut's key codes, and where the panel sits.
+  messages), and the shell's pure state: the close, resign key, send order
+  on submit (pop-up and pill), nothing sent while the engine is down,
+  history recall, the shortcut's key codes, where the panel and the pill
+  sit, the dry-run and permission wording, the permission rows (with a fake
+  system), and the onboarding's steps.
 
 No test opens a window, registers a hotkey, or touches a real app.
 

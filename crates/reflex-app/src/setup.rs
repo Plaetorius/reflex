@@ -281,6 +281,7 @@ pub fn fixture_parts(
         loader: Arc::new(FixtureLoader::new()?),
         sink,
         checker: Arc::new(EventChecker::new(source.clone())),
+        quick: None,
         source,
         gate: Arc::new(WordGate::new()),
         confirmer,
@@ -348,7 +349,8 @@ pub fn mac_parts(
     Parts {
         loader,
         sink: input.clone(),
-        checker: Arc::new(EventChecker::new(source.clone()).with_quick(ax)),
+        checker: Arc::new(EventChecker::new(source.clone()).with_quick(ax.clone())),
+        quick: Some(ax),
         source,
         gate: Arc::new(WordGate::new()),
         confirmer,

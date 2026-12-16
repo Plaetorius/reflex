@@ -39,8 +39,8 @@ mod yaml;
 pub use schema::SCHEMA_VERSION;
 pub use sqlite::{default_path, AppRouteTimes, SqliteStore, KEPT_DURATIONS, KEPT_ROUTE_TIMES};
 pub use startup::{
-    bundled_map_files, default_app_dirs, open_routines, parse_entities, InstalledApp, Startup,
-    StartupReport, UserFiles, ENTITIES_TEMPLATE,
+    bundled_map_files, default_app_dirs, open_routines, parse_entities, quit_routines,
+    InstalledApp, Startup, StartupReport, UserFiles, ENTITIES_TEMPLATE, NO_GENERATED_QUIT,
 };
 pub use vocab::{
     project_key, project_terms, project_terms_in, ProjectEnv, SpokenForms, HAND_WRITTEN_CONFIDENCE,

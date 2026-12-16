@@ -217,6 +217,17 @@ runs in this order, in one transaction:
    without slots already launches is left out, and a trigger a hand-written
    routine already has is dropped. These routines are held in memory only,
    come last in `all_routines`, and are rebuilt by every load.
+   The same generator makes one `quit.<bundle id>` routine per app
+   (triggers `quit x`, `close x`, `exit x`; one `quit: <bundle id>` step;
+   goal and check `!frontmost("<bundle id>")`, as in the bundled maps,
+   since the grammar cannot say "not running"; not reversible, and the step
+   declares risk `quit`, so the gate asks for confirmation (`declared:quit`):
+   an app that does not ask first can drop unsaved work; `active`). The
+   hand-written quits in the bundled maps keep their own marking. Each generated open lists `quit x`, `close x`, `exit x` as
+   negatives and each quit lists `open x`, `launch x`, so neither can match
+   the other. No quit is generated for Reflex (`dev.reflex.app`), the
+   fixture, the Finder or system UI agents (`NO_GENERATED_QUIT`), and a
+   hand-written quit of the same bundle id wins.
 
 The app scan itself is `reflex_ax::scan_url_schemes` (it already reads the
 bundle id, display name and path of every `.app` in a folder and its

@@ -2,8 +2,8 @@
 //! entities.yaml, and generated "open X" routines for installed apps.
 
 use reflex_store::{
-    bundled_map_files, open_routines, parse_entities, InstalledApp, SqliteStore, Startup,
-    UserFiles, ENTITIES_TEMPLATE,
+    bundled_map_files, open_routines, parse_entities, quit_routines, InstalledApp, SqliteStore,
+    Startup, UserFiles, ENTITIES_TEMPLATE,
 };
 use reflex_types::{
     AppId, Entity, Predicate, ResolvedBy, RoutineId, SlotType, Source, Status, Store,
@@ -123,9 +123,9 @@ fn installed_apps_get_open_routines_and_hand_written_ones_win() {
         notes.routes[0].steps()[0].action.launches_app(),
         Some("dev.example.notes")
     );
-    assert!(!ids(&store)
-        .iter()
-        .any(|i| i.contains("vault") && i != "vault.open"));
+    // vault.open is hand-written: no generated open (a generated quit is
+    // fine, nothing hand-written quits it).
+    assert!(!ids(&store).contains(&"open.dev.example.vault".to_owned()));
     assert!(!ids(&store).contains(&"open.com.tinyspeck.slackmacgap".to_owned()));
 
     // Time-to-done works on a generated routine.
@@ -387,4 +387,106 @@ fn first_run_files_are_created_once_and_never_overwritten() {
     assert!(fs::read_to_string(&files.entities_file)
         .unwrap()
         .contains("Mine"));
+}
+
+fn by_id<'a>(rs: &'a [reflex_types::Routine], id: &str) -> Option<&'a reflex_types::Routine> {
+    rs.iter().find(|r| r.id.as_str() == id)
+}
+
+#[test]
+fn installed_apps_get_quit_routines_that_never_overlap_open() {
+    let apps = [app("Obsidian", "md.obsidian")];
+    let open = open_routines(&apps, &[]);
+    let quit = quit_routines(&apps, &[]);
+    let o = by_id(&open, "open.md.obsidian").unwrap();
+    let q = by_id(&quit, "quit.md.obsidian").unwrap();
+    assert_eq!(
+        q.triggers,
+        ["quit obsidian", "close obsidian", "exit obsidian"]
+    );
+    assert_eq!(q.verb.as_deref(), Some("quit"));
+    assert_eq!(q.status, Status::Active);
+    assert_eq!(q.source, Source::AppMap);
+    // Quitting asks first: irreversible, and the step declares risk "quit"
+    // (the gate confirms it as `declared:quit`). Still active and valid.
+    assert!(!q.reversible);
+    assert!(q.validate().iter().all(|i| !i.fatal), "{:?}", q.validate());
+    assert_eq!(
+        q.goal_predicate().unwrap().unwrap(),
+        Predicate::Not(Box::new(Predicate::Frontmost(AppId::from("md.obsidian"))))
+    );
+    let steps = q.routes[0].steps();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(
+        steps[0].action,
+        reflex_types::StepAction::Quit("md.obsidian".into())
+    );
+    assert_eq!(steps[0].risk.as_deref(), Some("quit"));
+    // The generated open is unchanged: reversible, no risk.
+    assert!(o.reversible);
+    assert!(o.routes[0].steps().iter().all(|s| s.risk.is_none()));
+    assert_eq!(q.negatives, ["open obsidian", "launch obsidian"]);
+    assert_eq!(q.opposites, ["open obsidian"]);
+    // "close obsidian" is a quit trigger and an open negative, never an
+    // open trigger; "open obsidian" the other way round.
+    for t in &q.triggers {
+        assert!(!o.triggers.contains(t), "{t}");
+        assert!(o.negatives.contains(t), "{t} not an open negative");
+    }
+    assert!(o.triggers.contains(&"open obsidian".to_owned()));
+    assert!(q.negatives.contains(&"open obsidian".to_owned()));
+    assert_eq!(o.opposites, ["quit obsidian", "close obsidian"]);
+}
+
+#[test]
+fn no_quit_is_generated_for_reflex_finder_system_agents_or_the_fixture() {
+    let apps = [
+        app("Reflex", "dev.reflex.app"),
+        app("Finder", "com.apple.finder"),
+        app("loginwindow", "com.apple.loginwindow"),
+        app("Spotlight", "com.apple.Spotlight"),
+        app("Dock", "com.apple.dock"),
+        app("Fixture", "dev.reflex.fixture"),
+        app("Obsidian", "md.obsidian"),
+    ];
+    let quit = quit_routines(&apps, &[]);
+    let ids: Vec<&str> = quit.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["quit.md.obsidian"]);
+    // Opening them is still offered.
+    assert_eq!(open_routines(&apps, &[]).len(), apps.len());
+}
+
+#[test]
+fn a_hand_written_quit_wins_over_the_generated_one() {
+    // A routine without slots that quits the bundle: no generated quit.
+    let mut mine = quit_routines(&[app("Obsidian", "md.obsidian")], &[]).remove(0);
+    mine.id = RoutineId::from("obsidian.quit");
+    mine.triggers = vec!["shut obsidian".into()];
+    assert!(quit_routines(&[app("Obsidian", "md.obsidian")], &[mine.clone()]).is_empty());
+    // Only a trigger taken: the other phrasings are still generated.
+    mine.routes.clear();
+    mine.triggers = vec!["close obsidian".into()];
+    let q = quit_routines(&[app("Obsidian", "dev.example.other")], &[mine]);
+    assert_eq!(q[0].triggers, ["quit obsidian", "exit obsidian"]);
+
+    // At start, the bundled chrome.quit and mail.quit win.
+    let store = SqliteStore::open_in_memory().unwrap();
+    let startup = Startup {
+        installed_apps: vec![
+            app("Google Chrome", "com.google.Chrome"),
+            app("Mail", "com.apple.mail"),
+            app("Obsidian", "md.obsidian"),
+        ],
+        ..Startup::default()
+    };
+    let report = store.load_at_start(&startup).unwrap();
+    assert_eq!(report.generated_quit, 1, "{report}");
+    let all = ids(&store);
+    assert!(all.contains(&"quit.md.obsidian".to_owned()));
+    assert!(all.contains(&"chrome.quit".to_owned()));
+    assert!(!all
+        .iter()
+        .any(|i| i == "quit.com.google.chrome" || i == "quit.com.apple.mail"));
+    let active = store.all_routines(Some(Status::Active)).unwrap();
+    assert!(by_id(&active, "quit.md.obsidian").is_some());
 }

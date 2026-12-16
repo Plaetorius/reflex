@@ -10,7 +10,8 @@
 //! 3. the user's `entities.yaml`, people and channels by hand
 //!    ([`parse_entities`]);
 //! 4. one generated "open X" routine per installed app that no hand-written
-//!    routine already opens ([`open_routines`]), kept in memory only.
+//!    routine already opens ([`open_routines`]), and one "quit X" routine
+//!    likewise ([`quit_routines`]), kept in memory only.
 //!
 //! [`SqliteStore::reload`] does the same again when a file changed. A broken
 //! file is skipped and reported; it never stops the load.
@@ -167,6 +168,8 @@ pub struct StartupReport {
     pub entities: usize,
     /// "Open X" routines generated for installed apps.
     pub generated: usize,
+    /// "Quit X" routines generated for installed apps.
+    pub generated_quit: usize,
     /// Bundled things a user file replaced on purpose: a routine of the
     /// same id, or the map of the same app.
     pub overrides: Vec<FileIssue>,
@@ -192,13 +195,14 @@ impl fmt::Display for StartupReport {
         write!(
             f,
             "{} bundled maps, {} user files ({} routines, {} maps), {} entities, \
-             \"open\" routines for {} installed apps",
+             \"open\" routines for {} and \"quit\" routines for {} installed apps",
             self.bundled_maps.len(),
             self.user_files.len(),
             self.user_routines.len(),
             self.user_maps.len(),
             self.entities,
-            self.generated
+            self.generated,
+            self.generated_quit
         )?;
         if !self.skipped.is_empty() {
             write!(f, "; {} skipped", self.skipped.len())?;
@@ -244,7 +248,7 @@ impl SqliteStore {
     /// - `entities.yaml`: see [`parse_entities`]. Its entries replace the
     ///   ones of the earlier load, keeping their last use; a cached entry is
     ///   never written over them.
-    /// - Installed apps: see [`open_routines`]. Generated routines are held
+    /// - Installed apps: see [`open_routines`] and [`quit_routines`]. Generated routines are held
     ///   in memory, come last in [`Store::all_routines`], and are rebuilt on
     ///   every load.
     ///
@@ -459,8 +463,11 @@ impl SqliteStore {
         generated.clear();
         drop(generated);
         let handwritten = self.all_routines(None)?;
-        let fresh = open_routines(&startup.installed_apps, &handwritten);
+        let mut fresh = open_routines(&startup.installed_apps, &handwritten);
         report.generated = fresh.len();
+        let quit = quit_routines(&startup.installed_apps, &handwritten);
+        report.generated_quit = quit.len();
+        fresh.extend(quit);
         *self.generated.lock().unwrap_or_else(|e| e.into_inner()) =
             fresh.into_iter().map(|r| (r.id.clone(), r)).collect();
         Ok(report)
@@ -859,13 +866,106 @@ fn norm(s: &str) -> String {
         .to_lowercase()
 }
 
+/// Which generated routine: open or quit an installed app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppVerb {
+    Open,
+    Quit,
+}
+
+/// Apps never given a generated quit routine: Reflex itself, the Finder
+/// and system UI agents (quitting them breaks the session or relaunches
+/// them), and the fixture app, which keeps its own `fixture.quit`.
+pub const NO_GENERATED_QUIT: [&str; 11] = [
+    "dev.reflex.app",
+    "dev.reflex.fixture",
+    "com.apple.finder",
+    "com.apple.loginwindow",
+    "com.apple.systemuiserver",
+    "com.apple.dock",
+    "com.apple.controlcenter",
+    "com.apple.notificationcenterui",
+    "com.apple.spotlight",
+    "com.apple.windowmanager",
+    "com.apple.securityagent",
+];
+
+impl AppVerb {
+    /// The verb, the routine id prefix, and the trigger verbs.
+    fn verb(self) -> &'static str {
+        match self {
+            AppVerb::Open => "open",
+            AppVerb::Quit => "quit",
+        }
+    }
+    fn trigger_verbs(self) -> &'static [&'static str] {
+        match self {
+            AppVerb::Open => &["open", "launch", "switch to"],
+            AppVerb::Quit => &["quit", "close", "exit"],
+        }
+    }
+    /// Phrasings of the other verb that must never match this routine.
+    fn negative_verbs(self) -> &'static [&'static str] {
+        match self {
+            AppVerb::Open => &["quit", "close", "exit"],
+            AppVerb::Quit => &["open", "launch"],
+        }
+    }
+    /// Triggers of the opposite routine.
+    fn opposite_verbs(self) -> &'static [&'static str] {
+        match self {
+            AppVerb::Open => &["quit", "close"],
+            AppVerb::Quit => &["open"],
+        }
+    }
+    fn step(self, bundle: &str) -> StepAction {
+        match self {
+            AppVerb::Open => StepAction::Launch(bundle.to_owned()),
+            AppVerb::Quit => StepAction::Quit(bundle.to_owned()),
+        }
+    }
+    /// The goal and check. For quit, the closest true statement the
+    /// grammar has: it cannot say "not running".
+    fn goal(self, bundle: &str) -> String {
+        match self {
+            AppVerb::Open => format!("frontmost({bundle:?})"),
+            AppVerb::Quit => format!("!frontmost({bundle:?})"),
+        }
+    }
+    /// The bundle id a hand-written step opens or quits, lowercased.
+    fn target(self, action: &StepAction) -> Option<String> {
+        match (self, action) {
+            (AppVerb::Open, StepAction::Launch(b)) | (AppVerb::Quit, StepAction::Quit(b)) => {
+                Some(b.to_lowercase())
+            }
+            _ => None,
+        }
+    }
+    /// The declared risk of the step. Quitting can drop unsaved work in an
+    /// app that does not ask first, so a generated quit declares `quit` and
+    /// the gate confirms it (`declared:quit`).
+    fn risk(self) -> Option<&'static str> {
+        match self {
+            AppVerb::Open => None,
+            AppVerb::Quit => Some("quit"),
+        }
+    }
+    fn excluded(self, bundle_key: &str) -> bool {
+        match self {
+            AppVerb::Open => false,
+            AppVerb::Quit => NO_GENERATED_QUIT.contains(&bundle_key),
+        }
+    }
+}
+
 /// One "open X" routine per installed app, for apps no hand-written routine
 /// already opens. Each launches the app by bundle id:
 ///
 /// - id `open.<bundle id, lowercased>`, verb `open`, `active`, source
 ///   `app_map`, `valid_for` the bundle id;
 /// - triggers `open x`, `launch x` and `switch to x`, with `x` the display
-///   name lowercased;
+///   name lowercased; negatives `quit x`, `close x`, `exit x`; opposites
+///   `quit x`, `close x`;
 /// - goal and check `frontmost("<bundle id>")`.
 ///
 /// Hand-written routines win: an app is left out when a routine without
@@ -876,16 +976,38 @@ fn norm(s: &str) -> String {
 /// id that cannot be a trigger or an id (empty, braces, whitespace in the
 /// bundle id) is left out.
 pub fn open_routines(apps: &[InstalledApp], handwritten: &[Routine]) -> Vec<Routine> {
+    app_routines(AppVerb::Open, apps, handwritten)
+}
+
+/// One "quit X" routine per installed app, built by the same generator as
+/// [`open_routines`] with the same precedence (a hand-written routine
+/// without slots that quits the bundle id, a taken id, or taken triggers
+/// win), except for the apps in [`NO_GENERATED_QUIT`]:
+///
+/// - id `quit.<bundle id, lowercased>`, verb `quit`, `active`, source
+///   `app_map`, not reversible, and the step declares risk `quit`, so the
+///   gate asks for confirmation (`declared:quit`): an app that does not ask
+///   first can drop unsaved work. The hand-written quits are not changed;
+/// - triggers `quit x`, `close x`, `exit x`; negatives `open x`, `launch x`;
+///   opposite `open x`;
+/// - one `quit: <bundle id>` step; goal and check
+///   `!frontmost("<bundle id>")`, as in the bundled maps.
+pub fn quit_routines(apps: &[InstalledApp], handwritten: &[Routine]) -> Vec<Routine> {
+    app_routines(AppVerb::Quit, apps, handwritten)
+}
+
+/// The generator behind [`open_routines`] and [`quit_routines`].
+fn app_routines(kind: AppVerb, apps: &[InstalledApp], handwritten: &[Routine]) -> Vec<Routine> {
     let mut triggers: HashSet<String> = handwritten
         .iter()
         .flat_map(|r| r.triggers.iter().map(|t| norm(t)))
         .collect();
     let ids: HashSet<&RoutineId> = handwritten.iter().map(|r| &r.id).collect();
-    let opened: HashSet<String> = handwritten
+    let covered: HashSet<String> = handwritten
         .iter()
         .filter(|r| r.slots.is_empty())
         .flat_map(|r| r.routes.iter().flat_map(Route::steps))
-        .filter_map(|s| s.action.launches_app().map(str::to_lowercase))
+        .filter_map(|s| kind.target(&s.action))
         .collect();
     let mut done: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
@@ -897,34 +1019,40 @@ pub fn open_routines(apps: &[InstalledApp], handwritten: &[Routine]) -> Vec<Rout
             continue;
         }
         let key = bundle.to_lowercase();
-        if opened.contains(&key) || !done.insert(key.clone()) {
+        if kind.excluded(&key) || covered.contains(&key) || !done.insert(key.clone()) {
             continue;
         }
-        let id = RoutineId::from(format!("open.{key}"));
+        let id = RoutineId::from(format!("{}.{key}", kind.verb()));
         if ids.contains(&id) {
             continue;
         }
-        let fresh: Vec<String> = ["open", "launch", "switch to"]
-            .iter()
-            .map(|verb| format!("{verb} {name}"))
+        let phrase = |verbs: &[&str]| -> Vec<String> {
+            verbs.iter().map(|verb| format!("{verb} {name}")).collect()
+        };
+        let fresh: Vec<String> = phrase(kind.trigger_verbs())
+            .into_iter()
             .filter(|t| !triggers.contains(t))
             .collect();
         if fresh.is_empty() {
             continue;
         }
         triggers.extend(fresh.iter().cloned());
-        let goal = format!("frontmost({bundle:?})");
-        let mut step = Step::new(StepAction::Launch(bundle.to_owned()));
+        let goal = kind.goal(bundle);
+        let mut step = Step::new(kind.step(bundle));
+        if let Some(risk) = kind.risk() {
+            step = step.with_risk(risk);
+        }
         step.expect = Some(goal.clone());
         out.push(Routine {
             id,
             triggers: fresh,
-            negatives: Vec::new(),
-            opposites: Vec::new(),
+            negatives: phrase(kind.negative_verbs()),
+            opposites: phrase(kind.opposite_verbs()),
             slots: BTreeMap::new(),
             goal: Some(goal),
-            verb: Some("open".to_owned()),
-            reversible: true,
+            verb: Some(kind.verb().to_owned()),
+            // Validation refuses a reversible routine with a risky step.
+            reversible: kind.risk().is_none(),
             routes: vec![Route::Ui { steps: vec![step] }],
             stats: Default::default(),
             valid_for: Some(ValidFor {

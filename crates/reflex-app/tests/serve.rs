@@ -4,8 +4,8 @@
 use fixture_app::FixtureWorld;
 use reflex_act::MemoryRecorder;
 use reflex_app::protocol::{
-    encode, CommandKeyInfo, In, Mode, Out, OverlayInfo, SpeechInfo, SpeechState, State,
-    TalkKeyInfo, PROTOCOL_VERSION,
+    encode, CommandKeyInfo, In, Mode, Out, OverlayInfo, Permissions, SpeechInfo, SpeechState,
+    State, TalkKeyInfo, PROTOCOL_VERSION,
 };
 use reflex_app::serve::{serve, ServeInfo};
 use reflex_app::setup::fixture_parts;
@@ -92,6 +92,7 @@ fn info() -> ServeInfo {
         spend: Some(Box::new(|| "spent today $0.00".into())),
         speech_ready: None,
         speech: None,
+        permissions: None,
     }
 }
 
@@ -409,5 +410,82 @@ fn serve_works_with_no_speech_helper_models_or_microphone() {
         "typed requests work: {seen:?}"
     );
     assert!(!p.world.action_log().is_empty(), "delivered");
+    p.quit();
+}
+
+/// Permissions the test sets, counting reads.
+#[derive(Default)]
+struct FakePermissions {
+    now: std::sync::Mutex<(bool, bool)>,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl reflex_app::doctor::PermissionSource for FakePermissions {
+    fn read(&self) -> Permissions {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (accessibility, input_monitoring) = *self.now.lock().unwrap();
+        Permissions {
+            accessibility,
+            input_monitoring,
+        }
+    }
+}
+
+#[test]
+fn the_hello_carries_the_engine_permissions_and_check_permissions_reads_them_again() {
+    let fake = Arc::new(FakePermissions::default());
+    *fake.now.lock().unwrap() = (true, false);
+    let mut i = info();
+    i.permissions = Some(fake.clone());
+    let mut p = start_with(ExecMode::Drive, i);
+    match &p.until("hello", |_| true)[0] {
+        Out::Hello { permissions, .. } => assert_eq!(
+            *permissions,
+            Some(Permissions {
+                accessibility: true,
+                input_monitoring: false
+            })
+        ),
+        other => panic!("first message was {other:?}"),
+    }
+    // Changed in System Settings: the next check sees it (never cached),
+    // even while a request is in progress.
+    *fake.now.lock().unwrap() = (false, true);
+    p.world.set_response_delay(Duration::from_millis(1500));
+    p.send(&In::Typed {
+        text: "open the fixture conversation with maria garcia".into(),
+    });
+    p.until("working", |m| {
+        matches!(
+            m,
+            Out::Status {
+                state: State::Working,
+                ..
+            }
+        )
+    });
+    p.send(&In::CheckPermissions);
+    let seen = p.until("permissions", |m| matches!(m, Out::Permissions { .. }));
+    assert!(
+        !seen.iter().any(|m| matches!(
+            m,
+            Out::Status {
+                state: State::Done | State::Failed,
+                ..
+            }
+        )),
+        "answered mid-request: {seen:?}"
+    );
+    assert_eq!(
+        seen.last(),
+        Some(&Out::Permissions {
+            permissions: Permissions {
+                accessibility: false,
+                input_monitoring: true
+            }
+        })
+    );
+    assert_eq!(fake.reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    p.finished();
     p.quit();
 }

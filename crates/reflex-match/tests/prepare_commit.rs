@@ -28,7 +28,7 @@ fn partials_only_prepare_and_commit_happens_at_end_of_utterance() {
     )));
     assert!(any(
         &early,
-        |a| matches!(a, Action::Intended { sentence } if sentence == "Open slack")
+        |a| matches!(a, Action::Intended { sentence } if sentence == "Open Slack")
     ));
 
     let end = m.on_event(&eou(T0 + 100)).unwrap();

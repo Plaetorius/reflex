@@ -145,6 +145,11 @@ pub struct Parts {
     pub source: Arc<dyn AxSource>,
     /// Waits for postconditions.
     pub checker: Arc<dyn Checker>,
+    /// Answers checks that need no tree (which app is in front) from the
+    /// system, for the executor: a launch into an app that does not answer
+    /// accessibility yet (a cold start) is then judged correctly. `None`
+    /// where there is no such reader (the fixture world).
+    pub quick: Option<Arc<dyn reflex_ax::QuickCheck>>,
     /// The safety gate.
     pub gate: Arc<dyn SafetyGate>,
     /// Answers the gate.
@@ -390,6 +395,9 @@ fn build_executor(parts: &Parts, mode: ExecMode, capture: &Arc<Capture>) -> Arc<
     .recorder(capture.clone());
     if let Some(apps) = &parts.apps {
         b = b.apps(apps.clone());
+    }
+    if let Some(q) = &parts.quick {
+        b = b.quick(q.clone());
     }
     Arc::new(b.build())
 }
@@ -1023,7 +1031,7 @@ impl Session {
             req.stopped = true;
             return;
         }
-        let sentence = reflex_match::plan::sentence(&routine, slots);
+        let sentence = reflex_match::plan::sentence(&routine, slots, self.matcher.app_names());
         self.intended(req, &sentence);
         if let Admission::Refused = self.admit(
             req,

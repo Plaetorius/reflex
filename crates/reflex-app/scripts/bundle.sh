@@ -62,6 +62,8 @@ app="$out_dir/Reflex.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$shell" "$app/Contents/MacOS/ReflexShell"
+# The app icon (regenerate with scripts/make-icon.sh).
+cp "$crate/assets/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 cp "$engine" "$app/Contents/MacOS/reflex"
 if [ -n "$helper" ] && [ -x "$helper" ]; then
     cp "$helper" "$app/Contents/MacOS/reflex-voice-coreml"
@@ -92,8 +94,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
-    <key>LSUIElement</key>
-    <true/>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSPrincipalClass</key>
@@ -109,10 +111,16 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 
 plutil -lint "$app/Contents/Info.plist" >/dev/null
-# Sign the inner executables first, then the bundle (ad hoc, like Fixture.app).
+# Sign the inner executables first, then the bundle. Ad hoc by default
+# (like Fixture.app). An ad-hoc app is identified by its code hash, so macOS
+# drops its privacy grants (Accessibility, Input Monitoring) at every
+# rebuild. Set SIGN_IDENTITY to a code-signing identity from
+# `security find-identity -v -p codesigning` (its name or hash) to keep the
+# grants across rebuilds. The identity is never written anywhere.
+sign="${SIGN_IDENTITY:--}"
 for bin in "$app/Contents/MacOS/reflex" "$app/Contents/MacOS/reflex-voice-coreml"; do
-    if [ -e "$bin" ]; then codesign --force --sign - "$bin"; fi
+    if [ -e "$bin" ]; then codesign --force --sign "$sign" "$bin"; fi
 done
-codesign --force --sign - "$app"
+codesign --force --sign "$sign" "$app"
 echo "$app"
 echo "bundle.sh: launch with: open \"$app\" (nothing was installed)" >&2

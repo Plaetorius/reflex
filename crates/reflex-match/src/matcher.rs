@@ -26,7 +26,7 @@ use crate::escalate::{
 };
 use crate::frames::Frames;
 use crate::normalize::{is_negation, normalize};
-use crate::plan::{cuts, only_opens_app, route_opens_app, sentence};
+use crate::plan::{cuts, only_opens_app, route_opens_app, sentence, AppNames};
 use crate::tier1::{PendingSlot, Tier1, Tier1Match, Tier1Outcome, Tier1Result};
 use crate::vocab::{
     control_request, Context as CorrectionContext, ControlRequest, CorrectConfig, Corrected,
@@ -145,6 +145,7 @@ pub struct Matcher {
     tier1: Tier1,
     config: MatchConfig,
     bundles: HashMap<String, String>,
+    app_names: AppNames,
     decider: Option<Arc<dyn DecisionModel>>,
     shortlist: Option<Shortlist<SharedEmbedder>>,
     escalator: Option<Arc<dyn Escalator>>,
@@ -238,6 +239,7 @@ impl Matcher {
         config: MatchConfig,
     ) -> Result<Self, MatchError> {
         let mut names: Vec<CandidateItem> = Vec::new();
+        let mut app_names = AppNames::new();
         if let Some(src) = candidates {
             for o in [
                 ObjectType::App,
@@ -250,10 +252,20 @@ impl Matcher {
             ] {
                 names.extend(src.candidates(o));
             }
+            // Installed apps: the name the system shows, by bundle id.
+            for c in names.iter().filter(|c| c.object == ObjectType::App) {
+                if let Some(b) = &c.bundle_id {
+                    app_names.add(&c.name, &[b]);
+                }
+            }
         }
         let resolver = match &store {
             Some(s) => {
                 for map in s.app_maps()? {
+                    let display = map.names.first().map_or(map.app.as_str(), String::as_str);
+                    let mut keys: Vec<&str> = vec![&map.bundle_id, map.app.as_str()];
+                    keys.extend(map.names.iter().map(String::as_str));
+                    app_names.add(display, &keys);
                     names.push(CandidateItem::app(map.app.as_str(), &map.bundle_id));
                     for n in &map.names {
                         names.push(CandidateItem::app(n, &map.bundle_id));
@@ -275,6 +287,7 @@ impl Matcher {
             tier1: Tier1::new(routines, &names, resolver, frames, config.ambiguity_margin),
             config,
             bundles,
+            app_names,
             decider: None,
             shortlist: None,
             escalator: None,
@@ -402,6 +415,18 @@ impl Matcher {
     /// Sets the frontmost app, given to the decision model as context.
     pub fn set_frontmost_app(&mut self, app: Option<AppId>) {
         self.frontmost_app = app;
+    }
+
+    /// How an app is shown to the user: its display name from the installed
+    /// apps or the app maps, else a readable form of its id.
+    pub fn app_display_name(&self, app: &AppId) -> String {
+        self.app_names.display(app.as_str())
+    }
+
+    /// The display names of the apps this matcher knows, for
+    /// [`crate::plan::sentence`].
+    pub fn app_names(&self) -> &AppNames {
+        &self.app_names
     }
 
     /// The tier 1 engine, for direct matching and benchmarks.
@@ -657,7 +682,7 @@ impl Matcher {
                             &req,
                             Tier::Reflex,
                             Action::Intended {
-                                sentence: sentence(&routine, &m.slots),
+                                sentence: sentence(&routine, &m.slots, &self.app_names),
                             },
                             Some(m.routine.clone()),
                             SlotValues::new(),

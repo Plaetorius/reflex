@@ -368,8 +368,153 @@ fn same_state(before: Option<&AxTree>, fresh: Option<&AxTree>) -> bool {
     }
 }
 
-/// Waits on the checker with a token that also fires on the stop key.
+/// Waits for `predicate` until `timeout`, treating a source that does not
+/// answer yet as unknown rather than as a failed check.
+///
+/// A cold-started app (an Electron app above all) can be in front before
+/// its accessibility server answers: reads fail with "did not answer"
+/// (`kAXErrorCannotComplete`), the app may not be registered yet, or it has
+/// no window. Such an error ([`heals_by_waiting`]) is a state the app passes
+/// through, so the check is tried again until the step's own timeout, and
+/// only then fails with the last reason. An error waiting cannot heal
+/// (no permission, several unpinned instances) and the stop key end the
+/// wait at once.
+///
+/// A predicate built only from `frontmost` is judged first from facts that
+/// need no tree ([`tree_free`]): the launch step passes as soon as the app
+/// is proven in front, without waiting for its tree. Every other predicate
+/// passes only through the checker, on a tree: unknown is never a pass.
 fn wait_check(
+    exec: &Executor,
+    app: &AppId,
+    predicate: &Predicate,
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> CheckOutcome {
+    let start = Instant::now();
+    let deadline = start + timeout;
+    let stopped = || exec.kill.stop_requested() || cancel.is_cancelled();
+    let passed_free = |read: Instant| CheckOutcome::Passed {
+        app_response: read.duration_since(start),
+        feedback: read.elapsed(),
+    };
+    let read = Instant::now();
+    if tree_free(exec, app, predicate) == Truth::True {
+        return passed_free(read);
+    }
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let error = match wait_once(exec, app, predicate, left, cancel) {
+            CheckOutcome::Error(e) if heals_by_waiting(&e) => e,
+            other => return other,
+        };
+        // Unread until the next try: the front, if that is all the check
+        // needs, is still known without the tree.
+        let pause_end = (Instant::now() + UNREAD_RETRY).min(deadline);
+        loop {
+            if stopped() {
+                return CheckOutcome::Cancelled;
+            }
+            let read = Instant::now();
+            if tree_free(exec, app, predicate) == Truth::True {
+                return passed_free(read);
+            }
+            let now = Instant::now();
+            if now >= pause_end {
+                break;
+            }
+            thread::sleep(exec.config.poll.min(pause_end - now));
+        }
+        if Instant::now() >= deadline {
+            return CheckOutcome::Error(error);
+        }
+    }
+}
+
+/// The pause between two tries of a check whose source did not answer.
+const UNREAD_RETRY: Duration = Duration::from_millis(100);
+
+/// True for a source error that can pass by waiting: the app does not
+/// answer accessibility yet, is not registered yet, or has no window yet.
+/// No permission and several unpinned instances do not pass by waiting.
+pub(crate) fn heals_by_waiting(e: &AxError) -> bool {
+    match e {
+        AxError::NotTrusted | AxError::Ambiguous { .. } => false,
+        AxError::AppNotFound(_) | AxError::Platform(_) => true,
+        #[allow(unreachable_patterns)]
+        _ => false,
+    }
+}
+
+/// Judges `predicate` for `app` from facts that need no tree, when it is
+/// built only from `frontmost` (with all/any/not); anything else is
+/// [`Truth::Unknown`] here and is left to the checker.
+///
+/// With a [`reflex_ax::QuickCheck`] the answer is the system's front
+/// process compared with the app's pinned process. Without one, the
+/// source's front app name is compared with the app: equal is true, a
+/// different name is unknown (the same app may go by its short name or its
+/// bundle identifier), never false. As on a tree, `frontmost(x)` is false
+/// when `x` is not the app being checked.
+pub(crate) fn tree_free(exec: &Executor, app: &AppId, predicate: &Predicate) -> Truth {
+    if !front_only(predicate) {
+        return Truth::Unknown;
+    }
+    if let Some(quick) = &exec.quick {
+        return match quick.quick_check(app, predicate) {
+            Some(Ok(true)) => Truth::True,
+            Some(Ok(false)) => Truth::False,
+            _ => Truth::Unknown,
+        };
+    }
+    let front = exec.source.frontmost().ok();
+    front_truth(predicate, app, front.as_ref())
+}
+
+/// True when `predicate` needs nothing but which app is in front.
+fn front_only(predicate: &Predicate) -> bool {
+    match predicate {
+        Predicate::Frontmost(_) => true,
+        Predicate::Not(p) => front_only(p),
+        Predicate::All(ps) | Predicate::Any(ps) => !ps.is_empty() && ps.iter().all(front_only),
+        _ => false,
+    }
+}
+
+/// Three-valued `frontmost` logic from the front app's name alone.
+fn front_truth(predicate: &Predicate, app: &AppId, front: Option<&AppId>) -> Truth {
+    let same = |a: &AppId, b: &AppId| a.as_str().eq_ignore_ascii_case(b.as_str());
+    match predicate {
+        Predicate::Frontmost(x) if !same(x, app) => Truth::False,
+        Predicate::Frontmost(_) => match front {
+            Some(f) if same(f, app) => Truth::True,
+            _ => Truth::Unknown,
+        },
+        Predicate::Not(p) => match front_truth(p, app, front) {
+            Truth::True => Truth::False,
+            Truth::False => Truth::True,
+            Truth::Unknown => Truth::Unknown,
+        },
+        Predicate::All(ps) => ps.iter().fold(Truth::True, |acc, p| {
+            match (acc, front_truth(p, app, front)) {
+                (Truth::False, _) | (_, Truth::False) => Truth::False,
+                (Truth::Unknown, _) | (_, Truth::Unknown) => Truth::Unknown,
+                _ => Truth::True,
+            }
+        }),
+        Predicate::Any(ps) => ps.iter().fold(Truth::False, |acc, p| {
+            match (acc, front_truth(p, app, front)) {
+                (Truth::True, _) | (_, Truth::True) => Truth::True,
+                (Truth::Unknown, _) | (_, Truth::Unknown) => Truth::Unknown,
+                _ => Truth::False,
+            }
+        }),
+        _ => Truth::Unknown,
+    }
+}
+
+/// Waits on the checker once, with a token that also fires on the stop key.
+fn wait_once(
     exec: &Executor,
     app: &AppId,
     predicate: &Predicate,
@@ -1084,6 +1229,10 @@ fn check_and_recover(
                 return StepStatus::Stopped;
             }
             CheckOutcome::TimedOut => format!("timed out after {} ms", timeout.as_millis()),
+            CheckOutcome::Error(e) if heals_by_waiting(&e) => format!(
+                "the app's state could not be read within {} ms: {e}",
+                timeout.as_millis()
+            ),
             CheckOutcome::Error(e) => format!("the check failed: {e}"),
         };
 
@@ -1092,7 +1241,9 @@ fn check_and_recover(
         let fresh = exec.source.snapshot(app);
         let fresh_tree = fresh.as_ref().ok();
         let truth = fresh_tree.map(|t| reflex_ax::judge(predicate, t));
-        if truth == Some(Truth::True) {
+        // Unread, a front-only check is still judged without the tree.
+        let free = fresh_tree.is_none() && tree_free(exec, app, predicate) == Truth::True;
+        if truth == Some(Truth::True) || free {
             d.passed_late = true;
             d.notes.push(format!(
                 "{failure}, but fresh state satisfies it: passed late"
@@ -1571,6 +1722,12 @@ fn run_routine_inner(
                     other => 'goal: {
                         let fresh = exec.source.snapshot(app);
                         let truth = fresh.as_ref().ok().map(|t| reflex_ax::judge(goal, t));
+                        // Unread, a front-only goal is still judged
+                        // without the tree.
+                        if fresh.is_err() && tree_free(exec, app, goal) == Truth::True {
+                            facts.done_unix_ms = Some(reflex_types::now_unix_ms());
+                            break 'goal RunStatus::Done;
+                        }
                         if let Ok(tree) = &fresh {
                             // One fresh read before the failure is final;
                             // only a proven goal holds.

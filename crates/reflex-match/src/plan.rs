@@ -3,6 +3,7 @@
 
 use crate::frames::Frames;
 use reflex_types::{render, Route, Routine, SlotValue, SlotValues, StepAction};
+use std::collections::HashMap;
 
 /// Words that join two clauses. `and then` and `after that` are handled as
 /// one joint.
@@ -83,11 +84,152 @@ pub fn only_opens_app(routine: &Routine, frames: &Frames) -> bool {
             .is_some_and(|f| matches!(f.verb.as_str(), "open" | "show" | "switch to"))
 }
 
+/// Display names of apps, for sentences shown to the user.
+///
+/// Keyed by every way a routine may name an app: its bundle identifier,
+/// the app map's short name, and each display name, all in lower case.
+#[derive(Debug, Clone, Default)]
+pub struct AppNames {
+    display: HashMap<String, usize>,
+    apps: Vec<(String, Vec<String>)>,
+}
+
+impl AppNames {
+    /// An empty table: every app falls back to [`AppNames::fallback`].
+    pub fn new() -> Self {
+        AppNames::default()
+    }
+
+    /// Records an app: `display` is how it is shown, `keys` every id or
+    /// name it goes by (bundle identifier, short name, other names). The
+    /// first display name recorded for a key wins.
+    pub fn add(&mut self, display: &str, keys: &[&str]) {
+        let display = display.trim();
+        if display.is_empty() {
+            return;
+        }
+        let known = std::iter::once(display)
+            .chain(keys.iter().copied())
+            .find_map(|k| self.display.get(&k.trim().to_lowercase()).copied());
+        let i = known.unwrap_or_else(|| {
+            self.apps.push((display.to_owned(), Vec::new()));
+            self.apps.len() - 1
+        });
+        for k in std::iter::once(display).chain(keys.iter().copied()) {
+            let k = k.trim().to_lowercase();
+            if k.is_empty() {
+                continue;
+            }
+            self.display.entry(k.clone()).or_insert(i);
+            if !self.apps[i].1.contains(&k) {
+                self.apps[i].1.push(k);
+            }
+        }
+    }
+
+    /// A readable name for an app id with no display name: the last
+    /// component of a bundle identifier (`md.obsidian` is `Obsidian`), or
+    /// the id itself, capitalized.
+    pub fn fallback(app: &str) -> String {
+        let last = if app.contains('.') && !app.contains(char::is_whitespace) {
+            app.rsplit('.').next().unwrap_or(app)
+        } else {
+            app
+        };
+        capitalize(last)
+    }
+
+    /// How `app` is shown.
+    pub fn display(&self, app: &str) -> String {
+        match self.display.get(&app.to_lowercase()) {
+            Some(&i) => self.apps[i].0.clone(),
+            None => Self::fallback(app),
+        }
+    }
+
+    /// Every lower-case name `app` goes by, display name first, the
+    /// fallback included.
+    pub fn names(&self, app: &str) -> Vec<String> {
+        let mut out = match self.display.get(&app.to_lowercase()) {
+            Some(&i) => {
+                let mut v = vec![self.apps[i].0.to_lowercase()];
+                v.extend(self.apps[i].1.iter().cloned());
+                v
+            }
+            None => Vec::new(),
+        };
+        out.push(Self::fallback(app).to_lowercase());
+        out.push(app.to_lowercase());
+        out.dedup();
+        out
+    }
+}
+
+/// Replaces whole-word occurrences of any of `names` (lower case) in `s`
+/// with `display`, ignoring case. True when one was found.
+fn show_app_name(s: &mut String, names: &[String], display: &str) -> bool {
+    let key = |w: &str| -> String {
+        w.chars()
+            .filter(|c| c.is_alphanumeric() || *c == '.')
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+            .trim_matches('.')
+            .to_owned()
+    };
+    let mut words: Vec<String> = s.split_whitespace().map(str::to_owned).collect();
+    let mut found = false;
+    // Longest names first, so `davinci resolve` beats `resolve`.
+    let mut names: Vec<Vec<String>> = names
+        .iter()
+        .map(|n| n.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+        .filter(|n: &Vec<String>| !n.is_empty())
+        .collect();
+    names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    for name in &names {
+        let mut i = 0;
+        while i + name.len() <= words.len() {
+            let hit = words[i..i + name.len()]
+                .iter()
+                .zip(name)
+                .all(|(w, n)| key(w) == key(n));
+            if hit {
+                // Keep punctuation that ended the last word.
+                let tail: String = words[i + name.len() - 1]
+                    .chars()
+                    .rev()
+                    .take_while(|c| !c.is_alphanumeric())
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                words.splice(i..i + name.len(), [format!("{display}{tail}")]);
+                found = true;
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+        if found {
+            break;
+        }
+    }
+    if found {
+        *s = words.join(" ");
+    }
+    found
+}
+
 /// The intended outcome in a short sentence: the routine's first trigger
-/// with its slot values, first letter capitalized, and the app when the
-/// trigger does not name it. A secure slot ([`reflex_types::SlotSpec::secure`])
-/// shows as `…`.
-pub fn sentence(routine: &Routine, slots: &SlotValues) -> String {
+/// with its slot values as heard, first letter capitalized.
+///
+/// The app is shown by its display name ([`AppNames`]), never by a bundle
+/// identifier: a name of the app already in the trigger is rewritten to the
+/// display name (`open obsidian` is `Open Obsidian`). ` in <App>` is
+/// appended only when the trigger does not name the app and the app is not
+/// `system`; an "open <app>" routine, generated or written by hand, names
+/// its app in its trigger, so it gets no suffix. A secure slot
+/// ([`reflex_types::SlotSpec::secure`]) shows as `…`.
+pub fn sentence(routine: &Routine, slots: &SlotValues, apps: &AppNames) -> String {
     let mut shown = SlotValues::new();
     for (name, spec) in &routine.slots {
         let v = match slots.get(name) {
@@ -102,11 +244,27 @@ pub fn sentence(routine: &Routine, slots: &SlotValues) -> String {
     let mut s = render(&base, &shown).unwrap_or(base);
     if let Some(v) = &routine.valid_for {
         let app = v.app.as_str();
-        if app != "system" && !s.to_lowercase().contains(&app.to_lowercase()) {
-            s.push_str(&format!(" in {}", capitalize(app)));
+        if app != "system" {
+            let display = apps.display(app);
+            let named = show_app_name(&mut s, &apps.names(app), &display);
+            if !named && !just_opens(routine) {
+                s.push_str(&format!(" in {display}"));
+            }
         }
     }
     capitalize(&s)
+}
+
+/// An "open <app>" routine: verb `open`, `launch` or `switch to`, no
+/// slot, and a first route that opens the app. Its sentence never gets
+/// ` in <App>`, even when its trigger uses a name the table does not know.
+fn just_opens(routine: &Routine) -> bool {
+    routine.slots.is_empty()
+        && routine
+            .verb
+            .as_deref()
+            .is_some_and(|v| matches!(v.trim(), "open" | "launch" | "switch to"))
+        && route_opens_app(routine)
 }
 
 fn capitalize(s: &str) -> String {
@@ -162,6 +320,71 @@ mod tests {
         assert!(route_opens_app(&ui));
     }
 
+    fn app_names() -> AppNames {
+        let mut a = AppNames::new();
+        a.add("Obsidian", &["md.obsidian"]);
+        a.add("Calendar", &["com.apple.iCal", "calendar"]);
+        a
+    }
+
+    #[test]
+    fn sentences_show_display_names_never_bundle_ids() {
+        let open = r(
+            r#"{"id":"open.md.obsidian","triggers":["open obsidian","launch obsidian"],
+            "reversible":true,"verb":"open","valid_for":{"app":"md.obsidian"},
+            "routes":[{"via":"ui","steps":[{"launch":"md.obsidian"}]}]}"#,
+        );
+        assert_eq!(
+            sentence(&open, &SlotValues::new(), &app_names()),
+            "Open Obsidian"
+        );
+
+        let note = r(
+            r#"{"id":"obsidian.note","triggers":["new note in obsidian saying {text}"],
+            "reversible":true,"valid_for":{"app":"md.obsidian"},
+            "slots":{"text":{"type":"String"}},
+            "routes":[{"via":"ui","steps":[{"type":"{text}"}]}]}"#,
+        );
+        let mut slots = SlotValues::new();
+        slots.insert("text".into(), SlotValue::Text("hello".into()));
+        assert_eq!(
+            sentence(&note, &slots, &app_names()),
+            "New note in Obsidian saying hello"
+        );
+
+        let week = r(r#"{"id":"calendar.week","triggers":["show the week view"],
+            "reversible":true,"verb":"show","valid_for":{"app":"com.apple.iCal"},
+            "routes":[{"via":"ui","steps":[{"press":"cmd+2"}]}]}"#);
+        assert_eq!(
+            sentence(&week, &SlotValues::new(), &app_names()),
+            "Show the week view in Calendar"
+        );
+
+        // A bundle id with no display name: its last component, readable.
+        let bare = r(r#"{"id":"open.md.obsidian","triggers":["show the vault"],
+            "reversible":true,"valid_for":{"app":"md.obsidian"},
+            "routes":[{"via":"ui","steps":[{"launch":"md.obsidian"}]}]}"#);
+        let s = sentence(&bare, &SlotValues::new(), &AppNames::new());
+        assert_eq!(s, "Show the vault in Obsidian");
+        assert!(!s.contains("Md.") && !s.contains("md."));
+        let gen = r(r#"{"id":"open.md.obsidian","triggers":["open obsidian"],
+            "reversible":true,"verb":"open","valid_for":{"app":"md.obsidian"},
+            "routes":[{"via":"ui","steps":[{"launch":"md.obsidian"}]}]}"#);
+        assert_eq!(
+            sentence(&gen, &SlotValues::new(), &AppNames::new()),
+            "Open Obsidian"
+        );
+        // A hand-written open routine whose trigger uses a name the table
+        // does not know gets no suffix either.
+        let mine = r(r#"{"id":"open.editor","triggers":["open my editor"],
+            "reversible":true,"verb":"open","valid_for":{"app":"md.obsidian"},
+            "routes":[{"via":"ui","steps":[{"launch":"md.obsidian"}]}]}"#);
+        assert_eq!(
+            sentence(&mine, &SlotValues::new(), &app_names()),
+            "Open my editor"
+        );
+    }
+
     #[test]
     fn sentences_hide_secure_slots_only() {
         let login = r(
@@ -173,8 +396,8 @@ mod tests {
         let mut slots = SlotValues::new();
         slots.insert("user".into(), SlotValue::Text("tom".into()));
         slots.insert("code".into(), SlotValue::Text("hunter2".into()));
-        let s = sentence(&login, &slots);
-        assert_eq!(s, "Log in to the vpn as tom with …");
+        let s = sentence(&login, &slots, &AppNames::new());
+        assert_eq!(s, "Log in to the Vpn as tom with …");
         assert!(!s.contains("hunter2"));
         let dm = r(
             r#"{"id":"slack.dm","triggers":["message {person} on slack"],"reversible":false,
@@ -194,13 +417,16 @@ mod tests {
                 last_used: None,
             }),
         );
-        assert_eq!(sentence(&dm, &slots), "Message Jack Smith on slack");
+        assert_eq!(
+            sentence(&dm, &slots, &AppNames::new()),
+            "Message Jack Smith on Slack"
+        );
         let open = r(
             r#"{"id":"o","triggers":["open downloads"],"reversible":true,
             "valid_for":{"app":"finder"},"routes":[{"via":"ui","steps":[]}]}"#,
         );
         assert_eq!(
-            sentence(&open, &SlotValues::new()),
+            sentence(&open, &SlotValues::new(), &AppNames::new()),
             "Open downloads in Finder"
         );
     }

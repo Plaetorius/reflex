@@ -78,6 +78,33 @@ pub fn speech_checks() -> Vec<Check> {
     }
 }
 
+/// Reads the permissions of this process. Behind a trait so the serve
+/// protocol can be tested without real permissions.
+pub trait PermissionSource: Send + Sync {
+    /// The permissions now. Never prompts and never caches.
+    fn read(&self) -> crate::protocol::Permissions;
+}
+
+/// The real checks, the same `doctor` makes: `AXIsProcessTrusted` and the
+/// Input Monitoring preflight, both from reflex-act, neither prompting.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ProcessPermissions;
+
+impl PermissionSource for ProcessPermissions {
+    fn read(&self) -> crate::protocol::Permissions {
+        #[cfg(target_os = "macos")]
+        return crate::protocol::Permissions {
+            accessibility: reflex_act::mac::accessibility_trusted(),
+            input_monitoring: reflex_act::mac::input_monitoring_permitted(),
+        };
+        #[cfg(not(target_os = "macos"))]
+        crate::protocol::Permissions {
+            accessibility: false,
+            input_monitoring: false,
+        }
+    }
+}
+
 /// The permission checks. `who` names the process macOS asks about: the
 /// terminal for the CLI, Reflex.app for the bundle.
 pub fn permissions() -> Vec<Check> {

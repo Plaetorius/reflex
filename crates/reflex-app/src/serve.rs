@@ -42,6 +42,9 @@ pub struct ServeInfo {
     pub spend: Option<Box<dyn Fn() -> String + Send>>,
     /// Waits until speech is ready; its result is sent as a notice.
     pub speech_ready: Option<Box<dyn FnOnce() -> Result<u64, String> + Send>>,
+    /// Reads the engine process's permissions, for the hello and for
+    /// `check_permissions`. `None` sends none and answers with an error.
+    pub permissions: Option<Arc<dyn crate::doctor::PermissionSource>>,
     /// Speech status at start, for the hello. `None` sends none.
     pub speech: Option<crate::protocol::SpeechInfo>,
 }
@@ -159,6 +162,7 @@ where
         routes_dir: info.routes_dir,
         log_file: info.log_file,
         speech: info.speech,
+        permissions: info.permissions.as_ref().map(|p| p.read()),
     });
     let sink = {
         let out = out_tx.clone();
@@ -254,6 +258,19 @@ where
             In::Cancel => {
                 close_all(&pending, &out_tx, "cancelled");
                 stop.stop();
+                continue;
+            }
+            // Answered here, on the reader's thread, so it works in any
+            // state, a request in progress included. Read afresh each time.
+            In::CheckPermissions => {
+                let _ = out_tx.send(match &info.permissions {
+                    Some(p) => Out::Permissions {
+                        permissions: p.read(),
+                    },
+                    None => Out::Error {
+                        message: "this engine does not read its permissions".into(),
+                    },
+                });
                 continue;
             }
             In::Spend => {
