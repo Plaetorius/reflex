@@ -841,3 +841,145 @@ fn the_store_name_variant_counts_for_typos_and_sound() {
     let d = the_fire(&mut m, "open item");
     assert_eq!(d.routine.unwrap().as_str(), "open.com.example.item");
 }
+
+/// Partials, end of utterance and final, `t` apart from `T0`.
+fn stream(partials: &[&str], last: &str) -> Vec<reflex_types::TranscriptEvent> {
+    let mut ev: Vec<_> = partials
+        .iter()
+        .enumerate()
+        .map(|(i, p)| partial(p, T0 + 40 * i as u64))
+        .collect();
+    let t = T0 + 40 * partials.len() as u64;
+    ev.push(eou(t));
+    ev.push(fin(last, t + 40));
+    ev
+}
+
+/// Every routine fired or confirmed, at any stage.
+fn run_or_confirmed(ds: &[Decision]) -> Vec<String> {
+    ds.iter()
+        .filter(|d| d.fires() || matches!(d.action, Action::Confirmed))
+        .filter_map(|d| d.routine.as_ref().map(|r| r.to_string()))
+        .collect()
+}
+
+#[test]
+fn the_final_never_corrects_what_the_same_words_committed() {
+    let mut m = with_apps(&[
+        ("Music", "com.apple.Music"),
+        ("Slack", "com.tinyspeck.slackmacgap"),
+        ("iTerm2", "com.googlecode.iterm2"),
+        ("T3 Code (Beta)", "com.t3tools.t3code.beta"),
+        ("Brave Browser", "com.brave.Browser"),
+    ]);
+    let cases = [
+        ("Close iTunes", "quit.com.apple.music"),
+        ("close slack", "quit.com.tinyspeck.slackmacgap"),
+        ("open item", "open.com.googlecode.iterm2"),
+        ("go back to t tree", "open.com.t3tools.t3code.beta"),
+    ];
+    for (text, id) in cases {
+        let words: Vec<&str> = text.split(' ').collect();
+        let partials: Vec<String> = (1..=words.len()).map(|n| words[..n].join(" ")).collect();
+        let partials: Vec<&str> = partials.iter().map(String::as_str).collect();
+        // The final as said, and with its case and punctuation changed.
+        for last in [text.to_owned(), format!("{}.", text.to_uppercase())] {
+            let ds = feed(&mut m, &stream(&partials, &last));
+            assert!(
+                !ds.iter()
+                    .any(|d| matches!(d.action, Action::Correct { .. })),
+                "{last}: {}",
+                dump(&ds)
+            );
+            let all = run_or_confirmed(&ds);
+            assert!(!all.is_empty(), "{last}: {}", dump(&ds));
+            assert!(all.iter().all(|r| r == id), "{last}: {}", dump(&ds));
+        }
+    }
+    // The last partial lost the verb: the bare name opens nothing before
+    // the final, so the final's quit has nothing to correct.
+    let ds = feed(&mut m, &stream(&["iTunes"], "Close iTunes."));
+    assert!(
+        !ds.iter()
+            .any(|d| matches!(d.action, Action::Correct { .. })),
+        "{}",
+        dump(&ds)
+    );
+    assert_eq!(
+        run_or_confirmed(&ds),
+        ["quit.com.apple.music"],
+        "{}",
+        dump(&ds)
+    );
+}
+
+#[test]
+fn opening_and_quitting_an_app_are_never_undone_by_each_other() {
+    let m = with_apps(&[
+        ("Music", "com.apple.Music"),
+        ("Slack", "com.tinyspeck.slackmacgap"),
+    ]);
+    for id in [
+        "open.com.apple.music",
+        "quit.com.apple.music",
+        "open.com.tinyspeck.slackmacgap",
+        "quit.com.tinyspeck.slackmacgap",
+    ] {
+        let undo = m
+            .tier1()
+            .opposite_of(&RoutineId::from(id), &Default::default())
+            .expect("opposite");
+        assert!(undo.is_none(), "{id}: {undo:?}");
+    }
+}
+
+#[test]
+fn bare_app_names_and_approximate_names_wait_for_the_final() {
+    let mut m = with_apps(&[
+        ("Activity Monitor", "com.apple.ActivityMonitor"),
+        ("Calendar", "com.apple.iCal"),
+        ("Music", "com.apple.Music"),
+        ("Slack", "com.tinyspeck.slackmacgap"),
+    ]);
+    m.set_frontmost_app(Some(reflex_types::AppId::from("com.apple.iCal")));
+    let before_final = |ds: &[Decision]| {
+        ds.iter()
+            .filter(|d| d.stage != Stage::Final)
+            .filter(|d| {
+                d.fires()
+                    || matches!(
+                        d.action,
+                        Action::Intended { .. } | Action::Prepare(_) | Action::Correct { .. }
+                    )
+            })
+            .map(|d| format!("{:?} {:?}", d.routine, d.action))
+            .collect::<Vec<_>>()
+    };
+    let ds = feed(
+        &mut m,
+        &stream(&["Mon", "Month", "Month view"], "Month view."),
+    );
+    assert!(before_final(&ds).is_empty(), "{}", dump(&ds));
+    assert_eq!(fired(&ds), ["calendar.view_month"], "{}", dump(&ds));
+
+    let ds = feed(&mut m, &stream(&["monitor"], "monitor"));
+    assert!(before_final(&ds).is_empty(), "{}", dump(&ds));
+    assert_eq!(
+        fired(&ds),
+        ["open.com.apple.activitymonitor"],
+        "{}",
+        dump(&ds)
+    );
+
+    let ds = feed(&mut m, &stream(&["mon"], "mon"));
+    assert!(fired(&ds).is_empty(), "{}", dump(&ds));
+
+    let ds = feed(&mut m, &stream(&["Sla", "Slack"], "Slack."));
+    assert!(before_final(&ds).is_empty(), "{}", dump(&ds));
+    assert_eq!(
+        fired(&ds),
+        ["open.com.tinyspeck.slackmacgap"],
+        "{}",
+        dump(&ds)
+    );
+}

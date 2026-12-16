@@ -367,6 +367,9 @@ struct Request {
     confirmed: Vec<Confirmed>,
     /// A final transcript or a typed line was decided on.
     reached: bool,
+    /// The routines this request ran, and whether a run delivered anything
+    /// (see [`delivered_something`]): only that can be undone.
+    delivered: HashMap<RoutineId, bool>,
 }
 
 /// The UI-free core. See the module documentation.
@@ -1404,6 +1407,7 @@ impl Session {
             inherited,
             confirmed: Vec::new(),
             reached: false,
+            delivered: HashMap::new(),
         }
     }
 
@@ -1688,26 +1692,7 @@ impl Session {
                     self.emit(UiEvent::Ask(question(slot, heard.as_deref(), candidates)));
                 }
                 Action::Confirmed | Action::Release { .. } | Action::Planned(_) => {}
-                Action::Correct { fired, undo } => match undo {
-                    Some(u) => {
-                        self.emit(UiEvent::Notice(format!(
-                            "heard differently at the end: undoing {fired}"
-                        )));
-                        let mut undo_d = d.clone();
-                        undo_d.stage = Stage::Final;
-                        undo_d.route = None;
-                        self.fire(req, &undo_d, &u.routine.clone(), &u.slots.clone());
-                        req.fail_once(crate::outcome::HEARD_DIFFERENTLY, || {
-                            "heard differently".into()
-                        });
-                    }
-                    None => {
-                        let msg =
-                            format!("{fired} already ran and nothing can undo it automatically");
-                        self.emit(UiEvent::Notice(msg.clone()));
-                        req.fail(crate::outcome::HEARD_DIFFERENTLY, msg);
-                    }
-                },
+                Action::Correct { fired, undo } => self.correct(req, &d, fired, undo.as_ref()),
                 Action::Escalate => {
                     if d.stage == Stage::Partial
                         || self.try_lookup(req, &d)
@@ -1737,6 +1722,53 @@ impl Session {
                         });
                     }
                 }
+            }
+        }
+    }
+
+    /// The final transcript contradicts `fired`, committed at the end of
+    /// the utterance. Only a run that delivered something is undone, and
+    /// only by an undo that is safe to run unasked-for (see
+    /// [`undo_is_safe`]); it still passes the gate like any run. A run that
+    /// delivered nothing needs nothing: the final transcript's own
+    /// decisions (after this one) are handled as usual. A delivered run
+    /// with no safe undo is told to the user.
+    fn correct(
+        &mut self,
+        req: &mut Request,
+        d: &Decision,
+        fired: &RoutineId,
+        undo: Option<&reflex_match::Undo>,
+    ) {
+        if !req.delivered.get(fired).copied().unwrap_or(false) {
+            self.emit(UiEvent::Step(format!(
+                "heard differently at the end: {fired} delivered nothing, nothing to undo"
+            )));
+            return;
+        }
+        let tier1 = self.matcher.tier1();
+        let safe = undo.filter(|u| {
+            tier1
+                .routine(&u.routine)
+                .is_some_and(|r| undo_is_safe(r, tier1.irreversible(&u.routine)))
+        });
+        match safe {
+            Some(u) => {
+                self.emit(UiEvent::Notice(format!(
+                    "heard differently at the end: undoing {fired}"
+                )));
+                let mut undo_d = d.clone();
+                undo_d.stage = Stage::Final;
+                undo_d.route = None;
+                self.fire(req, &undo_d, &u.routine.clone(), &u.slots.clone());
+                req.fail_once(crate::outcome::HEARD_DIFFERENTLY, || {
+                    "heard differently".into()
+                });
+            }
+            None => {
+                let msg = format!("{fired} already ran and nothing can undo it automatically");
+                self.emit(UiEvent::Notice(msg.clone()));
+                req.fail(crate::outcome::HEARD_DIFFERENTLY, msg);
             }
         }
     }
@@ -1914,6 +1946,9 @@ impl Session {
             ctx = ctx.with_route_order(order);
         }
         req.runs += 1;
+        // A quit of an app that is not running delivers nothing: asked
+        // before the run, as the run changes it. Unknown counts as running.
+        let not_running = self.quit_targets_not_running(&routine);
         self.capture
             .set_rendering(Some((routine.clone(), slots.clone())));
         self.set_scope(Some(crate::confirms::RunScope {
@@ -1925,6 +1960,8 @@ impl Session {
         self.set_scope(None);
         self.capture.set_rendering(None);
         self.report_run(req, &routine, &out);
+        let sent = self.mode != ExecMode::DryRun && delivered_something(&out, &not_running);
+        *req.delivered.entry(id.clone()).or_default() |= sent;
         if d.tier == Tier::Reflex && self.mode != ExecMode::DryRun && !self.stop_requested(req) {
             let ok = matches!(out.status, RunStatus::Done);
             self.count_phrase(req, &routine, slots, ok);
@@ -1937,6 +1974,23 @@ impl Session {
             req.failure_kind = None;
             self.fallback(req, d);
         }
+    }
+
+    /// The apps the routine's quit steps name that are known not to run.
+    fn quit_targets_not_running(&self, routine: &Routine) -> Vec<String> {
+        let Some(apps) = &self.parts.apps else {
+            return Vec::new();
+        };
+        routine
+            .routes
+            .iter()
+            .flat_map(|r| r.steps())
+            .filter_map(|s| match &s.action {
+                StepAction::Quit(a) => Some(a.clone()),
+                _ => None,
+            })
+            .filter(|a| matches!(apps.is_running(&AppId::from(a.as_str())), Ok(false)))
+            .collect()
     }
 
     fn set_scope(&self, scope: Option<crate::confirms::RunScope>) {
@@ -3090,6 +3144,38 @@ pub fn describe_action(a: &StepAction) -> String {
     }
 }
 
+/// Whether a run delivered anything: a step the sink accepted, other than a
+/// quit of an app that was not running (`not_running`). A run whose goal
+/// already held delivered nothing. The caller also counts a dry run as
+/// nothing.
+fn delivered_something(out: &RunOutcome, not_running: &[String]) -> bool {
+    if crate::outcome::of_run(out) == crate::outcome::GOAL_ALREADY_TRUE {
+        return false;
+    }
+    out.steps.iter().any(|s| {
+        s.deliveries > 0
+            && !matches!(
+                s.status,
+                StepStatus::DryRun | StepStatus::Skipped | StepStatus::NotConfirmed
+            )
+            && !matches!(&s.record.action, StepAction::Quit(a) if not_running.contains(a))
+    })
+}
+
+/// Whether an undo may run on its own after a misheard request: never one
+/// that launches or quits an app (a launch or quit step, or the verb open
+/// or quit), and never one that is irreversible or declares a risk (the
+/// gate would ask about it). It still passes the gate when it runs.
+fn undo_is_safe(routine: &Routine, irreversible: bool) -> bool {
+    let app_verb = matches!(routine.verb.as_deref(), Some("open" | "quit"));
+    let steps = || routine.routes.iter().flat_map(|r| r.steps());
+    !irreversible
+        && !app_verb
+        && !steps().any(|s| {
+            s.risk.is_some() || matches!(s.action, StepAction::Launch(_) | StepAction::Quit(_))
+        })
+}
+
 /// One line for a step: what it did, or in dry run what it would do.
 pub fn describe_step(s: &StepOutcome) -> String {
     let action = describe_action(&s.record.action);
@@ -3397,5 +3483,257 @@ mod tests {
                 "{e:?}"
             );
         }
+    }
+}
+
+/// The guard on undoing a misheard request (`Action::Correct`), with
+/// scripted decisions against the fixture world.
+#[cfg(test)]
+mod undo_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Answers every prompt yes.
+    struct Yes;
+
+    impl reflex_types::Confirmer for Yes {
+        fn confirm(&self, _d: &str, _g: &reflex_types::GateDecision) -> bool {
+            true
+        }
+    }
+
+    /// Apps that are running or not, as told; records launches and quits.
+    struct Apps {
+        running: bool,
+        launched: Mutex<Vec<AppId>>,
+        quit: Mutex<Vec<AppId>>,
+    }
+
+    impl AppControl for Apps {
+        fn is_running(&self, _app: &AppId) -> Result<bool, reflex_types::ActError> {
+            Ok(self.running)
+        }
+        fn launch_hidden(&self, app: &AppId) -> Result<(), reflex_types::ActError> {
+            self.launched.lock().unwrap().push(app.clone());
+            Ok(())
+        }
+        fn quit(&self, app: &AppId) -> Result<(), reflex_types::ActError> {
+            self.quit.lock().unwrap().push(app.clone());
+            Ok(())
+        }
+    }
+
+    struct T {
+        s: Session,
+        world: Arc<fixture_app::FixtureWorld>,
+        apps: Arc<Apps>,
+        events: Arc<Mutex<Vec<UiEvent>>>,
+    }
+
+    fn session(mode: ExecMode, running: bool) -> T {
+        let world = Arc::new(fixture_app::FixtureWorld::new());
+        let mut parts = crate::setup::fixture_parts(
+            world.clone(),
+            mode,
+            Arc::new(Yes),
+            Arc::new(reflex_act::MemoryRecorder::new()),
+        )
+        .unwrap();
+        let apps = Arc::new(Apps {
+            running,
+            launched: Mutex::new(Vec::new()),
+            quit: Mutex::new(Vec::new()),
+        });
+        parts.apps = Some(apps.clone());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let e = events.clone();
+        let s = Session::new(parts, Arc::new(move |u| e.lock().unwrap().push(u))).unwrap();
+        T {
+            s,
+            world,
+            apps,
+            events,
+        }
+    }
+
+    fn decision(action: Action, routine: &str) -> Decision {
+        Decision {
+            tier: Tier::Reflex,
+            action,
+            routine: Some(RoutineId::from(routine)),
+            slots: Default::default(),
+            route: None,
+            clause: 0,
+            clauses: 1,
+            confidence: 1.0,
+            stage: Stage::Final,
+            utterance_start_unix_ms: 0,
+            request_end_unix_ms: None,
+            decided_at_unix_ms: 0,
+            explanation: String::new(),
+            would_have_fired: Vec::new(),
+            race: None,
+            correction: None,
+            confirm_correction: false,
+        }
+    }
+
+    fn fire(routine: &str) -> Decision {
+        decision(Action::Fire, routine)
+    }
+
+    fn correct(fired: &str, undo: &str) -> Decision {
+        decision(
+            Action::Correct {
+                fired: RoutineId::from(fired),
+                undo: Some(reflex_match::Undo {
+                    routine: RoutineId::from(undo),
+                    slots: Default::default(),
+                    via: String::new(),
+                }),
+            },
+            fired,
+        )
+    }
+
+    impl T {
+        fn launches(&self) -> usize {
+            let sink = self
+                .world
+                .action_log()
+                .iter()
+                .filter(|e| matches!(e.action, StepAction::Launch(_)))
+                .count();
+            sink + self.apps.launched.lock().unwrap().len()
+        }
+        fn notices(&self) -> Vec<String> {
+            self.events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|e| match e {
+                    UiEvent::Notice(n) => Some(n.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_quit_of_an_app_that_was_not_running_is_never_undone_by_a_launch() {
+        // "Close iTunes", Music not running: the quit runs and delivers
+        // nothing, then a wrong Correct names the opposite (open).
+        let mut t = session(ExecMode::Drive, false);
+        let mut req = t.s.begin("close the fixture app", true, Vec::new());
+        t.s.process(&mut req, vec![fire("fixture.quit")]);
+        assert_eq!(
+            req.delivered.get(&RoutineId::from("fixture.quit")),
+            Some(&false)
+        );
+        t.s.process(&mut req, vec![correct("fixture.quit", "fixture.open")]);
+        assert_eq!(t.launches(), 0, "{:?}", t.world.action_log());
+        assert_eq!(req.failure, None);
+    }
+
+    #[test]
+    fn an_undo_that_launches_an_app_never_runs_even_after_a_delivered_quit() {
+        let mut t = session(ExecMode::Drive, true);
+        let mut req = t.s.begin("close the fixture app", true, Vec::new());
+        t.s.process(&mut req, vec![fire("fixture.quit")]);
+        assert_eq!(
+            req.delivered.get(&RoutineId::from("fixture.quit")),
+            Some(&true)
+        );
+        t.s.process(&mut req, vec![correct("fixture.quit", "fixture.open")]);
+        assert_eq!(t.launches(), 0);
+        assert!(
+            t.notices()
+                .iter()
+                .any(|n| n.contains("nothing can undo it automatically")),
+            "{:?}",
+            t.notices()
+        );
+        assert_eq!(req.failure_kind, Some(crate::outcome::HEARD_DIFFERENTLY));
+    }
+
+    #[test]
+    fn a_safe_undo_runs_only_after_a_run_that_delivered_something() {
+        // Delivered: muted, then undone (unmuted).
+        let mut t = session(ExecMode::Drive, true);
+        let mut req = t.s.begin("mute fixture", true, Vec::new());
+        t.s.process(&mut req, vec![fire("fixture.mute")]);
+        assert!(t.world.model().muted());
+        t.s.process(&mut req, vec![correct("fixture.mute", "fixture.unmute")]);
+        assert!(!t.world.model().muted(), "undone");
+
+        // Dry run: nothing delivered, nothing undone.
+        let mut t = session(ExecMode::DryRun, true);
+        let mut req = t.s.begin("mute fixture", true, Vec::new());
+        t.s.process(&mut req, vec![fire("fixture.mute")]);
+        t.s.process(&mut req, vec![correct("fixture.mute", "fixture.unmute")]);
+        assert_eq!(
+            req.delivered.get(&RoutineId::from("fixture.mute")),
+            Some(&false)
+        );
+        assert!(!t.world.action_log().iter().any(|e| e.result.is_ok()));
+        assert_eq!(req.failure, None);
+
+        // The goal already held: nothing sent, so the undo does not run.
+        let mut t = session(ExecMode::Drive, true);
+        let mut first = t.s.begin("mute fixture", true, Vec::new());
+        t.s.process(&mut first, vec![fire("fixture.mute")]);
+        assert!(t.world.model().muted());
+        let mut req = t.s.begin("mute fixture", true, Vec::new());
+        t.s.process(&mut req, vec![fire("fixture.mute")]);
+        assert_eq!(
+            req.delivered.get(&RoutineId::from("fixture.mute")),
+            Some(&false)
+        );
+        t.s.process(&mut req, vec![correct("fixture.mute", "fixture.unmute")]);
+        assert!(
+            t.world.model().muted(),
+            "not undone: this request sent nothing"
+        );
+
+        // Never fired in this request: nothing to undo.
+        let mut t = session(ExecMode::Drive, true);
+        let mut req = t.s.begin("unmute fixture", true, Vec::new());
+        t.s.process(&mut req, vec![correct("fixture.unmute", "fixture.mute")]);
+        assert!(!t.world.model().muted());
+    }
+
+    #[test]
+    fn after_a_correct_the_final_transcripts_own_decision_still_runs() {
+        let mut t = session(ExecMode::Drive, false);
+        let mut req = t.s.begin("mute fixture", true, Vec::new());
+        t.s.process(
+            &mut req,
+            vec![
+                correct("fixture.quit", "fixture.open"),
+                fire("fixture.mute"),
+            ],
+        );
+        assert!(t.world.model().muted(), "the final decision ran");
+        assert_eq!(t.launches(), 0);
+        assert_eq!(req.failure, None);
+    }
+
+    #[test]
+    fn an_undo_that_opens_quits_or_carries_a_risk_is_not_safe() {
+        let t = session(ExecMode::DryRun, true);
+        let tier1 = t.s.matcher.tier1();
+        let safe = |id: &str| {
+            let id = RoutineId::from(id);
+            undo_is_safe(tier1.routine(&id).unwrap(), tier1.irreversible(&id))
+        };
+        assert!(!safe("fixture.open"));
+        assert!(!safe("fixture.quit"));
+        assert!(!safe("chrome.open"));
+        assert!(
+            !safe("finder.show_sidebar"),
+            "brings an app forward or launches it"
+        );
+        assert!(safe("fixture.unmute"));
+        assert!(safe("fixture.mute"));
     }
 }

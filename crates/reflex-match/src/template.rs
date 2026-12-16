@@ -150,6 +150,8 @@ pub(crate) struct Vocabulary {
     /// The literal words of triggers only (negatives and opposites left
     /// out): the words a request may use on purpose.
     trigger_words: HashSet<String>,
+    /// App names are heard only as written in full ([`Vocabulary::exact_apps`]).
+    exact_apps: bool,
 }
 
 /// Whether an alignment lets one literal word be heard with a one-letter
@@ -244,7 +246,8 @@ impl Vocabulary {
             && content(heard)
             && !self.known.contains(heard)
             && !self.names.contains_key(heard)
-            && !(self.is_app(literal) && literal.chars().count() < MIN_TYPO_APP_NAME)
+            && !(self.is_app(literal)
+                && (self.exact_apps || literal.chars().count() < MIN_TYPO_APP_NAME))
             && (veto || heard.chars().next() == literal.chars().next())
             && one_edit(heard, literal);
         ok.then_some(TYPO_SCORE)
@@ -255,6 +258,16 @@ impl Vocabulary {
         self.add_known(template);
         for w in template.literals() {
             self.trigger_words.insert(w.to_owned());
+        }
+    }
+
+    /// The same vocabulary with app names heard only as written in full:
+    /// no prefix, no typo, no sound-alike of an app name word. For partial
+    /// transcripts ([`crate::tier1::Hearing::Partial`]).
+    pub fn exact_apps(&self) -> Self {
+        Vocabulary {
+            exact_apps: true,
+            ..self.clone()
         }
     }
 
@@ -294,6 +307,10 @@ impl Vocabulary {
             return None;
         }
         let app = kinds.contains(&ObjectType::App);
+        // Heard only in full on a partial transcript.
+        if app && self.exact_apps {
+            return None;
+        }
         // The start of an app name word, three letters or more, that is no
         // word of the catalog: `cal` for `calendar`, `obs` for `obsidian`.
         // It beats every typo.

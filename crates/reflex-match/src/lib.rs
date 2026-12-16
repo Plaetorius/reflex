@@ -70,4 +70,4 @@ pub use escalate::{
 pub use frames::{default_frames, FrameHit, Frames};
 pub use matcher::{words, Intent, MatchConfig, MatchError, Matcher, SharedEmbedder};
 pub use template::FuzzyHit;
-pub use tier1::{PendingSlot, Tier1, Tier1Match, Tier1Outcome, Tier1Result};
+pub use tier1::{Hearing, PendingSlot, Tier1, Tier1Match, Tier1Outcome, Tier1Result};

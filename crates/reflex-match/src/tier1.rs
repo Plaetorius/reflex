@@ -236,6 +236,9 @@ impl Tier1Result {
 #[derive(Debug, Clone)]
 pub(crate) struct Compiled {
     pub routine: Routine,
+    /// One of the store's generated `open.<bundle>` or `quit.<bundle>`
+    /// routines ([`is_generated_app_routine`]).
+    pub generated_app: bool,
     pub triggers: Vec<Template>,
     pub negatives: Vec<Template>,
     pub opposites: Vec<Template>,
@@ -394,6 +397,7 @@ impl Compiled {
             relaxed: Vec::new(),
             relax: Relax::default(),
             frame_verb: None,
+            generated_app: is_generated_app_routine(&routine),
             routine,
         }
     }
@@ -535,6 +539,8 @@ fn object_of(kind: SlotType) -> ObjectType {
 pub struct Tier1 {
     routines: Vec<Compiled>,
     vocab: Vocabulary,
+    /// `vocab` with app names heard only in full, for partials.
+    exact_vocab: Vocabulary,
     resolver: EntityResolver,
     frames: Frames,
     margin: f32,
@@ -544,6 +550,35 @@ pub struct Tier1 {
     frontmost: Option<AppId>,
     /// Display names (lower case) of the apps with a hand-written app map.
     mapped: HashSet<String>,
+}
+
+/// How a request was heard, which decides how leniently app names match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hearing {
+    /// A partial transcript, or the end of the utterance (which acts on
+    /// the last partial): the triggers as written only (no loose pass),
+    /// app names only in full (no prefix, typo or sound-alike), and a bare
+    /// app name (a request of an app's name and no verb) matches nothing.
+    Partial,
+    /// One clause of a final transcript or typed request: every pass, app
+    /// names also by prefix or typo; a bare app name matches nothing.
+    Clause,
+    /// A whole final transcript or typed request: as [`Hearing::Clause`],
+    /// and a bare app name matches when said exactly (a full name or a
+    /// full name variant of the store).
+    Whole,
+}
+
+/// True for the store's generated `open.<bundle>` and `quit.<bundle>`
+/// routines: source app map, no slot, verb `open` or `quit`, valid for an
+/// app.
+pub(crate) fn is_generated_app_routine(r: &Routine) -> bool {
+    let id = r.id.as_str();
+    r.source == reflex_types::Source::AppMap
+        && (id.starts_with("open.") || id.starts_with("quit."))
+        && r.slots.is_empty()
+        && matches!(r.verb.as_deref(), Some("open" | "quit"))
+        && r.valid_for.is_some()
 }
 
 enum Candidate {
@@ -599,13 +634,7 @@ impl Tier1 {
             // store's name variants, such as `iterm` for iTerm2) are app
             // names too: a typo of them is matched like one of the display
             // name.
-            let id = c.routine.id.as_str();
-            let generated = c.routine.source == reflex_types::Source::AppMap
-                && (id.starts_with("open.") || id.starts_with("quit."))
-                && c.routine.slots.is_empty()
-                && matches!(c.routine.verb.as_deref(), Some("open" | "quit"))
-                && c.routine.valid_for.is_some();
-            if generated {
+            if c.generated_app {
                 for t in &c.triggers {
                     let lead: Vec<String> = t.literals().map(str::to_owned).collect();
                     let skip = frames.leading(&lead).map_or(0, |h| h.words);
@@ -617,6 +646,7 @@ impl Tier1 {
         }
         Tier1 {
             routines,
+            exact_vocab: vocab.exact_apps(),
             vocab,
             resolver,
             frames,
@@ -716,10 +746,23 @@ impl Tier1 {
     /// within one frame, so a verb never stands for another frame's verb
     /// (`close` is never `open`), and never for an irreversible frame.
     pub fn match_words(&self, words: Vec<String>) -> Result<Tier1Result, StoreError> {
-        let strict = self.match_words_strict(words)?;
+        self.match_words_as(words, Hearing::Whole)
+    }
+
+    /// [`Tier1::match_words`] for a request heard as `hearing`. On a
+    /// partial only the strict passes run.
+    pub fn match_words_as(
+        &self,
+        words: Vec<String>,
+        hearing: Hearing,
+    ) -> Result<Tier1Result, StoreError> {
+        let strict = self.match_words_strict_as(words, hearing)?;
+        if hearing == Hearing::Partial {
+            return Ok(strict);
+        }
         if strict.confident().is_some_and(|m| m.free_text) {
             // A free-text slot took words: a loose match without one wins.
-            let loose = self.relaxed(&strict.words)?;
+            let loose = self.relaxed(&strict.words, hearing)?;
             if loose.confident().is_some_and(|l| !l.free_text) {
                 return Ok(loose);
             }
@@ -728,7 +771,7 @@ impl Tier1 {
         if !matches!(strict.outcome, Tier1Outcome::NoMatch) {
             return Ok(strict);
         }
-        let loose = self.relaxed(&strict.words)?;
+        let loose = self.relaxed(&strict.words, hearing)?;
         Ok(match loose.outcome {
             Tier1Outcome::NoMatch => Tier1Result {
                 shadow: if strict.shadow.is_empty() {
@@ -755,7 +798,7 @@ impl Tier1 {
     /// - negatives and opposites still veto, on the words as said;
     /// - matches that tie are ambiguous, unless exactly one is for the
     ///   frontmost app.
-    fn relaxed(&self, words: &[String]) -> Result<Tier1Result, StoreError> {
+    fn relaxed(&self, words: &[String], hearing: Hearing) -> Result<Tier1Result, StoreError> {
         let hit = self.frames.leading(words);
         let verb = hit.as_ref().map(|h| &h.frame);
         let mut active = Vec::new();
@@ -763,6 +806,10 @@ impl Tier1 {
         let mut vetoes: Vec<(RoutineId, String)> = Vec::new();
         for c in &self.routines {
             if c.relaxed.is_empty() {
+                continue;
+            }
+            // A bare app name is matched by the strict pass only, exactly.
+            if c.generated_app && hit.is_none() {
                 continue;
             }
             let mut tries: Vec<&[String]> = vec![words];
@@ -804,8 +851,14 @@ impl Tier1 {
             for t_words in tries {
                 for (i, t) in &c.relaxed {
                     let i = *i;
-                    let Some(a) = align_relaxed(t, t_words, &self.vocab, allowed, typos, &c.relax)
-                    else {
+                    let Some(a) = align_relaxed(
+                        t,
+                        t_words,
+                        self.vocab_for(hearing),
+                        allowed,
+                        typos,
+                        &c.relax,
+                    ) else {
                         continue;
                     };
                     let better = best.as_ref().is_none_or(|(_, b, _)| {
@@ -1110,7 +1163,16 @@ impl Tier1 {
     /// alias replaced by its verb ([`Tier1::match_words`] without the loose
     /// pass).
     pub fn match_words_strict(&self, words: Vec<String>) -> Result<Tier1Result, StoreError> {
-        let first = self.match_words_once(words)?;
+        self.match_words_strict_as(words, Hearing::Whole)
+    }
+
+    /// [`Tier1::match_words_strict`] for a request heard as `hearing`.
+    pub fn match_words_strict_as(
+        &self,
+        words: Vec<String>,
+        hearing: Hearing,
+    ) -> Result<Tier1Result, StoreError> {
+        let first = self.match_words_once(words, hearing)?;
         if !matches!(first.outcome, Tier1Outcome::NoMatch) {
             return Ok(first);
         }
@@ -1126,7 +1188,7 @@ impl Tier1 {
         }
         let mut swapped = verb;
         swapped.extend_from_slice(&first.words[hit.words..]);
-        let second = self.match_words_once(swapped)?;
+        let second = self.match_words_once(swapped, hearing)?;
         // A veto found with the frame's verb stands.
         Ok(match second.outcome {
             Tier1Outcome::NoMatch | Tier1Outcome::MissingObject { .. } => first,
@@ -1134,7 +1196,19 @@ impl Tier1 {
         })
     }
 
-    fn match_words_once(&self, words: Vec<String>) -> Result<Tier1Result, StoreError> {
+    /// The vocabulary for a request heard as `hearing`.
+    fn vocab_for(&self, hearing: Hearing) -> &Vocabulary {
+        match hearing {
+            Hearing::Partial => &self.exact_vocab,
+            Hearing::Clause | Hearing::Whole => &self.vocab,
+        }
+    }
+
+    fn match_words_once(
+        &self,
+        words: Vec<String>,
+        hearing: Hearing,
+    ) -> Result<Tier1Result, StoreError> {
         let frame = self.frames.leading(&words);
         if words.is_empty() {
             return Ok(Tier1Result {
@@ -1149,7 +1223,7 @@ impl Tier1 {
         let mut inactive = Vec::new();
         let mut vetoes: Vec<(RoutineId, String)> = Vec::new();
         for c in &self.routines {
-            match self.candidate(c, &words, verb)? {
+            match self.candidate(c, &words, verb, hearing)? {
                 Some(Candidate::Ok(m)) if c.active() => active.push(*m),
                 Some(Candidate::Ok(m)) => inactive.push(*m),
                 Some(Candidate::Vetoed(rule)) if c.active() => {
@@ -1197,6 +1271,11 @@ impl Tier1 {
         // the words.
         if matches.iter().any(|m| !m.free_text) {
             matches.retain(|m| !m.free_text);
+        }
+        // A hand-written routine beats a generated open or quit routine.
+        let generated = |m: &Tier1Match| self.compiled(&m.routine).is_some_and(|c| c.generated_app);
+        if matches.iter().any(|m| !generated(m)) {
+            matches.retain(|m| !generated(m));
         }
         matches.sort_by(|a, b| {
             b.confidence
@@ -1264,12 +1343,22 @@ impl Tier1 {
     }
 
     /// The best match of one routine, or its veto.
+    ///
+    /// A bare app name (no verb before it) matches a generated open or quit
+    /// routine only on a whole final transcript or typed request, and only
+    /// exactly: never by prefix, typo or sound.
     fn candidate(
         &self,
         c: &Compiled,
         words: &[String],
         frame: Option<&VerbFrame>,
+        hearing: Hearing,
     ) -> Result<Option<Candidate>, StoreError> {
+        let bare = c.generated_app && frame.is_none();
+        if bare && hearing != Hearing::Whole {
+            return Ok(None);
+        }
+        let vocab = self.vocab_for(hearing);
         let allowed = frame.map(|f| f.objects.as_slice());
         let mut best: Option<(usize, Alignment)> = None;
         // A one-letter typo in a content word, for reversible routines only.
@@ -1279,7 +1368,7 @@ impl Tier1 {
             Typos::Trigger
         };
         for (i, t) in c.triggers.iter().enumerate() {
-            if let Some(a) = align_with(t, words, &self.vocab, false, allowed, typos) {
+            if let Some(a) = align_with(t, words, vocab, false, allowed, typos) {
                 let better = best.as_ref().is_none_or(|(_, b)| {
                     a.conf > b.conf || (a.conf == b.conf && a.literals > b.literals)
                 });
@@ -1291,6 +1380,9 @@ impl Tier1 {
         let Some((ti, a)) = best else {
             return Ok(None);
         };
+        if bare && (a.conf < 1.0 || !a.fuzzy.is_empty() || a.typos > 0) {
+            return Ok(None);
+        }
         self.finish(c, ti, a, words, words, frame)
     }
 
@@ -1460,17 +1552,38 @@ impl Tier1 {
         let Some(c) = self.compiled(fired) else {
             return Ok(None);
         };
+        // Opening or quitting an app is never undone by the other: a quit
+        // is not undone by launching the app, an open not by quitting it.
+        if self.opens_or_quits_app(c) {
+            return Ok(None);
+        }
         for opp in &c.routine.opposites {
             let Ok(text) = render(opp, slots) else {
                 continue;
             };
             if let Tier1Outcome::Match(m) = self.match_text(&text)?.outcome {
-                if m.complete() && &m.routine != fired {
+                let app_step = self
+                    .compiled(&m.routine)
+                    .is_some_and(|o| self.opens_or_quits_app(o));
+                if m.complete() && &m.routine != fired && !app_step {
                     return Ok(Some((m, opp.clone())));
                 }
             }
         }
         Ok(None)
+    }
+
+    /// True when the routine opens or quits an app and does nothing else:
+    /// a generated open or quit routine, one that only opens or brings
+    /// forward its app, or one with a quit step.
+    fn opens_or_quits_app(&self, c: &Compiled) -> bool {
+        c.generated_app
+            || crate::plan::only_opens_app(&c.routine, &self.frames)
+            || c.routine
+                .routes
+                .iter()
+                .flat_map(Route::steps)
+                .any(|s| matches!(s.action, reflex_types::StepAction::Quit(_)))
     }
 
     /// The words of a request that the routine does not account for, after

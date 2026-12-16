@@ -27,7 +27,7 @@ use crate::escalate::{
 use crate::frames::Frames;
 use crate::normalize::{is_correction, is_negation, normalize};
 use crate::plan::{cuts, only_opens_app, route_opens_app, sentence, AppNames};
-use crate::tier1::{PendingSlot, Tier1, Tier1Match, Tier1Outcome, Tier1Result};
+use crate::tier1::{Hearing, PendingSlot, Tier1, Tier1Match, Tier1Outcome, Tier1Result};
 use crate::vocab::{
     control_request, Context as CorrectionContext, ControlRequest, CorrectConfig, Corrected,
     Corrector, Vocabulary,
@@ -110,6 +110,8 @@ struct Utterance {
     end: Option<u64>,
     /// What was committed at the end signal: routine and slots per fire.
     committed: Option<Vec<(RoutineId, SlotValues)>>,
+    /// The words that were committed at the end signal.
+    committed_words: Vec<String>,
     /// Keys of prepare and intended decisions already sent.
     sent: HashSet<String>,
     /// Apps prepared with a hidden launch: app and bundle id.
@@ -529,12 +531,22 @@ impl Matcher {
     /// it, otherwise the first cut at clause joints whose every clause
     /// tier 1 matches (a clause that names no app may borrow the app of the
     /// clause before it), otherwise the whole request.
-    fn clauses(&self, words: &[String]) -> Result<Vec<Clause>, MatchError> {
+    ///
+    /// With `partial` (a partial transcript, or the end of the utterance)
+    /// app names are heard only in full and only the strict passes run
+    /// ([`Hearing::Partial`]); otherwise the whole request is heard as
+    /// [`Hearing::Whole`] and each clause of a cut as [`Hearing::Clause`].
+    fn clauses(&self, words: &[String], partial: bool) -> Result<Vec<Clause>, MatchError> {
+        let (whole_h, clause_h) = if partial {
+            (Hearing::Partial, Hearing::Partial)
+        } else {
+            (Hearing::Whole, Hearing::Clause)
+        };
         // The whole request as written first, then its clauses, and only
         // then the whole request loosely: a loose slot would otherwise
         // swallow the second clause (`open {channel}` taking `slack and dm
         // jack smith`).
-        let whole = self.tier1.match_words_strict(words.to_vec())?;
+        let whole = self.tier1.match_words_strict_as(words.to_vec(), whole_h)?;
         if whole.confident().is_some() {
             return Ok(vec![Clause {
                 words: words.to_vec(),
@@ -544,7 +556,7 @@ impl Matcher {
         'cuts: for cut in cuts(words) {
             let mut out: Vec<Clause> = Vec::new();
             for part in cut {
-                let mut r = self.tier1.match_words(part.clone())?;
+                let mut r = self.tier1.match_words_as(part.clone(), clause_h)?;
                 let mut used = part.clone();
                 if r.confident().is_none() {
                     let app = out
@@ -557,7 +569,7 @@ impl Matcher {
                         let mut w = part.clone();
                         w.push(joint.into());
                         w.push(app.to_string());
-                        let r2 = self.tier1.match_words(w.clone())?;
+                        let r2 = self.tier1.match_words_as(w.clone(), clause_h)?;
                         if r2.confident().is_some() {
                             r = r2;
                             used = w;
@@ -578,7 +590,7 @@ impl Matcher {
         }
         Ok(vec![Clause {
             words: words.to_vec(),
-            result: self.tier1.match_words(words.to_vec())?,
+            result: self.tier1.match_words_as(words.to_vec(), whole_h)?,
         }])
     }
 
@@ -626,7 +638,7 @@ impl Matcher {
     /// ones marked. Clauses tier 1 does not resolve confidently are left
     /// out. Pure: the utterance state is not touched.
     pub fn resolve_intents(&self, text: &str) -> Result<Vec<Intent>, MatchError> {
-        let clauses = self.clauses(&normalize(text))?;
+        let clauses = self.clauses(&normalize(text), false)?;
         let dropped = self.redundant(&clauses);
         Ok(clauses
             .iter()
@@ -678,7 +690,7 @@ impl Matcher {
         }
         let words = normalize(text);
         let negated = words.iter().any(|w| is_negation(w));
-        let clauses = self.clauses(&words)?;
+        let clauses = self.clauses(&words, true)?;
         let start = self.start(at);
         let mut out = Vec::new();
         let n = clauses.len();
@@ -824,7 +836,7 @@ impl Matcher {
         if words.is_empty() {
             return Ok(Vec::new());
         }
-        let clauses = self.clauses(&words)?;
+        let clauses = self.clauses(&words, true)?;
         // Commit only when tier 1 resolved every clause completely and none
         // is irreversible. Everything else waits for the final transcript.
         let all_ready = clauses.iter().all(|c| {
@@ -838,6 +850,7 @@ impl Matcher {
         let start = self.start(at);
         let mut out =
             self.commit_clauses(&text, &clauses, at, start, Some(at), Stage::EndOfUtterance)?;
+        self.utt.committed_words = words;
         self.utt.committed = Some(
             out.iter()
                 .filter(|d| d.fires())
@@ -955,8 +968,13 @@ impl Matcher {
             return Ok(out);
         };
         let words = normalize(text);
-        let clauses = self.clauses(&words)?;
-        let now: Vec<(RoutineId, SlotValues)> = {
+        // The same words as at the end of the utterance (case and
+        // punctuation aside): the same request, confirmed as committed.
+        let same = words == self.utt.committed_words;
+        let clauses = self.clauses(&words, false)?;
+        let now: Vec<(RoutineId, SlotValues)> = if same {
+            committed.clone()
+        } else {
             let dropped = self.redundant(&clauses);
             clauses
                 .iter()
@@ -1051,7 +1069,7 @@ impl Matcher {
         stage: Stage,
     ) -> Result<Vec<Decision>, MatchError> {
         let words = normalize(text);
-        let clauses = self.clauses(&words)?;
+        let clauses = self.clauses(&words, false)?;
         self.commit_clauses(text, &clauses, at, start, Some(end), stage)
     }
 
