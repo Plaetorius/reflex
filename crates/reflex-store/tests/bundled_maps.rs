@@ -723,3 +723,31 @@ fn the_bundled_phrase_file_parses_and_names_bundled_routines() {
         );
     }
 }
+
+#[test]
+fn discord_send_checks_the_recipient_before_any_text_and_asks_before_sending() {
+    let maps = maps();
+    let (_, r) = routines(&maps)
+        .into_iter()
+        .find(|(_, r)| r.id.as_str() == "discord.send_dm")
+        .expect("discord.send_dm");
+    assert!(!r.reversible);
+    for route in &r.routes {
+        let steps = route.steps();
+        let text = steps
+            .iter()
+            .position(|s| s.action == StepAction::Type("{text}".into()))
+            .expect("a step types the text");
+        let before = steps[text - 1].expect.as_deref().unwrap_or_default();
+        assert!(
+            before.contains("window.title contains \"{person}\""),
+            "the recipient is not checked before the text: {before}"
+        );
+        let last = steps.last().expect("steps");
+        assert_eq!(
+            last.risk.as_deref(),
+            Some("send"),
+            "the send step lacks risk"
+        );
+    }
+}
