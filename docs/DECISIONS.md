@@ -345,3 +345,21 @@ The human's second amendment (2026-12-15). It wins over the specification and am
 - **Still owed from the MVP:** four pieces have run only in dry runs or tests: the phrase preference on real speech, the spoken yes, a menu command on a real app, the Discord message. They wait for the human at the Mac and block nothing else.
 - **Now in work:** the learner (WP10, so a request the cloud model solved once runs locally the next time), a Settings and a History window, everyday commands not tied to one app, recovery of misheard short commands, menu presses without a full window read.
 - **Still switched off:** the local decision model (tier 2) needs the human's approval to download weights; realtime tier 3 needs approval before screen frames are streamed.
+
+## D49. Consolidated plan v2 is the source of truth; later decisions of the human stand (2026-12-16)
+
+- **What:** the human sent a consolidated plan (v2) that replaces the specification, both amendments and the separate instruction blocks. `docs/PLAN.md` is rewritten against it.
+- **Rule:** v2 wins over older documents. Where v2 disagrees with something the human decided explicitly after the text it consolidates, the decision stands until he says otherwise, and the difference is listed here.
+
+| v2 says | What stands | Decision |
+|---|---|---|
+| Dry-run is the default | In the app real mode is the default; one-shot runs stay dry; a broken config falls back to dry run | D42 |
+| Rust, a minimal Swift shim only | The menu-bar shell is a Swift app | the human, 2026-12-15 |
+| Nothing written to disk unless logging is on; vectors only | An opt-in local switch keeps voice recordings for development; the log holds no audio | D43 |
+| Hotword biasing: investigate, do not build | Phrase preference in the recognizer is built | D44 |
+| Route registry deferred | The menu-bar scanner is built, behind a switch | D41 |
+| Deferred order: tier 2, learner, realtime, overlay, pixels, registry, bench, polish | Learner, Settings, History and the drawn cursor were started first at the human's request; tier 2 waits for the week of logged use v2 asks for at M3 | D48 |
+| Ask the human for 5 apps, 10 people, system actions | He chose Notes, Obsidian and Calendar and wants apps found automatically; the people list is an open question | open |
+
+- **Gaps against v2 now in work:** matching scope (7.4: only the frontmost app's routes and system routes unless the request names an app), system routes (9.4: about 40, direct routes before keys, previous app from activation notifications), the logging fields of section 12, the gate list of 8.5.
+- **Not checked yet:** keyboard layout translation and the user's own shortcut bindings (8.3), the input trait for sources without text (6.1).
