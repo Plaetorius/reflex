@@ -1,6 +1,6 @@
 [package]
 name = "reflex-learn"
-description = "Placeholder, owned by a work package. See docs/PLAN.md."
+description = "The learner: records a tier 3 run as a trace, lifts a verified trace into a shadow routine with one offline model call, and promotes or demotes learned routines by counting runs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,16 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+reflex-types.workspace = true
+# TraceBuilder (trace assembly and redaction) and slot helpers. Default
+# features only: no network code.
+reflex-plan.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+reflex-gate.workspace = true
 
 [lints]
 workspace = true
