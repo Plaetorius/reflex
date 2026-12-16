@@ -222,6 +222,27 @@ public struct PointerTarget: Equatable, Sendable {
     }
 }
 
+/// Voice practice, from a `practice` message: whether it runs, the phrase
+/// to read now (nil when none), where it is in the list, and how the last
+/// press was heard (nil before the first one).
+public struct PracticeState: Equatable, Sendable {
+    public let active: Bool
+    public let phrase: String?
+    /// The current phrase's place in the list, from 0.
+    public let index: Int
+    public let total: Int
+    public let lastHeard: String?
+    public let lastOk: Bool?
+    public init(active: Bool, phrase: String?, index: Int, total: Int, lastHeard: String?, lastOk: Bool?) {
+        self.active = active
+        self.phrase = phrase
+        self.index = index
+        self.total = total
+        self.lastHeard = lastHeard
+        self.lastOk = lastOk
+    }
+}
+
 /// The engine's first message.
 public struct Hello: Equatable, Sendable {
     public let protocolVersion: UInt32
@@ -271,6 +292,8 @@ public enum EngineMessage: Equatable, Sendable {
     case pointer(PointerTarget)
     /// Hide the shell's cursor now.
     case pointerHide
+    /// Voice practice changed (started, a press was heard, skipped, ended).
+    case practice(PracticeState)
     /// A type this shell does not know (a newer engine). Ignored.
     case unknown(String)
 }
@@ -326,10 +349,19 @@ private struct Raw: Decodable {
     /// Lenient: an action this shell does not know is a missing field.
     let action: Lenient<PointerAction>?
     let label: String?
+    let active: Bool?
+    let phrase: String?
+    let index: Int?
+    let total: Int?
+    let lastHeard: String?
+    let lastOk: Bool?
 
     enum CodingKeys: String, CodingKey {
         case type, version, mode, overlay, spend, notes, speech, permissions, settings, state, line, ms, reason, text, id
         case x, y, w, h, action, label
+        case active, phrase, index, total
+        case lastHeard = "last_heard"
+        case lastOk = "last_ok"
         case description, reasons, confirmed, message, parts
         case protocolVersion = "protocol"
         case talkKey = "talk_key"
@@ -409,6 +441,12 @@ extension EngineMessage {
                 x: try finite(raw.x, "x"), y: try finite(raw.y, "y"), w: w, h: h,
                 action: try need(raw.action?.value, "action"), label: raw.label))
         case "pointer_hide": return .pointerHide
+        case "practice":
+            let total = max(raw.total ?? 0, 0)
+            return .practice(PracticeState(
+                active: try need(raw.active, "active"), phrase: raw.phrase,
+                index: min(max(raw.index ?? 0, 0), total), total: total,
+                lastHeard: raw.lastHeard, lastOk: raw.lastOk))
         case "speech":
             // Decoded from the same fields as the hello's speech object.
             let info = try? JSONDecoder().decode(SpeechInfo.self, from: Data(line.utf8))
@@ -449,6 +487,10 @@ public enum ShellMessage: Equatable, Sendable {
     /// app before the current one). Only the bundle id and process id;
     /// build it with `appActivation`, which skips what is not sent.
     case appActivated(bundleId: String, pid: Int32)
+    /// Voice practice: start it, skip the current phrase, stop it.
+    case practiceStart
+    case practiceSkip
+    case practiceStop
     case quit
 
     /// The `app_activated` message for an activation, or nil when it is
@@ -465,6 +507,11 @@ public enum ShellMessage: Equatable, Sendable {
     /// the shell ignores it and stops forwarding activations.
     public static func isAppActivatedError(_ message: String) -> Bool {
         message.contains("app_activated")
+    }
+
+    /// An engine error that refuses voice practice (an older engine).
+    public static func isPracticeError(_ message: String) -> Bool {
+        message.contains("practice_start") || message.contains("practice_skip") || message.contains("practice_stop")
     }
 
     /// A setting's value: a JSON boolean or number.
@@ -526,6 +573,9 @@ public enum ShellMessage: Equatable, Sendable {
             }
             w = Wire(type: "set_setting", key: c.key, value: v)
         case .appActivated(let b, let pid): w = Wire(type: "app_activated", bundleId: b, pid: pid)
+        case .practiceStart: w = Wire(type: "practice_start")
+        case .practiceSkip: w = Wire(type: "practice_skip")
+        case .practiceStop: w = Wire(type: "practice_stop")
         case .quit: w = Wire(type: "quit")
         }
         let enc = JSONEncoder()

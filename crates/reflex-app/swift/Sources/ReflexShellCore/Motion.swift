@@ -31,7 +31,7 @@ public enum Motion {
         }
     }
 
-    /// The pill, the confirm prompt and the overlay line coming in: quick,
+    /// The pill and the confirm prompt coming in: quick,
     /// with a hint of overshoot.
     public static let appear = Spring(mass: 1, stiffness: 520, damping: 34)
     /// The success check popping in.
@@ -44,8 +44,6 @@ public enum Motion {
     /// Fades in and out.
     public static let fadeIn: Double = 0.14
     public static let fadeOut: Double = 0.18
-    /// The overlay line slides this far as it comes and goes.
-    public static let overlaySlide: CGFloat = 10
 
     /// A spring's run time, capped to `maxDuration` (the tail is too small
     /// to see).

@@ -1,6 +1,8 @@
 // The request pill's geometry and visibility, without AppKit: its sizes
-// collapsed and expanded, where the panel goes for a saved anchor, keeping
-// it on a screen, and the one-time hint when it is hidden.
+// collapsed, expanded and showing a line, where the panel goes for a saved
+// anchor, keeping it on a screen, the one-time hint when it is hidden, what
+// the pill shows (field or line), when it is on screen, and when its close
+// button shows.
 
 import CoreGraphics
 
@@ -9,9 +11,8 @@ public enum PillGeometry {
     public static let collapsed = CGSize(width: 168, height: 30)
     /// Expanded while typing: wider, never taller than one line.
     public static let expandedWidth: CGFloat = 320
-    /// The result line above the pill.
-    public static let resultHeight: CGFloat = 24
-    public static let resultGap: CGFloat = 5
+    /// The gap between the pill and the confirm prompt attached above it.
+    public static let aboveGap: CGFloat = 5
     /// Room around the pill for the close button and the shadow.
     public static let margin: CGFloat = 8
 
@@ -20,45 +21,48 @@ public enum PillGeometry {
         CGSize(width: expanded ? expandedWidth : collapsed.width, height: collapsed.height)
     }
 
-    /// The widest the result line gets; longer text is cut with "…" (the
-    /// whole line is in its tooltip).
-    public static let maxResultWidth: CGFloat = 460
+    /// The widest the pill gets while it shows a line; longer text is cut
+    /// with "…" (the whole line is in its tooltip).
+    public static let maxLineWidth: CGFloat = 460
+    /// Inside the pill, a line starts after this inset (the field's own).
+    public static let lineInset: CGFloat = 14
+    /// The glyph before a line (microphone, dots, check) and its gap.
+    public static let lineGlyph: CGFloat = 20
 
-    /// The result line's width for text of `textWidth` points: at least the
-    /// expanded pill's width, at most maxResultWidth.
-    public static func resultWidth(forText textWidth: CGFloat) -> CGFloat {
-        min(max((textWidth + 24).rounded(.up), expandedWidth), maxResultWidth)
+    /// The pill's width while it shows a line of `textWidth` points, with
+    /// or without a glyph before it and `trailing` points after it (the
+    /// Restart button): never narrower than the collapsed pill, so the
+    /// compact listening form is the collapsed pill; at most maxLineWidth.
+    public static func lineWidth(forText textWidth: CGFloat, glyph: Bool, trailing: CGFloat = 0) -> CGFloat {
+        let w = lineInset + (glyph ? lineGlyph : 0) + textWidth + trailing + lineInset
+        return min(max(w.rounded(.up), collapsed.width), maxLineWidth)
     }
 
     /// The confirm prompt attached above the pill.
     public static let confirmSize = CGSize(width: 340, height: 62)
 
-    /// The panel's size: the pill, the result line above it when shown
-    /// (`resultWidth`, nil when none), and the margin all round.
-    public static func panelSize(expanded: Bool, resultWidth: CGFloat?) -> CGSize {
-        panelSize(expanded: expanded, above: resultWidth.map { CGSize(width: $0, height: resultHeight) })
-    }
-
-    /// The panel's size with whatever sits above the pill (the result line
-    /// or the confirm prompt), nil when nothing.
-    public static func panelSize(expanded: Bool, above: CGSize?) -> CGSize {
-        let pill = pillSize(expanded: expanded)
-        let width = max(pill.width, above?.width ?? 0)
-        let height = pill.height + (above.map { resultGap + $0.height } ?? 0)
+    /// The panel's size: a pill of `pillWidth`, whatever sits above it (the
+    /// confirm prompt; nil when nothing), and the margin all round.
+    public static func panelSize(pillWidth: CGFloat, above: CGSize?) -> CGSize {
+        let width = max(pillWidth, above?.width ?? 0)
+        let height = collapsed.height + (above.map { aboveGap + $0.height } ?? 0)
         return CGSize(width: width + 2 * margin, height: height + 2 * margin)
     }
 
+    public static func panelSize(expanded: Bool, above: CGSize?) -> CGSize {
+        panelSize(pillWidth: pillSize(expanded: expanded).width, above: above)
+    }
+
     /// The panel frame for an anchor: the anchor is the pill's bottom
-    /// centre, so the pill grows sideways and the result line upward.
-    public static func panelFrame(anchor: CGPoint, expanded: Bool, resultWidth: CGFloat?) -> CGRect {
-        panelFrame(anchor: anchor, expanded: expanded,
-                   above: resultWidth.map { CGSize(width: $0, height: resultHeight) })
+    /// centre, so the pill grows sideways and the prompt upward.
+    public static func panelFrame(anchor: CGPoint, pillWidth: CGFloat, above: CGSize?) -> CGRect {
+        let size = panelSize(pillWidth: pillWidth, above: above)
+        return CGRect(x: (anchor.x - size.width / 2).rounded(), y: (anchor.y - margin).rounded(),
+                      width: size.width, height: size.height)
     }
 
     public static func panelFrame(anchor: CGPoint, expanded: Bool, above: CGSize?) -> CGRect {
-        let size = panelSize(expanded: expanded, above: above)
-        return CGRect(x: (anchor.x - size.width / 2).rounded(), y: (anchor.y - margin).rounded(),
-                      width: size.width, height: size.height)
+        panelFrame(anchor: anchor, pillWidth: pillSize(expanded: expanded).width, above: above)
     }
 
     /// The default anchor: bottom centre of the visible frame (which
@@ -102,7 +106,7 @@ public struct PillVisibility: Equatable, Sendable {
     public private(set) var shown: Bool
     public private(set) var hintGiven: Bool
 
-    public static let hint = "Pill hidden. ⌥Space or the menu brings it back."
+    public static let hint = "Pill hidden. It comes back while you speak; ⌥Space brings it back."
 
     public init(shown: Bool = true, hintGiven: Bool = false) {
         self.shown = shown
@@ -134,5 +138,61 @@ public enum PillClick: Equatable, Sendable {
     public static func at(_ point: CGPoint, badge: CGRect, expanded: Bool) -> PillClick {
         if badge.insetBy(dx: -4, dy: -6).contains(point) { return .toggleMode }
         return expanded ? .none : .expand
+    }
+}
+
+/// What the pill shows: the field (placeholder or typed text) or a line
+/// about a request (listening, the words heard, the outcome, working,
+/// done, failed, a notice, the engine being down). There is one pill: the
+/// line is shown in it, never in a second window.
+public enum PillFace: Equatable, Sendable {
+    case field
+    case line
+
+    /// Typing always wins (the line comes back when the field closes);
+    /// otherwise a line, or the engine being down, shows in the pill.
+    public static func of(editing: Bool, hasLine: Bool, engineDown: Bool) -> PillFace {
+        if editing { return .field }
+        return hasLine || engineDown ? .line : .field
+    }
+}
+
+/// Whether the pill is on screen, and in which role.
+public enum PillPresence: Equatable, Sendable {
+    /// Not on screen.
+    case hidden
+    /// Shown by the user (Show request pill): always on screen.
+    case pinned
+    /// The pill is hidden and the field was opened on its own (Edit last
+    /// transcript): expanded, near the top of the screen.
+    case popUp
+    /// The pill is hidden, but a request has something to show (speaking,
+    /// its result, a notice, a confirm prompt): the same pill comes back,
+    /// compact, at its last spot, and leaves again when nothing is left.
+    case transient
+
+    public static func of(pinned: Bool, popUpOpen: Bool, hasLine: Bool, confirmOpen: Bool) -> PillPresence {
+        if pinned { return .pinned }
+        if popUpOpen { return .popUp }
+        return hasLine || confirmOpen ? .transient : .hidden
+    }
+
+    /// Placed at the saved anchor (the pop-up sits near the top instead).
+    public var atAnchor: Bool { self == .pinned || self == .transient }
+}
+
+/// The close button (the x at the pill's top-left): shown exactly while
+/// the pointer is over the pill or over the button itself, and never
+/// during a drag. The view asks this with the real pointer location every
+/// time something changes (pointer moves, enters or leaves, the pill
+/// resizes or moves, appears or hides, the app deactivates), so no lost
+/// "exited" event can leave it on.
+public enum HoverClose {
+    /// All in the same coordinates. `available`: the pill offers the
+    /// button at all (pinned; not a transient pill, not while hiding).
+    public static func visible(pointer: CGPoint, pill: CGRect, button: CGRect, dragging: Bool,
+                               available: Bool = true) -> Bool {
+        guard available, !dragging else { return false }
+        return pill.contains(pointer) || button.contains(pointer)
     }
 }

@@ -1,5 +1,5 @@
 // The menu-bar item, its menu, and the wiring between the engine's
-// messages and the overlay, the prompt, the command field and the talk key.
+// messages and the pill, the prompt, the command field and the talk key.
 // No logic: every decision is the engine's. If the engine exits, the shell
 // says so, offers a restart and does nothing on its own.
 //
@@ -34,9 +34,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var restartItem: NSMenuItem!
 
     private var engine: Engine?
-    private let overlay = Overlay()
     private let confirm = ConfirmPanel()
     private let micTest = MicTestWindow()
+    /// Voice practice: labeled samples read with the talk key.
+    private let practice = PracticeWindow()
     /// Reflex's own cursor: shows where the engine acts. Drawn only.
     private let ghost = GhostCursorWindow()
     /// A click on the menu's note line does this (the microphone line).
@@ -131,6 +132,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         onboarding.onTurnOnReal = { [weak self] in self?.chooseReal() }
         onboarding.onShowPill = { [weak self] in self?.setPillShown(true) }
         settingsWindow.onAsk = { [weak self] in self?.send(.getSettings) }
+        settingsWindow.onPractice = { [weak self] in self?.openPractice() }
+        practice.send = { [weak self] m in self?.send(m) }
         settingsWindow.onChange = { [weak self] c in self?.send(.setSetting(c)) }
         // The same paths as the menu: Real input is checked for permissions.
         settingsWindow.onChooseMode = { [weak self] m in m == .real ? self?.chooseReal() : self?.chooseDry() }
@@ -258,6 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item("History…", #selector(openHistory)),
             item("Permissions…", #selector(openPermissions)),
             item("Test microphone…", #selector(testMicrophone)),
+            item("Voice practice…", #selector(openPractice)),
             item("Copy diagnostics", #selector(copyDiagnostics)),
             item("Show onboarding again", #selector(showOnboarding)), .separator(),
             item("Quit Reflex", #selector(quit), "q"),
@@ -418,6 +422,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func openHistory() { history.show() }
     /// Records 3 s with the bundled speech helper, only on this click.
     @objc private func testMicrophone() { micTest.run() }
+    /// Opens the practice window; it sends `practice_start` itself.
+    @objc private func openPractice() { practice.show(engineUp: engineUp) }
     @objc private func noteClicked() {
         if let a = noteAction { run(a) }
     }
@@ -426,9 +432,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc private func showOnboarding() { onboarding.showFromStart() }
 
-    private func setPillShown(_ on: Bool) {
+    private func setPillShown(_ on: Bool, then line: DisplayLine? = nil) {
         if on { pillVisibility.show() }
-        typePanel.setPinned(on)
+        typePanel.setPinned(on, then: line)
         pillItem?.state = on ? .on : .off
         UserDefaults.standard.set(on, forKey: AppDelegate.pillShownKey)
     }
@@ -438,9 +444,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func hidePill() {
         let hint = pillVisibility.hide()
         UserDefaults.standard.set(pillVisibility.hintGiven, forKey: AppDelegate.pillHintKey)
-        setPillShown(false)
+        // The hint shows in the same pill, which then leaves.
+        setPillShown(false, then: hint.map { display.say($0) })
         pillVisibility = PillVisibility(shown: false, hintGiven: pillVisibility.hintGiven)
-        if let hint { overlay.show(hint, fade: true) }
     }
 
     /// A shell-side line (permission guidance, engine stopped, hints).
@@ -449,21 +455,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         show(display.say(text, stays: !fade))
     }
 
-    /// One result line from RequestDisplay: on the pill when it is shown,
-    /// else the overlay. A progress line that is still the latest after
+    /// One line from RequestDisplay, in the pill (a hidden pill comes back
+    /// for the request and leaves again). A progress line that is still the latest after
     /// 10 s, with no end of the request, becomes "Still working…".
     private func show(_ line: DisplayLine?, corrected parts: [(text: String, corrected: Bool)]? = nil) {
         guard let line else { return }
         lineGeneration += 1
         let mine = lineGeneration
         onboarding.showResult(line.text)
-        if typePanel.pinned {
-            typePanel.showLine(line, attributed: parts.map { Overlay.corrected($0, base: .labelColor, mark: .systemOrange) })
-        } else {
-            overlay.show(line, attributed: parts.map { Overlay.corrected($0, base: .white, mark: .systemYellow) })
-        }
-        // The overlay lets clicks through: the action is also on the menu's
-        // note line.
+        typePanel.showLine(line, attributed: parts.map { TypePanel.corrected($0) })
+        // A click on the line opens it; the action is also on the menu's
+        // note line, which outlasts the line.
         if let a = line.action { setNote(line.text + " (click to open Settings)", action: a) }
         if line.style == .progress && line.text != RequestDisplay.stillWorking {
             DispatchQueue.main.asyncAfter(deadline: .now() + RequestDisplay.progressTimeout) { [weak self] in
@@ -549,6 +551,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         engineUp = false
         typePanel.setEngineUp(false)
         settingsWindow.setEngineUp(false)
+        practice.setEngineUp(false)
         listening = false
         talkSent = false  // nothing to close: the engine is gone
         talkKey?.stop()
@@ -568,6 +571,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func handle(_ m: EngineMessage) {
         diagnostics.received(m, at: Date())
+        // While voice practice runs the presses belong to its window: the
+        // pill shows no listening, words or results for them (the engine
+        // executes nothing meanwhile).
+        guard practice.routesToPill(m) else { return }
         switch m {
         case .hello(let h):
             guard h.protocolVersion == supportedProtocol else {
@@ -588,12 +595,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             mode = h.mode
             engineVersion = h.version
             talkKeyInfo = h.talkKey
+            practice.talkKey = TalkKeyModel.name(h.talkKey.keycode)
+            practice.setEngineUp(true)
             routesDir = h.routesDir
             logFile = h.logFile
             if let f = h.logFile, !f.isEmpty { history.file = URL(fileURLWithPath: f) }
-            overlay.atTop = h.overlay.position != "bottom"
-            overlay.linger = Double(h.overlay.lingerMs) / 1000
-            linger = overlay.linger
+            // How long a result stays. The position (top or bottom) was
+            // the old separate line's; the pill keeps its own spot.
+            linger = Double(h.overlay.lingerMs) / 1000
             display.linger = linger
             if let p = h.permissions {
                 engineReportsPermissions = true
@@ -650,11 +659,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             refreshTitle()
             if m == .real && !wasReal { say("Real input ON. Esc Esc stops.", fade: true) }
         case .confirm(let id, let description, let reasons, let ms):
-            // Attached to the pill when it is shown; the separate panel
-            // otherwise.
-            // Too long to read in full above the pill: the separate panel.
-            let attached = typePanel.pinned
-                && typePanel.showConfirm(id: id, question: description, reasons: reasons, countdownMs: ms)
+            // Attached to the pill (a hidden pill comes back for it). Too
+            // long to read in full above the pill: the separate panel.
+            let attached = typePanel.showConfirm(id: id, question: description, reasons: reasons, countdownMs: ms)
             if !attached {
                 confirm.show(id: id, description: description, reasons: reasons, countdownMs: ms)
             }
@@ -666,6 +673,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // An engine without settings support refused get_settings or
             // set_setting: the Settings window says so; not a request error.
             settingsWindow.refused()
+        case .error(let message) where practice.error(message):
+            // An older engine refused practice: its window says so.
+            break
         case .error(let message) where ShellMessage.isAppActivatedError(message):
             // An older engine refused app_activated: stop sending, say nothing.
             forwardActivations = false
@@ -690,6 +700,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     systemReduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion))
             }
         case .pointerHide: ghost.hide()
+        case .practice(let p): practice.received(p)
         case .bye, .unknown: break
         }
     }
@@ -729,7 +740,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch speechState {
         case .loading?:
             diagnostics.add("talk key: speech loading, not sent", at: Date())
-            show(display.speechLoading())
+            if !practice.holdsTalkKey { show(display.speechLoading()) }
             return
         case .off?:
             diagnostics.add("talk key: speech off, not sent", at: Date())

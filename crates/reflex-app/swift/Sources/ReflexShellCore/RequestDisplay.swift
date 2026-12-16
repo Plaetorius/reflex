@@ -1,4 +1,4 @@
-// What the result line (on the pill, or the overlay) shows for the engine's
+// What the pill's line shows for the engine's
 // messages about a request, and for how long. Display only: the engine
 // decides everything; this keeps the line truthful and makes sure it never
 // stays up after a request ended.

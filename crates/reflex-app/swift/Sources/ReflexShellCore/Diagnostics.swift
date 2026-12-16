@@ -47,6 +47,9 @@ public struct DiagnosticsLog: Equatable, Sendable {
         // The key only: never the value.
         case .getSettings: return "get_settings"
         case .setSetting(let c): return "set_setting \(c.key)"
+        case .practiceStart: return "practice_start"
+        case .practiceSkip: return "practice_skip"
+        case .practiceStop: return "practice_stop"
         default: return "other"
         }
     }
@@ -86,6 +89,9 @@ public struct DiagnosticsLog: Equatable, Sendable {
         // The action only: a label can be on-screen text.
         case .pointer(let p): return "pointer \(p.action.rawValue)"
         case .pointerHide: return "pointer_hide"
+        // Never the phrase or what was heard.
+        case .practice(let p):
+            return "practice " + (p.active ? "active" : "inactive") + (p.lastOk.map { $0 ? " ok" : " miss" } ?? "")
         case .spend, .unknown: return nil
         }
     }

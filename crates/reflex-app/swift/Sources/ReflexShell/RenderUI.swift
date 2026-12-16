@@ -1,7 +1,7 @@
 // `ReflexShell --render-ui <dir> [--icon <icns>]`: renders the onboarding
 // (every step, dark and light, with no permission granted and with all
-// granted) and the request pill (collapsed, expanded with text, with a
-// result line, on hover; dark and light) to PNG files in <dir>, then
+// granted) and the request pill (collapsed, expanded with text, every
+// line a request shows in it, on hover; dark and light) to PNG files in <dir>, then
 // exits. For checking the look without a screen.
 //
 // It starts no engine, shows no window, registers no shortcut, and asks for
@@ -55,6 +55,7 @@ enum RenderUI {
             }
             let appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)!
             typealias Confirm = (question: String, detail: String, ring: CGFloat)
+            typealias Parts = [(text: String, corrected: Bool)]
             func line(_ t: String, _ st: LineStyle = .normal) -> DisplayLine { DisplayLine(text: t, style: st, hideAfter: nil) }
             let pills: [(String, Bool, String, DisplayLine?, Bool, Mode, Confirm?)] = [
                 ("idle", false, "", nil, false, .real, nil),
@@ -87,6 +88,26 @@ enum RenderUI {
                                                           hideAfter: nil, action: .openMicrophoneSettings),
                  false, .real, nil),
             ]
+            // Everything about a request shows in the one pill; these are
+            // the states the old separate line showed.
+            let heardParts: Parts = [(RequestDisplay.heardPrefix, false), ("open my notes in ", false), ("Obsidian", true)]
+            let merged: [(String, DisplayLine?, Bool, Mode, Parts?, Bool)] = [
+                ("heard-corrected", line(RequestDisplay.heardPrefix + "open my notes in Obsidian"), false, .real, heardParts, false),
+                ("intended", line("Open Obsidian"), false, .real, nil, false),
+                ("working", line("Working…", .progress), false, .real, nil, false),
+                ("hidden-listening", line(RequestDisplay.listeningText, .listening), false, .real, nil, false),
+                ("listening-dry-run", line("open my notes in", .listening), false, .dryRun, nil, false),
+                ("hover-line", line("Done in 12 ms", .success), true, .real, nil, false),
+                ("hint", line(PillVisibility.hint), false, .real, nil, false),
+                ("engine-down", nil, false, .real, nil, true),
+            ]
+            for (label, result, hover, mode, parts, down) in merged {
+                let panel = TypePanel(renderMode: true)
+                panel.prepareRender(expanded: false, text: "", result: result, hover: hover, mode: mode,
+                                    corrected: parts, engineDown: down)
+                if write(view: panel.renderView, appearance: appearance, dark: scheme == .dark,
+                         to: dir.appendingPathComponent("pill-\(label)-\(schemeName).png")) { written += 1 }
+            }
             for (label, expanded, text, result, hover, mode, confirmRow) in pills {
                 let panel = TypePanel(renderMode: true)
                 panel.prepareRender(expanded: expanded, text: text, result: result, hover: hover, mode: mode,
@@ -110,6 +131,25 @@ enum RenderUI {
                 v.squeeze = squeeze
                 if write(view: v, appearance: appearance, dark: scheme == .dark,
                          to: dir.appendingPathComponent("ghost-\(label)-\(schemeName).png")) { written += 1 }
+            }
+            // Voice practice: waiting, heard right, heard wrong, finished.
+            let practiceStates: [(String, PracticeState?)] = [
+                ("idle", PracticeState(active: true, phrase: "Open my notes in Obsidian", index: 11, total: 60,
+                                       lastHeard: nil, lastOk: nil)),
+                ("right", PracticeState(active: true, phrase: "Switch to the previous tab", index: 12, total: 60,
+                                        lastHeard: "open my notes in obsidian", lastOk: true)),
+                ("wrong", PracticeState(active: true, phrase: "Switch to the previous tab", index: 12, total: 60,
+                                        lastHeard: "switch to the previous tap", lastOk: false)),
+                ("finished", PracticeState(active: false, phrase: nil, index: 60, total: 60, lastHeard: nil, lastOk: nil)),
+                ("starting", nil),
+            ]
+            for (label, st) in practiceStates {
+                let vm = PracticeViewModel()
+                vm.engineUp = true
+                _ = vm.practice.open(engineUp: true)
+                if let st { vm.practice.received(st) }
+                let view = PracticeView(model: vm, solidBackground: true).environment(\.colorScheme, scheme)
+                if write(swiftUI: view, to: dir.appendingPathComponent("practice-\(label)-\(schemeName).png")) { written += 1 }
             }
             let settings = SettingsModel(center: PermissionCenter(system: FakePermissions(granted: true)))
             settings.mode = .real

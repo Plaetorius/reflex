@@ -73,7 +73,7 @@ public enum Permission: String, Equatable, Sendable, CaseIterable {
         return "x-apple.systempreferences:com.apple.preference.security?\(pane)"
     }
 
-    /// What to tell the user, in the pill or overlay, when it is missing.
+    /// What to tell the user, in the pill, when it is missing.
     public var message: String {
         switch self {
         case .inputMonitoring:

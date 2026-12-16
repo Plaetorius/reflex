@@ -59,6 +59,8 @@ final class SettingsModel: ObservableObject {
     var onChooseMode: (Mode) -> Void = { _ in }
     var onChange: (SettingChange) -> Void = { _ in }
     var onPress: (Permission) -> Void = { _ in }
+    /// Voice practice… next to the recordings count.
+    var onPractice: () -> Void = {}
 
     init(center: PermissionCenter) { self.center = center }
 }
@@ -79,6 +81,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         set { model.onChooseMode = newValue }
     }
     var onChange: (SettingChange) -> Void = { _ in }
+    var onPractice: () -> Void {
+        get { model.onPractice }
+        set { model.onPractice = newValue }
+    }
     var onPress: (Permission) -> Void {
         get { model.onPress }
         set { model.onPress = newValue }
@@ -281,7 +287,12 @@ struct SettingsView: View {
             SettingsRow(symbol: "waveform", tint: Color(red: 0.96, green: 0.45, blue: 0.30),
                         title: "Keep my voice recordings on this Mac",
                         detail: SettingsText.recordings(s?.recordings)) {
-                toggle(s?.keepAudio) { .keepAudio($0) }
+                HStack(spacing: 8) {
+                    Button("Practice…") { model.onPractice() }
+                        .buttonStyle(SmallCapsule(prominent: false))
+                        .help("Read a few phrases so Reflex hears you better. Saved on this Mac only.")
+                    toggle(s?.keepAudio) { .keepAudio($0) }
+                }
             }
             SettingsRow(symbol: "text.alignleft", tint: Brand.accentFlat, title: "Log request text",
                         detail: "What you said or typed, in the request log on this Mac. Off: only what ran and how it went.") {

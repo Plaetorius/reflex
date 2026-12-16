@@ -1,4 +1,4 @@
-// How a finished request reads in the pill and the overlay. Wording only:
+// How a finished request reads in the pill. Wording only:
 // the engine decides what happened; this says it so dry run cannot be
 // mistaken for a refusal.
 
