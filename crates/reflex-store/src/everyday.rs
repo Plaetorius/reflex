@@ -76,6 +76,8 @@ pub const SWITCH_BACK_TRIGGERS: &[&str] = &[
     "go back to the last app",
     "previous app",
     "switch to the previous app",
+    "back to the last app",
+    "switch to the last app",
 ];
 
 /// The everyday routines: [`SWITCH_BACK_ID`] and [`WEB_SEARCH_ID`],
@@ -191,6 +193,8 @@ const SYSTEM: &[System] = &[
             "louder",
             "turn the volume up",
             "turn up the volume",
+            "make it louder",
+            "raise the volume",
         ],
         negatives: &["volume down", "quieter", "turn the volume down"],
         opposites: &["volume down"],
@@ -205,6 +209,8 @@ const SYSTEM: &[System] = &[
             "quieter",
             "turn the volume down",
             "turn down the volume",
+            "make it quieter",
+            "lower the volume",
         ],
         negatives: &["volume up", "louder", "turn the volume up"],
         opposites: &["volume up"],
@@ -214,7 +220,13 @@ const SYSTEM: &[System] = &[
     },
     System {
         id: "system.mute",
-        triggers: &["mute", "mute the sound", "mute the volume"],
+        triggers: &[
+            "mute",
+            "mute the sound",
+            "mute the volume",
+            "mute my mac",
+            "mute the computer",
+        ],
         negatives: &[
             "unmute",
             "mute the microphone",
@@ -229,7 +241,13 @@ const SYSTEM: &[System] = &[
     },
     System {
         id: "system.unmute",
-        triggers: &["unmute", "unmute the sound", "unmute the volume"],
+        triggers: &[
+            "unmute",
+            "unmute the sound",
+            "unmute the volume",
+            "unmute my mac",
+            "turn the sound back on",
+        ],
         negatives: &[
             "mute",
             "unmute the microphone",
@@ -250,12 +268,17 @@ const SYSTEM: &[System] = &[
             "play pause",
             "pause the music",
             "play the music",
+            "pause the song",
+            "play the song",
+            "resume the music",
         ],
         negatives: &[
             "play next",
             "play the next song",
             "pause notifications",
             "pause the download",
+            "play the previous song",
+            "skip to the next song",
         ],
         opposites: &[],
         verb: "play",
@@ -264,7 +287,14 @@ const SYSTEM: &[System] = &[
     },
     System {
         id: "media.next",
-        triggers: &["next track", "next song", "skip this song", "skip song"],
+        triggers: &[
+            "next track",
+            "next song",
+            "skip this song",
+            "skip song",
+            "play the next song",
+            "skip to the next song",
+        ],
         negatives: &["previous track", "next tab", "next page", "next window"],
         opposites: &["previous track"],
         verb: "play",
@@ -273,7 +303,13 @@ const SYSTEM: &[System] = &[
     },
     System {
         id: "media.previous",
-        triggers: &["previous track", "previous song", "go back a song"],
+        triggers: &[
+            "previous track",
+            "previous song",
+            "go back a song",
+            "play the previous song",
+            "back to the previous song",
+        ],
         negatives: &[
             "next track",
             "previous tab",
@@ -307,7 +343,13 @@ const SYSTEM: &[System] = &[
     },
     System {
         id: "system.screenshot",
-        triggers: &["take a screenshot", "screenshot", "take a screen shot"],
+        triggers: &[
+            "take a screenshot",
+            "screenshot",
+            "take a screen shot",
+            "open the screenshot tool",
+            "show the screenshot toolbar",
+        ],
         negatives: &[
             "delete the screenshot",
             "show my screenshots",
@@ -319,6 +361,29 @@ const SYSTEM: &[System] = &[
         status: Status::Shadow,
     },
 ];
+
+/// The most words a trigger of [`short_commands`] has.
+pub const SHORT_COMMAND_WORDS: usize = 2;
+
+/// The short spoken commands of the global routines (switch back, the
+/// system and the direct routines), for the voice practice set: each
+/// routine id with its triggers of one or two words and no slot, in table
+/// order. Short commands are the hardest to recognize; every routine here
+/// also has longer triggers.
+pub fn short_commands() -> Vec<(String, Vec<String>)> {
+    let short = |t: &str| !t.contains('{') && t.split_whitespace().count() <= SHORT_COMMAND_WORDS;
+    std::iter::once((SWITCH_BACK_ID, SWITCH_BACK_TRIGGERS))
+        .chain(SYSTEM.iter().chain(DIRECT).map(|s| (s.id, s.triggers)))
+        .filter_map(|(id, triggers)| {
+            let t: Vec<String> = triggers
+                .iter()
+                .filter(|t| short(t))
+                .map(|t| (*t).to_owned())
+                .collect();
+            (!t.is_empty()).then(|| (id.to_owned(), t))
+        })
+        .collect()
+}
 
 /// The ids of the system routines, which are also their call names.
 pub fn system_routine_ids() -> Vec<&'static str> {
@@ -357,7 +422,13 @@ pub const SESSION_RISK: &str = "system";
 const DIRECT: &[System] = &[
     System {
         id: "window.minimize",
-        triggers: &["minimize", "minimize window", "minimize this window"],
+        triggers: &[
+            "minimize",
+            "minimize window",
+            "minimize this window",
+            "minimize the current window",
+            "put this window in the dock",
+        ],
         negatives: &["maximize", "maximize window", "minimize all windows"],
         opposites: &["restore window", "unminimize"],
         verb: "close",
@@ -366,7 +437,13 @@ const DIRECT: &[System] = &[
     },
     System {
         id: "window.restore",
-        triggers: &["restore window", "unminimize", "unminimize window"],
+        triggers: &[
+            "restore window",
+            "unminimize",
+            "unminimize window",
+            "bring the window back",
+            "restore the minimized window",
+        ],
         negatives: &[
             "restore from backup",
             "restore this version",
@@ -379,7 +456,12 @@ const DIRECT: &[System] = &[
     },
     System {
         id: "window.full_screen",
-        triggers: &["full screen", "go full screen", "enter full screen"],
+        triggers: &[
+            "full screen",
+            "go full screen",
+            "enter full screen",
+            "make this window full screen",
+        ],
         negatives: &["full screen screenshot", "screenshot the full screen"],
         opposites: &["exit full screen", "leave full screen"],
         verb: "show",
@@ -388,7 +470,11 @@ const DIRECT: &[System] = &[
     },
     System {
         id: "window.exit_full_screen",
-        triggers: &["exit full screen", "leave full screen"],
+        triggers: &[
+            "exit full screen",
+            "leave full screen",
+            "get out of full screen",
+        ],
         negatives: &["exit the app", "exit full screen mode in the video"],
         opposites: &["full screen", "go full screen"],
         verb: "close",
@@ -411,6 +497,8 @@ const DIRECT: &[System] = &[
             "hide this app",
             "hide window",
             "hide this window",
+            "hide the current app",
+            "hide this application",
         ],
         negatives: &[
             "show this",
@@ -458,7 +546,13 @@ const DIRECT: &[System] = &[
     },
     System {
         id: "system.spotlight",
-        triggers: &["spotlight", "open spotlight", "spotlight search"],
+        triggers: &[
+            "spotlight",
+            "open spotlight",
+            "spotlight search",
+            "open spotlight search",
+            "search with spotlight",
+        ],
         negatives: &["close spotlight", "spotlight settings"],
         opposites: &[],
         verb: "open",
@@ -499,6 +593,8 @@ const DIRECT: &[System] = &[
             "brighter",
             "turn the brightness up",
             "turn up the brightness",
+            "make the screen brighter",
+            "raise the brightness",
         ],
         negatives: &["brightness down", "dimmer", "turn the brightness down"],
         opposites: &["brightness down"],
@@ -513,6 +609,8 @@ const DIRECT: &[System] = &[
             "dimmer",
             "turn the brightness down",
             "turn down the brightness",
+            "make the screen dimmer",
+            "lower the brightness",
         ],
         negatives: &["brightness up", "brighter", "turn the brightness up"],
         opposites: &["brightness up"],
@@ -563,7 +661,12 @@ const DIRECT: &[System] = &[
     },
     System {
         id: "system.restart",
-        triggers: &["restart the computer", "restart my mac", "reboot"],
+        triggers: &[
+            "restart the computer",
+            "restart my mac",
+            "reboot",
+            "reboot the computer",
+        ],
         negatives: &["restart the app", "restart the video", "restart slack"],
         opposites: &[],
         verb: "close",
@@ -1236,6 +1339,47 @@ mod tests {
     }
 
     #[test]
+    fn every_short_command_has_a_longer_trigger_and_is_listed() {
+        let list = short_commands();
+        let all: Vec<Routine> = direct()
+            .into_iter()
+            .chain(system(&[]))
+            .chain(everyday_routines(&HashSet::new(), &HashSet::new()))
+            .collect();
+        for (id, short) in &list {
+            let r = all.iter().find(|r| r.id.as_str() == id).unwrap();
+            for t in short {
+                assert!(r.triggers.contains(t), "{id}: {t}");
+                assert!(t.split_whitespace().count() <= SHORT_COMMAND_WORDS);
+            }
+            // Something longer to say, three words or more.
+            assert!(
+                r.triggers.iter().any(|t| t.split_whitespace().count() >= 3),
+                "{id}"
+            );
+        }
+        let has = |id: &str, t: &str| {
+            list.iter()
+                .any(|(i, ts)| i == id && ts.iter().any(|x| x == t))
+        };
+        assert!(has("switch.back", "go back"));
+        assert!(has("system.mute", "mute"));
+        assert!(has("media.play_pause", "play"));
+        assert!(has("window.minimize", "minimize"));
+        assert!(!list.iter().any(|(i, _)| i == "web.search"));
+        // The longer forms asked for.
+        for (id, t) in [
+            ("switch.back", "back to the last app"),
+            ("system.mute", "mute my mac"),
+            ("media.next", "skip this song"),
+            ("app.hide", "hide this app"),
+        ] {
+            let r = all.iter().find(|r| r.id.as_str() == id).unwrap();
+            assert!(r.triggers.iter().any(|x| x == t), "{id}: {t}");
+        }
+    }
+
+    #[test]
     fn every_trigger_belongs_to_one_global_routine_only() {
         let all: Vec<Routine> = direct()
             .into_iter()
@@ -1494,7 +1638,11 @@ mod tests {
         let play = find(&system(&["Play"]), "media.play_pause").clone();
         assert!(play.triggers.contains(&"play".to_owned()));
         // Every trigger taken: the routine is left out.
-        let taken: HashSet<String> = ["next track", "next song", "skip this song", "skip song"]
+        let taken: HashSet<String> = SYSTEM
+            .iter()
+            .find(|s| s.id == "media.next")
+            .unwrap()
+            .triggers
             .iter()
             .map(|t| norm(t))
             .collect();
