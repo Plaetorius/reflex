@@ -271,3 +271,68 @@ fn an_app_name_equally_close_to_two_apps_matches_nothing() {
     assert_eq!(fired(&ds), [QUIT_SLACK]);
     assert!(ds.iter().any(|d| d.fires() && d.confirm_correction));
 }
+
+/// The user's mishearings with Slack in front (the frontmost app is
+/// preferred for a misheard app name, plan v2 section 7.4), printed as a
+/// table (`-- --nocapture`). A recovered quit shows its correction and
+/// asks; the rest match nothing; none fires anything else.
+#[test]
+fn misheard_quits_with_slack_in_front() {
+    let mut m = apps();
+    m.set_frontmost_app(Some("com.tinyspeck.slackmacgap".into()));
+    let mut table = String::new();
+    for (text, meant) in [
+        ("close lark", Some(QUIT_SLACK)),
+        ("close slagg", Some(QUIT_SLACK)),
+        ("close a slogg", Some(QUIT_SLACK)),
+        ("close lyke", Some(QUIT_SLACK)),
+        ("clothes lyke", None),
+        ("quit", Some(QUIT_SLACK)),
+        ("quit this", Some(QUIT_SLACK)),
+        ("quit it", Some(QUIT_SLACK)),
+        ("close this app", Some(QUIT_SLACK)),
+        ("close", None),
+        ("don't quit", None),
+        ("no quit", None),
+    ] {
+        let (v, note) = verdict(&mut m, text, meant);
+        table.push_str(&format!("| {text} | {v:?} | {note} |\n"));
+        assert_ne!(v, Verdict::Wrong, "{text}: {note}");
+        if v == Verdict::Right {
+            let ds = feed(&mut m, &utterance(text));
+            let d = ds.iter().find(|d| d.fires()).unwrap();
+            assert_eq!(d.stage, reflex_match::Stage::Final, "{text}");
+            if d.correction.is_some() {
+                assert!(d.confirm_correction, "{text}");
+            }
+        }
+    }
+    println!("in front: Slack\n{table}");
+    // The words alone, with nothing in front: no quit.
+    m.set_frontmost_app(None);
+    for text in ["quit", "quit this", "close this app"] {
+        let ds = feed(&mut m, &utterance(text));
+        assert!(fired(&ds).is_empty(), "{text}: {:?}", fired(&ds));
+    }
+}
+
+/// An exact or prefix name of another app always beats the app in front.
+#[test]
+fn another_apps_exact_name_beats_the_front_app() {
+    let mut m = with_apps(&[
+        ("Slack", "com.tinyspeck.slackmacgap"),
+        ("Safari", "com.apple.Safari"),
+        ("Brave Browser", "com.brave.Browser"),
+        ("Drive", "com.google.drivefs"),
+    ]);
+    m.set_frontmost_app(Some("com.tinyspeck.slackmacgap".into()));
+    assert_eq!(
+        fired(&feed(&mut m, &utterance("quit safari"))),
+        ["quit.com.apple.safari"]
+    );
+    m.set_frontmost_app(Some("com.brave.Browser".into()));
+    assert_eq!(
+        fired(&feed(&mut m, &utterance("open drive"))),
+        ["open.com.google.drivefs"]
+    );
+}

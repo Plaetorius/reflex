@@ -253,7 +253,8 @@ native fixture: the launch returns within a few milliseconds and the process
 appears. Whether it stays hidden cannot be checked there: the fixture
 activates itself when it finishes launching.
 
-**Dialog context.** `GateInput.context` follows the contract of
+**Dialog context.** `GateInput.context` is `reflex_ax::dialog_context`
+(shared with the learner), following the contract of
 `reflex_types::GateInput`:
 
 - `Some(text)`: the nearest container around the target that is a dialog:
@@ -475,28 +476,99 @@ risk-labelled step was delivered, no end escalates.
 `call` steps named in `system::SYSTEM_CALL_NAMES`: `system.volume_up`,
 `system.volume_down` (one sixteenth of the range, as the keys; up unmutes
 first), `system.mute`, `system.unmute`, `media.play_pause`, `media.next`,
-`media.previous`, `system.lock_screen`, `system.screenshot`. A key press
-cannot do these: `MacInput` posts keys to one app's process. They take no
-arguments (any argument is `Invalid`). `SystemCalls` holds the logic over a
-`SystemControl`; volume and mute are read back after setting, and a device
-that kept its old value fails the step. On macOS, `mac::MacSystem`, all
-public APIs: CoreAudio for mute (`kAudioDevicePropertyMute`) and
-AudioToolbox for the virtual main volume (`AudioHardwareService*`,
-`kAudioHardwareServiceDeviceProperty_VirtualMainVolume`); media keys as
-system-defined events (`NSEvent otherEventWithType:` subtype 8,
-`NX_KEYTYPE_PLAY/NEXT/PREVIOUS`) posted at the HID level; lock screen as
-Control-Command-Q, Apple's documented shortcut, posted at the HID level (no
-public API locks the screen); the screenshot toolbar by launching
-Screenshot.app (`com.apple.screenshot.launcher`) through LaunchServices.
-Every event carries `REFLEX_EVENT_TAG`. `MacInput` runs them unless built
-`without_system_calls()`. They go through the engine like any step: a dry
-run never reaches them, the gate judges each, and `system.lock_screen`
-routines declare a risk so the gate asks. None was run on a real machine;
-the one live test (`live_volume_up_then_down`) is `#[ignore]`.
+`media.previous`, `system.brightness_up`, `system.brightness_down`,
+`system.lock_screen`, `system.screenshot`, `system.sleep`,
+`system.dark_mode_toggle`, `system.mission_control`,
+`system.show_desktop`, `system.spotlight`, `system.screenshot_selection`,
+`finder.empty_trash`, `system.log_out`, `system.restart`,
+`system.shut_down`. A key press cannot do these: `MacInput` posts keys to
+one app's process. They take no arguments (any argument is `Invalid`).
+`SystemCalls` holds the logic over a `SystemControl`; volume, mute and the
+appearance are read back after setting, and a value that stayed fails the
+step.
+
+On macOS, `mac::MacSystem`, public APIs and documented mechanisms only:
+
+| Call | Route |
+|---|---|
+| volume, mute | CoreAudio `kAudioDevicePropertyMute`, AudioToolbox virtual main volume |
+| media and brightness keys | system-defined events (`NSEvent otherEventWithType:` subtype 8, `NX_KEYTYPE_PLAY/NEXT/PREVIOUS/BRIGHTNESS_UP/BRIGHTNESS_DOWN`) at the HID level |
+| lock screen | Control-Command-Q (Apple's documented shortcut), Q translated through the active layout; no public API locks |
+| screenshot toolbar | Screenshot.app (`com.apple.screenshot.launcher`) through LaunchServices |
+| sleep | `/usr/bin/pmset sleepnow` |
+| Mission Control | Mission Control.app (`com.apple.exposelauncher`) through LaunchServices; the user's Mission Control shortcut only when the app is missing |
+| show desktop, Spotlight, selection screenshot | the user's own binding from the symbolic hotkeys preference (ids 36, 64, 30), posted at the HID level |
+| dark mode, empty trash, log out, restart, shut down | Apple Events through `/usr/bin/osascript` with fixed scripts (System Events, Finder) |
+
+**Shortcut bindings.** A call that relies on a system shortcut reads
+`com.apple.symbolichotkeys` / `AppleSymbolicHotKeys` (`CFPreferences`,
+synchronized first) at every call: an entry turned off, or with its keys
+cleared, is refused (`ShortcutError::Disabled`, delivered as
+`Unsupported`, nothing sent); a preference that cannot be read is refused
+too. Apple's default binding is used only when the preference was read and
+has no entry for that shortcut. The recorded key code is posted as is.
+
+**Automation.** Before any Apple Event, the permission is checked with
+`AEDeterminePermissionToAutomateTarget(askUserIfNeeded: false)`: nothing
+here shows the consent prompt. Not granted yet, or refused: `Unsupported`,
+nothing sent. Granting it needs a setup step in the app that asks once.
+System Events is started hidden when it is not running.
+
+**Risk.** `system::call_risk` gives `system.lock_screen` (`lock`),
+`system.sleep` (`sleep`), `finder.empty_trash` (`erase`), `window.close`
+(`close`), and log out, restart, shut down (`system`) a risk of their own.
+The engine declares it on any step calling them that declares none
+(routine steps, plan steps, the "goal already true" listing), so the gate
+always asks, also on the light path that reads no tree; such a step is
+never skipped as already done, never retried, and no step before it in its
+route is skipped. Dry runs record the gate's decision and ask nothing.
+
+**Left out:** `system.do_not_disturb_toggle`. No public API or documented
+mechanism switches a Focus, and its shortcut has no documented id in the
+symbolic hotkeys preference. It answers `Unsupported`.
+
+**Window and app calls.** `system::WINDOW_CALL_NAMES`: `window.minimize`,
+`window.restore`, `window.full_screen`, `window.exit_full_screen`,
+`window.close`, `window.raise`, `app.hide`, on the step's target app's
+focused (else main) window; restore acts on its first minimized window.
+`WindowCalls` runs them over `WindowRoutes`: `reflex_ax::MacAx`
+(`window_action`, `hide_app`: subscribe, skip when the goal holds, act,
+wait for the post-state up to 2 s) on macOS, `reflex_ax::FakeWindows` in
+tests. `MacInput` pins a reader to the process the gate judged (the light
+path's `AppControl::pid`) and uses the sink's accessibility limits. A
+`WindowError` with `keys_may_help()` (attribute missing or not settable,
+the app refused) is delivered as `Unsupported` with nothing done: on a
+route's first step the run falls through to the next route, the store's
+keyboard fallback. `NotReached` (the action was made, the effect not seen:
+a "save changes?" sheet after a close) is `Platform` and never falls
+through. No window is `NotFound`, an unreachable app is reported
+precisely as an accessibility error.
+
+All of it goes through the engine like any step: a dry run never reaches
+the sink. None was run on a real machine; the one live test
+(`live_volume_up_then_down`) is `#[ignore]`.
+
+**Keyboard layout (plan v2 8.3).** `press` chords are translated through
+the user's active keyboard layout before posting (`mac::keys`,
+`mac::layout`): Text Input Sources and `UCKeyTranslate` give, per layout,
+the key that types each character in the plain, shift and command layers;
+`cmd+w` presses the key that types W on AZERTY or Dvorak, the command
+layer first ("Dvorak - QWERTY ⌘"), then the current ASCII-capable layout
+(Cyrillic layouts). Maps are cached per input source id; the active id is
+read at every chord, so a layout switch applies at once. The ANSI table is
+used only when no layout can be read; a shortcut on a character no layout
+types is refused (`Invalid`). Keys that are not characters (return, tab,
+arrows, F-keys, escape, delete) keep their fixed physical codes.
+
+**Target frames for a drawn cursor.** Not provided. `AxNode` carries no
+position or size (`reflex-types`: "A node never carries a position or a
+size") and the walk reads neither, so the tree the engine already read
+holds no frame. It needs `AXPosition` and `AXSize` read during the walk
+in `reflex-ax` and a field on the shared node type (orchestrator).
 
 ## macOS (`mac` module)
 
-- `MacInput`: `call` runs a system call (below) or goes through a
+- `MacInput`: `call` runs a system or window call (above) or goes through a
   pluggable `CallHandler` (`Unsupported` without one); `open` runs `/usr/bin/open [-g] [-a <pinned bundle>] -u
   <url>` with an argument vector (never a shell); `launch`/`quit` by bundle id from a small registry
   (`fixture` is `dev.reflex.fixture`), and quit is a normal terminate;

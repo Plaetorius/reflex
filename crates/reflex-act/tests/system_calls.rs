@@ -4,7 +4,7 @@
 //! volume, presses a media key, locks the screen or opens a toolbar.
 
 use fixture_app::FixtureWorld;
-use reflex_act::system::{SystemCalls, SYSTEM_CALL_NAMES};
+use reflex_act::system::{SystemCalls, WindowCalls};
 use reflex_act::{AutoConfirmer, ExecConfig, Executor, ManualKillSwitch, RunContext, RunStatus};
 use reflex_ax::EventChecker;
 use reflex_gate::WordGate;
@@ -91,10 +91,30 @@ fn every_system_routine_calls_a_name_the_handler_knows() {
             _ => None,
         })
         .collect();
-    assert_eq!(names.len(), SYSTEM_CALL_NAMES.len());
+    assert!(!names.is_empty());
     for n in &names {
         assert!(SystemCalls::<NoSystem>::handles(n), "{n}");
     }
+}
+
+/// Names this crate has no public route for: the store must not declare
+/// them (see the crate README).
+const LEFT_OUT: &[&str] = &["system.do_not_disturb_toggle"];
+
+#[test]
+fn every_direct_call_the_store_names_has_a_handler_or_is_listed_as_left_out() {
+    let mut missing = Vec::new();
+    for n in reflex_store::direct_call_names() {
+        let handled = SystemCalls::<NoSystem>::handles(n)
+            || WindowCalls::<reflex_ax::FakeWindows>::handles(n);
+        if !handled {
+            missing.push(n);
+        }
+    }
+    assert!(
+        missing.iter().all(|n| LEFT_OUT.contains(n)),
+        "no handler: {missing:?}"
+    );
 }
 
 /// A control type for `SystemCalls::handles`, never called.
@@ -120,6 +140,30 @@ impl reflex_act::system::SystemControl for NoSystem {
         unreachable!()
     }
     fn screenshot_toolbar(&self) -> Result<(), ActError> {
+        unreachable!()
+    }
+    fn sleep_now(&self) -> Result<(), ActError> {
+        unreachable!()
+    }
+    fn toggle_dark_mode(&self) -> Result<(bool, bool), ActError> {
+        unreachable!()
+    }
+    fn dark_mode(&self) -> Result<bool, ActError> {
+        unreachable!()
+    }
+    fn open_system_app(&self, _: &str) -> Result<(), ActError> {
+        unreachable!()
+    }
+    fn symbolic_hotkey(&self, _: u32) -> Result<Option<reflex_act::system::HotkeyEntry>, ActError> {
+        unreachable!()
+    }
+    fn post_hotkey(&self, _: reflex_act::system::Hotkey) -> Result<(), ActError> {
+        unreachable!()
+    }
+    fn empty_trash(&self) -> Result<(), ActError> {
+        unreachable!()
+    }
+    fn end_session(&self, _: reflex_act::system::SessionEnd) -> Result<(), ActError> {
         unreachable!()
     }
 }

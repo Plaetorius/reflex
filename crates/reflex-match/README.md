@@ -60,7 +60,40 @@ tier 1, for sound-alikes and on the tier 2 shortlist, only when:
   and dm john`).
 
 With no app in front (a typed request from the command line) only the
-first and last apply. Out of scope, a routine's negatives, opposites and
+first and last apply. App-level navigation counts as global too: a routine
+with no slot whose every route is one link with no further step (a System
+Settings pane, `open sound settings`); a link with a slot (a DM) does not.
+
+**The frontmost app's routes are the specific ones.** When a system route
+and a routine of the frontmost app (hand-written or from its menu) match
+the same words equally well (same confidence, at least as many literal
+words) and the request names no other app, the system route drops out:
+"play" with Music in front is Music's Play; with another app or none in
+front, the media key. Within the app, hand-written still beats generated.
+On a partial the front app's menu routines are no candidates, so a menu
+routine the final would prefer holds the system route back: nothing
+commits before the final.
+
+**Naming the app** (final or typed only, reversible routines only, never
+with a negation or correction): when the words alone give no complete
+match, an app name at either end is taken off (`calendar week view`,
+`week view calendar`, `week view in/on calendar`) and the rest is matched
+among that app's routines, its menu routines included. The name may be
+any name the matcher knows, a typo or the start of one, or, on a whole
+request, a sound-alike (shown as a correction). Two apps that fit equally
+match nothing. A step that only opens an app is dropped when another step
+of the request runs a routine of that app, in either order (`week view
+and calendar` runs the week view).
+
+**Bare app verbs** (whole final or typed only, an app in front): `quit`,
+`quit this`, `quit it`, `quit the app`, `close this app` run the frontmost
+app's generated quit routine (the same confirmation as `quit <app>`);
+`hide`, `hide it`, `hide this app` its routine with the trigger `hide this
+app`. A bare `close` stays a missing object (window or app). With no app
+in front, nothing. For a misheard app name after an open or quit verb
+(`Tier1::sound_alike`), the frontmost app wins a tie and may be one more
+vowel or voicing swap away (`FRONT_SOUND_SLACK`); an exact, prefix or
+known word of another app is never overridden. Out of scope, a routine's negatives, opposites and
 negations still veto: they make nothing run. The search for an undo
 (`Correct`) ignores the scope. "month view" now needs Calendar in front or
 named; "turn wifi off" of the catalog needs its `settings` app.
@@ -268,6 +301,16 @@ default run): accuracy 71.3% (194/272), wrong-routine 0/272, tier 1 hit
 52.5% (94/179), H13 prepare-then-commit 24/30 correct plans (six requests
 use app routines without naming the app). The misheard corpus: 7 right,
 0 wrong with Calendar in front; 6 right, 0 wrong with nothing in front.
+
+Measured again 2026-12-16 after the front-app rule and the app qualifier:
+`--front-expected` 92.6% (252/272), wrong-routine 0/272, tier 1 hit 79.9%
+(143/179); no app in front 71.3% (194/272), wrong-routine 0/272, pipeline
+per final p50 60.0 us, p95 169.8 us (was p50 33.1 us: the qualifier pass
+runs on finals that match nothing). Of the 58 utterances that fail only
+without their app in front, 38 fire their routine at tier 1 with the app
+named (`<text> in <app>` or `<app> <text>`); the other 20 are irreversible
+(DM, email: no app qualifier), paraphrases or ambiguous names. Misheard
+corpus unchanged (7 and 6 right, 0 wrong).
 
 **H2 results.** The tier 2 model is `FakeDecider` (keyword heuristic) with a
 `HashEmbedder` shortlist. The second column is the same run with

@@ -69,6 +69,15 @@ The accessibility layer of Reflex and its model-free checker.
   `explain_redacting(p, tree, secrets)` uses `redacted_of(secrets)` and also
   masks on-screen text that contains a secret. The verdict is always
   computed on the unredacted predicate.
+- `dialog_context(&root, path) -> Option<String>`: the dialog text around
+  the node at `path` that the safety gate is given
+  (`GateInput::context`): the nearest sheet, alert, system dialog, popover
+  or web dialog's title and text (no buttons, no secure nodes);
+  `Some("")` in a standard window outside any dialog; `None` (unknown) in
+  a window whose subrole may name the main window (`Dialog`,
+  `FloatingWindow`), for text over `CONTEXT_CEILING_CHARS` (20 000), or
+  without a path. Pure; the executor and the learner use the same rule.
+  Callers pass `None` for a partial tree.
 - `EventChecker`: implements `reflex_types::Checker` over any `AxSource`.
   - It subscribes first, then snapshots and evaluates.
   - After that it snapshots again only when the app reports a change. A burst

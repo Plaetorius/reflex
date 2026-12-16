@@ -14,6 +14,7 @@ mod ffi;
 mod input;
 mod keys;
 mod killswitch;
+mod layout;
 mod system;
 
 pub use input::{

@@ -719,6 +719,22 @@ impl MacInput {
             .map_err(|e| locate_failure(&tree.app, e))
     }
 
+    /// A window or app call ([`crate::system::WINDOW_CALL_NAMES`]) on the
+    /// target app's process: the one the gate judged, through a reader
+    /// pinned to it, with this sink's accessibility limits.
+    fn window_call(
+        &self,
+        app: Option<&AppId>,
+        name: &str,
+        args: &BTreeMap<String, String>,
+    ) -> Result<(), ActError> {
+        let app = app.ok_or_else(|| ActError::Invalid(format!("{name} needs a target app")))?;
+        let pid = self.target_pid(app.as_str())?;
+        let reader = reflex_ax::MacAx::with_config(self.ax);
+        reader.pin_process(app.clone(), pid);
+        crate::system::WindowCalls::new(reader).call(name, Some(app), args)
+    }
+
     fn by_selector(
         &self,
         app: Option<&AppId>,
@@ -1094,7 +1110,10 @@ impl Events {
     fn chord(&mut self, chord: &KeyChord) -> Result<(), ActError> {
         let flags = keys::flags(chord);
         let single = chord.key.chars().count() == 1;
-        let code = keys::keycode(&chord.key);
+        // Through the user's active layout (read now, cached per layout);
+        // the ANSI table only when no layout can be read.
+        let layouts = super::layout::current();
+        let code = keys::keycode(&chord.key, chord.mods.cmd, layouts.as_deref());
         if code.is_none() && !single {
             return Err(ActError::Invalid(format!("no key code for {chord}")));
         }
@@ -1104,7 +1123,9 @@ impl Events {
         // string, so they type the same on every layout.
         let shortcut = chord.mods.cmd || chord.mods.ctrl;
         if shortcut && code.is_none() {
-            return Err(ActError::Invalid(format!("no key code for {chord}")));
+            return Err(ActError::Invalid(format!(
+                "no key on the active keyboard layout types the key of {chord}"
+            )));
         }
         let text: Vec<u16> = if single && !shortcut {
             chord.key.encode_utf16().collect()
@@ -1198,6 +1219,11 @@ impl InputSink for MacInput {
                 if self.system && crate::system::SystemCalls::<super::MacSystem>::handles(name) =>
             {
                 crate::system::SystemCalls::new(super::MacSystem).call(name, args)
+            }
+            StepAction::Call { name, args }
+                if self.system && crate::system::WindowCalls::<reflex_ax::MacAx>::handles(name) =>
+            {
+                self.window_call(app, name, args)
             }
             StepAction::Call { name, args } => match &self.calls {
                 Some(h) => h.call(name, args),

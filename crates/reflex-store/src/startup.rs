@@ -584,6 +584,19 @@ impl SqliteStore {
             &ids,
             &menu_triggers,
         ));
+        // Window and newer system commands (plan v2, 9.4), global: only a
+        // command read from a scan takes their words, never a standard
+        // one, which every scanned app has.
+        let scanned_triggers: HashSet<String> = menus
+            .iter()
+            .filter(|r| !standard_ids.contains(&r.id))
+            .flat_map(|r| r.triggers.iter().map(|t| norm(t)))
+            .collect();
+        fresh.extend(crate::everyday::direct_routines(
+            &hand_triggers,
+            &ids,
+            &scanned_triggers,
+        ));
         // Counted: the routines read from menus, not the standard ones.
         let menu_n = menus
             .iter()

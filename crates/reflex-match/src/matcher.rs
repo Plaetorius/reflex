@@ -555,7 +555,10 @@ impl Matcher {
         // swallow the second clause (`open {channel}` taking `slack and dm
         // jack smith`).
         let whole = self.tier1.match_words_strict_as(words.to_vec(), whole_h)?;
-        if whole.confident().is_some() {
+        // On the final, a match with a slot still open (`dm jack on
+        // slack`, the slot holding the app) may do better as clauses or
+        // with the app qualifier taken off; on a partial it stands.
+        if whole.confident().is_some_and(|m| partial || m.complete()) {
             return Ok(vec![Clause {
                 words: words.to_vec(),
                 result: whole,
@@ -622,16 +625,31 @@ impl Matcher {
             let Some(r) = self.tier1.routine(&m.routine) else {
                 continue;
             };
-            if !only_opens_app(r, self.tier1.frames()) {
+            // Only a routine that launches or brings forward its app and
+            // does nothing else (`show the week view` does more).
+            if !only_opens_app(r, self.tier1.frames()) || !crate::tier1::app_level(r) {
                 continue;
             }
-            let later = matches[i + 1..].iter().flatten().find(|n| {
+            let opens_it = |n: &Tier1Match| {
                 n.routine != m.routine
                     && n.app.is_some()
                     && n.app == m.app
                     && self.tier1.routine(&n.routine).is_some_and(route_opens_app)
-            });
-            if let Some(n) = later {
+            };
+            // A later step that opens the app itself, or an earlier one
+            // that did more than open it (`week view and calendar`: the
+            // app's routine wins over merely opening the app).
+            let later = matches[i + 1..].iter().flatten().find(|n| opens_it(n));
+            let earlier = || {
+                matches[..i].iter().flatten().find(|n| {
+                    opens_it(n)
+                        && self
+                            .tier1
+                            .routine(&n.routine)
+                            .is_some_and(|r| !crate::tier1::app_level(r))
+                })
+            };
+            if let Some(n) = later.or_else(earlier) {
                 out[i] = Some(format!(
                     "{}'s fastest route opens {} itself",
                     n.routine,

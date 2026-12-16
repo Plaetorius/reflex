@@ -705,10 +705,85 @@ fn a_chord_of_a_skipped_risky_item_is_never_pressed_as_a_standard_command() {
     ));
     s.add_menu_scan("com.example.Notes", "1", &scan).unwrap();
     let got = standard_of_notes(&s);
-    for gone in ["close_window", "close_tab", "new_tab"] {
+    for gone in ["close_tab", "new_tab"] {
         assert!(!got.contains(&gone.to_owned()), "{gone} in {got:?}");
     }
     assert!(got.contains(&"minimize".to_owned()), "{got:?}");
+    // Close window keeps its direct call; Command-W is never pressed.
+    let close = s
+        .all_routines(None)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id.as_str() == "menu.com.example.notes.standard.close_window")
+        .unwrap();
+    let actions: Vec<StepAction> = close
+        .routes
+        .iter()
+        .flat_map(reflex_types::Route::steps)
+        .map(|s| s.action)
+        .collect();
+    assert!(
+        actions.iter().all(|a| !matches!(a, StepAction::Press(_))),
+        "{actions:?}"
+    );
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, StepAction::Call { name, .. } if name == "window.close")));
+}
+
+/// The window and system commands of plan v2, 9.4: loaded with no menu
+/// scan, global, and a scan of an app never takes their words through its
+/// standard commands, only through a command read from its menus.
+#[test]
+fn direct_window_and_system_commands_load_without_a_scan_and_keep_their_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store_with_notes(&dir.path().join("db.sqlite"));
+    let names = reflex_store::direct_call_names();
+    let loaded = |s: &SqliteStore| -> Vec<Routine> {
+        s.all_routines(None)
+            .unwrap()
+            .into_iter()
+            .filter(|r| names.contains(&r.id.as_str()))
+            .collect()
+    };
+    let before = loaded(&s);
+    assert_eq!(before.len(), names.len());
+    // Each trigger is held by that routine only, among everything loaded
+    // (the bundled maps, generated open and quit routines included).
+    let all = s.all_routines(None).unwrap();
+    for r in &before {
+        assert!(r.valid_for.is_none(), "{}", r.id);
+        for t in &r.triggers {
+            let holders: Vec<&str> = all
+                .iter()
+                .filter(|x| x.triggers.iter().any(|y| y.eq_ignore_ascii_case(t)))
+                .map(|x| x.id.as_str())
+                .collect();
+            assert_eq!(holders, vec![r.id.as_str()], "{t}");
+        }
+    }
+    // A scan gives Notes its standard commands, and a read "Enter Full
+    // Screen" takes those words only.
+    let scan = menu_routines_with_skipped(
+        &notes(),
+        &[
+            item(&["View", "Enter Full Screen"], Some("ctrl+cmd+f")),
+            item(&["View", "Show Toolbar"], Some("cmd+alt+t")),
+        ],
+    );
+    s.add_menu_scan("com.example.Notes", "1", &scan).unwrap();
+    assert!(standard_of_notes(&s).contains(&"minimize".to_owned()));
+    let after = loaded(&s);
+    assert_eq!(after.len(), names.len());
+    for r in &after {
+        let was = before.iter().find(|b| b.id == r.id).unwrap();
+        if r.id.as_str() == "window.full_screen" {
+            assert!(!r.triggers.contains(&"enter full screen".to_owned()));
+            assert_eq!(r.triggers.len(), was.triggers.len() - 1);
+        } else {
+            assert_eq!(r.triggers, was.triggers, "{}", r.id);
+        }
+    }
 }
 
 #[test]

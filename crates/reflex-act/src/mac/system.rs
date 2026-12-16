@@ -11,23 +11,43 @@
 //!   `NX_KEYTYPE_*` codes of `IOKit/hidsystem/ev_keymap.h`), posted at the
 //!   HID level, so the system's media key handler (the app playing) gets it;
 //! - lock screen: Control-Command-Q, Apple's documented "Lock Screen"
-//!   shortcut (support.apple.com/en-us/102650), posted at the HID level. No
+//!   shortcut (support.apple.com/en-us/102650), its Q translated through
+//!   the active keyboard layout, posted at the HID level. No
 //!   public API locks the screen directly; the alternatives are a private
 //!   framework or a tool that recent systems no longer ship;
 //! - screenshot toolbar: Screenshot.app (`com.apple.screenshot.launcher`)
 //!   started through LaunchServices by bundle id. It shows the toolbar;
-//!   Reflex captures nothing.
+//!   Reflex captures nothing;
+//! - brightness: the brightness keys as system-defined events
+//!   (`NX_KEYTYPE_BRIGHTNESS_UP` / `_DOWN`), like the media keys;
+//! - sleep: `/usr/bin/pmset sleepnow` (documented in `man pmset`);
+//! - Mission Control: Mission Control.app (`com.apple.exposelauncher`)
+//!   through LaunchServices;
+//! - Show Desktop, Spotlight, selection screenshot (and Mission Control
+//!   without its app): the user's own binding, read from the symbolic
+//!   hotkeys preference (`com.apple.symbolichotkeys`,
+//!   `AppleSymbolicHotKeys`, through `CFPreferences`), posted at the HID
+//!   level with its modifier keys;
+//! - appearance, the trash, log out, restart, shut down: Apple Events,
+//!   through `/usr/bin/osascript` with fixed scripts (System Events'
+//!   `appearance preferences` and `log out` / `restart` / `shut down`, the
+//!   Finder's `empty trash`). The Automation permission is checked first
+//!   with `AEDeterminePermissionToAutomateTarget` and `askUserIfNeeded`
+//!   false: nothing here shows the consent prompt. Without the permission
+//!   the call is `Unsupported` and nothing is sent.
 //!
 //! Every posted event carries [`super::REFLEX_EVENT_TAG`], so the kill
 //! switch does not count it as the user's input.
 
 use super::ffi;
 use super::REFLEX_EVENT_TAG;
-use crate::system::{MediaKey, SystemControl};
+use crate::system::{Hotkey, HotkeyEntry, MediaKey, SessionEnd, ShortcutError, SystemControl};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSWorkspace};
 use objc2_foundation::{NSPoint, NSString};
 use reflex_types::ActError;
 use std::ffi::c_void;
+use std::process::Command;
+use std::time::{Duration, Instant};
 
 type AudioObjectId = u32;
 type OsStatus = i32;
@@ -93,21 +113,21 @@ extern "C" {
     ) -> OsStatus;
 }
 
-/// `NX_KEYTYPE_PLAY`, `NX_KEYTYPE_NEXT`, `NX_KEYTYPE_PREVIOUS`.
+/// `NX_KEYTYPE_PLAY`, `NX_KEYTYPE_NEXT`, `NX_KEYTYPE_PREVIOUS`,
+/// `NX_KEYTYPE_BRIGHTNESS_UP`, `NX_KEYTYPE_BRIGHTNESS_DOWN`.
 const fn media_code(key: MediaKey) -> isize {
     match key {
         MediaKey::PlayPause => 16,
         MediaKey::Next => 17,
         MediaKey::Previous => 18,
+        MediaKey::BrightnessUp => 2,
+        MediaKey::BrightnessDown => 3,
     }
 }
 
 /// The event subtype of media keys (`NX_SUBTYPE_AUX_CONTROL_BUTTONS`,
 /// `IOKit/hidsystem/IOLLEvent.h`).
 const AUX_CONTROL_BUTTONS: i16 = 8;
-
-/// Key code of Q (`kVK_ANSI_Q`, `HIToolbox/Events.h`).
-const KEY_Q: u16 = 12;
 
 /// The bundle id of Screenshot.app.
 pub const SCREENSHOT_BUNDLE: &str = "com.apple.screenshot.launcher";
@@ -301,17 +321,81 @@ impl SystemControl for MacSystem {
     }
 
     fn lock_screen(&self) -> Result<(), ActError> {
+        // Control-Command-Q is a menu key equivalent, matched by the
+        // character Q: the key that types Q on the user's layout (AZERTY
+        // has it where US has A), the ANSI one only without a layout.
+        let layouts = super::layout::current();
+        let keycode = super::keys::keycode("q", true, layouts.as_deref()).ok_or_else(|| {
+            ActError::Unsupported("no key types Q on this keyboard layout".into())
+        })?;
+        self.post_hotkey(Hotkey {
+            keycode,
+            flags: ffi::kCGEventFlagMaskControl | ffi::kCGEventFlagMaskCommand,
+        })
+    }
+
+    fn screenshot_toolbar(&self) -> Result<(), ActError> {
+        open_app(SCREENSHOT_BUNDLE, true)
+    }
+
+    fn sleep_now(&self) -> Result<(), ActError> {
+        let out = Command::new("/usr/bin/pmset")
+            .arg("sleepnow")
+            .output()
+            .map_err(|e| ActError::Platform(format!("cannot run pmset: {e}")))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(ActError::Platform("pmset refused to sleep".into()))
+        }
+    }
+
+    fn toggle_dark_mode(&self) -> Result<(bool, bool), ActError> {
+        automation_allowed(SYSTEM_EVENTS)?;
+        let out = osascript(TOGGLE_DARK)?;
+        let mut words = out.split_whitespace().map(parse_bool);
+        match (words.next(), words.next()) {
+            (Some(Some(before)), Some(Some(after))) => Ok((before, after)),
+            _ => Err(ActError::Platform(
+                "the appearance could not be read back".into(),
+            )),
+        }
+    }
+
+    fn dark_mode(&self) -> Result<bool, ActError> {
+        automation_allowed(SYSTEM_EVENTS)?;
+        parse_bool(osascript(READ_DARK)?.trim())
+            .ok_or_else(|| ActError::Platform("the appearance could not be read".into()))
+    }
+
+    fn open_system_app(&self, bundle_id: &str) -> Result<(), ActError> {
+        open_app(bundle_id, true)
+    }
+
+    fn symbolic_hotkey(&self, id: u32) -> Result<Option<HotkeyEntry>, ActError> {
+        let prefs = read_symbolic_hotkeys().map_err(ActError::from)?;
+        match prefs {
+            None => Ok(None),
+            Some(dict) => hotkey_entry(&dict, id).map_err(ActError::from),
+        }
+    }
+
+    fn post_hotkey(&self, key: Hotkey) -> Result<(), ActError> {
         // SAFETY: plain constructor; the result is owned (+1) or null.
         let source = unsafe { ffi::CGEventSourceCreate(ffi::kCGEventSourceStatePrivate) };
         if source.is_null() {
             return Err(ActError::Platform("cannot create an event source".into()));
         }
         let source = Owned(source);
-        let flags = ffi::kCGEventFlagMaskControl | ffi::kCGEventFlagMaskCommand;
-        for down in [true, false] {
+        // The modifier keys go down and up around the key, each with the
+        // flags held so far: at the HID level the window server takes the
+        // modifier state from these events.
+        let mods = super::keys::modifier_keys_of(key.flags);
+        let mut held = key.flags & !mods.iter().fold(0, |a, (_, f)| a | f);
+        let post = |code: u16, down: bool, flags: u64| -> Result<(), ActError> {
             // SAFETY: `source.0` is a valid source; the result is owned or
             // null, checked below, and released by `Owned`.
-            let ev = Owned(unsafe { ffi::CGEventCreateKeyboardEvent(source.0, KEY_Q, down) });
+            let ev = Owned(unsafe { ffi::CGEventCreateKeyboardEvent(source.0, code, down) });
             if ev.0.is_null() {
                 return Err(ActError::Platform("cannot create a key event".into()));
             }
@@ -320,22 +404,302 @@ impl SystemControl for MacSystem {
                 ffi::CGEventSetFlags(ev.0, flags);
                 post_tagged(ev.0);
             }
+            Ok(())
+        };
+        for &(code, flag) in &mods {
+            held |= flag;
+            post(code, true, held)?;
+        }
+        post(key.keycode, true, key.flags)?;
+        post(key.keycode, false, key.flags)?;
+        for &(code, flag) in mods.iter().rev() {
+            held &= !flag;
+            post(code, false, held)?;
         }
         Ok(())
     }
 
-    fn screenshot_toolbar(&self) -> Result<(), ActError> {
-        let ws = NSWorkspace::sharedWorkspace();
-        let url = ws
-            .URLForApplicationWithBundleIdentifier(&NSString::from_str(SCREENSHOT_BUNDLE))
-            .ok_or_else(|| ActError::Unsupported("Screenshot.app is not installed".into()))?;
-        let config = objc2_app_kit::NSWorkspaceOpenConfiguration::configuration();
-        config.setActivates(true);
-        config.setAddsToRecentItems(false);
-        config.setPromptsUserIfNeeded(false);
-        ws.openApplicationAtURL_configuration_completionHandler(&url, &config, None);
-        Ok(())
+    fn empty_trash(&self) -> Result<(), ActError> {
+        automation_allowed(FINDER)?;
+        osascript(EMPTY_TRASH_SCRIPT).map(|_| ())
     }
+
+    fn end_session(&self, how: SessionEnd) -> Result<(), ActError> {
+        automation_allowed(SYSTEM_EVENTS)?;
+        let script = match how {
+            SessionEnd::LogOut => "tell application \"System Events\" to log out",
+            SessionEnd::Restart => "tell application \"System Events\" to restart",
+            SessionEnd::ShutDown => "tell application \"System Events\" to shut down",
+        };
+        osascript(script).map(|_| ())
+    }
+}
+
+/// The direct window routes on macOS: `MacAx::window_action` and
+/// `MacAx::hide_app`, each subscribed to the app before it acts.
+impl crate::system::WindowRoutes for reflex_ax::MacAx {
+    fn window(
+        &self,
+        app: &reflex_types::AppId,
+        action: reflex_ax::WindowAction,
+        timeout: Duration,
+    ) -> Result<reflex_ax::Performed<reflex_ax::WindowState>, reflex_ax::WindowError> {
+        self.window_action(app, action, timeout)
+    }
+
+    fn hide(
+        &self,
+        app: &reflex_types::AppId,
+        timeout: Duration,
+    ) -> Result<reflex_ax::Performed<bool>, reflex_ax::WindowError> {
+        self.hide_app(app, true, timeout)
+    }
+}
+
+/// Opens a system app by bundle id through LaunchServices, without
+/// waiting. `Unsupported` when it is not installed.
+fn open_app(bundle_id: &str, activates: bool) -> Result<(), ActError> {
+    let ws = NSWorkspace::sharedWorkspace();
+    let url = ws
+        .URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle_id))
+        .ok_or_else(|| ActError::Unsupported(format!("{bundle_id} is not installed")))?;
+    let config = objc2_app_kit::NSWorkspaceOpenConfiguration::configuration();
+    config.setActivates(activates);
+    config.setAddsToRecentItems(false);
+    config.setPromptsUserIfNeeded(false);
+    ws.openApplicationAtURL_configuration_completionHandler(&url, &config, None);
+    Ok(())
+}
+
+/// The bundle id of System Events, the target of appearance and session
+/// scripts.
+const SYSTEM_EVENTS: &str = "com.apple.systemevents";
+/// The bundle id of the Finder.
+const FINDER: &str = "com.apple.finder";
+
+/// Switches the appearance; prints whether it was dark and whether it is.
+const TOGGLE_DARK: &str = "tell application \"System Events\" to tell appearance preferences
+set was to dark mode
+set dark mode to not was
+return (was as text) & \" \" & (dark mode as text)
+end tell";
+/// Prints whether the appearance is dark.
+const READ_DARK: &str =
+    "tell application \"System Events\" to tell appearance preferences to get dark mode";
+/// Empties the trash.
+const EMPTY_TRASH_SCRIPT: &str = "tell application \"Finder\" to empty trash";
+
+fn parse_bool(s: &str) -> Option<bool> {
+    match s {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Runs a fixed AppleScript with `/usr/bin/osascript` (an argument vector,
+/// never a shell) and returns what it printed.
+fn osascript(script: &str) -> Result<String, ActError> {
+    let out = Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(script)
+        .output()
+        .map_err(|e| ActError::Platform(format!("cannot run osascript: {e}")))?;
+    if !out.status.success() {
+        return Err(ActError::Platform(format!(
+            "the script failed (status {:?})",
+            out.status.code()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+#[repr(C)]
+struct AeDesc {
+    descriptor_type: u32,
+    data_handle: *mut c_void,
+}
+
+/// `typeApplicationBundleID`.
+const TYPE_BUNDLE_ID: u32 = four(b"bund");
+/// `typeWildCard`.
+const TYPE_WILDCARD: u32 = four(b"****");
+/// `errAEEventNotPermitted`: the user said no.
+const AE_NOT_PERMITTED: i32 = -1743;
+/// `errAEEventWouldRequireUserConsent`: never asked yet.
+const AE_NEEDS_CONSENT: i32 = -1744;
+/// `procNotFound`: the target is not running.
+const PROC_NOT_FOUND: i32 = -600;
+
+#[link(name = "CoreServices", kind = "framework")]
+extern "C" {
+    fn AECreateDesc(type_code: u32, data: *const c_void, size: isize, result: *mut AeDesc) -> i16;
+    fn AEDisposeDesc(desc: *mut AeDesc) -> i16;
+    fn AEDeterminePermissionToAutomateTarget(
+        target: *const AeDesc,
+        event_class: u32,
+        event_id: u32,
+        ask_user_if_needed: u8,
+    ) -> i32;
+}
+
+/// The Automation permission for `bundle_id`, asked without a prompt.
+fn automation_status(bundle_id: &str) -> Result<i32, ActError> {
+    let mut desc = AeDesc {
+        descriptor_type: 0,
+        data_handle: std::ptr::null_mut(),
+    };
+    // SAFETY: the pointer and length describe the bytes of `bundle_id`,
+    // which outlive the call (the descriptor copies them); `desc` is a
+    // live local the call fills.
+    let err = unsafe {
+        AECreateDesc(
+            TYPE_BUNDLE_ID,
+            bundle_id.as_ptr().cast(),
+            bundle_id.len() as isize,
+            &mut desc,
+        )
+    };
+    if err != 0 {
+        return Err(ActError::Platform(format!(
+            "cannot address {bundle_id} (error {err})"
+        )));
+    }
+    // SAFETY: `desc` was created above; `askUserIfNeeded` is false, so no
+    // prompt is shown. The descriptor is disposed once, after the call.
+    let status = unsafe {
+        let s = AEDeterminePermissionToAutomateTarget(&desc, TYPE_WILDCARD, TYPE_WILDCARD, 0);
+        AEDisposeDesc(&mut desc);
+        s
+    };
+    Ok(status)
+}
+
+/// Refuses (`Unsupported`, nothing sent) unless this process may already
+/// send Apple Events to `bundle_id`. A target that is not running (System
+/// Events starts on demand) is started hidden, and asked again for up to
+/// 2 s.
+fn automation_allowed(bundle_id: &str) -> Result<(), ActError> {
+    let mut status = automation_status(bundle_id)?;
+    if status == PROC_NOT_FOUND {
+        open_app(bundle_id, false)?;
+        let start = Instant::now();
+        while status == PROC_NOT_FOUND && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(100));
+            status = automation_status(bundle_id)?;
+        }
+    }
+    match status {
+        0 => Ok(()),
+        AE_NOT_PERMITTED => Err(ActError::Unsupported(format!(
+            "Automation of {bundle_id} was refused in System Settings > Privacy & Security > \
+             Automation; nothing was sent"
+        ))),
+        AE_NEEDS_CONSENT => Err(ActError::Unsupported(format!(
+            "Reflex has not been allowed to control {bundle_id} yet (Automation permission); \
+             nothing was sent"
+        ))),
+        other => Err(ActError::Platform(format!(
+            "the Automation permission for {bundle_id} could not be read (status {other})"
+        ))),
+    }
+}
+
+/// The symbolic hotkeys preference's domain and key.
+const HOTKEYS_DOMAIN: &str = "com.apple.symbolichotkeys";
+const HOTKEYS_KEY: &str = "AppleSymbolicHotKeys";
+/// `kCFPropertyListXMLFormat_v1_0`.
+const XML_FORMAT: isize = 100;
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFPreferencesAppSynchronize(app: ffi::CFStringRef) -> u8;
+    fn CFPreferencesCopyAppValue(key: ffi::CFStringRef, app: ffi::CFStringRef) -> ffi::CFTypeRef;
+    fn CFPropertyListCreateData(
+        alloc: ffi::CFAllocatorRef,
+        list: ffi::CFTypeRef,
+        format: isize,
+        options: usize,
+        error: *mut ffi::CFTypeRef,
+    ) -> ffi::CFTypeRef;
+    fn CFDataGetLength(data: ffi::CFTypeRef) -> isize;
+    fn CFDataGetBytePtr(data: ffi::CFTypeRef) -> *const u8;
+}
+
+/// The `AppleSymbolicHotKeys` dictionary, read fresh. `Ok(None)` when the
+/// preference holds none (every shortcut at its default).
+fn read_symbolic_hotkeys() -> Result<Option<plist::Value>, ShortcutError> {
+    let domain = ffi::cf_string(HOTKEYS_DOMAIN);
+    let key = ffi::cf_string(HOTKEYS_KEY);
+    // SAFETY: valid CFStrings; the value follows the Copy rule (owned or
+    // null) and is released by `ffi::Owned`.
+    let value = unsafe {
+        CFPreferencesAppSynchronize(domain.get());
+        ffi::Owned::from_create(CFPreferencesCopyAppValue(key.get(), domain.get()))
+    };
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    // SAFETY: `value` is a valid property list; the data follows the
+    // Create rule and is released by `ffi::Owned`; its bytes are read
+    // while it lives.
+    let bytes = unsafe {
+        let data = ffi::Owned::from_create(CFPropertyListCreateData(
+            std::ptr::null(),
+            value.get(),
+            XML_FORMAT,
+            0,
+            std::ptr::null_mut(),
+        ))
+        .ok_or_else(|| ShortcutError::Unreadable("cannot serialize the preference".into()))?;
+        let len = usize::try_from(CFDataGetLength(data.get())).unwrap_or(0);
+        let ptr = CFDataGetBytePtr(data.get());
+        if ptr.is_null() {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(ptr, len).to_vec()
+        }
+    };
+    plist::Value::from_reader_xml(std::io::Cursor::new(bytes))
+        .map(Some)
+        .map_err(|e| ShortcutError::Unreadable(e.to_string()))
+}
+
+/// The entry with `id` in an `AppleSymbolicHotKeys` dictionary. `Ok(None)`
+/// when there is none.
+fn hotkey_entry(dict: &plist::Value, id: u32) -> Result<Option<HotkeyEntry>, ShortcutError> {
+    let dict = dict
+        .as_dictionary()
+        .ok_or_else(|| ShortcutError::Unreadable("the preference is not a dictionary".into()))?;
+    let Some(entry) = dict.get(&id.to_string()) else {
+        return Ok(None);
+    };
+    let entry = entry
+        .as_dictionary()
+        .ok_or_else(|| ShortcutError::Unreadable(format!("entry {id} is not a dictionary")))?;
+    let int = |v: &plist::Value| {
+        v.as_signed_integer()
+            .or_else(|| v.as_unsigned_integer().and_then(|u| i64::try_from(u).ok()))
+            .or_else(|| v.as_real().map(|r| r as i64))
+    };
+    let enabled = entry
+        .get("enabled")
+        .and_then(|v| v.as_boolean().or_else(|| int(v).map(|i| i != 0)));
+    // A parameter that is not a number is dropped, so the list is too short
+    // and `binding` calls it malformed.
+    let parameters = entry
+        .get("value")
+        .and_then(|v| v.as_dictionary())
+        .and_then(|v| v.get("parameters"))
+        .map(|p| {
+            p.as_array()
+                .map(|a| a.iter().filter_map(int).collect())
+                .unwrap_or_default()
+        });
+    Ok(Some(HotkeyEntry {
+        enabled,
+        parameters,
+    }))
 }
 
 /// An owned Quartz object (event or event source), released on drop.
@@ -347,5 +711,53 @@ impl Drop for Owned {
             // SAFETY: a +1 reference from a Create function, released once.
             unsafe { ffi::CFRelease(self.0.cast_const()) }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::{binding, SystemShortcut};
+
+    /// A preference as macOS writes it: Show Desktop turned off, Spotlight
+    /// moved to control-space, Mission Control with `enabled` only.
+    const PREFS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>32</key><dict><key>enabled</key><true/></dict>
+<key>36</key><dict><key>enabled</key><false/><key>value</key><dict>
+  <key>parameters</key><array><integer>65535</integer><integer>103</integer><integer>8388608</integer></array>
+  <key>type</key><string>standard</string></dict></dict>
+<key>64</key><dict><key>enabled</key><integer>1</integer><key>value</key><dict>
+  <key>parameters</key><array><integer>32</integer><integer>49</integer><integer>262144</integer></array>
+  <key>type</key><string>standard</string></dict></dict>
+</dict></plist>"#;
+
+    fn prefs() -> plist::Value {
+        plist::Value::from_reader_xml(std::io::Cursor::new(PREFS)).unwrap()
+    }
+
+    #[test]
+    fn the_preference_entries_are_read_as_written() {
+        let p = prefs();
+        let get = |s: SystemShortcut| binding(s, hotkey_entry(&p, s.id()).unwrap().as_ref());
+        assert_eq!(
+            get(SystemShortcut::ShowDesktop),
+            Err(ShortcutError::Disabled(SystemShortcut::ShowDesktop))
+        );
+        assert_eq!(
+            get(SystemShortcut::Spotlight),
+            Ok(Hotkey {
+                keycode: 49,
+                flags: 0x40000
+            })
+        );
+        assert_eq!(
+            get(SystemShortcut::MissionControl),
+            Ok(SystemShortcut::MissionControl.default_binding())
+        );
+        // No entry: the default.
+        assert_eq!(hotkey_entry(&p, 30).unwrap(), None);
+        assert!(hotkey_entry(&plist::Value::Boolean(true), 30).is_err());
     }
 }

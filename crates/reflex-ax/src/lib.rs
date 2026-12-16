@@ -14,12 +14,15 @@
 //! - [`WindowControl`] and [`perform`]: direct window actions (minimize,
 //!   full screen, close, raise) and hiding an app, each with a typed error
 //!   that says when to fall back to keys and a post-state to check.
+//! - [`dialog_context`]: the dialog text around an element that the safety
+//!   gate is given, one rule for the executor and the learner.
 //!
 //! Everything except `MacAx` compiles on any platform. Platform code sits
 //! behind the `AxSource` trait so Windows and Linux can follow.
 
 mod apps;
 mod checker;
+mod dialog;
 mod eval;
 #[cfg(test)]
 mod fake;
@@ -46,6 +49,7 @@ mod signing;
 
 pub use apps::{Activation, ActivationHistory, AppActivations, FakeActivations};
 pub use checker::{EventChecker, QuickCheck, DEFAULT_SLICE};
+pub use dialog::{dialog_context, CONTEXT_CEILING_CHARS};
 pub use eval::{
     eval, explain, explain_redacting, judge, judge_knowing, proven, proven_knowing, RunningFacts,
     Truth,

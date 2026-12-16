@@ -11,16 +11,15 @@
 //! selector pinned to the exact node the gate judged.
 
 use crate::resolve::{
-    action_for_record, bare_role, control_char_problem, dialog_context, landing_path,
-    map_predicate_selectors, map_selectors, pinned_action, press_label, selector_of, target_kind,
-    TargetKind,
+    action_for_record, bare_role, control_char_problem, landing_path, map_predicate_selectors,
+    map_selectors, pinned_action, press_label, selector_of, target_kind, TargetKind,
 };
 use crate::results::{secrets_of, REDACTED};
 use crate::{
     ExecError, Executor, RouteSkip, RouteUsed, RunContext, RunOutcome, RunStatus, SkipReason,
     StepOutcome, StepStatus,
 };
-use reflex_ax::Truth;
+use reflex_ax::{dialog_context, Truth};
 use reflex_types::Selector;
 use reflex_types::{
     ActError, ActionRecord, AppId, AxError, AxNode, AxTree, CancelToken, CheckKind, CheckOutcome,
@@ -272,7 +271,12 @@ fn gate_input(
         // No node (no focus, no snapshot) means unknown: never a guess.
         target_role: node.map(|n| n.role.clone()),
         target_secure: node.map(|n| n.secure),
-        declared_risk: step.risk.clone(),
+        // A call that can lose work or cannot be undone carries its own
+        // risk when the step declares none (`system::call_risk`).
+        declared_risk: step
+            .risk
+            .clone()
+            .or_else(|| crate::system::action_risk(action).map(str::to_owned)),
         advisory_score: None,
         // The dialog around the target, so "OK" in "Delete everything?"
         // is judged with its question.
@@ -1524,6 +1528,20 @@ fn reobserve(
     (fresh, gated)
 }
 
+/// `steps` with the risk of their calls (`system::call_risk`) declared on
+/// every step that declares none: such a step is gated with that risk (the
+/// gate always asks), never skipped as already done, never retried, and no
+/// step before it in its route is skipped. The routine itself is not
+/// changed.
+fn with_call_risk(mut steps: Vec<Step>) -> Vec<Step> {
+    for s in &mut steps {
+        if s.risk.is_none() {
+            s.risk = crate::system::action_risk(&s.action).map(str::to_owned);
+        }
+    }
+    steps
+}
+
 /// Runs one step through the whole engine. Does not record: the caller
 /// decides whether the step counts (a route found not to exist does not).
 fn execute(
@@ -2462,7 +2480,13 @@ fn run_routine_inner(
                     reversible: routine.reversible,
                     route: Some(index),
                 };
-                out.steps = skip_all(exec, &route.steps(), slots, &sc, tree.as_ref());
+                out.steps = skip_all(
+                    exec,
+                    &with_call_risk(route.steps()),
+                    slots,
+                    &sc,
+                    tree.as_ref(),
+                );
                 for o in &out.steps {
                     send(exec, &o.record);
                 }
@@ -2487,7 +2511,7 @@ fn run_routine_inner(
         let more = pos + 1 < order.len();
         let route = &routine.routes[index];
         let rung = route.rung();
-        let steps = route.steps();
+        let steps = with_call_risk(route.steps());
         if let Some(reason) = missing_slot(&steps, slots) {
             out.skipped.push(RouteSkip {
                 index,
@@ -2834,6 +2858,7 @@ pub(crate) fn run_step(
 ) -> StepOutcome {
     let app = target_app(exec, ctx, None);
     let run_state = RunState::default();
+    let step = &with_call_risk(vec![step.clone()])[0];
     let sc = StepCtx {
         ctx,
         app: app.as_ref(),

@@ -291,7 +291,7 @@ impl Vocabulary {
     /// Score of a heard word against a literal word of a template: 1 when
     /// equal, a fuzzy score when the literal is a name of an allowed object
     /// type and the heard word may stand for it, otherwise `None`.
-    fn word_score(
+    pub(crate) fn word_score(
         &self,
         heard: &str,
         literal: &str,

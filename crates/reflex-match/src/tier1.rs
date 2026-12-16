@@ -34,8 +34,8 @@ use crate::candidates::CandidateItem;
 use crate::decision::ShadowHit;
 use crate::entities::{EntityLookup, EntityResolver};
 use crate::frames::{frame_allows, Frames};
-use crate::normalize::is_correction;
 use crate::normalize::{fold_numbers, raw_words};
+use crate::normalize::{is_correction, is_protected};
 use crate::normalize::{is_function_word, is_negation, normalize, without_negations};
 use crate::phonetic::{similarity, sound_distance, sound_key, sound_tolerance};
 use crate::plan::AppNames;
@@ -345,6 +345,16 @@ fn strip_app_tail(heard: &mut Vec<String>, names: &[Vec<String>]) {
 /// Confidence of an app recognized only by how its name sounds: just over
 /// the default `accept` (0.85), under every other kind of match.
 const SOUND_SCORE: f32 = 0.86;
+
+/// An app qualifier found by [`Tier1::app_qualified`]: the name's score,
+/// its sound distance when heard only by sound, the app (display name in
+/// lower case), the rest of the words and the words heard for the name.
+type Qualifier = (f32, Option<f32>, String, Vec<String>, Vec<String>);
+
+/// How much further by [`sound_distance`] than [`sound_tolerance`] the
+/// frontmost app's name may be heard in [`Tier1::sound_alike`]: one more
+/// vowel or voiced/voiceless swap, no more.
+pub const FRONT_SOUND_SLACK: f32 = 0.5;
 
 /// How much further by [`sound_distance`] than the closest candidate every
 /// other candidate of a sound-alike match must be.
@@ -665,21 +675,31 @@ pub(crate) fn is_menu_routine(r: &Routine) -> bool {
 /// launches (brings forward) or quits an app (`open calendar`, `quit
 /// slack`). Not one that does anything after the launch (`show the month
 /// view`, whose route launches Calendar and then presses a key).
-fn app_level(r: &Routine) -> bool {
+///
+/// Also app-level navigation (plan v2, section 9.4: "open a System Settings
+/// pane"): no slots, and every route one link with no further step (`open
+/// sound settings`). Its request names what it opens. A link with a slot
+/// (a direct message) is not.
+pub(crate) fn app_level(r: &Routine) -> bool {
+    use reflex_types::StepAction;
+    let launch_or_quit =
+        |s: &reflex_types::Step| matches!(s.action, StepAction::Launch(_) | StepAction::Quit(_));
+    let only_link = |route: &Route| match route {
+        Route::Link { then, .. } => then.is_empty(),
+        Route::Ui { steps } => {
+            matches!(steps.as_slice(), [s] if matches!(s.action, StepAction::Open(_)))
+        }
+        Route::Api { .. } => false,
+    };
     is_generated_app_routine(r)
         || (r.slots.is_empty()
             && !r.routes.is_empty()
-            && r.routes.iter().all(|r| {
-                let steps = r.steps();
-                matches!(r, Route::Ui { .. })
+            && (r.routes.iter().all(|route| {
+                let steps = route.steps();
+                matches!(route, Route::Ui { .. })
                     && !steps.is_empty()
-                    && steps.iter().all(|s| {
-                        matches!(
-                            s.action,
-                            reflex_types::StepAction::Launch(_) | reflex_types::StepAction::Quit(_)
-                        )
-                    })
-            }))
+                    && steps.iter().all(launch_or_quit)
+            }) || r.routes.iter().all(only_link)))
 }
 
 enum Candidate {
@@ -695,15 +715,19 @@ enum Scope<'a> {
     /// app named anywhere in it is named for each of its clauses (`open
     /// slack and dm jack`).
     Scoped(&'a [String]),
+    /// The routines of one app only, which the request names by a
+    /// qualifier taken off its words ([`Tier1::app_qualified`]): `app` is
+    /// its display name in lower case. Its menu routines count as named.
+    App(&'a str),
     Unscoped,
 }
 
 impl Scope<'_> {
-    /// The words of the whole request, when the scope applies.
-    fn request(&self) -> Option<&[String]> {
+    /// The one app whose routines are candidates, if the scope says so.
+    fn only_app(&self) -> Option<&str> {
         match self {
-            Scope::Scoped(w) => Some(w),
-            Scope::Unscoped => None,
+            Scope::App(app) => Some(app),
+            _ => None,
         }
     }
 }
@@ -916,6 +940,47 @@ impl Tier1 {
         hearing: Hearing,
         scope: Scope<'_>,
     ) -> Result<Tier1Result, StoreError> {
+        let plain = self.match_plain(words, hearing, scope)?;
+        if hearing == Hearing::Whole
+            && matches!(
+                plain.outcome,
+                Tier1Outcome::NoMatch | Tier1Outcome::MissingObject { .. }
+            )
+        {
+            if let Some(m) = self.bare_front_verb(&plain.words)? {
+                return Ok(Tier1Result {
+                    outcome: Tier1Outcome::Match(m),
+                    ..plain
+                });
+            }
+        }
+        // An app named by a qualifier (`calendar week view`, `dm jack on
+        // slack`): only when the words alone gave no complete match.
+        let settled = match &plain.outcome {
+            Tier1Outcome::Match(m) => m.complete(),
+            Tier1Outcome::Vetoed { .. } | Tier1Outcome::MissingObject { .. } => true,
+            Tier1Outcome::Weak(_) | Tier1Outcome::Ambiguous(_) | Tier1Outcome::NoMatch => false,
+        };
+        if settled || hearing == Hearing::Partial || !matches!(scope, Scope::Scoped(_)) {
+            return Ok(plain);
+        }
+        let plain_matched = matches!(plain.outcome, Tier1Outcome::Match(_));
+        if let Some(m) = self.app_qualified(&plain.words, hearing, plain_matched)? {
+            return Ok(Tier1Result {
+                outcome: Tier1Outcome::Match(m),
+                ..plain
+            });
+        }
+        Ok(plain)
+    }
+
+    /// [`Tier1::match_as`] without the app qualifier pass.
+    fn match_plain(
+        &self,
+        words: Vec<String>,
+        hearing: Hearing,
+        scope: Scope<'_>,
+    ) -> Result<Tier1Result, StoreError> {
         let strict = self.strict_as(words, hearing, scope)?;
         if hearing == Hearing::Partial {
             return Ok(strict);
@@ -978,15 +1043,13 @@ impl Tier1 {
                 continue;
             }
             // A menu routine: its app named, or its app in front.
-            if c.menu && !self.menu_allowed(c, words, None, hearing) {
+            if c.menu && !self.menu_ok(c, words, None, hearing, scope) {
                 continue;
             }
-            let in_scope = match scope.request() {
-                None => true,
-                Some(req) => {
-                    self.scope_allows(c, words, None, &[]) || self.names_app(c, req, None, &[])
-                }
-            };
+            if !self.app_ok(c, scope) {
+                continue;
+            }
+            let in_scope = self.scope_ok(c, words, None, &[], scope);
             let mut tries: Vec<&[String]> = vec![words];
             if !c.irreversible {
                 // Another app named: not this routine's request.
@@ -1049,7 +1112,7 @@ impl Tier1 {
             };
             // Out of scope: only a veto counts. A typo of the app's name
             // that the alignment took for it names the app.
-            let in_scope = in_scope || self.scope_allows(c, words, None, &a.fuzzy);
+            let in_scope = in_scope || self.scope_ok(c, words, None, &a.fuzzy, scope);
             match self.finish(c, ti, a, t_words, words, verb)? {
                 Some(Candidate::Ok(_)) if !in_scope => {}
                 Some(Candidate::Ok(m)) if c.active() => active.push(*m),
@@ -1064,6 +1127,7 @@ impl Tier1 {
             .into_iter()
             .filter(|m| m.confidence >= m.accept)
             .collect();
+        self.yield_to_front(&mut active, words, None);
         let outcome = if !active.is_empty() {
             self.prefer_frontmost(self.break_app_tie(self.rank(active)))
         } else if let Some((routine, rule)) = vetoes.into_iter().next() {
@@ -1077,6 +1141,239 @@ impl Tier1 {
             outcome,
             shadow,
         })
+    }
+
+    /// An app-level verb said with no object, on a whole final transcript
+    /// or typed request only, applies to the frontmost app: `quit`, `quit
+    /// this`, `quit it`, `quit the app`, `close this app` run its quit
+    /// routine (the store's generated `quit.<bundle>`, which confirms as
+    /// `quit <app>` does); `hide`, `hide it`, `hide this app` its hide
+    /// routine (a routine of the app with the trigger `hide this app`).
+    /// A bare `close` is a window or an app: nothing. With no app in
+    /// front, nothing.
+    fn bare_front_verb(&self, words: &[String]) -> Result<Option<Tier1Match>, StoreError> {
+        const QUIT: &[&str] = &[
+            "quit",
+            "quit this",
+            "quit it",
+            "quit the app",
+            "quit this app",
+            "close this app",
+            "close the app",
+        ];
+        const HIDE: &[&str] = &["hide", "hide it", "hide this app", "hide the app"];
+        if self.frontmost.is_none() {
+            return Ok(None);
+        }
+        let said = words.join(" ");
+        let quit = QUIT.contains(&said.as_str());
+        if !quit && !HIDE.contains(&said.as_str()) {
+            return Ok(None);
+        }
+        let Some(c) = self.routines.iter().find(|c| {
+            c.active()
+                && self.app_in_front(c)
+                && if quit {
+                    c.generated_app && c.routine.id.as_str().starts_with("quit.")
+                } else {
+                    c.routine.triggers.iter().any(|t| t == "hide this app")
+                }
+        }) else {
+            return Ok(None);
+        };
+        let Some(key) = self.app_key(c) else {
+            return Ok(None);
+        };
+        // The routine's own first trigger without a slot, matched among
+        // the front app's routines: the same match `quit slack` gives.
+        let Some(trigger) = c
+            .triggers
+            .iter()
+            .find(|t| !t.parts.iter().any(|p| matches!(p, Part::Slot(_))))
+        else {
+            return Ok(None);
+        };
+        let as_said: Vec<String> = trigger.literals().map(str::to_owned).collect();
+        let r = self.match_plain(as_said, Hearing::Whole, Scope::App(&key))?;
+        Ok(match r.outcome {
+            Tier1Outcome::Match(m) if m.routine == c.routine.id && m.complete() => Some(m),
+            _ => None,
+        })
+    }
+
+    /// An app named by a qualifier at either end of a final transcript or
+    /// typed request, and the rest of the words matched among that app's
+    /// routines only ([`Scope::App`]), whatever app is in front:
+    ///
+    /// - `<app> <command>` (`calendar week view`), `<command> <app>`, and
+    ///   `<command> in <app>` with any of [`APP_PREPOSITIONS`] (`dm jack
+    ///   on slack`, where the slot then stops before the qualifier);
+    /// - the app by any name the matcher knows for it (its display names
+    ///   and the store's name variants), exactly, or as a typo or the start
+    ///   of a name as app names are matched elsewhere; on a whole request
+    ///   ([`Hearing::Whole`]) also by sound ([`sound_distance`] within
+    ///   [`sound_tolerance`], never a known or trigger word, one app
+    ///   closest by [`SOUND_MARGIN`]), carried as `sound_alike` so the app
+    ///   shows the correction;
+    /// - never on a partial, never with a negation or correction word,
+    ///   never when two apps fit equally well, never when the rest is only
+    ///   a verb and function words (`close slack` stays a quit of Slack);
+    /// - only for a reversible routine: an irreversible one loses only
+    ///   its articles, never an app qualifier (as in [`Tier1::relaxed`]).
+    ///
+    /// The match must be complete, unless `plain_matched` is false (the
+    /// words alone matched nothing confidently).
+    fn app_qualified(
+        &self,
+        words: &[String],
+        hearing: Hearing,
+        plain_matched: bool,
+    ) -> Result<Option<Tier1Match>, StoreError> {
+        if hearing == Hearing::Partial
+            || words.len() < 2
+            || words.iter().any(|w| is_negation(w) || is_correction(w))
+        {
+            return Ok(None);
+        }
+        // Every name of every app with routines, by app.
+        let mut apps: Vec<(String, Vec<Vec<String>>)> = Vec::new();
+        for c in &self.routines {
+            let Some(key) = self.app_key(c) else { continue };
+            let i = match apps.iter().position(|(k, _)| *k == key) {
+                Some(i) => i,
+                None => {
+                    apps.push((key, Vec::new()));
+                    apps.len() - 1
+                }
+            };
+            for n in c.own_names.iter().chain(&c.scope_names) {
+                if !n.is_empty() && !apps[i].1.contains(n) {
+                    apps[i].1.push(n.clone());
+                }
+            }
+        }
+        // (score, sound distance, app, rest, heard)
+        let mut found: Vec<Qualifier> = Vec::new();
+        let app_only = [ObjectType::App];
+        let sound_ok = |heard: &[String]| {
+            heard.iter().all(|w| {
+                !self.vocab.contains(w)
+                    && !self.vocab.is_trigger_word(w)
+                    && !is_function_word(w)
+                    && !is_protected(w)
+            })
+        };
+        let n = words.len();
+        // The heard span at either end (1 to 3 words) and the rest, with a
+        // preposition before a trailing name taken off.
+        let mut spans: Vec<(&[String], Vec<String>)> = Vec::new();
+        for j in 1..n.min(4) {
+            spans.push((&words[..j], words[j..].to_vec()));
+            let mut rest = words[..n - j].to_vec();
+            if rest.len() > 1
+                && rest
+                    .last()
+                    .is_some_and(|w| APP_PREPOSITIONS.contains(&w.as_str()))
+            {
+                rest.pop();
+            }
+            spans.push((&words[n - j..], rest));
+        }
+        for (key, names) in &apps {
+            for name in names {
+                for (heard, rest) in &spans {
+                    // As written, or a typo or the start of the name, word
+                    // for word.
+                    if heard.len() == name.len() {
+                        let score = heard
+                            .iter()
+                            .zip(name)
+                            .map(|(h, l)| self.vocab.word_score(h, l, Some(&app_only)))
+                            .try_fold(1.0f32, |acc, s| s.map(|s| acc * s));
+                        if let Some(score) = score {
+                            found.push((score, None, key.clone(), rest.clone(), heard.to_vec()));
+                            continue;
+                        }
+                    }
+                    if hearing != Hearing::Whole || !sound_ok(heard) {
+                        continue;
+                    }
+                    let h = sound_key(heard);
+                    let hl = h.chars().count();
+                    if hl < 3 {
+                        continue;
+                    }
+                    let d = sound_distance(&h, &sound_key(name));
+                    if d <= sound_tolerance(hl) {
+                        found.push((
+                            SOUND_SCORE,
+                            Some(d),
+                            key.clone(),
+                            rest.clone(),
+                            heard.to_vec(),
+                        ));
+                    }
+                }
+            }
+        }
+        // A rest of only a verb and function words names no command.
+        found.retain(|(_, _, _, rest, _)| {
+            let skip = self.frames.leading(rest).map_or(0, |h| h.words);
+            rest[skip..]
+                .iter()
+                .any(|w| !is_function_word(w) && !LEAD_INS.contains(&w.as_str()))
+        });
+        // Exact or typed names first; by sound only when nothing else.
+        let typed: Vec<_> = found.iter().filter(|f| f.1.is_none()).cloned().collect();
+        let pool = if typed.is_empty() { found } else { typed };
+        let Some(top) = pool.iter().map(|f| f.0).max_by(f32::total_cmp) else {
+            return Ok(None);
+        };
+        let low = pool
+            .iter()
+            .filter_map(|f| f.1)
+            .min_by(f32::total_cmp)
+            .unwrap_or(0.0);
+        let best: Vec<_> = pool
+            .iter()
+            .filter(|f| match f.1 {
+                None => f.0 == top,
+                Some(d) => d < low + SOUND_MARGIN,
+            })
+            .collect();
+        let first = &best[0];
+        if best.iter().any(|f| f.2 != first.2) {
+            return Ok(None);
+        }
+        let (score, distance, app, rest, heard) = (*first).clone();
+        let r = self.match_plain(rest, hearing, Scope::App(&app))?;
+        let Tier1Outcome::Match(mut m) = r.outcome else {
+            return Ok(None);
+        };
+        if (!m.complete() && plain_matched) || m.irreversible {
+            return Ok(None);
+        }
+        let shown = self
+            .routine(&m.routine)
+            .and_then(|r| r.valid_for.as_ref())
+            .map(|v| self.apps.display(v.app.as_str()))
+            .unwrap_or_else(|| app.clone());
+        if score < 1.0 {
+            let hit = FuzzyHit {
+                heard: heard.join(" "),
+                name: shown,
+                score,
+            };
+            m.confidence = (m.confidence * score).min(score);
+            m.fuzzy.push(hit.clone());
+            if distance.is_some() {
+                m.sound_alike = Some(hit);
+            }
+        }
+        if m.confidence < m.accept {
+            return Ok(None);
+        }
+        Ok(Some(m))
     }
 
     /// Another routine of `c`'s app, without slots, that `value` asks for
@@ -1226,13 +1523,16 @@ impl Tier1 {
         }
         // How far the heard key is from a name's key, the name's first
         // consonant clipped or not; `None` past the tolerance.
-        let cost = |n: &str| {
+        // The frontmost app's name may be FRONT_SOUND_SLACK further: the
+        // user most often names the app in front.
+        let cost = |n: &str, front: bool| {
             let mut d = sound_distance(&h, n);
             let mut rest = n.chars();
             if hl >= 3 && rest.next().is_some_and(|c| !"aeiou".contains(c)) {
                 d = d.min(sound_distance(&h, rest.as_str()));
             }
-            (d <= sound_tolerance(hl)).then_some(d)
+            let slack = if front { FRONT_SOUND_SLACK } else { 0.0 };
+            (d <= sound_tolerance(hl) + slack).then_some(d)
         };
         let quits = |r: &Routine| {
             r.routes
@@ -1275,8 +1575,9 @@ impl Tier1 {
                 // Only a generated routine's trigger is surely verb and app
                 // name (`show or hide the obsidian file list` is not); the
                 // others are matched by an equal key only.
+                let front = self.app_in_front(c);
                 let best = (1..=name.len())
-                    .filter_map(|k| cost(&sound_key(&name[..k])))
+                    .filter_map(|k| cost(&sound_key(&name[..k]), front))
                     .filter(|&d| d == 0.0 || c.generated_app)
                     .min_by(f32::total_cmp);
                 if let Some(d) = best {
@@ -1287,8 +1588,19 @@ impl Tier1 {
         // One app only: the closest, and every other app at least
         // `SOUND_MARGIN` further.
         let low = hits.iter().map(|x| x.3).min_by(f32::total_cmp)?;
-        let first = hits.iter().find(|x| x.3 == low)?.0.clone();
-        if hits
+        let mut first = hits.iter().find(|x| x.3 == low)?.0.clone();
+        // A tie (within the margin) that the frontmost app is closest in
+        // goes to it.
+        let front = self
+            .frontmost
+            .as_ref()
+            .map(|f| self.apps.display(f.as_str()));
+        if let Some(f) = front.filter(|f| {
+            hits.iter()
+                .any(|x| x.0.eq_ignore_ascii_case(f) && x.3 == low)
+        }) {
+            first = f;
+        } else if hits
             .iter()
             .any(|x| !x.0.eq_ignore_ascii_case(&first) && x.3 < low + SOUND_MARGIN)
         {
@@ -1593,6 +1905,15 @@ impl Tier1 {
             .filter(|m| m.confidence >= m.accept)
             .collect();
 
+        // On a partial the frontmost app's menu routines are no
+        // candidates (final only); one that the final would prefer holds
+        // a system route back, so nothing is committed before the final.
+        let held = if hearing == Hearing::Partial {
+            self.front_menu_hold(&words, verb)
+        } else {
+            None
+        };
+        self.yield_to_front(&mut active, &words, held);
         let outcome = if !active.is_empty() {
             self.break_app_tie(self.rank(active))
         } else if let Some((routine, rule)) = vetoes.into_iter().next() {
@@ -1642,12 +1963,10 @@ impl Tier1 {
         }
         let mut found: Vec<Tier1Match> = Vec::new();
         for c in self.routines.iter().filter(|c| c.active() && !c.menu) {
-            let in_scope = |t: &Template| match scope.request() {
-                None => true,
-                Some(req) => {
-                    self.scope_allows(c, words, Some(t), &[]) || self.names_app(c, req, None, &[])
-                }
-            };
+            if !self.app_ok(c, scope) {
+                continue;
+            }
+            let in_scope = |t: &Template| self.scope_ok(c, words, Some(t), &[], scope);
             for (ti, t) in c.triggers.iter().enumerate() {
                 let Some((Part::Slot(slot), head)) = t.parts.split_last() else {
                     continue;
@@ -1698,6 +2017,71 @@ impl Tier1 {
             1 => found.pop(),
             _ => None,
         }
+    }
+
+    /// Plan v2, section 7.4: the frontmost app's routes are the specific
+    /// ones. When the request names no app other than the frontmost one,
+    /// a system route ([`Tier1::system_route`]) drops out for a routine of
+    /// the frontmost app (hand-written or generated from its menu) that
+    /// matches the words as well: the same confidence and at least as
+    /// many literal words. A system route that matches better stays.
+    /// `held` is the best (confidence, literal words) of a frontmost
+    /// app's routine that is no candidate yet (a menu routine on a
+    /// partial): it holds the system route back the same way.
+    fn yield_to_front(
+        &self,
+        active: &mut Vec<Tier1Match>,
+        words: &[String],
+        held: Option<(f32, usize)>,
+    ) {
+        if self.frontmost.is_none() {
+            return;
+        }
+        let compiled = |m: &Tier1Match| self.compiled(&m.routine);
+        let system = |m: &Tier1Match| compiled(m).is_some_and(|c| self.system_route(c));
+        if !active.iter().any(system) {
+            return;
+        }
+        let best = active
+            .iter()
+            .filter(|m| compiled(m).is_some_and(|c| self.app_in_front(c) && !self.system_route(c)))
+            .map(|m| (m.confidence, m.literals))
+            .chain(held)
+            .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let Some((conf, literals)) = best else {
+            return;
+        };
+        if self.names_other_app(words) {
+            return;
+        }
+        active.retain(|m| {
+            !system(m) || m.confidence > conf || (m.confidence == conf && m.literals > literals)
+        });
+    }
+
+    /// True when the words name the app of a routine whose app is not in
+    /// front ([`Tier1::names_app`]).
+    fn names_other_app(&self, words: &[String]) -> bool {
+        self.routines.iter().any(|c| {
+            self.app_key(c).is_some()
+                && !self.app_in_front(c)
+                && self.names_app(c, words, None, &[])
+        })
+    }
+
+    /// The best (confidence, literal words) of an active menu routine of
+    /// the frontmost app whose trigger the words say as written: no
+    /// candidate on a partial, but the final would match it.
+    fn front_menu_hold(&self, words: &[String], frame: Option<&VerbFrame>) -> Option<(f32, usize)> {
+        self.frontmost.as_ref()?;
+        let allowed = frame.map(|f| f.objects.as_slice());
+        self.routines
+            .iter()
+            .filter(|c| c.menu && c.active() && self.app_in_front(c))
+            .flat_map(|c| c.triggers.iter())
+            .filter_map(|t| align_with(t, words, &self.exact_vocab, false, allowed, Typos::Off))
+            .map(|a| (a.conf, a.literals))
+            .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
     }
 
     /// Ranks the matches of active routines.
@@ -1823,16 +2207,13 @@ impl Tier1 {
         if bare && (a.conf < 1.0 || !a.fuzzy.is_empty() || a.typos > 0) {
             return Ok(None);
         }
-        if c.menu && !self.menu_allowed(c, words, Some(&c.triggers[ti]), hearing) {
+        if c.menu && !self.menu_ok(c, words, Some(&c.triggers[ti]), hearing, scope) {
             return Ok(None);
         }
-        let in_scope = match scope.request() {
-            None => true,
-            Some(req) => {
-                self.scope_allows(c, words, Some(&c.triggers[ti]), &a.fuzzy)
-                    || self.names_app(c, req, None, &[])
-            }
-        };
+        if !self.app_ok(c, scope) {
+            return Ok(None);
+        }
+        let in_scope = self.scope_ok(c, words, Some(&c.triggers[ti]), &a.fuzzy, scope);
         // Out of scope, only a veto counts: a negation or an opposite of
         // another app's routine still means nothing runs.
         Ok(match self.finish(c, ti, a, words, words, frame)? {
@@ -2078,6 +2459,71 @@ impl Tier1 {
                 let w = fold_numbers(raw_words(&f.name));
                 names().any(|n| *n == w)
             })
+    }
+
+    /// [`Tier1::menu_allowed`], or, off a partial, the app `scope` keeps
+    /// is the routine's: the request names it by a qualifier.
+    fn menu_ok(
+        &self,
+        c: &Compiled,
+        words: &[String],
+        trigger: Option<&Template>,
+        hearing: Hearing,
+        scope: Scope<'_>,
+    ) -> bool {
+        self.menu_allowed(c, words, trigger, hearing)
+            || (hearing != Hearing::Partial
+                && scope.only_app().is_some()
+                && scope.only_app() == self.app_key(c).as_deref())
+    }
+
+    /// False when `scope` keeps one app's routines only and `c` is not
+    /// one of them.
+    fn app_ok(&self, c: &Compiled, scope: Scope<'_>) -> bool {
+        scope
+            .only_app()
+            .is_none_or(|app| self.app_key(c).as_deref() == Some(app))
+    }
+
+    /// Whether `c` is a candidate under `scope`: always without it; with
+    /// one app kept, when it is that app's; otherwise by
+    /// [`Tier1::scope_allows`] on the clause's words, or its app named
+    /// anywhere in the whole request.
+    fn scope_ok(
+        &self,
+        c: &Compiled,
+        words: &[String],
+        trigger: Option<&Template>,
+        fuzzy: &[FuzzyHit],
+        scope: Scope<'_>,
+    ) -> bool {
+        match scope {
+            Scope::Unscoped => true,
+            Scope::App(_) => self.app_ok(c, scope),
+            Scope::Scoped(req) => {
+                self.scope_allows(c, words, trigger, fuzzy) || self.names_app(c, req, None, &[])
+            }
+        }
+    }
+
+    /// The display name, in lower case, of the routine's app; `None` for
+    /// no app or the `system` app.
+    fn app_key(&self, c: &Compiled) -> Option<String> {
+        c.routine
+            .valid_for
+            .as_ref()
+            .filter(|v| v.app.as_str() != "system")
+            .map(|v| self.apps.display(v.app.as_str()).to_lowercase())
+    }
+
+    /// True for a system route: no app, or the `system` app. Never a menu
+    /// routine.
+    fn system_route(&self, c: &Compiled) -> bool {
+        !c.menu
+            && c.routine
+                .valid_for
+                .as_ref()
+                .is_none_or(|v| v.app.as_str() == "system")
     }
 
     /// True when the routine's app is the frontmost app.

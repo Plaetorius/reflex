@@ -14,14 +14,27 @@
 //!   app's process and cannot reach the system. No `valid_for`. A trigger
 //!   that a scanned menu command also has is dropped: the app's own
 //!   command wins (see [`system_routines`]).
+//! - [`direct_routines`] (plan v2, section 9.4): the window commands of
+//!   the frontmost app (minimize, restore, full screen, exit full screen,
+//!   close window, hide) and the system commands that need a newer call
+//!   (sleep, dark mode, Do Not Disturb, Spotlight, Mission Control, show
+//!   desktop, brightness, selection screenshot, empty trash). One `call`
+//!   each from the `DIRECT` table, no `valid_for`: they exist without a
+//!   menu scan and target whatever app is in front. No keyboard fallback:
+//!   which item the frontmost app binds a chord to is not known at load,
+//!   and a key press cannot reach the system.
 //! - [`standard_window_routines`]: hide, minimize, full screen, close
 //!   window or tab, new window, new tab, for an app whose menus were
 //!   scanned. They are menu routines (id `menu.<bundle>.standard.<name>`,
 //!   `valid_for` the bundle id), so they take the menu routines' frontmost
 //!   behaviour: a bare trigger matches only while their app is in front,
 //!   the app is brought forward first, and the command step asks on first
-//!   use. A scanned item always wins: a command is left out when the scan
-//!   has its trigger, or has its shortcut for another command.
+//!   use. A command with a direct call (hide, minimize, full screen, close
+//!   window) runs it first and keeps its shortcut as the second route,
+//!   only when the scan proves the shortcut is that command. A scanned
+//!   item always wins: a command is left out when the scan has its
+//!   trigger, and loses its keyboard route (or, with no direct call, is
+//!   left out) when the scan has its shortcut for another command.
 
 use crate::menus::MENU_RISK;
 use crate::startup::norm;
@@ -311,6 +324,260 @@ pub fn system_routine_ids() -> Vec<&'static str> {
     SYSTEM.iter().map(|s| s.id).collect()
 }
 
+/// The declared risk of putting the Mac to sleep: the session ends at
+/// once and cannot be undone by voice, so the gate asks every time.
+pub const SLEEP_RISK: &str = "sleep";
+
+/// The declared risk of emptying the Trash: the files are gone for good,
+/// so the gate asks every time.
+pub const EMPTY_TRASH_RISK: &str = "empty_trash";
+
+/// The commands with a direct route whose `call` handlers are newer than
+/// [`SYSTEM`]'s. Every routine that uses one of these calls, the standard
+/// window commands' direct route included, reads it from this table: to
+/// ship without a call, delete its row and nothing else names it.
+///
+/// Window commands act on the frontmost app's focused window through
+/// accessibility, `app.hide` hides the frontmost app. Active: the
+/// reversible ones that lose nothing (minimize, restore, full screen, exit
+/// full screen, hide, the toggles, Spotlight, Mission Control, show
+/// desktop, brightness). Shadow: close window ([`CLOSE_RISK`], may drop
+/// unsaved work), sleep ([`SLEEP_RISK`]), empty trash ([`EMPTY_TRASH_RISK`],
+/// irreversible) and the selection screenshot (like the toolbar, never
+/// run). The toggles' triggers say "toggle": "turn on dark mode" cannot be
+/// promised by a toggle, so it is a negative. No routine for
+/// `window.raise`: raising the focused window of the front app changes
+/// nothing, and naming a window needs a slot.
+const DIRECT: &[System] = &[
+    System {
+        id: "window.minimize",
+        triggers: &["minimize", "minimize window", "minimize this window"],
+        negatives: &["maximize", "maximize window", "minimize all windows"],
+        opposites: &["restore window", "unminimize"],
+        verb: "close",
+        risk: None,
+        status: Status::Active,
+    },
+    System {
+        id: "window.restore",
+        triggers: &["restore window", "unminimize", "unminimize window"],
+        negatives: &[
+            "restore from backup",
+            "restore this version",
+            "restore tabs",
+        ],
+        opposites: &["minimize", "minimize window"],
+        verb: "show",
+        risk: None,
+        status: Status::Active,
+    },
+    System {
+        id: "window.full_screen",
+        triggers: &["full screen", "go full screen", "enter full screen"],
+        negatives: &["full screen screenshot", "screenshot the full screen"],
+        opposites: &["exit full screen", "leave full screen"],
+        verb: "show",
+        risk: None,
+        status: Status::Active,
+    },
+    System {
+        id: "window.exit_full_screen",
+        triggers: &["exit full screen", "leave full screen"],
+        negatives: &["exit the app", "exit full screen mode in the video"],
+        opposites: &["full screen", "go full screen"],
+        verb: "close",
+        risk: None,
+        status: Status::Active,
+    },
+    System {
+        id: "window.close",
+        triggers: &["close window", "close this window"],
+        negatives: &["close all windows", "close tab", "close the app"],
+        opposites: &[],
+        verb: "close",
+        risk: Some(CLOSE_RISK),
+        status: Status::Shadow,
+    },
+    System {
+        id: "app.hide",
+        triggers: &[
+            "hide this",
+            "hide this app",
+            "hide window",
+            "hide this window",
+        ],
+        negatives: &[
+            "show this",
+            "hide sidebar",
+            "hide the sidebar",
+            "hide the dock",
+            "hide others",
+        ],
+        opposites: &[],
+        verb: "close",
+        risk: None,
+        status: Status::Active,
+    },
+    System {
+        id: "system.sleep",
+        triggers: &[
+            "go to sleep",
+            "sleep the computer",
+            "put the computer to sleep",
+            "put my mac to sleep",
+        ],
+        negatives: &[
+            "set a sleep timer",
+            "turn off sleep",
+            "open battery settings",
+            "wake up",
+        ],
+        opposites: &[],
+        verb: "close",
+        risk: Some(SLEEP_RISK),
+        status: Status::Shadow,
+    },
+    System {
+        id: "system.dark_mode_toggle",
+        triggers: &["toggle dark mode", "toggle light mode", "switch dark mode"],
+        negatives: &[
+            "turn on dark mode",
+            "turn off dark mode",
+            "open appearance settings",
+        ],
+        opposites: &[],
+        verb: "show",
+        risk: None,
+        status: Status::Active,
+    },
+    System {
+        id: "system.spotlight",
+        triggers: &["spotlight", "open spotlight", "spotlight search"],
+        negatives: &["close spotlight", "spotlight settings"],
+        opposites: &[],
+        verb: "open",
+        risk: None,
+        status: Status::Active,
+    },
+    System {
+        id: "system.mission_control",
+        triggers: &[
+            "mission control",
+            "open mission control",
+            "show mission control",
+            "show all windows",
+        ],
+        negatives: &["close all windows", "show desktop"],
+        opposites: &[],
+        verb: "show",
+        risk: None,
+        status: Status::Active,
+    },
+    System {
+        id: "system.show_desktop",
+        triggers: &["show desktop", "show the desktop"],
+        negatives: &[
+            "open my desktop folder",
+            "open desktop and dock settings",
+            "show the desktop folder in finder",
+        ],
+        opposites: &[],
+        verb: "show",
+        risk: None,
+        status: Status::Active,
+    },
+    System {
+        id: "system.brightness_up",
+        triggers: &[
+            "brightness up",
+            "brighter",
+            "turn the brightness up",
+            "turn up the brightness",
+        ],
+        negatives: &["brightness down", "dimmer", "turn the brightness down"],
+        opposites: &["brightness down"],
+        verb: "show",
+        risk: None,
+        status: Status::Active,
+    },
+    System {
+        id: "system.brightness_down",
+        triggers: &[
+            "brightness down",
+            "dimmer",
+            "turn the brightness down",
+            "turn down the brightness",
+        ],
+        negatives: &["brightness up", "brighter", "turn the brightness up"],
+        opposites: &["brightness up"],
+        verb: "close",
+        risk: None,
+        status: Status::Active,
+    },
+    System {
+        id: "system.screenshot_selection",
+        triggers: &[
+            "screenshot a selection",
+            "screenshot selection",
+            "take a screenshot of a selection",
+            "capture a selection",
+        ],
+        negatives: &[
+            "screenshot the whole screen",
+            "copy the selection",
+            "delete the selection",
+        ],
+        opposites: &[],
+        verb: "show",
+        risk: None,
+        status: Status::Shadow,
+    },
+    System {
+        id: "finder.empty_trash",
+        triggers: &["empty the trash", "empty trash", "empty the bin"],
+        negatives: &[
+            "open the trash",
+            "show the trash",
+            "move to trash",
+            "put back from the trash",
+        ],
+        opposites: &[],
+        verb: "close",
+        risk: Some(EMPTY_TRASH_RISK),
+        status: Status::Shadow,
+    },
+];
+
+/// The call names [`direct_routines`] uses (the rows of `DIRECT`), for
+/// a check against the calls the executor handles.
+pub fn direct_call_names() -> Vec<&'static str> {
+    DIRECT.iter().map(|s| s.id).collect()
+}
+
+/// True when `call` is a row of `DIRECT`.
+fn direct_call(call: &str) -> Option<&'static str> {
+    DIRECT.iter().map(|s| s.id).find(|id| *id == call)
+}
+
+/// The routines of the `DIRECT` table, built as [`system_routines`]
+/// builds its own: one `call` step (the call name is the id), no
+/// `valid_for` (the executor targets the frontmost app), no goal (no app
+/// can be named for the frontmost one; the call reads its result back),
+/// source `app_map`, the row's risk on the step and `reversible` only
+/// without one.
+///
+/// `scanned_triggers` must be the triggers of the menu routines read from
+/// a scan, not of the standard ones: a scanned command of the same words
+/// wins, and dropping the words of every app's standard "minimize" would
+/// leave no global "minimize" once any app is scanned.
+pub fn direct_routines(
+    taken: &HashSet<String>,
+    ids: &HashSet<RoutineId>,
+    scanned_triggers: &HashSet<String>,
+) -> Vec<Routine> {
+    call_routines(DIRECT, taken, ids, scanned_triggers)
+}
+
 /// The system routines: one `call` step each (the call name is the id), no
 /// check (the call reads volume and mute back itself; media keys, the lock
 /// and the toolbar have nothing to read), no goal, no `valid_for`, source
@@ -329,7 +596,18 @@ pub fn system_routines(
     ids: &HashSet<RoutineId>,
     menu_triggers: &HashSet<String>,
 ) -> Vec<Routine> {
-    SYSTEM
+    call_routines(SYSTEM, taken, ids, menu_triggers)
+}
+
+/// One routine per row of `table`, for [`system_routines`] and
+/// [`direct_routines`].
+fn call_routines(
+    table: &[System],
+    taken: &HashSet<String>,
+    ids: &HashSet<RoutineId>,
+    menu_triggers: &HashSet<String>,
+) -> Vec<Routine> {
+    table
         .iter()
         .filter(|s| !ids.contains(&RoutineId::from(s.id)))
         .filter_map(|s| {
@@ -399,6 +677,9 @@ struct Standard {
     check: Check,
     risk: &'static str,
     status: Status,
+    /// The direct call of the command, run before the shortcut when
+    /// `DIRECT` has a row for it.
+    call: Option<&'static str>,
 }
 
 /// The standard commands. Shortcuts: Apple's "Mac keyboard shortcuts"
@@ -428,6 +709,7 @@ const STANDARD: &[Standard] = &[
         check: Check::NotFront,
         risk: MENU_RISK,
         status: Status::Active,
+        call: Some("app.hide"),
     },
     Standard {
         slug: "minimize",
@@ -440,6 +722,7 @@ const STANDARD: &[Standard] = &[
         check: Check::Front,
         risk: MENU_RISK,
         status: Status::Active,
+        call: Some("window.minimize"),
     },
     Standard {
         slug: "full_screen",
@@ -452,6 +735,7 @@ const STANDARD: &[Standard] = &[
         check: Check::Front,
         risk: MENU_RISK,
         status: Status::Active,
+        call: Some("window.full_screen"),
     },
     Standard {
         slug: "close_window",
@@ -464,6 +748,7 @@ const STANDARD: &[Standard] = &[
         check: Check::Front,
         risk: CLOSE_RISK,
         status: Status::Shadow,
+        call: Some("window.close"),
     },
     Standard {
         slug: "close_tab",
@@ -476,6 +761,7 @@ const STANDARD: &[Standard] = &[
         check: Check::Front,
         risk: CLOSE_RISK,
         status: Status::Shadow,
+        call: None,
     },
     Standard {
         slug: "new_window",
@@ -488,6 +774,7 @@ const STANDARD: &[Standard] = &[
         check: Check::Front,
         risk: MENU_RISK,
         status: Status::Shadow,
+        call: None,
     },
     Standard {
         slug: "new_tab",
@@ -500,6 +787,7 @@ const STANDARD: &[Standard] = &[
         check: Check::Front,
         risk: MENU_RISK,
         status: Status::Shadow,
+        call: None,
     },
 ];
 
@@ -592,13 +880,17 @@ pub fn standard_commands_of(title: &str, chord: &str, trust: ItemTrust) -> Vec<S
 /// standard routine is made until the app is scanned again, since a chord
 /// the app binds to a skipped item ("Delete", "Send") would look free.
 ///
-/// A command is left out when a scanned routine has one of its triggers,
-/// its id, or its shortcut under a title without the command's words (that
-/// app uses the key for something else), and when any scanned item, kept
-/// or left out, has its shortcut and is not clearly the same command. Each
-/// routine: launch the app
-/// (checked `frontmost`, skipped when it is already in front), then press
-/// the shortcut, `always`, with the command's declared risk; goal and
+/// A command is left out when a scanned routine has one of its triggers
+/// or its id. Its shortcut is unusable when a scanned routine has it under
+/// a title without the command's words (that app uses the key for
+/// something else), or when any scanned item, kept or left out, has it and
+/// is not clearly the same command: then the command keeps only its direct
+/// route, and a command without one is left out.
+///
+/// Each routine has up to two routes, each first launching the app
+/// (checked `frontmost`, skipped when it is already in front): the direct
+/// call of `DIRECT` (when the table has it), then the shortcut. The
+/// command step is `always`, with the command's declared risk; goal and
 /// check `frontmost("<bundle>")`, or `!frontmost` for hide. Not reversible
 /// (a step declares a risk), source `app_map`, `valid_for` the bundle.
 pub fn standard_window_routines(
@@ -632,7 +924,9 @@ pub fn standard_window_routines(
         let taken_elsewhere = shortcuts
             .iter()
             .any(|sc| same_chord(&sc.chord, s.chord) && !sc.same_as.iter().any(|x| x == s.slug));
-        if other_meaning || taken_elsewhere || scanned.iter().any(|r| r.id == id) {
+        let call = s.call.and_then(direct_call);
+        let keys = !(other_meaning || taken_elsewhere);
+        if !keys && call.is_none() || scanned.iter().any(|r| r.id == id) {
             continue;
         }
         let triggers: Vec<String> = s
@@ -651,10 +945,29 @@ pub fn standard_window_routines(
         };
         let mut launch = Step::new(StepAction::Launch(bundle.to_owned())).expecting(&front);
         launch.timeout_ms = Some(FRONT_TIMEOUT_MS);
-        let press = Step::new(StepAction::Press(s.chord.to_owned()))
-            .always()
-            .with_risk(s.risk)
-            .expecting(&goal);
+        let command = |action: StepAction| {
+            Step::new(action)
+                .always()
+                .with_risk(s.risk)
+                .expecting(&goal)
+        };
+        let mut routes = Vec::new();
+        if let Some(name) = call {
+            routes.push(Route::Ui {
+                steps: vec![
+                    launch.clone(),
+                    command(StepAction::Call {
+                        name: name.to_owned(),
+                        args: BTreeMap::new(),
+                    }),
+                ],
+            });
+        }
+        if keys {
+            routes.push(Route::Ui {
+                steps: vec![launch, command(StepAction::Press(s.chord.to_owned()))],
+            });
+        }
         let mut negatives: Vec<String> = strings(s.negatives);
         for name in names {
             negatives.push(format!("close {name}"));
@@ -670,9 +983,7 @@ pub fn standard_window_routines(
             verb: Some(s.verb.to_owned()),
             // Validation refuses a reversible routine with a risky step.
             reversible: false,
-            routes: vec![Route::Ui {
-                steps: vec![launch, press],
-            }],
+            routes,
             stats: Default::default(),
             valid_for: Some(ValidFor {
                 app: AppId::from(bundle.to_owned()),
@@ -737,7 +1048,209 @@ mod tests {
             .flat_map(Route::steps)
             .filter_map(|s| s.risk)
             .collect();
-        assert_eq!(risks, vec![CLOSE_RISK.to_owned()]);
+        // The direct call, then the shortcut: both ask.
+        assert_eq!(risks, vec![CLOSE_RISK.to_owned(), CLOSE_RISK.to_owned()]);
+        for r in &rs {
+            let first: Vec<StepAction> =
+                r.routes[0].steps().into_iter().map(|s| s.action).collect();
+            let direct = ["hide", "minimize", "full_screen", "close_window"]
+                .iter()
+                .any(|s| r.id.as_str().ends_with(&format!(".{s}")));
+            assert_eq!(r.routes.len(), if direct { 2 } else { 1 }, "{}", r.id);
+            assert_eq!(first[0], StepAction::Launch("com.example.App".into()));
+            assert_eq!(
+                matches!(first[1], StepAction::Call { .. }),
+                direct,
+                "{}",
+                r.id
+            );
+            let last = r.routes.last().unwrap().steps();
+            assert!(matches!(last[1].action, StepAction::Press(_)), "{}", r.id);
+        }
+    }
+
+    fn calls(r: &Routine) -> Vec<String> {
+        r.routes
+            .iter()
+            .flat_map(Route::steps)
+            .filter_map(|s| match s.action {
+                StepAction::Call { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn presses(r: &Routine) -> Vec<String> {
+        chords(r)
+    }
+
+    #[test]
+    fn a_taken_shortcut_leaves_only_the_direct_route() {
+        // Command-M is "Mute" and Command-W "Delete Window" (unsafe) here.
+        let shortcuts = vec![
+            ScannedShortcut {
+                chord: "cmd+m".into(),
+                same_as: standard_commands_of("mute", "cmd+m", ItemTrust::Title),
+                skipped: None,
+            },
+            ScannedShortcut {
+                chord: "cmd+w".into(),
+                same_as: standard_commands_of("delete window", "cmd+w", ItemTrust::Never),
+                skipped: Some("unsafe".into()),
+            },
+        ];
+        let rs = standard_window_routines("x", &[], &[], Some(&shortcuts));
+        // close_tab has no direct call and goes; close_window keeps its call.
+        assert_eq!(
+            ids(&rs),
+            vec![
+                "hide",
+                "minimize",
+                "full_screen",
+                "close_window",
+                "new_window",
+                "new_tab"
+            ]
+        );
+        for slug in ["minimize", "close_window"] {
+            let r = rs.iter().find(|r| r.id.as_str().ends_with(slug)).unwrap();
+            assert!(presses(r).is_empty(), "{slug}: {:?}", presses(r));
+            assert_eq!(r.routes.len(), 1);
+            assert!(r.validate().iter().all(|i| !i.fatal), "{}", r.id);
+        }
+        let close = rs.iter().find(|r| r.id.as_str().ends_with("close_window"));
+        assert_eq!(calls(close.unwrap()), vec!["window.close"]);
+        let hide = rs.iter().find(|r| r.id.as_str().ends_with("hide")).unwrap();
+        assert_eq!(calls(hide), vec!["app.hide"]);
+        assert_eq!(presses(hide), vec!["cmd+h"]);
+    }
+
+    fn direct(scanned: &[&str]) -> Vec<Routine> {
+        let m: HashSet<String> = scanned.iter().map(|t| norm(t)).collect();
+        direct_routines(&HashSet::new(), &HashSet::new(), &m)
+    }
+
+    fn find<'a>(rs: &'a [Routine], id: &str) -> &'a Routine {
+        rs.iter().find(|r| r.id.as_str() == id).unwrap()
+    }
+
+    /// The routines whose step must always ask, with their label.
+    const ASKS: &[(&str, &str)] = &[
+        ("window.close", CLOSE_RISK),
+        ("system.sleep", SLEEP_RISK),
+        ("finder.empty_trash", EMPTY_TRASH_RISK),
+    ];
+
+    #[test]
+    fn direct_routines_are_one_global_call_each_and_the_risky_ones_ask() {
+        let rs = direct(&[]);
+        assert_eq!(rs.len(), DIRECT.len());
+        assert_eq!(direct_call_names().len(), DIRECT.len());
+        for r in &rs {
+            assert!(r.validate().iter().all(|i| !i.fatal), "{}", r.id);
+            assert!(r.valid_for.is_none(), "{}", r.id);
+            assert_eq!(calls(r), vec![r.id.as_str().to_owned()]);
+            assert!(presses(r).is_empty(), "{}", r.id);
+            let steps: Vec<Step> = r.routes.iter().flat_map(Route::steps).collect();
+            assert_eq!(steps.len(), 1);
+            let asks = ASKS.iter().find(|(id, _)| *id == r.id.as_str());
+            assert_eq!(steps[0].risk.as_deref(), asks.map(|(_, k)| *k), "{}", r.id);
+            assert_eq!(r.reversible, asks.is_none(), "{}", r.id);
+            // Never active with a risk; the selection screenshot never ran.
+            let shadow = asks.is_some() || r.id.as_str() == "system.screenshot_selection";
+            assert_eq!(r.status == Status::Shadow, shadow, "{}", r.id);
+            assert!(!r.negatives.is_empty(), "{}", r.id);
+            for t in &r.triggers {
+                assert!(!r.negatives.contains(t), "{t}");
+                assert!(t.split_whitespace().count() <= 6, "{t}");
+            }
+            for o in &r.opposites {
+                let other = rs.iter().find(|x| x.triggers.contains(o)).unwrap();
+                assert!(
+                    other.opposites.iter().any(|b| r.triggers.contains(b)),
+                    "{} <-> {}",
+                    r.id,
+                    other.id
+                );
+            }
+        }
+        // Every call the executor was asked for has a routine but
+        // `window.raise`.
+        for name in [
+            "window.minimize",
+            "window.restore",
+            "window.full_screen",
+            "window.exit_full_screen",
+            "window.close",
+            "app.hide",
+            "system.sleep",
+            "system.dark_mode_toggle",
+            "system.mission_control",
+            "system.show_desktop",
+            "system.spotlight",
+            "system.brightness_up",
+            "system.brightness_down",
+            "system.screenshot_selection",
+            "finder.empty_trash",
+        ] {
+            assert!(direct_call_names().contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_trigger_belongs_to_one_global_routine_only() {
+        let all: Vec<Routine> = direct(&[])
+            .into_iter()
+            .chain(system(&[]))
+            .chain(everyday_routines(&HashSet::new(), &HashSet::new()))
+            .collect();
+        let mut seen: HashSet<String> = HashSet::new();
+        for r in &all {
+            for t in &r.triggers {
+                assert!(seen.insert(norm(t)), "{t} twice");
+            }
+        }
+        // A negative of one routine is never another's trigger it must
+        // reach, except where the words truly differ in meaning.
+        let rs = direct(&[]);
+        let pairs = [
+            ("system.dark_mode_toggle", "turn on dark mode"),
+            ("system.show_desktop", "open my desktop folder"),
+            ("system.sleep", "set a sleep timer"),
+            ("finder.empty_trash", "open the trash"),
+            ("window.minimize", "minimize all windows"),
+            ("window.close", "close tab"),
+            ("system.mission_control", "close all windows"),
+            ("system.screenshot_selection", "copy the selection"),
+        ];
+        for (id, negative) in pairs {
+            let r = find(&rs, id);
+            assert!(r.negatives.contains(&negative.to_owned()), "{id}");
+            assert!(
+                all.iter()
+                    .all(|x| !x.triggers.contains(&negative.to_owned())),
+                "{negative} is a trigger"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scanned_command_or_a_hand_written_one_takes_the_words() {
+        // An app's scanned "Enter Full Screen": the global keeps the rest.
+        let rs = direct(&["Enter Full Screen"]);
+        let fs = find(&rs, "window.full_screen");
+        assert!(!fs.triggers.contains(&"enter full screen".to_owned()));
+        assert!(fs.triggers.contains(&"full screen".to_owned()));
+        // A hand-written routine with the id, or every trigger: left out.
+        let ids = HashSet::from([RoutineId::from("finder.empty_trash")]);
+        let taken: HashSet<String> = ["show desktop", "show the desktop"]
+            .iter()
+            .map(|t| norm(t))
+            .collect();
+        let rs = direct_routines(&taken, &ids, &HashSet::new());
+        assert!(rs.iter().all(|r| r.id.as_str() != "finder.empty_trash"));
+        assert!(rs.iter().all(|r| r.id.as_str() != "system.show_desktop"));
+        assert_eq!(rs.len(), DIRECT.len() - 2);
     }
 
     #[test]
@@ -766,7 +1279,23 @@ mod tests {
         })
         .collect();
         let rs = standard_window_routines("x", &[], &scanned, Some(&shortcuts));
-        assert_eq!(ids(&rs), vec!["hide", "full_screen", "new_window"]);
+        // Minimize and close window keep their direct call only.
+        assert_eq!(
+            ids(&rs),
+            vec![
+                "hide",
+                "minimize",
+                "full_screen",
+                "close_window",
+                "new_window"
+            ]
+        );
+        for r in &rs[..] {
+            let taken = ["minimize", "close_window"]
+                .iter()
+                .any(|s| r.id.as_str().ends_with(s));
+            assert_eq!(presses(r).is_empty(), taken, "{}", r.id);
+        }
         // A scan stored without its shortcuts: no standard routine at all.
         assert!(standard_window_routines("x", &[], &scanned, None).is_empty());
     }
@@ -799,7 +1328,13 @@ mod tests {
             ),
         ];
         let rs = standard_window_routines("x", &[], &[], Some(&shortcuts));
-        assert_eq!(ids(&rs), vec!["hide", "minimize", "full_screen", "new_tab"]);
+        assert_eq!(
+            ids(&rs),
+            vec!["hide", "minimize", "full_screen", "close_window", "new_tab"]
+        );
+        // Command-W is never pressed: close window keeps its call only.
+        let close = rs.iter().find(|r| r.id.as_str().ends_with("close_window"));
+        assert!(presses(close.unwrap()).is_empty());
         // An unsafe item is never the command, whatever its words.
         assert!(
             standard_commands_of("close window and delete", "cmd+w", ItemTrust::Never).is_empty()

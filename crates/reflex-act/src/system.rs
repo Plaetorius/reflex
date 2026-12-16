@@ -1,20 +1,33 @@
 //! System commands carried out by `call` steps: volume, mute, media keys,
-//! lock screen and the screenshot toolbar.
+//! brightness, lock, sleep, appearance, Mission Control, Spotlight, the
+//! desktop, screenshots, the trash, and direct window and app actions.
 //!
 //! A key press goes to one app's process ([`crate::mac::MacInput`] posts
 //! keys with `CGEventPostToPid`), so it cannot change the system volume or
 //! reach the app that plays music. These commands are `call` actions
-//! instead, named in [`SYSTEM_CALL_NAMES`]. They go through the executor
-//! like any other step: a dry run never reaches them, the gate judges each
-//! one, and a routine that declares a risk asks before it.
+//! instead, named in [`SYSTEM_CALL_NAMES`] and [`WINDOW_CALL_NAMES`]. They
+//! go through the executor like any other step: a dry run never reaches
+//! them, the gate judges each one, and a call that can lose work or cannot
+//! be undone ([`call_risk`]) is always confirmed.
 //!
 //! [`SystemCalls`] holds the logic (which call does what, the volume step,
-//! the read-back check) over a [`SystemControl`], the platform's means. The
-//! macOS control is `mac::MacSystem` (CoreAudio, system-defined media key
-//! events, LaunchServices); tests use a fake.
+//! the read-back checks, the user's shortcut bindings) over a
+//! [`SystemControl`], the platform's means. [`WindowCalls`] does the same
+//! for window and app actions over [`WindowRoutes`] (accessibility window
+//! actions, `reflex_ax::WindowControl`). The macOS means are
+//! `mac::MacSystem` and `reflex_ax::MacAx`; tests use fakes.
+//!
+//! Plan v2, 9.4: direct routes first. A window action whose direct route
+//! does not exist or did not work here (the error's
+//! [`reflex_ax::WindowError::keys_may_help`]) fails as
+//! [`ActError::Unsupported`] with nothing done, so the routine's next route
+//! (its keyboard shortcut) is tried. An action that was made but whose
+//! effect was not seen in time never falls through: it is not made twice.
 
-use reflex_types::ActError;
+use reflex_ax::{FakeWindows, Performed, WindowAction, WindowError, WindowState};
+use reflex_types::{ActError, AppId, AxError, StepAction};
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 /// Raise the output volume by one step ([`VOLUME_STEP`]); unmutes first.
 pub const VOLUME_UP: &str = "system.volume_up";
@@ -30,12 +43,46 @@ pub const PLAY_PAUSE: &str = "media.play_pause";
 pub const NEXT_TRACK: &str = "media.next";
 /// The previous-track media key.
 pub const PREVIOUS_TRACK: &str = "media.previous";
-/// Lock the screen. Not undoable by voice: routines declare a risk on it.
+/// Lock the screen. Not undoable by voice: always confirmed
+/// ([`call_risk`]).
 pub const LOCK_SCREEN: &str = "system.lock_screen";
 /// Open the system screenshot toolbar. Nothing is captured by Reflex.
 pub const SCREENSHOT: &str = "system.screenshot";
+/// Put the Mac to sleep. Disruptive: always confirmed ([`call_risk`]).
+pub const SLEEP: &str = "system.sleep";
+/// Switch between light and dark appearance. Checked by reading the
+/// appearance back.
+pub const DARK_MODE_TOGGLE: &str = "system.dark_mode_toggle";
+/// Show Mission Control.
+pub const MISSION_CONTROL: &str = "system.mission_control";
+/// Show the desktop, through the user's "Show Desktop" shortcut.
+pub const SHOW_DESKTOP: &str = "system.show_desktop";
+/// Open the Spotlight search field, through the user's Spotlight shortcut.
+pub const SPOTLIGHT: &str = "system.spotlight";
+/// The brightness-up key, system-wide.
+pub const BRIGHTNESS_UP: &str = "system.brightness_up";
+/// The brightness-down key, system-wide.
+pub const BRIGHTNESS_DOWN: &str = "system.brightness_down";
+/// Start a screenshot of a selected area, through the user's shortcut for
+/// it; the system saves it where the user's settings say. Nothing is
+/// captured by Reflex.
+pub const SCREENSHOT_SELECTION: &str = "system.screenshot_selection";
+/// Empty the Finder's trash. Irreversible: always confirmed
+/// ([`call_risk`]).
+pub const EMPTY_TRASH: &str = "finder.empty_trash";
+/// Log out of the user session. Irreversible: always confirmed
+/// ([`call_risk`]).
+pub const LOG_OUT: &str = "system.log_out";
+/// Restart the Mac. Irreversible: always confirmed ([`call_risk`]).
+pub const RESTART: &str = "system.restart";
+/// Shut down the Mac. Irreversible: always confirmed ([`call_risk`]).
+pub const SHUT_DOWN: &str = "system.shut_down";
 
 /// Every call [`SystemCalls`] carries out.
+///
+/// `system.do_not_disturb_toggle` is not here: no public macOS API or
+/// documented mechanism switches a Focus, and its shortcut has no fixed,
+/// documented binding to read. A routine naming it gets `Unsupported`.
 pub const SYSTEM_CALL_NAMES: &[&str] = &[
     VOLUME_UP,
     VOLUME_DOWN,
@@ -46,7 +93,75 @@ pub const SYSTEM_CALL_NAMES: &[&str] = &[
     PREVIOUS_TRACK,
     LOCK_SCREEN,
     SCREENSHOT,
+    SLEEP,
+    DARK_MODE_TOGGLE,
+    MISSION_CONTROL,
+    SHOW_DESKTOP,
+    SPOTLIGHT,
+    BRIGHTNESS_UP,
+    BRIGHTNESS_DOWN,
+    SCREENSHOT_SELECTION,
+    EMPTY_TRASH,
+    LOG_OUT,
+    RESTART,
+    SHUT_DOWN,
 ];
+
+/// Minimize the target app's focused (else main) window.
+pub const WINDOW_MINIMIZE: &str = "window.minimize";
+/// Bring back the target app's first minimized window.
+pub const WINDOW_RESTORE: &str = "window.restore";
+/// Put the target app's focused window in full screen.
+pub const WINDOW_FULL_SCREEN: &str = "window.full_screen";
+/// Take the target app's focused window out of full screen.
+pub const WINDOW_EXIT_FULL_SCREEN: &str = "window.exit_full_screen";
+/// Close the target app's focused window (its close button). Can lose
+/// unsaved work: always confirmed ([`call_risk`]).
+pub const WINDOW_CLOSE: &str = "window.close";
+/// Bring the target app's focused window to the front of the app.
+pub const WINDOW_RAISE: &str = "window.raise";
+/// Hide the target app.
+pub const APP_HIDE: &str = "app.hide";
+
+/// Every call [`WindowCalls`] carries out. Each acts on the step's target
+/// app.
+pub const WINDOW_CALL_NAMES: &[&str] = &[
+    WINDOW_MINIMIZE,
+    WINDOW_RESTORE,
+    WINDOW_FULL_SCREEN,
+    WINDOW_EXIT_FULL_SCREEN,
+    WINDOW_CLOSE,
+    WINDOW_RAISE,
+    APP_HIDE,
+];
+
+/// The risk a call carries whatever its routine declares, or `None`.
+///
+/// The executor gives a step this risk when the step declares none, so the
+/// gate asks every time (a declared risk always confirms), the step is
+/// never skipped because its check already holds, never retried, and no
+/// step before it in its route is skipped. The labels match the store's
+/// own: `lock`, `sleep`, `erase` (emptying the trash), `close` (a
+/// window's unsaved work) and `system` (log out, restart, shut down).
+pub fn call_risk(name: &str) -> Option<&'static str> {
+    match name {
+        LOCK_SCREEN => Some("lock"),
+        SLEEP => Some("sleep"),
+        EMPTY_TRASH => Some("erase"),
+        WINDOW_CLOSE => Some("close"),
+        LOG_OUT | RESTART | SHUT_DOWN => Some("system"),
+        _ => None,
+    }
+}
+
+/// [`call_risk`] of an action: the risk of a `call`, `None` for any other
+/// action.
+pub fn action_risk(action: &StepAction) -> Option<&'static str> {
+    match action {
+        StepAction::Call { name, .. } => call_risk(name),
+        _ => None,
+    }
+}
 
 /// One volume step: a sixteenth of the range, as the keyboard's volume keys.
 pub const VOLUME_STEP: f32 = 1.0 / 16.0;
@@ -54,7 +169,19 @@ pub const VOLUME_STEP: f32 = 1.0 / 16.0;
 /// How far the volume read back may be from the one set.
 const VOLUME_TOLERANCE: f32 = 0.01;
 
-/// A media key.
+/// When the appearance is read back after a switch, from the switch: the
+/// system may apply it a moment later. Fixed reads, not a poll.
+const APPEARANCE_REREADS: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_millis(250),
+    Duration::from_millis(1000),
+];
+
+/// The bundle id of Mission Control.app, the direct route to Mission
+/// Control.
+pub const MISSION_CONTROL_BUNDLE: &str = "com.apple.exposelauncher";
+
+/// A media key, or a brightness key (both are system-defined key events).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKey {
     /// Play or pause.
@@ -63,11 +190,197 @@ pub enum MediaKey {
     Next,
     /// Previous track.
     Previous,
+    /// Display brightness up.
+    BrightnessUp,
+    /// Display brightness down.
+    BrightnessDown,
+}
+
+/// Ending the user's session or the machine's run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEnd {
+    /// Log out.
+    LogOut,
+    /// Restart.
+    Restart,
+    /// Shut down.
+    ShutDown,
+}
+
+/// A system shortcut the user can rebind or turn off (System Settings >
+/// Keyboard > Keyboard Shortcuts), read from the symbolic hotkeys
+/// preference before a call posts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SystemShortcut {
+    /// "Mission Control" (id 32; default control-up arrow).
+    MissionControl,
+    /// "Show Desktop" (id 36; default F11).
+    ShowDesktop,
+    /// "Show Spotlight search" (id 64; default command-space).
+    Spotlight,
+    /// "Save picture of selected area as a file" (id 30; default
+    /// shift-command-4).
+    ScreenshotSelection,
+}
+
+/// Modifier bits a binding may hold, as the preference stores them (the
+/// `NSEventModifierFlags` bits, which equal the Quartz event flag masks):
+/// shift, control, option, command, numeric pad and function. Caps lock is
+/// dropped.
+pub const HOTKEY_MODIFIER_MASK: u64 = 0x0002_0000 // shift
+    | 0x0004_0000 // control
+    | 0x0008_0000 // option
+    | 0x0010_0000 // command
+    | 0x0020_0000 // numeric pad
+    | 0x0080_0000; // function
+
+impl SystemShortcut {
+    /// The id of the shortcut in the symbolic hotkeys preference
+    /// (`com.apple.symbolichotkeys`, `AppleSymbolicHotKeys`).
+    pub fn id(self) -> u32 {
+        match self {
+            SystemShortcut::MissionControl => 32,
+            SystemShortcut::ShowDesktop => 36,
+            SystemShortcut::Spotlight => 64,
+            SystemShortcut::ScreenshotSelection => 30,
+        }
+    }
+
+    /// The system's default binding, used only when the preference was
+    /// read and holds no entry for this shortcut (the user never changed
+    /// it). Apple's documented defaults: control-up arrow, F11,
+    /// command-space, shift-command-4.
+    pub fn default_binding(self) -> Hotkey {
+        let (keycode, flags) = match self {
+            // kVK_UpArrow; control, with the function and numeric pad bits
+            // an arrow key's own events carry.
+            SystemShortcut::MissionControl => (126, 0x0004_0000 | 0x0080_0000 | 0x0020_0000),
+            // kVK_F11; function.
+            SystemShortcut::ShowDesktop => (103, 0x0080_0000),
+            // kVK_Space; command.
+            SystemShortcut::Spotlight => (49, 0x0010_0000),
+            // kVK_ANSI_4; shift and command.
+            SystemShortcut::ScreenshotSelection => (21, 0x0002_0000 | 0x0010_0000),
+        };
+        Hotkey { keycode, flags }
+    }
+
+    /// A short name for messages.
+    pub fn name(self) -> &'static str {
+        match self {
+            SystemShortcut::MissionControl => "Mission Control",
+            SystemShortcut::ShowDesktop => "Show Desktop",
+            SystemShortcut::Spotlight => "Show Spotlight search",
+            SystemShortcut::ScreenshotSelection => "Save picture of selected area as a file",
+        }
+    }
+}
+
+/// A key binding: a virtual key code and the modifier flags held with it
+/// (bits of [`HOTKEY_MODIFIER_MASK`]). The key code is the one the binding
+/// was recorded with, so it is posted as is, whatever the layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hotkey {
+    /// Virtual key code.
+    pub keycode: u16,
+    /// Modifier flags.
+    pub flags: u64,
+}
+
+/// One entry of the symbolic hotkeys preference, as read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeyEntry {
+    /// The entry's `enabled` flag; `None` when the entry has none.
+    pub enabled: Option<bool>,
+    /// The entry's `value.parameters`: character, key code, modifier
+    /// flags. `None` when the entry has no value.
+    pub parameters: Option<Vec<i64>>,
+}
+
+/// Why a system shortcut was not posted. Nothing was sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShortcutError {
+    /// The user turned the shortcut off, or cleared its keys.
+    Disabled(SystemShortcut),
+    /// The preference could not be read, so whether the shortcut is on is
+    /// unknown.
+    Unreadable(String),
+    /// The entry does not have the expected shape.
+    Malformed(SystemShortcut),
+}
+
+impl std::fmt::Display for ShortcutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ShortcutError::Disabled(s) => write!(
+                f,
+                "the \"{}\" keyboard shortcut is turned off in System Settings",
+                s.name()
+            ),
+            ShortcutError::Unreadable(why) => {
+                write!(f, "the keyboard shortcut settings could not be read: {why}")
+            }
+            ShortcutError::Malformed(s) => write!(
+                f,
+                "the \"{}\" keyboard shortcut setting has an unknown form",
+                s.name()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ShortcutError {}
+
+impl From<ShortcutError> for ActError {
+    /// A turned-off shortcut is `Unsupported`: the route does not exist on
+    /// this Mac, and a later route may. The others are `Platform`.
+    fn from(e: ShortcutError) -> ActError {
+        match e {
+            ShortcutError::Disabled(_) => ActError::Unsupported(e.to_string()),
+            _ => ActError::Platform(e.to_string()),
+        }
+    }
+}
+
+/// The user's binding of `shortcut`, from its preference entry (`None`:
+/// the preference was read and has no entry, so the system default
+/// applies).
+///
+/// - `enabled` false: [`ShortcutError::Disabled`];
+/// - a key code of 65535 (the keys were cleared): `Disabled`;
+/// - no value: the default binding (only `enabled` was stored);
+/// - parameters other than three integers with a key code below 65535:
+///   [`ShortcutError::Malformed`].
+pub fn binding(
+    shortcut: SystemShortcut,
+    entry: Option<&HotkeyEntry>,
+) -> Result<Hotkey, ShortcutError> {
+    let Some(entry) = entry else {
+        return Ok(shortcut.default_binding());
+    };
+    if entry.enabled == Some(false) {
+        return Err(ShortcutError::Disabled(shortcut));
+    }
+    let Some(params) = &entry.parameters else {
+        return Ok(shortcut.default_binding());
+    };
+    let [_, keycode, mods] = params.as_slice() else {
+        return Err(ShortcutError::Malformed(shortcut));
+    };
+    if *keycode == 0xFFFF {
+        return Err(ShortcutError::Disabled(shortcut));
+    }
+    let keycode = u16::try_from(*keycode).map_err(|_| ShortcutError::Malformed(shortcut))?;
+    let mods = u64::try_from(*mods).map_err(|_| ShortcutError::Malformed(shortcut))?;
+    Ok(Hotkey {
+        keycode,
+        flags: mods & HOTKEY_MODIFIER_MASK,
+    })
 }
 
 /// The platform's means for the system commands. Every method acts on the
-/// whole system (the default output device, the media key handler), never
-/// on one app.
+/// whole system (the default output device, the media key handler, the
+/// window server, the Finder), never on one app.
 pub trait SystemControl: Send + Sync {
     /// The default output device's volume, 0.0 to 1.0.
     fn volume(&self) -> Result<f32, ActError>;
@@ -77,21 +390,48 @@ pub trait SystemControl: Send + Sync {
     fn muted(&self) -> Result<bool, ActError>;
     /// Mutes or unmutes the default output device.
     fn set_muted(&self, muted: bool) -> Result<(), ActError>;
-    /// Presses and releases a media key, system-wide.
+    /// Presses and releases a media or brightness key, system-wide.
     fn media_key(&self, key: MediaKey) -> Result<(), ActError>;
     /// Locks the screen.
     fn lock_screen(&self) -> Result<(), ActError>;
     /// Opens the system screenshot toolbar.
     fn screenshot_toolbar(&self) -> Result<(), ActError>;
+    /// Puts the Mac to sleep now.
+    fn sleep_now(&self) -> Result<(), ActError>;
+    /// Switches the appearance between light and dark and returns whether
+    /// it was dark before and whether it reads dark right after.
+    fn toggle_dark_mode(&self) -> Result<(bool, bool), ActError>;
+    /// Whether the appearance is dark, read now.
+    fn dark_mode(&self) -> Result<bool, ActError>;
+    /// Opens a system app by bundle id (Mission Control.app).
+    /// `Unsupported` when it is not installed.
+    fn open_system_app(&self, bundle_id: &str) -> Result<(), ActError>;
+    /// The entry of the symbolic hotkeys preference with this id, read
+    /// now: `Ok(None)` when the preference was read and has no such entry.
+    fn symbolic_hotkey(&self, id: u32) -> Result<Option<HotkeyEntry>, ActError>;
+    /// Presses and releases `key` with its modifiers, system-wide.
+    fn post_hotkey(&self, key: Hotkey) -> Result<(), ActError>;
+    /// Empties the Finder's trash.
+    fn empty_trash(&self) -> Result<(), ActError>;
+    /// Logs out, restarts or shuts down.
+    fn end_session(&self, how: SessionEnd) -> Result<(), ActError>;
 }
 
 /// Carries out the calls of [`SYSTEM_CALL_NAMES`] through a
 /// [`SystemControl`].
 ///
-/// Volume and mute are checked by reading the device back: a device whose
-/// volume cannot be set (some HDMI and AirPlay outputs) fails the step
-/// instead of reporting success. Media keys, the lock and the toolbar have
-/// no state to read back.
+/// Volume, mute and the appearance are checked by reading them back: a
+/// device whose volume cannot be set (some HDMI and AirPlay outputs) fails
+/// the step instead of reporting success. Media and brightness keys, the
+/// lock, sleep, the toolbar, shortcuts and the trash have no state this
+/// reads back.
+///
+/// Mission Control opens Mission Control.app (a direct route); only when it
+/// is not installed is the user's Mission Control shortcut posted. Show
+/// Desktop, Spotlight and the selection screenshot have no direct public
+/// route: their shortcut is read from the user's settings first, and one
+/// the user turned off is refused ([`ShortcutError::Disabled`], as
+/// `Unsupported`), never replaced by the default keys.
 #[derive(Debug)]
 pub struct SystemCalls<C> {
     control: C,
@@ -141,10 +481,52 @@ impl<C: SystemControl> SystemCalls<C> {
             PLAY_PAUSE => c.media_key(MediaKey::PlayPause),
             NEXT_TRACK => c.media_key(MediaKey::Next),
             PREVIOUS_TRACK => c.media_key(MediaKey::Previous),
+            BRIGHTNESS_UP => c.media_key(MediaKey::BrightnessUp),
+            BRIGHTNESS_DOWN => c.media_key(MediaKey::BrightnessDown),
             LOCK_SCREEN => c.lock_screen(),
             SCREENSHOT => c.screenshot_toolbar(),
+            SLEEP => c.sleep_now(),
+            DARK_MODE_TOGGLE => self.toggle_dark_checked(),
+            MISSION_CONTROL => match c.open_system_app(MISSION_CONTROL_BUNDLE) {
+                Err(ActError::Unsupported(_)) => self.shortcut(SystemShortcut::MissionControl),
+                other => other,
+            },
+            SHOW_DESKTOP => self.shortcut(SystemShortcut::ShowDesktop),
+            SPOTLIGHT => self.shortcut(SystemShortcut::Spotlight),
+            SCREENSHOT_SELECTION => self.shortcut(SystemShortcut::ScreenshotSelection),
+            EMPTY_TRASH => c.empty_trash(),
+            LOG_OUT => c.end_session(SessionEnd::LogOut),
+            RESTART => c.end_session(SessionEnd::Restart),
+            SHUT_DOWN => c.end_session(SessionEnd::ShutDown),
             _ => Err(ActError::Unsupported(format!("no system call {name}"))),
         }
+    }
+
+    /// Posts the user's binding of `shortcut`, read now; refuses one that
+    /// is turned off or that cannot be read.
+    fn shortcut(&self, shortcut: SystemShortcut) -> Result<(), ActError> {
+        let entry = self.control.symbolic_hotkey(shortcut.id())?;
+        let key = binding(shortcut, entry.as_ref())?;
+        self.control.post_hotkey(key)
+    }
+
+    fn toggle_dark_checked(&self) -> Result<(), ActError> {
+        let start = Instant::now();
+        let (before, mut now) = self.control.toggle_dark_mode()?;
+        for mark in APPEARANCE_REREADS {
+            if now != before {
+                return Ok(());
+            }
+            std::thread::sleep(mark.saturating_sub(start.elapsed()));
+            now = self.control.dark_mode()?;
+        }
+        if now != before {
+            return Ok(());
+        }
+        Err(ActError::Platform(format!(
+            "the appearance stayed {}",
+            if now { "dark" } else { "light" }
+        )))
     }
 
     fn set_volume_checked(&self, target: f32) -> Result<(), ActError> {
@@ -190,19 +572,179 @@ pub fn step_volume(now: f32, dir: i32) -> f32 {
     (next / steps).clamp(0.0, 1.0)
 }
 
+/// The platform's direct window and app actions, each one subscribed to
+/// the app's notifications before it acts and waited for (see
+/// [`reflex_ax::perform`]): `reflex_ax::MacAx` on macOS,
+/// [`reflex_ax::FakeWindows`] in tests.
+pub trait WindowRoutes {
+    /// Performs `action` on `app`'s window (focused, else main; for
+    /// restore, the first minimized one) and waits up to `timeout` for its
+    /// post-state.
+    fn window(
+        &self,
+        app: &AppId,
+        action: WindowAction,
+        timeout: Duration,
+    ) -> Result<Performed<WindowState>, WindowError>;
+    /// Hides `app` and waits up to `timeout` until it reads hidden.
+    fn hide(&self, app: &AppId, timeout: Duration) -> Result<Performed<bool>, WindowError>;
+}
+
+impl WindowRoutes for FakeWindows {
+    fn window(
+        &self,
+        app: &AppId,
+        action: WindowAction,
+        timeout: Duration,
+    ) -> Result<Performed<WindowState>, WindowError> {
+        // The fake posts no notifications: only the timed reads are left.
+        let closed = std::sync::mpsc::channel().1;
+        reflex_ax::perform(self, app, action, &closed, timeout)
+    }
+
+    fn hide(&self, app: &AppId, timeout: Duration) -> Result<Performed<bool>, WindowError> {
+        let closed = std::sync::mpsc::channel().1;
+        reflex_ax::perform_hide(self, app, true, &closed, timeout)
+    }
+}
+
+/// How long a window action's post-state is waited for by default: the
+/// executor's default check timeout.
+pub const DEFAULT_WINDOW_TIMEOUT: Duration = crate::DEFAULT_CHECK_TIMEOUT;
+
+/// Carries out the calls of [`WINDOW_CALL_NAMES`] on the step's target app
+/// through [`WindowRoutes`].
+#[derive(Debug)]
+pub struct WindowCalls<W> {
+    routes: W,
+    timeout: Duration,
+}
+
+impl<W: WindowRoutes> WindowCalls<W> {
+    /// The calls over `routes`, waiting [`DEFAULT_WINDOW_TIMEOUT`] for each
+    /// post-state.
+    pub fn new(routes: W) -> Self {
+        WindowCalls {
+            routes,
+            timeout: DEFAULT_WINDOW_TIMEOUT,
+        }
+    }
+
+    /// Waits `timeout` for each post-state instead.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// The routes, for inspection.
+    pub fn routes(&self) -> &W {
+        &self.routes
+    }
+
+    /// True when `name` is one of [`WINDOW_CALL_NAMES`].
+    pub fn handles(name: &str) -> bool {
+        WINDOW_CALL_NAMES.contains(&name)
+    }
+
+    /// The window action a call name stands for; `None` for `app.hide` and
+    /// for names that are not window calls.
+    pub fn action_of(name: &str) -> Option<WindowAction> {
+        Some(match name {
+            WINDOW_MINIMIZE => WindowAction::Minimize,
+            WINDOW_RESTORE => WindowAction::Restore,
+            WINDOW_FULL_SCREEN => WindowAction::EnterFullScreen,
+            WINDOW_EXIT_FULL_SCREEN => WindowAction::ExitFullScreen,
+            WINDOW_CLOSE => WindowAction::Close,
+            WINDOW_RAISE => WindowAction::Raise,
+            _ => return None,
+        })
+    }
+
+    /// Performs the call on `app`. A goal that already holds (the window
+    /// is already minimized, the app already hidden) does nothing and
+    /// succeeds. Errors are [`window_failure`]'s: `Unsupported` (fall
+    /// through to the next route) only when keys may do what the direct
+    /// route could not, before anything was done.
+    pub fn call(
+        &self,
+        name: &str,
+        app: Option<&AppId>,
+        args: &BTreeMap<String, String>,
+    ) -> Result<(), ActError> {
+        if !Self::handles(name) {
+            return Err(ActError::Unsupported(format!("no window call {name}")));
+        }
+        if !args.is_empty() {
+            return Err(ActError::Invalid(format!("{name} takes no arguments")));
+        }
+        let app = app.ok_or_else(|| ActError::Invalid(format!("{name} needs a target app")))?;
+        let done = match Self::action_of(name) {
+            Some(action) => self.routes.window(app, action, self.timeout).map(|_| ()),
+            None => self.routes.hide(app, self.timeout).map(|_| ()),
+        };
+        done.map_err(|e| window_failure(app, &e))
+    }
+}
+
+/// The `ActError` a window or hide failure is delivered as, and the precise
+/// error reported to the engine (`crate::report_delivery_failure`) where
+/// one exists:
+///
+/// - [`WindowError::keys_may_help`] (attribute missing or not settable, the
+///   app refused): `Unsupported`, nothing reported, so the routine's next
+///   route (its keyboard shortcut) is tried;
+/// - no window for the action, or the window went away: `NotFound`;
+/// - the app unreachable: as an accessibility failure (no permission,
+///   not running, several instances), reported precisely;
+/// - a disabled close button: `Platform` (its shortcut is disabled too);
+/// - the action was made but its effect not seen in time (`NotReached`):
+///   `Platform`. Never `Unsupported`: the action must not be made twice.
+pub fn window_failure(app: &AppId, e: &WindowError) -> ActError {
+    if e.keys_may_help() {
+        return ActError::Unsupported(format!("direct route unavailable: {e}"));
+    }
+    match e {
+        WindowError::NoWindow | WindowError::Gone => ActError::NotFound(e.to_string()),
+        WindowError::Source(ax) => {
+            crate::report_delivery_failure(crate::ExecError::Ax(ax.clone()));
+            match ax {
+                AxError::AppNotFound(_) => ActError::NotFound(format!("{app} is not running")),
+                AxError::Ambiguous { instances, .. } => ActError::Invalid(format!(
+                    "ambiguous: {instances} instances of {app} run; pin one process"
+                )),
+                other => ActError::Platform(other.to_string()),
+            }
+        }
+        _ => ActError::Platform(e.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reflex_ax::FakeWindow;
     use std::sync::Mutex;
 
-    /// A fake system: volume and mute in memory, other calls listed.
+    /// A fake system: volume, mute and appearance in memory, a shortcut
+    /// preference, other calls listed.
     #[derive(Debug, Default)]
     struct Fake {
         volume: Mutex<f32>,
         muted: Mutex<bool>,
-        /// The device ignores volume changes (an HDMI output).
+        dark: Mutex<bool>,
+        /// The device ignores volume and appearance changes.
         fixed: bool,
+        /// Mission Control.app is not installed.
+        no_mission_control_app: bool,
+        /// The symbolic hotkeys preference: `None` means it cannot be read.
+        hotkeys: Option<BTreeMap<u32, HotkeyEntry>>,
         log: Mutex<Vec<String>>,
+    }
+
+    impl Fake {
+        fn note(&self, s: String) {
+            self.log.lock().unwrap().push(s);
+        }
     }
 
     impl SystemControl for Fake {
@@ -210,7 +752,7 @@ mod tests {
             Ok(*self.volume.lock().unwrap())
         }
         fn set_volume(&self, v: f32) -> Result<(), ActError> {
-            self.log.lock().unwrap().push(format!("volume {v:.4}"));
+            self.note(format!("volume {v:.4}"));
             if !self.fixed {
                 *self.volume.lock().unwrap() = v;
             }
@@ -220,28 +762,72 @@ mod tests {
             Ok(*self.muted.lock().unwrap())
         }
         fn set_muted(&self, m: bool) -> Result<(), ActError> {
-            self.log.lock().unwrap().push(format!("muted {m}"));
+            self.note(format!("muted {m}"));
             if !self.fixed {
                 *self.muted.lock().unwrap() = m;
             }
             Ok(())
         }
         fn media_key(&self, key: MediaKey) -> Result<(), ActError> {
-            self.log.lock().unwrap().push(format!("{key:?}"));
+            self.note(format!("{key:?}"));
             Ok(())
         }
         fn lock_screen(&self) -> Result<(), ActError> {
-            self.log.lock().unwrap().push("lock".into());
+            self.note("lock".into());
             Ok(())
         }
         fn screenshot_toolbar(&self) -> Result<(), ActError> {
-            self.log.lock().unwrap().push("screenshot".into());
+            self.note("screenshot".into());
+            Ok(())
+        }
+        fn sleep_now(&self) -> Result<(), ActError> {
+            self.note("sleep".into());
+            Ok(())
+        }
+        fn toggle_dark_mode(&self) -> Result<(bool, bool), ActError> {
+            self.note("toggle dark".into());
+            let mut d = self.dark.lock().unwrap();
+            let before = *d;
+            if !self.fixed {
+                *d = !before;
+            }
+            Ok((before, *d))
+        }
+        fn dark_mode(&self) -> Result<bool, ActError> {
+            Ok(*self.dark.lock().unwrap())
+        }
+        fn open_system_app(&self, bundle_id: &str) -> Result<(), ActError> {
+            if self.no_mission_control_app {
+                return Err(ActError::Unsupported("not installed".into()));
+            }
+            self.note(format!("open {bundle_id}"));
+            Ok(())
+        }
+        fn symbolic_hotkey(&self, id: u32) -> Result<Option<HotkeyEntry>, ActError> {
+            match &self.hotkeys {
+                Some(m) => Ok(m.get(&id).cloned()),
+                None => Err(ShortcutError::Unreadable("fake".into()).into()),
+            }
+        }
+        fn post_hotkey(&self, key: Hotkey) -> Result<(), ActError> {
+            self.note(format!("hotkey {} {:#x}", key.keycode, key.flags));
+            Ok(())
+        }
+        fn empty_trash(&self) -> Result<(), ActError> {
+            self.note("empty trash".into());
+            Ok(())
+        }
+        fn end_session(&self, how: SessionEnd) -> Result<(), ActError> {
+            self.note(format!("{how:?}"));
             Ok(())
         }
     }
 
     fn calls(volume: f32, muted: bool) -> SystemCalls<Fake> {
-        let f = Fake::default();
+        let f = Fake {
+            hotkeys: Some(BTreeMap::new()),
+            ..Fake::default()
+        };
         *f.volume.lock().unwrap() = volume;
         *f.muted.lock().unwrap() = muted;
         SystemCalls::new(f)
@@ -304,6 +890,13 @@ mod tests {
             PREVIOUS_TRACK,
             LOCK_SCREEN,
             SCREENSHOT,
+            BRIGHTNESS_UP,
+            BRIGHTNESS_DOWN,
+            SLEEP,
+            EMPTY_TRASH,
+            LOG_OUT,
+            RESTART,
+            SHUT_DOWN,
         ] {
             c.call(name, &none()).unwrap();
         }
@@ -316,7 +909,14 @@ mod tests {
                 "Next",
                 "Previous",
                 "lock",
-                "screenshot"
+                "screenshot",
+                "BrightnessUp",
+                "BrightnessDown",
+                "sleep",
+                "empty trash",
+                "LogOut",
+                "Restart",
+                "ShutDown"
             ]
         );
     }
@@ -324,10 +924,12 @@ mod tests {
     #[test]
     fn unknown_names_and_any_argument_do_nothing() {
         let c = calls(0.5, false);
-        assert!(matches!(
-            c.call("system.shutdown", &none()),
-            Err(ActError::Unsupported(_))
-        ));
+        for name in ["system.shutdown", "system.do_not_disturb_toggle"] {
+            assert!(matches!(
+                c.call(name, &none()),
+                Err(ActError::Unsupported(_))
+            ));
+        }
         let mut args = none();
         args.insert("level".into(), "1.0".into());
         assert!(matches!(
@@ -338,5 +940,223 @@ mod tests {
         for n in SYSTEM_CALL_NAMES {
             assert!(SystemCalls::<Fake>::handles(n));
         }
+    }
+
+    #[test]
+    fn dark_mode_toggles_and_is_read_back() {
+        let c = calls(0.5, false);
+        c.call(DARK_MODE_TOGGLE, &none()).unwrap();
+        assert!(c.control().dark_mode().unwrap());
+        c.call(DARK_MODE_TOGGLE, &none()).unwrap();
+        assert!(!c.control().dark_mode().unwrap());
+        let stuck = SystemCalls::new(Fake {
+            fixed: true,
+            ..Fake::default()
+        });
+        assert!(matches!(
+            stuck.call(DARK_MODE_TOGGLE, &none()),
+            Err(ActError::Platform(_))
+        ));
+    }
+
+    #[test]
+    fn mission_control_opens_its_app_and_uses_the_shortcut_only_without_it() {
+        let c = calls(0.5, false);
+        c.call(MISSION_CONTROL, &none()).unwrap();
+        assert_eq!(log(&c), vec![format!("open {MISSION_CONTROL_BUNDLE}")]);
+        let c = SystemCalls::new(Fake {
+            no_mission_control_app: true,
+            hotkeys: Some(BTreeMap::new()),
+            ..Fake::default()
+        });
+        c.call(MISSION_CONTROL, &none()).unwrap();
+        assert_eq!(log(&c), vec!["hotkey 126 0xa40000"]);
+    }
+
+    fn entry(enabled: bool, params: Option<[i64; 3]>) -> HotkeyEntry {
+        HotkeyEntry {
+            enabled: Some(enabled),
+            parameters: params.map(|p| p.to_vec()),
+        }
+    }
+
+    #[test]
+    fn shortcuts_use_the_users_binding_and_defaults_only_without_an_entry() {
+        // The user moved Spotlight to control-space and left the others.
+        let mut prefs = BTreeMap::new();
+        prefs.insert(64, entry(true, Some([32, 49, 0x40000])));
+        let c = SystemCalls::new(Fake {
+            hotkeys: Some(prefs),
+            ..Fake::default()
+        });
+        c.call(SPOTLIGHT, &none()).unwrap();
+        c.call(SHOW_DESKTOP, &none()).unwrap();
+        c.call(SCREENSHOT_SELECTION, &none()).unwrap();
+        assert_eq!(
+            log(&c),
+            vec![
+                "hotkey 49 0x40000",
+                "hotkey 103 0x800000",
+                "hotkey 21 0x120000"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_turned_off_or_unreadable_shortcut_sends_nothing() {
+        let mut prefs = BTreeMap::new();
+        prefs.insert(36, entry(false, Some([65535, 103, 0x800000])));
+        prefs.insert(30, entry(true, Some([65535, 65535, 0])));
+        prefs.insert(
+            64,
+            HotkeyEntry {
+                enabled: Some(true),
+                parameters: Some(vec![32, 49]),
+            },
+        );
+        let c = SystemCalls::new(Fake {
+            hotkeys: Some(prefs),
+            ..Fake::default()
+        });
+        let e = c.call(SHOW_DESKTOP, &none()).unwrap_err();
+        assert!(matches!(e, ActError::Unsupported(ref m) if m.contains("turned off")));
+        assert!(matches!(
+            c.call(SCREENSHOT_SELECTION, &none()),
+            Err(ActError::Unsupported(_))
+        ));
+        assert!(matches!(
+            c.call(SPOTLIGHT, &none()),
+            Err(ActError::Platform(_))
+        ));
+        // A preference that cannot be read is not taken for the defaults.
+        let blind = SystemCalls::new(Fake::default());
+        assert!(matches!(
+            blind.call(SPOTLIGHT, &none()),
+            Err(ActError::Platform(_))
+        ));
+        assert!(log(&c).is_empty() && log(&blind).is_empty());
+    }
+
+    #[test]
+    fn binding_keeps_modifier_bits_only() {
+        let e = entry(true, Some([32, 49, 0x0010_0000 | 0x0001_0000 | 0x1]));
+        assert_eq!(
+            binding(SystemShortcut::Spotlight, Some(&e)),
+            Ok(Hotkey {
+                keycode: 49,
+                flags: 0x0010_0000
+            })
+        );
+        let only_enabled = HotkeyEntry {
+            enabled: Some(true),
+            parameters: None,
+        };
+        assert_eq!(
+            binding(SystemShortcut::ShowDesktop, Some(&only_enabled)),
+            Ok(SystemShortcut::ShowDesktop.default_binding())
+        );
+    }
+
+    #[test]
+    fn risky_calls_carry_their_risk() {
+        for (name, risk) in [
+            (LOCK_SCREEN, "lock"),
+            (SLEEP, "sleep"),
+            (EMPTY_TRASH, "erase"),
+            (WINDOW_CLOSE, "close"),
+            (LOG_OUT, "system"),
+            (RESTART, "system"),
+            (SHUT_DOWN, "system"),
+        ] {
+            assert_eq!(call_risk(name), Some(risk));
+        }
+        for name in [VOLUME_UP, WINDOW_MINIMIZE, APP_HIDE, DARK_MODE_TOGGLE] {
+            assert_eq!(call_risk(name), None);
+        }
+    }
+
+    fn windows(w: FakeWindow) -> WindowCalls<FakeWindows> {
+        WindowCalls::new(FakeWindows::new().with_app("notes", vec![w]))
+            .with_timeout(Duration::from_millis(20))
+    }
+
+    fn notes() -> AppId {
+        AppId::from("notes")
+    }
+
+    #[test]
+    fn window_calls_act_on_the_target_apps_window() {
+        let c = windows(FakeWindow::default());
+        let app = notes();
+        for name in [
+            WINDOW_MINIMIZE,
+            WINDOW_RESTORE,
+            WINDOW_FULL_SCREEN,
+            WINDOW_EXIT_FULL_SCREEN,
+            WINDOW_RAISE,
+            APP_HIDE,
+            WINDOW_CLOSE,
+        ] {
+            c.call(name, Some(&app), &none()).unwrap();
+        }
+        // Raise: the window is already main, so nothing was done for it.
+        assert_eq!(
+            c.routes().calls(),
+            vec![
+                "notes Minimize",
+                "notes Restore",
+                "notes EnterFullScreen",
+                "notes ExitFullScreen",
+                "notes Hide",
+                "notes Close"
+            ]
+        );
+        assert!(matches!(
+            c.call(WINDOW_MINIMIZE, None, &none()),
+            Err(ActError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn a_missing_direct_route_falls_through_and_a_made_action_never_does() {
+        let app = notes();
+        // No full-screen attribute, minimize not settable: keys may help.
+        let c = windows(FakeWindow {
+            full_screen: None,
+            minimizable: false,
+            ..FakeWindow::default()
+        });
+        for name in [WINDOW_FULL_SCREEN, WINDOW_MINIMIZE] {
+            assert!(matches!(
+                c.call(name, Some(&app), &none()),
+                Err(ActError::Unsupported(_))
+            ));
+        }
+        assert!(c.routes().calls().is_empty());
+        // The close was made, a "save changes?" sheet keeps the window.
+        let c = windows(FakeWindow {
+            asks_to_save: true,
+            ..FakeWindow::default()
+        });
+        let e = c.call(WINDOW_CLOSE, Some(&app), &none()).unwrap_err();
+        assert!(matches!(e, ActError::Platform(_)), "{e:?}");
+        // A disabled close button, no window: keys would not help either.
+        let c = windows(FakeWindow {
+            close_button: Some(false),
+            ..FakeWindow::default()
+        });
+        assert!(matches!(
+            c.call(WINDOW_CLOSE, Some(&app), &none()),
+            Err(ActError::Platform(_))
+        ));
+        let none_open = WindowCalls::new(FakeWindows::new().with_app("notes", vec![]));
+        assert!(matches!(
+            none_open.call(WINDOW_MINIMIZE, Some(&app), &none()),
+            Err(ActError::NotFound(_))
+        ));
+        assert!(matches!(
+            none_open.call(WINDOW_MINIMIZE, Some(&AppId::from("x")), &none()),
+            Err(ActError::NotFound(_))
+        ));
     }
 }

@@ -316,7 +316,11 @@ or dynamic menu item), has its shortcut and is not clearly that command
 (`standard_commands_of`: by words for a usable item, by the whole title for
 a private one, never for an unsafe one). A scan stored without its
 shortcuts (before schema 9, or through `add_menu_routines`) gives no
-standard command until the app is scanned again. Hide, minimize and full screen are
+standard command until the app is scanned again. Hide, minimize, full
+screen and close window run their direct call first (`app.hide`,
+`window.minimize`, `window.full_screen`, `window.close`) and keep the
+shortcut as the second route; a shortcut the scan shows taken removes only
+that keyboard route. Hide, minimize and full screen are
 active; close, new window and new tab are shadow until a live run. Not
 stored; gone when the scan is forgotten.
 
@@ -341,6 +345,21 @@ hand-written routine or any admitted menu routine also has is dropped: the
 matcher ranks a routine that is not from a menu above a menu routine of the
 same words, so keeping "play" beside an app's scanned "Play" would beat the
 app's own command.
+
+**Direct routines (plan v2, 9.4).** `direct_routines` adds, the same way,
+one global `call` routine per row of the `DIRECT` table in `everyday.rs`
+(`direct_call_names` lists them): `window.minimize`, `window.restore`,
+`window.full_screen`, `window.exit_full_screen`, `app.hide`,
+`system.dark_mode_toggle`,
+`system.spotlight`, `system.mission_control`, `system.show_desktop`,
+`system.brightness_up` and `_down` (active); `window.close` (risk
+`close`), `system.sleep` (risk `sleep`), `finder.empty_trash` (risk
+`empty_trash`) and `system.screenshot_selection` (shadow). They need no
+menu scan and act on the frontmost app. They have no goal and no keyboard
+fallback: the frontmost app cannot be named at load. Only a command read
+from a scan takes their words, never a standard window command. To ship
+without a call, delete its row: the standard commands read their direct
+call from the same table.
 
 **Learned phrases (D38).** `learn_phrase` stores a wording for an existing
 routine (table `learned_phrases`, schema 7, keyed by the normalized
