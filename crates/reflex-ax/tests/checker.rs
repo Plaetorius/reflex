@@ -463,10 +463,13 @@ fn wait_for_reads_no_snapshot_when_the_quick_path_answers() {
 }
 
 /// The fixture plus a process list: `running` answers for the apps in
-/// `procs` (true or false), and is unknown for any other app.
+/// `procs` (true or false), and is unknown for any other app. With
+/// `start_on_ask`, every listed app is running once the list has been
+/// read once: it starts right after the first read, whatever the timing.
 struct Procs {
     world: Arc<FixtureWorld>,
     procs: std::sync::Mutex<Vec<(String, bool)>>,
+    start_on_ask: std::sync::atomic::AtomicBool,
 }
 impl AxSource for Procs {
     fn trusted(&self) -> bool {
@@ -482,13 +485,16 @@ impl AxSource for Procs {
         self.world.subscribe(app)
     }
     fn running(&self, app: &AppId) -> Result<bool, AxError> {
-        self.procs
-            .lock()
-            .unwrap()
+        let mut procs = self.procs.lock().unwrap();
+        let answer = procs
             .iter()
             .find(|(a, _)| a == app.as_str())
             .map(|(_, b)| *b)
-            .ok_or_else(|| AxError::Platform("process list not read".into()))
+            .ok_or_else(|| AxError::Platform("process list not read".into()));
+        if self.start_on_ask.swap(false, Ordering::SeqCst) {
+            procs.iter_mut().for_each(|(_, b)| *b = true);
+        }
+        answer
     }
 }
 
@@ -497,6 +503,7 @@ fn running_is_answered_by_the_source_and_unknown_never_passes() {
     let source = Arc::new(Procs {
         world: Arc::new(FixtureWorld::new()),
         procs: std::sync::Mutex::new(vec![("other".into(), false)]),
+        start_on_ask: false.into(),
     });
     let checker = EventChecker::new(source.clone()).with_rereads(vec![Duration::from_millis(60)]);
     let wait = |p: &str, ms: u64| {
@@ -516,11 +523,29 @@ fn running_is_answered_by_the_source_and_unknown_never_passes() {
     }
     // The checked app itself: its tree was just read, so it runs.
     assert!(wait(r#"running("fixture")"#, 500).passed());
-    // The app starts while the check waits: seen at a re-read.
-    let s = source.clone();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(20));
-        s.procs.lock().unwrap()[0].1 = true;
-    });
-    assert!(wait(r#"running("other")"#, 2000).passed());
+    // The app starts while the check waits, right after the first read:
+    // seen at a re-read. A re-read is skipped when a read started less than
+    // 50 ms before it was due, so on a slow machine the first read may
+    // stand in for the one at 60 ms (it once did, on CI, when that was the
+    // only one and the start came from a sleeping thread); the one at
+    // 300 ms is then due with no read in the 50 ms before it.
+    source.start_on_ask.store(true, Ordering::SeqCst);
+    let checker = EventChecker::new(source.clone())
+        .with_rereads(vec![Duration::from_millis(60), Duration::from_millis(300)]);
+    let outcome = checker.wait_for(
+        &app_id(),
+        &pred(r#"running("other")"#),
+        Duration::from_secs(2),
+        &CancelToken::new(),
+    );
+    match outcome {
+        CheckOutcome::Passed { app_response, .. } => {
+            // Not at the first read: the app was not running then.
+            assert!(
+                app_response >= Duration::from_millis(60),
+                "{app_response:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
 }
