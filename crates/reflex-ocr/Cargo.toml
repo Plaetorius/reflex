@@ -1,0 +1,51 @@
+[package]
+name = "reflex-ocr"
+description = "On-device text locator for Reflex: Apple Vision text recognition over an in-memory image, fuzzy text finding, and image-to-screen point mapping."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Real screen capture through ScreenCaptureKit. Off by default and must stay
+# off until the human has granted Screen Recording and given the go-ahead.
+# See README.md.
+capture = ["dep:objc2-screen-capture-kit", "dep:block2"]
+
+[dependencies]
+reflex-match.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-vision = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "VNObservation",
+    "VNRecognizeTextRequest",
+    "VNRequest",
+    "VNRequestHandler",
+    "VNTypes",
+] }
+objc2-screen-capture-kit = { version = "0.3", optional = true, default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "SCScreenshotManager",
+    "SCShareableContent",
+    "SCStream",
+] }
+block2 = { version = "0.6", optional = true }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-core-text = "0.3"
+
+[lints]
+workspace = true
