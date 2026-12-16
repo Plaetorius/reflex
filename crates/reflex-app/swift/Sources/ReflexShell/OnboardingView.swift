@@ -391,7 +391,7 @@ struct OnboardingView: View {
             tryIt
         case .done:
             VStack(spacing: 8) {
-                doneRow("menubar.rectangle", "Rx in the menu bar", "Mode, Permissions…, Show onboarding again")
+                doneRow("menubar.rectangle", "The cat in the menu bar", "Mode, Permissions…, Show onboarding again")
                 doneRow("capsule", "The request pill", "Drag it anywhere. Right-click for options")
             }
         }

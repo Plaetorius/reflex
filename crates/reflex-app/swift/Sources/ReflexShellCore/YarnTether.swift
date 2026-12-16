@@ -484,3 +484,14 @@ public struct YarnPreview: Equatable, Sendable {
         return s + (next < steps.count ? steps[next].at : YarnPreview.hideAt)
     }
 }
+
+/// Where the yarn ball's window may be: `box` on the run's display, kept
+/// off the menu bar (and the Dock) unless a target of the run is there,
+/// so it never covers the menu-bar items when it does not have to. (It
+/// lets every click through anyway and is ordered out when the run ends.)
+public enum YarnWindowArea {
+    public static func clip(_ box: CGRect, frame: CGRect, visible: CGRect, targets: [CGPoint]) -> CGRect {
+        let area = targets.contains { !visible.contains($0) } ? frame : visible
+        return box.intersection(area)
+    }
+}

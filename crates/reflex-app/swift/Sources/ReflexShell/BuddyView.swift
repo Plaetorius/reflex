@@ -23,27 +23,10 @@ final class BuddyView: NSView {
         return dark ? (paper, ink) : (ink, paper)
     }
 
-    /// The head and ears as one shape, in face coordinates (centre 0,0).
+    /// The head and ears as one shape, in face coordinates (centre 0,0):
+    /// the same cat as the menu bar's and the app icon's (CatShape).
     private func silhouette(_ p: BuddyPose) -> CGPath {
-        var shape = CGPath(roundedRect: CGRect(x: -9.6, y: -8.2, width: 19.2, height: 15.6),
-                           cornerWidth: 7.6, cornerHeight: 7.2, transform: nil)
-        for (side, angle) in [(-1.0, p.earLeft), (1.0, p.earRight)] as [(CGFloat, CGFloat)] {
-            let h = 6.4 * p.earPerk
-            let tri = CGMutablePath()
-            tri.move(to: CGPoint(x: side * 9.0, y: 2.6))
-            tri.addLine(to: CGPoint(x: side * 7.6, y: 4.6 + h))
-            tri.addLine(to: CGPoint(x: side * 2.0, y: 6.6))
-            tri.closeSubpath()
-            // Rounded tips: the triangle with its own round-joined stroke.
-            let soft = tri.union(tri.copy(strokingWithWidth: 1.6, lineCap: .round, lineJoin: .round, miterLimit: 1))
-            // Turned about its base: positive angles fold it out and down.
-            let pivot = CGPoint(x: side * 5.5, y: 4.6)
-            var t = CGAffineTransform(translationX: pivot.x, y: pivot.y)
-                .rotated(by: -side * angle * .pi / 180)
-                .translatedBy(x: -pivot.x, y: -pivot.y)
-            if let ear = soft.copy(using: &t) { shape = shape.union(ear) }
-        }
-        return shape
+        CatShape.silhouette(earLeft: p.earLeft, earRight: p.earRight, earPerk: p.earPerk)
     }
 
     override func draw(_ dirtyRect: NSRect) {

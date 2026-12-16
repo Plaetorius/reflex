@@ -1,10 +1,13 @@
 #!/bin/sh
-# Regenerates assets/AppIcon.icns from scripts/make-icon.swift.
+# Regenerates assets/AppIcon.icns from scripts/make-icon.swift, built with
+# the shell's CatShape.swift (the same cat as the pill and the menu bar).
 set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-swift "$here/make-icon.swift" "$tmp/icon.png"
+cp "$here/make-icon.swift" "$tmp/main.swift"
+swiftc -O "$tmp/main.swift" "$here/../swift/Sources/ReflexShellCore/CatShape.swift" -o "$tmp/make-icon"
+"$tmp/make-icon" "$tmp/icon.png"
 set="$tmp/AppIcon.iconset"
 mkdir "$set"
 for s in 16 32 128 256 512; do

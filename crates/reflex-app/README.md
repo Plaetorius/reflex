@@ -237,9 +237,11 @@ one, the shell uses Option+Space.
 
 ### What it shows
 
-- **Menu-bar item**: `Rx`. It reads `● Rx` while listening and turns red as
-  `Rx REAL` while real input is on (the visible indicator). It shows
-  `(off)` when the engine is not running.
+- **Menu-bar item**: the cat from the pill, as a template image (it follows
+  the light or dark menu bar). Real input is the usual mode: a plain cat.
+  Dry run shows it as an outline, listening adds a dot beside it, and with
+  the engine not running its eyes are closed. The menu's first line and
+  the tooltip say the mode in words.
 - **Menu**: the state line, a warning line when a required permission is
   missing (it opens Permissions…), the speech status (for example "Speech:
   off (no speech helper); typing works"), the last note, Dry run / Real
@@ -318,8 +320,8 @@ config.yaml. Choosing Real input first checks Accessibility and Input
 Monitoring. If one is missing, Reflex shows the macOS prompt for it, says
 what to allow, opens Permissions…, and stays in dry run. A request that
 fails because a permission is missing shows the same guidance instead of
-the engine's raw refusal. While it is on, the menu-bar item reads
-`Rx REAL` in red and its tooltip says "Reflex: real input is ON". Choose
+the engine's raw refusal. While it is on, the menu-bar cat is filled (an
+outline in dry run) and its tooltip says "Reflex: real input". Choose
 **Dry run** to turn it off. Esc twice stops a running request.
 
 ### Permissions macOS will ask for

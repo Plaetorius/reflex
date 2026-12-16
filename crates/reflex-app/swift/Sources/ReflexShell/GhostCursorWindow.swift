@@ -209,8 +209,11 @@ final class GhostCursorWindow {
     private var tail: YarnString?
     private var lastTick: Double = 0
     private var lastAnchor: CGPoint?
-    /// The run's display.
+    /// The run's display, its visible part (no menu bar, no Dock) and the
+    /// run's targets (the window covers the menu bar only for one there).
     private var screen: CGRect = .zero
+    private var visible: CGRect = .zero
+    private var targets: [CGPoint] = []
     private var lastDirty: CGRect = .null
     /// The strand in screen space, reused every tick.
     private var buffer: [CGPoint] = []
@@ -266,7 +269,8 @@ final class GhostCursorWindow {
         guard let main = screens.first else { return }
         let frames = screens.map(\.frame)
         let t = now
-        let onScreen = frames.first { $0.contains(to) } ?? main.frame
+        let display = screens.first { $0.frame.contains(to) } ?? main
+        let onScreen = display.frame
         if run.showing && onScreen != screen {
             // Another display: one window cannot span them; start over there.
             line = nil
@@ -284,7 +288,10 @@ final class GhostCursorWindow {
             tail = nil
             lastTick = t
             screen = onScreen
+            visible = display.visibleFrame
+            targets = []
         }
+        targets.append(to)
         if run.mode == .tethered, let a, !reduced {
             // Enough points for the longest the string will be.
             let n = YarnLine.pointCount(distance: max(hypot(to.x - a.x, to.y - a.y), hypot(from.x - a.x, from.y - a.y)))
@@ -347,6 +354,7 @@ final class GhostCursorWindow {
         tail = nil
         lastDirty = .null
         run = YarnPointer()
+        targets = []
     }
 
     /// Sizes the window to cover `points` with room for the sag, the ball
@@ -357,7 +365,7 @@ final class GhostCursorWindow {
         let sag = YarnLine.sag(distance: hypot(box.width, box.height)) + 50
         box = CGRect(x: box.minX - 220, y: box.minY - sag - 30, width: box.width + 440, height: box.height + sag + 70)
         if !reset { box = box.union(panel.frame) }
-        if !screen.isEmpty { box = box.intersection(screen) }
+        if !screen.isEmpty { box = YarnWindowArea.clip(box, frame: screen, visible: visible, targets: targets) }
         guard !box.isNull, box.width >= 1, box.height >= 1 else { return }
         box = box.integral
         guard box != panel.frame else { return }

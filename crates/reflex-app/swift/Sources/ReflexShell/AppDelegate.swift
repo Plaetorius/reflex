@@ -19,6 +19,7 @@ import ReflexShellCore
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
+    private var menuBarLook: MenuBarLook?
     private let menu = NSMenu()
     private let stateItem = NSMenuItem(title: "Starting the engine…", action: nil, keyEquivalent: "")
     private let noteItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -322,6 +323,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        // One line on stderr, no content: tells a dead menu-bar click from
+        // a menu that opened.
+        FileHandle.standardError.write(Data("menu: opening\n".utf8))
         if engineUp { engine?.send(.spend) }
         if engineUp && engineReportsPermissions { engine?.send(.checkPermissions) }
         permissions.refresh()
@@ -357,6 +361,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func send(_ m: ShellMessage) {
         diagnostics.sent(m, at: Date())
         engine?.send(m)
+    }
+
+    /// The menu-bar cat for a look, as a template image (the system tints
+    /// it for a light or dark menu bar).
+    static func menuBarImage(_ look: MenuBarLook) -> NSImage {
+        let img = NSImage(size: look.size, flipped: false) { _ in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            look.draw(in: ctx)
+            return true
+        }
+        img.isTemplate = true
+        return img
+    }
+
+    // MARK: Dock menu
+
+    /// The Dock icon's menu: new items on the same actions as the menu
+    /// bar's (an item can be in one menu only).
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let m = NSMenu()
+        m.addItem(item("Settings…", #selector(openSettings)))
+        m.addItem(item("Show pill", #selector(showPill)))
+        m.addItem(item("History…", #selector(openHistory)))
+        m.addItem(item("Practice…", #selector(openPractice)))
+        return m
+    }
+
+    @objc private func showPill() {
+        setPillShown(true)
     }
 
     // MARK: Yarn ball preview
@@ -419,16 +452,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refreshTitle() {
         guard let button = statusItem?.button else { return }
-        var text = listening ? "● Rx" : "Rx"
-        var attrs: [NSAttributedString.Key: Any] = [:]
-        if mode == .real {
-            // The visible indicator for real input.
-            text += " REAL"
-            attrs[.foregroundColor] = NSColor.systemRed
+        // The cat, no words: an outline in dry run, a dot while listening,
+        // asleep with the engine down. The menu's first line says it.
+        let look = MenuBarLook.of(dryRun: mode == .dryRun, listening: listening, engineUp: engineUp)
+        if look != menuBarLook || button.image == nil {
+            menuBarLook = look
+            button.image = AppDelegate.menuBarImage(look)
         }
-        if !engineUp { text += " (off)" }
-        button.attributedTitle = NSAttributedString(string: text, attributes: attrs)
-        button.toolTip = mode == .real ? "Reflex: real input is ON" : "Reflex: dry run"
+        button.title = ""
+        button.imagePosition = .imageOnly
+        button.setAccessibilityLabel(MenuBarLook.toolTip(dryRun: mode == .dryRun, listening: listening, engineUp: engineUp))
+        button.toolTip = MenuBarLook.toolTip(dryRun: mode == .dryRun, listening: listening, engineUp: engineUp)
         dryItem?.state = mode == .dryRun ? .on : .off
         realItem?.state = mode == .real ? .on : .off
         typePanel.setMode(mode)

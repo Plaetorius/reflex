@@ -205,6 +205,63 @@ enum RenderUI {
                 }
             }
         }
+        // The menu-bar cat (a template image, tinted as the system does on
+        // a light and a dark bar) in each state, real size and 4x; the app
+        // icon at 1024 and 32 px.
+        let looks: [(String, MenuBarLook)] = [
+            ("real", .of(dryRun: false, listening: false, engineUp: true)),
+            ("listening", .of(dryRun: false, listening: true, engineUp: true)),
+            ("dry", .of(dryRun: true, listening: false, engineUp: true)),
+            ("dry-listening", .of(dryRun: true, listening: true, engineUp: true)),
+            ("off", .of(dryRun: false, listening: false, engineUp: false)),
+        ]
+        for dark in [false, true] {
+            for scale in [2, 8] {
+                let w = 40, h = 24
+                guard let ctx = CGContext(data: nil, width: w * scale, height: h * scale, bitsPerComponent: 8,
+                                          bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { continue }
+                var rows: [CGImage] = []
+                for (_, look) in looks {
+                    ctx.clear(CGRect(x: 0, y: 0, width: w * scale, height: h * scale))
+                    ctx.setFillColor(dark ? CGColor(red: 0.16, green: 0.16, blue: 0.18, alpha: 1)
+                                          : CGColor(red: 0.93, green: 0.93, blue: 0.94, alpha: 1))
+                    ctx.fill(CGRect(x: 0, y: 0, width: w * scale, height: h * scale))
+                    ctx.saveGState()
+                    ctx.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+                    ctx.translateBy(x: 8, y: 3)
+                    ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+                    look.draw(in: ctx)
+                    ctx.setBlendMode(.sourceIn)
+                    ctx.setFillColor(dark ? CGColor(gray: 1, alpha: 0.92) : CGColor(gray: 0, alpha: 0.85))
+                    ctx.fill(CGRect(x: -8, y: -3, width: CGFloat(w), height: CGFloat(h)))
+                    ctx.endTransparencyLayer()
+                    ctx.restoreGState()
+                    if let img = ctx.makeImage() { rows.append(img) }
+                }
+                // One strip: the states side by side.
+                guard let strip = CGContext(data: nil, width: w * scale * rows.count, height: h * scale, bitsPerComponent: 8,
+                                            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { continue }
+                for (i, img) in rows.enumerated() {
+                    strip.draw(img, in: CGRect(x: i * w * scale, y: 0, width: w * scale, height: h * scale))
+                }
+                if let img = strip.makeImage(),
+                   png(NSBitmapImageRep(cgImage: img), to: dir.appendingPathComponent(
+                       "menubar-\(looks.map(\.0).joined(separator: "_"))-\(dark ? "dark" : "light")\(scale == 2 ? "" : "-4x").png")) {
+                    written += 1
+                }
+            }
+        }
+        for px in [1024, 32] {
+            guard let ctx = CGContext(data: nil, width: px, height: px, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { continue }
+            AppIconArt.draw(in: ctx, side: CGFloat(px))
+            if let img = ctx.makeImage(), png(NSBitmapImageRep(cgImage: img), to: dir.appendingPathComponent("app-icon-\(px).png")) {
+                written += 1
+            }
+        }
         print("render-ui: wrote \(written) files to \(dir.path)")
         return 0
     }
