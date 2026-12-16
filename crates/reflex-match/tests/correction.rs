@@ -574,12 +574,19 @@ fn a_restart_alone_is_labelled_and_never_learned() {
     let [x] = c.corrections.as_slice() else {
         panic!("{c:#?}")
     };
+    // Only the dropped word, nothing written for it.
+    assert_eq!(
+        (x.first_word, x.last_word, x.canonical.as_str()),
+        (0, 0, "")
+    );
+    assert_eq!(rebuild(&c.raw, &c.corrections, &[]), "quit safari");
+    assert_eq!(rebuild(&c.raw, &c.corrections, &[0]), "quick quit safari");
     assert_eq!(
         (x.rule, x.source, x.heard.as_str(), c.text.as_str()),
         (
             CorrectionRule::Restart,
             TermSource::User,
-            "quick quit safari",
+            "quick",
             "quit safari"
         )
     );
@@ -588,4 +595,75 @@ fn a_restart_alone_is_labelled_and_never_learned() {
     assert!(!reflex_match::vocab::learns(CorrectionRule::Restart));
     let u = undo(x, None);
     assert_eq!(u.change, 0.0);
+}
+
+/// The app's rebuild of a transcript from its corrections (its `revert`):
+/// every entry not in `undo` replaces its words by its canonical form,
+/// empty for dropped words. Entries must not overlap.
+fn rebuild(raw: &str, corrections: &[reflex_types::Correction], undo: &[usize]) -> String {
+    let words: Vec<&str> = raw.split_whitespace().collect();
+    let mut sorted: Vec<(usize, &reflex_types::Correction)> =
+        corrections.iter().enumerate().collect();
+    sorted.sort_by_key(|(_, c)| c.first_word);
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    for (k, c) in sorted {
+        assert!(c.first_word >= i, "overlapping entries: {corrections:#?}");
+        out.extend(words[i..c.first_word].iter().map(|w| (*w).to_owned()));
+        if undo.contains(&k) {
+            out.extend(
+                words[c.first_word..=c.last_word]
+                    .iter()
+                    .map(|w| (*w).to_owned()),
+            );
+        } else if !c.canonical.is_empty() {
+            out.push(c.canonical.clone());
+        }
+        i = c.last_word + 1;
+    }
+    out.extend(words[i..].iter().map(|w| (*w).to_owned()));
+    out.join(" ")
+}
+
+/// A merged on-screen correction and restart: the entries never overlap,
+/// so reverting the on-screen one (what the app stores and what it sends
+/// to a planner) leaves the on-screen name nowhere, and its `confirm`
+/// mark follows it.
+#[test]
+fn a_restart_with_an_on_screen_correction_reverts_cleanly() {
+    let mut m = corrected_matcher(vec![with_alias(
+        "Grafana",
+        TermSource::OnScreen,
+        "graffana",
+        0.99,
+    )]);
+    m.set_frontmost_app(Some("safari".into()));
+    let ds = feed(
+        &mut m,
+        &utterance("quick quick search the web for rust graffana"),
+    );
+    let d = ds
+        .iter()
+        .find(|d| d.fires())
+        .unwrap_or_else(|| panic!("{ds:#?}"));
+    let c = d.correction.as_ref().expect("shown");
+    assert_eq!(c.raw, "quick quick search the web for rust graffana");
+    assert_eq!(c.text, "search the web for rust Grafana");
+    assert_eq!(rebuild(&c.raw, &c.corrections, &[]), c.text);
+    let unstorable: Vec<usize> = (0..c.corrections.len())
+        .filter(|&i| !c.corrections[i].source.may_be_stored())
+        .collect();
+    assert_eq!(unstorable.len(), 1, "{c:#?}");
+    let record = rebuild(&c.raw, &c.corrections, &unstorable);
+    assert_eq!(record, "search the web for rust graffana");
+    for x in &c.corrections {
+        if x.rule == CorrectionRule::Restart {
+            assert!(!x.canonical.contains("Grafana") && !x.heard.contains("Grafana"));
+            assert_eq!(x.source, TermSource::User);
+        }
+    }
+    // Learnable: no restart, no on-screen entry.
+    assert!(learn_from_success(c)
+        .iter()
+        .all(|(canonical, _)| canonical != "Grafana"));
 }

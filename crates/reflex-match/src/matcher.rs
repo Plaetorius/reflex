@@ -116,6 +116,9 @@ struct Utterance {
     sent: HashSet<String>,
     /// Apps prepared with a hidden launch: app and bundle id.
     launched: Vec<(AppId, String)>,
+    /// The vocabulary correction of the final being matched, if any: a
+    /// restart never drops a word it wrote.
+    vocab: Option<Corrected>,
 }
 
 /// One step of a request resolved by tier 1 alone.
@@ -377,6 +380,7 @@ impl Matcher {
             .as_ref()
             .map_or(raw, |c| c.text.as_str())
             .to_owned();
+        self.utt.vocab = corrected.clone();
         let mut out = self.on_final(&text, at)?;
         if let Some(c) = corrected {
             for d in &mut out {
@@ -389,27 +393,49 @@ impl Matcher {
                 d.explanation = format!("corrected {:?} to {:?}; {}", c.raw, c.text, d.explanation);
                 // A restart of the corrected text: the vocabulary's own
                 // entries are kept as they are (their source decides what
-                // may be stored, sent or acted on), and the restart is
-                // appended as one more entry over every word heard.
-                let tokens = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
-                let restart =
-                    d.correction
-                        .as_ref()
-                        .and_then(|own| match own.corrections.as_slice() {
-                            [x] if own.raw == c.text
-                                && x.first_word == 0
-                                && x.heard == tokens(&c.text) =>
-                            {
-                                Some((own.text.clone(), x.clone()))
-                            }
-                            _ => None,
-                        });
+                // may be stored, sent or acted on), and each restart entry
+                // (dropped words only, never a word the vocabulary wrote)
+                // is moved to the raw transcript's word positions.
                 let mut merged = c.clone();
-                if let Some((text, mut x)) = restart {
-                    x.heard = tokens(&c.raw);
-                    x.last_word = c.raw.split_whitespace().count().saturating_sub(1);
-                    merged.text = text;
-                    merged.corrections.push(x);
+                if let Some(own) = d.correction.as_ref().filter(|o| {
+                    o.raw == c.text
+                        && !o.corrections.is_empty()
+                        && o.corrections
+                            .iter()
+                            .all(|x| x.rule == reflex_types::CorrectionRule::Restart)
+                }) {
+                    let to_raw = raw_positions(&c);
+                    let moved: Option<Vec<reflex_types::Correction>> = own
+                        .corrections
+                        .iter()
+                        .map(|x| {
+                            let first = (*to_raw.get(x.first_word)?)?;
+                            let last = (*to_raw.get(x.last_word)?)?;
+                            Some(reflex_types::Correction {
+                                first_word: first,
+                                last_word: last,
+                                ..x.clone()
+                            })
+                        })
+                        .collect();
+                    match moved {
+                        Some(moved) => {
+                            merged.text = own.text.clone();
+                            merged.corrections.extend(moved);
+                            merged.corrections.sort_by_key(|x| x.first_word);
+                            // The indexes of `confirm` follow their entries.
+                            merged.confirm = c
+                                .confirm
+                                .iter()
+                                .filter_map(|&i| {
+                                    let e = c.corrections.get(i)?;
+                                    merged.corrections.iter().position(|x| x == e)
+                                })
+                                .collect();
+                        }
+                        // Positions that cannot be traced: ask.
+                        None => d.confirm_correction = true,
+                    }
                 }
                 d.correction = Some(merged);
             }
@@ -1141,41 +1167,53 @@ impl Matcher {
                 None if split != words => self.restart(&split, paused_no)?,
                 r => r,
             };
-            if let Some((rest, why)) = restarted {
-                // The user's own characters when the rest is the end of
-                // the text (a false start or a correction); the words
-                // otherwise (a stutter).
-                let tokens: Vec<&str> = text.split_whitespace().collect();
-                let said = (0..tokens.len())
-                    .map(|k| tokens[k..].join(" "))
-                    .find(|t| normalize(t) == rest)
-                    .unwrap_or_else(|| rest.join(" "));
-                let clauses = self.clauses(&rest, false)?;
-                let mut out = self.commit_clauses(&said, &clauses, at, start, Some(end), stage)?;
-                let n = text.split_whitespace().count();
-                let shown = Corrected {
-                    raw: text.to_owned(),
-                    text: said.clone(),
-                    corrections: vec![reflex_types::Correction {
-                        heard: text.split_whitespace().collect::<Vec<_>>().join(" "),
-                        canonical: said.clone(),
-                        rule: reflex_types::CorrectionRule::Restart,
-                        confidence: 1.0,
-                        source: reflex_types::TermSource::User,
-                        first_word: 0,
-                        last_word: n.saturating_sub(1),
-                    }],
-                    confirm: Vec::new(),
-                    irreversible_verb: None,
-                };
-                for d in &mut out {
-                    let risky = d.routine.as_ref().is_some_and(|r| self.risky(r));
-                    d.confirm_correction = d.confirm_correction || risky;
-                    d.explanation =
-                        format!("{why}: {:?} taken as {said:?}; {}", text, d.explanation);
-                    d.correction = Some(shown.clone());
+            // The words dropped, as ranges of the text's tokens.
+            let spans = restarted
+                .as_ref()
+                .and_then(|(rest, _)| dropped_spans(text, rest));
+            // A token a vocabulary correction wrote is never dropped: its
+            // entry must stay whole and alone over its words.
+            let touches_vocab = |spans: &[RestartSpan]| {
+                self.utt.vocab.as_ref().is_some_and(|c| {
+                    let written = written_tokens(c);
+                    spans
+                        .iter()
+                        .any(|sp| (sp.first..=sp.last).any(|t| written.get(t) == Some(&true)))
+                })
+            };
+            if let (Some((rest, why)), Some((said, spans))) = (restarted, spans) {
+                if !touches_vocab(&spans) {
+                    let clauses = self.clauses(&rest, false)?;
+                    let mut out =
+                        self.commit_clauses(&said, &clauses, at, start, Some(end), stage)?;
+                    let tokens: Vec<&str> = text.split_whitespace().collect();
+                    let shown = Corrected {
+                        raw: text.to_owned(),
+                        text: said.clone(),
+                        corrections: spans
+                            .iter()
+                            .map(|sp| reflex_types::Correction {
+                                heard: tokens[sp.first..=sp.last].join(" "),
+                                canonical: sp.kept.clone(),
+                                rule: reflex_types::CorrectionRule::Restart,
+                                confidence: 1.0,
+                                source: reflex_types::TermSource::User,
+                                first_word: sp.first,
+                                last_word: sp.last,
+                            })
+                            .collect(),
+                        confirm: Vec::new(),
+                        irreversible_verb: None,
+                    };
+                    for d in &mut out {
+                        let risky = d.routine.as_ref().is_some_and(|r| self.risky(r));
+                        d.confirm_correction = d.confirm_correction || risky;
+                        d.explanation =
+                            format!("{why}: {:?} taken as {said:?}; {}", text, d.explanation);
+                        d.correction = Some(shown.clone());
+                    }
+                    return Ok(out);
                 }
-                return Ok(out);
             }
         }
         self.commit_clauses(text, &clauses, at, start, Some(end), stage)
@@ -2135,6 +2173,140 @@ fn first_link(routine: &Routine, slots: &SlotValues) -> Option<String> {
 /// Normalized words of a text, as the matcher sees them.
 pub fn words(text: &str) -> Vec<String> {
     normalize(text)
+}
+
+/// Words a restart dropped: a range of the text's whitespace tokens, and
+/// what is kept of them (empty, or the kept part of a hyphenated token,
+/// `quit` of `quick-quit`).
+#[derive(Debug, Clone, PartialEq)]
+struct RestartSpan {
+    first: usize,
+    last: usize,
+    kept: String,
+}
+
+/// The text a restart keeps (the user's own characters) and the ranges of
+/// tokens it drops, one per run, or `None` when the kept words cannot be
+/// traced back to the text. Tokens are cut at hyphens too (`quick-quit`);
+/// a word said again right after itself is dropped (a stutter), then
+/// leading units until the rest normalizes to `rest`.
+fn dropped_spans(text: &str, rest: &[String]) -> Option<(String, Vec<RestartSpan>)> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    // (token, part) units.
+    let mut units: Vec<(usize, &str)> = Vec::new();
+    for (i, t) in tokens.iter().enumerate() {
+        for p in t
+            .split(['-', '\u{2010}', '\u{2011}'])
+            .filter(|p| !p.is_empty())
+        {
+            units.push((i, p));
+        }
+    }
+    let join = |u: &[(usize, &str)]| {
+        let mut out = String::new();
+        for (k, (t, p)) in u.iter().enumerate() {
+            if k > 0 {
+                out.push(if u[k - 1].0 == *t { '-' } else { ' ' });
+            }
+            out.push_str(p);
+        }
+        out
+    };
+    let deduped: Vec<(usize, &str)> = {
+        let mut out: Vec<(usize, &str)> = Vec::new();
+        for u in &units {
+            let w = normalize(u.1);
+            let again = out
+                .last()
+                .is_some_and(|p| !w.is_empty() && normalize(p.1) == w);
+            if !again {
+                out.push(*u);
+            }
+        }
+        out
+    };
+    let kept: Vec<(usize, &str)> = [&units, &deduped].into_iter().find_map(|us| {
+        (0..us.len())
+            .map(|k| &us[k..])
+            .find(|k| normalize(&join(k)) == rest || normalize(&join(k).replace('-', " ")) == rest)
+            .map(<[_]>::to_vec)
+    })?;
+    let said = join(&kept);
+    let mut spans: Vec<RestartSpan> = Vec::new();
+    for t in 0..tokens.len() {
+        let all: Vec<&str> = units.iter().filter(|u| u.0 == t).map(|u| u.1).collect();
+        let mine: Vec<&str> = kept.iter().filter(|u| u.0 == t).map(|u| u.1).collect();
+        if mine.len() == all.len() {
+            continue;
+        }
+        let part = mine.join("-");
+        match spans.last_mut() {
+            Some(sp) if sp.last + 1 == t && sp.kept.is_empty() && part.is_empty() => sp.last = t,
+            _ => spans.push(RestartSpan {
+                first: t,
+                last: t,
+                kept: part,
+            }),
+        }
+    }
+    (!spans.is_empty()).then_some((said, spans))
+}
+
+/// For each token of `c.text`, true when a correction of `c` wrote it.
+fn written_tokens(c: &Corrected) -> Vec<bool> {
+    let raw: Vec<&str> = c.raw.split_whitespace().collect();
+    let mut sorted: Vec<&reflex_types::Correction> = c.corrections.iter().collect();
+    sorted.sort_by_key(|x| x.first_word);
+    let mut out = Vec::new();
+    let mut i = 0;
+    for x in sorted {
+        if x.first_word < i || x.last_word >= raw.len() {
+            continue;
+        }
+        out.extend(std::iter::repeat_n(false, x.first_word - i));
+        out.extend(std::iter::repeat_n(
+            true,
+            x.canonical.split_whitespace().count(),
+        ));
+        i = x.last_word + 1;
+    }
+    out.extend(std::iter::repeat_n(false, raw.len().saturating_sub(i)));
+    out
+}
+
+/// For each token of `c.text`, its position in `c.raw` when no correction
+/// wrote it; `None` for a written one, and for every token when the text
+/// does not rebuild from the raw words and the corrections.
+fn raw_positions(c: &Corrected) -> Vec<Option<usize>> {
+    let raw: Vec<&str> = c.raw.split_whitespace().collect();
+    let text: Vec<&str> = c.text.split_whitespace().collect();
+    let mut sorted: Vec<&reflex_types::Correction> = c.corrections.iter().collect();
+    sorted.sort_by_key(|x| x.first_word);
+    let mut out: Vec<Option<usize>> = Vec::new();
+    let mut rebuilt: Vec<String> = Vec::new();
+    let mut i = 0;
+    for x in sorted {
+        if x.first_word < i || x.last_word >= raw.len() {
+            continue;
+        }
+        for (k, w) in raw.iter().enumerate().take(x.first_word).skip(i) {
+            out.push(Some(k));
+            rebuilt.push((*w).to_owned());
+        }
+        for w in x.canonical.split_whitespace() {
+            out.push(None);
+            rebuilt.push(w.to_owned());
+        }
+        i = x.last_word + 1;
+    }
+    for (k, w) in raw.iter().enumerate().skip(i) {
+        out.push(Some(k));
+        rebuilt.push((*w).to_owned());
+    }
+    if rebuilt != text {
+        return vec![None; text.len()];
+    }
+    out
 }
 
 /// The correction shown for an app recognized by sound: the words of the

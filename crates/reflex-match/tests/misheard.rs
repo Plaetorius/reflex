@@ -364,7 +364,15 @@ fn a_self_correction_runs_the_corrected_command_and_shows_it() {
         let d = ds.iter().find(|d| d.fires()).unwrap();
         assert_eq!(d.stage, reflex_match::Stage::Final, "{text}");
         let c = d.correction.as_ref().expect("shown");
-        assert_eq!(c.text, shown, "{text}");
+        assert_eq!(c.text.to_lowercase(), shown, "{text}");
+        // Only the dropped words are entries, with nothing written.
+        assert!(
+            c.corrections
+                .iter()
+                .all(|x| x.rule == reflex_types::CorrectionRule::Restart
+                    && (x.canonical.is_empty() || x.heard.ends_with(&format!("-{}", x.canonical)))),
+            "{text}: {c:#?}"
+        );
         assert_eq!(c.raw, text, "{text}");
         if want == QUIT_CHROME {
             assert!(d.confirm_correction, "{text}: a quit asks");
