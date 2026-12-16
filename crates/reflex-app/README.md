@@ -78,8 +78,8 @@ crates/reflex-app/swift` with `REFLEX_ENGINE` set to the path of a built
 
 ### Onboarding
 
-On the first run, a window walks through five steps with Back and
-Continue:
+On the first run, a compact window (SwiftUI) walks through five steps. It
+has progress dots, Back, and a Continue button:
 
 1. **Welcome.** What Reflex does, and that everything runs on this Mac.
 2. **Permissions.** One row per permission, with its state, re-checked
@@ -105,33 +105,39 @@ back. The onboarding never turns on Real input by itself.
 ### The request pill and the command field
 
 The command field is the main way to give Reflex a request. By default it
-is the **request pill**: a small capsule with "Type a request" that stays
-on screen, on every Space and over full-screen apps. It starts at the
-bottom centre of the main screen, above the Dock. Drag it by its background
-to move it, and Reflex remembers the spot. On macOS 26 and later it is
-Liquid Glass (`NSGlassEffectView`). Earlier versions draw a vibrancy view
-of the same shape.
+is the **request pill**: a small capsule, about 168 × 30 pt, reading "Ask
+Reflex". It stays on screen, on every Space and over full-screen apps. It
+starts at the bottom centre of the main screen, above the Dock. On macOS 26
+and later it is Liquid Glass (`NSGlassEffectView`). Earlier versions draw a
+vibrancy view of the same shape.
 
-The pill does not take focus just by being there. Click its field or press
-**Option+Space** to type.
+The pill does not take focus just by being there. **Click it** or press
+**Option+Space**, and it expands to a one-line field, 320 pt wide.
 
 1. Type the request ("open notes") and press **Return**. The keyboard goes
-   back to the app that was in front, then the request goes to the
-   engine.
-2. **Esc** clears the field and gives the keyboard back. Option+Space again
-   does the same.
+   back to the app that was in front, then the request goes to the engine,
+   and the pill collapses again.
+2. **Esc** collapses the pill and gives the keyboard back. Option+Space
+   again does the same.
 3. **Up** and **Down** recall recent lines. They are kept in memory only,
    never written to disk, and gone when Reflex quits.
 
-The pill's DRY or REAL badge mirrors the mode. It is not a switch. The
-result of a request appears in a line attached above the pill: the
-intended outcome, then "Done", "Failed: why", or in dry run "Dry run: would
-open Obsidian. Turn on Real input in the menu to act." The confirm prompt
-is still its own panel.
+**Moving it.** Drag the pill anywhere on its background, including the
+badge and the edges. The spot is remembered and kept on a visible screen,
+also when screens change. Right-click the pill for **Hide pill**, **Reset
+position** and **Permissions…**.
 
-Show request pill in the menu turns the pill off. Option+Space then brings
-up the same field near the top of the active screen, gone after Return or
-Esc, and results show on the top overlay.
+**Hiding it.** Hovering shows a small × at the pill's corner. It hides the
+pill and unchecks Show request pill in the menu. The first time, the
+overlay says "Pill hidden. ⌥Space or the menu brings it back."
+Option+Space, a click on the Dock icon, or Type a request… brings it back.
+
+The DRY or REAL badge mirrors the mode. It is not a switch. Results appear
+in a small line attached above the pill, and the line hides after the
+linger time. It shows the intended outcome, then "Done", "Failed: why", or
+in dry run "Dry run: would open Obsidian. Turn on Real input in the menu to
+act." The confirm prompt is still its own panel. Edit last transcript…
+with the pill hidden uses the same field near the top of the screen.
 
 The field is a non-activating panel. It takes your typing, but the app that
 was in front stays in front, and that app is what the request acts on.
@@ -254,6 +260,20 @@ does not show the onboarding.
 ```sh
 REFLEX_SHELL_SELF_CHECK=1 target/reflex-app/Reflex.app/Contents/MacOS/ReflexShell
 ```
+
+### Rendering the interface offscreen
+
+```sh
+target/reflex-app/swift/debug/Reflex --render-ui /tmp/reflex-ui --icon crates/reflex-app/assets/AppIcon.icns
+```
+
+This writes PNG files of every onboarding step, in dark and light, with no
+permission granted and with all granted. It also writes the pill
+collapsed, collapsed in real mode, expanded with text, with a result line,
+and on hover. It starts no engine, shows no window, registers no shortcut,
+and asks for no permission; the permission states are fakes. Glass and
+vibrancy do not render offscreen, so the files show a solid stand-in
+background.
 
 ## Vocabulary correction (D35)
 

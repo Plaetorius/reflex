@@ -39,6 +39,16 @@ final class DecodeTests: XCTestCase {
         XCTAssertThrowsError(try EngineMessage.decode(#"{"type":"status","state":"ready","line":"x"}"#))
     }
 
+    func testEnginePermissions() throws {
+        let hello = #"{"type":"hello","protocol":1,"mode":"dry_run","talk_key":{"name":"right_option","keycode":61},"overlay":{"position":"top","linger_ms":2500},"permissions":{"accessibility":true,"input_monitoring":false}}"#
+        guard case .hello(let h) = try EngineMessage.decode(hello) else { return XCTFail() }
+        XCTAssertEqual(h.permissions, EnginePermissions(accessibility: true, inputMonitoring: false))
+        XCTAssertEqual(
+            try EngineMessage.decode(#"{"type":"permissions","permissions":{"accessibility":false,"input_monitoring":true}}"#),
+            .permissions(EnginePermissions(accessibility: false, inputMonitoring: true)))
+        XCTAssertEqual(ShellMessage.checkPermissions.encoded(), #"{"type":"check_permissions"}"#)
+    }
+
     func testStatusAndLines() throws {
         XCTAssertEqual(
             try EngineMessage.decode(#"{"type":"status","state":"done","line":"Done in 12 ms","ms":12,"dry_run":false}"#),

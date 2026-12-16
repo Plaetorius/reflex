@@ -83,4 +83,15 @@ final class Engine {
         try? input?.close()
         input = nil
     }
+
+    /// Stops the engine and waits up to `timeout` seconds for it to exit
+    /// (before Reflex quits to reopen).
+    func stopAndWait(timeout: TimeInterval) {
+        stop()
+        let deadline = Date().addingTimeInterval(timeout)
+        while process?.isRunning == true && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if process?.isRunning == true { process?.terminate() }
+    }
 }

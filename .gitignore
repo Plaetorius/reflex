@@ -6,3 +6,4 @@
 /logs
 .env
 .claude/settings.local.json
+.build/

@@ -54,16 +54,22 @@ final class Overlay {
     /// Shows a corrected transcript: corrected words underlined and
     /// tinted, so they can be told apart from what was heard as said.
     func showCorrected(_ parts: [(text: String, corrected: Bool)]) {
+        show(Overlay.corrected(parts, base: .white, mark: .systemYellow), fade: false)
+    }
+
+    /// A corrected transcript as one attributed line: corrected words
+    /// underlined in `mark`. Also used by the request pill.
+    static func corrected(_ parts: [(text: String, corrected: Bool)], base: NSColor, mark: NSColor) -> NSAttributedString {
         let line = NSMutableAttributedString()
         for p in parts {
-            var attrs: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.white]
+            var attrs: [NSAttributedString.Key: Any] = [.foregroundColor: base]
             if p.corrected {
                 attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
-                attrs[.foregroundColor] = NSColor.systemYellow
+                attrs[.foregroundColor] = mark
             }
             line.append(NSAttributedString(string: p.text, attributes: attrs))
         }
-        show(line, fade: false)
+        return line
     }
 
     private func show(_ text: NSAttributedString, fade: Bool) {

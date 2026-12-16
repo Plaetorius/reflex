@@ -411,11 +411,11 @@ fn installed_apps_get_quit_routines_that_never_overlap_open() {
     // (the gate confirms it as `declared:quit`). Still active and valid.
     assert!(!q.reversible);
     assert!(q.validate().iter().all(|i| !i.fatal), "{:?}", q.validate());
-    assert_eq!(
-        q.goal_predicate().unwrap().unwrap(),
-        Predicate::Not(Box::new(Predicate::Frontmost(AppId::from("md.obsidian"))))
-    );
+    // No goal: "not in front" holds for a background app and would stop
+    // the quit before it starts. The step always runs.
+    assert!(q.goal_predicate().is_none());
     let steps = q.routes[0].steps();
+    assert!(steps[0].always);
     assert_eq!(steps.len(), 1);
     assert_eq!(
         steps[0].action,

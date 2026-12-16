@@ -1,18 +1,30 @@
-// The command field: the main input surface. The global shortcut (default
-// Option+Space) or the menu brings it up near the top of the active screen
-// with the field focused.
+// The command field: the main input surface, in one of two forms that share
+// this one panel and one CommandFieldModel (one submit path):
 //
-// It is a non-activating panel that can become key: it takes the typing,
-// but Reflex never becomes the active app, so the app that was in front
-// stays in front and is the target of the request. Return submits and
-// closes, Esc closes, the shortcut again closes, Up and Down recall recent
-// lines (kept in memory only by CommandFieldModel; nothing typed is written
-// anywhere).
+// - The request pill (default, "Show request pill" in the menu): a small
+//   capsule (about 168 x 30 pt) that is always on screen, on every Space and
+//   over full-screen apps. It does not take focus by existing. A click on it
+//   or the shortcut (default Option+Space) expands it to a one-line field
+//   (320 pt) that takes typing; after Return or Esc it collapses again. A
+//   DRY or REAL badge mirrors the mode (it is not a switch). Results show in
+//   a small line attached above it, which hides after the linger time.
+//   Drag it anywhere on its background; the spot is remembered and kept on
+//   a screen. Hover shows a small close button; right-click has Hide pill,
+//   Reset position and Permissions….
+// - The pop-up (pill hidden, e.g. Edit last transcript): the same field,
+//   expanded, near the top of the active screen; gone after Return or Esc.
+//
+// The panel is non-activating: Reflex never becomes the active app, so the
+// app that was in front stays in front and is the target of the request.
+// Up and Down recall recent lines (in memory only, in CommandFieldModel;
+// nothing typed is written anywhere).
 //
 // What to do is CommandFieldModel's answer; this class performs the effects
-// in the order given. On submit that order is: close, resign key, send. The
-// send is refused if the panel is somehow still visible or key, so input the
-// engine delivers can never land in this field.
+// in the order given. On submit: close (the panel is ordered out, so it is
+// no longer key and the front app has its keyboard back), resign key, send,
+// and only then the pill is ordered front again, collapsed and unfocused.
+// The send is refused if the panel is somehow still visible or key, so
+// input the engine delivers can never land in this field.
 //
 // If the engine is not running, the panel says so and offers Restart; it
 // sends nothing and never acts on its own.
@@ -28,104 +40,362 @@ final class CommandPanelWindow: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// The pill's surface outside the text: a drag moves the window, a click
+/// (no movement) expands the pill, a right-click shows the pill's menu. The
+/// drag is tracked here rather than left to the window server, so it works
+/// the same on a non-activating panel that is not key.
+private final class DragSurface: NSView {
+    var onClick: () -> Void = {}
+    var onDragEnd: () -> Void = {}
+    var onMenu: (NSEvent, NSView) -> Void = { _, _ in }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let window else { return }
+        let start = NSEvent.mouseLocation
+        let origin = window.frame.origin
+        var moved = false
+        window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: .infinity,
+                           mode: .eventTracking) { e, stop in
+            guard let e else { return }
+            if e.type == .leftMouseUp {
+                stop.pointee = true
+                return
+            }
+            let now = NSEvent.mouseLocation
+            let dx = now.x - start.x, dy = now.y - start.y
+            if moved || abs(dx) + abs(dy) > 3 {
+                moved = true
+                window.setFrameOrigin(NSPoint(x: origin.x + dx, y: origin.y + dy))
+            }
+        }
+        moved ? onDragEnd() : onClick()
+    }
+
+    override func rightMouseDown(with event: NSEvent) { onMenu(event, self) }
+}
+
+/// The text field. Collapsed, it lets clicks through to the surface (which
+/// expands the pill) so it never swallows a drag; expanded, it takes them.
+private final class PillField: NSTextField {
+    var takesMouse = false
+    override func hitTest(_ point: NSPoint) -> NSView? { takesMouse ? super.hitTest(point) : nil }
+}
+
+/// A label that lets clicks through to the surface.
+private final class PassThroughLabel: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// The small glyph at the pill's left: an indigo dot with an R, like the
+/// app icon.
+private final class GlyphView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        let r = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(ovalIn: r)
+        NSGradient(starting: NSColor(calibratedRed: 0.42, green: 0.34, blue: 0.95, alpha: 1),
+                   ending: NSColor(calibratedRed: 0.20, green: 0.13, blue: 0.55, alpha: 1))?
+            .draw(in: path, angle: -90)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: bounds.height * 0.58, weight: .heavy),
+            .foregroundColor: NSColor.white,
+        ]
+        let s = NSAttributedString(string: "R", attributes: attrs)
+        let size = s.size()
+        s.draw(at: NSPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2))
+    }
+}
+
+/// The DRY / REAL badge, drawn (so it renders offscreen too).
+private final class BadgeView: NSView {
+    var mode: Mode = .dryRun { didSet { needsDisplay = true } }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        let real = mode == .real
+        let path = NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2)
+        (real ? NSColor.systemRed : NSColor.labelColor.withAlphaComponent(0.12)).setFill()
+        path.fill()
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 8.5, weight: .bold),
+            .foregroundColor: real ? NSColor.white : NSColor.secondaryLabelColor,
+            .kern: 0.4,
+        ]
+        let s = NSAttributedString(string: ResultLine.badge(mode), attributes: attrs)
+        let size = s.size()
+        s.draw(at: NSPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2))
+    }
+}
+
+/// The close button shown on hover.
+private final class CloseDot: NSView {
+    var onPress: () -> Void = {}
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { onPress() }
+    override func draw(_ dirtyRect: NSRect) {
+        let r = bounds.insetBy(dx: 1, dy: 1)
+        let circle = NSBezierPath(ovalIn: r)
+        NSColor.windowBackgroundColor.setFill()
+        circle.fill()
+        NSColor.labelColor.withAlphaComponent(0.25).setStroke()
+        circle.lineWidth = 0.75
+        circle.stroke()
+        let x = NSBezierPath()
+        let i = r.insetBy(dx: r.width * 0.32, dy: r.height * 0.32)
+        x.move(to: NSPoint(x: i.minX, y: i.minY)); x.line(to: NSPoint(x: i.maxX, y: i.maxY))
+        x.move(to: NSPoint(x: i.minX, y: i.maxY)); x.line(to: NSPoint(x: i.maxX, y: i.minY))
+        x.lineWidth = 1.4
+        x.lineCapStyle = .round
+        NSColor.labelColor.withAlphaComponent(0.75).setStroke()
+        x.stroke()
+    }
+}
+
+/// A solid capsule, for offscreen renders (glass and vibrancy do not render
+/// offscreen). Drawn, so it also shows in cacheDisplay.
+private final class SolidCapsule: NSView {
+    var radius: CGFloat = 15
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
+        NSColor(name: nil) { a in
+            a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(calibratedWhite: 0.17, alpha: 0.96) : NSColor(calibratedWhite: 0.98, alpha: 0.96)
+        }.setFill()
+        path.fill()
+        NSColor.labelColor.withAlphaComponent(0.12).setStroke()
+        path.lineWidth = 0.75
+        path.stroke()
+    }
+}
+
+/// A rounded piece of glass: Liquid Glass (NSGlassEffectView) on macOS 26
+/// and later, a vibrancy view with the same shape below that. Used by the
+/// pill (a capsule) and the onboarding window.
+func glassCapsule(content: NSView, radius: CGFloat) -> NSView {
+    if #available(macOS 26, *) {
+        let glass = NSGlassEffectView()
+        glass.cornerRadius = radius
+        glass.style = .regular
+        glass.contentView = content
+        return glass
+    }
+    let fx = NSVisualEffectView()
+    fx.material = .hudWindow
+    fx.blendingMode = .behindWindow
+    fx.state = .active
+    fx.wantsLayer = true
+    fx.layer?.cornerRadius = radius
+    fx.layer?.masksToBounds = true
+    content.frame = fx.bounds
+    content.autoresizingMask = [.width, .height]
+    fx.addSubview(content)
+    return fx
+}
+
+/// The panel's root: lays the pill, the result line and the close button
+/// out from its current size (also during the expand animation), and shows
+/// the close button on hover.
+private final class PillRoot: NSView {
+    var layoutPill: () -> Void = {}
+    var onHover: (Bool) -> Void = { _ in }
+    private var area: NSTrackingArea?
+
+    override func resizeSubviews(withOldSize oldSize: NSSize) { layoutPill() }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let area { removeTrackingArea(area) }
+        let a = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                               owner: self, userInfo: nil)
+        addTrackingArea(a)
+        area = a
+    }
+
+    override func mouseEntered(with event: NSEvent) { onHover(true) }
+    override func mouseExited(with event: NSEvent) { onHover(false) }
+}
+
 final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private let panel: CommandPanelWindow
-    private let field = NSTextField(string: "")
-    private let hint = NSTextField(labelWithString: "")
-    private let downLabel = NSTextField(labelWithString: "The engine is not running. Nothing is sent.")
-    private let restartButton = NSButton(title: "Restart engine", target: nil, action: nil)
-    private let downRow: NSStackView
+    private let root = PillRoot()
+    private let field = PillField(string: "")
+    private let glyph = GlyphView()
+    private let badge = BadgeView()
+    private let surface = DragSurface()
+    private let resultSurface = DragSurface()
+    private let resultLabel = PassThroughLabel(labelWithString: "")
+    private let restartButton = NSButton(title: "Restart", target: nil, action: nil)
+    private let closeDot = CloseDot()
+    private let pill: NSView
+    private let resultRow: NSView
     private(set) var model = CommandFieldModel()
+    private let renderMode: Bool
+
+    private var engineDown = false
+    private var resultShown = false
+    private var resultGeneration = 0
+    private var hovering = false
+    /// Offscreen renders set the expanded look without focusing anything.
+    private var renderExpanded: Bool?
 
     /// Delivers a submitted line to the engine. Called only after the panel
     /// is closed and no longer key.
     var send: (ShellMessage) -> Void = { _ in }
     /// The user pressed Restart engine.
     var onRestart: () -> Void = {}
-    /// The shortcut as shown in the hint ("⌥Space").
-    var shortcut = HotKeySpec.default.display { didSet { refreshHint() } }
+    /// The close button or Hide pill in the pill's menu.
+    var onHide: () -> Void = {}
+    /// Permissions… in the pill's menu.
+    var onPermissions: () -> Void = {}
+    /// The shortcut as shown in the tooltip ("⌥Space").
+    var shortcut = HotKeySpec.default.display { didSet { refreshTooltip() } }
 
-    static let width: CGFloat = 600
+    private static let anchorKey = "requestPillAnchor"
 
-    override init() {
+    init(renderMode: Bool = false) {
+        self.renderMode = renderMode
         panel = CommandPanelWindow(
-            contentRect: NSRect(x: 0, y: 0, width: TypePanel.width, height: 80),
+            contentRect: NSRect(origin: .zero, size: PillGeometry.panelSize(expanded: false, resultWidth: nil)),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered, defer: true)
-        downRow = NSStackView(views: [downLabel, NSView(), restartButton])
-        super.init()
-        panel.isFloatingPanel = true
-        panel.level = .floating
-        panel.hidesOnDeactivate = false
-        panel.becomesKeyOnlyIfNeeded = false
-        panel.isMovableByWindowBackground = false
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        panel.delegate = self
 
-        field.placeholderString = "open notes"
-        field.font = .systemFont(ofSize: 22)
+        // The pill: glyph, field, badge, all on the drag surface.
+        field.placeholderString = "Ask Reflex"
+        field.font = .systemFont(ofSize: 12.5)
         field.isBordered = false
         field.drawsBackground = false
         field.focusRingType = .none
         field.usesSingleLineMode = true
         field.cell?.isScrollable = true
         field.cell?.wraps = false
-        field.delegate = self
-
-        hint.font = .systemFont(ofSize: 11)
-        hint.textColor = .secondaryLabelColor
-        downLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        downLabel.textColor = .systemRed
-        restartButton.target = self
-        restartButton.action = #selector(restartPressed)
-        restartButton.controlSize = .small
-        downRow.orientation = .horizontal
-        downRow.isHidden = true
-
-        let stack = NSStackView(views: [field, downRow, hint])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 6
-        stack.edgeInsets = NSEdgeInsets(top: 14, left: 18, bottom: 10, right: 18)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        for v in [field, downRow, hint] {
-            v.translatesAutoresizingMaskIntoConstraints = false
-            stack.addConstraint(v.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36))
+        field.lineBreakMode = .byTruncatingTail
+        surface.addSubview(glyph)
+        surface.addSubview(field)
+        surface.addSubview(badge)
+        let radius = PillGeometry.collapsed.height / 2
+        if renderMode {
+            let solid = SolidCapsule()
+            solid.radius = radius
+            surface.frame = solid.bounds
+            surface.autoresizingMask = [.width, .height]
+            solid.addSubview(surface)
+            pill = solid
+        } else {
+            pill = glassCapsule(content: surface, radius: radius)
         }
 
-        let background = NSVisualEffectView()
-        background.material = .popover
-        background.blendingMode = .behindWindow
-        background.state = .active
-        background.wantsLayer = true
-        background.layer?.cornerRadius = 12
-        background.layer?.masksToBounds = true
-        background.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: background.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: background.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: background.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: background.bottomAnchor),
-        ])
-        panel.contentView = background
-        refreshHint()
+        // The result line, attached above.
+        resultLabel.font = .systemFont(ofSize: 11)
+        resultLabel.lineBreakMode = .byTruncatingTail
+        resultLabel.maximumNumberOfLines = 1
+        restartButton.controlSize = .mini
+        restartButton.bezelStyle = .inline
+        restartButton.font = .systemFont(ofSize: 10, weight: .medium)
+        restartButton.sizeToFit()
+        restartButton.isHidden = true
+        resultSurface.addSubview(resultLabel)
+        resultSurface.addSubview(restartButton)
+        let rowRadius = PillGeometry.resultHeight / 2
+        if renderMode {
+            let solid = SolidCapsule()
+            solid.radius = rowRadius
+            resultSurface.frame = solid.bounds
+            resultSurface.autoresizingMask = [.width, .height]
+            solid.addSubview(resultSurface)
+            resultRow = solid
+        } else {
+            resultRow = glassCapsule(content: resultSurface, radius: rowRadius)
+        }
+        resultRow.isHidden = true
+        closeDot.isHidden = true
+
+        super.init()
+        panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        // Key only when asked (a click on the pill or the shortcut).
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.isMovableByWindowBackground = false
+        panel.ignoresMouseEvents = false
+        panel.acceptsMouseMovedEvents = true
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        panel.delegate = self
+
+        field.delegate = self
+        restartButton.target = self
+        restartButton.action = #selector(restartPressed)
+        for s in [surface, resultSurface] {
+            s.onClick = { [weak self] in self?.pillClicked() }
+            s.onDragEnd = { [weak self] in self?.dragEnded() }
+            s.onMenu = { [weak self] e, v in self?.showMenu(e, in: v) }
+        }
+        closeDot.onPress = { [weak self] in self?.onHide() }
+
+        root.frame = NSRect(origin: .zero, size: panel.frame.size)
+        root.addSubview(resultRow)
+        root.addSubview(pill)
+        root.addSubview(closeDot)
+        root.layoutPill = { [weak self] in self?.layoutViews() }
+        root.onHover = { [weak self] on in
+            self?.hovering = on
+            self?.closeDot.isHidden = !(on && (self?.model.pinned ?? false))
+        }
+        panel.contentView = root
+        layoutViews()
+        refreshTooltip()
+
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.place(animated: false) }
     }
 
     // MARK: Inputs
 
-    /// The global shortcut.
-    func toggle() { apply(model.toggle()) }
+    /// The global shortcut: focuses the pill (expanding it), or gives the
+    /// keyboard back when the field already has it.
+    func toggle() { apply(model.toggle(current: field.stringValue)) }
 
     /// The menu item, or Edit last transcript (with the transcript).
     func show(prefill: String = "", purpose: CommandPurpose = .request) {
         apply(model.open(prefill: prefill, purpose: purpose))
     }
 
+    /// Show request pill on or off.
+    func setPinned(_ on: Bool) { apply(model.setPinned(on)) }
+    var pinned: Bool { model.pinned }
+
     /// The engine said hello (true) or exited (false).
     func setEngineUp(_ up: Bool) { apply(model.engine(up: up)) }
+
+    /// The DRY / REAL badge. It mirrors the mode; it is not a switch.
+    func setMode(_ mode: Mode) {
+        badge.mode = mode
+        badge.toolTip = mode == .real
+            ? "Real input is on: requests act. Dry run is in the menu."
+            : "Dry run: nothing is sent. " + ResultLine.turnOn
+    }
+
+    /// A result line attached to the pill (only while the pill is shown),
+    /// in small type. It hides after the linger time; a line meant to stay
+    /// (`fade` false, e.g. a permission message) stays longer.
+    func showResult(_ text: NSAttributedString, fade: Bool, linger: TimeInterval) {
+        resultGeneration += 1
+        let mine = resultGeneration
+        resultLabel.attributedStringValue = TypePanel.small(text)
+        resultLabel.toolTip = text.string
+        resultShown = !text.string.isEmpty
+        place(animated: false)
+        let wait = fade ? linger : max(linger * 3, 8)
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let self, self.resultGeneration == mine else { return }
+            self.resultShown = false
+            self.place(animated: false)
+        }
+    }
 
     /// Read back by the self-check; nothing else depends on these.
     var isVisible: Bool { panel.isVisible }
@@ -135,7 +405,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         return editor.delegate as? NSTextField === field
     }
     var fieldText: String { field.stringValue }
-    var engineDownShown: Bool { !downRow.isHidden }
+    var engineDownShown: Bool { engineDown && !resultRow.isHidden }
     var frame: NSRect { panel.frame }
 
     /// The self-check types without a keyboard; the user never reaches this.
@@ -144,6 +414,36 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     func upForSelfCheck() { apply(model.up(current: field.stringValue)) }
 
     @objc private func restartPressed() { onRestart() }
+
+    private func pillClicked() {
+        if !model.isOpen { toggle() }
+    }
+
+    private func dragEnded() {
+        guard model.pinned else { return }
+        let clamped = PillGeometry.clamp(panel.frame, to: NSScreen.screens.map(\.visibleFrame))
+        let anchor = PillGeometry.anchor(ofPanel: clamped)
+        UserDefaults.standard.set(NSStringFromPoint(anchor), forKey: TypePanel.anchorKey)
+        place(animated: false)
+    }
+
+    private func showMenu(_ event: NSEvent, in view: NSView) {
+        let menu = NSMenu()
+        for (title, sel) in [("Hide pill", #selector(menuHide)), ("Reset position", #selector(menuReset)),
+                             ("Permissions…", #selector(menuPermissions))] {
+            let i = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+            i.target = self
+            menu.addItem(i)
+        }
+        NSMenu.popUpContextMenu(menu, with: event, for: view)
+    }
+
+    @objc private func menuHide() { onHide() }
+    @objc private func menuPermissions() { onPermissions() }
+    @objc private func menuReset() {
+        UserDefaults.standard.removeObject(forKey: TypePanel.anchorKey)
+        place(animated: false)
+    }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
         switch sel {
@@ -161,9 +461,19 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         return true
     }
 
-    /// A click in another app takes key status away: close, send nothing.
+    /// The pill became key on its own: it takes typing now.
+    func windowDidBecomeKey(_ notification: Notification) {
+        let wasOpen = model.isOpen
+        apply(model.focused())
+        if !wasOpen && model.isOpen { place(animated: true) }
+    }
+
+    /// A click in another app took key status: the pop-up closes, the pill
+    /// keeps its text, stops taking typing and collapses.
     func windowDidResignKey(_ notification: Notification) {
-        if model.isOpen { apply(model.dismiss()) }
+        let wasOpen = model.isOpen
+        apply(model.blurred())
+        if wasOpen && !model.isOpen && model.pinned { place(animated: true) }
     }
 
     // MARK: Effects
@@ -171,11 +481,9 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private func apply(_ effects: [CommandEffect]) {
         for effect in effects {
             switch effect {
-            case .open(let prefill, let purpose):
-                field.placeholderString = purpose == .request ? "open notes" : "what you meant"
-                refreshHint(purpose)
+            case .open(let prefill, _):
                 field.stringValue = prefill
-                layout()
+                place(animated: panel.isVisible)
                 // Key, so the field gets the typing; Reflex is not activated.
                 panel.makeKeyAndOrderFront(nil)
                 panel.makeFirstResponder(field)
@@ -184,17 +492,18 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                 field.stringValue = text
                 field.currentEditor()?.selectedRange = NSRange(location: (text as NSString).length, length: 0)
             case .showEngineDown:
-                downRow.isHidden = false
-                layout()
+                engineDown = true
+                place(animated: false)
             case .hideEngineDown:
-                downRow.isHidden = true
-                layout()
+                engineDown = false
+                place(animated: false)
             case .close:
                 // End editing first so no field editor is left to take keys,
-                // then clear the text and order the panel out.
+                // then clear the text and order the panel out. Ordering out
+                // gives the keyboard back to the app in front.
                 panel.makeFirstResponder(nil)
                 field.stringValue = ""
-                downRow.isHidden = true
+                closeDot.isHidden = true
                 panel.orderOut(nil)
             case .resignKey:
                 // orderOut already resigns key; this makes it explicit and
@@ -208,26 +517,146 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                     continue
                 }
                 send(message)
+            case .showPill:
+                place(animated: false)
+                // Front, never key: the pill does not take focus by existing.
+                panel.orderFrontRegardless()
             }
         }
     }
 
-    private func refreshHint(_ purpose: CommandPurpose? = nil) {
-        let p = purpose ?? model.purpose
-        let what = p == .request ? "Return runs it" : "Correct what you said; Return runs it"
-        hint.stringValue = "\(what) · Esc closes · ↑↓ recent · \(shortcut) shows or hides"
+    private func refreshTooltip() {
+        field.toolTip = "Return runs it · Esc closes · ↑↓ recent · \(shortcut) focuses"
+        surface.toolTip = "Click to type, drag to move, right-click for options · \(shortcut)"
     }
 
-    /// Sizes the panel to its content and centres it near the top of the
-    /// active screen (the one with the key window, else the pointer's).
-    private func layout() {
-        let height: CGFloat = downRow.isHidden ? 84 : 116
-        let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.main
-            ?? NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) })
-            ?? NSScreen.screens.first
-        guard let visible = screen?.visibleFrame else { return }
-        let r = commandPanelFrame(visible: visible, size: CGSize(width: TypePanel.width, height: height))
-        panel.setFrame(r, display: panel.isVisible)
+    // MARK: Layout
+
+    private var expanded: Bool { renderExpanded ?? (model.isOpen || !model.pinned) }
+    private var rowShown: Bool { engineDown || resultShown }
+
+    /// Result text in the pill's small type, cut with "…" at the end.
+    private static func small(_ text: NSAttributedString) -> NSAttributedString {
+        let s = NSMutableAttributedString(attributedString: text)
+        let para = NSMutableParagraphStyle()
+        para.lineBreakMode = .byTruncatingTail
+        let all = NSRange(location: 0, length: s.length)
+        s.addAttribute(.font, value: NSFont.systemFont(ofSize: 11), range: all)
+        s.addAttribute(.paragraphStyle, value: para, range: all)
+        if text.length > 0, text.attribute(.foregroundColor, at: 0, effectiveRange: nil) == nil {
+            s.addAttribute(.foregroundColor, value: NSColor.labelColor, range: all)
+        }
+        return s
+    }
+
+    /// The result line's width, or nil when it is not shown.
+    private var resultWidth: CGFloat? {
+        guard rowShown else { return nil }
+        let textW = resultLabel.attributedStringValue.size().width + (engineDown ? restartButton.frame.width + 8 : 0)
+        return PillGeometry.resultWidth(forText: textW)
+    }
+
+    /// Lays the views out from the root's current size.
+    private func layoutViews() {
+        let m = PillGeometry.margin
+        let b = root.bounds
+        let h = PillGeometry.collapsed.height
+        let target = PillGeometry.pillSize(expanded: expanded).width
+        // During the animated resize the pill follows the panel's width.
+        let pillW = rowShown ? min(target, b.width - 2 * m) : b.width - 2 * m
+        if engineDown {
+            resultLabel.attributedStringValue = TypePanel.small(NSAttributedString(
+                string: "The engine is not running. Nothing is sent.",
+                attributes: [.foregroundColor: NSColor.systemRed]))
+        }
+        pill.frame = NSRect(x: ((b.width - pillW) / 2).rounded(), y: m, width: pillW, height: h)
+        let pb = pill.bounds
+        glyph.frame = NSRect(x: 7, y: (h - 17) / 2, width: 17, height: 17)
+        let badgeW: CGFloat = badge.mode == .real ? 32 : 28
+        badge.frame = NSRect(x: pb.width - badgeW - 8, y: (h - 14) / 2, width: badgeW, height: 14)
+        field.frame = NSRect(x: 30, y: (h - 17) / 2, width: max(10, badge.frame.minX - 6 - 30), height: 17)
+        field.font = .systemFont(ofSize: expanded ? 13 : 12.5)
+        field.takesMouse = expanded
+
+        restartButton.isHidden = !engineDown
+        resultRow.isHidden = !rowShown
+        let rowW = min(resultWidth ?? 0, b.width - 2 * m)
+        resultRow.frame = NSRect(x: ((b.width - rowW) / 2).rounded(), y: m + h + PillGeometry.resultGap,
+                                 width: rowW, height: PillGeometry.resultHeight)
+        let rh = PillGeometry.resultHeight
+        let buttonW = engineDown ? restartButton.frame.width + 6 : 0
+        resultLabel.frame = NSRect(x: 11, y: (rh - 15) / 2, width: rowW - 22 - buttonW, height: 15)
+        restartButton.setFrameOrigin(NSPoint(x: rowW - 8 - restartButton.frame.width,
+                                             y: (rh - restartButton.frame.height) / 2))
+        closeDot.frame = NSRect(x: pill.frame.minX - 7, y: pill.frame.maxY - 9, width: 16, height: 16)
+    }
+
+    /// Sizes and places the panel. The pill keeps its anchor (bottom
+    /// centre); it grows sideways and the result line grows upward. The
+    /// pop-up sits near the top of the active screen instead.
+    private func place(animated: Bool) {
+        if engineDown { layoutViews() }  // sets the engine-down text before measuring
+        let size = PillGeometry.panelSize(expanded: expanded, resultWidth: resultWidth)
+        let screens = NSScreen.screens.map(\.visibleFrame)
+        var frame: CGRect
+        if model.pinned || renderExpanded != nil {
+            frame = PillGeometry.panelFrame(anchor: anchor(), expanded: expanded, resultWidth: resultWidth)
+            frame = PillGeometry.clamp(frame, to: screens)
+        } else {
+            let mouse = NSEvent.mouseLocation
+            let screen = NSScreen.main
+                ?? NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) })
+                ?? NSScreen.screens.first
+            guard let visible = screen?.visibleFrame else { return }
+            frame = commandPanelFrame(visible: visible, size: size)
+        }
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if animated && !reduceMotion && panel.isVisible && !renderMode {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.13
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().setFrame(frame, display: true)
+            }
+        } else {
+            panel.setFrame(frame, display: panel.isVisible)
+        }
+        root.frame = NSRect(origin: .zero, size: frame.size)
+        layoutViews()
+    }
+
+    /// The remembered anchor when it is still on a screen, else the bottom
+    /// centre of the main screen, above the Dock.
+    private func anchor() -> CGPoint {
+        if let saved = UserDefaults.standard.string(forKey: TypePanel.anchorKey), !renderMode {
+            return NSPointFromString(saved)
+        }
+        guard let main = NSScreen.screens.first?.visibleFrame else { return .zero }
+        return PillGeometry.defaultAnchor(visible: main)
+    }
+
+    // MARK: Offscreen render (--render-ui)
+
+    /// Sets a look for an offscreen render: nothing is shown or focused.
+    func prepareRender(expanded: Bool, text: String, result: String?, hover: Bool, mode: Mode) {
+        renderExpanded = expanded
+        model = CommandFieldModel()
+        field.stringValue = text
+        setMode(mode)
+        resultShown = result != nil
+        if let result {
+            resultLabel.attributedStringValue = TypePanel.small(NSAttributedString(string: result))
+        }
+        engineDown = false
+        let size = PillGeometry.panelSize(expanded: expanded, resultWidth: resultWidth)
+        root.frame = NSRect(origin: .zero, size: size)
+        layoutViews()
+        closeDot.isHidden = !hover
+    }
+
+    /// The root view, for an offscreen render (taken out of the panel, so
+    /// the window's own background is not drawn behind it).
+    var renderView: NSView {
+        if root.window != nil { panel.contentView = NSView() }
+        return root
     }
 }

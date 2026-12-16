@@ -6,6 +6,11 @@
 // Start-up needs nothing but the engine: no microphone permission, no
 // speech helper, no models. Speech that is missing shows as a line in the
 // menu (the engine's note or notice), never as an alert.
+//
+// Real input is only ever the user's explicit choice (the menu, or the
+// onboarding's "Turn on Real input" button), and only when Accessibility
+// and Input Monitoring are granted; otherwise the shell asks for them and
+// stays in dry run.
 
 import AppKit
 import ReflexProtocol
@@ -34,6 +39,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var talkKey: TalkKeyMonitor?
     private let commandKey = GlobalHotKey()
     private var typeItem: NSMenuItem!
+    private var pillItem: NSMenuItem!
+    /// Shown when a required permission is missing; opens Permissions….
+    private var permissionItem: NSMenuItem!
+
+    private let permissions = PermissionCenter(system: MacPermissions(), prompted: PromptedStore.load())
+    private lazy var onboarding = OnboardingWindow(center: permissions)
+    /// The engine's hello carried its permissions, so it answers
+    /// `check_permissions`.
+    private var engineReportsPermissions = false
+    /// The engine's intended outcome for the current request, for the dry
+    /// run result line.
+    private var lastIntended: String?
+    private var linger: TimeInterval = 2.5
+    private static let pillShownKey = "requestPillShown"
+    private static let pillHintKey = "requestPillHintGiven"
+    private var pillVisibility = PillVisibility(
+        shown: true, hintGiven: UserDefaults.standard.bool(forKey: AppDelegate.pillHintKey))
 
     private var mode: Mode = .dryRun
     private var listening = false
@@ -54,11 +76,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // The panel calls this only after it is closed and no longer key.
         typePanel.send = { [weak self] m in self?.engine?.send(m) }
         typePanel.onRestart = { [weak self] in self?.startEngine() }
-        commandKey.onPress = { [weak self] in self?.typePanel.toggle() }
+        // The shortcut brings a hidden pill back, then focuses it.
+        commandKey.onPress = { [weak self] in
+            guard let self else { return }
+            if !self.typePanel.pinned { self.setPillShown(true) }
+            self.typePanel.toggle()
+        }
+        typePanel.onHide = { [weak self] in self?.hidePill() }
+        typePanel.onPermissions = { [weak self] in self?.openPermissions() }
         // The shortcut works before the engine is up, so the field can say
         // the engine is not running and offer a restart.
         setCommandKey(HotKeySpec.default)
+        typePanel.setMode(mode)
+        onboarding.onRelaunch = { [weak self] in self?.relaunch() }
+        onboarding.onChange = { [weak self] in self?.refreshPermissionLine() }
+        onboarding.onTick = { [weak self] in
+            guard let self, self.engineReportsPermissions else { return }
+            self.engine?.send(.checkPermissions)
+        }
+        onboarding.onTurnOnReal = { [weak self] in self?.chooseReal() }
+        onboarding.onShowPill = { [weak self] in self?.setPillShown(true) }
+        refreshPermissionLine()
         if SelfCheck.enabled {
+            for p in permissions.rows { SelfCheck.say("permission_\(p.rawValue)", permissions.state(p).label) }
+            SelfCheck.say("real_input_blocker", permissions.realInputBlocker?.rawValue ?? "none")
             // Debug only: nothing typed is sent anywhere. With the engine
             // variant the engine starts (dry run, as configured) and only
             // the hello is exchanged.
@@ -68,7 +109,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                           menuLines: { [weak self] in self?.menuLines() ?? [] })
             return
         }
+        setPillShown(UserDefaults.standard.object(forKey: AppDelegate.pillShownKey) as? Bool ?? true)
         startEngine()
+        if OnboardingFlow.showsAtLaunch(completed: OnboardingStore.completed,
+                                        requiredMissing: !permissions.allRequiredGranted) {
+            onboarding.show(automatic: true)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -86,6 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if status == noErr {
             shortcutItem.isHidden = true
             typePanel.shortcut = spec.display
+            onboarding.shortcut = spec.display
             typeItem.title = "Type a request…  \(spec.display)"
         } else {
             shortcutItem.title = "Shortcut \(spec.display) is taken by another app (\(status))"
@@ -117,11 +164,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         restartItem = item("Restart engine", #selector(restartEngine))
         restartItem.isHidden = true
         typeItem = item("Type a request…", #selector(typeRequest))
+        pillItem = item("Show request pill", #selector(togglePill))
+        permissionItem = item("", #selector(openPermissions))
+        permissionItem.isHidden = true
         menu.delegate = self
         for i in [
-            stateItem, speechItem, noteItem, shortcutItem, restartItem!, .separator(),
+            stateItem, permissionItem!, speechItem, noteItem, shortcutItem, restartItem!, .separator(),
             dryItem!, realItem!, .separator(),
-            typeItem!,
+            typeItem!, pillItem!,
             item("Stop", #selector(stopRequest)),
             item("Undo last correction", #selector(undoCorrection)),
             item("Edit last transcript…", #selector(editTranscript)), .separator(),
@@ -129,6 +179,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item("Open routes folder", #selector(openRoutes)),
             item("Open log", #selector(openLog)),
             spendItem, .separator(),
+            item("Permissions…", #selector(openPermissions)),
+            item("Show onboarding again", #selector(showOnboarding)), .separator(),
             item("Quit Reflex", #selector(quit), "q"),
         ] {
             menu.addItem(i)
@@ -142,6 +194,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         if engineUp { engine?.send(.spend) }
+        if engineUp && engineReportsPermissions { engine?.send(.checkPermissions) }
+        permissions.refresh()
+        refreshPermissionLine()
+    }
+
+    private func refreshPermissionLine() {
+        let line = permissions.menuLine
+        permissionItem?.title = line ?? ""
+        permissionItem?.isHidden = line == nil
     }
 
     private func refreshTitle() {
@@ -158,6 +219,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         button.toolTip = mode == .real ? "Reflex: real input is ON" : "Reflex: dry run"
         dryItem?.state = mode == .dryRun ? .on : .off
         realItem?.state = mode == .real ? .on : .off
+        typePanel.setMode(mode)
+        onboarding.mode = mode
     }
 
     private func setState(_ line: String) {
@@ -170,10 +233,97 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func chooseDry() { engine?.send(.setMode(.dryRun)) }
-    @objc private func chooseReal() { engine?.send(.setMode(.real)) }
+    /// Real input, the user's explicit choice. Only with Accessibility and
+    /// Input Monitoring: otherwise ask for the missing one (the real macOS
+    /// prompt, which also lists Reflex in System Settings), say why, open
+    /// the permissions, and stay in dry run.
+    @objc private func chooseReal() {
+        permissions.refresh()
+        if let p = permissions.realInputBlocker {
+            if permissions.action(p) == .prompt { onboarding.press(p) }
+            say(p.message, fade: false)
+            refreshPermissionLine()
+            onboarding.showPermissions()
+            return
+        }
+        engine?.send(.setMode(.real))
+    }
+    @objc private func togglePill() { setPillShown(!typePanel.pinned) }
+    @objc private func openPermissions() { onboarding.showPermissions() }
+    @objc private func showOnboarding() { onboarding.showFromStart() }
+
+    private func setPillShown(_ on: Bool) {
+        if on { pillVisibility.show() }
+        typePanel.setPinned(on)
+        pillItem?.state = on ? .on : .off
+        UserDefaults.standard.set(on, forKey: AppDelegate.pillShownKey)
+    }
+
+    /// The pill's close button or Hide pill: hide it, and the first time
+    /// say how to bring it back.
+    private func hidePill() {
+        let hint = pillVisibility.hide()
+        UserDefaults.standard.set(pillVisibility.hintGiven, forKey: AppDelegate.pillHintKey)
+        setPillShown(false)
+        pillVisibility = PillVisibility(shown: false, hintGiven: pillVisibility.hintGiven)
+        if let hint { overlay.show(hint, fade: true) }
+    }
+
+    /// One result line: on the pill when it is shown, else the overlay.
+    private func say(_ text: String, fade: Bool) {
+        onboarding.showResult(text)
+        if typePanel.pinned {
+            typePanel.showResult(NSAttributedString(string: text, attributes: [.foregroundColor: NSColor.labelColor]),
+                                 fade: fade, linger: linger)
+        } else {
+            overlay.show(text, fade: fade)
+        }
+    }
+
+    private func sayCorrected(_ parts: [(text: String, corrected: Bool)]) {
+        if typePanel.pinned {
+            typePanel.showResult(Overlay.corrected(parts, base: .labelColor, mark: .systemOrange),
+                                 fade: false, linger: linger)
+        } else {
+            overlay.showCorrected(parts)
+        }
+    }
+
+    /// Quit and reopen Reflex: stop the engine first, then start a small
+    /// shell process that waits for this one to exit and opens the bundle
+    /// again. Only from Reflex.app; otherwise say how.
+    private func relaunch() {
+        let bundle = Bundle.main.bundleURL
+        guard bundle.pathExtension == "app" else {
+            say("Quit Reflex and start it again.", fade: false)
+            return
+        }
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let waiter = Process()
+        waiter.executableURL = URL(fileURLWithPath: "/bin/sh")
+        waiter.arguments = ["-c", "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open \"$2\"",
+                            "reflex-reopen", String(pid), bundle.path]
+        quitting = true
+        engine?.stopAndWait(timeout: 3)
+        do {
+            try waiter.run()
+        } catch {
+            say("Could not reopen Reflex; quit and start it again.", fade: false)
+            return
+        }
+        NSApp.terminate(nil)
+    }
+    /// A click on the Dock icon: give the front back to the app the user
+    /// was in (requests act on the front app), then focus the request field.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        NSApp.deactivate()
+        DispatchQueue.main.async { [weak self] in self?.typeRequest() }
+        return false
+    }
     @objc private func typeRequest() {
         // Opens even with the engine down: the field then says so and
-        // offers a restart.
+        // offers a restart. A hidden pill comes back.
+        if !typePanel.pinned { setPillShown(true) }
         typePanel.show()
     }
     @objc private func undoCorrection() { engine?.send(.undo) }
@@ -223,7 +373,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let line = "Engine stopped" + (why.map { ": \($0)" } ?? " (exit \(code))")
         setState(line)
         restartItem.isHidden = false
-        overlay.show(line + ". Restart it from the menu.", fade: true)
+        say(line + ". Restart it from the menu.", fade: true)
     }
 
     private func handle(_ m: EngineMessage) {
@@ -249,37 +399,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             logFile = h.logFile
             overlay.atTop = h.overlay.position != "bottom"
             overlay.linger = Double(h.overlay.lingerMs) / 1000
+            linger = overlay.linger
+            if let p = h.permissions {
+                engineReportsPermissions = true
+                permissions.setEngine(accessibility: p.accessibility, inputMonitoring: p.inputMonitoring)
+                onboarding.permissionsChanged()
+            }
             setNote(h.notes.joined(separator: "; "))
             if let sp = h.speech { showSpeech(sp) }
             showSpend(h.spend)
             setState("Ready")
             if !SelfCheck.enabled { startTalkKey(h.talkKey) }
             refreshTitle()
-        case .status(let state, let line, _, _, _):
+        case .status(let state, let line, _, let dryRun, let reason):
             setState(line)
             listening = state == .listening
             refreshTitle()
             switch state {
-            case .listening: overlay.show("Listening…", fade: false)
-            case .working, .idle: break
-            case .done, .failed, .stopped: overlay.show(line, fade: true)
+            case .listening:
+                lastIntended = nil
+                say("Listening…", fade: false)
+            case .working: lastIntended = nil
+            case .idle: break
+            case .done, .failed, .stopped:
+                if state == .failed { permissions.refresh() }
+                let text = ResultLine.status(state, line: line, dryRun: dryRun, intended: lastIntended,
+                                             reason: reason, guidance: permissions.requestGuidance)
+                // A permission message stays until the next line.
+                say(text, fade: text == line || state == .done)
+                refreshPermissionLine()
             }
         case .partial(let t):
             lastTranscript = t
-            overlay.show(t, fade: false)
+            say(t, fade: false)
         case .corrected(let text, let parts):
             lastTranscript = text
-            overlay.showCorrected(parts.map { ($0.text, $0.heard != nil) })
-        case .intended(let t): overlay.show(t, fade: false)
-        case .ask(let t): overlay.show(t, fade: true)
-        case .reply(let t): overlay.show(t, fade: true)
+            sayCorrected(parts.map { ($0.text, $0.heard != nil) })
+        case .intended(let t):
+            lastIntended = t
+            say(t, fade: false)
+        case .ask(let t): say(t, fade: true)
+        case .reply(let t): say(t, fade: true)
         case .step: break
         case .notice(let t):
             // The engine repeats each speech status as a notice for older
             // shells; this shell shows it in the menu only.
             if t == speechLine { break }
             setNote(t)
-            overlay.show(t, fade: true)
+            say(t, fade: true)
         case .mode(let m):
             mode = m
             refreshTitle()
@@ -289,6 +456,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .spend(let line): showSpend(line)
         case .error(let message): setNote("Engine: \(message)")
         case .speech(let sp): showSpeech(sp)
+        case .permissions(let p):
+            engineReportsPermissions = true
+            permissions.setEngine(accessibility: p.accessibility, inputMonitoring: p.inputMonitoring)
+            onboarding.permissionsChanged()
+            refreshPermissionLine()
         case .bye, .unknown: break
         }
     }

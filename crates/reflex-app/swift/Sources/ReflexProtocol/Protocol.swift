@@ -59,6 +59,22 @@ public struct SpeechInfo: Codable, Equatable, Sendable {
     }
 }
 
+/// The engine's own permission checks, made in its process (`reflex
+/// serve`), which is what acting depends on. Not sent by the engine yet:
+/// optional in the hello, and as a `permissions` message.
+public struct EnginePermissions: Codable, Equatable, Sendable {
+    public let accessibility: Bool
+    public let inputMonitoring: Bool
+    enum CodingKeys: String, CodingKey {
+        case accessibility
+        case inputMonitoring = "input_monitoring"
+    }
+    public init(accessibility: Bool, inputMonitoring: Bool) {
+        self.accessibility = accessibility
+        self.inputMonitoring = inputMonitoring
+    }
+}
+
 /// Where the overlay line sits and how long a result stays.
 public struct OverlaySettings: Codable, Equatable, Sendable {
     public let position: String
@@ -96,6 +112,8 @@ public struct Hello: Equatable, Sendable {
     public let notes: [String]
     /// Speech status at start; nil from an engine that does not send it.
     public let speech: SpeechInfo?
+    /// The engine's permissions; nil from an engine that does not send them.
+    public let permissions: EnginePermissions?
     public let routesDir: String?
     public let logFile: String?
 }
@@ -121,6 +139,8 @@ public enum EngineMessage: Equatable, Sendable {
     /// The speech status changed. The engine also sends a `notice` with
     /// the same line, for shells that do not know this message.
     case speech(SpeechInfo)
+    /// The engine's permissions, in answer to `check_permissions`.
+    case permissions(EnginePermissions)
     /// A type this shell does not know (a newer engine). Ignored.
     case unknown(String)
 }
@@ -151,6 +171,7 @@ private struct Raw: Decodable {
     let spend: String?
     let notes: [String]?
     let speech: Lenient<SpeechInfo>?
+    let permissions: Lenient<EnginePermissions>?
     let routesDir: String?
     let logFile: String?
     /// Lenient: a `speech` line's state is a speech state, not an engine one.
@@ -169,7 +190,7 @@ private struct Raw: Decodable {
     let parts: [CorrectedPart]?
 
     enum CodingKeys: String, CodingKey {
-        case type, version, mode, overlay, spend, notes, speech, state, line, ms, reason, text, id
+        case type, version, mode, overlay, spend, notes, speech, permissions, state, line, ms, reason, text, id
         case description, reasons, confirmed, message, parts
         case protocolVersion = "protocol"
         case talkKey = "talk_key"
@@ -206,6 +227,7 @@ extension EngineMessage {
                 spend: raw.spend,
                 notes: raw.notes ?? [],
                 speech: raw.speech?.value,
+                permissions: raw.permissions?.value,
                 routesDir: raw.routesDir,
                 logFile: raw.logFile))
         case "status":
@@ -232,6 +254,8 @@ extension EngineMessage {
         case "spend": return .spend(try need(raw.line, "line"))
         case "error": return .error(try need(raw.message, "message"))
         case "bye": return .bye
+        case "permissions":
+            return .permissions(try need(raw.permissions?.value, "permissions"))
         case "speech":
             // Decoded from the same fields as the hello's speech object.
             let info = try? JSONDecoder().decode(SpeechInfo.self, from: Data(line.utf8))
@@ -258,6 +282,9 @@ public enum ShellMessage: Equatable, Sendable {
     /// The user edited the last transcript into this text.
     case edit(String)
     case spend
+    /// Ask the engine to re-check its permissions (only to an engine whose
+    /// hello carried `permissions`).
+    case checkPermissions
     case quit
 
     private struct Wire: Encodable {
@@ -289,6 +316,7 @@ public enum ShellMessage: Equatable, Sendable {
         case .undo: w = Wire(type: "undo")
         case .edit(let t): w = Wire(type: "edit", text: t)
         case .spend: w = Wire(type: "spend")
+        case .checkPermissions: w = Wire(type: "check_permissions")
         case .quit: w = Wire(type: "quit")
         }
         let enc = JSONEncoder()

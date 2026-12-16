@@ -6,7 +6,15 @@
 //
 // The order that must hold on submit: the panel is closed, then it is no
 // longer the key window, then the line is sent. So input the engine
-// delivers afterwards can never land in the command field.
+// delivers afterwards can never land in the command field, and the app
+// that was in front has its keyboard focus back before the engine acts on
+// it.
+//
+// Two ways to show the field, one path:
+// - The pill (pinned): always on screen, unfocused until clicked or the
+//   shortcut is pressed. Submit and Esc go through the same close and
+//   resign-key steps; the pill is then shown again, unfocused.
+// - The pop-up (not pinned): appears on the shortcut, gone after submit.
 
 import CoreGraphics
 import Foundation
@@ -34,6 +42,9 @@ public enum CommandEffect: Equatable, Sendable {
     case resignKey
     /// Send this to the engine. Always after `close` and `resignKey`.
     case send(ShellMessage)
+    /// Order the pill front again without making it key (pinned only;
+    /// always after any `send`).
+    case showPill
 }
 
 /// Recent submitted lines, newest last. In memory only: never written to
@@ -92,7 +103,11 @@ public struct CommandHistory: Equatable, Sendable {
 
 /// The command field's state machine.
 public struct CommandFieldModel: Equatable, Sendable {
+    /// The field takes typing (it is key). For the pill, false means shown
+    /// but not focused.
     public private(set) var isOpen = false
+    /// The always-visible pill is on.
+    public private(set) var pinned = false
     public private(set) var purpose: CommandPurpose = .request
     public private(set) var engineUp = false
     public private(set) var history: CommandHistory
@@ -101,10 +116,11 @@ public struct CommandFieldModel: Equatable, Sendable {
         history = CommandHistory(capacity: historyCapacity)
     }
 
-    /// The global shortcut: opens an empty field, or closes an open one
-    /// (sending nothing).
-    public mutating func toggle() -> [CommandEffect] {
-        isOpen ? dismiss() : open(prefill: "", purpose: .request)
+    /// The global shortcut: focuses the field, or closes an open one
+    /// (sending nothing). The pop-up opens empty; the pill keeps the text
+    /// already in it (`current`).
+    public mutating func toggle(current: String = "") -> [CommandEffect] {
+        isOpen ? dismiss() : open(prefill: pinned ? current : "", purpose: .request)
     }
 
     /// Opens the field (the menu item, or Edit last transcript).
@@ -127,16 +143,53 @@ public struct CommandFieldModel: Equatable, Sendable {
         let message: ShellMessage = purpose == .request ? .typed(text) : .edit(text)
         isOpen = false
         purpose = .request
-        return [.close, .resignKey, .send(message)]
+        return [.close, .resignKey, .send(message)] + pillBack()
     }
 
-    /// Esc, a click elsewhere, or the shortcut again: close, send nothing.
+    /// Esc or the shortcut again: close (the pill: clear and unfocus), send
+    /// nothing, focus back to the app in front.
     public mutating func dismiss() -> [CommandEffect] {
         guard isOpen else { return [] }
         isOpen = false
         purpose = .request
         history.stopBrowsing()
-        return [.close, .resignKey]
+        return [.close, .resignKey] + pillBack()
+    }
+
+    /// The pill was clicked and became key on its own: it now takes typing.
+    public mutating func focused() -> [CommandEffect] {
+        guard !isOpen else { return [] }
+        isOpen = true
+        purpose = .request
+        history.stopBrowsing()
+        return [engineUp ? .hideEngineDown : .showEngineDown]
+    }
+
+    /// Key status went elsewhere (a click in another app). The pop-up
+    /// closes; the pill keeps its text and just stops taking typing.
+    public mutating func blurred() -> [CommandEffect] {
+        guard isOpen else { return [] }
+        if !pinned { return dismiss() }
+        isOpen = false
+        history.stopBrowsing()
+        return []
+    }
+
+    /// Show request pill on or off.
+    public mutating func setPinned(_ on: Bool) -> [CommandEffect] {
+        guard on != pinned else { return [] }
+        pinned = on
+        isOpen = false
+        purpose = .request
+        history.stopBrowsing()
+        return [.close, .resignKey] + pillBack()
+    }
+
+    /// After the pill was closed: show it again, unfocused, with the
+    /// engine's state.
+    private func pillBack() -> [CommandEffect] {
+        guard pinned else { return [] }
+        return [.showPill, engineUp ? .hideEngineDown : .showEngineDown]
     }
 
     public mutating func up(current: String) -> [CommandEffect] {
@@ -152,7 +205,7 @@ public struct CommandFieldModel: Equatable, Sendable {
     /// The engine said hello (up) or exited (down).
     public mutating func engine(up: Bool) -> [CommandEffect] {
         engineUp = up
-        guard isOpen else { return [] }
+        guard isOpen || pinned else { return [] }
         return [up ? .hideEngineDown : .showEngineDown]
     }
 }
@@ -164,4 +217,20 @@ public func commandPanelFrame(visible: CGRect, size: CGSize) -> CGRect {
     let y = max(visible.minY, visible.maxY - fromTop - size.height)
     return CGRect(x: (visible.midX - size.width / 2).rounded(), y: y.rounded(),
                   width: size.width, height: size.height)
+}
+
+/// The pill's default spot: horizontally centred, just above the bottom of
+/// the visible frame (which already excludes the Dock).
+public func pillDefaultOrigin(visible: CGRect, size: CGSize) -> CGPoint {
+    CGPoint(x: (visible.midX - size.width / 2).rounded(), y: (visible.minY + 16).rounded())
+}
+
+/// A remembered origin is used only if the pill would still be mostly on
+/// one of the screens (screens change between launches).
+public func pillOriginIsUsable(_ origin: CGPoint, size: CGSize, screens: [CGRect]) -> Bool {
+    let r = CGRect(origin: origin, size: size)
+    return screens.contains { s in
+        let i = s.intersection(r)
+        return !i.isNull && i.width * i.height >= r.width * r.height * 0.6
+    }
 }

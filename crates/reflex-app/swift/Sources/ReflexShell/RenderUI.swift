@@ -1,0 +1,127 @@
+// `ReflexShell --render-ui <dir> [--icon <icns>]`: renders the onboarding
+// (every step, dark and light, with no permission granted and with all
+// granted) and the request pill (collapsed, expanded with text, with a
+// result line, on hover; dark and light) to PNG files in <dir>, then
+// exits. For checking the look without a screen.
+//
+// It starts no engine, shows no window, registers no shortcut, and asks for
+// no permission: the permission states are fakes. Glass and vibrancy do not
+// render offscreen, so the renders use a representative solid background
+// in their place.
+
+import AppKit
+import ReflexProtocol
+import ReflexShellCore
+import SwiftUI
+
+private final class FakePermissions: PermissionSystem {
+    let granted: Bool
+    init(granted: Bool) { self.granted = granted }
+    func state(_ p: Permission) -> PermissionState { granted ? .granted : .notGranted }
+    func prompt(_ p: Permission) {}
+    func openSettings(_ p: Permission) {}
+}
+
+@MainActor
+enum RenderUI {
+    static func run(arguments: [String]) -> Int32 {
+        guard let i = arguments.firstIndex(of: "--render-ui"), i + 1 < arguments.count else {
+            FileHandle.standardError.write(Data("usage: ReflexShell --render-ui <dir> [--icon <icns>]\n".utf8))
+            return 2
+        }
+        let dir = URL(fileURLWithPath: arguments[i + 1], isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var icon = NSApp.applicationIconImage
+        if let j = arguments.firstIndex(of: "--icon"), j + 1 < arguments.count,
+           let img = NSImage(contentsOfFile: arguments[j + 1]) {
+            icon = img
+        }
+        var written = 0
+        for scheme in [ColorScheme.dark, .light] {
+            let schemeName = scheme == .dark ? "dark" : "light"
+            for granted in [false, true] {
+                for step in OnboardingStep.allCases {
+                    let center = PermissionCenter(system: FakePermissions(granted: granted))
+                    let model = OnboardingModel(center: center,
+                                                flow: OnboardingFlow(savedStep: step.rawValue, completed: false))
+                    if step == .tryIt && granted {
+                        model.result = "Dry run: would open Calendar. Turn on Real input in the menu to act."
+                    }
+                    let view = OnboardingView(model: model, icon: icon, solidBackground: true)
+                        .environment(\.colorScheme, scheme)
+                    let name = "onboarding-\(step.rawValue)-\(step)-\(granted ? "granted" : "none")-\(schemeName).png"
+                    if write(swiftUI: view, to: dir.appendingPathComponent(name)) { written += 1 }
+                }
+            }
+            let appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)!
+            let pills: [(String, Bool, String, String?, Bool, Mode)] = [
+                ("collapsed", false, "", nil, false, .dryRun),
+                ("collapsed-real", false, "", nil, false, .real),
+                ("expanded-text", true, "open calendar", nil, false, .dryRun),
+                ("result", false, "", "Dry run: would open Calendar. Turn on Real input in the menu to act.", false, .dryRun),
+                ("hover", false, "", nil, true, .dryRun),
+            ]
+            for (label, expanded, text, result, hover, mode) in pills {
+                let panel = TypePanel(renderMode: true)
+                panel.prepareRender(expanded: expanded, text: text, result: result, hover: hover, mode: mode)
+                let name = "pill-\(label)-\(schemeName).png"
+                if write(view: panel.renderView, appearance: appearance, dark: scheme == .dark,
+                         to: dir.appendingPathComponent(name)) { written += 1 }
+            }
+        }
+        print("render-ui: wrote \(written) files to \(dir.path)")
+        return 0
+    }
+
+    private static func write<V: View>(swiftUI view: V, to url: URL) -> Bool {
+        let r = ImageRenderer(content: view)
+        r.scale = 2
+        guard let cg = r.cgImage else { return false }
+        return png(NSBitmapImageRep(cgImage: cg), to: url)
+    }
+
+    /// Draws an AppKit view onto a desktop-like backdrop.
+    private static func write(view: NSView, appearance: NSAppearance, dark: Bool, to url: URL) -> Bool {
+        view.appearance = appearance
+        let pad: CGFloat = 20
+        let size = NSSize(width: view.bounds.width + 2 * pad, height: view.bounds.height + 2 * pad)
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return false }
+        rep.size = size
+        // A transparent bitmap (the cached-display one comes back opaque).
+        guard let inner = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * 2), pixelsHigh: Int(view.bounds.height * 2),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return false }
+        inner.size = view.bounds.size
+        appearance.performAsCurrentDrawingAppearance {
+            // Drawn straight into a transparent context: cacheDisplay fills
+            // the bitmap with an opaque background first.
+            if let ctx = NSGraphicsContext(bitmapImageRep: inner) {
+                ctx.cgContext.clear(CGRect(origin: .zero, size: CGSize(width: inner.pixelsWide, height: inner.pixelsHigh)))
+                view.displayIgnoringOpacity(view.bounds, in: ctx)
+            }
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        let bg = dark
+            ? NSGradient(starting: NSColor(calibratedRed: 0.10, green: 0.11, blue: 0.16, alpha: 1),
+                         ending: NSColor(calibratedRed: 0.20, green: 0.16, blue: 0.30, alpha: 1))
+            : NSGradient(starting: NSColor(calibratedRed: 0.80, green: 0.84, blue: 0.92, alpha: 1),
+                         ending: NSColor(calibratedRed: 0.93, green: 0.90, blue: 0.96, alpha: 1))
+        bg?.draw(in: NSRect(origin: .zero, size: size), angle: 90)
+        // Source-over: the plain draw(in:) copies, which would punch the
+        // backdrop out where the pill is transparent.
+        inner.draw(in: NSRect(x: pad, y: pad, width: view.bounds.width, height: view.bounds.height),
+                   from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        NSGraphicsContext.restoreGraphicsState()
+        return png(rep, to: url)
+    }
+
+    private static func png(_ rep: NSBitmapImageRep, to url: URL) -> Bool {
+        guard let data = rep.representation(using: .png, properties: [:]) else { return false }
+        return (try? data.write(to: url)) != nil
+    }
+}

@@ -1043,13 +1043,24 @@ fn app_routines(kind: AppVerb, apps: &[InstalledApp], handwritten: &[Routine]) -
             step = step.with_risk(risk);
         }
         step.expect = Some(goal.clone());
+        // "Not in front" already holds for an app in the background, so as a
+        // routine goal it would stop the quit before it starts. A quit has
+        // no goal and its step always runs; the check is only what the step
+        // verifies afterwards.
+        let goal = match kind {
+            AppVerb::Open => Some(goal),
+            AppVerb::Quit => {
+                step = step.always();
+                None
+            }
+        };
         out.push(Routine {
             id,
             triggers: fresh,
             negatives: phrase(kind.negative_verbs()),
             opposites: phrase(kind.opposite_verbs()),
             slots: BTreeMap::new(),
-            goal: Some(goal),
+            goal,
             verb: Some(kind.verb().to_owned()),
             // Validation refuses a reversible routine with a risky step.
             reversible: kind.risk().is_none(),
