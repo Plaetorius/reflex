@@ -90,7 +90,7 @@ final class PracticeTests: XCTestCase {
         XCTAssertTrue(m.routesToPill(listening))
         _ = m.open(engineUp: true)
         for msg: EngineMessage in [listening, .partial("open"), .corrected(text: "x", parts: []), .intended("x"),
-                                   .notice("Thinking…"), .ask("x"), .reply("x")] {
+                                   .notice("Thinking…"), .ask("x"), .reply(Reply(text: "x"))] {
             XCTAssertFalse(m.routesToPill(msg))
         }
         XCTAssertTrue(m.routesToPill(.mode(.real)))

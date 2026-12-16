@@ -203,6 +203,9 @@ public struct YarnPointer: Equatable, Sendable {
     public private(set) var angle: CGFloat = 0
     public private(set) var action: PointerAction = .click
     public private(set) var reduced = false
+    /// Show-me: the ball stays at the target (no pat, no linger, no fade)
+    /// until hidden.
+    public private(set) var hold = false
     private var glide: GhostCursor.Glide?
     private var glideStart: Double = 0
     private var shownAt: Double = 0
@@ -247,8 +250,10 @@ public struct YarnPointer: Equatable, Sendable {
     }
 
     /// The display of the target: the run's display.
+    /// `hold`: show-me (stays, nothing pressed). `pace`: the roll takes
+    /// this times its usual time (SpeedMode.rollScale).
     public mutating func point(to target: CGPoint, action: PointerAction, anchor: CGPoint?, pointer: CGPoint,
-                               screens: [CGRect], reduced: Bool, now: Double) {
+                               screens: [CGRect], reduced: Bool, now: Double, hold: Bool = false, pace: Double = 1) {
         let wanted = YarnPointer.mode(anchor: anchor, target: target, screens: screens)
         let was = showing
         // A free run stays free (its tail is out); a tied one stays tied
@@ -256,6 +261,7 @@ public struct YarnPointer: Equatable, Sendable {
         mode = was && mode == .free ? .free : wanted
         self.reduced = reduced
         self.action = action
+        self.hold = hold
         let from: CGPoint
         if was, let p = position {
             from = p
@@ -270,7 +276,9 @@ public struct YarnPointer: Equatable, Sendable {
             shownAt = now
             angle = 0
         }
-        glide = GhostCursor.Glide(from: from, to: target, reduced: reduced)
+        let d = hypot(target.x - from.x, target.y - from.y)
+        glide = GhostCursor.Glide(from: from, to: target,
+                                  duration: GhostCursor.glideDuration(distance: d, reduced: reduced) * max(pace, 0))
         glideStart = now
         arrivedAt = nil
         position = from
@@ -297,7 +305,7 @@ public struct YarnPointer: Equatable, Sendable {
         case .hidden: return 0
         case .fading: return alphaAtHide * CGFloat(1 - min(max((now - phaseStart) / GhostCursor.fadeOut, 0), 1))
         default:
-            let free = mode == .free
+            let free = mode == .free && !hold
             return GhostCursor.alpha(sinceShown: now - shownAt,
                                      sinceArrived: free ? arrivedAt.map { now - $0 } : nil)
         }
@@ -334,6 +342,9 @@ public struct YarnPointer: Equatable, Sendable {
                 }
             }
             f.animating = true
+        case .arrived where hold:
+            // Show-me: it stays, still, until hidden.
+            break
         case .arrived:
             let since = now - (arrivedAt ?? now)
             if let pose = Yarn.pose(action, at: since, reduced: reduced) {

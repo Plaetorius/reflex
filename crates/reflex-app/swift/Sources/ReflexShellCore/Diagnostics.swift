@@ -53,6 +53,7 @@ public struct DiagnosticsLog: Equatable, Sendable {
         case .checkAutomation: return "check_automation"
         // An app's bundle id is not user content; kept for support.
         case .requestAutomation(let b): return "request_automation \(b)"
+        case .speaking(let on): return "speaking " + (on ? "on" : "off")
         default: return "other"
         }
     }
@@ -69,7 +70,8 @@ public struct DiagnosticsLog: Equatable, Sendable {
         case .corrected(_, let parts): return "corrected (\(parts.filter { $0.heard != nil }.count) fixed)"
         case .intended: return "intended"
         case .ask: return "ask"
-        case .reply: return "reply"
+        // Never the text.
+        case .reply(let r): return "reply" + (r.speak ? " speak" : "")
         case .step: return "step"
         case .notice(let t):
             switch NoticeKind.of(t) {
@@ -94,6 +96,9 @@ public struct DiagnosticsLog: Equatable, Sendable {
         // The action only: a label can be on-screen text.
         case .pointer(let p): return "pointer \(p.action.rawValue)"
         case .pointerHide: return "pointer_hide"
+        // The step only: a label can be on-screen text.
+        case .annotate(let a): return "annotate" + (a.step.map { s in a.total.map { " \(s)/\($0)" } ?? "" } ?? "")
+        case .annotateClear: return "annotate_clear"
         // Never the phrase or what was heard.
         case .practice(let p):
             return "practice " + (p.active ? "active" : "inactive") + (p.lastOk.map { $0 ? " ok" : " miss" } ?? "")

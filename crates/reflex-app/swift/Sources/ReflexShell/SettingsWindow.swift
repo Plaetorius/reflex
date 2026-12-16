@@ -59,8 +59,11 @@ final class SettingsModel: ObservableObject {
             guard motion != oldValue else { return }
             motion.save(to: .standard)
             if let c = motion.engineChange(from: oldValue) { onEngineMotion(c) }
+            if motion.readAloud != oldValue.readAloud { onReadAloud(motion.readAloud) }
         }
     }
+    /// "Read replies aloud" changed (off stops a reply being read).
+    var onReadAloud: (Bool) -> Void = { _ in }
     /// The yarn-ball toggle changed: tell the engine.
     var onEngineMotion: (SettingChange) -> Void = { _ in }
 
@@ -104,6 +107,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     var onPreviewYarn: () -> Void {
         get { model.onPreviewYarn }
         set { model.onPreviewYarn = newValue }
+    }
+    var onReadAloud: (Bool) -> Void {
+        get { model.onReadAloud }
+        set { model.onReadAloud = newValue }
     }
     var onPress: (Permission) -> Void {
         get { model.onPress }
@@ -296,6 +303,7 @@ struct SettingsView: View {
                         detail: "A small face in the pill that shows what Reflex is doing.") {
                 Toggle("", isOn: $model.motion.showFace).toggleStyle(.switch).labelsHidden()
             }
+            ReadAloudRow(on: $model.motion.readAloud)
             SettingsRow(symbol: "sparkles", tint: Color(red: 0.85, green: 0.45, blue: 0.85), title: "Reduce animations",
                         detail: "Fades instead of motion. Also follows the system's Reduce Motion.") {
                 Toggle("", isOn: $model.motion.reduceAnimations).toggleStyle(.switch).labelsHidden()
@@ -310,6 +318,8 @@ struct SettingsView: View {
         let s: EngineSettings? = { if case .ready(let s) = availability { return s } else { return nil } }()
         let enabled = s != nil
         return SettingsSection(title: "Requests", note: model.session.note(now: model.now)) {
+            SpeedRow(mode: s?.speedMode, choose: { model.onChange(.speedMode($0)) })
+            BackgroundRow(on: s?.backgroundMode, set: { model.onChange(.backgroundMode($0)) })
             SettingsRow(symbol: "waveform", tint: Color(red: 0.96, green: 0.45, blue: 0.30),
                         title: "Keep my voice recordings on this Mac",
                         detail: SettingsText.recordings(s?.recordings)) {
@@ -395,6 +405,76 @@ struct SettingsSection<Content: View>: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 4)
             }
+        }
+    }
+}
+
+/// "Read replies aloud": Swift-side, off by default. Replies are spoken
+/// with a voice on this Mac, only those the engine marks to be spoken.
+struct ReadAloudRow: View {
+    @Binding var on: Bool
+
+    var body: some View {
+        SettingsRow(symbol: "speaker.wave.2.fill", tint: Color(red: 0.20, green: 0.66, blue: 0.62),
+                    title: "Read replies aloud",
+                    detail: "Answers are spoken with this Mac's own voice; nothing leaves this Mac. "
+                        + "The microphone stays closed while Reflex speaks, and the talk key stops it.") {
+            Toggle("", isOn: $on).toggleStyle(.switch).labelsHidden()
+        }
+    }
+}
+
+/// "Action speed": Deliberate, Balanced (the default) or Fast, sent as
+/// `speed_mode`. The picker sits under the text (three choices do not fit
+/// beside it). Disabled until the engine reports a mode.
+struct SpeedRow: View {
+    let mode: SpeedMode?
+    let choose: (SpeedMode) -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color(red: 0.95, green: 0.55, blue: 0.20).opacity(0.18))
+                Image(systemName: "gauge.with.dots.needle.67percent").font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.95, green: 0.55, blue: 0.20))
+            }
+            .frame(width: 34, height: 34)
+            VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Action speed").font(.system(size: 13, weight: .semibold))
+                    Text(mode?.detail ?? "How fast Reflex goes from step to step.")
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Picker("", selection: Binding(get: { mode ?? .balanced }, set: { choose($0) })) {
+                    ForEach(SpeedMode.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .disabled(mode == nil)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.primary.opacity(0.05)))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.primary.opacity(0.08), lineWidth: 0.75))
+    }
+}
+
+/// "Act in the background when possible", sent as `background_mode`.
+struct BackgroundRow: View {
+    let on: Bool?
+    let set: (Bool) -> Void
+
+    var body: some View {
+        SettingsRow(symbol: "rectangle.on.rectangle", tint: Color(red: 0.45, green: 0.50, blue: 0.95),
+                    title: "Act in the background when possible",
+                    detail: "When an app allows it, Reflex acts there without bringing it to the front.") {
+            Toggle("", isOn: Binding(get: { on ?? false }, set: { set($0) }))
+                .toggleStyle(.switch).labelsHidden()
+                .disabled(on == nil)
         }
     }
 }

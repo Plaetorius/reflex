@@ -117,6 +117,55 @@ enum RenderUI {
                 if write(view: panel.renderView, appearance: appearance, dark: scheme == .dark,
                          to: dir.appendingPathComponent(name)) { written += 1 }
             }
+            // Replies in the grown pill: one line, two lines, cut with
+            // "More in History"; with the face (telling) and without.
+            let replies: [(String, String, Bool)] = [
+                ("short", "It's 14:05.", true),
+                ("medium", "Your next meeting is Design review at 15:30 in Room 4, with Alex and Sam.", true),
+                ("long", "You have three unread messages: Alex asks whether the review moved to Thursday, Sam sent the "
+                    + "slides for tomorrow, and the build bot says last night's run failed on the login tests. "
+                    + "Nothing else is waiting.", true),
+                ("long-noface", "You have three unread messages: Alex asks whether the review moved to Thursday, Sam "
+                    + "sent the slides for tomorrow, and the build bot says last night's run failed.", false),
+            ]
+            for (label, text, face) in replies {
+                for scale: CGFloat in [2, 4] {
+                    let panel = TypePanel(renderMode: true)
+                    panel.prepareRender(expanded: false, text: "", result: nil, hover: false, mode: .real, face: face,
+                                        reply: text)
+                    let name = "pill-reply-\(label)-\(schemeName)\(scale == 2 ? "" : "-2x").png"
+                    if write(view: panel.renderView, appearance: appearance, dark: scheme == .dark,
+                             to: dir.appendingPathComponent(name), scale: scale) { written += 1 }
+                }
+            }
+            // Show-me: the ball resting under the element, the ring, the
+            // label and the step; tied to the cat, and the free ball; on a
+            // plain and a busy background.
+            for (label, tied) in [("tied", true), ("free", false)] {
+                for busy in [false, true] {
+                    let v = showMeView(tied: tied, dark: scheme == .dark)
+                    let name = "showme-\(label)-\(schemeName)\(busy ? "-busy" : "").png"
+                    if write(view: v, appearance: appearance, dark: scheme == .dark, busy: busy,
+                             to: dir.appendingPathComponent(name)) { written += 1 }
+                }
+            }
+            // The new settings rows.
+            func row<V: View>(_ v: V, _ name: String) {
+                let r = v.frame(width: 480).padding(12)
+                    .background(scheme == .dark ? Color(white: 0.16) : Color(white: 0.96))
+                    .environment(\.colorScheme, scheme)
+                let host = NSHostingView(rootView: r)
+                host.frame = NSRect(origin: .zero, size: host.fittingSize)
+                host.layoutSubtreeIfNeeded()
+                if write(view: host, appearance: appearance, dark: scheme == .dark,
+                         to: dir.appendingPathComponent("settings-\(name)-\(schemeName).png")) { written += 1 }
+            }
+            row(SpeedRow(mode: .balanced, choose: { _ in }), "speed-balanced")
+            row(SpeedRow(mode: .deliberate, choose: { _ in }), "speed-deliberate")
+            row(SpeedRow(mode: nil, choose: { _ in }), "speed-unknown")
+            row(BackgroundRow(on: true, set: { _ in }), "background-on")
+            row(BackgroundRow(on: nil, set: { _ in }), "background-unknown")
+            row(ReadAloudRow(on: .constant(false)), "read-aloud-off")
             // Reflex's yarn ball: at rest with its strand, mid-roll, patted
             // (squashed) and hopping, with a label, the still form for
             // reduced motion; on a plain and a busy background, real size
@@ -491,6 +540,92 @@ enum RenderUI {
         box.addSubview(pill)
         box.addSubview(v)
         return box
+    }
+
+    /// A screen-like canvas: a window with a few buttons, the pill at the
+    /// bottom with its cat, and show-me pointing at "Send" (step 1 of 3):
+    /// the ball at rest below it, the ring round it, the caption.
+    static func showMeView(tied: Bool, dark: Bool) -> NSView {
+        let canvas = CGSize(width: 640, height: 360)
+        let box = NSView(frame: NSRect(origin: .zero, size: canvas))
+        let window = FakeWindow(frame: NSRect(x: 150, y: 150, width: 420, height: 170))
+        box.addSubview(window)
+        let send = CGRect(x: window.frame.minX + window.send.minX, y: window.frame.minY + window.send.minY,
+                          width: window.send.width, height: window.send.height)
+        let panel = TypePanel(renderMode: true)
+        panel.prepareRender(expanded: false, text: "", result: nil, hover: false, mode: .real, face: true, buddy: .idle)
+        let pill = panel.renderView
+        pill.frame.origin = CGPoint(x: 40, y: 16)
+        let paw = panel.yarnAnchorInRoot(side: 1)
+        let anchor = CGPoint(x: pill.frame.minX + paw.x, y: pill.frame.minY + paw.y)
+        let rest = ShowMe.rest(for: send, below: send.minY)
+        var run = YarnPointer()
+        run.point(to: rest, action: .focus, anchor: tied ? anchor : nil, pointer: CGPoint(x: 600, y: 60), screens: [],
+                  reduced: false, now: 0, hold: true)
+        var line = YarnLine(anchor: anchor, ball: anchor,
+                            count: YarnLine.pointCount(distance: hypot(rest.x - anchor.x, rest.y - anchor.y)))
+        var tail = YarnString(head: CGPoint(x: 600, y: 60), side: 1, floorDepth: Yarn.radius)
+        var frame = YarnPointer.Frame()
+        var t = 0.0
+        while t < 2 {
+            t += 1.0 / 120
+            frame = run.tick(now: t, anchor: tied ? anchor : nil)
+            if tied { line.step(anchor: anchor, ball: frame.position, dt: 1.0 / 120) }
+            else { tail.step(head: frame.position, dt: 1.0 / 120) }
+        }
+        let v = GhostCursorView(frame: NSRect(origin: .zero, size: canvas))
+        v.ballAt = frame.position
+        v.ballScale = frame.scale
+        v.angle = run.angle
+        v.ring = send
+        v.label = ShowMe.caption(Annotation(x: 0, y: 0, w: 1, h: 1, label: "Send", step: 1, total: 3))
+        v.strand = tied ? line.points : tail.points
+        panel.prepareRender(expanded: false, text: "", result: nil, hover: false, mode: .real, face: true, buddy: .idle,
+                            watch: Buddy.watch(ball: frame.position, face: anchor))
+        pill.frame.origin = CGPoint(x: 40, y: 16)
+        if tied { box.addSubview(pill) }
+        box.addSubview(v)
+        return box
+    }
+
+    /// A plain app window for the show-me render: a title bar, a text
+    /// area and three buttons.
+    final class FakeWindow: NSView {
+        /// The Send button's frame in this view.
+        var send: CGRect { CGRect(x: bounds.width - 92, y: 14, width: 76, height: 26) }
+        override func draw(_ dirtyRect: NSRect) {
+            let b = bounds
+            let shape = NSBezierPath(roundedRect: b, xRadius: 10, yRadius: 10)
+            NSColor.windowBackgroundColor.setFill()
+            shape.fill()
+            NSColor.labelColor.withAlphaComponent(0.15).setStroke()
+            shape.stroke()
+            NSColor.labelColor.withAlphaComponent(0.06).setFill()
+            NSRect(x: 0, y: b.height - 28, width: b.width, height: 28).fill()
+            for (i, c) in [NSColor.systemRed, .systemYellow, .systemGreen].enumerated() {
+                c.setFill()
+                NSBezierPath(ovalIn: NSRect(x: 12 + CGFloat(i) * 18, y: b.height - 20, width: 11, height: 11)).fill()
+            }
+            NSColor.textBackgroundColor.setFill()
+            NSBezierPath(roundedRect: NSRect(x: 16, y: 52, width: b.width - 32, height: b.height - 92),
+                         xRadius: 6, yRadius: 6).fill()
+            let body = NSAttributedString(string: "Running ten minutes late, start without me.", attributes: [
+                .font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.labelColor])
+            body.draw(at: NSPoint(x: 26, y: b.height - 62))
+            func button(_ r: CGRect, _ title: String, prominent: Bool) {
+                let p = NSBezierPath(roundedRect: r, xRadius: 6, yRadius: 6)
+                (prominent ? NSColor.controlAccentColor : NSColor.labelColor.withAlphaComponent(0.08)).setFill()
+                p.fill()
+                let t = NSAttributedString(string: title, attributes: [
+                    .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+                    .foregroundColor: prominent ? NSColor.white : NSColor.labelColor])
+                let s = t.size()
+                t.draw(at: NSPoint(x: r.midX - s.width / 2, y: r.midY - s.height / 2))
+            }
+            button(CGRect(x: 16, y: 14, width: 76, height: 26), "Attach", prominent: false)
+            button(CGRect(x: 100, y: 14, width: 76, height: 26), "Emoji", prominent: false)
+            button(send, "Send", prominent: true)
+        }
     }
 
     private static func png(_ rep: NSBitmapImageRep, to url: URL) -> Bool {

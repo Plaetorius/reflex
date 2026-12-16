@@ -15,7 +15,12 @@
 // and room for the sag and the label) on one display. It ticks only while
 // something moves or settles. It is the visible trace of what the engine
 // does through accessibility: it never moves the real pointer and never
-// posts an event. The run, the paths, the strings' physics, the roll and
+// posts an event.
+//
+// Show-me mode (`annotate`) uses the same ball: it rolls to rest just below
+// the element, draws a ring round the element's frame instead of a pat
+// (nothing is pressed), shows the label and the step ("Send · 1 of 3"), and
+// stays until the next element, `annotate_clear` or 20 s (ShowMe). The run, the paths, the strings' physics, the roll and
 // the moves are in ReflexShellCore (YarnPointer, YarnLine, YarnString,
 // Yarn, GhostCursor); this file draws them.
 
@@ -59,6 +64,16 @@ final class GhostCursorView: NSView {
     var strand: [CGPoint] = []
     /// A thin straight line (reduced motion, tied to the cat).
     var thin = false
+    /// Show-me: the element's frame in this view's space, ringed (nil: none).
+    var ring: CGRect?
+
+    /// The ring's shape: a little outside the element, rounded.
+    private func ringPath() -> CGPath? {
+        guard let ring, ring.width >= 0, ring.height >= 0 else { return nil }
+        let r = ring.insetBy(dx: -4, dy: -4)
+        let corner = min(8, r.height / 2, r.width / 2)
+        return CGPath(roundedRect: r, cornerWidth: corner, cornerHeight: corner, transform: nil)
+    }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -87,6 +102,7 @@ final class GhostCursorView: NSView {
         var r = CGRect(x: centre.x - m, y: centre.y - m, width: 2 * m, height: 2 * m)
         for p in strand { r = r.union(CGRect(x: p.x - 5, y: p.y - 6, width: 10, height: 10)) }
         if let (box, _) = labelBox() { r = r.union(box.insetBy(dx: -8, dy: -9)) }
+        if let ring { r = r.union(ring.insetBy(dx: -12, dy: -12)) }
         return r
     }
 
@@ -106,6 +122,22 @@ final class GhostCursorView: NSView {
         // quadratics), round caps. A thin white edge round the string and
         // the ball keeps them readable on a busy background.
         let edge = NSColor(calibratedWhite: 1, alpha: 0.95).cgColor
+        // Show-me's ring round the element: a faint wash inside, a coral
+        // line with a white edge, so it reads on any background and the
+        // element inside stays readable.
+        if let ringPath = ringPath() {
+            ctx.addPath(ringPath)
+            ctx.setFillColor(YarnTint.fill.withAlphaComponent(0.10).cgColor)
+            ctx.fillPath()
+            ctx.addPath(ringPath)
+            ctx.setLineWidth(4.6)
+            ctx.setStrokeColor(edge)
+            ctx.strokePath()
+            ctx.addPath(ringPath)
+            ctx.setLineWidth(2.2)
+            ctx.setStrokeColor(YarnTint.fill.cgColor)
+            ctx.strokePath()
+        }
         let width: CGFloat = thin ? 1.1 : 1.7
         var strandPath: CGPath?
         if strand.count >= 2 {
@@ -217,6 +249,8 @@ final class GhostCursorWindow {
     private var lastDirty: CGRect = .null
     /// The strand in screen space, reused every tick.
     private var buffer: [CGPoint] = []
+    /// Show-me's element frame (screen space), ringed; nil when acting.
+    private var ringFrame: CGRect?
 
     /// Where the cat holds the string (screen space), by the paw on `side`
     /// (-1 left, +1 right); nil while the pill is not on screen.
@@ -255,16 +289,31 @@ final class GhostCursorWindow {
 
     /// Rolls to the engine's target: out from the cat on the first of a run
     /// (from the real pointer when free), else on from where it is.
-    func point(at target: PointerTarget, reduced: Bool) {
+    /// `pace`: the roll takes this times its usual time (Action speed).
+    func point(at target: PointerTarget, reduced: Bool, pace: Double = 1) {
         let screens = NSScreen.screens
         guard let main = screens.first else { return }
         let to = GhostCursor.tip(of: target, mainHeight: main.frame.height, screens: screens.map(\.frame))
-        point(to: to, action: target.action, label: GhostCursor.label(target), reduced: reduced)
+        point(to: to, action: target.action, label: GhostCursor.label(target), reduced: reduced, pace: pace)
+    }
+
+    /// Show-me: rolls to rest just below the element (above it when there
+    /// is no room), rings the element and stays. Nothing is pressed.
+    func annotate(_ a: Annotation, caption: String?, reduced: Bool, pace: Double = 1) {
+        let screens = NSScreen.screens
+        guard let main = screens.first else { return }
+        let frame = ScreenSpace.appKit(CGRect(x: a.x, y: a.y, width: a.w, height: a.h), mainHeight: main.frame.height)
+        let centre = ScreenSpace.clamp(CGPoint(x: frame.midX, y: frame.midY), to: screens.map(\.frame))
+        let display = screens.first { $0.frame.contains(centre) } ?? main
+        let rest = ScreenSpace.clamp(ShowMe.rest(for: frame, below: frame.minY - display.visibleFrame.minY),
+                                     to: [display.frame])
+        point(to: rest, action: .focus, label: caption, reduced: reduced, hold: true, pace: pace, ring: frame)
     }
 
     /// Rolls to `to` (AppKit space): for the engine's targets and for the
     /// Settings preview's made-up spots.
-    func point(to: CGPoint, action: PointerAction, label: String?, reduced: Bool) {
+    func point(to: CGPoint, action: PointerAction, label: String?, reduced: Bool, hold: Bool = false,
+               pace: Double = 1, ring: CGRect? = nil) {
         let screens = NSScreen.screens
         guard let main = screens.first else { return }
         let frames = screens.map(\.frame)
@@ -281,7 +330,8 @@ final class GhostCursorWindow {
         if let chin = anchor?(0) { side = to.x >= chin.x ? 1 : -1 }
         let a = anchor?(side)
         run.point(to: to, action: action, anchor: a, pointer: NSEvent.mouseLocation, screens: frames,
-                  reduced: reduced, now: t)
+                  reduced: reduced, now: t, hold: hold, pace: pace)
+        ringFrame = ring
         guard let from = run.position else { return }
         if !was {
             line = nil
@@ -292,6 +342,7 @@ final class GhostCursorWindow {
             targets = []
         }
         targets.append(to)
+        if let ring { targets += [CGPoint(x: ring.minX, y: ring.minY), CGPoint(x: ring.maxX, y: ring.maxY)] }
         if run.mode == .tethered, let a, !reduced {
             // Enough points for the longest the string will be.
             let n = YarnLine.pointCount(distance: max(hypot(to.x - a.x, to.y - a.y), hypot(from.x - a.x, from.y - a.y)))
@@ -306,6 +357,7 @@ final class GhostCursorWindow {
         view.label = label
         var pts = [from, to]
         if run.mode == .tethered, let a { pts.append(a) }
+        if let ring { pts += [CGPoint(x: ring.minX - 8, y: ring.minY - 8), CGPoint(x: ring.maxX + 8, y: ring.maxY + 8)] }
         fit(pts, reset: !was)
         if !panel.isVisible {
             panel.alphaValue = 0
@@ -318,6 +370,8 @@ final class GhostCursorWindow {
     /// `pointer_hide`: reels back into the cat, or fades out.
     func hide() {
         guard panel.isVisible else { return }
+        // The ring goes at once; the ball reels back.
+        ringFrame = nil
         run.hide(anchor: anchor?(side), now: now)
         startTimer()
     }
@@ -355,6 +409,8 @@ final class GhostCursorWindow {
         lastDirty = .null
         run = YarnPointer()
         targets = []
+        ringFrame = nil
+        view.ring = nil
     }
 
     /// Sizes the window to cover `points` with room for the sag, the ball
@@ -430,6 +486,7 @@ final class GhostCursorWindow {
         view.angle = run.angle
         view.strand.removeAll(keepingCapacity: true)
         for p in buffer { view.strand.append(CGPoint(x: p.x - o.x, y: p.y - o.y)) }
+        view.ring = ringFrame.map { $0.offsetBy(dx: -o.x, dy: -o.y) }
         let dirty = view.drawnBounds()
         view.setNeedsDisplay(lastDirty.isNull ? dirty : dirty.union(lastDirty))
         lastDirty = dirty

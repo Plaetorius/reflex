@@ -114,6 +114,12 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
     /// Whether the engine reads where it acts, for Reflex's drawn yarn ball
     /// (`show_cursor`); nil from an engine that does not say.
     public var showCursor: Bool?
+    /// How fast Reflex acts (`speed_mode`); nil from an engine that does
+    /// not say, or a mode this shell does not know.
+    public var speedMode: SpeedMode?
+    /// Act in the background when possible (`background_mode`); nil from
+    /// an engine that does not say.
+    public var backgroundMode: Bool?
     /// How many voice recordings are kept on this Mac.
     public var recordings: UInt64?
     public var spendTodayUsd: Double?
@@ -126,15 +132,20 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         case fallbackEnabled = "fallback_enabled"
         case confirmCountdownMs = "confirm_countdown_ms"
         case showCursor = "show_cursor"
+        case speedMode = "speed_mode"
+        case backgroundMode = "background_mode"
         case recordings
         case spendTodayUsd = "spend_today_usd"
         case spendMonthUsd = "spend_month_usd"
     }
 
     public init(keepAudio: Bool, logText: Bool, menusEnabled: Bool, fallbackEnabled: Bool,
-                confirmCountdownMs: UInt64, showCursor: Bool? = nil, recordings: UInt64? = nil,
+                confirmCountdownMs: UInt64, showCursor: Bool? = nil, speedMode: SpeedMode? = nil,
+                backgroundMode: Bool? = nil, recordings: UInt64? = nil,
                 spendTodayUsd: Double? = nil, spendMonthUsd: Double? = nil) {
         self.showCursor = showCursor
+        self.speedMode = speedMode
+        self.backgroundMode = backgroundMode
         self.keepAudio = keepAudio
         self.logText = logText
         self.menusEnabled = menusEnabled
@@ -161,6 +172,8 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         }
         confirmCountdownMs = ms
         showCursor = try? c.decodeIfPresent(Bool.self, forKey: .showCursor)
+        speedMode = (try? c.decodeIfPresent(String.self, forKey: .speedMode)).flatMap { $0.flatMap(SpeedMode.init(rawValue:)) }
+        backgroundMode = try? c.decodeIfPresent(Bool.self, forKey: .backgroundMode)
         recordings = try? count(.recordings)
         spendTodayUsd = try? c.decodeIfPresent(Double.self, forKey: .spendTodayUsd)
         spendMonthUsd = try? c.decodeIfPresent(Double.self, forKey: .spendMonthUsd)
@@ -177,6 +190,8 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         case .fallbackEnabled(let v): s.fallbackEnabled = v
         case .confirmCountdownMs(let v): s.confirmCountdownMs = v
         case .showCursor(let v): s.showCursor = v
+        case .speedMode(let v): s.speedMode = v
+        case .backgroundMode(let v): s.backgroundMode = v
         }
         return s
     }
@@ -192,6 +207,10 @@ public enum SettingChange: Equatable, Sendable {
     /// Reflex's yarn ball (Settings, "Show Reflex's yarn ball when it
     /// acts"): off, the engine reads no target frames at all.
     case showCursor(Bool)
+    /// Settings, "Action speed": deliberate, balanced (the default) or fast.
+    case speedMode(SpeedMode)
+    /// Settings, "Act in the background when possible".
+    case backgroundMode(Bool)
 
     /// The `key` on the wire.
     public var key: String {
@@ -202,7 +221,52 @@ public enum SettingChange: Equatable, Sendable {
         case .fallbackEnabled: return "fallback_enabled"
         case .confirmCountdownMs: return "confirm_countdown_ms"
         case .showCursor: return "show_cursor"
+        case .speedMode: return "speed_mode"
+        case .backgroundMode: return "background_mode"
         }
+    }
+}
+
+/// How fast Reflex acts (`speed_mode`, a string on the wire).
+public enum SpeedMode: String, CaseIterable, Equatable, Sendable {
+    case deliberate, balanced, fast
+}
+
+/// An answer from Reflex (`reply`): text for the pill, and whether the
+/// engine wants it read aloud (the shell also needs its own setting on).
+public struct Reply: Equatable, Sendable {
+    /// The engine's id for it; nil from an engine that sends none.
+    public let id: UInt64?
+    public let text: String
+    public let speak: Bool
+    public init(id: UInt64? = nil, text: String, speak: Bool = false) {
+        self.id = id
+        self.text = text
+        self.speak = speak
+    }
+}
+
+/// Show-me mode (`annotate`): the element to point at, in the same space
+/// as `pointer` (global screen points, origin at the top-left of the main
+/// display, y down), a short label, and where it is in the steps (both nil
+/// when the engine does not say). Nothing is pressed.
+public struct Annotation: Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let w: Double
+    public let h: Double
+    public let label: String?
+    /// From 1, within 1...total; both set or both nil.
+    public let step: Int?
+    public let total: Int?
+    public init(x: Double, y: Double, w: Double, h: Double, label: String?, step: Int?, total: Int?) {
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+        self.label = label
+        self.step = step
+        self.total = total
     }
 }
 
@@ -282,7 +346,9 @@ public enum EngineMessage: Equatable, Sendable {
     case corrected(text: String, parts: [CorrectedPart])
     case intended(String)
     case ask(String)
-    case reply(String)
+    /// An answer to show (and maybe read aloud). From an older engine,
+    /// only `text`: id nil, speak false.
+    case reply(Reply)
     case step(String)
     case notice(String)
     case mode(Mode)
@@ -308,6 +374,10 @@ public enum EngineMessage: Equatable, Sendable {
     /// The Automation consent of each app the engine sends Apple Events
     /// to, in answer to `check_automation` and `request_automation`.
     case automation([AutomationTarget])
+    /// Show-me mode: point at this element and stay; nothing is pressed.
+    case annotate(Annotation)
+    /// Show-me mode is over: the yarn ball goes back.
+    case annotateClear
     /// A type this shell does not know (a newer engine). Ignored.
     case unknown(String)
 }
@@ -407,16 +477,21 @@ private struct Raw: Decodable {
     let active: Bool?
     let phrase: String?
     let index: Int?
-    let total: Int?
+    /// Lenient: a total that is not a whole number reads as absent.
+    let total: Lenient<Int>?
     let lastHeard: String?
     let lastOk: Bool?
+    /// Lenient: a reply's `speak` that is not a boolean reads as false.
+    let speak: Lenient<Bool>?
+    /// Lenient: a step that is not a whole number reads as absent.
+    let step: Lenient<Int>?
     /// Lenient per target: a malformed one is left out.
     let targets: [Lenient<AutomationTarget>]?
 
     enum CodingKeys: String, CodingKey {
         case type, version, mode, overlay, spend, notes, speech, permissions, settings, state, line, ms, reason, text, id
         case x, y, w, h, action, label
-        case active, phrase, index, total, targets
+        case active, phrase, index, total, targets, speak, step
         case lastHeard = "last_heard"
         case lastOk = "last_ok"
         case description, reasons, confirmed, message, parts
@@ -467,7 +542,8 @@ extension EngineMessage {
             return .corrected(text: try need(raw.text, "text"), parts: try need(raw.parts, "parts"))
         case "intended": return .intended(try need(raw.text, "text"))
         case "ask": return .ask(try need(raw.text, "text"))
-        case "reply": return .reply(try need(raw.text, "text"))
+        case "reply":
+            return .reply(Reply(id: raw.id, text: try need(raw.text, "text"), speak: raw.speak?.value ?? false))
         case "step": return .step(try need(raw.text, "text"))
         case "notice": return .notice(try need(raw.text, "text"))
         case "mode": return .mode(try need(raw.mode, "mode"))
@@ -498,11 +574,27 @@ extension EngineMessage {
                 x: try finite(raw.x, "x"), y: try finite(raw.y, "y"), w: w, h: h,
                 action: try need(raw.action?.value, "action"), label: raw.label))
         case "pointer_hide": return .pointerHide
+        case "annotate":
+            func finite(_ v: Double?, _ field: String) throws -> Double {
+                guard let v, v.isFinite else { throw DecodeError.missing(type: raw.type, field: field) }
+                return v
+            }
+            let w = try finite(raw.w, "w"), h = try finite(raw.h, "h")
+            guard w >= 0 else { throw DecodeError.missing(type: raw.type, field: "w") }
+            guard h >= 0 else { throw DecodeError.missing(type: raw.type, field: "h") }
+            // A step count that does not add up is left out, not an error.
+            var step = raw.step?.value, total = raw.total?.value
+            if let t = total, t < 1 { total = nil }
+            if let s = step, s < 1 || total.map({ s > $0 }) != false { step = nil }
+            if step == nil { total = nil }
+            return .annotate(Annotation(x: try finite(raw.x, "x"), y: try finite(raw.y, "y"), w: w, h: h,
+                                        label: raw.label, step: step, total: total))
+        case "annotate_clear": return .annotateClear
         case "automation":
             // A malformed target is left out; the rest still show.
             return .automation(try need(raw.targets, "targets").compactMap(\.value))
         case "practice":
-            let total = max(raw.total ?? 0, 0)
+            let total = max(raw.total?.value ?? 0, 0)
             return .practice(PracticeState(
                 active: try need(raw.active, "active"), phrase: raw.phrase,
                 index: min(max(raw.index ?? 0, 0), total), total: total,
@@ -557,6 +649,9 @@ public enum ShellMessage: Equatable, Sendable {
     /// Show the system's Automation prompt for one target (only on the
     /// user's click); answered with `automation`.
     case requestAutomation(bundleId: String)
+    /// Reflex starts (true) or stops (false) reading a reply aloud: the
+    /// engine keeps the microphone closed in between.
+    case speaking(on: Bool)
     case quit
 
     /// The `app_activated` message for an activation, or nil when it is
@@ -592,11 +687,13 @@ public enum ShellMessage: Equatable, Sendable {
     private enum Value: Encodable {
         case bool(Bool)
         case number(UInt64)
+        case string(String)
         func encode(to encoder: Encoder) throws {
             var c = encoder.singleValueContainer()
             switch self {
             case .bool(let b): try c.encode(b)
             case .number(let n): try c.encode(n)
+            case .string(let s): try c.encode(s)
             }
         }
     }
@@ -613,8 +710,9 @@ public enum ShellMessage: Equatable, Sendable {
         var value: Value? = nil
         var bundleId: String? = nil
         var pid: Int32? = nil
+        var on: Bool? = nil
         enum CodingKeys: String, CodingKey {
-            case type, text, id, yes, fully, mode, key, value, pid
+            case type, text, id, yes, fully, mode, key, value, pid, on
             case protocolVersion = "protocol"
             case bundleId = "bundle_id"
         }
@@ -642,9 +740,11 @@ public enum ShellMessage: Equatable, Sendable {
         case .setSetting(let c):
             let v: Value
             switch c {
-            case .keepAudio(let b), .logText(let b), .menusEnabled(let b), .fallbackEnabled(let b), .showCursor(let b):
+            case .keepAudio(let b), .logText(let b), .menusEnabled(let b), .fallbackEnabled(let b), .showCursor(let b),
+                 .backgroundMode(let b):
                 v = .bool(b)
             case .confirmCountdownMs(let n): v = .number(n)
+            case .speedMode(let m): v = .string(m.rawValue)
             }
             w = Wire(type: "set_setting", key: c.key, value: v)
         case .appActivated(let b, let pid): w = Wire(type: "app_activated", bundleId: b, pid: pid)
@@ -653,6 +753,7 @@ public enum ShellMessage: Equatable, Sendable {
         case .practiceStop: w = Wire(type: "practice_stop")
         case .checkAutomation: w = Wire(type: "check_automation")
         case .requestAutomation(let b): w = Wire(type: "request_automation", bundleId: b)
+        case .speaking(let on): w = Wire(type: "speaking", on: on)
         case .quit: w = Wire(type: "quit")
         }
         let enc = JSONEncoder()

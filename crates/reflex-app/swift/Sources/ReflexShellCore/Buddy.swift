@@ -29,6 +29,9 @@ public enum BuddyExpression: Equatable, Sendable {
     case happy
     /// Failed: ears flattened sideways, soft eyes, briefly.
     case sorry
+    /// Telling: an answer is shown. Eyes bright toward the text, ears up,
+    /// a slight lean toward it.
+    case telling
     /// The engine is not running: asleep (closed eyes, relaxed ears, "z").
     case asleep
 }
@@ -82,8 +85,9 @@ public enum Buddy {
     /// `question` whether the line asks something; `confirm` a prompt is
     /// open above the pill.
     public static func expression(lineStyle: LineStyle?, words: Bool = false, question: Bool = false,
-                                  confirm: Bool = false, engineDown: Bool) -> BuddyExpression {
+                                  confirm: Bool = false, reply: Bool = false, engineDown: Bool) -> BuddyExpression {
         if confirm { return .asking }
+        if reply { return .telling }
         switch lineStyle {
         case .listening?: return words ? .hearing : .listening
         case .progress?: return .thinking
@@ -204,6 +208,16 @@ public enum Buddy {
             let side = reduced ? 0.6 : CGFloat(sin(time * 2 * .pi / 1.8))
             p.look = CGVector(dx: maxLook * side, dy: 1.2)
             p.earRight = 22
+        case .telling:
+            p.open = open
+            p.eyeScale = 1.08
+            p.look = CGVector(dx: reduced ? 0.9 : maxLook * 0.8, dy: 0.3)
+            p.tilt = -4
+            p.earLeft = -4
+            p.earRight = -4
+            p.earPerk = 1.06
+            // A small "talking" bob for the first moment.
+            p.bounce = reduced ? 0 : CGFloat(0.5 * sin(min(time, 1.2) * 2 * .pi / 0.4))
         case .asking:
             p.open = open
             p.tilt = 12

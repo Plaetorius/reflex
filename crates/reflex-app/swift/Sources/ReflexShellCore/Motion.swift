@@ -143,6 +143,7 @@ public struct MotionPrefs: Equatable, Sendable {
     public static let showCursorKey = "showGhostCursor"
     public static let reduceAnimationsKey = "reduceAnimations"
     public static let showFaceKey = "showReflexFace"
+    public static let readAloudKey = "readRepliesAloud"
 
     /// Show Reflex's yarn ball where it acts (on unless turned off). The
     /// stored key keeps its old name.
@@ -151,23 +152,30 @@ public struct MotionPrefs: Equatable, Sendable {
     public var reduceAnimations: Bool
     /// Show Reflex's face in the pill (on unless turned off).
     public var showFace: Bool
+    /// Read replies aloud with this Mac's own voice (off unless turned on;
+    /// only replies the engine marks `speak`).
+    public var readAloud: Bool
 
-    public init(showCursor: Bool = true, reduceAnimations: Bool = false, showFace: Bool = true) {
+    public init(showCursor: Bool = true, reduceAnimations: Bool = false, showFace: Bool = true,
+                readAloud: Bool = false) {
         self.showCursor = showCursor
         self.reduceAnimations = reduceAnimations
         self.showFace = showFace
+        self.readAloud = readAloud
     }
 
     public init(defaults: UserDefaults) {
         showCursor = defaults.object(forKey: MotionPrefs.showCursorKey) as? Bool ?? true
         reduceAnimations = defaults.object(forKey: MotionPrefs.reduceAnimationsKey) as? Bool ?? false
         showFace = defaults.object(forKey: MotionPrefs.showFaceKey) as? Bool ?? true
+        readAloud = defaults.object(forKey: MotionPrefs.readAloudKey) as? Bool ?? false
     }
 
     public func save(to defaults: UserDefaults) {
         defaults.set(showCursor, forKey: MotionPrefs.showCursorKey)
         defaults.set(reduceAnimations, forKey: MotionPrefs.reduceAnimationsKey)
         defaults.set(showFace, forKey: MotionPrefs.showFaceKey)
+        defaults.set(readAloud, forKey: MotionPrefs.readAloudKey)
     }
 
     /// What to tell the engine for the yarn-ball toggle: it reads no target

@@ -210,3 +210,78 @@ final class AutomationMessageTests: XCTestCase {
             "Reflex needs permission to control System Events. System Settings > Privacy & Security > Automation"))
     }
 }
+
+final class ReplyMessageTests: XCTestCase {
+    func testReplyDecodesIdTextAndSpeak() throws {
+        XCTAssertEqual(try EngineMessage.decode(#"{"type":"reply","id":7,"text":"It is 14:05.","speak":true}"#),
+                       .reply(Reply(id: 7, text: "It is 14:05.", speak: true)))
+        // An older engine sends only text: no id, not spoken.
+        XCTAssertEqual(try EngineMessage.decode(#"{"type":"reply","text":"Hi"}"#), .reply(Reply(id: nil, text: "Hi", speak: false)))
+        // A speak that is not a boolean is not spoken, and loses nothing.
+        XCTAssertEqual(try EngineMessage.decode(#"{"type":"reply","id":1,"text":"Hi","speak":"yes"}"#),
+                       .reply(Reply(id: 1, text: "Hi", speak: false)))
+        XCTAssertThrowsError(try EngineMessage.decode(#"{"type":"reply","id":1,"speak":true}"#))
+    }
+
+    func testSpeakingIsSentAsOnOff() {
+        XCTAssertEqual(ShellMessage.speaking(on: true).encoded(), #"{"on":true,"type":"speaking"}"#)
+        XCTAssertEqual(ShellMessage.speaking(on: false).encoded(), #"{"on":false,"type":"speaking"}"#)
+    }
+}
+
+final class AnnotateMessageTests: XCTestCase {
+    func testAnnotateDecodes() throws {
+        let line = #"{"type":"annotate","x":100,"y":200.5,"w":80,"h":24,"label":"Send","step":1,"total":3}"#
+        XCTAssertEqual(try EngineMessage.decode(line),
+                       .annotate(Annotation(x: 100, y: 200.5, w: 80, h: 24, label: "Send", step: 1, total: 3)))
+        XCTAssertEqual(try EngineMessage.decode(#"{"type":"annotate_clear"}"#), .annotateClear)
+    }
+
+    func testAnnotateIsTolerant() throws {
+        // No label, no step: still shown.
+        guard case .annotate(let a) = try EngineMessage.decode(#"{"type":"annotate","x":1,"y":2,"w":3,"h":4}"#)
+        else { return XCTFail() }
+        XCTAssertNil(a.label)
+        XCTAssertNil(a.step)
+        XCTAssertNil(a.total)
+        // A step that does not add up is left out, the element still shown.
+        for odd in [#""step":4,"total":3"#, #""step":0,"total":3"#, #""step":"1","total":3"#, #""step":1,"total":0"#,
+                    #""step":1,"total":"three""#] {
+            guard case .annotate(let b) = try EngineMessage.decode(#"{"type":"annotate","x":1,"y":2,"w":3,"h":4,"# + odd + "}")
+            else { return XCTFail(odd) }
+            XCTAssertNil(b.step, odd)
+            XCTAssertNil(b.total, odd)
+        }
+        // The frame is needed, finite and not negative.
+        XCTAssertThrowsError(try EngineMessage.decode(#"{"type":"annotate","x":1,"y":2,"w":3}"#))
+        XCTAssertThrowsError(try EngineMessage.decode(#"{"type":"annotate","x":1,"y":2,"w":-3,"h":4}"#))
+    }
+}
+
+final class SpeedSettingTests: XCTestCase {
+    func testSpeedAndBackgroundAreSent() {
+        XCTAssertEqual(ShellMessage.setSetting(.speedMode(.deliberate)).encoded(),
+                       #"{"key":"speed_mode","type":"set_setting","value":"deliberate"}"#)
+        XCTAssertEqual(ShellMessage.setSetting(.speedMode(.balanced)).encoded(),
+                       #"{"key":"speed_mode","type":"set_setting","value":"balanced"}"#)
+        XCTAssertEqual(ShellMessage.setSetting(.speedMode(.fast)).encoded(),
+                       #"{"key":"speed_mode","type":"set_setting","value":"fast"}"#)
+        XCTAssertEqual(ShellMessage.setSetting(.backgroundMode(true)).encoded(),
+                       #"{"key":"background_mode","type":"set_setting","value":true}"#)
+    }
+
+    func testSpeedAndBackgroundAreReadBack() throws {
+        let base = #""keep_audio":true,"log_text":true,"menus_enabled":true,"fallback_enabled":true,"confirm_countdown_ms":3000"#
+        guard case .settings(let s) = try EngineMessage.decode(#"{"type":"settings","settings":{"# + base
+            + #","speed_mode":"fast","background_mode":true}}"#) else { return XCTFail() }
+        XCTAssertEqual(s.speedMode, .fast)
+        XCTAssertEqual(s.backgroundMode, true)
+        // Absent, or a mode this shell does not know: nil, nothing lost.
+        guard case .settings(let o) = try EngineMessage.decode(#"{"type":"settings","settings":{"# + base
+            + #","speed_mode":"turbo","background_mode":"sometimes"}}"#) else { return XCTFail() }
+        XCTAssertNil(o.speedMode)
+        XCTAssertNil(o.backgroundMode)
+        XCTAssertEqual(o.applying(.speedMode(.deliberate)).speedMode, .deliberate)
+        XCTAssertEqual(o.applying(.backgroundMode(false)).backgroundMode, false)
+    }
+}

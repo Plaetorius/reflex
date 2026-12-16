@@ -5,6 +5,7 @@
 // a request finishes while the window is shown.
 
 import AppKit
+import ReflexProtocol
 import ReflexShellCore
 import SwiftUI
 
@@ -13,6 +14,9 @@ final class HistoryModel: ObservableObject {
     @Published var loaded = false
     @Published var now = Date()
     @Published var file: URL?
+    /// A reply opened from the pill's "More in History": shown whole at
+    /// the top, selectable.
+    @Published var reply: Reply?
 }
 
 final class HistoryWindow: NSObject, NSWindowDelegate {
@@ -55,6 +59,12 @@ final class HistoryWindow: NSObject, NSWindowDelegate {
         reload()
     }
 
+    /// "More in History" on a cut reply: the whole answer at the top.
+    func showReply(_ r: Reply) {
+        model.reply = r
+        show()
+    }
+
     /// A request finished: re-read when shown.
     func requestFinished() {
         guard window.isVisible else { return }
@@ -95,6 +105,7 @@ struct HistoryView: View {
                 .ignoresSafeArea()
             VStack(alignment: .leading, spacing: 12) {
                 header
+                if let r = model.reply { ReplyEntry(reply: r, close: { model.reply = nil }) }
                 if model.rows.isEmpty {
                     empty
                 } else {
@@ -139,6 +150,36 @@ struct HistoryView: View {
             }
             .padding(.bottom, 4)
         }
+    }
+}
+
+/// The whole of a reply, from the pill's "More in History".
+struct ReplyEntry: View {
+    let reply: Reply
+    let close: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label("Reflex's answer", systemImage: "text.bubble.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Brand.accentFlat)
+                Spacer()
+                Button(action: close) { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)) }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).help("Hide the answer")
+            }
+            ScrollView {
+                Text(reply.text)
+                    .font(.system(size: 13))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxHeight: 180)
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.primary.opacity(0.05)))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.primary.opacity(0.08), lineWidth: 0.75))
     }
 }
 

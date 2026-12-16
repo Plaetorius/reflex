@@ -152,13 +152,26 @@ private final class GlyphView: NSView {
     }
 }
 
+/// The corner radius of the pill's shape: a capsule at its usual height,
+/// a rounded rectangle with the same corners when it grew for a reply.
+private func pillRadius(_ r: NSRect, extra: CGFloat = 0) -> CGFloat {
+    min(r.height / 2, PillGeometry.collapsed.height / 2 + extra)
+}
+
+/// A reply's text: selectable (and so copyable), wrapped, cut at the last
+/// shown line. Esc while it has the keyboard dismisses the reply.
+private final class ReplyLabel: NSTextField {
+    var onEscape: () -> Void = {}
+    override func cancelOperation(_ sender: Any?) { onEscape() }
+}
+
 /// Dry run's mark: a quiet dashed outline round the pill (real input, the
 /// normal case, has none). Drawn, so it renders offscreen too.
 private final class DryOutline: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override func draw(_ dirtyRect: NSRect) {
         let r = bounds.insetBy(dx: 1, dy: 1)
-        let path = NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2)
+        let path = NSBezierPath(roundedRect: r, xRadius: pillRadius(r), yRadius: pillRadius(r))
         path.lineWidth = 1
         path.setLineDash([3.5, 3], count: 2, phase: 0)
         NSColor.secondaryLabelColor.withAlphaComponent(0.55).setStroke()
@@ -180,7 +193,7 @@ private final class GlowView: NSView {
         for i in 0..<rings {
             let d = CGFloat(i) + 0.5
             let r = capsule.insetBy(dx: -d, dy: -d)
-            let path = NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2)
+            let path = NSBezierPath(roundedRect: r, xRadius: pillRadius(r, extra: d), yRadius: pillRadius(r, extra: d))
             path.lineWidth = 1.2
             let fall = 1 - CGFloat(i) / CGFloat(rings)
             color.withAlphaComponent(0.5 * strength * fall * fall).setStroke()
@@ -188,7 +201,7 @@ private final class GlowView: NSView {
         }
         // A bright edge on the pill itself.
         let edge = NSBezierPath(roundedRect: capsule.insetBy(dx: 0.5, dy: 0.5),
-                                xRadius: capsule.height / 2, yRadius: capsule.height / 2)
+                                xRadius: pillRadius(capsule), yRadius: pillRadius(capsule))
         edge.lineWidth = 1
         color.withAlphaComponent(0.8 * strength).setStroke()
         edge.stroke()
@@ -204,7 +217,7 @@ private final class ShimmerView: NSView {
         guard let phase else { return }
         let b = bounds
         NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(roundedRect: b, xRadius: b.height / 2, yRadius: b.height / 2).addClip()
+        NSBezierPath(roundedRect: b, xRadius: pillRadius(b), yRadius: pillRadius(b)).addClip()
         let c = b.minX + b.width * phase
         let band = b.width * 0.22
         let tint = NSColor(calibratedRed: 0.55, green: 0.45, blue: 1.0, alpha: 1)
@@ -518,6 +531,20 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private let closeDot = CloseDot()
     private let spinner = SpinnerView()
     private let mic = MicGlyph()
+    // The reply face (an answer from Reflex): text, its x, "More".
+    private let replyView = NSView()
+    private let replyLabel = ReplyLabel(wrappingLabelWithString: "")
+    private let replyClose = CloseDot()
+    private let replyMore = NSButton(title: "", target: nil, action: nil)
+    private var replyCard = ReplyCard()
+    private var replyLayout: ReplyFit.Layout?
+    private var replyTimer: Timer?
+    private var escMonitors: [Any] = []
+    private static let replyFont = NSFont.systemFont(ofSize: 12.5)
+    /// A reply left the pill (its x, Esc, the next request, its time).
+    var onReplyDismissed: (Reply, ReplyDismissal) -> Void = { _, _ in }
+    /// "More in History" on a reply that is cut.
+    var onReplyMore: (Reply) -> Void = { _ in }
     private let confirmContent = ConfirmView()
     private let confirmQuestion = PassThroughLabel(labelWithString: "")
     private let confirmDetail = PassThroughLabel(labelWithString: "")
@@ -648,6 +675,27 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         check.isHidden = true
         surface.addSubview(buddy)
 
+        // The reply: wraps to at most three lines, selectable.
+        replyLabel.font = TypePanel.replyFont
+        replyLabel.textColor = .labelColor
+        replyLabel.isSelectable = true
+        replyLabel.isEditable = false
+        replyLabel.allowsEditingTextAttributes = false
+        replyLabel.maximumNumberOfLines = ReplyFit.maxLines
+        replyLabel.lineBreakMode = .byWordWrapping
+        replyLabel.cell?.wraps = true
+        replyLabel.cell?.truncatesLastVisibleLine = true
+        replyMore.isBordered = false
+        replyMore.attributedTitle = NSAttributedString(string: "More in History ›", attributes: [
+            .font: NSFont.systemFont(ofSize: 10.5, weight: .medium), .foregroundColor: NSColor.controlAccentColor])
+        replyMore.sizeToFit()
+        replyMore.isHidden = true
+        replyMore.toolTip = "The whole answer, in the History window."
+        replyClose.toolTip = "Dismiss (Esc)"
+        for v in [replyLabel, replyMore, replyClose] as [NSView] { replyView.addSubview(v) }
+        replyView.isHidden = true
+        surface.addSubview(replyView)
+
         // The confirm prompt, attached above the pill.
         // Both wrap and are never cut: the prompt grows to fit them, or
         // the separate panel is used (ConfirmFit).
@@ -708,6 +756,11 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         // The same path as Hide pill in its menu.
         closeDot.onPress = { [weak self] in self?.onHide() }
         confirmContent.onAnswer = { [weak self] yes in self?.answerConfirm(yes) }
+        replyClose.onPress = { [weak self] in self?.dismissReply(.close) }
+        replyLabel.onEscape = { [weak self] in self?.dismissReply(.escape) }
+        replyLabel.delegate = self
+        replyMore.target = self
+        replyMore.action = #selector(replyMorePressed)
         yesButton.onPress = { [weak self] in self?.answerConfirm(true) }
         noButton.onPress = { [weak self] in self?.answerConfirm(false) }
 
@@ -1093,6 +1146,116 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         CATransaction.commit()
     }
 
+    // MARK: Reply (an answer from Reflex)
+
+    /// One line of a reply's text.
+    static let replyLineHeight: CGFloat = NSLayoutManager().defaultLineHeight(for: replyFont)
+
+    var replyShown: Bool { replyCard.isShown }
+
+    /// Shows an answer in the grown pill (a hidden pill comes back for it):
+    /// the face telling, the text wrapped to at most three lines, an x. It
+    /// stays 12 s (longer while the pointer is on it or it is read aloud),
+    /// or until its x, Esc or the next request.
+    func showReply(_ r: Reply) {
+        let wasReply = face == .reply
+        replyCard.show(r, now: now)
+        replyLabel.stringValue = r.text
+        replyLabel.toolTip = nil
+        replyLayout = fitReply(r.text)
+        replyClose.set(shown: true, animated: false)
+        place(animated: wasReply || panel.isVisible)
+        if !wasReply && face == .reply { fadeIn(replyView) }
+        syncPresence()
+        refreshBuddy()
+        scheduleReplyTick()
+        watchEscape(true)
+    }
+
+    /// The reply leaves the pill (nothing happens when none is shown).
+    func dismissReply(_ why: ReplyDismissal) {
+        guard let r = replyCard.dismiss(why) else { return }
+        replyTimer?.invalidate()
+        replyTimer = nil
+        watchEscape(false)
+        if panel.firstResponder === replyLabel.currentEditor() || panel.firstResponder === replyLabel {
+            panel.makeFirstResponder(nil)
+        }
+        replyLayout = nil
+        place(animated: true)
+        syncPresence()
+        refreshBuddy()
+        onReplyDismissed(r, why)
+    }
+
+    /// The reply is being read aloud (it does not time out meanwhile).
+    func setReplySpeaking(_ on: Bool) {
+        replyCard.speaking(on, now: now)
+        scheduleReplyTick()
+    }
+
+    @objc private func replyMorePressed() {
+        guard let r = replyCard.reply else { return }
+        onReplyMore(r)
+    }
+
+    /// The grown pill's size for this text, measured in the reply's font.
+    private func fitReply(_ text: String) -> ReplyFit.Layout {
+        let attrs: [NSAttributedString.Key: Any] = [.font: TypePanel.replyFont]
+        let s = NSAttributedString(string: text, attributes: attrs)
+        let single = s.size().width
+        return ReplyFit.layout(singleLine: single, lineHeight: TypePanel.replyLineHeight, face: faceShown) { w in
+            s.boundingRect(with: NSSize(width: w, height: .greatestFiniteMagnitude),
+                           options: [.usesLineFragmentOrigin, .usesFontLeading]).height
+        }
+    }
+
+    /// One timer at the reply's deadline; none while it cannot time out.
+    private func scheduleReplyTick() {
+        replyTimer?.invalidate()
+        replyTimer = nil
+        guard !renderMode, let at = replyCard.nextCheck else { return }
+        replyTimer = Timer.scheduledTimer(withTimeInterval: max(at - now, 0) + 0.02, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.replyTimer = nil
+            if let r = self.replyCard.reply, self.replyCard.tick(now: self.now) {
+                self.finishTimedOut(r)
+            } else {
+                self.scheduleReplyTick()
+            }
+        }
+    }
+
+    private func finishTimedOut(_ r: Reply) {
+        replyTimer = nil
+        watchEscape(false)
+        if panel.firstResponder === replyLabel.currentEditor() { panel.makeFirstResponder(nil) }
+        replyLayout = nil
+        place(animated: true)
+        syncPresence()
+        refreshBuddy()
+        onReplyDismissed(r, .timeout)
+    }
+
+    /// Esc dismisses a reply while it is shown, wherever the keyboard is
+    /// (the pill does not take the keyboard to show it). Only Esc is
+    /// looked at, and only while a reply is up.
+    private func watchEscape(_ on: Bool) {
+        for m in escMonitors { NSEvent.removeMonitor(m) }
+        escMonitors = []
+        guard on, !renderMode else { return }
+        let esc: UInt16 = 53
+        if let g = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { [weak self] e in
+            guard e.keyCode == esc else { return }
+            DispatchQueue.main.async { self?.dismissReply(.escape) }
+        }) { escMonitors.append(g) }
+        if let l = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] e in
+            guard let self, e.keyCode == esc, self.face == .reply, e.window === self.panel else { return e }
+            self.dismissReply(.escape)
+            return nil
+        }) { escMonitors.append(l) }
+    }
+
     // MARK: Confirm prompt (attached)
 
     private var now: Double { Date().timeIntervalSinceReferenceDate }
@@ -1222,6 +1385,8 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     @objc private func restartPressed() { onRestart() }
 
     private func clicked(at p: NSPoint) {
+        // A reply is read or selected, not a field to open.
+        if face == .reply { return }
         if face == .line, resultShown, let action = currentLine?.action {
             onLineAction(action)
             return
@@ -1263,6 +1428,11 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
+        if control === replyLabel {
+            guard sel == #selector(NSResponder.cancelOperation(_:)) else { return false }
+            dismissReply(.escape)
+            return true
+        }
         switch sel {
         case #selector(NSResponder.insertNewline(_:)):
             apply(model.submit(field.stringValue))
@@ -1283,6 +1453,8 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         // Key for the confirm prompt's Return and Esc: the field is not
         // being opened.
         if confirmModel.isOpen { return }
+        // Key for selecting a reply's text: the field is not being opened.
+        if face == .reply { return }
         let wasOpen = model.isOpen
         apply(model.focused())
         if !wasOpen && model.isOpen { place(animated: true) }
@@ -1355,6 +1527,8 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                     continue
                 }
                 send(message)
+                // A new request: the answer to the last one goes.
+                if case .typed = message { dismissReply(.nextRequest) }
             case .showPill:
                 place(animated: false)
                 // Front, never key: the pill does not take focus by existing.
@@ -1370,7 +1544,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// Where the pill is now (PillPresence).
     private var presence: PillPresence {
         PillPresence.of(pinned: model.pinned, popUpOpen: model.isOpen && !model.pinned,
-                        hasLine: resultShown, confirmOpen: confirmModel.isOpen || confirmShown)
+                        hasLine: resultShown || replyCard.isShown, confirmOpen: confirmModel.isOpen || confirmShown)
     }
 
     /// A hidden pill comes back, compact, at its spot while a request has
@@ -1404,6 +1578,15 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// event the system never sends cannot leave it on.
     private func refreshHover() {
         guard !renderMode else { return }
+        if replyCard.isShown {
+            // The pointer on the reply holds it (reading, selecting).
+            let p = root.convert(panel.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
+            let on = panel.isVisible && face == .reply && pill.frame.contains(p)
+            if on != replyCard.hovering {
+                replyCard.hover(on, now: now)
+                scheduleReplyTick()
+            }
+        }
         let available = model.pinned && panel.isVisible && !leaving
         let pointer = root.convert(panel.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
         let on = HoverClose.visible(pointer: pointer, pill: pill.frame, button: closeDot.frame,
@@ -1431,11 +1614,19 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private var expanded: Bool { renderExpanded ?? model.isOpen }
     private var confirmShown: Bool { !confirmRow.isHidden }
     /// What the pill shows now.
-    private var face: PillFace { PillFace.of(editing: expanded, hasLine: resultShown, engineDown: engineDown) }
+    private var face: PillFace {
+        PillFace.of(editing: expanded, hasReply: replyCard.isShown && replyLayout != nil, hasLine: resultShown,
+                    engineDown: engineDown)
+    }
+    /// The pill's height: taller only for a reply of more than one line.
+    private var pillHeight: CGFloat {
+        face == .reply ? (replyLayout?.size.height ?? PillGeometry.collapsed.height) : PillGeometry.collapsed.height
+    }
     private var lineGlyphShown: Bool { !(spinner.isHidden && mic.isHidden && check.isHidden) }
 
     /// The pill's width: the field's, or as wide as its line needs.
     private var pillWidth: CGFloat {
+        if face == .reply, let replyLayout { return replyLayout.size.width }
         guard face == .line else { return PillGeometry.pillSize(expanded: expanded, face: faceShown).width }
         return PillGeometry.lineWidth(forText: resultLabel.attributedStringValue.size().width,
                                       glyph: lineGlyphShown || faceShown,
@@ -1480,25 +1671,28 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let m = PillGeometry.margin
         let b = root.bounds
         let h = PillGeometry.collapsed.height
+        let H = pillHeight
         // During an animated resize the pill follows the panel's width;
         // with the prompt above (wider), it keeps its own.
         let pillW = confirmShown ? min(pillWidth, b.width - 2 * m) : b.width - 2 * m
-        pill.frame = NSRect(x: ((b.width - pillW) / 2).rounded(), y: m, width: pillW, height: h)
-        let pb = pill.bounds
+        pill.frame = NSRect(x: ((b.width - pillW) / 2).rounded(), y: m, width: pillW, height: H)
+        // The one-line contents keep to the top row of a grown pill.
+        let pb = NSRect(x: 0, y: H - h, width: pillW, height: h)
         let lineFace = face == .line
         // The Restart button sits on the right whenever the engine is down.
         restartButton.isHidden = !engineDown
         let rw = restartButton.frame.width
-        restartButton.setFrameOrigin(NSPoint(x: pb.width - 8 - rw, y: ((h - restartButton.frame.height) / 2).rounded()))
+        restartButton.setFrameOrigin(NSPoint(x: pb.width - 8 - rw, y: pb.minY + ((h - restartButton.frame.height) / 2).rounded()))
         let trailing: CGFloat = engineDown ? rw + 6 : 0
 
         // The field and the return mark (the Restart button in its place).
-        field.isHidden = lineFace
-        glyph.isHidden = lineFace || engineDown
-        glyph.frame = NSRect(x: pb.width - 17 - 9, y: (h - 17) / 2, width: 17, height: 17)
+        let fieldFace = face == .field
+        field.isHidden = !fieldFace
+        glyph.isHidden = !fieldFace || engineDown
+        glyph.frame = NSRect(x: pb.width - 17 - 9, y: pb.minY + (h - 17) / 2, width: 17, height: 17)
         let fieldX: CGFloat = faceShown ? Buddy.textX : 14
         let fieldEnd = engineDown ? restartButton.frame.minX : glyph.frame.minX
-        field.frame = NSRect(x: fieldX, y: (h - 17) / 2, width: max(10, fieldEnd - 6 - fieldX), height: 17)
+        field.frame = NSRect(x: fieldX, y: pb.minY + (h - 17) / 2, width: max(10, fieldEnd - 6 - fieldX), height: 17)
         field.font = .systemFont(ofSize: expanded ? 13 : 12.5)
         field.takesMouse = expanded
 
@@ -1508,13 +1702,30 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let inset = PillGeometry.lineInset
         // The face takes the glyphs' place (it shows the same states).
         glyphBox.isHidden = faceShown
-        glyphBox.frame = pb
+        glyphBox.frame = NSRect(origin: .zero, size: pb.size)
         let glyphW: CGFloat = faceShown || lineGlyphShown ? PillGeometry.lineGlyph : 0
         spinner.frame = NSRect(x: inset - 3, y: (h - 10) / 2, width: 18, height: 10)
         mic.frame = NSRect(x: inset - 3, y: (h - 16) / 2, width: 18, height: 16)
         check.frame = NSRect(x: inset - 3, y: (h - 16) / 2, width: 18, height: 16)
         resultLabel.frame = NSRect(x: inset + glyphW, y: (h - 16) / 2,
                                    width: max(10, pb.width - inset - glyphW - inset - trailing + 4), height: 16)
+
+        // The reply: text from the top, the x level with its first line,
+        // "More in History" at the bottom right when the text is cut.
+        let replyFace = face == .reply
+        replyView.isHidden = !replyFace
+        replyView.frame = NSRect(x: 0, y: 0, width: pillW, height: H)
+        if replyFace, let l = replyLayout {
+            // The label's cell insets its text by 2 pt on each side.
+            replyLabel.frame = NSRect(x: l.textX - 2, y: H - ReplyFit.topPad - l.textHeight - 1,
+                                      width: l.textWidth + 4, height: l.textHeight + 2)
+            replyLabel.preferredMaxLayoutWidth = l.textWidth + 4
+            let lineMid = H - ReplyFit.topPad - TypePanel.replyLineHeight / 2
+            replyClose.frame = NSRect(x: pillW - 8 - 16, y: (lineMid - 8).rounded(), width: 16, height: 16)
+            replyMore.isHidden = !l.cut
+            let mw = replyMore.frame.width
+            replyMore.frame = NSRect(x: pillW - 12 - mw, y: ReplyFit.bottomPad - 3, width: mw, height: 16)
+        }
 
         dryOutline.frame = pill.frame
         shimmer.frame = pill.frame
@@ -1523,7 +1734,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
         // The confirm prompt: ring, question, detail, No and Yes.
         let cs = confirmLayout.size
-        confirmRow.frame = NSRect(x: ((b.width - cs.width) / 2).rounded(), y: m + h + PillGeometry.aboveGap,
+        confirmRow.frame = NSRect(x: ((b.width - cs.width) / 2).rounded(), y: m + H + PillGeometry.aboveGap,
                                   width: cs.width, height: cs.height)
         if let renderRing { ring.fraction = renderRing }
         let bh: CGFloat = 20
@@ -1544,7 +1755,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         // moves when its expression changes.
         buddy.isHidden = !faceShown
         buddy.dry = mode == .dryRun
-        buddy.frame = NSRect(x: Buddy.leading - 4, y: 0, width: Buddy.diameter + 8, height: h)
+        buddy.frame = NSRect(x: Buddy.leading - 4, y: pb.minY, width: Buddy.diameter + 8, height: h)
         refreshBuddy()
         // The pill may have grown or shrunk under a still pointer.
         refreshHover()
@@ -1563,7 +1774,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             lineStyle: line?.style,
             words: line.map { $0.style == .listening && $0.text != RequestDisplay.listeningText } ?? false,
             question: line.map { Buddy.isQuestion($0.text) } ?? false,
-            confirm: confirmModel.isOpen || confirmShown, engineDown: engineDown)
+            confirm: confirmModel.isOpen || confirmShown, reply: face == .reply, engineDown: engineDown)
     }
 
     /// Picks up a new expression (its clock restarts) and runs the face's
@@ -1626,11 +1837,11 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// centre); it grows sideways and the result line grows upward. The
     /// pop-up sits near the top of the active screen instead.
     private func place(animated: Bool) {
-        let size = PillGeometry.panelSize(pillWidth: pillWidth, above: above)
+        let size = PillGeometry.panelSize(pillWidth: pillWidth, above: above, pillHeight: pillHeight)
         let screens = NSScreen.screens.map(\.visibleFrame)
         var frame: CGRect
         if presence.atAnchor || renderExpanded != nil {
-            frame = PillGeometry.panelFrame(anchor: anchor(), pillWidth: pillWidth, above: above)
+            frame = PillGeometry.panelFrame(anchor: anchor(), pillWidth: pillWidth, above: above, pillHeight: pillHeight)
             frame = PillGeometry.clamp(frame, to: screens)
         } else {
             let mouse = NSEvent.mouseLocation
@@ -1699,7 +1910,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                        confirm: (question: String, detail: String, ring: CGFloat)? = nil,
                        corrected: [(text: String, corrected: Bool)]? = nil, engineDown down: Bool = false,
                        face: Bool = false, buddy expression: BuddyExpression? = nil,
-                       watch: CGVector? = nil) {
+                       watch: CGVector? = nil, reply: String? = nil) {
         renderWatch = watch
         renderExpanded = expanded
         renderFace = face
@@ -1714,6 +1925,14 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             showLine(DisplayLine(text: result.text, style: result.style, hideAfter: nil, action: result.action),
                      attributed: corrected.map { TypePanel.corrected($0) })
         }
+        replyCard = ReplyCard()
+        replyLayout = nil
+        if let reply {
+            replyCard.show(Reply(text: reply), now: 0)
+            replyLabel.stringValue = reply
+            replyLayout = fitReply(reply)
+            replyClose.set(shown: true, animated: false)
+        }
         if let confirm {
             _ = fitConfirm(question: confirm.question, detail: confirm.detail)
             confirmQuestion.stringValue = confirm.question
@@ -1721,7 +1940,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             renderRing = confirm.ring
             confirmRow.isHidden = false
         }
-        let size = PillGeometry.panelSize(pillWidth: pillWidth, above: above)
+        let size = PillGeometry.panelSize(pillWidth: pillWidth, above: above, pillHeight: pillHeight)
         root.frame = NSRect(origin: .zero, size: size)
         layoutViews()
         closeDot.set(shown: hover, animated: false)

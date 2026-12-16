@@ -48,9 +48,11 @@ public enum PillGeometry {
 
     /// The panel's size: a pill of `pillWidth`, whatever sits above it (the
     /// confirm prompt; nil when nothing), and the margin all round.
-    public static func panelSize(pillWidth: CGFloat, above: CGSize?) -> CGSize {
+    /// `pillHeight` is taller than the collapsed pill only while it shows
+    /// a reply of more than one line (ReplyFit).
+    public static func panelSize(pillWidth: CGFloat, above: CGSize?, pillHeight: CGFloat = collapsed.height) -> CGSize {
         let width = max(pillWidth, above?.width ?? 0)
-        let height = collapsed.height + (above.map { aboveGap + $0.height } ?? 0)
+        let height = max(pillHeight, collapsed.height) + (above.map { aboveGap + $0.height } ?? 0)
         return CGSize(width: width + 2 * margin, height: height + 2 * margin)
     }
 
@@ -60,8 +62,9 @@ public enum PillGeometry {
 
     /// The panel frame for an anchor: the anchor is the pill's bottom
     /// centre, so the pill grows sideways and the prompt upward.
-    public static func panelFrame(anchor: CGPoint, pillWidth: CGFloat, above: CGSize?) -> CGRect {
-        let size = panelSize(pillWidth: pillWidth, above: above)
+    public static func panelFrame(anchor: CGPoint, pillWidth: CGFloat, above: CGSize?,
+                                  pillHeight: CGFloat = collapsed.height) -> CGRect {
+        let size = panelSize(pillWidth: pillWidth, above: above, pillHeight: pillHeight)
         return CGRect(x: (anchor.x - size.width / 2).rounded(), y: (anchor.y - margin).rounded(),
                       width: size.width, height: size.height)
     }
@@ -153,11 +156,14 @@ public enum PillClick: Equatable, Sendable {
 public enum PillFace: Equatable, Sendable {
     case field
     case line
+    /// An answer from Reflex, in the grown pill.
+    case reply
 
-    /// Typing always wins (the line comes back when the field closes);
-    /// otherwise a line, or the engine being down, shows in the pill.
-    public static func of(editing: Bool, hasLine: Bool, engineDown: Bool) -> PillFace {
+    /// Typing always wins (the line or reply comes back when the field
+    /// closes); then a reply, then a line or the engine being down.
+    public static func of(editing: Bool, hasReply: Bool = false, hasLine: Bool, engineDown: Bool) -> PillFace {
         if editing { return .field }
+        if hasReply { return .reply }
         return hasLine || engineDown ? .line : .field
     }
 }

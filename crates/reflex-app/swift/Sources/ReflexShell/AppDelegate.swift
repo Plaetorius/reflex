@@ -44,6 +44,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let ghost = GhostCursorWindow()
     /// Settings' preview of the yarn ball, and its next step.
     private var yarnPreview = YarnPreview()
+    /// Show-me mode (`annotate`): the ball points and stays; nothing pressed.
+    private var showMe = ShowMe()
+    private var showMeTimer: Timer?
+    /// Replies read aloud (off unless turned on in Settings).
+    private var replySpeech = ReplySpeech()
+    private let voice = ReplyVoice()
     private var yarnPreviewTimer: Timer?
     /// A click on the menu's note line does this (the microphone line).
     private var noteAction: LineAction?
@@ -127,6 +133,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.typePanel.toggle()
         }
         typePanel.onHide = { [weak self] in self?.hidePill() }
+        // A reply left the pill: its voice stops with it.
+        typePanel.onReplyDismissed = { [weak self] _, why in
+            guard let self else { return }
+            self.speak(why == .engineGone ? self.replySpeech.engineGone() : self.replySpeech.interrupt())
+        }
+        typePanel.onReplyMore = { [weak self] r in self?.history.showReply(r) }
+        voice.onFinished = { [weak self] in
+            guard let self else { return }
+            self.speak(self.replySpeech.finished())
+        }
         typePanel.onPermissions = { [weak self] in self?.openPermissions() }
         // The shortcut works before the engine is up, so the field can say
         // the engine is not running and offer a restart.
@@ -152,7 +168,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.send(.requestAutomation(bundleId: bundle))
         }
         practice.send = { [weak self] m in self?.send(m) }
-        settingsWindow.onChange = { [weak self] c in self?.send(.setSetting(c)) }
+        settingsWindow.onChange = { [weak self] c in
+            // The yarn ball's pace follows the chosen speed at once.
+            if case .speedMode(let m) = c { m.store(in: .standard) }
+            self?.send(.setSetting(c))
+        }
+        // Read replies aloud turned off: stop the voice now.
+        settingsWindow.onReadAloud = { [weak self] on in
+            guard let self, !on else { return }
+            self.speak(self.replySpeech.interrupt())
+        }
         // The same paths as the menu: Real input is checked for permissions.
         settingsWindow.onChooseMode = { [weak self] m in m == .real ? self?.chooseReal() : self?.chooseDry() }
         settingsWindow.onPress = { [weak self] p in
@@ -431,7 +456,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let reduced = prefs.reduced(systemReduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         for e in yarnPreview.due(now: CACurrentMediaTime()) {
             switch e {
-            case .point(let step): ghost.point(to: step.point, action: .press, label: step.label, reduced: reduced)
+            case .point(let step):
+                ghost.point(to: step.point, action: .press, label: step.label, reduced: reduced,
+                            pace: SpeedMode.stored(in: .standard).rollScale)
             case .hide: ghost.hide()
             }
         }
@@ -655,6 +682,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         talkKey = nil
         confirm.dismiss()
         typePanel.resetConfirm()
+        speak(replySpeech.engineGone())
+        typePanel.dismissReply(.engineGone)
+        stopShowMe()
         ghost.hide()
         display.engineGone()
         show(display.line)
@@ -672,6 +702,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // pill shows no listening, words or results for them (the engine
         // executes nothing meanwhile).
         guard practice.routesToPill(m) else { return }
+        // The engine listens again: the last answer goes.
+        if ReplyCard.endsReply(m) { typePanel.dismissReply(.nextRequest) }
         switch m {
         case .hello(let h):
             guard h.protocolVersion == supportedProtocol else {
@@ -744,7 +776,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                  corrected: [(RequestDisplay.heardPrefix, false)] + parts.map { ($0.text, $0.heard != nil) })
         case .intended(let t): show(display.intendedOutcome(t))
         case .ask(let t): show(display.ask(t))
-        case .reply(let t): show(display.reply(t))
+        case .reply(let r):
+            // An answer, in the grown pill; read aloud only with the
+            // setting on and the engine's `speak`.
+            onboarding.showResult(r.text)
+            typePanel.showReply(r)
+            speak(replySpeech.reply(r, readAloud: MotionPrefs(defaults: .standard).readAloud))
         case .step: break
         case .notice(let t):
             // The engine repeats each speech status as a notice for older
@@ -795,23 +832,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             onboarding.permissionsChanged()
             settingsWindow.permissionsChanged()
             refreshPermissionLine()
-        case .settings(let s): settingsWindow.received(s)
+        case .settings(let s):
+            settingsWindow.received(s)
+            // Kept for the yarn ball's pace.
+            s.speedMode?.store(in: .standard)
         case .automation(let targets):
             AutomationModel.shared.answer = targets
             AutomationModel.shared.cannotAsk = false
         case .pointer(let p):
-            // The engine's own pointer takes over from a preview.
+            // The engine's own pointer takes over from a preview or show-me.
             stopYarnPreview()
+            stopShowMe()
             // Visual only: the engine acts through accessibility.
             let prefs = MotionPrefs(defaults: .standard)
             if prefs.showCursor {
                 ghost.point(at: p, reduced: prefs.reduced(
-                    systemReduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion))
+                    systemReduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion),
+                            pace: SpeedMode.stored(in: .standard).rollScale)
             }
-        case .pointerHide: ghost.hide()
+        case .pointerHide:
+            stopShowMe()
+            ghost.hide()
+        case .annotate(let a):
+            // Show-me: point and stay; never sends input. Shown even with
+            // the yarn ball off for acting: the user asked to be shown.
+            stopYarnPreview()
+            applyShowMe(showMe.annotate(a, now: Date().timeIntervalSinceReferenceDate))
+        case .annotateClear: applyShowMe(showMe.clear())
         case .practice(let p): practice.received(p)
         case .bye, .unknown: break
         }
+    }
+
+    /// Performs ReplySpeech's effects in order: `speaking` goes to the
+    /// engine before the voice starts and after it stops.
+    private func speak(_ effects: [SpeechEffect]) {
+        for e in effects {
+            switch e {
+            case .send(let m): if engineUp { send(m) }
+            case .speak(let t):
+                voice.speak(t)
+                typePanel.setReplySpeaking(true)
+            case .stop:
+                voice.stop()
+                typePanel.setReplySpeaking(false)
+            }
+        }
+        if !replySpeech.speaking { typePanel.setReplySpeaking(false) }
+    }
+
+    /// Performs show-me's effects (drawing only) and waits for its end.
+    private func applyShowMe(_ effects: [ShowMeEffect]) {
+        let prefs = MotionPrefs(defaults: .standard)
+        let reduced = prefs.reduced(systemReduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        for e in effects {
+            switch e {
+            case .point(let a, let caption):
+                ghost.annotate(a, caption: caption, reduced: reduced, pace: SpeedMode.stored(in: .standard).rollScale)
+            case .reelBack: ghost.hide()
+            }
+        }
+        showMeTimer?.invalidate()
+        showMeTimer = nil
+        guard let deadline = showMe.deadline else { return }
+        let wait = max(deadline - Date().timeIntervalSinceReferenceDate, 0) + 0.02
+        showMeTimer = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.applyShowMe(self.showMe.tick(now: Date().timeIntervalSinceReferenceDate))
+        }
+    }
+
+    /// The engine's pointer took over, or the engine went: no reel here.
+    private func stopShowMe() {
+        showMe.cancel()
+        showMeTimer?.invalidate()
+        showMeTimer = nil
     }
 
     private func showSpeech(_ sp: SpeechInfo) {
@@ -846,6 +941,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// microphone permission).
     private func talkDown() {
         guard engineUp else { return }
+        // The talk key stops Reflex talking at once (the engine hears that
+        // before the press), and the last answer goes.
+        speak(replySpeech.interrupt())
+        typePanel.dismissReply(.nextRequest)
         switch speechState {
         case .loading?:
             diagnostics.add("talk key: speech loading, not sent", at: Date())
