@@ -20,6 +20,14 @@ pub enum Input {
     Transcript(TranscriptEvent),
     /// The transcriber's channel of the utterance with this number closed.
     TranscriptClosed(u64),
+    /// One event from the transcriber, of the utterance with this number:
+    /// dropped when a newer press replaced that utterance (barge-in), so
+    /// late words of a replaced press never reach the new one.
+    TranscriptOf(u64, TranscriptEvent),
+    /// The session's own timer, for "Start before I finish speaking" (see
+    /// [`crate::early`]): the match first seen with this number, in the
+    /// utterance with this number, may have held long enough to start.
+    EarlyCheck(u64, u64),
     /// Switch between dry run and real input.
     SetMode(ExecMode),
     /// Load the routes again.

@@ -429,6 +429,17 @@ pub struct Config {
     /// left out of the check of what is under the point. Off by default;
     /// not to be switched on until it has been tried.
     pub pixel_route: bool,
+    /// Start a request before the talk key is released when tier 1 has
+    /// matched the words heard so far clearly, the routine is safe to start
+    /// early (no risky or irreversible step, nothing the gate asks about,
+    /// no slot, an undo that is safe to run) and the match has held for
+    /// [`Config::act_early_stable_ms`]. Off by default (see
+    /// [`crate::early`]).
+    pub act_early: bool,
+    /// How long the same match must hold on the words heard so far before
+    /// it starts early, in milliseconds. 300 is a target value, not a
+    /// measured one.
+    pub act_early_stable_ms: u64,
 }
 
 impl Config {
@@ -467,6 +478,8 @@ impl Default for Config {
             show_me: false,
             sound_match_enabled: false,
             pixel_route: false,
+            act_early: false,
+            act_early_stable_ms: crate::early::STABLE_MS,
         }
     }
 }
@@ -560,6 +573,14 @@ sound_match_enabled: false
 # Click at an element's position when no other way reaches it (the pixel
 # route). Off until it has been tried on real apps.
 pixel_route: false
+
+# Start before you finish speaking: a clear request with no risky step
+# (one Reflex can undo on its own if more words change it) starts once the
+# words heard so far have matched it for act_early_stable_ms (300 is a
+# target value, not measured). Risky, irreversible or unclear requests
+# always wait for the key release.
+act_early: false
+act_early_stable_ms: 300
 
 # Routines read from each app's menu bar, so a request works in an app with
 # no hand-written map. Off until it has run on real apps: when false, no

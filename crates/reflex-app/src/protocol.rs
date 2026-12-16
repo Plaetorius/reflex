@@ -193,6 +193,10 @@ pub struct SettingsInfo {
     /// (vectors only, kept on this Mac).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sound_match_enabled: Option<bool>,
+    /// `act_early`: start a clear, safe request before the key is
+    /// released ("Start before I finish speaking").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub act_early: Option<bool>,
     /// How many presses are kept. Absent when the folder cannot be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recordings: Option<u64>,
@@ -942,13 +946,14 @@ mod tests {
             tier2_enabled: None,
             show_me: Some(true),
             sound_match_enabled: Some(false),
+            act_early: Some(false),
             recordings: Some(12),
             spend_today_usd: Some(0.04),
             spend_month_usd: Some(1.2),
         };
         assert_eq!(
             encode(&Out::Settings { settings: s }),
-            r#"{"type":"settings","settings":{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":true,"confirm_countdown_ms":15000,"show_cursor":true,"learn_enabled":false,"speed_mode":"balanced","background_mode":false,"show_me":true,"sound_match_enabled":false,"recordings":12,"spend_today_usd":0.04,"spend_month_usd":1.2}}"#
+            r#"{"type":"settings","settings":{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":true,"confirm_countdown_ms":15000,"show_cursor":true,"learn_enabled":false,"speed_mode":"balanced","background_mode":false,"show_me":true,"sound_match_enabled":false,"act_early":false,"recordings":12,"spend_today_usd":0.04,"spend_month_usd":1.2}}"#
         );
     }
 
@@ -1047,6 +1052,7 @@ mod tests {
                     tier2_enabled: Some(false),
                     show_me: None,
                     sound_match_enabled: None,
+                    act_early: None,
                     recordings: None,
                     spend_today_usd: Some(0.02),
                     spend_month_usd: None,

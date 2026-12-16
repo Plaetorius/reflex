@@ -240,6 +240,10 @@ enum RenderUI {
                             title: "Learn the sound of my short commands", detail: SettingsText.soundMatchDetail) {
                 Toggle("", isOn: .constant(false)).toggleStyle(.switch).labelsHidden()
             }, "sound-match-off")
+            row(SettingsRow(symbol: "forward", tint: Color(red: 0.30, green: 0.55, blue: 0.90),
+                            title: "Start before I finish speaking", detail: SettingsText.actEarlyDetail) {
+                Toggle("", isOn: .constant(false)).toggleStyle(.switch).labelsHidden()
+            }, "act-early-off")
             do {
                 var d = RequestDisplay()
                 let panel = TypePanel(renderMode: true)

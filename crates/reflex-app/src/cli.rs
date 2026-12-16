@@ -811,6 +811,10 @@ fn serve_command(o: &Options) -> i32 {
     let target = o.target;
     let show_cursor = config.show_cursor;
     let show_me = config.show_me;
+    let early = crate::early::EarlyParts {
+        enabled: config.act_early,
+        stable_ms: config.act_early_stable_ms,
+    };
     let pixel_route = config.pixel_route;
     let sound_match = config.sound_match_enabled;
     let pins = o.pins.clone();
@@ -1020,6 +1024,7 @@ fn serve_command(o: &Options) -> i32 {
         // The drawn cursor: only `serve` has a shell to draw it.
         parts.pointer.enabled = show_cursor;
         parts.show_me = show_me;
+        parts.early = early;
         parts.pixel = pixel_parts(target, pixel_route);
         parts.press = crate::press::PressParts {
             exemplar_file: paths::support_dir().map(|d| d.join(crate::press::EXEMPLAR_FILE)),

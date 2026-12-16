@@ -488,6 +488,7 @@ where
     let (in_tx, in_rx) = mpsc::channel::<Input>();
     session.attach(in_tx.clone());
     let stop = session.stop_handle();
+    let barge = session.barge_handle();
     let session_thread = std::thread::Builder::new()
         .name("reflex-session".into())
         .spawn(move || session.run(in_rx))
@@ -519,6 +520,9 @@ where
     let mut answering: Option<AnswerPress> = None;
     // Reflex's own voice is playing (`speaking`): no press opens the mic.
     let mut speaking = false;
+    // The talk key is down for a request (a repeated key down is no new
+    // press, so no barge-in).
+    let mut key_held = false;
     for line in reader.lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -686,7 +690,15 @@ where
                 continue;
             }
             In::Quit => break,
-            In::Typed { text } => Input::Typed(text),
+            In::Typed { text } => {
+                // Barge-in: a new typed request replaces the one in
+                // progress; its open prompt is declined.
+                if barge.busy() {
+                    close_all(&pending, &out_tx, "cancelled", &context);
+                    barge.replace();
+                }
+                Input::Typed(text)
+            }
             In::Speaking { on } => {
                 speaking = on;
                 // A prompt's answer being heard by voice is dropped too.
@@ -714,7 +726,15 @@ where
                 }
                 continue;
             }
-            In::TalkDown => Input::TalkDown,
+            In::TalkDown => {
+                // Barge-in: a new press replaces the request in progress
+                // (no prompt is open here: a press then is its answer).
+                if !key_held {
+                    barge.replace();
+                }
+                key_held = true;
+                Input::TalkDown
+            }
             In::TalkUp if answering.is_some() => {
                 end_answer(answering.take(), &transcriber, &discard, false);
                 continue;
@@ -723,8 +743,14 @@ where
                 end_answer(answering.take(), &transcriber, &discard, true);
                 continue;
             }
-            In::TalkUp => Input::TalkUp,
-            In::TalkCancel => Input::TalkCancel,
+            In::TalkUp => {
+                key_held = false;
+                Input::TalkUp
+            }
+            In::TalkCancel => {
+                key_held = false;
+                Input::TalkCancel
+            }
             In::SetMode { mode } => Input::SetMode(mode.into()),
             In::Reload => Input::Reload,
             In::Undo => Input::Undo,

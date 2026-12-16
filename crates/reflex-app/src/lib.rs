@@ -21,6 +21,7 @@ pub mod confirm;
 pub mod confirms;
 pub mod doctor;
 pub mod draw;
+pub mod early;
 pub mod events;
 pub mod everyday;
 pub mod fallback;

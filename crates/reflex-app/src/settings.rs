@@ -62,6 +62,8 @@ pub enum Change {
     ShowMe(bool),
     /// `sound_match_enabled`.
     SoundMatch(bool),
+    /// `act_early`.
+    ActEarly(bool),
 }
 
 /// The words of a speed mode, as in `config.yaml` and `settings`.
@@ -105,6 +107,7 @@ impl Change {
             "background_mode" => Change::BackgroundMode(flag()?),
             "show_me" => Change::ShowMe(flag()?),
             "sound_match_enabled" => Change::SoundMatch(flag()?),
+            "act_early" => Change::ActEarly(flag()?),
             "tier2_enabled" if crate::tier2::AVAILABLE => Change::Tier2Enabled(flag()?),
             "tier2_enabled" => {
                 return Err("set_setting: tier2_enabled: this build has no tier 2 runtime".into())
@@ -154,6 +157,7 @@ impl Change {
             Change::Tier2Enabled(v) => (&["tier2", "enabled"], v.to_string()),
             Change::ShowMe(v) => (&["show_me"], v.to_string()),
             Change::SoundMatch(v) => (&["sound_match_enabled"], v.to_string()),
+            Change::ActEarly(v) => (&["act_early"], v.to_string()),
         }
     }
 
@@ -177,6 +181,7 @@ impl Change {
             Change::Tier2Enabled(v) => c.tier2.enabled = v,
             Change::ShowMe(v) => c.show_me = v,
             Change::SoundMatch(v) => c.sound_match_enabled = v,
+            Change::ActEarly(v) => c.act_early = v,
         }
     }
 }
@@ -208,6 +213,8 @@ pub struct Values {
     pub show_me: bool,
     /// `sound_match_enabled`.
     pub sound_match_enabled: bool,
+    /// `act_early`.
+    pub act_early: bool,
 }
 
 impl From<&Config> for Values {
@@ -225,6 +232,7 @@ impl From<&Config> for Values {
             tier2_enabled: c.tier2.enabled,
             show_me: c.show_me,
             sound_match_enabled: c.sound_match_enabled,
+            act_early: c.act_early,
         }
     }
 }
@@ -563,6 +571,9 @@ pub enum SessionSetting {
     ShowMe(bool),
     /// Compare short presses with the user's own sound exemplars.
     SoundMatch(bool),
+    /// Start a clear, safe request before the key is released (see
+    /// [`crate::early`]).
+    ActEarly(bool),
 }
 
 /// Builds the fallback when it is turned on, and its note.
@@ -623,6 +634,7 @@ impl SettingsHost {
             tier2_enabled: crate::tier2::AVAILABLE.then_some(v.tier2_enabled),
             show_me: Some(v.show_me),
             sound_match_enabled: Some(v.sound_match_enabled),
+            act_early: Some(v.act_early),
             recordings: (self.recordings)(),
             spend_today_usd: spend.map(|s| s.0),
             spend_month_usd: spend.map(|s| s.1),
@@ -688,6 +700,10 @@ impl SettingsHost {
             Change::SoundMatch(on) => {
                 self.values.sound_match_enabled = on;
                 applied.session = Some(Input::Setting(SessionSetting::SoundMatch(on)));
+            }
+            Change::ActEarly(on) => {
+                self.values.act_early = on;
+                applied.session = Some(Input::Setting(SessionSetting::ActEarly(on)));
             }
             Change::LearnEnabled(on) => {
                 self.values.learn_enabled = on;
@@ -793,6 +809,9 @@ mod tests {
             ("learn_enabled", serde_json::json!(true)),
             ("speed_mode", serde_json::json!("fast")),
             ("background_mode", serde_json::json!(true)),
+            ("show_me", serde_json::json!(true)),
+            ("sound_match_enabled", serde_json::json!(true)),
+            ("act_early", serde_json::json!(true)),
         ] {
             let change = Change::parse(key, &value).unwrap();
             let (path, v) = change.yaml();

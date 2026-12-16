@@ -517,6 +517,9 @@ pub struct Parts {
     /// "Draw around …": waits, the clock, the displays and the hold (see
     /// [`crate::draw`]).
     pub draw: crate::draw::DrawParts,
+    /// "Start before I finish speaking" (config `act_early`, off by
+    /// default; see [`crate::early`]).
+    pub early: crate::early::EarlyParts,
 }
 
 /// The shell's drawn cursor: just before a live step acts on an element,
@@ -620,6 +623,37 @@ impl StopHandle {
             *slot = t.clone();
         }
         t
+    }
+}
+
+/// Barge-in: a new press of the talk key, or a new typed request, while a
+/// request is still in progress replaces it. From the thread that reads
+/// the shell, before the new input is queued: [`Barge::replace`] stops the
+/// running request at once (the executor's stop: the step being sent is
+/// not sent again, D51) and marks it replaced; the session then ends it
+/// (record `replaced`, its unused hidden launch undone, no final status)
+/// and starts the new one.
+#[derive(Debug, Clone)]
+pub struct Barge {
+    busy: Arc<AtomicBool>,
+    replaced: Arc<AtomicBool>,
+    stop: StopHandle,
+}
+
+impl Barge {
+    /// True while a request is in progress (from its start to its final
+    /// status).
+    pub fn busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
+    }
+
+    /// Stops the request in progress and marks it replaced. Nothing when
+    /// none is in progress.
+    pub fn replace(&self) {
+        if self.busy() {
+            self.replaced.store(true, Ordering::SeqCst);
+            self.stop.stop();
+        }
     }
 }
 
@@ -732,6 +766,27 @@ struct Request {
     /// A locate request ("draw around …"): how it ended (see
     /// [`Session::try_locate`]).
     locate: Option<Located>,
+    /// A new request replaced this one (barge-in): it is recorded as
+    /// `replaced` and shows no final status.
+    replaced: bool,
+    /// The routine the words heard so far may start early, the time of
+    /// the partial it was first seen on, and its number (see
+    /// [`crate::early`]).
+    early_seen: Option<(RoutineId, u64, u64)>,
+    /// The run started before the key was released, until the end of the
+    /// utterance or the final settles it.
+    early: Option<Early>,
+}
+
+/// A run started before the key was released (see [`crate::early`]).
+#[derive(Debug, Clone)]
+struct Early {
+    routine: RoutineId,
+    undo: reflex_match::Undo,
+    /// The decision it ran with, for its undo.
+    decision: Decision,
+    /// The end of the utterance or the final decided on it.
+    settled: bool,
 }
 
 /// How a locate request ended, for its record and its line.
@@ -837,6 +892,9 @@ pub struct Session {
     stop: StopHandle,
     next_id: u64,
     utterances: u64,
+    /// Numbers the matches seen for an early start (see
+    /// [`crate::early`]), for the timer's check.
+    early_seq: u64,
     connected: Arc<AtomicBool>,
     connecting: Option<JoinHandle<()>>,
     /// Cancels the background connection when the fallback is switched.
@@ -852,6 +910,9 @@ pub struct Session {
     found_names: Vec<(String, String)>,
     /// "Which one?" asked by the last locate request.
     locate_ask: Option<LocateAsk>,
+    /// Set (with the stop) by [`Barge::replace`] when a new request
+    /// arrives while one runs: the running one ends as `replaced`.
+    replaced: Arc<AtomicBool>,
     /// The loop being held round an element, followed.
     follow: Option<crate::draw::Follow>,
     /// The routine running, for the confirmer that remembers (D40).
@@ -1213,6 +1274,7 @@ impl Session {
             stop: StopHandle::default(),
             next_id: 0,
             utterances: 0,
+            early_seq: 0,
             connected: Arc::new(AtomicBool::new(false)),
             connecting: None,
             connect_cancel: CancelToken::new(),
@@ -1220,6 +1282,7 @@ impl Session {
             found: HashMap::new(),
             found_names: Vec::new(),
             locate_ask: None,
+            replaced: Arc::new(AtomicBool::new(false)),
             follow: None,
             scope,
             learned: HashMap::new(),
@@ -1278,6 +1341,24 @@ impl Session {
     /// A handle that stops the request in progress from another thread.
     pub fn stop_handle(&self) -> StopHandle {
         self.stop.clone()
+    }
+
+    /// Whether words heard so far would start early (see
+    /// [`crate::early`]): the routine, or why they wait. The rule on the
+    /// words and the routes only, whatever the setting and the press.
+    pub fn early_verdict(&self, text: &str) -> Result<RoutineId, crate::early::Wait> {
+        crate::early::candidate(self.matcher.tier1(), self.parts.gate.as_ref(), text)
+            .map(|c| c.matched.routine)
+    }
+
+    /// Barge-in from another thread (`serve`'s reader): whether a request
+    /// is in progress, and replacing it (see [`Barge`]).
+    pub fn barge_handle(&self) -> Barge {
+        Barge {
+            busy: self.vocab.busy.clone(),
+            replaced: self.replaced.clone(),
+            stop: self.stop.clone(),
+        }
     }
 
     /// The execution mode.
@@ -1346,6 +1427,10 @@ impl Session {
                 }
             }
             Input::TranscriptClosed(n) => self.transcript_closed(n),
+            // A replaced press's late words: dropped.
+            Input::TranscriptOf(n, _) if n != self.utterances => {}
+            Input::TranscriptOf(_, ev) => self.handle(Input::Transcript(ev)),
+            Input::EarlyCheck(n, seq) => self.early_check(n, seq),
             Input::SetMode(mode) => self.set_mode(mode),
             Input::Reload => self.reload(),
             Input::Undo => self.undo_correction(false),
@@ -1863,6 +1948,7 @@ impl Session {
                     (&self.events, &self.pointer),
                 );
             }
+            SessionSetting::ActEarly(on) => self.parts.early.enabled = on,
             SessionSetting::SoundMatch(on) => {
                 self.parts.press.sound_match = on;
                 self.bank.set_enabled(on);
@@ -3282,6 +3368,8 @@ impl Session {
         self.next_id += 1;
         // The next request takes a held loop away.
         self.clear_circle();
+        // A replacement asked for after the last request ended is for none.
+        self.replaced.store(false, Ordering::SeqCst);
         // What is in front now decides which apps' menu commands match
         // without the app's name.
         self.front = self.frontmost();
@@ -3361,6 +3449,9 @@ impl Session {
             held_ms: None,
             nothing_heard: false,
             locate: None,
+            replaced: false,
+            early_seen: None,
+            early: None,
         }
     }
 
@@ -3371,12 +3462,8 @@ impl Session {
         if text.is_empty() {
             return;
         }
-        if self.current.is_some() {
-            self.emit(UiEvent::Notice(
-                "a spoken request is in progress; typed request ignored".into(),
-            ));
-            return;
-        }
+        // Barge-in: a typed request replaces a spoken one in progress.
+        self.replace_current();
         self.apply_menus();
         let mut req = self.begin(text, false, inherit);
         let end = now_unix_ms();
@@ -3417,9 +3504,13 @@ impl Session {
     // ----- Speech -----
 
     fn talk_down(&mut self) {
-        if self.current.is_some() {
+        // The key is still held for the press in progress (a repeated key
+        // down): nothing new.
+        if self.current.as_ref().is_some_and(|r| r.held_ms.is_none()) {
             return;
         }
+        // Barge-in: a new press replaces a request still in progress.
+        self.replace_current();
         let Some(transcriber) = self.parts.transcriber.clone() else {
             self.emit(UiEvent::Notice(
                 "speech is not wired yet: use Type a request".into(),
@@ -3443,7 +3534,7 @@ impl Session {
                     let n = req.utterance;
                     std::thread::spawn(move || {
                         for ev in rx {
-                            if tx.send(Input::Transcript(ev)).is_err() {
+                            if tx.send(Input::TranscriptOf(n, ev)).is_err() {
                                 return;
                             }
                         }
@@ -3463,6 +3554,28 @@ impl Session {
                 self.emit(UiEvent::Status(Status::Failed(format!("speech: {e}"))));
             }
         }
+    }
+
+    /// Barge-in: ends the request in progress (a press whose final has not
+    /// come yet) as replaced, so a new one can start: its microphone stops,
+    /// its late words are dropped ([`Input::TranscriptOf`]), its unused
+    /// hidden launch is undone as for any request, and it is recorded as
+    /// `replaced` with no final status. Nothing when none is in progress.
+    fn replace_current(&mut self) {
+        let Some(mut req) = self.current.take() else {
+            return;
+        };
+        if let Some(t) = &self.parts.transcriber {
+            t.stop();
+        }
+        // The matcher's utterance ends here, with nothing decided.
+        let _ = self.matcher.on_event(&reflex_types::TranscriptEvent {
+            at_unix_ms: now_unix_ms(),
+            update: TranscriptUpdate::final_text(String::new()),
+        });
+        req.held.clear();
+        req.replaced = true;
+        self.finish(req);
     }
 
     /// Ends a request that never started (the microphone did not open):
@@ -3556,6 +3669,15 @@ impl Session {
     }
 
     fn talk_cancel(&mut self) {
+        let Some(mut req) = self.current.take() else {
+            return;
+        };
+        // The talk key was part of a shortcut: a run started before the
+        // key went up is undone as a misheard one would be.
+        if let Some(e) = req.early.take().filter(|e| !e.settled) {
+            self.correct(&mut req, &e.decision, &e.routine, Some(&e.undo));
+        }
+        self.current = Some(req);
         let Some(req) = self.current.as_mut() else {
             return;
         };
@@ -3726,6 +3848,9 @@ impl Session {
                 Err(e) => req.fail(crate::outcome::ENGINE_ERROR, format!("matcher: {e}")),
             }
         }
+        if let TranscriptUpdate::Partial(_) = &ev.update {
+            self.consider_early(&mut req, ev.at_unix_ms);
+        }
         if is_final && req.undo {
             // "Undo that": a control, not a request. It leaves no request
             // record.
@@ -3785,6 +3910,7 @@ impl Session {
     }
 
     fn process(&mut self, req: &mut Request, decisions: Vec<Decision>) {
+        let decisions = self.settle_early(req, decisions);
         if let Some(c) = decisions.iter().find_map(|d| d.correction.clone()) {
             if req.corrected.as_ref().map(|x| &x.corrections) != Some(&c.corrections) {
                 self.emit(UiEvent::Corrected(crate::vocab::pieces(
@@ -3955,6 +4081,169 @@ impl Session {
                 req.fail(crate::outcome::HEARD_DIFFERENTLY, msg);
             }
         }
+    }
+
+    /// "Start before I finish speaking" (see [`crate::early`]): on a
+    /// partial while the key is held, notes the routine the words heard so
+    /// far may start early, and starts it once the same match has held for
+    /// the configured time (measured on the partials' own times; when no
+    /// newer partial comes, the session's timer checks again).
+    fn consider_early(&mut self, req: &mut Request, at: u64) {
+        let Some(c) = self.early_candidate(req) else {
+            req.early_seen = None;
+            return;
+        };
+        let id = c.matched.routine.clone();
+        let stable = self.parts.early.stable_ms;
+        match &req.early_seen {
+            Some((seen, first, _)) if *seen == id => {
+                if at.saturating_sub(*first) >= stable {
+                    self.start_early(req, c);
+                }
+            }
+            _ => {
+                self.early_seq += 1;
+                let seq = self.early_seq;
+                req.early_seen = Some((id, at, seq));
+                if let Some(tx) = self.input_tx.clone() {
+                    let n = req.utterance;
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(stable));
+                        let _ = tx.send(Input::EarlyCheck(n, seq));
+                    });
+                }
+            }
+        }
+    }
+
+    /// The session's timer: the match first seen as `seq` in utterance `n`
+    /// has held, with no newer partial changing it, for the configured
+    /// time. Checked again on the words heard now before it starts.
+    fn early_check(&mut self, n: u64, seq: u64) {
+        let Some(mut req) = self.current.take() else {
+            return;
+        };
+        let same = req.utterance == n && req.early_seen.as_ref().is_some_and(|s| s.2 == seq);
+        if same {
+            match self.early_candidate(&req) {
+                Some(c)
+                    if req
+                        .early_seen
+                        .as_ref()
+                        .is_some_and(|s| s.0 == c.matched.routine) =>
+                {
+                    self.start_early(&mut req, c)
+                }
+                _ => req.early_seen = None,
+            }
+        }
+        self.current = Some(req);
+    }
+
+    /// The routine the request's words may start early now, if any: the
+    /// setting is on, the key is still held for a spoken request that is
+    /// not dropped, stopped, answering a question or already started early,
+    /// a press checked for low confidence has been held long enough not to
+    /// be a short one, and [`crate::early::candidate`] says yes.
+    fn early_candidate(&self, req: &Request) -> Option<crate::early::Candidate> {
+        let answering = self.pending_ask.as_ref().is_some_and(|p| p.live());
+        let short = self.parts.press.verdict.is_some()
+            && req.started.elapsed() < Duration::from_millis(crate::press::SHORT_HOLD_MS);
+        if !self.parts.early.enabled
+            || !req.voice
+            || req.held_ms.is_some()
+            || req.dropped
+            || req.replaced
+            || req.early.is_some()
+            || req.runs > 0
+            || req.ask.is_some()
+            || answering
+            || short
+            || self.stop_requested(req)
+            || self.is_locate_words(&req.text)
+        {
+            return None;
+        }
+        crate::early::candidate(self.matcher.tier1(), self.parts.gate.as_ref(), &req.text).ok()
+    }
+
+    /// Runs `c` before the key is released. It runs as a commit at the end
+    /// of the utterance would (an irreversible routine never does), and
+    /// waits there to be settled (see [`Session::settle_early`]).
+    fn start_early(&mut self, req: &mut Request, c: crate::early::Candidate) {
+        let id = c.matched.routine.clone();
+        let now = now_unix_ms();
+        let started = u64::try_from(req.started.elapsed().as_millis()).unwrap_or(0);
+        let d = Decision {
+            tier: Tier::Reflex,
+            action: Action::Fire,
+            routine: Some(id.clone()),
+            slots: SlotValues::new(),
+            route: None,
+            clause: 0,
+            clauses: 1,
+            confidence: c.matched.confidence,
+            // Committed as at the end of the utterance: `fire` refuses a
+            // partial, and holds back an irreversible routine here.
+            stage: Stage::EndOfUtterance,
+            utterance_start_unix_ms: now.saturating_sub(started),
+            request_end_unix_ms: None,
+            decided_at_unix_ms: now,
+            explanation: format!(
+                "started before the key was released: {} held for {} ms on the words heard so far",
+                c.matched.describe(),
+                self.parts.early.stable_ms
+            ),
+            would_have_fired: Vec::new(),
+            race: None,
+            correction: None,
+            confirm_correction: false,
+        };
+        req.early_seen = None;
+        req.early = Some(Early {
+            routine: id.clone(),
+            undo: c.undo,
+            decision: d.clone(),
+            settled: false,
+        });
+        self.emit(UiEvent::Step(format!(
+            "started before you finished speaking: {id}"
+        )));
+        self.fire(req, &d, &id, &SlotValues::new());
+    }
+
+    /// The first decisions of the end of the utterance (or of the final)
+    /// after a run started early settle it. A fire of the same routine
+    /// among them is not run again. Anything else means more words changed
+    /// the meaning: the early run is undone by the existing correction rule
+    /// ([`Session::correct`]: only a run that delivered something, only by
+    /// an undo safe to run on its own), then the decisions are handled as
+    /// usual.
+    fn settle_early(&mut self, req: &mut Request, mut decisions: Vec<Decision>) -> Vec<Decision> {
+        let Some(early) = req.early.as_mut().filter(|e| !e.settled) else {
+            return decisions;
+        };
+        let Some(first) = decisions
+            .iter()
+            .position(|d| d.is_primary() && d.stage != Stage::Partial)
+        else {
+            return decisions;
+        };
+        early.settled = true;
+        let early = early.clone();
+        let same = decisions.iter().position(|d| {
+            d.is_primary()
+                && matches!(d.action, Action::Fire)
+                && d.routine.as_ref() == Some(&early.routine)
+                && d.slots.is_empty()
+        });
+        if let Some(i) = same {
+            decisions.remove(i);
+            return decisions;
+        }
+        let d = decisions[first].clone();
+        self.correct(req, &d, &early.routine, Some(&early.undo));
+        decisions
     }
 
     fn intended(&self, req: &mut Request, sentence: &str) {
@@ -5007,6 +5296,15 @@ impl Session {
 
     fn finish(&mut self, mut req: Request) {
         self.end_pointer();
+        // Replaced by a new request (barge-in), here or from the shell's
+        // reader while it ran.
+        let replaced = req.replaced || self.replaced.swap(false, Ordering::SeqCst);
+        if replaced {
+            req.replaced = true;
+            req.stopped = true;
+            // Its question is not asked any more.
+            req.ask = None;
+        }
         // The question this request asked stays open for the next one; any
         // other request ends an earlier question.
         // A press with no words leaves an open question open: it was not
@@ -5055,7 +5353,11 @@ impl Session {
             // Never heard or dropped: the answer is still to come.
             self.vocab.slot_answer = Some(req.inherited.clone());
         }
-        if req.dropped && runs.is_empty() {
+        if replaced && runs.is_empty() && is_silent(&req.text) {
+            // Nothing heard and nothing done: nothing to record.
+            return;
+        }
+        if req.dropped && runs.is_empty() && !replaced {
             self.emit(UiEvent::Status(Status::Idle));
             return;
         }
@@ -5078,7 +5380,9 @@ impl Session {
                 reflex_types::RequestSource::Typed
             },
             dry_run: self.mode == ExecMode::DryRun,
-            outcome: if req.stopped {
+            outcome: if replaced {
+                Some(crate::outcome::REPLACED)
+            } else if req.stopped {
                 Some(crate::outcome::STOPPED)
             } else if let Some(l) = &located {
                 l.outcome
@@ -5093,6 +5397,14 @@ impl Session {
             },
         };
         let mut record = merge(&facts, &runs);
+        if replaced {
+            // Whatever its steps ended with: a newer request replaced it.
+            // What it had done stays in the record (`steps_run`, and one
+            // action record per step delivered); nothing is undone.
+            record.outcome = Some(crate::outcome::REPLACED.into());
+            record.ok = false;
+            record.done_unix_ms = None;
+        }
         if let Some(l) = &located {
             // A locate request ran no routine: its records say `locate`
             // and the app, never a position or what was found.
@@ -5153,7 +5465,11 @@ impl Session {
         {
             self.last_done = Some(what);
         }
-        self.emit(UiEvent::Status(status));
+        // A replaced request shows nothing: the pill goes straight to the
+        // new one (listening, or working on the typed request).
+        if !replaced {
+            self.emit(UiEvent::Status(status));
+        }
         // Learning, after the outcome is shown and the record written: a
         // request that ended well, with a verified trace.
         if let Some((trace, secrets)) = req.learn.take() {
@@ -5162,7 +5478,7 @@ impl Session {
             }
         }
         // After the outcome is shown: off the hot path.
-        if req.voice {
+        if req.voice && !replaced {
             self.after_spoken(&req, &record);
             self.record_sound(&req, &record);
             // A short command that ran and was not refused: its sound

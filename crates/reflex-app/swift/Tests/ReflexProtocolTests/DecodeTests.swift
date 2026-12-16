@@ -333,4 +333,17 @@ final class LearnAndTier2SettingTests: XCTestCase {
         XCTAssertNil(o.soundMatchEnabled)
         XCTAssertEqual(o.applying(.soundMatchEnabled(true)).soundMatchEnabled, true)
     }
+
+    func testActEarlySetting() throws {
+        XCTAssertEqual(ShellMessage.setSetting(.actEarly(true)).encoded(),
+                       #"{"key":"act_early","type":"set_setting","value":true}"#)
+        let base = #""keep_audio":true,"log_text":true,"menus_enabled":true,"fallback_enabled":true,"confirm_countdown_ms":3000"#
+        guard case .settings(let s) = try EngineMessage.decode(#"{"type":"settings","settings":{"# + base
+            + #","act_early":false}}"#) else { return XCTFail() }
+        XCTAssertEqual(s.actEarly, false)
+        guard case .settings(let o) = try EngineMessage.decode(#"{"type":"settings","settings":{"# + base + "}}")
+        else { return XCTFail() }
+        XCTAssertNil(o.actEarly)
+        XCTAssertEqual(o.applying(.actEarly(true)).actEarly, true)
+    }
 }

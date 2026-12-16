@@ -131,6 +131,9 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
     /// Learn the sound of short commands (`sound_match_enabled`); nil
     /// from an engine that does not say.
     public var soundMatchEnabled: Bool?
+    /// Start before I finish speaking (`act_early`); nil from an engine
+    /// that does not say.
+    public var actEarly: Bool?
     /// How many voice recordings are kept on this Mac.
     public var recordings: UInt64?
     public var spendTodayUsd: Double?
@@ -149,6 +152,7 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         case tier2Enabled = "tier2_enabled"
         case showMe = "show_me"
         case soundMatchEnabled = "sound_match_enabled"
+        case actEarly = "act_early"
         case recordings
         case spendTodayUsd = "spend_today_usd"
         case spendMonthUsd = "spend_month_usd"
@@ -157,7 +161,7 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
     public init(keepAudio: Bool, logText: Bool, menusEnabled: Bool, fallbackEnabled: Bool,
                 confirmCountdownMs: UInt64, showCursor: Bool? = nil, speedMode: SpeedMode? = nil,
                 backgroundMode: Bool? = nil, learnEnabled: Bool? = nil, tier2Enabled: Bool? = nil,
-                showMe: Bool? = nil, soundMatchEnabled: Bool? = nil,
+                showMe: Bool? = nil, soundMatchEnabled: Bool? = nil, actEarly: Bool? = nil,
                 recordings: UInt64? = nil,
                 spendTodayUsd: Double? = nil, spendMonthUsd: Double? = nil) {
         self.showCursor = showCursor
@@ -167,6 +171,7 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         self.tier2Enabled = tier2Enabled
         self.showMe = showMe
         self.soundMatchEnabled = soundMatchEnabled
+        self.actEarly = actEarly
         self.keepAudio = keepAudio
         self.logText = logText
         self.menusEnabled = menusEnabled
@@ -199,6 +204,7 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         tier2Enabled = try? c.decodeIfPresent(Bool.self, forKey: .tier2Enabled)
         showMe = try? c.decodeIfPresent(Bool.self, forKey: .showMe)
         soundMatchEnabled = try? c.decodeIfPresent(Bool.self, forKey: .soundMatchEnabled)
+        actEarly = try? c.decodeIfPresent(Bool.self, forKey: .actEarly)
         recordings = try? count(.recordings)
         spendTodayUsd = try? c.decodeIfPresent(Double.self, forKey: .spendTodayUsd)
         spendMonthUsd = try? c.decodeIfPresent(Double.self, forKey: .spendMonthUsd)
@@ -221,6 +227,7 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         case .tier2Enabled(let v): s.tier2Enabled = v
         case .showMe(let v): s.showMe = v
         case .soundMatchEnabled(let v): s.soundMatchEnabled = v
+        case .actEarly(let v): s.actEarly = v
         }
         return s
     }
@@ -248,6 +255,8 @@ public enum SettingChange: Equatable, Sendable {
     case showMe(Bool)
     /// Settings, "Learn the sound of my short commands".
     case soundMatchEnabled(Bool)
+    /// Settings, "Start before I finish speaking".
+    case actEarly(Bool)
 
     /// The `key` on the wire.
     public var key: String {
@@ -264,6 +273,7 @@ public enum SettingChange: Equatable, Sendable {
         case .tier2Enabled: return "tier2_enabled"
         case .showMe: return "show_me"
         case .soundMatchEnabled: return "sound_match_enabled"
+        case .actEarly: return "act_early"
         }
     }
 }
@@ -901,7 +911,7 @@ public enum ShellMessage: Equatable, Sendable {
             switch c {
             case .keepAudio(let b), .logText(let b), .menusEnabled(let b), .fallbackEnabled(let b), .showCursor(let b),
                  .backgroundMode(let b), .learnEnabled(let b), .tier2Enabled(let b), .showMe(let b),
-                 .soundMatchEnabled(let b):
+                 .soundMatchEnabled(let b), .actEarly(let b):
                 v = .bool(b)
             case .confirmCountdownMs(let n): v = .number(n)
             case .speedMode(let m): v = .string(m.rawValue)

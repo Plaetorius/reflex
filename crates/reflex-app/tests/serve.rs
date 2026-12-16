@@ -1296,7 +1296,7 @@ fn settings_are_read_changed_kept_and_applied_to_the_next_prompt() {
     assert_eq!(
         line,
         format!(
-            r#"{{"type":"settings","settings":{{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":false,"confirm_countdown_ms":15000,"show_cursor":true,"learn_enabled":false,"speed_mode":"balanced","background_mode":false,{tier2}"show_me":false,"sound_match_enabled":false,"recordings":2,"spend_today_usd":0.0,"spend_month_usd":0.5}}}}"#
+            r#"{{"type":"settings","settings":{{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":false,"confirm_countdown_ms":15000,"show_cursor":true,"learn_enabled":false,"speed_mode":"balanced","background_mode":false,{tier2}"show_me":false,"sound_match_enabled":false,"act_early":false,"recordings":2,"spend_today_usd":0.0,"spend_month_usd":0.5}}}}"#
         )
     );
     let t0 = std::time::Instant::now();
@@ -1473,5 +1473,44 @@ fn practice_start_and_stop_answer_with_the_practice_state() {
             ..
         })
     ));
+    p.quit();
+}
+
+#[test]
+fn a_typed_request_while_a_prompt_is_open_declines_it_and_replaces_the_request() {
+    let mut p = start(ExecMode::Drive);
+    let id = open_prompt(&mut p);
+    // Barge-in: a new typed request while the first waits on its prompt.
+    p.send(&In::Typed {
+        text: "what time is it".into(),
+    });
+    let seen = p.finished();
+    assert!(
+        seen.contains(&Out::ConfirmClosed {
+            id,
+            confirmed: false,
+            reason: "cancelled".into()
+        }),
+        "{seen:?}"
+    );
+    // One final status: the new request's. The replaced one shows none.
+    let finals = seen
+        .iter()
+        .filter(|m| {
+            matches!(
+                m,
+                Out::Status {
+                    state: State::Done | State::Failed | State::Stopped,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(finals, 1, "{seen:?}");
+    assert!(
+        seen.iter().any(|m| matches!(m, Out::Reply { .. })),
+        "{seen:?}"
+    );
+    assert!(p.world.sent_messages().is_empty());
     p.quit();
 }

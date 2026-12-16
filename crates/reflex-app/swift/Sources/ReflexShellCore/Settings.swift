@@ -141,6 +141,11 @@ public enum SettingsText {
     public static let soundMatchDetail =
         "Helps Reflex hear short commands like \u{201C}back\u{201D}. Sound summaries only, on this Mac."
 
+    /// Under "Start before I finish speaking".
+    public static let actEarlyDetail =
+        "Starts a clear, safe command while you are still holding the key. Anything risky, "
+        + "irreversible or unclear waits for you to finish. Off by default."
+
     /// Under "Local decision model". The sizes are the model files'
     /// download sizes (reflex-decide MODELS.md); its memory use while
     /// running was not measured.

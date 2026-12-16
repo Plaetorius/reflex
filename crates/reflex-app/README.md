@@ -659,6 +659,8 @@ show_cursor: true             # false: no element position is read, no `pointer`
 pixel_route: false            # true: click at an element's position when nothing else reaches it (not yet tried; keep off)
 show_me: false                # true: before each live step, annotate the control it presses; a menu command is named as text
 sound_match_enabled: false    # true: keep sound exemplars (vectors only) of short commands and let the recognizer use them
+act_early: false              # true: a clear, safe request starts while the talk key is still held (see "Start before I finish speaking")
+act_early_stable_ms: 300      # how long the same match must hold on the words heard so far (a target value, not measured)
 speed_mode: balanced          # pause after each passed step: deliberate 0.6 s | balanced 0.15 s | fast none; checks unchanged
 background_mode: false        # true: real input acts inside the app (pointer and front app left alone) where it can
 menus:
@@ -918,7 +920,7 @@ Engine to shell:
 | `pointer` | `x`, `y`, `w`, `h` (global screen points, origin top left of the main display), `action` (`press`/`click`), `label` (the control's title, or null) | a live step is about to press or click an on-screen control (see "The drawn cursor") |
 | `pointer_hide` | | the request that sent a `pointer` ended, whatever its outcome |
 | `automation` | `targets` [{`bundle_id`, `name`, `state` (`granted`/`denied`/`not_asked`/`unknown`)}] | answer to `check_automation` and `request_automation` (see "Automation") |
-| `settings` | `settings` {`keep_audio`, `log_text`, `menus_enabled`, `fallback_enabled`, `confirm_countdown_ms`, `show_cursor`, `learn_enabled`, `speed_mode`?, `background_mode`?, `tier2_enabled`? (only in a build with tier 2), `show_me`?, `sound_match_enabled`?, `recordings`?, `spend_today_usd`?, `spend_month_usd`?} | answer to `get_settings` and to every `set_setting`, applied or not: always the full state. `recordings` is the count of kept presses, the spend figures come from the spend guard's ledger; each is absent when it cannot be read |
+| `settings` | `settings` {`keep_audio`, `log_text`, `menus_enabled`, `fallback_enabled`, `confirm_countdown_ms`, `show_cursor`, `learn_enabled`, `speed_mode`?, `background_mode`?, `tier2_enabled`? (only in a build with tier 2), `show_me`?, `sound_match_enabled`?, `act_early`?, `recordings`?, `spend_today_usd`?, `spend_month_usd`?} | answer to `get_settings` and to every `set_setting`, applied or not: always the full state. `recordings` is the count of kept presses, the spend figures come from the spend guard's ledger; each is absent when it cannot be read |
 
 Shell to engine: `hello` {`protocol`} (optional), `typed` {`text`},
 `talk_down`, `talk_up`, `talk_cancel`, `speaking` {`on`} (see "Reflex's own voice"), `confirm` {`id`, `yes`},
@@ -945,8 +947,8 @@ is the same as `quit`.
 `get_settings` and `set_setting` are answered at once, in any state, with
 `settings`. Keys: `keep_audio`, `log_text`, `menus_enabled`,
 `fallback_enabled`, `show_cursor`, `learn_enabled`, `background_mode`,
-`show_me`, `sound_match_enabled`, `tier2_enabled` (only in a build with
-tier 2) (booleans), `speed_mode` (`deliberate`, `balanced` or `fast`) and `confirm_countdown_ms` (a whole number,
+`show_me`, `sound_match_enabled`, `act_early`, `tier2_enabled` (only in a
+build with tier 2) (booleans), `speed_mode` (`deliberate`, `balanced` or `fast`) and `confirm_countdown_ms` (a whole number,
 3000 to 60000). An unknown key, a wrong type or a value out of range is
 answered with an `error` (its message names `set_setting`, which the shell
 treats as a refused change, not a request error), then `settings`;
@@ -1082,6 +1084,66 @@ plain text or an image saying the same. Freefall's partial-word score
 non-interactive) is not used: every description word must be found, so a
 half-matching element is never circled, and a real tie is asked about
 instead of taking the one higher on screen.
+
+### Barge-in
+
+A new request while one is still in progress replaces it (`src/session.rs`,
+`replace_current`; `serve`'s reader for a request blocked in a run):
+
+- A new press of the talk key (not a repeated key down while it is held)
+  or a new typed request ends the running one with the executor's own stop
+  (the cancel token, between steps and inside waits): a step already sent
+  is never sent again, and the step being asked about is not sent.
+- Its unused hidden launch is undone under the usual rules (only a launch
+  this request made, of an app that was not running, never shown).
+- An open confirmation prompt is closed as "no" (`confirm_closed`,
+  `confirmed: false`, reason `cancelled`).
+- The replaced request is recorded with outcome `replaced` (not ok), with
+  every action it delivered still in the log; nothing delivered is undone.
+  A press that heard nothing leaves no record.
+- The pill shows no final status for it: it goes straight to listening
+  (a press) or working (a typed request). Late words of the replaced press
+  are dropped (`Input::TranscriptOf` carries the utterance number).
+
+The talk key while a prompt is open stays the way to answer it by voice
+(yes or no), as before; a typed request declines the prompt.
+
+### Start before I finish speaking
+
+Off by default (`act_early`, the Settings switch "Start before I finish
+speaking"; `src/early.rs`). What already ran before the key went up: on
+partial transcripts the matcher shows the intended outcome and prepares
+(hidden launch, never for irreversible, negated or exit verbs); fires wait
+for the end of the utterance (key release or `EndOfUtterance`), a short
+press checked for low confidence holds its fires to the final, and asks
+"Did you say …?" when unsure. With `act_early` on, a request also starts
+while the key is held when all of this holds, else it waits exactly as
+before:
+
+- tier 1 matches the words so far strictly with a clear lead (no rival
+  within the margin), no fuzzy word, no sound-alike name, no negation;
+- the routine is active, has no slot (so none can still be being spoken),
+  is reversible and not irreversible by its verb or frame;
+- no step declares a risk, is a risky built-in or launches or quits an
+  app; the gate allows every step on what is known before the run (an
+  unknown secure state asks for any step that writes text, so `type` and
+  `ax_set` routines wait);
+- it has an opposite that is safe to run on its own (the correction rule's
+  own test), so more words that change the meaning can be undone;
+- the same match has held for `act_early_stable_ms` (300 ms, a target
+  value, not measured), on the partials' times or the session's own timer
+  (`Input::EarlyCheck`); a press checked for low confidence must also be
+  held past a short press (1.2 s).
+
+It runs as a commit at the end of the utterance would. The first decision
+of the end of the utterance (or the final) settles it: the same routine is
+not run again; anything else means the meaning changed, and the existing
+correction rule undoes the early run with its opposite (outcome
+`heard_differently`) before the new decision is handled. A final that
+contradicts it later gets the matcher's own correction. A talk key used in
+a shortcut undoes it the same way. Requests with no safe undo (open, quit,
+anything without an opposite) never start early: there is no safe rule
+for their continuation.
 
 ### Short spoken commands
 
@@ -1241,6 +1303,23 @@ swift test --package-path crates/reflex-app/swift --scratch-path target/reflex-a
   off screen), cleared by the next request, Esc and the kill switch, and
   followed for its hold only. `tests/locate.rs` has the ranking, the tie
   rules, the answer to "Which one?" and the visibility geometry.
+- `tests/barge.rs`: barge-in with a fake app control and transcriber: a
+  typed request replaces one waiting on its prompt (declined, nothing sent
+  twice, `replaced` with what it delivered), a new press replaces one
+  waiting for its final (late words dropped, straight to listening), a
+  press that heard nothing leaves no record, a repeated key down replaces
+  nothing, a hidden launch of the replaced request is undone, and the
+  handle `serve` uses replaces only while busy. `tests/serve.rs` has the
+  open prompt closed as `cancelled` by a typed request.
+- `tests/early.rs`: "Start before I finish speaking" with test-owned key
+  press routines: off by default, a clear match held 300 ms starts once
+  and is not run again at the end, a changed match waits again, the
+  timer's check, more words that change the meaning undo it by the
+  correction rule, a different request at the end undoes then runs, a
+  talk-key shortcut undoes it, and irreversible, risky, slotted, open,
+  quit, gate-asking, no-opposite, negated and loosely heard requests never
+  start early (each for its stated reason), a short press waits, the
+  setting, and typed requests.
 - `tests/press.rs`: a short press heard with low confidence asks and runs
   only on a yes, a sure press asks nothing, the pill stays on listening
   while the tail is captured, exemplars learned only while
@@ -1306,6 +1385,20 @@ again."
 - Sound records align entities by looking up their canonical name in the
   final transcript. The matcher does not report which words filled a slot,
   so an entity said under another name gets no vector.
+- Barge-in by a press while a run is blocked in a step: the new press's
+  microphone opens only once the stopped run returns (at the step boundary
+  or inside its wait); `serve` does not open it itself.
+- The outcome `replaced` is not yet in `reflex_types::outcome::ALL`
+  (`outcome::is_known` accepts it meanwhile).
+- "Start before I finish speaking" has no field in the request record
+  saying the run started early; the line says so ("started before you
+  finished speaking") and the decision's explanation does.
+- "Start before I finish speaking" is not tried live: in real mode the
+  executor first waits for the user to be idle (the kill switch's
+  activity window), and whether the held talk key counts as activity there
+  is not measured, so a live early start may in fact wait for the release.
+  While an early run is sending, the session reads no new partials (they
+  queue, and are weighed when it returns).
 - In real mode, the executor waits for 500 ms of user idle before driving,
   which adds latency right after the key is released.
 - The shell's settings need a "Learn from planned requests" toggle

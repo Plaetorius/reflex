@@ -335,6 +335,10 @@ struct SettingsView: View {
                         title: "Learn the sound of my short commands", detail: SettingsText.soundMatchDetail) {
                 toggle(s?.soundMatchEnabled) { .soundMatchEnabled($0) }
             }
+            SettingsRow(symbol: "forward", tint: Color(red: 0.30, green: 0.55, blue: 0.90),
+                        title: "Start before I finish speaking", detail: SettingsText.actEarlyDetail) {
+                toggle(s?.actEarly) { .actEarly($0) }
+            }
             SettingsRow(symbol: "waveform", tint: Color(red: 0.96, green: 0.45, blue: 0.30),
                         title: "Keep my voice recordings on this Mac",
                         detail: SettingsText.recordings(s?.recordings)) {

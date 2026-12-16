@@ -570,6 +570,7 @@ pub fn fixture_parts(
         practice_misheard: None,
         learn: Default::default(),
         draw: Default::default(),
+        early: Default::default(),
     })
 }
 
@@ -789,6 +790,8 @@ pub fn mac_parts(
             displays: crate::draw::system_displays(),
             ..Default::default()
         },
+        // Off until the configuration says so (`act_early`).
+        early: Default::default(),
     }
 }
 
