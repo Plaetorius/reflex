@@ -58,6 +58,8 @@ if [ -z "${NO_SPEECH:-}" ]; then
 fi
 
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$workspace/Cargo.toml" | head -1)"
+# The commit, for Copy diagnostics (empty outside a git checkout).
+commit="$(git -C "$workspace" rev-parse --short HEAD 2>/dev/null || true)"
 app="$out_dir/Reflex.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -92,6 +94,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <string>${version:-0.1.0}</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>ReflexCommit</key>
+    <string>${commit}</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>CFBundleIconFile</key>

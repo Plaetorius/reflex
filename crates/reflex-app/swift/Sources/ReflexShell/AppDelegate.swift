@@ -41,6 +41,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var noteAction: LineAction?
     private let typePanel = TypePanel()
     private var talkKey: TalkKeyMonitor?
+    /// The configured talk key (from the hello).
+    private var talkKeyInfo: TalkKey?
+    /// Whether the monitors can see the key in other apps, when started.
+    private var talkWatch: TalkKeyWatch?
+    /// A talk_down went to the engine and its talk_up has not yet.
+    private var talkSent = false
+    private var speechState: SpeechState?
+    private var engineVersion: String?
+    private let talkItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    /// Kinds and outcome words of the last engine events (no text).
+    private var diagnostics = DiagnosticsLog()
     private let commandKey = GlobalHotKey()
     private var typeItem: NSMenuItem!
     private var pillItem: NSMenuItem!
@@ -181,9 +192,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pillItem = item("Show request pill", #selector(togglePill))
         permissionItem = item("", #selector(openPermissions))
         permissionItem.isHidden = true
+        talkItem.target = self
+        talkItem.action = #selector(openPermissions)
+        talkItem.isHidden = true
         menu.delegate = self
         for i in [
-            stateItem, permissionItem!, speechItem, noteItem, shortcutItem, restartItem!, .separator(),
+            stateItem, permissionItem!, speechItem, talkItem, noteItem, shortcutItem, restartItem!, .separator(),
             dryItem!, realItem!, .separator(),
             typeItem!, pillItem!,
             item("Stop", #selector(stopRequest)),
@@ -195,6 +209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             spendItem, .separator(),
             item("Permissions…", #selector(openPermissions)),
             item("Test microphone…", #selector(testMicrophone)),
+            item("Copy diagnostics", #selector(copyDiagnostics)),
             item("Show onboarding again", #selector(showOnboarding)), .separator(),
             item("Quit Reflex", #selector(quit), "q"),
         ] {
@@ -218,6 +233,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let line = permissions.menuLine
         permissionItem?.title = line ?? ""
         permissionItem?.isHidden = line == nil
+        refreshTalkWatch()
+    }
+
+    /// Whether the talk key works in other apps. Monitors started before
+    /// Accessibility was granted may stay blind, so they are started again
+    /// when it is.
+    private func refreshTalkWatch() {
+        guard let key = talkKeyInfo else { talkItem.isHidden = true; return }
+        let w = TalkKeyWatch.of(keycode: key.keycode,
+                                accessibility: permissions.state(.accessibility) == .granted,
+                                inputMonitoring: permissions.state(.inputMonitoring) == .granted)
+        let line = w.menuLine(key.keycode)
+        talkItem.title = line ?? ""
+        talkItem.isHidden = line == nil
+        let old = talkWatch
+        talkWatch = w
+        if let old, old != .everywhere, w == .everywhere, talkKey != nil, !SelfCheck.enabled {
+            startTalkKey(key)
+        }
+    }
+
+    /// Sends to the engine and keeps the kind for diagnostics.
+    private func send(_ m: ShellMessage) {
+        diagnostics.sent(m, at: Date())
+        engine?.send(m)
+    }
+
+    @objc private func copyDiagnostics() {
+        let info = Bundle.main.infoDictionary ?? [:]
+        var app = "Reflex \(info["CFBundleShortVersionString"] as? String ?? "dev")"
+        if let build = info["CFBundleVersion"] as? String { app += " (\(build))" }
+        if let commit = info["ReflexCommit"] as? String, !commit.isEmpty { app += " commit \(commit)" }
+        if Bundle.main.bundleURL.pathExtension != "app" { app += ", not bundled" }
+        var perms = permissions.rows.map { "\($0.name): \(permissions.stateLine($0))" }
+        if let w = talkWatch { perms.append("Talk key seen in other apps: \(w == .everywhere ? "yes" : "no")") }
+        let key = talkKeyInfo.map { "\(TalkKeyModel.name($0.keycode)) (\($0.name), keycode \($0.keycode))" } ?? "none yet"
+        let text = DiagnosticsLog.report(
+            app: app, engine: engineUp ? "version \(engineVersion ?? "?"), protocol \(supportedProtocol)" : nil,
+            permissions: perms, talkKey: key, speech: speechState?.rawValue, mode: engineUp ? mode.rawValue : nil,
+            log: diagnostics)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        say("Diagnostics copied (no request text).", fade: true)
     }
 
     private func refreshTitle() {
@@ -402,6 +460,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         engineUp = false
         typePanel.setEngineUp(false)
         listening = false
+        talkSent = false  // nothing to close: the engine is gone
         talkKey?.stop()
         talkKey = nil
         confirm.dismiss()
@@ -417,6 +476,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func handle(_ m: EngineMessage) {
+        diagnostics.received(m, at: Date())
         switch m {
         case .hello(let h):
             guard h.protocolVersion == supportedProtocol else {
@@ -435,6 +495,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
             mode = h.mode
+            engineVersion = h.version
+            talkKeyInfo = h.talkKey
             routesDir = h.routesDir
             logFile = h.logFile
             overlay.atTop = h.overlay.position != "bottom"
@@ -463,11 +525,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             show(display.status(state, line: line, dryRun: dryRun, reason: reason, guidance: guidance))
             if [.done, .failed, .stopped].contains(state) { refreshPermissionLine() }
         case .partial(let t):
+            // Live words replace "Listening…" while the key is held.
             lastTranscript = t
-            show(display.transcript(t))
+            show(display.partial(t))
         case .corrected(let text, let parts):
+            // The final transcript: "Heard: …", corrected words marked.
             lastTranscript = text
-            show(display.transcript(text), corrected: parts.map { ($0.text, $0.heard != nil) })
+            show(display.heard(text),
+                 corrected: [(RequestDisplay.heardPrefix, false)] + parts.map { ($0.text, $0.heard != nil) })
         case .intended(let t): show(display.intendedOutcome(t))
         case .ask(let t): show(display.ask(t))
         case .reply(let t): show(display.reply(t))
@@ -514,6 +579,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func showSpeech(_ sp: SpeechInfo) {
+        speechState = sp.state
         speechLine = sp.line
         speechItem.title = sp.line
         speechItem.isHidden = sp.line.isEmpty
@@ -527,10 +593,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func startTalkKey(_ key: TalkKey) {
         talkKey?.stop()
         let k = TalkKeyMonitor(keycode: key.keycode)
-        k.onDown = { [weak self] in self?.engine?.send(.talkDown) }
-        k.onUp = { [weak self] in self?.engine?.send(.talkUp) }
-        k.onCancel = { [weak self] in self?.engine?.send(.talkCancel) }
+        k.onDown = { [weak self] in self?.talkDown() }
+        k.onUp = { [weak self] in self?.talkUp() }
+        k.onCancel = { [weak self] in
+            guard let self, self.talkSent else { return }
+            self.send(.talkCancel)
+        }
         k.start()
         talkKey = k
+        refreshTalkWatch()
+    }
+
+    /// The talk key went down. While the speech models load (or speech is
+    /// off) nothing is sent and the line says why; otherwise the engine
+    /// decides (it answers `listening`, or a failure such as the missing
+    /// microphone permission).
+    private func talkDown() {
+        guard engineUp else { return }
+        switch speechState {
+        case .loading?:
+            diagnostics.add("talk key: speech loading, not sent", at: Date())
+            show(display.speechLoading())
+            return
+        case .off?:
+            diagnostics.add("talk key: speech off, not sent", at: Date())
+            say(speechLine ?? "Speech is off; typing works.", fade: true)
+            return
+        default:
+            break
+        }
+        talkSent = true
+        send(.talkDown)
+    }
+
+    private func talkUp() {
+        guard talkSent else { return }
+        talkSent = false
+        send(.talkUp)
     }
 }

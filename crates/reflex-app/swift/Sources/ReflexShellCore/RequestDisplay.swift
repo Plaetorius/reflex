@@ -22,6 +22,8 @@ import ReflexProtocol
 
 public enum LineStyle: Equatable, Sendable {
     case normal
+    /// The talk key is held: a microphone glyph that pulses (no level).
+    case listening
     /// A spinner while the engine works.
     case progress
     /// Quiet and short ("Learned: …").
@@ -88,6 +90,11 @@ public struct RequestDisplay: Equatable, Sendable {
     public private(set) var intended: String?
     /// A slot question asked during the current request.
     private var asked: String?
+    /// The talk key is held (from `listening` until `working` or the end).
+    public private(set) var listening = false
+    public static let listeningText = "Listening…"
+    public static let speechLoadingText = "Speech is loading…"
+    public static let heardPrefix = "Heard: "
     /// Seconds a result stays.
     public var linger: Double
 
@@ -115,19 +122,29 @@ public struct RequestDisplay: Equatable, Sendable {
         case .working:
             if !busy { intended = nil; asked = nil }
             busy = true
+            // Released: the mic glyph goes; the heard line follows.
+            if listening, let l = line, l.style == .listening {
+                listening = false
+                return show(l.text == RequestDisplay.listeningText ? "Working…" : l.text,
+                            l.text == RequestDisplay.listeningText ? .progress : .normal, nil)
+            }
+            listening = false
             return nil
         case .listening:
             busy = true
+            listening = true
             intended = nil
             asked = nil
-            return show("Listening…", .progress, nil)
+            return show(RequestDisplay.listeningText, .listening, nil)
         case .idle:
             busy = false
+            listening = false
             // Nothing may stay up once the engine is idle.
             if let l = line, l.hideAfter == nil { return show(l.text, l.style == .progress ? .normal : l.style, linger) }
             return nil
         case .done, .failed, .stopped:
             busy = false
+            listening = false
             if state != .done, MicrophoneLine.saysPermissionMissing(text) {
                 return show(text, .failure, max(linger * 3, 8), action: .openMicrophoneSettings)
             }
@@ -153,7 +170,7 @@ public struct RequestDisplay: Equatable, Sendable {
     /// No terminal status 10 s after a progress line: say so, keep the
     /// spinner. Nil when there is nothing to change.
     public mutating func progressTimedOut() -> DisplayLine? {
-        guard busy, let l = line, l.style == .progress, l.text != "Listening…" else { return nil }
+        guard busy, let l = line, l.style == .progress else { return nil }
         return show(RequestDisplay.stillWorking, .progress, nil)
     }
 
@@ -171,9 +188,26 @@ public struct RequestDisplay: Equatable, Sendable {
         show(text, .normal, hold(linger * 2.5))
     }
 
-    /// A live or corrected transcript: stays while listening.
+    /// A live partial transcript: replaces "Listening…" while the key is
+    /// held (the mic glyph stays), stays while busy.
+    public mutating func partial(_ text: String) -> DisplayLine {
+        show(text, listening ? .listening : .normal, hold(linger))
+    }
+
+    /// The final transcript, after release: "Heard: …".
+    public mutating func heard(_ text: String) -> DisplayLine {
+        show(RequestDisplay.heardPrefix + text, .normal, hold(linger * 2))
+    }
+
+    /// A transcript the user edits (kept for the old path).
     public mutating func transcript(_ text: String) -> DisplayLine {
         show(text, .normal, hold(linger))
+    }
+
+    /// The talk key went down while the speech models are still loading:
+    /// say so instead of showing nothing (nothing is sent).
+    public mutating func speechLoading() -> DisplayLine {
+        show(RequestDisplay.speechLoadingText, .progress, linger * 1.6)
     }
 
     /// The engine could not use a line from the shell: nothing runs.
@@ -190,6 +224,7 @@ public struct RequestDisplay: Equatable, Sendable {
     /// The engine stopped: nothing is running any more.
     public mutating func engineGone() {
         busy = false
+        listening = false
         if let l = line, l.hideAfter == nil { line = DisplayLine(text: l.text, style: .normal, hideAfter: linger) }
     }
 

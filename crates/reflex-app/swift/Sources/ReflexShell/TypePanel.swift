@@ -15,6 +15,8 @@
 //   attached above the pill (RequestDisplay decides the text and how long
 //   it stays; nothing stays after a request ended). While the engine works
 //   on a "Looking for …" / "Thinking…" notice, the line shows a spinner.
+//   While the talk key is held it shows a pulsing microphone and
+//   "Listening…", then the live partial transcript, then "Heard: …".
 //   The engine's confirm prompt ("Did you mean: …?") is attached above the
 //   pill too: Return says yes, Esc says no, a ring shows the countdown. Its
 //   text wraps and is never cut; it grows to fit (ConfirmFit) or, if too
@@ -261,6 +263,23 @@ private final class SpinnerView: NSView {
     }
 }
 
+/// A microphone glyph that pulses while the talk key is held. It shows no
+/// level: the pulse only says the microphone is open.
+private final class MicGlyph: NSView {
+    var alpha: CGFloat = 1 { didSet { needsDisplay = true } }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        let red = NSColor.systemRed.withAlphaComponent(alpha)
+        let conf = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [red]))
+        guard let img = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: "Listening")?
+            .withSymbolConfiguration(conf) else { return }
+        let s = img.size
+        img.draw(in: NSRect(x: bounds.midX - s.width / 2, y: bounds.midY - s.height / 2,
+                            width: s.width, height: s.height))
+    }
+}
+
 /// The countdown ring of the attached confirm prompt.
 private final class RingView: NSView {
     var fraction: CGFloat = 1 { didSet { needsDisplay = true } }
@@ -378,6 +397,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private let restartButton = NSButton(title: "Restart", target: nil, action: nil)
     private let closeDot = CloseDot()
     private let spinner = SpinnerView()
+    private let mic = MicGlyph()
     private let confirmContent = ConfirmView()
     private let confirmQuestion = PassThroughLabel(labelWithString: "")
     private let confirmDetail = PassThroughLabel(labelWithString: "")
@@ -490,6 +510,8 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         closeDot.isHidden = true
         resultSurface.addSubview(spinner)
         spinner.isHidden = true
+        resultSurface.addSubview(mic)
+        mic.isHidden = true
 
         // The confirm prompt, attached above the pill.
         // Both wrap and are never cut: the prompt grows to fit them, or
@@ -629,7 +651,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         resultLabel.attributedStringValue = TypePanel.small(text)
         resultLabel.toolTip = line.action == nil ? line.text : line.text + "\nClick to open Microphone settings."
         resultShown = !line.text.isEmpty
-        setSpinner(line.style == .progress)
+        setSpinner(line.style == .progress, listening: line.style == .listening)
         place(animated: false)
         guard let wait = line.hideAfter else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
@@ -642,13 +664,24 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         }
     }
 
-    private func setSpinner(_ on: Bool) {
+    /// The dots for a progress line, the pulsing microphone while the talk
+    /// key is held.
+    private func setSpinner(_ on: Bool, listening: Bool = false) {
         spinner.isHidden = !on
+        mic.isHidden = !listening
+        mic.alpha = 1
         spinnerTimer?.invalidate()
         spinnerTimer = nil
-        guard on, !renderMode else { return }
-        spinnerTimer = Timer.scheduledTimer(withTimeInterval: 0.28, repeats: true) { [weak self] _ in
-            self?.spinner.phase += 1
+        guard on || listening, !renderMode else { return }
+        var t = 0.0
+        spinnerTimer = Timer.scheduledTimer(withTimeInterval: listening ? 0.05 : 0.28, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if listening {
+                t += 0.05
+                self.mic.alpha = 0.55 + 0.45 * CGFloat((cos(t * 2 * .pi / 1.2) + 1) / 2)
+            } else {
+                self.spinner.phase += 1
+            }
         }
     }
 
@@ -964,8 +997,9 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                                  width: rowW, height: PillGeometry.resultHeight)
         let rh = PillGeometry.resultHeight
         let buttonW = engineDown ? restartButton.frame.width + 6 : 0
-        let spinW: CGFloat = spinner.isHidden ? 0 : 22
+        let spinW: CGFloat = spinner.isHidden && mic.isHidden ? 0 : 22
         spinner.frame = NSRect(x: 9, y: (rh - 10) / 2, width: 18, height: 10)
+        mic.frame = NSRect(x: 9, y: (rh - 16) / 2, width: 18, height: 16)
         resultLabel.frame = NSRect(x: 11 + spinW, y: (rh - 15) / 2, width: rowW - 22 - buttonW - spinW, height: 15)
 
         // The confirm prompt: ring, question, detail, No and Yes.

@@ -1,47 +1,43 @@
 // The talk key: a modifier key held alone (default Right Option). Watched
 // with NSEvent monitors, which only listen: the key still reaches the system
-// as an ordinary modifier press. Seeing keys while another app is in front
-// needs Accessibility for Reflex.app.
+// as an ordinary modifier press. The global monitor sees the key while
+// another app is in front only when Reflex.app has Accessibility (or Input
+// Monitoring); the local one covers Reflex's own windows. The rules (right
+// versus left by the device bit, used with another key or a click = cancel,
+// repeats ignored, never left held) are in TalkKeyModel (ReflexShellCore).
+//
+// A release the monitors miss (focus moved into a secure text field, which
+// hides key events from monitors) is caught by polling the keyboard's
+// modifier state every 0.2 s while the key is held.
 
 import AppKit
+import CoreGraphics
+import ReflexShellCore
 
 final class TalkKeyMonitor {
-    private let keycode: UInt16
-    private let mask: UInt
-    private var held = false
-    private var cancelled = false
+    private var model: TalkKeyModel
     private var monitors: [Any] = []
+    private var poll: Timer?
     var onDown: () -> Void = {}
     var onUp: () -> Void = {}
     var onCancel: () -> Void = {}
 
     init(keycode: UInt16) {
-        self.keycode = keycode
-        self.mask = TalkKeyMonitor.deviceMask(keycode)
+        model = TalkKeyModel(keycode: keycode)
     }
 
-    /// The device-dependent flag bit of each supported key (IOKit
-    /// NX_DEVICE*KEYMASK; the function flag for Fn), so the left-hand copy
-    /// of the same modifier is not mistaken for it.
-    static func deviceMask(_ keycode: UInt16) -> UInt {
-        switch keycode {
-        case 61: return 0x40        // right option
-        case 54: return 0x10        // right command
-        case 62: return 0x2000      // right control
-        case 60: return 0x04        // right shift
-        case 63: return 0x80_0000   // fn
-        default: return 0
-        }
-    }
+    var keycode: UInt16 { model.keycode }
 
     func start() {
-        let events: NSEvent.EventTypeMask = [.flagsChanged, .keyDown]
-        if let g = NSEvent.addGlobalMonitorForEvents(matching: events, handler: { [weak self] e in
+        guard model.supported else { return }
+        let keys: NSEvent.EventTypeMask = [.flagsChanged, .keyDown]
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        if let g = NSEvent.addGlobalMonitorForEvents(matching: keys.union(clicks), handler: { [weak self] e in
             self?.handle(e)
         }) {
             monitors.append(g)
         }
-        if let l = NSEvent.addLocalMonitorForEvents(matching: events, handler: { [weak self] e in
+        if let l = NSEvent.addLocalMonitorForEvents(matching: keys.union(clicks), handler: { [weak self] e in
             self?.handle(e)
             return e
         }) {
@@ -52,29 +48,41 @@ final class TalkKeyMonitor {
     func stop() {
         monitors.forEach { NSEvent.removeMonitor($0) }
         monitors.removeAll()
-        held = false
+        apply(model.stop())
     }
 
     private func handle(_ e: NSEvent) {
         switch e.type {
-        case .flagsChanged where e.keyCode == keycode && mask != 0:
-            let down = (e.modifierFlags.rawValue & mask) != 0
-            if down && !held {
-                held = true
-                cancelled = false
-                onDown()
-            } else if !down && held {
-                // Sent after a cancel too: it closes the microphone; the
-                // engine already dropped the utterance.
-                held = false
-                onUp()
-            }
-        case .keyDown where held && !cancelled:
-            // Another key while held: it was a shortcut (Option+e, ...).
-            cancelled = true
-            onCancel()
+        case .flagsChanged:
+            apply(model.flagsChanged(keycode: e.keyCode, flags: UInt(e.modifierFlags.rawValue)))
+        case .keyDown:
+            apply(model.otherKeyDown())
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            apply(model.pointerDown())
         default:
             break
+        }
+    }
+
+    private func apply(_ effects: [TalkEffect]) {
+        for e in effects {
+            switch e {
+            case .down: onDown()
+            case .up: onUp()
+            case .cancel: onCancel()
+            }
+        }
+        if model.held {
+            if poll == nil {
+                poll = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+                    guard let self else { return }
+                    let flags = UInt(CGEventSource.flagsState(.combinedSessionState).rawValue)
+                    self.apply(self.model.poll(flags: flags))
+                }
+            }
+        } else {
+            poll?.invalidate()
+            poll = nil
         }
     }
 }

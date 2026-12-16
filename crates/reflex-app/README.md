@@ -219,7 +219,12 @@ one, the shell uses Option+Space.
   input, Type a request… with its shortcut, Show request pill, Stop, Undo
   last correction, Edit last transcript…, Reload routes, Open routes
   folder, Open log, the fallback's spend figures (when a fallback is
-  configured), Permissions…, Test microphone…, Show onboarding again, Quit. Restart engine
+  configured), Permissions…, Test microphone…, Copy diagnostics, Show
+  onboarding again, Quit. Copy diagnostics puts a short text on the
+  clipboard: app version and commit, permission states, the talk key and
+  whether it is seen in other apps, the speech state, and the last 20
+  engine events with times, by kind and outcome word only (no request
+  text, no transcript, no engine line). Restart engine
   appears when the engine has exited.
 - **Talk key** (speech, optional): hold it to talk (default Right Option).
   The engine opens the microphone on key down and ends the utterance on key
@@ -227,6 +232,20 @@ one, the shell uses Option+Space.
   (Option+e and so on), so the utterance is dropped. Right Option is the
   default because on its own it types nothing and no common shortcut uses
   the right-hand copy alone. Set it with `talk_key` in config.yaml.
+  The shell watches it with NSEvent monitors (listen only). To see it
+  while another app is in front, Reflex.app needs Accessibility (or Input
+  Monitoring); without it the menu says "Talk key … needs Accessibility",
+  and the monitors are started again once it is granted. Right and left
+  are told apart by the key's own device bit. Another key or a click while
+  it is held sends `talk_cancel` (it was a modifier), and the release still
+  sends `talk_up`. A second down without a release is ignored. A release
+  the monitors miss (focus moved into a password field) is caught by
+  polling the modifier state while the key is held. While the speech models
+  load, pressing it sends nothing and the line says "Speech is loading…".
+  On the pill: a pulsing red microphone with "Listening…", the live words
+  as they come, "Heard: …" after release, then the intended outcome and
+  the result. With the pill hidden, the overlay shows the same lines (a red
+  dot while listening).
 - **Overlay** (when the pill is hidden; otherwise the line above the pill):
   one line near the top centre of the main screen. It is
   borderless, never takes focus, lets clicks through, and floats above
@@ -329,7 +348,8 @@ target/reflex-app/swift/debug/Reflex --render-ui /tmp/reflex-ui --icon crates/re
 This writes PNG files of every onboarding step, in dark and light, with no
 permission granted and with all granted. It also writes the pill
 collapsed, collapsed in real mode, expanded with text, with a result line,
-on hover, "Thinking…" / "Looking for …" / "Still working…" with the dots,
+on hover, listening (with words), "Heard: …", "Speech is loading…",
+"Thinking…" / "Looking for …" / "Still working…" with the dots,
 "Learned: …", a failure, the microphone-permission line, and the attached
 confirm prompt (short, with reasons, and a long one that wraps). It starts no engine, shows no window, registers no shortcut,
 and asks for no permission; the permission states are fakes. Glass and

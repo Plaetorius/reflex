@@ -57,6 +57,12 @@ final class Overlay {
     /// the look (a corrected transcript).
     func show(_ line: DisplayLine, attributed: NSAttributedString? = nil) {
         let colour: NSColor = line.style == .subtle ? NSColor.white.withAlphaComponent(0.7) : .white
+        if attributed == nil, line.style == .listening {
+            // The microphone is open: a red dot before the words.
+            let t = NSMutableAttributedString(string: "● ", attributes: [.foregroundColor: NSColor.systemRed])
+            t.append(NSAttributedString(string: line.text, attributes: [.foregroundColor: colour]))
+            return show(t, hideAfter: line.hideAfter)
+        }
         show(attributed ?? NSAttributedString(string: line.text, attributes: [.foregroundColor: colour]),
              hideAfter: line.hideAfter)
     }
