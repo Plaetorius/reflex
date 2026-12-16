@@ -400,3 +400,11 @@ The human's second amendment (2026-12-15). It wins over the specification and am
 - **What:** the local decision model is built up to the weights: pinned model files with a checksum check before load, a strict guard, an abstain floor, redaction of screen text, a fetch command that refuses without an explicit flag.
 - **Files on disk:** the four candidate model files were downloaded on 2026-12-15. They match their pinned checksums (`reflex-decide verify --all`, 2026-12-16).
 - **State:** off. Tier 2 is not wired into the app and no model is run until the human says yes and a model is chosen. H6 is not measured.
+
+## D55. The pointer may draw around an element when the human asks for it (the human, 2026-12-16; extends D50)
+
+- **What:** "draw around my next meeting", "circle the send button", "show me where the save button is": the yarn pointer rolls to the element and draws a loop around it. This is the second use of the drawn pointer, next to a press or click (D50).
+- **Only on request:** a loop is drawn only when the request itself asks to be shown something. No step of a routine draws one.
+- **Local:** the element is found on this machine from the app's accessibility tree, with no model and no network call. When it cannot be found, Reflex says so. Sending a real app's tree to the cloud planner still needs the human's go-ahead.
+- **Never:** the menu bar or a menu (D50), a password field's value, a stored or logged position. The frame is read when the loop is drawn.
+- **Calendar:** "next meeting" is the event with the earliest start at or after now, read from the event elements on screen. Events are never edited.
