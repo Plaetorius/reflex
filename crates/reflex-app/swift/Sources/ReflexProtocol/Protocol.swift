@@ -28,6 +28,37 @@ public struct TalkKey: Codable, Equatable, Sendable {
     }
 }
 
+/// The global shortcut that brings up the command field, from
+/// config.yaml. Optional in the hello: an engine that does not send it
+/// leaves the shell on its default (Option+Space). `keycode` is a macOS
+/// virtual key code; `modifiers` are any of "command", "option", "control",
+/// "shift".
+public struct CommandKey: Codable, Equatable, Sendable {
+    public let name: String
+    public let keycode: UInt16
+    public let modifiers: [String]
+    public init(name: String, keycode: UInt16, modifiers: [String]) {
+        self.name = name
+        self.keycode = keycode
+        self.modifiers = modifiers
+    }
+}
+
+/// Whether speech input can be used. Typed requests work in every state.
+public enum SpeechState: String, Codable, Equatable, Sendable {
+    case off, loading, ready, unavailable
+}
+
+/// The speech status, for a line in the menu.
+public struct SpeechInfo: Codable, Equatable, Sendable {
+    public let state: SpeechState
+    public let line: String
+    public init(state: SpeechState, line: String) {
+        self.state = state
+        self.line = line
+    }
+}
+
 /// Where the overlay line sits and how long a result stays.
 public struct OverlaySettings: Codable, Equatable, Sendable {
     public let position: String
@@ -58,9 +89,13 @@ public struct Hello: Equatable, Sendable {
     public let version: String
     public let mode: Mode
     public let talkKey: TalkKey
+    /// Nil when the engine does not send one: the shell's default applies.
+    public let commandKey: CommandKey?
     public let overlay: OverlaySettings
     public let spend: String?
     public let notes: [String]
+    /// Speech status at start; nil from an engine that does not send it.
+    public let speech: SpeechInfo?
     public let routesDir: String?
     public let logFile: String?
 }
@@ -83,6 +118,9 @@ public enum EngineMessage: Equatable, Sendable {
     case spend(String)
     case error(String)
     case bye
+    /// The speech status changed. The engine also sends a `notice` with
+    /// the same line, for shells that do not know this message.
+    case speech(SpeechInfo)
     /// A type this shell does not know (a newer engine). Ignored.
     case unknown(String)
 }
@@ -93,18 +131,30 @@ public enum DecodeError: Error, Equatable {
     case missing(type: String, field: String)
 }
 
+/// An optional field that must not sink the whole line when it is
+/// malformed: it decodes to nil instead (the shell then uses its default).
+private struct Lenient<T: Decodable>: Decodable {
+    let value: T?
+    init(from decoder: Decoder) throws {
+        value = try? T(from: decoder)
+    }
+}
+
 private struct Raw: Decodable {
     let type: String
     let protocolVersion: UInt32?
     let version: String?
     let mode: Mode?
     let talkKey: TalkKey?
+    let commandKey: Lenient<CommandKey>?
     let overlay: OverlaySettings?
     let spend: String?
     let notes: [String]?
+    let speech: Lenient<SpeechInfo>?
     let routesDir: String?
     let logFile: String?
-    let state: EngineState?
+    /// Lenient: a `speech` line's state is a speech state, not an engine one.
+    let state: Lenient<EngineState>?
     let line: String?
     let ms: UInt64?
     let dryRun: Bool?
@@ -119,10 +169,11 @@ private struct Raw: Decodable {
     let parts: [CorrectedPart]?
 
     enum CodingKeys: String, CodingKey {
-        case type, version, mode, overlay, spend, notes, state, line, ms, reason, text, id
+        case type, version, mode, overlay, spend, notes, speech, state, line, ms, reason, text, id
         case description, reasons, confirmed, message, parts
         case protocolVersion = "protocol"
         case talkKey = "talk_key"
+        case commandKey = "command_key"
         case dryRun = "dry_run"
         case countdownMs = "countdown_ms"
         case routesDir = "routes_dir"
@@ -150,14 +201,16 @@ extension EngineMessage {
                 version: raw.version ?? "",
                 mode: try need(raw.mode, "mode"),
                 talkKey: try need(raw.talkKey, "talk_key"),
+                commandKey: raw.commandKey?.value,
                 overlay: try need(raw.overlay, "overlay"),
                 spend: raw.spend,
                 notes: raw.notes ?? [],
+                speech: raw.speech?.value,
                 routesDir: raw.routesDir,
                 logFile: raw.logFile))
         case "status":
             return .status(
-                state: try need(raw.state, "state"), line: try need(raw.line, "line"),
+                state: try need(raw.state?.value, "state"), line: try need(raw.line, "line"),
                 ms: raw.ms, dryRun: raw.dryRun ?? false, reason: raw.reason)
         case "partial": return .partial(try need(raw.text, "text"))
         case "corrected":
@@ -179,6 +232,10 @@ extension EngineMessage {
         case "spend": return .spend(try need(raw.line, "line"))
         case "error": return .error(try need(raw.message, "message"))
         case "bye": return .bye
+        case "speech":
+            // Decoded from the same fields as the hello's speech object.
+            let info = try? JSONDecoder().decode(SpeechInfo.self, from: Data(line.utf8))
+            return .speech(try need(info, "state"))
         default: return .unknown(raw.type)
         }
     }

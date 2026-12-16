@@ -1,10 +1,15 @@
 // The menu-bar item, its menu, and the wiring between the engine's
-// messages and the overlay, the prompt and the talk key. No logic: every
-// decision is the engine's. If the engine exits, the shell says so, offers
-// a restart and does nothing on its own.
+// messages and the overlay, the prompt, the command field and the talk key.
+// No logic: every decision is the engine's. If the engine exits, the shell
+// says so, offers a restart and does nothing on its own.
+//
+// Start-up needs nothing but the engine: no microphone permission, no
+// speech helper, no models. Speech that is missing shows as a line in the
+// menu (the engine's note or notice), never as an alert.
 
 import AppKit
 import ReflexProtocol
+import ReflexShellCore
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
@@ -12,6 +17,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let stateItem = NSMenuItem(title: "Starting the engine…", action: nil, keyEquivalent: "")
     private let noteItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let spendItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    /// The speech status ("Speech: off (no speech helper); typing works").
+    /// A status line only: speech missing is never an alert.
+    private let speechItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private var speechLine: String?
+    /// Shown only when the shortcut could not be registered.
+    private let shortcutItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private var dryItem: NSMenuItem!
     private var realItem: NSMenuItem!
     private var restartItem: NSMenuItem!
@@ -21,6 +32,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let confirm = ConfirmPanel()
     private let typePanel = TypePanel()
     private var talkKey: TalkKeyMonitor?
+    private let commandKey = GlobalHotKey()
+    private var typeItem: NSMenuItem!
 
     private var mode: Mode = .dryRun
     private var listening = false
@@ -31,7 +44,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The last corrected transcript, held in memory for "Edit last
     /// transcript…" only; never written anywhere.
     private var lastTranscript: String?
-    private var editing = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -39,18 +51,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
         refreshTitle()
         confirm.onAnswer = { [weak self] id, yes in self?.engine?.send(.confirm(id: id, yes: yes)) }
-        typePanel.onSubmit = { [weak self] text in
-            guard let self else { return }
-            self.engine?.send(self.editing ? .edit(text) : .typed(text))
-            self.editing = false
+        // The panel calls this only after it is closed and no longer key.
+        typePanel.send = { [weak self] m in self?.engine?.send(m) }
+        typePanel.onRestart = { [weak self] in self?.startEngine() }
+        commandKey.onPress = { [weak self] in self?.typePanel.toggle() }
+        // The shortcut works before the engine is up, so the field can say
+        // the engine is not running and offer a restart.
+        setCommandKey(HotKeySpec.default)
+        if SelfCheck.enabled {
+            // Debug only: nothing typed is sent anywhere. With the engine
+            // variant the engine starts (dry run, as configured) and only
+            // the hello is exchanged.
+            if SelfCheck.withEngine { startEngine() }
+            SelfCheck.run(panel: typePanel, shortcut: commandKey.spec,
+                          withEngine: SelfCheck.withEngine, engineUp: { [weak self] in self?.engineUp ?? false },
+                          menuLines: { [weak self] in self?.menuLines() ?? [] })
+            return
         }
         startEngine()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         quitting = true
+        commandKey.unregister()
         talkKey?.stop()
         engine?.stop()
+    }
+
+    /// Registers the command field's shortcut. A failure is a menu line,
+    /// never an alert; the menu item still opens the field.
+    private func setCommandKey(_ spec: HotKeySpec) {
+        if commandKey.spec == spec { return }
+        let status = commandKey.register(spec)
+        if status == noErr {
+            shortcutItem.isHidden = true
+            typePanel.shortcut = spec.display
+            typeItem.title = "Type a request…  \(spec.display)"
+        } else {
+            shortcutItem.title = "Shortcut \(spec.display) is taken by another app (\(status))"
+            shortcutItem.isHidden = false
+            typeItem.title = "Type a request…"
+        }
     }
 
     // MARK: Menu
@@ -67,15 +108,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         noteItem.isHidden = true
         spendItem.isEnabled = false
         spendItem.isHidden = true
+        speechItem.isEnabled = false
+        speechItem.isHidden = true
+        shortcutItem.isEnabled = false
+        shortcutItem.isHidden = true
         dryItem = item("Dry run (nothing is sent)", #selector(chooseDry))
         realItem = item("Real input", #selector(chooseReal))
         restartItem = item("Restart engine", #selector(restartEngine))
         restartItem.isHidden = true
+        typeItem = item("Type a request…", #selector(typeRequest))
         menu.delegate = self
         for i in [
-            stateItem, noteItem, restartItem!, .separator(),
+            stateItem, speechItem, noteItem, shortcutItem, restartItem!, .separator(),
             dryItem!, realItem!, .separator(),
-            item("Type a request…", #selector(typeRequest), "t"),
+            typeItem!,
             item("Stop", #selector(stopRequest)),
             item("Undo last correction", #selector(undoCorrection)),
             item("Edit last transcript…", #selector(editTranscript)), .separator(),
@@ -87,6 +133,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ] {
             menu.addItem(i)
         }
+    }
+
+    /// The visible menu lines, for the self-check.
+    func menuLines() -> [String] {
+        menu.items.filter { !$0.isHidden && !$0.isSeparatorItem }.map(\.title)
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -121,15 +172,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func chooseDry() { engine?.send(.setMode(.dryRun)) }
     @objc private func chooseReal() { engine?.send(.setMode(.real)) }
     @objc private func typeRequest() {
-        guard engineUp else { return }
-        editing = false
+        // Opens even with the engine down: the field then says so and
+        // offers a restart.
         typePanel.show()
     }
     @objc private func undoCorrection() { engine?.send(.undo) }
     @objc private func editTranscript() {
-        guard engineUp, let last = lastTranscript else { return }
-        editing = true
-        typePanel.show(prefill: last, title: "Reflex: correct what you said (Return runs it)")
+        guard let last = lastTranscript else { return }
+        typePanel.show(prefill: last, purpose: .editTranscript)
     }
     @objc private func stopRequest() { engine?.send(.cancel) }
     @objc private func reloadRoutes() { engine?.send(.reload) }
@@ -163,6 +213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func engineExited(_ code: Int32, why: String? = nil) {
         engineUp = false
+        typePanel.setEngineUp(false)
         listening = false
         talkKey?.stop()
         talkKey = nil
@@ -184,15 +235,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             engineUp = true
+            typePanel.setEngineUp(true)
+            if let key = h.commandKey {
+                if let spec = HotKeySpec(key) {
+                    setCommandKey(spec)
+                } else {
+                    shortcutItem.title = "command_key \(key.name) is not usable; the shortcut stays \(commandKey.spec?.display ?? "off")"
+                    shortcutItem.isHidden = false
+                }
+            }
             mode = h.mode
             routesDir = h.routesDir
             logFile = h.logFile
             overlay.atTop = h.overlay.position != "bottom"
             overlay.linger = Double(h.overlay.lingerMs) / 1000
             setNote(h.notes.joined(separator: "; "))
+            if let sp = h.speech { showSpeech(sp) }
             showSpend(h.spend)
             setState("Ready")
-            startTalkKey(h.talkKey)
+            if !SelfCheck.enabled { startTalkKey(h.talkKey) }
             refreshTitle()
         case .status(let state, let line, _, _, _):
             setState(line)
@@ -214,6 +275,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .reply(let t): overlay.show(t, fade: true)
         case .step: break
         case .notice(let t):
+            // The engine repeats each speech status as a notice for older
+            // shells; this shell shows it in the menu only.
+            if t == speechLine { break }
             setNote(t)
             overlay.show(t, fade: true)
         case .mode(let m):
@@ -224,8 +288,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .confirmClosed(let id, _, _): confirm.close(id: id)
         case .spend(let line): showSpend(line)
         case .error(let message): setNote("Engine: \(message)")
+        case .speech(let sp): showSpeech(sp)
         case .bye, .unknown: break
         }
+    }
+
+    private func showSpeech(_ sp: SpeechInfo) {
+        speechLine = sp.line
+        speechItem.title = sp.line
+        speechItem.isHidden = sp.line.isEmpty
     }
 
     private func showSpend(_ line: String?) {

@@ -9,7 +9,13 @@
 #   Reflex.app/Contents/MacOS/reflex               the engine; the shell runs `reflex serve`
 #   Reflex.app/Contents/MacOS/reflex-voice-coreml  the speech helper, found beside the engine
 # All three live in one bundle (id dev.reflex.app), so Accessibility, Input
-# Monitoring and Microphone attach to Reflex.app.
+# Monitoring and Microphone attach to Reflex.app. Typed use in dry run needs
+# Accessibility only; the command-field shortcut (Option+Space) needs no
+# permission. The speech helper is optional: without it Reflex starts and
+# typed requests work.
+#
+# The bundle runs from the output folder as it is:
+#   open target/reflex-app/Reflex.app
 #
 # Environment:
 #   PROFILE=debug      debug engine and shell (default: release)
@@ -109,3 +115,4 @@ for bin in "$app/Contents/MacOS/reflex" "$app/Contents/MacOS/reflex-voice-coreml
 done
 codesign --force --sign - "$app"
 echo "$app"
+echo "bundle.sh: launch with: open \"$app\" (nothing was installed)" >&2

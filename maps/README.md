@@ -18,9 +18,9 @@ forced to `shadow` and loses its links and calls (D13, D21).
 | `system-settings.yaml` | `system_settings` | `com.apple.systempreferences` | 16 | 1 |
 | `obsidian.yaml` | `obsidian` | `md.obsidian` | 1 | 1 |
 | `notes.yaml` | `notes` | `com.apple.Notes` | 1 | 0 |
-| `calendar.yaml` | `calendar` | `com.apple.iCal` | 6 | 0 |
+| `calendar.yaml` | `calendar` | `com.apple.iCal` | 6 | 1 |
 
-59 routines, 48 of them outside the fixture. Obsidian, Notes and Calendar
+59 routines, 48 of them outside the fixture; 19 active. Obsidian, Notes and Calendar
 are the MVP apps; their maps are written from the real-app trial of
 2026-12-15 (`crates/reflex-trials`).
 
@@ -91,8 +91,9 @@ percent-encoded.
    with the map's `bundle_id`, goal `frontmost(<app>)`, plus negatives, an
    opposite (`quit`), extra phrasings, or a status. Kept: fixture, Slack,
    Finder, Safari, Chrome, Mail and System Settings (negatives, the quit
-   opposite, extra phrasings such as "open my email"), and Calendar (shadow
-   on purpose, so the failed trial launch is not generated as active).
+   opposite, extra phrasings such as "open my email"), and Calendar
+   (negatives and "launch apple calendar"; active, its launch passed 3 of 3
+   in the trial).
    Left to the generated routine: Obsidian and Notes, whose launches passed
    in the trial. A deep-link route never starts with a launch step, because
    the link opens the app itself.
@@ -124,7 +125,9 @@ percent-encoded.
    `# trial-evidence: <date> route=<route key> runs=<n> ok=<n> results=<files>`
    with at least 3 runs, all passing, and result files under
    `crates/reflex-trials/results/`. Today that is only
-   `obsidian.new_note_with_text`. A step that creates something (a new
+   `obsidian.new_note_with_text`. An evidence line is written only for the
+   checks the trial actually evaluated: a run that delivered a command
+   without the map's check does not count as evidence for that check. A step that creates something (a new
    note) carries `always: true` so it is never skipped because its check
    already holds.
 8. **Sources.** Every URL scheme, pane id and shortcut has its source URL in
@@ -176,11 +179,11 @@ routine built only from documented launches or URLs, `no` for shadow.
 | mail | `mail.forward` | 2 | keyboard | shadow | yes | - | no |
 | system_settings | `system_settings.open` | 3 | link (launch) | active | yes | - | docs |
 | system_settings | `system_settings.quit` | 2 | link (quit) | shadow | yes | - | no |
-| obsidian | `obsidian.new_note_with_text` | 3 | ax, keyboard | active | yes | - | real trial (3/3 per route) |
-| notes | `notes.new_note_with_text` | 3 | ax, keyboard | shadow | yes | - | no (keyboard 1/2, menu never run) |
-| calendar | `calendar.open` | 3 | link (launch) | shadow | yes | - | no (failed 0/1) |
-| calendar | `calendar.today` | 2 | ax, keyboard | shadow | yes | - | no |
-| calendar | `calendar.view_day`, `view_week`, `view_month`, `view_year` | 2 each | ax, keyboard | shadow | yes | - | no |
+| obsidian | `obsidian.new_note_with_text` | 3 | keyboard (both routes end by typing) | active | yes | - | real trial (3/3 per route, act-recheck2.json) |
+| notes | `notes.new_note_with_text` | 3 | keyboard (both routes end by typing) | shadow | yes | - | partly (both routes 3/3 with the trial's check, not the map's; 25 s time-to-done) |
+| calendar | `calendar.open` | 3 | link (launch) | active | yes | - | real trial (3/3) |
+| calendar | `calendar.today` | 2 | ax, keyboard | shadow | yes | - | command 3/3 per route; no state check exists |
+| calendar | `calendar.view_day`, `view_week`, `view_month`, `view_year` | 2 each | ax, keyboard | shadow | yes | - | command 3/3 per route; the check-mark check is not yet run live |
 | system_settings | 14 pane routines (`wifi`, `bluetooth`, `network`, `sound`, `displays`, `notifications`, `focus`, `battery`, `keyboard`, `trackpad`, `appearance`, `desktop_dock`, `privacy_security`, `software_update`) | 2 or 3 each | link | shadow | yes | - | no |
 
 ## What a human must check live before promoting a shadow routine
@@ -216,17 +219,17 @@ before the run, true after it, and every step's check passed.
    Wi-Fi and Focus come from fewer sources), and that the window title is
    the pane name. Check whether "Wi-Fi" is written with a non-breaking
    hyphen (U+2011).
-8. **Notes** (`notes.new_note_with_text`): the keyboard route passed 1 of
-   2 runs and the menu route never ran. It needs raised accessibility
-   limits (about 4000 table rows come before the editor), and the new
-   check `focused(role=TextArea) && focused.value == ""` has not run.
-9. **Calendar**: why bring-forward failed in its only run; then find a
-   readable view state (the selected view) so the view and today steps get
-   a check and a goal that is false before acting.
+8. **Notes** (`notes.new_note_with_text`): both routes passed 3 of 3, but
+   with the trial's "lacks the trial mark" check, not this map's
+   `focused.value == ""`. Re-run with the map's check once the reflex-ax
+   read speed fix lands (time-to-done was about 25 s).
+9. **Calendar views** (`view_day`, `view_week`, `view_month`, `view_year`):
+   re-run with the check `value(role=MenuItem, id=<view>-view-menu-item) ==
+   "1"`. The trial delivered the commands but did not evaluate it.
+   `calendar.today` needs a readable "showing today" state first.
 10. **Obsidian** (already active): the checks need the English default
    note name "Untitled"; the map spells `frontmost(obsidian)` where the
-   trial wrote `frontmost(md.obsidian)`, so the app id to bundle id
-   mapping should be seen once live.
+   trial wrote `frontmost(md.obsidian)`.
 11. **Bundle ids** not stated on an Apple page: `com.apple.finder`,
    `com.apple.Safari`, `com.apple.systempreferences` (read
    `CFBundleIdentifier` from each app's `Info.plist`).

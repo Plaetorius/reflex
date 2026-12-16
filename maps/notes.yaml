@@ -4,17 +4,18 @@
 # README "Results", trial file trials/notes.yaml). Bundle id com.apple.Notes
 # as used by that trial's launch steps.
 #
-# What is unverified:
-# - Keyboard route (ui#0): 1 pass in 2 runs (results act-notes-1.json,
-#   act-notes-2.json); the second run's check failed after cmd+n.
-# - Menu route (ui#1): never run.
-# - Reading Notes needs raised accessibility limits: under the default
-#   MacAx limits (3000 nodes, 2 s) the editor and the menu bar are never
-#   read, because a note table of about 4000 nodes comes first. The trial
-#   used a 10 s budget and 20000 nodes.
-# - The new-note check now reads "the focused text area is empty"
-#   (focused.value == ""), which the trial could not write; it ran with
-#   "the focused text area lacks the trial mark".
+# What is verified: on the current executor both routes passed 3 of 3
+# (results act-recheck2-notes.json): keyboard cmd+n and File > New Note by
+# accessibility, each followed by typing.
+#
+# What holds it back (status stays shadow):
+# - Time-to-done was about 25 s per run. Reading Notes' tree is slow (a note
+#   table of about 4000 nodes comes before the editor); the fix is pending
+#   in reflex-ax. Promote after it lands and a re-run is fast.
+# - The new-note check here reads "the focused text area is empty"
+#   (focused.value == ""). The trial ran with "the focused text area lacks
+#   the trial mark", so this exact check has not been evaluated live, and no
+#   trial-evidence line is recorded for it.
 #
 # No "open Notes" routine here: the store generates "open / launch / switch
 # to Notes" from the installed app (a direct launch by bundle id), and the
@@ -46,8 +47,8 @@ routines:
     # already holding the text satisfies it.
     goal: 'value(role=TextArea) contains "{text}"'
     reversible: true # an added note; deleting it undoes it
-    # unverified: needs a live check (keyboard route 1 of 2, menu route never
-    # run, default accessibility limits too low for Notes)
+    # unverified: needs a live check (the empty-field check has not run live;
+    # 25 s time-to-done until the reflex-ax fix lands)
     status: shadow
     valid_for: { app: notes }
     routes:

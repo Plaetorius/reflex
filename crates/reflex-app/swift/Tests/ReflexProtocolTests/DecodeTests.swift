@@ -14,6 +14,31 @@ final class DecodeTests: XCTestCase {
         XCTAssertEqual(h.notes, ["speech is off"])
     }
 
+    func testHelloCommandKeyIsOptional() throws {
+        let without = #"{"type":"hello","protocol":1,"mode":"dry_run","talk_key":{"name":"right_option","keycode":61},"overlay":{"position":"top","linger_ms":2500}}"#
+        guard case .hello(let a) = try EngineMessage.decode(without) else { return XCTFail() }
+        XCTAssertNil(a.commandKey)
+        let with = #"{"type":"hello","protocol":1,"mode":"dry_run","talk_key":{"name":"right_option","keycode":61},"command_key":{"name":"option+space","keycode":49,"modifiers":["option"]},"overlay":{"position":"top","linger_ms":2500}}"#
+        guard case .hello(let b) = try EngineMessage.decode(with) else { return XCTFail() }
+        XCTAssertEqual(b.commandKey, CommandKey(name: "option+space", keycode: 49, modifiers: ["option"]))
+        // A malformed command_key does not lose the hello.
+        let bad = #"{"type":"hello","protocol":1,"mode":"dry_run","talk_key":{"name":"right_option","keycode":61},"command_key":"option+space","overlay":{"position":"top","linger_ms":2500}}"#
+        guard case .hello(let c) = try EngineMessage.decode(bad) else { return XCTFail() }
+        XCTAssertNil(c.commandKey)
+    }
+
+    func testSpeechStatus() throws {
+        let hello = #"{"type":"hello","protocol":1,"mode":"dry_run","talk_key":{"name":"right_option","keycode":61},"overlay":{"position":"top","linger_ms":2500},"speech":{"state":"unavailable","line":"Speech: off (no speech helper); typing works"}}"#
+        guard case .hello(let h) = try EngineMessage.decode(hello) else { return XCTFail() }
+        XCTAssertEqual(h.speech, SpeechInfo(state: .unavailable, line: "Speech: off (no speech helper); typing works"))
+        XCTAssertEqual(
+            try EngineMessage.decode(#"{"type":"speech","state":"ready","line":"speech ready (models loaded in 900 ms)"}"#),
+            .speech(SpeechInfo(state: .ready, line: "speech ready (models loaded in 900 ms)")))
+        XCTAssertThrowsError(try EngineMessage.decode(#"{"type":"speech","state":"sleepy","line":"x"}"#))
+        // A status line still needs an engine state.
+        XCTAssertThrowsError(try EngineMessage.decode(#"{"type":"status","state":"ready","line":"x"}"#))
+    }
+
     func testStatusAndLines() throws {
         XCTAssertEqual(
             try EngineMessage.decode(#"{"type":"status","state":"done","line":"Done in 12 ms","ms":12,"dry_run":false}"#),

@@ -6,8 +6,8 @@
 
 use reflex_store::{parse_yaml_file_with_trust, SqliteStore, Trust, YamlDoc};
 use reflex_types::{
-    render_url, tokens, AppMap, Entity, ResolvedBy, Route, Routine, Rung, SlotType, SlotValue,
-    SlotValues, Status, Step, StepAction, Store, Token,
+    render_url, tokens, AppMap, Entity, Predicate, ResolvedBy, Route, Routine, Rung, SlotType,
+    SlotValue, SlotValues, Status, Step, StepAction, Store, Token,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -629,6 +629,62 @@ fn no_route_starts_with_a_step_its_own_deep_link_makes_redundant() {
                 "{}: a launch before a deep link that opens the app anyway",
                 r.id
             );
+        }
+    }
+}
+
+#[test]
+fn every_trial_evidence_line_is_well_formed_and_cites_existing_results() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut lines = 0;
+    for (path, text, map) in maps() {
+        for r in &map.routines {
+            // Panics on a malformed line or a missing result file.
+            for e in trial_evidence(block(&text, r.id.as_str())) {
+                assert!(
+                    (0..r.routes.len())
+                        .any(|i| r.route_key(i).as_deref() == Some(e.route.as_str())),
+                    "{}: trial evidence for route {} that the routine does not have",
+                    r.id,
+                    e.route
+                );
+                lines += 1;
+            }
+        }
+        // Any result file a map names anywhere, comments included, exists.
+        for (i, _) in text.match_indices("crates/reflex-trials/results/") {
+            let rest = &text[i..];
+            let end = rest
+                .find(|c: char| c.is_whitespace() || c == ',' || c == ')')
+                .unwrap_or(rest.len());
+            let cited = &rest[..end];
+            assert!(
+                root.join(cited).is_file(),
+                "{} cites {cited}, which does not exist",
+                path.display()
+            );
+        }
+        // Produced by a stale binary and deleted.
+        assert!(!text.contains("act-recheck.json"), "{}", path.display());
+    }
+    assert!(lines > 0);
+}
+
+#[test]
+fn every_goal_and_check_parses_and_renders_with_sample_values() {
+    for (_, r) in routines(&maps()) {
+        let texts = r
+            .goal
+            .iter()
+            .cloned()
+            .chain(steps(r).into_iter().filter_map(|s| s.expect));
+        for text in texts {
+            let predicate: Predicate = text
+                .parse()
+                .unwrap_or_else(|e| panic!("{}: {text:?} does not parse: {e}", r.id));
+            predicate
+                .render(&sample_slots(&text))
+                .unwrap_or_else(|e| panic!("{}: {text:?} does not render: {e}", r.id));
         }
     }
 }

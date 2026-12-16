@@ -1,7 +1,7 @@
 # App map of Obsidian (Electron) for macOS.
 #
-# Written from the real-app trial of 2026-12-15 (crates/reflex-trials,
-# README "Results", trial file trials/obsidian.yaml). Bundle id md.obsidian
+# Written from the real-app trials of 2026-12-15 (crates/reflex-trials,
+# trial file trials/obsidian.yaml; evidence: results/act-recheck2.json). Bundle id md.obsidian
 # as used by that trial's launch steps, which passed in every run.
 #
 # Caveats:
@@ -47,10 +47,9 @@ routines:
     goal: 'focused.value contains "{text}" || window.title contains "{text}"'
     reversible: true # an added note; deleting it undoes it
     status: active
-    # trial-evidence: 2026-12-15 route=ui#0 runs=3 ok=3 results=crates/reflex-trials/results/act-obsidian-1.json,crates/reflex-trials/results/act-obsidian-2.json
-    # trial-evidence: 2026-12-15 route=ui#1 runs=3 ok=3 results=crates/reflex-trials/results/act-obsidian-3.json
-    # (act-obsidian-1: one keyboard run passed; its other runs were refused
-    # by the runner before acting, under an older new-note check.)
+    # Re-run on the current executor, both routes clean in one file:
+    # trial-evidence: 2026-12-15 route=ui#0 runs=3 ok=3 results=crates/reflex-trials/results/act-recheck2.json
+    # trial-evidence: 2026-12-15 route=ui#1 runs=3 ok=3 results=crates/reflex-trials/results/act-recheck2.json
     valid_for: { app: obsidian }
     routes:
       - via: ui # ui#0, keyboard

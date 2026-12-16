@@ -14,20 +14,24 @@
 # year-view-menu-item, go-to-today-menu-item), which the trial found stable;
 # their titles are localized.
 #
-# What is unverified:
-# - Bring forward failed in its only run (results act-calendar.json): the
-#   launch check did not pass, and the app that was in front before came
-#   back in front.
-# - The view and today steps have no check: the accessibility tree shows no
-#   view state yet (menu items carry no checkmark in AxNode, and the window
-#   was a splash window when observed). Their goal is therefore only
-#   "Calendar is frontmost", which already holds once Calendar is in front,
-#   so under amendment 2 these routines would do nothing until a real view
-#   check exists. They stay shadow.
+# Trial on the current executor (results act-recheck2-calendar.json): open,
+# today and the four views passed 3 of 3 on every route (11 route keys, 33
+# runs). Those runs prove the commands deliver. They do not prove the
+# checks below:
+# - The view routines now check the selected view: reflex-ax reads a menu
+#   item's check mark as its value ("1" or "0"), so
+#   value(id=<view>-view-menu-item) == "1" is both the step check and the
+#   goal. The trial ran these steps WITHOUT that check, so the predicate is
+#   unverified live and no trial-evidence line is recorded for it. Shadow
+#   until a re-run evaluates it.
+# - Today has no state check: no predicate tells that the calendar shows
+#   today (no menu item is marked for it). Its goal is only "Calendar is
+#   frontmost", which already holds once Calendar is in front, so under
+#   amendment 2 it would do nothing. Shadow.
 #
-# The hand-written `calendar.open` is kept on purpose: it is shadow, and a
-# hand-written launch of com.apple.iCal stops the store from generating an
-# active "open Calendar" routine for a launch that failed in the trial.
+# The hand-written `calendar.open` is kept: it adds negatives and the
+# phrasing "launch apple calendar" to what the store generates for an
+# installed app. Its launch passed 3 of 3, so it is active.
 
 app: calendar
 bundle_id: com.apple.iCal
@@ -55,8 +59,9 @@ routines:
       - "quit calendar"
     goal: 'frontmost(calendar)'
     reversible: true
-    # unverified: needs a live check (bring forward failed in its only trial run)
-    status: shadow
+    status: active
+    # The trial wrote this check as frontmost(com.apple.iCal); same predicate.
+    # trial-evidence: 2026-12-15 route=ui#0 runs=3 ok=3 results=crates/reflex-trials/results/act-recheck2-calendar.json
     valid_for: { app: calendar }
     routes:
       - via: ui # direct launch by bundle id (link rung)
@@ -74,8 +79,8 @@ routines:
     # Closest true statement: no view state is readable yet.
     goal: 'frontmost(calendar)'
     reversible: true
-    # unverified: needs a live check (no check on the step; bring forward
-    # failed in the trial)
+    # unverified: needs a live check (no predicate can tell "showing today";
+    # the command itself passed 3 of 3 on both routes)
     status: shadow
     valid_for: { app: calendar }
     routes:
@@ -96,11 +101,11 @@ routines:
     negatives:
       - "add an event this day"
       - "delete my events this day"
-    # Closest true statement: no view state is readable yet.
-    goal: 'frontmost(calendar)'
+    # The view menu item carries the check mark of the selected view.
+    goal: 'value(role=MenuItem, id=day-view-menu-item) == "1"'
     reversible: true
-    # unverified: needs a live check (no check on the step; bring forward
-    # failed in the trial)
+    # unverified: needs a live check (the check-mark predicate is new; the
+    # trial ran this command 3 of 3 per route without it)
     status: shadow
     valid_for: { app: calendar }
     routes:
@@ -108,10 +113,11 @@ routines:
         steps:
           - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
           - ax_press: { role: MenuItem, identifier: day-view-menu-item }
+            expect: 'value(role=MenuItem, id=day-view-menu-item) == "1"'
       - via: ui # keyboard
         steps:
           - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
-          - { press: cmd+1 }
+          - { press: cmd+1, expect: 'value(role=MenuItem, id=day-view-menu-item) == "1"' }
 
   - id: calendar.view_week
     verb: show
@@ -121,11 +127,11 @@ routines:
     negatives:
       - "add an event this week"
       - "delete my events this week"
-    # Closest true statement: no view state is readable yet.
-    goal: 'frontmost(calendar)'
+    # The view menu item carries the check mark of the selected view.
+    goal: 'value(role=MenuItem, id=week-view-menu-item) == "1"'
     reversible: true
-    # unverified: needs a live check (no check on the step; bring forward
-    # failed in the trial)
+    # unverified: needs a live check (the check-mark predicate is new; the
+    # trial ran this command 3 of 3 per route without it)
     status: shadow
     valid_for: { app: calendar }
     routes:
@@ -133,10 +139,11 @@ routines:
         steps:
           - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
           - ax_press: { role: MenuItem, identifier: week-view-menu-item }
+            expect: 'value(role=MenuItem, id=week-view-menu-item) == "1"'
       - via: ui # keyboard
         steps:
           - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
-          - { press: cmd+2 }
+          - { press: cmd+2, expect: 'value(role=MenuItem, id=week-view-menu-item) == "1"' }
 
   - id: calendar.view_month
     verb: show
@@ -146,11 +153,11 @@ routines:
     negatives:
       - "add an event this month"
       - "delete my events this month"
-    # Closest true statement: no view state is readable yet.
-    goal: 'frontmost(calendar)'
+    # The view menu item carries the check mark of the selected view.
+    goal: 'value(role=MenuItem, id=month-view-menu-item) == "1"'
     reversible: true
-    # unverified: needs a live check (no check on the step; bring forward
-    # failed in the trial)
+    # unverified: needs a live check (the check-mark predicate is new; the
+    # trial ran this command 3 of 3 per route without it)
     status: shadow
     valid_for: { app: calendar }
     routes:
@@ -158,10 +165,11 @@ routines:
         steps:
           - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
           - ax_press: { role: MenuItem, identifier: month-view-menu-item }
+            expect: 'value(role=MenuItem, id=month-view-menu-item) == "1"'
       - via: ui # keyboard
         steps:
           - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
-          - { press: cmd+3 }
+          - { press: cmd+3, expect: 'value(role=MenuItem, id=month-view-menu-item) == "1"' }
 
   - id: calendar.view_year
     verb: show
@@ -171,11 +179,11 @@ routines:
     negatives:
       - "add an event this year"
       - "delete my events this year"
-    # Closest true statement: no view state is readable yet.
-    goal: 'frontmost(calendar)'
+    # The view menu item carries the check mark of the selected view.
+    goal: 'value(role=MenuItem, id=year-view-menu-item) == "1"'
     reversible: true
-    # unverified: needs a live check (no check on the step; bring forward
-    # failed in the trial)
+    # unverified: needs a live check (the check-mark predicate is new; the
+    # trial ran this command 3 of 3 per route without it)
     status: shadow
     valid_for: { app: calendar }
     routes:
@@ -183,7 +191,8 @@ routines:
         steps:
           - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
           - ax_press: { role: MenuItem, identifier: year-view-menu-item }
+            expect: 'value(role=MenuItem, id=year-view-menu-item) == "1"'
       - via: ui # keyboard
         steps:
           - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
-          - { press: cmd+4 }
+          - { press: cmd+4, expect: 'value(role=MenuItem, id=year-view-menu-item) == "1"' }

@@ -13,9 +13,17 @@ let package = Package(
     ],
     targets: [
         .target(name: "ReflexProtocol", path: "Sources/ReflexProtocol"),
+        // The command field's pure state (open/close/submit order, history
+        // recall, the shortcut's key codes, placement). No AppKit, so it is
+        // unit-tested without opening a window or registering a hot key.
+        .target(
+            name: "ReflexShellCore",
+            dependencies: ["ReflexProtocol"],
+            path: "Sources/ReflexShellCore"
+        ),
         .executableTarget(
             name: "ReflexShell",
-            dependencies: ["ReflexProtocol"],
+            dependencies: ["ReflexProtocol", "ReflexShellCore"],
             path: "Sources/ReflexShell",
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
@@ -23,6 +31,11 @@ let package = Package(
             name: "ReflexProtocolTests",
             dependencies: ["ReflexProtocol"],
             path: "Tests/ReflexProtocolTests"
+        ),
+        .testTarget(
+            name: "ReflexShellCoreTests",
+            dependencies: ["ReflexShellCore", "ReflexProtocol"],
+            path: "Tests/ReflexShellCoreTests"
         ),
     ]
 )
