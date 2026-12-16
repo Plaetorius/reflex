@@ -10,7 +10,7 @@
 //! spoken-forms job, and that job runs only when the Claude fallback is
 //! enabled, never during a request.
 
-use reflex_types::{Alias, AxTree, Correction, Term};
+use reflex_types::{Alias, AxTree, Correction, CorrectionRule, Term};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -178,7 +178,10 @@ pub struct Piece {
 pub fn pieces(raw: &str, corrections: &[Correction]) -> Vec<Piece> {
     let words: Vec<&str> = raw.split_whitespace().collect();
     let mut sorted: Vec<&Correction> = corrections.iter().collect();
-    sorted.sort_by_key(|c| c.first_word);
+    // A restart spans every word heard and its text already holds the
+    // other entries' words: it goes first, and the entries inside it are
+    // shown through it.
+    sorted.sort_by_key(|c| (c.first_word, c.rule != CorrectionRule::Restart));
     let mut out: Vec<Piece> = Vec::new();
     let mut plain = String::new();
     let mut i = 0;
@@ -223,18 +226,40 @@ pub fn pieces(raw: &str, corrections: &[Correction]) -> Vec<Piece> {
 /// The transcript with the words of the corrections at `undo` put back as
 /// heard and every other correction kept.
 pub fn revert(raw: &str, corrections: &[Correction], undo: &[usize]) -> String {
-    pieces(
-        raw,
-        &corrections
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !undo.contains(i))
-            .map(|(_, c)| c.clone())
-            .collect::<Vec<_>>(),
-    )
-    .into_iter()
-    .map(|p| p.text)
-    .collect::<String>()
+    pieces(raw, &kept(raw, corrections, undo))
+        .into_iter()
+        .map(|p| p.text)
+        .collect::<String>()
+}
+
+/// The corrections not at `undo`. A kept restart's text holds the words
+/// of every other entry: the undone ones are put back in it as heard.
+pub fn kept(raw: &str, corrections: &[Correction], undo: &[usize]) -> Vec<Correction> {
+    let words: Vec<&str> = raw.split_whitespace().collect();
+    let undone: Vec<(String, String)> = undo
+        .iter()
+        .filter_map(|&i| corrections.get(i))
+        .filter(|x| x.rule != CorrectionRule::Restart)
+        .map(|x| {
+            let heard = words
+                .get(x.first_word..=x.last_word)
+                .map(|w| w.join(" "))
+                .unwrap_or_else(|| x.heard.clone());
+            (x.canonical.clone(), heard)
+        })
+        .collect();
+    corrections
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !undo.contains(i))
+        .map(|(_, x)| {
+            let mut x = x.clone();
+            if x.rule == CorrectionRule::Restart {
+                x.canonical = redact(&x.canonical, &undone);
+            }
+            x
+        })
+        .collect()
 }
 
 /// `text` with every hidden canonical name (see [`Scrubbed::hidden`])
@@ -342,7 +367,7 @@ pub fn scrub(c: &reflex_match::vocab::Corrected) -> Scrubbed {
         .collect();
     let text = revert(&c.raw, &c.corrections, &unstorable);
     let words: Vec<&str> = c.raw.split_whitespace().collect();
-    let hidden = unstorable
+    let hidden: Vec<(String, String)> = unstorable
         .iter()
         .map(|&i| {
             let x = &c.corrections[i];
@@ -359,13 +384,21 @@ pub fn scrub(c: &reflex_match::vocab::Corrected) -> Scrubbed {
     for &i in &unstorable {
         record.corrections[i].canonical = String::new();
     }
+    // A restart's text holds the on-screen words too: put back as heard.
+    for x in &mut record.corrections {
+        if x.rule == CorrectionRule::Restart {
+            x.canonical = redact(&x.canonical, &hidden);
+        }
+    }
     let learnable = reflex_match::vocab::Corrected {
         raw: c.raw.clone(),
         text,
         corrections: c
             .corrections
             .iter()
-            .filter(|x| x.source.may_be_stored())
+            // Stored terms only, and never a restart: it is no vocabulary
+            // match and is never learned as an alias.
+            .filter(|x| x.source.may_be_stored() && reflex_match::vocab::learns(x.rule))
             .cloned()
             .collect(),
         confirm: Vec::new(),
@@ -406,7 +439,7 @@ pub fn edited_span(raw: &str, edited: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reflex_types::{CorrectionRule, TermSource};
+    use reflex_types::TermSource;
 
     fn fix(heard_first: usize, heard_last: usize, canonical: &str) -> Correction {
         Correction {
@@ -418,6 +451,41 @@ mod tests {
             first_word: heard_first,
             last_word: heard_last,
         }
+    }
+
+    #[test]
+    fn a_restart_over_an_on_screen_term_keeps_only_the_heard_words() {
+        let raw = "zorb lax um sorry search for zorb lax";
+        let mut seen = fix(6, 7, "Zorblax");
+        seen.source = TermSource::OnScreen;
+        let restart = Correction {
+            heard: raw.into(),
+            canonical: "search for Zorblax".into(),
+            rule: CorrectionRule::Restart,
+            confidence: 1.0,
+            source: TermSource::User,
+            first_word: 0,
+            last_word: 7,
+        };
+        let c = reflex_match::vocab::Corrected {
+            raw: raw.into(),
+            text: "search for Zorblax".into(),
+            corrections: vec![fix(0, 1, "Zorblax"), seen, restart],
+            confirm: Vec::new(),
+            irreversible_verb: None,
+        };
+        // Shown: the restart's text, in one piece.
+        let shown: String = pieces(raw, &c.corrections)
+            .into_iter()
+            .map(|p| p.text)
+            .collect();
+        assert_eq!(shown, "search for Zorblax");
+        let s = scrub(&c);
+        assert_eq!(s.record.text, "search for zorb lax");
+        assert_eq!(s.record.corrections[2].canonical, "search for zorb lax");
+        // Neither the restart nor the screen term is learned.
+        assert_eq!(s.learnable.corrections.len(), 1);
+        assert_eq!(s.learnable.corrections[0].rule, CorrectionRule::Phonetic);
     }
 
     #[test]

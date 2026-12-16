@@ -377,7 +377,8 @@ fn unmatched_goes_to_the_fallback_when_one_is_configured() {
         PlannerConfig::default(),
     ));
     let mut h = harness(ExecMode::DryRun, Answer::new(false), move |p| {
-        p.planner = Some(planner)
+        p.planner = Some(planner);
+        p.plan_apps = vec![fixture_app::BUNDLE_ID.into()];
     });
     h.session
         .handle(Input::Typed("rearrange the zebra sock drawer".into()));

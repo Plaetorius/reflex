@@ -454,6 +454,7 @@ where
         permissions: info.permissions.as_ref().map(|p| p.read()),
     });
     let transcriber = parts.transcriber.clone();
+    let activations = parts.activations.clone();
     let sink = {
         let out = out_tx.clone();
         Arc::new(move |e: UiEvent| {
@@ -621,6 +622,14 @@ where
                 });
                 continue;
             }
+            // Recorded here, on the reader's thread, in any state: the
+            // history must not wait for a request to end.
+            In::AppActivated { bundle_id, pid } => {
+                if let Some(a) = &activations {
+                    a.record(&bundle_id, pid);
+                }
+                continue;
+            }
             In::Quit => break,
             In::Typed { text } => Input::Typed(text),
             In::TalkDown if answering.is_some() => continue,
@@ -655,6 +664,9 @@ where
             In::Reload => Input::Reload,
             In::Undo => Input::Undo,
             In::Edit { text } => Input::Edit(text),
+            In::PracticeStart => Input::PracticeStart,
+            In::PracticeSkip => Input::PracticeSkip,
+            In::PracticeStop => Input::PracticeStop,
         };
         if in_tx.send(input).is_err() {
             break;

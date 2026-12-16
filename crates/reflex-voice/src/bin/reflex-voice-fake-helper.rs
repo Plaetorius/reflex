@@ -25,7 +25,7 @@
 //!   once N words were recognised, then start a new segment
 //! - `--encoder-id ID`: echoed in sound lines (default `fake-encoder-v1`)
 //!
-//! With phrases (`P` frame) or context phrases (`C`), a final equal to one
+//! With phrases (`P` frame), context phrases (`C`) or front phrases (`F`), a final equal to one
 //! ignoring case becomes that phrase, after a `hypotheses` line.
 //! `--choose PHRASE`: that phrase, if listed, replaces any final (as the
 //! real helper may when the audio fits it), to test the library's guard.
@@ -54,6 +54,7 @@ enum Cmd {
     End,
     Phrases(Vec<String>),
     Context(Vec<String>),
+    Front(Vec<String>),
     Failed(&'static str, String),
 }
 
@@ -171,6 +172,10 @@ fn main() {
                         let list: Vec<String> = serde_json::from_slice(&body).unwrap_or_default();
                         let _ = tx.send(Cmd::Context(list));
                     }
+                    protocol::FRONT => {
+                        let list: Vec<String> = serde_json::from_slice(&body).unwrap_or_default();
+                        let _ = tx.send(Cmd::Front(list));
+                    }
                     protocol::MIC_START if live => {
                         send(json!({"ev": "mic", "status": mic_status}));
                         if mic_status == "not_determined" {
@@ -233,6 +238,7 @@ fn main() {
     let mut finals = 0u32;
     let mut phrases: Vec<String> = Vec::new();
     let mut context: Vec<String> = Vec::new();
+    let mut front: Vec<String> = Vec::new();
     let force = arg("--choose");
     let no_heard = std::env::args().any(|a| a == "--no-heard");
     let final_text = arg("--final-text");
@@ -293,11 +299,12 @@ fn main() {
                     let partial = script[seg_from..shown].join(" ");
                     let mut text = final_text.clone().unwrap_or_else(|| partial.clone());
                     let heard = text.clone();
-                    if !phrases.is_empty() || !context.is_empty() {
+                    if !phrases.is_empty() || !context.is_empty() || !front.is_empty() {
                         // A phrase equal to what was heard, ignoring case,
                         // replaces it (the real helper scores the audio).
                         let chosen = context
                             .iter()
+                            .chain(&front)
                             .chain(&phrases)
                             .find(|p| {
                                 p.eq_ignore_ascii_case(&text)
@@ -325,6 +332,7 @@ fn main() {
                 }
             }
             Cmd::Context(list) => context = list,
+            Cmd::Front(list) => front = list,
             Cmd::Phrases(list) => {
                 send(json!({"ev": "phrases", "count": list.len(), "build_ms": 0.0}));
                 phrases = list;

@@ -13,6 +13,7 @@
 //! Dry run is the default everywhere. Nothing here makes a network call;
 //! the fallback planner crate owns that. No telemetry.
 
+pub mod ask;
 pub mod cli;
 pub mod config;
 pub mod confirm;
@@ -26,6 +27,7 @@ pub mod menus;
 pub mod outcome;
 pub mod paths;
 pub mod pick;
+pub mod practice;
 pub mod protocol;
 pub mod record;
 pub mod serve;

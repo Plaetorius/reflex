@@ -141,6 +141,8 @@ struct State {
     last_capture: Option<CaptureTiming>,
     /// Where to keep each microphone press, if anywhere.
     keep_dir: Option<PathBuf>,
+    /// The label for the next press (practice mode), taken at its key down.
+    keep_label: Option<String>,
     /// Finals of the front press so far, for the kept index line.
     press_finals: Vec<String>,
     /// Whether the front press's clip arrived.
@@ -149,6 +151,7 @@ struct State {
     /// helper.
     phrases: Vec<String>,
     context: Vec<String>,
+    front: Vec<String>,
     last_hypotheses: Option<Hypotheses>,
     /// What the models heard for the latest final, before any phrase.
     last_heard: Option<String>,
@@ -175,6 +178,9 @@ struct Proc {
 struct Live {
     tx: Sender<TranscriptEvent>,
     session: Session,
+    /// What the user was asked to say in this press (practice mode), for
+    /// its kept index line.
+    label: Option<String>,
 }
 
 fn now_ms() -> u64 {
@@ -287,10 +293,12 @@ impl LocalTranscriber {
                 last_sound: None,
                 last_capture: None,
                 keep_dir: None,
+                keep_label: None,
                 press_finals: Vec::new(),
                 press_clip: false,
                 phrases: Vec::new(),
                 context: Vec::new(),
+                front: Vec::new(),
                 last_hypotheses: None,
                 last_heard: None,
                 last_partial: None,
@@ -364,6 +372,38 @@ impl LocalTranscriber {
         if let Some(p) = &st.proc {
             let body = serde_json::to_vec(&st.phrases).unwrap_or_default();
             let _ = write_frame(&p.stdin, &protocol::frame(protocol::PHRASES, &body));
+        }
+    }
+
+    /// Labels the next key press for practice mode: the command the user
+    /// was shown and asked to read. When presses are kept
+    /// ([`LocalTranscriber::set_keep_audio_dir`]), that press's
+    /// `index.jsonl` line gets `"said": <label>` and `"practice": true`, so
+    /// the folder becomes a labelled test set (`replay` scores against it).
+    /// The label is taken by the next `start()` and used for that press
+    /// only; `None` clears a label not yet taken. It changes nothing in
+    /// recognition, and nothing is written when presses are not kept.
+    pub fn set_keep_label(&self, label: Option<String>) {
+        lock(&self.inner.st).keep_label = label;
+    }
+
+    /// Replaces the front-app phrases: the commands about the app that is
+    /// in front now ("close Slack", "quit Slack", "hide Slack", its menu
+    /// commands), spelled as the matcher knows them. Call it when the
+    /// frontmost app changes, before the next press; pass an empty list
+    /// when no app is in front or it has no phrases. They are compared
+    /// together with the other lists and are preferred a little more
+    /// (README, "Preferring known phrases"): each final scores all of them,
+    /// whatever the text similarity, and one may replace what was heard
+    /// with a smaller acoustic lead than other phrases need. Bounded: an
+    /// exact phrase heard wins, and every guard of [`crate::phrase_guard`]
+    /// applies as for any phrase. At most 64 are used.
+    pub fn set_front_phrases(&self, phrases: Vec<String>) {
+        let mut st = lock(&self.inner.st);
+        st.front = phrases;
+        if let Some(p) = &st.proc {
+            let body = serde_json::to_vec(&st.front).unwrap_or_default();
+            let _ = write_frame(&p.stdin, &protocol::frame(protocol::FRONT, &body));
         }
     }
 
@@ -485,6 +525,7 @@ fn spawn(inner: &Arc<Inner>, st: &mut State) -> Result<(), VoiceError> {
         for (tag, list) in [
             (protocol::PHRASES, &st.phrases),
             (protocol::CONTEXT, &st.context),
+            (protocol::FRONT, &st.front),
         ] {
             if !list.is_empty() {
                 let body = serde_json::to_vec(list).unwrap_or_default();
@@ -641,7 +682,7 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
             }
             // With a phrase list set, what was heard goes just before the
             // final; unreported, nothing (the consumer treats it as unknown).
-            let lists = !st.phrases.is_empty() || !st.context.is_empty();
+            let lists = !st.phrases.is_empty() || !st.context.is_empty() || !st.front.is_empty();
             let heard_event = if lists { reported } else { None };
             if let Some(live) = st.sessions.front_mut() {
                 let evs = live
@@ -664,12 +705,17 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
         HelperLine::Done => {
             let finals = std::mem::take(&mut st.press_finals);
             let had_clip = std::mem::take(&mut st.press_clip);
+            let label = st.sessions.front_mut().and_then(|l| l.label.take());
             if let (true, Some(dir), Input::Microphone, Some(clip)) =
                 (had_clip, &st.keep_dir, &inner.input, &st.last_clip)
             {
-                if let Err(e) =
-                    crate::keep::write_press(dir, clip, &finals.join(" "), st.last_capture.as_ref())
-                {
+                if let Err(e) = crate::keep::write_press(
+                    dir,
+                    clip,
+                    &finals.join(" "),
+                    st.last_capture.as_ref(),
+                    label.as_deref(),
+                ) {
                     eprintln!("reflex-voice: keep audio in {}: {e}", dir.display());
                 }
             }
@@ -880,9 +926,11 @@ impl Transcriber for LocalTranscriber {
             }
         }
         let (tx, rx) = std::sync::mpsc::channel();
+        let label = st.keep_label.take();
         st.sessions.push_back(Live {
             tx,
             session: Session::new(),
+            label,
         });
         st.holding = true;
         st.presses += 1;

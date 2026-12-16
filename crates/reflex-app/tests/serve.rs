@@ -1339,3 +1339,66 @@ fn an_engine_without_settings_answers_with_an_error_the_shell_recognizes() {
     );
     p.quit();
 }
+
+#[test]
+fn app_activations_from_the_shell_feed_the_history_and_skip_reflex() {
+    let acts = Arc::new(reflex_app::everyday::Activations::in_memory());
+    let a = acts.clone();
+    let mut p = start_parts(ExecMode::DryRun, info(), move |parts| {
+        parts.activations = Some(a);
+    });
+    p.until("hello", |_| true);
+    p.raw(r#"{"type":"app_activated","bundle_id":"com.example.a","pid":11}"#);
+    p.raw(r#"{"type":"app_activated","bundle_id":"dev.reflex.app","pid":12}"#);
+    p.raw(r#"{"type":"app_activated","bundle_id":"com.example.b","pid":13}"#);
+    // Answered by nothing: the next answer is the spend line.
+    p.send(&In::Spend);
+    let seen = p.until("spend", |m| matches!(m, Out::Spend { .. }));
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(acts.fed());
+    assert_eq!(
+        acts.previous_app()
+            .map(|a| a.as_str().to_owned())
+            .as_deref(),
+        Some("com.example.a")
+    );
+    p.quit();
+}
+
+#[test]
+fn practice_start_and_stop_answer_with_the_practice_state() {
+    let mut p = start(ExecMode::DryRun);
+    p.until("hello", |_| true);
+    p.raw(r#"{"type":"practice_start"}"#);
+    let seen = p.until("practice", |m| matches!(m, Out::Practice { .. }));
+    match seen.last().unwrap() {
+        Out::Practice {
+            active,
+            phrase,
+            index,
+            total,
+            last_heard,
+            last_ok,
+        } => {
+            assert!(*active && phrase.is_some(), "{seen:?}");
+            assert_eq!(*index, 0, "0-based");
+            assert!(*total > 0);
+            assert!(last_heard.is_none() && last_ok.is_none());
+        }
+        _ => unreachable!(),
+    }
+    p.raw(r#"{"type":"practice_skip"}"#);
+    let seen = p.until("practice", |m| matches!(m, Out::Practice { .. }));
+    assert!(matches!(seen.last(), Some(Out::Practice { index: 1, .. })));
+    p.raw(r#"{"type":"practice_stop"}"#);
+    let seen = p.until("practice", |m| matches!(m, Out::Practice { .. }));
+    assert!(matches!(
+        seen.last(),
+        Some(Out::Practice {
+            active: false,
+            phrase: None,
+            ..
+        })
+    ));
+    p.quit();
+}

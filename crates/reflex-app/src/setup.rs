@@ -170,6 +170,10 @@ impl DiskLoader {
 }
 
 impl StoreLoader for DiskLoader {
+    fn store(&self) -> Option<Arc<dyn Store>> {
+        Some(self.store.clone())
+    }
+
     fn load(&self) -> Result<Loaded, String> {
         // Also syncs the vocabulary terms, with deterministic spoken forms
         // for new ones.
@@ -378,6 +382,10 @@ impl FixtureLoader {
 }
 
 impl StoreLoader for FixtureLoader {
+    fn store(&self) -> Option<Arc<dyn Store>> {
+        Some(self.store.clone())
+    }
+
     fn load(&self) -> Result<Loaded, String> {
         let report = self
             .store
@@ -514,6 +522,11 @@ pub fn fixture_parts(
         menus: crate::menus::MenuParts::default(),
         phrases: None,
         phrases_active: false,
+        activations: None,
+        plan_apps: Vec::new(),
+        plan_stats: None,
+        keep_label: None,
+        practice_misheard: None,
     })
 }
 
@@ -702,6 +715,13 @@ pub fn mac_parts(
         },
         phrases: None,
         phrases_active: false,
+        // Fed by the shell (`app_activated`) and, where the run loop
+        // delivers them, the system's own notifications.
+        activations: Some(Arc::new(crate::everyday::Activations::mac())),
+        plan_apps: Vec::new(),
+        plan_stats: None,
+        keep_label: None,
+        practice_misheard: None,
     }
 }
 

@@ -13,7 +13,13 @@
 //!   `REFLEX_VOICE_TEST_DIR` in the order it was spoken.
 //! - `index.jsonl`, one JSON object per press:
 //!   `{"file","utc","started_unix_ms","duration_ms","transcript","capture"}`.
-//!   `capture` is the [`CaptureTiming`] of the press, or null.
+//!   `capture` is the [`CaptureTiming`] of the press, or null. A practice
+//!   press (the caller showed a command and the user read it, see
+//!   [`crate::LocalTranscriber::set_keep_label`]) also has `"said"`, the
+//!   command shown, and `"practice": true`.
+//! - Optionally `labels.jsonl`, written by hand, one `{"file","said"}` per
+//!   line: labels for presses kept without one. [`read_index`] reads them;
+//!   a `said` in the index line wins.
 //!
 //! The directory is created with mode 0700, the files with 0600.
 
@@ -28,6 +34,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The index file's name in the directory.
 pub const INDEX: &str = "index.jsonl";
+/// The optional hand-written labels file's name in the directory.
+pub const LABELS: &str = "labels.jsonl";
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -66,12 +74,14 @@ fn capture_json(c: &CaptureTiming) -> serde_json::Value {
 }
 
 /// Writes one press: its WAV, then its index line. Returns the WAV's file
-/// name.
+/// name. `said`, when given, is what the user was asked to say (a practice
+/// press): written as `"said"` with `"practice": true`.
 pub fn write_press(
     dir: &Path,
     clip: &AudioClip,
     transcript: &str,
     capture: Option<&CaptureTiming>,
+    said: Option<&str>,
 ) -> io::Result<String> {
     if !dir.is_dir() {
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
@@ -103,7 +113,7 @@ pub fn write_press(
     }
     w.finalize().map_err(io::Error::other)?;
     let duration_ms = clip.samples.len() as u64 * 1000 / u64::from(clip.sample_rate.max(1));
-    let line = json!({
+    let mut line = json!({
         "file": name,
         "utc": rfc,
         "started_unix_ms": clip.started_unix_ms,
@@ -111,6 +121,10 @@ pub fn write_press(
         "transcript": transcript,
         "capture": capture.map(capture_json),
     });
+    if let Some(said) = said {
+        line["said"] = json!(said);
+        line["practice"] = json!(true);
+    }
     let mut index = OpenOptions::new()
         .append(true)
         .create(true)
@@ -129,20 +143,44 @@ pub struct IndexEntry {
     pub transcript: String,
     /// Length of the audio.
     pub duration_ms: u64,
+    /// What the user was asked to say, when known: the index line's
+    /// `said`, else the line of `labels.jsonl` for this file.
+    pub said: Option<String>,
+    /// Kept in practice mode (`"practice": true`).
+    pub practice: bool,
 }
 
-/// Reads `index.jsonl` of a kept directory. Lines that do not parse are
-/// skipped.
-pub fn read_index(dir: &Path) -> io::Result<Vec<IndexEntry>> {
-    let text = std::fs::read_to_string(dir.join(INDEX))?;
-    Ok(text
+fn json_lines(path: &Path) -> io::Result<Vec<serde_json::Value>> {
+    Ok(std::fs::read_to_string(path)?
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .collect())
+}
+
+/// Reads `index.jsonl` of a kept directory, with the labels of
+/// `labels.jsonl` when that file exists. Lines that do not parse are
+/// skipped.
+pub fn read_index(dir: &Path) -> io::Result<Vec<IndexEntry>> {
+    let str_of =
+        |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
+    let labels: std::collections::HashMap<String, String> = match json_lines(&dir.join(LABELS)) {
+        Ok(lines) => lines
+            .iter()
+            .filter_map(|v| Some((str_of(v, "file")?, str_of(v, "said")?)))
+            .collect(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Default::default(),
+        Err(e) => return Err(e),
+    };
+    Ok(json_lines(&dir.join(INDEX))?
+        .iter()
         .filter_map(|v| {
+            let file = str_of(v, "file")?;
             Some(IndexEntry {
-                file: v.get("file")?.as_str()?.to_string(),
-                transcript: v.get("transcript")?.as_str().unwrap_or("").to_string(),
+                said: str_of(v, "said").or_else(|| labels.get(&file).cloned()),
+                practice: v.get("practice").and_then(|x| x.as_bool()).unwrap_or(false),
+                transcript: str_of(v, "transcript").unwrap_or_default(),
                 duration_ms: v.get("duration_ms").and_then(|x| x.as_u64()).unwrap_or(0),
+                file,
             })
         })
         .collect())
@@ -179,8 +217,8 @@ mod tests {
             tail_ms: Some(0.0),
             tail_complete: true,
         };
-        let a = write_press(&dir, &clip, "Open calendar.", Some(&cap)).unwrap();
-        let b = write_press(&dir, &clip, "", None).unwrap();
+        let a = write_press(&dir, &clip, "Open calendar.", Some(&cap), None).unwrap();
+        let b = write_press(&dir, &clip, "", None, Some("open calendar")).unwrap();
         assert!(
             a.starts_with("20261215T212401.123Z-") && a.ends_with(".wav"),
             "{a}"
@@ -205,6 +243,22 @@ mod tests {
         assert_eq!(v["utc"], "2026-12-15T21:24:01.123Z");
         assert_eq!(v["capture"]["first_sample_ms"], 31.5);
         assert!(line.lines().nth(1).unwrap().contains("\"capture\":null"));
+        // An unlabelled press has no label fields; a practice press has both.
+        assert!(v.get("said").is_none() && v.get("practice").is_none());
+        assert_eq!(idx[0].said, None);
+        assert!(!idx[0].practice);
+        assert_eq!(idx[1].said.as_deref(), Some("open calendar"));
+        assert!(idx[1].practice);
+        // A labels file fills the missing label; the index's own wins.
+        std::fs::write(
+            dir.join(LABELS),
+            format!("{{\"file\":\"{a}\",\"said\":\"open notes\"}}\n{{\"file\":\"{b}\",\"said\":\"other\"}}\nnot json\n"),
+        )
+        .unwrap();
+        let idx = read_index(&dir).unwrap();
+        assert_eq!(idx[0].said.as_deref(), Some("open notes"));
+        assert_eq!(idx[1].said.as_deref(), Some("open calendar"));
+        assert!(!idx[0].practice);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

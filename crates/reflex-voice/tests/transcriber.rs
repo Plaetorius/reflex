@@ -516,6 +516,68 @@ fn keep_audio_writes_each_microphone_press_and_nothing_when_off() {
 }
 
 #[test]
+fn a_keep_label_marks_the_next_kept_press_only() {
+    let root = std::env::temp_dir().join(format!("reflex-voice-label-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("kept");
+    let t = fake(&[], Input::Microphone);
+    t.wait_ready(WAIT).unwrap();
+    t.set_keep_audio_dir(Some(dir.clone()));
+    let press = |t: &LocalTranscriber| {
+        let rx = t.start().unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        t.stop();
+        collect(&rx);
+    };
+    t.set_keep_label(Some("open slack".into()));
+    press(&t);
+    press(&t);
+    // A label set and cleared before the press is not used.
+    t.set_keep_label(Some("close slack".into()));
+    t.set_keep_label(None);
+    press(&t);
+    let idx = reflex_voice::keep::read_index(&dir).unwrap();
+    assert_eq!(idx.len(), 3);
+    assert_eq!(idx[0].said.as_deref(), Some("open slack"));
+    assert!(idx[0].practice);
+    for e in &idx[1..] {
+        assert_eq!(e.said, None, "{e:?}");
+        assert!(!e.practice);
+    }
+    let text = std::fs::read_to_string(dir.join("index.jsonl")).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[0].contains("\"practice\":true"), "{}", lines[0]);
+    assert!(!lines[1].contains("said") && !lines[1].contains("practice"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn front_phrases_reach_the_helper_and_are_sent_again_after_a_restart() {
+    let t = fake(&["--die-on-begin", "2"], speech(300));
+    t.wait_ready(WAIT).unwrap();
+    t.set_front_phrases(vec!["OPEN SLACK".into()]);
+    let press = |t: &LocalTranscriber| {
+        let rx = t.start().unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        t.stop();
+        collect(&rx)
+    };
+    let events = press(&t);
+    assert_eq!(finals(&events), vec!["OPEN SLACK".to_string()]);
+    // With only front phrases set, the raw text is still reported.
+    assert!(events.contains(&Heard("open slack".into())), "{events:?}");
+    let _ = press(&t);
+    t.wait_ready(WAIT).expect("restarted");
+    assert_eq!(finals(&press(&t)), vec!["OPEN SLACK".to_string()]);
+    // An empty list clears them (a helper that does not die).
+    let t = fake(&[], speech(300));
+    t.wait_ready(WAIT).unwrap();
+    t.set_front_phrases(vec!["OPEN SLACK".into()]);
+    t.set_front_phrases(Vec::new());
+    assert_eq!(finals(&press(&t)), vec!["open slack".to_string()]);
+}
+
+#[test]
 fn keep_audio_is_never_active_for_file_input() {
     let root = std::env::temp_dir().join(format!("reflex-voice-kept-files-{}", std::process::id()));
     let t = fake(&[], speech(300));

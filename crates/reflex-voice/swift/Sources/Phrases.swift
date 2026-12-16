@@ -2,14 +2,23 @@
 // context words such as yes/no) over what the final model heard, when the
 // audio supports them about as well.
 //
-// Per final, in order:
-// 1. Shortlist by text: each phrase is compared with what was heard (the
-//    final, and the streaming model's last partial) by edit similarity over
-//    letters and digits. Cost: a few microseconds per phrase, no model.
-//    Only phrases at least `minSimilarity` close are kept, the best
-//    `shortlist` of them. If none, nothing else runs.
-// 2. Exact match: a phrase equal to the heard text (letters and digits)
-//    replaces it with no model run.
+// Per final, in order (`ShortlistRules` holds the numbers):
+// 1. Exact match: a phrase equal to the heard text (letters and digits)
+//    replaces it. If another phrase differs from it by one similar word
+//    only ("open drive" and "open brave"), both are scored with the joint
+//    (step 3) and the other replaces it only if it wins by
+//    `confusableGap`; otherwise no model runs.
+// 2. Shortlist, three sources, no model, a few microseconds per phrase:
+//    - by text: each phrase is compared with what was heard (the final, and
+//      the streaming model's last partial) by edit similarity over letters
+//      and digits; the best `shortlist` at least `minSimilarity` close;
+//    - by verb: when two or more words were heard, every phrase whose first
+//      word is the heard first word or looks like it ("Clothes lyke" keeps
+//      every "close ..." phrase), up to `verbGroup`. At 2000 phrases about
+//      180 begin with "close", and the text shortlist alone dropped "close
+//      slack" for "Close lyke" behind "close time" and "close slides";
+//    - the front-app phrases (set by the caller), always.
+//    If none, nothing else runs.
 // 3. Otherwise the encoder runs on the segment, and a Viterbi search over a
 //    trie of the shortlisted phrases (a few spellings each) finds each one's
 //    best TDT alignment with the final model's prediction network (an LSTM
@@ -17,8 +26,8 @@
 //    full joint (RNNTJoint.mlmodelc). The heard tokens are scored the same
 //    way. The best phrase replaces the transcript if it scores within
 //    `margin` of it (`fewerWordsMargin` if it has fewer words than was
-//    heard) and `gap` above the next phrase. Only shortlisted phrases, close
-//    to what was heard, can win; short ones need to be closer.
+//    heard) and `gap` above the next phrase. A front-app phrase counts
+//    `frontBonus` higher in both tests when two or more words were heard.
 //
 // Setting a list only normalises its strings: nothing goes through a model.
 // Nothing here is written to disk.
@@ -190,21 +199,216 @@ final class PhraseTrie {
     }
 }
 
-/// A phrase list: the strings, and their letters for the shortlist.
+/// The letters and digits of each word.
+func wordLetters(_ s: String) -> [[UInt8]] {
+    s.split(whereSeparator: { !($0.isLetter || $0.isNumber) }).map { letters(String($0)) }.filter { !$0.isEmpty }
+}
+
+/// A phrase list: the strings, and their letters (whole and per word) for
+/// the shortlist.
 struct PhraseList {
     let phrases: [String]
     let keys: [[UInt8]]
+    let words: [[[UInt8]]]
     init(_ phrases: [String]) {
         self.phrases = phrases
         keys = phrases.map(letters)
+        words = phrases.map(wordLetters)
     }
 }
+
+/// A shortlisted phrase: its text similarity to what was heard, and whether
+/// it concerns the front app.
+struct Candidate {
+    let text: String
+    let sim: Float
+    let front: Bool
+}
+
+/// What step 1 and 2 give: an exact phrase (and the phrases one similar
+/// word away from it), or the phrases to score.
+struct Shortlist {
+    var exact: String? = nil
+    var confusable: [Candidate] = []
+    var items: [Candidate] = []
+}
+
+/// A scored phrase: joint score relative to what was heard.
+struct Scored {
+    let text: String
+    let score: Float
+    let front: Bool
+}
+
+/// The numbers of the shortlist and of the choice (see the top of this file).
+struct ShortlistRules {
+    /// Phrases kept by text similarity, at most.
+    var shortlist = 16
+    /// Text similarity (0...1) to what was heard below which a phrase is not
+    /// kept by text; higher for short phrases (`shortLetters` letters or
+    /// fewer), which resemble anything short ("Yeah." and "yes").
+    var minSimilarity: Float = 0.5
+    var minSimilarityShort: Float = 0.75
+    var shortLetters = 5
+    /// Phrases kept by their first word, at most; how close the first words
+    /// must be (they must also start with the same letter; "clues" and
+    /// "close" are 0.4); the whole-text similarity they still need. A phrase
+    /// with more than one word beyond what was heard is not kept this way.
+    var verbGroup = 256
+    var verbSimilarity: Float = 0.35
+    var verbMinSimilarity: Float = 0.3
+    /// Front-app phrases scored, at most, and how much higher they count.
+    var front = 64
+    var frontBonus: Float = 3
+    /// An exact phrase's rivals: one word differs, by at least this text
+    /// similarity, both of 3 letters or more; at most `confusables` of them;
+    /// one replaces the exact phrase only when it scores `confusableGap`
+    /// higher.
+    var confusableSimilarity: Float = 0.5
+    var confusables = 8
+    var confusableGap: Float = 3
+    /// The margin for a phrase with fewer words than what was heard: it
+    /// would drop words the model heard ("Switch back to Safari" is not
+    /// "switch to Safari"), so it must explain the audio nearly as well.
+    var fewerWordsMargin: Float = 3
+    /// The margin when only a verb was heard ("Close.") and the phrase
+    /// adds what it acts on ("close time"): the object is a guess. On real
+    /// speech, a press cut short after "close" scored "close time" 7.6 and
+    /// 8.2 below what was heard in two replays, against `margin` 8.
+    var guessedObjectMargin: Float = 5
+
+    func minSim(_ key: [UInt8]) -> Float { key.count <= shortLetters ? minSimilarityShort : minSimilarity }
+
+    /// Steps 1 and 2. `nil` when nothing was heard.
+    func make(heard: String, partial: String, global g: PhraseList, context c: PhraseList, front f: PhraseList) -> Shortlist? {
+        let heardKey = letters(heard)
+        let partialKey = letters(partial)
+        if heardKey.isEmpty && partialKey.isEmpty { return nil }
+        // 1. Exact match; rivals only for phrases of the global and front
+        // lists (yes/no context words are never second-guessed).
+        if !heardKey.isEmpty {
+            for (li, list) in [c, f, g].enumerated() {
+                guard let i = list.keys.firstIndex(of: heardKey) else { continue }
+                var out = Shortlist(exact: list.phrases[i])
+                if li > 0 { out.confusable = rivals(of: list.words[i], key: heardKey, lists: [f, g], front: f) }
+                return out
+            }
+        }
+        func sim(_ key: [UInt8]) -> Float { max(similarity(heardKey, key), similarity(partialKey, key)) }
+        // 2a. By text.
+        var byText: [Candidate] = []
+        for (list, isFront) in [(c, false), (f, true), (g, false)] {
+            for (i, key) in list.keys.enumerated() {
+                let s = sim(key)
+                if s >= minSim(key) { byText.append(Candidate(text: list.phrases[i], sim: s, front: isFront)) }
+            }
+        }
+        byText.sort { $0.sim > $1.sim }
+        var items = Array(byText.prefix(shortlist))
+        // 2b. By verb.
+        let heardWords = wordLetters(heard)
+        let partialWords = wordLetters(partial)
+        let most = max(heardWords.count, partialWords.count)
+        if most >= 2 {
+            let firsts = [heardWords.first, partialWords.first].compactMap { $0 }
+            func sameVerb(_ w: [UInt8]) -> Bool {
+                firsts.contains { $0 == w || ($0.first == w.first && similarity($0, w) >= verbSimilarity) }
+            }
+            var group: [Candidate] = []
+            for (list, isFront) in [(f, true), (g, false)] {
+                for (i, words) in list.words.enumerated() where words.count >= 2 && words.count <= most + 1 {
+                    guard let first = words.first, sameVerb(first) else { continue }
+                    let s = sim(list.keys[i])
+                    if s >= verbMinSimilarity { group.append(Candidate(text: list.phrases[i], sim: s, front: isFront)) }
+                }
+            }
+            group.sort { $0.sim > $1.sim }
+            items += group.prefix(verbGroup)
+        }
+        // 2c. The front app's phrases, always.
+        items += f.phrases.prefix(front).enumerated().map { Candidate(text: $0.element, sim: sim(f.keys[$0.offset]), front: true) }
+        // One entry per text; front if any source says so.
+        var at: [String: Int] = [:]
+        var merged: [Candidate] = []
+        for cand in items {
+            if let k = at[cand.text] {
+                if cand.front && !merged[k].front { merged[k] = Candidate(text: cand.text, sim: merged[k].sim, front: true) }
+            } else {
+                at[cand.text] = merged.count
+                merged.append(cand)
+            }
+        }
+        return Shortlist(items: merged)
+    }
+
+    /// Phrases one similar word away from an exact phrase's `words`.
+    func rivals(of words: [[UInt8]], key: [UInt8], lists: [PhraseList], front: PhraseList) -> [Candidate] {
+        guard words.count >= 2 else { return [] }
+        var out: [Candidate] = []
+        var seen = Set<[UInt8]>([key])
+        for list in lists {
+            let isFront = list.phrases == front.phrases && !front.phrases.isEmpty
+            for (i, other) in list.words.enumerated() where other.count == words.count {
+                var differ: Int? = nil
+                var ok = true
+                for k in 0..<words.count where words[k] != other[k] {
+                    if differ != nil { ok = false; break }
+                    differ = k
+                }
+                guard ok, let d = differ, words[d].count >= 3, other[d].count >= 3 else { continue }
+                let s = similarity(words[d], other[d])
+                guard s >= confusableSimilarity, seen.insert(list.keys[i]).inserted else { continue }
+                out.append(Candidate(text: list.phrases[i], sim: s, front: isFront))
+            }
+        }
+        return Array(out.sorted { $0.sim > $1.sim }.prefix(confusables))
+    }
+
+    /// Step 3's choice among scored phrases, or nil.
+    func choose(_ cands: [Scored], heard: String, margin: Float, gap: Float) -> String? {
+        let heardWords = wordLetters(heard)
+        let bonus = heardWords.count >= 2 ? frontBonus : 0
+        let ranked = cands.map { (c: $0, eff: $0.score + ($0.front ? bonus : 0)) }.sorted { $0.eff > $1.eff }
+        guard let best = ranked.first else { return nil }
+        let words = wordLetters(best.c.text)
+        var allowed = words.count < heardWords.count ? min(margin, fewerWordsMargin) : margin
+        if heardWords.count == 1, words.count >= 2, let h = heardWords.first, let v = words.first,
+            h.first == v.first, similarity(h, v) >= verbSimilarity
+        {
+            allowed = min(allowed, guessedObjectMargin)
+        }
+        guard best.eff >= -allowed, ranked.count < 2 || best.eff - ranked[1].eff >= gap else { return nil }
+        return best.c.text
+    }
+
+    /// Step 1's choice: a rival replaces the exact phrase only when it
+    /// scores `confusableGap` higher. Scores are relative to anything.
+    func chooseOverExact(exact: Float, rivals: [Scored]) -> String? {
+        guard let best = rivals.max(by: { $0.score < $1.score }), best.score - exact >= confusableGap else { return nil }
+        return best.text
+    }
+}
+
 
 /// What the prediction network leaves after a token prefix.
 struct PredState {
     let h: [Float]  // 2 x 640
     let c: [Float]  // 2 x 640
     let g: [Float]  // projected output, 640
+}
+
+/// A `PredState` as cached, in half precision (the weights are fp16
+/// already): 6.4 kB a prefix instead of 12.8 kB.
+struct StoredState {
+    let h: [Float16]
+    let c: [Float16]
+    let g: [Float16]
+    init(_ s: PredState) {
+        h = s.h.map { Float16($0) }
+        c = s.c.map { Float16($0) }
+        g = s.g.map { Float16($0) }
+    }
+    var state: PredState { PredState(h: h.map { Float($0) }, c: c.map { Float($0) }, g: g.map { Float($0) }) }
 }
 
 /// The final model's prediction network: embedding, then two LSTM layers
@@ -282,24 +486,15 @@ final class PhraseScorer: @unchecked Sendable {
     /// Viterbi beam: nodes kept per frame, and the score window.
     var beam = 64
     var window: Float = 25
-    /// Phrases joint-scored per final, at most.
-    var shortlist = 16
-    /// Text similarity (0...1) to what was heard below which a phrase is
-    /// neither scored nor chosen; higher for short phrases (`shortLetters`
-    /// letters or fewer), which resemble anything short ("Yeah." and "yes").
-    var minSimilarity: Float = 0.5
-    var minSimilarityShort: Float = 0.75
-    var shortLetters = 5
-    /// The margin for a phrase with fewer words than what was heard: it
-    /// would drop words the model heard ("Switch back to Safari" is not
-    /// "switch to Safari"), so it must explain the audio nearly as well.
-    var fewerWordsMargin: Float = 3
+    var rules = ShortlistRules()
     private let lock = NSLock()
     private var global = PhraseList([])
     private var context = PhraseList([])
+    private var frontList = PhraseList([])
     /// Prediction-network states by token prefix, kept across presses.
-    private var cache: [[Int]: PredState] = [:]
-    private let maxCache = 50_000
+    private var cache: [[Int]: StoredState] = [:]
+    /// About 190 MB at most; 2000 phrases measured 19,485 prefixes.
+    private let maxCache = 30_000
 
     /// Needs `RNNTJoint.mlmodelc`, `Decoder.mlmodelc` and `parakeet_vocab.json`
     /// in `tdtDir`.
@@ -320,8 +515,41 @@ final class PhraseScorer: @unchecked Sendable {
     func setPhrases(_ list: [String]) -> Double {
         let t = Date()
         let l = PhraseList(list)
-        lock.withLock { global = l }
+        let generation = lock.withLock { () -> Int in
+            global = l
+            listGeneration += 1
+            return listGeneration
+        }
+        // The verb shortlist can bring 200 phrases at once, whose prediction-
+        // network states a first press would compute (126 ms once, measured
+        // with `replay` on real speech). They are computed here instead, in
+        // the background, 100 phrases at a time, and dropped if a newer list
+        // arrives. The list is in use at once all the same.
+        Task.detached(priority: .utility) { [weak self] in self?.warm(l, generation: generation) }
         return Date().timeIntervalSince(t) * 1000
+    }
+
+    private var listGeneration = 0
+
+    /// Fills the prediction-network cache for every spelling of `list`.
+    func warm(_ list: PhraseList, generation: Int) {
+        let t = Date()
+        var nodes = 0
+        var start = 0
+        while start < list.phrases.count {
+            if lock.withLock({ listGeneration != generation }) { return }
+            let trie = PhraseTrie()
+            for (i, p) in list.phrases[start..<min(start + 100, list.phrases.count)].enumerated() {
+                for v in PhraseScorer.variants(p) {
+                    if let toks = bpe.encode(v), !toks.isEmpty { trie.insert(toks, phrase: i) }
+                }
+            }
+            project(trie)
+            nodes += trie.count
+            start += 100
+        }
+        log(String(format: "phrases: prediction states for %d phrases ready in %.0f ms (%d trie nodes)",
+                   list.phrases.count, Date().timeIntervalSince(t) * 1000, nodes))
     }
 
     /// Replaces the context list (for example yes/no while a prompt is
@@ -331,7 +559,16 @@ final class PhraseScorer: @unchecked Sendable {
         lock.withLock { context = l }
     }
 
-    var isEmpty: Bool { lock.withLock { global.phrases.isEmpty && context.phrases.isEmpty } }
+    /// Replaces the front-app phrases: always shortlisted, `frontBonus`
+    /// higher (see the top of this file).
+    func setFront(_ list: [String]) {
+        let l = PhraseList(list)
+        lock.withLock { frontList = l }
+    }
+
+    var isEmpty: Bool {
+        lock.withLock { global.phrases.isEmpty && context.phrases.isEmpty && frontList.phrases.isEmpty }
+    }
 
     /// The spellings scored for a phrase.
     static func variants(_ p: String) -> [String] {
@@ -379,7 +616,7 @@ final class PhraseScorer: @unchecked Sendable {
             var todo: [(node: Int, key: [Int])] = []
             for node in batch {
                 let key = trie.prefix(node)
-                if let s = lock.withLock({ cache[key] }) { states[node] = s } else { todo.append((node, key)) }
+                if let s = lock.withLock({ cache[key] }) { states[node] = s.state } else { todo.append((node, key)) }
             }
             if todo.isEmpty { continue }
             let w = jointWidth
@@ -407,9 +644,10 @@ final class PhraseScorer: @unchecked Sendable {
                 let s = PredState(
                     h: Array(r.h[(k * 2 * w)..<((k + 1) * 2 * w)]), c: Array(r.c[(k * 2 * w)..<((k + 1) * 2 * w)]), g: gk)
                 states[t.node] = s
+                let stored = StoredState(s)
                 lock.withLock {
                     if cache.count >= maxCache { cache.removeAll(keepingCapacity: true) }
-                    cache[t.key] = s
+                    cache[t.key] = stored
                 }
             }
         }
@@ -543,37 +781,24 @@ final class PhraseScorer: @unchecked Sendable {
         encode: () async throws -> [[Float]]
     ) async throws -> Decision? {
         let t0 = Date()
-        let (g, c) = lock.withLock { (global, context) }
-        if g.phrases.isEmpty && c.phrases.isEmpty { return nil }
-        let heardKey = letters(heard)
-        let partialKey = letters(partial)
-        if heardKey.isEmpty && partialKey.isEmpty { return nil }
-        // 1. Shortlist by text.
-        var close: [(text: String, sim: Float)] = []
-        for list in [c, g] {
-            for (i, key) in list.keys.enumerated() {
-                if !heardKey.isEmpty, key == heardKey {
-                    // 2. Exact match: no model.
-                    let ms = Date().timeIntervalSince(t0) * 1000
-                    return Decision(
-                        chosen: list.phrases[i], candidates: [(list.phrases[i], 0, 1)],
-                        shortlistMs: ms, encodeMs: 0, searchMs: 0, listed: g.phrases.count + c.phrases.count)
-                }
-                let s = max(similarity(heardKey, key), similarity(partialKey, key))
-                if s >= (key.count <= shortLetters ? minSimilarityShort : minSimilarity) {
-                    close.append((list.phrases[i], s))
-                }
-            }
-        }
-        close.sort { $0.sim > $1.sim }
-        var seen = Set<String>()
-        close = close.filter { seen.insert($0.text).inserted }
-        let short = Array(close.prefix(shortlist))
+        let (g, c, f) = lock.withLock { (global, context, frontList) }
+        let listed = g.phrases.count + c.phrases.count + f.phrases.count
+        if listed == 0 { return nil }
+        guard let sl = rules.make(heard: heard, partial: partial, global: g, context: c, front: f) else { return nil }
         let t1 = Date()
         let shortlistMs = t1.timeIntervalSince(t0) * 1000
+        var short = sl.items
+        if let exact = sl.exact {
+            if sl.confusable.isEmpty {
+                // Exact match and no rival: no model.
+                return Decision(
+                    chosen: exact, candidates: [(exact, 0, 1)], shortlistMs: shortlistMs, encodeMs: 0, searchMs: 0,
+                    listed: listed)
+            }
+            short = [Candidate(text: exact, sim: 1, front: false)] + sl.confusable
+        }
         if short.isEmpty {
-            return Decision(chosen: nil, candidates: [], shortlistMs: shortlistMs, encodeMs: 0, searchMs: 0,
-                            listed: g.phrases.count + c.phrases.count)
+            return Decision(chosen: nil, candidates: [], shortlistMs: shortlistMs, encodeMs: 0, searchMs: 0, listed: listed)
         }
         // 3. Joint scoring of the shortlist. The prediction network runs on
         // the CPU while the encoder (started by the caller) may still run.
@@ -590,37 +815,35 @@ final class PhraseScorer: @unchecked Sendable {
         let tp = Date()
         let frames = try await encode()
         let t2 = Date()
-        let f = projectFrames(frames)
-        let greedy = viterbi(f, frames: frames.count, trie: gt).values.max() ?? -.infinity
+        let fr = projectFrames(frames)
+        let greedy = viterbi(fr, frames: frames.count, trie: gt).values.max() ?? -.infinity
         var per = [Float](repeating: -.infinity, count: short.count)
-        for (node, s) in viterbi(f, frames: frames.count, trie: trie) {
+        for (node, s) in viterbi(fr, frames: frames.count, trie: trie) {
             for p in trie.terminal[node] where s > per[p] { per[p] = s }
         }
-        let cands = per.enumerated().filter { $0.element.isFinite }
-            .map { (text: short[$0.offset].text, score: $0.element - greedy, similarity: short[$0.offset].sim) }
-            .sorted { $0.score > $1.score }
+        let scored = per.enumerated().filter { $0.element.isFinite }
+            .map { Scored(text: short[$0.offset].text, score: $0.element - greedy, front: short[$0.offset].front) }
+        let simOf = Dictionary(short.map { ($0.text, $0.sim) }, uniquingKeysWith: { a, _ in a })
+        let cands = scored.sorted { $0.score > $1.score }
+            .map { (text: $0.text, score: $0.score, similarity: simOf[$0.text] ?? 0) }
+        let encodeMs = t2.timeIntervalSince(tp) * 1000
+        let searchMs = tp.timeIntervalSince(t1) * 1000 + Date().timeIntervalSince(t2) * 1000
         var chosen: String? = nil
-        // No comparison without a finite score for what was heard.
-        guard greedy.isFinite else {
-            return Decision(
-                chosen: nil, candidates: cands, shortlistMs: shortlistMs, encodeMs: t2.timeIntervalSince(tp) * 1000,
-                searchMs: tp.timeIntervalSince(t1) * 1000 + Date().timeIntervalSince(t2) * 1000,
-                listed: g.phrases.count + c.phrases.count)
-        }
-        func wordCount(_ s: String) -> Int {
-            s.split(whereSeparator: { $0 == " " }).filter { $0.contains(where: { $0.isLetter || $0.isNumber }) }.count
-        }
-        let heardWords = wordCount(heard)
-        if let best = cands.first,
-            best.score >= -(wordCount(best.text) < heardWords ? min(margin, fewerWordsMargin) : margin),
-            cands.count < 2 || best.score - cands[1].score >= gap
-        {
-            chosen = best.text
+        if let exact = sl.exact {
+            // The exact phrase stands unless a rival clearly explains the
+            // audio better (it may even when the heard score is not finite).
+            if let e = scored.first(where: { $0.text == exact }) {
+                chosen = rules.chooseOverExact(exact: e.score, rivals: scored.filter { $0.text != exact }) ?? exact
+            } else {
+                chosen = exact
+            }
+        } else if greedy.isFinite {
+            // No comparison without a finite score for what was heard.
+            chosen = rules.choose(scored, heard: heard, margin: margin, gap: gap)
         }
         return Decision(
-            chosen: chosen, candidates: cands, shortlistMs: shortlistMs, encodeMs: t2.timeIntervalSince(tp) * 1000,
-            searchMs: tp.timeIntervalSince(t1) * 1000 + Date().timeIntervalSince(t2) * 1000,
-            listed: g.phrases.count + c.phrases.count)
+            chosen: chosen, candidates: cands, shortlistMs: shortlistMs, encodeMs: encodeMs, searchMs: searchMs,
+            listed: listed)
     }
 
     /// Compares the prediction network run here with the Core ML decoder on

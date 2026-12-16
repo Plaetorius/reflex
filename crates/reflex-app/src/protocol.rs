@@ -342,6 +342,56 @@ pub enum Out {
         /// The full state.
         settings: SettingsInfo,
     },
+    /// The element a live step is about to act on, for the shell's drawn
+    /// cursor: its frame in global screen points, origin at the top left of
+    /// the main display. `label` is the control's role or title only,
+    /// never typed text or a secure field's value.
+    Pointer {
+        /// Left edge.
+        x: f64,
+        /// Top edge.
+        y: f64,
+        /// Width.
+        w: f64,
+        /// Height.
+        h: f64,
+        /// What the step does there.
+        action: PointerAction,
+        /// The control's role or title, when known.
+        label: Option<String>,
+    },
+    /// The request ended: hide the drawn cursor.
+    PointerHide,
+    /// Practice mode's state: after `practice_start`, `practice_skip`,
+    /// `practice_stop` and after every press during practice.
+    Practice {
+        /// Practice is on.
+        active: bool,
+        /// The command to read now; `null` when finished or stopped.
+        phrase: Option<String>,
+        /// Its position in the list, from zero.
+        index: usize,
+        /// The list's length.
+        total: usize,
+        /// What was heard for the press just finished.
+        last_heard: Option<String>,
+        /// Whether that was the phrase (after the matcher's normalisation).
+        last_ok: Option<bool>,
+    },
+}
+
+/// What a live step does at a [`Out::Pointer`] target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerAction {
+    /// An accessibility press.
+    Press,
+    /// A click.
+    Click,
+    /// Typing or setting a value.
+    Type,
+    /// Moving keyboard focus.
+    Focus,
 }
 
 /// A message from the shell to the engine.
@@ -422,6 +472,23 @@ pub enum In {
         /// Its new value.
         value: serde_json::Value,
     },
+    /// An app became frontmost, as the shell observed it
+    /// (`NSWorkspace.didActivateApplicationNotification`). Feeds the
+    /// history "switch back" uses; Reflex's own bundle ids are ignored.
+    /// Never answered.
+    AppActivated {
+        /// The app's bundle identifier.
+        bundle_id: String,
+        /// Its process.
+        pid: i32,
+    },
+    /// Start practice mode: presses become labeled samples of the phrase
+    /// shown, and nothing is matched or run.
+    PracticeStart,
+    /// Next practice phrase, without a take.
+    PracticeSkip,
+    /// Stop practice mode.
+    PracticeStop,
     /// Stop the engine.
     Quit,
 }
@@ -467,6 +534,14 @@ impl From<UiEvent> for Out {
             UiEvent::Step(text) => Out::Step { text },
             UiEvent::Notice(text) => Out::Notice { text },
             UiEvent::Mode(m) => Out::Mode { mode: m.into() },
+            UiEvent::Practice(p) => Out::Practice {
+                active: p.active,
+                phrase: p.phrase,
+                index: p.index,
+                total: p.total,
+                last_heard: p.last_heard,
+                last_ok: p.last_ok,
+            },
         }
     }
 }
@@ -498,6 +573,81 @@ mod tests {
         assert!(swift.contains(&want), "the shell must have `{want}`");
         let panel = include_str!("../swift/Sources/ReflexShell/ConfirmPanel.swift");
         assert!(panel.contains("static let guardTime: TimeInterval = ConfirmPrompt.guardTime"));
+    }
+
+    #[test]
+    fn pointer_messages_match_the_shells_contract() {
+        assert_eq!(
+            encode(&Out::Pointer {
+                x: 10.0,
+                y: 20.5,
+                w: 80.0,
+                h: 24.0,
+                action: PointerAction::Press,
+                label: Some("Button".into()),
+            }),
+            r#"{"type":"pointer","x":10.0,"y":20.5,"w":80.0,"h":24.0,"action":"press","label":"Button"}"#
+        );
+        assert_eq!(
+            encode(&Out::Pointer {
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+                action: PointerAction::Type,
+                label: None,
+            }),
+            r#"{"type":"pointer","x":0.0,"y":0.0,"w":1.0,"h":1.0,"action":"type","label":null}"#
+        );
+        assert_eq!(encode(&Out::PointerHide), r#"{"type":"pointer_hide"}"#);
+        let swift = include_str!("../swift/Sources/ReflexProtocol/Protocol.swift");
+        for name in ["\"pointer\"", "\"pointer_hide\""] {
+            assert!(swift.contains(name), "the shell must decode {name}");
+        }
+    }
+
+    #[test]
+    fn practice_messages_match_the_contract() {
+        for (line, want) in [
+            (r#"{"type":"practice_start"}"#, In::PracticeStart),
+            (r#"{"type":"practice_skip"}"#, In::PracticeSkip),
+            (r#"{"type":"practice_stop"}"#, In::PracticeStop),
+        ] {
+            assert_eq!(decode(line), Ok(want));
+        }
+        assert_eq!(
+            encode(&Out::Practice {
+                active: true,
+                phrase: Some("open notes".into()),
+                index: 1,
+                total: 60,
+                last_heard: Some("open nodes".into()),
+                last_ok: Some(false),
+            }),
+            r#"{"type":"practice","active":true,"phrase":"open notes","index":1,"total":60,"last_heard":"open nodes","last_ok":false}"#
+        );
+        assert_eq!(
+            encode(&Out::Practice {
+                active: false,
+                phrase: None,
+                index: 60,
+                total: 60,
+                last_heard: None,
+                last_ok: None,
+            }),
+            r#"{"type":"practice","active":false,"phrase":null,"index":60,"total":60,"last_heard":null,"last_ok":null}"#
+        );
+    }
+
+    #[test]
+    fn app_activated_decodes() {
+        assert_eq!(
+            decode(r#"{"type":"app_activated","bundle_id":"com.example.a","pid":42}"#),
+            Ok(In::AppActivated {
+                bundle_id: "com.example.a".into(),
+                pid: 42
+            })
+        );
     }
 
     #[test]

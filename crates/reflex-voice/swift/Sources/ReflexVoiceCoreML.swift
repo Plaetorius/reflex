@@ -31,6 +31,8 @@
 //         Each final is compared with them (two-model, needs RNNTJoint.mlmodelc).
 //     'C' + UTF-8 JSON array of strings: context phrases (for example yes/no while a
 //         prompt is open), compared together with the P list until replaced.
+//     'F' + UTF-8 JSON array of strings: the front app's phrases ("close Slack"),
+//         always scored and preferred a little more (Phrases.swift), until replaced.
 //     'U' usage request. Emits {"ev":"usage",...}.
 //     'Q' quit.
 //   helper -> Rust, on stdout, one JSON object per line:
@@ -94,10 +96,17 @@
 //       greedy transcript a phrase may score and still replace it (default 8).
 //   Optional: --phrase-gap F (two-model): how much the best phrase must beat the next
 //       one to replace the transcript (default 1).
+//   Optional: --final-tail-ms N (two-model): silence appended after each segment
+//       before the final model reads it (default 500).
 //   Optional: --no-mic (with --live): audio comes in A frames only; the audio engine
 //       is not prepared ahead.
 //   Optional: --encoder-id ID: echoed in sound lines, so vectors of different encoders
 //       are never compared.
+//   --shortlist-check: reads one JSON object on stdin, {"phrases","context","front":
+//       [String], "heard","partial": String, optional "scores": {phrase: F} and
+//       "margin","gap": F}, prints the shortlist ({"exact","confusable","shortlist",
+//       "ms"}) and, with scores, the phrase the rules would choose ("chosen"). No
+//       model, no audio: for tests of the shortlist and the choice rules.
 //   --check-mic: print the microphone permission status as one mic line and exit.
 //       Never prompts and never opens the microphone.
 //   --probe-input [--runs N]: times what a key press does before the microphone
@@ -241,12 +250,15 @@ protocol Engine {
     /// Phrases for the coming presses only (for example yes/no while a
     /// prompt is open), scored with the global list.
     func setContext(_ list: [String])
+    /// The front app's phrases: always scored, preferred a little more.
+    func setFront(_ list: [String])
 }
 
 extension Engine {
     func sound(clip: [Float]) throws -> [String: Any]? { nil }
     func setPhrases(_ list: [String]) {}
     func setContext(_ list: [String]) {}
+    func setFront(_ list: [String]) {}
 }
 
 /// Encoder frames of the final model: 80 ms each (10 ms mel hop, 8x subsampling).
@@ -356,6 +368,9 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
     /// missing from the partials in one run on synthetic speech; the final
     /// model gets only the real audio.
     var leadInSamples = 0
+    /// Silence appended after each segment's audio for the final model
+    /// (`--final-tail-ms`, default 500 ms): see `finalizeSegment`.
+    var finalTailSamples = 8000
 
     func begin() async throws {
         await eou.reset()
@@ -390,8 +405,16 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
         var heard = ""
         var timings: [TokenTiming] = []
         if !samples.isEmpty {
-            // TDT needs at least one second of audio; pad short segments with silence.
+            // The final model reads a word cut off at the very end of its input
+            // worse than the same word followed by silence: on 10 kept presses
+            // of real speech, the audio as cut at key up (about 100 ms after the
+            // last word) gave "Open T tree." and "Close is the lug." where the
+            // same audio with 600 ms of silence after it gave "Open T3." and
+            // "Close a slog." (`replay --tail-ms 100` against `--tail-ms 600`,
+            // README "Preferring known phrases"). So silence is appended.
             var padded = samples
+            if finalTailSamples > 0 { padded.append(contentsOf: [Float](repeating: 0, count: finalTailSamples)) }
+            // TDT needs at least one second of audio; pad short segments with silence.
             if padded.count < 16000 { padded.append(contentsOf: [Float](repeating: 0, count: 16000 - padded.count)) }
             var decoderState = try TdtDecoderState()
             // With phrases, the encoder pass they may need starts now, beside
@@ -441,6 +464,7 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
     }
 
     func setContext(_ list: [String]) { scorer?.setContext(list) }
+    func setFront(_ list: [String]) { scorer?.setFront(list) }
 
     /// Compares what was heard with the phrases (see Phrases.swift), sends a
     /// hypotheses line when any phrase was close, and returns the text of
@@ -680,6 +704,8 @@ enum Cmd {
     case phrases([String])
     /// The caller's context phrases (frame C).
     case context([String])
+    /// The front app's phrases (frame F).
+    case front([String])
     /// The utterance could not start; report it and close it.
     case failed(kind: String, message: String)
 }
@@ -1157,7 +1183,7 @@ func selfTest() async -> Int32 {
             case .failed(_, let message):
                 say("capture failed: \(message)")
                 return message.contains("permission") ? 2 : 4
-            case .usage, .phrases, .context: break
+            case .usage, .phrases, .context, .front: break
             }
         } catch {
             say("speech failed: \(error)")
@@ -1244,12 +1270,54 @@ final class ClipBuffer {
     }
 }
 
+/// `--shortlist-check` (see the top of this file).
+func shortlistCheck() -> Int32 {
+    let data = FileHandle.standardInput.readDataToEndOfFile()
+    guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+        say("--shortlist-check: stdin is not a JSON object")
+        return 2
+    }
+    let list = { (k: String) in PhraseList(obj[k] as? [String] ?? []) }
+    let (g, c, f) = (list("phrases"), list("context"), list("front"))
+    let heard = obj["heard"] as? String ?? ""
+    let partial = obj["partial"] as? String ?? ""
+    let rules = ShortlistRules()
+    let t = Date()
+    let sl = rules.make(heard: heard, partial: partial, global: g, context: c, front: f) ?? Shortlist()
+    let ms = Date().timeIntervalSince(t) * 1000
+    let item = { (c: Candidate) -> [String: Any] in ["text": c.text, "similarity": Double(c.sim), "front": c.front] }
+    var res: [String: Any] = [
+        "shortlist": sl.items.map(item), "confusable": sl.confusable.map(item), "ms": ms,
+    ]
+    if let e = sl.exact { res["exact"] = e }
+    if let scores = obj["scores"] as? [String: Double] {
+        let pool = sl.exact.map { [Candidate(text: $0, sim: 1, front: false)] + sl.confusable } ?? sl.items
+        let scored = pool.compactMap { c in scores[c.text].map { Scored(text: c.text, score: Float($0), front: c.front) } }
+        var chosen: String?
+        if let exact = sl.exact {
+            let e = scored.first { $0.text == exact }
+            chosen = e.map { e in rules.chooseOverExact(exact: e.score, rivals: scored.filter { $0.text != exact }) ?? exact } ?? exact
+        } else {
+            chosen = rules.choose(
+                scored, heard: heard,
+                margin: Float(obj["margin"] as? Double ?? 8), gap: Float(obj["gap"] as? Double ?? 1))
+        }
+        if let chosen { res["chosen"] = chosen }
+    }
+    guard let line = try? JSONSerialization.data(withJSONObject: res) else { return 2 }
+    FileHandle.standardOutput.write(line + Data("\n".utf8))
+    return 0
+}
+
 @main
 struct Main {
     static func main() async {
         if CommandLine.arguments.contains("--check-mic") {
             out.send(["ev": "mic", "status": micStatus()])
             exit(0)
+        }
+        if CommandLine.arguments.contains("--shortlist-check") {
+            exit(shortlistCheck())
         }
         if CommandLine.arguments.contains("--check-phrases") {
             // Diagnostics: the prediction network run in Swift against the Core ML decoder.
@@ -1304,6 +1372,9 @@ struct Main {
                 case UInt8(ascii: "C"):
                     let list = (try? JSONSerialization.jsonObject(with: body)) as? [String] ?? []
                     sink.yield(.context(list))
+                case UInt8(ascii: "F"):
+                    let list = (try? JSONSerialization.jsonObject(with: body)) as? [String] ?? []
+                    sink.yield(.front(list))
                 case UInt8(ascii: "M") where live: mic.start()
                 case UInt8(ascii: "S") where live: mic.stop()
                 case UInt8(ascii: "Q"):
@@ -1331,6 +1402,7 @@ struct Main {
                 if live { two.leadInSamples = 5120 }
                 if let m = Float(arg("--phrase-margin") ?? "") { two.phraseMargin = m }
                 if let g = Float(arg("--phrase-gap") ?? "") { two.phraseGap = g }
+                if let ms = Int(arg("--final-tail-ms") ?? "") { two.finalTailSamples = max(0, ms) * 16 }
                 engine = two
             case "unified":
                 guard let d = arg("--unified-dir") else {
@@ -1376,6 +1448,7 @@ struct Main {
                 case .usage: out.send(usage())
                 case .phrases(let list): engine.setPhrases(list)
                 case .context(let list): engine.setContext(list)
+                case .front(let list): engine.setFront(list)
                 case .failed(let kind, let message):
                     out.send(["ev": "error", "kind": kind, "message": message])
                     out.send(["ev": "done"])

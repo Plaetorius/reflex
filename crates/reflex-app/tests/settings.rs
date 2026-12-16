@@ -276,6 +276,7 @@ fn the_fallback_is_turned_on_and_off_in_the_running_session() {
     ));
     s.handle(Input::Setting(SessionSetting::Fallback(FallbackSwap {
         planner: Some(planner),
+        plan_apps: vec![fixture_app::BUNDLE_ID.into()],
         ..FallbackSwap::default()
     })));
     assert!(s.has_fallback());

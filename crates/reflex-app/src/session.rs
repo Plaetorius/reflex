@@ -84,6 +84,13 @@ pub trait StoreLoader: Send + Sync {
     /// Loads everything afresh.
     fn load(&self) -> Result<Loaded, String>;
 
+    /// The store every load fills, before any load: for parts built ahead
+    /// of the session (the step planner reads app maps and URL schemes
+    /// from it). `None` by default.
+    fn store(&self) -> Option<Arc<dyn Store>> {
+        None
+    }
+
     /// Records how one route of a routine did, for the time-to-done route
     /// choice. `done_ms` is `None` when it failed. Does nothing by default.
     fn record_route(
@@ -385,6 +392,23 @@ pub struct Parts {
     /// drop a "don't"; one whose raw text is unknown runs nothing. `false`:
     /// a final with no `Heard` is taken as given.
     pub phrases_active: bool,
+    /// The app activation history for "switch back" (plan v2 9.4), fed by
+    /// the shell's `app_activated` messages. `None`, or nothing reported
+    /// yet: the session's own record of the apps it saw in front.
+    pub activations: Option<Arc<crate::everyday::Activations>>,
+    /// The apps step planning may send a tree from (`fallback.plan_apps`,
+    /// bundle ids). Empty: the planner is never asked, in any app.
+    pub plan_apps: Vec<String>,
+    /// The planner's stats after each plan: its goal, and whether it held.
+    /// `None`: no goal is known, so the executor waits for none.
+    pub plan_stats: Option<crate::fallback::PlanStatsSource>,
+    /// Keeps practice presses with their phrase as the label, whatever
+    /// `keep_audio` says (see [`crate::practice`]). `None`: practice
+    /// presses are transcribed but not kept.
+    pub keep_label: Option<crate::practice::KeepLabel>,
+    /// Texts misheard before, for the practice list (only when the log
+    /// holds request text). `None`: none.
+    pub practice_misheard: Option<crate::practice::MisheardSource>,
 }
 
 /// Stops the request in progress from any thread.
@@ -451,6 +475,12 @@ struct Request {
     /// that" right after.
     phrase: Option<String>,
     asked: bool,
+    /// The question this request leaves open for the next one (see
+    /// [`crate::ask`]).
+    ask: Option<crate::ask::PendingAsk>,
+    /// Decisions held back while this request may be the answer to an
+    /// open question: weighed at the final.
+    held: Vec<Decision>,
     stopped: bool,
     /// The talk key was part of a shortcut: run nothing.
     dropped: bool,
@@ -526,6 +556,11 @@ pub struct Session {
     /// The frontmost apps seen at the start of each request and after each
     /// run: "switch back" goes to the previous one.
     fronts: crate::everyday::FrontHistory,
+    /// Practice mode, while it is on: presses are labeled samples, nothing
+    /// is matched or run.
+    practice: Option<crate::practice::Practice>,
+    /// The question the last request left open (see [`crate::ask`]).
+    pending_ask: Option<crate::ask::PendingAsk>,
     /// A background scan stored routines the matcher does not have yet.
     menus_pending: Arc<AtomicBool>,
     /// A background scan is running.
@@ -746,6 +781,8 @@ impl Session {
             menu_scanner,
             front: None,
             fronts: Default::default(),
+            practice: None,
+            pending_ask: None,
             menus_pending: Arc::new(AtomicBool::new(false)),
             menus_scanning: Arc::new(AtomicBool::new(false)),
             settings_pending: Vec::new(),
@@ -811,6 +848,19 @@ impl Session {
         }
         match input {
             Input::Typed(text) => self.typed(&text, Vec::new()),
+            Input::PracticeStart => self.practice_start(),
+            Input::PracticeSkip => self.practice_skip(),
+            Input::PracticeStop => self.practice_stop(),
+            Input::TalkDown if self.practice.is_some() => self.practice_down(),
+            Input::TalkUp if self.practice_press().is_some() => self.practice_up(),
+            Input::TalkCancel if self.practice_press().is_some() => self.practice_cancel(),
+            Input::Transcript(ev) if self.practice_press().is_some() => self.practice_event(ev),
+            Input::TranscriptClosed(n) if self.practice_press() == Some(n) => {
+                self.practice_take(None)
+            }
+            // The rest of a practice press after its final: dropped, never
+            // matched.
+            Input::Transcript(_) if self.practice.is_some() && self.current.is_none() => {}
             Input::TalkDown => self.talk_down(),
             Input::TalkUp => self.talk_up(),
             Input::TalkCancel => self.talk_cancel(),
@@ -838,8 +888,400 @@ impl Session {
             }
             Input::Setting(s) if self.current.is_some() => self.settings_pending.push(s),
             Input::Setting(s) => self.apply_setting(s),
-            Input::Shutdown => {}
+            Input::Shutdown => self.practice_stop(),
         }
+    }
+
+    // ----- A question for one slot, and its answer -----
+
+    /// The open question, taken, when it may still be answered.
+    fn live_question(&mut self) -> Option<crate::ask::PendingAsk> {
+        self.pending_ask.take().filter(|p| p.live())
+    }
+
+    /// A routine by id, from the routine table or the app maps.
+    fn routine_by_id(&self, id: &RoutineId) -> Option<Routine> {
+        match self.store.routine(id) {
+            Ok(Some(r)) => Some(r),
+            _ => self
+                .store
+                .all_routines(None)
+                .ok()?
+                .into_iter()
+                .find(|r| &r.id == id),
+        }
+    }
+
+    /// Tries this request as the answer to `p`. True when it was taken as
+    /// the answer (run, re-asked or dropped); false when it is a request of
+    /// its own (`own` are its decisions), and the question is dropped.
+    fn answer(&mut self, req: &mut Request, p: crate::ask::PendingAsk, own: &[Decision]) -> bool {
+        let said = req.text.trim().to_owned();
+        if said.is_empty() {
+            return false;
+        }
+        if crate::ask::is_never_mind(&said) {
+            self.emit(UiEvent::Notice("OK, never mind.".into()));
+            req.dropped = true;
+            self.emit(UiEvent::Status(Status::Idle));
+            return true;
+        }
+        if self.is_own_command(own, &said) {
+            return false;
+        }
+        let end = req.end_ms.unwrap_or_else(now_unix_ms);
+        let resolved = match &p.decision.routine {
+            // A bare verb: the verb and the answer said together, through
+            // the matcher's own rules for that slot (app names: exact,
+            // prefix, typo, sound-alike); with the app in front named when
+            // the words alone name nothing.
+            None => self.compose(&p.text, &said, end),
+            Some(id) => self.fill(&p, id, &said),
+        };
+        match resolved {
+            Some((text, decisions)) => {
+                req.text = text;
+                self.capture.set_text(Some(req.text.clone()));
+                self.process(req, decisions);
+            }
+            None if p.retries == 0 => {
+                let q = format!("I didn't find \"{said}\". {}", p.question);
+                req.asked = true;
+                req.fail_once(crate::outcome::NEEDS_SLOT, || format!("needs {}", p.slot));
+                req.ask = Some(crate::ask::PendingAsk {
+                    asked_at: Instant::now(),
+                    cancel: req.cancel.clone(),
+                    retries: 1,
+                    ..p
+                });
+                self.emit(UiEvent::Ask(q));
+            }
+            None => {
+                self.emit(UiEvent::Notice(format!(
+                    "I didn't find \"{said}\" either: question dropped"
+                )));
+                req.fail(crate::outcome::NO_MATCH, "no match");
+            }
+        }
+        true
+    }
+
+    /// True when the words are a command of their own: they fire a routine
+    /// whose verb they say ("open slack"), or ask for a slot of their own.
+    fn is_own_command(&self, own: &[Decision], said: &str) -> bool {
+        let words = crate::ask::words(said);
+        let has = |verb: &str| {
+            let v = crate::ask::words(verb);
+            !v.is_empty() && format!(" {words} ").contains(&format!(" {v} "))
+        };
+        own.iter().any(|d| match &d.action {
+            Action::Fire => d
+                .routine
+                .as_ref()
+                .and_then(|id| self.routine_by_id(id))
+                .is_some_and(|r| r.verb.as_deref().is_some_and(has)),
+            Action::Ask { .. } => true,
+            Action::Control(_) => true,
+            _ => false,
+        })
+    }
+
+    /// The verb of a bare-verb question and the answer, said together; then
+    /// with the app in front named. The first that runs or asks for a
+    /// routine's slot.
+    fn compose(&mut self, asked: &str, said: &str, end: u64) -> Option<(String, Vec<Decision>)> {
+        let mut texts = vec![format!("{} {}", asked.trim(), said)];
+        if let Some(front) = self.front.clone() {
+            let name = self.matcher.app_display_name(&front);
+            texts.push(format!(
+                "{} {} in {}",
+                asked.trim(),
+                said,
+                name.to_lowercase()
+            ));
+        }
+        let answer: HashSet<String> = reflex_match::normalize::normalize(said)
+            .into_iter()
+            .collect();
+        for text in texts {
+            let Ok(mut ds) = self.matcher.on_typed(&text, end) else {
+                continue;
+            };
+            // The answer fills the slot asked for, and no other: a text
+            // slot made only of the answer's words ("message" + "maria
+            // garcia" read as person "maria", text "garcia") is emptied, so
+            // it is asked for in turn.
+            for d in ds.iter_mut().filter(|d| d.routine.is_some()) {
+                let over: Vec<String> = d
+                    .slots
+                    .iter()
+                    .filter(|(_, v)| match v {
+                        SlotValue::Text(t) => {
+                            let w = reflex_match::normalize::normalize(t);
+                            !w.is_empty() && w.iter().all(|x| answer.contains(x))
+                        }
+                        SlotValue::Entity(_) => false,
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                if over.is_empty() {
+                    continue;
+                }
+                for k in &over {
+                    d.slots.remove(k);
+                }
+                if matches!(d.action, Action::Fire) {
+                    d.action = Action::Ask {
+                        slot: over[0].clone(),
+                        heard: None,
+                        candidates: Vec::new(),
+                    };
+                }
+            }
+            let usable = ds.iter().any(|d| {
+                d.routine.is_some() && matches!(d.action, Action::Fire | Action::Ask { .. })
+            });
+            if usable {
+                return Some((text, ds));
+            }
+        }
+        None
+    }
+
+    /// The asked slot of a known routine, filled from the answer: one of
+    /// the offered candidates (by name, or "yes" for the only one), a cached
+    /// entity of the slot's kind, an installed app, or the words themselves
+    /// for a text slot. Then the routine runs, or asks for its next empty
+    /// slot.
+    fn fill(
+        &mut self,
+        p: &crate::ask::PendingAsk,
+        id: &RoutineId,
+        said: &str,
+    ) -> Option<(String, Vec<Decision>)> {
+        let routine = self.routine_by_id(id)?;
+        let spec = routine.slots.get(p.slot.as_str())?;
+        let words = crate::ask::words(said);
+        let named = |e: &Entity| crate::ask::words(&e.name) == words;
+        let value = if let Some(e) = p.candidates.iter().find(|e| named(e)) {
+            SlotValue::Entity(e.clone())
+        } else if crate::ask::is_yes(said) && p.candidates.len() == 1 {
+            SlotValue::Entity(p.candidates[0].clone())
+        } else {
+            match spec.ty {
+                reflex_types::SlotType::String => SlotValue::Text(said.to_owned()),
+                reflex_types::SlotType::App => {
+                    let apps = self.parts.loader.installed_apps();
+                    let exact: Vec<_> = apps
+                        .iter()
+                        .filter(|a| crate::ask::words(&a.name) == words)
+                        .collect();
+                    let prefix: Vec<_> = apps
+                        .iter()
+                        .filter(|a| crate::ask::words(&a.name).starts_with(&words))
+                        .collect();
+                    match (exact.as_slice(), prefix.as_slice()) {
+                        ([a], _) | ([], [a]) => SlotValue::Text(a.bundle_id.clone()),
+                        _ => return None,
+                    }
+                }
+                ty => {
+                    let found = self
+                        .store
+                        .find_entities(said, spec.app.as_ref(), Some(ty))
+                        .ok()?;
+                    let exact: Vec<&Entity> = found.iter().filter(|e| named(e)).collect();
+                    let one = match (exact.as_slice(), found.as_slice()) {
+                        ([e], _) => *e,
+                        ([], [e]) => e,
+                        _ => return None,
+                    };
+                    SlotValue::Entity(one.clone())
+                }
+            }
+        };
+        let mut slots = p.decision.slots.clone();
+        slots.insert(p.slot.clone(), value);
+        let mut d = p.decision.clone();
+        let next = routine
+            .slots
+            .iter()
+            .find(|(name, _)| !slots.contains_key(name.as_str()))
+            .map(|(name, _)| name.clone());
+        d.action = match next {
+            Some(slot) => Action::Ask {
+                slot,
+                heard: None,
+                candidates: Vec::new(),
+            },
+            None => Action::Fire,
+        };
+        d.slots = slots;
+        Some((p.text.clone(), vec![d]))
+    }
+
+    // ----- Practice mode -----
+
+    /// The utterance number of the practice press being transcribed.
+    fn practice_press(&self) -> Option<u64> {
+        self.practice.as_ref().and_then(|p| p.press)
+    }
+
+    fn set_keep_label(&self, label: Option<String>) {
+        if let Some(k) = &self.parts.keep_label {
+            k(label);
+        }
+    }
+
+    fn practice_start(&mut self) {
+        self.pending_ask = None;
+        let misheard = self
+            .parts
+            .practice_misheard
+            .as_ref()
+            .map(|f| f())
+            .unwrap_or_default();
+        let recent = self
+            .parts
+            .activations
+            .as_ref()
+            .map(|a| a.recent_bundles())
+            .unwrap_or_default();
+        let list =
+            crate::practice::phrase_list(self.matcher.tier1().routines(), &misheard, &recent);
+        let practice = crate::practice::Practice::new(list);
+        let state = practice.state();
+        if practice.finished() {
+            self.emit(UiEvent::Notice("nothing to practice yet".into()));
+            self.practice = None;
+        } else {
+            self.practice = Some(practice);
+        }
+        self.emit(UiEvent::Practice(state));
+    }
+
+    fn practice_skip(&mut self) {
+        let Some(p) = self.practice.as_mut() else {
+            return;
+        };
+        if p.press.is_some() {
+            // A press is being transcribed: it is that phrase's take.
+            return;
+        }
+        p.skip();
+        let state = p.state();
+        if p.finished() {
+            self.end_practice();
+        }
+        self.emit(UiEvent::Practice(state));
+    }
+
+    fn practice_stop(&mut self) {
+        let Some(p) = self.practice.take() else {
+            return;
+        };
+        if p.press.is_some() {
+            if let Some(t) = &self.parts.transcriber {
+                t.stop();
+            }
+        }
+        self.set_keep_label(None);
+        self.emit(UiEvent::Practice(p.stopped()));
+        self.emit(UiEvent::Status(Status::Idle));
+    }
+
+    fn end_practice(&mut self) {
+        self.practice = None;
+        self.set_keep_label(None);
+    }
+
+    /// A press during practice: the transcriber listens and the press is
+    /// kept with the phrase as its label. Nothing else starts: no request,
+    /// no preparation, no front-app read.
+    fn practice_down(&mut self) {
+        if self.current.is_some() || self.practice_press().is_some() {
+            return;
+        }
+        let Some(phrase) = self
+            .practice
+            .as_ref()
+            .and_then(|p| p.phrase().map(str::to_owned))
+        else {
+            return;
+        };
+        let Some(transcriber) = self.parts.transcriber.clone() else {
+            self.emit(UiEvent::Notice(
+                "speech is not wired yet: practice needs the talk key".into(),
+            ));
+            return;
+        };
+        self.set_keep_label(Some(phrase));
+        self.utterances += 1;
+        let n = self.utterances;
+        match transcriber.start() {
+            Ok(rx) => {
+                if let Some(tx) = self.input_tx.clone() {
+                    std::thread::spawn(move || {
+                        for ev in rx {
+                            if tx.send(Input::Transcript(ev)).is_err() {
+                                return;
+                            }
+                        }
+                        let _ = tx.send(Input::TranscriptClosed(n));
+                    });
+                }
+                if let Some(p) = self.practice.as_mut() {
+                    p.press = Some(n);
+                }
+                self.emit(UiEvent::Status(Status::Listening));
+            }
+            Err(e) => {
+                self.emit(UiEvent::Status(Status::Failed(format!("speech: {e}"))));
+            }
+        }
+    }
+
+    fn practice_up(&mut self) {
+        if let Some(t) = &self.parts.transcriber {
+            t.stop();
+        }
+        self.emit(UiEvent::Status(Status::Working));
+    }
+
+    fn practice_cancel(&mut self) {
+        if let Some(t) = &self.parts.transcriber {
+            t.stop();
+        }
+        if let Some(p) = self.practice.as_mut() {
+            p.press = None;
+        }
+        self.emit(UiEvent::Notice(
+            "talk key used in a shortcut: take dropped".into(),
+        ));
+        self.emit(UiEvent::Status(Status::Idle));
+    }
+
+    /// One transcript event of a practice press: shown, never matched.
+    fn practice_event(&mut self, ev: reflex_types::TranscriptEvent) {
+        match ev.update {
+            TranscriptUpdate::Partial(t) => self.emit(UiEvent::Partial(t)),
+            TranscriptUpdate::Final(t) => self.practice_take(Some(t)),
+            TranscriptUpdate::EndOfUtterance | TranscriptUpdate::Heard(_) => {}
+        }
+    }
+
+    /// The take of the current phrase ended: on to the next one.
+    fn practice_take(&mut self, heard: Option<String>) {
+        let Some(p) = self.practice.as_mut() else {
+            return;
+        };
+        p.take(heard);
+        let state = p.state();
+        if p.finished() {
+            self.end_practice();
+        }
+        self.emit(UiEvent::Practice(state));
+        self.emit(UiEvent::Status(Status::Idle));
     }
 
     /// Applies a setting from the Settings window, between requests.
@@ -875,6 +1317,8 @@ impl Session {
                 self.connecting = None;
                 self.parts.planner = f.planner;
                 self.parts.picker = f.picker;
+                self.parts.plan_apps = f.plan_apps;
+                self.parts.plan_stats = f.plan_stats;
                 if let Some(v) = self.parts.vocab.as_mut() {
                     v.planner = f.vocab_planner;
                     v.forms = f.forms;
@@ -898,6 +1342,7 @@ impl Session {
             ));
         }
         self.mode = mode;
+        self.pending_ask = None;
         self.exec = build_executor(&self.parts, mode, &self.capture, &self.scope);
         self.emit(UiEvent::Mode(mode));
     }
@@ -1619,6 +2064,8 @@ impl Session {
             entities: Vec::new(),
             corrected: None,
             undo: false,
+            ask: None,
+            held: Vec::new(),
             inherited,
             confirmed: Vec::new(),
             reached: false,
@@ -1645,8 +2092,14 @@ impl Session {
         req.end_ms = Some(end);
         self.emit(UiEvent::Status(Status::Working));
         req.reached = true;
+        let pending = self.live_question();
         match self.matcher.on_typed(text, end) {
-            Ok(decisions) => self.process(&mut req, decisions),
+            Ok(decisions) => {
+                let taken = pending.is_some_and(|p| self.answer(&mut req, p, &decisions));
+                if !taken {
+                    self.process(&mut req, decisions);
+                }
+            }
             Err(e) => req.fail(crate::outcome::ENGINE_ERROR, format!("matcher: {e}")),
         }
         if req.undo {
@@ -1734,7 +2187,11 @@ impl Session {
         }
         if !req.dropped {
             self.emit(UiEvent::Status(Status::Working));
+            let answering = self.pending_ask.as_ref().is_some_and(|p| p.live());
             match self.matcher.on_key_release(now_unix_ms()) {
+                // The answer to an open question commits nothing early: it
+                // is weighed at the final.
+                Ok(d) if answering => req.held.extend(d),
                 Ok(d) => self.process(&mut req, d),
                 Err(e) => req.fail(crate::outcome::ENGINE_ERROR, format!("matcher: {e}")),
             }
@@ -1831,8 +2288,24 @@ impl Session {
             }
             TranscriptUpdate::Heard(_) => {}
         }
+        let answering = self.pending_ask.as_ref().is_some_and(|p| p.live());
         if !req.dropped {
             match decisions {
+                // While a question waits, partials prepare nothing and show
+                // no intended outcome: the final decides what the words are.
+                Ok(d) if answering && !is_final => {
+                    req.held
+                        .extend(d.into_iter().filter(|x| x.stage != Stage::Partial));
+                }
+                Ok(d) if answering => {
+                    let mut all = std::mem::take(&mut req.held);
+                    all.extend(d);
+                    let p = self.live_question();
+                    let taken = p.is_some_and(|p| self.answer(&mut req, p, &all));
+                    if !taken {
+                        self.process(&mut req, all);
+                    }
+                }
                 Ok(d) => self.process(&mut req, d),
                 Err(e) => req.fail(crate::outcome::ENGINE_ERROR, format!("matcher: {e}")),
             }
@@ -1941,7 +2414,34 @@ impl Session {
                 } => {
                     req.asked = true;
                     req.fail_once(crate::outcome::NEEDS_SLOT, || format!("needs {slot}"));
-                    self.emit(UiEvent::Ask(question(slot, heard.as_deref(), candidates)));
+                    let routine = d.routine.as_ref().and_then(|id| self.routine_by_id(id));
+                    let ty = routine
+                        .as_ref()
+                        .and_then(|r| r.slots.get(slot.as_str()).map(|s| s.ty));
+                    let verb = routine.as_ref().and_then(|r| r.verb.clone());
+                    let asked_text = req
+                        .ask
+                        .as_ref()
+                        .map_or_else(|| req.text.clone(), |p| p.text.clone());
+                    let q = crate::ask::question(
+                        &asked_text,
+                        verb.as_deref(),
+                        slot,
+                        ty,
+                        heard.as_deref(),
+                        candidates,
+                    );
+                    req.ask = Some(crate::ask::PendingAsk {
+                        text: asked_text,
+                        decision: d.clone(),
+                        slot: slot.clone(),
+                        candidates: candidates.clone(),
+                        question: q.clone(),
+                        asked_at: Instant::now(),
+                        cancel: req.cancel.clone(),
+                        retries: 0,
+                    });
+                    self.emit(UiEvent::Ask(q));
                 }
                 Action::Confirmed | Action::Release { .. } | Action::Planned(_) => {}
                 Action::Correct { fired, undo } => self.correct(req, &d, fired, undo.as_ref()),
@@ -2280,7 +2780,13 @@ impl Session {
                 return;
             }
         }
-        let Some(app) = self.fronts.previous().cloned() else {
+        // The activation history once the shell has reported one; until
+        // then (a one-shot run) the apps this session saw in front.
+        let previous = match &self.parts.activations {
+            Some(a) if a.fed() => a.previous_app(),
+            _ => self.fronts.previous().cloned(),
+        };
+        let Some(app) = previous else {
             self.emit(UiEvent::Notice("no earlier app to switch back to".into()));
             req.fail(
                 crate::outcome::APP_UNREACHABLE,
@@ -2476,6 +2982,29 @@ impl Session {
             req.stopped = true;
             return;
         }
+        // Step planning sends the app's tree to the provider: only for an
+        // app on `fallback.plan_apps`, checked on the app in front before
+        // anything is asked, connected or sent.
+        let app = self.parts.source.frontmost().ok();
+        let app_map = app
+            .as_ref()
+            .and_then(|a| self.store.app_map(a).ok().flatten());
+        if !crate::fallback::plan_allowed(
+            &self.parts.plan_apps,
+            app.as_ref(),
+            app_map.as_ref().map(|m| m.bundle_id.as_str()),
+        ) {
+            let line = match &app {
+                Some(a) => format!(
+                    "step planning is not allowed in {} (fallback.plan_apps)",
+                    self.matcher.app_display_name(a)
+                ),
+                None => "step planning needs an app in front".to_owned(),
+            };
+            self.emit(UiEvent::Notice(line));
+            req.fail_once(crate::outcome::NO_MATCH, || "no match".into());
+            return;
+        }
         // The planner is called only with what the guard admits: corrections
         // confirmed, on-screen targets put back as heard.
         let Admission::Go(text) = self.admit(req, d, Target::Plan) else {
@@ -2488,7 +3017,6 @@ impl Session {
             req.fail(crate::outcome::PLANNER_FAILED, format!("fallback: {e}"));
             return;
         }
-        let app = self.parts.source.frontmost().ok();
         let backend = planner.backend();
         let plan_req = PlanRequest {
             request: text.clone(),
@@ -2503,9 +3031,7 @@ impl Session {
                     .and_then(|t| t.last_utterance_audio()),
                 PlanBackend::Text => None,
             },
-            app_map: app
-                .as_ref()
-                .and_then(|a| self.store.app_map(a).ok().flatten()),
+            app_map,
             show_only: false,
         };
         let observer = TreeObserver {
@@ -2571,13 +3097,40 @@ impl Session {
         };
         watching.store(false, Ordering::SeqCst);
         let _ = watcher.join();
-        let record = self.exec.finish_plan(&ctx, &steps, None, &cancel);
+        // The goal the planner declared (step loop): the executor waits for
+        // it in a live mode, and a goal that did not hold is a failure.
+        let stats = self.parts.plan_stats.as_ref().map(|f| f());
+        if let Some(s) = &stats {
+            eprintln!("{}", crate::fallback::describe_plan_stats(s));
+        }
+        let goal_text = stats.as_ref().and_then(|s| s.goal.clone());
+        let goal: Option<Result<reflex_types::Predicate, _>> = goal_text.as_deref().map(str::parse);
+        let record = self.exec.finish_plan(
+            &ctx,
+            &steps,
+            goal.as_ref().and_then(|g| g.as_ref().ok()),
+            &cancel,
+        );
         if cancel.is_cancelled() || self.parts.kill.stop_requested() {
             req.stopped = true;
             return;
         }
         if let Err(e) = result {
             req.fail(crate::outcome::PLANNER_FAILED, format!("fallback: {e}"));
+            return;
+        }
+        if matches!(goal, Some(Err(_))) {
+            req.fail(
+                crate::outcome::PLANNER_FAILED,
+                "the fallback's goal could not be read",
+            );
+            return;
+        }
+        if stats.as_ref().and_then(|s| s.goal_reached) == Some(false) {
+            req.fail(
+                crate::outcome::PLANNER_FAILED,
+                "the fallback did not reach its goal",
+            );
             return;
         }
         if let Some(bad) = steps
@@ -2613,6 +3166,9 @@ impl Session {
     // ----- End of a request -----
 
     fn finish(&mut self, mut req: Request) {
+        // The question this request asked stays open for the next one; any
+        // other request ends an earlier question.
+        self.pending_ask = req.ask.take().filter(|_| !req.dropped || req.asked);
         if !req.undo {
             self.last_phrase = req.phrase.take();
         }
@@ -2874,6 +3430,8 @@ impl Session {
                 for (canonical, alias) in reflex_match::vocab::learn_from_success(c) {
                     terms.put_alias(&canonical, &alias);
                 }
+                // (`learnable` holds no restart entry; `learn_from_success`
+                // and the alias reinforcement below never see one.)
                 for x in c
                     .corrections
                     .iter()
@@ -2964,7 +3522,8 @@ impl Session {
             .unwrap_or_else(|| c.heard.clone());
         let stored = self.stored_alias(&c.canonical, &c.heard);
         let effect = reflex_match::vocab::undo(&c, stored.as_ref());
-        if c.source.may_be_stored() {
+        // A restart is no vocabulary match: undoing it stores nothing.
+        if c.source.may_be_stored() && reflex_match::vocab::learns(c.rule) {
             if let Some(terms) = self.parts.vocab.as_ref().and_then(|v| v.terms.clone()) {
                 terms.put_alias(&effect.canonical, &effect.alias);
             }
@@ -3345,7 +3904,7 @@ fn without_all(c: &MCorrected, drop: &[usize]) -> MCorrected {
     MCorrected {
         raw: c.raw.clone(),
         text: crate::vocab::revert(&c.raw, &c.corrections, drop),
-        corrections: keep.iter().map(|&i| c.corrections[i].clone()).collect(),
+        corrections: crate::vocab::kept(&c.raw, &c.corrections, drop),
         confirm: c
             .confirm
             .iter()
@@ -3489,20 +4048,6 @@ pub fn sound_record(
 }
 
 /// The question for one missing slot.
-fn question(slot: &str, heard: Option<&str>, candidates: &[Entity]) -> String {
-    match candidates {
-        [] => match heard {
-            Some(h) if !h.is_empty() => format!("Which {slot}? Heard \"{h}\"."),
-            _ => format!("Which {slot}?"),
-        },
-        [one] => format!("Did you mean {}?", one.name),
-        many => {
-            let names: Vec<&str> = many.iter().map(|e| e.name.as_str()).collect();
-            format!("Which {slot}: {}?", names.join(" or "))
-        }
-    }
-}
-
 /// The route order for a decided route key: that route first, then the
 /// others in time-to-done order.
 fn route_order(routine: &Routine, key: Option<&str>) -> Option<Vec<usize>> {

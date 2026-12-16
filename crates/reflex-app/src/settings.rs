@@ -390,6 +390,10 @@ pub struct FallbackSwap {
     pub vocab_planner: Option<Arc<dyn crate::vocab::VocabularyPlanner>>,
     /// Extra spoken forms.
     pub forms: Option<Arc<dyn crate::vocab::SpokenFormsSource>>,
+    /// The apps step planning may run in (`fallback.plan_apps`).
+    pub plan_apps: Vec<String>,
+    /// The step planner's stats.
+    pub plan_stats: Option<crate::fallback::PlanStatsSource>,
 }
 
 impl FallbackSwap {
@@ -400,6 +404,8 @@ impl FallbackSwap {
             picker: fb.picker.clone(),
             vocab_planner: fb.vocab_planner.clone(),
             forms: fb.forms.clone(),
+            plan_apps: cfg.plan_apps.clone(),
+            plan_stats: fb.step_stats(cfg),
         }
     }
 }
@@ -427,6 +433,8 @@ impl PartialEq for FallbackSwap {
             && same(&self.picker, &o.picker)
             && same(&self.vocab_planner, &o.vocab_planner)
             && same(&self.forms, &o.forms)
+            && same(&self.plan_stats, &o.plan_stats)
+            && self.plan_apps == o.plan_apps
     }
 }
 

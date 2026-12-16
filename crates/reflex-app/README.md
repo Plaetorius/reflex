@@ -67,8 +67,14 @@ notes"` works as it comes.
 
 Everyday commands (`src/everyday.rs`): "switch back", "go back" and
 "previous app" run the open routine of the app that was in front before
-the current one (seen at the start of each request and after each run),
-only while it runs; the app's own menu command of the same words wins.
+the current one, only while it runs, never as an undo; the app's own menu
+command of the same words wins. The previous app comes from the app
+activation history (plan v2 9.4) the shell feeds with `app_activated`
+(the engine's main thread runs the command loop, not a run loop, so
+`NSWorkspace` notifications may never reach it); Reflex's own bundle ids
+are never recorded. Until a first activation is reported (a one-shot
+`reflex run`), it is the app the session itself saw in front at the start
+of each request and after each run.
 "search for …" and "google …" open a web search in the default browser,
 except when the request ends by naming an app ("search for x in notes").
 "hide this", "minimize" and "full screen" act on the app in front once
@@ -151,7 +157,7 @@ position** and **Permissions…**.
 
 **Hiding it.** Hovering shows a small × at the pill's corner. It hides the
 pill and unchecks Show request pill in the menu. The first time, the
-overlay says "Pill hidden. ⌥Space or the menu brings it back."
+pill says "Pill hidden. ⌥Space or the menu brings it back." before it goes.
 Option+Space, a click on the Dock icon, or Type a request… brings it back.
 
 **The DRY / REAL badge** at the pill's left shows the mode, and it is a
@@ -265,16 +271,17 @@ one, the shell uses Option+Space.
   load, pressing it sends nothing and the line says "Speech is loading…".
   On the pill: a pulsing red microphone with "Listening…", the live words
   as they come, "Heard: …" after release, then the intended outcome and
-  the result. With the pill hidden, the overlay shows the same lines (a red
-  dot while listening).
-- **Overlay** (when the pill is hidden; otherwise the line above the pill):
-  one line near the top centre of the main screen. It is
-  borderless, never takes focus, lets clicks through, and floats above
-  other windows. It shows the live partial, then the intended outcome as
-  soon as the request is recognized (before any action), then the result
-  ("Done in 412 ms", "Failed: why"), then fades. When the fallback's budget
-  is reached, the refusal shows here as the failure reason.
-- **Confirm prompt** (the separate panel, when the pill is hidden): the executor's plain sentence, the gate's reasons, a
+  the result. Everything is shown in this one pill; there is no separate
+  overlay window. A hidden pill comes back for a request and leaves again
+  when it ends.
+- **The pill's line**: the live partial, then the intended outcome as soon
+  as the request is recognized (before any action), then the result
+  ("Done in 412 ms", "Failed: why"), then it fades. A question for one
+  missing slot ("Quit which app?") stays until it is answered (see "A
+  question and its answer" below). When the fallback's budget is reached,
+  the refusal shows here as the failure reason.
+- **Confirm prompt** (on the pill; the separate panel only when the text
+  is too long to read in full above it): the executor's plain sentence, the gate's reasons, a
   countdown (the gate's, default 8 s), and Confirm and Cancel. Return
   confirms and Esc cancels. The prompt is a non-activating panel: it
   becomes the key window so it gets those keys, but Reflex never becomes
@@ -283,7 +290,7 @@ one, the shell uses Option+Space.
   restore. A timeout is a no. Keys and clicks in the first half second are
   ignored, so a Return already being typed cannot confirm. Only an explicit
   Confirm sends yes.
-- If the engine exits, the shell says so on the overlay and in the menu,
+- If the engine exits, the shell says so on the pill and in the menu,
   offers Restart engine, and does nothing on its own.
 
 When a spoken request fails because Reflex has no microphone permission,
@@ -576,7 +583,7 @@ corrected. The terms come from four places:
   of people and on-screen text never leave the machine; they get spoken
   forms from rules on the machine.
 
-The overlay shows the corrected transcript with the corrected words
+The pill shows the corrected transcript with the corrected words
 underlined.
 
 **Safety.** When a correction touched what an irreversible action acts on,
@@ -618,6 +625,7 @@ fallback:
   provider: none              # none | anthropic (key in the Keychain or ANTHROPIC_API_KEY, never here)
   model: ""                   # empty: the provider's default; e.g. claude-haiku-5-5
   plan_steps: false           # true: the model may also plan steps when it picks no routine
+  plan_apps: []               # bundle ids step planning may send a tree from; empty: none
 overlay:
   position: top               # top | bottom
   linger_ms: 2500
@@ -646,6 +654,86 @@ runs as before and `doctor` says how to fetch it.
 
 `REFLEX_HOME` moves the whole support folder (config, routes, entities,
 store, log). The tests use it.
+
+## Logs
+
+The app opens the request log with action records on
+(`cli::log_options`): beside `requests.jsonl`, `actions.jsonl` gets one
+line per action with the seven clocks of plan v2 section 12 (connection,
+observation, transport, inference, dispatch, app response, feedback), the
+gate's decision, the confirmation and retries. `reflex-log` never writes
+typed text, an `AxSet` value or a free-text call argument there, and keeps
+every file at mode 0600. With `log_text: false` no request text reaches
+any log file either (`tests/log_text.rs` checks every file of a real log).
+
+## Step planning, for allowed apps only
+
+`fallback.plan_steps: true` lets the fallback plan steps over the
+accessibility tree when it picks no routine, with
+`reflex_plan::PlannerConfig::step_loop()` (a goal first, an `expect` on
+every step, at most 12 steps, 6 turns, 2 re-plans and $0.02 per request)
+and the store. It runs only when the app in front is listed in
+`fallback.plan_apps` (bundle ids, compared with the app id and its map's
+bundle id), checked before anything is asked, connected or sent; otherwise
+the request says "no match" and a notice names the app. The list is empty
+by default: sending a real app's tree to the provider needs the human's
+go-ahead per app, so the only id used in tests and here is the fixture's,
+`dev.reflex.fixture`. The planner's goal is passed to the executor's
+end-of-plan wait; a goal that did not hold, or could not be read, fails
+the request. Each plan writes one stats line to stderr (counts and whether
+the goal held, never its text).
+
+## A question and its answer
+
+When a request ends asking for one slot (plan v2 7.1), the question names
+what is missing in the user's words: "Quit which app?", "Open which app?",
+"Message who?", "Say what?", "Did you mean Maria Garcia?" (`src/ask.rs`).
+The next request, spoken or typed, within 20 s is tried as the answer
+first:
+
+- After a bare verb, the verb and the answer are matched together ("quit"
+  then "chrome" is "quit chrome"), so the matcher's own rules for that
+  slot apply; then with the app in front named ("... in fixture"). A text
+  slot made only of the answer's words is emptied and asked for in turn.
+- For a known routine, the asked slot is filled: an offered candidate (by
+  name, or "yes" for the only one), a cached entity of the slot's kind, an
+  installed app by name or unique prefix, or the words themselves for a
+  text slot. Then the routine runs, or asks for its next empty slot.
+- It runs through the same gate and confirmation as if said in one go.
+  While a question is open, a spoken answer prepares and commits nothing
+  before its final transcript.
+- A command of its own (it fires a routine whose verb it says, "open
+  slack", or asks for a slot of its own) is a new request and drops the
+  question. "cancel" or "never mind" drops it. Esc or a dismissed pill
+  (`cancel`), a mode change and practice mode drop it.
+- An answer that resolves to nothing is told so and asked once more; the
+  next miss drops the question.
+- The log holds the question's request (`needs_slot`) and one resolved
+  request with the combined words (none with `log_text: false`).
+
+The shell needs nothing new: the question is the existing `ask` message.
+
+## Practice mode
+
+`practice_start` (from the shell) starts a list of about 60 commands this
+user can say, built on this Mac (`src/practice.rs`): phrases misheard
+before first (the request log's spoken no-match entries, mapped to the
+closest known command; read only while `log_text` is on), then the
+hand-written and everyday routines' triggers, then open, quit and switch
+phrases for the apps (apps recently in front first). The order is the same
+for the same routines. Nothing is sent anywhere.
+
+While practice is on, a talk-key press is transcribed and **nothing** is
+matched, prepared, executed or sent to the fallback; no request record is
+written. Each press is kept in the `recordings` folder with the phrase as
+its label (`reflex-voice`'s `set_keep_label`), **whatever `keep_audio`
+says: starting practice is the consent**. When practice ends, keeping goes
+back to the `keep_audio` setting. Each phrase gets one take: after a press
+the list moves on, heard right or not (`last_ok`: the final transcript
+equals the phrase after the matcher's normalisation); `practice_skip`
+moves on without a take, and a skipped phrase is not kept. Practice ends on
+`practice_stop`, at the end of the list, or when the shell goes away;
+normal behaviour resumes.
 
 ## The serve protocol
 
@@ -681,6 +769,9 @@ Engine to shell:
 | `bye` | | last line |
 | `permissions` | `permissions` {`accessibility`, `input_monitoring`} | answer to `check_permissions`: the engine process's own permissions, read at that moment |
 | `speech` | `state`, `line` | the speech status changed (models loaded or failed); a `notice` with the same line is sent too. Speech is optional: typed requests work in every state |
+| `practice` | `active`, `phrase` (or null), `index` (from 0), `total`, `last_heard` (or null), `last_ok` (or null) | after `practice_start`, `practice_skip`, `practice_stop` and every press during practice; `active: false` with `phrase: null` when finished or stopped |
+| `pointer` | `x`, `y`, `w`, `h` (global screen points, origin top left of the main display), `action` (`press`/`click`/`type`/`focus`), `label` (role or title, or null) | defined, **not sent yet**: the executor does not report a target's frame (see Known gaps) |
+| `pointer_hide` | | defined, not sent yet |
 | `settings` | `settings` {`keep_audio`, `log_text`, `menus_enabled`, `fallback_enabled`, `confirm_countdown_ms`, `recordings`?, `spend_today_usd`?, `spend_month_usd`?} | answer to `get_settings` and to every `set_setting`, applied or not: always the full state. `recordings` is the count of kept presses, the spend figures come from the spend guard's ledger; each is absent when it cannot be read |
 
 Shell to engine: `hello` {`protocol`} (optional), `typed` {`text`},
@@ -692,8 +783,11 @@ text is cut: a spoken yes needs it), `cancel`
 corrected the last transcript: learned as a user correction, then run),
 `spend`, `check_permissions` (answered with `permissions` in any state,
 mid-request included, read afresh and never prompting), `get_settings`,
-`set_setting` {`key`, `value`}, `quit`. Closing stdin is the same as
-`quit`.
+`set_setting` {`key`, `value`}, `app_activated` {`bundle_id`, `pid`} (an
+app became frontmost, as the shell observed it: feeds the history "switch
+back" uses; Reflex's own bundle ids are ignored; never answered),
+`practice_start`, `practice_skip`, `practice_stop`, `quit`. Closing stdin
+is the same as `quit`.
 
 ### Settings (the Settings window)
 
@@ -788,6 +882,16 @@ swift test --package-path crates/reflex-app/swift --scratch-path target/reflex-a
   read again, read again for a new version, unsafe items neither run nor
   offered, the pick list, nothing read for a direct match or for Reflex,
   the background scan, records, and `reflex menus`.
+- `tests/step_plan.rs`: step planning on the scripted provider: allowed for
+  the fixture, refused with nothing sent for an empty list or another app,
+  a risky step stops for confirmation, a goal that never holds fails, the
+  per-request spend cap.
+- `tests/practice.rs`: practice mode with a fake transcriber: nothing
+  matched or run, each take labeled, the list advances, skip and stop,
+  normal behaviour after.
+- `tests/slot_answer.rs`: a question and its answer ("quit" then "chrome",
+  "open" then "chrome", "message" then a person then the text), spoken and
+  typed, new commands, misses, never mind, mode change, practice, Esc.
 - `tests/confirms.rs`: ask once, then remember (D40) with a fake gate, and
   `reflex confirms`.
 - The Swift tests cover message decoding (and the encoding of the shell's
@@ -834,3 +938,11 @@ again."
   so an entity said under another name gets no vector.
 - In real mode, the executor waits for 500 ms of user idle before driving,
   which adds latency right after the key is released.
+- The drawn cursor's `pointer` message is defined but not sent: the
+  executor reports a step only after it ran, and no type carries an
+  element's frame (`AxNode` has none; `reflex-ax` reads no `AXPosition` or
+  `AXSize`). Needed: a frame on the resolved target and a hook called just
+  before delivery.
+- An app slot of a known routine (not a bare verb) is filled by exact name
+  or unique prefix of an installed app only, not the matcher's typo and
+  sound-alike rules.

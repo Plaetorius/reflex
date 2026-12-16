@@ -287,6 +287,12 @@ pub struct Fallback {
     /// found no routine to pick. Off by default: the model only picks
     /// among existing routines (D38).
     pub plan_steps: bool,
+    /// The apps (bundle ids) step planning may run in, checked on the app
+    /// in front before any tree is sent. Empty (the default): step
+    /// planning runs nowhere, even with `plan_steps` on. Sending a real
+    /// app's accessibility tree to the provider needs the human's
+    /// go-ahead per app.
+    pub plan_apps: Vec<String>,
 }
 
 impl Default for Fallback {
@@ -295,6 +301,7 @@ impl Default for Fallback {
             provider: FallbackProvider::None,
             model: String::new(),
             plan_steps: false,
+            plan_apps: Vec::new(),
         }
     }
 }
@@ -444,11 +451,14 @@ start_mode: real
 # choice that worked is remembered as a phrase. Only the request text and
 # the candidate routines are sent. Daily and monthly budgets apply.
 # model: empty for the provider's default, for example claude-haiku-5-5.
-# plan_steps: true also lets the model plan steps when no routine fits.
+# plan_steps: true also lets the model plan steps when no routine fits,
+# only in the apps listed in plan_apps (bundle ids): that app's
+# accessibility tree is sent to the provider. Empty: nowhere.
 fallback:
   provider: none
   model: \"\"
   plan_steps: false
+  plan_apps: []
 
 # The one-line overlay.
 overlay:

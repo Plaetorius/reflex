@@ -26,6 +26,10 @@ pub const PHRASES: u8 = b'P';
 /// Context phrases (for example yes/no while a prompt is open): a UTF-8
 /// JSON array of strings, compared together with [`PHRASES`] until replaced.
 pub const CONTEXT: u8 = b'C';
+/// Front-app phrases (the commands about the frontmost app): a UTF-8 JSON
+/// array of strings, compared together with [`PHRASES`] and preferred a
+/// little more, until replaced.
+pub const FRONT: u8 = b'F';
 /// Ask for a usage line.
 pub const USAGE: u8 = b'U';
 /// Quit.

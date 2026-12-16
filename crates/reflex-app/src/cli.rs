@@ -227,14 +227,25 @@ pub fn loader_for(target: Target) -> Result<Arc<dyn StoreLoader>, String> {
     })
 }
 
+/// How the app opens its log: hashed request text when the environment
+/// asks for it, and one action record per action in `actions.jsonl`
+/// (plan v2 section 12: the seven clocks per action). `reflex-log` writes
+/// no typed text, no `AxSet` value and no free-text call argument into an
+/// action record, and keeps every file at mode 0600; with `log_text: false`
+/// [`crate::record::for_logs`] also drops the request text first.
+pub fn log_options() -> reflex_log::LogOptions {
+    reflex_log::LogOptions {
+        record_actions: true,
+        ..reflex_log::LogOptions::from_env()
+    }
+}
+
 /// The request log. A fixture run is not logged: it is not a real request.
 pub fn recorder_for(target: Target) -> Arc<dyn Recorder> {
     if target == Target::Fixture {
         return Arc::new(reflex_act::MemoryRecorder::new());
     }
-    match paths::log_file()
-        .map(|p| reflex_log::RequestLog::open(p, reflex_log::LogOptions::from_env()))
-    {
+    match paths::log_file().map(|p| reflex_log::RequestLog::open(p, log_options())) {
         Some(Ok(log)) => Arc::new(log),
         Some(Err(e)) => {
             eprintln!("warning: request log unavailable ({e}); requests are not logged");
@@ -294,6 +305,12 @@ pub fn event_line(e: &UiEvent) -> Option<String> {
         UiEvent::Step(s) => format!("  {s}"),
         UiEvent::Notice(n) => format!("note: {n}"),
         UiEvent::Mode(m) => format!("mode: {m:?}"),
+        UiEvent::Practice(p) => format!(
+            "practice: {}/{} {}",
+            p.index,
+            p.total,
+            p.phrase.as_deref().unwrap_or("(done)")
+        ),
     })
 }
 
@@ -354,11 +371,13 @@ fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Bui
             return Err("--target mac needs macOS".into());
         }
     };
-    let fb = fallback::build(&config.fallback);
+    let fb = fallback::build_with_store(&config.fallback, parts.loader.store());
     if config.fallback.provider != crate::config::FallbackProvider::None {
         eprintln!("note: {}", fb.note);
     }
     parts.planner = fb.step_planner(&config.fallback);
+    parts.plan_stats = fb.step_stats(&config.fallback);
+    parts.plan_apps = config.fallback.plan_apps.clone();
     parts.picker = fb.picker.clone();
     parts.menus.enabled = config.menus.enabled;
     let session = Session::new(parts, sink).map_err(|e| e.to_string())?;
@@ -594,6 +613,8 @@ struct Speech {
     /// Starts or stops keeping presses (config `keep_audio`) while the
     /// engine runs.
     keep_audio: Option<Box<dyn Fn(bool) + Send>>,
+    /// Keeps practice presses with their label, whatever `keep_audio` says.
+    keep_label: Option<crate::practice::KeepLabel>,
 }
 
 #[cfg(target_os = "macos")]
@@ -634,6 +655,7 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
         .clone()
         .or_else(|| reflex_voice::locate::models_dir().ok());
     let phrase_model = models.as_deref().is_some_and(phrase_model_present);
+    let config_keeps = config.keep_audio_dir.is_some();
     match LocalTranscriber::new(config) {
         Ok(t) => {
             let t = Arc::new(t);
@@ -662,9 +684,35 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
                 ));
                 None
             };
-            let k = t.clone();
+            // Whether `keep_audio` is on now: practice keeps presses while it
+            // runs, then this decides again.
+            let keeping = Arc::new(std::sync::atomic::AtomicBool::new(config_keeps));
+            let practicing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (k, on_now, busy) = (t.clone(), keeping.clone(), practicing.clone());
             let keep_audio: Box<dyn Fn(bool) + Send> = Box::new(move |on: bool| {
-                k.set_keep_audio_dir(on.then(paths::recordings_dir).flatten())
+                on_now.store(on, std::sync::atomic::Ordering::SeqCst);
+                if !busy.load(std::sync::atomic::Ordering::SeqCst) {
+                    k.set_keep_audio_dir(on.then(paths::recordings_dir).flatten())
+                }
+            });
+            let l = t.clone();
+            // Starting practice is the consent: its presses are kept with
+            // their label even when keep_audio is off.
+            let keep_label: crate::practice::KeepLabel = Arc::new(move |label: Option<String>| {
+                use std::sync::atomic::Ordering::SeqCst;
+                match label {
+                    Some(label) => {
+                        practicing.store(true, SeqCst);
+                        l.set_keep_audio_dir(paths::recordings_dir());
+                        l.set_keep_label(Some(label));
+                    }
+                    None => {
+                        practicing.store(false, SeqCst);
+                        l.set_keep_label(None);
+                        let on = keeping.load(SeqCst);
+                        l.set_keep_audio_dir(on.then(paths::recordings_dir).flatten());
+                    }
+                }
             });
             let c = t.clone();
             let context: crate::serve::ContextSink =
@@ -683,6 +731,7 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
                 })),
                 notes,
                 keep_audio: Some(keep_audio),
+                keep_label: Some(keep_label),
                 status: Some(SpeechInfo {
                     state: SpeechState::Loading,
                     line: "Speech: loading models".into(),
@@ -737,12 +786,37 @@ fn serve_command(o: &Options) -> i32 {
         phrases_active,
         status: speech_status,
         keep_audio: keep_audio_switch,
+        keep_label,
     } = sp;
     notes.extend(speech_notes);
     if target == Target::Mac {
         notes.extend(keep_audio_note(config.keep_audio));
     }
-    let fb = fallback::build(&config.fallback);
+    // The loader is made before the fallback, so the step planner reads
+    // the same store the session fills. Errors are reported by `build`.
+    let fixture_loader = (target == Target::Fixture).then(|| FixtureLoader::new().map(Arc::new));
+    #[cfg(target_os = "macos")]
+    let mac_loader = (target == Target::Mac).then(|| {
+        let apps = setup::installed_apps();
+        DiskLoader::new(
+            db_path(),
+            paths::support_dir().map(|d| reflex_store::UserFiles::in_dir(&d)),
+            apps.clone(),
+        )
+        .map(|l| (l, apps))
+    });
+    #[cfg(target_os = "macos")]
+    let store = match (&fixture_loader, &mac_loader) {
+        (Some(Ok(l)), _) => l.store(),
+        (_, Some(Ok((l, _)))) => l.store(),
+        _ => None,
+    };
+    #[cfg(not(target_os = "macos"))]
+    let store = match &fixture_loader {
+        Some(Ok(l)) => l.store(),
+        _ => None,
+    };
+    let fb = fallback::build_with_store(&config.fallback, store.clone());
     let has_fallback = config.fallback.provider != crate::config::FallbackProvider::None;
     if has_fallback {
         notes.push(fb.note.clone());
@@ -777,8 +851,8 @@ fn serve_command(o: &Options) -> i32 {
             keep_audio: keep_audio_switch,
             // The same build as at start: the stored key and the spend
             // guard apply.
-            build_fallback: Some(Box::new(|cfg: &crate::config::Fallback| {
-                let fb = fallback::build(cfg);
+            build_fallback: Some(Box::new(move |cfg: &crate::config::Fallback| {
+                let fb = fallback::build_with_store(cfg, store.clone());
                 (crate::settings::FallbackSwap::of(&fb, cfg), fb.note.clone())
             })),
             recordings: Box::new(|| {
@@ -790,11 +864,27 @@ fn serve_command(o: &Options) -> i32 {
         }),
     };
     let planner = fb.step_planner(&config.fallback);
+    let plan_stats = fb.step_stats(&config.fallback);
+    let plan_apps = config.fallback.plan_apps.clone();
     let picker = fb.picker.clone();
     let (vocab_planner, forms) = (fb.vocab_planner, fb.forms);
     let project_dirs = config.project_paths();
     let menus_enabled = config.menus.enabled;
     let countdown_ms = config.confirm_countdown_ms;
+    // Phrases misheard before, for practice: read from this Mac's request
+    // log only while it holds request text. Nothing is sent anywhere.
+    let practice_misheard: crate::practice::MisheardSource = {
+        let text_on = log_text_flag.clone();
+        Arc::new(move || {
+            if target != Target::Mac || !text_on.load(std::sync::atomic::Ordering::SeqCst) {
+                return Vec::new();
+            }
+            paths::log_file()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|t| crate::practice::misheard_in_log(&t, 20))
+                .unwrap_or_default()
+        })
+    };
     let stdin = std::io::stdin().lock();
     let result = crate::serve::serve(stdin, std::io::stdout(), info, move |confirmer| {
         let recorder: Arc<dyn Recorder> = Arc::new(crate::record::LogTextSwitch::new(
@@ -803,17 +893,18 @@ fn serve_command(o: &Options) -> i32 {
         ));
         let mut parts = match target {
             Target::Fixture => {
-                setup::fixture_parts(Arc::new(FixtureWorld::new()), mode, confirmer, recorder)?
+                let mut p =
+                    setup::fixture_parts(Arc::new(FixtureWorld::new()), mode, confirmer, recorder)?;
+                if let Some(l) = fixture_loader {
+                    p.loader = l?;
+                }
+                p
             }
             Target::Mac => {
                 #[cfg(target_os = "macos")]
                 {
-                    let apps = setup::installed_apps();
-                    let loader = DiskLoader::new(
-                        db_path(),
-                        paths::support_dir().map(|d| reflex_store::UserFiles::in_dir(&d)),
-                        apps.clone(),
-                    )?;
+                    let (loader, apps) =
+                        mac_loader.ok_or_else(|| "no loader for --target mac".to_owned())??;
                     // Vocabulary correction (D35): stored terms, on-screen
                     // terms in memory, project terms; extra spoken forms
                     // only with the Claude fallback.
@@ -846,7 +937,11 @@ fn serve_command(o: &Options) -> i32 {
         parts.phrases_active = phrases_active;
         parts.speech_error = speech_error;
         parts.sound_wait = sound_wait;
+        parts.keep_label = keep_label;
+        parts.practice_misheard = Some(practice_misheard);
         parts.planner = planner;
+        parts.plan_stats = plan_stats;
+        parts.plan_apps = plan_apps;
         parts.picker = picker;
         parts.menus.enabled = menus_enabled;
         Ok(parts)

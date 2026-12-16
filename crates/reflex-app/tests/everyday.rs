@@ -6,6 +6,7 @@
 
 use fixture_app::FixtureWorld;
 use reflex_act::{ManualKillSwitch, MemoryRecorder};
+use reflex_app::everyday::Activations;
 use reflex_app::menus::{MenuParts, VersionOf};
 use reflex_app::setup::{fixture_parts, FixtureLoader};
 use reflex_app::{Input, Session, StoreLoader, UiEvent};
@@ -98,6 +99,10 @@ fn installed() -> Vec<InstalledApp> {
 }
 
 fn harness() -> H {
+    harness_with(None)
+}
+
+fn harness_with(activations: Option<Arc<Activations>>) -> H {
     let world = Arc::new(FixtureWorld::new());
     let recorder = Arc::new(MemoryRecorder::new());
     let mut parts = fixture_parts(
@@ -131,6 +136,7 @@ fn harness() -> H {
     parts.loader = loader.clone();
     parts.source = source.clone();
     parts.kill = Arc::new(ManualKillSwitch::new());
+    parts.activations = activations;
     parts.menus = MenuParts {
         enabled: true,
         background: false,
@@ -240,6 +246,59 @@ fn switch_back_never_launches_an_app_that_is_not_running() {
 }
 
 #[test]
+fn switch_back_follows_the_activation_history_once_the_shell_reports_one() {
+    let acts = Arc::new(Activations::in_memory());
+    let mut h = harness_with(Some(acts.clone()));
+    h.runs(OTHER);
+    h.runs(BRAVE);
+    // As the shell reports them: Other, then Reflex's own pill (skipped),
+    // then Brave. No request ran before, so only the history knows.
+    acts.record(OTHER, 100);
+    acts.record(reflex_app::menus::REFLEX_BUNDLE_ID, 7);
+    acts.record(BRAVE, 101);
+    h.front(Some(BRAVE));
+    assert_eq!(
+        h.routine("switch back").as_deref(),
+        Some("open.com.example.other")
+    );
+    assert!(h.world.action_log().is_empty(), "a dry run sends nothing");
+}
+
+#[test]
+fn a_fed_history_with_no_earlier_app_runs_nothing_even_if_the_session_saw_one() {
+    let acts = Arc::new(Activations::in_memory());
+    let mut h = harness_with(Some(acts.clone()));
+    h.runs(OTHER);
+    // The session itself saw Other, then the fixture, in front.
+    h.front(Some(OTHER));
+    h.typed("switch back");
+    h.front(None);
+    // The shell reported only one app: the history has nothing earlier.
+    acts.record(BRAVE, 101);
+    let r = h.typed("switch back");
+    assert!(r.routine.is_none() && !r.ok, "{r:?}");
+}
+
+#[test]
+fn switch_back_from_the_history_never_launches_an_app_that_is_not_running() {
+    let acts = Arc::new(Activations::in_memory());
+    let mut h = harness_with(Some(acts.clone()));
+    // Other was reported, but the system says it no longer runs.
+    acts.record(OTHER, 100);
+    acts.record(BRAVE, 101);
+    h.front(Some(BRAVE));
+    let r = h.typed("switch back");
+    assert!(r.routine.is_none() && !r.ok, "{r:?}");
+    assert!(
+        h.notices()
+            .iter()
+            .any(|n| n == "Other is not running: not switching back"),
+        "{:?}",
+        h.notices()
+    );
+}
+
+#[test]
 fn the_front_apps_own_command_of_the_same_words_wins_over_switch_back() {
     let mut h = harness();
     h.front(Some(OTHER));
@@ -270,10 +329,15 @@ fn window_commands_run_in_the_app_in_front() {
         ("full screen", "full_screen"),
         ("go full screen", "full_screen"),
     ] {
-        assert_eq!(
-            h.routine(phrase),
-            Some(format!("menu.fixture.standard.{slug}")),
-            "{phrase}"
+        // Before the app's menus are read, the global direct route answers
+        // (`window.minimize`, `app.hide`); once they are, the app's own
+        // standard routine does. Both act on the app in front.
+        let got = h.routine(phrase).unwrap_or_default();
+        assert!(
+            got == format!("menu.fixture.standard.{slug}")
+                || got == format!("window.{slug}")
+                || got == format!("app.{slug}"),
+            "{phrase}: {got}"
         );
     }
     // With Brave in front, the same words are Brave's.
@@ -308,7 +372,9 @@ fn a_scanned_new_tab_wins_and_new_tab_in_brave_is_braves() {
         .into_iter()
         .map(|r| r.id.as_str().to_owned())
         .collect();
-    for slug in ["new_tab", "new_window", "close_tab", "close_window"] {
+    // `close_window` is not in this list: the standard close keeps a direct
+    // first route and asks every time, next to Brave's own menu command.
+    for slug in ["new_tab", "new_window", "close_tab"] {
         assert!(
             !ids.contains(&format!("menu.com.brave.browser.standard.{slug}")),
             "{slug}: Brave's own menu covers it"

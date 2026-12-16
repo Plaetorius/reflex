@@ -4,8 +4,66 @@
 
 use crate::config::{Fallback as FallbackConfig, FallbackProvider};
 use reflex_plan::anthropic::{SpendGuard, SpendReport, DEFAULT_MODEL, KEY_ENV_VAR, PROVIDER_NAME};
-use reflex_types::Planner;
+use reflex_plan::{PlanStats, PlannerConfig, TextPlanner};
+use reflex_types::{AppId, LlmProvider, Planner, Store};
 use std::sync::Arc;
+
+/// Reads what happened during the step planner's last request
+/// ([`TextPlanner::last_stats`]): the goal it declared and whether it held,
+/// turns, re-plans, budget stops.
+pub type PlanStatsSource = Arc<dyn Fn() -> PlanStats + Send + Sync>;
+
+/// The step planner over the accessibility tree (`fallback.plan_steps`):
+/// [`PlannerConfig::step_loop`] (a goal first, an `expect` on every step,
+/// hard caps on steps, turns, re-plans and $0.02 per request) and the
+/// store, for app maps and recorded URL schemes.
+pub fn step_loop_planner(
+    provider: Arc<dyn LlmProvider>,
+    store: Option<Arc<dyn Store>>,
+) -> Arc<TextPlanner> {
+    let planner = TextPlanner::new(provider, PlannerConfig::step_loop());
+    Arc::new(match store {
+        Some(s) => planner.with_store(s),
+        None => planner,
+    })
+}
+
+/// The stats of `planner`'s last request.
+pub fn stats_of(planner: &Arc<TextPlanner>) -> PlanStatsSource {
+    let p = planner.clone();
+    Arc::new(move || p.last_stats())
+}
+
+/// Whether step planning may send the tree of `app` (the app in front)
+/// to the provider: only when its id, or the bundle id of its app map, is
+/// in `plan_apps` (compared without regard to case). No app, or an empty
+/// list: never.
+pub fn plan_allowed(plan_apps: &[String], app: Option<&AppId>, map_bundle: Option<&str>) -> bool {
+    let Some(app) = app else {
+        return false;
+    };
+    plan_apps.iter().map(|a| a.trim()).any(|allowed| {
+        !allowed.is_empty()
+            && (allowed.eq_ignore_ascii_case(app.as_str())
+                || map_bundle.is_some_and(|b| allowed.eq_ignore_ascii_case(b.trim())))
+    })
+}
+
+/// One line of a step plan's stats, for the engine's log (stderr): counts
+/// and whether the goal held, never the goal's text (model output that may
+/// quote typed text).
+pub fn describe_plan_stats(s: &PlanStats) -> String {
+    let goal = match (s.goal.is_some(), s.goal_reached) {
+        (false, _) => "none",
+        (true, Some(true)) => "reached",
+        (true, Some(false)) => "not reached",
+        (true, None) => "not checked",
+    };
+    format!(
+        "plan: {} steps, {} turns, {} re-plans, {} invalid lines, goal {goal} ({} checks), {} budget stops",
+        s.steps, s.turns, s.replans, s.invalid_lines, s.goal_checks, s.budget_stops
+    )
+}
 
 /// The fallback as configured.
 pub struct Fallback {
@@ -20,6 +78,8 @@ pub struct Fallback {
     /// Picks an existing routine for an unmatched request (D38), under the
     /// same spend guard.
     pub picker: Option<Arc<dyn crate::pick::RoutinePicker>>,
+    /// The step planner's stats, read after each plan.
+    pub plan_stats: Option<PlanStatsSource>,
 }
 
 impl std::fmt::Debug for Fallback {
@@ -27,6 +87,7 @@ impl std::fmt::Debug for Fallback {
         f.debug_struct("Fallback")
             .field("planner", &self.planner.is_some())
             .field("picker", &self.picker.is_some())
+            .field("plan_stats", &self.plan_stats.is_some())
             .field("note", &self.note)
             .finish()
     }
@@ -39,6 +100,15 @@ impl Fallback {
     pub fn step_planner(&self, cfg: &FallbackConfig) -> Option<Arc<dyn Planner>> {
         if cfg.plan_steps {
             self.planner.clone()
+        } else {
+            None
+        }
+    }
+
+    /// The step planner's stats, when it plans steps.
+    pub fn step_stats(&self, cfg: &FallbackConfig) -> Option<PlanStatsSource> {
+        if cfg.plan_steps {
+            self.plan_stats.clone()
         } else {
             None
         }
@@ -62,6 +132,12 @@ pub fn model_of(cfg: &FallbackConfig) -> String {
 /// [`Fallback::step_planner`]). Opening the connection waits for the first
 /// request that needs it.
 pub fn build(cfg: &FallbackConfig) -> Fallback {
+    build_with_store(cfg, None)
+}
+
+/// [`build`], with the store the step planner reads app maps and URL
+/// schemes from.
+pub fn build_with_store(cfg: &FallbackConfig, store: Option<Arc<dyn Store>>) -> Fallback {
     match cfg.provider {
         FallbackProvider::None => Fallback {
             planner: None,
@@ -69,15 +145,25 @@ pub fn build(cfg: &FallbackConfig) -> Fallback {
             vocab_planner: None,
             forms: None,
             picker: None,
+            plan_stats: None,
         },
-        FallbackProvider::Anthropic => anthropic(cfg),
+        FallbackProvider::Anthropic => anthropic(cfg, store),
+    }
+}
+
+/// The note's words on step planning.
+#[cfg_attr(not(feature = "anthropic"), allow(dead_code))]
+fn steps_note(cfg: &FallbackConfig) -> String {
+    match (cfg.plan_steps, cfg.plan_apps.len()) {
+        (false, _) => "routine pick (plan_steps off)".into(),
+        (true, 0) => "routine pick (plan_steps on, but plan_apps is empty: no app allowed)".into(),
+        (true, n) => format!("routine pick, then step planning in {n} allowed app(s)"),
     }
 }
 
 #[cfg(feature = "anthropic")]
-fn anthropic(cfg: &FallbackConfig) -> Fallback {
+fn anthropic(cfg: &FallbackConfig, store: Option<Arc<dyn Store>>) -> Fallback {
     use reflex_plan::anthropic::{default_key_source, AnthropicConfig, AnthropicProvider};
-    use reflex_plan::{PlannerConfig, TextPlanner};
     let model = model_of(cfg);
     let provider =
         match AnthropicProvider::new(AnthropicConfig::for_model(&model), default_key_source()) {
@@ -89,18 +175,16 @@ fn anthropic(cfg: &FallbackConfig) -> Fallback {
                     vocab_planner: None,
                     forms: None,
                     picker: None,
+                    plan_stats: None,
                 }
             }
         };
     let provider = Arc::new(provider);
-    let planner = Arc::new(TextPlanner::new(provider.clone(), PlannerConfig::default()));
+    let planner = step_loop_planner(provider.clone(), store);
     Fallback {
         planner: Some(planner.clone()),
-        note: if cfg.plan_steps {
-            format!("fallback: {PROVIDER_NAME}/{model}: routine pick, then step planning")
-        } else {
-            format!("fallback: {PROVIDER_NAME}/{model}: routine pick (plan_steps off)")
-        },
+        note: format!("fallback: {PROVIDER_NAME}/{model}: {}", steps_note(cfg)),
+        plan_stats: Some(stats_of(&planner)),
         vocab_planner: Some(planner),
         picker: Some(Arc::new(crate::pick::AnthropicPicker(provider.clone()))),
         forms: Some(Arc::new(AnthropicForms(provider))),
@@ -128,12 +212,13 @@ impl crate::vocab::SpokenFormsSource for AnthropicForms {
 }
 
 #[cfg(not(feature = "anthropic"))]
-fn anthropic(cfg: &FallbackConfig) -> Fallback {
+fn anthropic(cfg: &FallbackConfig, _store: Option<Arc<dyn Store>>) -> Fallback {
     Fallback {
         planner: None,
         vocab_planner: None,
         forms: None,
         picker: None,
+        plan_stats: None,
         note: format!(
             "fallback {PROVIDER_NAME}/{} is configured but this build has no network \
              transport: rebuild with --features anthropic",
@@ -185,4 +270,44 @@ pub fn describe_spend(r: &SpendReport) -> String {
         r.limits.per_month_usd,
         if r.warning { " (near the limit)" } else { "" }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_apps_allow_only_the_listed_apps() {
+        let fixture = AppId::from("fixture");
+        let list = vec!["dev.reflex.fixture".to_owned()];
+        assert!(plan_allowed(
+            &list,
+            Some(&fixture),
+            Some("dev.reflex.fixture")
+        ));
+        assert!(plan_allowed(
+            &list,
+            Some(&AppId::from("DEV.reflex.FIXTURE")),
+            None
+        ));
+        assert!(!plan_allowed(
+            &list,
+            Some(&AppId::from("com.example.other")),
+            None
+        ));
+        assert!(!plan_allowed(&list, None, Some("dev.reflex.fixture")));
+        assert!(!plan_allowed(
+            &[],
+            Some(&fixture),
+            Some("dev.reflex.fixture")
+        ));
+        assert!(!plan_allowed(&[" ".into()], Some(&fixture), Some(" ")));
+    }
+
+    #[test]
+    fn the_default_config_allows_no_app() {
+        let cfg = FallbackConfig::default();
+        assert!(!cfg.plan_steps);
+        assert!(cfg.plan_apps.is_empty());
+    }
 }

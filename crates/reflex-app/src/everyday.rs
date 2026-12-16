@@ -3,14 +3,125 @@
 //! [`reflex_store::everyday_routines`]).
 //!
 //! "Switch back" goes to the app that was in front before the current one.
-//! The session keeps the frontmost app it saw at the start of each request
-//! and after each run ([`FrontHistory`]); the switch runs that app's own
-//! open routine (a launch by bundle id, checked `frontmost`), only when the
-//! app is running, and never posts the app switcher's key.
+//! Plan v2 9.4: the history comes from app activation notifications
+//! ([`Activations`]): the shell reports each activation
+//! (`app_activated`), because the engine's main thread runs the command
+//! loop, not a run loop, so notifications may never reach it. Until a
+//! first activation has been reported (a one-shot CLI run), the session
+//! falls back to the frontmost apps it saw itself at the start of each
+//! request and after each run ([`FrontHistory`]). Either way the switch
+//! runs that app's own open routine (a launch by bundle id, checked
+//! `frontmost`), only when the app is running, and never posts the app
+//! switcher's key.
 
+use reflex_ax::{AppActivations, FakeActivations};
 use reflex_types::{AppId, Routine, RoutineId, Status, StepAction};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 pub use reflex_store::{SWITCH_BACK_ID, WEB_SEARCH_ID};
+
+/// True for Reflex's own processes (the shell and anything bundled with
+/// it): never recorded, never switched back to.
+pub fn is_reflex_bundle(bundle_id: &str) -> bool {
+    let b = bundle_id.trim().to_lowercase();
+    let own = crate::menus::REFLEX_BUNDLE_ID.to_lowercase();
+    b == own || b.starts_with(&format!("{own}."))
+}
+
+/// Records one activation into a history.
+pub type RecordActivation = Box<dyn Fn(&str, i32) + Send + Sync>;
+
+/// The app activation history the session asks for "switch back", fed by
+/// the shell's `app_activated` messages (and, where they arrive, the
+/// system's own notifications). Shared between the protocol reader, which
+/// records, and the session, which asks.
+pub struct Activations {
+    history: Arc<dyn AppActivations>,
+    record: RecordActivation,
+    fed: AtomicBool,
+}
+
+impl std::fmt::Debug for Activations {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Activations")
+            .field("fed", &self.fed.load(Ordering::SeqCst))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Activations {
+    /// Asks `history` and records through `record`.
+    pub fn new(history: Arc<dyn AppActivations>, record: RecordActivation) -> Self {
+        Activations {
+            history,
+            record,
+            fed: AtomicBool::new(false),
+        }
+    }
+
+    /// An in-memory history (tests, and any host with no system feed).
+    /// Reflex's own bundle ids are skipped.
+    pub fn in_memory() -> Self {
+        let fake = Arc::new(FakeActivations::new(
+            reflex_ax::ActivationHistory::default().skipping(crate::menus::REFLEX_BUNDLE_ID),
+        ));
+        let rec = fake.clone();
+        Self::new(fake, Box::new(move |b, pid| rec.activate(b, pid)))
+    }
+
+    /// The history of this Mac (`reflex_ax::MacActivations`), skipping
+    /// Reflex's own bundle id.
+    #[cfg(target_os = "macos")]
+    pub fn mac() -> Self {
+        let mac = Arc::new(reflex_ax::MacActivations::start(
+            reflex_ax::ActivationHistory::default().skipping(crate::menus::REFLEX_BUNDLE_ID),
+        ));
+        let rec = mac.clone();
+        Self::new(mac, Box::new(move |b, pid| rec.record(b, pid)))
+    }
+
+    /// One activation reported by the shell. Reflex's own processes, an
+    /// empty bundle id and a pid that is not a process are ignored.
+    /// Returns whether it was taken.
+    pub fn record(&self, bundle_id: &str, pid: i32) -> bool {
+        if bundle_id.trim().is_empty() || pid <= 0 || is_reflex_bundle(bundle_id) {
+            return false;
+        }
+        (self.record)(bundle_id.trim(), pid);
+        self.fed.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// True once an activation was reported: from then on the history is
+    /// the only answer for "the previous app".
+    pub fn fed(&self) -> bool {
+        self.fed.load(Ordering::SeqCst)
+    }
+
+    /// The bundle ids of the apps reported, newest first (Reflex never).
+    pub fn recent_bundles(&self) -> Vec<String> {
+        self.history
+            .recent()
+            .into_iter()
+            .map(|a| a.bundle_id)
+            .filter(|b| !is_reflex_bundle(b))
+            .collect()
+    }
+
+    /// The previous app, from the history: the newest still-running app
+    /// that is not in front and is not Reflex. `None` while nothing was
+    /// reported (the caller falls back), or when there is none.
+    pub fn previous_app(&self) -> Option<AppId> {
+        if !self.fed() {
+            return None;
+        }
+        self.history
+            .previous_app()
+            .filter(|a| !is_reflex_bundle(&a.bundle_id))
+            .map(|a| AppId::from(a.bundle_id.as_str()))
+    }
+}
 
 /// The frontmost apps the session has seen, for "switch back".
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -139,6 +250,22 @@ mod tests {
         assert_eq!(h.previous(), Some(&a));
         h.note(Some(&a));
         assert_eq!(h.previous(), Some(&b));
+    }
+
+    #[test]
+    fn activations_skip_reflex_and_answer_only_once_fed() {
+        let a = Activations::in_memory();
+        assert_eq!(a.previous_app(), None);
+        assert!(!a.record(crate::menus::REFLEX_BUNDLE_ID, 5));
+        assert!(!a.record("DEV.REFLEX.APP.engine", 6));
+        assert!(!a.record("", 7));
+        assert!(!a.fed(), "nothing of Reflex's own counts as fed");
+        assert!(a.record("com.example.a", 10));
+        assert_eq!(a.previous_app(), None, "only one app so far");
+        assert!(a.record("com.example.b", 11));
+        assert_eq!(a.previous_app(), Some(AppId::from("com.example.a")));
+        assert!(!a.record(crate::menus::REFLEX_BUNDLE_ID, 5));
+        assert_eq!(a.previous_app(), Some(AppId::from("com.example.a")));
     }
 
     #[test]

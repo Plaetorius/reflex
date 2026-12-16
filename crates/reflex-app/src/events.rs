@@ -35,6 +35,12 @@ pub enum Input {
     /// A setting changed from the Settings window (see [`crate::settings`]):
     /// applied between requests.
     Setting(crate::settings::SessionSetting),
+    /// Start practice mode (see [`crate::practice`]).
+    PracticeStart,
+    /// Move to the next practice phrase without a take.
+    PracticeSkip,
+    /// Stop practice mode; normal behaviour resumes.
+    PracticeStop,
     /// Stop the session loop.
     Shutdown,
 }
@@ -223,6 +229,8 @@ pub enum UiEvent {
     Notice(String),
     /// The execution mode changed.
     Mode(ExecMode),
+    /// Practice mode's state changed (see [`crate::practice`]).
+    Practice(crate::practice::PracticeState),
 }
 
 /// Where the session sends its events. Called on the session's thread; it

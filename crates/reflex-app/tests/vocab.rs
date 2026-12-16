@@ -10,9 +10,9 @@ use reflex_app::vocab::{ScreenTerms, SpokenFormsSource, TermStore, VocabParts, V
 use reflex_app::{Input, Session, Status, UiEvent};
 use reflex_types::{
     ActionRecord, Alias, AliasOrigin, AudioClip, AxTree, CancelToken, Confirmer, CorrectionRecord,
-    ExecMode, Feedback, GateDecision, GateInput, LlmUsage, Observer, PlanError, PlanEvent,
-    PlanRequest, Recorder, RequestRecord, SafetyGate, SoundRecord, Term, TermSource, Tier,
-    Transcriber, TranscriptEvent, TranscriptUpdate, UtteranceSound, VoiceError, WordSound,
+    CorrectionRule, ExecMode, Feedback, GateDecision, GateInput, LlmUsage, Observer, PlanError,
+    PlanEvent, PlanRequest, Recorder, RequestRecord, SafetyGate, SoundRecord, Term, TermSource,
+    Tier, Transcriber, TranscriptEvent, TranscriptUpdate, UtteranceSound, VoiceError, WordSound,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -422,6 +422,7 @@ fn the_fallback_gets_the_vocabulary() {
     ));
     let mut h = harness(ExecMode::DryRun, false, maria(), vec![], move |p| {
         p.planner = Some(planner);
+        p.plan_apps = vec![fixture_app::BUNDLE_ID.into()];
         if let Some(vocab) = p.vocab.as_mut() {
             vocab.planner = Some(v);
         }
@@ -508,6 +509,7 @@ fn with_fallback(spy: Arc<PlanSpy>) -> impl FnOnce(&mut reflex_app::Parts) {
             Arc::new(reflex_plan::ScriptedProvider::new()),
             reflex_plan::PlannerConfig::default(),
         )));
+        p.plan_apps = vec![fixture_app::BUNDLE_ID.into()];
         if let Some(vocab) = p.vocab.as_mut() {
             vocab.planner = Some(spy);
         }
@@ -1242,6 +1244,49 @@ fn an_on_screen_correction_never_reaches_the_search_url() {
     )
     .unwrap();
     assert!(log.contains("q=Zorblax%20Quantum"), "{log}");
+}
+
+/// A restart keeps the vocabulary's own entries and is appended as one
+/// more: the on-screen words inside it still go as heard.
+#[test]
+fn a_restarted_web_search_still_sends_the_on_screen_words_as_heard() {
+    const SAID: &str = "search search for zorb lax quantum";
+    let screen = vec![alias_term(
+        "Zorblax Quantum",
+        "zorb lax quantum",
+        TermSource::OnScreen,
+    )];
+    let mut h = harness(ExecMode::Drive, true, vec![], screen, |_| {});
+    h.say(SAID);
+    let records = h.rec.corrections.lock().unwrap().clone();
+    let rules: Vec<(CorrectionRule, TermSource)> = records
+        .iter()
+        .flat_map(|r| r.corrections.iter())
+        .map(|x| (x.rule, x.source))
+        .collect();
+    assert!(
+        rules.contains(&(CorrectionRule::Restart, TermSource::User))
+            && rules.iter().any(|(_, s)| *s == TermSource::OnScreen),
+        "both entries: {rules:?} {:?}",
+        h.events()
+    );
+    let logged = serde_json::to_string(&records).unwrap().to_lowercase();
+    assert!(!logged.contains("zorblax"), "screen text logged: {logged}");
+    let log = serde_json::to_string(
+        &h.world
+            .action_log()
+            .into_iter()
+            .map(|e| e.action)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap()
+    .to_lowercase();
+    assert!(!log.contains("zorblax"), "screen text in an action: {log}");
+    assert!(
+        log.contains("https://www.google.com/search?q=zorb%20lax%20quantum"),
+        "the query goes as heard: {log} {:?}",
+        h.events()
+    );
 }
 
 // ----- Turning the fallback off stops every caller of the provider -----

@@ -242,19 +242,57 @@ REFLEX_VOICE_TEST_DIR=. cargo run --release -p reflex-voice --example ptt -- --s
   This is for words that make sense only now, such as yes/no/okay while a
   confirmation prompt is open. It is compared together with the global list
   until replaced; pass an empty list when the prompt closes.
+- **Front-app list:** `LocalTranscriber::set_front_phrases(Vec<String>)`.
+  The commands about the app in front now ("close Slack", "quit Slack",
+  "hide Slack", its menu commands), spelled as the matcher knows them. Call
+  it when the frontmost app changes, before the next press; an empty list
+  clears it. At most 64 are used. They are always scored, and count 3
+  (`frontBonus`, log-probability) higher when two or more words were heard.
+  Bounded: an exact phrase heard wins, a front phrase scoring more than 11
+  below what was heard is never taken, and every guard below applies.
 
-Setting either list only normalises its strings, so it is in use at once and
-never delays a press. 2000 phrases took 1 ms. `phrases_ready()` confirms it.
+Setting a list only normalises its strings, so it is in use at once and
+never delays a press: 2000 phrases took 6 to 11 ms. `phrases_ready()`
+confirms it. Then, in the background, the helper computes the prediction
+network's state for every spelling of every phrase, so that a verb shortlist
+of 200 phrases costs no more at its first press than later: 2000 phrases
+(19,485 token prefixes) took 2.4 s of one core, and the helper grew from 89
+to 291 MB (states kept in half precision, at most 30,000). Without that, the
+first "close ..." press scored for 126 ms instead of 28 ms. A newer list
+stops the work for the older one. Measured once with a throwaway script that
+started the helper with `--no-mic` and sent one P frame.
 
 **Each final, in order (helper, `Phrases.swift`):**
 
-1. **Shortlist by text.** Each phrase is compared with what was heard (the
-   final and the streaming model's last partial) by edit similarity over
-   letters and digits. A phrase is kept if its similarity is at least 0.5,
-   or 0.75 for phrases of 5 letters or fewer (so "Yeah." is not "yes"). At
-   most 16 are kept. If none, nothing else runs.
-2. **Exact match.** A phrase equal to the heard text (letters and digits)
-   replaces it, with no model run.
+0. **Trailing silence.** The final model reads the segment with 500 ms
+   of silence after it (`--final-tail-ms`). Without it, a word cut off by
+   key up is read worse: on kept real presses, the audio as cut at key up
+   gave "Open T tree." and "Close is the lug.", the same audio followed by
+   silence "Open T3." and "Close a slog.". This was the main reason the
+   phrase preference did not fire live: `replay` used to add 600 ms of
+   silence after each file and so did not reproduce what the app heard.
+1. **Exact match.** A phrase equal to the heard text (letters and digits)
+   replaces it. If another phrase of the global or front list differs from
+   it by one word only, both words of 3 letters or more and at least 0.5
+   alike ("open drive" and "open brave"), up to 8 such rivals are scored
+   with the joint (step 3); one replaces the exact phrase only when it
+   scores 3 higher. Context phrases (yes/no) have no rivals.
+2. **Shortlist,** from three sources:
+   - **by text:** each phrase is compared with what was heard (the final
+     and the streaming model's last partial) by edit similarity over
+     letters and digits. A phrase is kept if its similarity is at least
+     0.5, or 0.75 for phrases of 5 letters or fewer (so "Yeah." is not
+     "yes"). At most 16;
+   - **by verb:** when two or more words were heard, every phrase whose
+     first word is the heard first word, or starts with the same letter and
+     is at least 0.35 alike ("clues" and "close"), with at most one word
+     more than was heard and a whole-text similarity of 0.3, up to 256. At
+     2000 phrases about 180 begin with "close"; for "Close lyke" the text
+     shortlist alone kept 16 of them ("close time", "close slides", ...)
+     and not "close slack";
+   - **the front-app phrases,** always.
+
+   If none, nothing else runs.
 3. **Joint scoring of the shortlist only.** The final model's encoder pass
    starts beside the final model at key up. The prediction network (an LSTM
    run in Swift with Accelerate, cached by token prefix across presses) and
@@ -266,8 +304,12 @@ never delays a press. 2000 phrases took 1 ms. `phrases_ready()` confirms it.
    caller spelled it, when both hold:
    - it scores at most 8 below the heard tokens (`--phrase-margin`), or at
      most 3 below if it has fewer words than was heard ("Switch back to
-     Safari" stays);
+     Safari" stays), or at most 5 below when only a verb was heard and the
+     phrase adds its object ("Close." does not become "close time");
    - it is at least 1 above the next phrase (`--phrase-gap`).
+
+   A front-app phrase's score counts 3 higher in both tests when two or
+   more words were heard.
 
 5. **Last check, in the library (`phrase_guard`).** A phrase never replaces
    what was heard when either holds:
@@ -314,9 +356,30 @@ view please", "switch back to Safari" and a misheard "close Zoom". The
 it. Earlier, with an 81-phrase list and no shortlist, the same set gave
 169/180, with 5 wrong phrases and 47 ms of scoring per final.
 
-Real speech, with the human's own voice and microphone, has not been
-measured yet. To measure it, keep presses (below), then run `replay --dir`
-with `--phrases`.
+The synthetic numbers above predate the trailing silence, the verb and
+front shortlists and the exact-match rivals, and were not measured again.
+
+**Measured on real speech** (the human's voice and microphone, 30 kept
+presses of which 10 labelled, the app's own 2000-phrase list, `replay
+--phrases`, default `--tail-ms 100`):
+
+| | Live (kept) | Replay, no phrases | Replay, 2000 phrases |
+|---|---|---|---|
+| Right, of the 10 labelled | 4 | 5 | 8 |
+
+- The two still wrong: "open brave" heard as "Open grave.", where the audio
+  itself favours "open drive" (the joint scores "open brave" 1.1 lower), and
+  a press cut short after "close", which stays as heard.
+- None of the 20 unlabelled presses changed for the worse. One ("Crown.",
+  kept as "Crowning.") became "chrome".
+- With "close Slack" and 9 other Slack phrases as front phrases on all 30
+  presses: the same results. The three misheard "close slack" presses were
+  already right without them, and no other press was replaced.
+- Phrase work per press, after the final model: 0 to 47 ms (28 to 47 ms for
+  the verb shortlists of "close"). Key up to final p50 78 ms, p95 105 ms,
+  max 135 ms.
+- Two replays of the same audio can differ (one press gave "Clothes." and
+  then "Close."); the audio is played in real time and chunked differently.
 
 **Empty finals and press length (synthetic):**
 
@@ -329,10 +392,6 @@ with `--phrases`.
   (speech 0.47 s) worked with a 300 ms hold. "Open calendar" needed 600 to
   750 ms, which is about when its last syllable ends. A press released
   before the speech ends loses the rest ("Open cal").
-
-Real speech, with the human's own voice and microphone, has not been
-measured yet. To measure it, keep presses (below), then run `replay --dir`
-with `--phrases`.
 
 ### Keeping presses for development (opt-in)
 
@@ -353,6 +412,17 @@ that produced audio adds:
   - `duration_ms`
   - `transcript` (the press's finals, joined)
   - `capture` (the `CaptureTiming`, or null)
+  - for a practice press only: `said` (the command the user was shown) and
+    `practice: true`.
+
+**Practice mode.** `LocalTranscriber::set_keep_label(Some(command))` before
+a press labels that press: the next `start()` takes the label, and the
+press's index line gets `said` and `practice`. One press only;
+`set_keep_label(None)` clears a label not yet taken. It changes nothing in
+recognition and writes nothing when presses are not kept. Presses kept
+without a label can be labelled by hand in `labels.jsonl` in the same
+folder, one `{"file": "...", "said": "..."}` per line; a `said` in the index
+wins.
 
 The directory is created with mode 0700 and the files with 0600. Nothing is
 uploaded; the crate has no network code. The switch has no effect with file
@@ -364,9 +434,15 @@ Replay a kept directory in either of two ways:
   order they were spoken. `index.jsonl` is ignored.
 - **Through the recognizer only:**
   `cargo run --release -p reflex-voice --example replay -- --dir <dir>` plays
-  every file in the index as a press. It prints the kept and new transcript,
-  and the time from key up to the final, for each file. It ends with how many
-  match, how many are empty, and the latency percentiles.
+  every file in the index as a press, followed by 100 ms of silence
+  (`--tail-ms`, about what a live press keeps after the last word; more
+  silence changes what the final model hears). It prints the kept and new
+  transcript, and the time from key up to the final, for each file, and the
+  latency percentiles. With `--phrases FILE` it plays the folder twice,
+  without and with the phrases; `--front FILE [--front-presses 7,8,9]` adds
+  front-app phrases. For labelled presses it ends with right or wrong for
+  the kept transcript and each replay (case, punctuation and filler words
+  ignored), and the totals.
 
 ### Input probe (does not record)
 
@@ -446,6 +522,15 @@ The default tests need no model, audio, Swift or network. They cover:
 - sound vectors from the fake helper (deterministic, `reflex_voice::fake`),
   cleared at the next press, and none for a tap with no speech;
 - the session state machine and the protocol;
+- practice labels in the kept index and `labels.jsonl`; front phrases sent
+  to the helper and again after a restart;
+- the helper's shortlist and choice rules (`tests/phrase_shortlist.rs`,
+  through `reflex-voice-coreml --shortlist-check`: text and given scores,
+  no model): at 2000 phrases a heard verb keeps every phrase of that verb,
+  one heard word does not, front phrases are always in, an exact phrase's
+  one-word rivals and the margin a rival needs, the front bonus and its
+  bounds, no guessed object after a lone verb. These need the built
+  helper; without it they say "skipped" and pass;
 
 - scoring: WER with substitutions, deletions, insertions and an empty
   hypothesis; normalization; trigger match; percentiles;

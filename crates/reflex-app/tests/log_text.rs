@@ -127,3 +127,96 @@ fn the_switch_is_read_from_the_config_file() {
             .log_text
     );
 }
+
+/// Runs `lines` against the fixture world into a real log in a temporary
+/// folder, opened as the app opens it. Returns the folder and every file's
+/// contents.
+fn run_into_real_log(log_text: bool, lines: &[&str]) -> (tempfile::TempDir, Vec<(String, String)>) {
+    let dir = tempfile::tempdir().unwrap();
+    let options = reflex_app::cli::log_options();
+    assert!(options.record_actions, "the app records actions");
+    let log =
+        Arc::new(reflex_log::RequestLog::open(dir.path().join("requests.jsonl"), options).unwrap());
+    let world = Arc::new(FixtureWorld::new());
+    let parts = fixture_parts(
+        world,
+        ExecMode::Drive,
+        Arc::new(Yes),
+        for_logs(log.clone(), log_text),
+    )
+    .unwrap();
+    let mut session = Session::new(parts, Arc::new(|_: UiEvent| {})).unwrap();
+    for line in lines {
+        session.handle(Input::Typed((*line).into()));
+    }
+    assert_eq!(log.errors(), 0);
+    let mut files = Vec::new();
+    for e in std::fs::read_dir(dir.path()).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_file() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let body = std::fs::read_to_string(e.path()).unwrap_or_default();
+            files.push((name, body));
+        }
+    }
+    (dir, files)
+}
+
+const SEND: &str = "send hello there to maria garcia in fixture";
+
+#[test]
+fn action_records_carry_the_clocks_and_never_the_typed_text() {
+    let (_dir, files) = run_into_real_log(true, &[OPEN, SEND]);
+    let actions = files
+        .iter()
+        .find(|(n, _)| n == "actions.jsonl")
+        .map(|(_, b)| b.clone())
+        .expect("actions.jsonl is written");
+    let lines: Vec<serde_json::Value> = actions
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(lines.len() >= 2, "{actions}");
+    for l in &lines {
+        assert!(l.get("clocks").is_some(), "the seven clocks: {l}");
+        // The text sent into the message box is never written outside the
+        // request text itself, which `log_text: true` keeps.
+        let mut rest = l.clone();
+        rest.as_object_mut().unwrap().remove("request");
+        assert!(!rest.to_string().contains("hello there"), "{l}");
+    }
+    assert!(actions.contains("<redacted>"), "{actions}");
+}
+
+#[test]
+fn without_text_no_request_or_typed_text_reaches_any_log_file() {
+    let (dir, files) = run_into_real_log(false, &[OPEN, SEND]);
+    assert!(files.iter().any(|(n, _)| n == "actions.jsonl"), "{files:?}");
+    assert!(
+        files.iter().any(|(n, _)| n == "requests.jsonl"),
+        "{files:?}"
+    );
+    for (name, body) in &files {
+        let low = body.to_lowercase();
+        for secret in [
+            "maria",
+            "garcia",
+            "hello there",
+            "send hello",
+            "conversation with",
+        ] {
+            assert!(!low.contains(secret), "{name} holds {secret:?}: {body}");
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (name, _) in &files {
+            let mode = std::fs::metadata(dir.path().join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+        }
+    }
+}
