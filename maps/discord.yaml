@@ -64,9 +64,9 @@ routines:
           # always: never skipped because some other input has focus.
           - press: cmd+k
             always: true
-            expect: 'focused.value == ""'
+            expect: 'focused(role=TextField) && focused.value == ""'
             timeout_ms: 5000
-          - { type: "{person}", expect: 'focused.value contains "{person}"', timeout_ms: 5000 }
+          - { type: "{person}", expect: 'focused(role=TextField) && focused.value == "{person}"', timeout_ms: 5000 }
           - { press: return, expect: '(window.title == "{person} - Discord" || window.title == "@{person} - Discord")', timeout_ms: 5000 }
 
   - id: discord.send_dm
@@ -100,9 +100,9 @@ routines:
           - { launch: com.hnc.Discord, expect: 'frontmost(discord)', timeout_ms: 15000 }
           - press: cmd+k
             always: true
-            expect: 'focused.value == ""'
+            expect: 'focused(role=TextField) && focused.value == ""'
             timeout_ms: 5000
-          - { type: "{person}", expect: 'focused.value contains "{person}"', timeout_ms: 5000 }
+          - { type: "{person}", expect: 'focused(role=TextField) && focused.value == "{person}"', timeout_ms: 5000 }
           # The gate before any text: the person's DM is showing and an
           # empty message box has focus (a leftover draft stops the run).
           - press: return

@@ -16,25 +16,23 @@ pub enum TextOp {
 }
 
 impl TextOp {
-    /// Applies the comparison, ignoring case, surrounding whitespace and
-    /// invisible characters (zero-width marks and the byte order mark):
-    /// web-based apps report an empty text box as a lone U+FEFF, which must
-    /// read as empty.
+    /// Applies the comparison, ignoring case and surrounding whitespace.
+    /// Invisible characters (zero-width marks, the byte order mark) count as
+    /// whitespace at the two ends only: web-based apps report an empty text
+    /// box as a lone U+FEFF, which must read as empty. Inside the text they
+    /// stay significant, so a name padded with one never equals the plain
+    /// name.
     ///
     /// `Contains` and `StartsWith` are false when the right side is empty.
     pub fn test(self, left: &str, right: &str) -> bool {
-        let clean = |t: &str| {
-            t.chars()
-                .filter(|c| {
-                    !matches!(
-                        c,
-                        '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'
-                    )
-                })
-                .collect::<String>()
-                .trim()
-                .to_lowercase()
+        let edge = |c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'
+                )
         };
+        let clean = |t: &str| t.trim_matches(edge).to_lowercase();
         let (l, r) = (clean(left), clean(right));
         // An empty right side would make contains and starts_with true for
         // any text, so a slot that rendered to nothing would pass every check.
@@ -1027,6 +1025,9 @@ mod tests {
         assert!(TextOp::Equals.test("hello\u{feff}\n", "Hello"));
         assert!(!TextOp::Equals.test("draft\u{feff}\n", ""));
         assert!(!TextOp::Contains.test("anything", "\u{feff}"));
+        // Inside a name an invisible character still makes it another name.
+        assert!(!TextOp::Equals.test("al\u{200b}ex - Discord", "alex - Discord"));
+        assert!(!TextOp::Equals.test("alex\u{200b} - Discord", "alex - Discord"));
     }
 
     #[test]
