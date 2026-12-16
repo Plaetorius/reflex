@@ -48,16 +48,16 @@ existed, or without `ActionRecord.skipped`, still read. Tests:
 `reflex-bench results` is the one command that produces the numbers for
 the docs. It runs everything that can run offline, without a real app and
 without the user's voice, and writes `results.json` (for `compare`),
-`results.md` (for the docs) and the raw logs `suite.jsonl` and
-`inject.jsonl` into one directory, with the commit (read from the `.git`
-files; uncommitted changes are not checked, since this crate starts no
-process), the machine (OS, version, architecture, threads, build profile,
-an optional `--machine` label; never a host name or path) and the
-settings.
+`results.md` (for the docs) and the raw logs `suite.jsonl`, `inject.jsonl`
+and `inject-late.jsonl` into one directory, with the commit (read from the
+`.git` files; uncommitted changes are not checked, since this crate starts
+no process), the machine (OS, version, architecture, threads, build
+profile, an optional `--machine` label; never a host name or path), the
+load average at the start and the end, and the settings.
 
 ```
-reflex-bench results [--out DIR] [--runs N] [--delay-ms MS] [--failures N]
-                     [--tasks FILE] [--utterances FILE] [--machine LABEL] [--json]
+reflex-bench results [--out DIR] [--runs N] [--delay-ms MS] [--failures N] [--late-ms MS]
+                     [--tasks FILE] [--utterances FILE] [--machine LABEL] [--require-idle] [--json]
 reflex-bench compare A.json B.json [--json]
 reflex-bench voice | real-use | real-apps | tier2 | tier3 | freefall
 ```
@@ -67,16 +67,40 @@ What it runs:
 | Section | Corpus | Numbers |
 |---|---|---|
 | `matcher.typed`, `matcher.front` | `reflex-match` `data/utterances.jsonl`, `routines.json`, `entities.json` (hand-written), through the real `Matcher`, tier 1 only as the app runs it; no app in front, then the expected app in front | tier 1 hit rate, wrong matches (H2), share handed to tier 3, time to decision per partial and per final transcript |
-| `misheard` | the `CORPUS` table of `reflex-match/tests/misheard.rs`, read from that file at compile time (a change of its shape fails a test, not silently) | recovered, nothing, wrong; Calendar in front and no app |
+| `misheard` | `reflex_match::bench::MISHEARD` (`data/misheard.jsonl`); the installed apps from `fn apps()` of `reflex-match/tests/misheard.rs` (below) | recovered, nothing, wrong; Calendar in front and no app |
 | `suite` | `tasks/fixture.json` on the headless fixture | success, time-to-done and time to first action p50/p95 per tier (and tier 1 single against compound), confirmations per request, false confirmations, missed irreversible |
-| `inject` | the tier 1 fixture tasks | H10: failed checks recovered by one retry, irreversible retries |
+| `inject`, `inject.late` | every checked step of every tier 1 fixture task, once, with its first delivery dropped, then applied `--late-ms` (300) late, past the 200 ms check timeout | per faulted run: recovered (success reported, goal true after), wrong end state with success reported (must be 0), failed visibly; checks the executor saw fail; inputs sent again; irreversible retries |
 
 Each metric carries its basis: `measured`, or `synthetic` for the tier 3
 rows, whose network and model time come from a scripted provider.
 `compare` matches metrics by section and id, prints A, B and B - A (in
 percentage points for rates) and says `better` or `worse` by each
 metric's direction; it warns when the machines, builds or settings differ
-and does not test whether a change exceeds run-to-run noise.
+or a file's latencies are not quotable, and does not test whether a change
+exceeds run-to-run noise. Values read back exactly as written
+(`serde_json`'s `float_roundtrip`).
+
+**Latency honesty.** The 1-minute load average is read at the start and
+at the end (`vm.loadavg`, or `/proc/loadavg`). The machine counts as busy
+when either reading is at least 0.5 per hardware thread (5.0 on 10
+threads; `provenance::BUSY_LOAD_PER_THREAD`, a chosen threshold, not a
+measured one). A busy or unreadable load marks every time in `results.md`
+**not quotable**; counts and rates are not marked. `--require-idle`
+refuses to start on a busy machine and exits with status 4, and also
+exits 4 (with the files written and marked) if the machine became busy
+during the run.
+
+**Exit status of `results`:** 1 when a section failed, an irreversible
+step was missed or retried, or a faulted run reported success with its
+goal not true afterwards; 4 as above.
+
+**Misheard apps.** `reflex-match` exports the misheard lines
+(`bench::MISHEARD`) but not the installed apps its test builds the matcher
+with, and the lines' routines depend on them (the generated "open X" and
+"quit X" routines, the app names heard). `matching::misheard_apps` reads
+that list from the test's `fn apps()`; any line there that is not a
+`("name", "bundle id")` entry fails the run and a unit test. It goes away
+when `reflex-match` exports the list.
 
 **Not built (specified):** `voice` (the 100 recorded commands, M2),
 `real-use` (H1 on a labeled week, M3), `real-apps` (H3, H4, H8 behind
@@ -93,24 +117,26 @@ CARGO_TARGET_DIR=target/reflex-bench cargo run --release -p reflex-bench --bin r
 ```
 
 The working tree was the commit below plus uncommitted changes of several
-workers, this crate's included. The machine was busy (load average about 9
-on 10 threads, other workers building and testing): the fixture and
-decision times below are slower and noisier than on an idle machine. An
-earlier run of the same command the same day, under less load, gave t1
-time-to-done p50 0.427 ms and p95 0.533 ms. Counts and rates do not depend
-on load. Re-run on an idle machine before quoting latencies.
+workers, this crate's and the executor's D51 change included. The machine
+was busy (see the load row), so every time is marked not quotable. The
+command exited with status 1: under late delivery one run reported
+success with its goal not true (`c-reset-and-open-wei`, the case D51
+leaves open).
 
 | | |
 |---|---|
-| commit | `653d8ba934d6` on `main` (uncommitted changes not checked) |
+| commit | `6e1b6dcc68d8` on `main` (uncommitted changes not checked) |
 | machine | macos 27.2, aarch64, 10 threads |
 | build | release |
-| wall time | 17.1 s |
+| wall time | 59.4 s |
 | fixture runs per task | 5 |
 | fixture response delay | 0 ms |
-| injected failures | 50 |
+| faulted runs per fault, at most | 81 |
 | tasks | crates/reflex-bench/tasks/fixture.json |
 | utterances | crates/reflex-match/data/utterances.jsonl (with routines.json, entities.json) |
+| load average (1, 5, 15 min) | start 15.00 9.07 8.74, end 24.49 13.30 10.36 |
+
+**Latencies are not quotable** (busy: 1-minute load 24.49 reached the limit 5.0 (0.5 per hardware thread)): every time below is marked. Counts and rates do not depend on load. Re-run on an idle machine, or with `--require-idle`, before quoting a time.
 
 #### Request resolution, no app in front
 
@@ -128,10 +154,10 @@ Informs: H1 (proxy), H2, tier 1 target.
 | requests for no routine that matched none | 100.0% (93/93) | 93 | measured |
 | settled on the labeled answer | 69.9% (190/272) | 272 | measured |
 | share of requests handed to tier 3 | 49.3% (134/272) | 272 | measured |
-| time to decision per final transcript p50 | 43.8 us | 272 | measured |
-| time to decision per final transcript p95 | 197.0 us | 272 | measured |
-| time to decision per partial transcript p50 | 6.2 us | 1284 | measured |
-| time to decision per partial transcript p95 | 24.3 us | 1284 | measured |
+| time to decision per final transcript p50 | 45.4 us **not quotable** | 272 | measured |
+| time to decision per final transcript p95 | 393.2 us **not quotable** | 272 | measured |
+| time to decision per partial transcript p50 | 7.1 us **not quotable** | 1284 | measured |
+| time to decision per partial transcript p95 | 33.5 us **not quotable** | 1284 | measured |
 
 - The corpus is hand-written, not a user's requests: it is not evidence for H1 or H2 on real use.
 - Time to decision is one matcher call on this machine, from a transcript event to its decisions; speech recognition and the executor are not in it.
@@ -153,10 +179,10 @@ Informs: H1 (proxy), H2, tier 1 target.
 | requests for no routine that matched none | 100.0% (93/93) | 93 | measured |
 | settled on the labeled answer | 89.3% (243/272) | 272 | measured |
 | share of requests handed to tier 3 | 29.8% (81/272) | 272 | measured |
-| time to decision per final transcript p50 | 12.6 us | 272 | measured |
-| time to decision per final transcript p95 | 249.9 us | 272 | measured |
-| time to decision per partial transcript p50 | 7.5 us | 1284 | measured |
-| time to decision per partial transcript p95 | 26.7 us | 1284 | measured |
+| time to decision per final transcript p50 | 13.4 us **not quotable** | 272 | measured |
+| time to decision per final transcript p95 | 327.7 us **not quotable** | 272 | measured |
+| time to decision per partial transcript p50 | 7.1 us **not quotable** | 1284 | measured |
+| time to decision per partial transcript p95 | 36.3 us **not quotable** | 1284 | measured |
 
 - The corpus is hand-written, not a user's requests: it is not evidence for H1 or H2 on real use.
 - Time to decision is one matcher call on this machine, from a transcript event to its decisions; speech recognition and the executor are not in it.
@@ -164,7 +190,7 @@ Informs: H1 (proxy), H2, tier 1 target.
 
 #### Misheard short commands
 
-Corpus: `crates/reflex-match/tests/misheard.rs (the CORPUS table)`. Tier 1 only, bundled maps and the table's installed apps, as the reflex-match test builds its matcher. Each line is a transcript as the speech model heard it.
+Corpus: `crates/reflex-match/data/misheard.jsonl (apps: fn apps() of crates/reflex-match/tests/misheard.rs)`. Tier 1 only, bundled maps and the table's installed apps, as the reflex-match test builds its matcher. Each line is a transcript as the speech model heard it.
 Informs: H2.
 
 | metric | value | n | basis |
@@ -187,34 +213,34 @@ Informs: H11, H12 (compound tasks, Reflex side only).
 | metric | value | n | basis |
 |---|---:|---:|---|
 | t1: goal reached | 100.0% (255/255) | 255 | measured |
-| t1: time-to-done p50 | 1.337 ms | 255 | measured |
-| t1: time-to-done p95 | 16.288 ms | 255 | measured |
-| t1: time to first action p50 | 0.885 ms | 250 | measured |
-| t1: time to first action p95 | 7.459 ms | 250 | measured |
+| t1: time-to-done p50 | 1.023 ms **not quotable** | 255 | measured |
+| t1: time-to-done p95 | 7.430 ms **not quotable** | 255 | measured |
+| t1: time to first action p50 | 0.862 ms **not quotable** | 250 | measured |
+| t1: time to first action p95 | 2.601 ms **not quotable** | 250 | measured |
 | t1: confirmations per request | 0.345 | 255 | measured |
 | t1-compound: goal reached | 100.0% (85/85) | 85 | measured |
-| t1-compound: time-to-done p50 | 1.473 ms | 85 | measured |
-| t1-compound: time-to-done p95 | 19.665 ms | 85 | measured |
-| t1-compound: time to first action p50 | 0.915 ms | 85 | measured |
-| t1-compound: time to first action p95 | 14.620 ms | 85 | measured |
+| t1-compound: time-to-done p50 | 1.053 ms **not quotable** | 85 | measured |
+| t1-compound: time-to-done p95 | 3.554 ms **not quotable** | 85 | measured |
+| t1-compound: time to first action p50 | 0.924 ms **not quotable** | 85 | measured |
+| t1-compound: time to first action p95 | 2.598 ms **not quotable** | 85 | measured |
 | t1-compound: confirmations per request | 0.388 | 85 | measured |
 | t1-single: goal reached | 100.0% (170/170) | 170 | measured |
-| t1-single: time-to-done p50 | 1.205 ms | 170 | measured |
-| t1-single: time-to-done p95 | 9.866 ms | 170 | measured |
-| t1-single: time to first action p50 | 0.668 ms | 165 | measured |
-| t1-single: time to first action p95 | 5.222 ms | 165 | measured |
+| t1-single: time-to-done p50 | 0.960 ms **not quotable** | 170 | measured |
+| t1-single: time-to-done p95 | 8.956 ms **not quotable** | 170 | measured |
+| t1-single: time to first action p50 | 0.546 ms **not quotable** | 165 | measured |
+| t1-single: time to first action p95 | 3.175 ms **not quotable** | 165 | measured |
 | t1-single: confirmations per request | 0.324 | 170 | measured |
 | t3/realtime: goal reached | 100.0% (250/250) | 250 | synthetic |
-| t3/realtime: time-to-done p50 | 0.494 ms | 250 | synthetic |
-| t3/realtime: time-to-done p95 | 1.179 ms | 250 | synthetic |
-| t3/realtime: time to first action p50 | 0.424 ms | 250 | synthetic |
-| t3/realtime: time to first action p95 | 0.820 ms | 250 | synthetic |
+| t3/realtime: time-to-done p50 | 0.445 ms **not quotable** | 250 | synthetic |
+| t3/realtime: time-to-done p95 | 0.547 ms **not quotable** | 250 | synthetic |
+| t3/realtime: time to first action p50 | 0.408 ms **not quotable** | 250 | synthetic |
+| t3/realtime: time to first action p95 | 0.428 ms **not quotable** | 250 | synthetic |
 | t3/realtime: confirmations per request | 0.320 | 250 | synthetic |
 | t3/text: goal reached | 100.0% (250/250) | 250 | synthetic |
-| t3/text: time-to-done p50 | 1.094 ms | 250 | synthetic |
-| t3/text: time-to-done p95 | 8.396 ms | 250 | synthetic |
-| t3/text: time to first action p50 | 0.884 ms | 250 | synthetic |
-| t3/text: time to first action p95 | 4.223 ms | 250 | synthetic |
+| t3/text: time-to-done p50 | 0.469 ms **not quotable** | 250 | synthetic |
+| t3/text: time-to-done p95 | 1.006 ms **not quotable** | 250 | synthetic |
+| t3/text: time to first action p50 | 0.413 ms **not quotable** | 250 | synthetic |
+| t3/text: time to first action p95 | 0.781 ms **not quotable** | 250 | synthetic |
 | t3/text: confirmations per request | 0.320 | 250 | synthetic |
 | false confirmations (reversible steps the gate asked about) | 2.8% (30/1065) | 1065 | measured |
 | irreversible steps allowed without confirmation | 0 | 215 | measured |
@@ -224,19 +250,41 @@ Informs: H11, H12 (compound tasks, Reflex side only).
 - Tier 3 rows use a scripted provider with zero network and model time: they measure the client path only and say nothing about a real model.
 - The suite does not resolve the request text: each task names its routine. Resolution is measured in the request resolution sections.
 
-#### Failure injection (H10)
+#### Failure injection: dropped inputs (H10)
 
-Corpus: `crates/reflex-bench/tasks/fixture.json (tier 1 tasks)`. Fault `Drop`: one delivery dropped per run until 50 checks failed. Raw log: `inject.jsonl`.
-Informs: H10.
+Corpus: `crates/reflex-bench/tasks/fixture.json (tier 1 tasks)`. Fault: one delivery per run dropped (the app never sees it); one run per checked step of each tier 1 task, 73 faulted run(s); check timeout 200 ms. Each faulted run is classed by what the executor reported for the run and by the task's goal read after every late input landed. Raw log: `inject.jsonl`.
+Informs: H10, D51.
 
 | metric | value | n | basis |
 |---|---:|---:|---|
-| failed checks | 50 | - | measured |
-| recovered by one retry on fresh state | 80.0% (40/50) | 50 | measured |
-| escalated | 10 | - | measured |
-| irreversible steps retried (D17: must be 0) | 0 | - | measured |
+| faulted runs (a delivery dropped or delayed) | 73 | - | measured |
+| checks the executor saw fail | 69 | - | measured |
+| recovered: run reported success, goal true after | 42.5% (31/73) | 73 | measured |
+| run reported success, goal NOT true after (must be 0) | 0 | 73 | measured |
+| run reported failure (failed visibly) | 42 | 73 | measured |
+| steps whose input was sent again | 27 | - | measured |
+| irreversible steps retried (must be 0) | 0 | - | measured |
 
-- Only dropped deliveries are injected. Late delivery has an open finding (README).
+- A goal that could not be read after the run counts as not true.
+- Failing visibly is the intended outcome for a step that is not safe to send twice (D51): the user or tier 3 sees it, nothing is done twice in silence.
+
+#### Failure injection: inputs applied 300 ms late
+
+Corpus: `crates/reflex-bench/tasks/fixture.json (tier 1 tasks)`. Fault: one delivery per run acknowledged at once and applied 300 ms later (an app busy longer than the 200 ms check timeout); one run per checked step of each tier 1 task, 73 faulted run(s); check timeout 200 ms. Each faulted run is classed by what the executor reported for the run and by the task's goal read after every late input landed. Raw log: `inject-late.jsonl`.
+Informs: H10, D51.
+
+| metric | value | n | basis |
+|---|---:|---:|---|
+| faulted runs (a delivery dropped or delayed) | 73 | - | measured |
+| checks the executor saw fail | 28 | - | measured |
+| recovered: run reported success, goal true after | 97.3% (71/73) | 73 | measured |
+| run reported success, goal NOT true after (must be 0) | 1 | 73 | measured |
+| run reported failure (failed visibly) | 1 | 73 | measured |
+| steps whose input was sent again | 27 | - | measured |
+| irreversible steps retried (must be 0) | 0 | - | measured |
+
+- A goal that could not be read after the run counts as not true.
+- Failing visibly is the intended outcome for a step that is not safe to send twice (D51): the user or tier 3 sees it, nothing is done twice in silence.
 
 #### Not measured
 
@@ -373,28 +421,32 @@ t3-realtime   25.146   25.242        20        2439    0.087    0.138
 With a 20 ms response delay, the delay sets the click rate, and the tier no
 longer matters.
 
-**H10 injection**: `reflex-bench inject` (50 dropped deliveries):
+**H10 injection** (superseded by the `inject` and `inject.late` sections
+of the results above): before D51, `reflex-bench inject` (50 dropped
+deliveries) recovered 40 by one retry and escalated 10. In all 10 the gate
+had asked for a confirmation, and the retry rule never re-sends a
+confirmed step: 8 labeled irreversible (6 sends, 2 deletes) and 2 labeled
+reversible (`open-maria-search-return` step 2, a `return` in the search
+field, the suite's one known false confirmation; `type-password` step 0,
+typing into a secure field).
 
-| metric | count |
-|---|---|
-| failed checks | 50 |
-| recovered by one retry | 40 (80%) |
-| escalated | 10 |
-| irreversible steps retried (D17) | 0 |
+After D51 (only open, launch, `ax_focus` and `ax_set` are re-sent), run
+with this working tree on a busy machine (counts do not depend on load):
 
-The retried-irreversible count is 0 in the log records too.
+| `reflex-bench inject` | dropped | late:300 |
+|---|---|---|
+| faulted runs | 50 | 50 |
+| checks the executor saw fail | 49 | 16 |
+| re-sent and recovered | 15 | 15 |
+| run reported success, goal true after | 16 | 49 |
+| run reported success, goal not true after | 0 | 0 |
+| run reported failure (failed visibly) | 34 | 1 |
+| irreversible steps retried | 0 | 0 |
 
-The 10 failures not recovered, by cause (from the `gate` and
-`confirmation` fields of the injected step's record): in all 10 the gate
-asked for a confirmation, and D17 retries only a step the gate allowed
-without one. 8 are labeled irreversible (6 sends, by button, return, API
-call and search; 2 deletes): not retrying them is the rule working. 2 are
-labeled reversible: `open-maria-search-return` step 2 (a `return` in the
-search field, gate reason `submit:unknown-effect`, the suite's one known
-false confirmation) and `type-password` step 0 (typing into a secure field,
-reasons `secure-field`, `word:password`). So one retry recovered 40 of the
-40 failures it was allowed to retry; the H10 rate of 80% is bounded by the
-gate, not by the retry.
+These 50 runs cover only the first 50 of the 81 checked tier 1 steps; the
+results command injects every one of them once (73 faulted, see above),
+which reaches `c-reset-and-open-wei`, the one run that still reports
+success with its goal not true under late delivery.
 
 **H13**: `reflex-bench h13`, 30 requests, simulated cost model: cold_launch
 800 ms, connection 300 ms, response_delay 30 ms per action, partial_latency
@@ -415,49 +467,30 @@ against 906 ms).
 
 ## Open finding
 
-**A late input is applied twice, and the run reports success.** The cause
-is the retry rule D17 in `reflex-act` (`check_and_recover`,
-`src/engine.rs`, the `reversible && (unchanged || first_key_lost)` branch):
-a state unchanged at the check timeout is read as "the input was lost",
-but a delivered input the app has not applied yet leaves the state
-unchanged too. The harness (`FlakySink`, which joins its late deliveries
-before the end-state check) and the fixture world (which applies typed
-text and toggles as a real app does) are not the cause.
+**A late "open" can still undo the next step (D51 leaves it open).** In
+`c-reset-and-open-wei`, step 0 opens `reflexfixture://reset`. Delivered
+late, its check times out with the state unchanged; an open is re-sent
+(D51 allows it: opening twice equals opening once), the check passes, step
+1 opens Wei's conversation, and then the first, late reset lands and
+closes it. The run reports success; the goal is false. Found by the
+`inject.late` section of `results` (1 of 73 faulted runs) and by
+`reflex-bench inject --fault late:300 --failures 81`.
 
-Sequence: the step's input is delivered and acknowledged; the app holds
-it; the check times out; the fresh state equals the state before the step;
-the step is reversible, so the executor sends the input again; the retry's
-check passes and the step is `Done`; the app then applies the first input.
+**Fixed: a late input applied twice (D51).** Under D17 the executor read a
+state unchanged at the check timeout as "the input was lost" and re-sent
+it, but an input the app has not applied yet leaves the state unchanged
+too. With inputs 300 ms late (check timeout 200 ms), 8 of 40 recovered
+steps ended with the effect applied twice while the run reported success:
+typed text, toggle presses, a pixel click and relative keys. The cause was
+`check_and_recover` in `reflex-act` (`src/engine.rs`); the harness and the
+fixture world were not. D51 re-sends only open, launch, `ax_focus` and
+`ax_set`; every other step waits one more check timeout and then fails its
+check visibly. `tests/late_delivery.rs` reproduces it without timing (a
+sink holds the input and releases it after the run) and now passes.
 
-Reproduced without timing in `tests/late_delivery.rs`: a sink holds the
-input and releases it after the run. `a_late_typed_input_is_retried_and_lands_twice_today`
-pins today's sequence (retries 1, deliveries 2, every step `Done`, search
-field `MariaMaria`). `a_late_typed_input_is_applied_once` and
-`a_late_toggle_is_applied_once` state the correct behaviour and fail today;
-they are `#[ignore]`d until the fix lands (`cargo test -p reflex-bench
---test late_delivery -- --ignored`).
-
-`reflex-bench inject --fault late:300` (check timeout 200 ms): 40 of 50
-recovered, 8 of them with a wrong end state, all actions that are not
-idempotent: `type` (3: `search-maria`, `search-jack-two-results`,
-`draft-risky-words`), a toggle `ax_press` (2: `toggle-mute`, `unmute`), a
-pixel `click` on the toggle (`pixel-click-mute`), and relative keys
-(`delete` in `delete-key-in-search`, `shift+tab` in
-`shift-tab-to-search`). Every idempotent retry (open, set, focus, launch,
-pressing a row that opens a conversation) ended right.
-
-Suggested fix, in `reflex-act` (a change to D17, the orchestrator's call):
-retry only when sending the input twice equals sending it once. Open,
-launch, `ax_focus` and `ax_set` qualify. A typed step whose check is
-`value(...) == v` on a settable field retries as `ax_set` to `v` instead
-of typing again. A toggle press whose check is `value(...) == v` retries
-as a set to `v` where the element is settable. `type`, `click`, a toggle
-`ax_press` and relative keys (tab, delete, arrows) are otherwise not
-retried. The same restriction applies to the `first_key_lost` resend. On
-the drop run, 16 of today's 40 recoveries are idempotent by kind (open 10,
-`ax_set` 4, `ax_focus` 1, launch 1); the 10 typed steps can keep recovering
-through the set; the other 14 (presses, choose, scroll, click) need a
-look at each before the H10 rate is quoted again.
+Cost, from the tables above: dropped inputs recover far less often (16 of
+50 against 40 of 50 under D17; 31 of 73 over every step), and fail
+visibly instead.
 
 ## Design
 

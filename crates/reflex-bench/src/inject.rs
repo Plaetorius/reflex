@@ -165,6 +165,12 @@ pub struct InjectReport {
     pub fault: String,
 }
 
+/// How many (task, step) pairs an injection run cycles through: each
+/// checked step of each tier 1 task with one route.
+pub fn candidate_count(tasks: &[Task]) -> usize {
+    candidates(tasks).len()
+}
+
 fn candidates(tasks: &[Task]) -> Vec<(&Task, usize)> {
     tasks
         .iter()
@@ -378,7 +384,10 @@ pub fn render(r: &InjectReport) -> String {
         if r.faulted_runs == 0 {
             "-".to_owned()
         } else {
-            format!("{:.1}% of faulted runs", 100.0 * n as f64 / r.faulted_runs as f64)
+            format!(
+                "{:.1}% of faulted runs",
+                100.0 * n as f64 / r.faulted_runs as f64
+            )
         }
     };
     let mut s = Table::new(["metric", "count", "share of failed checks"]);

@@ -195,7 +195,7 @@ pub struct Settings {
     pub runs: u32,
     /// The fixture model's response delay, in milliseconds.
     pub response_delay_ms: u64,
-    /// Injected failures for H10.
+    /// Faulted runs per fault, at most (one per checked tier 1 step).
     pub failures: usize,
     /// Other settings by name.
     #[serde(default)]
@@ -290,7 +290,7 @@ impl Results {
         let _ = writeln!(s, "| wall time | {:.1} s |", self.wall_ms as f64 / 1000.0);
         let _ = writeln!(
             s,
-            "| fixture runs per task | {} |\n| fixture response delay | {} ms |\n| injected failures | {} |",
+            "| fixture runs per task | {} |\n| fixture response delay | {} ms |\n| faulted runs per fault, at most | {} |",
             self.settings.runs, self.settings.response_delay_ms, self.settings.failures
         );
         for (k, v) in &self.settings.other {

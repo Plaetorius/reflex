@@ -61,8 +61,9 @@ pub struct MeasureConfig {
     pub runs: u32,
     /// The fixture model's response delay.
     pub response_delay: Duration,
-    /// Injected failures for H10, per fault (dropped, late); 0 skips
-    /// injection.
+    /// Faulted runs per fault (dropped, late), at most one per checked
+    /// step of each tier 1 task: the default injects every such step once.
+    /// 0 skips injection.
     pub failures: usize,
     /// How late a late input is applied, in milliseconds. Above the
     /// injection's check timeout (200 ms), so the check times out first.
@@ -82,7 +83,7 @@ impl MeasureConfig {
             utterances: None,
             runs: 5,
             response_delay: Duration::ZERO,
-            failures: 50,
+            failures: usize::MAX,
             late_ms: 300,
             machine_label: None,
         }
@@ -447,7 +448,7 @@ enum InjectKind {
     Late(u64),
 }
 
-fn inject_section(r: &inject::InjectReport, kind: InjectKind, failures: usize) -> Section {
+fn inject_section(r: &inject::InjectReport, kind: InjectKind) -> Section {
     let check_ms = InjectConfig::default().check_timeout.as_millis();
     let (id, title, what, log) = match kind {
         InjectKind::Drop => (
@@ -471,15 +472,23 @@ fn inject_section(r: &inject::InjectReport, kind: InjectKind, failures: usize) -
         title,
         corpus: "crates/reflex-bench/tasks/fixture.json (tier 1 tasks)".into(),
         setup: format!(
-            "Fault: {what}, until {failures} checks failed; check timeout {check_ms} ms. Each \
-             failed check is classed by what the executor reported for the run and by the \
-             task's goal read after every late input landed. Raw log: `{log}`."
+            "Fault: {what}; one run per checked step of each tier 1 task, {} faulted run(s); \
+             check timeout {check_ms} ms. Each faulted run is classed by what the executor \
+             reported for the run and by the task's goal read after every late input landed. \
+             Raw log: `{log}`.",
+            r.faulted_runs
         ),
         informs: vec!["H10".into(), "D51".into()],
         metrics: vec![
             Metric::count(
+                "faulted_runs",
+                "faulted runs (a delivery dropped or delayed)",
+                r.faulted_runs,
+                Better::Neither,
+            ),
+            Metric::count(
                 "failed_checks",
-                "failed checks",
+                "checks the executor saw fail",
                 r.failed_checks,
                 Better::Neither,
             ),
@@ -487,7 +496,7 @@ fn inject_section(r: &inject::InjectReport, kind: InjectKind, failures: usize) -
                 "recovered",
                 "recovered: run reported success, goal true after",
                 r.recovered_end_ok,
-                r.failed_checks,
+                r.faulted_runs,
                 Better::Higher,
             ),
             Metric::count(
@@ -496,14 +505,14 @@ fn inject_section(r: &inject::InjectReport, kind: InjectKind, failures: usize) -
                 r.wrong_end_reported_success,
                 Better::Lower,
             )
-            .with_n(r.failed_checks),
+            .with_n(r.faulted_runs),
             Metric::count(
                 "failed_visibly",
                 "run reported failure (failed visibly)",
                 r.failed_visibly,
                 Better::Neither,
             )
-            .with_n(r.failed_checks),
+            .with_n(r.faulted_runs),
             Metric::count(
                 "resent",
                 "steps whose input was sent again",
@@ -623,8 +632,11 @@ pub fn run(config: &MeasureConfig) -> Result<Results, String> {
                 }
             };
             let out = fresh_log(&config.out, log)?;
+            // One pass: every candidate step at most once.
+            let pass = inject::candidate_count(&config.tasks);
             let inject_config = InjectConfig {
-                failures: config.failures,
+                failures: config.failures.min(pass),
+                max_runs: pass,
                 fault,
                 ..InjectConfig::default()
             };
@@ -634,7 +646,7 @@ pub fn run(config: &MeasureConfig) -> Result<Results, String> {
                 &inject_config,
                 &out,
             ) {
-                Ok(r) => sections.push(inject_section(&r, kind, config.failures)),
+                Ok(r) => sections.push(inject_section(&r, kind)),
                 Err(e) => errors.push(format!("inject {log}: {e}")),
             }
         }
@@ -654,7 +666,7 @@ pub fn run(config: &MeasureConfig) -> Result<Results, String> {
             command: config.command.clone(),
             runs: config.runs,
             response_delay_ms: u64::try_from(config.response_delay.as_millis()).unwrap_or(u64::MAX),
-            failures: config.failures,
+            failures: config.failures.min(inject::candidate_count(&config.tasks)),
             other: BTreeMap::from([
                 ("tasks".into(), config.tasks_name.clone()),
                 ("utterances".into(), utt_name),

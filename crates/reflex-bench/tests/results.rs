@@ -87,14 +87,14 @@ fn the_numbers_are_the_runners_numbers() {
         }
     }
     for sec in ["inject", "inject.late"] {
-        assert_eq!(v(sec, "failed_checks"), 2.0, "{sec}");
+        assert_eq!(v(sec, "faulted_runs"), 2.0, "{sec}");
         assert_eq!(v(sec, "irreversible_retried"), 0.0, "{sec}");
         // Every failed check lands in exactly one class.
         let classes = r.metric(sec, "recovered").unwrap().detail.clone().unwrap();
         let recovered: f64 = classes.split('/').next().unwrap().parse().unwrap();
         assert_eq!(
             recovered + v(sec, "wrong_end_reported_success") + v(sec, "failed_visibly"),
-            v(sec, "failed_checks"),
+            v(sec, "faulted_runs"),
             "{sec}"
         );
     }
