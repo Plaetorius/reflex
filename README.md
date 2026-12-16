@@ -4,7 +4,7 @@
 
 A realtime computer use agent for macOS. Reflex answers each request with the cheapest thing that works, and calls a cloud LLM only on a miss.
 
-**Status: early development.** Nothing here is ready to use. Dry-run is the default: real input needs an explicit flag.
+**Status: early development.** Nothing here is ready to use. The app starts in real mode and shows it (set `start_mode: dry` to change that); one-shot `reflex run` is a dry run unless `--real` is given.
 
 ## How it works
 

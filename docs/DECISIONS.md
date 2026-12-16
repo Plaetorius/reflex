@@ -302,3 +302,9 @@ The human's second amendment (2026-12-15). It wins over the specification and am
 - **State:** `menus.enabled` is false by default. The code ships; nothing is scanned or matched until it is switched on.
 - **Before switching on:** (1) items from dynamic menus (Window, History, Bookmarks, Favorites, Tabs, Profiles, in any language) and positional shortcuts (cmd+1..9) must not reach the model pick or stored triggers: a shortcut is not proof that a title is a fixed command; (2) the word filter must use the gate's own matcher; (3) a run on real apps.
 - **Safety while on:** every menu routine carries the declared risk `menu`, asks on first use and is remembered per item (D40 exception).
+
+## D42. The app starts in real mode (the human's decision, 2026-12-15)
+
+- **What:** `start_mode` defaults to `real`. The spec's rule "Dry-run is the default" is replaced, by the human, for the app.
+- **Kept:** the visible indicator (REAL in the menu bar and on the pill), the click to go back to dry, `--dry`, the safety gate and every confirm prompt.
+- **One-shot `reflex run`:** dry unless `--real` is given; the configuration does not count there, so scripts and tests never send input by accident.

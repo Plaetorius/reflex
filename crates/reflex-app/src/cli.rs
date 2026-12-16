@@ -154,12 +154,23 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     Ok(o)
 }
 
-/// The mode for these options and this configuration: `--dry` wins, then
-/// `--real`, then the configuration (dry by default).
+/// The mode of the app (`serve`): `--dry` wins, then `--real`, then the
+/// configuration (real by default, D42).
 pub fn mode_for(o: &Options, config: &Config) -> ExecMode {
     if o.dry {
         ExecMode::DryRun
     } else if o.real || config.start_mode == StartMode::Real {
+        ExecMode::Drive
+    } else {
+        ExecMode::DryRun
+    }
+}
+
+/// The mode of a one-shot command (`run`): dry unless `--real` is given.
+/// The configuration does not count here, so a script never sends input
+/// by accident (D42).
+pub fn one_shot_mode(o: &Options) -> ExecMode {
+    if o.real && !o.dry {
         ExecMode::Drive
     } else {
         ExecMode::DryRun
@@ -280,7 +291,7 @@ struct Built {
 }
 
 fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Built, String> {
-    let mode = mode_for(o, config);
+    let mode = one_shot_mode(o);
     let confirmer = Arc::new(TerminalConfirmer::new(
         lines.clone(),
         Duration::from_millis(config.confirm_countdown_ms),
@@ -1184,16 +1195,21 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_is_the_default() {
-        let o = parse(&args(&["run", "x"])).unwrap();
-        assert_eq!(mode_for(&o, &Config::default()), ExecMode::DryRun);
-        let o = parse(&args(&["--real", "run", "x"])).unwrap();
+    fn the_app_is_real_by_default_and_a_one_shot_is_dry() {
+        let o = parse(&args(&["serve"])).unwrap();
         assert_eq!(mode_for(&o, &Config::default()), ExecMode::Drive);
-        let real = Config {
-            start_mode: StartMode::Real,
+        let o = parse(&args(&["--dry", "serve"])).unwrap();
+        assert_eq!(mode_for(&o, &Config::default()), ExecMode::DryRun);
+        let dry = Config {
+            start_mode: StartMode::Dry,
             ..Config::default()
         };
-        let o = parse(&args(&["--dry", "run", "x"])).unwrap();
-        assert_eq!(mode_for(&o, &real), ExecMode::DryRun);
+        let o = parse(&args(&["serve"])).unwrap();
+        assert_eq!(mode_for(&o, &dry), ExecMode::DryRun);
+
+        let o = parse(&args(&["run", "x"])).unwrap();
+        assert_eq!(one_shot_mode(&o), ExecMode::DryRun);
+        let o = parse(&args(&["--real", "run", "x"])).unwrap();
+        assert_eq!(one_shot_mode(&o), ExecMode::Drive);
     }
 }

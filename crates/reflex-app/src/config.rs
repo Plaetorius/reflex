@@ -255,10 +255,11 @@ impl From<CommandKey> for String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StartMode {
-    /// Print what would happen; deliver nothing (the default).
-    #[default]
+    /// Print what would happen; deliver nothing.
     Dry,
-    /// Deliver real input from the start. The menu bar shows it.
+    /// Deliver real input from the start (the default, D42). The menu bar
+    /// and the pill show it.
+    #[default]
     Real,
 }
 
@@ -393,7 +394,7 @@ impl Default for Config {
         Config {
             talk_key: TalkKey::RightOption,
             command_key: CommandKey::option_space(),
-            start_mode: StartMode::Dry,
+            start_mode: StartMode::Real,
             fallback: Fallback::default(),
             overlay: Overlay::default(),
             confirm_countdown_ms: 15000,
@@ -419,9 +420,9 @@ talk_key: right_option
 # Reflex runs, and Alfred uses it by default; command+space is Spotlight.
 command_key: option+space
 
-# dry: show what would happen, deliver nothing (default).
-# real: deliver real input from the start (the menu bar shows REAL).
-start_mode: dry
+# real: deliver real input from the start (default; the menu bar shows REAL).
+# dry: show what would happen, deliver nothing.
+start_mode: real
 
 # The model for requests no saved phrase matches.
 # provider: none (say \"no match\") or anthropic (key from the Keychain or
