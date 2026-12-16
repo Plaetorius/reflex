@@ -77,18 +77,26 @@ cargo fmt -p fixture-app -- --check
 crates/fixture-app/scripts/bundle.sh            # -> target/fixture-app/Fixture.app
 crates/fixture-app/scripts/bundle.sh /some/dir  # -> /some/dir/Fixture.app
 PROFILE=release crates/fixture-app/scripts/bundle.sh
-open target/fixture-app/Fixture.app
-open 'reflexfixture://user?id=U3'
-open 'reflexfixture://reaction?seed=7'
-osascript -e 'tell application id "dev.reflex.fixture" to quit'
+open -n -g target/fixture-app/Fixture.app
+open -g -a target/fixture-app/Fixture.app 'reflexfixture://user?id=U3'
+open -g -a target/fixture-app/Fixture.app 'reflexfixture://reaction?seed=7'
+kill <pid of that copy>
 ```
+
+Several packages build a fixture with the same bundle id, so (PLAN rule 11) launch your own copy with `open -n`, pin its process id, send deep links to that copy with `open -g -a <bundle> <url>`, and quit only that pid. Never `pkill` by name, never a bare `open reflexfixture://...`, never quit by bundle id.
+
+The native app never activates itself. At launch it builds its window before launch finishes, puts it on screen behind other windows (`orderBack`) and makes it the app's key window with the search field as first responder. Neither changes the active or front app, yet the accessibility tree then shows the window as the focused window and the search field as the focused element, even while the app stays in the background. Deep links are handled without activating. Whoever activates the app (a click, `open` without `-g`) brings the window forward.
 
 The script builds the binary, writes `Info.plist` (bundle id `dev.reflex.fixture`, `CFBundleURLTypes` with `reflexfixture`), checks it with `plutil` and signs the bundle ad hoc (`codesign -s -`).
 
-The live smoke test bundles the app into a temporary directory, launches it with `open`, checks the process runs and quits it:
+Two live tests, ignored by default, each bundle their own copy into a temporary directory, launch it with `open -n -g`, pin its pid and quit only that pid:
+
+- `live_smoke`: the process starts and stops.
+- `live_background` (needs accessibility permission for the test process): for 2 s after a background launch, the system front app (`lsappinfo front`) is never the fixture, and the tree shows the window `main` as focused window, `search` as focused element and `mute` present. Then a background deep link to `user?id=U3` changes the window title and focus without activating.
 
 ```sh
 CARGO_TARGET_DIR=target/fixture-app cargo test -p fixture-app --test live_smoke -- --ignored
+CARGO_TARGET_DIR=target/fixture-app cargo test -p fixture-app --test live_background -- --ignored --nocapture
 ```
 
 ### `REFLEX_FIXTURE_TRACE`

@@ -284,8 +284,9 @@ Terms the speech model may mishear, kept locally for the corrector in
 
 - **Rows.** One row per `(canonical, source)`, so each source adds and
   removes its own. `vocabulary()` returns one `Term` per canonical: source =
-  the first of user, entity, installed app, project that has it (the
-  stricter privacy reading first); spoken forms = the union; `last_used` =
+  the highest ranked that has it, any source that may not leave the
+  machine (`may_leave_the_machine_for_spoken_forms()` false) above any that
+  may, then user, entity, project name, installed app, project; spoken forms = the union; `last_used` =
   the latest; aliases belong to the canonical. On-screen terms are refused
   (`Invalid`): they live in the app's memory only.
 - **Automatic sources.** `load_at_start_with_vocabulary(startup, &gen)` /
@@ -297,7 +298,10 @@ Terms the speech model may mishear, kept locally for the corrector in
 - **Spoken forms.** The caller's generator (`&dyn Fn(&str) -> Vec<String>`)
   runs once when a row is added, never for a stored row.
   `terms_without_extra_forms(source)` and `add_spoken_forms(canonical,
-  forms)` let a background job add model-made forms once.
+  forms)` let a background job add model-made forms once. The former
+  returns merged terms and never a canonical that has any row from a source
+  that may not leave the machine: a name that is both a person and an app
+  is never sent.
 - **Removal.** A term gone from its source is deleted, unless its canonical
   has a learned alias or it has a `last_used`: then it is kept, marked
   stale, still returned, fresh again if it comes back, and removed by
@@ -310,11 +314,17 @@ Terms the speech model may mishear, kept locally for the corrector in
 - **Change counter.** `vocabulary_version()` moves on every change that
   `vocabulary()` would show, except `touch_term`, so the corrector's index
   is not rebuilt after every request.
-- **Projects.** `project_terms(dir)` reads only dependency names (Cargo.toml,
-  package.json, pyproject.toml, requirements.txt, go.mod, Package.swift),
-  the directory name and the remotes' repository names from `.git/config`,
-  each a regular file directly in `dir`, never through a symbolic link, at
-  most 500 names; it refuses the home directory, a filesystem root and a
+- **Projects.** `project_terms(dir)` reads only names from Cargo.toml,
+  package.json, pyproject.toml, requirements.txt, go.mod and Package.swift,
+  the directory name and the remotes' repository names from `.git/config`.
+  Dependencies from a public registry are `Project` (may get cloud spoken
+  forms). Everything else is `ProjectName` (local only): the directory,
+  remote and package names, workspace members, path, git, URL and
+  workspace dependencies, `file:`/`link:`/`workspace:` specifiers, scoped
+  npm packages, and every dependency of a manifest that names a private
+  index or registry; a name found both ways is `ProjectName`. Each file read
+  is a regular file directly in `dir`, never read through a symbolic link;
+  at most 500 names are kept; it refuses the home directory, a filesystem root and a
   symbolic link, and runs no git. `set_project_terms(dir, terms, &gen)`
   records them under `project_key(dir)`, a 64-bit FNV-1a hash of the
   canonical path: a pseudonym, not a secret.
@@ -323,7 +333,7 @@ Terms the speech model may mishear, kept locally for the corrector in
 
 ## Schema
 
-Version 5. `schema_version` holds one row with the number of migrations
+Version 6. `schema_version` holds one row with the number of migrations
 applied; opening applies missing ones inside one immediate transaction and
 refuses a database newer than the build. Add a migration by appending to
 `MIGRATIONS` in `src/schema.rs`.
@@ -341,7 +351,18 @@ refuses a database newer than the build. Add a migration by appending to
 | `terms` | `canonical`, `source`, `spoken_forms` (JSON), `extra_forms`, `last_used` (Unix ms), `stale`, `projects` (JSON list of project hashes, never paths) (migration 5) | PK (`canonical`, `source`) |
 | `term_aliases` | `heard` (normalized), `canonical`, `confidence`, `origin` (migration 5) | PK `heard`; index `canonical` |
 | `vocab_version` | `version`: change counter (migration 5) | one row |
+
+Migration 6 re-tags every stored `project` term as `project_name`: rows
+from before the split cannot tell a public dependency from a private name,
+so they take the strict reading; the next `set_project_terms` adds the
+public dependencies back as `project` (their forms generated once).
+
 | `url_schemes` | `scheme` (lowercase), `bundle_id` | PK (`scheme`, `bundle_id`); index `bundle_id` |
+
+Migration 6 re-tags every stored `project` term as `project_name`: rows
+from before the split cannot tell a public dependency from a private name,
+so they take the strict reading; the next `set_project_terms` adds the
+public dependencies back as `project` (their forms generated once).
 
 ## Tests
 

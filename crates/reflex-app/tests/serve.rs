@@ -4,7 +4,8 @@
 use fixture_app::FixtureWorld;
 use reflex_act::MemoryRecorder;
 use reflex_app::protocol::{
-    encode, In, Mode, Out, OverlayInfo, State, TalkKeyInfo, PROTOCOL_VERSION,
+    encode, In, Mode, Out, OverlayInfo, SpeechInfo, SpeechState, State, TalkKeyInfo,
+    PROTOCOL_VERSION,
 };
 use reflex_app::serve::{serve, ServeInfo};
 use reflex_app::setup::fixture_parts;
@@ -85,10 +86,15 @@ fn info() -> ServeInfo {
         log_file: None,
         spend: Some(Box::new(|| "spent today $0.00".into())),
         speech_ready: None,
+        speech: None,
     }
 }
 
 fn start(mode: ExecMode) -> Peer {
+    start_with(mode, info())
+}
+
+fn start_with(mode: ExecMode, info: ServeInfo) -> Peer {
     let (engine_in, to_engine) = pipe();
     let (from_engine_raw, engine_out) = pipe();
     let world = Arc::new(FixtureWorld::new());
@@ -97,7 +103,7 @@ fn start(mode: ExecMode) -> Peer {
         serve(
             BufReader::new(engine_in),
             engine_out,
-            info(),
+            info,
             move |confirmer| fixture_parts(w, mode, confirmer, Arc::new(MemoryRecorder::new())),
         )
     });
@@ -336,4 +342,58 @@ fn closing_stdin_stops_the_engine() {
     assert_eq!(last, Some(Out::Bye));
     assert_eq!(engine.join().unwrap(), Ok(()));
     let _ = encode(&Out::Bye);
+}
+
+#[test]
+fn serve_works_with_no_speech_helper_models_or_microphone() {
+    // What the engine sends when the helper is absent: a status, and a
+    // readiness wait that fails.
+    let mut i = info();
+    i.speech = Some(SpeechInfo {
+        state: SpeechState::Unavailable,
+        line: "Speech: off".into(),
+    });
+    i.speech_ready = Some(Box::new(|| Err("the speech helper was not found".into())));
+    let mut p = start_with(ExecMode::Drive, i);
+    match &p.until("hello", |_| true)[0] {
+        Out::Hello { speech, .. } => {
+            assert_eq!(
+                speech.as_ref().map(|s| s.state),
+                Some(SpeechState::Unavailable)
+            )
+        }
+        other => panic!("first message was {other:?}"),
+    }
+    p.until("speech status", |m| {
+        matches!(
+            m,
+            Out::Speech {
+                state: SpeechState::Unavailable,
+                ..
+            }
+        )
+    });
+    // The talk key with no speech: a notice, not an error.
+    p.send(&In::TalkDown);
+    p.send(&In::TalkUp);
+    p.send(&In::Typed {
+        text: "open the fixture conversation with maria garcia".into(),
+    });
+    let seen = p.finished();
+    assert!(
+        !seen.iter().any(|m| matches!(m, Out::Error { .. })),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().any(|m| matches!(
+            m,
+            Out::Status {
+                state: State::Done,
+                ..
+            }
+        )),
+        "typed requests work: {seen:?}"
+    );
+    assert!(!p.world.action_log().is_empty(), "delivered");
+    p.quit();
 }

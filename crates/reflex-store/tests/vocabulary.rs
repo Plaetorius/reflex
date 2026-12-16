@@ -65,8 +65,7 @@ fn migration_adds_the_vocabulary_tables() {
     .unwrap();
     drop(conn);
     let store = SqliteStore::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 5);
-    assert_eq!(store.schema_version().unwrap(), 5);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(store.vocabulary_version().unwrap(), 0);
     assert!(store
         .add_term(&Term::new("Reflex", TermSource::User))
@@ -280,7 +279,8 @@ fn extra_forms_are_added_once_by_a_background_job() {
         .terms_without_extra_forms(Some(TermSource::InstalledApp))
         .unwrap()
         .is_empty());
-    assert_eq!(store.terms_without_extra_forms(None).unwrap().len(), 1);
+    // The entity is a person's name: never offered.
+    assert!(store.terms_without_extra_forms(None).unwrap().is_empty());
     let vocab = store.vocabulary().unwrap();
     assert_eq!(
         term(&vocab, "Obsidian").unwrap().spoken_forms,
@@ -294,17 +294,17 @@ fn fake_project(root: &Path) -> PathBuf {
     fs::create_dir_all(dir.join(".git")).unwrap();
     fs::write(
         dir.join("Cargo.toml"),
-        "[package]\nname = \"my-project\"\n\n[dependencies]\nserde = { version = \"1\" }\ntokio.workspace = true\n\n[dev-dependencies]\ntempfile = \"3\" # tests\n\n[dependencies.rusqlite]\nversion = \"0.39\"\n",
+        "[package]\nname = \"my-project\"\n\n[dependencies]\nserde = { version = \"1\" }\ntokio.workspace = true\n\n[dev-dependencies]\ntempfile = \"3\" # tests\nlocalcrate = { path = \"../localcrate\" }\nforkedcrate = { git = \"https://example.com/forkedcrate\" }\nsharedcrate.workspace = true\n\n[dependencies.rusqlite]\nversion = \"0.39\"\n\n[workspace]\nmembers = [\n  \"crates/innercrate\",\n]\n\n[workspace.dependencies]\ntokio = \"1\"\nsharedcrate = { path = \"crates/sharedcrate\" }\n",
     )
     .unwrap();
     fs::write(
         dir.join("package.json"),
-        r#"{"name":"x","dependencies":{"next":"14","@types/node":"20"},"devDependencies":{"vitest":"1"}}"#,
+        r#"{"name":"x","dependencies":{"next":"14","@types/node":"20","mylib":"file:../mylib"},"devDependencies":{"vitest":"1","otherlib":"workspace:*"}}"#,
     )
     .unwrap();
     fs::write(
         dir.join("pyproject.toml"),
-        "[project]\nname = \"x\"\ndependencies = [\n  \"requests>=2\",\n  \"numpy\",\n]\n\n[tool.poetry.dependencies]\npython = \"^3.11\"\npandas = \"*\"\n",
+        "[project]\nname = \"x\"\ndependencies = [\n  \"requests>=2\",\n  \"numpy\",\n  \"mypkg @ git+https://example.com/mypkg\",\n]\n\n[tool.poetry.dependencies]\npython = \"^3.11\"\npandas = \"*\"\n",
     )
     .unwrap();
     fs::write(
@@ -314,12 +314,12 @@ fn fake_project(root: &Path) -> PathBuf {
     .unwrap();
     fs::write(
         dir.join("go.mod"),
-        "module example.com/x\n\nrequire github.com/spf13/cobra v1.8.0\nrequire (\n\tgithub.com/example/thing/v2 v2.0.0 // indirect\n)\n",
+        "module example.com/x\n\nrequire github.com/spf13/cobra v1.8.0\nrequire (\n\tgithub.com/example/thing/v2 v2.0.0 // indirect\n\texample.com/internal/gotool v0.1.0\n)\nreplace example.com/internal/gotool => ../gotool\n",
     )
     .unwrap();
     fs::write(
         dir.join("Package.swift"),
-        "dependencies: [\n  .package(url: \"https://github.com/apple/swift-argument-parser.git\", from: \"1.0.0\"),\n]\n",
+        "dependencies: [\n  .package(url: \"https://github.com/apple/swift-argument-parser.git\", from: \"1.0.0\"),\n  .package(path: \"../swiftlocal\"),\n]\n",
     )
     .unwrap();
     fs::write(
@@ -331,23 +331,23 @@ fn fake_project(root: &Path) -> PathBuf {
 }
 
 #[test]
-fn project_terms_reads_only_names_from_the_manifests() {
+fn project_terms_reads_only_names_and_keeps_private_ones_private() {
     let root = tempfile::tempdir().unwrap();
     let dir = fake_project(root.path());
-    let names: Vec<String> = project_terms(&dir)
-        .unwrap()
-        .into_iter()
-        .inspect(|t| assert_eq!(t.source, TermSource::Project))
-        .map(|t| t.canonical)
-        .collect();
-    for want in [
-        "my-project",
+    let terms = project_terms(&dir).unwrap();
+    let source = |name: &str| {
+        terms
+            .iter()
+            .find(|t| t.canonical == name)
+            .unwrap_or_else(|| panic!("{name} missing from {terms:?}"))
+            .source
+    };
+    for public in [
         "serde",
         "tokio",
         "tempfile",
         "rusqlite",
         "next",
-        "@types/node",
         "vitest",
         "requests",
         "numpy",
@@ -356,16 +356,131 @@ fn project_terms_reads_only_names_from_the_manifests() {
         "cobra",
         "thing",
         "swift-argument-parser",
-        "glider-repo",
     ] {
-        assert!(
-            names.contains(&want.to_owned()),
-            "{want} missing from {names:?}"
-        );
+        assert_eq!(source(public), TermSource::Project, "{public}");
     }
-    for never in ["python", "version", "name", "x"] {
-        assert!(!names.contains(&never.to_owned()), "{never} in {names:?}");
+    for private in [
+        "my-project",  // directory and package name
+        "glider-repo", // git remote
+        "localcrate",  // path dependency
+        "forkedcrate", // git dependency
+        "sharedcrate", // workspace dependency with a path
+        "innercrate",  // workspace member
+        "@types/node", // scoped npm package
+        "mylib",       // file: specifier
+        "otherlib",    // workspace: specifier
+        "mypkg",       // direct URL requirement
+        "gotool",      // replaced by a local path
+        "swiftlocal",  // path package
+    ] {
+        assert_eq!(source(private), TermSource::ProjectName, "{private}");
     }
+    let names: Vec<&str> = terms.iter().map(|t| t.canonical.as_str()).collect();
+    assert_eq!(
+        source("x"),
+        TermSource::ProjectName,
+        "a manifest's own package name"
+    );
+    for never in ["python", "version", "name", "members"] {
+        assert!(!names.contains(&never), "{never} in {names:?}");
+    }
+}
+
+#[test]
+fn a_private_registry_makes_every_dependency_private() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("reg");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("requirements.txt"),
+        "--extra-index-url https://example.com/simple\nflask\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("package.json"),
+        r#"{"dependencies":{"left-pad":"1"},"publishConfig":{"registry":"https://example.com"}}"#,
+    )
+    .unwrap();
+    let terms = project_terms(&dir).unwrap();
+    assert!(
+        terms.iter().all(|t| t.source == TermSource::ProjectName),
+        "{terms:?}"
+    );
+}
+
+#[test]
+fn private_names_are_never_offered_for_cloud_spoken_forms() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = fake_project(root.path());
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .set_project_terms(&dir, &project_terms(&dir).unwrap(), &|_| Vec::new())
+        .unwrap();
+    // A name that is both an entity and an installed app, and both the
+    // user's and a dependency.
+    store
+        .add_term(&Term::new("Notes", TermSource::Entity))
+        .unwrap();
+    store
+        .add_term(&Term::new("Notes", TermSource::InstalledApp))
+        .unwrap();
+    store
+        .add_term(&Term::new("serde", TermSource::User))
+        .unwrap();
+    store
+        .add_term(&Term::new("Obsidian", TermSource::InstalledApp))
+        .unwrap();
+
+    let offered: Vec<Term> = store.terms_without_extra_forms(None).unwrap();
+    let names: Vec<&str> = offered.iter().map(|t| t.canonical.as_str()).collect();
+    assert!(names.contains(&"Obsidian"));
+    assert!(names.contains(&"tokio"));
+    for never in [
+        "Notes",
+        "serde",
+        "my-project",
+        "glider-repo",
+        "localcrate",
+        "@types/node",
+    ] {
+        assert!(!names.contains(&never), "{never} offered: {names:?}");
+    }
+    assert!(offered
+        .iter()
+        .all(|t| t.source.may_leave_the_machine_for_spoken_forms()));
+    let apps = store
+        .terms_without_extra_forms(Some(TermSource::InstalledApp))
+        .unwrap();
+    assert_eq!(apps.len(), 1);
+    // The merged source of a shared name is the private one.
+    let vocab = store.vocabulary().unwrap();
+    assert_eq!(term(&vocab, "Notes").unwrap().source, TermSource::Entity);
+    assert_eq!(term(&vocab, "serde").unwrap().source, TermSource::User);
+    assert_eq!(
+        term(&vocab, "my-project").unwrap().source,
+        TermSource::ProjectName
+    );
+}
+
+#[test]
+fn migration_six_reads_old_project_rows_as_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    drop(SqliteStore::open(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "INSERT INTO terms (canonical, source) VALUES ('my-project', 'project');
+         UPDATE schema_version SET version = 5;",
+    )
+    .unwrap();
+    drop(conn);
+    let store = SqliteStore::open(&path).unwrap();
+    let vocab = store.vocabulary().unwrap();
+    assert_eq!(
+        term(&vocab, "my-project").unwrap().source,
+        TermSource::ProjectName
+    );
+    assert!(store.terms_without_extra_forms(None).unwrap().is_empty());
 }
 
 #[cfg(unix)]

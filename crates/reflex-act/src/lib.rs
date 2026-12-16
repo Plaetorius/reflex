@@ -80,7 +80,7 @@ pub use config::{
 };
 pub use context::{PriorConfirmation, RunContext};
 pub use doubles::{AutoConfirmer, ManualKillSwitch, MemoryRecorder};
-pub use error::ExecError;
+pub use error::{ExecError, Unlocated};
 pub use executor::{Executor, ExecutorBuilder};
 pub use outcome::{
     RouteResult, RouteSkip, RouteUsed, RunOutcome, RunStatus, RunSummary, SkipReason, StepOutcome,

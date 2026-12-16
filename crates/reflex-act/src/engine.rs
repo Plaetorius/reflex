@@ -13,7 +13,7 @@
 use crate::outcome::{secrets_of, REDACTED};
 use crate::resolve::{
     action_for_record, control_char_problem, dialog_context, landing_path, pinned_action,
-    predicate_for_record, press_label, selector_of, target_kind, TargetKind,
+    press_label, selector_of, target_kind, TargetKind,
 };
 use crate::{
     ExecError, Executor, RouteSkip, RouteUsed, RunContext, RunOutcome, RunStatus, SkipReason,
@@ -517,7 +517,7 @@ impl<'a> Draft<'a> {
     /// printed.
     ///
     /// A selector identifier that may not be recorded (see
-    /// [`reflex_ax::identifier_is_safe_to_record`], against the texts of the
+    /// [`reflex_ax::hide_unsafe_identifiers`], against the texts of the
     /// tree observed before delivery) is replaced by the marker.
     fn predicate_text(&self, p: &Predicate) -> String {
         let p = if self.redact {
@@ -525,9 +525,7 @@ impl<'a> Draft<'a> {
         } else {
             p.clone()
         };
-        let shown = self.shown_texts();
-        let keep = |id: &str| reflex_ax::identifier_is_safe_to_record(id, &shown);
-        predicate_for_record(&p, &keep, REDACTED).to_string()
+        reflex_ax::hide_unsafe_identifiers(&p, &self.shown_texts()).to_string()
     }
 
     /// The texts of the tree observed before delivery, else after; none
@@ -603,9 +601,7 @@ impl<'a> Draft<'a> {
         } else {
             shown
         };
-        let texts = self.shown_texts();
-        let keep = |id: &str| reflex_ax::identifier_is_safe_to_record(id, &texts);
-        let action = action_for_record(&action, &keep, REDACTED);
+        let action = action_for_record(&action, &self.shown_texts());
         let partial = [&self.before, &self.after]
             .iter()
             .any(|t| t.as_ref().is_some_and(|t| t.partial));
@@ -724,7 +720,15 @@ fn take_slots(
 }
 
 /// Shows a confirmation for `gated` and records it. Returns the answer.
-fn ask(exec: &Executor, d: &mut Draft<'_>, gated: &Gated, app: Option<&AppId>) -> bool {
+/// `tree` is the state the gate judged: a selector identifier it shows the
+/// user only if [`reflex_ax::hide_unsafe_identifier`] allows it.
+fn ask(
+    exec: &Executor,
+    d: &mut Draft<'_>,
+    gated: &Gated,
+    app: Option<&AppId>,
+    tree: Option<&AxTree>,
+) -> bool {
     if let Some(prior) =
         d.sc.ctx
             .confirmed
@@ -741,8 +745,9 @@ fn ask(exec: &Executor, d: &mut Draft<'_>, gated: &Gated, app: Option<&AppId>) -
         });
         return true;
     }
-    let shown = d.masked.as_ref().unwrap_or(&d.action);
-    let mut text = describe(shown, gated.node.as_ref(), d.redact, app);
+    let texts = tree.map_or_else(reflex_ax::ShownTexts::none, reflex_ax::ShownTexts::of);
+    let shown = action_for_record(d.masked.as_ref().unwrap_or(&d.action), &texts);
+    let mut text = describe(&shown, gated.node.as_ref(), d.redact, app);
     if let Some(note) = &d.slot_note {
         text.push_str(&format!(" ({note})"));
     }
@@ -903,7 +908,9 @@ fn execute(
         d.before = state;
         return d.finish(StepStatus::DryRun);
     }
-    if gated.decision.verdict == Verdict::Confirm && !ask(exec, &mut d, &gated, sc.app) {
+    if gated.decision.verdict == Verdict::Confirm
+        && !ask(exec, &mut d, &gated, sc.app, state.as_ref())
+    {
         d.before = state;
         return d.finish(StepStatus::NotConfirmed);
     }
@@ -948,7 +955,9 @@ fn execute(
         gated = next;
         state = fresh;
         d.take_gate(&gated);
-        if gated.decision.verdict == Verdict::Confirm && !ask(exec, &mut d, &gated, Some(app)) {
+        if gated.decision.verdict == Verdict::Confirm
+            && !ask(exec, &mut d, &gated, Some(app), state.as_ref())
+        {
             d.before = state;
             return d.finish(StepStatus::NotConfirmed);
         }
@@ -963,12 +972,13 @@ fn execute(
     let background = exec.mode == ExecMode::Background;
     // The sink acts on the process the gate judged, and refuses another.
     let to = sink_app(&delivered, app, sc.named_app);
-    let result = crate::delivery::with_target(gated.identity.pid, d.before.as_ref(), || {
-        exec.sink.perform(to, &delivered, background)
-    });
+    let (result, precise) =
+        crate::delivery::with_target(gated.identity.pid, d.before.as_ref(), || {
+            exec.sink.perform(to, &delivered, background)
+        });
     d.clocks.dispatch_us = Some(d.dispatch());
     if let Err(e) = result {
-        return d.finish(StepStatus::Failed(e.into()));
+        return d.finish(StepStatus::Failed(precise.unwrap_or_else(|| e.into())));
     }
     d.deliveries += 1;
     d.delivered_unix_ms = Some(reflex_types::now_unix_ms());
@@ -1113,14 +1123,14 @@ fn check_and_recover(
             }
             let background = exec.mode == ExecMode::Background;
             let to = sink_app(delivery.action, app, d.sc.named_app);
-            let sent =
+            let (sent, precise) =
                 crate::delivery::with_target(delivery.identity.pid, d.before.as_ref(), || {
                     exec.sink.perform(to, delivery.action, background)
                 });
             if let Err(e) = sent {
                 d.check = Some(record(d, false));
                 d.after = again;
-                return StepStatus::Failed(e.into());
+                return StepStatus::Failed(precise.unwrap_or_else(|| e.into()));
             }
             d.deliveries += 1;
             outcome = wait_check(exec, app, predicate, timeout, cancel);

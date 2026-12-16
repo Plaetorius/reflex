@@ -5,7 +5,7 @@
 //! `CGRemoteOperation.h`.
 #![allow(non_upper_case_globals, non_snake_case, missing_docs)]
 
-use std::ffi::{c_char, c_void};
+use std::ffi::c_void;
 
 pub type CFTypeRef = *const c_void;
 pub type CFStringRef = *const c_void;
@@ -83,8 +83,6 @@ extern "C" {
     pub fn CFRelease(cf: CFTypeRef);
     pub fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     pub fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
-    pub fn CFEqual(cf1: CFTypeRef, cf2: CFTypeRef) -> Boolean;
-    pub fn CFStringGetTypeID() -> CFTypeID;
     pub fn CFArrayGetTypeID() -> CFTypeID;
     pub fn CFBooleanGetTypeID() -> CFTypeID;
     pub fn CFBooleanGetValue(boolean: CFTypeRef) -> Boolean;
@@ -96,14 +94,6 @@ extern "C" {
         encoding: u32,
         is_external_representation: Boolean,
     ) -> CFStringRef;
-    pub fn CFStringGetLength(s: CFStringRef) -> CFIndex;
-    pub fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
-    pub fn CFStringGetCString(
-        s: CFStringRef,
-        buffer: *mut c_char,
-        buffer_size: CFIndex,
-        encoding: u32,
-    ) -> Boolean;
 
     pub fn CFArrayGetCount(a: CFArrayRef) -> CFIndex;
     pub fn CFArrayGetValueAtIndex(a: CFArrayRef, idx: CFIndex) -> *const c_void;
@@ -136,18 +126,6 @@ extern "C" {
     ) -> AXErrorCode;
     pub fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXErrorCode;
     pub fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, seconds: f32) -> AXErrorCode;
-    /// Deprecated since macOS 10.9 but still the LaunchServices front
-    /// application; see `ax::system_frontmost_pid`.
-    pub fn GetFrontProcess(psn: *mut ProcessSerialNumber) -> i16;
-    pub fn GetProcessPID(psn: *const ProcessSerialNumber, pid: *mut i32) -> i32;
-}
-
-/// A Process Manager process serial number.
-#[repr(C)]
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ProcessSerialNumber {
-    pub high: u32,
-    pub low: u32,
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -239,28 +217,4 @@ pub fn cf_string(s: &str) -> Owned {
     // returns null for invalid bytes, and a Rust `&str` is valid UTF-8; an
     // empty string stands in for the impossible case.
     unsafe { Owned::from_create(r) }.unwrap_or_else(|| cf_string(""))
-}
-
-/// The text of a CF object when it is a CFString.
-pub fn string_of(r: CFTypeRef) -> Option<String> {
-    if r.is_null() {
-        return None;
-    }
-    // SAFETY: `r` is a valid, non-null CF object (the caller holds it); the
-    // type check comes before any string call, and the buffer is sized by
-    // CFStringGetMaximumSizeForEncoding plus the terminator.
-    unsafe {
-        if CFGetTypeID(r) != CFStringGetTypeID() {
-            return None;
-        }
-        let len = CFStringGetLength(r);
-        let cap = CFStringGetMaximumSizeForEncoding(len, kCFStringEncodingUTF8) + 1;
-        let mut buf = vec![0u8; usize::try_from(cap).ok()?];
-        if CFStringGetCString(r, buf.as_mut_ptr().cast(), cap, kCFStringEncodingUTF8) == 0 {
-            return None;
-        }
-        let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
-        buf.truncate(end);
-        String::from_utf8(buf).ok()
-    }
 }

@@ -40,6 +40,8 @@ pub struct ServeInfo {
     pub spend: Option<Box<dyn Fn() -> String + Send>>,
     /// Waits until speech is ready; its result is sent as a notice.
     pub speech_ready: Option<Box<dyn FnOnce() -> Result<u64, String> + Send>>,
+    /// Speech status at start, for the hello. `None` sends none.
+    pub speech: Option<crate::protocol::SpeechInfo>,
 }
 
 type Pending = Arc<Mutex<HashMap<u64, Sender<bool>>>>;
@@ -153,6 +155,7 @@ where
         notes: info.notes,
         routes_dir: info.routes_dir,
         log_file: info.log_file,
+        speech: info.speech,
     });
     let sink = {
         let out = out_tx.clone();
@@ -182,10 +185,20 @@ where
     if let Some(wait) = info.speech_ready {
         let out = out_tx.clone();
         std::thread::spawn(move || {
-            let text = match wait() {
-                Ok(ms) => format!("speech ready (models loaded in {ms} ms)"),
-                Err(e) => format!("speech unavailable: {e}"),
+            let (state, text) = match wait() {
+                Ok(ms) => (
+                    crate::protocol::SpeechState::Ready,
+                    format!("speech ready (models loaded in {ms} ms)"),
+                ),
+                Err(e) => (
+                    crate::protocol::SpeechState::Unavailable,
+                    format!("speech unavailable: {e}; typed requests work"),
+                ),
             };
+            let _ = out.send(Out::Speech {
+                state,
+                line: text.clone(),
+            });
             let _ = out.send(Out::Notice { text });
         });
     }

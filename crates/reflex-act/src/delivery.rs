@@ -7,7 +7,13 @@
 //! finds an element through the gated tree, so it reaches the node the gate
 //! judged rather than whatever a second walk would find. Other sinks ignore
 //! both.
+//!
+//! The way back: the `InputSink` trait returns an `ActError`, which cannot
+//! say why an element was not reached or that several instances run. The
+//! macOS sink reports the precise [`ExecError`] here, and the engine uses
+//! it in place of the flattened one.
 
+use crate::ExecError;
 use reflex_types::AxTree;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -15,18 +21,33 @@ use std::rc::Rc;
 thread_local! {
     static EXPECTED_PID: Cell<Option<i32>> = const { Cell::new(None) };
     static GATED_TREE: RefCell<Option<Rc<AxTree>>> = const { RefCell::new(None) };
+    static FAILURE: RefCell<Option<ExecError>> = const { RefCell::new(None) };
 }
 
 /// Runs `f` with `pid` as the process the delivery must reach and `tree` as
-/// the tree the gate judged.
-pub(crate) fn with_target<R>(pid: Option<i32>, tree: Option<&AxTree>, f: impl FnOnce() -> R) -> R {
+/// the tree the gate judged. Returns `f`'s result and the precise error the
+/// sink reported, if any.
+pub(crate) fn with_target<R>(
+    pid: Option<i32>,
+    tree: Option<&AxTree>,
+    f: impl FnOnce() -> R,
+) -> (R, Option<ExecError>) {
     let tree = tree.map(|t| Rc::new(t.clone()));
     let pid_before = EXPECTED_PID.with(|c| c.replace(pid));
     let tree_before = GATED_TREE.with(|c| c.replace(tree));
+    let failure_before = FAILURE.with(|c| c.take());
     let out = f();
     EXPECTED_PID.with(|c| c.set(pid_before));
     GATED_TREE.with(|c| *c.borrow_mut() = tree_before);
-    out
+    let failure = FAILURE.with(|c| c.replace(failure_before));
+    (out, failure)
+}
+
+/// Reports why the current delivery failed, more precisely than the
+/// `ActError` the sink returns.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn report(e: ExecError) {
+    FAILURE.with(|c| *c.borrow_mut() = Some(e));
 }
 
 /// The process the gated tree was read from, during a delivery; `None`

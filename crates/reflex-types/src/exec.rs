@@ -67,6 +67,15 @@ pub enum AxError {
     /// The app is not running or not known.
     #[error("app {0} is not running")]
     AppNotFound(AppId),
+    /// Several instances of the app run and none is pinned or the only one
+    /// in front. Pin one process rather than guess.
+    #[error("{instances} instances of {app} are running and none is pinned")]
+    Ambiguous {
+        /// The app.
+        app: AppId,
+        /// How many instances run.
+        instances: usize,
+    },
     /// The platform call failed.
     #[error("accessibility call failed: {0}")]
     Platform(String),

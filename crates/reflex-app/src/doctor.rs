@@ -33,6 +33,51 @@ pub fn in_bundle() -> bool {
         .unwrap_or(false)
 }
 
+/// Speech is optional: typed requests work without it. A missing helper or
+/// missing models is one status line (marked fine), never a failure.
+pub fn speech_checks() -> Vec<Check> {
+    let helper = reflex_voice::locate::locate_helper();
+    let models = reflex_voice::locate::models_dir().map(|d| {
+        let eou = d.join("parakeet-eou-120m-coreml").is_dir();
+        let tdt = d.join("parakeet-tdt-0.6b-v2-coreml").is_dir();
+        (d, eou, tdt)
+    });
+    match (helper, models) {
+        (Ok(p), Ok((d, true, true))) => vec![
+            check("Speech helper", true, format!("found at {}", p.display())),
+            check(
+                "Speech models",
+                true,
+                format!("{} (both present)", d.display()),
+            ),
+            check("Speech start", true, crate::cli::SPEECH_GAP),
+        ],
+        (helper, models) => {
+            let mut why = Vec::new();
+            if let Err(e) = helper {
+                why.push(e.to_string());
+            }
+            match models {
+                Ok((d, eou, tdt)) if !(eou && tdt) => why.push(format!(
+                    "models missing in {}: run {}",
+                    d.display(),
+                    reflex_voice::locate::DOWNLOAD_COMMAND
+                )),
+                Err(e) => why.push(e.to_string()),
+                Ok(_) => {}
+            }
+            vec![check(
+                "Speech",
+                true,
+                format!(
+                    "off (optional: typed requests work without it). To turn it on: {}",
+                    why.join("; ")
+                ),
+            )]
+        }
+    }
+}
+
 /// The permission checks. `who` names the process macOS asks about: the
 /// terminal for the CLI, Reflex.app for the bundle.
 pub fn permissions() -> Vec<Check> {
@@ -107,37 +152,7 @@ pub fn checks(config: &Config) -> Vec<Check> {
         },
     ));
     out.push(check("Spend", true, fallback::spend_line()));
-    match reflex_voice::locate::locate_helper() {
-        Ok(p) => out.push(check(
-            "Speech helper",
-            true,
-            format!("found at {}", p.display()),
-        )),
-        Err(e) => out.push(check("Speech helper", false, e.to_string())),
-    }
-    match reflex_voice::locate::models_dir() {
-        Ok(d) => {
-            let eou = d.join("parakeet-eou-120m-coreml").is_dir();
-            let tdt = d.join("parakeet-tdt-0.6b-v2-coreml").is_dir();
-            out.push(check(
-                "Speech models",
-                eou && tdt,
-                format!(
-                    "{} (streaming model {}, final model {}){}",
-                    d.display(),
-                    if eou { "present" } else { "missing" },
-                    if tdt { "present" } else { "missing" },
-                    if eou && tdt {
-                        String::new()
-                    } else {
-                        format!(": run {}", reflex_voice::locate::DOWNLOAD_COMMAND)
-                    }
-                ),
-            ));
-        }
-        Err(e) => out.push(check("Speech models", false, e.to_string())),
-    }
-    out.push(check("Speech start", true, crate::cli::SPEECH_GAP));
+    out.extend(speech_checks());
     let shown = |p: Option<std::path::PathBuf>| {
         p.map(|p| {
             let state = if p.exists() { "" } else { " (not created yet)" };

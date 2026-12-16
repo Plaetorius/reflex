@@ -7,7 +7,7 @@
 //! time. Anything that prints, logs, saves or explains a tree asks
 //! [`identifier_is_safe_to_record`] first.
 
-use reflex_types::AxTree;
+use reflex_types::{AxTree, Predicate, Selector};
 use std::collections::BTreeSet;
 
 /// Every text a tree shows (titles, values, descriptions, the window
@@ -106,6 +106,63 @@ pub fn identifier_is_safe_to_record(id: &str, shown: &ShownTexts) -> bool {
     is_constant_form(id) && !shown.is_shown(id) && !has_mixed_segments(id) && !shown.is_embedded(id)
 }
 
+/// What replaces an identifier that may not be recorded.
+pub const HIDDEN_IDENTIFIER: &str = "<redacted>";
+
+/// `selector` with its identifier replaced by [`HIDDEN_IDENTIFIER`] when
+/// [`identifier_is_safe_to_record`] refuses it. For printing, logging or
+/// saving a selector; act with the original.
+pub fn hide_unsafe_identifier(selector: &Selector, shown: &ShownTexts) -> Selector {
+    let mut sel = selector.clone();
+    if let Some(id) = &sel.identifier {
+        if !identifier_is_safe_to_record(id, shown) {
+            sel.identifier = Some(HIDDEN_IDENTIFIER.to_owned());
+        }
+    }
+    sel
+}
+
+/// `predicate` with every selector passed through
+/// [`hide_unsafe_identifier`]. For printing, logging or saving a predicate
+/// (its `Display` gives the text); evaluate the original. Compose with
+/// [`Predicate::redacted`] to hide compared values as well.
+pub fn hide_unsafe_identifiers(predicate: &Predicate, shown: &ShownTexts) -> Predicate {
+    let hide = |sel: &Selector| hide_unsafe_identifier(sel, shown);
+    match predicate {
+        Predicate::Focused(sel) => Predicate::Focused(hide(sel)),
+        Predicate::Exists(sel) => Predicate::Exists(hide(sel)),
+        Predicate::Value { target, op, text } => Predicate::Value {
+            target: hide(target),
+            op: *op,
+            text: text.clone(),
+        },
+        Predicate::Count { target, op, n } => Predicate::Count {
+            target: hide(target),
+            op: *op,
+            n: *n,
+        },
+        Predicate::ChildCount { target, op, n } => Predicate::ChildCount {
+            target: hide(target),
+            op: *op,
+            n: *n,
+        },
+        Predicate::All(ps) => Predicate::All(
+            ps.iter()
+                .map(|p| hide_unsafe_identifiers(p, shown))
+                .collect(),
+        ),
+        Predicate::Any(ps) => Predicate::Any(
+            ps.iter()
+                .map(|p| hide_unsafe_identifiers(p, shown))
+                .collect(),
+        ),
+        Predicate::Not(inner) => Predicate::Not(Box::new(hide_unsafe_identifiers(inner, shown))),
+        Predicate::Frontmost(_)
+        | Predicate::WindowTitle { .. }
+        | Predicate::FocusedValue { .. } => predicate.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,6 +212,19 @@ mod tests {
         assert_eq!(ok, [false, false, true, false, true]);
         // The last one holds "Groceries" only lowercased: not as written.
         assert!(!identifier_is_safe_to_record("list-Groceries-row", &shown));
+    }
+
+    #[test]
+    fn predicates_print_without_unsafe_identifiers() {
+        let t = tree(vec![item("Homebase", "merge-calendar-with-Homebase")]);
+        let shown = ShownTexts::of(&t);
+        let p: Predicate = "exists(id=merge-calendar-with-Homebase) && !focused(id=search) && count(id=Homebase) > 1"
+            .parse()
+            .unwrap();
+        let text = hide_unsafe_identifiers(&p, &shown).to_string();
+        assert!(!text.contains("Homebase"), "{text}");
+        assert!(text.contains("search"), "{text}");
+        assert_eq!(text.matches(HIDDEN_IDENTIFIER).count(), 2, "{text}");
     }
 
     #[test]

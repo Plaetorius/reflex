@@ -179,6 +179,7 @@ fn main() {
             reflex_types::AxError::NotTrusted => "not_trusted",
             reflex_types::AxError::AppNotFound(_) => "app_not_found",
             reflex_types::AxError::Platform(_) => "platform",
+            reflex_types::AxError::Ambiguous { .. } => "ambiguous",
         }
     }
 }

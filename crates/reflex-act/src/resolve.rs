@@ -5,7 +5,7 @@
 //! walk order and selector semantics of [`AxNode::find`] /
 //! [`AxNode::find_path`].
 
-use reflex_types::{AxNode, AxTree, KeyChord, Predicate, Selector, StepAction};
+use reflex_types::{AxNode, AxTree, KeyChord, Selector, StepAction};
 
 /// Visits every node in document order with its child-index path.
 pub(crate) fn walk_paths<'a>(root: &'a AxNode, visit: &mut dyn FnMut(&[usize], &'a AxNode)) {
@@ -446,210 +446,46 @@ pub(crate) fn dialog_context(root: &AxNode, path: Option<&[usize]>) -> Option<St
     (!text.is_empty() && text.chars().count() <= CONTEXT_CEILING_CHARS).then_some(text)
 }
 
-/// The selector of `sel` with its identifier replaced by `mark` unless
-/// `keep` allows it.
-fn hide_id(sel: &mut Selector, keep: &dyn Fn(&str) -> bool, mark: &str) {
-    if sel.identifier.as_deref().is_some_and(|id| !keep(id)) {
-        sel.identifier = Some(mark.to_owned());
-    }
-}
-
-/// `p` for a record: every selector identifier that `keep` refuses
-/// (`reflex_ax::identifier_is_safe_to_record`) replaced by `mark`. Lookups
-/// keep using the original.
-pub(crate) fn predicate_for_record(
-    p: &Predicate,
-    keep: &dyn Fn(&str) -> bool,
-    mark: &str,
-) -> Predicate {
-    fn go(p: &mut Predicate, keep: &dyn Fn(&str) -> bool, mark: &str) {
-        match p {
-            Predicate::Focused(sel) | Predicate::Exists(sel) => hide_id(sel, keep, mark),
-            Predicate::Value { target, .. }
-            | Predicate::Count { target, .. }
-            | Predicate::ChildCount { target, .. } => hide_id(target, keep, mark),
-            Predicate::All(ps) | Predicate::Any(ps) => {
-                ps.iter_mut().for_each(|p| go(p, keep, mark))
-            }
-            Predicate::Not(inner) => go(inner, keep, mark),
-            Predicate::Frontmost(_)
-            | Predicate::WindowTitle { .. }
-            | Predicate::FocusedValue { .. } => {}
-        }
-    }
-    let mut out = p.clone();
-    go(&mut out, keep, mark);
-    out
-}
-
-/// `action` for a record, its selector identifier hidden as in
-/// [`predicate_for_record`].
-pub(crate) fn action_for_record(
-    action: &StepAction,
-    keep: &dyn Fn(&str) -> bool,
-    mark: &str,
-) -> StepAction {
-    let mut out = action.clone();
-    match &mut out {
-        StepAction::AxPress(sel)
-        | StepAction::AxFocus(sel)
-        | StepAction::Click(sel)
-        | StepAction::AxSet { target: sel, .. } => hide_id(sel, keep, mark),
-        _ => {}
-    }
-    out
-}
-
-/// Roles whose children are rows. `reflex_ax::MacAx` reads only the first
-/// `max_rows` of them, plus the row on the way to the focused element.
-pub(crate) fn has_rows(role: &str) -> bool {
-    matches!(bare_role(role), "Table" | "Outline" | "List" | "Grid")
-}
-
-/// Where child `k` of a tree node sits among the live children of the
-/// element behind that node.
-///
-/// A tree keeps the children its walk read, in document order; a child
-/// whose read failed, or that a limit left unread, is not in it. The tree's
-/// children are therefore an in-order subsequence of the live ones, and the
-/// tree index is the live index only when nothing before it was left out.
-/// `same(live, tree)` says whether live child `live` matches tree child
-/// `tree`. The answer is the live index when every in-order matching puts
-/// child `k` at the same place, found as the leftmost and the rightmost
-/// matching; `Err` otherwise, so an element that cannot be told apart from
-/// a sibling is never guessed.
-pub(crate) fn align(
-    live: usize,
-    tree: usize,
-    k: usize,
-    mut same: impl FnMut(usize, usize) -> bool,
-) -> Result<usize, Misaligned> {
-    if k >= tree || tree > live {
-        return Err(Misaligned::Changed);
-    }
-    let mut left = None;
-    let mut a = 0;
-    for t in 0..=k {
-        while a < live && !same(a, t) {
-            a += 1;
-        }
-        if a == live {
-            return Err(Misaligned::Changed);
-        }
-        if t == k {
-            left = Some(a);
-        }
-        a += 1;
-    }
-    let mut right = None;
-    let mut b = live;
-    for t in (k..tree).rev() {
-        loop {
-            if b == 0 {
-                return Err(Misaligned::Changed);
-            }
-            b -= 1;
-            if same(b, t) {
-                break;
-            }
-        }
-        if t == k {
-            right = Some(b);
-        }
-    }
-    match (left, right) {
-        (Some(l), Some(r)) if l == r => Ok(l),
-        (Some(l), Some(r)) if l > r => Err(Misaligned::Changed),
-        _ => Err(Misaligned::Ambiguous),
-    }
-}
-
-/// Why [`align`] found no single live child.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Misaligned {
-    /// The live children no longer contain the tree's children in order.
-    Changed,
-    /// More than one live child could be the one the tree holds.
-    Ambiguous,
-}
-
-#[cfg(test)]
-mod align_tests {
-    use super::{align, Misaligned};
-
-    fn run(live: &str, tree: &str, k: usize) -> Result<usize, Misaligned> {
-        let (l, t): (Vec<char>, Vec<char>) = (live.chars().collect(), tree.chars().collect());
-        align(l.len(), t.len(), k, |a, b| l[a] == t[b])
-    }
-
-    #[test]
-    fn nothing_left_out_keeps_the_index() {
-        assert_eq!(run("abc", "abc", 1), Ok(1));
-    }
-
-    #[test]
-    fn a_child_left_out_before_shifts_the_index() {
-        // The walk could not read "x"; the tree holds a, b, c.
-        assert_eq!(run("axbc", "abc", 1), Ok(2));
-        assert_eq!(run("axbc", "abc", 2), Ok(3));
-    }
-
-    #[test]
-    fn identical_siblings_around_a_gap_are_refused() {
-        // Tree "aa" out of live "aaa": the second "a" may be live 1 or 2.
-        assert_eq!(run("aaa", "aa", 1), Err(Misaligned::Ambiguous));
-        assert_eq!(run("aaa", "aa", 0), Err(Misaligned::Ambiguous));
-        // A distinct neighbour pins it down.
-        assert_eq!(run("aaba", "aab", 1), Ok(1));
-    }
-
-    #[test]
-    fn a_tree_the_live_children_no_longer_hold_is_changed() {
-        assert_eq!(run("abc", "abd", 0), Err(Misaligned::Changed));
-        assert_eq!(run("ab", "abc", 0), Err(Misaligned::Changed));
-        assert_eq!(run("abc", "ab", 5), Err(Misaligned::Changed));
+/// `action` as it may be printed, logged or saved: its selector's
+/// identifier passed through [`reflex_ax::hide_unsafe_identifier`] against
+/// `shown`, the texts of the tree it was judged on. Act with the original.
+pub(crate) fn action_for_record(action: &StepAction, shown: &reflex_ax::ShownTexts) -> StepAction {
+    let hide = |sel: &Selector| reflex_ax::hide_unsafe_identifier(sel, shown);
+    match action {
+        StepAction::AxPress(sel) => StepAction::AxPress(hide(sel)),
+        StepAction::AxFocus(sel) => StepAction::AxFocus(hide(sel)),
+        StepAction::Click(sel) => StepAction::Click(hide(sel)),
+        StepAction::AxSet { target, value } => StepAction::AxSet {
+            target: hide(target),
+            value: value.clone(),
+        },
+        other => other.clone(),
     }
 }
 
 #[cfg(test)]
 mod record_tests {
-    use super::{action_for_record, predicate_for_record};
-    use reflex_types::{Predicate, Selector, StepAction};
-
-    fn id(i: &str) -> Selector {
-        Selector {
-            identifier: Some(i.to_owned()),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn refused_identifiers_are_hidden_everywhere_in_a_predicate() {
-        let keep = |i: &str| i == "search";
-        let p = Predicate::All(vec![
-            Predicate::Focused(id("search")),
-            Predicate::Not(Box::new(Predicate::Exists(id("cal-Alice")))),
-        ]);
-        let shown = predicate_for_record(&p, &keep, "<redacted>");
-        let text = shown.to_string();
-        assert!(text.contains("search"), "{text}");
-        assert!(!text.contains("Alice"), "{text}");
-        assert!(text.contains("<redacted>"), "{text}");
-    }
+    use super::action_for_record;
+    use reflex_ax::{ShownTexts, HIDDEN_IDENTIFIER};
+    use reflex_types::{Selector, StepAction};
 
     #[test]
     fn an_action_selector_identifier_is_hidden_and_its_value_kept() {
-        let keep = |_: &str| false;
         let a = StepAction::AxSet {
-            target: id("cal-Alice"),
+            target: Selector::id("cal-12345678"),
             value: "x".into(),
         };
-        let StepAction::AxSet { target, value } = action_for_record(&a, &keep, "<redacted>") else {
+        let StepAction::AxSet { target, value } = action_for_record(&a, &ShownTexts::none()) else {
             panic!("kind changed");
         };
-        assert_eq!(target.identifier.as_deref(), Some("<redacted>"));
+        assert_eq!(target.identifier.as_deref(), Some(HIDDEN_IDENTIFIER));
         assert_eq!(value, "x");
-        let press = action_for_record(&StepAction::Press("cmd+k".into()), &keep, "<redacted>");
-        assert_eq!(press, StepAction::Press("cmd+k".into()));
+        let kept = action_for_record(
+            &StepAction::AxPress(Selector::id("mute")),
+            &ShownTexts::none(),
+        );
+        assert_eq!(kept, StepAction::AxPress(Selector::id("mute")));
+        let press = StepAction::Press("cmd+k".into());
+        assert_eq!(action_for_record(&press, &ShownTexts::none()), press);
     }
 }

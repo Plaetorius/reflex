@@ -220,21 +220,77 @@ pub fn pieces(raw: &str, corrections: &[Correction]) -> Vec<Piece> {
     out
 }
 
-/// The transcript with the words of one correction put back as heard and
-/// every other correction kept.
-pub fn revert(raw: &str, corrections: &[Correction], undo: usize) -> String {
+/// The transcript with the words of the corrections at `undo` put back as
+/// heard and every other correction kept.
+pub fn revert(raw: &str, corrections: &[Correction], undo: &[usize]) -> String {
     pieces(
         raw,
         &corrections
             .iter()
             .enumerate()
-            .filter(|(i, _)| *i != undo)
+            .filter(|(i, _)| !undo.contains(i))
             .map(|(_, c)| c.clone())
             .collect::<Vec<_>>(),
     )
     .into_iter()
     .map(|p| p.text)
     .collect::<String>()
+}
+
+/// A correction made fit to leave the session (a record, the log, the
+/// store), by [`scrub`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scrubbed {
+    /// For records: every correction kept, but one whose term may not be
+    /// stored has its canonical dropped (empty), and `text` has what was
+    /// heard for its span. Rule and confidence stay.
+    pub record: reflex_match::vocab::Corrected,
+    /// For learning: only the corrections whose term may be stored.
+    pub learnable: reflex_match::vocab::Corrected,
+    /// Canonical names that may not be stored, for anything else that
+    /// would carry them (entity names of a sound record).
+    pub hidden: std::collections::HashSet<String>,
+}
+
+/// The one rule for what of a correction may be stored: a term whose source
+/// may not be stored (`TermSource::may_be_stored`, on-screen text) never
+/// reaches a record, the log, the store or an alias. Its span falls back to
+/// what was heard.
+pub fn scrub(c: &reflex_match::vocab::Corrected) -> Scrubbed {
+    let unstorable: Vec<usize> = c
+        .corrections
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| !x.source.may_be_stored())
+        .map(|(i, _)| i)
+        .collect();
+    let text = revert(&c.raw, &c.corrections, &unstorable);
+    let hidden = unstorable
+        .iter()
+        .map(|&i| c.corrections[i].canonical.clone())
+        .collect();
+    let mut record = c.clone();
+    record.text = text.clone();
+    for &i in &unstorable {
+        record.corrections[i].canonical = String::new();
+    }
+    let learnable = reflex_match::vocab::Corrected {
+        raw: c.raw.clone(),
+        text,
+        corrections: c
+            .corrections
+            .iter()
+            .filter(|x| x.source.may_be_stored())
+            .cloned()
+            .collect(),
+        confirm: Vec::new(),
+        irreversible_verb: None,
+    };
+    Scrubbed {
+        record,
+        learnable,
+        hidden,
+    }
 }
 
 /// What the user changed when editing a transcript: the differing middle
@@ -302,9 +358,42 @@ mod tests {
         let all: String = p.iter().map(|x| x.text.as_str()).collect();
         assert_eq!(all, "add NextJS to the app");
         assert_eq!(
-            revert("add next j s to the app", &[fix(1, 3, "NextJS")], 0),
+            revert("add next j s to the app", &[fix(1, 3, "NextJS")], &[0]),
             "add next j s to the app"
         );
+    }
+
+    #[test]
+    fn on_screen_text_never_leaves_through_a_scrubbed_correction() {
+        let mut seen = fix(5, 6, "Zed Corp");
+        seen.source = TermSource::OnScreen;
+        let c = reflex_match::vocab::Corrected {
+            raw: "add next j s for zed corp".into(),
+            text: "add NextJS for Zed Corp".into(),
+            corrections: vec![fix(1, 3, "NextJS"), seen],
+            confirm: vec![1],
+            irreversible_verb: None,
+        };
+        let s = scrub(&c);
+        assert_eq!(s.record.text, "add NextJS for zed corp");
+        assert_eq!(s.record.corrections[0].canonical, "NextJS");
+        assert_eq!(s.record.corrections[1].canonical, "", "dropped");
+        assert_eq!(
+            s.record.corrections[1].rule,
+            CorrectionRule::Phonetic,
+            "rule stays"
+        );
+        assert_eq!(s.learnable.corrections.len(), 1);
+        assert_eq!(s.learnable.corrections[0].canonical, "NextJS");
+        assert!(s.hidden.contains("Zed Corp"));
+        // ProjectName is stored (never sent): kept.
+        let mut p = fix(1, 3, "glider");
+        p.source = TermSource::ProjectName;
+        let c2 = reflex_match::vocab::Corrected {
+            corrections: vec![p],
+            ..c
+        };
+        assert_eq!(scrub(&c2).record.corrections[0].canonical, "glider");
     }
 
     #[test]

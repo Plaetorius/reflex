@@ -200,14 +200,10 @@ outside background mode. The completion handler is waited for (15 s,
 `MacInput::with_timeouts`): its error fails the step, so a launch that did
 not happen is never reported as done. An app that is already running is
 activated explicitly. Either way, outside background mode the step returns
-only once the **system** says the app is frontmost (LaunchServices' front
-application, `GetFrontProcess`, the one `lsappinfo front` reports; never the
+only once the **system** says the app is frontmost (`reflex_ax::front_pid`,
+LaunchServices' front process; unknown counts as not frontmost; never the
 app's own `AXFrontmost`, which Obsidian reports wrongly), within 2 s;
 otherwise it fails and names the app that stayed in front.
-`reflex_act::mac::system_frontmost_pid` exposes that read.
-`AXFocusedApplication` and `NSWorkspace.frontmostApplication` are not used:
-in a long-running process they kept naming the earlier front app for
-seconds after another came forward.
 
 In drive mode, before each keyboard step, a target that lost the front is
 activated once more through `AppControl::activate` and verified; only then
@@ -290,7 +286,11 @@ for the caller's own display. `ActionRecord.error`, which the recorder
 receives, holds only a kind (`check_failed`, `failed: not_found`, ...;
 `ExecError::kind`, `StepStatus::kind`), and `RunOutcome::summary()`
 (`RunSummary`, `StepSummary`) gives kinds and counts for anything else
-that is written down.
+that is written down. A selector identifier in a recorded predicate or
+action, or in a confirmation's text, goes through
+`reflex_ax::hide_unsafe_identifiers` / `hide_unsafe_identifier` against the
+texts of the tree it was judged on: one built from user content (a
+calendar name) is shown as `<redacted>`.
 
 **Partial trees.** Everything that decides on safety treats a partial tree
 as unknown: no dialog context, a missing target is `TargetUnknown`, nothing
@@ -404,16 +404,20 @@ risk-labelled step was delivered, no end escalates.
   `Unsupported`); `open` runs `/usr/bin/open [-g] [-a <pinned bundle>] -u
   <url>` with an argument vector (never a shell); `launch`/`quit` by bundle id from a small registry
   (`fixture` is `dev.reflex.fixture`), and quit is a normal terminate;
-  `ax_press`, `ax_focus`, `ax_set`, `choose` resolve on a mirror of the
-  tree `reflex_ax::MacAx` builds (same root, walk order with the windows
-  of `AXWindows` and the Apple menu kept without its subtree,
-  `MacAxConfig` node, depth and time limits, role normalization and title
-  rule, so paths match the gated tree) with `find_path`, then re-read the element's role, title,
-  identifier and secure state and refuse if they changed; values are never
-  read. `press` and `type` post keyboard events to the target process in
-  background (`CGEventPostToPid`) and at the HID level in drive mode, where
-  the focused application's pid (`AXFocusedApplication`) must be the
-  target's right before every event, or nothing more is posted. The
+  `ax_press`, `ax_focus`, `ax_set`, `choose` find the node in the tree the
+  gate judged (handed over with each delivery; outside a delivery, a tree
+  read now through `MacAx` with the sink's `MacAxConfig`) with
+  `find_path`, and reach it only through `reflex_ax::MacAx::element_at`,
+  which checks the process and the identity at every level of the path. A
+  refusal is final, never followed by another way of finding the element,
+  and has its own error kind (`ExecError::Unlocated`: `element_changed`,
+  `element_ambiguous`, `element_unreadable`, `element_too_large`,
+  `element_bad_path`, `element_process_changed`). Several unpinned
+  instances are `AxError::Ambiguous` (`ambiguous_instances`). Values are
+  never read. `press` and `type` post keyboard events to the target process
+  in background (`CGEventPostToPid`) and at the HID level in drive mode,
+  where the system's front process (`reflex_ax::front_pid`) must be the
+  target right before every event, or nothing more is posted. The
   target process is the one the gated tree came from; a delivery is
   refused when it is no longer an instance of the app, or, when the tree
   did not say, when several instances run. `pin_bundle(app, path)` and
@@ -466,8 +470,9 @@ missing, and never prompt. Several packages build a fixture with the same
 bundle id and URL scheme (docs/PLAN.md rule 11), so these tests build their
 own copy under `target/reflex-act/fixture-bundle` (under a file lock),
 start it with `open -n -g`, pin the sink and the tree reader to its pid,
-send deep links only to that copy, and quit only processes started from
-it; nothing is killed by name. They share one lock, so they run one at a
+wait (at most 15 s) until it shows its main window, send deep links only to
+that copy, and quit only processes started from it, each by its pid
+(`kill -TERM <pid>`); nothing is killed by name. They share one lock, so they run one at a
 time even with the default parallelism. The drive-mode test posts global
 keyboard events, only once the snapshot says the fixture is frontmost.
 Bringing the fixture forward is verified against the system's frontmost

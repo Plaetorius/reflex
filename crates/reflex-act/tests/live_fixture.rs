@@ -120,13 +120,15 @@ fn own_input() -> MacInput {
     input
 }
 
-/// Quits every process started from this package's bundle, and only those.
+/// Quits every process started from this package's bundle, and only those,
+/// each by its pid (`kill -TERM <pid>`); never by name.
 fn quit_own(input: &MacInput) {
-    let _ = input.perform(
-        Some(&AppId::from(FIXTURE)),
-        &StepAction::Quit(FIXTURE.into()),
-        true,
-    );
+    for pid in input.pids(FIXTURE).unwrap_or_default() {
+        let _ = Command::new("/bin/kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .status();
+    }
     let deadline = Instant::now() + Duration::from_secs(10);
     while input.app_state(FIXTURE).is_ok_and(|s| s.pid.is_some()) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(50));
@@ -168,8 +170,8 @@ impl Drop for Live {
 }
 
 /// Starts this package's own copy in the background (`open -n -g`, a new
-/// instance that does not come forward), pins to its pid and waits until
-/// its tree can be read.
+/// instance that does not come forward), pins to its pid and waits (at
+/// most 15 s) until it shows its main window.
 fn launch_fixture_in_background() -> Live {
     let bundle = fixture_bundle();
     let input = own_input();
@@ -191,9 +193,13 @@ fn launch_fixture_in_background() -> Live {
         },
     );
     let live = Live::pinned(Arc::new(input), pid.unwrap());
-    wait_until("the fixture is accessible", Duration::from_secs(15), || {
-        live.source.snapshot(&live.app()).is_ok()
-    });
+    // Ready means a main window, not just a readable tree: right after the
+    // pid appears the tree may hold only the menu bar.
+    wait_until(
+        "the fixture shows its main window",
+        Duration::from_secs(15),
+        || live.input.has_main_window(&live.app()) == Ok(Some(true)),
+    );
     live
 }
 
@@ -721,9 +727,14 @@ fn live_the_sink_acts_only_on_the_process_the_gate_judged() {
     let a = first.pid;
     let b = *pids.iter().find(|p| **p != a).unwrap();
     let (ax_a, ax_b) = (reader(a), reader(b));
-    wait_until("the second copy answers", Duration::from_secs(15), || {
-        ax_b.snapshot(&AppId::from(FIXTURE)).is_ok()
-    });
+    wait_until(
+        "the second copy shows its window",
+        Duration::from_secs(15),
+        || {
+            ax_b.snapshot(&AppId::from(FIXTURE))
+                .is_ok_and(|t| t.root.children.iter().any(|c| c.role == "Window"))
+        },
+    );
     let app = AppId::from(FIXTURE);
     assert_eq!(
         ax_a.snapshot(&app).unwrap().pid,

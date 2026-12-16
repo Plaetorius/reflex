@@ -257,3 +257,10 @@ The human's second amendment (2026-12-15). It wins over the specification and am
 - **Log:** per request, the raw transcript, the corrected transcript and which rule fired. Report: term error rate before and after correction.
 - **Where:** types in `reflex-types` (`Term`, `Alias`, `Correction`, `CorrectionRecord`, `Recorder::record_correction`); the corrector in `reflex-match`; terms kept by `reflex-store`; spoken-form generation and the tier 3 prompt in `reflex-plan`; the record and report in `reflex-log`; wiring and overlay in `reflex-app`.
 - **Investigate only, not built:** whether the speech runtime supports hotword or context biasing at decode time for our models, on the Core ML path and on the ONNX path (`reflex-voice`).
+
+## D36. Typed command field is the first input method; speech plugs in behind the same trait (the human, 2026-12-16)
+
+- **Command field:** the menu-bar app gets a text field that a global shortcut brings up and focuses. A submitted line is a request, handled exactly like a final transcript: no partials, end of utterance at submit, prepare and commit both run at submit. It is on the MVP critical path.
+- **Speech:** `reflex-voice` (the local two-model setup) continues behind the same `Transcriber` trait and plugs in when ready. Benchmark options are unchanged: the two-model setup, Parakeet Unified 0.6B, Moonshine v2 Medium.
+- **No cloud speech service.** No Wispr Flow work; none exists in the repository.
+- **Orchestrator's reading:** a typed line is not run through the vocabulary corrector, which fixes mishearings; the user typed what they meant. Everything after that point (matching, gate, executor, log) is the same path.

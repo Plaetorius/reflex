@@ -868,3 +868,136 @@ fn without_notifications_a_check_passes_at_a_reread_not_the_timeout() {
         median(passed_at.clone())
     );
 }
+
+#[test]
+#[ignore]
+fn element_at_acts_on_the_element_a_path_names() {
+    let _serial = serial();
+    let fx = Fixture::start();
+    let tree = fx.snapshot();
+    let path_of = |id: &str| tree.root.find_path(&Selector::id(id)).expect(id);
+
+    // Press the mute box through its path.
+    let mute = fx.ax.element_at(&tree, &path_of(ids::MUTE)).expect("mute");
+    let identity = mute.identity().unwrap();
+    assert_eq!(identity, reflex_ax::Identity::of(node(&tree, ids::MUTE)));
+    assert!(!mute.is_secure().unwrap());
+    mute.press().unwrap();
+    let on: Predicate = format!("value(id={}) == 1", ids::MUTE).parse().unwrap();
+    let outcome = EventChecker::new(fx.ax.clone()).wait_for(
+        &app_id(),
+        &on,
+        Duration::from_secs(5),
+        &CancelToken::new(),
+    );
+    assert!(outcome.passed(), "mute did not turn on: {outcome:?}");
+
+    // Set the search field's value, focus it; the password field is secure.
+    let search = fx.ax.element_at(&tree, &path_of(ids::SEARCH)).unwrap();
+    search.set_value("Wei").unwrap();
+    search.focus().unwrap();
+    let password = fx.ax.element_at(&tree, &path_of(ids::PASSWORD)).unwrap();
+    assert!(password.is_secure().unwrap());
+    let found: Predicate = format!("exists(id={})", ids::result_row("U4"))
+        .parse()
+        .unwrap();
+    let outcome = EventChecker::new(fx.ax.clone()).wait_for(
+        &app_id(),
+        &found,
+        Duration::from_secs(5),
+        &CancelToken::new(),
+    );
+    assert!(outcome.passed(), "search gave no result: {outcome:?}");
+
+    // A snapshot of another process is refused; so is a path the snapshot
+    // does not have.
+    let mut other = tree.clone();
+    other.pid = Some(fx.pid + 100_000);
+    assert!(matches!(
+        fx.ax.element_at(&other, &path_of(ids::MUTE)),
+        Err(reflex_ax::LocateError::ProcessChanged { .. })
+    ));
+    assert!(matches!(
+        fx.ax.element_at(&tree, &[0, 999]),
+        Err(reflex_ax::LocateError::Refused(reflex_ax::Refusal::BadPath))
+    ));
+    fx.check_alive();
+}
+
+/// Brings `pid` (a fixture process of this test) to the front through
+/// accessibility (`AXFrontmost = true`).
+fn bring_forward(pid: i32) {
+    // SAFETY: Create rule; released by `CFRetained` here.
+    let app = unsafe { AXUIElement::new_application(pid) };
+    // SAFETY: `app` is valid; `AXFrontmost` takes a CFBoolean.
+    let err = unsafe {
+        app.set_attribute_value(
+            &CFString::from_static_str("AXFrontmost"),
+            objc2_core_foundation::CFBoolean::new(true),
+        )
+    };
+    assert_eq!(err, AXError::Success, "could not bring {pid} forward");
+}
+
+#[test]
+#[ignore]
+fn front_pid_follows_a_second_fixture_copy_at_once() {
+    let _serial = serial();
+    let fx = Fixture::start();
+    // A second instance of this package's own copy.
+    let exe = fx.app.join("Contents/MacOS/fixture-app");
+    assert!(Command::new("open")
+        .arg("-n")
+        .arg(&fx.app)
+        .status()
+        .unwrap()
+        .success());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let second = loop {
+        if let Some(pid) = pids_of(&exe).into_iter().find(|p| *p != fx.pid) {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "the second copy did not start");
+        thread::sleep(Duration::from_millis(50));
+    };
+    /// Quits the second copy, ours, at the end.
+    struct Quit(i32);
+    impl Drop for Quit {
+        fn drop(&mut self) {
+            // SAFETY: plain kill(2) on the process this test launched.
+            unsafe { libc::kill(self.0, libc::SIGTERM) };
+        }
+    }
+    let _second = Quit(second);
+    thread::sleep(Duration::from_millis(1500));
+
+    let mut delays = Vec::new();
+    let mut polls = Vec::new();
+    for round in 0..6 {
+        let target = if round % 2 == 0 { fx.pid } else { second };
+        bring_forward(target);
+        let t = Instant::now();
+        let mut n = 0;
+        loop {
+            n += 1;
+            if reflex_ax::front_pid() == Some(target) {
+                break;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "front_pid never named {target}"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        delays.push(t.elapsed());
+        polls.push(n);
+        fx.check_alive();
+        thread::sleep(Duration::from_millis(300));
+    }
+    println!(
+        "measured on the native fixture on this machine: after AXFrontmost=true on one of two \
+         fixture copies, front_pid named it after {:?} median (max {:?}); polls per switch {polls:?}",
+        median(delays.clone()),
+        delays.iter().max().unwrap()
+    );
+}

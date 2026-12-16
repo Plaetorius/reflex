@@ -426,12 +426,22 @@ struct Speech {
     sound_wait: Option<crate::session::SoundWait>,
     ready: Option<Box<dyn FnOnce() -> Result<u64, String> + Send>>,
     notes: Vec<String>,
+    /// The status line for the menu. Speech is optional: a missing helper,
+    /// missing models or no microphone permission is a status, never an
+    /// error at start.
+    status: Option<crate::protocol::SpeechInfo>,
 }
 
 #[cfg(target_os = "macos")]
 fn speech() -> Speech {
-    use reflex_voice::{LocalTranscriber, TranscriberConfig};
-    match LocalTranscriber::new(TranscriberConfig::default()) {
+    speech_from(reflex_voice::TranscriberConfig::default())
+}
+
+#[cfg(target_os = "macos")]
+fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
+    use crate::protocol::{SpeechInfo, SpeechState};
+    use reflex_voice::LocalTranscriber;
+    match LocalTranscriber::new(config) {
         Ok(t) => {
             let t = Arc::new(t);
             let (errors, ready, sounds) = (t.clone(), t.clone(), t.clone());
@@ -445,10 +455,18 @@ fn speech() -> Speech {
                         .map_err(|e| e.to_string())
                 })),
                 notes: vec![SPEECH_GAP.into()],
+                status: Some(SpeechInfo {
+                    state: SpeechState::Loading,
+                    line: "Speech: loading models".into(),
+                }),
             }
         }
         Err(e) => Speech {
-            notes: vec![format!("speech unavailable: {e}")],
+            notes: vec![format!("speech unavailable: {e}; typed requests work")],
+            status: Some(SpeechInfo {
+                state: SpeechState::Unavailable,
+                line: "Speech: off (see reflex doctor); typing works".into(),
+            }),
             ..Speech::default()
         },
     }
@@ -467,6 +485,10 @@ fn serve_command(o: &Options) -> i32 {
     // The fixture target never opens the microphone.
     let fixture_speech = || Speech {
         notes: vec!["speech is off for --target fixture".into()],
+        status: Some(crate::protocol::SpeechInfo {
+            state: crate::protocol::SpeechState::Off,
+            line: "Speech: off for --target fixture".into(),
+        }),
         ..Speech::default()
     };
     #[cfg(target_os = "macos")]
@@ -483,6 +505,7 @@ fn serve_command(o: &Options) -> i32 {
         sound_wait,
         ready: speech_ready,
         notes: speech_notes,
+        status: speech_status,
     } = sp;
     notes.extend(speech_notes);
     let fb = fallback::build(&config.fallback);
@@ -506,6 +529,7 @@ fn serve_command(o: &Options) -> i32 {
         spend: has_fallback
             .then(|| Box::new(fallback::spend_line) as Box<dyn Fn() -> String + Send>),
         speech_ready,
+        speech: speech_status,
     };
     let planner = fb.planner;
     let (vocab_planner, forms) = (fb.vocab_planner, fb.forms);
@@ -632,6 +656,21 @@ mod tests {
 
     fn args(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_missing_speech_helper_is_a_status_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let sp = speech_from(reflex_voice::TranscriberConfig {
+            helper: Some(dir.path().join("no-helper-here")),
+            models_dir: Some(dir.path().join("no-models")),
+            ..reflex_voice::TranscriberConfig::default()
+        });
+        assert!(sp.transcriber.is_none() && sp.ready.is_none());
+        let status = sp.status.unwrap();
+        assert_eq!(status.state, crate::protocol::SpeechState::Unavailable);
+        assert!(sp.notes.iter().any(|n| n.contains("typed requests work")));
     }
 
     #[test]

@@ -5,6 +5,7 @@ use super::ffi;
 use super::keys;
 use crate::resolve;
 use crate::AppControl;
+use crate::{ExecError, Unlocated};
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSApplicationActivationOptions, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration,
@@ -83,10 +84,9 @@ pub struct AppState {
 ///   (outside a delivery, in a tree read now through `reflex_ax::MacAx`
 ///   with this sink's `MacAxConfig`), with
 ///   [`reflex_types::AxNode::find_path`] for a selector. The live element
-///   behind it is reached down the tree's path, each element's role,
-///   title, identifier and secure state read again and checked against its
-///   node; the action is refused if one no longer matches, or if the
-///   element cannot be told apart from a sibling the walk left out. Work in
+///   behind it is reached only through `reflex_ax::MacAx::element_at`,
+///   which checks the process and the identity at every level; a refusal
+///   is final and reported as its own [`crate::Unlocated`] kind. Work in
 ///   background.
 /// - The target process: the one the gated tree was read from, which the
 ///   executor passes with each delivery. A delivery is refused when that
@@ -334,7 +334,7 @@ impl MacInput {
         let timeout = self.ax.messaging_timeout.as_secs_f32();
         let (hidden, _) = ax::app_flags(first, timeout);
         // The system's view, not the app's own `AXFrontmost`.
-        let frontmost = ax::system_frontmost_pid(timeout).map(|p| p == first);
+        let frontmost = reflex_ax::front_pid().map(|p| p == first);
         Ok(AppState {
             pid: Some(first),
             hidden,
@@ -385,40 +385,45 @@ impl MacInput {
         }
     }
 
-    /// The tree to find a node in, and the process it was read from: the
-    /// tree the gate judged during a delivery to this app, else one read now
-    /// through `reflex_ax::MacAx` with this sink's limits.
-    fn tree_for(&self, app: Option<&AppId>) -> Result<(i32, Rc<AxTree>), ActError> {
+    /// The tree to find a node in, and a reader pinned to the process it was
+    /// read from: the tree the gate judged during a delivery to this app,
+    /// else one read now through `reflex_ax::MacAx` with this sink's limits.
+    fn tree_for(&self, app: Option<&AppId>) -> Result<(reflex_ax::MacAx, Rc<AxTree>), ActError> {
         let app = app.ok_or_else(|| ActError::Invalid("no target app given".into()))?;
         let pid = self.target_pid(app.as_str())?;
-        if let Some(tree) = crate::delivery::gated_tree() {
-            if &tree.app == app && tree.pid.is_none_or(|p| p == pid) {
-                return Ok((pid, tree));
-            }
-        }
         let reader = reflex_ax::MacAx::with_config(self.ax);
         reader.pin_process(app.clone(), pid);
-        let tree = reader
-            .snapshot(app)
-            .map_err(|e| ActError::Platform(format!("reading {app} failed: {e}")))?;
-        Ok((pid, Rc::new(tree)))
+        if let Some(tree) = crate::delivery::gated_tree() {
+            if &tree.app == app && tree.pid.is_none_or(|p| p == pid) {
+                return Ok((reader, tree));
+            }
+        }
+        let tree = reader.snapshot(app).map_err(|e| ax_failure(app, e))?;
+        Ok((reader, Rc::new(tree)))
     }
 
-    /// The live element behind the node `find` picks in the target tree.
+    /// The live element behind the node `find` picks in the target tree,
+    /// through `reflex_ax::MacAx::element_at`, which checks the process and
+    /// the identity at every level of the path. A refusal is final: no
+    /// other way of finding the element is tried.
     fn element(
         &self,
         app: Option<&AppId>,
         find: impl FnOnce(&AxNode) -> Option<Vec<usize>>,
         missing: impl FnOnce() -> String,
-    ) -> Result<Element, ActError> {
-        let (pid, tree) = self.tree_for(app)?;
+    ) -> Result<reflex_ax::MacElement, ActError> {
+        let (reader, tree) = self.tree_for(app)?;
         let path = find(&tree.root).ok_or_else(|| ActError::NotFound(missing()))?;
-        let timeout = self.ax.messaging_timeout.as_secs_f32();
-        let root = Element::application(pid, timeout)?;
-        ax::element_at(root, &tree.root, &path, self.ax.max_rows, timeout)
+        reader
+            .element_at(&tree, &path)
+            .map_err(|e| locate_failure(&tree.app, e))
     }
 
-    fn by_selector(&self, app: Option<&AppId>, sel: &Selector) -> Result<Element, ActError> {
+    fn by_selector(
+        &self,
+        app: Option<&AppId>,
+        sel: &Selector,
+    ) -> Result<reflex_ax::MacElement, ActError> {
         self.element(app, |root| root.find_path(sel), || format!("{sel}"))
     }
 
@@ -585,10 +590,9 @@ impl MacInput {
 
     /// True once the system's frontmost process is `pid`, within `wait`.
     fn wait_front(&self, pid: i32, wait: Duration) -> bool {
-        let timeout = self.ax.messaging_timeout.as_secs_f32();
         let deadline = Instant::now() + wait;
         loop {
-            if ax::system_frontmost_pid(timeout) == Some(pid) {
+            if reflex_ax::front_pid() == Some(pid) {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -645,7 +649,7 @@ impl MacInput {
         if self.wait_front(pid, self.activation_timeout) {
             return Ok(());
         }
-        let front = ax::system_frontmost_pid(timeout)
+        let front = reflex_ax::front_pid()
             .and_then(NSRunningApplication::runningApplicationWithProcessIdentifier)
             .and_then(|a| a.bundleIdentifier())
             .map(|b| b.to_string())
@@ -675,7 +679,6 @@ impl MacInput {
         // Background events go to the judged process itself, never to a
         // fresh lookup by name.
         let pid = self.target_pid(app.as_str())?;
-        let timeout = self.ax.messaging_timeout.as_secs_f32();
         for &ev in events {
             // Drive mode posts at the HID level, where the event goes to
             // whichever app is frontmost. Right before every event the
@@ -683,7 +686,7 @@ impl MacInput {
             // app's own `AXFrontmost`); otherwise nothing more is posted.
             // The engine re-asserts activation once before the step
             // (`AppControl::activate`); the sink never activates on its own.
-            if !background && ax::system_frontmost_pid(timeout) != Some(pid) {
+            if !background && reflex_ax::front_pid() != Some(pid) {
                 return Err(ActError::Invalid(format!(
                     "{app} is not frontmost: refusing to post input another app would receive"
                 )));
@@ -876,17 +879,23 @@ impl InputSink for MacInput {
             StepAction::Open(url) => self.open(app, url, background),
             StepAction::Launch(name) => self.launch(name, background),
             StepAction::Quit(name) => self.quit(name),
-            StepAction::AxPress(sel) => self.by_selector(app, sel)?.perform("AXPress"),
-            StepAction::AxFocus(sel) => self.by_selector(app, sel)?.focus(),
+            StepAction::AxPress(sel) => {
+                let el = self.by_selector(app, sel)?;
+                acted(app, el.press())
+            }
+            StepAction::AxFocus(sel) => {
+                let el = self.by_selector(app, sel)?;
+                acted(app, el.focus())
+            }
             StepAction::AxSet { target, value } => {
-                let element = self.by_selector(app, target)?;
+                let el = self.by_selector(app, target)?;
                 // Multi-line only when the platform says `AXTextArea`.
-                let role = element.raw_role();
-                let role = role.as_deref().map(|r| r.strip_prefix("AX").unwrap_or(r));
-                if let Some(problem) = resolve::control_char_problem(action, role) {
+                let role = el.identity().map(|i| i.role);
+                let role = acted(app, role)?;
+                if let Some(problem) = resolve::control_char_problem(action, Some(&role)) {
                     return Err(ActError::Invalid(problem));
                 }
-                element.set_value(value)
+                acted(app, el.set_value(value))
             }
             StepAction::Choose(label) => {
                 let item = self.element(
@@ -894,10 +903,7 @@ impl InputSink for MacInput {
                     |root| resolve::choice_path(root, label),
                     || format!("no item {label:?}"),
                 )?;
-                match item.perform("AXPress") {
-                    Err(ActError::Unsupported(_)) => item.select(),
-                    other => other,
-                }
+                acted(app, item.press())
             }
             StepAction::Press(chord) => {
                 let chord: KeyChord = chord
@@ -964,4 +970,50 @@ impl AppControl for MacInput {
     fn quit(&self, app: &AppId) -> Result<(), ActError> {
         MacInput::quit(self, app.as_str())
     }
+}
+
+/// An accessibility failure of the sink: reported precisely to the engine
+/// (an ambiguous app is [`reflex_types::AxError::Ambiguous`], not a
+/// string), returned as the `ActError` the sink trait carries.
+fn ax_failure(app: &AppId, e: reflex_types::AxError) -> ActError {
+    use reflex_types::AxError;
+    crate::delivery::report(ExecError::Ax(e.clone()));
+    match e {
+        AxError::NotTrusted => ActError::Platform("accessibility permission is not granted".into()),
+        AxError::AppNotFound(_) => ActError::NotFound(format!("{app} is not running")),
+        AxError::Ambiguous { instances, .. } => ActError::Invalid(format!(
+            "ambiguous: {instances} instances of {app} run; pin one process"
+        )),
+        AxError::Platform(m) => ActError::Platform(m),
+        #[allow(unreachable_patterns)]
+        other => ActError::Platform(other.to_string()),
+    }
+}
+
+/// The result of acting on a located element, as the sink returns it.
+fn acted<T>(app: Option<&AppId>, r: Result<T, reflex_types::AxError>) -> Result<T, ActError> {
+    let fallback = AppId::from("the app");
+    r.map_err(|e| ax_failure(app.unwrap_or(&fallback), e))
+}
+
+/// A refusal of `MacAx::element_at`, reported to the engine as its own
+/// [`ExecError::Unlocated`] kind and returned as `NotFound`.
+fn locate_failure(app: &AppId, e: reflex_ax::LocateError) -> ActError {
+    use reflex_ax::{LocateError, Refusal};
+    let unlocated = match e {
+        LocateError::Source(e) => return ax_failure(app, e),
+        LocateError::ProcessChanged { tree, now } => Unlocated::ProcessChanged { tree, now },
+        LocateError::Refused(r) => match r {
+            Refusal::BadPath => Unlocated::BadPath,
+            Refusal::Changed { depth } => Unlocated::Changed { depth },
+            Refusal::Ambiguous { depth, candidates } => Unlocated::Ambiguous { depth, candidates },
+            Refusal::Unreadable { depth, .. } => Unlocated::Unreadable { depth },
+            Refusal::TooLarge => Unlocated::TooLarge,
+            #[allow(unreachable_patterns)]
+            _ => Unlocated::BadPath,
+        },
+    };
+    let text = unlocated.to_string();
+    crate::delivery::report(ExecError::Unlocated(unlocated));
+    ActError::NotFound(text)
 }

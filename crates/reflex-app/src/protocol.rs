@@ -66,6 +66,30 @@ pub enum State {
     Stopped,
 }
 
+/// Whether speech input can be used. Speech is optional: typed requests
+/// work in every state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechState {
+    /// Not offered (`--target fixture`).
+    Off,
+    /// The helper started and the models are loading.
+    Loading,
+    /// The talk key works.
+    Ready,
+    /// No helper, no models or no microphone permission.
+    Unavailable,
+}
+
+/// The speech status, for a line in the menu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeechInfo {
+    /// The state.
+    pub state: SpeechState,
+    /// One line to show ("Speech: off (no speech helper); typing works").
+    pub line: String,
+}
+
 /// The talk key the shell should watch, from `config.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TalkKeyInfo {
@@ -125,6 +149,10 @@ pub enum Out {
         /// The request log, for "Open log".
         #[serde(default, skip_serializing_if = "Option::is_none")]
         log_file: Option<String>,
+        /// Speech status at start (added in version 1, optional: a shell
+        /// that ignores it still gets the same text in `notes`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speech: Option<SpeechInfo>,
     },
     /// The state changed. `line` is ready to show.
     Status {
@@ -220,6 +248,15 @@ pub enum Out {
     },
     /// Last message before the engine exits.
     Bye,
+    /// The speech status changed (models loaded, or failed to). Added in
+    /// version 1; a `notice` with the same line is sent too, for a shell
+    /// that does not know this message.
+    Speech {
+        /// The state.
+        state: SpeechState,
+        /// One line to show.
+        line: String,
+    },
 }
 
 /// A message from the shell to the engine.
@@ -396,6 +433,10 @@ mod tests {
                 ],
             },
             Out::Bye,
+            Out::Speech {
+                state: SpeechState::Unavailable,
+                line: "Speech: off".into(),
+            },
         ];
         for o in outs {
             let back: Out = serde_json::from_str(&encode(&o)).unwrap();

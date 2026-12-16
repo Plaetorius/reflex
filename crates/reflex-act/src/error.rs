@@ -59,6 +59,66 @@ pub enum ExecError {
     /// The store has no routine with this id, or could not be read.
     #[error("no routine {0}")]
     UnknownRoutine(String),
+    /// The element the gate judged could not be reached in the app
+    /// (`reflex_ax::MacAx::element_at` refused). Nothing was delivered; no
+    /// other way of finding the element was tried.
+    #[error("the target element was not reached: {0}")]
+    Unlocated(Unlocated),
+}
+
+/// Why the element a gated path names was not reached. Each case has its
+/// own [`ExecError::kind`]. Carries no text from the screen.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum Unlocated {
+    /// The app now resolves to another process than the one the tree was
+    /// read from.
+    #[error("the app is now process {now}, the tree was read from process {tree:?}")]
+    ProcessChanged {
+        /// The process the tree was read from.
+        tree: Option<i32>,
+        /// The process the app resolves to now.
+        now: i32,
+    },
+    /// The path does not address a node of the tree.
+    #[error("the path does not address a node of the tree")]
+    BadPath,
+    /// The children at one level could not be listed.
+    #[error("the children at depth {depth} could not be read")]
+    Unreadable {
+        /// Level in the path.
+        depth: usize,
+    },
+    /// Matching would read more elements than allowed.
+    #[error("matching the path would read too many elements")]
+    TooLarge,
+    /// No live element at one level has the identity the tree recorded.
+    #[error("the app changed: nothing matches at depth {depth}")]
+    Changed {
+        /// Level in the path.
+        depth: usize,
+    },
+    /// Several live elements at one level could be the target.
+    #[error("{candidates} elements at depth {depth} cannot be told apart from the target")]
+    Ambiguous {
+        /// Level in the path.
+        depth: usize,
+        /// Live elements that match or could not be read.
+        candidates: usize,
+    },
+}
+
+impl Unlocated {
+    /// The kind for records.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Unlocated::ProcessChanged { .. } => "element_process_changed",
+            Unlocated::BadPath => "element_bad_path",
+            Unlocated::Unreadable { .. } => "element_unreadable",
+            Unlocated::TooLarge => "element_too_large",
+            Unlocated::Changed { .. } => "element_changed",
+            Unlocated::Ambiguous { .. } => "element_ambiguous",
+        }
+    }
 }
 
 impl ExecError {
@@ -80,6 +140,7 @@ impl ExecError {
             ExecError::Ax(e) => match e {
                 AxError::NotTrusted => "not_trusted",
                 AxError::AppNotFound(_) => "app_not_found",
+                AxError::Ambiguous { .. } => "ambiguous_instances",
                 AxError::Platform(_) => "ax_platform",
                 #[allow(unreachable_patterns)]
                 _ => "ax_other",
@@ -93,6 +154,7 @@ impl ExecError {
             ExecError::TargetUnknown(_) => "target_unknown",
             ExecError::ClickDisabled => "click_disabled",
             ExecError::UnknownRoutine(_) => "unknown_routine",
+            ExecError::Unlocated(u) => u.kind(),
         }
     }
 
@@ -103,5 +165,41 @@ impl ExecError {
             self,
             ExecError::Act(ActError::NoKillSwitch) | ExecError::Ax(AxError::NotTrusted)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExecError, Unlocated};
+    use reflex_types::{AppId, AxError};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn every_refusal_and_an_ambiguous_app_have_their_own_kind() {
+        let refusals = [
+            Unlocated::ProcessChanged {
+                tree: Some(1),
+                now: 2,
+            },
+            Unlocated::BadPath,
+            Unlocated::Unreadable { depth: 1 },
+            Unlocated::TooLarge,
+            Unlocated::Changed { depth: 2 },
+            Unlocated::Ambiguous {
+                depth: 2,
+                candidates: 3,
+            },
+        ];
+        let kinds: BTreeSet<&str> = refusals
+            .iter()
+            .map(|u| ExecError::Unlocated(u.clone()).kind())
+            .collect();
+        assert_eq!(kinds.len(), refusals.len(), "{kinds:?}");
+        let ambiguous = ExecError::Ax(AxError::Ambiguous {
+            app: AppId::from("fixture"),
+            instances: 2,
+        });
+        assert_eq!(ambiguous.kind(), "ambiguous_instances");
+        assert!(!kinds.contains(ambiguous.kind()));
     }
 }

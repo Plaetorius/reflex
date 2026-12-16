@@ -19,7 +19,9 @@ fn bundles_launches_and_quits_fixture_app() {
         .status()
         .expect("run bundle script");
     assert!(built.success(), "bundle script failed");
+    // Rule 11: our own copy (`-n`), in the background (`-g`).
     assert!(Command::new("open")
+        .args(["-n", "-g"])
         .arg(&bundle)
         .status()
         .unwrap()
@@ -48,14 +50,11 @@ fn bundles_launches_and_quits_fixture_app() {
         thread::sleep(Duration::from_millis(150));
     }
     let fixture_pid = pid.expect("Fixture.app process did not start");
-    let quit = Command::new("osascript")
-        .args(["-e", "tell application id \"dev.reflex.fixture\" to quit"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !quit {
-        let _ = Command::new("kill").arg(fixture_pid.to_string()).status();
-    }
+    // Rule 11: quit only our own pid, never by bundle id or name. AppKit
+    // terminates cleanly on SIGTERM.
+    let _ = Command::new("kill")
+        .args(["-TERM", &fixture_pid.to_string()])
+        .status();
     let stopped_by = Instant::now() + Duration::from_secs(5);
     while Instant::now() < stopped_by {
         let still_running = Command::new("kill")

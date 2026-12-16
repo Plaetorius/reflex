@@ -240,6 +240,12 @@ struct Request {
     corrected: Option<MCorrected>,
     /// "Undo that" came instead of a request.
     undo: bool,
+    /// Corrections of an earlier request this one continues (the answer to
+    /// a slot question, the re-run after "undo that"). The guard treats
+    /// them as this request's own.
+    carried: Option<MCorrected>,
+    /// The user confirmed this request's corrections once.
+    correction_confirmed: bool,
 }
 
 /// The UI-free core. See the module documentation.
@@ -279,6 +285,8 @@ struct VocabState {
     pending: Arc<Mutex<Option<Built>>>,
     /// The last spoken request's correction, for "undo that" and edits.
     last: Option<LastSpoken>,
+    /// Corrections for the next request to carry, and when they were set.
+    carry: Option<(MCorrected, std::time::Instant)>,
     /// True while a request is in progress: the spoken-forms job waits.
     busy: Arc<AtomicBool>,
     /// Stops the spoken-forms job when the session ends.
@@ -532,6 +540,14 @@ impl Session {
         let cancel = self.stop.fresh();
         self.vocab.busy.store(true, Ordering::SeqCst);
         let id = format!("{}-{}", now_unix_ms(), self.next_id);
+        let carried = self
+            .vocab
+            .carry
+            .take()
+            .filter(|(_, at)| at.elapsed() < CARRY_FOR)
+            .map(|(c, _)| c);
+        self.capture
+            .set_text(carried.as_ref().map(|c| crate::vocab::scrub(c).record.text));
         Request {
             id,
             text: text.to_owned(),
@@ -550,6 +566,8 @@ impl Session {
             entities: Vec::new(),
             corrected: None,
             undo: false,
+            carried,
+            correction_confirmed: false,
         }
     }
 
@@ -751,6 +769,8 @@ impl Session {
                     &c.corrections,
                 )));
                 req.text = c.text.clone();
+                self.capture
+                    .set_text(Some(crate::vocab::scrub(&c).record.text));
                 req.corrected = Some(c);
             }
         }
@@ -822,7 +842,7 @@ impl Session {
                     if d.stage == Stage::Partial {
                         continue;
                     }
-                    self.fallback(req);
+                    self.fallback(req, &d);
                 }
                 // "Undo that" is caught before matching when vocabulary
                 // correction is wired; here it has nothing to act on.
@@ -880,6 +900,103 @@ impl Session {
     }
 
     /// Runs one committed routine.
+    /// The one guard between a decision and any delivery or planning.
+    /// Every path goes through it:
+    ///
+    /// - `fire`: a matched routine, the undo of a misheard first clause
+    ///   (`Action::Correct`), a slot question's answer, the re-run after
+    ///   "undo that" and the re-run of a typed edit (the last three reach
+    ///   `fire` through `typed` or a new utterance);
+    /// - `fallback`: an escalation (`Action::Escalate`) and a routine that
+    ///   failed over to the fallback.
+    ///
+    /// The corrections it weighs are the decision's own and those the
+    /// request carries (a slot question's, the ones "undo that" left). A
+    /// routine is refused when a term read from the screen became what an
+    /// irreversible action acts on; for the fallback that span is sent as
+    /// heard instead. When a correction touched what an irreversible action
+    /// acts on, the user must confirm the corrected request, whatever the
+    /// gate says, before anything runs or the planner is called; no answer
+    /// is a no. The steps that follow still pass the gate as usual: nothing
+    /// here stands in for the gate's own confirmation of any step.
+    fn admit(&mut self, req: &mut Request, d: &Decision, target: Target<'_>) -> Admission {
+        let own = d.correction.clone().filter(|c| !c.corrections.is_empty());
+        let carried = req.carried.clone().filter(|c| !c.corrections.is_empty());
+        if own.is_none() && carried.is_none() {
+            return Admission::Go(req.text.clone());
+        }
+        let irreversible = match &target {
+            Target::Routine { id, .. } => self.matcher.tier1().irreversible(id),
+            Target::Plan => false,
+        };
+        let mut text = req.text.clone();
+        let mut flagged = d.confirm_correction && own.is_some();
+        let mut shown: Vec<MCorrected> = Vec::new();
+        for (c, is_own) in own
+            .iter()
+            .map(|c| (c, true))
+            .chain(carried.iter().map(|c| (c, false)))
+        {
+            let mut c = c.clone();
+            match &target {
+                Target::Routine { .. } => {
+                    if let Some(refusal) = on_screen_target(&c, irreversible) {
+                        req.failure = Some(refusal);
+                        return Admission::Refused;
+                    }
+                }
+                Target::Plan => {
+                    // On-screen text never becomes the target: that span
+                    // goes to the planner as heard.
+                    let bad: Vec<usize> = (0..c.corrections.len())
+                        .filter(|i| {
+                            c.corrections[*i].source == reflex_types::TermSource::OnScreen
+                                && c.confirm.contains(i)
+                        })
+                        .collect();
+                    if !bad.is_empty() {
+                        text = crate::vocab::revert(&c.raw, &c.corrections, &bad);
+                        c = without_all(&c, &bad);
+                        if is_own {
+                            // The matcher's flag was about the reverted span.
+                            flagged = !c.confirm.is_empty();
+                        }
+                    }
+                }
+            }
+            if !is_own && (irreversible || !c.confirm.is_empty()) {
+                flagged = true;
+            }
+            if !c.corrections.is_empty() {
+                shown.push(c);
+            }
+        }
+        if flagged && !req.correction_confirmed && !shown.is_empty() {
+            let what = match &target {
+                Target::Routine { sentence, .. } => (*sentence).to_owned(),
+                Target::Plan => format!("Ask the fallback to: {text}"),
+            };
+            let names: Vec<String> = shown.iter().map(corrected_names).collect();
+            let description = format!("{what}. Corrected: {}", names.join(", "));
+            let decision = reflex_types::GateDecision {
+                verdict: reflex_types::Verdict::Confirm,
+                reasons: vec!["a misheard word was corrected".into()],
+                countdown_ms: self
+                    .parts
+                    .vocab
+                    .as_ref()
+                    .map_or(8000, |v| v.confirm_countdown_ms),
+            };
+            if !self.parts.confirmer.confirm(&description, &decision) {
+                self.emit(UiEvent::Step(format!("{what}: not confirmed")));
+                req.failure = Some("correction not confirmed, nothing sent".into());
+                return Admission::Refused;
+            }
+            req.correction_confirmed = true;
+        }
+        Admission::Go(text)
+    }
+
     fn fire(&mut self, req: &mut Request, d: &Decision, id: &RoutineId, slots: &SlotValues) {
         let Some(routine) = self.matcher.tier1().routine(id).cloned() else {
             req.failure = Some(format!("unknown routine {id}"));
@@ -902,38 +1019,15 @@ impl Session {
         }
         let sentence = reflex_match::plan::sentence(&routine, slots);
         self.intended(req, &sentence);
-        if let Some(c) = &d.correction {
-            let irreversible = self.matcher.tier1().irreversible(id);
-            if let Some(refusal) = on_screen_target(c, irreversible) {
-                req.failure = Some(refusal);
-                return;
-            }
-        }
-        // A correction that changed what an irreversible action acts on is
-        // shown and must be confirmed, whatever the gate says, before
-        // anything is delivered (dry run too). No answer is a no.
-        if d.confirm_correction {
-            let description = format!(
-                "{sentence}. Corrected: {}",
-                d.correction
-                    .as_ref()
-                    .map(corrected_names)
-                    .unwrap_or_default()
-            );
-            let decision = reflex_types::GateDecision {
-                verdict: reflex_types::Verdict::Confirm,
-                reasons: vec!["a misheard word was corrected".into()],
-                countdown_ms: self
-                    .parts
-                    .vocab
-                    .as_ref()
-                    .map_or(8000, |v| v.confirm_countdown_ms),
-            };
-            if !self.parts.confirmer.confirm(&description, &decision) {
-                self.emit(UiEvent::Step(format!("{sentence}: not confirmed")));
-                req.failure = Some("correction not confirmed, nothing sent".into());
-                return;
-            }
+        if let Admission::Refused = self.admit(
+            req,
+            d,
+            Target::Routine {
+                id,
+                sentence: &sentence,
+            },
+        ) {
+            return;
         }
         let app = routine.valid_for.as_ref().map(|v| v.app.clone());
         if let (Some(p), Some(a)) = (req.prep.as_mut(), &app) {
@@ -958,7 +1052,7 @@ impl Session {
                 "{id} did not reach its goal: asking the fallback"
             )));
             req.failure = None;
-            self.fallback(req);
+            self.fallback(req, d);
         }
     }
 
@@ -1028,7 +1122,7 @@ impl Session {
         Ok(())
     }
 
-    fn fallback(&mut self, req: &mut Request) {
+    fn fallback(&mut self, req: &mut Request, d: &Decision) {
         let Some(planner) = self.parts.planner.clone() else {
             req.failure.get_or_insert_with(|| "no match".into());
             return;
@@ -1037,8 +1131,13 @@ impl Session {
             req.stopped = true;
             return;
         }
+        // The planner is called only with what the guard admits: corrections
+        // confirmed, on-screen targets put back as heard.
+        let Admission::Go(text) = self.admit(req, d, Target::Plan) else {
+            return;
+        };
         req.tier = Tier::Plan;
-        self.intended(req, &format!("Working out: {}", req.text));
+        self.intended(req, &format!("Working out: {text}"));
         let cancel = req.cancel.clone();
         if let Err(e) = self.ensure_connected(&planner, &cancel) {
             req.failure = Some(format!("fallback: {e}"));
@@ -1047,7 +1146,7 @@ impl Session {
         let app = self.parts.source.frontmost().ok();
         let backend = planner.backend();
         let plan_req = PlanRequest {
-            request: req.text.clone(),
+            request: text.clone(),
             now_unix_ms: now_unix_ms(),
             app: app.clone(),
             backend,
@@ -1070,7 +1169,7 @@ impl Session {
         };
         let end = req.end_ms.unwrap_or_else(now_unix_ms);
         let mut ctx =
-            RunContext::new(req.id.clone(), req.text.clone(), Tier::Plan).with_request_end(end);
+            RunContext::new(req.id.clone(), text.clone(), Tier::Plan).with_request_end(end);
         if let Some(a) = &app {
             ctx = ctx.with_app(a.clone());
         }
@@ -1175,9 +1274,28 @@ impl Session {
         if req.stopped || self.parts.kill.stop_requested() || req.cancel.is_cancelled() {
             req.stopped = true;
         }
+        let record_text = req
+            .corrected
+            .as_ref()
+            .or(req.carried.as_ref())
+            .filter(|c| !c.corrections.is_empty())
+            .map_or_else(|| req.text.clone(), |c| crate::vocab::scrub(c).record.text);
+        self.capture.set_text(None);
+        // A slot question: the answer continues this request, so its
+        // corrections stay under the guard for the next request.
+        if req.asked {
+            if let Some(c) = req
+                .corrected
+                .clone()
+                .or(req.carried.clone())
+                .filter(|c| !c.corrections.is_empty())
+            {
+                self.vocab.carry = Some((c, std::time::Instant::now()));
+            }
+        }
         let facts = RequestFacts {
             id: req.id.clone(),
-            text: req.text.clone(),
+            text: record_text,
             tier: req.tier,
             end_unix_ms: req.end_ms.unwrap_or_else(now_unix_ms),
             failed: req.failure.is_some() || req.stopped || req.runs == 0,
@@ -1345,18 +1463,21 @@ impl Session {
             self.vocab.last = None;
             return;
         };
+        let scrubbed = crate::vocab::scrub(c);
         self.parts
             .recorder
             .record_correction(&reflex_types::CorrectionRecord {
                 request_id: record.request_id.clone(),
                 raw: c.raw.clone(),
-                corrected: c.text.clone(),
-                corrections: c.corrections.clone(),
+                corrected: scrubbed.record.text.clone(),
+                corrections: scrubbed.record.corrections.clone(),
                 undone: false,
             });
         let terms = self.parts.vocab.as_ref().and_then(|v| v.terms.clone());
         if record.ok && !c.corrections.is_empty() {
             if let Some(terms) = &terms {
+                // Only terms that may be stored are learned.
+                let c = &scrubbed.learnable;
                 for (canonical, alias) in reflex_match::vocab::learn_from_success(c) {
                     terms.put_alias(&canonical, &alias);
                 }
@@ -1417,11 +1538,13 @@ impl Session {
         let raw = last.corrected.raw.clone();
         let corrections = last.corrected.corrections.clone();
         let ran = last.ran;
+        let whole = last.corrected.clone();
+        let scrubbed = crate::vocab::scrub(&whole);
         let record = reflex_types::CorrectionRecord {
             request_id: last.request_id.clone(),
             raw: raw.clone(),
-            corrected: last.corrected.text.clone(),
-            corrections: corrections.clone(),
+            corrected: scrubbed.record.text,
+            corrections: scrubbed.record.corrections,
             undone: true,
         };
         let heard = raw
@@ -1432,8 +1555,10 @@ impl Session {
             .unwrap_or_else(|| c.heard.clone());
         let stored = self.stored_alias(&c.canonical, &c.heard);
         let effect = reflex_match::vocab::undo(&c, stored.as_ref());
-        if let Some(terms) = self.parts.vocab.as_ref().and_then(|v| v.terms.clone()) {
-            terms.put_alias(&effect.canonical, &effect.alias);
+        if c.source.may_be_stored() {
+            if let Some(terms) = self.parts.vocab.as_ref().and_then(|v| v.terms.clone()) {
+                terms.put_alias(&effect.canonical, &effect.alias);
+            }
         }
         self.parts.recorder.record_correction(&record);
         if ran {
@@ -1442,12 +1567,17 @@ impl Session {
                 c.canonical
             )));
         } else {
-            let text = crate::vocab::revert(&raw, &corrections, idx);
+            let text = crate::vocab::revert(&raw, &corrections, &[idx]);
             self.emit(UiEvent::Notice(format!(
                 "Undid \"{}\": running \"{text}\" as heard",
                 c.canonical
             )));
             self.vocab.last = None;
+            // The corrections not undone are still corrections: the re-run
+            // carries them, so the guard sees them.
+            let rest = without_all(&whole, &[idx]);
+            self.vocab.carry =
+                (!rest.corrections.is_empty()).then(|| (rest, std::time::Instant::now()));
             self.typed(&text);
         }
     }
@@ -1455,6 +1585,9 @@ impl Session {
     /// The user edited the last transcript: learn the changed words as a
     /// correction of the user's, then run the edited text.
     fn edit(&mut self, text: &str) {
+        // The edited text is the user's own words: nothing is carried, the
+        // gate alone decides (the guard still runs, with no correction).
+        self.vocab.carry = None;
         if let Some(last) = &self.vocab.last {
             if let Some((heard, written)) = crate::vocab::edited_span(&last.corrected.raw, text) {
                 if let (Some((canonical, alias)), Some(terms)) = (
@@ -1497,7 +1630,19 @@ impl Session {
             .corrected
             .as_ref()
             .map_or_else(|| req.text.clone(), |c| c.raw.clone());
-        let entities = req.entities.clone();
+        // An entity whose name came from a term that may not be stored is
+        // left out.
+        let hidden = req
+            .corrected
+            .as_ref()
+            .map(|c| crate::vocab::scrub(c).hidden)
+            .unwrap_or_default();
+        let entities: Vec<(String, Entity)> = req
+            .entities
+            .iter()
+            .filter(|(_, e)| !hidden.contains(&e.name))
+            .cloned()
+            .collect();
         let record = record.clone();
         let recorder = self.parts.recorder.clone();
         if let Some(wait) = self.parts.sound_wait.clone() {
@@ -1518,6 +1663,48 @@ impl Session {
         {
             recorder.record_sound(&sound_record(&sound, &heard, &entities, &record));
         }
+    }
+}
+
+/// How long a slot question's or an undo's corrections wait for the request
+/// that continues them.
+const CARRY_FOR: Duration = Duration::from_secs(60);
+
+/// What a path may do after [`Session::admit`].
+enum Admission {
+    /// Go ahead; for the fallback, with this request text.
+    Go(String),
+    /// Nothing runs; the request's failure says why.
+    Refused,
+}
+
+/// What a decision leads to.
+enum Target<'a> {
+    /// A routine.
+    Routine {
+        id: &'a RoutineId,
+        sentence: &'a str,
+    },
+    /// The fallback planner.
+    Plan,
+}
+
+/// The correction without the replacements at `drop` (their spans as
+/// heard), with `confirm` renumbered.
+fn without_all(c: &MCorrected, drop: &[usize]) -> MCorrected {
+    let keep: Vec<usize> = (0..c.corrections.len())
+        .filter(|i| !drop.contains(i))
+        .collect();
+    MCorrected {
+        raw: c.raw.clone(),
+        text: crate::vocab::revert(&c.raw, &c.corrections, drop),
+        corrections: keep.iter().map(|&i| c.corrections[i].clone()).collect(),
+        confirm: c
+            .confirm
+            .iter()
+            .filter_map(|i| keep.iter().position(|k| k == i))
+            .collect(),
+        irreversible_verb: c.irreversible_verb.clone(),
     }
 }
 

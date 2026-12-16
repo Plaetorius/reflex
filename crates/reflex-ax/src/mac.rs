@@ -30,9 +30,9 @@
 //! An app id resolves to a bundle id, then to one running process, by the
 //! single rule in [`MacAx::resolve_pid`]: a pin wins; one instance is that
 //! instance; several are an error unless exactly one is frontmost. Which app
-//! is frontmost comes from the system (`AXFocusedApplication` of the
-//! system-wide element), never from the app's own `AXFrontmost`, which
-//! Electron apps set while another app is in front. Every
+//! is frontmost comes from LaunchServices ([`front_pid`]), never from the
+//! app's own `AXFrontmost`, which Electron apps set while another app is in
+//! front. Every
 //! tree carries the process it was read from in [`AxTree::pid`]. A sink
 //! acting on what a tree showed must act on `tree.pid` and refuse when its
 //! own resolution differs.
@@ -77,8 +77,9 @@
 //! never requested. The tree is still passed through
 //! [`AxNode::scrub_secure`] before it is returned.
 
+use crate::locate::{locate, Identity, Refusal};
 use crate::walk::{fill_value, node_of, walk, Cut, CutReason, Element, Focus, Limits, Read};
-use objc2_app_kit::{NSRunningApplication, NSWorkspace};
+use objc2_app_kit::NSRunningApplication;
 use objc2_application_services::{
     AXCopyMultipleAttributeOptions, AXError, AXIsProcessTrusted, AXObserver, AXUIElement, AXValue,
     AXValueType,
@@ -233,7 +234,7 @@ impl MacAx {
     /// 3. Several: the one that is frontmost, when exactly one is (the
     ///    system's frontmost process, see [`AxTree::frontmost`]).
     ///    Otherwise the choice would be arbitrary, so it is an error
-    ///    ([`RxError::Platform`] starting with `ambiguous:`): pin one.
+    ///    ([`RxError::Ambiguous`]): pin one.
     ///
     /// A sink must act on the `pid` of the tree it was given
     /// ([`AxTree::pid`]) and refuse when its own resolution differs.
@@ -250,7 +251,7 @@ impl MacAx {
         let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(
             &NSString::from_str(&bid),
         );
-        let front = system_front_pid(self.timeout_secs());
+        let front = front_pid();
         let candidates: Vec<(i32, bool)> = running
             .iter()
             .filter(|a| !a.isTerminated() && a.processIdentifier() > 0)
@@ -262,10 +263,10 @@ impl MacAx {
         match choose(&candidates) {
             Choice::One(pid) => Ok(pid),
             Choice::None => Err(not_found()),
-            Choice::Ambiguous(n) => Err(RxError::Platform(format!(
-                "ambiguous: {n} instances of {bid} are running and not exactly one is \
-                 frontmost; pin one with MacAx::pin_process"
-            ))),
+            Choice::Ambiguous(n) => Err(RxError::Ambiguous {
+                app: app.clone(),
+                instances: n,
+            }),
         }
     }
 
@@ -385,7 +386,7 @@ impl MacAx {
                 None
             }
         };
-        let frontmost = match system_front_pid(timeout) {
+        let frontmost = match front_pid() {
             Some(front) => front == pid,
             None => {
                 note("frontmost app", &"unknown");
@@ -477,6 +478,47 @@ impl MacAx {
         Ok(MacSubscription { rx, id, hub })
     }
 
+    /// The live element a snapshot's node stands for, as a handle to act on.
+    ///
+    /// `tree` is a snapshot this crate produced and `path` a path in it
+    /// ([`AxNode::at_path`]). The tree gives the process (its
+    /// [`AxTree::pid`]) and the identity expected at every level of the
+    /// path. The process must still be the one `tree.app` resolves to
+    /// ([`MacAx::resolve_pid`]); otherwise the answer is
+    /// [`LocateError::ProcessChanged`].
+    ///
+    /// The path is not trusted blindly: the walk may have kept fewer
+    /// children than the app has (row cap, limits, a failed read), and the
+    /// app may have changed since. At every level the live children are
+    /// listed as the walk lists them and matched by identity (role,
+    /// identifier, title); see [`Refusal`] for the rule and the refusals.
+    /// At most `max_nodes` elements are read.
+    ///
+    /// This is the only way this crate turns a path into an element: act
+    /// through the returned [`MacElement`].
+    pub fn element_at(&self, tree: &AxTree, path: &[usize]) -> Result<MacElement, LocateError> {
+        if !self.trusted() {
+            return Err(LocateError::Source(RxError::NotTrusted));
+        }
+        let now = self.pid(&tree.app).map_err(LocateError::Source)?;
+        if tree.pid != Some(now) {
+            return Err(LocateError::ProcessChanged {
+                tree: tree.pid,
+                now,
+            });
+        }
+        let names = Names::new();
+        let timeout = self.timeout_secs();
+        let root = MacEl::application(now, &names, timeout);
+        let found =
+            locate(root, &tree.root, path, self.config.max_nodes).map_err(LocateError::Refused)?;
+        Ok(MacElement {
+            el: found.el,
+            app: tree.app.clone(),
+            timeout,
+        })
+    }
+
     fn timeout_secs(&self) -> f32 {
         self.config.messaging_timeout.as_secs_f32().max(0.001)
     }
@@ -498,7 +540,7 @@ impl AxSource for MacAx {
 
     fn frontmost(&self) -> Result<AppId, RxError> {
         // Only the app's identity is read, never its tree.
-        let bid = system_front_pid(self.timeout_secs())
+        let bid = front_pid()
             .and_then(NSRunningApplication::runningApplicationWithProcessIdentifier)
             .and_then(|a| a.bundleIdentifier())
             .map(|s| s.to_string())
@@ -607,6 +649,118 @@ impl Drop for MacSubscription {
     }
 }
 
+/// Why [`MacAx::element_at`] gave no element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocateError {
+    /// The source could not be read (not trusted, app not found, ambiguous
+    /// instances).
+    Source(RxError),
+    /// The snapshot was read from another process than the one its app
+    /// resolves to now.
+    ProcessChanged {
+        /// The process the snapshot was read from.
+        tree: Option<i32>,
+        /// The process the app resolves to now.
+        now: i32,
+    },
+    /// The path could not be matched safely; see [`Refusal`].
+    Refused(Refusal),
+}
+
+impl std::fmt::Display for LocateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LocateError::Source(e) => write!(f, "{e}"),
+            LocateError::ProcessChanged { tree, now } => write!(
+                f,
+                "the snapshot was read from process {tree:?}, the app is now process {now}"
+            ),
+            LocateError::Refused(r) => write!(f, "{r}"),
+        }
+    }
+}
+
+impl std::error::Error for LocateError {}
+
+/// A live accessibility element found by [`MacAx::element_at`].
+///
+/// Every call messages the app with the reader's messaging timeout. The
+/// handle stays valid while the element exists; once the app removes it,
+/// calls fail with [`RxError::AppNotFound`] (invalid element) or a platform
+/// error. Use it on the thread that created it.
+#[derive(Debug)]
+pub struct MacElement {
+    el: CFRetained<AXUIElement>,
+    app: AppId,
+    timeout: f32,
+}
+
+impl MacElement {
+    /// Presses it (`AXPress`).
+    pub fn press(&self) -> Result<(), RxError> {
+        self.perform("AXPress")
+    }
+
+    /// Performs a named accessibility action (`AXPress`, `AXShowMenu`,
+    /// `AXConfirm`, `AXIncrement`, ...).
+    pub fn perform(&self, action: &str) -> Result<(), RxError> {
+        // SAFETY: `el` is a valid element and the action a CFString.
+        let err = unsafe { self.el.perform_action(&CFString::from_str(action)) };
+        self.check(err)
+    }
+
+    /// Gives it keyboard focus (`AXFocused = true`).
+    pub fn focus(&self) -> Result<(), RxError> {
+        // SAFETY: `el` is valid; `AXFocused` takes a CFBoolean.
+        let err = unsafe {
+            self.el.set_attribute_value(
+                &CFString::from_static_str("AXFocused"),
+                CFBoolean::new(true),
+            )
+        };
+        self.check(err)
+    }
+
+    /// Sets its value (`AXValue`) to `text`. Writing is allowed on a secure
+    /// field; reading its value never is, and nothing here reads it.
+    pub fn set_value(&self, text: &str) -> Result<(), RxError> {
+        // SAFETY: `el` is valid; `AXValue` of a text element takes a
+        // CFString.
+        let err = unsafe {
+            self.el.set_attribute_value(
+                &CFString::from_static_str("AXValue"),
+                &CFString::from_str(text),
+            )
+        };
+        self.check(err)
+    }
+
+    /// Its identity now: role, identifier, title (read live).
+    pub fn identity(&self) -> Result<Identity, RxError> {
+        let names = Names::new();
+        let el = MacEl::new(self.el.clone(), &names, self.timeout);
+        let read = el.read().map_err(|e| platform(&self.app, e.0))?;
+        Ok(Identity::of(&node_of(&read)))
+    }
+
+    /// Whether it is a secure text field (role or subrole
+    /// `AXSecureTextField`). Its value is never read.
+    pub fn is_secure(&self) -> Result<bool, RxError> {
+        let names = Names::new();
+        let el = MacEl::new(self.el.clone(), &names, self.timeout);
+        let read = el.read().map_err(|e| platform(&self.app, e.0))?;
+        Ok(node_of(&read).secure)
+    }
+
+    fn check(&self, err: AXError) -> Result<(), RxError> {
+        if err == AXError::Success {
+            Ok(())
+        } else {
+            Err(platform(&self.app, err))
+        }
+    }
+}
+
 /// Locks a mutex, recovering from a panic in another thread: every state
 /// guarded here stays consistent between statements.
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -650,13 +804,6 @@ fn set_timeout(el: &AXUIElement, secs: f32) {
     unsafe {
         el.set_messaging_timeout(secs);
     }
-}
-
-fn element_pid(el: &AXUIElement) -> Option<libc::pid_t> {
-    let mut pid: libc::pid_t = 0;
-    // SAFETY: `pid` is a live local the call writes one pid_t into.
-    let err = unsafe { el.pid(NonNull::from(&mut pid)) };
-    (err == AXError::Success && pid > 0).then_some(pid)
 }
 
 /// One attribute of an element. `Ok(None)` when the element has no such
@@ -980,37 +1127,43 @@ fn window_title(app: &AXUIElement, names: &Names, timeout: f32) -> Result<Option
         .and_then(|t| t.downcast_ref::<CFString>().map(|s| s.to_string())))
 }
 
-/// The process the system has in front.
+/// A Process Manager process serial number.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+struct ProcessSerialNumber {
+    high: u32,
+    low: u32,
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    /// Deprecated since macOS 10.9, but still LaunchServices' front
+    /// application (what `lsappinfo front` reports).
+    fn GetFrontProcess(psn: *mut ProcessSerialNumber) -> i16;
+    fn GetProcessPID(psn: *const ProcessSerialNumber, pid: *mut i32) -> i32;
+}
+
+/// The process the system has in front, read now from LaunchServices
+/// (`GetFrontProcess`, the front application `lsappinfo front` reports), or
+/// `None` when it cannot be read. A caller treats `None` as "not frontmost":
+/// it is never replaced by a guess.
 ///
-/// Asked of the system-wide accessibility element (`AXFocusedApplication`),
-/// which the system answers, not the app: an app's own `AXFrontmost` can be
-/// wrong (Electron apps report true while another app is in front). Falls
-/// back to `NSWorkspace`'s frontmost application, which a process without a
-/// running main run loop may see late. Only the process is identified;
-/// nothing of its tree is read.
-fn system_front_pid(timeout: f32) -> Option<libc::pid_t> {
-    // SAFETY: `AXIsProcessTrusted` only reads the permission state and never
-    // prompts.
-    if unsafe { AXIsProcessTrusted() } {
-        // SAFETY: the system-wide element is created under the Create rule
-        // and released by `CFRetained` on this thread.
-        let system = unsafe { AXUIElement::new_system_wide() };
-        set_timeout(&system, timeout);
-        if let Ok(Some(v)) = copy_attr(&system, &CFString::from_static_str("AXFocusedApplication"))
-        {
-            if let Some(pid) = v
-                .downcast::<AXUIElement>()
-                .ok()
-                .and_then(|a| element_pid(&a))
-            {
-                return Some(pid);
-            }
-        }
-    }
-    NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
-        .map(|a| a.processIdentifier())
-        .filter(|pid| *pid > 0)
+/// This is the one implementation: [`AxTree::frontmost`], the `frontmost`
+/// predicate of [`MacAx::quick_eval`], [`MacAx::resolve_pid`] and
+/// [`AxSource::frontmost`] all use it, and so should any other crate.
+///
+/// Not the app's own `AXFrontmost` (Electron apps report true while another
+/// app is in front), and not the system-wide `AXFocusedApplication` nor
+/// `NSWorkspace.frontmostApplication`: in a long-running process both kept
+/// naming the previous front app for seconds after a change, while
+/// LaunchServices followed at once. The read messages no app.
+pub fn front_pid() -> Option<i32> {
+    let mut psn = ProcessSerialNumber::default();
+    let mut pid: i32 = 0;
+    // SAFETY: both functions take valid pointers to plain local values and
+    // write only through them.
+    let ok = unsafe { GetFrontProcess(&mut psn) == 0 && GetProcessPID(&psn, &mut pid) == 0 };
+    (ok && pid > 0).then_some(pid)
 }
 
 /// The outcome of choosing among running instances.
@@ -1097,7 +1250,7 @@ impl Quick<'_> {
                 }
                 // The same rule as a snapshot's `frontmost`: the system's
                 // frontmost process, never the app's own claim.
-                system_front_pid(self.timeout).ok_or(AXError::CannotComplete)? == self.pid
+                front_pid().ok_or(AXError::CannotComplete)? == self.pid
             }
             Predicate::Focused(sel) => self.focused()?.is_some_and(|n| sel.matches(n)),
             Predicate::FocusedValue { op, text } => self

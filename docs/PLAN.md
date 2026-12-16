@@ -17,7 +17,7 @@ The human changed the scope: **MVP first**. Goal: the human uses Reflex daily on
 | `reflex-store` | Routes and the entity cache as hand-edited YAML files loaded at start. Lists installed apps and their bundle ids. No verifier, mining or scanner | built; start-up loading of the user's folder to add |
 | `reflex-log` | Every request: the tier that handled it, the route used, time-to-done, success or failure | logger built; request log to add |
 | vocabulary (in `reflex-match`, `reflex-store`, `reflex-plan`, `reflex-log`) | Vocabulary and alias correction of the final transcript (D35): alias replace, then phonetic and fuzzy match against spoken forms; learned aliases; undo; term error rate report | to build |
-| `reflex-app` | Minimal menu-bar app: talk key, one overlay line showing the intended outcome, a confirm prompt | to build |
+| `reflex-app` | Minimal menu-bar app. First input method (D36, critical path): a command text field brought up by a global shortcut; a submitted line is a request like a final transcript. Then the talk key. One overlay line showing the intended outcome, a confirm prompt | to build |
 
 Hand-written content (as changed by the human on 2026-12-15): Notes and Obsidian first, then Apple Calendar. Reflex finds installed apps itself; the human is not asked for app names. People and channels, and so messaging routes and entity entries, are deferred.
 

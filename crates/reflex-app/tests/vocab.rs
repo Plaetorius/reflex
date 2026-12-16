@@ -11,8 +11,8 @@ use reflex_app::{Input, Session, Status, UiEvent};
 use reflex_types::{
     ActionRecord, Alias, AliasOrigin, AudioClip, AxTree, CancelToken, Confirmer, CorrectionRecord,
     ExecMode, Feedback, GateDecision, GateInput, LlmUsage, Observer, PlanError, PlanEvent,
-    PlanRequest, Recorder, RequestRecord, SafetyGate, Term, TermSource, Tier, Transcriber,
-    TranscriptEvent, TranscriptUpdate, VoiceError,
+    PlanRequest, Recorder, RequestRecord, SafetyGate, SoundRecord, Term, TermSource, Tier,
+    Transcriber, TranscriptEvent, TranscriptUpdate, UtteranceSound, VoiceError, WordSound,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -113,6 +113,7 @@ impl Transcriber for Mic {
 struct Rec {
     inner: MemoryRecorder,
     corrections: Mutex<Vec<CorrectionRecord>>,
+    sounds: Mutex<Vec<SoundRecord>>,
 }
 
 impl Recorder for Rec {
@@ -124,6 +125,9 @@ impl Recorder for Rec {
     }
     fn record_correction(&self, r: &CorrectionRecord) {
         self.corrections.lock().unwrap().push(r.clone());
+    }
+    fn record_sound(&self, r: &SoundRecord) {
+        self.sounds.lock().unwrap().push(r.clone());
     }
 }
 
@@ -468,4 +472,257 @@ fn the_spoken_forms_job_sends_only_public_names() {
     );
     assert!(!asked.contains(&"Secret Plan".to_string()));
     assert_eq!(h.terms.forms_added.lock().unwrap().len(), 2);
+}
+
+// ----- The correction guard on every path (security round 2) -----
+
+/// A fallback that records the request text it was given.
+#[derive(Default)]
+struct PlanSpy(Mutex<Vec<String>>);
+
+impl VocabularyPlanner for PlanSpy {
+    fn plan_with_vocabulary(
+        &self,
+        r: &PlanRequest,
+        _o: &dyn Observer,
+        _c: &CancelToken,
+        _e: &mut dyn FnMut(PlanEvent) -> Feedback,
+        _v: &reflex_plan::Vocabulary,
+    ) -> Result<LlmUsage, PlanError> {
+        self.0.lock().unwrap().push(r.request.clone());
+        Ok(LlmUsage::default())
+    }
+}
+
+fn with_fallback(spy: Arc<PlanSpy>) -> impl FnOnce(&mut reflex_app::Parts) {
+    move |p| {
+        p.planner = Some(Arc::new(reflex_plan::TextPlanner::new(
+            Arc::new(reflex_plan::ScriptedProvider::new()),
+            reflex_plan::PlannerConfig::default(),
+        )));
+        if let Some(vocab) = p.vocab.as_mut() {
+            vocab.planner = Some(spy);
+        }
+    }
+}
+
+/// No routine does this, and "post" is an irreversible verb whose object
+/// was corrected.
+const UNMATCHED_MISHEARD: &str = "post the quarterly report for marie garcia on the team wiki";
+
+#[test]
+fn fallback_a_flagged_correction_declined_never_reaches_the_planner() {
+    let spy = Arc::new(PlanSpy::default());
+    let mut h = harness(
+        ExecMode::Drive,
+        false,
+        maria(),
+        vec![],
+        with_fallback(spy.clone()),
+    );
+    h.say(UNMATCHED_MISHEARD);
+    assert!(h.corrected(), "{:?}", h.events());
+    let asked = h.asked();
+    assert_eq!(asked.len(), 1, "{:?}", h.events());
+    assert!(
+        asked[0].starts_with("Ask the fallback to:") && asked[0].contains("Maria Garcia"),
+        "{asked:?}"
+    );
+    assert!(
+        spy.0.lock().unwrap().is_empty(),
+        "the planner was not called"
+    );
+    assert!(h.world.action_log().is_empty());
+    assert_eq!(h.rec.inner.requests().len(), 1);
+    assert!(!h.rec.inner.requests()[0].ok);
+}
+
+#[test]
+fn fallback_a_flagged_correction_confirmed_reaches_the_planner_corrected() {
+    let spy = Arc::new(PlanSpy::default());
+    let mut h = harness(
+        ExecMode::DryRun,
+        true,
+        maria(),
+        vec![],
+        with_fallback(spy.clone()),
+    );
+    h.say(UNMATCHED_MISHEARD);
+    assert_eq!(h.asked().len(), 1, "{:?}", h.events());
+    let seen = spy.0.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{:?}", h.events());
+    assert!(seen[0].contains("Maria Garcia"), "{seen:?}");
+}
+
+#[test]
+fn fallback_an_on_screen_term_as_an_irreversible_target_goes_as_heard() {
+    let spy = Arc::new(PlanSpy::default());
+    let screen = vec![alias_term(
+        "Maria Garcia",
+        "marie garcia",
+        TermSource::OnScreen,
+    )];
+    let mut h = harness(
+        ExecMode::DryRun,
+        true,
+        vec![],
+        screen,
+        with_fallback(spy.clone()),
+    );
+    h.say(UNMATCHED_MISHEARD);
+    let seen = spy.0.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{:?}", h.events());
+    assert_eq!(
+        seen[0], UNMATCHED_MISHEARD,
+        "the raw words, not the screen's"
+    );
+}
+
+#[test]
+fn a_slot_answer_carries_the_guard_of_the_question() {
+    let mut h = harness(ExecMode::Drive, false, maria(), vec![], |_| {});
+    // Corrected, then asked for a slot: nothing runs yet.
+    h.say("message marie garcia hello in fixture");
+    let first = h.asked().len();
+    assert!(
+        h.events().iter().any(|e| matches!(e, UiEvent::Ask(_))),
+        "{:?}",
+        h.events()
+    );
+    // The answer has no correction of its own, and the gate allows, but it
+    // continues the corrected request: the prompt is mandatory.
+    h.session.handle(Input::Typed(RIGHT.into()));
+    assert_eq!(h.asked().len(), first + 1, "{:?}", h.events());
+    assert!(h.world.sent_messages().is_empty(), "declined");
+}
+
+#[test]
+fn undo_rerun_carries_the_remaining_corrections() {
+    let mut stored = maria();
+    stored.push(alias_term("hello", "helo", TermSource::User));
+    let mut h = harness(ExecMode::Drive, false, stored, vec![], |_| {});
+    h.say("send helo to marie garcia in fixture");
+    let first = h.asked().len();
+    assert_eq!(first, 1, "{:?}", h.events());
+    // Declined, so it did not run; "undo that" reverts the last correction
+    // and runs the rest again. The one left is still a correction.
+    h.say("undo that");
+    assert!(h.world.sent_messages().is_empty(), "{:?}", h.events());
+    // The re-run asks who "marie garcia" is; the answer still carries the
+    // correction left ("helo" to "hello"), so the prompt is mandatory.
+    h.session.handle(Input::Typed(RIGHT.into()));
+    let asked = h.asked();
+    assert_eq!(asked.len(), first + 1, "{:?}", h.events());
+    assert!(asked.last().unwrap().contains("helo"), "{asked:?}");
+    assert!(h.world.sent_messages().is_empty());
+}
+
+#[test]
+fn a_typed_edit_is_the_users_own_words() {
+    let mut h = harness(ExecMode::Drive, false, maria(), vec![], |_| {});
+    h.say(MISHEARD);
+    assert_eq!(h.asked().len(), 1);
+    // The edit says exactly what to do: no correction is carried, the gate
+    // alone decides (it allows here).
+    h.session.handle(Input::Edit(RIGHT.into()));
+    assert_eq!(h.asked().len(), 1, "{:?}", h.events());
+    assert_eq!(h.world.sent_messages().len(), 1);
+}
+
+// ----- On-screen text never leaves through a record (security round 2) -----
+
+const OPEN_MISHEARD: &str = "open the fixture conversation with marie garcia";
+
+fn words_of(text: &str) -> UtteranceSound {
+    UtteranceSound {
+        encoder: "fake".into(),
+        utterance: vec![0.5, 0.5],
+        words: text
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, w)| WordSound {
+                word: w.into(),
+                start_ms: i as u32 * 100,
+                end_ms: i as u32 * 100 + 100,
+                vector: vec![i as f32, 1.0],
+            })
+            .collect(),
+    }
+}
+
+fn on_screen_open() -> H {
+    let screen = vec![alias_term(
+        "Maria Garcia",
+        "marie garcia",
+        TermSource::OnScreen,
+    )];
+    let mut h = harness(ExecMode::Drive, true, vec![], screen, |p| {
+        p.sound_wait = Some(Arc::new(|_| Some(words_of(OPEN_MISHEARD))));
+    });
+    h.say(OPEN_MISHEARD);
+    assert!(h.corrected(), "{:?}", h.events());
+    // The sound record is written off the session's thread.
+    std::thread::sleep(Duration::from_millis(200));
+    h
+}
+
+#[test]
+fn scrub_the_correction_record_keeps_no_screen_text() {
+    let h = on_screen_open();
+    let recs = h.rec.corrections.lock().unwrap().clone();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].corrected, OPEN_MISHEARD);
+    assert_eq!(recs[0].corrections.len(), 1);
+    assert_eq!(recs[0].corrections[0].canonical, "");
+    assert_eq!(recs[0].corrections[0].source, TermSource::OnScreen);
+}
+
+#[test]
+fn scrub_the_request_record_has_the_heard_text() {
+    let h = on_screen_open();
+    let reqs = h.rec.inner.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].request, OPEN_MISHEARD, "{:?}", reqs[0]);
+}
+
+#[test]
+fn scrub_action_records_have_the_heard_text() {
+    let h = on_screen_open();
+    let actions = h.rec.inner.records();
+    assert!(!actions.is_empty());
+    assert!(
+        actions.iter().all(|a| a.request == OPEN_MISHEARD),
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn scrub_the_sound_record_names_no_screen_entity() {
+    let h = on_screen_open();
+    let sounds = h.rec.sounds.lock().unwrap().clone();
+    assert_eq!(sounds.len(), 1);
+    assert!(
+        sounds[0]
+            .entities
+            .iter()
+            .all(|e| e.entity != "Maria Garcia"),
+        "{:?}",
+        sounds[0]
+    );
+}
+
+#[test]
+fn scrub_no_alias_is_learned_and_no_term_touched_for_screen_text() {
+    let mut h = on_screen_open();
+    assert!(h.terms.aliases.lock().unwrap().is_empty());
+    assert!(h.terms.touched.lock().unwrap().is_empty());
+    // "Undo that" after it ran: no alias is lowered for a term that may not
+    // be stored, and the undone record is scrubbed too.
+    h.say("undo that");
+    assert!(h.terms.aliases.lock().unwrap().is_empty());
+    let recs = h.rec.corrections.lock().unwrap().clone();
+    let last = recs.last().unwrap();
+    assert!(last.undone);
+    assert_eq!(last.corrected, OPEN_MISHEARD);
+    assert_eq!(last.corrections[0].canonical, "");
 }

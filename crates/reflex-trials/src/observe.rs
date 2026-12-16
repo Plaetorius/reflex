@@ -134,6 +134,7 @@ pub fn ax_error_kind(e: &AxError) -> String {
     match e {
         AxError::NotTrusted => "not_trusted".into(),
         AxError::AppNotFound(_) => "app_not_found".into(),
+        AxError::Ambiguous { .. } => "ambiguous_instances".into(),
         AxError::Platform(m) if m.contains("did not answer") => "timeout".into(),
         AxError::Platform(_) => "platform".into(),
     }

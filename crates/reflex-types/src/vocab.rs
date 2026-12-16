@@ -76,8 +76,12 @@ pub enum TermSource {
     /// Text visible in the frontmost window. Kept in memory only and
     /// replaced when the window changes.
     OnScreen,
-    /// A dependency or repository name of the active project.
+    /// A dependency of the active project, as named in its manifest: a
+    /// public package name.
     Project,
+    /// The active project's own name: its directory or repository name.
+    /// Private, unlike its dependencies.
+    ProjectName,
     /// Added by the user.
     User,
 }
@@ -91,7 +95,8 @@ impl TermSource {
 
     /// True when a term of this source may be sent to a cloud model to
     /// generate its spoken forms. Only public names qualify: app names and
-    /// dependency names. Names of people and on-screen text never do.
+    /// dependency names. Names of people, on-screen text, the user's own
+    /// terms and the project's own name never do.
     pub fn may_leave_the_machine_for_spoken_forms(self) -> bool {
         matches!(self, TermSource::InstalledApp | TermSource::Project)
     }
@@ -155,6 +160,8 @@ mod tests {
         assert!(!TermSource::OnScreen.may_leave_the_machine_for_spoken_forms());
         assert!(!TermSource::Entity.may_leave_the_machine_for_spoken_forms());
         assert!(!TermSource::User.may_leave_the_machine_for_spoken_forms());
+        assert!(!TermSource::ProjectName.may_leave_the_machine_for_spoken_forms());
+        assert!(TermSource::ProjectName.may_be_stored());
         assert!(TermSource::InstalledApp.may_leave_the_machine_for_spoken_forms());
         assert!(TermSource::Project.may_leave_the_machine_for_spoken_forms());
         assert!(TermSource::Entity.may_be_stored());

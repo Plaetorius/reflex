@@ -26,11 +26,13 @@ use std::path::Path;
 /// the caller (the generator lives in `reflex-match`).
 pub type SpokenForms<'a> = &'a dyn Fn(&str) -> Vec<String>;
 
-/// One stored row of a canonical: its source, forms and last use.
-type SourceRow = (TermSource, Vec<String>, Option<u64>);
-
-/// Reads dependency names from a manifest's text.
-type NameParser = fn(&str, &mut Vec<String>);
+/// One stored row of a canonical.
+struct SourceRow {
+    source: TermSource,
+    forms: Vec<String>,
+    last_used: Option<u64>,
+    extra_forms: bool,
+}
 
 /// The most terms [`project_terms`] returns.
 pub const MAX_PROJECT_TERMS: usize = 500;
@@ -40,14 +42,72 @@ pub const MAX_PROJECT_TERMS: usize = 500;
 pub const HAND_WRITTEN_CONFIDENCE: f32 = 1.0;
 
 /// The order in which a canonical's sources decide the merged term's
-/// source: the first wins. The stricter privacy reading comes first, so a
-/// name that is both a person and an app is treated as a person.
-const SOURCE_ORDER: [TermSource; 4] = [
+/// source: the first wins. A source that may not leave the machine always
+/// ranks above one that may (decided by
+/// [`TermSource::may_leave_the_machine_for_spoken_forms`], so a new private
+/// source can never lose to a public one); within each group, this list,
+/// then any source not listed.
+const SOURCE_ORDER: [TermSource; 5] = [
     TermSource::User,
     TermSource::Entity,
+    TermSource::ProjectName,
     TermSource::InstalledApp,
     TermSource::Project,
 ];
+
+/// The merge rank of a source: lower wins.
+fn rank(s: TermSource) -> (bool, usize) {
+    (
+        s.may_leave_the_machine_for_spoken_forms(),
+        SOURCE_ORDER
+            .iter()
+            .position(|o| *o == s)
+            .unwrap_or(SOURCE_ORDER.len()),
+    )
+}
+
+/// The rows of every canonical, each group sorted by [`rank`].
+fn rows_by_canonical(c: &Connection) -> Result<BTreeMap<String, Vec<SourceRow>>, StoreError> {
+    let mut stmt = c
+        .prepare("SELECT canonical, source, spoken_forms, last_used, extra_forms FROM terms")
+        .map_err(engine)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, bool>(4)?,
+            ))
+        })
+        .map_err(engine)?;
+    let mut by: BTreeMap<String, Vec<SourceRow>> = BTreeMap::new();
+    for row in rows {
+        let (canonical, src, forms, last, extra) = row.map_err(engine)?;
+        by.entry(canonical).or_default().push(SourceRow {
+            source: source_from(src)?,
+            forms: from_json(&forms)?,
+            last_used: last.map(|v| v.max(0) as u64),
+            extra_forms: extra,
+        });
+    }
+    for rows in by.values_mut() {
+        rows.sort_by_key(|r| rank(r.source));
+    }
+    Ok(by)
+}
+
+/// One canonical's rows merged into a term, without aliases.
+fn merge(canonical: String, rows: &[SourceRow]) -> Term {
+    Term {
+        canonical,
+        spoken_forms: clean_forms(rows.iter().flat_map(|r| r.forms.iter().cloned())),
+        aliases: Vec::new(),
+        source: rows[0].source,
+        last_used: rows.iter().filter_map(|r| r.last_used).max(),
+    }
+}
 
 fn source_text(s: TermSource) -> Result<String, StoreError> {
     match serde_json::to_value(s).map_err(engine)? {
@@ -307,6 +367,66 @@ pub(crate) fn sync_hand_written(
     Ok(warnings)
 }
 
+/// Makes the rows of one project source list project `key` exactly for
+/// `wanted`; a row no project lists any more is retired. Returns true when
+/// the vocabulary changed.
+fn sync_project_source(
+    c: &Connection,
+    key: &str,
+    source: TermSource,
+    wanted: &HashSet<&str>,
+    spoken: SpokenForms<'_>,
+) -> Result<bool, StoreError> {
+    let src = source_text(source)?;
+    let key = key.to_owned();
+    let mut changed = false;
+    for name in wanted {
+        changed |= ensure_term(c, name, source, spoken)?;
+        let projects: String = c
+            .query_row(
+                "SELECT projects FROM terms WHERE canonical = ?1 AND source = ?2",
+                params![name, src],
+                |r| r.get(0),
+            )
+            .map_err(engine)?;
+        let mut projects: Vec<String> = from_json(&projects)?;
+        if !projects.contains(&key) {
+            projects.push(key.clone());
+            c.execute(
+                "UPDATE terms SET projects = ?1 WHERE canonical = ?2 AND source = ?3",
+                params![to_json(&projects)?, name, src],
+            )
+            .map_err(engine)?;
+        }
+    }
+    let rows: Vec<(String, String)> = {
+        let mut stmt = c
+            .prepare("SELECT canonical, projects FROM terms WHERE source = ?1")
+            .map_err(engine)?;
+        let rows = stmt
+            .query_map([&src], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(engine)?;
+        rows.collect::<Result<_, _>>().map_err(engine)?
+    };
+    for (canonical, projects) in rows {
+        let mut projects: Vec<String> = from_json(&projects)?;
+        if wanted.contains(canonical.as_str()) || !projects.contains(&key) {
+            continue;
+        }
+        projects.retain(|p| p != &key);
+        c.execute(
+            "UPDATE terms SET projects = ?1 WHERE canonical = ?2 AND source = ?3",
+            params![to_json(&projects)?, canonical, src],
+        )
+        .map_err(engine)?;
+        if projects.is_empty() {
+            retire(c, &canonical, &src)?;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 /// A stable 64-bit FNV-1a hash, in hex. Used to record a project without
 /// its path. It is a pseudonym, not a secret: a known path hashes to the
 /// same value.
@@ -332,22 +452,15 @@ impl SqliteStore {
     /// changed, not per request.
     ///
     /// Merge rule for a canonical stored by several sources: the source is
-    /// the first of user, entity, installed app, project that has it (the
-    /// stricter privacy reading first); the spoken forms are the union, in
+    /// the highest ranked that has it: any source that may not leave the
+    /// machine above any that may, then user, entity, project name,
+    /// installed app, project (the stricter privacy reading first); the spoken forms are the union, in
     /// that order; `last_used` is the latest; aliases belong to the
     /// canonical. Stale terms (gone from their source but kept for their
     /// learned aliases or use) are included.
     pub fn vocabulary(&self) -> Result<Vec<Term>, StoreError> {
         let conn = self.conn();
-        let rows: Vec<(String, String, String, Option<i64>)> = {
-            let mut stmt = conn
-                .prepare("SELECT canonical, source, spoken_forms, last_used FROM terms")
-                .map_err(engine)?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                .map_err(engine)?;
-            rows.collect::<Result<_, _>>().map_err(engine)?
-        };
+        let by = rows_by_canonical(&conn)?;
         let mut aliases: HashMap<String, Vec<Alias>> = HashMap::new();
         {
             let mut stmt = conn
@@ -377,29 +490,12 @@ impl SqliteStore {
                 });
             }
         }
-        let rank = |s: TermSource| SOURCE_ORDER.iter().position(|o| *o == s).unwrap_or(9);
-        let mut by: BTreeMap<String, Vec<SourceRow>> = BTreeMap::new();
-        for (canonical, src, forms, last) in rows {
-            by.entry(canonical).or_default().push((
-                source_from(src)?,
-                from_json(&forms)?,
-                last.map(|v| v.max(0) as u64),
-            ));
-        }
         Ok(by
             .into_iter()
-            .map(|(canonical, mut rows)| {
-                rows.sort_by_key(|r| rank(r.0));
-                let last_used = rows.iter().filter_map(|r| r.2).max();
-                let source = rows[0].0;
-                let spoken_forms = clean_forms(rows.into_iter().flat_map(|r| r.1));
-                Term {
-                    aliases: aliases.remove(&canonical).unwrap_or_default(),
-                    canonical,
-                    spoken_forms,
-                    source,
-                    last_used,
-                }
+            .map(|(canonical, rows)| {
+                let mut t = merge(canonical, &rows);
+                t.aliases = aliases.remove(&t.canonical).unwrap_or_default();
+                t
             })
             .collect())
     }
@@ -444,15 +540,17 @@ impl SqliteStore {
     /// [`project_key`] of `dir`: new names get their spoken forms once, and
     /// names this project no longer has leave it (a term no project has is
     /// retired: kept as stale when it has learned aliases or a use, else
-    /// removed). Terms of other projects are kept. `Invalid` when a term is
-    /// not of source project.
+    /// removed). Terms of other projects are kept. Takes terms of source
+    /// project and project name, each kept under its own source; `Invalid`
+    /// for any other source.
     pub fn set_project_terms(
         &self,
         dir: &Path,
         terms: &[Term],
         spoken: SpokenForms<'_>,
     ) -> Result<(), StoreError> {
-        if let Some(t) = terms.iter().find(|t| t.source != TermSource::Project) {
+        const PROJECT_SOURCES: [TermSource; 2] = [TermSource::Project, TermSource::ProjectName];
+        if let Some(t) = terms.iter().find(|t| !PROJECT_SOURCES.contains(&t.source)) {
             refuse_unstored(t.source)?;
             return Err(StoreError::Invalid(format!(
                 "term {:?} is not a project term",
@@ -460,57 +558,16 @@ impl SqliteStore {
             )));
         }
         let key = project_key(dir);
-        let src = source_text(TermSource::Project)?;
         self.write(|c| {
-            let wanted: HashSet<&str> = terms
-                .iter()
-                .map(|t| t.canonical.trim())
-                .filter(|t| !t.is_empty())
-                .collect();
             let mut changed = false;
-            for name in &wanted {
-                changed |= ensure_term(c, name, TermSource::Project, spoken)?;
-                let projects: String = c
-                    .query_row(
-                        "SELECT projects FROM terms WHERE canonical = ?1 AND source = ?2",
-                        params![name, src],
-                        |r| r.get(0),
-                    )
-                    .map_err(engine)?;
-                let mut projects: Vec<String> = from_json(&projects)?;
-                if !projects.contains(&key) {
-                    projects.push(key.clone());
-                    c.execute(
-                        "UPDATE terms SET projects = ?1 WHERE canonical = ?2 AND source = ?3",
-                        params![to_json(&projects)?, name, src],
-                    )
-                    .map_err(engine)?;
-                }
-            }
-            let rows: Vec<(String, String)> = {
-                let mut stmt = c
-                    .prepare("SELECT canonical, projects FROM terms WHERE source = ?1")
-                    .map_err(engine)?;
-                let rows = stmt
-                    .query_map([&src], |r| Ok((r.get(0)?, r.get(1)?)))
-                    .map_err(engine)?;
-                rows.collect::<Result<_, _>>().map_err(engine)?
-            };
-            for (canonical, projects) in rows {
-                let mut projects: Vec<String> = from_json(&projects)?;
-                if wanted.contains(canonical.as_str()) || !projects.contains(&key) {
-                    continue;
-                }
-                projects.retain(|p| p != &key);
-                c.execute(
-                    "UPDATE terms SET projects = ?1 WHERE canonical = ?2 AND source = ?3",
-                    params![to_json(&projects)?, canonical, src],
-                )
-                .map_err(engine)?;
-                if projects.is_empty() {
-                    retire(c, &canonical, &src)?;
-                    changed = true;
-                }
+            for source in PROJECT_SOURCES {
+                let wanted: HashSet<&str> = terms
+                    .iter()
+                    .filter(|t| t.source == source)
+                    .map(|t| t.canonical.trim())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                changed |= sync_project_source(c, &key, source, &wanted, spoken)?;
             }
             if changed {
                 bump(c)?;
@@ -519,39 +576,30 @@ impl SqliteStore {
         })
     }
 
-    /// Stored terms (one per `(canonical, source)` row) that have not had
-    /// extra spoken forms added yet, optionally of one source only, for a
-    /// background job. Each comes with its own source, so the job can check
-    /// [`TermSource::may_leave_the_machine_for_spoken_forms`] per term.
+    /// Terms whose spoken forms may be made by a cloud model and have not
+    /// had extra forms added yet, merged as [`SqliteStore::vocabulary`]
+    /// merges them (without aliases), optionally only those whose merged
+    /// source is `source`.
+    ///
+    /// A canonical with any row from a source for which
+    /// [`TermSource::may_leave_the_machine_for_spoken_forms`] is false is
+    /// never returned, whatever its other rows: a name that is both a person
+    /// and an app is a person's name.
     pub fn terms_without_extra_forms(
         &self,
         source: Option<TermSource>,
     ) -> Result<Vec<Term>, StoreError> {
-        let src = source.map(source_text).transpose()?;
-        let conn = self.conn();
-        let mut stmt = conn
-            .prepare(
-                "SELECT canonical, source, spoken_forms FROM terms
-                 WHERE extra_forms = 0 AND (?1 IS NULL OR source = ?1)
-                 ORDER BY canonical, source",
-            )
-            .map_err(engine)?;
-        let rows = stmt
-            .query_map([src], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
+        let by = rows_by_canonical(&self.conn())?;
+        Ok(by
+            .into_iter()
+            .filter(|(_, rows)| {
+                rows.iter()
+                    .all(|r| r.source.may_leave_the_machine_for_spoken_forms())
+                    && rows.iter().any(|r| !r.extra_forms)
             })
-            .map_err(engine)?;
-        rows.map(|row| {
-            let (canonical, src, forms) = row.map_err(engine)?;
-            let mut t = Term::new(&canonical, source_from(src)?);
-            t.spoken_forms = from_json(&forms)?;
-            Ok(t)
-        })
-        .collect()
+            .map(|(canonical, rows)| merge(canonical, &rows))
+            .filter(|t| source.is_none_or(|s| t.source == s))
+            .collect())
     }
 
     /// Adds spoken forms (normalized, without duplicates) to every row of
@@ -739,6 +787,37 @@ fn good_name(name: &str) -> bool {
             .all(|ch| ch.is_alphanumeric() || "._-@/+".contains(ch))
 }
 
+/// A name found in a project, and whether it is a public registry package.
+/// Everything else (the project's own names, path, git and workspace
+/// dependencies, scoped npm packages, anything from a private registry) is
+/// [`TermSource::ProjectName`]: kept for correction, never sent out.
+#[derive(Default)]
+struct Found(Vec<(String, bool)>);
+
+impl Found {
+    fn private(&mut self, name: &str) {
+        self.0.push((name.trim().to_owned(), false));
+    }
+    fn extend_private<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
+        for n in names {
+            self.private(n);
+        }
+    }
+    fn add(&mut self, name: &str, public: bool) {
+        self.0.push((name.trim().to_owned(), public));
+    }
+    /// From here on, nothing is public (the manifest names a private
+    /// registry).
+    fn all_private(&mut self, from: usize) {
+        for e in &mut self.0[from..] {
+            e.1 = false;
+        }
+    }
+}
+
+/// Reads names from a manifest's text.
+type NameParser = fn(&str, &mut Found);
+
 /// The leading package name of a requirement, for example `requests` in
 /// `requests>=2.0 ; python_version > "3"`.
 fn requirement_name(text: &str) -> &str {
@@ -749,69 +828,232 @@ fn requirement_name(text: &str) -> &str {
     &text[..end]
 }
 
-/// Quoted strings on a line.
-fn quoted(line: &str) -> Vec<&str> {
-    line.split('"').skip(1).step_by(2).collect()
+/// A PEP 508 requirement that does not come from a registry: a direct URL
+/// (`name @ url`), a VCS or file reference.
+fn requirement_is_direct(text: &str) -> bool {
+    let t = text.trim();
+    t.contains('@')
+        || [
+            "git+", "hg+", "svn+", "bzr+", "file:", "http:", "https:", ".", "/", "~",
+        ]
+        .iter()
+        .any(|p| t.starts_with(p))
 }
 
-/// Keys of dependency tables in a TOML manifest, read line by line: a
-/// table whose name ends in `dependencies` (`[dependencies]`,
-/// `[workspace.dependencies]`, `[tool.poetry.group.dev.dependencies]`,
-/// ...) gives its keys, and `[dependencies.name]` gives `name`. Also the
-/// requirement strings of a `dependencies = [...]` array (pyproject).
-fn toml_deps(text: &str, out: &mut Vec<String>) {
-    let mut in_deps = false;
-    let mut in_array = false;
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if in_array {
-            out.extend(
-                quoted(line)
-                    .into_iter()
-                    .map(|q| requirement_name(q).to_owned()),
-            );
-            if line.contains(']') {
-                in_array = false;
+/// Quoted strings in a text.
+fn quoted(text: &str) -> Vec<&str> {
+    text.split('"').skip(1).step_by(2).collect()
+}
+
+/// One `key = value` of a TOML file, with the table it is in. Multi-line
+/// arrays and inline tables are joined into one value.
+struct TomlEntry {
+    table: String,
+    key: String,
+    value: String,
+}
+
+/// A line-based reading of TOML, enough for dependency tables: comments
+/// dropped, `[table]` and `[[table]]` headers, `key = value` pairs, values
+/// spanning lines until their brackets balance. Returns the entries and
+/// every table header seen.
+fn toml_entries(text: &str) -> (Vec<TomlEntry>, Vec<String>) {
+    let mut entries = Vec::new();
+    let mut tables = Vec::new();
+    let mut table = String::new();
+    let mut open: Option<(String, String, i32)> = None;
+    let depth = |v: &str| -> i32 {
+        v.chars()
+            .map(|c| match c {
+                '[' | '{' => 1,
+                ']' | '}' => -1,
+                _ => 0,
+            })
+            .sum()
+    };
+    for raw in text.lines() {
+        // A '#' inside a quoted string is rare in dependency tables.
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if let Some((key, mut value, d)) = open.take() {
+            value.push(' ');
+            value.push_str(line);
+            let d = d + depth(line);
+            if d > 0 {
+                open = Some((key, value, d));
+            } else {
+                entries.push(TomlEntry {
+                    table: table.clone(),
+                    key,
+                    value,
+                });
             }
             continue;
         }
-        if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            let header = header.trim_matches(['[', ']']).trim();
-            in_deps = header.ends_with("dependencies");
-            if let Some((_, name)) = header.rsplit_once("dependencies.") {
-                out.push(name.trim_matches('"').to_owned());
-            }
+        if line.starts_with('[') {
+            table = line
+                .trim_matches(['[', ']'])
+                .split('.')
+                .map(|p| p.trim().trim_matches('"'))
+                .collect::<Vec<_>>()
+                .join(".");
+            tables.push(table.clone());
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let key = key.trim();
-        if key == "dependencies" || (in_deps && value.trim_start().starts_with('[')) {
-            if value.trim_start().starts_with('[') {
-                out.extend(
-                    quoted(value)
-                        .into_iter()
-                        .map(|q| requirement_name(q).to_owned()),
-                );
-                in_array = !value.contains(']');
-            }
-            continue;
+        let key = key
+            .split('.')
+            .map(|p| p.trim().trim_matches('"'))
+            .collect::<Vec<_>>()
+            .join(".");
+        let value = value.trim().to_owned();
+        let d = depth(&value);
+        if d > 0 {
+            open = Some((key, value, d));
+        } else {
+            entries.push(TomlEntry {
+                table: table.clone(),
+                key,
+                value,
+            });
         }
-        if in_deps {
-            let name = key.split('.').next().unwrap_or(key).trim_matches('"');
-            if name != "python" {
-                out.push(name.to_owned());
+    }
+    (entries, tables)
+}
+
+/// True when an inline table such as `{ path = "../x", version = "1" }`
+/// has one of `keys`.
+fn inline_has(value: &str, keys: &[&str]) -> bool {
+    value
+        .split(['{', ',', '}'])
+        .filter_map(|part| part.split_once('='))
+        .any(|(k, _)| keys.contains(&k.trim().trim_matches('"')))
+}
+
+/// Cargo.toml: dependency names; path, git, workspace-local and
+/// private-registry dependencies, `[patch]` entries, workspace members and
+/// the package's own name are private.
+fn cargo_names(text: &str, out: &mut Found) {
+    const LOCAL: [&str; 4] = ["path", "git", "registry", "registry-index"];
+    let (entries, _) = toml_entries(text);
+    // Workspace dependencies first, so `x.workspace = true` can be resolved.
+    let mut workspace: HashMap<String, bool> = HashMap::new();
+    for e in &entries {
+        if e.table == "workspace.dependencies" {
+            let name = e.key.split('.').next().unwrap_or(&e.key).to_owned();
+            let rest = e.key.split_once('.').map(|(_, r)| r).unwrap_or("");
+            let private = LOCAL.contains(&rest) || inline_has(&e.value, &LOCAL);
+            *workspace.entry(name).or_insert(true) &= !private;
+        } else if let Some(name) = e.table.strip_prefix("workspace.dependencies.") {
+            let private = LOCAL.contains(&e.key.as_str());
+            *workspace.entry(name.to_owned()).or_insert(true) &= !private;
+        }
+    }
+    for e in &entries {
+        let table = e.table.as_str();
+        if table == "package" && e.key == "name" {
+            out.extend_private(quoted(&e.value));
+        } else if table == "workspace" && e.key == "members" {
+            for m in quoted(&e.value) {
+                out.0.extend(last_segment(m).map(|n| (n, false)));
             }
+        } else if table.starts_with("patch.") || table == "replace" {
+            out.private(e.key.split('.').next().unwrap_or(&e.key));
+        } else if table.ends_with("dependencies") {
+            let (name, rest) = e.key.split_once('.').unwrap_or((&e.key, ""));
+            let uses_workspace = rest == "workspace" || inline_has(&e.value, &["workspace"]);
+            let public = if uses_workspace {
+                workspace.get(name).copied().unwrap_or(false)
+            } else {
+                !(LOCAL.contains(&rest) || inline_has(&e.value, &LOCAL))
+            };
+            out.add(name, public);
+        } else if let Some((_, name)) = table.rsplit_once("dependencies.") {
+            let public = if e.key == "workspace" {
+                workspace.get(name).copied().unwrap_or(false)
+            } else {
+                !LOCAL.contains(&e.key.as_str())
+            };
+            out.add(name, public);
         }
     }
 }
 
-fn package_json_deps(text: &str, out: &mut Vec<String>) {
+/// pyproject.toml: PEP 621 and PEP 735 requirement arrays and Poetry
+/// dependency tables. Direct URL, VCS and path requirements, Poetry path,
+/// git, url and source dependencies, uv sources, and the project's own
+/// name are private; a declared package index (Poetry source, uv or PDM
+/// index) makes every dependency private.
+fn pyproject_names(text: &str, out: &mut Found) {
+    let start = out.0.len();
+    let (entries, tables) = toml_entries(text);
+    let requirement = |out: &mut Found, value: &str| {
+        for q in quoted(value) {
+            let name = requirement_name(q);
+            out.add(
+                name,
+                !requirement_is_direct(&q[name.len()..]) && !requirement_is_direct(q),
+            );
+        }
+    };
+    for e in &entries {
+        let table = e.table.as_str();
+        if (table == "project" || table == "tool.poetry") && e.key == "name" {
+            out.extend_private(quoted(&e.value));
+        } else if table == "project" && e.key == "dependencies"
+            || table == "project.optional-dependencies"
+            || table == "dependency-groups"
+        {
+            requirement(out, &e.value);
+        } else if table == "tool.uv.sources" {
+            out.private(e.key.split('.').next().unwrap_or(&e.key));
+        } else if table.starts_with("tool.poetry") && table.ends_with("dependencies") {
+            let (name, rest) = e.key.split_once('.').unwrap_or((&e.key, ""));
+            if name == "python" {
+                continue;
+            }
+            const LOCAL: [&str; 5] = ["path", "git", "url", "source", "develop"];
+            let public = !(LOCAL.contains(&rest) || inline_has(&e.value, &LOCAL));
+            out.add(name, public);
+        }
+    }
+    let private_index = tables
+        .iter()
+        .any(|t| ["tool.poetry.source", "tool.uv.index", "tool.pdm.source"].contains(&t.as_str()));
+    if private_index {
+        out.all_private(start);
+    }
+}
+
+/// package.json: dependency names. Scoped packages (`@scope/name`), local,
+/// workspace, git, URL and alias specifiers, and the package's own name are
+/// private; a `publishConfig.registry` makes every dependency private.
+fn package_json_names(text: &str, out: &mut Found) {
     let Ok(serde_json::Value::Object(root)) = serde_json::from_str::<serde_json::Value>(text)
     else {
         return;
     };
+    let start = out.0.len();
+    if let Some(name) = root.get("name").and_then(|v| v.as_str()) {
+        out.private(name);
+    }
+    const LOCAL: [&str; 14] = [
+        "file:",
+        "link:",
+        "workspace:",
+        "portal:",
+        "patch:",
+        "npm:",
+        "git",
+        "github:",
+        "gitlab:",
+        "bitbucket:",
+        "http:",
+        "https:",
+        ".",
+        "/",
+    ];
     for table in [
         "dependencies",
         "devDependencies",
@@ -819,18 +1061,54 @@ fn package_json_deps(text: &str, out: &mut Vec<String>) {
         "optionalDependencies",
     ] {
         if let Some(serde_json::Value::Object(deps)) = root.get(table) {
-            out.extend(deps.keys().cloned());
+            for (name, spec) in deps {
+                let spec = spec.as_str().unwrap_or("").trim();
+                let local = LOCAL.iter().any(|p| spec.starts_with(p))
+                    || spec.starts_with('~') && spec.contains('/')
+                    || spec.contains('/');
+                out.add(name, !name.starts_with('@') && !local);
+            }
         }
+    }
+    let private_registry = root
+        .get("publishConfig")
+        .and_then(|p| p.get("registry"))
+        .is_some();
+    if private_registry {
+        out.all_private(start);
     }
 }
 
-fn requirements_deps(text: &str, out: &mut Vec<String>) {
+/// requirements.txt: requirement names. Direct URL, VCS and path lines are
+/// private, and an index option (`-i`, `--index-url`, `--extra-index-url`,
+/// `-f`, `--find-links`) makes every requirement private.
+fn requirements_names(text: &str, out: &mut Found) {
+    let start = out.0.len();
+    let mut private_index = false;
     for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('-') {
+        let line = line.split(" #").next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        out.push(requirement_name(line).to_owned());
+        if line.starts_with('-') {
+            private_index |= [
+                "-i",
+                "--index-url",
+                "--extra-index-url",
+                "-f",
+                "--find-links",
+            ]
+            .iter()
+            .any(|o| line.starts_with(o));
+            continue;
+        }
+        let name = requirement_name(line);
+        if !name.is_empty() {
+            out.add(name, !requirement_is_direct(&line[name.len()..]));
+        }
+    }
+    if private_index {
+        out.all_private(start);
     }
 }
 
@@ -856,45 +1134,86 @@ fn last_segment(path: &str) -> Option<String> {
         .filter(|p| !p.is_empty())
 }
 
-fn go_mod_deps(text: &str, out: &mut Vec<String>) {
-    let mut block = false;
+/// go.mod: required modules by last segment. The module's own name and a
+/// module replaced by a local path are private.
+fn go_mod_names(text: &str, out: &mut Found) {
+    let mut required: Vec<String> = Vec::new();
+    let mut local: HashSet<String> = HashSet::new();
+    let mut block: Option<&str> = None;
     for line in text.lines() {
         let line = line.split("//").next().unwrap_or("").trim();
-        if block {
-            if line.starts_with(')') {
-                block = false;
-            } else if let Some(m) = line.split_whitespace().next() {
-                out.extend(last_segment(m));
-            }
-        } else if let Some(rest) = line.strip_prefix("require") {
-            let rest = rest.trim();
-            if rest.starts_with('(') {
-                block = true;
-            } else if let Some(m) = rest.split_whitespace().next() {
-                out.extend(last_segment(m));
-            }
-        }
-    }
-}
-
-fn package_swift_deps(text: &str, out: &mut Vec<String>) {
-    for line in text.lines().filter(|l| l.contains(".package(")) {
-        if let Some(i) = line.find("name:") {
-            if let Some(name) = quoted(&line[i..]).first() {
-                out.push((*name).to_owned());
+        let (directive, rest) = match block {
+            Some(_) if line.starts_with(')') => {
+                block = None;
                 continue;
             }
+            Some(d) => (d, line),
+            None => {
+                let (d, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+                let rest = rest.trim();
+                if rest.starts_with('(') {
+                    block = Some(match d {
+                        "require" => "require",
+                        "replace" => "replace",
+                        _ => "other",
+                    });
+                    continue;
+                }
+                (d, rest)
+            }
+        };
+        match directive {
+            "module" => out.0.extend(last_segment(rest).map(|n| (n, false))),
+            "require" => required.extend(rest.split_whitespace().next().map(str::to_owned)),
+            "replace" => {
+                if let Some((from, to)) = rest.split_once("=>") {
+                    let to = to.trim();
+                    if to.starts_with('.') || to.starts_with('/') {
+                        local.extend(from.split_whitespace().next().map(str::to_owned));
+                    }
+                }
+            }
+            _ => {}
         }
-        if let Some(i) = line.find("url:") {
-            if let Some(url) = quoted(&line[i..]).first() {
-                out.extend(last_segment(url));
+    }
+    for m in required {
+        if let Some(n) = last_segment(&m) {
+            out.add(&n, !local.contains(&m));
+        }
+    }
+}
+
+/// Package.swift: package dependencies. A `url:` dependency is public (its
+/// repository name, or its `name:`); a `path:` dependency and the
+/// package's own name are private.
+fn package_swift_names(text: &str, out: &mut Found) {
+    for line in text.lines() {
+        if let Some(i) = line.find("Package(") {
+            if let Some(j) = line[i..].find("name:") {
+                out.extend_private(quoted(&line[i + j..]).into_iter().take(1));
+            }
+            continue;
+        }
+        if !line.contains(".package(") {
+            continue;
+        }
+        let field = |f: &str| {
+            line.find(f)
+                .and_then(|i| quoted(&line[i..]).first().copied())
+        };
+        let public = field("url:").is_some() && field("path:").is_none();
+        if let Some(name) = field("name:") {
+            out.add(name, public);
+        } else if let Some(p) = field("url:").or_else(|| field("path:")) {
+            if let Some(n) = last_segment(p) {
+                out.add(&n, public);
             }
         }
     }
 }
 
-/// The repository name of every remote url in a git config.
-fn git_remote_names(text: &str, out: &mut Vec<String>) {
+/// The repository name of every remote url in a git config. Private.
+fn git_remote_names(text: &str, out: &mut Found) {
     let mut in_remote = false;
     for line in text.lines() {
         let line = line.trim();
@@ -905,25 +1224,30 @@ fn git_remote_names(text: &str, out: &mut Vec<String>) {
         if in_remote {
             if let Some((k, v)) = line.split_once('=') {
                 if k.trim() == "url" {
-                    out.extend(last_segment(v));
+                    out.0.extend(last_segment(v).map(|n| (n, false)));
                 }
             }
         }
     }
 }
 
-/// The terms of a project directory (source project): the names of its
-/// dependencies in `Cargo.toml`, `package.json`, `pyproject.toml`,
-/// `requirements.txt`, `go.mod` and `Package.swift` (those present at the
-/// top of `dir`), the directory's name, and the repository name of each
-/// remote in `.git/config`. Which directory is active is the caller's
-/// business.
+/// The terms of a project directory: names of dependencies from public
+/// registries as [`TermSource::Project`], and as
+/// [`TermSource::ProjectName`] the project's own names (the directory, the
+/// remotes' repositories in `.git/config`, the package names its manifests
+/// declare, workspace members) and every dependency that does not come
+/// from a public registry (path, git, workspace, URL, scoped npm packages,
+/// private registries). A name found both ways is private.
 ///
-/// Reads only those files, directly inside `dir`, each a regular file of at
-/// most [`crate::MAX_FILE_BYTES`] and never through a symbolic link; keeps
-/// only names, at most [`MAX_PROJECT_TERMS`]. Refuses `dir` when it is not a
-/// directory, is a symbolic link, is the home directory or is a filesystem
-/// root. Does not run git.
+/// The manifests read are `Cargo.toml`, `package.json`, `pyproject.toml`,
+/// `requirements.txt`, `go.mod` and `Package.swift`, those present at the
+/// top of `dir`. Which directory is active is the caller's business.
+///
+/// Reads only those files and `.git/config`, directly inside `dir`, each a
+/// regular file of at most [`crate::MAX_FILE_BYTES`] and never through a
+/// symbolic link; keeps only names, at most [`MAX_PROJECT_TERMS`]. Refuses
+/// `dir` when it is not a directory, is a symbolic link, is the home
+/// directory or is a filesystem root. Does not run git.
 pub fn project_terms(dir: &Path) -> Result<Vec<Term>, String> {
     let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("cannot read: {e}"))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -940,36 +1264,56 @@ pub fn project_terms(dir: &Path) -> Result<Vec<Term>, String> {
             return Err("the home directory is not a project".into());
         }
     }
-    let mut names: Vec<String> = Vec::new();
-    names.extend(real.file_name().map(|n| n.to_string_lossy().into_owned()));
+    let mut found = Found::default();
+    if let Some(n) = real.file_name() {
+        found.private(&n.to_string_lossy());
+    }
     let parsers: [(&str, NameParser); 6] = [
-        ("Cargo.toml", toml_deps),
-        ("pyproject.toml", toml_deps),
-        ("package.json", package_json_deps),
-        ("requirements.txt", requirements_deps),
-        ("go.mod", go_mod_deps),
-        ("Package.swift", package_swift_deps),
+        ("Cargo.toml", cargo_names),
+        ("pyproject.toml", pyproject_names),
+        ("package.json", package_json_names),
+        ("requirements.txt", requirements_names),
+        ("go.mod", go_mod_names),
+        ("Package.swift", package_swift_names),
     ];
     for (file, parse) in parsers {
         let path = real.join(file);
-        if path.exists() || std::fs::symlink_metadata(&path).is_ok() {
+        if std::fs::symlink_metadata(&path).is_ok() {
             if let Ok(text) = read_limited(&path) {
-                parse(&text, &mut names);
+                parse(&text, &mut found);
             }
         }
     }
     let git = real.join(".git");
     if std::fs::symlink_metadata(&git).is_ok_and(|m| m.is_dir()) {
         if let Ok(text) = read_limited(&git.join("config")) {
-            git_remote_names(&text, &mut names);
+            git_remote_names(&text, &mut found);
         }
     }
-    let mut seen = HashSet::new();
-    Ok(names
+    let mut private: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut order: Vec<String> = Vec::new();
+    for (name, is_public) in found.0 {
+        if !good_name(&name) {
+            continue;
+        }
+        if seen.insert(name.clone()) {
+            order.push(name.clone());
+        }
+        if !is_public {
+            private.insert(name);
+        }
+    }
+    Ok(order
         .into_iter()
-        .map(|n| n.trim().to_owned())
-        .filter(|n| good_name(n) && seen.insert(n.clone()))
         .take(MAX_PROJECT_TERMS)
-        .map(|n| Term::new(&n, TermSource::Project))
+        .map(|n| {
+            let source = if private.contains(&n) {
+                TermSource::ProjectName
+            } else {
+                TermSource::Project
+            };
+            Term::new(&n, source)
+        })
         .collect())
 }

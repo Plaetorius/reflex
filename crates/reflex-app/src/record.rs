@@ -15,6 +15,10 @@ use std::sync::{Arc, Mutex};
 pub struct Capture {
     inner: Arc<dyn Recorder>,
     requests: Mutex<Vec<RequestRecord>>,
+    /// The request text records carry for the request in progress, when it
+    /// differs from what the executor was given (a corrected transcript with
+    /// on-screen terms scrubbed, see `vocab::scrub`).
+    text: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for Capture {
@@ -29,6 +33,14 @@ impl Capture {
         Capture {
             inner,
             requests: Mutex::new(Vec::new()),
+            text: Mutex::new(None),
+        }
+    }
+
+    /// Sets (or clears) the request text action records carry.
+    pub fn set_text(&self, text: Option<String>) {
+        if let Ok(mut t) = self.text.lock() {
+            *t = text;
         }
     }
 
@@ -48,7 +60,14 @@ impl Capture {
 
 impl Recorder for Capture {
     fn record(&self, record: &ActionRecord) {
-        self.inner.record(record);
+        match self.text.lock().ok().and_then(|t| t.clone()) {
+            Some(text) => {
+                let mut r = record.clone();
+                r.request = text;
+                self.inner.record(&r);
+            }
+            None => self.inner.record(record),
+        }
     }
 
     fn record_request(&self, record: &RequestRecord) {

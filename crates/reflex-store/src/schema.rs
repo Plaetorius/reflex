@@ -137,9 +137,18 @@ CREATE TABLE vocab_version (version INTEGER NOT NULL);
 INSERT INTO vocab_version (version) VALUES (0);
 ";
 
+/// Version 6: `TermSource::ProjectName` (a project's own names and its
+/// non-registry dependencies, which never leave the machine). Rows stored
+/// as `project` before it cannot tell a public dependency from a private
+/// name, so all become `project_name`, the strict reading; the next
+/// `set_project_terms` adds the public dependencies again as `project`.
+const V6: &str = "
+UPDATE terms SET source = 'project_name' WHERE source = 'project';
+";
+
 /// Every migration, in order. Migration `i` takes the schema from version
 /// `i` to `i + 1`.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6];
 
 /// The schema version this build creates and understands.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;

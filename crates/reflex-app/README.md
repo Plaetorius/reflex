@@ -200,7 +200,7 @@ Engine to shell:
 
 | type | fields | meaning |
 |---|---|---|
-| `hello` | `protocol`, `version`, `mode` (`dry_run`/`real`), `talk_key` {`name`, `keycode`}, `overlay` {`position`, `linger_ms`}, `spend`?, `notes`, `routes_dir`?, `log_file`? | first line |
+| `hello` | `protocol`, `version`, `mode` (`dry_run`/`real`), `talk_key` {`name`, `keycode`}, `overlay` {`position`, `linger_ms`}, `spend`?, `notes`, `routes_dir`?, `log_file`?, `speech`? {`state` (`off`/`loading`/`ready`/`unavailable`), `line`} | first line |
 | `status` | `state` (`idle`/`listening`/`working`/`done`/`failed`/`stopped`), `line`, `ms`?, `dry_run`, `reason`? | state changed; `line` is ready to show |
 | `partial` | `text` | live transcript |
 | `corrected` | `text`, `parts` [{`text`, `heard`?}] | the final transcript after vocabulary correction; a part with `heard` was corrected (the shell underlines it) |
@@ -213,6 +213,7 @@ Engine to shell:
 | `spend` | `line` | fallback spend figures |
 | `error` | `message` | a line from the shell could not be used |
 | `bye` | | last line |
+| `speech` | `state`, `line` | the speech status changed (models loaded or failed); a `notice` with the same line is sent too. Speech is optional: typed requests work in every state |
 
 Shell to engine: `hello` {`protocol`} (optional), `typed` {`text`},
 `talk_down`, `talk_up`, `talk_cancel`, `confirm` {`id`, `yes`}, `cancel`

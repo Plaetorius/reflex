@@ -525,3 +525,52 @@ fn no_sound_record_without_vectors_or_for_typed_requests() {
     );
     assert_eq!(sounds.inner.requests().len(), 2);
 }
+
+/// What a request did, for comparing two ways of asking: intended
+/// outcomes, deliveries, messages sent, (routine, ok) of each record.
+type Outcome = (
+    Vec<String>,
+    Vec<fixture_app::LogEntry>,
+    usize,
+    Vec<(Option<String>, bool)>,
+);
+
+fn outcome(h: &H) -> Outcome {
+    (
+        h.intended(),
+        h.world.action_log(),
+        h.world.sent_messages().len(),
+        h.recorder
+            .requests()
+            .iter()
+            .map(|r| (r.routine.as_ref().map(|x| x.as_str().to_owned()), r.ok))
+            .collect(),
+    )
+}
+
+#[test]
+fn a_typed_line_and_the_same_final_give_the_same_decision_and_deliveries() {
+    for text in [OPEN_MARIA, SEND] {
+        let mut typed = harness(ExecMode::Drive, Answer::new(true), |_| {});
+        typed.session.handle(Input::Typed(text.into()));
+
+        let mic = Arc::new(Mic::default());
+        let m = mic.clone();
+        let mut spoken = harness(ExecMode::Drive, Answer::new(true), move |p| {
+            p.transcriber = Some(m)
+        });
+        spoken.session.handle(Input::TalkDown);
+        spoken.session.handle(Input::TalkUp);
+        spoken.heard(TranscriptUpdate::EndOfUtterance);
+        spoken.heard(TranscriptUpdate::Final(text.into()));
+
+        let (t, s) = (outcome(&typed), outcome(&spoken));
+        assert!(
+            !t.1.is_empty(),
+            "{text}: something was delivered: {:?}",
+            typed.events()
+        );
+        assert_eq!(t, s, "{text}: {:?} / {:?}", typed.events(), spoken.events());
+        assert_eq!(typed.recorder.requests().len(), 1);
+    }
+}

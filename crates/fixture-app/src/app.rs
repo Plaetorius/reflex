@@ -14,8 +14,8 @@ use objc2_app_kit::{
     NSUserInterfaceLayoutOrientation, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    ns_string, MainThreadMarker, NSArray, NSEdgeInsets, NSNotification, NSObject, NSObjectProtocol,
-    NSPoint, NSRect, NSSize, NSString, NSURL,
+    ns_string, MainThreadMarker, NSArray, NSBundle, NSEdgeInsets, NSNotification, NSObject,
+    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
 };
 use std::cell::{OnceCell, RefCell};
 
@@ -127,8 +127,11 @@ define_class!(
     // SAFETY: NSApplicationDelegate has no safety requirements, and each
     // method below has the signature the protocol declares.
     unsafe impl NSApplicationDelegate for AppDelegate {
-        #[unsafe(method(applicationDidFinishLaunching:))]
-        fn did_finish_launching(&self, _notification: &NSNotification) {
+        // The window is built before launch finishes, so it is in the
+        // accessibility tree from the first moment anyone can see the app,
+        // and a URL delivered during launch finds it.
+        #[unsafe(method(applicationWillFinishLaunching:))]
+        fn will_finish_launching(&self, _notification: &NSNotification) {
             self.build();
         }
 
@@ -139,11 +142,12 @@ define_class!(
                     continue;
                 };
                 let text = text.to_string();
+                // `background = true`: a deep link never activates the
+                // native app, whoever sent it.
                 self.change(|m| {
-                    let _ = m.open_url(&text, false);
+                    let _ = m.open_url(&text, true);
                 });
             }
-            self.activate();
         }
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
@@ -302,7 +306,12 @@ impl AppDelegate {
     fn build(&self) {
         let mtm = self.mtm();
         let app = NSApplication::sharedApplication(mtm);
-        app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        // A bundle is a regular app through its Info.plist. Only a bare
+        // binary (`cargo run`) needs the policy set, to get a Dock icon and
+        // menu bar. Setting it never activates the app.
+        if NSBundle::mainBundle().bundleIdentifier().is_none() {
+            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        }
         self.build_menu(&app);
 
         let search = self.text_field(ids::SEARCH, "Search");
@@ -433,12 +442,19 @@ impl AppDelegate {
         let model = self.ivars().model.borrow().clone();
         self.render(&model, true);
         if let Some(ui) = self.ivars().ui.get() {
-            ui.window.makeKeyAndOrderFront(None);
+            // The app never activates itself. The window is put on screen
+            // behind other windows and made the app's key window, which
+            // changes neither the active app nor the front app: the
+            // accessibility tree then reports it as the focused window, with
+            // the search field focused, even while the app is in the
+            // background. Whoever activates the app (a click, `open`
+            // without `-g`) brings the window forward.
+            ui.window.orderBack(None);
+            ui.window.makeKeyWindow();
         }
         if let Some(f) = model.focus() {
             self.focus_view(f);
         }
-        self.activate();
     }
 
     fn build_menu(&self, app: &NSApplication) {
@@ -484,15 +500,6 @@ impl AppDelegate {
         bar.addItem(&edit_item);
 
         app.setMainMenu(Some(&bar));
-    }
-
-    fn activate(&self) {
-        let app = NSApplication::sharedApplication(self.mtm());
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
-        if let Some(ui) = self.ivars().ui.get() {
-            ui.window.makeKeyAndOrderFront(None);
-        }
     }
 
     /// Applies `edit` to the model, then updates the views.

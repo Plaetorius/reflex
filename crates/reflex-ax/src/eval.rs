@@ -1,7 +1,7 @@
 //! The predicate evaluator: pure functions from a [`Predicate`] and an
 //! [`AxTree`] to a verdict, with no I/O and no model.
 
-use crate::record::{identifier_is_safe_to_record, ShownTexts};
+use crate::record::{hide_unsafe_identifiers, identifier_is_safe_to_record, ShownTexts};
 use reflex_types::{AxNode, AxTree, Predicate, Selector};
 
 /// Longest piece of on-screen text quoted in an [`explain`] message, in
@@ -173,8 +173,7 @@ pub fn explain(predicate: &Predicate, tree: &AxTree) -> String {
 /// which may have landed in an ordinary field.
 pub fn explain_redacting(predicate: &Predicate, tree: &AxTree, secrets: &[&str]) -> String {
     let texts = ShownTexts::of(tree);
-    let mut shown = predicate.redacted_of(secrets);
-    hide_unsafe_ids(&mut shown, &texts);
+    let shown = hide_unsafe_identifiers(&predicate.redacted_of(secrets), &texts);
     let x = Explainer {
         tree,
         secrets,
@@ -184,32 +183,6 @@ pub fn explain_redacting(predicate: &Predicate, tree: &AxTree, secrets: &[&str])
         return format!("{shown}: holds");
     }
     x.why_false(predicate, &shown)
-}
-
-/// Replaces every selector identifier in `p` that may not be recorded (see
-/// [`identifier_is_safe_to_record`]) with the redaction marker. Printing
-/// only: lookups use the original predicate.
-fn hide_unsafe_ids(p: &mut Predicate, texts: &ShownTexts) {
-    let hide = |sel: &mut Selector| {
-        if let Some(id) = &sel.identifier {
-            if !identifier_is_safe_to_record(id, texts) {
-                sel.identifier = Some(REDACTED.to_owned());
-            }
-        }
-    };
-    match p {
-        Predicate::Focused(sel) | Predicate::Exists(sel) => hide(sel),
-        Predicate::Value { target, .. }
-        | Predicate::Count { target, .. }
-        | Predicate::ChildCount { target, .. } => hide(target),
-        Predicate::All(ps) | Predicate::Any(ps) => {
-            ps.iter_mut().for_each(|p| hide_unsafe_ids(p, texts))
-        }
-        Predicate::Not(inner) => hide_unsafe_ids(inner, texts),
-        Predicate::Frontmost(_)
-        | Predicate::WindowTitle { .. }
-        | Predicate::FocusedValue { .. } => {}
-    }
 }
 
 /// Placeholder for hidden text.

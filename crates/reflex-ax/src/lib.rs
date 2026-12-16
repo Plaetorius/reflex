@@ -15,6 +15,10 @@
 
 mod checker;
 mod eval;
+#[cfg(test)]
+mod fake;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod locate;
 mod record;
 mod scan;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -25,9 +29,13 @@ mod mac;
 
 pub use checker::{EventChecker, QuickCheck, DEFAULT_SLICE};
 pub use eval::{eval, explain, explain_redacting, proven};
-pub use record::{identifier_is_safe_to_record, ShownTexts};
+pub use locate::{Identity, Refusal};
+pub use record::{
+    hide_unsafe_identifier, hide_unsafe_identifiers, identifier_is_safe_to_record, ShownTexts,
+    HIDDEN_IDENTIFIER,
+};
 pub use scan::{scan_url_schemes, AppSchemes, ScanReport, SkippedBundle};
 pub use walk::{Cut, CutReason};
 
 #[cfg(target_os = "macos")]
-pub use mac::{MacAx, MacAxConfig, MacSubscription};
+pub use mac::{front_pid, LocateError, MacAx, MacAxConfig, MacElement, MacSubscription};

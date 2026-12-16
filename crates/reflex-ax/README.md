@@ -19,7 +19,9 @@ The accessibility layer of Reflex and its model-free checker.
 
   The tree itself keeps every identifier, since selectors need them.
   `explain` applies this rule to node descriptions and to the printed
-  predicate.
+  predicate. `hide_unsafe_identifiers(&predicate, &shown)` and
+  `hide_unsafe_identifier(&selector, &shown)` do the same for any caller.
+  They replace each refused identifier with `<redacted>`, for printing only.
 - `explain(&Predicate, &AxTree) -> String`: what was expected and what was
   seen, for failure reports. It never contains the value of a secure node, and
   it prints the predicate as `Predicate::redacted()` gives it, so the
@@ -65,11 +67,30 @@ The accessibility layer of Reflex and its model-free checker.
       `AppNotFound`, never a silent switch;
     - one running instance is that instance;
     - several instances: the one frontmost, when exactly one is; otherwise
-      an error `Platform("ambiguous: ...")`. Pin one.
-  - `frontmost` (in trees, in `quick_eval` and in `resolve_pid`) comes from
-    the system: the system-wide `AXFocusedApplication`, falling back to
-    `NSWorkspace`. An app's own `AXFrontmost` is not used, because Obsidian
-    (Electron) reports true while another app is in front.
+      the error `AxError::Ambiguous { app, instances }`. Pin one.
+  - `front_pid()` is the one front-process read. It asks LaunchServices
+    (`GetFrontProcess`, as `lsappinfo front` does), messages no app, and
+    gives `None` when it cannot read, which counts as "not frontmost".
+    Trees, `quick_eval`, `resolve_pid` and `AxSource::frontmost` all use it.
+    Not used, and why:
+    - the app's own `AXFrontmost`: Obsidian reports true while another app
+      is in front;
+    - the system-wide `AXFocusedApplication` and `NSWorkspace`: in a
+      long-running process both stayed on the previous app for seconds.
+  - `element_at(&tree, path)` turns a path from one of this crate's
+    snapshots into a live `MacElement`. The handle offers `press`, `perform`,
+    `focus`, `set_value`, `identity` and `is_secure`.
+    - The process must still be `tree.pid`; otherwise it refuses with
+      `ProcessChanged`.
+    - At each level it lists the live children as the walk does and
+      compares their identities (role, identifier, title) with the
+      snapshot's.
+    - If the identities are the same and in the same order, it takes the
+      path index. Otherwise it takes the one child with the target's
+      identity.
+    - It refuses with `Changed` when no child has that identity, and with
+      `Ambiguous` when several do or one could not be read. It never
+      guesses.
   - On the first read of a process, `AXManualAccessibility` is set to true.
     Electron and Chromium apps otherwise build their tree lazily. Apps that
     do not know the attribute refuse it, and the refusal is ignored.
