@@ -92,17 +92,15 @@ fn press_speak_release_gives_partials_eou_final_and_clip() {
     t.wait_ready(WAIT).unwrap();
     assert!(t.last_utterance_audio().is_none());
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(600));
-    t.stop();
-    let ev = collect(&rx);
+    let ev = hold_for(&t, &rx, "open slack");
     assert_well_formed(&ev);
     assert_eq!(ev.first(), Some(&Partial("open".into())), "{ev:?}");
     assert!(ev.contains(&Partial("open slack".into())), "{ev:?}");
     assert_eq!(finals(&ev), vec!["open slack".to_string()]);
     let clip = t.last_utterance_audio().expect("clip after the final");
     assert_eq!(clip.sample_rate, 16_000);
-    // About 600 ms were fed; the first 400 ms are the "speech".
-    assert!(clip.samples.len() >= 400 * 16, "{}", clip.samples.len());
+    // At least the 200 ms of "speech" that made the two words were fed.
+    assert!(clip.samples.len() >= 200 * 16, "{}", clip.samples.len());
     assert!(clip.samples[..100].iter().all(|&s| s > 16_000));
 }
 
@@ -111,7 +109,7 @@ fn key_up_sends_end_of_utterance_at_once() {
     let t = fake(&["--final-delay-ms", "500"], speech(300));
     t.wait_ready(WAIT).unwrap();
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(400));
+    until_partial(&rx, "open slack");
     let up = Instant::now();
     t.stop();
     // Drain partials; the end of utterance must already be in the channel.
@@ -142,13 +140,11 @@ fn second_press_while_finalizing_is_queued() {
     let t = fake(&["--final-delay-ms", "300"], speech(300));
     t.wait_ready(WAIT).unwrap();
     let rx1 = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(400));
+    let mut e1 = until_partial(&rx1, "open slack");
     t.stop();
     let rx2 = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(400));
-    t.stop();
-    let e1 = collect(&rx1);
-    let e2 = collect(&rx2);
+    let e2 = hold_for(&t, &rx2, "open slack");
+    e1.extend(collect(&rx1));
     assert_well_formed(&e1);
     assert_well_formed(&e2);
     assert_eq!(finals(&e1), vec!["open slack".to_string()]);
@@ -160,12 +156,12 @@ fn second_start_without_stop_ends_the_first_press() {
     let t = fake(&[], speech(300));
     t.wait_ready(WAIT).unwrap();
     let rx1 = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(400));
+    let mut e1 = until_partial(&rx1, "open slack");
     let rx2 = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(400));
-    t.stop();
-    assert_eq!(finals(&collect(&rx1)), vec!["open slack".to_string()]);
-    assert_eq!(finals(&collect(&rx2)), vec!["open slack".to_string()]);
+    let e2 = hold_for(&t, &rx2, "open slack");
+    e1.extend(collect(&rx1));
+    assert_eq!(finals(&e1), vec!["open slack".to_string()]);
+    assert_eq!(finals(&e2), vec!["open slack".to_string()]);
 }
 
 #[test]
@@ -173,9 +169,8 @@ fn press_before_models_are_loaded_is_transcribed_when_ready() {
     let t = fake(&["--load-ms", "800"], speech(300));
     let rx = t.start().unwrap();
     assert_eq!(t.readiness(), Readiness::Loading);
-    std::thread::sleep(Duration::from_millis(400));
-    t.stop();
-    let ev = collect(&rx);
+    // The words come once the models are loaded.
+    let ev = hold_for(&t, &rx, "open slack");
     assert_well_formed(&ev);
     assert_eq!(finals(&ev), vec!["open slack".to_string()]);
     assert_eq!(t.readiness(), Readiness::Ready { load_ms: 800 });
@@ -194,9 +189,7 @@ fn model_end_of_utterance_while_held_starts_a_new_utterance() {
     );
     t.wait_ready(WAIT).unwrap();
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(700));
-    t.stop();
-    let ev = collect(&rx);
+    let ev = hold_for(&t, &rx, "and mail");
     assert_well_formed(&ev);
     assert_eq!(
         finals(&ev),
@@ -228,16 +221,18 @@ fn restarted_helper_keeps_working() {
     let t = fake(&["--die-on-begin", "2"], speech(300));
     t.wait_ready(WAIT).unwrap();
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(400));
-    t.stop();
-    assert_eq!(finals(&collect(&rx)), vec!["open slack".to_string()]);
+    assert_eq!(
+        finals(&hold_for(&t, &rx, "open slack")),
+        vec!["open slack".to_string()]
+    );
     let rx = t.start().unwrap();
     let _ = collect(&rx);
     t.wait_ready(WAIT).expect("restarted");
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(400));
-    t.stop();
-    assert_eq!(finals(&collect(&rx)), vec!["open slack".to_string()]);
+    assert_eq!(
+        finals(&hold_for(&t, &rx, "open slack")),
+        vec!["open slack".to_string()]
+    );
 }
 
 #[test]
@@ -246,9 +241,7 @@ fn microphone_path_with_fake_capture() {
     t.wait_ready(WAIT).unwrap();
     assert_eq!(t.mic_permission(), MicPermission::Authorized);
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(450));
-    t.stop();
-    let ev = collect(&rx);
+    let ev = hold_for(&t, &rx, "open slack");
     assert_well_formed(&ev);
     assert_eq!(finals(&ev), vec!["open slack".to_string()]);
     assert!(t.last_utterance_audio().is_some());
@@ -271,9 +264,9 @@ fn denied_microphone_closes_the_press_with_not_permitted() {
     // Asked again at each press (the user may have granted it since): the
     // press opens, records nothing, and closes without any event.
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    t.stop();
+    // The refused press closes its channel by itself; key up after that.
     assert_eq!(collect(&rx), vec![]);
+    t.stop();
     assert_eq!(t.take_error(), Some(VoiceError::NotPermitted));
 }
 
@@ -291,17 +284,18 @@ fn first_press_asks_for_permission_and_the_next_one_records_once_granted() {
     t.wait_ready(WAIT).unwrap();
     assert_eq!(t.mic_permission(), MicPermission::NotDetermined);
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    t.stop();
-    // No empty transcript: the channel closes with nothing, the cause is typed.
+    // No empty transcript: the channel closes with nothing, the cause is
+    // typed. It closes by itself; key up after that.
     assert_eq!(collect(&rx), vec![]);
+    t.stop();
     assert_eq!(t.take_error(), Some(VoiceError::NotPermitted));
     assert_eq!(t.mic_permission(), MicPermission::Authorized);
     // No restart needed after the grant.
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(450));
-    t.stop();
-    assert_eq!(finals(&collect(&rx)), vec!["open slack".to_string()]);
+    assert_eq!(
+        finals(&hold_for(&t, &rx, "open slack")),
+        vec!["open slack".to_string()]
+    );
 }
 
 #[test]
@@ -325,10 +319,10 @@ fn helper_exit_mid_utterance_closes_the_press_and_restarts() {
     let t = fake(&["--die-after-words", "1"], speech(400));
     t.wait_ready(WAIT).unwrap();
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    t.stop();
-    // At most the partials and the key-up end of utterance; never a final.
+    // The helper dies after the first word: the channel closes while the
+    // key is still held. Never a final.
     let ev = collect(&rx);
+    t.stop();
     assert!(finals(&ev).is_empty(), "{ev:?}");
     t.wait_ready(WAIT).expect("restarted");
     assert!(matches!(t.take_error(), Some(VoiceError::Runtime(m)) if m.contains("restarted")));
@@ -364,9 +358,10 @@ fn sound_vectors_follow_the_final_and_are_deterministic() {
     let t = fake(&[], speech(400));
     t.wait_ready(WAIT).unwrap();
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(600));
-    t.stop();
-    assert_eq!(finals(&collect(&rx)), vec!["open slack".to_string()]);
+    assert_eq!(
+        finals(&hold_for(&t, &rx, "open slack")),
+        vec!["open slack".to_string()]
+    );
     let sound = t.wait_utterance_sound(WAIT).expect("sound after the final");
     assert_eq!(t.last_utterance_sound(), Some(sound.clone()));
     assert_eq!(sound.encoder, reflex_voice::fake::ENCODER);
@@ -391,9 +386,7 @@ fn sound_vectors_follow_the_final_and_are_deterministic() {
     // The next key press clears it until its own vectors arrive.
     let rx = t.start().unwrap();
     assert_eq!(t.last_utterance_sound(), None);
-    std::thread::sleep(Duration::from_millis(300));
-    t.stop();
-    let _ = collect(&rx);
+    let _ = hold_for(&t, &rx, "open slack");
     assert!(t.wait_utterance_sound(WAIT).is_some());
 }
 
@@ -441,11 +434,9 @@ fn test_dir_plays_the_next_wav_at_each_press_without_the_microphone() {
     );
     t.wait_ready(WAIT).unwrap();
     let mut got = Vec::new();
-    for _ in 0..3 {
+    for want in ["one", "one two", "one two three"] {
         let rx = t.start().unwrap();
-        std::thread::sleep(Duration::from_millis(650));
-        t.stop();
-        let ev = collect(&rx);
+        let ev = hold_for(&t, &rx, want);
         assert_well_formed(&ev);
         got.extend(finals(&ev));
     }
@@ -474,9 +465,10 @@ fn test_wav_plays_the_same_file_at_every_press() {
     t.wait_ready(WAIT).unwrap();
     for _ in 0..2 {
         let rx = t.start().unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-        t.stop();
-        assert_eq!(finals(&collect(&rx)), vec!["open slack".to_string()]);
+        assert_eq!(
+            finals(&hold_for(&t, &rx, "open slack")),
+            vec!["open slack".to_string()]
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -490,17 +482,11 @@ fn keep_audio_writes_each_microphone_press_and_nothing_when_off() {
     let t = fake(&[], Input::Microphone);
     t.wait_ready(WAIT).unwrap();
     // Off: nothing written.
-    let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(350));
-    t.stop();
-    collect(&rx);
+    mic_press(&t);
     assert!(!root.exists());
     t.set_keep_audio_dir(Some(dir.clone()));
     for _ in 0..2 {
-        let rx = t.start().unwrap();
-        std::thread::sleep(Duration::from_millis(350));
-        t.stop();
-        assert_eq!(finals(&collect(&rx)), vec!["open slack".to_string()]);
+        assert_eq!(finals(&mic_press(&t)), vec!["open slack".to_string()]);
     }
     let idx = reflex_voice::keep::read_index(&dir).unwrap();
     assert_eq!(idx.len(), 2);
@@ -524,10 +510,7 @@ fn a_keep_label_marks_the_next_kept_press_only() {
     t.wait_ready(WAIT).unwrap();
     t.set_keep_audio_dir(Some(dir.clone()));
     let press = |t: &LocalTranscriber| {
-        let rx = t.start().unwrap();
-        std::thread::sleep(Duration::from_millis(350));
-        t.stop();
-        collect(&rx);
+        mic_press(t);
     };
     t.set_keep_label(Some("open slack".into()));
     press(&t);
@@ -747,15 +730,14 @@ fn front_phrases_reach_the_helper_and_are_sent_again_after_a_restart() {
     t.set_front_phrases(vec!["OPEN SLACK".into()]);
     let press = |t: &LocalTranscriber| {
         let rx = t.start().unwrap();
-        std::thread::sleep(Duration::from_millis(400));
-        t.stop();
-        collect(&rx)
+        hold_for(t, &rx, "open slack")
     };
     let events = press(&t);
     assert_eq!(finals(&events), vec!["OPEN SLACK".to_string()]);
     // With only front phrases set, the raw text is still reported.
     assert!(events.contains(&Heard("open slack".into())), "{events:?}");
-    let _ = press(&t);
+    // The helper dies as this press begins: its channel closes by itself.
+    let _ = collect(&t.start().unwrap());
     t.wait_ready(WAIT).expect("restarted");
     assert_eq!(finals(&press(&t)), vec!["OPEN SLACK".to_string()]);
     // An empty list clears them (a helper that does not die).
@@ -773,9 +755,10 @@ fn keep_audio_is_never_active_for_file_input() {
     t.set_keep_audio_dir(Some(root.clone()));
     t.wait_ready(WAIT).unwrap();
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(450));
-    t.stop();
-    assert_eq!(finals(&collect(&rx)), vec!["open slack".to_string()]);
+    assert_eq!(
+        finals(&hold_for(&t, &rx, "open slack")),
+        vec!["open slack".to_string()]
+    );
     assert!(!root.exists());
 }
 
@@ -785,9 +768,10 @@ fn phrases_reach_the_helper_and_replace_the_final() {
     t.wait_ready(WAIT).unwrap();
     // Without phrases: no hypotheses.
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(450));
-    t.stop();
-    assert_eq!(finals(&collect(&rx)), vec!["open slack".to_string()]);
+    assert_eq!(
+        finals(&hold_for(&t, &rx, "open slack")),
+        vec!["open slack".to_string()]
+    );
     assert_eq!(t.last_hypotheses(), None);
     t.set_phrases(vec!["Open Slack".into(), "close Slack".into()]);
     let deadline = Instant::now() + WAIT;
@@ -796,9 +780,10 @@ fn phrases_reach_the_helper_and_replace_the_final() {
     }
     assert_eq!(t.phrases_ready().map(|r| r.0), Some(2));
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(450));
-    t.stop();
-    assert_eq!(finals(&collect(&rx)), vec!["Open Slack".to_string()]);
+    assert_eq!(
+        finals(&hold_for(&t, &rx, "open slack")),
+        vec!["Open Slack".to_string()]
+    );
     let h = t.last_hypotheses().expect("hypotheses");
     assert_eq!(h.heard, "open slack");
     assert_eq!(h.chosen.as_deref(), Some("Open Slack"));
@@ -812,16 +797,18 @@ fn phrases_are_sent_again_to_a_restarted_helper() {
     t.wait_ready(WAIT).unwrap();
     t.set_phrases(vec!["OPEN SLACK".into()]);
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(400));
-    t.stop();
-    assert_eq!(finals(&collect(&rx)), vec!["OPEN SLACK".to_string()]);
+    assert_eq!(
+        finals(&hold_for(&t, &rx, "open slack")),
+        vec!["OPEN SLACK".to_string()]
+    );
     let rx = t.start().unwrap();
     let _ = collect(&rx);
     t.wait_ready(WAIT).expect("restarted");
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(400));
-    t.stop();
-    assert_eq!(finals(&collect(&rx)), vec!["OPEN SLACK".to_string()]);
+    assert_eq!(
+        finals(&hold_for(&t, &rx, "open slack")),
+        vec!["OPEN SLACK".to_string()]
+    );
 }
 
 #[test]
@@ -831,9 +818,7 @@ fn context_phrases_apply_until_replaced() {
     t.set_context_phrases(vec!["Yes".into()]);
     let press = |t: &LocalTranscriber| {
         let rx = t.start().unwrap();
-        std::thread::sleep(Duration::from_millis(350));
-        t.stop();
-        finals(&collect(&rx))
+        finals(&hold_for(t, &rx, "yes"))
     };
     assert_eq!(press(&t), vec!["Yes".to_string()]);
     t.set_context_phrases(vec![]);
@@ -851,9 +836,7 @@ fn chosen_final(script: &str, phrases: &[&str], choose: &str) -> (Vec<String>, O
     t.wait_ready(WAIT).unwrap();
     t.set_phrases(phrases.iter().map(|p| p.to_string()).collect());
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(100 * words as u64 + 250));
-    t.stop();
-    (finals(&collect(&rx)), t.last_heard())
+    (finals(&hold_for(&t, &rx, script)), t.last_heard())
 }
 
 #[test]
@@ -888,6 +871,32 @@ fn a_phrase_never_drops_a_negation_or_extra_words() {
     assert_eq!(heard.as_deref(), Some("close brave"));
 }
 
+/// As [`hold_for`], with timestamps: held until the partial `want`, then
+/// key up and everything until the channel closes.
+fn hold_events(
+    t: &LocalTranscriber,
+    rx: &Receiver<TranscriptEvent>,
+    want: &str,
+) -> Vec<TranscriptEvent> {
+    let deadline = Instant::now() + WAIT;
+    let mut out = Vec::new();
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(e) => {
+                let done = matches!(&e.update, Partial(p) if p == want);
+                out.push(e);
+                if done {
+                    break;
+                }
+            }
+            Err(e) => panic!("no partial {want:?} ({e:?}); got {out:?}"),
+        }
+    }
+    t.stop();
+    out.extend(collect_events(rx));
+    out
+}
+
 /// Everything until the channel closes, with timestamps.
 fn collect_events(rx: &Receiver<TranscriptEvent>) -> Vec<TranscriptEvent> {
     let deadline = Instant::now() + WAIT;
@@ -911,9 +920,7 @@ fn heard_press(args: &[&str], phrases: Option<Vec<String>>) -> Vec<TranscriptEve
         t.set_phrases(p);
     }
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(400));
-    t.stop();
-    collect_events(&rx)
+    hold_events(&t, &rx, "close brave")
 }
 
 /// The heard and final of the events, and whether the heard came just
@@ -988,9 +995,7 @@ fn disagreeing_press(
         t.set_phrases(p);
     }
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(650));
-    t.stop();
-    let ev = collect_events(&rx);
+    let ev = hold_events(&t, &rx, script);
     let refused = t.last_hypotheses().and_then(|h| h.refused);
     (ev, t.last_heard(), refused)
 }

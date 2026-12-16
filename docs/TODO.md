@@ -32,7 +32,7 @@ Legend: `[x]` done, `[ ]` open, `[~]` in work.
 - [x] Local two-model speech, push-to-talk, phrase preference
 - [x] Front-app phrase bias
 - [x] Practice mode with labels; per-press audio keep and discard
-- [~] Tests free of fixed holds (CI stability)
+- [x] Tests free of fixed holds (CI stability)
 - [ ] 6.3 100-command benchmark on real recordings — needs the human (a practice pass)
 
 ## C. Measure (M3)
