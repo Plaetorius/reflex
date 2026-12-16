@@ -37,6 +37,8 @@ pub enum TestSource {
     File(PathBuf),
     /// The next `*.wav` of this directory, in name order, at each press.
     Dir(PathBuf),
+    /// The next file of this list at each press.
+    Files(Vec<PathBuf>),
 }
 
 /// WAV files played instead of the microphone, one per key press.
@@ -95,6 +97,12 @@ impl TestWavs {
     pub fn next_file(&self) -> Result<PathBuf, VoiceError> {
         match &self.source {
             TestSource::File(f) => Ok(f.clone()),
+            TestSource::Files(files) => {
+                let i = self.next.fetch_add(1, Ordering::SeqCst);
+                files.get(i).cloned().ok_or_else(|| {
+                    VoiceError::Unavailable(format!("no file left ({} played)", files.len()))
+                })
+            }
             TestSource::Dir(d) => {
                 let files = Self::list(d)?;
                 let i = self.next.fetch_add(1, Ordering::SeqCst);
@@ -123,6 +131,10 @@ impl TestWavs {
             TestSource::File(f) => format!(
                 "reflex-voice: test audio source active ({TEST_WAV_ENV}={}): each talk-key press plays this file, the microphone is not used",
                 f.display()
+            ),
+            TestSource::Files(f) => format!(
+                "reflex-voice: test audio source active: {} files, one per press, the microphone is not used",
+                f.len()
             ),
             TestSource::Dir(d) => format!(
                 "reflex-voice: test audio source active ({TEST_DIR_ENV}={}): each talk-key press plays the next .wav in name order, the microphone is not used",

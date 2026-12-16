@@ -231,6 +231,119 @@ say -o 1.wav --data-format=LEI16@16000 "open calendar"
 REFLEX_VOICE_TEST_DIR=. cargo run --release -p reflex-voice --example ptt -- --seconds 2.6 --presses 3
 ```
 
+### Preferring known phrases
+
+Use `TranscriberConfig::phrases: Vec<String>` at start, or
+`LocalTranscriber::set_phrases(Vec<String>)` at any time, to give the app
+names and routine triggers the matcher knows, spelled as it knows them.
+
+**What the helper does with them:**
+
+- **Preparation.** It builds a token trie of the phrases in the background.
+  Each phrase gets several spellings: as given and lower case, capitalised
+  or not, with and without a period. Names are also tried as they are said:
+  "iTerm" as "i Term", "T3" as "T 3" and "T three". It runs the final model's prediction
+  network once per trie node; 81 phrases took 611 ms.
+- **Readiness.** `phrases_ready()` reports the list as in use once the
+  helper says so.
+- **Scoring each final.** The final model's encoder runs again on the
+  segment. Then, with the full joint (`RNNTJoint.mlmodelc`, fetched by
+  `download-models.sh tdt`), a beam-pruned Viterbi search finds each
+  phrase's best TDT alignment score. The greedy transcript is scored the
+  same way.
+- **Replacing the transcript.** A phrase replaces the transcript, exactly as
+  the caller spelled it, when both hold:
+  - it scores at most 8 below the greedy transcript (log-probability,
+    `--phrase-margin`);
+  - it is at least 1 above the next phrase (`--phrase-gap`).
+- **What the caller can read.** `last_hypotheses()` gives what the model
+  heard, the phrase chosen, and the best phrases with their scores, so the
+  matcher can also choose or confirm.
+- **Empty finals.** If the final model returns nothing while the streaming
+  model heard words, the final is those words, not "".
+
+A phrase must explain all the audio. "Open Slack now" therefore keeps its
+extra word, and off-list apps ("open Notion", "close Zoom") were never
+replaced in the runs below.
+
+**Measured on synthetic speech only.** Source: `say`, 6 voices, every other
+voice at rate 230, 81 phrases, 20 target commands. One copy in three had its
+first 120 ms of speech cut. Measured with the `replay` example; numbers
+below:
+
+| | Without phrases | With phrases |
+|---|---|---|
+| Exact command, all 180 | 107 (59.4%) | 169 (93.9%) |
+| Plain copies (120) | 87 | 116 |
+| Onset-cut copies (60) | 20 | 53 |
+| Empty finals | 5 | 0 |
+| A wrong phrase chosen | n/a | 5 (4 "open iTunes" for "open iTerm", 1 "today") |
+| Off-list sentences replaced (30) | n/a | 0 |
+| Near commands replaced (36) | n/a | 0 |
+| Scoring time per final, p50 / max | n/a | 47 / 72 ms |
+| Key up to final, p50 / p95 / max | | 128 / 139 / 154 ms |
+
+How the two columns were run:
+
+- **Without phrases:** held 600 ms past the file. Some finals then came
+  before key up, so no latency is given for this column. The real-models
+  test measured 79 / 102 ms (p50 / p95).
+- **With phrases:** held 300 ms past the file.
+- **Not in the table:** the "i Term" spellings were added after this run. On
+  a 48-file subset, they fixed one more "open iTerm" and changed nothing
+  else. `say`'s "iTerm" is heard as "Open it on" or "Open items", and the
+  model prefers iTunes there.
+
+**Empty finals and press length (synthetic):**
+
+- **Where empty finals came from.** All 5 came from onset-cut copies. The
+  final model returned nothing; in 3 of them, the streaming model had heard
+  a word. Phrases, or the partial fallback, now fill them.
+- **Pauses.** Leading silence of 0.3 to 1.5 s, with or without noise, and
+  pauses of 0.3 to 1.2 s between words, gave one correct final each.
+- **Press length.** There is no minimum length in the pipeline. "Today"
+  (speech 0.47 s) worked with a 300 ms hold. "Open calendar" needed 600 to
+  750 ms, which is about when its last syllable ends. A press released
+  before the speech ends loses the rest ("Open cal").
+
+Real speech, with the human's own voice and microphone, has not been
+measured yet. To measure it, keep presses (below), then run `replay --dir`
+with `--phrases`.
+
+### Keeping presses for development (opt-in)
+
+`TranscriberConfig::keep_audio_dir: Option<PathBuf>`, or
+`LocalTranscriber::set_keep_audio_dir(Option<PathBuf>)` at any time. `None`
+is the default: nothing is written. With a directory, every microphone press
+that produced audio adds:
+
+- **One WAV:** `<UTC time>-<counter>.wav`, for example
+  `20261215T212401.123Z-0001.wav`.
+  - It holds exactly the audio the recognizer received, 16 kHz mono 16-bit.
+  - The name contains no user text.
+  - Name order is time order.
+- **One line in `index.jsonl`,** with these fields:
+  - `file`
+  - `utc`
+  - `started_unix_ms`
+  - `duration_ms`
+  - `transcript` (the press's finals, joined)
+  - `capture` (the `CaptureTiming`, or null)
+
+The directory is created with mode 0700 and the files with 0600. Nothing is
+uploaded; the crate has no network code. The switch has no effect with file
+or sample input (`REFLEX_VOICE_TEST_*`, `Input::Samples`).
+
+Replay a kept directory in either of two ways:
+
+- **Through the app:** `REFLEX_VOICE_TEST_DIR=<dir>` plays its WAVs in the
+  order they were spoken. `index.jsonl` is ignored.
+- **Through the recognizer only:**
+  `cargo run --release -p reflex-voice --example replay -- --dir <dir>` plays
+  every file in the index as a press. It prints the kept and new transcript,
+  and the time from key up to the final, for each file. It ends with how many
+  match, how many are empty, and the latency percentiles.
+
 ### Input probe (does not record)
 
 `reflex-voice-coreml --probe-input [--runs N]` times each step a key press
@@ -250,7 +363,8 @@ before and after `prepare()`. It never starts the engine.
   `docs/DECISIONS.md`, the caller may pass that clip to tier 3 only inside a
   realtime session the user has turned on. That setting is off by default.
   Tiers 1 and 2 stay local.
-- **Nothing is written to disk by the library.** The utterance clip is kept in
+- **Nothing is written to disk by the library unless `keep_audio_dir` is
+  set.** The utterance clip is kept in
   memory only and replaced at the next key press. The helper writes nothing
   either. It cuts FluidAudio's logging to warnings, so no transcript text
   reaches the system log. The benchmark binary writes only to paths you give

@@ -9,7 +9,7 @@
 //! nothing leaves the machine: this module has no network or file-writing code.
 
 use crate::locate::{self, ModelDirs};
-use crate::protocol::{self, CaptureTiming, HelperLine, MicPermission};
+use crate::protocol::{self, CaptureTiming, HelperLine, Hypotheses, MicPermission};
 use crate::session::Session;
 use reflex_types::{AudioClip, Transcriber, TranscriptEvent, UtteranceSound, VoiceError};
 use std::collections::VecDeque;
@@ -52,6 +52,15 @@ pub struct TranscriberConfig {
     pub end_of_utterance_debounce_ms: u32,
     /// Chunk size for [`Input::Samples`].
     pub chunk_ms: u32,
+    /// Keep a local copy of each microphone press in this directory: a WAV
+    /// of the audio the recognizer received and a line in `index.jsonl`
+    /// (see [`crate::keep`]). `None` (the default): nothing is written.
+    /// Ignored for file or sample input.
+    pub keep_audio_dir: Option<PathBuf>,
+    /// Phrases the recognizer should prefer (app names, routine triggers),
+    /// as the matcher knows them. Empty: none. Change them later with
+    /// [`LocalTranscriber::set_phrases`].
+    pub phrases: Vec<String>,
 }
 
 impl Default for TranscriberConfig {
@@ -62,6 +71,8 @@ impl Default for TranscriberConfig {
             helper: None,
             end_of_utterance_debounce_ms: 320,
             chunk_ms: 80,
+            keep_audio_dir: None,
+            phrases: Vec::new(),
         }
     }
 }
@@ -128,6 +139,17 @@ struct State {
     /// Sound vectors of the latest key press, once they arrived.
     last_sound: Option<UtteranceSound>,
     last_capture: Option<CaptureTiming>,
+    /// Where to keep each microphone press, if anywhere.
+    keep_dir: Option<PathBuf>,
+    /// Finals of the front press so far, for the kept index line.
+    press_finals: Vec<String>,
+    /// Whether the front press's clip arrived.
+    press_clip: bool,
+    /// The caller's phrases, sent again to a restarted helper.
+    phrases: Vec<String>,
+    last_hypotheses: Option<Hypotheses>,
+    /// The helper's last "phrases ready" report: count and build time.
+    phrases_ready: Option<(usize, f64)>,
     /// Key presses started on the current helper, and sound lines received
     /// from it (one per press, in order). The latest press's sound is in when
     /// they are equal.
@@ -206,14 +228,19 @@ impl LocalTranscriber {
             "--encoder-id".into(),
             ENCODER_ID.into(),
         ];
-        Self::start_helper(
+        let t = Self::start_helper(
             HelperCommand {
                 program: helper,
                 args,
             },
             config.input,
             config.chunk_ms,
-        )
+        )?;
+        t.set_keep_audio_dir(config.keep_audio_dir);
+        if !config.phrases.is_empty() {
+            t.set_phrases(config.phrases);
+        }
+        Ok(t)
     }
 
     /// Runs `command` as the helper instead of the installed one. For tests
@@ -253,6 +280,12 @@ impl LocalTranscriber {
                 last_clip: None,
                 last_sound: None,
                 last_capture: None,
+                keep_dir: None,
+                press_finals: Vec::new(),
+                press_clip: false,
+                phrases: Vec::new(),
+                last_hypotheses: None,
+                phrases_ready: None,
                 presses: 0,
                 sounds: 0,
                 last_error: None,
@@ -298,6 +331,43 @@ impl LocalTranscriber {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
+    }
+
+    /// Starts or stops keeping a local copy of each microphone press in
+    /// `dir` (see [`crate::keep`] and [`TranscriberConfig::keep_audio_dir`]).
+    /// Takes effect from the next press that ends. `None` stops it. Has no
+    /// effect with file or sample input.
+    pub fn set_keep_audio_dir(&self, dir: Option<PathBuf>) {
+        lock(&self.inner.st).keep_dir = dir;
+    }
+
+    /// Replaces the phrases the recognizer should prefer: app names and
+    /// routine triggers, spelled as the matcher knows them. A final whose
+    /// audio fits one of them about as well as what the model heard becomes
+    /// that phrase, exactly as given here. The list is prepared in the
+    /// background (well under a second for a few hundred phrases, a target);
+    /// presses before that use the previous list. Empty: none.
+    pub fn set_phrases(&self, phrases: Vec<String>) {
+        let mut st = lock(&self.inner.st);
+        st.phrases = phrases;
+        st.phrases_ready = None;
+        if let Some(p) = &st.proc {
+            let body = serde_json::to_vec(&st.phrases).unwrap_or_default();
+            let _ = write_frame(&p.stdin, &protocol::frame(protocol::PHRASES, &body));
+        }
+    }
+
+    /// The number of phrases in use and the time the helper took to prepare
+    /// them, once the last list set is in use. `None` before.
+    pub fn phrases_ready(&self) -> Option<(usize, f64)> {
+        lock(&self.inner.st).phrases_ready
+    }
+
+    /// How the last final compared with the phrases: what the model heard,
+    /// the phrase that replaced it, and the best phrases with scores. `None`
+    /// without phrases, or before the current press's final.
+    pub fn last_hypotheses(&self) -> Option<Hypotheses> {
+        lock(&self.inner.st).last_hypotheses.clone()
     }
 
     /// Capture timing of the last microphone press: time from key down to
@@ -377,6 +447,12 @@ fn spawn(inner: &Arc<Inner>, st: &mut State) -> Result<(), VoiceError> {
         log_tail,
         feeder_stop: None,
     });
+    if !st.phrases.is_empty() {
+        if let Some(p) = &st.proc {
+            let body = serde_json::to_vec(&st.phrases).unwrap_or_default();
+            let _ = write_frame(&p.stdin, &protocol::frame(protocol::PHRASES, &body));
+        }
+    }
     st.readiness = Readiness::Loading;
     st.presses = 0;
     st.sounds = 0;
@@ -456,6 +532,8 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
             inner.ready_cv.notify_all();
         }
         HelperLine::Mic(p) => st.mic = p,
+        HelperLine::Hypotheses(h) => st.last_hypotheses = Some(h),
+        HelperLine::PhrasesReady { count, build_ms } => st.phrases_ready = Some((count, build_ms)),
         HelperLine::Capture(c) => {
             // One line per microphone press, so a real press shows where its
             // first audio went. No transcript in it.
@@ -475,6 +553,9 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
             }
         }
         HelperLine::Final { text, at_unix_ms } => {
+            if st.keep_dir.is_some() && !text.is_empty() {
+                st.press_finals.push(text.clone());
+            }
             if let Some(live) = st.sessions.front_mut() {
                 let evs = live.session.final_text(text, at_unix_ms.unwrap_or(now));
                 send_all(live, evs);
@@ -484,6 +565,7 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
             started_unix_ms,
             samples,
         } => {
+            st.press_clip = true;
             st.last_clip = Some(AudioClip {
                 started_unix_ms,
                 sample_rate: crate::audio::SAMPLE_RATE,
@@ -491,6 +573,17 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
             });
         }
         HelperLine::Done => {
+            let finals = std::mem::take(&mut st.press_finals);
+            let had_clip = std::mem::take(&mut st.press_clip);
+            if let (true, Some(dir), Input::Microphone, Some(clip)) =
+                (had_clip, &st.keep_dir, &inner.input, &st.last_clip)
+            {
+                if let Err(e) =
+                    crate::keep::write_press(dir, clip, &finals.join(" "), st.last_capture.as_ref())
+                {
+                    eprintln!("reflex-voice: keep audio in {}: {e}", dir.display());
+                }
+            }
             if let Some(mut live) = st.sessions.pop_front() {
                 let evs = live.session.done(now);
                 send_all(&live, evs);
@@ -706,6 +799,7 @@ impl Transcriber for LocalTranscriber {
         st.presses += 1;
         st.last_sound = None;
         st.last_capture = None;
+        st.last_hypotheses = None;
         Ok(rx)
     }
 

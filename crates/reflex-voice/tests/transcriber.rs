@@ -470,3 +470,95 @@ fn test_wav_plays_the_same_file_at_every_press() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn keep_audio_writes_each_microphone_press_and_nothing_when_off() {
+    let root = std::env::temp_dir().join(format!("reflex-voice-kept-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("kept");
+    // The fake helper's microphone: fake audio, no device.
+    let t = fake(&[], Input::Microphone);
+    t.wait_ready(WAIT).unwrap();
+    // Off: nothing written.
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(350));
+    t.stop();
+    collect(&rx);
+    assert!(!root.exists());
+    t.set_keep_audio_dir(Some(dir.clone()));
+    for _ in 0..2 {
+        let rx = t.start().unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        t.stop();
+        assert_eq!(finals(&collect(&rx)), vec!["open slack".to_string()]);
+    }
+    let idx = reflex_voice::keep::read_index(&dir).unwrap();
+    assert_eq!(idx.len(), 2);
+    for e in &idx {
+        assert_eq!(e.transcript, "open slack");
+        assert!(e.duration_ms >= 200, "{e:?}");
+        let wav = reflex_voice::audio::read_wav_16k(&dir.join(&e.file)).unwrap();
+        assert_eq!(wav.len() as u64, e.duration_ms * 16);
+    }
+    let line = std::fs::read_to_string(dir.join("index.jsonl")).unwrap();
+    assert!(line.contains("\"first_sample_ms\":100.0"), "{line}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn keep_audio_is_never_active_for_file_input() {
+    let root = std::env::temp_dir().join(format!("reflex-voice-kept-files-{}", std::process::id()));
+    let t = fake(&[], speech(300));
+    t.set_keep_audio_dir(Some(root.clone()));
+    t.wait_ready(WAIT).unwrap();
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(450));
+    t.stop();
+    assert_eq!(finals(&collect(&rx)), vec!["open slack".to_string()]);
+    assert!(!root.exists());
+}
+
+#[test]
+fn phrases_reach_the_helper_and_replace_the_final() {
+    let t = fake(&[], speech(300));
+    t.wait_ready(WAIT).unwrap();
+    // Without phrases: no hypotheses.
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(450));
+    t.stop();
+    assert_eq!(finals(&collect(&rx)), vec!["open slack".to_string()]);
+    assert_eq!(t.last_hypotheses(), None);
+    t.set_phrases(vec!["Open Slack".into(), "close Slack".into()]);
+    let deadline = Instant::now() + WAIT;
+    while t.phrases_ready().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(t.phrases_ready().map(|r| r.0), Some(2));
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(450));
+    t.stop();
+    assert_eq!(finals(&collect(&rx)), vec!["Open Slack".to_string()]);
+    let h = t.last_hypotheses().expect("hypotheses");
+    assert_eq!(h.heard, "open slack");
+    assert_eq!(h.chosen.as_deref(), Some("Open Slack"));
+}
+
+#[test]
+fn phrases_are_sent_again_to_a_restarted_helper() {
+    // The helper dies at its second key press and is restarted; the press
+    // after that uses the phrases set before the restart.
+    let t = fake(&["--die-on-begin", "2"], speech(300));
+    t.wait_ready(WAIT).unwrap();
+    t.set_phrases(vec!["OPEN SLACK".into()]);
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    t.stop();
+    assert_eq!(finals(&collect(&rx)), vec!["OPEN SLACK".to_string()]);
+    let rx = t.start().unwrap();
+    let _ = collect(&rx);
+    t.wait_ready(WAIT).expect("restarted");
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    t.stop();
+    assert_eq!(finals(&collect(&rx)), vec!["OPEN SLACK".to_string()]);
+}

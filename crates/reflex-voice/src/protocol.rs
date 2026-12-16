@@ -20,6 +20,9 @@ pub const END: u8 = b'E';
 pub const MIC_START: u8 = b'M';
 /// Close the microphone and end the utterance (key up).
 pub const MIC_STOP: u8 = b'S';
+/// The caller's phrases (app names, routine triggers): a UTF-8 JSON array of
+/// strings. Replaces the previous list. Each final is scored against them.
+pub const PHRASES: u8 = b'P';
 /// Ask for a usage line.
 pub const USAGE: u8 = b'U';
 /// Quit.
@@ -113,6 +116,22 @@ impl std::fmt::Display for CaptureTiming {
     }
 }
 
+/// How a final compared with the caller's phrases (the `hypotheses` line,
+/// sent just before the final when phrases are set).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hypotheses {
+    /// The final model's own (greedy) transcript.
+    pub heard: String,
+    /// The phrase that replaced it in the final, if one did.
+    pub chosen: Option<String>,
+    /// The best phrases, best first, with their score: the log-probability of
+    /// the audio under the phrase minus that under the heard transcript (0 or
+    /// more: at least as likely as what was heard).
+    pub candidates: Vec<(String, f32)>,
+    /// Time the helper spent scoring.
+    pub compute_ms: f64,
+}
+
 /// One line from the helper.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HelperLine {
@@ -161,6 +180,15 @@ pub enum HelperLine {
         compute_ms: f64,
         /// Why there are none, if it failed.
         error: Option<String>,
+    },
+    /// The final that follows, compared with the caller's phrases.
+    Hypotheses(Hypotheses),
+    /// A phrase list is in use from now on.
+    PhrasesReady {
+        /// Phrases in the list.
+        count: usize,
+        /// Time the helper took to prepare them.
+        build_ms: f64,
     },
     /// Capture timing of the microphone press that just ended, before its
     /// clip.
@@ -214,6 +242,29 @@ pub fn parse_line(line: &str) -> Result<HelperLine, String> {
         }
         Some("done") => HelperLine::Done,
         Some("sound") => parse_sound(&v)?,
+        Some("hypotheses") => HelperLine::Hypotheses(Hypotheses {
+            heard: s("heard"),
+            chosen: v.get("chosen").and_then(|x| x.as_str()).map(str::to_string),
+            candidates: v
+                .get("candidates")
+                .and_then(|c| c.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|c| {
+                            Some((
+                                c.get("text")?.as_str()?.to_string(),
+                                c.get("score")?.as_f64()? as f32,
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            compute_ms: v.get("compute_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
+        }),
+        Some("phrases") => HelperLine::PhrasesReady {
+            count: v.get("count").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+            build_ms: v.get("build_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
+        },
         Some("capture") => {
             let f = |k: &str| v.get(k).and_then(|x| x.as_f64());
             let b = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
@@ -420,5 +471,19 @@ mod tests {
         };
         assert_eq!(c.first_sample_ms, None);
         assert!(c.to_string().ends_with("key-up buffer not seen"), "{c}");
+    }
+
+    #[test]
+    fn hypotheses_line() {
+        let l = parse_line(
+            r#"{"ev":"hypotheses","heard":"Close slog.","chosen":"close Slack","candidates":[{"text":"close Slack","score":1.5},{"text":"close Safari","score":-7}],"compute_ms":12}"#,
+        )
+        .unwrap();
+        let HelperLine::Hypotheses(h) = l else {
+            panic!("{l:?}")
+        };
+        assert_eq!(h.heard, "Close slog.");
+        assert_eq!(h.chosen.as_deref(), Some("close Slack"));
+        assert_eq!(h.candidates[1], ("close Safari".to_string(), -7.0));
     }
 }

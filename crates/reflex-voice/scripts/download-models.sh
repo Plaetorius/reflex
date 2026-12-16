@@ -59,6 +59,8 @@ tdt() {
   for b in Preprocessor.mlmodelc Encoder.mlmodelc Decoder.mlmodelc JointDecision.mlmodelc; do
     mlmodelc "$TDT_REPO" "$TDT_REV" "" "$b" "$d"
   done
+  # Full joint log-probabilities (3.4 MB), for scoring the caller's phrases.
+  mlmodelc "$TDT_REPO" "$TDT_REV" "" RNNTJoint.mlmodelc "$d" no
   fetch "$HF/$TDT_REPO/resolve/$TDT_REV/parakeet_vocab.json" "$d/parakeet_vocab.json"
 }
 

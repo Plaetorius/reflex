@@ -14,6 +14,8 @@
 //! - [`locate`]: where the speech helper and the models are found.
 //! - [`protocol`]: the pipe protocol to the helper process.
 //! - [`fake`]: what the fake helper answers, for tests.
+//! - [`keep`]: opt-in local copy of each microphone press (WAV and
+//!   `index.jsonl`), for development.
 //! - [`test_audio`]: `REFLEX_VOICE_TEST_WAV` / `REFLEX_VOICE_TEST_DIR`, WAV
 //!   files instead of the microphone, to run the whole chain without one.
 //! - [`score`], [`commands`], [`audio`]: the speech benchmark's scoring,
@@ -45,6 +47,7 @@
 pub mod audio;
 pub mod commands;
 pub mod fake;
+pub mod keep;
 pub mod locate;
 pub mod protocol;
 pub mod score;
@@ -52,7 +55,7 @@ pub mod session;
 pub mod test_audio;
 mod transcriber;
 
-pub use protocol::{CaptureTiming, MicPermission};
+pub use protocol::{CaptureTiming, Hypotheses, MicPermission};
 pub use reflex_types::{
     AudioClip, Transcriber, TranscriptEvent, TranscriptUpdate, UtteranceSound, VoiceError,
     WordSound,

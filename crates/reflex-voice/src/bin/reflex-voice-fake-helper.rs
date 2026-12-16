@@ -25,6 +25,9 @@
 //!   once N words were recognised, then start a new segment
 //! - `--encoder-id ID`: echoed in sound lines (default `fake-encoder-v1`)
 //!
+//! With phrases (`P` frame), a final equal to a phrase ignoring case becomes
+//! that phrase, after a `hypotheses` line.
+//!
 //! In live mode each key press ends with a sound line after `done`, with
 //! deterministic vectors of `reflex_voice::fake::DIM` values: a word's vector
 //! depends only on the word (`reflex_voice::fake::word_vector`), and the utterance vector is the mean of
@@ -43,6 +46,7 @@ enum Cmd {
     Begin(f64),
     Audio(Vec<f32>),
     End,
+    Phrases(Vec<String>),
     Failed(&'static str, String),
 }
 
@@ -152,6 +156,10 @@ fn main() {
                     protocol::END => {
                         let _ = tx.send(Cmd::End);
                     }
+                    protocol::PHRASES => {
+                        let list: Vec<String> = serde_json::from_slice(&body).unwrap_or_default();
+                        let _ = tx.send(Cmd::Phrases(list));
+                    }
                     protocol::MIC_START if live => {
                         send(json!({"ev": "mic", "status": mic_status}));
                         if mic_status == "not_determined" {
@@ -212,6 +220,7 @@ fn main() {
     let mut seg_from = 0usize; // first word of the current segment
     let mut shown = 0usize; // words shown so far
     let mut finals = 0u32;
+    let mut phrases: Vec<String> = Vec::new();
     let at = |start: f64, n: usize| (start + n as f64 / 16.0) as u64;
     for cmd in rx {
         match cmd {
@@ -266,14 +275,31 @@ fn main() {
                     let end = at(start, samples.len());
                     send(json!({"ev": "eou", "at_unix_ms": end}));
                     std::thread::sleep(final_delay);
-                    send(
-                        json!({"ev": "final", "text": script[seg_from..shown].join(" "), "at_unix_ms": end}),
-                    );
+                    let mut text = script[seg_from..shown].join(" ");
+                    if !phrases.is_empty() {
+                        // A phrase equal to what was heard, ignoring case,
+                        // replaces it (the real helper scores the audio).
+                        let chosen = phrases
+                            .iter()
+                            .find(|p| p.eq_ignore_ascii_case(&text))
+                            .cloned();
+                        send(json!({"ev": "hypotheses", "heard": text, "chosen": chosen,
+                            "candidates": chosen.iter().map(|c| json!({"text": c, "score": 0.0})).collect::<Vec<_>>(),
+                            "compute_ms": 0.0}));
+                        if let Some(c) = chosen {
+                            text = c;
+                        }
+                    }
+                    send(json!({"ev": "final", "text": text, "at_unix_ms": end}));
                 }
                 send(json!({"ev": "done"}));
                 if live {
                     send(sound_line(&encoder, &script[..shown], ms_per_word));
                 }
+            }
+            Cmd::Phrases(list) => {
+                send(json!({"ev": "phrases", "count": list.len(), "build_ms": 0.0}));
+                phrases = list;
             }
             Cmd::Failed(kind, message) => {
                 send(json!({"ev": "error", "kind": kind, "message": message}));

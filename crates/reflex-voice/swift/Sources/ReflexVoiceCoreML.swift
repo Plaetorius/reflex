@@ -26,6 +26,9 @@
 //     'S' key up (--live only): the utterance ends with the buffer that holds the key-up
 //         instant (at most 300 ms later), then the microphone closes. Between presses
 //         the audio engine is kept prepared but not started, so the microphone is closed.
+//     'P' + UTF-8 JSON array of strings: the caller's phrases (app names, routine
+//         triggers). Replaces the previous list; built in the background. Each final
+//         is then scored against them (two-model, needs RNNTJoint.mlmodelc).
 //     'U' usage request. Emits {"ev":"usage",...}.
 //     'Q' quit.
 //   helper -> Rust, on stdout, one JSON object per line:
@@ -53,6 +56,12 @@
 //                                     and how far past key up the captured audio reaches
 //                                     (0 when the key-up buffer arrived; tail_complete false
 //                                     when it did not within 300 ms)
+//     {"ev":"hypotheses","heard":"...","chosen":"...","candidates":[{"text","score"}],
+//      "tokenizer_agrees":B,"compute_ms":F}  just before a final, when phrases are set:
+//                                     the greedy transcript, the phrase that replaced it
+//                                     (absent if none), and the best phrases with their score
+//                                     (log-probability relative to the greedy transcript)
+//     {"ev":"phrases","count":N,"nodes":N,"build_ms":F}  the last P list is in use
 //     {"ev":"trace",...}              diagnostics sent just before a new partial: audio_ms
 //                                     (audio received since key down), proc_ms (model time
 //                                     for the last step) and, for two-model, where the model
@@ -74,6 +83,10 @@
 //   Optional: --eou-debounce-ms N (two-model only, default 1280, FluidAudio's default).
 //   Optional: --live: microphone frames, mic status and clip events (used by the
 //       reflex-voice library; the benchmark runs without it).
+//   Optional: --phrase-margin F (two-model): how much lower (log-probability) than the
+//       greedy transcript a phrase may score and still replace it (default 8).
+//   Optional: --phrase-gap F (two-model): how much the best phrase must beat the next
+//       one to replace the transcript (default 1).
 //   Optional: --no-mic (with --live): audio comes in A frames only; the audio engine
 //       is not prepared ahead.
 //   Optional: --encoder-id ID: echoed in sound lines, so vectors of different encoders
@@ -215,10 +228,14 @@ protocol Engine {
     /// Pooled encoder vectors of the held utterance (live mode), computed
     /// after its final. `nil` when the engine has none.
     func sound(clip: [Float]) throws -> [String: Any]?
+    /// The caller's phrases, preferred over the greedy transcript when the
+    /// audio supports them about as well. Ignored by engines without it.
+    func setPhrases(_ list: [String])
 }
 
 extension Engine {
     func sound(clip: [Float]) throws -> [String: Any]? { nil }
+    func setPhrases(_ list: [String]) {}
 }
 
 /// Encoder frames of the final model: 80 ms each (10 ms mel hop, 8x subsampling).
@@ -286,6 +303,13 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
     // model found so far, with times in the utterance (ms).
     var segmentStartSamples = 0
     var words: [(word: String, startMs: Double, endMs: Double)] = []
+    /// Scores the caller's phrases on each final; nil without RNNTJoint.mlmodelc.
+    var scorer: PhraseScorer?
+    /// How much lower (log-probability) than the greedy transcript a phrase
+    /// may score and still replace it, and by how much it must beat the next
+    /// phrase. Tuned on synthetic speech (README, "Preferring known phrases").
+    var phraseMargin: Float = 8
+    var phraseGap: Float = 1
 
     init(eouDir: URL, tdtDir: URL, debounceMs: Int) async throws {
         let cfg = MLModelConfiguration()
@@ -296,6 +320,11 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
         tdt = AsrManager(config: .default)
         try await tdt.loadModels(models)
         tdtModels = models
+        do {
+            scorer = try PhraseScorer(tdtDir: tdtDir)
+        } catch {
+            log("phrases off: \(error.localizedDescription)")
+        }
         await eou.setPartialCallback { [weak self] text in
             guard let self else { return }
             let changed = self.state.withLock {
@@ -339,7 +368,11 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
         out.send(["ev": "eou"])
         let samples = segment
         segment.removeAll()
-        state.withLock { lastPartial = "" }
+        let partial = state.withLock { () -> String in
+            let p = lastPartial
+            lastPartial = ""
+            return p
+        }
         var text = ""
         var timings: [TokenTiming] = []
         if !samples.isEmpty {
@@ -350,6 +383,17 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
             let result = try await tdt.transcribe(padded, decoderState: &decoderState)
             text = result.text
             timings = result.tokenTimings ?? []
+            if let scorer, let set = scorer.phrases, padded.count <= encoderWindowSamples {
+                text = try preferPhrase(scorer, set, audio: padded, heard: text, tokens: timings.map { $0.tokenId })
+            }
+            // The final model sometimes returns nothing for a short segment
+            // whose start was cut, while the streaming model heard words
+            // (synthetic speech with 120 ms clipped off: 3 of 5 empty finals).
+            // Its words are better than an empty final.
+            if text.trimmingCharacters(in: .whitespaces).isEmpty, !partial.isEmpty {
+                text = partial
+                out.send(["ev": "trace", "final_from_partial": true])
+            }
         }
         out.send(["ev": "final", "text": text])
         finalsThisUtterance += 1
@@ -362,11 +406,37 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
         segmentStartSamples += samples.count
     }
 
-    /// Runs the final model's preprocessor and encoder on the held utterance
-    /// (15 s windows), and mean-pools the encoder frames over the utterance
-    /// and over each word's time span.
-    func sound(clip: [Float]) throws -> [String: Any]? {
-        guard let encoder = tdtModels.encoder, !clip.isEmpty else { return nil }
+    func setPhrases(_ list: [String]) {
+        if let scorer { scorer.setPhrases(list) } else if !list.isEmpty { log("phrases ignored: RNNTJoint.mlmodelc missing") }
+    }
+
+    /// Scores the phrases on `audio`, sends a hypotheses line, and returns
+    /// the text of the final: the best phrase if it scores within
+    /// `phraseMargin` of the greedy transcript and `phraseGap` above the next
+    /// phrase, else the greedy transcript.
+    func preferPhrase(_ scorer: PhraseScorer, _ set: PhraseSet, audio: [Float], heard: String, tokens: [Int]) throws -> String {
+        let t = Date()
+        let frames = try encode(audio)
+        let r = try scorer.score(frames: frames, greedyTokens: tokens, text: heard, set: set)
+        var chosen: String? = nil
+        if let best = r.candidates.first, best.score >= -phraseMargin,
+            r.candidates.count < 2 || best.score - r.candidates[1].score >= phraseGap
+        {
+            chosen = best.text
+        }
+        var obj: [String: Any] = [
+            "ev": "hypotheses", "heard": heard,
+            "candidates": r.candidates.prefix(5).map { ["text": $0.text, "score": Double($0.score)] },
+            "tokenizer_agrees": r.tokenizerAgrees, "compute_ms": Date().timeIntervalSince(t) * 1000,
+        ]
+        if let chosen { obj["chosen"] = chosen }
+        out.send(obj)
+        return chosen ?? heard
+    }
+
+    /// The final model's encoder frames for `clip`, 15 s windows.
+    func encode(_ clip: [Float]) throws -> [[Float]] {
+        guard let encoder = tdtModels.encoder else { throw soundError("no encoder") }
         var frames: [[Float]] = []
         var start = 0
         while start < clip.count {
@@ -391,6 +461,15 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
             frames += try encoderFrames(e, count: el[0].intValue)
             start += n
         }
+        return frames
+    }
+
+    /// Runs the final model's preprocessor and encoder on the held utterance
+    /// (15 s windows), and mean-pools the encoder frames over the utterance
+    /// and over each word's time span.
+    func sound(clip: [Float]) throws -> [String: Any]? {
+        guard tdtModels.encoder != nil, !clip.isEmpty else { return nil }
+        let frames = try encode(clip)
         guard let utterance = meanPool(frames[...]) else { return nil }
         var wordList: [[String: Any]] = []
         for w in words {
@@ -566,6 +645,8 @@ enum Cmd {
     case audio([Float])
     case end
     case usage
+    /// The caller's phrase list (frame P).
+    case phrases([String])
     /// The utterance could not start; report it and close it.
     case failed(kind: String, message: String)
 }
@@ -1043,7 +1124,7 @@ func selfTest() async -> Int32 {
             case .failed(_, let message):
                 say("capture failed: \(message)")
                 return message.contains("permission") ? 2 : 4
-            case .usage: break
+            case .usage, .phrases: break
             }
         } catch {
             say("speech failed: \(error)")
@@ -1171,6 +1252,9 @@ struct Main {
                 case UInt8(ascii: "A"): sink.yield(.audio(floats(body)))
                 case UInt8(ascii: "E"): sink.yield(.end)
                 case UInt8(ascii: "U"): sink.yield(.usage)
+                case UInt8(ascii: "P"):
+                    let list = (try? JSONSerialization.jsonObject(with: body)) as? [String] ?? []
+                    sink.yield(.phrases(list))
                 case UInt8(ascii: "M") where live: mic.start()
                 case UInt8(ascii: "S") where live: mic.stop()
                 case UInt8(ascii: "Q"):
@@ -1196,6 +1280,8 @@ struct Main {
                 let two = try await TwoModelEngine(
                     eouDir: URL(fileURLWithPath: e), tdtDir: URL(fileURLWithPath: t), debounceMs: debounce)
                 if live { two.leadInSamples = 5120 }
+                if let m = Float(arg("--phrase-margin") ?? "") { two.phraseMargin = m }
+                if let g = Float(arg("--phrase-gap") ?? "") { two.phraseGap = g }
                 engine = two
             case "unified":
                 guard let d = arg("--unified-dir") else {
@@ -1239,6 +1325,7 @@ struct Main {
                     try await engine.end()
                     out.send(["ev": "done"])
                 case .usage: out.send(usage())
+                case .phrases(let list): engine.setPhrases(list)
                 case .failed(let kind, let message):
                     out.send(["ev": "error", "kind": kind, "message": message])
                     out.send(["ev": "done"])

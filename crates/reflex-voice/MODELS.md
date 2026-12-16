@@ -68,7 +68,7 @@ this package did no conversion of its own.
 | Repository | Derived from | License on its card | Revision used | Files used |
 |---|---|---|---|---|
 | https://huggingface.co/FluidInference/parakeet-realtime-eou-120m-coreml | `nvidia/parakeet_realtime_eou_120m-v1` (card `base_model`) | NVIDIA Open Model License | `40a23f4c0b333aa17ad8c0f2ea47ec2347f2f355` | `160ms/streaming_encoder.mlmodelc`, `160ms/decoder.mlmodelc`, `160ms/joint_decision.mlmodelc`, `160ms/vocab.json` (220 MB on disk) |
-| https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v2-coreml | `nvidia/parakeet-tdt-0.6b-v2` | CC BY 4.0 | `ee09c569f73759e6d44c9bd16766f477b2b36d39` | `Preprocessor.mlmodelc`, `Encoder.mlmodelc`, `Decoder.mlmodelc`, `JointDecision.mlmodelc`, `parakeet_vocab.json` (451 MB on disk) |
+| https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v2-coreml | `nvidia/parakeet-tdt-0.6b-v2` | CC BY 4.0 | `ee09c569f73759e6d44c9bd16766f477b2b36d39` | `Preprocessor.mlmodelc`, `Encoder.mlmodelc`, `Decoder.mlmodelc`, `JointDecision.mlmodelc`, `RNNTJoint.mlmodelc` (3.4 MB, full joint log-probabilities, for scoring phrases), `parakeet_vocab.json` (451 MB on disk) |
 | https://huggingface.co/FluidInference/parakeet-unified-en-0.6b-coreml | `nvidia/parakeet-unified-en-0.6b` | **CC BY 4.0 on the card, but the upstream model is under the NVIDIA Open Model License** (see flags) | `d32e972dd4315f1dc3f6be28fb2aab0ab3e80358` | `parakeet_unified_encoder_streaming_70_2_2_int8.mlmodelc`, `parakeet_unified_decoder.mlmodelc`, `parakeet_unified_joint_decision_single_step.mlmodelc`, `vocab.json`, `metadata.json` (595 MB on disk) |
 
 All three are ungated. The full repositories are larger (EOU 1.3 GB with every

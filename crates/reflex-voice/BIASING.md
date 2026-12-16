@@ -1,5 +1,11 @@
 # Hotword and context biasing for our two Parakeet models
 
+> **Update:** route 5 below now exists in a narrower form. It does not
+> decode. It scores the caller's phrase list against each final with
+> `RNNTJoint.mlmodelc`, using a constrained Viterbi over a phrase trie. See
+> README, "Preferring known phrases". The rest of this page is the original
+> investigation.
+
 This page answers one question: can on-screen and project terms bias
 recognition at decode time, for the two models we ship? The models are the
 streaming `parakeet_realtime_eou_120m-v1` (partials and end of utterance) and
