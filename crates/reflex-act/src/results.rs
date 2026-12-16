@@ -253,6 +253,7 @@ impl StepOutcome {
             check_passed: self.record.check.as_ref().is_some_and(|c| c.passed),
             retried: self.record.retries > 0,
             clocks: self.record.clocks,
+            gate: self.record.gate.clone(),
         }
     }
 }

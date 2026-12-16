@@ -352,6 +352,7 @@ mod tests {
             let p = Promotion {
                 replay_ok: true,
                 clean_runs: 5,
+                learned_from: None,
             };
             let t = next_state(start, &p, &original(), &run(CheckFailed, other()));
             assert_eq!(t.status, Status::Demoted);
@@ -379,6 +380,7 @@ mod tests {
         let p = Promotion {
             replay_ok: true,
             clean_runs: 1,
+            learned_from: None,
         };
         let r = run(RunResult::Clean, other());
         let a = next_state(Status::Shadow, &p, &original(), &r);

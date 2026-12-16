@@ -218,6 +218,7 @@ impl TraceRecorder {
                     clocks,
                     // Never `Some(false)`: typed text is always redacted.
                     target_secure: None,
+                    gate: None,
                 },
             );
         }

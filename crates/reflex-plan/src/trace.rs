@@ -123,6 +123,9 @@ pub struct Execution {
     /// `None` (unknown, the default) is treated as secure, as the gate does.
     /// Only `Some(false)` keeps typed text in the trace.
     pub target_secure: Option<bool>,
+    /// What the safety gate decided for the step, when the executor
+    /// reported it.
+    pub gate: Option<reflex_types::GateDecision>,
 }
 
 /// A trace could not be assembled as asked.
@@ -229,6 +232,7 @@ impl TraceBuilder {
                     check_passed,
                     retried: e.retried,
                     clocks,
+                    gate: e.gate,
                 }
             })
             .collect();

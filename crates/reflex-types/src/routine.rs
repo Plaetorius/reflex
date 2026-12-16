@@ -479,6 +479,12 @@ pub struct Promotion {
     /// Clean runs since that replay.
     #[serde(default)]
     pub clean_runs: u32,
+    /// Fingerprint of the slot values of the run the routine was learned
+    /// from, so a replay can prove it used different values. `None` for a
+    /// routine that was not learned, and for one stored before this field:
+    /// a replay then earns no credit.
+    #[serde(default)]
+    pub learned_from: Option<u64>,
 }
 
 impl Promotion {
@@ -1002,6 +1008,7 @@ status: shadow    # shadow | active | demoted
         r.promotion = Promotion {
             replay_ok: true,
             clean_runs: 2,
+            learned_from: None,
         };
         assert!(r.validate().iter().all(|i| !i.fatal));
         r.promotion = Promotion::default();
@@ -1051,6 +1058,7 @@ status: shadow    # shadow | active | demoted
         let mut p = Promotion {
             replay_ok: false,
             clean_runs: 5,
+            learned_from: None,
         };
         assert!(!p.earned());
         p.replay_ok = true;

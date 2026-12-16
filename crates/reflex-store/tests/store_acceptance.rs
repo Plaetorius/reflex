@@ -86,6 +86,7 @@ fn routine_trait_methods_validation_status_and_delete() {
     active.promotion = Promotion {
         replay_ok: true,
         clean_runs: 2,
+        learned_from: None,
     };
     let mut demoted = r.clone();
     demoted.id = id("z.demoted");
@@ -105,6 +106,7 @@ fn routine_trait_methods_validation_status_and_delete() {
             Promotion {
                 replay_ok: true,
                 clean_runs: 2,
+                learned_from: None,
             },
         )
         .unwrap();
@@ -477,6 +479,7 @@ fn trust_overrides_file_routines_and_validation_runs_after_overrides() {
     mapped.promotion = Promotion {
         replay_ok: true,
         clean_runs: 9,
+        learned_from: None,
     };
     map_file.routines.push(mapped);
     fs::write(
@@ -506,6 +509,7 @@ fn trust_overrides_file_routines_and_validation_runs_after_overrides() {
     standalone.promotion = Promotion {
         replay_ok: true,
         clean_runs: 9,
+        learned_from: None,
     };
     fs::write(
         dir.path().join("b-single.yaml"),

@@ -204,6 +204,7 @@ fn external_map_routine_cannot_be_activated_without_earned_promotion() {
     copy.promotion = Promotion {
         replay_ok: true,
         clean_runs: Promotion::CLEAN_RUNS_NEEDED,
+        learned_from: None,
     };
     store.put_routine(&copy).unwrap();
 }
@@ -411,6 +412,7 @@ fn bundled_reimport_replaces_maps_and_keeps_stats_promotion_and_learned() {
     let earned = Promotion {
         replay_ok: true,
         clean_runs: 4,
+        learned_from: None,
     };
     store.set_promotion(&mute, earned.clone()).unwrap();
     let mut learned = store.routine(&mute).unwrap().unwrap();
@@ -517,6 +519,7 @@ fn external_reimport_keeps_an_earned_status_until_the_routine_changes() {
     let earned = Promotion {
         replay_ok: true,
         clean_runs: 2,
+        learned_from: None,
     };
     store.set_promotion(&mute, earned.clone()).unwrap();
     store.set_status(&mute, Status::Active).unwrap();

@@ -23,6 +23,11 @@ pub struct TraceStep {
     /// The clocks of the step.
     #[serde(default)]
     pub clocks: Clocks,
+    /// What the safety gate decided when the step ran. `None` when the
+    /// recorder did not see the decision; the learner then asks the gate
+    /// again and never treats a missing decision as "allowed".
+    #[serde(default)]
+    pub gate: Option<crate::GateDecision>,
 }
 
 /// The record of one request solved at tier 3, the learner's input. Both
