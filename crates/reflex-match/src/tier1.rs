@@ -2679,8 +2679,9 @@ impl Tier1 {
     /// Why tier 2 must not act on the routine for these words, if it must
     /// not: a negation that is not a literal word of any of its triggers, a
     /// match with one of its opposites, a request that starts like one of
-    /// its negative examples, or a request that names another app.
-    /// Applies whatever the model says.
+    /// its negative examples, or a request that names another app (a word
+    /// of a known app name that is neither a function word nor a word of
+    /// one of the routine's own app names). Applies whatever the model says.
     pub fn guard_blocks(&self, routine: &RoutineId, words: &[String]) -> Option<String> {
         let c = self.compiled(routine)?;
         for w in words.iter().filter(|w| is_negation(w)) {
@@ -2708,11 +2709,17 @@ impl Tier1 {
         {
             return Some(format!("request starts like negative example {:?}", t.text));
         }
-        // The request names an app other than the routine's.
+        // The request names an app other than the routine's. A function
+        // word never names one, even when an app's name holds it (`the` of
+        // `restore the example notes`, or of an app called "The ..."); nor
+        // does a word of one of the routine's own app names.
         let app = c.routine.valid_for.as_ref().map(|v| v.app.as_str());
+        let own = |w: &String| c.scope_names.iter().any(|n| n.contains(w));
         words
             .iter()
-            .find(|w| self.vocab.is_app(w) && Some(w.as_str()) != app)
+            .find(|w| {
+                self.vocab.is_app(w) && Some(w.as_str()) != app && !is_function_word(w) && !own(w)
+            })
             .map(|w| format!("request names the app {w:?}, the routine is for {app:?}"))
     }
 }

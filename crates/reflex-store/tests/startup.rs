@@ -1007,3 +1007,100 @@ fn a_distinctive_first_word_names_one_app_and_a_shared_one_nobody() {
     let open = open_routines(&[app("2048 Game", "com.example.game")], &[]);
     assert!(owner(&open, "open 2048").is_empty());
 }
+
+/// A fixture `.app` bundle in `dir` whose `Info.plist` holds `extra`.
+fn fixture_bundle(dir: &Path, name: &str, bundle_id: &str, extra: &str) -> InstalledApp {
+    let path = dir.join(format!("{name}.app"));
+    fs::create_dir_all(path.join("Contents")).unwrap();
+    fs::write(
+        path.join("Contents/Info.plist"),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>{bundle_id}</string><key>CFBundleName</key><string>{name}</string>{extra}</dict></plist>"#
+        ),
+    )
+    .unwrap();
+    InstalledApp {
+        name: name.into(),
+        bundle_id: bundle_id.into(),
+        path,
+    }
+}
+
+#[test]
+fn agent_and_background_only_apps_get_no_open_or_quit() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let startup = Startup {
+        installed_apps: vec![
+            fixture_bundle(d, "Plain", "dev.example.plain", ""),
+            fixture_bundle(
+                d,
+                "Off",
+                "dev.example.off",
+                "<key>LSUIElement</key><false/><key>LSBackgroundOnly</key><string>NO</string>",
+            ),
+            fixture_bundle(
+                d,
+                "Agent",
+                "dev.example.agent",
+                "<key>LSUIElement</key><true/>",
+            ),
+            fixture_bundle(
+                d,
+                "Agent One",
+                "dev.example.agentone",
+                "<key>LSUIElement</key><string>1</string>",
+            ),
+            fixture_bundle(
+                d,
+                "Agent Yes",
+                "dev.example.agentyes",
+                "<key>LSUIElement</key><string>YES</string>",
+            ),
+            fixture_bundle(
+                d,
+                "Agent Int",
+                "dev.example.agentint",
+                "<key>LSUIElement</key><integer>1</integer>",
+            ),
+            fixture_bundle(
+                d,
+                "Daemon",
+                "dev.example.daemon",
+                "<key>LSBackgroundOnly</key><true/>",
+            ),
+            fixture_bundle(
+                d,
+                "Daemon Yes",
+                "dev.example.daemonyes",
+                "<key>LSBackgroundOnly</key><string>yes</string>",
+            ),
+            // No bundle on disk: the caller's list stands.
+            app("Elsewhere", "dev.example.elsewhere"),
+        ],
+        ..Startup::default()
+    };
+    let store = SqliteStore::open_in_memory().unwrap();
+    let report = store.load_at_start(&startup).unwrap();
+    assert_eq!(report.generated, 3, "{report}");
+    assert_eq!(report.generated_quit, 3, "{report}");
+    let mut app_ids: Vec<String> = store
+        .generated_routines()
+        .into_iter()
+        .map(|r| r.id.to_string())
+        .filter(|id| id.starts_with("open.dev.example.") || id.starts_with("quit.dev.example."))
+        .collect();
+    app_ids.sort();
+    assert_eq!(
+        app_ids,
+        [
+            "open.dev.example.elsewhere",
+            "open.dev.example.off",
+            "open.dev.example.plain",
+            "quit.dev.example.elsewhere",
+            "quit.dev.example.off",
+            "quit.dev.example.plain",
+        ]
+    );
+}

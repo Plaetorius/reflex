@@ -462,7 +462,7 @@ pub(crate) fn read_app(path: &Path) -> Option<InstalledApp> {
     if nested {
         return None;
     }
-    let value = plist::Value::from_file(path.join("Contents").join("Info.plist")).ok()?;
+    let value = info_plist(path)?;
     let dict = value.as_dictionary()?;
     let text = |key: &str| {
         dict.get(key)
@@ -471,19 +471,8 @@ pub(crate) fn read_app(path: &Path) -> Option<InstalledApp> {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
-    let truthy = |key: &str| match dict.get(key) {
-        Some(plist::Value::Boolean(b)) => *b,
-        Some(plist::Value::Integer(i)) => i.as_signed() == Some(1),
-        Some(plist::Value::String(s)) => {
-            matches!(s.trim().to_lowercase().as_str(), "1" | "yes" | "true")
-        }
-        _ => false,
-    };
     let bundle_id = text("CFBundleIdentifier")?;
-    if bundle_id.to_lowercase().starts_with("dev.reflex.")
-        || truthy("LSUIElement")
-        || truthy("LSBackgroundOnly")
-    {
+    if bundle_id.to_lowercase().starts_with("dev.reflex.") || agent_or_background(dict) {
         return None;
     }
     let name = text("CFBundleDisplayName")
@@ -500,6 +489,36 @@ pub(crate) fn read_app(path: &Path) -> Option<InstalledApp> {
         bundle_id,
         path: path.to_owned(),
     })
+}
+
+/// The `Info.plist` of the bundle at `path`, when it can be read.
+fn info_plist(path: &Path) -> Option<plist::Value> {
+    plist::Value::from_file(path.join("Contents").join("Info.plist")).ok()
+}
+
+/// An agent or background-only app: `LSUIElement` or `LSBackgroundOnly`
+/// set (a boolean, the integer 1, or the strings "1", "YES", "true").
+/// Such an app has no Dock icon and no window to open or quit.
+fn agent_or_background(dict: &plist::Dictionary) -> bool {
+    let truthy = |key: &str| match dict.get(key) {
+        Some(plist::Value::Boolean(b)) => *b,
+        Some(plist::Value::Integer(i)) => i.as_signed() == Some(1),
+        Some(plist::Value::String(s)) => {
+            matches!(s.trim().to_lowercase().as_str(), "1" | "yes" | "true")
+        }
+        _ => false,
+    };
+    truthy("LSUIElement") || truthy("LSBackgroundOnly")
+}
+
+/// Whether the bundle at `path` is an agent or background-only app (see
+/// [`agent_or_background`]). A bundle whose `Info.plist` cannot be read is
+/// not one: the caller's own list stands.
+pub(crate) fn is_agent_bundle(path: &Path) -> bool {
+    info_plist(path)
+        .as_ref()
+        .and_then(plist::Value::as_dictionary)
+        .is_some_and(agent_or_background)
 }
 
 /// What [`SqliteStore::add_found_app`](crate::SqliteStore::add_found_app)

@@ -357,3 +357,102 @@ fn screen_text_never_reaches_a_slot_or_a_confirmation_question() {
         let _ = m.on_typed(t, T0).unwrap();
     }
 }
+
+/// Apps whose names hold function words ("The ...", "This ..."), so `the`
+/// and `this` are words of known app names.
+const ARTICLE_APPS: [(&str, &str); 4] = [
+    ("Fixture", "dev.reflex.fixture"),
+    ("Example Notes", "dev.example.notes"),
+    ("The Unarchiver", "dev.example.unarchiver"),
+    ("This Week", "dev.example.thisweek"),
+];
+
+/// Tier 2 puts everything on the first option starting with `pick`, and
+/// the one decision of `text`.
+fn tier2_pick(pick: &'static str, text: &str) -> Decision {
+    let model = Arc::new(FakeDecider::from_fn(move |q: &DecideQuestion| {
+        let n = q.options.len();
+        let mut probs = vec![0.0; n];
+        let i = match q.kind {
+            DecideKind::Intent => q
+                .options
+                .iter()
+                .position(|o| o.starts_with(pick))
+                .unwrap_or(n - 1),
+            _ => 0,
+        };
+        probs[i] = 1.0;
+        Ok(DecideAnswer { probs })
+    }));
+    let mut m = with_apps(&ARTICLE_APPS)
+        .with_decider(model, Arc::new(reflex_decide::HashEmbedder::default()))
+        .unwrap();
+    let ds = m.on_typed(text, T0).unwrap();
+    assert_eq!(ds.len(), 1, "{text}: {ds:?}");
+    ds.into_iter().next().unwrap()
+}
+
+#[test]
+fn an_article_is_not_read_as_another_app_name() {
+    // `the` and `this` are words of installed app names, but they name no
+    // app here: the pick is not blocked.
+    for text in [
+        "restore the fixture app",
+        "restore this fixture app",
+        "restore the fixture",
+    ] {
+        let d = tier2_pick("fixture.reset:", text);
+        assert!(
+            !d.explanation.contains("blocked"),
+            "{text}: {}",
+            d.explanation
+        );
+        assert_eq!(
+            d.routine.as_ref().map(|r| r.as_str()),
+            Some("fixture.reset"),
+            "{text}: {}",
+            d.explanation
+        );
+        assert!(d.fires(), "{text}: {}", d.explanation);
+    }
+    // An article standing alone after the verb names no app either.
+    let d = tier2_pick("fixture.reset:", "reset the");
+    assert!(
+        !d.explanation.contains("names the app"),
+        "{}",
+        d.explanation
+    );
+}
+
+#[test]
+fn the_routines_own_app_name_after_an_article_is_not_another_app() {
+    // `example` and `notes` are the routine's own app's words, `the` an
+    // article: the guard lets it through (what follows is the residue
+    // rule's call, not the app guard's).
+    let d = tier2_pick("open.dev.example.notes:", "restore the example notes");
+    assert!(
+        !d.explanation.contains("names the app"),
+        "{}",
+        d.explanation
+    );
+}
+
+#[test]
+fn another_app_named_after_an_article_still_blocks() {
+    let d = tier2_pick("fixture.reset:", "reset the example notes");
+    assert!(
+        d.explanation
+            .contains("blocked: request names the app \"example\""),
+        "{}",
+        d.explanation
+    );
+    assert!(!d.fires());
+    let d = tier2_pick("fixture.reset:", "reset the unarchiver");
+    assert!(
+        d.explanation
+            .contains("blocked: request names the app \"unarchiver\""),
+        "{}",
+        d.explanation
+    );
+    assert!(!d.fires());
+}

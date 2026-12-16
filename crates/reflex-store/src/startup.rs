@@ -17,7 +17,7 @@
 //! [`SqliteStore::reload`] does the same again when a file changed. A broken
 //! file is skipped and reported; it never stops the load.
 
-use crate::lookup::{in_trusted, read_app, AppPlaces, FoundAppAdded};
+use crate::lookup::{in_trusted, is_agent_bundle, read_app, AppPlaces, FoundAppAdded};
 use crate::sqlite::{
     delete_map, delete_table_routine, engine, entity_key, from_json, store_map, store_routines,
     to_json, SqliteStore,
@@ -146,7 +146,9 @@ pub struct Startup {
     /// The user's files. `None` loads the bundled maps and installed apps
     /// only, and removes what an earlier load took from user files.
     pub user: Option<UserFiles>,
-    /// Installed apps, for the generated "open X" routines.
+    /// Installed apps, for the generated "open X" routines. An app whose
+    /// bundle is an agent or background-only app (`LSUIElement` or
+    /// `LSBackgroundOnly` in its `Info.plist`) is left out at load.
     pub installed_apps: Vec<InstalledApp>,
     /// Also report the hints that are noise in daily use: "no goal" on the
     /// user's routines (D30 allows those) and every warning of the bundled
@@ -481,12 +483,19 @@ impl SqliteStore {
         generated.clear();
         drop(generated);
         let handwritten = self.all_routines(None)?;
-        let (open, quit, menu) =
-            self.set_generated(startup.installed_apps.clone(), &handwritten)?;
+        // Agent and background-only apps (menu bar helpers, daemons) get no
+        // "open X" or "quit X": they have no window to open or quit.
+        let apps: Vec<InstalledApp> = startup
+            .installed_apps
+            .iter()
+            .filter(|a| !is_agent_bundle(&a.path))
+            .cloned()
+            .collect();
+        let collisions = app_name_variants(&apps).collisions;
+        let (open, quit, menu) = self.set_generated(apps, &handwritten)?;
         report.generated = open;
         report.generated_quit = quit;
         report.generated_menu = menu;
-        let collisions = app_name_variants(&startup.installed_apps).collisions;
         report.name_collisions = collisions.len();
         if verbose {
             report.collided_names = collisions;
