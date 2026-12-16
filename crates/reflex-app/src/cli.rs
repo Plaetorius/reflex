@@ -191,8 +191,17 @@ pub fn load_config() -> Config {
             c
         }
         Err(e) => {
-            eprintln!("warning: {e}; using the defaults");
-            Config::default()
+            // A settings file that cannot be read may have said "dry" or
+            // "keep no text": fall back to the careful values, not the
+            // defaults.
+            eprintln!(
+                "warning: {e}; using the defaults, in dry run and without request text in the log"
+            );
+            Config {
+                log_text: false,
+                start_mode: StartMode::Dry,
+                ..Config::default()
+            }
         }
     }
 }

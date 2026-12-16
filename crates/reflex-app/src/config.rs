@@ -461,7 +461,9 @@ project_dirs: []
 
 # Keep what you said or typed in the request log (logs/requests.jsonl).
 # false: every record is kept without its text (routine, outcome and
-# timings stay), and no transcript or correction is written to disk.
+# timings stay), and no transcript or correction is written to the logs.
+# Phrases Reflex learns are still saved in reflex.sqlite either way; see
+# them with `reflex phrases list`, remove them with `reflex phrases forget`.
 log_text: true
 
 # Routines read from each app's menu bar, so a request works in an app with
