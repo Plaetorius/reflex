@@ -27,6 +27,8 @@
 //!
 //! With phrases (`P` frame) or context phrases (`C`), a final equal to one
 //! ignoring case becomes that phrase, after a `hypotheses` line.
+//! `--choose PHRASE`: that phrase, if listed, replaces any final (as the
+//! real helper may when the audio fits it), to test the library's guard.
 //!
 //! In live mode each key press ends with a sound line after `done`, with
 //! deterministic vectors of `reflex_voice::fake::DIM` values: a word's vector
@@ -227,6 +229,7 @@ fn main() {
     let mut finals = 0u32;
     let mut phrases: Vec<String> = Vec::new();
     let mut context: Vec<String> = Vec::new();
+    let force = arg("--choose");
     let at = |start: f64, n: usize| (start + n as f64 / 16.0) as u64;
     for cmd in rx {
         match cmd {
@@ -288,7 +291,10 @@ fn main() {
                         let chosen = context
                             .iter()
                             .chain(&phrases)
-                            .find(|p| p.eq_ignore_ascii_case(&text))
+                            .find(|p| {
+                                p.eq_ignore_ascii_case(&text)
+                                    || force.as_deref() == Some(p.as_str())
+                            })
                             .cloned();
                         send(json!({"ev": "hypotheses", "heard": text, "chosen": chosen,
                             "candidates": chosen.iter().map(|c| json!({"text": c, "score": 0.0})).collect::<Vec<_>>(),
@@ -297,7 +303,8 @@ fn main() {
                             text = c;
                         }
                     }
-                    send(json!({"ev": "final", "text": text, "at_unix_ms": end}));
+                    let heard = script[seg_from..shown].join(" ");
+                    send(json!({"ev": "final", "text": text, "heard": heard, "at_unix_ms": end}));
                 }
                 send(json!({"ev": "done"}));
                 if live {

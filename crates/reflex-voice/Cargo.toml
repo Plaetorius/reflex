@@ -38,5 +38,10 @@ hound = "3.5"
 libc = "0.2"
 cpal = { version = "0.15", optional = true }
 
+[dev-dependencies]
+# Only for a test that checks phrase_guard::MARKERS covers the matcher's
+# negation words.
+reflex-match.workspace = true
+
 [lints]
 workspace = true

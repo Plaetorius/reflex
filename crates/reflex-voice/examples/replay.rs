@@ -145,6 +145,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 h.search_ms,
                 top.join(", ")
             );
+            if let Some(why) = &h.refused {
+                println!("     phrase refused: {why}");
+            }
         }
     }
     println!(

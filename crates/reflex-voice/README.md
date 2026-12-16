@@ -269,8 +269,24 @@ never delays a press. 2000 phrases took 1 ms. `phrases_ready()` confirms it.
      Safari" stays);
    - it is at least 1 above the next phrase (`--phrase-gap`).
 
-`last_hypotheses()` gives what was heard, the phrase chosen, the shortlisted
-phrases with their scores, and the time spent. If the final model returns
+5. **Last check, in the library (`phrase_guard`).** A phrase never replaces
+   what was heard when either holds:
+   - the heard final or the streaming partial contains a negation or
+     correction marker that the phrase lacks ("don't confirm" stays). The
+     marker list is `phrase_guard::MARKERS`; a test checks that it covers
+     `reflex_match::normalize::NEGATIONS`;
+   - the phrase has fewer words than was heard, not counting fillers
+     (`phrase_guard::FILLERS`).
+
+   The helper also chooses nothing when the heard transcript's own score is
+   not finite.
+
+**Reading what was heard.** `last_heard()` gives the raw transcript of the
+latest final, before any phrase replaced it. Where only exact words may
+count, for example answering a confirmation prompt, use it rather than the
+final's text. `last_hypotheses()` gives what was heard, the phrase chosen
+(or why it was refused), the shortlisted phrases with their scores, and the
+time spent. If the final model returns
 nothing while the streaming model heard words, the final is those words.
 
 **Measured on synthetic speech only.** Source: `say`, 6 voices, every other

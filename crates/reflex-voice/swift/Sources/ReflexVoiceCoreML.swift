@@ -58,6 +58,9 @@
 //                                     and how far past key up the captured audio reaches
 //                                     (0 when the key-up buffer arrived; tail_complete false
 //                                     when it did not within 300 ms)
+//     A final line also carries "heard" (the transcript before any phrase replaced it:
+//     the final model's, or the streaming partial when that was empty) and "partial"
+//     (the streaming model's last partial of the segment).
 //     {"ev":"hypotheses","heard":"...","chosen":"...","candidates":[{"text","score",
 //      "similarity"}],"compute_ms":F,"shortlist_ms":F,"encode_ms":F,"search_ms":F,"listed":N}
 //                                     just before a final, when phrases are set and what was
@@ -382,6 +385,9 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
             return p
         }
         var text = ""
+        // What the models heard, before any phrase: sent with the final so
+        // the library can refuse a replacement and the app can read it.
+        var heard = ""
         var timings: [TokenTiming] = []
         if !samples.isEmpty {
             // TDT needs at least one second of audio; pad short segments with silence.
@@ -397,6 +403,7 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
             }
             let result = try await tdt.transcribe(padded, decoderState: &decoderState)
             text = result.text
+            heard = text
             timings = result.tokenTimings ?? []
             if let scorer, let early {
                 text = try await preferPhrase(
@@ -407,12 +414,13 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
             // whose start was cut, while the streaming model heard words
             // (synthetic speech with 120 ms clipped off: 3 of 5 empty finals).
             // Its words are better than an empty final.
-            if text.trimmingCharacters(in: .whitespaces).isEmpty, !partial.isEmpty {
-                text = partial
+            if heard.trimmingCharacters(in: .whitespaces).isEmpty, !partial.isEmpty {
+                heard = partial
+                if text.trimmingCharacters(in: .whitespaces).isEmpty { text = partial }
                 out.send(["ev": "trace", "final_from_partial": true])
             }
         }
-        out.send(["ev": "final", "text": text])
+        out.send(["ev": "final", "text": text, "heard": heard, "partial": partial])
         finalsThisUtterance += 1
         // After the final is out: the final model's per-token times, merged
         // into words and moved from segment time to utterance time.

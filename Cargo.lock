@@ -2066,6 +2066,7 @@ dependencies = [
  "cpal",
  "hound",
  "libc",
+ "reflex-match",
  "reflex-types",
  "serde",
  "serde_json",

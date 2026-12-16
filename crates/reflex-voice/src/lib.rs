@@ -16,6 +16,8 @@
 //! - [`fake`]: what the fake helper answers, for tests.
 //! - [`keep`]: opt-in local copy of each microphone press (WAV and
 //!   `index.jsonl`), for development.
+//! - [`phrase_guard`]: when a phrase may not replace what was heard
+//!   (negations, corrections, extra words).
 //! - [`test_audio`]: `REFLEX_VOICE_TEST_WAV` / `REFLEX_VOICE_TEST_DIR`, WAV
 //!   files instead of the microphone, to run the whole chain without one.
 //! - [`score`], [`commands`], [`audio`]: the speech benchmark's scoring,
@@ -49,6 +51,7 @@ pub mod commands;
 pub mod fake;
 pub mod keep;
 pub mod locate;
+pub mod phrase_guard;
 pub mod protocol;
 pub mod score;
 pub mod session;

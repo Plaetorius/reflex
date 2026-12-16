@@ -138,6 +138,9 @@ pub struct Hypotheses {
     pub encode_ms: f64,
     /// See `encode_ms`.
     pub search_ms: f64,
+    /// Why the library refused the helper's chosen phrase
+    /// ([`crate::phrase_guard`]); `chosen` is then `None`.
+    pub refused: Option<String>,
 }
 
 /// One line from the helper.
@@ -164,10 +167,16 @@ pub enum HelperLine {
     },
     /// Final transcript of the segment that just ended.
     Final {
-        /// Text.
+        /// Text: a phrase of the caller's, or what was heard.
         text: String,
         /// End of the audio it reflects, if the helper said.
         at_unix_ms: Option<u64>,
+        /// What the models heard, before any phrase replaced it (the final
+        /// model's transcript, or the streaming partial when that was
+        /// empty). `None` from a helper that does not say.
+        heard: Option<String>,
+        /// The streaming model's last partial of the segment, if sent.
+        partial: Option<String>,
     },
     /// The audio of the held utterance.
     Clip {
@@ -232,6 +241,11 @@ pub fn parse_line(line: &str) -> Result<HelperLine, String> {
         Some("final") => HelperLine::Final {
             text: s("text"),
             at_unix_ms: at,
+            heard: v.get("heard").and_then(|x| x.as_str()).map(str::to_string),
+            partial: v
+                .get("partial")
+                .and_then(|x| x.as_str())
+                .map(str::to_string),
         },
         Some("clip") => {
             let bytes = base64::engine::general_purpose::STANDARD
@@ -270,6 +284,7 @@ pub fn parse_line(line: &str) -> Result<HelperLine, String> {
             compute_ms: v.get("compute_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
             encode_ms: v.get("encode_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
             search_ms: v.get("search_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            refused: None,
         }),
         Some("phrases") => HelperLine::PhrasesReady {
             count: v.get("count").and_then(|x| x.as_u64()).unwrap_or(0) as usize,

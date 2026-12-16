@@ -600,6 +600,13 @@ final class PhraseScorer: @unchecked Sendable {
             .map { (text: short[$0.offset].text, score: $0.element - greedy, similarity: short[$0.offset].sim) }
             .sorted { $0.score > $1.score }
         var chosen: String? = nil
+        // No comparison without a finite score for what was heard.
+        guard greedy.isFinite else {
+            return Decision(
+                chosen: nil, candidates: cands, shortlistMs: shortlistMs, encodeMs: t2.timeIntervalSince(tp) * 1000,
+                searchMs: tp.timeIntervalSince(t1) * 1000 + Date().timeIntervalSince(t2) * 1000,
+                listed: g.phrases.count + c.phrases.count)
+        }
         func wordCount(_ s: String) -> Int {
             s.split(whereSeparator: { $0 == " " }).filter { $0.contains(where: { $0.isLetter || $0.isNumber }) }.count
         }

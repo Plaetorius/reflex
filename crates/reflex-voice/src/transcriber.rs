@@ -150,6 +150,8 @@ struct State {
     phrases: Vec<String>,
     context: Vec<String>,
     last_hypotheses: Option<Hypotheses>,
+    /// What the models heard for the latest final, before any phrase.
+    last_heard: Option<String>,
     /// The helper's last "phrases ready" report: count and build time.
     phrases_ready: Option<(usize, f64)>,
     /// Key presses started on the current helper, and sound lines received
@@ -288,6 +290,7 @@ impl LocalTranscriber {
                 phrases: Vec::new(),
                 context: Vec::new(),
                 last_hypotheses: None,
+                last_heard: None,
                 phrases_ready: None,
                 presses: 0,
                 sounds: 0,
@@ -378,6 +381,15 @@ impl LocalTranscriber {
     /// them, once the last list set is in use. `None` before.
     pub fn phrases_ready(&self) -> Option<(usize, f64)> {
         lock(&self.inner.st).phrases_ready
+    }
+
+    /// What the models heard for the latest final, before any phrase of the
+    /// caller's replaced it: the raw transcript. Equal to the final's text
+    /// when no phrase replaced it. Use it where only exact words may count,
+    /// such as answering a confirmation prompt. `None` before the current
+    /// press's first final.
+    pub fn last_heard(&self) -> Option<String> {
+        lock(&self.inner.st).last_heard.clone()
     }
 
     /// How the last final compared with the phrases: what the model heard,
@@ -574,7 +586,28 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
                 send_all(live, evs);
             }
         }
-        HelperLine::Final { text, at_unix_ms } => {
+        HelperLine::Final {
+            text,
+            at_unix_ms,
+            heard,
+            partial,
+        } => {
+            let heard = heard.unwrap_or_else(|| text.clone());
+            // The last word on a phrase replacing what was heard: never
+            // when it could change the meaning (crate::phrase_guard).
+            let mut text = text;
+            if text != heard {
+                if let Some(why) =
+                    crate::phrase_guard::refuse(&text, &heard, partial.as_deref().unwrap_or(""))
+                {
+                    if let Some(h) = st.last_hypotheses.as_mut() {
+                        h.chosen = None;
+                        h.refused = Some(why);
+                    }
+                    text = heard.clone();
+                }
+            }
+            st.last_heard = Some(heard);
             if st.keep_dir.is_some() && !text.is_empty() {
                 st.press_finals.push(text.clone());
             }
@@ -822,6 +855,7 @@ impl Transcriber for LocalTranscriber {
         st.last_sound = None;
         st.last_capture = None;
         st.last_hypotheses = None;
+        st.last_heard = None;
         Ok(rx)
     }
 

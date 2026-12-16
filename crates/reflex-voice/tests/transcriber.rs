@@ -578,3 +578,51 @@ fn context_phrases_apply_until_replaced() {
     t.set_context_phrases(vec![]);
     assert_eq!(press(&t), vec!["yes".to_string()]);
 }
+
+/// One press of the fake helper hearing `script`, with `phrases` listed
+/// and the helper choosing `choose`: the final, and the raw transcript.
+fn chosen_final(script: &str, phrases: &[&str], choose: &str) -> (Vec<String>, Option<String>) {
+    let words = script.split_whitespace().count();
+    let t = fake(
+        &["--script", script, "--choose", choose],
+        speech(100 * words + 50),
+    );
+    t.wait_ready(WAIT).unwrap();
+    t.set_phrases(phrases.iter().map(|p| p.to_string()).collect());
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(100 * words as u64 + 250));
+    t.stop();
+    (finals(&collect(&rx)), t.last_heard())
+}
+
+#[test]
+fn a_phrase_never_drops_a_negation_or_extra_words() {
+    let list = [
+        "confirm",
+        "go ahead",
+        "do it",
+        "close Brave",
+        "open Slack",
+        "yes",
+    ];
+    for (said, choose) in [
+        ("don't confirm", "confirm"),
+        ("don't go ahead", "go ahead"),
+        ("no don't", "do it"),
+        ("do not close brave", "close Brave"),
+        ("don't open slack", "open Slack"),
+        ("open slack now", "open Slack"),
+    ] {
+        let (f, heard) = chosen_final(said, &list, choose);
+        assert_eq!(f, vec![said.to_string()], "{said} must not become {choose}");
+        assert_eq!(heard.as_deref(), Some(said));
+    }
+    // A replacement that changes no meaning still happens, and the raw
+    // transcript stays available.
+    let (f, heard) = chosen_final("yes", &list, "yes");
+    assert_eq!(f, vec!["yes".to_string()]);
+    assert_eq!(heard.as_deref(), Some("yes"));
+    let (f, heard) = chosen_final("close brave", &list, "close Brave");
+    assert_eq!(f, vec!["close Brave".to_string()]);
+    assert_eq!(heard.as_deref(), Some("close brave"));
+}
