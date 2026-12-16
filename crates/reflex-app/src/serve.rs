@@ -8,7 +8,10 @@
 //!
 //! A prompt is confirmed only by an explicit `{"type":"confirm","yes":true}`
 //! with its id, or by a talk-key press whose transcript is exactly a yes
-//! word ([`voice_answer`]), before its countdown ends. A timeout, a cancel,
+//! word ([`voice_answer`]), before its countdown ends. A spoken yes obeys
+//! the shell's rule for Return ([`yes_allowed`]): the shell reported the
+//! prompt fully shown (`confirm_shown`), and [`CONFIRM_GUARD`] had passed,
+//! at key down. A spoken no is always taken. A timeout, a cancel,
 //! a closed pipe or the engine stopping are all a no.
 //!
 //! While a prompt is open the session thread is waiting for its answer, so
@@ -19,7 +22,9 @@
 
 use crate::confirm::{ChannelConfirmer, ConfirmRequest};
 use crate::events::{Input, Status, UiEvent};
-use crate::protocol::{decode, encode, In, Out, OverlayInfo, TalkKeyInfo, PROTOCOL_VERSION};
+use crate::protocol::{
+    decode, encode, In, Out, OverlayInfo, TalkKeyInfo, CONFIRM_GUARD, PROTOCOL_VERSION,
+};
 use crate::session::{Parts, Session};
 use reflex_types::{Confirmer, Transcriber, TranscriptUpdate};
 use std::collections::HashMap;
@@ -27,7 +32,7 @@ use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What the shell is told in the hello, and what the engine can do besides
 /// the session.
@@ -57,7 +62,57 @@ pub struct ServeInfo {
     pub speech: Option<crate::protocol::SpeechInfo>,
 }
 
-type Pending = Arc<Mutex<HashMap<u64, Sender<bool>>>>;
+/// An open prompt: its waiting confirmer, and what the shell said about
+/// showing it.
+struct Open {
+    reply: Sender<bool>,
+    shown: Option<Shown>,
+}
+
+/// The shell's latest report on how a prompt is shown.
+#[derive(Debug, Clone, Copy)]
+pub struct Shown {
+    /// When the prompt became fully shown (or, if it is not, when the
+    /// report came).
+    pub since: Instant,
+    /// Every word is on screen.
+    pub fully: bool,
+}
+
+impl Shown {
+    /// The next report: a prompt that just became fully shown starts its
+    /// guard time again.
+    fn then(prev: Option<Shown>, fully: bool, now: Instant) -> Shown {
+        match prev {
+            Some(p) if p.fully && fully => p,
+            _ => Shown { since: now, fully },
+        }
+    }
+}
+
+type Pending = Arc<Mutex<HashMap<u64, Open>>>;
+
+/// Whether a spoken yes may answer a prompt, judged at key down, by the
+/// same rule as Return in the shell: the shell reported it fully shown, and
+/// [`CONFIRM_GUARD`] had passed. `Err` is what the line says instead. A
+/// spoken no needs none of this.
+pub fn yes_allowed(shown: Option<Shown>, key_down: Instant) -> Result<(), &'static str> {
+    match shown {
+        None => Err(PRESS_RETURN),
+        Some(s) if !s.fully => Err(NOT_IN_FULL),
+        Some(s) if key_down.saturating_duration_since(s.since) < CONFIRM_GUARD => {
+            Err(SAY_YES_AGAIN)
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+/// A spoken yes for a prompt the shell has not reported as shown.
+pub const PRESS_RETURN: &str = "press Return to confirm";
+/// A spoken yes for a prompt whose text is cut.
+pub const NOT_IN_FULL: &str = "the prompt is not shown in full: only no is possible";
+/// A spoken yes whose key went down within the guard time.
+pub const SAY_YES_AGAIN: &str = "say yes again";
 
 /// Spoken words that answer an open prompt with yes.
 pub const YES_WORDS: &[&str] = &[
@@ -114,8 +169,13 @@ fn listen_for_answer(
     out: &Sender<Out>,
 ) -> Option<AnswerPress> {
     // The press answers the prompt open at key down, and only that one: a
-    // prompt that opens later needs its own answer.
-    let id = pending.lock().ok().and_then(|p| p.keys().max().copied())?;
+    // prompt that opens later needs its own answer. Whether a yes may count
+    // is judged now, at key down.
+    let key_down = Instant::now();
+    let (id, yes_ok) = pending.lock().ok().and_then(|p| {
+        let (id, open) = p.iter().max_by_key(|(id, _)| **id)?;
+        Some((*id, yes_allowed(open.shown, key_down)))
+    })?;
     let rx = match transcriber.start() {
         Ok(rx) => rx,
         Err(e) => {
@@ -135,12 +195,18 @@ fn listen_for_answer(
                 heard.push(t);
             }
         }
-        let answer = match gone.load(Ordering::SeqCst) {
+        let said = match gone.load(Ordering::SeqCst) {
             true => None,
             false => voice_answer(&heard.join(" ")),
         };
+        // A yes the prompt could not take yet answers nothing.
+        let refused = match (said, yes_ok) {
+            (Some(true), Err(why)) => Some(why),
+            _ => None,
+        };
+        let answer = said.filter(|_| refused.is_none());
         let open = pending.lock().ok().and_then(|mut p| match answer {
-            Some(_) => p.remove(&id).map(Some),
+            Some(_) => p.remove(&id).map(|o| Some(o.reply)),
             None => p.contains_key(&id).then_some(None),
         });
         // The prompt closed while the key was held (and the request may
@@ -158,7 +224,7 @@ fn listen_for_answer(
             _ if gone.load(Ordering::SeqCst) => {}
             _ => {
                 let _ = out.send(Out::Notice {
-                    text: SAY_YES_OR_NO.into(),
+                    text: refused.unwrap_or(SAY_YES_OR_NO).into(),
                 });
             }
         }
@@ -185,12 +251,12 @@ fn close(out: &Sender<Out>, id: u64, reply: Sender<bool>, yes: bool, reason: &st
 }
 
 fn close_all(pending: &Pending, out: &Sender<Out>, reason: &str) {
-    let open: Vec<(u64, Sender<bool>)> = match pending.lock() {
+    let open: Vec<(u64, Open)> = match pending.lock() {
         Ok(mut p) => p.drain().collect(),
         Err(_) => Vec::new(),
     };
-    for (id, reply) in open {
-        close(out, id, reply, false, reason);
+    for (id, o) in open {
+        close(out, id, o.reply, false, reason);
     }
 }
 
@@ -254,7 +320,13 @@ where
             for (n, q) in ask_rx.into_iter().enumerate() {
                 let id = n as u64 + 1;
                 if let Ok(mut p) = pending.lock() {
-                    p.insert(id, q.reply);
+                    p.insert(
+                        id,
+                        Open {
+                            reply: q.reply,
+                            shown: None,
+                        },
+                    );
                 }
                 let _ = out.send(Out::Confirm {
                     id,
@@ -269,8 +341,8 @@ where
                 std::thread::spawn(move || {
                     std::thread::sleep(countdown);
                     let timed_out = pending.lock().map(|mut p| p.remove(&id)).ok().flatten();
-                    if let Some(reply) = timed_out {
-                        close(&out, id, reply, false, "timed_out");
+                    if let Some(o) = timed_out {
+                        close(&out, id, o.reply, false, "timed_out");
                     }
                 });
             }
@@ -374,13 +446,22 @@ where
                 continue;
             }
             In::Confirm { id, yes } => {
-                let reply = pending.lock().ok().and_then(|mut p| p.remove(&id));
-                match reply {
-                    Some(reply) => close(&out_tx, id, reply, yes, "answered"),
+                let open = pending.lock().ok().and_then(|mut p| p.remove(&id));
+                match open {
+                    Some(o) => close(&out_tx, id, o.reply, yes, "answered"),
                     None => {
                         let _ = out_tx.send(Out::Error {
                             message: format!("prompt {id} is already closed"),
                         });
+                    }
+                }
+                continue;
+            }
+            In::ConfirmShown { id, fully } => {
+                // A report for a prompt already closed changes nothing.
+                if let Ok(mut p) = pending.lock() {
+                    if let Some(o) = p.get_mut(&id) {
+                        o.shown = Some(Shown::then(o.shown, fully, Instant::now()));
                     }
                 }
                 continue;

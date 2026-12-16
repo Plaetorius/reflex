@@ -90,6 +90,8 @@ final class DecodeTests: XCTestCase {
     func testShellMessagesEncodeAsTheEngineExpects() {
         XCTAssertEqual(ShellMessage.talkDown.encoded(), #"{"type":"talk_down"}"#)
         XCTAssertEqual(ShellMessage.confirm(id: 3, yes: false).encoded(), #"{"id":3,"type":"confirm","yes":false}"#)
+        XCTAssertEqual(ShellMessage.confirmShown(id: 3, fully: true).encoded(),
+                       #"{"fully":true,"id":3,"type":"confirm_shown"}"#)
         XCTAssertEqual(ShellMessage.setMode(.real).encoded(), #"{"mode":"real","type":"set_mode"}"#)
         XCTAssertEqual(ShellMessage.hello.encoded(), #"{"protocol":1,"type":"hello"}"#)
         XCTAssertEqual(ShellMessage.typed("open notes").encoded(), #"{"text":"open notes","type":"typed"}"#)

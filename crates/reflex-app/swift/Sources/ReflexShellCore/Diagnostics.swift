@@ -41,6 +41,7 @@ public struct DiagnosticsLog: Equatable, Sendable {
         case .talkUp: return "talk_up"
         case .talkCancel: return "talk_cancel"
         case .confirm(_, let yes): return "confirm " + (yes ? "yes" : "no")
+        case .confirmShown(_, let fully): return "confirm_shown " + (fully ? "fully" : "cut")
         case .setMode(let m): return "set_mode \(m.rawValue)"
         case .cancel: return "cancel"
         default: return "other"

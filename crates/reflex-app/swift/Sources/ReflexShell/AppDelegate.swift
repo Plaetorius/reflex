@@ -90,6 +90,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
         refreshTitle()
         confirm.onAnswer = { [weak self] id, yes in self?.engine?.send(.confirm(id: id, yes: yes)) }
+        // Only a prompt reported fully shown can take a spoken yes.
+        confirm.onShown = { [weak self] id, fully in self?.engine?.send(.confirmShown(id: id, fully: fully)) }
+        typePanel.onConfirmShown = { [weak self] id, fully in
+            self?.engine?.send(.confirmShown(id: id, fully: fully))
+        }
         typePanel.onConfirmSend = { [weak self] m in self?.engine?.send(m) }
         typePanel.onLineHidden = { [weak self] l in self?.display.hidden(l) }
         typePanel.onLineAction = { [weak self] a in self?.run(a) }

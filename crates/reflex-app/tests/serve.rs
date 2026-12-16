@@ -740,6 +740,13 @@ fn open_prompt(p: &mut Peer) -> u64 {
     }
 }
 
+/// The shell reports the prompt shown (`fully` or cut) and the guard time
+/// passes.
+fn shown(p: &mut Peer, id: u64, fully: bool) {
+    p.send(&In::ConfirmShown { id, fully });
+    std::thread::sleep(reflex_app::protocol::CONFIRM_GUARD + Duration::from_millis(150));
+}
+
 fn press(p: &mut Peer) {
     p.send(&In::TalkDown);
     p.send(&In::TalkUp);
@@ -786,6 +793,7 @@ fn a_spoken_yes_answers_the_open_prompt() {
     let say = Say::new(&["Yes."]);
     let mut p = start_speaking(ExecMode::Drive, say.clone());
     let id = open_prompt(&mut p);
+    shown(&mut p, id, true);
     press(&mut p);
     let seen = p.finished();
     assert!(
@@ -922,7 +930,9 @@ fn a_spoken_yes_answers_only_the_prompt_open_at_key_down() {
     let s = say.clone();
     let mut p = start_parts(ExecMode::Drive, i, move |parts| parts.transcriber = Some(s));
     let a = open_prompt(&mut p);
-    // Key down while prompt A is open; A times out while the key is held.
+    shown(&mut p, a, true);
+    // Key down while prompt A is open, fully shown, past its guard time; A
+    // times out while the key is held.
     p.send(&In::TalkDown);
     let seen = p.finished();
     assert!(
@@ -942,6 +952,7 @@ fn a_spoken_yes_answers_only_the_prompt_open_at_key_down() {
         unreachable!()
     };
     assert_ne!(a, b);
+    shown(&mut p, b, true);
     // Key up: "yes", meant for A. B is not answered by it.
     p.send(&In::TalkUp);
     let seen = p.finished();
@@ -965,5 +976,96 @@ fn a_spoken_yes_answers_only_the_prompt_open_at_key_down() {
     );
     assert!(p.world.sent_messages().is_empty());
     assert_eq!(say.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    p.quit();
+}
+
+#[test]
+fn a_spoken_yes_needs_the_prompt_fully_shown_for_the_guard_time_at_key_down() {
+    use reflex_app::protocol::CONFIRM_GUARD;
+    use reflex_app::serve::{yes_allowed, Shown, NOT_IN_FULL, PRESS_RETURN, SAY_YES_AGAIN};
+    use std::time::Instant;
+    let t = Instant::now();
+    let later = t + CONFIRM_GUARD;
+    assert_eq!(yes_allowed(None, later), Err(PRESS_RETURN));
+    let cut = Shown {
+        since: t,
+        fully: false,
+    };
+    assert_eq!(yes_allowed(Some(cut), later), Err(NOT_IN_FULL));
+    let full = Shown {
+        since: t,
+        fully: true,
+    };
+    assert_eq!(
+        yes_allowed(Some(full), t + CONFIRM_GUARD - Duration::from_millis(1)),
+        Err(SAY_YES_AGAIN)
+    );
+    assert_eq!(yes_allowed(Some(full), later), Ok(()));
+}
+
+/// A spoken yes that the prompt refuses: the line says why, the prompt
+/// stays open, nothing is sent; Esc still closes it.
+fn yes_is_refused(report: Option<bool>, wait: bool, why: &str) {
+    let say = Say::new(&["yes"]);
+    let mut p = start_speaking(ExecMode::Drive, say);
+    let id = open_prompt(&mut p);
+    if let Some(fully) = report {
+        p.send(&In::ConfirmShown { id, fully });
+        if wait {
+            std::thread::sleep(reflex_app::protocol::CONFIRM_GUARD + Duration::from_millis(150));
+        }
+    }
+    press(&mut p);
+    let seen = p.until(why, |m| matches!(m, Out::Notice { text } if text == why));
+    assert!(
+        !seen.iter().any(|m| matches!(m, Out::ConfirmClosed { .. })),
+        "{why}: {seen:?}"
+    );
+    p.send(&In::Confirm { id, yes: false });
+    let seen = p.finished();
+    assert!(
+        seen.contains(&Out::ConfirmClosed {
+            id,
+            confirmed: false,
+            reason: "answered".into()
+        }),
+        "{why}: {seen:?}"
+    );
+    assert!(p.world.sent_messages().is_empty(), "{why}");
+    p.quit();
+}
+
+#[test]
+fn a_spoken_yes_is_refused_without_a_shown_report() {
+    yes_is_refused(None, true, reflex_app::serve::PRESS_RETURN);
+}
+
+#[test]
+fn a_spoken_yes_is_refused_when_the_prompt_text_is_cut() {
+    yes_is_refused(Some(false), true, reflex_app::serve::NOT_IN_FULL);
+}
+
+#[test]
+fn a_spoken_yes_is_refused_within_the_guard_time() {
+    // Key down right after the prompt was shown.
+    yes_is_refused(Some(true), false, reflex_app::serve::SAY_YES_AGAIN);
+}
+
+#[test]
+fn a_spoken_no_is_always_taken_even_on_a_cut_prompt_at_once() {
+    let mut p = start_speaking(ExecMode::Drive, Say::new(&["nope"]));
+    let id = open_prompt(&mut p);
+    p.send(&In::ConfirmShown { id, fully: false });
+    press(&mut p);
+    let seen = p.finished();
+    assert!(
+        seen.contains(&Out::ConfirmClosed {
+            id,
+            confirmed: false,
+            reason: "answered".into()
+        }),
+        "{seen:?}"
+    );
+    assert!(p.world.sent_messages().is_empty());
     p.quit();
 }

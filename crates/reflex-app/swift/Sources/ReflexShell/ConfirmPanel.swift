@@ -34,8 +34,11 @@ final class ConfirmPanel: NSObject, NSWindowDelegate {
     private var fullyShown = false
     /// Called once per prompt with the user's explicit answer.
     var onAnswer: (UInt64, Bool) -> Void = { _, _ in }
+    /// The prompt is on screen: its id and whether every word is (the
+    /// engine then allows a spoken yes by the same rule as Return).
+    var onShown: (UInt64, Bool) -> Void = { _, _ in }
 
-    static let guardTime: TimeInterval = 0.5
+    static let guardTime: TimeInterval = ConfirmPrompt.guardTime
 
     override init() {
         panel = NSPanel(
@@ -93,6 +96,7 @@ final class ConfirmPanel: NSObject, NSWindowDelegate {
         panel.center()
         // Key, so Return and Esc reach it; never activates Reflex.
         panel.makeKeyAndOrderFront(nil)
+        onShown(id, fullyShown)
     }
 
     /// Grows the panel to the whole text. If it cannot all be on screen,

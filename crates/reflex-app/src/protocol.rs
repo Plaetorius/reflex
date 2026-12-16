@@ -20,6 +20,12 @@ use serde::{Deserialize, Serialize};
 /// written for the previous version would misread.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// How long a prompt must have been fully shown before a yes counts: the
+/// shell ignores Return and clicks earlier (`ConfirmPrompt.guardTime`, the
+/// same number, checked by a test), and the engine refuses a spoken yes
+/// whose talk key went down earlier.
+pub const CONFIRM_GUARD: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Dry run or real input, as the shell shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -269,8 +275,9 @@ pub enum Out {
     ConfirmClosed {
         /// The prompt.
         id: u64,
-        /// The answer the engine used. Never true unless the shell sent yes
-        /// or the user said a yes word with the talk key.
+        /// The answer the engine used. Never true unless the shell sent yes,
+        /// or the user said a yes word with the talk key once the prompt
+        /// had been fully shown for [`CONFIRM_GUARD`].
         confirmed: bool,
         /// `answered` (by the shell or by voice), `timed_out` or
         /// `cancelled`.
@@ -334,6 +341,17 @@ pub enum In {
         id: u64,
         /// True only for an explicit yes.
         yes: bool,
+    },
+    /// The shell shows [`Out::Confirm`] with this id. `fully`: every word
+    /// is on screen, so a yes is possible. Sent when the prompt appears
+    /// and again whenever that changes. A spoken yes counts only once this
+    /// said `fully` at least [`CONFIRM_GUARD`] before the talk key went
+    /// down.
+    ConfirmShown {
+        /// The prompt's id.
+        id: u64,
+        /// True only when no text of the prompt is cut.
+        fully: bool,
     },
     /// Stop the request in progress and decline any open prompt.
     Cancel,
@@ -421,6 +439,20 @@ pub fn decode(line: &str) -> Result<In, String> {
 mod tests {
     use super::*;
 
+    /// The shell's guard (`ConfirmPrompt.guardTime`, in seconds) and the
+    /// engine's are one number.
+    #[test]
+    fn the_shell_and_the_engine_share_the_confirm_guard() {
+        let swift = include_str!("../swift/Sources/ReflexShellCore/RequestDisplay.swift");
+        let want = format!(
+            "public static let guardTime: Double = {}",
+            CONFIRM_GUARD.as_secs_f64()
+        );
+        assert!(swift.contains(&want), "the shell must have `{want}`");
+        let panel = include_str!("../swift/Sources/ReflexShell/ConfirmPanel.swift");
+        assert!(panel.contains("static let guardTime: TimeInterval = ConfirmPrompt.guardTime"));
+    }
+
     #[test]
     fn wire_names_are_stable() {
         assert_eq!(
@@ -437,6 +469,10 @@ mod tests {
             r#"{"type":"status","state":"done","line":"Done in 12 ms","ms":12,"dry_run":false}"#
         );
         assert_eq!(decode(r#"{"type":"talk_down"}"#), Ok(In::TalkDown));
+        assert_eq!(
+            decode(r#"{"type":"confirm_shown","id":2,"fully":true}"#),
+            Ok(In::ConfirmShown { id: 2, fully: true })
+        );
         assert_eq!(
             decode(r#"{"type":"set_mode","mode":"real"}"#),
             Ok(In::SetMode { mode: Mode::Real })

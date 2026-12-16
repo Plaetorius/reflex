@@ -438,6 +438,12 @@ fn spoken_requests_reach_a_decision_in_dry_run() {
             ));
             break;
         };
+        // As the shell does: the prompt is fully shown, and a yes waits
+        // out the guard time.
+        engine.send(&format!(
+            r#"{{"type":"confirm_shown","id":{id},"fully":true}}"#
+        ));
+        std::thread::sleep(reflex_app::protocol::CONFIRM_GUARD + Duration::from_millis(150));
         let up = engine.press(lens[1]);
         let until = up + Duration::from_secs(30);
         let mut answered: Option<(bool, Duration)> = None;

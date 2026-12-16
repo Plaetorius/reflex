@@ -274,6 +274,9 @@ public enum ShellMessage: Equatable, Sendable {
     case talkCancel
     /// `yes` is true only for an explicit Confirm by the user.
     case confirm(id: UInt64, yes: Bool)
+    /// The prompt is on screen; `fully` only when no text is cut. The
+    /// engine takes a spoken yes only after this said `fully`.
+    case confirmShown(id: UInt64, fully: Bool)
     case cancel
     case setMode(Mode)
     case reload
@@ -292,10 +295,11 @@ public enum ShellMessage: Equatable, Sendable {
         var text: String? = nil
         var id: UInt64? = nil
         var yes: Bool? = nil
+        var fully: Bool? = nil
         var mode: Mode? = nil
         var protocolVersion: UInt32? = nil
         enum CodingKeys: String, CodingKey {
-            case type, text, id, yes, mode
+            case type, text, id, yes, fully, mode
             case protocolVersion = "protocol"
         }
     }
@@ -310,6 +314,7 @@ public enum ShellMessage: Equatable, Sendable {
         case .talkUp: w = Wire(type: "talk_up")
         case .talkCancel: w = Wire(type: "talk_cancel")
         case .confirm(let id, let yes): w = Wire(type: "confirm", id: id, yes: yes)
+        case .confirmShown(let id, let fully): w = Wire(type: "confirm_shown", id: id, fully: fully)
         case .cancel: w = Wire(type: "cancel")
         case .setMode(let m): w = Wire(type: "set_mode", mode: m)
         case .reload: w = Wire(type: "reload")

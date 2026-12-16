@@ -255,6 +255,9 @@ public struct ConfirmPrompt: Equatable, Sendable {
     public private(set) var fullyShown = false
     public private(set) var shownAt: Double = 0
     public private(set) var deadline: Double = 0
+    /// Seconds after the prompt appears during which yes is ignored. The
+    /// engine uses the same number for a spoken yes (`CONFIRM_GUARD` in
+    /// protocol.rs; a Rust test checks they agree).
     public static let guardTime: Double = 0.5
 
     public init() {}

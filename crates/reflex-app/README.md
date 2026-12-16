@@ -186,7 +186,11 @@ do it, go ahead, ok, okay) answers yes, a no word (no, nope, cancel, stop,
 don't) answers no. Case and punctuation do not count; anything else, or any
 extra word ("yes please …"), answers nothing, runs nothing, and the line
 says "say yes or no" while the prompt stays open. The press answers only
-the prompt open when the key went down. The prompt
+the prompt open when the key went down. A spoken yes follows the rule for
+Return: it counts only if, at key down, the shell had reported the prompt
+fully shown (`confirm_shown`) at least half a second earlier; otherwise the
+line says "press Return to confirm", "say yes again", or that only no is
+possible (text cut). A spoken no is always taken. The prompt
 takes the keyboard while it is open; on an answer it hides and gives the
 keyboard back before the answer is sent, then the pill comes back, as on
 submit. Return in the first half second does not say yes. A timeout sends
@@ -651,7 +655,9 @@ Engine to shell:
 | `speech` | `state`, `line` | the speech status changed (models loaded or failed); a `notice` with the same line is sent too. Speech is optional: typed requests work in every state |
 
 Shell to engine: `hello` {`protocol`} (optional), `typed` {`text`},
-`talk_down`, `talk_up`, `talk_cancel`, `confirm` {`id`, `yes`}, `cancel`
+`talk_down`, `talk_up`, `talk_cancel`, `confirm` {`id`, `yes`},
+`confirm_shown` {`id`, `fully`} (the prompt is on screen; `fully` when no
+text is cut: a spoken yes needs it), `cancel`
 (stop the request and decline any open prompt), `set_mode` {`mode`},
 `reload`, `undo` (revert the last correction), `edit` {`text`} (the user
 corrected the last transcript: learned as a user correction, then run),

@@ -447,6 +447,9 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// Sends the confirm prompt's answer. Called only after the prompt is
     /// hidden and the panel is no longer key.
     var onConfirmSend: (ShellMessage) -> Void = { _ in }
+    /// The attached prompt is on screen: its id and whether every word is
+    /// (the engine then allows a spoken yes by the same rule as Return).
+    var onConfirmShown: (UInt64, Bool) -> Void = { _, _ in }
     /// The shortcut as shown in the tooltip ("⌥Space").
     var shortcut = HotKeySpec.default.display { didSet { refreshTooltip() } }
 
@@ -747,7 +750,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private func applyConfirm(_ effects: [ConfirmEffect]) {
         for e in effects {
             switch e {
-            case .show(_, let question, let detail):
+            case .show(let id, let question, let detail):
                 confirmQuestion.stringValue = question
                 confirmQuestion.toolTip = question
                 confirmDetail.stringValue = detail.isEmpty ? TypePanel.confirmHint : detail
@@ -757,7 +760,9 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                 // Key while open, so Return and Esc answer without a click.
                 panel.makeKeyAndOrderFront(nil)
                 // Yes only once every word is on screen.
-                confirmModel.shown(fully: confirmFullyShown())
+                let fully = confirmFullyShown()
+                confirmModel.shown(fully: fully)
+                onConfirmShown(id, fully)
                 panel.makeFirstResponder(confirmContent)
                 confirmTimer?.invalidate()
                 confirmTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
