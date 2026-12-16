@@ -5,9 +5,14 @@
 //   capsule (about 168 x 30 pt) that is always on screen, on every Space and
 //   over full-screen apps. It does not take focus by existing. A click on it
 //   or the shortcut (default Option+Space) expands it to a one-line field
-//   (320 pt) that takes typing; after Return or Esc it collapses again. A
-//   DRY or REAL badge mirrors the mode (it is not a switch). Results show in
-//   a small line attached above it, which hides after the linger time.
+//   (320 pt) that takes typing; after Return or Esc it collapses again. The
+//   DRY / REAL badge at its left shows the mode and is a switch (the human's
+//   choice): a click on it goes to Real input through the same path as the
+//   menu (permission check, prompts, guidance; it stays dry when one is
+//   missing) or back to dry run. A click on the badge never expands the
+//   field; a drag that starts on it still moves the pill. REAL stays red,
+//   and the menu bar's REAL indicator stays. Results show in a small line
+//   attached above the pill, which hides after the linger time.
 //   Drag it anywhere on its background; the spot is remembered and kept on
 //   a screen. Hover shows a small close button; right-click has Hide pill,
 //   Reset position and Permissions….
@@ -41,11 +46,13 @@ final class CommandPanelWindow: NSPanel {
 }
 
 /// The pill's surface outside the text: a drag moves the window, a click
-/// (no movement) expands the pill, a right-click shows the pill's menu. The
+/// (no movement) is reported with where it was (PillClick decides: the
+/// badge switches the mode, elsewhere expands), a right-click shows the
+/// pill's menu. The
 /// drag is tracked here rather than left to the window server, so it works
 /// the same on a non-activating panel that is not key.
 private final class DragSurface: NSView {
-    var onClick: () -> Void = {}
+    var onClick: (NSPoint) -> Void = { _ in }
     var onDragEnd: () -> Void = {}
     var onMenu: (NSEvent, NSView) -> Void = { _, _ in }
 
@@ -54,6 +61,7 @@ private final class DragSurface: NSView {
     override func mouseDown(with event: NSEvent) {
         guard let window else { return }
         let start = NSEvent.mouseLocation
+        let at = convert(event.locationInWindow, from: nil)
         let origin = window.frame.origin
         var moved = false
         window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: .infinity,
@@ -70,7 +78,7 @@ private final class DragSurface: NSView {
                 window.setFrameOrigin(NSPoint(x: origin.x + dx, y: origin.y + dy))
             }
         }
-        moved ? onDragEnd() : onClick()
+        moved ? onDragEnd() : onClick(at)
     }
 
     override func rightMouseDown(with event: NSEvent) { onMenu(event, self) }
@@ -92,32 +100,62 @@ private final class PassThroughLabel: NSTextField {
 private final class GlyphView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override func draw(_ dirtyRect: NSRect) {
+        // The symbol in the secondary label colour, resolved in this view's
+        // appearance (a palette colour, so no template tinting is needed).
+        let color = NSColor.secondaryLabelColor.usingColorSpace(.deviceRGB) ?? .gray
         let config = NSImage.SymbolConfiguration(pointSize: bounds.height * 0.72, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
         guard let symbol = NSImage(systemSymbolName: "return", accessibilityDescription: "Return sends")?
             .withSymbolConfiguration(config) else { return }
         let size = symbol.size
-        let rect = NSRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2,
-                          width: size.width, height: size.height)
-        // Tint the template symbol with the secondary label colour.
-        let tinted = NSImage(size: size, flipped: false) { r in
-            symbol.draw(in: r)
-            NSColor.secondaryLabelColor.set()
-            r.fill(using: .sourceAtop)
-            return true
-        }
-        tinted.draw(in: rect)
+        symbol.draw(in: NSRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2,
+                               width: size.width, height: size.height))
     }
 }
 
-/// The DRY / REAL badge, drawn (so it renders offscreen too).
+/// The DRY / REAL badge, drawn (so it renders offscreen too). It is a
+/// switch: clicks reach the surface under it (so a drag still moves the
+/// pill) and PillClick sends a click here to the mode switch. Hovering
+/// highlights it and shows the pointing hand.
 private final class BadgeView: NSView {
     var mode: Mode = .dryRun { didSet { needsDisplay = true } }
+    var hovered = false { didSet { needsDisplay = true } }
+    private var area: NSTrackingArea?
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let area { removeTrackingArea(area) }
+        let a = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+                               owner: self, userInfo: nil)
+        addTrackingArea(a)
+        area = a
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovered = true
+        NSCursor.pointingHand.set()
+    }
+    override func mouseMoved(with event: NSEvent) { NSCursor.pointingHand.set() }
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+        NSCursor.arrow.set()
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         let real = mode == .real
-        let path = NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2)
-        (real ? NSColor.systemRed : NSColor.labelColor.withAlphaComponent(0.12)).setFill()
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+                                xRadius: bounds.height / 2, yRadius: bounds.height / 2)
+        let fill: NSColor = real
+            ? (hovered ? NSColor.systemRed.blended(withFraction: 0.2, of: .white) ?? .systemRed : .systemRed)
+            : NSColor.labelColor.withAlphaComponent(hovered ? 0.22 : 0.12)
+        fill.setFill()
         path.fill()
+        if hovered {
+            (real ? NSColor.white.withAlphaComponent(0.6) : NSColor.controlAccentColor.withAlphaComponent(0.8)).setStroke()
+            path.lineWidth = 1
+            path.stroke()
+        }
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 8.5, weight: .bold),
             .foregroundColor: real ? NSColor.white : NSColor.secondaryLabelColor,
@@ -249,6 +287,9 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     var onHide: () -> Void = {}
     /// Permissions… in the pill's menu.
     var onPermissions: () -> Void = {}
+    /// A click on the badge: switch the mode (the shell runs the menu's
+    /// Dry run or Real input path for the mode shown).
+    var onToggleMode: (Mode) -> Void = { _ in }
     /// The shortcut as shown in the tooltip ("⌥Space").
     var shortcut = HotKeySpec.default.display { didSet { refreshTooltip() } }
 
@@ -330,7 +371,10 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         restartButton.target = self
         restartButton.action = #selector(restartPressed)
         for s in [surface, resultSurface] {
-            s.onClick = { [weak self] in self?.pillClicked() }
+            s.onClick = { [weak self, weak s] p in
+                guard let self, let s else { return }
+                self.clicked(at: p, in: s)
+            }
             s.onDragEnd = { [weak self] in self?.dragEnded() }
             s.onMenu = { [weak self] e, v in self?.showMenu(e, in: v) }
         }
@@ -372,12 +416,16 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// The engine said hello (true) or exited (false).
     func setEngineUp(_ up: Bool) { apply(model.engine(up: up)) }
 
-    /// The DRY / REAL badge. It mirrors the mode; it is not a switch.
+    /// The DRY / REAL badge: shows the mode, and a click on it switches.
     func setMode(_ mode: Mode) {
         badge.mode = mode
-        badge.toolTip = mode == .real
-            ? "Real input is on: requests act. Dry run is in the menu."
-            : "Dry run: nothing is sent. " + ResultLine.turnOn
+        layoutViews()
+    }
+
+    /// The badge's tooltip, for the mode it shows.
+    private var badgeTooltip: String {
+        badge.mode == .real ? "Real input is ON. Click to go back to dry run."
+            : "Dry run: nothing is sent. Click to turn on Real input."
     }
 
     /// A result line attached to the pill (only while the pill is shown),
@@ -416,8 +464,13 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     @objc private func restartPressed() { onRestart() }
 
-    private func pillClicked() {
-        if !model.isOpen { toggle() }
+    private func clicked(at p: NSPoint, in view: NSView) {
+        let badgeFrame = view === surface ? badge.frame : .null
+        switch PillClick.at(p, badge: badgeFrame, expanded: expanded) {
+        case .toggleMode: onToggleMode(badge.mode)
+        case .expand: if !model.isOpen { toggle() }
+        case .none: break
+        }
     }
 
     private func dragEnded() {
@@ -528,7 +581,8 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     private func refreshTooltip() {
         field.toolTip = "Return runs it · Esc closes · ↑↓ recent · \(shortcut) focuses"
-        surface.toolTip = "Click to type, drag to move, right-click for options · \(shortcut)"
+        // Tooltips by area: the badge has its own (set in layoutViews).
+        surface.toolTip = nil
     }
 
     // MARK: Layout
@@ -580,6 +634,8 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         field.frame = NSRect(x: fieldX, y: (h - 17) / 2, width: max(10, glyph.frame.minX - 6 - fieldX), height: 17)
         field.font = .systemFont(ofSize: expanded ? 13 : 12.5)
         field.takesMouse = expanded
+        surface.removeAllToolTips()
+        surface.addToolTip(badge.frame.insetBy(dx: -4, dy: -6), owner: badgeTooltip as NSString, userData: nil)
 
         restartButton.isHidden = !engineDown
         resultRow.isHidden = !rowShown
@@ -640,8 +696,10 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     // MARK: Offscreen render (--render-ui)
 
     /// Sets a look for an offscreen render: nothing is shown or focused.
-    func prepareRender(expanded: Bool, text: String, result: String?, hover: Bool, mode: Mode) {
+    func prepareRender(expanded: Bool, text: String, result: String?, hover: Bool, mode: Mode,
+                       badgeHover: Bool = false) {
         renderExpanded = expanded
+        badge.hovered = badgeHover
         model = CommandFieldModel()
         field.stringValue = text
         setMode(mode)

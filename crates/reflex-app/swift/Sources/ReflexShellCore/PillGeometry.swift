@@ -105,3 +105,20 @@ public struct PillVisibility: Equatable, Sendable {
 
     public mutating func show() { shown = true }
 }
+
+/// What a click (a press and release without dragging) on the pill does.
+public enum PillClick: Equatable, Sendable {
+    /// On the DRY / REAL badge: switch the mode, through the same paths as
+    /// the menu (Real input is still checked for permissions there).
+    case toggleMode
+    /// Elsewhere on a collapsed pill: expand and focus the field.
+    case expand
+    case none
+
+    /// `badge` is the badge's frame in the same coordinates as `point`; it
+    /// is taken a little larger, as the badge is small.
+    public static func at(_ point: CGPoint, badge: CGRect, expanded: Bool) -> PillClick {
+        if badge.insetBy(dx: -4, dy: -6).contains(point) { return .toggleMode }
+        return expanded ? .none : .expand
+    }
+}

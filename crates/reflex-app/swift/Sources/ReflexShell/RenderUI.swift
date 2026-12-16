@@ -54,16 +54,20 @@ enum RenderUI {
                 }
             }
             let appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)!
-            let pills: [(String, Bool, String, String?, Bool, Mode)] = [
-                ("collapsed", false, "", nil, false, .dryRun),
-                ("collapsed-real", false, "", nil, false, .real),
-                ("expanded-text", true, "open calendar", nil, false, .dryRun),
-                ("result", false, "", "Dry run: would open Calendar. Turn on Real input in the menu to act.", false, .dryRun),
-                ("hover", false, "", nil, true, .dryRun),
+            let pills: [(String, Bool, String, String?, Bool, Mode, Bool)] = [
+                ("collapsed", false, "", nil, false, .dryRun, false),
+                ("collapsed-real", false, "", nil, false, .real, false),
+                ("expanded-text", true, "open calendar", nil, false, .dryRun, false),
+                ("result", false, "", "Dry run: would open Calendar. Turn on Real input in the menu to act.", false, .dryRun, false),
+                ("real-on", false, "", "Real input ON. Esc Esc stops.", false, .real, false),
+                ("hover", false, "", nil, true, .dryRun, false),
+                ("badge-hover-dry", false, "", nil, true, .dryRun, true),
+                ("badge-hover-real", false, "", nil, true, .real, true),
             ]
-            for (label, expanded, text, result, hover, mode) in pills {
+            for (label, expanded, text, result, hover, mode, badgeHover) in pills {
                 let panel = TypePanel(renderMode: true)
-                panel.prepareRender(expanded: expanded, text: text, result: result, hover: hover, mode: mode)
+                panel.prepareRender(expanded: expanded, text: text, result: result, hover: hover, mode: mode,
+                                    badgeHover: badgeHover)
                 let name = "pill-\(label)-\(schemeName).png"
                 if write(view: panel.renderView, appearance: appearance, dark: scheme == .dark,
                          to: dir.appendingPathComponent(name)) { written += 1 }

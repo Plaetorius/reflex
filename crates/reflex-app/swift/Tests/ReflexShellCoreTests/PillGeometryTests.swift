@@ -68,3 +68,21 @@ private extension PillVisibility {
         return c.hide()
     }
 }
+
+final class PillClickTests: XCTestCase {
+    let badge = CGRect(x: 8, y: 8, width: 28, height: 14)
+
+    func testBadgeClickTogglesAndNeverExpands() {
+        XCTAssertEqual(PillClick.at(CGPoint(x: 20, y: 15), badge: badge, expanded: false), .toggleMode)
+        XCTAssertEqual(PillClick.at(CGPoint(x: 20, y: 15), badge: badge, expanded: true), .toggleMode)
+        // A little outside the small badge still counts.
+        XCTAssertEqual(PillClick.at(CGPoint(x: 6, y: 4), badge: badge, expanded: false), .toggleMode)
+    }
+
+    func testElsewhereExpandsOnlyWhenCollapsed() {
+        XCTAssertEqual(PillClick.at(CGPoint(x: 100, y: 15), badge: badge, expanded: false), .expand)
+        XCTAssertEqual(PillClick.at(CGPoint(x: 100, y: 15), badge: badge, expanded: true), .none)
+        // No badge (the result line): never a toggle.
+        XCTAssertEqual(PillClick.at(CGPoint(x: 20, y: 15), badge: .null, expanded: false), .expand)
+    }
+}

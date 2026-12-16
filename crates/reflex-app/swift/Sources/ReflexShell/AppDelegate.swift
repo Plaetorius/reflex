@@ -7,8 +7,9 @@
 // speech helper, no models. Speech that is missing shows as a line in the
 // menu (the engine's note or notice), never as an alert.
 //
-// Real input is only ever the user's explicit choice (the menu, or the
-// onboarding's "Turn on Real input" button), and only when Accessibility
+// Real input is only ever the user's explicit choice (the menu, a click on
+// the pill's DRY badge, or the onboarding's "Turn on Real input" button),
+// and only when Accessibility
 // and Input Monitoring are granted; otherwise the shell asks for them and
 // stays in dry run.
 
@@ -84,6 +85,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         typePanel.onHide = { [weak self] in self?.hidePill() }
         typePanel.onPermissions = { [weak self] in self?.openPermissions() }
+        // The badge is a switch, through exactly the menu's paths: Real
+        // input is checked for permissions there and stays dry without them.
+        typePanel.onToggleMode = { [weak self] shown in
+            shown == .real ? self?.chooseDry() : self?.chooseReal()
+        }
         // The shortcut works before the engine is up, so the field can say
         // the engine is not running and offer a restart.
         setCommandKey(HotKeySpec.default)
@@ -448,8 +454,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             setNote(t)
             say(t, fade: true)
         case .mode(let m):
+            let wasReal = mode == .real
             mode = m
             refreshTitle()
+            if m == .real && !wasReal { say("Real input ON. Esc Esc stops.", fade: true) }
         case .confirm(let id, let description, let reasons, let ms):
             confirm.show(id: id, description: description, reasons: reasons, countdownMs: ms)
         case .confirmClosed(let id, _, _): confirm.close(id: id)

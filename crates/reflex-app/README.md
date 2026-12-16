@@ -123,8 +123,8 @@ The pill does not take focus just by being there. **Click it** or press
    never written to disk, and gone when Reflex quits.
 
 **Moving it.** Drag the pill anywhere on its background, including the
-badge and the edges. The spot is remembered and kept on a visible screen,
-also when screens change. Right-click the pill for **Hide pill**, **Reset
+edges. A drag that starts on the badge moves it too. The spot is
+remembered and kept on a visible screen, also when screens change. Right-click the pill for **Hide pill**, **Reset
 position** and **Permissions…**.
 
 **Hiding it.** Hovering shows a small × at the pill's corner. It hides the
@@ -132,7 +132,17 @@ pill and unchecks Show request pill in the menu. The first time, the
 overlay says "Pill hidden. ⌥Space or the menu brings it back."
 Option+Space, a click on the Dock icon, or Type a request… brings it back.
 
-The DRY or REAL badge mirrors the mode. It is not a switch. Results appear
+**The DRY / REAL badge** at the pill's left shows the mode, and it is a
+switch. Click it once to go to Real input. This is the same path as the
+menu: Reflex checks Accessibility and Input Monitoring, shows the macOS
+prompt and guidance if one is missing, and stays in dry run. Click it again
+to go back to dry run. There is no confirmation dialog. Turning Real input
+on shows "Real input ON. Esc Esc stops." once. A click on the badge does not
+open the field, and a drag that starts on it still moves the pill. REAL is
+red on the pill and in the menu bar. The engine starts in `start_mode` from
+config.yaml, which defaults to dry.
+
+Results appear
 in a small line attached above the pill, and the line hides after the
 linger time. It shows the intended outcome, then "Done", "Failed: why", or
 in dry run "Dry run: would open Obsidian. Turn on Real input in the menu to
@@ -375,7 +385,7 @@ Engine to shell:
 | `reply`, `step`, `notice` | `text` | fallback text; a step ("would …" in dry run); anything else |
 | `mode` | `mode` | the mode changed |
 | `confirm` | `id`, `description`, `reasons`, `countdown_ms` | ask the user |
-| `confirm_closed` | `id`, `confirmed`, `reason` (`answered`/`timed_out`/`cancelled`) | hide the prompt |
+| `confirm_closed` | `id`, `confirmed`, `reason` (`answered`/`timed_out`/`cancelled`) | hide the prompt; always sent before any step the answer allows and before the final status |
 | `spend` | `line` | fallback spend figures |
 | `error` | `message` | a line from the shell could not be used |
 | `bye` | | last line |
