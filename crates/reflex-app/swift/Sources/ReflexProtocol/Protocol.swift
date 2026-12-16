@@ -445,7 +445,27 @@ public enum ShellMessage: Equatable, Sendable {
     case getSettings
     /// Change one setting; the engine answers with all of `settings`.
     case setSetting(SettingChange)
+    /// The user brought this app to the front (so the engine knows the
+    /// app before the current one). Only the bundle id and process id;
+    /// build it with `appActivation`, which skips what is not sent.
+    case appActivated(bundleId: String, pid: Int32)
     case quit
+
+    /// The `app_activated` message for an activation, or nil when it is
+    /// not sent: no bundle id, an empty one, or Reflex itself (by process
+    /// id or by bundle id).
+    public static func appActivation(bundleId: String?, pid: Int32,
+                                     ownPid: Int32, ownBundleId: String?) -> ShellMessage? {
+        guard let bundleId, !bundleId.isEmpty, pid != ownPid else { return nil }
+        if let ownBundleId, !ownBundleId.isEmpty, bundleId == ownBundleId { return nil }
+        return .appActivated(bundleId: bundleId, pid: pid)
+    }
+
+    /// An engine error that refuses `app_activated` (an older engine):
+    /// the shell ignores it and stops forwarding activations.
+    public static func isAppActivatedError(_ message: String) -> Bool {
+        message.contains("app_activated")
+    }
 
     /// A setting's value: a JSON boolean or number.
     private enum Value: Encodable {
@@ -470,9 +490,12 @@ public enum ShellMessage: Equatable, Sendable {
         var protocolVersion: UInt32? = nil
         var key: String? = nil
         var value: Value? = nil
+        var bundleId: String? = nil
+        var pid: Int32? = nil
         enum CodingKeys: String, CodingKey {
-            case type, text, id, yes, fully, mode, key, value
+            case type, text, id, yes, fully, mode, key, value, pid
             case protocolVersion = "protocol"
+            case bundleId = "bundle_id"
         }
     }
 
@@ -502,6 +525,7 @@ public enum ShellMessage: Equatable, Sendable {
             case .confirmCountdownMs(let n): v = .number(n)
             }
             w = Wire(type: "set_setting", key: c.key, value: v)
+        case .appActivated(let b, let pid): w = Wire(type: "app_activated", bundleId: b, pid: pid)
         case .quit: w = Wire(type: "quit")
         }
         let enc = JSONEncoder()

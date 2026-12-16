@@ -81,6 +81,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var mode: Mode = .dryRun
     private var listening = false
     private var engineUp = false
+    /// The engine takes `app_activated`; false after an older engine
+    /// refused it, until the next engine says hello.
+    private var forwardActivations = true
+    private var activationObserver: NSObjectProtocol?
     private var routesDir: String?
     private var logFile: String?
     private var quitting = false
@@ -140,6 +144,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self, self.engineUp, self.engineReportsPermissions else { return }
             self.engine?.send(.checkPermissions)
         }
+        // Which app the user brought to the front, for "switch back": the
+        // engine cannot observe NSWorkspace itself. Bundle id and process
+        // id only; nothing is stored.
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            self?.forwardActivation(app)
+        }
         history.file = HistoryLog.defaultURL(environment: ProcessInfo.processInfo.environment,
                                              home: NSHomeDirectory())
         refreshPermissionLine()
@@ -168,6 +181,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         commandKey.unregister()
         talkKey?.stop()
         engine?.stop()
+        if let o = activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
+    }
+
+    /// Tells the engine an app came to the front (not Reflex itself, not
+    /// an app without a bundle id). Only once the engine said hello, and
+    /// never in the self-check, where only the hello is exchanged.
+    private func forwardActivation(_ app: NSRunningApplication?) {
+        guard let app, engineUp, forwardActivations, !SelfCheck.enabled else { return }
+        if let m = ShellMessage.appActivation(
+            bundleId: app.bundleIdentifier, pid: app.processIdentifier,
+            ownPid: ProcessInfo.processInfo.processIdentifier, ownBundleId: Bundle.main.bundleIdentifier) {
+            engine?.send(m)
+        }
     }
 
     /// Registers the command field's shortcut. A failure is a menu line,
@@ -581,6 +607,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             settingsWindow.setEngineUp(true)
             if !SelfCheck.enabled { startTalkKey(h.talkKey) }
             refreshTitle()
+            // The app in front now, so the first switch has a "before".
+            forwardActivations = true
+            forwardActivation(NSWorkspace.shared.frontmostApplication)
         case .status(let state, let line, _, let dryRun, let reason):
             setState(line)
             listening = state == .listening
@@ -637,6 +666,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // An engine without settings support refused get_settings or
             // set_setting: the Settings window says so; not a request error.
             settingsWindow.refused()
+        case .error(let message) where ShellMessage.isAppActivatedError(message):
+            // An older engine refused app_activated: stop sending, say nothing.
+            forwardActivations = false
         case .error(let message):
             // The engine could not use a line: nothing runs. Say so where
             // the request was made, not only in the menu.

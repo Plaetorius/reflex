@@ -133,4 +133,27 @@ final class DecodeTests: XCTestCase {
         XCTAssertEqual(ShellMessage.setSetting(.confirmCountdownMs(20000)).encoded(),
                        #"{"key":"confirm_countdown_ms","type":"set_setting","value":20000}"#)
     }
+
+    func testAppActivatedEncodesSortedKeys() {
+        XCTAssertEqual(ShellMessage.appActivated(bundleId: "com.apple.Safari", pid: 412).encoded(),
+                       #"{"bundle_id":"com.apple.Safari","pid":412,"type":"app_activated"}"#)
+    }
+
+    func testAppActivationSkipsMissingEmptyAndOwn() {
+        let own: Int32 = 99
+        XCTAssertEqual(ShellMessage.appActivation(bundleId: "com.apple.Notes", pid: 7, ownPid: own, ownBundleId: "dev.reflex.app"),
+                       .appActivated(bundleId: "com.apple.Notes", pid: 7))
+        XCTAssertNil(ShellMessage.appActivation(bundleId: nil, pid: 7, ownPid: own, ownBundleId: "dev.reflex.app"))
+        XCTAssertNil(ShellMessage.appActivation(bundleId: "", pid: 7, ownPid: own, ownBundleId: "dev.reflex.app"))
+        XCTAssertNil(ShellMessage.appActivation(bundleId: "com.apple.Notes", pid: own, ownPid: own, ownBundleId: nil))
+        XCTAssertNil(ShellMessage.appActivation(bundleId: "dev.reflex.app", pid: 8, ownPid: own, ownBundleId: "dev.reflex.app"))
+        // A shell without a bundle id (a development build) still sends others.
+        XCTAssertNotNil(ShellMessage.appActivation(bundleId: "com.apple.Notes", pid: 7, ownPid: own, ownBundleId: ""))
+    }
+
+    func testAppActivatedErrorFromOlderEngine() {
+        XCTAssertTrue(ShellMessage.isAppActivatedError("bad message: unknown variant `app_activated`, expected one of `hello`"))
+        XCTAssertFalse(ShellMessage.isAppActivatedError("bad message: unknown variant `get_settings`"))
+        XCTAssertFalse(ShellMessage.isAppActivatedError("no confirm is open"))
+    }
 }
