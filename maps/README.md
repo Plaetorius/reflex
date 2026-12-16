@@ -124,8 +124,8 @@ percent-encoded.
    in its block as
    `# trial-evidence: <date> route=<route key> runs=<n> ok=<n> results=<files>`
    with at least 3 runs, all passing, and result files under
-   `crates/reflex-trials/results/`. Today those are
-   `obsidian.new_note_with_text` and `notes.new_note_with_text`. Lines name
+   `crates/reflex-trials/results/` (26 routines as of 2026-12-15; run
+   `grep -l trial-evidence maps/*.yaml`). Lines name
    the map's route key; `trial-route=` gives the trial's key when the order
    differs. An evidence line is written only for the
    checks the trial actually evaluated: a run that delivered a command

@@ -125,6 +125,7 @@ routines:
     # unverified: needs a live check (search field reached by the shortcut;
     # an older query is replaced, not appended to; list filters live)
     # Left shadow after two fix attempts (trial 2026-12-15, act-map-notes-2/-3.json): after Option-Command-F focus moves on to the note before typing (check fails), and an older search text is appended to, not replaced; ui#1 2/3.
+    # Raised reader limits (15 s, 20000 nodes) with Escape and select-all, once: 1/5 (Notes moves focus from the search field to the note list; act-map-notes-limits.json).
     status: shadow
     valid_for: { app: notes }
     routes:
@@ -167,6 +168,7 @@ routines:
     # unverified: needs a live check (Tab from the search field reaches the
     # notes list and the first match shows in the editor)
     # Left shadow after two fix attempts (trial 2026-12-15, act-map-notes-2/-3.json): same search-field problems as notes.search; never reached Tab.
+    # Raised reader limits (15 s, 20000 nodes) with Escape and select-all, once: 1/3 (same focus jump; act-map-notes-limits.json).
     status: shadow
     valid_for: { app: notes }
     routes:
