@@ -67,7 +67,7 @@ What it runs:
 | Section | Corpus | Numbers |
 |---|---|---|
 | `matcher.typed`, `matcher.front` | `reflex-match` `data/utterances.jsonl`, `routines.json`, `entities.json` (hand-written), through the real `Matcher`, tier 1 only as the app runs it; no app in front, then the expected app in front | tier 1 hit rate, wrong matches (H2), share handed to tier 3, time to decision per partial and per final transcript |
-| `misheard` | `reflex_match::bench::MISHEARD` (`data/misheard.jsonl`); the installed apps from `fn apps()` of `reflex-match/tests/misheard.rs` (below) | recovered, nothing, wrong; Calendar in front and no app |
+| `misheard` | `reflex_match::bench::MISHEARD` (`data/misheard.jsonl`); the installed apps from `reflex_match::bench::MISHEARD_APPS`; invented mishearings, not anyone's speech | recovered, nothing, wrong; Calendar in front and no app |
 | `suite` | `tasks/fixture.json` on the headless fixture | success, time-to-done and time to first action p50/p95 per tier (and tier 1 single against compound), confirmations per request, false confirmations, missed irreversible |
 | `inject`, `inject.late` | every checked step of every tier 1 fixture task, once, with its first delivery dropped, then applied `--late-ms` (300) late, past the 200 ms check timeout | per faulted run: recovered (success reported, goal true after), wrong end state with success reported (must be 0), failed visibly; checks the executor saw fail; inputs sent again; irreversible retries |
 
@@ -94,13 +94,10 @@ during the run.
 step was missed or retried, or a faulted run reported success with its
 goal not true afterwards; 4 as above.
 
-**Misheard apps.** `reflex-match` exports the misheard lines
-(`bench::MISHEARD`) but not the installed apps its test builds the matcher
-with, and the lines' routines depend on them (the generated "open X" and
-"quit X" routines, the app names heard). `matching::misheard_apps` reads
-that list from the test's `fn apps()`; any line there that is not a
-`("name", "bundle id")` entry fails the run and a unit test. It goes away
-when `reflex-match` exports the list.
+**Misheard apps.** The misheard lines' routines depend on the installed
+apps the matcher is built with (the generated "open X" and "quit X"
+routines). `reflex-match` exports that list as `bench::MISHEARD_APPS` and
+`matching::misheard_apps` reads it.
 
 **Not built (specified):** `voice` (the 100 recorded commands, M2),
 `real-use` (H1 on a labeled week, M3), `real-apps` (H3, H4, H8 behind
@@ -190,16 +187,16 @@ Informs: H1 (proxy), H2, tier 1 target.
 
 #### Misheard short commands
 
-Corpus: `crates/reflex-match/data/misheard.jsonl (apps: fn apps() of crates/reflex-match/tests/misheard.rs)`. Tier 1 only, bundled maps and the table's installed apps, as the reflex-match test builds its matcher. Each line is a transcript as the speech model heard it.
+Corpus: `crates/reflex-match/data/misheard.jsonl (apps: reflex_match::bench::MISHEARD_APPS)`. Tier 1 only, bundled maps and the table's installed apps, as the reflex-match test builds its matcher. Each line is an invented mishearing, not taken from anyone's speech.
 Informs: H2.
 
 | metric | value | n | basis |
 |---|---:|---:|---|
-| recovered, Calendar in front | 30.4% (7/23) | 23 | measured |
-| nothing fired, Calendar in front | 31 | 38 | measured |
+| recovered, Calendar in front | 34.8% (8/23) | 23 | measured |
+| nothing fired, Calendar in front | 30 | 38 | measured |
 | wrong routine fired, Calendar in front | 0 | 38 | measured |
-| recovered, no app in front | 26.1% (6/23) | 23 | measured |
-| nothing fired, no app in front | 32 | 38 | measured |
+| recovered, no app in front | 30.4% (7/23) | 23 | measured |
+| nothing fired, no app in front | 31 | 38 | measured |
 | wrong routine fired, no app in front | 0 | 38 | measured |
 
 - Recovered = the meant routine fired and nothing else, over the lines that mean a routine. Lines that mean nothing count only towards "nothing" or "wrong".

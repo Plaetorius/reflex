@@ -32,12 +32,12 @@ Corpus: `crates/reflex-match/data/utterances.jsonl` with `routines.json` and `en
 
 ## Misheard short commands
 
-Corpus: the `CORPUS` table of `crates/reflex-match/tests/misheard.rs`, 38 transcripts as the speech model heard them. Text in; the speech model is not run.
+Corpus: the `CORPUS` table of `crates/reflex-match/tests/misheard.rs`, 38 invented mishearings, made up to exercise the sound rules and not taken from anyone's speech. Text in; the speech model is not run.
 
 | Metric | Calendar in front | No app in front |
 |---|---|---|
-| Recovered (the meant routine fired, nothing else) | 7 of 23 (30.4%) | 6 of 23 (26.1%) |
-| Nothing fired | 31 of 38 | 32 of 38 |
+| Recovered (the meant routine fired, nothing else) | 8 of 23 (34.8%) | 7 of 23 (30.4%) |
+| Nothing fired | 30 of 38 | 31 of 38 |
 | Wrong routine fired | 0 of 38 | 0 of 38 |
 
 "Recovered" counts only the 23 lines that mean a routine.

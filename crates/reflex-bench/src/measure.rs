@@ -280,9 +280,9 @@ fn misheard_section(runs: &[MisheardRun]) -> Section {
     Section {
         id: "misheard".into(),
         title: "Misheard short commands".into(),
-        corpus: "crates/reflex-match/data/misheard.jsonl (apps: fn apps() of crates/reflex-match/tests/misheard.rs)".into(),
+        corpus: "crates/reflex-match/data/misheard.jsonl (apps: reflex_match::bench::MISHEARD_APPS)".into(),
         setup: "Tier 1 only, bundled maps and the table's installed apps, as the reflex-match \
-                test builds its matcher. Each line is a transcript as the speech model heard it."
+                test builds its matcher. Each line is an invented mishearing, not taken from anyone's speech."
             .into(),
         informs: vec!["H2".into()],
         metrics,

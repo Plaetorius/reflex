@@ -43,7 +43,7 @@ Rules for this file:
 - **Values (hand-written set, measured 2026-12-16, `reflex-match` README):**
   - Expected app in front (`--front-expected`): 252 of 272 right (92.6%), 0 of 272 wrong routine.
   - No app in front: 194 of 272 right (71.3%), 0 of 272 wrong routine.
-  - Corpus of 38 misheard commands from real presses (`cargo test -p reflex-match --test misheard -- --nocapture`): with Calendar in front, 7 right, 31 matched nothing, 0 wrong.
+  - Corpus of 38 invented mishearings of short commands, made up to exercise the sound rules and not taken from anyone's speech (`cargo test -p reflex-match --test misheard -- --nocapture`): with Calendar in front, 8 right, 30 matched nothing, 0 wrong.
 - **Real use:** not measured yet. Real phrasings come from `reflex-log export` after the labeled week.
 
 ### H3. Accessibility coverage
