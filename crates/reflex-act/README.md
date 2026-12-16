@@ -49,12 +49,18 @@ optional `Recorder`). It is `Send + Sync`. The macOS parts (`mac::MacInput`,
    `type` and `press`, the row with that title for `choose`. The gate is
    given what is true: the node's role and secure state, and no label
    unless it is known. A `press` with no snapshot or no focused node reaches
-   the gate with role `None`, never a guess. `return`/`space` carry the
-   focused control's title as label only on a button-like role.
+   the gate with role `None`, never a guess. `space` carries the focused
+   control's title as label only on a button-like role. `return` and
+   `enter` press the window's default button (`AXDefaultButton`), which the
+   tree does not hold yet, so their label is always `None` and the gate's
+   `submit:unknown-effect` applies.
 4. **Refuse before the gate**, nothing delivered, in this order:
    - In a live mode, an element action (`ax_press`, `ax_focus`, `ax_set`,
      `click`, `choose`) whose target is not in the snapshot, or with no
-     snapshot, fails as `NotFound`. Dry run reports it with
+     snapshot, fails as `NotFound`. When the tree is partial
+     (`AxTree::partial`: a node, depth or time limit, or an unreadable
+     subtree) it fails as `ExecError::TargetUnknown` instead: unknown, not
+     absent, so the routine is not demoted. Dry run reports it with
      `StepOutcome::unresolved` and a note.
    - Text with a control character (`char::is_control`), after rendering,
      fails as `Invalid`: always for `type`; for `ax_set` except `\n` into a
@@ -80,7 +86,8 @@ optional `Recorder`). It is `Send + Sync`. The macOS parts (`mac::MacInput`,
    (an element target, the focused node, or drive-mode input), the engine
    takes a fresh snapshot, resolves the target again and compares its
    identity with what the gate judged: path, role, title, identifier,
-   secure, enabled, and frontmost. If anything differs, the gate runs again
+   secure, enabled, frontmost, the dialog text, and the process the tree
+   was read from (`AxTree::pid`). If anything differs, the gate runs again
    on the fresh state and asks again when it says so. After
    `ExecConfig::max_regates` (3) such rounds the step is `Stopped`. The
    extra snapshot time goes to `observation_us`, not `dispatch_us`;
@@ -90,7 +97,9 @@ optional `Recorder`). It is `Send + Sync`. The macOS parts (`mac::MacInput`,
    element action is handed to the sink with a pinned selector: the gated
    node's exact role, title and identifier plus its index among matches,
    so a sink using `find` semantics can only act on the node the gate
-   judged.
+   judged. The gated tree's process id goes with each delivery (a
+   crate-internal per-call value, `src/delivery.rs`; the `InputSink` trait
+   is unchanged), and `MacInput` acts on that process only.
 8. **Check.** A predicate is waited for with the step's `timeout_ms` or 2000
    ms (configurable). The stop key also cuts the wait short. An unchecked
    step is recorded with kind `unchecked`; a step that declares
@@ -125,12 +134,36 @@ Otherwise each step is evaluated just before it runs: a step with a
 deterministic predicate check and no risk label whose postcondition already
 holds is `Skipped` (`ActionRecord.skipped = true`, no gate, no input). A step
 without a predicate check, or with a risk label, always runs: its effect may
-not show in the predicate (a second message with the same text). Skipping
-only removes actions; every action that runs is gated and checked as
-before. Streamed plan steps are never skipped. After the last step the goal
-is waited for with the checker; its passing ends time-to-done. A goal that
-does not hold is `RunStatus::GoalNotReached` (escalate and demote), even if
-every step check passed.
+not show in the predicate (a second message with the same text). In a route
+with a risk-labelled step, no step before it is skipped: a loose check (a
+title that `contains`, a window that exists) can hold for another
+conversation, and the risky step would act there. Nothing is skipped, and
+no goal is "already true", on a partial tree. Skipping only removes
+actions; every action that runs is gated and checked as before. Streamed
+plan steps are never skipped.
+
+The goal is rendered with the slot values (`Predicate::render`) before it
+is evaluated; a goal that cannot be rendered fails the run
+(`ExecError::Render`) before anything is delivered. When it holds before
+acting, `RunOutcome::notes` says "goal already true, nothing sent" (also for
+an irreversible routine). After the last step the goal is waited for with
+the checker; its passing ends time-to-done. Before a failure is final the
+tree is read once more (a partial read is noted). A goal that does not hold
+is `RunStatus::GoalNotReached` (escalate and demote), even if every step
+check passed, unless a risk-labelled step was delivered: then it is
+`RunStatus::DeliveredGoalUnverified` ("delivered, goal unverified"), which
+never escalates, and no other end of that run escalates either, so a
+fallback cannot repeat the risky action. The goal's explanation uses
+`Predicate::redacted_of` with the secrets of the run's redacted steps.
+
+**Risky confirmations** name the run's resolved targets: the values of the
+routine's non-secret slots whose type is not free text or a number (a
+contact, a channel, a file), for example `(person: "Maria Garcia")`.
+
+**Secure slots.** A step whose text uses a slot with `SlotSpec::secure` is
+treated like writing into a secure field even when the target is known not
+to be secure: the action is recorded and confirmed with the value masked,
+and the value joins the step's secrets for `redacted_of` and scrubbing.
 
 **Route choice.** Routes are tried in `routes_by_time_to_done` order.
 `RunOutcome::route_result` returns the committed route's key
@@ -168,18 +201,98 @@ irreversible routine (`reversible: false`) or verb frame
 without an `AppControl`. On macOS the hidden launch uses an
 `NSWorkspaceOpenConfiguration` with `activates = NO`, `hides = YES`,
 `addsToRecentItems = NO`, `promptsUserIfNeeded = NO`,
-`createsNewApplicationInstance = NO`. Not verified live (no Accessibility
-permission on the build machine).
+`createsNewApplicationInstance = NO` (yes when the app is pinned to a bundle
+path, so that copy starts even while another copy runs). Verified live on the
+native fixture: the launch returns within a few milliseconds and the process
+appears. Whether it stays hidden cannot be checked there: the fixture
+activates itself when it finishes launching.
 
-**Dialog context.** `GateInput.context` is the text of the nearest dialog,
-sheet or alert enclosing the target (role `Sheet`, `Dialog`, `Alert`,
-`SystemDialog`, or a window with subrole `Dialog`, `SystemDialog`, `Alert`
-or `FloatingWindow`): its title, then every static text inside, joined by
-newlines, at most 400 characters, secure nodes left out. `Some("")` when
-the tree was read and no such container encloses the target; `None` only
-when there is no snapshot, or when nothing is focused and the tree holds a
-dialog. A change of this text before delivery counts as a changed target
-and is gated again.
+**Dialog context.** `GateInput.context` follows the contract of
+`reflex_types::GateInput`:
+
+- `Some(text)`: the nearest container around the target that is a dialog
+  (role `Sheet`, `Dialog`, `Alert`, `SystemDialog`, `Popover`; or subrole
+  `Dialog`, `SystemDialog`, `Alert`, `FloatingWindow`,
+  `SystemFloatingWindow`, `ApplicationDialog`, `ApplicationAlertDialog`).
+  The text is its title, then the title and value of every node inside with
+  role `StaticText`, `TextArea`, `Heading`, `Group` or `WebArea`, joined by
+  newlines. Secure nodes and button titles are left out. Nothing is cut:
+  the gate sees the whole text.
+- `None` (unknown) when that text is empty, or longer than
+  20 000 characters (`CONTEXT_CEILING_CHARS`), or when the tree is
+  partial, there is no snapshot, or there is no target.
+- `Some("")` only when no dialog encloses the target and an enclosing
+  window says it is a standard window (role `Window`, subrole
+  `StandardWindow`). Any other window, or none, is `None`: modality is not
+  in the tree, so only a window that says it is standard is trusted.
+
+A change of this text before delivery counts as a changed target and is
+gated again.
+
+**Partial trees.** Everything that decides on safety treats a partial tree
+as unknown: no dialog context, a missing target is `TargetUnknown`, nothing
+is skipped, no goal is already true, a failed check or goal is read once
+more, and the step notes say `partial`.
+
+## MVP configuration (D30)
+
+- **Pixel clicks off.** `ExecConfig::allow_click` is `false` by default: a
+  `click` step is refused before the gate with `ExecError::ClickDisabled`,
+  nothing is delivered and the pointer does not move. A route whose first
+  step is a click is skipped like an unsupported route, so the next route
+  is tried. `MacInput` never moves the pointer in any configuration (its
+  `click` is `Unsupported`).
+- **Menu commands through accessibility.** A `choose` label holding
+  `MENU_SEPARATOR` (`" > "`) is a menu-bar command: `Edit > Search` is the
+  `MenuItem` "Search" of the `MenuBarItem` "Edit" of the app's `MenuBar`
+  (each level through its `Menu`; deeper submenus add levels). Nothing else
+  is picked when a level is missing. The gate judges the menu item itself
+  (its role and title, so "Delete Note" confirms), and the sink presses
+  that item with `AXPress`, without opening the menu and without the
+  pointer. Verified live on the native fixture in background: the fixture
+  stayed in the back. The types cannot name a menu path otherwise; the
+  minimal change is a `StepAction::Menu(Vec<String>)` variant.
+- **URL opens aimed at the app.** `open` goes to the run's target app when
+  that app was named (by `RunContext::with_app` or the routine's
+  `valid_for.app`): `open -b <bundle id>` through LaunchServices, or
+  `open -a <path>` for a pinned copy. When the target was only guessed from
+  the frontmost app, the URL goes to its scheme's default handler. No types
+  change is needed.
+- **Routines without a goal** run, and are done when the last step's check
+  passes; time-to-done ends there.
+
+## Embedding
+
+The menu-bar app builds one `Executor` at start with
+`Executor::builder(sink, source, checker, gate, confirmer, kill)`, then
+`.mode(...)`, `.recorder(...)`, `.apps(...)` and `.build()`. The confirmer is
+the app's own `Arc<dyn reflex_types::Confirmer>`: `confirm(description,
+decision)` shows the sentence with `decision.countdown_ms` and blocks until
+the user answers; a countdown that runs out is a no.
+
+- **Tier 1, a committed decision from the matcher:**
+  `exec.run_committed(&store, &routine_id, &slots, &ctx, &cancel)` with
+  `ctx = RunContext::new(request_id, text, Tier::Reflex)
+  .with_request_end(unix_ms).with_route_order(order)`. It looks the routine
+  up in the store (routine table, then app maps), runs it, and returns
+  `Result<RunOutcome, ExecError>` (`ExecError::UnknownRoutine` for a missing
+  id). The `RequestRecord` is `RunOutcome::request` and was sent to
+  `Recorder::record_request`. `Executor::run_routine` does the same for a
+  routine already in hand.
+- **Tier 3, a plan:** for each streamed `PlanStep`,
+  `exec.run_plan_step(&plan_step, &ctx, index, &cancel)` returns the
+  outcome and the `Feedback` for the planner; at the end,
+  `exec.finish_plan(&ctx, &outcomes, goal, &cancel)` returns the
+  `RequestRecord` (and sends it to the recorder).
+- **PREPARE** on a partial transcript: `exec.prepare(&mut preparation,
+  PrepareFor { app, routine, frame })`, and `exec.release(preparation)` at
+  the end of the utterance.
+
+`examples/embedding.rs` runs a typed request end to end on the fixture
+world with `WordGate`, an in-memory `SqliteStore`, a `MemoryRecorder` and a
+printing confirmer:
+
+    CARGO_TARGET_DIR=target/reflex-act cargo run -p reflex-act --example embedding
 
 ## Modes
 
@@ -215,26 +328,39 @@ When the check times out or errors:
 Never retried: a step that showed a confirmation, a step with a risk label,
 or a step after which the state changed.
 
-`RunOutcome` flags: `CheckFailed` and `GoalNotReached` escalate and demote. `NoRoute` and a
+`RunOutcome` flags: `CheckFailed` and `GoalNotReached` escalate and demote.
+`DeliveredGoalUnverified` demotes and never escalates. `NoRoute` and a
 failed step escalate; a step that failed with `NotFound` also demotes, since
-the routine addresses an element that is not there. `NotConfirmed`,
-`Stopped` and live-mode refusals do neither.
+the routine addresses an element that is not there (`TargetUnknown` does
+not). `NotConfirmed`, `Stopped` and live-mode refusals do neither. After a
+risk-labelled step was delivered, no end escalates.
 
 ## macOS (`mac` module)
 
 - `MacInput`: `call` goes through a pluggable `CallHandler` (none yet, so
-  `Unsupported`); `open` runs `/usr/bin/open [-g] -u <url>` with an argument
-  vector (never a shell); `launch`/`quit` by bundle id from a small registry
+  `Unsupported`); `open` runs `/usr/bin/open [-g] [-a <pinned bundle>] -u
+  <url>` with an argument vector (never a shell); `launch`/`quit` by bundle id from a small registry
   (`fixture` is `dev.reflex.fixture`), and quit is a normal terminate;
   `ax_press`, `ax_focus`, `ax_set`, `choose` resolve on a mirror of the
-  tree `reflex_ax::MacAx` builds (same root, walk order, `MacAxConfig`
-  limits, role normalization and title rule, so paths match the gated
-  tree) with `find_path`, then re-read the element's role, title,
+  tree `reflex_ax::MacAx` builds (same root, walk order with the windows
+  of `AXWindows` and the Apple menu kept without its subtree,
+  `MacAxConfig` node, depth and time limits, role normalization and title
+  rule, so paths match the gated tree) with `find_path`, then re-read the element's role, title,
   identifier and secure state and refuse if they changed; values are never
   read. `press` and `type` post keyboard events to the target process in
   background (`CGEventPostToPid`) and at the HID level in drive mode, where
   the focused application's pid (`AXFocusedApplication`) must be the
-  target's right before every event, or nothing more is posted. Text with
+  target's right before every event, or nothing more is posted. The
+  target process is the one the gated tree came from; a delivery is
+  refused when it is no longer an instance of the app, or, when the tree
+  did not say, when several instances run. `pin_bundle(app, path)` and
+  `pin_process(app, pid)` tie an app to one copy: lookups, launches, URL
+  opens, keyboard checks and quits then concern that copy only, and a dead
+  pin is `NotFound`, never another instance. Chords post modifier key
+  events around the key; a shortcut (cmd or ctrl) carries no Unicode
+  string, or AppKit skips the menu key equivalent. Bringing a running app
+  forward sets `AXFrontmost` (works from a background process), then
+  `activateWithOptions`. Text with
   a control character is refused here too (newline allowed only into an
   `AXTextArea`), so the sink is safe without the engine. Typing uses
   Unicode strings; `scroll`
@@ -264,13 +390,19 @@ permission, no real app, no network:
 
     CARGO_TARGET_DIR=target/reflex-act cargo test -p reflex-act
 
-Live tests (ignored by default) drive the native fixture bundle and need
+Live tests (ignored by default) drive the native fixture and need
 Accessibility and Input Monitoring permission for the process running them:
 
-    crates/fixture-app/scripts/bundle.sh
-    CARGO_TARGET_DIR=target/reflex-act cargo test -p reflex-act -- --ignored
+    CARGO_TARGET_DIR=target/reflex-act cargo test -p reflex-act --test live_fixture -- --ignored
 
 They check the permissions first and fail with a clear message when one is
-missing. They never prompt, and they only send input to the fixture.
+missing, and never prompt. Several packages build a fixture with the same
+bundle id and URL scheme (docs/PLAN.md rule 11), so these tests build their
+own copy under `target/reflex-act/fixture-bundle` (under a file lock),
+start it with `open -n -g`, pin the sink and the tree reader to its pid,
+send deep links only to that copy, and quit only processes started from
+it; nothing is killed by name. They share one lock, so they run one at a
+time even with the default parallelism. The drive-mode test posts global
+keyboard events, only once the snapshot says the fixture is frontmost.
 
 Latency figures in this crate's docs are targets unless a command is given.

@@ -5,15 +5,30 @@ use super::ffi;
 use super::keys;
 use crate::resolve;
 use crate::AppControl;
+use objc2::rc::Retained;
 use objc2_app_kit::{
     NSApplicationActivationOptions, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration,
 };
-use objc2_foundation::NSString;
+use objc2_foundation::{NSString, NSURL};
 use reflex_ax::MacAxConfig;
 use reflex_types::{ActError, AppId, Direction, InputSink, KeyChord, Selector, StepAction};
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, RwLock};
+
+/// Which copy of an app counts as the app; see [`MacInput::pin_bundle`].
+#[derive(Debug, Clone, Default)]
+struct Pin {
+    path: Option<PathBuf>,
+    pid: Option<i32>,
+}
+
+/// The canonical path of the bundle `app` was started from.
+fn bundle_path(app: &NSRunningApplication) -> Option<PathBuf> {
+    let path = app.bundleURL()?.path()?.to_string();
+    Some(std::fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(path)))
+}
 
 /// Value Reflex writes into the `kCGEventSourceUserData` field of every
 /// event it posts, so [`super::MacKillSwitch`] can tell them from the
@@ -31,6 +46,17 @@ const UNICODE_CHUNK: usize = 20;
 pub trait CallHandler: Send + Sync {
     /// Performs the call, or answers `Unsupported` when it has no such call.
     fn call(&self, name: &str, args: &BTreeMap<String, String>) -> Result<(), ActError>;
+}
+
+/// An app's process state, from [`MacInput::app_state`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AppState {
+    /// The first running instance, `None` when the app does not run.
+    pub pid: Option<i32>,
+    /// `AXHidden`, when it answered.
+    pub hidden: Option<bool>,
+    /// `AXFrontmost`, when it answered.
+    pub frontmost: Option<bool>,
 }
 
 /// Delivers actions to macOS apps through Accessibility, Quartz events,
@@ -53,6 +79,10 @@ pub trait CallHandler: Send + Sync {
 ///   before acting, the element's role, title, identifier and secure state
 ///   are read again and the action is refused if they no longer match the
 ///   node that was resolved. Work in background.
+/// - The target process: the one the gated tree was read from, which the
+///   executor passes with each delivery. A delivery is refused when that
+///   process is no longer an instance of the app, or, when the tree did
+///   not say, when more than one instance runs.
 /// - `press` and `type`: keyboard events. In background they go to the
 ///   target process only (`CGEventPostToPid`); in drive mode to the HID
 ///   level, and only after checking, right before each event, that the
@@ -65,8 +95,16 @@ pub trait CallHandler: Send + Sync {
 /// - `click`: `Unsupported` (pixel clicks need the vision backend).
 ///
 /// Every posted event carries [`REFLEX_EVENT_TAG`].
+///
+/// Several copies of one bundle may be installed and running (the
+/// fixture is built by more than one package, with one bundle id and one
+/// URL scheme). [`MacInput::pin_bundle`] and [`MacInput::pin_process`] tie
+/// an app to one copy: every lookup, launch, URL open, keyboard check and
+/// quit then concerns that copy only, and when it is gone the app is not
+/// found; no other copy is ever used instead.
 pub struct MacInput {
     bundles: RwLock<HashMap<String, String>>,
+    pins: RwLock<HashMap<String, Pin>>,
     calls: Option<Arc<dyn CallHandler>>,
     ax: MacAxConfig,
 }
@@ -93,6 +131,7 @@ impl MacInput {
         bundles.insert("fixture".to_owned(), "dev.reflex.fixture".to_owned());
         MacInput {
             bundles: RwLock::new(bundles),
+            pins: RwLock::new(HashMap::new()),
             calls: None,
             ax: MacAxConfig::default(),
         }
@@ -137,21 +176,148 @@ impl MacInput {
         looks_like_bundle.then(|| name.to_owned())
     }
 
-    /// The process id of the app's first running instance.
+    /// Ties `app` to the copy of its bundle at `path` (an `.app` folder):
+    /// launches open that copy, URL opens for `app` go to it (`open -a`),
+    /// and only processes started from it count as the app.
+    pub fn pin_bundle(&self, app: &str, path: &Path) {
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        self.edit_pin(app, |pin| pin.path = Some(path));
+    }
+
+    /// Ties `app` to the process `pid`: only that process counts as the
+    /// app. When it has quit, the app is not running (`NotFound`); another
+    /// instance is never used instead.
+    pub fn pin_process(&self, app: &str, pid: i32) {
+        self.edit_pin(app, |pin| pin.pid = Some(pid));
+    }
+
+    /// Removes the pins of `app`.
+    pub fn unpin(&self, app: &str) {
+        self.pins
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&app.trim().to_lowercase());
+    }
+
+    fn edit_pin(&self, app: &str, edit: impl FnOnce(&mut Pin)) {
+        let mut pins = self.pins.write().unwrap_or_else(|e| e.into_inner());
+        edit(pins.entry(app.trim().to_lowercase()).or_default());
+    }
+
+    fn pin(&self, app: &str) -> Pin {
+        self.pins
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&app.trim().to_lowercase())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn bundle_of(&self, app: &str) -> Result<String, ActError> {
+        self.bundle_id(app)
+            .ok_or_else(|| ActError::Unsupported(format!("unknown app {app:?}")))
+    }
+
+    /// The running instances that count as `app`: every instance of its
+    /// bundle, narrowed by its pins.
+    fn instances(&self, app: &str) -> Result<Vec<Retained<NSRunningApplication>>, ActError> {
+        let bundle = self.bundle_of(app)?;
+        let pin = self.pin(app);
+        Ok(self
+            .running(&bundle)
+            .into_iter()
+            .filter(|a| pin.pid.is_none_or(|p| a.processIdentifier() == p))
+            .filter(|a| {
+                pin.path
+                    .as_deref()
+                    .is_none_or(|p| bundle_path(a).as_deref() == Some(p))
+            })
+            .collect())
+    }
+
+    /// The process ids of every running instance that counts as `app`
+    /// (after pins).
+    pub fn pids(&self, app: &str) -> Result<Vec<i32>, ActError> {
+        Ok(self
+            .instances(app)?
+            .iter()
+            .map(|a| a.processIdentifier())
+            .filter(|p| *p > 0)
+            .collect())
+    }
+
+    /// The process id of the app's first running instance (its pinned one
+    /// when pinned).
     pub fn pid(&self, app: &str) -> Result<i32, ActError> {
-        let bundle = self
-            .bundle_id(app)
-            .ok_or_else(|| ActError::Unsupported(format!("unknown app {app:?}")))?;
-        self.running(&bundle)
+        self.instances(app)?
             .iter()
             .map(|a| a.processIdentifier())
             .find(|pid| *pid > 0)
             .ok_or_else(|| ActError::NotFound(format!("{app} is not running")))
     }
 
+    /// Whether an instance of the app runs, and if so whether it is hidden
+    /// and frontmost, read now through the accessibility server (not
+    /// `NSRunningApplication`, whose flags only update on a main run loop).
+    /// Reads no window content.
+    pub fn app_state(&self, app: &str) -> Result<AppState, ActError> {
+        let Some(first) = self.instances(app)?.first().map(|a| a.processIdentifier()) else {
+            return Ok(AppState::default());
+        };
+        let (hidden, frontmost) = ax::app_flags(first, self.ax.messaging_timeout.as_secs_f32());
+        Ok(AppState {
+            pid: Some(first),
+            hidden,
+            frontmost,
+        })
+    }
+
+    /// The process `app` names. With a pin, the one pinned instance (none
+    /// is `NotFound`, several are ambiguous). Without one, reflex-ax's
+    /// single rule, `MacAx::resolve_pid`: the only instance, or the only
+    /// frontmost one; anything else is ambiguous and refused.
+    fn resolve(&self, app: &str) -> Result<i32, ActError> {
+        let pin = self.pin(app);
+        if pin.pid.is_none() && pin.path.is_none() {
+            let bundle = self.bundle_of(app)?;
+            return reflex_ax::MacAx::new()
+                .resolve_pid(&AppId::from(bundle))
+                .map_err(|e| match e {
+                    reflex_types::AxError::AppNotFound(_) => {
+                        ActError::NotFound(format!("{app} is not running"))
+                    }
+                    other => ActError::Invalid(other.to_string()),
+                });
+        }
+        match self.pids(app)?.as_slice() {
+            [] => Err(ActError::NotFound(format!(
+                "the pinned {app} is not running"
+            ))),
+            [one] => Ok(*one),
+            many => Err(ActError::Invalid(format!(
+                "ambiguous: {} pinned instances of {app} run; pin one process",
+                many.len()
+            ))),
+        }
+    }
+
+    /// The process a delivery to `app` acts on: the one [`Self::resolve`]
+    /// names, which must be the process the gated tree was read from when
+    /// the engine passed it. Refused when it differs or is ambiguous.
+    fn target_pid(&self, app: &str) -> Result<i32, ActError> {
+        let resolved = self.resolve(app)?;
+        match crate::delivery::expected_pid() {
+            Some(judged) if judged != resolved => Err(ActError::NotFound(format!(
+                "the {app} process the gate judged (pid {judged}) is not the one {app} names \
+                 now (pid {resolved}); not acting on another instance"
+            ))),
+            _ => Ok(resolved),
+        }
+    }
+
     fn mirror(&self, app: Option<&AppId>) -> Result<Mirror, ActError> {
         let app = app.ok_or_else(|| ActError::Invalid("no target app given".into()))?;
-        let pid = self.pid(app.as_str())?;
+        let pid = self.target_pid(app.as_str())?;
         let root = Element::application(pid, self.ax.messaging_timeout.as_secs_f32())?;
         Mirror::read(root, &self.ax)
     }
@@ -193,7 +359,10 @@ impl MacInput {
         Ok((mirror, path))
     }
 
-    fn open(&self, url: &str, background: bool) -> Result<(), ActError> {
+    /// Opens `url` in the step's target app: `open -b <bundle id>` when the
+    /// app's bundle is known, `open -a <path>` when it is pinned to a copy,
+    /// the scheme's default handler otherwise.
+    fn open(&self, app: Option<&AppId>, url: &str, background: bool) -> Result<(), ActError> {
         let scheme = url.split_once(':').map(|(s, _)| s).unwrap_or("");
         let scheme_ok = scheme
             .chars()
@@ -209,6 +378,17 @@ impl MacInput {
         if background {
             cmd.arg("-g");
         }
+        // Opened in the target app when it is known (`open -b`, through
+        // LaunchServices), so the URL never lands in another handler of
+        // its scheme; a pinned copy by its path (`open -a`). An unknown app
+        // leaves the choice to the default handler.
+        if let Some(app) = app {
+            if let Some(path) = self.pin(app.as_str()).path {
+                cmd.arg("-a").arg(path);
+            } else if let Some(bundle) = self.bundle_id(app.as_str()) {
+                cmd.arg("-b").arg(bundle);
+            }
+        }
         // `-u` takes the next argument as a URL, never as a file or option.
         cmd.arg("-u").arg(url);
         run(cmd, || {
@@ -216,7 +396,7 @@ impl MacInput {
         })
     }
 
-    fn running(&self, bundle: &str) -> Vec<objc2::rc::Retained<NSRunningApplication>> {
+    fn running(&self, bundle: &str) -> Vec<Retained<NSRunningApplication>> {
         NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(bundle))
             .iter()
             .filter(|a| !a.isTerminated())
@@ -228,17 +408,30 @@ impl MacInput {
     /// never by display name and never through Spotlight or the Dock. The
     /// app is located with `URLForApplicationWithBundleIdentifier:`.
     /// `promptsUserIfNeeded` is off, so no system prompt can appear.
-    fn open_app(&self, bundle: &str, activates: bool, hides: bool) -> Result<(), ActError> {
+    /// A pinned bundle path is opened as is, so the pinned copy starts.
+    fn open_app(&self, name: &str, activates: bool, hides: bool) -> Result<(), ActError> {
         let workspace = NSWorkspace::sharedWorkspace();
-        let url = workspace
-            .URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle))
-            .ok_or_else(|| ActError::Unsupported(format!("no app with bundle id {bundle}")))?;
+        let pinned = self.pin(name).path;
+        let url = match &pinned {
+            Some(path) => NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy())),
+            None => {
+                let bundle = self.bundle_of(name)?;
+                workspace
+                    .URLForApplicationWithBundleIdentifier(&NSString::from_str(&bundle))
+                    .ok_or_else(|| {
+                        ActError::Unsupported(format!("no app with bundle id {bundle}"))
+                    })?
+            }
+        };
         let config = NSWorkspaceOpenConfiguration::configuration();
         config.setActivates(activates);
         config.setHides(hides);
         config.setAddsToRecentItems(false);
         config.setPromptsUserIfNeeded(false);
-        config.setCreatesNewApplicationInstance(false);
+        // A pinned copy is started even when a copy at another path runs:
+        // without a new instance LaunchServices would reuse that one. The
+        // callers only launch when no pinned instance runs.
+        config.setCreatesNewApplicationInstance(pinned.is_some());
         // The launch is asynchronous. Without a completion handler a
         // failure is not reported here; the next snapshot shows whether the
         // app came up.
@@ -251,25 +444,39 @@ impl MacInput {
     /// background mode only `unhide`, focus stays put). Otherwise a direct
     /// launch by bundle id, activating it unless in background mode.
     fn launch(&self, name: &str, background: bool) -> Result<(), ActError> {
-        let bundle = self
-            .bundle_id(name)
-            .ok_or_else(|| ActError::Unsupported(format!("unknown app {name:?}")))?;
-        let running = self.running(&bundle);
+        let running = self.instances(name)?;
         if let Some(app) = running.first() {
             app.unhide();
             if !background {
-                app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+                self.bring_forward(app)?;
             }
             return Ok(());
         }
-        self.open_app(&bundle, !background, false)
+        if self.pin(name).pid.is_some() {
+            // The pinned process has quit: starting another would switch
+            // instance.
+            return Err(ActError::NotFound(format!(
+                "the pinned {name} process has quit"
+            )));
+        }
+        self.open_app(name, !background, false)
+    }
+
+    /// Brings a running app forward: `AXFrontmost` through the
+    /// accessibility server, which works from a background process, then
+    /// `activateWithOptions(ActivateAllWindows)`, which macOS 14 and later
+    /// may ignore from a process that is not active (cooperative
+    /// activation) but which raises all windows when it is honoured.
+    fn bring_forward(&self, app: &NSRunningApplication) -> Result<(), ActError> {
+        let timeout = self.ax.messaging_timeout.as_secs_f32();
+        let element = Element::application(app.processIdentifier(), timeout)?;
+        let ax = element.set_frontmost();
+        app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+        ax
     }
 
     fn quit(&self, name: &str) -> Result<(), ActError> {
-        let bundle = self
-            .bundle_id(name)
-            .ok_or_else(|| ActError::Unsupported(format!("unknown app {name:?}")))?;
-        for app in self.running(&bundle) {
+        for app in self.instances(name)? {
             // Normal termination: the app may ask to save. Never forced.
             app.terminate();
         }
@@ -284,10 +491,21 @@ impl MacInput {
     ) -> Result<(), ActError> {
         let app =
             app.ok_or_else(|| ActError::Invalid("keyboard input needs a target app".into()))?;
-        let pid = self.pid(app.as_str())?;
+        // Background events go to the judged process itself, never to a
+        // fresh lookup by name.
+        let pid = self.target_pid(app.as_str())?;
         let timeout = self.ax.messaging_timeout.as_secs_f32();
         for &ev in events {
-            if !background && ax::focused_app_pid(timeout) != Some(pid) {
+            // The focused app must be the target process. When the
+            // accessibility server cannot say which app is focused (a busy
+            // app answers `kAXErrorCannotComplete`), the target's own
+            // `AXFrontmost` decides. Unknown on both counts is refused.
+            let focused_is_target = !background
+                && match ax::focused_app_pid(timeout) {
+                    Some(focused) => focused == pid,
+                    None => ax::app_flags(pid, timeout).1 == Some(true),
+                };
+            if !background && !focused_is_target {
                 // Drive mode posts at the HID level, where the event goes to
                 // whichever app is frontmost. Checked before every event.
                 return Err(ActError::Invalid(format!(
@@ -377,14 +595,37 @@ impl Events {
         if code.is_none() && !single {
             return Err(ActError::Invalid(format!("no key code for {chord}")));
         }
-        let text: Vec<u16> = if single {
+        // A shortcut (command or control held) is matched on its key code
+        // through the keyboard layout; a Unicode string on that event makes
+        // AppKit skip the menu's key equivalent. Plain characters keep the
+        // string, so they type the same on every layout.
+        let shortcut = chord.mods.cmd || chord.mods.ctrl;
+        if shortcut && code.is_none() {
+            return Err(ActError::Invalid(format!("no key code for {chord}")));
+        }
+        let text: Vec<u16> = if single && !shortcut {
             chord.key.encode_utf16().collect()
         } else {
             Vec::new()
         };
         let code = code.unwrap_or(0);
+        // The modifier keys go down and up around the key, each with the
+        // flags held so far. At the HID level the window server takes the
+        // modifier state from these events: a flag set on the key's own
+        // event alone does not make `cmd+k` a menu shortcut.
+        let mods = keys::modifier_keys(chord);
+        let mut held = 0;
+        for &(mod_code, flag) in &mods {
+            held |= flag;
+            self.key(mod_code, true, held, &[])?;
+        }
         self.key(code, true, flags, &text)?;
-        self.key(code, false, flags, &text)
+        self.key(code, false, flags, &text)?;
+        for &(mod_code, flag) in mods.iter().rev() {
+            held &= !flag;
+            self.key(mod_code, false, held, &[])?;
+        }
+        Ok(())
     }
 
     fn text(&mut self, text: &str) -> Result<(), ActError> {
@@ -456,7 +697,7 @@ impl InputSink for MacInput {
                     "no API connection for {name}"
                 ))),
             },
-            StepAction::Open(url) => self.open(url, background),
+            StepAction::Open(url) => self.open(app, url, background),
             StepAction::Launch(name) => self.launch(name, background),
             StepAction::Quit(name) => self.quit(name),
             StepAction::AxPress(sel) => {
@@ -521,21 +762,18 @@ impl InputSink for MacInput {
 /// an `NSWorkspaceOpenConfiguration` where `activates = NO` (the frontmost
 /// app keeps focus), `hides = YES` (no window shows), `addsToRecentItems =
 /// NO`, `promptsUserIfNeeded = NO` and `createsNewApplicationInstance =
-/// NO`. Not verified live: this machine's test process has no
-/// Accessibility permission, so no live test ran.
+/// NO` (yes when the app is pinned to a bundle path: that copy is the one
+/// launched, even while a copy at another path runs). Verified live on the
+/// native fixture: the launch returns in a few milliseconds and the
+/// process appears; whether it stays hidden could not be checked, because
+/// the fixture activates itself when it finishes launching.
 impl AppControl for MacInput {
     fn is_running(&self, app: &AppId) -> Result<bool, ActError> {
-        let bundle = self
-            .bundle_id(app.as_str())
-            .ok_or_else(|| ActError::Unsupported(format!("unknown app {app}")))?;
-        Ok(!self.running(&bundle).is_empty())
+        Ok(!self.instances(app.as_str())?.is_empty())
     }
 
     fn launch_hidden(&self, app: &AppId) -> Result<(), ActError> {
-        let bundle = self
-            .bundle_id(app.as_str())
-            .ok_or_else(|| ActError::Unsupported(format!("unknown app {app}")))?;
-        self.open_app(&bundle, false, true)
+        self.open_app(app.as_str(), false, true)
     }
 
     fn quit(&self, app: &AppId) -> Result<(), ActError> {

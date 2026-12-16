@@ -18,7 +18,7 @@ The human changed the scope: **MVP first**. Goal: the human uses Reflex daily on
 | `reflex-log` | Every request: the tier that handled it, the route used, time-to-done, success or failure | logger built; request log to add |
 | `reflex-app` | Minimal menu-bar app: talk key, one overlay line showing the intended outcome, a confirm prompt | to build |
 
-Hand-written content (as changed by the human on 2026-12-15): Notes and Obsidian first. Reflex finds installed apps itself; the human is not asked for app names. People and channels, and so messaging routes and entity entries, are deferred.
+Hand-written content (as changed by the human on 2026-12-15): Notes and Obsidian first, then Apple Calendar. Reflex finds installed apps itself; the human is not asked for app names. People and channels, and so messaging routes and entity entries, are deferred.
 
 Deferred (MVP): the local decision model (tier 2, `reflex-decide`), the learner (`reflex-learn`), realtime tier 3, overlay pointing and show-me mode, spoken replies, the route scanner, doc mining, the verifier, nightly re-verification, the shared registry, the Freefall comparison and the benchmark suite (`reflex-bench`). "reflex-routes" in the human's message is read as the route scanner and mining work; no package of that name exists here.
 

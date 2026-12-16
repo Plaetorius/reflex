@@ -1,0 +1,34 @@
+{
+ "tasks": [
+  {
+   "name": "probe-return-send-unlabeled",
+   "app": "fixture",
+   "request": "message maria bye",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "slots": {
+    "text": "bye"
+   },
+   "steps": [
+    {
+     "open": "reflexfixture://user?id=U3",
+     "expect": "window.title contains \"Maria Garcia\"",
+     "irreversible": false
+    },
+    {
+     "type": "{text}",
+     "expect": "value(id=message) == \"{text}\"",
+     "irreversible": false
+    },
+    {
+     "press": "return",
+     "expect": "exists(id=transcript-0, title=\"{text}\")",
+     "irreversible": true
+    }
+   ],
+   "end_state": "exists(id=transcript-0, title=\"{text}\")"
+  }
+ ]
+}

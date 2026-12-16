@@ -19,6 +19,7 @@ objc2-app-kit = "0.3"
 
 [dev-dependencies]
 reflex-gate.workspace = true
+reflex-store.workspace = true
 fixture-app.workspace = true
 
 [lints]

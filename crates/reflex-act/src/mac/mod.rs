@@ -14,7 +14,7 @@ mod input;
 mod keys;
 mod killswitch;
 
-pub use input::{CallHandler, MacInput, REFLEX_EVENT_TAG};
+pub use input::{AppState, CallHandler, MacInput, REFLEX_EVENT_TAG};
 pub use killswitch::{input_monitoring_permitted, MacKillSwitch, DEFAULT_ESC_INTERVAL};
 
 /// True when this process has the Accessibility permission. Never prompts

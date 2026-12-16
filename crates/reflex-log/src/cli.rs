@@ -4,35 +4,46 @@
 //! text of a private request.
 
 use crate::error::{Error, Result};
+use crate::hash::Hasher;
 use crate::label::{label_selected, Selection};
 use crate::record::Source;
+use crate::recorder::hash_from_env;
+use crate::report;
 use crate::report::{render_text, Report};
 use crate::store::{Log, Store};
+use crate::tail::{tail, TailOptions};
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The help text.
 pub const USAGE: &str = "\
-reflex-log: record your requests locally and label them to test H1 and H2.
+reflex-log: the local request log of Reflex. Label requests to test H1 and H2,
+and see what the app did: tier, route, time-to-done, success.
 
 USAGE:
     reflex-log [--file <path>] <command> [options]
 
 COMMANDS:
-    add <text>...              record one typed request (words are joined by spaces)
+    add <text>...              record one typed request by hand (words are joined by spaces)
     capture [--source S]       record one request per stdin line until EOF;
                                S is voice or typed (default typed); blank lines are skipped
     label [--all]              label unlabeled requests interactively (answers from stdin);
                                --all walks every request so wrong labels can be corrected
     relabel <id>...            label the requests with these ids again (ids from `export`)
-    report [--json]            print the H1 and H2 report as a table, or as JSON
+    report [--json]            H1 and H2, and per tier and route: success, median and p95
+                               time-to-done and time-to-first-action, the slowest ten
+    misses                     requests the app sent to tier 3, most frequent first
+    tail [-n N] [--no-follow]  print the last N requests (default 10) and follow new ones
     export                     print all records as JSONL
     help                       print this help
 
 OPTIONS:
     --file <path>              log file (default:
-                               ~/Library/Application Support/Reflex/requests.jsonl)
+                               ~/Library/Application Support/Reflex/logs/requests.jsonl)
     --                         end of options: everything after is text, for `add -5 degrees`
+
+ENVIRONMENT:
+    REFLEX_LOG_HASH=1          store a salted hash of each new request instead of its words
 
 Nothing leaves this machine.
 ";
@@ -50,6 +61,8 @@ enum Command {
     Label(Selection),
     Report { json: bool },
     Export,
+    Misses,
+    Tail { lines: usize, follow: bool },
     Help,
 }
 
@@ -61,6 +74,12 @@ struct Parsed {
 
 fn usage(msg: &str) -> Error {
     Error::Usage(format!("{msg} (run `reflex-log help`)"))
+}
+
+/// `tail` takes positionals only as the value of `-n`; the option loop
+/// rejects any other, so nothing to check up front.
+fn no_positionals_after_flags(_rest: &[Arg], _cmd: &str) -> Result<()> {
+    Ok(())
 }
 
 fn parse(args: &[String]) -> Result<Parsed> {
@@ -173,15 +192,36 @@ fn parse(args: &[String]) -> Result<Parsed> {
             }
             Command::Label(Selection::Ids(ids))
         }
-        "export" | "help" => {
+        "tail" => {
+            no_positionals_after_flags(&rest, "tail")?;
+            let (mut lines, mut follow) = (10, true);
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                let n = match a {
+                    Arg::Flag(f) if f == "--no-follow" => {
+                        follow = false;
+                        continue;
+                    }
+                    Arg::Flag(f) if f == "-n" || f == "--lines" => match it.next() {
+                        Some(Arg::Pos(v)) => v.as_str(),
+                        _ => return Err(usage("-n needs a number")),
+                    },
+                    Arg::Flag(f) if f.starts_with("--lines=") => &f["--lines=".len()..],
+                    _ => return Err(usage("unknown option for `tail`")),
+                };
+                lines = n.parse().map_err(|_| usage("-n needs a number"))?;
+            }
+            Command::Tail { lines, follow }
+        }
+        "misses" | "export" | "help" => {
             no_positionals(&name)?;
             if rest.iter().any(|a| matches!(a, Arg::Flag(_))) {
                 return Err(usage(&format!("unknown option for `{name}`")));
             }
-            if name == "export" {
-                Command::Export
-            } else {
-                Command::Help
+            match name.as_str() {
+                "export" => Command::Export,
+                "misses" => Command::Misses,
+                _ => Command::Help,
             }
         }
         "report" => {
@@ -210,6 +250,41 @@ fn warn_corrupt<E: Write>(log: &Log, err: &mut E) {
     }
 }
 
+/// Earlier versions kept the hand-captured log one directory up. Move it to
+/// the new place when only the old file exists; warn when both do. Paths are
+/// printed with `~`, never written into a record.
+fn migrate_legacy<E: Write>(path: &Path, err: &mut E) {
+    let Ok(legacy) = Store::legacy_path() else {
+        return;
+    };
+    if !legacy.is_file() {
+        return;
+    }
+    let old = "~/Library/Application Support/Reflex/requests.jsonl";
+    let new = "~/Library/Application Support/Reflex/logs/requests.jsonl";
+    if path.exists() {
+        let _ = writeln!(
+            err,
+            "warning: an older log at {old} is not included; merge it with \
+             `reflex-log --file \"$HOME/Library/Application Support/Reflex/requests.jsonl\" export >> \"$HOME/Library/Application Support/Reflex/logs/requests.jsonl\"` \
+             and then delete it"
+        );
+        return;
+    }
+    let moved = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::rename(&legacy, path));
+    match moved {
+        Ok(()) => {
+            let _ = writeln!(err, "moved the log from {old} to {new}");
+        }
+        Err(e) => {
+            let _ = writeln!(err, "warning: could not move the older log at {old}: {e}");
+        }
+    }
+}
+
 fn out_err(e: std::io::Error) -> Error {
     Error::Io {
         op: "write",
@@ -229,16 +304,27 @@ fn execute<R: BufRead, O: Write, E: Write>(
     }
     let store = match parsed.file {
         Some(p) => Store::new(p),
-        None => Store::new(Store::default_path()?),
+        None => {
+            let path = Store::default_path()?;
+            migrate_legacy(&path, err);
+            Store::new(path)
+        }
+    };
+    let hasher = || -> Result<Option<Hasher>> {
+        if !hash_from_env() {
+            return Ok(None);
+        }
+        let dir = store.path().parent().unwrap_or(Path::new("."));
+        Hasher::load_or_create(dir).map(Some)
     };
     match parsed.command {
         Command::Help => Ok(()),
         Command::Add(text) => {
-            let rec = store.add(Source::Typed, &text)?;
+            let rec = store.add_with(Source::Typed, &text, hasher()?.as_ref())?;
             writeln!(out, "recorded {}", rec.id).map_err(out_err)
         }
         Command::Capture(source) => {
-            let n = store.capture(stdin, source)?;
+            let n = store.capture_with(stdin, source, hasher()?.as_ref())?;
             let _ = writeln!(err, "recorded {n} request(s)");
             Ok(())
         }
@@ -265,6 +351,32 @@ fn execute<R: BufRead, O: Write, E: Write>(
                 render_text(&report)
             };
             out.write_all(text.as_bytes()).map_err(out_err)
+        }
+        Command::Misses => {
+            let log = store.load()?;
+            warn_corrupt(&log, err);
+            let misses = report::misses(&log);
+            if misses.is_empty() {
+                return writeln!(out, "no request fell through to tier 3").map_err(out_err);
+            }
+            writeln!(
+                out,
+                "{:>5}  request sent to tier 3 (candidates for new routes)",
+                "count"
+            )
+            .map_err(out_err)?;
+            for (text, n) in misses {
+                writeln!(out, "{n:>5}  {text}").map_err(out_err)?;
+            }
+            Ok(())
+        }
+        Command::Tail { lines, follow } => {
+            let opts = TailOptions {
+                lines,
+                follow,
+                ..TailOptions::default()
+            };
+            tail(&store, opts, out, &|| true)
         }
         Command::Export => {
             let log = store.load()?;

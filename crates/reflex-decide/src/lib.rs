@@ -51,8 +51,8 @@ pub use frame::{
 #[cfg(feature = "llama")]
 pub use llama_backend::{LlamaCppBackend, LlamaOptions};
 pub use logit::{
-    softmax, FakeLogitBackend, LogitBackend, LogitDecider, PromptTemplate, LABELS, MAX_OPTIONS,
-    MIN_OPTIONS,
+    softmax, tokenize_segments, FakeLogitBackend, LogitBackend, LogitDecider, PromptTemplate,
+    Segment, LABELS, MAX_OPTIONS, MIN_OPTIONS,
 };
 pub use question::{
     build_prompt, confirm_question, intent_question, render_prompt, slot_question, IntentQuestion,

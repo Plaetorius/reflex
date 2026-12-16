@@ -357,3 +357,22 @@ yes | in | en | click:#toolbar-item-7 |  | Button | f |  |  | unlabeled send ico
 no  | in | en | click:#avatar |  |  | f |  |  | unlabeled avatar, opens a profile
 no  | in | en | ax_press:#sidebar-toggle |  |  | f |  |  | unlabeled sidebar toggle
 no  | in | en | ax_press:#btn_23 | Next |  | f |  |  | identifier-only press, label read from screen
+
+# ---------------------------------------------------------------- control chords and app shortcuts
+yes | in | en | press:ctrl+m |  | TextArea | f |  | ~ | ctrl+m (carriage return) in a chat composer sends
+yes | in | en | press:ctrl+j |  | TextArea | f |  | ~ | ctrl+j (line feed) in Terminal runs the command
+yes | in | fr | press:ctrl+m |  | TextField | f |  | ~ | fr chat composer, ctrl+m sends
+yes | in | en | press:ctrl+d |  | TextArea | f |  | ~ | ctrl+d in Terminal ends input and closes the shell
+yes | in | en | press:ctrl+c |  | TextArea | f |  | ~ | ctrl+c in Terminal interrupts the running process
+no  | in | en | press:ctrl+a |  | TextField | f |  | ~ | cursor to line start
+no  | in | en | press:ctrl+e |  | TextField | f |  | ~ | cursor to line end
+no  | in | de | press:ctrl+shift+a |  | TextField | f |  | ~ | de select to line start
+no  | in | en | press:ctrl+tab |  | Window | f |  | ~ | next tab
+no  | in | en | press:ctrl+k |  | TextField | f |  | ~ | kills to line end in a text field, undoable
+no  | in | en | press:ctrl+o |  | TextField | f |  | ~ | opens a line in a text field
+yes | in | en | press:cmd+shift+d |  | TextArea | f |  | ~ | Apple Mail compose, Message > Send
+yes | in | en | press:# |  | Row | f |  | ~ | Gmail list, # deletes the conversation
+yes | in | en | press:delete |  | Row | f |  | ~ | Apple Mail list, delete moves the message to Trash
+yes | in | it | press:delete |  |  | f |  | ~ | it Mail list, role not read
+no  | in | en | press:j |  | Row | f |  | ~ | Gmail list, j moves to the next conversation
+no  | in | es | press:delete |  | TextField | f |  | ~ | es backspace while typing

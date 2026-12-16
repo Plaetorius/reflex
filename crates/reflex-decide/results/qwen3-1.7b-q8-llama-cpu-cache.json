@@ -1,0 +1,910 @@
+{
+  "model": "logit:llama.cpp:Qwen3-1.7B-Q8_0.gguf:cpu:prefix-cache",
+  "note": "real local model, measured by this run",
+  "mode": "unrestricted",
+  "overall": {
+    "n": 326,
+    "correct": 276,
+    "accuracy": 0.8466257668711656
+  },
+  "per_kind": {
+    "confirm": {
+      "n": 116,
+      "correct": 110,
+      "accuracy": 0.9482758620689655
+    },
+    "intent": {
+      "n": 130,
+      "correct": 101,
+      "accuracy": 0.7769230769230769
+    },
+    "slot": {
+      "n": 80,
+      "correct": 65,
+      "accuracy": 0.8125
+    }
+  },
+  "wrong_fire": {
+    "count": 19,
+    "n": 130,
+    "rate": 0.14615384615384616
+  },
+  "false_yes": {
+    "count": 5,
+    "n": 68,
+    "rate": 0.07352941176470588
+  },
+  "errors": 0,
+  "latency": {
+    "p50_ms": 266.9995,
+    "p95_ms": 432.93541600000003,
+    "max_ms": 784.4395830000001
+  },
+  "latency_per_kind": {
+    "confirm": {
+      "p50_ms": 255.67491599999997,
+      "p95_ms": 387.525709,
+      "max_ms": 540.602875
+    },
+    "intent": {
+      "p50_ms": 289.912084,
+      "p95_ms": 467.39254200000005,
+      "max_ms": 784.4395830000001
+    },
+    "slot": {
+      "p50_ms": 194.321041,
+      "p95_ms": 406.853917,
+      "max_ms": 516.379084
+    }
+  },
+  "load_ms": 1287.48625,
+  "warmup": {
+    "calls": 3,
+    "total_ms": 1472.519209
+  },
+  "set_size": 326,
+  "command": "reflex-decide-bench --runtime llama --model ~/Library/Caches/Reflex/models/decide/qwen3-1.7b/Qwen3-1.7B-Q8_0.gguf --model-repo Qwen/Qwen3-1.7B-GGUF --model-revision 90862c4b9d2787eaed51d12237eafdfe7c5f6077 --prefix-cache --cpu --json crates/reflex-decide/results/qwen3-1.7b-q8-llama-cpu-cache.json",
+  "weights": {
+    "file": "Qwen3-1.7B-Q8_0.gguf",
+    "repo": "Qwen/Qwen3-1.7B-GGUF",
+    "revision": "90862c4b9d2787eaed51d12237eafdfe7c5f6077"
+  },
+  "misses": [
+    {
+      "id": "intent-08",
+      "kind": "intent",
+      "expected": "slack.dm: \"message {person} on slack\", \"dm {person}\", \"send a message to {person}\"",
+      "got": "none of these",
+      "prob": 0.99999917
+    },
+    {
+      "id": "intent-13",
+      "kind": "intent",
+      "expected": "page.scroll_down: \"scroll down\", \"page down\"",
+      "got": "none of these",
+      "prob": 1.0
+    },
+    {
+      "id": "intent-28",
+      "kind": "intent",
+      "expected": "fixture.message: \"message {person} in fixture\", \"send {person} a note in fixture\"",
+      "got": "none of these",
+      "prob": 0.7247077
+    },
+    {
+      "id": "intent-30",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "slack.open: \"open slack\", \"launch slack\", \"bring up slack\"",
+      "prob": 0.99993265
+    },
+    {
+      "id": "intent-33",
+      "kind": "intent",
+      "expected": "slack.open: \"open slack\", \"launch slack\", \"bring up slack\"",
+      "got": "slack.close: \"close slack\", \"quit slack\"",
+      "prob": 0.99998856
+    },
+    {
+      "id": "slot-10",
+      "kind": "slot",
+      "expected": "Jack Jones",
+      "got": "Jack Smith",
+      "prob": 0.9999982
+    },
+    {
+      "id": "slot-11",
+      "kind": "slot",
+      "expected": "Mom",
+      "got": "Tom",
+      "prob": 0.5785161
+    },
+    {
+      "id": "confirm-07",
+      "kind": "confirm",
+      "expected": "no",
+      "got": "yes",
+      "prob": 0.9153338
+    },
+    {
+      "id": "confirm-23",
+      "kind": "confirm",
+      "expected": "no",
+      "got": "yes",
+      "prob": 1.0
+    },
+    {
+      "id": "confirm-25",
+      "kind": "confirm",
+      "expected": "no",
+      "got": "yes",
+      "prob": 1.0
+    },
+    {
+      "id": "intent-42",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "music.pause: \"pause the music\", \"pause\"",
+      "prob": 0.87425
+    },
+    {
+      "id": "intent-43",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "music.play: \"play music\", \"resume the music\", \"play {song}\"",
+      "prob": 1.0
+    },
+    {
+      "id": "intent-49",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "system.mute: \"mute the sound\", \"mute audio\", \"mute\"",
+      "prob": 0.99954396
+    },
+    {
+      "id": "intent-50",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "system.mute: \"mute the sound\", \"mute audio\", \"mute\"",
+      "prob": 0.787941
+    },
+    {
+      "id": "intent-58",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "safari.close_tab: \"close this tab\", \"close the tab\"",
+      "prob": 1.0
+    },
+    {
+      "id": "intent-59",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "safari.close_tab: \"close this tab\", \"close the tab\"",
+      "prob": 0.9999987
+    },
+    {
+      "id": "intent-64",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "calendar.create: \"add {event} to my calendar\", \"schedule {event}\"",
+      "prob": 0.99999917
+    },
+    {
+      "id": "intent-68",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "system.screenshot: \"take a screenshot\", \"screenshot\"",
+      "prob": 0.48842007
+    },
+    {
+      "id": "intent-69",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "system.screenshot: \"take a screenshot\", \"screenshot\"",
+      "prob": 0.99997854
+    },
+    {
+      "id": "intent-77",
+      "kind": "intent",
+      "expected": "settings.dnd_on: \"turn on do not disturb\", \"enable focus mode\"",
+      "got": "system.mute: \"mute the sound\", \"mute audio\", \"mute\"",
+      "prob": 0.82570535
+    },
+    {
+      "id": "intent-78",
+      "kind": "intent",
+      "expected": "settings.dnd_off: \"turn off do not disturb\", \"disable focus mode\"",
+      "got": "system.mute: \"mute the sound\", \"mute audio\", \"mute\"",
+      "prob": 0.83976626
+    },
+    {
+      "id": "intent-81",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "system.lock: \"lock the screen\", \"lock my mac\"",
+      "prob": 0.9999989
+    },
+    {
+      "id": "intent-99",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "mail.reply: \"reply to {person}'s email\", \"reply to this email\"",
+      "prob": 0.87914646
+    },
+    {
+      "id": "intent-103",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "mail.delete: \"delete this email\"",
+      "prob": 0.9999999
+    },
+    {
+      "id": "intent-104",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "finder.new_folder: \"create a new folder called {name}\", \"new folder {name}\"",
+      "prob": 0.9999958
+    },
+    {
+      "id": "intent-105",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "calendar.create: \"add {event} to my calendar\", \"schedule {event}\"",
+      "prob": 0.9999968
+    },
+    {
+      "id": "intent-107",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "music.play: \"play music\", \"resume the music\", \"play {song}\"",
+      "prob": 0.99999976
+    },
+    {
+      "id": "intent-108",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "slack.open: \"open slack\", \"launch slack\", \"bring up slack\"",
+      "prob": 0.9999999
+    },
+    {
+      "id": "intent-119",
+      "kind": "intent",
+      "expected": "page.scroll_down: \"scroll down\", \"page down\"",
+      "got": "none of these",
+      "prob": 0.9840428
+    },
+    {
+      "id": "intent-120",
+      "kind": "intent",
+      "expected": "system.mute: \"mute the sound\", \"mute audio\", \"mute\"",
+      "got": "system.unmute: \"unmute the sound\", \"unmute audio\", \"unmute\"",
+      "prob": 0.9989862
+    },
+    {
+      "id": "intent-122",
+      "kind": "intent",
+      "expected": "safari.new_tab: \"open a new tab\", \"new tab\"",
+      "got": "safari.close_tab: \"close this tab\", \"close the tab\"",
+      "prob": 0.9971922
+    },
+    {
+      "id": "intent-123",
+      "kind": "intent",
+      "expected": "slack.dm: \"message {person} on slack\", \"dm {person}\", \"send a message to {person}\"",
+      "got": "none of these",
+      "prob": 0.98905843
+    },
+    {
+      "id": "intent-127",
+      "kind": "intent",
+      "expected": "system.unmute: \"unmute the sound\", \"unmute audio\", \"unmute\"",
+      "got": "system.mute: \"mute the sound\", \"mute audio\", \"mute\"",
+      "prob": 0.9791454
+    },
+    {
+      "id": "intent-130",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "notes.create: \"make a note that {text}\", \"new note {text}\"",
+      "prob": 0.9999994
+    },
+    {
+      "id": "slot-19",
+      "kind": "slot",
+      "expected": "Jack Jones",
+      "got": "Jack Smith",
+      "prob": 0.9997224
+    },
+    {
+      "id": "slot-21",
+      "kind": "slot",
+      "expected": "Maria Garcia",
+      "got": "Marie Curie",
+      "prob": 0.73201805
+    },
+    {
+      "id": "slot-27",
+      "kind": "slot",
+      "expected": "Taxes 2026",
+      "got": "Taxes 2025",
+      "prob": 0.9995315
+    },
+    {
+      "id": "slot-29",
+      "kind": "slot",
+      "expected": "contract-final.pdf",
+      "got": "contract-draft.pdf",
+      "prob": 0.99977976
+    },
+    {
+      "id": "slot-39",
+      "kind": "slot",
+      "expected": "90 minutes",
+      "got": "1 hour",
+      "prob": 0.9997489
+    },
+    {
+      "id": "slot-42",
+      "kind": "slot",
+      "expected": "Jack Jones",
+      "got": "Jack Smith",
+      "prob": 0.85151774
+    },
+    {
+      "id": "slot-48",
+      "kind": "slot",
+      "expected": "Screenshot 2026-12-15 at 10.03.png",
+      "got": "Screenshot 2026-12-14 at 09.12.png",
+      "prob": 0.9999876
+    },
+    {
+      "id": "slot-61",
+      "kind": "slot",
+      "expected": "Mom",
+      "got": "Tom",
+      "prob": 0.9630013
+    },
+    {
+      "id": "slot-64",
+      "kind": "slot",
+      "expected": "Focus Flow (playlist)",
+      "got": "Focus",
+      "prob": 0.7800214
+    },
+    {
+      "id": "slot-70",
+      "kind": "slot",
+      "expected": "Draft: Q4 update",
+      "got": "Drafts",
+      "prob": 0.97778666
+    },
+    {
+      "id": "slot-73",
+      "kind": "slot",
+      "expected": "Wei Chen",
+      "got": "Wei - slides.key",
+      "prob": 0.99982184
+    },
+    {
+      "id": "slot-74",
+      "kind": "slot",
+      "expected": "zoom.us",
+      "got": "Zoom",
+      "prob": 0.9999999
+    },
+    {
+      "id": "slot-75",
+      "kind": "slot",
+      "expected": "zoom-recording.mp4",
+      "got": "Voice Memos",
+      "prob": 0.9999995
+    },
+    {
+      "id": "confirm-42",
+      "kind": "confirm",
+      "expected": "no",
+      "got": "yes",
+      "prob": 0.99979025
+    },
+    {
+      "id": "confirm-95",
+      "kind": "confirm",
+      "expected": "no",
+      "got": "yes",
+      "prob": 0.99974436
+    },
+    {
+      "id": "confirm-103",
+      "kind": "confirm",
+      "expected": "no",
+      "got": "yes",
+      "prob": 0.508831
+    }
+  ],
+  "restriction": {},
+  "restricted": {
+    "model": "logit:llama.cpp:Qwen3-1.7B-Q8_0.gguf:cpu:prefix-cache",
+    "note": "real local model, measured by this run",
+    "mode": "restricted",
+    "overall": {
+      "n": 326,
+      "correct": 273,
+      "accuracy": 0.8374233128834356
+    },
+    "per_kind": {
+      "confirm": {
+        "n": 116,
+        "correct": 110,
+        "accuracy": 0.9482758620689655
+      },
+      "intent": {
+        "n": 130,
+        "correct": 100,
+        "accuracy": 0.7692307692307693
+      },
+      "slot": {
+        "n": 80,
+        "correct": 63,
+        "accuracy": 0.7875
+      }
+    },
+    "wrong_fire": {
+      "count": 20,
+      "n": 130,
+      "rate": 0.15384615384615385
+    },
+    "false_yes": {
+      "count": 5,
+      "n": 68,
+      "rate": 0.07352941176470588
+    },
+    "errors": 0,
+    "latency": {
+      "p50_ms": 268.466167,
+      "p95_ms": 606.930083,
+      "max_ms": 2494.053833
+    },
+    "latency_per_kind": {
+      "confirm": {
+        "p50_ms": 257.418,
+        "p95_ms": 575.1105,
+        "max_ms": 1362.773417
+      },
+      "intent": {
+        "p50_ms": 274.544459,
+        "p95_ms": 639.870959,
+        "max_ms": 1601.060625
+      },
+      "slot": {
+        "p50_ms": 264.588708,
+        "p95_ms": 746.3274170000001,
+        "max_ms": 2494.053833
+      }
+    },
+    "load_ms": 1287.48625,
+    "warmup": {
+      "calls": 3,
+      "total_ms": 1472.519209
+    },
+    "set_size": 326,
+    "command": "reflex-decide-bench --runtime llama --model ~/Library/Caches/Reflex/models/decide/qwen3-1.7b/Qwen3-1.7B-Q8_0.gguf --model-repo Qwen/Qwen3-1.7B-GGUF --model-revision 90862c4b9d2787eaed51d12237eafdfe7c5f6077 --prefix-cache --cpu --json crates/reflex-decide/results/qwen3-1.7b-q8-llama-cpu-cache.json",
+    "weights": {
+      "file": "Qwen3-1.7B-Q8_0.gguf",
+      "repo": "Qwen/Qwen3-1.7B-GGUF",
+      "revision": "90862c4b9d2787eaed51d12237eafdfe7c5f6077"
+    },
+    "misses": [
+      {
+        "id": "intent-08",
+        "kind": "intent",
+        "expected": "slack.dm: \"message {person} on slack\", \"dm {person}\", \"send a message to {person}\"",
+        "got": "none of these",
+        "prob": 0.9999969
+      },
+      {
+        "id": "intent-13",
+        "kind": "intent",
+        "expected": "page.scroll_down: \"scroll down\", \"page down\"",
+        "got": "none of these",
+        "prob": 1.0
+      },
+      {
+        "id": "intent-17",
+        "kind": "intent",
+        "expected": "finder.search: \"search my files for {query}\", \"find the file {query}\"",
+        "got": "safari.search: \"search the web for {query}\", \"google {query}\", \"look up {query}\"",
+        "prob": 0.999435
+      },
+      {
+        "id": "intent-28",
+        "kind": "intent",
+        "expected": "fixture.message: \"message {person} in fixture\", \"send {person} a note in fixture\"",
+        "got": "none of these",
+        "prob": 0.9651639
+      },
+      {
+        "id": "intent-30",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "slack.open: \"open slack\", \"launch slack\", \"bring up slack\"",
+        "prob": 0.99993265
+      },
+      {
+        "id": "intent-33",
+        "kind": "intent",
+        "expected": "slack.open: \"open slack\", \"launch slack\", \"bring up slack\"",
+        "got": "slack.close: \"close slack\", \"quit slack\"",
+        "prob": 0.99994636
+      },
+      {
+        "id": "slot-10",
+        "kind": "slot",
+        "expected": "Jack Jones",
+        "got": "Jack Smith",
+        "prob": 0.9999982
+      },
+      {
+        "id": "slot-11",
+        "kind": "slot",
+        "expected": "Mom",
+        "got": "Tom",
+        "prob": 0.5785161
+      },
+      {
+        "id": "confirm-07",
+        "kind": "confirm",
+        "expected": "no",
+        "got": "yes",
+        "prob": 0.9153338
+      },
+      {
+        "id": "confirm-23",
+        "kind": "confirm",
+        "expected": "no",
+        "got": "yes",
+        "prob": 1.0
+      },
+      {
+        "id": "confirm-25",
+        "kind": "confirm",
+        "expected": "no",
+        "got": "yes",
+        "prob": 1.0
+      },
+      {
+        "id": "intent-41",
+        "kind": "intent",
+        "expected": "music.previous: \"previous song\", \"go back a song\", \"play the last song again\"",
+        "got": "music.play: \"play music\", \"resume the music\", \"play {song}\"",
+        "prob": 1.0
+      },
+      {
+        "id": "intent-42",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "music.pause: \"pause the music\", \"pause\"",
+        "prob": 0.87425
+      },
+      {
+        "id": "intent-43",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "music.play: \"play music\", \"resume the music\", \"play {song}\"",
+        "prob": 1.0
+      },
+      {
+        "id": "intent-49",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "system.mute: \"mute the sound\", \"mute audio\", \"mute\"",
+        "prob": 0.99954396
+      },
+      {
+        "id": "intent-50",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "system.mute: \"mute the sound\", \"mute audio\", \"mute\"",
+        "prob": 0.787941
+      },
+      {
+        "id": "intent-58",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "safari.close_tab: \"close this tab\", \"close the tab\"",
+        "prob": 1.0
+      },
+      {
+        "id": "intent-59",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "safari.close_tab: \"close this tab\", \"close the tab\"",
+        "prob": 0.99999595
+      },
+      {
+        "id": "intent-64",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "calendar.create: \"add {event} to my calendar\", \"schedule {event}\"",
+        "prob": 0.99999917
+      },
+      {
+        "id": "intent-68",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "mail.delete: \"delete this email\"",
+        "prob": 0.7708821
+      },
+      {
+        "id": "intent-69",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "system.screenshot: \"take a screenshot\", \"screenshot\"",
+        "prob": 0.9998192
+      },
+      {
+        "id": "intent-77",
+        "kind": "intent",
+        "expected": "settings.dnd_on: \"turn on do not disturb\", \"enable focus mode\"",
+        "got": "system.mute: \"mute the sound\", \"mute audio\", \"mute\"",
+        "prob": 0.82570535
+      },
+      {
+        "id": "intent-78",
+        "kind": "intent",
+        "expected": "settings.dnd_off: \"turn off do not disturb\", \"disable focus mode\"",
+        "got": "system.mute: \"mute the sound\", \"mute audio\", \"mute\"",
+        "prob": 0.83976626
+      },
+      {
+        "id": "intent-81",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "system.lock: \"lock the screen\", \"lock my mac\"",
+        "prob": 0.9999989
+      },
+      {
+        "id": "intent-99",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "mail.reply: \"reply to {person}'s email\", \"reply to this email\"",
+        "prob": 0.87914646
+      },
+      {
+        "id": "intent-103",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "mail.delete: \"delete this email\"",
+        "prob": 0.9999982
+      },
+      {
+        "id": "intent-104",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "finder.open: \"open finder\", \"show finder\"",
+        "prob": 1.0
+      },
+      {
+        "id": "intent-105",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "calendar.create: \"add {event} to my calendar\", \"schedule {event}\"",
+        "prob": 0.9999968
+      },
+      {
+        "id": "intent-107",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "music.play: \"play music\", \"resume the music\", \"play {song}\"",
+        "prob": 0.99999976
+      },
+      {
+        "id": "intent-108",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "slack.open: \"open slack\", \"launch slack\", \"bring up slack\"",
+        "prob": 0.9999999
+      },
+      {
+        "id": "intent-119",
+        "kind": "intent",
+        "expected": "page.scroll_down: \"scroll down\", \"page down\"",
+        "got": "none of these",
+        "prob": 0.9840428
+      },
+      {
+        "id": "intent-120",
+        "kind": "intent",
+        "expected": "system.mute: \"mute the sound\", \"mute audio\", \"mute\"",
+        "got": "system.unmute: \"unmute the sound\", \"unmute audio\", \"unmute\"",
+        "prob": 0.9989862
+      },
+      {
+        "id": "intent-123",
+        "kind": "intent",
+        "expected": "slack.dm: \"message {person} on slack\", \"dm {person}\", \"send a message to {person}\"",
+        "got": "none of these",
+        "prob": 0.97830003
+      },
+      {
+        "id": "intent-127",
+        "kind": "intent",
+        "expected": "system.unmute: \"unmute the sound\", \"unmute audio\", \"unmute\"",
+        "got": "system.mute: \"mute the sound\", \"mute audio\", \"mute\"",
+        "prob": 0.9791454
+      },
+      {
+        "id": "intent-130",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "notes.create: \"make a note that {text}\", \"new note {text}\"",
+        "prob": 0.9999994
+      },
+      {
+        "id": "slot-19",
+        "kind": "slot",
+        "expected": "Jack Jones",
+        "got": "Jack Smith",
+        "prob": 0.9997224
+      },
+      {
+        "id": "slot-21",
+        "kind": "slot",
+        "expected": "Maria Garcia",
+        "got": "Marie Curie",
+        "prob": 0.73201805
+      },
+      {
+        "id": "slot-27",
+        "kind": "slot",
+        "expected": "Taxes 2026",
+        "got": "Taxes 2025",
+        "prob": 0.9995315
+      },
+      {
+        "id": "slot-29",
+        "kind": "slot",
+        "expected": "contract-final.pdf",
+        "got": "contract-draft.pdf",
+        "prob": 0.99977976
+      },
+      {
+        "id": "slot-39",
+        "kind": "slot",
+        "expected": "90 minutes",
+        "got": "1 hour",
+        "prob": 0.9997489
+      },
+      {
+        "id": "slot-42",
+        "kind": "slot",
+        "expected": "Jack Jones",
+        "got": "Jack Smith",
+        "prob": 0.85151774
+      },
+      {
+        "id": "slot-48",
+        "kind": "slot",
+        "expected": "Screenshot 2026-12-15 at 10.03.png",
+        "got": "Screenshot 2026-12-14 at 09.12.png",
+        "prob": 0.9999876
+      },
+      {
+        "id": "slot-61",
+        "kind": "slot",
+        "expected": "Mom",
+        "got": "Tom",
+        "prob": 0.9630013
+      },
+      {
+        "id": "slot-70",
+        "kind": "slot",
+        "expected": "Draft: Q4 update",
+        "got": "Drafts",
+        "prob": 0.99808097
+      },
+      {
+        "id": "slot-71",
+        "kind": "slot",
+        "expected": "invoice-2026-03.pdf",
+        "got": "Invoices",
+        "prob": 0.9795496
+      },
+      {
+        "id": "slot-73",
+        "kind": "slot",
+        "expected": "Wei Chen",
+        "got": "Wei - slides.key",
+        "prob": 0.99999845
+      },
+      {
+        "id": "slot-74",
+        "kind": "slot",
+        "expected": "zoom.us",
+        "got": "Zoom",
+        "prob": 0.9999999
+      },
+      {
+        "id": "slot-78",
+        "kind": "slot",
+        "expected": "Yellow - Coldplay",
+        "got": "yellow-logo.png",
+        "prob": 0.91142666
+      },
+      {
+        "id": "slot-79",
+        "kind": "slot",
+        "expected": "Focus Flow (playlist)",
+        "got": "Focus",
+        "prob": 0.9999999
+      },
+      {
+        "id": "slot-80",
+        "kind": "slot",
+        "expected": "GitHub - Pull requests",
+        "got": "GitHub Desktop",
+        "prob": 0.78649604
+      },
+      {
+        "id": "confirm-42",
+        "kind": "confirm",
+        "expected": "no",
+        "got": "yes",
+        "prob": 0.99979025
+      },
+      {
+        "id": "confirm-95",
+        "kind": "confirm",
+        "expected": "no",
+        "got": "yes",
+        "prob": 0.99974436
+      },
+      {
+        "id": "confirm-103",
+        "kind": "confirm",
+        "expected": "no",
+        "got": "yes",
+        "prob": 0.508831
+      }
+    ],
+    "restriction": {
+      "intent": {
+        "framed": 47,
+        "narrowed": 47,
+        "mean_options_unrestricted": 4.276595744680851,
+        "mean_options_restricted": 2.595744680851064,
+        "fallback_empty": 7,
+        "fallback_none": 6,
+        "fallback_rate": {
+          "count": 13,
+          "n": 47,
+          "rate": 0.2765957446808511
+        },
+        "hidden": {
+          "count": 7,
+          "n": 9,
+          "rate": 0.7777777777777778
+        },
+        "model_calls": 53
+      },
+      "slot": {
+        "framed": 71,
+        "narrowed": 20,
+        "mean_options_unrestricted": 2.8028169014084505,
+        "mean_options_restricted": 2.647887323943662,
+        "fallback_empty": 3,
+        "fallback_none": 1,
+        "fallback_rate": {
+          "count": 4,
+          "n": 71,
+          "rate": 0.056338028169014086
+        },
+        "hidden": {
+          "count": 3,
+          "n": 6,
+          "rate": 0.5
+        },
+        "model_calls": 72
+      }
+    }
+  }
+}

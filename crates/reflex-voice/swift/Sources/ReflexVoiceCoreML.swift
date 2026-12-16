@@ -1,33 +1,51 @@
 // reflex-voice-coreml: the Core ML shim behind reflex-voice.
 //
 // A helper process, not a library: the Rust side spawns it and talks over
-// stdin/stdout. This keeps Swift concurrency, Core ML and FluidAudio out of the
-// Rust process and needs no C ABI.
+// stdin/stdout. This keeps Swift concurrency, Core ML, AVAudioEngine and
+// FluidAudio out of the Rust process and needs no C ABI.
 //
 // Models are loaded only from local directories given on the command line.
 // This program never downloads anything and opens no network connection; it
 // never calls FluidAudio's download paths (`loadModels(to:)`, `fromHub`,
-// `downloadAndLoad`). It writes nothing to disk. Logs go to stderr.
+// `downloadAndLoad`). It writes nothing to disk. Logs go to stderr, and
+// FluidAudio's own logging is cut to warnings so no transcript text reaches
+// the unified log.
+//
+// Frames are read on their own thread from the moment the process starts, and
+// queued in order. Audio that arrives (or is captured) while the models are
+// still loading is transcribed once they are ready, not dropped.
 //
 // Protocol (all integers little endian):
 //   Rust -> helper, on stdin, binary frames: [tag u8][len u32][payload len bytes]
-//     'B' begin utterance (key down). Empty payload.
+//     'B' begin utterance (key down) with audio fed through 'A'. Payload empty,
+//         or a u64: Unix ms of the first sample.
 //     'A' audio. Payload is f32 samples, 16 kHz mono, in [-1, 1].
 //     'E' end of input (key up). Flush, emit what is left, then {"ev":"done"}.
+//     'M' open the default microphone and begin an utterance (key down; --live only).
+//         Asks for microphone permission if it was never asked.
+//     'S' close the microphone and end the utterance (key up; --live only).
 //     'U' usage request. Emits {"ev":"usage",...}.
 //     'Q' quit.
 //   helper -> Rust, on stdout, one JSON object per line:
+//     {"ev":"mic","status":"authorized|denied|restricted|not_determined"}  (--live only:
+//                                     at start, and after a permission request)
 //     {"ev":"ready","load_ms":N}
-//     {"ev":"partial","text":"..."}   the whole utterance so far, replaces the previous one
-//     {"ev":"eou"}                    end of utterance (model token or key up)
-//     {"ev":"final","text":"..."}     transcript of the segment that just ended
+//     {"ev":"partial","text":"...","at_unix_ms":N}  the whole utterance so far, replaces
+//                                     the previous one
+//     {"ev":"eou","at_unix_ms":N}     end of utterance (model token or key up)
+//     {"ev":"final","text":"...","at_unix_ms":N}  transcript of the segment that just ended
+//     {"ev":"clip","started_unix_ms":N,"pcm16":"<base64 i16 LE>"}  (--live only) the
+//                                     audio of the whole held utterance, sent at key up
+//                                     before the last final
 //     {"ev":"done"}                   all events for this utterance were sent
 //     {"ev":"trace",...}              diagnostics sent just before a new partial: audio_ms
 //                                     (audio received since key down), proc_ms (model time
 //                                     for the last step) and, for two-model, where the model
 //                                     aligned its first and newest tokens in the audio
 //     {"ev":"usage","user_s":F,"sys_s":F,"max_rss_bytes":N,"phys_footprint_bytes":N,"peak_phys_footprint_bytes":N}
-//     {"ev":"error","message":"..."}
+//     {"ev":"error","message":"...","kind":"not_permitted|no_input|runtime"}
+//     at_unix_ms is the end of the audio the event reflects: utterance start plus
+//     the audio received so far.
 //
 // Modes:
 //   --mode two-model --eou-dir <dir with streaming_encoder.mlmodelc ...> --tdt-dir <dir with Encoder.mlmodelc ...>
@@ -37,6 +55,10 @@
 //       Partials from Parakeet Unified 0.6B streaming ([70,2,2] int8 encoder, 320 ms);
 //       the final is the same streaming session flushed at key up.
 //   Optional: --eou-debounce-ms N (two-model only, default 1280, FluidAudio's default).
+//   Optional: --live: microphone frames, mic status and clip events (used by the
+//       reflex-voice library; the benchmark runs without it).
+//   --check-mic: print the microphone permission status as one mic line and exit.
+//       Never prompts and never opens the microphone.
 
 import AVFoundation
 @preconcurrency import CoreML
@@ -46,9 +68,30 @@ import Foundation
 
 // MARK: - Output
 
+func unixMs() -> Double { Date().timeIntervalSince1970 * 1000 }
+
+/// Where the current utterance is in time: when its first sample was taken and
+/// how much audio has been received since.
+final class Clock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var startUnixMs = 0.0
+    private var samples = 0
+    func begin(_ start: Double) { lock.withLock { startUnixMs = start; samples = 0 } }
+    func add(_ n: Int) { lock.withLock { samples += n } }
+    var startMs: Double { lock.withLock { startUnixMs } }
+    /// End of the audio received so far, in Unix ms.
+    var atMs: Int { lock.withLock { Int(startUnixMs + Double(samples) / 16.0) } }
+}
+
+let clock = Clock()
+
 final class Out: @unchecked Sendable {
     private let lock = NSLock()
     func send(_ obj: [String: Any]) {
+        var obj = obj
+        if let ev = obj["ev"] as? String, ["partial", "eou", "final"].contains(ev), obj["at_unix_ms"] == nil {
+            obj["at_unix_ms"] = clock.atMs
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) else { return }
         lock.lock()
         defer { lock.unlock() }
@@ -176,11 +219,20 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
         }
     }
 
+    /// Silence fed to the streaming model before each key press (live mode
+    /// only). Without it, a word that starts at the very first sample was
+    /// missing from the partials in one run on synthetic speech; the final
+    /// model gets only the real audio.
+    var leadInSamples = 0
+
     func begin() async throws {
         await eou.reset()
         segment.removeAll()
         utteranceSamples = 0
-        streamStartSamples = 0
+        streamStartSamples = -leadInSamples
+        if leadInSamples > 0, let buf = pcmBuffer([Float](repeating: 0, count: leadInSamples)) {
+            _ = try await eou.process(audioBuffer: buf)
+        }
         finalsThisUtterance = 0
         lastTokenCount = 0
         state.withLock {
@@ -242,12 +294,13 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
 
     func end() async throws {
         // Flush the streaming model so the last partial covers all audio.
-        _ = try await eou.finish()
+        if !segment.isEmpty { _ = try await eou.finish() }
         // Finalize the open segment unless an end-of-utterance token already
         // finalized this utterance and nothing was said since (only silence
-        // before key up): that would send a second, empty final.
+        // before key up): that would send a second, empty final. A key tap
+        // with no audio at all still gets its end of utterance and an empty final.
         let saidMore = state.withLock { !lastPartial.isEmpty }
-        if !segment.isEmpty && (finalsThisUtterance == 0 || saidMore) {
+        if finalsThisUtterance == 0 || saidMore {
             try await finalizeSegment()
         }
         await eou.reset()
@@ -298,6 +351,139 @@ final class UnifiedEngine: Engine, @unchecked Sendable {
     }
 }
 
+// MARK: - Microphone
+
+/// Microphone permission as TCC reports it. Never prompts.
+func micStatus() -> String {
+    switch AVCaptureDevice.authorizationStatus(for: .audio) {
+    case .authorized: return "authorized"
+    case .denied: return "denied"
+    case .restricted: return "restricted"
+    case .notDetermined: return "not_determined"
+    @unknown default: return "unknown"
+    }
+}
+
+/// True when the microphone may be used. Asks the user once if they were never
+/// asked; macOS shows the prompt in the name of the responsible app (the app
+/// that launched this helper, or the terminal in development).
+func micAllowed() -> Bool {
+    switch AVCaptureDevice.authorizationStatus(for: .audio) {
+    case .authorized: return true
+    case .notDetermined:
+        let done = DispatchSemaphore(value: 0)
+        let granted = Flag()
+        AVCaptureDevice.requestAccess(for: .audio) { ok in
+            granted.set(ok)
+            done.signal()
+        }
+        done.wait()
+        out.send(["ev": "mic", "status": micStatus()])
+        return granted.get()
+    default: return false
+    }
+}
+
+final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var v = false
+    func set(_ x: Bool) { lock.withLock { v = x } }
+    func get() -> Bool { lock.withLock { v } }
+}
+
+enum Cmd {
+    case begin(Double)
+    case audio([Float])
+    case end
+    case usage
+    /// The utterance could not start; report it and close it.
+    case failed(kind: String, message: String)
+}
+
+/// Captures the default input device with AVAudioEngine, converted to 16 kHz
+/// mono f32, only between `start` and `stop`. A new engine is made for each
+/// utterance so a change of default device is picked up at the next key down.
+final class Mic: @unchecked Sendable {
+    private let lock = NSLock()
+    private var engine: AVAudioEngine?
+    private var active = false
+    private let sink: AsyncStream<Cmd>.Continuation
+
+    init(sink: AsyncStream<Cmd>.Continuation) { self.sink = sink }
+
+    func start() {
+        stop()
+        guard micAllowed() else {
+            sink.yield(.failed(kind: "not_permitted", message: "microphone permission is not granted (status: \(micStatus()))"))
+            return
+        }
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        let inFmt = input.outputFormat(forBus: 0)
+        guard inFmt.sampleRate > 0, inFmt.channelCount > 0,
+            let outFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false),
+            let conv = AVAudioConverter(from: inFmt, to: outFmt)
+        else {
+            sink.yield(.failed(kind: "no_input", message: "no audio input device"))
+            return
+        }
+        conv.downmix = true
+        let ratio = 16000 / inFmt.sampleRate
+        lock.withLock {
+            active = true
+            self.engine = engine
+            sink.yield(.begin(unixMs()))
+        }
+        input.installTap(onBus: 0, bufferSize: 1600, format: inFmt) { [weak self] buf, _ in
+            guard let self else { return }
+            let cap = AVAudioFrameCount(Double(buf.frameLength) * ratio) + 64
+            guard let outBuf = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: cap) else { return }
+            var fed = false
+            var err: NSError?
+            conv.convert(to: outBuf, error: &err) { _, status in
+                if fed {
+                    status.pointee = .noDataNow
+                    return nil
+                }
+                fed = true
+                status.pointee = .haveData
+                return buf
+            }
+            guard err == nil, outBuf.frameLength > 0, let ch = outBuf.floatChannelData else { return }
+            let samples = Array(UnsafeBufferPointer(start: ch[0], count: Int(outBuf.frameLength)))
+            // Under the lock so no audio is queued after the end of the utterance.
+            self.lock.withLock {
+                if self.active { self.sink.yield(.audio(samples)) }
+            }
+        }
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            input.removeTap(onBus: 0)
+            lock.withLock {
+                active = false
+                self.engine = nil
+                sink.yield(.failed(kind: "no_input", message: "cannot start audio input: \(error.localizedDescription)"))
+            }
+        }
+    }
+
+    func stop() {
+        let e: AVAudioEngine? = lock.withLock {
+            guard active else { return nil }
+            active = false
+            sink.yield(.end)
+            let e = engine
+            engine = nil
+            return e
+        }
+        guard let e else { return }
+        e.inputNode.removeTap(onBus: 0)
+        e.stop()
+    }
+}
+
 // MARK: - Main
 
 func arg(_ name: String) -> String? {
@@ -306,11 +492,70 @@ func arg(_ name: String) -> String? {
     return a[i + 1]
 }
 
+/// Keeps the audio of the held utterance for the clip event, at most 5 minutes.
+final class ClipBuffer {
+    static let maxSamples = 16000 * 300
+    var samples: [Float] = []
+    func reset() { samples.removeAll(keepingCapacity: true) }
+    func add(_ s: [Float]) {
+        let room = ClipBuffer.maxSamples - samples.count
+        if room > 0 { samples.append(contentsOf: s.prefix(room)) }
+    }
+    func pcm16Base64() -> String {
+        var d = Data(capacity: samples.count * 2)
+        for x in samples {
+            let v = Int16(max(-1, min(1, x)) * 32767).littleEndian
+            withUnsafeBytes(of: v) { d.append(contentsOf: $0) }
+        }
+        return d.base64EncodedString()
+    }
+}
+
 @main
 struct Main {
     static func main() async {
+        if CommandLine.arguments.contains("--check-mic") {
+            out.send(["ev": "mic", "status": micStatus()])
+            exit(0)
+        }
+        // Keep FluidAudio's info and debug lines, some of which carry transcript
+        // text, out of the unified log and the console.
+        AppLogger.minimumLevel = .warning
+        let live = CommandLine.arguments.contains("--live")
         let mode = arg("--mode") ?? ""
         let t0 = Date()
+
+        let (stream, sink) = AsyncStream<Cmd>.makeStream()
+        let mic = Mic(sink: sink)
+        if live { out.send(["ev": "mic", "status": micStatus()]) }
+        // Read frames from the start, so key down and audio during model
+        // loading are queued, not lost.
+        let reader = Thread {
+            while let (tag, body) = readFrame() {
+                switch tag {
+                case UInt8(ascii: "B"):
+                    var start = unixMs()
+                    if body.count == 8 {
+                        start = Double(body.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self).littleEndian })
+                    }
+                    sink.yield(.begin(start))
+                case UInt8(ascii: "A"): sink.yield(.audio(floats(body)))
+                case UInt8(ascii: "E"): sink.yield(.end)
+                case UInt8(ascii: "U"): sink.yield(.usage)
+                case UInt8(ascii: "M") where live: mic.start()
+                case UInt8(ascii: "S") where live: mic.stop()
+                case UInt8(ascii: "Q"):
+                    mic.stop()
+                    exit(0)
+                default: out.send(["ev": "error", "kind": "runtime", "message": "unknown frame tag \(tag)"])
+                }
+            }
+            // The Rust side is gone: close the microphone and leave.
+            mic.stop()
+            exit(0)
+        }
+        reader.start()
+
         let engine: Engine
         do {
             switch mode {
@@ -319,8 +564,10 @@ struct Main {
                     throw NSError(domain: "reflex", code: 2, userInfo: [NSLocalizedDescriptionKey: "two-model needs --eou-dir and --tdt-dir"])
                 }
                 let debounce = Int(arg("--eou-debounce-ms") ?? "") ?? 1280
-                engine = try await TwoModelEngine(
+                let two = try await TwoModelEngine(
                     eouDir: URL(fileURLWithPath: e), tdtDir: URL(fileURLWithPath: t), debounceMs: debounce)
+                if live { two.leadInSamples = 5120 }
+                engine = two
             case "unified":
                 guard let d = arg("--unified-dir") else {
                     throw NSError(domain: "reflex", code: 2, userInfo: [NSLocalizedDescriptionKey: "unified needs --unified-dir"])
@@ -330,26 +577,42 @@ struct Main {
                 throw NSError(domain: "reflex", code: 2, userInfo: [NSLocalizedDescriptionKey: "unknown --mode '\(mode)', expected two-model or unified"])
             }
         } catch {
-            out.send(["ev": "error", "message": "load failed: \(error.localizedDescription)"])
+            mic.stop()
+            out.send(["ev": "error", "kind": "load", "message": "load failed: \(error.localizedDescription)"])
             exit(1)
         }
         out.send(["ev": "ready", "load_ms": Int(Date().timeIntervalSince(t0) * 1000)])
 
-        while let (tag, body) = readFrame() {
+        let clip = ClipBuffer()
+        for await cmd in stream {
+            var ending = false
             do {
-                switch tag {
-                case UInt8(ascii: "B"): try await engine.begin()
-                case UInt8(ascii: "A"): try await engine.audio(floats(body))
-                case UInt8(ascii: "E"):
+                switch cmd {
+                case .begin(let start):
+                    clock.begin(start)
+                    clip.reset()
+                    try await engine.begin()
+                case .audio(let s):
+                    clock.add(s.count)
+                    if live { clip.add(s) }
+                    try await engine.audio(s)
+                case .end:
+                    ending = true
+                    // The clip goes first, so the caller holds it by the time the final arrives.
+                    if live {
+                        out.send(["ev": "clip", "started_unix_ms": Int(clock.startMs), "pcm16": clip.pcm16Base64()])
+                        clip.reset()
+                    }
                     try await engine.end()
                     out.send(["ev": "done"])
-                case UInt8(ascii: "U"): out.send(usage())
-                case UInt8(ascii: "Q"): exit(0)
-                default: out.send(["ev": "error", "message": "unknown frame tag \(tag)"])
+                case .usage: out.send(usage())
+                case .failed(let kind, let message):
+                    out.send(["ev": "error", "kind": kind, "message": message])
+                    out.send(["ev": "done"])
                 }
             } catch {
-                out.send(["ev": "error", "message": "\(error)"])
-                if tag == UInt8(ascii: "E") { out.send(["ev": "done"]) }
+                out.send(["ev": "error", "kind": "runtime", "message": "\(error)"])
+                if ending { out.send(["ev": "done"]) }
             }
         }
         exit(0)

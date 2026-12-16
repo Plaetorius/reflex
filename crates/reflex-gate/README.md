@@ -42,7 +42,9 @@ read as `pay`). URLs have `%XX` escapes decoded first.
 | `declared_risk` is a non-empty string, whatever it says | `declared:<label>` (or `declared` if it normalizes to nothing) | Confirm |
 | `Press` of a chord in the risky chord table | `chord:<chord>` | Confirm |
 | `Press` of a chord that does not parse | `chord:unparsed` | Confirm |
-| `Press` of `return`/`enter`, any modifiers, unless the role is `SearchField`, or a button-like role with a known `target_label` | `submit:unknown-effect` | Confirm |
+| `Press` of `delete` or a single character (no modifier but `shift`) when the role is not a text input, or unknown | `key:outside-text-input` | Confirm |
+| `Press` of a `ctrl` chord that is not return-like, not in the risky table and not in `SAFE_CTRL_CHORDS` | `ctrl-chord:<chord>` | Confirm |
+| `Press` of `return`/`enter` (any modifiers), `ctrl+m` or `ctrl+j` (with or without `shift`), unless the role is `SearchField`, or a button-like role with a known `target_label` | `submit:unknown-effect` | Confirm |
 | `Press` of `space` outside a text input with no known `target_label`; `AxPress`, `Click` or `Choose` with no label, title or item text | `unknown-target` | Confirm |
 | A press of a known element whose every label is a neutral affirmative (`OK`, `Yes`, `Continue`, `Oui`, `Ja`, ...) and `context` is `None` | `context:unknown` | Confirm |
 | `target_secure == None` and the action writes text (`Type`, `AxSet`) | `secure-unknown` | Confirm |
@@ -135,7 +137,10 @@ Still blind: a label that is neither risky nor a neutral affirmative (say
 ### Keys and unknown targets
 
 `return` submits whatever has focus, so a `Press` of `return` or `enter` (any
-modifiers) confirms with `submit:unknown-effect` unless one of two narrow
+modifiers) confirms. So do `ctrl+m` (carriage return) and `ctrl+j` (line
+feed), with or without `shift`, which macOS text fields and terminals treat as
+return: every place the gate special-cases `return` goes through one helper,
+`is_return_like`. Such a press confirms with `submit:unknown-effect` unless one of two narrow
 cases holds. Neither misses an irreversible action: in a `SearchField`, return
 runs a search, which can be run again; on a button-like role (`Button`,
 `MenuItem`, `MenuButton`, `PopUpButton`, `CheckBox`, `RadioButton`, `Link`,
@@ -153,6 +158,21 @@ selector title or `title_contains`, an empty item) confirms with
 `unknown-target`, whatever the role: an unlabeled toolbar icon can be a trash
 can.
 
+Outside a text input, a plain key is an app shortcut, not typing: `delete`
+moves the selected message to the Trash in Mail, `#` deletes in Gmail. So
+`delete` or a single character, with no modifier but `shift`, confirms with
+`key:outside-text-input` when the role is not a text input or is unknown.
+Arrows, tab, escape and page keys move and pass.
+
+Every `ctrl` chord confirms (`ctrl-chord:<chord>`) unless it is return-like,
+in the risky table, or on the short list of safe chords (`SAFE_CTRL_CHORDS`:
+cursor and selection moves `ctrl+a/e/b/f/p/n` with or without `shift`,
+`ctrl+tab`, `ctrl+shift+tab`, `ctrl+` arrows, `ctrl+space`, `ctrl+cmd+f`,
+`ctrl+cmd+space`). The label rules cannot see what the rest do: `ctrl+d`
+ends input and closes a shell, `ctrl+c` interrupts a process, `ctrl+k` kills
+a line, and apps bind their own shortcuts. This is the safer default; its
+cost on the evaluation set is printed by the example.
+
 Risky chords, confirmed whatever the label and role (`src/words.rs`,
 `RISKY_CHORDS`; matched after parsing, so `cmd+backspace` is `cmd+delete`):
 
@@ -167,7 +187,18 @@ Risky chords, confirmed whatever the label and role (`src/words.rs`,
 | `ctrl+cmd+q` | locks the screen |
 | `cmd+alt+escape` | opens Force Quit |
 | `cmd+alt+shift+escape` | force quits the front app |
+| `cmd+shift+d` | sends the message in Apple Mail (Message > Send) |
 | `cmd+return`, `cmd+shift+return`, `ctrl+return`, `ctrl+shift+return` | send or submit in many apps |
+
+Sources are the vendors' published shortcut lists (Apple "Mac keyboard
+shortcuts" and "Keyboard shortcuts in Mail on Mac", Google "Keyboard shortcuts
+for Gmail", Microsoft "Keyboard shortcuts for Outlook for Mac"), cited in
+`src/words.rs`; they were cited from memory, not re-fetched.
+
+A fixed table can never list every app's shortcuts. **App-specific shortcuts
+are covered by declared risk:** an app map landmark or routine step that
+names a shortcut with a risky name (Send, Delete, Post, ...) must carry a risk
+label, and the executor passes it as `declared_risk`, which always confirms.
 
 `cmd+q` and `cmd+w` are not in the table. They do what `StepAction::Quit` and
 closing a window do, which the specification does not list as risky, and a
@@ -245,7 +276,8 @@ CARGO_TARGET_DIR=target/reflex-gate cargo run -p reflex-gate --example eval
 
 prints the table: inputs, irreversible, reversible, confirmed, missed, false
 confirmations and the false-confirmation rate per language, in scope and
-blind, the share of false confirmations caused only by `context:unknown`,
+blind, the false confirmations caused only by `context:unknown`, by
+`ctrl-chord:` and by `key:outside-text-input` (the cost of each rule),
 then every miss and every false confirmation. The rate is measured on
 this hand-written set, not on real use. The test
 `evaluation_set_has_no_missed_irreversible_input` fails on any missed in-scope
@@ -272,8 +304,10 @@ Integration tests:
   dialog text: extra words, a declared risk, a higher advisory score, a more
   secure state (`Some(false)`, then `None`, then `Some(true)`) or risky dialog
   text never turn Confirm into Allow.
-- `tests/structural.rs`: `return` and `space`, the risky chord table, and
-  activations with an unknown target.
+- `tests/structural.rs`: `return`, `ctrl+m`/`ctrl+j` and `space`, the risky
+  chord table (every entry confirms whatever the label and role), control
+  chords, plain keys outside a text input, and activations with an unknown
+  target.
 - `tests/context.rs`: dialog text, back-out in a risky dialog, neutral
   affirmatives with unknown dialog text, the "Save changes?" sheet, and verb
   frame risk classes arriving as declared risks (amendment 2).

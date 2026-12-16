@@ -12,18 +12,31 @@
 //! `CFRunLoop` holding only that observer's source, and fans each
 //! notification out to every live subscriber of the process. A second
 //! `subscribe` to an app already observed only adds a sender: no IPC, no
-//! thread. Dropped receivers are pruned at the next notification; when none
-//! is left the thread removes its registrations and ends, and it also ends
-//! when the app quits (subscribers then see their channel close). No
-//! accessibility object crosses a thread boundary; only [`AxEvent`]s do.
+//! thread. A plain `Receiver` from [`AxSource::subscribe`] cannot tell its
+//! sender it was dropped, so it is pruned at the next notification; a
+//! [`MacSubscription`] from [`MacAx::subscribe_scoped`] removes itself when
+//! dropped. Between quarter-second run-loop slices the thread ends when no
+//! subscriber is left, and it also ends when the app quits (subscribers then
+//! see their channel close). No accessibility object crosses a thread
+//! boundary; only [`AxEvent`]s do.
 //!
 //! # Which process
 //!
-//! An app id resolves to a bundle id, then to a running process. When
-//! several instances of a bundle run (for example copies of the fixture
-//! built in different target directories), the active one is taken, else
-//! the first macOS lists; [`MacAx::pin_process`] ties an app id to one
-//! process instead.
+//! An app id resolves to a bundle id, then to one running process, by the
+//! single rule in [`MacAx::resolve_pid`]: a pin wins; one instance is that
+//! instance; several are an error unless exactly one is frontmost. Every
+//! tree carries the process it was read from in [`AxTree::pid`]. A sink
+//! acting on what a tree showed must act on `tree.pid` and refuse when its
+//! own resolution differs.
+//!
+//! # Partial trees
+//!
+//! [`AxTree::partial`] is set when anything was cut or could not be read: the
+//! node cap, the depth cap, the time budget, or any accessibility error on
+//! an attribute, value, children or windows read other than "no value" and
+//! "attribute unsupported" (an error on the focused element, frontmost flag
+//! or window title included). [`MacAx::snapshot_with_cuts`] also says where:
+//! each [`Cut`] has a path for [`AxNode::at_path`] and a reason.
 //!
 //! # What the walk keeps
 //!
@@ -42,9 +55,11 @@
 //! never requested. The tree is still passed through
 //! [`AxNode::scrub_secure`] before it is returned.
 
+use crate::walk::{fill_value, node_of, walk, Cut, CutReason, Element, Limits, Read};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_application_services::{
-    AXCopyMultipleAttributeOptions, AXError, AXIsProcessTrusted, AXObserver, AXUIElement,
+    AXCopyMultipleAttributeOptions, AXError, AXIsProcessTrusted, AXObserver, AXUIElement, AXValue,
+    AXValueType,
 };
 use objc2_core_foundation::{
     kCFRunLoopDefaultMode, CFArray, CFBoolean, CFNumber, CFRetained, CFRunLoop, CFString, CFType,
@@ -52,12 +67,13 @@ use objc2_core_foundation::{
 use objc2_foundation::NSString;
 use reflex_types::{
     now_unix_ms, AppId, AxError as RxError, AxEvent, AxEventKind, AxNode, AxSource, AxTree,
+    Predicate,
 };
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -176,13 +192,20 @@ impl MacAx {
             .then(|| app.as_str().trim().to_owned())
     }
 
-    /// The process of a running app.
+    /// The process `app` names: the one rule every reader and sink uses.
     ///
-    /// A pinned process wins, and only while it is alive: a dead pin is
-    /// [`RxError::AppNotFound`], never a silent switch to another instance.
-    /// Otherwise, when several instances of the bundle run, the active one
-    /// is taken, else the first one macOS lists.
-    fn pid(&self, app: &AppId) -> Result<libc::pid_t, RxError> {
+    /// 1. A pinned process ([`MacAx::pin_process`]) wins while it is alive.
+    ///    A dead pin is [`RxError::AppNotFound`], never a silent switch.
+    /// 2. Otherwise the running instances of the bundle are listed. None is
+    ///    `AppNotFound`; exactly one is that one.
+    /// 3. Several: the one that is frontmost, when exactly one is (read
+    ///    through accessibility when trusted, else from `NSRunningApplication`).
+    ///    Otherwise the choice would be arbitrary, so it is an error
+    ///    ([`RxError::Platform`] starting with `ambiguous:`): pin one.
+    ///
+    /// A sink must act on the `pid` of the tree it was given
+    /// ([`AxTree::pid`]) and refuse when its own resolution differs.
+    pub fn resolve_pid(&self, app: &AppId) -> Result<i32, RxError> {
         let not_found = || RxError::AppNotFound(app.clone());
         if let Some(pid) = self.pins().get(&key(app)).copied() {
             return if alive(pid) {
@@ -195,15 +218,32 @@ impl MacAx {
         let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(
             &NSString::from_str(&bid),
         );
-        let live: Vec<_> = running
+        let trusted = self.trusted();
+        let candidates: Vec<(i32, bool)> = running
             .iter()
             .filter(|a| !a.isTerminated() && a.processIdentifier() > 0)
+            .map(|a| {
+                let pid = a.processIdentifier();
+                let front = if trusted {
+                    ax_frontmost(pid, self.timeout_secs()).unwrap_or_else(|| a.isActive())
+                } else {
+                    a.isActive()
+                };
+                (pid, front)
+            })
             .collect();
-        live.iter()
-            .find(|a| a.isActive())
-            .or_else(|| live.first())
-            .map(|a| a.processIdentifier())
-            .ok_or_else(not_found)
+        match choose(&candidates) {
+            Choice::One(pid) => Ok(pid),
+            Choice::None => Err(not_found()),
+            Choice::Ambiguous(n) => Err(RxError::Platform(format!(
+                "ambiguous: {n} instances of {bid} are running and not exactly one is \
+                 frontmost; pin one with MacAx::pin_process"
+            ))),
+        }
+    }
+
+    fn pid(&self, app: &AppId) -> Result<libc::pid_t, RxError> {
+        self.resolve_pid(app)
     }
 
     /// Ties an app id to one process. Use it when several instances of a
@@ -239,8 +279,138 @@ impl MacAx {
             .unwrap_or_else(|| AppId::from(bid))
     }
 
+    /// A snapshot and the places where it is incomplete.
+    ///
+    /// [`AxTree::partial`] is true exactly when the list is not empty. Each
+    /// [`Cut`] gives the path of the affected node in the returned tree
+    /// ([`AxNode::at_path`]) and why. A tree is cut when:
+    ///
+    /// - the node limit is reached with elements left to read
+    ///   ([`CutReason::NodeLimit`]);
+    /// - a node at the depth limit has children ([`CutReason::DepthLimit`]);
+    /// - the time budget runs out with elements left to read
+    ///   ([`CutReason::TimeLimit`]);
+    /// - a read fails with an error other than "attribute unsupported" or
+    ///   "no value": an element (left out, its parent marked), its children
+    ///   list, any of its attributes, its value, the app's window list, or
+    ///   the app's focused element, frontmost flag or window title (marked
+    ///   on the root) ([`CutReason::ReadFailed`]).
+    ///
+    /// The Apple menu's contents are left out by design and are not a cut.
+    /// A failure to read the application element itself is an error, not a
+    /// partial tree.
+    pub fn snapshot_with_cuts(&self, app: &AppId) -> Result<(AxTree, Vec<Cut>), RxError> {
+        if !self.trusted() {
+            return Err(RxError::NotTrusted);
+        }
+        let pid = self.pid(app)?;
+        let names = Names::new();
+        let timeout = self.timeout_secs();
+        let root = MacEl::application(pid, &names, timeout);
+        let mut root_cuts = Vec::new();
+        let mut note = |what: &str, e: AXError| {
+            root_cuts.push(Cut {
+                path: Vec::new(),
+                reason: CutReason::ReadFailed(format!("{what}: {}", AxErr(e))),
+            });
+        };
+        let focused = match copy_attr(&root.el, &names.focused_element) {
+            Ok(v) => v
+                .and_then(|v| v.downcast::<AXUIElement>().ok())
+                .map(|el| MacEl::new(el, &names, timeout)),
+            Err(AXError::APIDisabled) => return Err(RxError::NotTrusted),
+            Err(e) => {
+                note("AXFocusedUIElement", e);
+                None
+            }
+        };
+        let frontmost = match copy_attr(&root.el, &names.frontmost) {
+            Ok(v) => v
+                .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
+                .unwrap_or(false),
+            Err(e) => {
+                note("AXFrontmost", e);
+                false
+            }
+        };
+        let window_title = match window_title(&root.el, &names, timeout) {
+            Ok(t) => t,
+            Err(e) => {
+                note("window title", e);
+                None
+            }
+        };
+        let limits = Limits {
+            max_depth: self.config.max_depth,
+            max_nodes: self.config.max_nodes,
+            deadline: Instant::now() + self.config.snapshot_budget,
+        };
+        let (mut root_node, mut cuts) =
+            walk(&root, focused.as_ref(), limits).map_err(|e| platform(app, e.0))?;
+        root_node.scrub_secure();
+        root_cuts.append(&mut cuts);
+        let tree = AxTree {
+            app: app.clone(),
+            captured_unix_ms: now_unix_ms(),
+            partial: !root_cuts.is_empty(),
+            pid: Some(pid),
+            frontmost,
+            window_title,
+            root: root_node,
+        };
+        Ok((tree, root_cuts))
+    }
+
+    /// Answers a simple predicate from a few targeted reads instead of a
+    /// walk, or `None` when the predicate needs the tree.
+    ///
+    /// Supported: `window.title`, `frontmost(app)`, `focused(selector)`
+    /// without an index, `focused.value` (false for a secure element, whose
+    /// value is not requested), and `&&`, `||`, `!` over those. The answer is
+    /// the same rule [`crate::eval`] applies to a full snapshot. Any read
+    /// error other than "no value" is returned as an error, so a caller can
+    /// fall back to a snapshot.
+    pub fn quick_eval(&self, app: &AppId, predicate: &Predicate) -> Option<Result<bool, RxError>> {
+        if !quick_supported(predicate) {
+            return None;
+        }
+        if !self.trusted() {
+            return Some(Err(RxError::NotTrusted));
+        }
+        let pid = match self.pid(app) {
+            Ok(pid) => pid,
+            Err(e) => return Some(Err(e)),
+        };
+        let names = Names::new();
+        let root = MacEl::application(pid, &names, self.timeout_secs());
+        let mut q = Quick {
+            app,
+            root: &root,
+            names: &names,
+            timeout: self.timeout_secs(),
+            focused: None,
+        };
+        Some(q.eval(predicate).map_err(|e| platform(app, e)))
+    }
+
+    /// Like [`AxSource::subscribe`], but the returned handle ends the
+    /// subscription when it is dropped: when it was the last one for its
+    /// app, the observer thread stops within one run-loop slice (250 ms)
+    /// instead of at the app's next notification. A plain `Receiver` cannot
+    /// tell its sender that it was dropped; this handle can.
+    pub fn subscribe_scoped(&self, app: &AppId) -> Result<MacSubscription, RxError> {
+        let (rx, id, hub) = self.attach(app)?;
+        Ok(MacSubscription { rx, id, hub })
+    }
+
     fn timeout_secs(&self) -> f32 {
         self.config.messaging_timeout.as_secs_f32().max(0.001)
+    }
+}
+
+impl crate::QuickCheck for MacAx {
+    fn quick_check(&self, app: &AppId, predicate: &Predicate) -> Option<Result<bool, RxError>> {
+        self.quick_eval(app, predicate)
     }
 }
 
@@ -283,76 +453,40 @@ impl AxSource for MacAx {
     }
 
     fn snapshot(&self, app: &AppId) -> Result<AxTree, RxError> {
-        if !self.trusted() {
-            return Err(RxError::NotTrusted);
-        }
-        let pid = self.pid(app)?;
-        let names = Names::new();
-        // SAFETY: `AXUIElementCreateApplication` returns a new element under
-        // the Create rule; `CFRetained` releases it when this call ends. Any
-        // pid is accepted; a dead one only makes later calls fail.
-        let root_el = unsafe { AXUIElement::new_application(pid) };
-        let timeout = self.timeout_secs();
-        set_timeout(&root_el, timeout);
-
-        let focused = copy_attr(&root_el, &names.focused_element)
-            .map_err(|e| platform(app, e))?
-            .and_then(|v| v.downcast::<AXUIElement>().ok());
-        let frontmost = copy_attr(&root_el, &names.frontmost)
-            .map_err(|e| platform(app, e))?
-            .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
-            .unwrap_or(false);
-        let window_title = [&names.focused_window, &names.main_window]
-            .into_iter()
-            .find_map(|attr| {
-                let win = copy_attr(&root_el, attr)
-                    .ok()??
-                    .downcast::<AXUIElement>()
-                    .ok()?;
-                set_timeout(&win, timeout);
-                let title = copy_attr(&win, &names.title).ok()??;
-                title.downcast_ref::<CFString>().map(|s| s.to_string())
-            });
-
-        let mut walk = Walk {
-            names: &names,
-            focused,
-            left: self.config.max_nodes,
-            max_depth: self.config.max_depth,
-            timeout,
-            deadline: Instant::now() + self.config.snapshot_budget,
-        };
-        let mut root = walk
-            .node(&root_el, 0, false)
-            .map_err(|e| platform(app, e))?;
-        root.scrub_secure();
-        Ok(AxTree {
-            app: app.clone(),
-            captured_unix_ms: now_unix_ms(),
-            frontmost,
-            window_title,
-            root,
-        })
+        self.snapshot_with_cuts(app).map(|(tree, _)| tree)
     }
 
     fn subscribe(&self, app: &AppId) -> Result<Receiver<AxEvent>, RxError> {
+        self.attach(app).map(|(rx, ..)| rx)
+    }
+}
+
+impl MacAx {
+    /// Adds a subscriber for `app`, starting its observer thread if needed.
+    fn attach(&self, app: &AppId) -> Result<(Receiver<AxEvent>, u64, Arc<Hub>), RxError> {
         if !self.trusted() {
             return Err(RxError::NotTrusted);
         }
         let pid = self.pid(app)?;
         let (tx, rx) = mpsc::channel();
+        let id = NEXT_SUB.fetch_add(1, Ordering::Relaxed);
+        let sub = Sub {
+            id,
+            app: app.clone(),
+            tx,
+        };
         let mut hubs = lock(&self.hubs);
         if let Some(hub) = hubs.get(&pid) {
             let mut st = lock(&hub.state);
             if st.running {
                 // The app is already observed: joining costs no IPC.
-                st.subs.push((app.clone(), tx));
-                return Ok(rx);
+                st.subs.push(sub);
+                return Ok((rx, id, Arc::clone(hub)));
             }
         }
         let hub = Arc::new(Hub {
             state: Mutex::new(HubState {
-                subs: vec![(app.clone(), tx)],
+                subs: vec![sub],
                 running: true,
             }),
         });
@@ -375,7 +509,7 @@ impl AxSource for MacAx {
                 "cannot start the observer thread: {e}"
             ))),
             Ok(_) => match ready_rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(Ok(())) => Ok(rx),
+                Ok(Ok(())) => Ok((rx, id, Arc::clone(&hub))),
                 Ok(Err(e)) => Err(e),
                 Err(_) => Err(RxError::Platform(format!(
                     "the observer for {app} did not start"
@@ -386,6 +520,34 @@ impl AxSource for MacAx {
             retire(&self.hubs, pid, &hub);
         }
         result
+    }
+}
+
+/// Source of subscriber ids.
+static NEXT_SUB: AtomicU64 = AtomicU64::new(1);
+
+/// A subscription from [`MacAx::subscribe_scoped`]. Dereferences to the
+/// event [`Receiver`]. Dropping it removes the subscriber at once; when it
+/// was the last one for its app, the observer thread stops within one
+/// run-loop slice (250 ms).
+#[derive(Debug)]
+pub struct MacSubscription {
+    rx: Receiver<AxEvent>,
+    id: u64,
+    hub: Arc<Hub>,
+}
+
+impl std::ops::Deref for MacSubscription {
+    type Target = Receiver<AxEvent>;
+
+    fn deref(&self) -> &Receiver<AxEvent> {
+        &self.rx
+    }
+}
+
+impl Drop for MacSubscription {
+    fn drop(&mut self) {
+        lock(&self.hub.state).subs.retain(|s| s.id != self.id);
     }
 }
 
@@ -544,15 +706,6 @@ impl Names {
     }
 }
 
-struct Walk<'a> {
-    names: &'a Names,
-    focused: Option<CFRetained<AXUIElement>>,
-    left: usize,
-    max_depth: usize,
-    timeout: f32,
-    deadline: Instant,
-}
-
 fn text(v: Option<&CFRetained<CFType>>) -> Option<String> {
     v.and_then(|v| v.downcast_ref::<CFString>())
         .map(|s| s.to_string())
@@ -582,11 +735,6 @@ fn flag(v: Option<&CFRetained<CFType>>) -> Option<bool> {
     v.downcast_ref::<CFNumber>()
         .and_then(CFNumber::as_i64)
         .map(|n| n != 0)
-}
-
-/// Drops the platform prefix: `AXTextField` becomes `TextField`.
-fn normalize(role: &str) -> String {
-    role.strip_prefix("AX").unwrap_or(role).to_owned()
 }
 
 /// A value as text: strings as they are, integral numbers without a
@@ -621,80 +769,253 @@ fn value_text(v: &CFType, role: &str) -> Option<String> {
     n.as_i64().map(|i| i.to_string())
 }
 
-impl Walk<'_> {
-    /// Reads `el` and, unless `prune` is set or the limits are reached, its
-    /// subtree.
-    fn node(&mut self, el: &AXUIElement, depth: usize, prune: bool) -> Result<AxNode, AXError> {
-        self.left = self.left.saturating_sub(1);
-        set_timeout(el, self.timeout);
-        let attrs = copy_attrs(el, &self.names.common)?;
+/// An `AXUIElement` as a walker [`Element`]. Created, used and released on
+/// one thread, inside one call.
+struct MacEl<'a> {
+    el: CFRetained<AXUIElement>,
+    names: &'a Names,
+    timeout: f32,
+}
+
+/// An accessibility error code, printable.
+#[derive(Debug, Clone, Copy)]
+struct AxErr(AXError);
+
+impl std::fmt::Display for AxErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self.0 {
+            AXError::CannotComplete => "cannot complete (no answer in time)",
+            AXError::InvalidUIElement => "invalid element",
+            AXError::APIDisabled => "accessibility disabled",
+            AXError::Failure => "failure",
+            AXError::IllegalArgument => "illegal argument",
+            AXError::NotImplemented => "not implemented",
+            _ => "error",
+        };
+        write!(f, "{name} ({})", self.0 .0)
+    }
+}
+
+impl<'a> MacEl<'a> {
+    fn new(el: CFRetained<AXUIElement>, names: &'a Names, timeout: f32) -> Self {
+        set_timeout(&el, timeout);
+        MacEl { el, names, timeout }
+    }
+
+    fn application(pid: libc::pid_t, names: &'a Names, timeout: f32) -> Self {
+        // SAFETY: `AXUIElementCreateApplication` returns a new element under
+        // the Create rule; `CFRetained` releases it. Any pid is accepted; a
+        // dead one only makes later calls fail.
+        let el = unsafe { AXUIElement::new_application(pid) };
+        MacEl::new(el, names, timeout)
+    }
+
+    fn wrap(&self, items: Vec<CFRetained<AXUIElement>>) -> Vec<MacEl<'a>> {
+        items
+            .into_iter()
+            .map(|el| MacEl::new(el, self.names, self.timeout))
+            .collect()
+    }
+}
+
+/// The error an attribute slot of a batched read holds, if it holds one
+/// that matters: "attribute unsupported" and "no value" do not.
+fn slot_error(v: &CFType) -> Option<AXError> {
+    let v = v.downcast_ref::<AXValue>()?;
+    // SAFETY: `v` is a valid AXValue for the duration of the call.
+    if unsafe { v.r#type() } != AXValueType::AXError {
+        return None;
+    }
+    let mut code = AXError::Success;
+    // SAFETY: an AXValue of type AXError holds one AXError (an i32), and
+    // `code` is a live local of that type.
+    let ok = unsafe { v.value(AXValueType::AXError, NonNull::from(&mut code).cast()) };
+    match code {
+        _ if !ok => Some(AXError::Failure),
+        AXError::NoValue | AXError::AttributeUnsupported | AXError::Success => None,
+        e => Some(e),
+    }
+}
+
+impl<'a> Element for MacEl<'a> {
+    type Error = AxErr;
+
+    fn read(&self) -> Result<Read<Self>, AxErr> {
+        let attrs = copy_attrs(&self.el, &self.names.common).map_err(AxErr)?;
         let get = |i: usize| attrs.get(i);
-
-        let raw_role = text(get(A_ROLE)).unwrap_or_else(|| "AXUnknown".into());
-        let raw_subrole = text(get(A_SUBROLE));
-        let secure =
-            raw_role == "AXSecureTextField" || raw_subrole.as_deref() == Some("AXSecureTextField");
-        let role = if raw_role == "AXSecureTextField" {
-            "TextField".to_owned()
-        } else {
-            normalize(&raw_role)
+        let failed = attrs
+            .iter()
+            .enumerate()
+            // The children slot is reported through `children` below.
+            .filter(|(i, _)| *i != A_CHILDREN)
+            .filter_map(|(i, v)| slot_error(v).map(|e| format!("{}: {}", COMMON[i], AxErr(e))))
+            .collect();
+        let children = match get(A_CHILDREN) {
+            Some(v) => match slot_error(v) {
+                Some(e) => Err(AxErr(e).to_string()),
+                None => Ok(self.wrap(elements(Some(v)))),
+            },
+            None => Ok(Vec::new()),
         };
-        let subrole = match (secure, raw_subrole) {
-            (true, None) => Some("SecureTextField".to_owned()),
-            (_, s) => s.map(|s| normalize(&s)),
-        };
-        let description = text(get(A_DESCRIPTION));
-        // Title falls back to the description (the accessibility label):
-        // many controls, image buttons for instance, have no AXTitle.
-        let title = text(get(A_TITLE)).or_else(|| description.clone());
+        Ok(Read {
+            role: text(get(A_ROLE)),
+            subrole: text(get(A_SUBROLE)),
+            title: text(get(A_TITLE)),
+            description: text(get(A_DESCRIPTION)),
+            identifier: text(get(A_IDENTIFIER)),
+            enabled: flag(get(A_ENABLED)),
+            selected: flag(get(A_SELECTED)),
+            children,
+            failed,
+        })
+    }
 
-        let mut node = AxNode::new(&role);
-        node.subrole = subrole;
-        node.title = title;
-        node.description = description;
-        node.identifier = text(get(A_IDENTIFIER));
-        node.enabled = flag(get(A_ENABLED)).unwrap_or(true);
-        node.selected = flag(get(A_SELECTED)).unwrap_or(false);
-        node.secure = secure;
-        node.focused = self.focused.as_deref().is_some_and(|f| f == el);
-        if !secure {
-            // Never reached for a secure field: its value is not requested.
-            if let Ok(Some(v)) = copy_attr(el, &self.names.value) {
-                node.value = value_text(&v, &role);
+    fn value(&self, role: &str) -> Result<Option<String>, AxErr> {
+        Ok(copy_attr(&self.el, &self.names.value)
+            .map_err(AxErr)?
+            .and_then(|v| value_text(&v, role)))
+    }
+
+    fn windows(&self) -> Result<Vec<Self>, AxErr> {
+        let v = copy_attr(&self.el, &self.names.windows).map_err(AxErr)?;
+        Ok(self.wrap(elements(v.as_ref())))
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.el == other.el
+    }
+}
+
+/// Title of the app's focused window, else its main window.
+fn window_title(app: &AXUIElement, names: &Names, timeout: f32) -> Result<Option<String>, AXError> {
+    for attr in [&names.focused_window, &names.main_window] {
+        let Some(win) = copy_attr(app, attr)?.and_then(|v| v.downcast::<AXUIElement>().ok()) else {
+            continue;
+        };
+        set_timeout(&win, timeout);
+        return Ok(copy_attr(&win, &names.title)?
+            .and_then(|t| t.downcast_ref::<CFString>().map(|s| s.to_string())));
+    }
+    Ok(None)
+}
+
+/// Whether one process is frontmost, through accessibility.
+fn ax_frontmost(pid: libc::pid_t, timeout: f32) -> Option<bool> {
+    // SAFETY: Create rule; released by `CFRetained` here.
+    let el = unsafe { AXUIElement::new_application(pid) };
+    set_timeout(&el, timeout);
+    copy_attr(&el, &CFString::from_static_str("AXFrontmost"))
+        .ok()?
+        .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
+}
+
+/// The outcome of choosing among running instances.
+#[derive(Debug, PartialEq, Eq)]
+enum Choice {
+    None,
+    One(i32),
+    Ambiguous(usize),
+}
+
+/// The resolution rule over `(pid, frontmost)` candidates: none, the only
+/// one, or the only frontmost one; anything else is ambiguous.
+fn choose(candidates: &[(i32, bool)]) -> Choice {
+    match candidates {
+        [] => Choice::None,
+        [(pid, _)] => Choice::One(*pid),
+        many => {
+            let front: Vec<i32> = many.iter().filter(|c| c.1).map(|c| c.0).collect();
+            match front[..] {
+                [pid] => Choice::One(pid),
+                _ => Choice::Ambiguous(many.len()),
             }
         }
+    }
+}
 
-        if depth < self.max_depth && !prune {
-            let mut children: Vec<CFRetained<AXUIElement>> = elements(get(A_CHILDREN));
-            if depth == 0 {
-                // Every window, dialogs and alerts included, even one an
-                // app leaves out of its AXChildren. Sheets are children of
-                // their window and come with it.
-                if let Ok(Some(windows)) = copy_attr(el, &self.names.windows) {
-                    for w in elements(Some(&windows)) {
-                        if !children.contains(&w) {
-                            children.push(w);
-                        }
+/// True when [`MacAx::quick_eval`] can answer the predicate.
+fn quick_supported(p: &Predicate) -> bool {
+    match p {
+        Predicate::WindowTitle { .. }
+        | Predicate::Frontmost(_)
+        | Predicate::FocusedValue { .. } => true,
+        Predicate::Focused(sel) => sel.index.is_none(),
+        Predicate::All(ps) | Predicate::Any(ps) => ps.iter().all(quick_supported),
+        Predicate::Not(inner) => quick_supported(inner),
+        _ => false,
+    }
+}
+
+/// One quick evaluation: targeted reads, each done at most once.
+struct Quick<'a> {
+    app: &'a AppId,
+    root: &'a MacEl<'a>,
+    names: &'a Names,
+    timeout: f32,
+    /// The focused element as a node (value filled unless secure), once read.
+    focused: Option<Option<AxNode>>,
+}
+
+impl Quick<'_> {
+    fn focused(&mut self) -> Result<Option<&AxNode>, AXError> {
+        if self.focused.is_none() {
+            let node = match copy_attr(&self.root.el, &self.names.focused_element)?
+                .and_then(|v| v.downcast::<AXUIElement>().ok())
+            {
+                None => None,
+                Some(el) => {
+                    let el = MacEl::new(el, self.names, self.timeout);
+                    let read = el.read().map_err(|e| e.0)?;
+                    let mut node = node_of(&read);
+                    node.focused = true;
+                    if fill_value(&el, &mut node).is_some() {
+                        // The value could not be read: no verdict from here.
+                        return Err(AXError::CannotComplete);
+                    }
+                    Some(node)
+                }
+            };
+            self.focused = Some(node);
+        }
+        Ok(self.focused.as_ref().and_then(Option::as_ref))
+    }
+
+    fn eval(&mut self, p: &Predicate) -> Result<bool, AXError> {
+        Ok(match p {
+            Predicate::WindowTitle { op, text } => {
+                let title = window_title(&self.root.el, self.names, self.timeout)?;
+                op.test(title.as_deref().unwrap_or(""), text)
+            }
+            Predicate::Frontmost(app) => {
+                app.as_str().eq_ignore_ascii_case(self.app.as_str())
+                    && copy_attr(&self.root.el, &self.names.frontmost)?
+                        .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
+                        .unwrap_or(false)
+            }
+            Predicate::Focused(sel) => self.focused()?.is_some_and(|n| sel.matches(n)),
+            Predicate::FocusedValue { op, text } => self
+                .focused()?
+                .filter(|n| !n.secure)
+                .is_some_and(|n| op.test(n.value.as_deref().unwrap_or(""), text)),
+            Predicate::All(ps) => {
+                for p in ps {
+                    if !self.eval(p)? {
+                        return Ok(false);
                     }
                 }
+                true
             }
-            let menu_bar = role == "MenuBar";
-            for (i, child) in children.iter().enumerate() {
-                if self.left == 0 || Instant::now() >= self.deadline {
-                    break;
+            Predicate::Any(ps) => {
+                for p in ps {
+                    if self.eval(p)? {
+                        return Ok(true);
+                    }
                 }
-                // The first menu of the menu bar is the Apple menu. It is
-                // the system's, not the app's, and lists other apps and
-                // recent documents, so only its title is kept.
-                let prune_child = menu_bar && i == 0;
-                // A child that vanished or did not answer is left out; the
-                // rest of the tree is still useful.
-                if let Ok(n) = self.node(child, depth + 1, prune_child) {
-                    node.children.push(n);
-                }
+                false
             }
-        }
-        Ok(node)
+            Predicate::Not(inner) => !self.eval(inner)?,
+            _ => return Err(AXError::IllegalArgument),
+        })
     }
 }
 
@@ -738,12 +1059,21 @@ struct Hub {
 
 #[derive(Debug)]
 struct HubState {
-    /// Each subscriber's app id (several ids may name one process) and
-    /// sender. Pruned when a send fails.
-    subs: Vec<(AppId, Sender<AxEvent>)>,
+    /// The subscribers. Pruned when a send fails, or when a scoped
+    /// subscription is dropped.
+    subs: Vec<Sub>,
     /// False once the observer thread stops or is stopping; a stopped hub
     /// takes no new subscriber.
     running: bool,
+}
+
+/// One subscriber of a hub.
+#[derive(Debug)]
+struct Sub {
+    id: u64,
+    /// The app id it subscribed with (several ids may name one process).
+    app: AppId,
+    tx: Sender<AxEvent>,
 }
 
 /// What an observer thread needs.
@@ -782,14 +1112,15 @@ unsafe extern "C-unwind" fn on_notification(
     // the callback.
     let kind = kind_of(&unsafe { name.as_ref() }.to_string());
     let mut st = lock(&ctx.hub.state);
-    st.subs.retain(|(app, tx)| {
-        tx.send(AxEvent {
-            app: app.clone(),
-            kind: kind.clone(),
-            at,
-            at_unix_ms,
-        })
-        .is_ok()
+    st.subs.retain(|sub| {
+        sub.tx
+            .send(AxEvent {
+                app: sub.app.clone(),
+                kind: kind.clone(),
+                at,
+                at_unix_ms,
+            })
+            .is_ok()
     });
     if st.subs.is_empty() {
         // Every receiver is gone: stop observing this app.
@@ -866,8 +1197,15 @@ impl Observe {
 
         // Wait for notifications. The quarter-second slices only look at
         // whether the app quit; they never read the app's tree.
+        // Between slices: stop when the app quit, or when no subscriber is
+        // left (a scoped subscription was dropped). Nothing reads the tree.
         while !ctx.stop.get() && alive(self.pid) {
             CFRunLoop::run_in_mode(mode, 0.25, false);
+            let mut st = lock(&self.hub.state);
+            if st.subs.is_empty() {
+                st.running = false;
+                break;
+            }
         }
 
         for name in &added {
@@ -891,6 +1229,34 @@ impl Observe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::walk::normalize;
+
+    #[test]
+    fn instances_resolve_to_one_or_are_ambiguous() {
+        assert_eq!(choose(&[]), Choice::None);
+        assert_eq!(choose(&[(7, false)]), Choice::One(7));
+        assert_eq!(choose(&[(7, false), (8, true)]), Choice::One(8));
+        assert_eq!(choose(&[(7, false), (8, false)]), Choice::Ambiguous(2));
+        assert_eq!(
+            choose(&[(7, true), (8, true), (9, false)]),
+            Choice::Ambiguous(3)
+        );
+    }
+
+    #[test]
+    fn quick_eval_takes_only_simple_predicates() {
+        for (text, ok) in [
+            ("window.title contains Maria", true),
+            ("frontmost(fixture) && focused(id=message)", true),
+            ("!(focused.value == x) || window.title == Fixture", true),
+            ("focused(role=Button, index=1)", false),
+            ("exists(id=send)", false),
+            ("window.title contains Maria && list.count > 0", false),
+        ] {
+            let p: Predicate = text.parse().unwrap();
+            assert_eq!(quick_supported(&p), ok, "{text}");
+        }
+    }
 
     #[test]
     fn roles_lose_their_prefix() {

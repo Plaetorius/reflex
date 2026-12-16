@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResolvedBy {
+    /// Matched by tier 1 against a name the user said, with no model.
+    Tier1,
     /// The local decision model picked it from candidates.
     Decide,
     /// The user was asked.

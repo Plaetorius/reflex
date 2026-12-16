@@ -14,6 +14,8 @@ fn tree() -> AxTree {
     AxTree {
         app: AppId::from("fixture"),
         captured_unix_ms: 0,
+        partial: false,
+        pid: None,
         frontmost: true,
         window_title: Some("Fixture".into()),
         root: AxNode {
@@ -151,6 +153,8 @@ fn secure_values_never_match_or_appear_in_explanations() {
     let t = AxTree {
         app: AppId::from("fixture"),
         captured_unix_ms: 0,
+        partial: false,
+        pid: None,
         frontmost: true,
         window_title: None,
         root: AxNode {

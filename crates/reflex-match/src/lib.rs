@@ -62,7 +62,7 @@ mod tier1;
 
 pub use candidates::{CandidateItem, CandidateSource, StaticCandidates};
 pub use decision::{Action, Decision, Prepare, RaceReport, ShadowHit, Stage, Undo};
-pub use entities::{EntityLookup, EntityResolver, FIRST_NAME_FACTOR};
+pub use entities::{EntityLookup, EntityResolver, NameSpan, FIRST_NAME_FACTOR};
 pub use escalate::{
     Clock, EscalateError, Escalation, EscalationRequest, Escalator, FixedClock, SystemClock,
 };

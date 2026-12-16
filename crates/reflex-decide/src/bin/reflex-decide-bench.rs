@@ -10,7 +10,10 @@
 //! By default every question is asked twice, unrestricted and restricted to
 //! its verb frame, and both results are reported (`--restriction`).
 
-use reflex_decide::bench::{load_set, run_mode, seed_set, warm_up, PreparedQuestion, RunMode};
+use reflex_decide::bench::{
+    display_path, load_set, redact_home, run_mode, seed_set, warm_up, PreparedQuestion, RunMode,
+    Weights,
+};
 use reflex_decide::{FakeDecider, PromptStyle, PromptTemplate};
 use reflex_types::DecisionModel;
 use std::path::PathBuf;
@@ -29,6 +32,8 @@ usage: reflex-decide-bench [options]
                         restricted to the verb frame, or both
   --repeat <n>          run the whole set n times (default 1)
   --model <path>        local GGUF model
+  --model-repo <id>     Hugging Face repository of the model, for the report
+  --model-revision <r>  its revision, for the report
   --runtime <name>      llama | candle (default llama)
   --tokenizer <path>    tokenizer.json for the model (candle only)
   --template <name>     raw | chatml (default chatml)
@@ -50,6 +55,8 @@ struct Args {
     restriction: Vec<RunMode>,
     repeat: usize,
     model: Option<PathBuf>,
+    model_repo: Option<String>,
+    model_revision: Option<String>,
     runtime: Option<String>,
     tokenizer: Option<PathBuf>,
     template: PromptTemplate,
@@ -84,6 +91,8 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--model" => a.model = Some(value("--model")?.into()),
+            "--model-repo" => a.model_repo = Some(value("--model-repo")?),
+            "--model-revision" => a.model_revision = Some(value("--model-revision")?),
             "--runtime" => a.runtime = Some(value("--runtime")?),
             "--tokenizer" => a.tokenizer = Some(value("--tokenizer")?.into()),
             "--template" => {
@@ -194,6 +203,17 @@ fn load_candle(_a: &Args, _model: &std::path::Path) -> Result<Loaded, String> {
     )
 }
 
+/// The home directory, so that nothing this binary prints or writes holds
+/// an absolute path with the account name in it.
+fn home() -> Option<String> {
+    std::env::var("HOME").ok().filter(|h| h.len() > 1)
+}
+
+/// Prints an error with the home directory written as `~`.
+fn fail(e: &dyn std::fmt::Display) {
+    eprintln!("error: {}", redact_home(&e.to_string(), home().as_deref()));
+}
+
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(a) => a,
@@ -202,7 +222,8 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(e) => {
-            eprintln!("error: {e}\n\n{USAGE}");
+            fail(&e);
+            eprintln!("\n{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -212,7 +233,7 @@ fn main() -> ExitCode {
         _ => seed_set(),
     }
     .unwrap_or_else(|e| {
-        eprintln!("error: {e}");
+        fail(&e);
         std::process::exit(2);
     });
 
@@ -231,7 +252,7 @@ fn main() -> ExitCode {
                     (m, "real local model, measured by this run".to_owned())
                 }
                 Err(e) => {
-                    eprintln!("error: {e}");
+                    fail(&e);
                     return ExitCode::from(2);
                 }
             }
@@ -250,16 +271,31 @@ fn main() -> ExitCode {
     let warmup = (warmup_calls > 0).then(|| warm_up(model.as_ref(), &set, warmup_calls));
 
     let repeated: Vec<PreparedQuestion> = (0..args.repeat).flat_map(|_| set.clone()).collect();
+    // Every path argument is shown from `~` or cut to its file name.
+    let home = home();
     let command = std::iter::once("reflex-decide-bench".to_owned())
-        .chain(std::env::args().skip(1))
+        .chain(
+            std::env::args()
+                .skip(1)
+                .map(|a| display_path(&a, home.as_deref())),
+        )
         .collect::<Vec<_>>()
         .join(" ");
+    let weights = args.model.as_ref().map(|m| Weights {
+        file: m
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        repo: args.model_repo.clone(),
+        revision: args.model_revision.clone(),
+    });
     let mut reports = args.restriction.iter().map(|&mode| {
         let mut r = run_mode(model.as_ref(), &repeated, &note, mode);
         r.set_size = set.len();
         r.load_ms = load_ms;
         r.warmup = warmup.clone();
         r.command = Some(command.clone());
+        r.weights = weights.clone();
         r
     });
     let Some(mut report) = reports.next() else {
@@ -272,9 +308,12 @@ fn main() -> ExitCode {
         .json
         .unwrap_or_else(|| std::env::temp_dir().join("reflex-decide-bench.json"));
     if let Err(e) = report.write_json(&path) {
-        eprintln!("error: {e}");
+        fail(&e);
         return ExitCode::FAILURE;
     }
-    println!("json report: {}", path.display());
+    println!(
+        "json report: {}",
+        display_path(&path.to_string_lossy(), home.as_deref())
+    );
     ExitCode::SUCCESS
 }

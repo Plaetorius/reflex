@@ -2,14 +2,14 @@
 
 Surveyed on 2026-12-15. This field moves monthly, so check again before acting on it.
 
-**Nothing in this file is a measurement of a real model.** No weights were downloaded and no real model was run. Every accuracy or latency figure for a real model below is either quoted from its vendor (and labeled as vendor-reported), or it is a **target**. The only numbers this package has measured come from the fake model (see README.md), and they measure the harness, not a model.
+Every number for a real model in this file is either measured by our benchmark (with the command, model, quantization, runtime and question count, in "State when paused") or quoted from a vendor and labeled vendor-reported. Anything else is a **target**.
 
 ## How the survey was done
 
 - Web search for each name in the specification.
 - The Hugging Face model API (`https://huggingface.co/api/models/<repo>?blobs=true`) for each repository found. That gave the existence, license tag, base model, file list and file sizes. Sizes below are the sum of the weight files listed by that API, in GB (10^9 bytes).
 - The GitHub API for the code repositories, and the model cards (`README.md`) on the Hub for how each model produces its answer.
-- crates.io for the Rust runtimes, and an actual `cargo check` of each runtime on this machine (Apple Silicon, macOS, rustc 1.93.0, Xcode SDK present, **no `cmake` installed**).
+- crates.io for the Rust runtimes, and an actual build of each runtime on this machine (Apple M4, 24 GB, macOS, rustc 1.93.0; `cmake` installed later for llama.cpp and MLX).
 
 "Found" means the repository answered on the API with public, ungated, downloadable files. It does not mean the weights were downloaded or checked.
 
@@ -39,65 +39,71 @@ None of these numbers is on our routing questions, so none of them answers H6.
 All the 2B to 4B candidates found are built on **Qwen3.5**. Its `config.json` has `model_type: qwen3_5`, and its layers mix `linear_attention` and `full_attention` (checked on `Qwen/Qwen3.5-2B` and `Qwen/Qwen3.5-4B`). The models also come in two families:
 
 1. **LM-head answer slot** (SII-Decision, SemIf on a stock model). These work with `LogitDecider` as it is.
-2. **Custom head** (Strands pointer head, Kev pointer head, Clef joint head). These need the backbone's hidden states plus a port of the head. That is a different backend trait (hidden states in, option scores out), and this package has not built it.
+2. **Custom head** (Strands pointer head, Kev pointer head, Clef joint head). These **cannot** be read through the output logits: the answer comes from a head over hidden states. Porting one head (not started): convert the PEFT LoRA to GGUF with llama.cpp's `convert_lora_to_gguf.py` and load it with `lora_adapter_init`; read per-token hidden states through llama.cpp embeddings (`with_embeddings(true)`, no pooling, `embeddings_ith`) at each option's closing token and the question's final token; convert `head.pt` / `head.safetensors` and implement the projections, dot product, softmax and stored temperature in Rust; validate against the Python reference. Estimate: a few days per head, plus validation.
 
 ## Runtimes
 
-| Runtime | Rust binding checked | State on 2026-12-15 | Builds here? |
+| Runtime | Binding | State | Result here |
 |---|---|---|---|
-| llama.cpp | `llama-cpp-2` 0.1.161 (crates.io, updated 2026-11-03, https://github.com/utilityai/llama-cpp-rs), `metal` feature | Tracks llama.cpp closely. GGUF quantizations of the Qwen3.5-based candidates are published by `bartowski`, `ggml-org` and `mradermacher`, which suggests llama.cpp supports `qwen3_5`. That is an inference: it was not verified by running one. | **No.** `llama-cpp-sys-2` builds llama.cpp with CMake, and `cmake` is not installed. The exact error is below. |
-| MLX | `mlx-rs` 0.34.0 (crates.io, updated 2026-11-04, https://github.com/oxiglade/mlx-rs) | Apple's own framework. Kev and SemIf use MLX on Apple Silicon from Python. | **No.** `mlx-sys` 0.7.0 also builds through CMake and fails the same way. |
-| candle | `candle-core` / `candle-transformers` 0.11.1 (crates.io, updated 2026-10-31, https://github.com/huggingface/candle), `metal` feature | Pure Rust, with Metal kernels. Ships quantized GGUF models for `qwen3`, `qwen2`, `llama`, `gemma3` and others. There is **no `qwen3_5` model** in `candle-transformers/src/models` (checked on `main`). | **Yes.** `cargo check -p reflex-decide --features candle` passes, and so does clippy. |
+| llama.cpp | `llama-cpp-2` 0.1.161, `metal` | Supports Qwen3 and Qwen3.5 (`qwen35` arch) GGUF | **Implemented**, feature `llama` (`LlamaCppBackend`). Builds with `cmake`. Optional prefix KV-cache reuse. |
+| candle | `candle-core` / `candle-transformers` 0.11.1, `metal` | Pure Rust; quantized `qwen3`, `llama`; **no Qwen3.5** | **Implemented**, feature `candle` (`CandleBackend`). |
+| MLX | `mlx-rs` 0.34.0 | Builds with `cmake` (2m53s), but there is no maintained Rust Qwen3/Qwen3.5 model (`mlx-lm` 0.0.1 is a stub, `mlx-models` 0.1.3 covers Qwen2/3 only) | Not implemented: it would need a hand-written model, not a small step. |
 
-Exact error for llama.cpp, the same in kind for MLX, from `cargo check` of a scratch crate depending on `llama-cpp-2 = { version = "0.1.161", features = ["metal"] }`:
+Runtime decision, on measured latency (same Qwen3-1.7B Q8_0 weights, same 326 questions, Metal): llama.cpp p50 169 ms without and 101 ms with the prefix cache, load 0.45 to 1.3 s; candle p50 215 ms, load 1.45 s. Same accuracy within 0.3 points. **llama.cpp**, and it is also the only one of the two that runs the Qwen3.5-based candidates.
 
-```
-error: failed to run custom build command for `llama-cpp-sys-2 v0.1.161`
-  running: cd ".../out/build" && ... "cmake" ".../llama-cpp-sys-2-0.1.161/llama.cpp" ...
-  thread 'main' panicked at .../cmake-0.1.58/src/lib.rs:1132:5:
-  failed to execute command: No such file or directory (os error 2)
-  is `cmake` not installed?
-```
+## State when paused (2026-12-15)
 
-### Decision
+Tier 2 is deferred by "MVP first" (docs/PLAN.md, D30). This is where it stands.
 
-- **Implemented: candle**, as the cargo feature `candle` (`CandleBackend`). It is the only one of the three that builds on this machine without installing a system tool. It also needs no native toolchain beyond the Xcode SDK, and it cannot download anything: the tokenizer crate is built without `http`, and paths come from the caller. It runs `qwen3` and `llama` GGUF files, so it can run the SemIf approach on Qwen3 chat models today (for example `Qwen/Qwen3-1.7B-GGUF` or `Qwen/Qwen3-4B-GGUF`, Apache-2.0).
-- **Judged best supported on Apple Silicon for the actual candidates: llama.cpp.** It is the runtime with published GGUFs for the Qwen3.5-based decision models, SII-Decision-4B included. It was **not shipped** because it does not build here. Enabling it needs `brew install cmake`, which is a system change for the human to approve, and then a second backend behind its own feature. MLX is the other option and needs the same.
-- The choice between runtimes on **measured latency** (the open decision) is **still open**: nothing has been measured on a real model.
+**What runs.** Default features need no native toolchain and no weights. `--features llama` (needs `cmake`) and `--features candle` both build and run local GGUF files. `scripts/download-models.sh` fetches five pinned, SHA-256-checked, Apache-2.0, ungated files (about 9.3 GB) to `~/Library/Caches/Reflex/models/decide/`. `scripts/run-benchmarks.sh` runs the matrix into `results/`. The verb-frame restriction (amendment 2) is implemented (`frame.rs`, `Shortlist::top_k_in`) with its fallback to the unrestricted question.
 
-## Commands for the human
+**Safety fixes in this state.** Prompts are tokenized in segments: special-token parsing is on only for the fixed chat-template pieces; request, routine and screen text are tokenized with it off, and a backend refuses any untrusted segment that still yields a control or added token (Qwen's `<think>`/`<tool_call>` are matched as plain text by both llama.cpp and tokenizers otherwise). `neutralize()` also breaks up `<|`, `|>` and every `<tag` / `</tag`. Result files and printed paths hold no absolute path (`~` or the file name; the model is recorded as file, repo and revision). All runs below were made after these fixes.
 
-These download weights. Run them only if you approve the download, about 2 to 3 GB each.
+**Measured.** Apple M4, 24 GB, macOS; the machine was shared with other workers (load average about 8 to 9 during the runs). Set: 326 questions (130 intent, 80 slot, 116 confirm) over 46 routines, **all written by one author**, who also wrote the fake's heuristic. Every number is one run, after 3 untimed warm-up calls. "Frame restriction on" asks intent and slot questions restricted to the request's verb frame, with the fallback; latency is of the whole decision, fallback included. Command per run: `sh crates/reflex-decide/scripts/run-benchmarks.sh <run name>`; the exact binary command is in each JSON's `command`.
 
-SemIf baseline on Qwen3 4B, which runs on the candle backend shipped here:
+| Model | Quant | Runtime | Prompt | Prefix cache | Frame restriction | Questions | Accuracy % | Intent % | Slot % | Confirm % | Wrong fires | False yes | p50 / p95 ms, all | p50 / p95 ms, intent | p50 / p95 ms, slot | Load s |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| fake (keyword heuristic) | - | - | - | - | off | 326 | 81.3 | 84.6 | 55.0 | 95.7 | 5/130 | 1/68 | 0 / 0 | 0 / 0 | 0 / 0 | - |
+| fake (keyword heuristic) | - | - | - | - | on | 326 | 84.4 | 86.2 | 65.0 | 95.7 | 6/130 | 1/68 | 0 / 0 | 0 / 0 | 0 / 0 | - |
+| Qwen3-1.7B | Q8_0 | llama.cpp Metal | letter | off | off | 326 | 85.3 | 77.7 | 82.5 | 95.7 | 21/130 | 5/68 | 169 / 222 | 217 / 273 | 130 / 192 | 1.29 |
+| Qwen3-1.7B | Q8_0 | llama.cpp Metal | letter | off | on | 326 | 84.7 | 76.9 | 81.2 | 95.7 | 22/130 | 5/68 | 164 / 235 | 221 / 356 | 133 / 195 | 1.29 |
+| Qwen3-1.7B | Q8_0 | llama.cpp Metal | letter | on | off | 326 | 85.3 | 77.7 | 82.5 | 95.7 | 21/130 | 5/68 | 101 / 157 | 105 / 165 | 80 / 157 | 0.45 |
+| Qwen3-1.7B | Q8_0 | llama.cpp Metal | letter | on | on | 326 | 84.7 | 76.9 | 81.2 | 95.7 | 22/130 | 5/68 | 99 / 158 | 101 / 172 | 73 / 156 | 0.45 |
+| Qwen3-1.7B | Q8_0 | llama.cpp CPU | letter | on | off | 326 | 84.7 | 77.7 | 81.2 | 94.8 | 19/130 | 5/68 | 267 / 433 | 290 / 467 | 194 / 407 | 1.29 |
+| Qwen3-1.7B | Q8_0 | llama.cpp CPU | letter | on | on | 326 | 83.7 | 76.9 | 78.8 | 94.8 | 20/130 | 5/68 | 268 / 607 | 275 / 640 | 265 / 746 | 1.29 |
+| Qwen3-1.7B | Q8_0 | candle Metal | letter | - | off | 326 | 85.6 | 77.7 | 83.8 | 95.7 | 21/130 | 5/68 | 215 / 304 | 277 / 357 | 162 / 264 | 1.45 |
+| Qwen3-1.7B | Q8_0 | candle Metal | letter | - | on | 326 | 84.7 | 76.9 | 81.2 | 95.7 | 22/130 | 5/68 | 214 / 300 | 273 / 446 | 157 / 251 | 1.45 |
+| Qwen3.5-2B | Q4_K_M | llama.cpp Metal | letter | off | off | 326 | 87.1 | 82.3 | 91.2 | 89.7 | 4/130 | 2/68 | 198 / 276 | 251 / 312 | 149 / 250 | 0.96 |
+| Qwen3.5-2B | Q4_K_M | llama.cpp Metal | letter | off | on | 326 | 86.8 | 82.3 | 90.0 | 89.7 | 4/130 | 2/68 | 213 / 318 | 249 / 469 | 148 / 293 | 0.96 |
+| Qwen3.5-2B | Q4_K_M | llama.cpp Metal | letter | on | off | 326 | 87.1 | 82.3 | 91.2 | 89.7 | 4/130 | 2/68 | 183 / 254 | 249 / 316 | 147 / 248 | 0.36 |
+| Qwen3.5-2B | Q4_K_M | llama.cpp Metal | letter | on | on | 326 | 86.8 | 82.3 | 90.0 | 89.7 | 4/130 | 2/68 | 213 / 327 | 251 / 474 | 153 / 297 | 0.36 |
+| Qwen3.5-2B | Q4_K_M | llama.cpp Metal | answer slot | on | off | 326 | 68.7 | 80.8 | 88.8 | 41.4 | 0/130 | 0/68 | 200 / 268 | 251 / 320 | 149 / 251 | 0.42 |
+| Qwen3.5-2B | Q4_K_M | llama.cpp Metal | answer slot | on | on | 326 | 68.7 | 81.5 | 87.5 | 41.4 | 0/130 | 0/68 | 201 / 310 | 252 / 433 | 149 / 248 | 0.42 |
 
-```sh
-mkdir -p ~/models/qwen3-4b
-curl -L -o ~/models/qwen3-4b/Qwen3-4B-Q4_K_M.gguf \
-  https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf   # 2.5 GB
-curl -L -o ~/models/qwen3-4b/tokenizer.json \
-  https://huggingface.co/Qwen/Qwen3-4B/resolve/main/tokenizer.json
+What the frame restriction did (the same for every model): 47 of 130 intent questions have a frame, all 47 narrowed, mean options 4.28 → 2.60; 71 of 80 slot questions have a frame, 20 narrowed, mean options 2.80 → 2.65. The frame removed the right answer on 9 intent and 6 slot questions (wrong frame or a routine without that verb).
 
-CARGO_TARGET_DIR=target/reflex-decide cargo run --release -p reflex-decide --features candle \
-  --bin reflex-decide-bench -- \
-  --model ~/models/qwen3-4b/Qwen3-4B-Q4_K_M.gguf \
-  --tokenizer ~/models/qwen3-4b/tokenizer.json \
-  --template chatml \
-  --json target/reflex-decide/bench-qwen3-4b.json
-```
+| Model | Runtime | Prompt | Prefix cache | Intent: said none | Intent: fallbacks / framed | Intent: hidden answers recovered | Intent: model calls | Slot: said none | Slot: fallbacks / framed | Slot: hidden recovered | Slot: model calls |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| fake | - | - | - | 7 | 14/47 | 6/9 | 54 | 0 | 3/71 | 1/6 | 71 |
+| Qwen3-1.7B | llama.cpp Metal | letter | off | 7 | 14/47 | 7/9 | 54 | 1 | 4/71 | 3/6 | 72 |
+| Qwen3-1.7B | llama.cpp Metal | letter | on | 7 | 14/47 | 7/9 | 54 | 1 | 4/71 | 3/6 | 72 |
+| Qwen3-1.7B | llama.cpp CPU | letter | on | 6 | 13/47 | 7/9 | 53 | 1 | 4/71 | 3/6 | 72 |
+| Qwen3-1.7B | candle Metal | letter | - | 7 | 14/47 | 7/9 | 54 | 1 | 4/71 | 3/6 | 72 |
+| Qwen3.5-2B | llama.cpp Metal | letter | off | 15 | 22/47 | 9/9 | 62 | 11 | 14/71 | 5/6 | 82 |
+| Qwen3.5-2B | llama.cpp Metal | letter | on | 15 | 22/47 | 9/9 | 62 | 11 | 14/71 | 5/6 | 82 |
+| Qwen3.5-2B | llama.cpp Metal | answer slot | on | 10 | 17/47 | 9/9 | 57 | 2 | 5/71 | 3/6 | 73 |
 
-The smaller variant is the same with `Qwen/Qwen3-1.7B-GGUF` / `Qwen3-1.7B-Q8_0.gguf` (1.83 GB) and the tokenizer from `Qwen/Qwen3-1.7B`. Add `--cpu` to compare CPU with Metal. Add `--repeat 5` for steadier latency percentiles.
+Reading so far: the restriction cuts intent options by 40% but has not improved accuracy on these models (−0.3 to −1.0 points), and the fallback's second call raises intent p95. Qwen3.5-2B with the letter prompt is the best measured (87.1%, 4/130 wrong fires); the prefix cache helps Qwen3 a lot and Qwen3.5 little (its recurrent layers cannot drop a suffix). The fake scoring near the models says the set is too easy or too close to its author's heuristic.
 
-Not yet runnable from this crate:
+**Not measured.** Qwen3.5-4B Q4_K_M and SII-Decision-4B-Full Q4_K_M (weights downloaded, runs in the script, stopped at the pause; the pre-fix 75-question SII run, 94.7% at p50 538 ms, is superseded and not comparable). **No Jev baseline was run** (hosted, needs an account and key not provided). **H6 is NOT decided.**
 
-- SII-Decision-4B through llama.cpp. Weights: `https://huggingface.co/mradermacher/SII-Decision-4B-Full-GGUF/resolve/main/SII-Decision-4B-Full.Q4_K_M.gguf` (3.07 GB). It needs `cmake` and a llama.cpp backend.
-- Strands Decider 2B, Kev 0.8B or 4B, and Clef. These need a hidden-state backend plus a port of each model's head.
+**In progress at the pause.** The full matrix (`scripts/run-benchmarks.sh`): 8 of 13 runs done, the Qwen3.5-4B and SII runs remain.
 
-## Recommendation (UNMEASURED)
+**First steps on resume.**
 
-**Nothing below has been measured. Treat it as a plan, not a result.**
+1. Finish the matrix: `sh crates/reflex-decide/scripts/run-benchmarks.sh qwen3.5-4b-q4km-llama` and the four other remaining run names, then the frame-restricted accuracy report for every pair.
+2. Make the 326-question set independent: label at least 300 real or second-author decisions, with Jev as an offline teacher checked by a human.
+3. Run the Jev baseline on that set and decide H6 (within 3 points of Jev, p50 under 150 ms on Apple Silicon: **target**).
+4. If no LM-head model meets H6, port one custom head (Strands Decider 2B) as estimated above.
 
-1. Run the command above on Qwen3-1.7B and Qwen3-4B with the candle backend. That gives the first real accuracy and latency on our seed set: the SemIf baseline with no training.
-2. Approve `cmake`, add a llama.cpp backend behind a second feature, and benchmark **SII-Decision-4B-Full (Q4_K_M)** and the stock **Qwen3.5-2B and 4B** on the same set. SII-Decision is the only 2B to 4B candidate whose interface is the LM-head answer slot this crate reads.
-3. If those miss H6, port the **Strands Decider 2B** pointer head (an adapter and a small head on Qwen3.5-2B). It is the smallest candidate trained for exactly this kind of question, under Apache-2.0.
-4. Label the seed set up to 300 decisions with the hosted Jev as an offline teacher, checked by a human. Only then judge H6: within 3 points of Jev and p50 under 150 ms on Apple Silicon (**target**).
+Provisional model recommendation (not an H6 result): Qwen3.5-2B Q4_K_M on llama.cpp with the letter prompt, pending the 4B and SII runs.

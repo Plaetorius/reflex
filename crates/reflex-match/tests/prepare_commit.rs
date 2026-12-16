@@ -170,9 +170,18 @@ fn unused_hidden_launch_is_released() {
 }
 
 #[test]
-fn intended_sentence_hides_typed_text() {
-    let mut m = tier1_only();
-    let ds = feed(&mut m, &[partial("find the file invoice", T0)]);
+fn intended_sentence_hides_secure_slots() {
+    let routine: reflex_types::Routine = serde_json::from_str(
+        r#"{"id":"vpn.login","triggers":["log in to the vpn with {code}"],"reversible":true,
+            "status":"active","source":"app_map","valid_for":{"app":"vpn"},
+            "slots":{"code":{"type":"String","secure":true}},
+            "routes":[{"via":"ui","steps":[{"type":"{code}"}]}]}"#,
+    )
+    .unwrap();
+    let mut m =
+        reflex_match::Matcher::new(vec![routine], None, reflex_match::MatchConfig::default())
+            .unwrap();
+    let ds = feed(&mut m, &[partial("log in to the vpn with 4 8 1 5", T0)]);
     let sentences: Vec<_> = ds
         .iter()
         .filter_map(|d| match &d.action {
@@ -182,6 +191,23 @@ fn intended_sentence_hides_typed_text() {
         .collect();
     assert!(!sentences.is_empty(), "{ds:#?}");
     for s in sentences {
-        assert!(!s.contains("invoice"), "typed slot text leaked: {s}");
+        assert!(
+            !s.contains('4') && !s.contains("8"),
+            "secure slot text leaked: {s}"
+        );
+        assert!(s.contains('…'), "{s}");
     }
+}
+
+#[test]
+fn intended_sentence_shows_ordinary_slots() {
+    let mut m = tier1_only();
+    let ds = feed(&mut m, &[partial("find the file invoice", T0)]);
+    assert!(
+        any(
+            &ds,
+            |a| matches!(a, Action::Intended { sentence } if sentence.contains("invoice"))
+        ),
+        "{ds:#?}"
+    );
 }

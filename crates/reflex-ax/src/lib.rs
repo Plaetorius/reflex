@@ -16,13 +16,16 @@
 mod checker;
 mod eval;
 mod scan;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod walk;
 
 #[cfg(target_os = "macos")]
 mod mac;
 
-pub use checker::{EventChecker, DEFAULT_SLICE};
-pub use eval::{eval, explain};
+pub use checker::{EventChecker, QuickCheck, DEFAULT_SLICE};
+pub use eval::{eval, explain, explain_redacting};
 pub use scan::{scan_url_schemes, AppSchemes, ScanReport, SkippedBundle};
+pub use walk::{Cut, CutReason};
 
 #[cfg(target_os = "macos")]
-pub use mac::{MacAx, MacAxConfig};
+pub use mac::{MacAx, MacAxConfig, MacSubscription};

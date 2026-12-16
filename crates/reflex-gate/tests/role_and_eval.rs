@@ -424,6 +424,12 @@ fn action(r: &mut Lcg) -> StepAction {
                 "cmd+delete",
                 "cmd+q",
                 "shift+return",
+                "ctrl+m",
+                "ctrl+j",
+                "ctrl+a",
+                "ctrl+k",
+                "cmd+shift+d",
+                "#",
             ]))
             .into(),
         ),

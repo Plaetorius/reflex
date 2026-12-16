@@ -121,6 +121,19 @@ pub fn default_frames() -> Vec<VerbFrame> {
     ]
 }
 
+/// Frames close enough in meaning to share tier 2 candidates. Each group
+/// names one intent: bring something forward (open, show, switch to), put
+/// it away (close, quit), look something up (search, find), address
+/// someone (message, send, reply). Frames of a group overlap in object
+/// types (an app or a window for the first group), and none mixes
+/// opposite intents or a reversible frame with an irreversible one.
+pub const SHARED_FRAMES: &[&[&str]] = &[
+    &["open", "show", "switch to"],
+    &["close", "quit"],
+    &["search", "find"],
+    &["message", "send", "reply"],
+];
+
 /// A frame recognized at the start of an utterance.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameHit {
@@ -185,6 +198,23 @@ impl Frames {
             })
     }
 
+    /// True when a request in frame `said` may be served by a routine of
+    /// frame `routine`: the same frame, or two frames of one
+    /// [`SHARED_FRAMES`] group that also share an object type.
+    pub fn shares(&self, said: &str, routine: &str) -> bool {
+        if said == routine {
+            return true;
+        }
+        let grouped = SHARED_FRAMES
+            .iter()
+            .any(|g| g.contains(&said) && g.contains(&routine));
+        let overlap = match (self.by_verb(said), self.by_verb(routine)) {
+            (Some(a), Some(b)) => a.objects.iter().any(|o| b.objects.contains(o)),
+            _ => false,
+        };
+        grouped && overlap
+    }
+
     /// The frame a routine is tied to by its `verb`.
     pub fn of_routine(&self, routine: &Routine) -> Option<&VerbFrame> {
         routine.verb.as_deref().and_then(|v| self.by_verb(v))
@@ -204,14 +234,22 @@ impl Frames {
 /// True when a slot of this type can hold an object of one of the frame's
 /// object types. Channels count as conversations.
 pub fn frame_allows(frame: &VerbFrame, ty: SlotType) -> bool {
-    frame
-        .objects
-        .iter()
-        .any(|o| o.slot_type() == ty || (*o == ObjectType::Conversation && ty == SlotType::Channel))
+    frame.objects.iter().any(|o| o.slot_types().contains(&ty))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn related_frames_share_candidates() {
+        let f = super::Frames::default();
+        assert!(f.shares("show", "open"));
+        assert!(f.shares("switch to", "show"));
+        assert!(f.shares("quit", "close"));
+        assert!(!f.shares("close", "open"));
+        assert!(!f.shares("open", "delete"));
+        assert!(!f.shares("type", "message"));
+    }
+
     use super::*;
     use crate::normalize::normalize;
 

@@ -43,6 +43,22 @@ pub enum ExecError {
     /// so nothing is prepared before the end of the utterance and the gate.
     #[error("nothing is prepared for {0}")]
     PrepareRefused(String),
+    /// The target was not found in a partial tree (the walk hit a limit or
+    /// a subtree could not be read): it may sit in the part that was not
+    /// read. Unknown, not absent: nothing was delivered, and the routine is
+    /// not marked stale for it.
+    #[error("{0} was not found, but the tree was read only in part: unknown, not absent")]
+    TargetUnknown(String),
+    /// A `click` step while pixel clicking is switched off
+    /// (`ExecConfig::allow_click`, off by default). Refused before the
+    /// gate; nothing was delivered and the pointer did not move.
+    #[error(
+        "pixel clicking is switched off (ExecConfig::allow_click); use an accessibility action"
+    )]
+    ClickDisabled,
+    /// The store has no routine with this id, or could not be read.
+    #[error("no routine {0}")]
+    UnknownRoutine(String),
 }
 
 impl ExecError {

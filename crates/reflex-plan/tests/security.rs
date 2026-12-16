@@ -192,6 +192,8 @@ impl Observer for Screen {
         Some(AxTree {
             app: AppId::from("fixture"),
             captured_unix_ms: 1,
+            partial: false,
+            pid: None,
             frontmost: true,
             window_title: Some(self.title.clone()),
             root,

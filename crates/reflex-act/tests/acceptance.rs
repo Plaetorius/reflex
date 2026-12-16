@@ -68,21 +68,11 @@ fn routine() -> Routine {
             (
                 "person".into(),
                 SlotSpec {
-                    ty: SlotType::Contact,
                     app: Some(APP_ID.into()),
-                    resolve: Resolve::Literal,
-                    missing: Missing::Ask,
+                    ..SlotSpec::new(SlotType::Contact)
                 },
             ),
-            (
-                "text".into(),
-                SlotSpec {
-                    ty: SlotType::String,
-                    app: None,
-                    resolve: Resolve::Literal,
-                    missing: Missing::Ask,
-                },
-            ),
+            ("text".into(), SlotSpec::new(SlotType::String)),
         ]),
         reversible: false,
         goal: None,
@@ -173,11 +163,12 @@ fn maria_routine_validates_and_dry_run_is_recorded_without_delivery() {
         .skipped
         .iter()
         .all(|s| matches!(s.reason, SkipReason::MissingSlot(_))));
-    // Amendment 2: the search field starts focused, so `cmd+k` (expecting
-    // `focused(id=search)`) is already satisfied and skipped, ungated.
-    assert_eq!(out.steps[0].status, StepStatus::Skipped);
-    assert!(out.steps[0].record.skipped && out.steps[0].record.gate.is_none());
-    assert!(out.steps[1..]
+    // The search field starts focused, so `cmd+k` (expecting
+    // `focused(id=search)`) already holds. It is not skipped: the route
+    // ends in a risk-labelled send, and no step before a risky one is
+    // skipped (a loose check could hold for another conversation).
+    assert!(out
+        .steps
         .iter()
         .all(|s| s.status == StepStatus::DryRun && s.deliveries == 0 && s.record.gate.is_some()));
     assert!(out.steps.iter().all(|s| s.deliveries == 0));

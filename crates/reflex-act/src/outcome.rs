@@ -175,6 +175,14 @@ pub enum RunStatus {
     /// No route exists: every route was skipped. See
     /// [`RunOutcome::skipped`].
     NoRoute,
+    /// A risk-labelled step was delivered, but the goal could not be seen
+    /// to hold afterwards: "delivered, goal unverified". The action may have
+    /// happened, so the run is never escalated (a fallback could repeat
+    /// it); the caller tells the user.
+    DeliveredGoalUnverified {
+        /// Expected versus seen, for the goal.
+        explanation: String,
+    },
     /// Every step passed, but the routine's goal does not hold
     /// afterwards. A failed run (amendment 2).
     GoalNotReached {
@@ -246,6 +254,9 @@ pub struct RunOutcome {
     pub route_result: Option<RouteResult>,
     /// The request record that was sent to `Recorder::record_request`.
     pub request: Option<RequestRecord>,
+    /// What the user should know about the run as a whole, for example
+    /// "goal already true, nothing sent".
+    pub notes: Vec<String>,
 }
 
 /// How the committed route did, for `Stats.routes`.

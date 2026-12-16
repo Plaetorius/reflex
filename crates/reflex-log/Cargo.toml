@@ -1,6 +1,6 @@
 [package]
 name = "reflex-log"
-description = "Local request logger and labeling CLI that measures hypotheses H1 and H2 for Reflex."
+description = "Local request log for Reflex: the app's recorder, hand capture, labeling, and the H1/H2 and latency report."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,10 @@ reflex-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+# Safe flock(2) for the log's sidecar lock file.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 
 [lints]
 workspace = true

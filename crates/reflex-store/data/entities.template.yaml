@@ -1,0 +1,26 @@
+# People and channels Reflex can name. You write this file; Reflex never
+# changes it. It is read at start and on every reload.
+#
+# One entry per person or channel. Remove the leading "# " of an example to
+# use it:
+#
+# - name: Jack Smith            # what you say
+#   aliases: [jack, jacky]      # other ways you say it (optional)
+#   app: slack                  # the app it belongs to: the app id of its routes
+#   kind: contact               # contact or channel
+#   id:                         # the ids the app's routes use
+#     team_id: T00000000
+#     user_id: U00000000
+#
+# - name: design
+#   app: slack
+#   kind: channel
+#   id: { team_id: T00000000, channel_id: C00000000 }
+#
+# `id` may also be a single value (stored as `id`), and `link` a deep link
+# (stored as `link`):
+#
+# - name: Mum
+#   app: messages
+#   kind: contact
+#   id: "+00 000 000 000"

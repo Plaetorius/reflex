@@ -19,12 +19,7 @@ use std::sync::Arc;
 
 fn routine() -> Routine {
     let step = |action: StepAction, expect: &str| Step::new(action).expecting(expect);
-    let slot = |ty| reflex_types::SlotSpec {
-        ty,
-        app: None,
-        resolve: Default::default(),
-        missing: Default::default(),
-    };
+    let slot = reflex_types::SlotSpec::new;
     Routine {
         id: "fixture.message".into(),
         triggers: vec!["message {person} {text}".into()],

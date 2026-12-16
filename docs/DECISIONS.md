@@ -217,6 +217,15 @@ The human's second amendment (2026-12-15). It wins over the specification and am
 
 ## D32. MVP content: Notes and Obsidian; people deferred; fewer test runs (the human, 2026-12-15)
 
-- **Apps:** Reflex finds installed apps itself. Routes are written and tried on Notes and Obsidian first.
+- **Apps:** Reflex finds installed apps itself. Routes are written and tried on Notes and Obsidian first. Apple Calendar was added the same day, under the D29 limits plus: never edit or delete an existing event, never add attendees.
 - **People and channels:** deferred. No entity entries and no messaging routes for now.
 - **Tests:** run only when necessary. Workers run the tests of what they changed, once. The orchestrator verifies a batch once before pushing, not every commit.
+
+## D33. Swift for the menu-bar interface (the human, 2026-12-15)
+
+- **Change:** the spec says "Rust for the whole product". The human relaxed it: use Swift where it is the better tool.
+- **Where Swift is used:** the menu-bar app's interface (menu item, talk key, overlay line, confirm prompt), and the speech helper that already runs the models through Core ML.
+- **Where Rust stays:** everything that decides or acts: matching, gate, executor, accessibility reader, store, logger, tier 3 client.
+- **Boundary:** the Swift app starts `reflex serve` as a child process and exchanges JSON lines with it. The Swift side holds no logic and never acts on its own.
+- **Why:** AppKit and SwiftUI code is shorter and safer in Swift than through `objc2`, and one app bundle carries the permissions.
+- **Still one bundle:** the `reflex` binary ships inside the app bundle.

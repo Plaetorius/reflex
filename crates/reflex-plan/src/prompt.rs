@@ -255,10 +255,18 @@ fn map_text(map: &AppMap) -> String {
 
 /// Renders a tree for the prompt: secure values scrubbed first, then
 /// [`AxTree::to_text`] with the node budget.
+///
+/// A partial tree (`AxTree::partial`) starts with a line saying so, so the
+/// model does not read a missing element as absent.
 pub fn tree_text(tree: &AxTree, max_nodes: usize) -> String {
     let mut tree = tree.clone();
     tree.root.scrub_secure();
-    tree.to_text(max_nodes)
+    let text = tree.to_text(max_nodes);
+    if tree.partial {
+        format!("[partial: the tree was not fully read; an element missing here may exist]\n{text}")
+    } else {
+        text
+    }
 }
 
 /// The per-request user turn: mode, current time, request, target app, the

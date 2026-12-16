@@ -1,59 +1,50 @@
 //! Local speech-to-text for Reflex (work package WP11).
 //!
-//! The rest of Reflex will know speech only through
+//! The rest of Reflex knows speech only through
 //! [`reflex_types::Transcriber`]: a stream of partial transcripts, an
 //! end-of-utterance event and a final transcript. Which models sit behind it
-//! is private to this crate. That implementation is not built yet: the first
-//! task of this package is a benchmark that picks the models, and this crate
-//! currently holds that benchmark.
+//! is private to this crate.
 //!
-//! What is here today:
-//!
-//! - [`score`]: text normalization, word error rate, trigger-phrase exact
-//!   match and percentiles. Pure and fully unit tested.
-//! - [`commands`]: the 100 benchmark commands with their trigger phrases.
-//! - [`audio`]: WAV input and output, resampling, and the energy detector
-//!   that finds where speech starts and ends.
-//! - The `reflex-voice-bench` binary: `record` (the human records the
-//!   commands) and `run` (plays recordings through one speech option as if
-//!   live and measures it). `reflex-voice-bench` with no arguments prints
-//!   its usage.
+//! - [`LocalTranscriber`]: push-to-talk. The microphone is open only between
+//!   `start()` (key down) and `stop()` (key up). Models load once, in the
+//!   background, when it is made; a key press before they are loaded is
+//!   recorded and transcribed when they are.
+//! - [`locate`]: where the speech helper and the models are found.
+//! - [`protocol`]: the pipe protocol to the helper process.
+//! - [`score`], [`commands`], [`audio`]: the speech benchmark's scoring,
+//!   commands and WAV tools. The `reflex-voice-bench` binary runs it.
 //!
 //! # Running
 //!
 //! From the workspace root:
 //!
 //! ```text
-//! # tests (no model, no audio, no Swift, no ONNX Runtime)
+//! # tests (no model, no audio, no Swift): a fake helper stands in
 //! CARGO_TARGET_DIR=target/reflex-voice cargo test -p reflex-voice
 //!
-//! # models, outside the repository (~/Library/Caches/Reflex/models), ~1.5 GB
-//! crates/reflex-voice/scripts/download-models.sh all
+//! # models, outside the repository (~/Library/Caches/Reflex/models)
+//! crates/reflex-voice/scripts/download-models.sh eou tdt
 //!
-//! # Core ML helper for the two Parakeet options
-//! swift build -c release --package-path crates/reflex-voice/swift \
-//!     --scratch-path target/reflex-voice/swift
+//! # the speech helper, in release
+//! crates/reflex-voice/scripts/build-helper.sh
 //!
-//! # Moonshine needs the Moonshine Voice v0.1.6 macOS library, extracted to
-//! # ~/Library/Caches/Reflex/src/moonshine-voice/moonshine-voice-macos-arm64
-//! # (or set MOONSHINE_DIR), then:
-//! CARGO_TARGET_DIR=target/reflex-voice cargo build --release -p reflex-voice \
-//!     --features record,moonshine
-//!
-//! B=target/reflex-voice/release/reflex-voice-bench
-//! $B record          # the human records the 100 commands (Enter to start, Enter to stop)
-//! A="$HOME/Library/Application Support/Reflex/voice-bench"
-//! R="$HOME/Library/Caches/Reflex/voice-bench-results"
-//! for o in two-model unified moonshine; do $B run --audio "$A" --option $o --out "$R/$o.json"; done
-//! $B compare "$R/two-model.json" "$R/unified.json" "$R/moonshine.json"
+//! # push-to-talk in the terminal: Enter starts, Enter stops
+//! CARGO_TARGET_DIR=target/reflex-voice cargo run --release -p reflex-voice --example ptt
 //! ```
 //!
 //! Privacy: this crate has no network code. Audio and transcripts stay on
-//! the machine. The library writes nothing to disk; only the benchmark binary
-//! writes, to paths the caller names.
+//! the machine. The library writes nothing to disk; the clip of the last
+//! utterance is kept in memory only. Only the benchmark binary writes, to
+//! paths the caller names.
 
 pub mod audio;
 pub mod commands;
+pub mod locate;
+pub mod protocol;
 pub mod score;
+pub mod session;
+mod transcriber;
 
+pub use protocol::MicPermission;
 pub use reflex_types::{AudioClip, Transcriber, TranscriptEvent, TranscriptUpdate, VoiceError};
+pub use transcriber::{HelperCommand, Input, LocalTranscriber, Readiness, TranscriberConfig};

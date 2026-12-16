@@ -53,9 +53,29 @@ fn bare_verb_asks_for_the_object_only() {
 }
 
 #[test]
-fn phonetic_name_resolves_to_the_cached_entity() {
+fn irreversible_routine_confirms_a_phonetic_recipient() {
     let mut m = tier1_only();
+    // "dm" is irreversible: "jon" probably means John, but it is asked.
     let ds = primary(&mut m, "dm jon");
+    match &ds[0].action {
+        Action::Ask {
+            slot, candidates, ..
+        } => {
+            assert_eq!(slot, "person");
+            let names: Vec<_> = candidates.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, ["John"]);
+        }
+        other => panic!("expected Ask, got {other:?}"),
+    }
+    assert!(ds[0].confidence < 1.0);
+    // The exact name fires.
+    assert_eq!(fired(&primary(&mut m, "dm john")), ["slack.dm"]);
+}
+
+#[test]
+fn reversible_routine_takes_a_phonetic_entity_with_lower_confidence() {
+    let mut m = tier1_only();
+    let ds = primary(&mut m, "show my messages from jon");
     assert!(ds[0].fires(), "{ds:#?}");
     match ds[0].slots.get("person") {
         Some(SlotValue::Entity(e)) => assert_eq!(e.name, "John"),
@@ -138,7 +158,11 @@ fn frame_restriction_keeps_the_shortlist_to_the_frame() {
     assert!(!restricted.is_empty());
     for id in &restricted {
         let r = m.tier1().routine(id).expect("known");
-        assert_eq!(r.verb.as_deref(), Some("close"), "{id} in the close frame");
+        let verb = r.verb.as_deref().unwrap_or("");
+        assert!(
+            m.tier1().frames().shares("close", verb),
+            "{id} ({verb}) outside the close frame"
+        );
     }
     let open = m
         .shortlist_for("close the music app", Vec::new(), false)

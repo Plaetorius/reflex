@@ -525,6 +525,8 @@ impl FixtureModel {
             app: AppId::from(APP_ID),
             // The model has no clock. Whoever hands the tree out stamps it.
             captured_unix_ms: 0,
+            partial: false,
+            pid: None,
             frontmost: self.frontmost,
             window_title: Some(self.window_title()),
             root,

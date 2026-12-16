@@ -1,0 +1,291 @@
+//! `LocalTranscriber` against the fake helper: offline, no model, no
+//! microphone.
+
+use reflex_voice::{
+    HelperCommand, Input, LocalTranscriber, MicPermission, Readiness, Transcriber,
+    TranscriberConfig, TranscriptEvent, TranscriptUpdate, VoiceError,
+};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use TranscriptUpdate::*;
+
+const WAIT: Duration = Duration::from_secs(10);
+
+fn fake(args: &[&str], input: Input) -> LocalTranscriber {
+    LocalTranscriber::with_command(
+        HelperCommand {
+            program: env!("CARGO_BIN_EXE_reflex-voice-fake-helper").into(),
+            args: args.iter().map(Into::into).collect(),
+        },
+        input,
+        20,
+    )
+    .expect("fake helper starts")
+}
+
+/// 16 kHz samples: `ms` of "speech" (non-silent) then silence.
+fn speech(ms: usize) -> Input {
+    Input::Samples(Arc::from(vec![0.5f32; ms * 16]))
+}
+
+fn silence() -> Input {
+    Input::Samples(Arc::from(Vec::<f32>::new()))
+}
+
+/// Everything until the channel closes.
+fn collect(rx: &Receiver<TranscriptEvent>) -> Vec<TranscriptUpdate> {
+    let deadline = Instant::now() + WAIT;
+    let mut out = Vec::new();
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(e) => out.push(e.update),
+            Err(RecvTimeoutError::Disconnected) => return out,
+            Err(RecvTimeoutError::Timeout) => panic!("channel did not close; got {out:?}"),
+        }
+    }
+}
+
+/// Checks the order TranscriptEvent promises: per utterance, partials, one
+/// end of utterance, one final.
+fn assert_well_formed(events: &[TranscriptUpdate]) {
+    let mut in_eou = false;
+    for e in events {
+        match e {
+            Partial(_) => assert!(!in_eou, "partial after end of utterance: {events:?}"),
+            EndOfUtterance => {
+                assert!(!in_eou, "two ends of utterance: {events:?}");
+                in_eou = true;
+            }
+            Final(_) => {
+                assert!(in_eou, "final without end of utterance: {events:?}");
+                in_eou = false;
+            }
+        }
+    }
+    assert!(!in_eou, "end of utterance without final: {events:?}");
+}
+
+fn finals(events: &[TranscriptUpdate]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Final(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn press_speak_release_gives_partials_eou_final_and_clip() {
+    let t = fake(&[], speech(400));
+    t.wait_ready(WAIT).unwrap();
+    assert!(t.last_utterance_audio().is_none());
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    t.stop();
+    let ev = collect(&rx);
+    assert_well_formed(&ev);
+    assert_eq!(ev.first(), Some(&Partial("open".into())), "{ev:?}");
+    assert!(ev.contains(&Partial("open slack".into())), "{ev:?}");
+    assert_eq!(finals(&ev), vec!["open slack".to_string()]);
+    let clip = t.last_utterance_audio().expect("clip after the final");
+    assert_eq!(clip.sample_rate, 16_000);
+    // About 600 ms were fed; the first 400 ms are the "speech".
+    assert!(clip.samples.len() >= 400 * 16, "{}", clip.samples.len());
+    assert!(clip.samples[..100].iter().all(|&s| s > 16_000));
+}
+
+#[test]
+fn key_up_sends_end_of_utterance_at_once() {
+    let t = fake(&["--final-delay-ms", "500"], speech(300));
+    t.wait_ready(WAIT).unwrap();
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    let up = Instant::now();
+    t.stop();
+    // Drain partials; the end of utterance must already be in the channel.
+    let mut got_eou = false;
+    while let Ok(e) = rx.try_recv() {
+        if e.update == EndOfUtterance {
+            got_eou = true;
+        }
+    }
+    assert!(got_eou, "no end of utterance right after stop()");
+    // The final comes after the helper's 500 ms of "work".
+    let rest = collect(&rx);
+    assert_eq!(rest, vec![Final("open slack".into())]);
+    assert!(up.elapsed() >= Duration::from_millis(450));
+}
+
+#[test]
+fn tap_with_no_speech_gives_empty_final() {
+    let t = fake(&[], silence());
+    t.wait_ready(WAIT).unwrap();
+    let rx = t.start().unwrap();
+    t.stop();
+    assert_eq!(collect(&rx), vec![EndOfUtterance, Final(String::new())]);
+}
+
+#[test]
+fn second_press_while_finalizing_is_queued() {
+    let t = fake(&["--final-delay-ms", "300"], speech(300));
+    t.wait_ready(WAIT).unwrap();
+    let rx1 = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    t.stop();
+    let rx2 = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    t.stop();
+    let e1 = collect(&rx1);
+    let e2 = collect(&rx2);
+    assert_well_formed(&e1);
+    assert_well_formed(&e2);
+    assert_eq!(finals(&e1), vec!["open slack".to_string()]);
+    assert_eq!(finals(&e2), vec!["open slack".to_string()]);
+}
+
+#[test]
+fn second_start_without_stop_ends_the_first_press() {
+    let t = fake(&[], speech(300));
+    t.wait_ready(WAIT).unwrap();
+    let rx1 = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    let rx2 = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    t.stop();
+    assert_eq!(finals(&collect(&rx1)), vec!["open slack".to_string()]);
+    assert_eq!(finals(&collect(&rx2)), vec!["open slack".to_string()]);
+}
+
+#[test]
+fn press_before_models_are_loaded_is_transcribed_when_ready() {
+    let t = fake(&["--load-ms", "800"], speech(300));
+    let rx = t.start().unwrap();
+    assert_eq!(t.readiness(), Readiness::Loading);
+    std::thread::sleep(Duration::from_millis(400));
+    t.stop();
+    let ev = collect(&rx);
+    assert_well_formed(&ev);
+    assert_eq!(finals(&ev), vec!["open slack".to_string()]);
+    assert_eq!(t.readiness(), Readiness::Ready { load_ms: 800 });
+}
+
+#[test]
+fn model_end_of_utterance_while_held_starts_a_new_utterance() {
+    let t = fake(
+        &[
+            "--script",
+            "open slack and mail",
+            "--model-eou-after-words",
+            "2",
+        ],
+        speech(500),
+    );
+    t.wait_ready(WAIT).unwrap();
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    t.stop();
+    let ev = collect(&rx);
+    assert_well_formed(&ev);
+    assert_eq!(
+        finals(&ev),
+        vec!["open slack".to_string(), "and mail".to_string()]
+    );
+}
+
+#[test]
+fn helper_death_restarts_once_then_errors() {
+    let t = fake(&["--die-on-begin", "1"], speech(300));
+    t.wait_ready(WAIT).unwrap();
+    let rx = t.start().unwrap();
+    // The press is lost with the helper: the channel closes.
+    let _ = collect(&rx);
+    t.wait_ready(WAIT).expect("restarted");
+    assert!(matches!(t.take_error(), Some(VoiceError::Runtime(m)) if m.contains("restarted")));
+    let rx = t.start().unwrap();
+    let _ = collect(&rx);
+    let err = t.wait_ready(WAIT).unwrap_err();
+    assert!(
+        matches!(&err, VoiceError::Runtime(m) if m.contains("after one restart")),
+        "{err:?}"
+    );
+    assert_eq!(t.start().unwrap_err(), err);
+}
+
+#[test]
+fn restarted_helper_keeps_working() {
+    let t = fake(&["--die-on-begin", "2"], speech(300));
+    t.wait_ready(WAIT).unwrap();
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    t.stop();
+    assert_eq!(finals(&collect(&rx)), vec!["open slack".to_string()]);
+    let rx = t.start().unwrap();
+    let _ = collect(&rx);
+    t.wait_ready(WAIT).expect("restarted");
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    t.stop();
+    assert_eq!(finals(&collect(&rx)), vec!["open slack".to_string()]);
+}
+
+#[test]
+fn microphone_path_with_fake_capture() {
+    let t = fake(&[], Input::Microphone);
+    t.wait_ready(WAIT).unwrap();
+    assert_eq!(t.mic_permission(), MicPermission::Authorized);
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(450));
+    t.stop();
+    let ev = collect(&rx);
+    assert_well_formed(&ev);
+    assert_eq!(finals(&ev), vec!["open slack".to_string()]);
+    assert!(t.last_utterance_audio().is_some());
+}
+
+#[test]
+fn denied_microphone_is_not_permitted() {
+    let t = fake(&["--mic-status", "denied"], Input::Microphone);
+    t.wait_ready(WAIT).unwrap();
+    assert_eq!(t.mic_permission(), MicPermission::Denied);
+    assert_eq!(t.start().unwrap_err(), VoiceError::NotPermitted);
+}
+
+#[test]
+fn refused_at_first_prompt_closes_the_press_then_not_permitted() {
+    let t = fake(&["--mic-status", "not_determined"], Input::Microphone);
+    t.wait_ready(WAIT).unwrap();
+    assert_eq!(t.mic_permission(), MicPermission::NotDetermined);
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    t.stop();
+    assert_eq!(collect(&rx), vec![EndOfUtterance, Final(String::new())]);
+    assert_eq!(t.take_error(), Some(VoiceError::NotPermitted));
+    assert_eq!(t.start().unwrap_err(), VoiceError::NotPermitted);
+}
+
+#[test]
+fn missing_models_are_a_clear_error() {
+    let cfg = TranscriberConfig {
+        helper: Some(env!("CARGO_BIN_EXE_reflex-voice-fake-helper").into()),
+        models_dir: Some(std::env::temp_dir().join("reflex-voice-test-no-models")),
+        ..TranscriberConfig::default()
+    };
+    let Err(VoiceError::Unavailable(msg)) = LocalTranscriber::new(cfg) else {
+        panic!("expected Unavailable");
+    };
+    assert!(msg.contains("download-models.sh"), "{msg}");
+}
+
+#[test]
+fn missing_helper_is_a_clear_error() {
+    let cfg = TranscriberConfig {
+        helper: Some(std::env::temp_dir().join("reflex-voice-test-no-helper")),
+        ..TranscriberConfig::default()
+    };
+    let Err(VoiceError::Unavailable(msg)) = LocalTranscriber::new(cfg) else {
+        panic!("expected Unavailable");
+    };
+    assert!(msg.contains("build-helper.sh"), "{msg}");
+}

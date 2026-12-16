@@ -4,6 +4,7 @@
 
 use crate::option::{Ev, SpeechOption, Usage};
 use reflex_types::TranscriptUpdate;
+use reflex_voice::protocol::frame;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,11 +13,8 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Where `swift build` puts the helper when built as README.md says.
-pub const DEFAULT_HELPER: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../target/reflex-voice/swift/release/reflex-voice-coreml"
-);
+/// Where `scripts/build-helper.sh` puts the helper.
+pub const DEFAULT_HELPER: &str = reflex_voice::locate::DEV_HELPER;
 
 /// Which models the helper runs.
 #[derive(Debug, Clone)]
@@ -47,14 +45,6 @@ pub struct HelperOption {
     stdin: ChildStdin,
     rx: Option<Receiver<(Instant, Ev)>>,
     load_ms: f64,
-}
-
-fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(5 + payload.len());
-    v.push(tag);
-    v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    v.extend_from_slice(payload);
-    v
 }
 
 /// Parses one line of helper output into an event. Unknown lines are errors
@@ -285,11 +275,10 @@ impl SpeechOption for HelperOption {
         self.send(b'B', &[])
     }
     fn push_audio(&mut self, samples: &[f32]) -> Result<(), String> {
-        let mut bytes = Vec::with_capacity(samples.len() * 4);
-        for s in samples {
-            bytes.extend_from_slice(&s.to_le_bytes());
-        }
-        self.send(b'A', &bytes)
+        self.stdin
+            .write_all(&reflex_voice::protocol::audio_frame(samples))
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("helper pipe closed: {e}"))
     }
     fn end(&mut self) -> Result<(), String> {
         self.send(b'E', &[])
@@ -320,12 +309,6 @@ impl Drop for HelperOption {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn frames_are_tag_len_payload() {
-        assert_eq!(frame(b'B', &[]), vec![b'B', 0, 0, 0, 0]);
-        assert_eq!(frame(b'A', &[1, 2, 3]), vec![b'A', 3, 0, 0, 0, 1, 2, 3]);
-    }
 
     #[test]
     fn parses_helper_lines() {

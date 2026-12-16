@@ -1,0 +1,24 @@
+# Example entities.yaml: every value here is made up.
+- name: Jack Smith
+  aliases: [jack, jacky]
+  app: slack
+  kind: contact
+  id:
+    team_id: T00000000
+    user_id: U00000001
+
+- name: design
+  app: slack
+  kind: channel
+  id: { team_id: T00000000, channel_id: C00000002 }
+
+- name: Mum
+  aliases: [mom]
+  app: messages
+  kind: contact
+  id: "+00 000 000 000"
+
+- name: standup
+  app: example
+  kind: channel
+  link: "example://channel/00000000"

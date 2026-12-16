@@ -94,177 +94,214 @@ fn focused_matches(sel: &Selector, tree: &AxTree) -> bool {
 ///
 /// When the predicate is false the text says why; when it is true the text
 /// says so. For `All` only the failing parts are described, for `Any` every
-/// part is. The value of a secure node is never included, even if a source
-/// failed to scrub it; long on-screen text is shortened.
+/// part is. Long on-screen text is shortened.
 ///
-/// The expected text of a value comparison whose element is secure is
-/// replaced by `<redacted>` too: such an operand is a guess at a secret
-/// (`value(id=password) == {password}`), so it is not written either.
+/// Nothing secret is written:
+/// - the value of a secure node never appears, even if a source failed to
+///   scrub it;
+/// - the text a value comparison expects (`value(...) == x`,
+///   `focused.value == x`) never appears either, whatever the element is in
+///   this tree: the operand may be a typed password, and the element may be
+///   missing or have lost focus by the time the check fails. The printed form
+///   is [`Predicate::redacted`].
+///
+/// The verdict itself is always computed on the original predicate.
 pub fn explain(predicate: &Predicate, tree: &AxTree) -> String {
-    // Redaction never changes a verdict: a comparison on a secure element
-    // is false whatever its text.
-    let safe = redact(predicate, tree);
-    if eval(&safe, tree) {
-        return format!("{safe}: holds");
-    }
-    why_false(&safe, tree)
+    explain_redacting(predicate, tree, &[])
 }
 
-/// Placeholder for an operand compared against a secure element.
+/// [`explain`], and in addition every text that contains one of `secrets`
+/// is replaced by `<redacted>`: in the printed predicate (see
+/// [`Predicate::redacted_of`]) and in text read from the screen (a window
+/// title, a title, a non-secure value). Use it when the step typed a secret,
+/// which may have landed in an ordinary field.
+pub fn explain_redacting(predicate: &Predicate, tree: &AxTree, secrets: &[&str]) -> String {
+    let shown = predicate.redacted_of(secrets);
+    let x = Explainer { tree, secrets };
+    if eval(predicate, tree) {
+        return format!("{shown}: holds");
+    }
+    x.why_false(predicate, &shown)
+}
+
+/// Placeholder for hidden text.
 const REDACTED: &str = "<redacted>";
 
-/// `predicate` with the text of every comparison against a secure element
-/// replaced by [`REDACTED`].
-fn redact(predicate: &Predicate, tree: &AxTree) -> Predicate {
-    let hidden = || REDACTED.to_owned();
-    match predicate {
-        Predicate::FocusedValue { op, .. }
-            if tree.root.focused_node().is_some_and(|n| n.secure) =>
+struct Explainer<'a> {
+    tree: &'a AxTree,
+    secrets: &'a [&'a str],
+}
+
+impl Explainer<'_> {
+    /// On-screen text, quoted, with any secret hidden.
+    fn screen(&self, text: &str) -> String {
+        if self
+            .secrets
+            .iter()
+            .any(|s| !s.is_empty() && text.contains(s))
         {
-            Predicate::FocusedValue {
-                op: *op,
-                text: hidden(),
-            }
+            REDACTED.to_owned()
+        } else {
+            quote(text)
         }
-        Predicate::Value { target, op, .. } if tree.root.find(target).is_some_and(|n| n.secure) => {
-            Predicate::Value {
-                target: target.clone(),
-                op: *op,
-                text: hidden(),
-            }
-        }
-        Predicate::All(parts) => Predicate::All(parts.iter().map(|p| redact(p, tree)).collect()),
-        Predicate::Any(parts) => Predicate::Any(parts.iter().map(|p| redact(p, tree)).collect()),
-        Predicate::Not(inner) => Predicate::Not(Box::new(redact(inner, tree))),
-        other => other.clone(),
     }
-}
 
-fn why_false(predicate: &Predicate, tree: &AxTree) -> String {
-    match predicate {
-        Predicate::Focused(sel) => {
-            let seen = match tree.root.focused_node() {
-                Some(node) => format!("focus is on {}", describe(node)),
-                None => "nothing has focus".to_owned(),
-            };
-            format!("expected focus on ({sel}), but {seen}")
+    /// Role, identifier and title of a node. Never its value.
+    fn describe(&self, node: &AxNode) -> String {
+        let mut out = node.role.clone();
+        if let Some(id) = &node.identifier {
+            out.push_str(&format!(" id={}", self.screen(id)));
         }
-        Predicate::Exists(sel) => {
-            let all = tree.root.find_all(sel).len();
-            match sel.index {
-                Some(i) if all > 0 => {
-                    format!("expected a match at index {i} for ({sel}), but only {all} match")
+        if let Some(title) = &node.title {
+            out.push_str(&format!(" title={}", self.screen(title)));
+        }
+        if node.secure {
+            out.push_str(" (secure)");
+        }
+        out
+    }
+
+    /// Why `orig` is false. `shown` is the same predicate redacted for
+    /// printing: lookups use `orig`, text uses `shown`.
+    fn why_false(&self, orig: &Predicate, shown: &Predicate) -> String {
+        let tree = self.tree;
+        match (orig, shown) {
+            (Predicate::Focused(_), Predicate::Focused(sel)) => {
+                let seen = match tree.root.focused_node() {
+                    Some(node) => format!("focus is on {}", self.describe(node)),
+                    None => "nothing has focus".to_owned(),
+                };
+                format!("expected focus on ({sel}), but {seen}")
+            }
+            (Predicate::Exists(target), Predicate::Exists(sel)) => {
+                let all = tree.root.find_all(target).len();
+                match target.index {
+                    Some(i) if all > 0 => {
+                        format!("expected a match at index {i} for ({sel}), but only {all} match")
+                    }
+                    _ => format!("expected an element matching ({sel}), but none matches"),
                 }
-                _ => format!("expected an element matching ({sel}), but none matches"),
             }
-        }
-        Predicate::Frontmost(app) => {
-            if !tree.app.as_str().eq_ignore_ascii_case(app.as_str()) {
-                format!(
-                    "expected {app} to be frontmost, but the tree belongs to {}",
-                    tree.app
-                )
-            } else {
-                format!("expected {app} to be frontmost, but it is not")
+            (Predicate::Frontmost(app), _) => {
+                if !tree.app.as_str().eq_ignore_ascii_case(app.as_str()) {
+                    format!(
+                        "expected {app} to be frontmost, but the tree belongs to {}",
+                        tree.app
+                    )
+                } else {
+                    format!("expected {app} to be frontmost, but it is not")
+                }
             }
-        }
-        Predicate::WindowTitle { op, text } => match &tree.window_title {
-            Some(title) => format!(
-                "expected window title {} {}, but it is {}",
-                op_word(*op),
-                quote(text),
-                quote(title)
+            (Predicate::WindowTitle { .. }, Predicate::WindowTitle { op, text }) => {
+                let expected = format!(
+                    "expected window title {} {}",
+                    op_word(*op),
+                    shown_text(text)
+                );
+                match &tree.window_title {
+                    Some(title) => format!("{expected}, but it is {}", self.screen(title)),
+                    None => format!("{expected}, but there is no window title"),
+                }
+            }
+            (Predicate::FocusedValue { .. }, Predicate::FocusedValue { op, text }) => {
+                let expected = format!(
+                    "expected the focused value {} {}",
+                    op_word(*op),
+                    shown_text(text)
+                );
+                match tree.root.focused_node() {
+                    None => format!("{expected}, but nothing has focus"),
+                    Some(node) if node.secure => format!(
+                        "{expected}, but the focused element {} is secure and its value is never read",
+                        self.describe(node)
+                    ),
+                    Some(node) => format!(
+                        "{expected}, but {} has value {}",
+                        self.describe(node),
+                        self.screen(node.value.as_deref().unwrap_or(""))
+                    ),
+                }
+            }
+            (
+                Predicate::Value { target, .. },
+                Predicate::Value {
+                    target: sel,
+                    op,
+                    text,
+                },
+            ) => {
+                let expected = format!(
+                    "expected the value of ({sel}) {} {}",
+                    op_word(*op),
+                    shown_text(text)
+                );
+                match tree.root.find(target) {
+                    None => format!("{expected}, but no element matches"),
+                    Some(node) if node.secure => format!(
+                        "{expected}, but {} is secure and its value is never read",
+                        self.describe(node)
+                    ),
+                    Some(node) => format!(
+                        "{expected}, but it is {}",
+                        self.screen(node.value.as_deref().unwrap_or(""))
+                    ),
+                }
+            }
+            (Predicate::Count { target, .. }, Predicate::Count { target: sel, op, n }) => format!(
+                "expected the number of elements matching ({sel}) {} {n}, but it is {}",
+                cmp_word(*op),
+                tree.root.find_all(target).len()
             ),
-            None => format!(
-                "expected window title {} {}, but there is no window title",
-                op_word(*op),
-                quote(text)
-            ),
-        },
-        Predicate::FocusedValue { op, text } => {
-            let expected = format!(
-                "expected the focused value {} {}",
-                op_word(*op),
-                quote(text)
-            );
-            match tree.root.focused_node() {
-                None => format!("{expected}, but nothing has focus"),
-                Some(node) if node.secure => format!(
-                    "{expected}, but the focused element {} is secure and its value is never read",
-                    describe(node)
-                ),
-                Some(node) => format!(
-                    "{expected}, but {} has value {}",
-                    describe(node),
-                    quote(node.value.as_deref().unwrap_or(""))
-                ),
+            (
+                Predicate::ChildCount { target, .. },
+                Predicate::ChildCount { target: sel, op, n },
+            ) => {
+                let expected = format!("expected the child count of ({sel}) {} {n}", cmp_word(*op));
+                match tree.root.find(target) {
+                    None => format!(
+                        "{expected}, but no element matches (a missing element satisfies nothing)"
+                    ),
+                    Some(node) => format!("{expected}, but it is {}", node.children.len()),
+                }
             }
-        }
-        Predicate::Value { target, op, text } => {
-            let expected = format!(
-                "expected the value of ({target}) {} {}",
-                op_word(*op),
-                quote(text)
-            );
-            match tree.root.find(target) {
-                None => format!("{expected}, but no element matches"),
-                Some(node) if node.secure => format!(
-                    "{expected}, but {} is secure and its value is never read",
-                    describe(node)
-                ),
-                Some(node) => format!(
-                    "{expected}, but it is {}",
-                    quote(node.value.as_deref().unwrap_or(""))
-                ),
+            (Predicate::All(parts), Predicate::All(shown_parts)) => {
+                let failing: Vec<String> = parts
+                    .iter()
+                    .zip(shown_parts)
+                    .filter(|(p, _)| !eval(p, tree))
+                    .map(|(p, s)| self.why_false(p, s))
+                    .collect();
+                format!("not all of: {}", failing.join("; "))
             }
-        }
-        Predicate::Count { target, op, n } => format!(
-            "expected the number of elements matching ({target}) {} {n}, but it is {}",
-            cmp_word(*op),
-            tree.root.find_all(target).len()
-        ),
-        Predicate::ChildCount { target, op, n } => {
-            let expected = format!(
-                "expected the child count of ({target}) {} {n}",
-                cmp_word(*op)
-            );
-            match tree.root.find(target) {
-                None => format!(
-                    "{expected}, but no element matches (a missing element satisfies nothing)"
-                ),
-                Some(node) => format!("{expected}, but it is {}", node.children.len()),
+            (Predicate::Any(parts), _) if parts.is_empty() => {
+                "an empty 'any' is never true".to_owned()
             }
+            (Predicate::Any(parts), Predicate::Any(shown_parts)) => {
+                let all: Vec<String> = parts
+                    .iter()
+                    .zip(shown_parts)
+                    .map(|(p, s)| self.why_false(p, s))
+                    .collect();
+                format!("none of: {}", all.join("; "))
+            }
+            (Predicate::Not(_), Predicate::Not(inner)) => {
+                format!("expected not ({inner}), but it holds")
+            }
+            // `redacted_of` keeps the shape, so the arms above cover every
+            // pair; this only guards against a future change there.
+            (_, shown) => format!("{shown} is false"),
         }
-        Predicate::All(parts) => {
-            let failing: Vec<String> = parts
-                .iter()
-                .filter(|p| !eval(p, tree))
-                .map(|p| why_false(p, tree))
-                .collect();
-            format!("not all of: {}", failing.join("; "))
-        }
-        Predicate::Any(parts) if parts.is_empty() => "an empty 'any' is never true".to_owned(),
-        Predicate::Any(parts) => {
-            let all: Vec<String> = parts.iter().map(|p| why_false(p, tree)).collect();
-            format!("none of: {}", all.join("; "))
-        }
-        Predicate::Not(inner) => format!("expected not ({inner}), but it holds"),
     }
 }
 
-/// Role, identifier and title of a node. Never its value.
-fn describe(node: &AxNode) -> String {
-    let mut out = node.role.clone();
-    if let Some(id) = &node.identifier {
-        out.push_str(&format!(" id={}", quote(id)));
+/// An operand from the printed predicate: the marker as it is, other text
+/// quoted.
+fn shown_text(text: &str) -> String {
+    if text == REDACTED {
+        REDACTED.to_owned()
+    } else {
+        quote(text)
     }
-    if let Some(title) = &node.title {
-        out.push_str(&format!(" title={}", quote(title)));
-    }
-    if node.secure {
-        out.push_str(" (secure)");
-    }
-    out
 }
 
 fn quote(text: &str) -> String {

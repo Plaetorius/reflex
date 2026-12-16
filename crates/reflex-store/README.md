@@ -173,9 +173,113 @@ later file: the first in path order wins, nothing is silently replaced.
 `parse_yaml`, `apply_trust`, `check_doc` and `parse_yaml_file_with_trust`
 work without a database, for other packages and tests.
 
+## Start-up loading (MVP, decision D30)
+
+The app makes one call at start, and the same call again when a file
+changes (no file watcher is needed):
+
+```rust
+let files = UserFiles::default_location().expect("HOME is set");
+files.create_missing()?; // first run: routes/ and a commented entities.yaml
+let apps = /* reflex_ax::scan_url_schemes over default_app_dirs(),
+              mapped to InstalledApp { name, bundle_id, path } */;
+let startup = Startup { user: Some(files), installed_apps: apps, verbose: false };
+let report = store.load_at_start(&startup)?; // later: store.reload(&startup)?
+println!("{report}");
+```
+
+It fails only on a database error. Everything else is in the
+`StartupReport`: counts, overrides, skipped files or entries (each naming
+the file, the routine or entry, and the reason), and warnings. The load
+runs in this order, in one transaction:
+
+1. **Bundled maps**, embedded in the build: `build.rs` lists every
+   `maps/*.yaml` and `include_str!`s it (`bundled_map_files()`). The binary
+   needs no files next to it, and bundled trust goes only to what was
+   compiled in, never to a folder on disk that something else could write.
+   Their warnings are hidden unless `verbose`. A bundled map of an app no
+   longer embedded is removed.
+2. **The user's routes folder**, `~/Library/Application Support/Reflex/routes/*.yaml`,
+   with `Trust::User`: believed like a bundled map (routines may be
+   `active`, links and calls kept) but stored with provenance `user`. A file
+   with a fatal issue is skipped whole and start-up goes on; a comment-only
+   file is ignored. A routine file may override a bundled routine of the
+   same id, and a user map the bundled map of the same app; both are listed
+   in `report.overrides`. The store holds what the files say now: a routine
+   or map whose file was removed or broke is removed, and the bundled one
+   comes back. A user file's `status` is taken on every load. "No goal" is
+   allowed (D30) and hidden unless `verbose`.
+3. **`entities.yaml`**, below. A bad entry is skipped; the others load.
+4. **Installed apps**: one `open.<bundle id>` routine per app (triggers
+   `open x`, `launch x`, `switch to x`; goal and check
+   `frontmost("<bundle id>")`; verb `open`; one launch-by-bundle-id step;
+   `active`). Hand-written routines win: an app whose bundle id a routine
+   without slots already launches is left out, and a trigger a hand-written
+   routine already has is dropped. These routines are held in memory only,
+   come last in `all_routines`, and are rebuilt by every load.
+
+The app scan itself is `reflex_ax::scan_url_schemes` (it already reads the
+bundle id, display name and path of every `.app` in a folder and its
+subfolders); the store takes its result and does not scan.
+
+### A routes file, by example
+
+Any file of `routes/` holds one routine, a list of routines, or a whole app
+map (the format of `maps/`, see `maps/README.md`):
+
+```yaml
+# routes/obsidian.yaml
+- id: obsidian.vault
+  verb: open
+  triggers: ["open my vault", "show my vault"]
+  reversible: true
+  status: active                  # a user file may say active
+  valid_for: { app: obsidian }
+  routes:
+    - via: ui
+      steps:
+        - { launch: md.obsidian, expect: 'frontmost(obsidian)' }
+
+- id: slack.open                  # same id as a bundled routine: overrides it
+  verb: open
+  triggers: ["open slack", "slack"]
+  reversible: true
+  status: active
+  routes:
+    - via: ui
+      steps: [{ launch: com.tinyspeck.slackmacgap, expect: 'frontmost(slack)' }]
+```
+
+### `entities.yaml`, by example
+
+```yaml
+- name: Jack Smith            # what you say
+  aliases: [jack, jacky]      # optional
+  app: slack                  # the app id its routes use
+  kind: contact               # contact or channel (any slot type is accepted)
+  id: { team_id: T00000000, user_id: U00000001 }   # named ids the routes use
+
+- name: Mum
+  app: messages
+  kind: contact
+  id: "+00 000 000 000"       # one value: stored as `id`
+
+- name: standup
+  app: example
+  kind: channel
+  link: "example://channel/00000000"               # stored as `link`
+```
+
+Every name and alias becomes one entity with `resolved_by: user`. A cached
+entity with the same name, app, kind and ids never overwrites a file entry
+(only its last use moves forward). Unknown fields are refused, so a typo
+such as `alias:` is reported. `data/entities.example.yaml` is this
+example; `data/entities.template.yaml` (`ENTITIES_TEMPLATE`) is the
+commented file `create_missing` writes, never over an existing one.
+
 ## Schema
 
-Version 3. `schema_version` holds one row with the number of migrations
+Version 4. `schema_version` holds one row with the number of migrations
 applied; opening applies missing ones inside one immediate transaction and
 refuses a database newer than the build. Add a migration by appending to
 `MIGRATIONS` in `src/schema.rs`.
@@ -183,10 +287,10 @@ refuses a database newer than the build. Add a migration by appending to
 | Table | Columns | Keys and indexes |
 |---|---|---|
 | `schema_version` | `version` | one row |
-| `routines` | `id`, `status`, `app` (from `valid_for`), `body` (JSON) | PK `id`; index `status`; index `app` |
+| `routines` | `id`, `status`, `app` (from `valid_for`), `body` (JSON), `origin` (`user` for a routine from the user's routes folder; migration 4) | PK `id`; index `status`; index `app` |
 | `run_durations` | `seq`, `routine_id`, `elapsed_ms` | PK `seq` (autoincrement); index (`routine_id`, `seq`); last 50 passing runs per routine |
-| `entities` | `seq`, `name_key`, `app`, `kind`, `ids_key` (canonical JSON of the sorted ids), `last_used`, `body` (JSON) | PK `seq`; unique (`name_key`, `app`, `kind`, `ids_key`); index `last_used` |
-| `app_maps` | `app`, `bundle_id`, `body` (JSON), `provenance` (`bundled` or `external`; migration 2, existing rows become `external`) | PK `app`; index `bundle_id`; index `provenance` |
+| `entities` | `seq`, `name_key`, `app`, `kind`, `ids_key` (canonical JSON of the sorted ids), `last_used`, `body` (JSON), `origin` (`file` for an entry of `entities.yaml`; migration 4) | PK `seq`; unique (`name_key`, `app`, `kind`, `ids_key`); index `last_used` |
+| `app_maps` | `app`, `bundle_id`, `body` (JSON), `provenance` (`bundled`, `user` or `external`; migration 2, existing rows become `external`) | PK `app`; index `bundle_id`; index `provenance` |
 | `plan_backends` | `app`, `backend` | PK `app` |
 | `route_stats` | `routine_id`, `route_key`, `app`, `kind`, `runs`, `ok`, `done_p50_ms` (migration 3) | PK (`routine_id`, `route_key`); index (`app`, `kind`) |
 | `route_times` | `seq`, `routine_id`, `route_key`, `done_ms` (migration 3) | PK `seq` (autoincrement); index (`routine_id`, `route_key`, `seq`); last 50 successes since the last failure |

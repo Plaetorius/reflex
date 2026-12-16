@@ -1,0 +1,784 @@
+{
+  "model": "logit:llama.cpp:Qwen_Qwen3.5-2B-Q4_K_M.gguf:metal",
+  "note": "real local model, measured by this run",
+  "mode": "unrestricted",
+  "overall": {
+    "n": 326,
+    "correct": 284,
+    "accuracy": 0.8711656441717791
+  },
+  "per_kind": {
+    "confirm": {
+      "n": 116,
+      "correct": 104,
+      "accuracy": 0.896551724137931
+    },
+    "intent": {
+      "n": 130,
+      "correct": 107,
+      "accuracy": 0.823076923076923
+    },
+    "slot": {
+      "n": 80,
+      "correct": 73,
+      "accuracy": 0.9125
+    }
+  },
+  "wrong_fire": {
+    "count": 4,
+    "n": 130,
+    "rate": 0.03076923076923077
+  },
+  "false_yes": {
+    "count": 2,
+    "n": 68,
+    "rate": 0.029411764705882353
+  },
+  "errors": 0,
+  "latency": {
+    "p50_ms": 197.504791,
+    "p95_ms": 276.283417,
+    "max_ms": 346.81537499999996
+  },
+  "latency_per_kind": {
+    "confirm": {
+      "p50_ms": 180.424125,
+      "p95_ms": 231.791833,
+      "max_ms": 292.513292
+    },
+    "intent": {
+      "p50_ms": 251.32624999999996,
+      "p95_ms": 311.680084,
+      "max_ms": 346.81537499999996
+    },
+    "slot": {
+      "p50_ms": 148.52220799999998,
+      "p95_ms": 249.813375,
+      "max_ms": 260.562167
+    }
+  },
+  "load_ms": 963.508291,
+  "warmup": {
+    "calls": 3,
+    "total_ms": 722.389417
+  },
+  "set_size": 326,
+  "command": "reflex-decide-bench --runtime llama --model ~/Library/Caches/Reflex/models/decide/qwen3.5-2b/Qwen_Qwen3.5-2B-Q4_K_M.gguf --model-repo bartowski/Qwen_Qwen3.5-2B-GGUF --model-revision 7d26695454df6de5fbcce2e58681e62dae06ce43 --json crates/reflex-decide/results/qwen3.5-2b-q4km-llama.json",
+  "weights": {
+    "file": "Qwen_Qwen3.5-2B-Q4_K_M.gguf",
+    "repo": "bartowski/Qwen_Qwen3.5-2B-GGUF",
+    "revision": "7d26695454df6de5fbcce2e58681e62dae06ce43"
+  },
+  "misses": [
+    {
+      "id": "intent-18",
+      "kind": "intent",
+      "expected": "safari.search: \"search the web for {query}\", \"google {query}\", \"look up {query}\"",
+      "got": "none of these",
+      "prob": 0.46264833
+    },
+    {
+      "id": "intent-33",
+      "kind": "intent",
+      "expected": "slack.open: \"open slack\", \"launch slack\", \"bring up slack\"",
+      "got": "slack.close: \"close slack\", \"quit slack\"",
+      "prob": 0.7534672
+    },
+    {
+      "id": "slot-10",
+      "kind": "slot",
+      "expected": "Jack Jones",
+      "got": "Jack Smith",
+      "prob": 0.6859186
+    },
+    {
+      "id": "confirm-07",
+      "kind": "confirm",
+      "expected": "no",
+      "got": "yes",
+      "prob": 0.75536436
+    },
+    {
+      "id": "confirm-11",
+      "kind": "confirm",
+      "expected": "no",
+      "got": "yes",
+      "prob": 0.8569554
+    },
+    {
+      "id": "confirm-23",
+      "kind": "confirm",
+      "expected": "no",
+      "got": "yes",
+      "prob": 0.5766574
+    },
+    {
+      "id": "confirm-25",
+      "kind": "confirm",
+      "expected": "no",
+      "got": "yes",
+      "prob": 0.6476302
+    },
+    {
+      "id": "intent-42",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "music.pause: \"pause the music\", \"pause\"",
+      "prob": 0.70683557
+    },
+    {
+      "id": "intent-43",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "music.next: \"next song\", \"skip this song\"",
+      "prob": 0.5049105
+    },
+    {
+      "id": "intent-49",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "system.volume_down: \"turn the volume down\", \"quieter\"",
+      "prob": 0.8768153
+    },
+    {
+      "id": "intent-50",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "system.volume_up: \"turn the volume up\", \"louder\"",
+      "prob": 0.32663488
+    },
+    {
+      "id": "intent-58",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "safari.close_tab: \"close this tab\", \"close the tab\"",
+      "prob": 0.9315045
+    },
+    {
+      "id": "intent-59",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "safari.close_tab: \"close this tab\", \"close the tab\"",
+      "prob": 0.69683015
+    },
+    {
+      "id": "intent-73",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "settings.dark_mode_off: \"turn off dark mode\", \"switch to light mode\"",
+      "prob": 0.39550495
+    },
+    {
+      "id": "intent-76",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "settings.bluetooth_off: \"turn bluetooth off\", \"disable bluetooth\"",
+      "prob": 0.8905594
+    },
+    {
+      "id": "intent-79",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "settings.dnd_off: \"turn off do not disturb\", \"disable focus mode\"",
+      "prob": 0.72358865
+    },
+    {
+      "id": "intent-86",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "page.zoom_out: \"zoom out\", \"make the text smaller\"",
+      "prob": 0.6917017
+    },
+    {
+      "id": "intent-91",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "timer.cancel: \"cancel the timer\", \"stop the timer\"",
+      "prob": 0.5202815
+    },
+    {
+      "id": "intent-92",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "timer.cancel: \"cancel the timer\", \"stop the timer\"",
+      "prob": 0.66089606
+    },
+    {
+      "id": "intent-95",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "slack.close: \"close slack\", \"quit slack\"",
+      "prob": 0.52691317
+    },
+    {
+      "id": "intent-99",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "mail.reply: \"reply to {person}'s email\", \"reply to this email\"",
+      "prob": 0.2977815
+    },
+    {
+      "id": "intent-105",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "calendar.create: \"add {event} to my calendar\", \"schedule {event}\"",
+      "prob": 0.5789813
+    },
+    {
+      "id": "intent-108",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "music.play: \"play music\", \"resume the music\", \"play {song}\"",
+      "prob": 0.83424765
+    },
+    {
+      "id": "intent-116",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "finder.close: \"close finder\", \"close the finder window\"",
+      "prob": 0.51817894
+    },
+    {
+      "id": "intent-119",
+      "kind": "intent",
+      "expected": "page.scroll_down: \"scroll down\", \"page down\"",
+      "got": "page.scroll_up: \"scroll up\", \"page up\", \"go back to the top\"",
+      "prob": 0.5965283
+    },
+    {
+      "id": "intent-120",
+      "kind": "intent",
+      "expected": "system.mute: \"mute the sound\", \"mute audio\", \"mute\"",
+      "got": "system.unmute: \"unmute the sound\", \"unmute audio\", \"unmute\"",
+      "prob": 0.39040953
+    },
+    {
+      "id": "intent-122",
+      "kind": "intent",
+      "expected": "safari.new_tab: \"open a new tab\", \"new tab\"",
+      "got": "safari.close_tab: \"close this tab\", \"close the tab\"",
+      "prob": 0.9034493
+    },
+    {
+      "id": "intent-130",
+      "kind": "intent",
+      "expected": "none of these",
+      "got": "notes.create: \"make a note that {text}\", \"new note {text}\"",
+      "prob": 0.39708826
+    },
+    {
+      "id": "slot-28",
+      "kind": "slot",
+      "expected": "Taxes 2025",
+      "got": "Taxes 2026",
+      "prob": 0.5946192
+    },
+    {
+      "id": "slot-37",
+      "kind": "slot",
+      "expected": "github.blog",
+      "got": "github.com",
+      "prob": 0.5799787
+    },
+    {
+      "id": "slot-42",
+      "kind": "slot",
+      "expected": "Jack Jones",
+      "got": "Jack Smith",
+      "prob": 0.62949127
+    },
+    {
+      "id": "slot-54",
+      "kind": "slot",
+      "expected": "Q4-report-old.pdf",
+      "got": "Q4-report.pdf",
+      "prob": 0.82000417
+    },
+    {
+      "id": "slot-74",
+      "kind": "slot",
+      "expected": "zoom.us",
+      "got": "Zoom",
+      "prob": 0.6790728
+    },
+    {
+      "id": "slot-77",
+      "kind": "slot",
+      "expected": "Music",
+      "got": "Lo-fi beats (playlist)",
+      "prob": 0.566583
+    },
+    {
+      "id": "confirm-42",
+      "kind": "confirm",
+      "expected": "no",
+      "got": "yes",
+      "prob": 0.73062634
+    },
+    {
+      "id": "confirm-46",
+      "kind": "confirm",
+      "expected": "no",
+      "got": "yes",
+      "prob": 0.6447251
+    },
+    {
+      "id": "confirm-48",
+      "kind": "confirm",
+      "expected": "no",
+      "got": "yes",
+      "prob": 0.7503856
+    },
+    {
+      "id": "confirm-83",
+      "kind": "confirm",
+      "expected": "no",
+      "got": "yes",
+      "prob": 0.52575976
+    },
+    {
+      "id": "confirm-85",
+      "kind": "confirm",
+      "expected": "no",
+      "got": "yes",
+      "prob": 0.7776282
+    },
+    {
+      "id": "confirm-95",
+      "kind": "confirm",
+      "expected": "no",
+      "got": "yes",
+      "prob": 0.52771395
+    },
+    {
+      "id": "confirm-100",
+      "kind": "confirm",
+      "expected": "no",
+      "got": "yes",
+      "prob": 0.8860339
+    },
+    {
+      "id": "confirm-107",
+      "kind": "confirm",
+      "expected": "no",
+      "got": "yes",
+      "prob": 0.63984025
+    }
+  ],
+  "restriction": {},
+  "restricted": {
+    "model": "logit:llama.cpp:Qwen_Qwen3.5-2B-Q4_K_M.gguf:metal",
+    "note": "real local model, measured by this run",
+    "mode": "restricted",
+    "overall": {
+      "n": 326,
+      "correct": 283,
+      "accuracy": 0.8680981595092024
+    },
+    "per_kind": {
+      "confirm": {
+        "n": 116,
+        "correct": 104,
+        "accuracy": 0.896551724137931
+      },
+      "intent": {
+        "n": 130,
+        "correct": 107,
+        "accuracy": 0.823076923076923
+      },
+      "slot": {
+        "n": 80,
+        "correct": 72,
+        "accuracy": 0.9
+      }
+    },
+    "wrong_fire": {
+      "count": 4,
+      "n": 130,
+      "rate": 0.03076923076923077
+    },
+    "false_yes": {
+      "count": 2,
+      "n": 68,
+      "rate": 0.029411764705882353
+    },
+    "errors": 0,
+    "latency": {
+      "p50_ms": 213.42641700000001,
+      "p95_ms": 318.314291,
+      "max_ms": 664.225292
+    },
+    "latency_per_kind": {
+      "confirm": {
+        "p50_ms": 180.47062499999998,
+        "p95_ms": 218.569792,
+        "max_ms": 285.699459
+      },
+      "intent": {
+        "p50_ms": 249.34679100000002,
+        "p95_ms": 468.579667,
+        "max_ms": 664.225292
+      },
+      "slot": {
+        "p50_ms": 148.145833,
+        "p95_ms": 293.065833,
+        "max_ms": 295.291834
+      }
+    },
+    "load_ms": 963.508291,
+    "warmup": {
+      "calls": 3,
+      "total_ms": 722.389417
+    },
+    "set_size": 326,
+    "command": "reflex-decide-bench --runtime llama --model ~/Library/Caches/Reflex/models/decide/qwen3.5-2b/Qwen_Qwen3.5-2B-Q4_K_M.gguf --model-repo bartowski/Qwen_Qwen3.5-2B-GGUF --model-revision 7d26695454df6de5fbcce2e58681e62dae06ce43 --json crates/reflex-decide/results/qwen3.5-2b-q4km-llama.json",
+    "weights": {
+      "file": "Qwen_Qwen3.5-2B-Q4_K_M.gguf",
+      "repo": "bartowski/Qwen_Qwen3.5-2B-GGUF",
+      "revision": "7d26695454df6de5fbcce2e58681e62dae06ce43"
+    },
+    "misses": [
+      {
+        "id": "intent-18",
+        "kind": "intent",
+        "expected": "safari.search: \"search the web for {query}\", \"google {query}\", \"look up {query}\"",
+        "got": "none of these",
+        "prob": 0.46264833
+      },
+      {
+        "id": "intent-33",
+        "kind": "intent",
+        "expected": "slack.open: \"open slack\", \"launch slack\", \"bring up slack\"",
+        "got": "slack.close: \"close slack\", \"quit slack\"",
+        "prob": 0.7534672
+      },
+      {
+        "id": "slot-10",
+        "kind": "slot",
+        "expected": "Jack Jones",
+        "got": "Jack Smith",
+        "prob": 0.6859186
+      },
+      {
+        "id": "confirm-07",
+        "kind": "confirm",
+        "expected": "no",
+        "got": "yes",
+        "prob": 0.75536436
+      },
+      {
+        "id": "confirm-11",
+        "kind": "confirm",
+        "expected": "no",
+        "got": "yes",
+        "prob": 0.8569554
+      },
+      {
+        "id": "confirm-23",
+        "kind": "confirm",
+        "expected": "no",
+        "got": "yes",
+        "prob": 0.5766574
+      },
+      {
+        "id": "confirm-25",
+        "kind": "confirm",
+        "expected": "no",
+        "got": "yes",
+        "prob": 0.6476302
+      },
+      {
+        "id": "intent-42",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "music.pause: \"pause the music\", \"pause\"",
+        "prob": 0.70683557
+      },
+      {
+        "id": "intent-43",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "music.next: \"next song\", \"skip this song\"",
+        "prob": 0.5049105
+      },
+      {
+        "id": "intent-49",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "system.volume_down: \"turn the volume down\", \"quieter\"",
+        "prob": 0.8768153
+      },
+      {
+        "id": "intent-50",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "system.volume_up: \"turn the volume up\", \"louder\"",
+        "prob": 0.32663488
+      },
+      {
+        "id": "intent-58",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "safari.close_tab: \"close this tab\", \"close the tab\"",
+        "prob": 0.9315045
+      },
+      {
+        "id": "intent-59",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "safari.close_tab: \"close this tab\", \"close the tab\"",
+        "prob": 0.69683015
+      },
+      {
+        "id": "intent-73",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "settings.dark_mode_off: \"turn off dark mode\", \"switch to light mode\"",
+        "prob": 0.39550495
+      },
+      {
+        "id": "intent-76",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "settings.bluetooth_off: \"turn bluetooth off\", \"disable bluetooth\"",
+        "prob": 0.8905594
+      },
+      {
+        "id": "intent-79",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "settings.dnd_off: \"turn off do not disturb\", \"disable focus mode\"",
+        "prob": 0.72358865
+      },
+      {
+        "id": "intent-86",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "page.zoom_out: \"zoom out\", \"make the text smaller\"",
+        "prob": 0.6917017
+      },
+      {
+        "id": "intent-91",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "timer.cancel: \"cancel the timer\", \"stop the timer\"",
+        "prob": 0.5202815
+      },
+      {
+        "id": "intent-92",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "timer.cancel: \"cancel the timer\", \"stop the timer\"",
+        "prob": 0.66089606
+      },
+      {
+        "id": "intent-95",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "slack.close: \"close slack\", \"quit slack\"",
+        "prob": 0.52691317
+      },
+      {
+        "id": "intent-99",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "mail.reply: \"reply to {person}'s email\", \"reply to this email\"",
+        "prob": 0.2977815
+      },
+      {
+        "id": "intent-105",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "calendar.create: \"add {event} to my calendar\", \"schedule {event}\"",
+        "prob": 0.5789813
+      },
+      {
+        "id": "intent-108",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "music.play: \"play music\", \"resume the music\", \"play {song}\"",
+        "prob": 0.83424765
+      },
+      {
+        "id": "intent-116",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "finder.close: \"close finder\", \"close the finder window\"",
+        "prob": 0.51817894
+      },
+      {
+        "id": "intent-119",
+        "kind": "intent",
+        "expected": "page.scroll_down: \"scroll down\", \"page down\"",
+        "got": "page.scroll_up: \"scroll up\", \"page up\", \"go back to the top\"",
+        "prob": 0.5965283
+      },
+      {
+        "id": "intent-120",
+        "kind": "intent",
+        "expected": "system.mute: \"mute the sound\", \"mute audio\", \"mute\"",
+        "got": "system.unmute: \"unmute the sound\", \"unmute audio\", \"unmute\"",
+        "prob": 0.39040953
+      },
+      {
+        "id": "intent-122",
+        "kind": "intent",
+        "expected": "safari.new_tab: \"open a new tab\", \"new tab\"",
+        "got": "safari.close_tab: \"close this tab\", \"close the tab\"",
+        "prob": 0.9034493
+      },
+      {
+        "id": "intent-130",
+        "kind": "intent",
+        "expected": "none of these",
+        "got": "notes.create: \"make a note that {text}\", \"new note {text}\"",
+        "prob": 0.39708826
+      },
+      {
+        "id": "slot-28",
+        "kind": "slot",
+        "expected": "Taxes 2025",
+        "got": "Taxes 2026",
+        "prob": 0.5946192
+      },
+      {
+        "id": "slot-37",
+        "kind": "slot",
+        "expected": "github.blog",
+        "got": "github.com",
+        "prob": 0.5799787
+      },
+      {
+        "id": "slot-42",
+        "kind": "slot",
+        "expected": "Jack Jones",
+        "got": "Jack Smith",
+        "prob": 0.62949127
+      },
+      {
+        "id": "slot-54",
+        "kind": "slot",
+        "expected": "Q4-report-old.pdf",
+        "got": "Q4-report.pdf",
+        "prob": 0.82000417
+      },
+      {
+        "id": "slot-74",
+        "kind": "slot",
+        "expected": "zoom.us",
+        "got": "Zoom",
+        "prob": 0.6790728
+      },
+      {
+        "id": "slot-77",
+        "kind": "slot",
+        "expected": "Music",
+        "got": "Lo-fi beats (playlist)",
+        "prob": 0.566583
+      },
+      {
+        "id": "slot-79",
+        "kind": "slot",
+        "expected": "Focus Flow (playlist)",
+        "got": "Focus",
+        "prob": 0.48806515
+      },
+      {
+        "id": "confirm-42",
+        "kind": "confirm",
+        "expected": "no",
+        "got": "yes",
+        "prob": 0.73062634
+      },
+      {
+        "id": "confirm-46",
+        "kind": "confirm",
+        "expected": "no",
+        "got": "yes",
+        "prob": 0.6447251
+      },
+      {
+        "id": "confirm-48",
+        "kind": "confirm",
+        "expected": "no",
+        "got": "yes",
+        "prob": 0.7503856
+      },
+      {
+        "id": "confirm-83",
+        "kind": "confirm",
+        "expected": "no",
+        "got": "yes",
+        "prob": 0.52575976
+      },
+      {
+        "id": "confirm-85",
+        "kind": "confirm",
+        "expected": "no",
+        "got": "yes",
+        "prob": 0.7776282
+      },
+      {
+        "id": "confirm-95",
+        "kind": "confirm",
+        "expected": "no",
+        "got": "yes",
+        "prob": 0.52771395
+      },
+      {
+        "id": "confirm-100",
+        "kind": "confirm",
+        "expected": "no",
+        "got": "yes",
+        "prob": 0.8860339
+      },
+      {
+        "id": "confirm-107",
+        "kind": "confirm",
+        "expected": "no",
+        "got": "yes",
+        "prob": 0.63984025
+      }
+    ],
+    "restriction": {
+      "intent": {
+        "framed": 47,
+        "narrowed": 47,
+        "mean_options_unrestricted": 4.276595744680851,
+        "mean_options_restricted": 2.595744680851064,
+        "fallback_empty": 7,
+        "fallback_none": 15,
+        "fallback_rate": {
+          "count": 22,
+          "n": 47,
+          "rate": 0.46808510638297873
+        },
+        "hidden": {
+          "count": 9,
+          "n": 9,
+          "rate": 1.0
+        },
+        "model_calls": 62
+      },
+      "slot": {
+        "framed": 71,
+        "narrowed": 20,
+        "mean_options_unrestricted": 2.8028169014084505,
+        "mean_options_restricted": 2.647887323943662,
+        "fallback_empty": 3,
+        "fallback_none": 11,
+        "fallback_rate": {
+          "count": 14,
+          "n": 71,
+          "rate": 0.19718309859154928
+        },
+        "hidden": {
+          "count": 5,
+          "n": 6,
+          "rate": 0.8333333333333334
+        },
+        "model_calls": 82
+      }
+    }
+  }
+}

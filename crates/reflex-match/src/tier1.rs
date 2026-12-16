@@ -34,10 +34,11 @@ use crate::candidates::CandidateItem;
 use crate::decision::ShadowHit;
 use crate::entities::{EntityLookup, EntityResolver};
 use crate::frames::{frame_allows, Frames};
-use crate::normalize::{is_negation, normalize, without_negations};
+use crate::normalize::{is_function_word, is_negation, normalize, without_negations};
+use crate::phonetic::similarity;
 use crate::template::{align, Alignment, FuzzyHit, Part, Template, Vocabulary};
 use reflex_types::{
-    placeholders, render, AppId, Entity, Missing, ObjectType, Resolve, RiskClass, Routine,
+    placeholders, render, AppId, Entity, Missing, ObjectType, Resolve, RiskClass, Route, Routine,
     RoutineId, SlotType, SlotValue, SlotValues, Status, StoreError, VerbFrame,
 };
 use std::collections::HashSet;
@@ -73,6 +74,19 @@ pub enum PendingSlot {
         /// The words heard for it.
         heard: String,
     },
+    /// One cached entity fits, but only fuzzily or phonetically, and the
+    /// match may not act on it unconfirmed: the routine is irreversible, or
+    /// the name's score is below the routine's `accept` threshold.
+    Confirm {
+        /// The slot.
+        slot: String,
+        /// The words heard for it.
+        heard: String,
+        /// The entity it probably is.
+        candidate: Entity,
+        /// Similarity of the heard words to its name.
+        score: f32,
+    },
 }
 
 impl PendingSlot {
@@ -82,7 +96,8 @@ impl PendingSlot {
             PendingSlot::Missing { slot }
             | PendingSlot::AskAlways { slot, .. }
             | PendingSlot::Ambiguous { slot, .. }
-            | PendingSlot::NotFound { slot, .. } => slot,
+            | PendingSlot::NotFound { slot, .. }
+            | PendingSlot::Confirm { slot, .. } => slot,
         }
     }
 }
@@ -220,14 +235,22 @@ pub(crate) struct Compiled {
     pub irreversible: bool,
 }
 
-/// Every string inside a JSON value.
-fn strings(v: &serde_json::Value, out: &mut Vec<String>) {
-    match v {
-        serde_json::Value::String(s) => out.push(s.clone()),
-        serde_json::Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
-        serde_json::Value::Object(o) => o.values().for_each(|x| strings(x, out)),
-        _ => {}
+/// Every template text of a routine's routes: API arguments, deep links,
+/// step actions and step postconditions.
+fn route_templates(routine: &Routine) -> Vec<String> {
+    let mut out = Vec::new();
+    for route in &routine.routes {
+        match route {
+            Route::Api { args, .. } => out.extend(args.values().cloned()),
+            Route::Link { open, .. } => out.push(open.clone()),
+            Route::Ui { .. } => {}
+        }
+        for step in route.steps() {
+            out.extend(step.action.templates().into_iter().map(str::to_owned));
+            out.extend(step.expect);
+        }
     }
+    out
 }
 
 fn slots_in(texts: &[String]) -> HashSet<String> {
@@ -241,11 +264,7 @@ fn slots_in(texts: &[String]) -> HashSet<String> {
 impl Compiled {
     fn new(routine: Routine, frames: &Frames) -> Self {
         let compile = |list: &[String]| list.iter().filter_map(|t| Template::compile(t)).collect();
-        let mut route_texts = Vec::new();
-        if let Ok(v) = serde_json::to_value(&routine.routes) {
-            strings(&v, &mut route_texts);
-        }
-        let route_slots = slots_in(&route_texts);
+        let route_slots = slots_in(&route_templates(&routine));
         let mut needed = slots_in(&routine.triggers);
         needed.extend(route_slots.iter().cloned());
         Compiled {
@@ -572,6 +591,8 @@ impl Tier1 {
                 Part::Lit(_) => None,
             })
             .collect();
+        let irreversible =
+            c.irreversible || frame.is_some_and(|f| f.risk == RiskClass::Irreversible);
         let mut slots = SlotValues::new();
         let mut pending = Vec::new();
         let mut conf = a.conf;
@@ -609,6 +630,17 @@ impl Tier1 {
                         .resolver
                         .resolve(&heard, spec.app.as_ref(), spec.ty, fuzzy)?
                     {
+                        // An irreversible routine never acts on a name
+                        // heard only approximately: it asks first.
+                        EntityLookup::Resolved(e, s) if s < 1.0 && irreversible => {
+                            conf *= s;
+                            pending.push(PendingSlot::Confirm {
+                                slot: name.clone(),
+                                heard: text,
+                                candidate: e,
+                                score: s,
+                            });
+                        }
                         EntityLookup::Resolved(e, s) => {
                             conf *= s;
                             slots.insert(name.clone(), SlotValue::Entity(e));
@@ -628,8 +660,6 @@ impl Tier1 {
                 }
             }
         }
-        let irreversible =
-            c.irreversible || frame.is_some_and(|f| f.risk == RiskClass::Irreversible);
         Ok(Some(Candidate::Ok(Tier1Match {
             routine: c.routine.id.clone(),
             status: c.routine.status,
@@ -668,6 +698,75 @@ impl Tier1 {
             }
         }
         Ok(None)
+    }
+
+    /// The words of a request that the routine does not account for, after
+    /// tier 2 picked it for a paraphrase. Empty when the routine covers the
+    /// request.
+    ///
+    /// A content word is accounted for when it is a literal word of any of
+    /// the routine's triggers (or comes phonetically close to one), names
+    /// its app, is an alias of its verb frame, lies in `slot_words` (the
+    /// words an entity slot was found in), or is a function word
+    /// ([`crate::normalize::FUNCTION_WORDS`]). A paraphrase swaps words, so
+    /// the unexplained words are offset by the number of content words of
+    /// the closest trigger that the request does not use. "silence the sound" swaps
+    /// one word for "mute the sound" and leaves nothing; "mute the sound for
+    /// an hour" adds "hour", which no trigger explains.
+    pub fn residue(
+        &self,
+        routine: &RoutineId,
+        words: &[String],
+        slot_words: &HashSet<usize>,
+    ) -> Vec<String> {
+        let Some(c) = self.compiled(routine) else {
+            return Vec::new();
+        };
+        let app = c.routine.valid_for.as_ref().map(|v| v.app.to_string());
+        let frame_words: HashSet<String> = self
+            .frames
+            .of_routine(&c.routine)
+            .map(|f| {
+                std::iter::once(f.verb.as_str())
+                    .chain(f.aliases.iter().map(String::as_str))
+                    .flat_map(normalize)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let content: Vec<(usize, &String)> = words
+            .iter()
+            .enumerate()
+            .filter(|(i, w)| {
+                !slot_words.contains(i)
+                    && !is_function_word(w)
+                    && app.as_deref() != Some(w.as_str())
+                    && !frame_words.contains(*w)
+            })
+            .collect();
+        let near = |w: &str, l: &str| w == l || similarity(w, l).is_some();
+        let lits: Vec<Vec<&str>> = c
+            .triggers
+            .iter()
+            .map(|t| t.literals().filter(|l| !is_function_word(l)).collect())
+            .collect();
+        // Words no trigger of the routine uses.
+        let extra: Vec<String> = content
+            .iter()
+            .filter(|(_, w)| !lits.iter().flatten().any(|l| near(w, l)))
+            .map(|(_, w)| (*w).clone())
+            .collect();
+        // The fewest trigger words the request leaves out: the words a
+        // paraphrase may have swapped for some of the extra ones.
+        let swapped = lits
+            .iter()
+            .map(|t| {
+                t.iter()
+                    .filter(|l| !words.iter().any(|w| near(w, l)))
+                    .count()
+            })
+            .min()
+            .unwrap_or(0);
+        extra.into_iter().skip(swapped).collect()
     }
 
     /// Why tier 2 must not act on the routine for these words, if it must

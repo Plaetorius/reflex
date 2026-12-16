@@ -66,6 +66,25 @@ pub struct SlotSpec {
     /// What to do when the request has no value for it.
     #[serde(default)]
     pub missing: Missing,
+    /// True when the value is a secret (a password, a code). It is never
+    /// shown in the intended-outcome sentence, a confirmation, a record or
+    /// a trace, whatever field it is typed into.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secure: bool,
+}
+
+impl SlotSpec {
+    /// A slot of type `ty` with every other setting at its default. Prefer
+    /// this to a struct literal: it keeps compiling when a field is added.
+    pub fn new(ty: SlotType) -> Self {
+        SlotSpec {
+            ty,
+            app: None,
+            resolve: Resolve::default(),
+            missing: Missing::default(),
+            secure: false,
+        }
+    }
 }
 
 /// A resolved slot value.

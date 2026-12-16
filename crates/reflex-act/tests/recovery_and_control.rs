@@ -198,21 +198,11 @@ fn link_routine() -> Routine {
             (
                 "person".into(),
                 SlotSpec {
-                    ty: SlotType::Contact,
                     app: Some("fixture".into()),
-                    resolve: Resolve::Literal,
-                    missing: Missing::Ask,
+                    ..SlotSpec::new(SlotType::Contact)
                 },
             ),
-            (
-                "text".into(),
-                SlotSpec {
-                    ty: SlotType::String,
-                    app: None,
-                    resolve: Resolve::Literal,
-                    missing: Missing::Ask,
-                },
-            ),
+            ("text".into(), SlotSpec::new(SlotType::String)),
         ]),
         reversible: false,
         goal: None,

@@ -1,10 +1,8 @@
 # reflex-plan
 
-(Intended path: crates/reflex-plan/README.md. The Markdown hook refused to create it.)
-
 Tier 3 of Reflex: a cloud model, called only when tiers 1 and 2 miss. Reflex is the fast, free, private layer for requests the user repeats, with a realtime model behind it for the ones they do not. On a first-time visual task, a monolithic realtime model is faster than this path. Every request tier 3 solves becomes a trace the learner compiles into a local routine.
 
-**No provider is wired yet.** The human chooses one after the survey in MODELS.md. This crate has no network code and no HTTP or WebSocket dependency. Every test runs on `ScriptedProvider`, a scripted fake.
+**One provider is wired: Claude, for the text backend** (`reflex_plan::anthropic`, MVP decision D30). Its HTTP transport is behind the cargo feature `anthropic`, which is off by default. Without the feature the crate has no network code, and the default tests run on `ScriptedProvider`, a scripted fake. See "The Claude provider" below.
 
 ## What it does
 
@@ -87,6 +85,113 @@ The model writes newline-delimited JSON, one event per line:
 - Blank lines and code fences are skipped. A trailing line without a newline is parsed at the end of the turn.
 - The line length and the number of steps are bounded.
 
+## The Claude provider
+
+`AnthropicProvider` implements `LlmProvider` and `LlmSession` on the Anthropic Messages API, with streaming. Build it with `--features anthropic`.
+
+The API details were checked against the official documentation on 2026-12-15:
+
+- `POST https://api.anthropic.com/v1/messages` with headers `x-api-key`, `anthropic-version: 2026-10-21` and `content-type: application/json`, and `"stream": true`.
+- The stream events: `message_start`, `content_block_start`/`_delta`/`_stop`, `message_delta`, `message_stop`, `ping` and `error`. Unknown events are ignored.
+- No `temperature`, `top_p` or `top_k`: that API version rejects them.
+
+Each plan line is handed to the planner as soon as its text arrives. The planner parses it, validates it and gives it to the executor.
+
+- **Model:** `claude-haiku-5-5` by default, the model the models overview lists as fastest. It is a configuration value (`AnthropicConfig::model`). Effort is `low`. Thinking is left at the model's default (adaptive) and can be switched off with `Thinking::Disabled`. Output is capped at 1,024 tokens per call (`max_output_tokens`), thinking included.
+- **Prompt caching:**
+  - The system prompt (about 1,800 tokens) is a cache breakpoint.
+  - Top-level automatic caching covers the conversation: the app map, the tree and earlier turns.
+  - The minimum cacheable prefix for this model is 512 tokens.
+  - Measured on the fixture: after the first call, 1,841 of about 2,366 input tokens were cache reads.
+- **Threads and connection:**
+  - All of it is synchronous, with no async runtime (D6).
+  - Each model turn runs on its own short-lived thread, which streams the response into a channel. `recv` decodes and folds it on the caller's thread.
+  - One warm TLS connection per session is kept alive and reused.
+  - `cancel_turn`, and the planner after a cancel, a failed check or a hard validation failure, makes the turn thread drop the response. That closes the connection, and the next turn opens a new one.
+- **UTF-8:** bytes are buffered until a whole SSE line has arrived, so a chunk boundary inside a character is harmless.
+
+### Clocks: what each number measures
+
+- **Connection:** the time `connect` takes. It opens TLS and runs `GET /v1/models/{model}`, which also checks the key and the model before any request.
+- **Transport (`round_trip`):** that same `GET` on the warm connection. It is network round trip plus a trivial API response, and is re-measured at most every two minutes.
+- **Inference:** the planner's time to each step, minus transport. It includes the API reading the prompt and any thinking.
+- **`TurnTiming`:** per turn, the time to headers, to first text and to done. The API sends its headers together with the first event, so "headers" is not network alone.
+
+### Storing the key
+
+    security add-generic-password -s dev.reflex.tier3 -a anthropic -w
+
+This prompts for the key, so it never enters the shell history. The provider reads it with `/usr/bin/security find-generic-password` (service `dev.reflex.tier3`, account `anthropic`). If the Keychain has no key, it reads the environment variable `ANTHROPIC_API_KEY`.
+
+- The key is never written to disk or logged. It is not in any error message or `Debug` output.
+- It is sent only to an `https://` base URL. Plain `http://` is accepted for a loopback host only, for tests.
+- Redirects are never followed (`max_redirects(0)`), so the key cannot be carried to another host. A 3xx is an error.
+- A missing key is `LlmError::NoKey("anthropic")`, which displays as "no API key for provider anthropic".
+- API errors carry the HTTP status, the error type, the request id and `retry-after`. They never carry the API's own message, which can quote the request.
+
+### What leaves the machine
+
+Only this is sent, to `api.anthropic.com`:
+
+- The fixed system prompt.
+- The request text.
+- The target app's accessibility tree as text, with secure field values never included.
+  - A tree whose app is not the request's target app is not sent. The model is told no tree is available.
+  - A partial tree is marked as partial.
+  - The tree is capped at 400 nodes and 24 KiB. A cut is noted in the prompt.
+- The app map text, capped at 24 KiB.
+- Step outcomes: ok, not run, not confirmed, stop, or a failed check with what was expected and seen, plus a fresh tree of the target app.
+- Earlier turns of the same session, up to 256 KiB of history. When the history is cut, the oldest messages go first.
+
+Never sent: screenshots, audio, anything from other apps, keys or the user's identity. `send` refuses audio and frames with `LlmError::Unsupported`.
+
+### Cost and the spend guard
+
+The provider's listed prices for `claude-haiku-5-5`, from <https://platform.claude.com/docs/en/about-claude/pricing>, read on 2026-12-15. These are listed prices, not measurements.
+
+| Item | Price per million tokens (prompt up to 100,000 tokens) |
+|---|---|
+| Input | $0.10 |
+| 5-minute cache write | $0.125 |
+| Cache read | $0.01 |
+| Output | $0.50 |
+
+Prompts over 100,000 tokens cost $0.50, $0.625, $0.05 and $2.50 per million tokens for the same items.
+
+Measured on this machine, on three fixture requests: one call each, 2,366 to 2,368 input tokens, and 62 to 195 output tokens. The estimated cost was $0.0001 to $0.0004 per request, and $0.0004 on the first call, which writes the cache.
+
+`SpendGuard` is on by default. It turns every call's reported token usage into an estimated cost at those prices (`AnthropicConfig::prices`) and appends one line to a monthly ledger at `~/Library/Application Support/Reflex/tier3-spend.tsv`. Each line holds the time, the model, the request id (its start time), the four token counts and the estimated cost, and never any request text.
+
+| Limit | Default | Enforced by |
+|---|---|---|
+| Per request | $0.02 | A worst-case estimate before each call: body size at 3 bytes a token, plus `max_tokens` of output. `PlannerConfig::max_request_cost_usd` over the whole request. `max_output_tokens` of 1,024. The tree and app-map caps. `max_replans` of 2. |
+| Per day (UTC) | $0.50 | Refusal before sending |
+| Per month (UTC) | $10.00 | Refusal before sending |
+| Warning | 80% of the day or month limit | `SpendGuard::with_warning` callback, and `SpendReport::warning` |
+
+- **Failing closed:**
+  - When a turn ends without the API reporting its usage, because the stream was cut, the turn was cancelled or the transport failed after sending, the guard records a worst case: the input estimated from the body size, and `max_tokens` of output.
+  - Nothing is recorded only when the request provably never left (name lookup or connection setup failed) or the API answered with a non-200 status.
+  - A failed request is never re-sent automatically: once bytes may have reached the API, a second send could be billed twice.
+  - An idle connection is dropped after 30 s, so a request rarely lands on a connection the server has closed. That is unverified against the API's own keep-alive time.
+- **Refusals:** a refused call returns `LlmError::Provider` with a message the app can show, such as "monthly fallback budget reached: $X of $Y". Nothing is sent, and the request is simply not handled by tier 3.
+- **Changing the limits:** build `SpendGuard::new(BudgetLimits { .. }, Some(path))` and pass it with `AnthropicProvider::with_guard`.
+- **The doctor and the menu:** call `provider.guard().report()`. It returns spend today and this month, calls, requests, the average per call and per request, and the limits.
+- **Clock changes and a missing ledger:**
+  - The guard's time never goes back past the latest call in the ledger, so setting the clock back does not reset a month.
+  - The ledger is re-read before every check, and the guard counts the larger of the ledger and what this process recorded. A ledger deleted while the app runs changes nothing until a restart.
+  - A ledger that cannot be read, or has a damaged line, refuses every call until it is fixed. A cut-off last line from a crash is tolerated and dropped.
+  - A ledger missing at start cannot be told from a first start and counts as zero.
+  - Setting the clock forward into a new month does start that month.
+
+**The guard is an estimate from listed prices, not the bill.** The authoritative limit is the one set in the Claude Console. Set a monthly spend limit there too, below the monthly budget.
+
+### Smoke test against the fixture
+
+    CARGO_TARGET_DIR=target/reflex-plan cargo run -p reflex-plan --features anthropic --example ask -- "search for Maria"
+
+It plans against the headless fixture world's tree with the real provider and prints the validated steps, the timing, the token usage and the guard's totals. The executor is not a dependency of this crate, so the steps are not run: each one is answered `not_run`.
+
 ## Running the tests
 
 From the workspace root:
@@ -95,6 +200,11 @@ From the workspace root:
     CARGO_TARGET_DIR=target/reflex-plan cargo clippy -p reflex-plan --all-targets -- -D warnings
     cargo fmt -p reflex-plan -- --check
 
-No test touches the network, a real provider or the real Keychain.
+The default tests touch no network, real provider or real Keychain.
+
+- **`--features anthropic`:** adds `tests/anthropic_http.rs`. It runs the transport against a fake API on the loopback interface, with a fake key.
+- **The live test:** one ignored test makes a single tiny real call when a key is stored:
+
+      CARGO_TARGET_DIR=target/reflex-plan cargo test -p reflex-plan --features anthropic --test anthropic_http -- --ignored
 
 `tests/security.rs` and `tests/turn_control.rs` were written by this package's worker, not by the separate test writer: it was added after the test-writer plugin was disabled, and the hook still refused the file, so they were written through the shell.

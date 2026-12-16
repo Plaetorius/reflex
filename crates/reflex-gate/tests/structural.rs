@@ -286,3 +286,133 @@ fn structural_reasons_are_never_set_aside() {
         ]
     );
 }
+
+#[test]
+fn ctrl_m_and_ctrl_j_are_return() {
+    use reflex_gate::is_return_like;
+    use reflex_types::KeyChord;
+    for chord in [
+        "ctrl+m",
+        "ctrl+j",
+        "ctrl+shift+m",
+        "ctrl+shift+j",
+        "return",
+        "cmd+enter",
+    ] {
+        let k: KeyChord = chord.parse().unwrap();
+        assert!(is_return_like(&k), "{chord}");
+    }
+    for chord in ["m", "j", "cmd+m", "ctrl+alt+m", "ctrl+cmd+j", "ctrl+k"] {
+        let k: KeyChord = chord.parse().unwrap();
+        assert!(!is_return_like(&k), "{chord}");
+    }
+    for chord in ["ctrl+m", "ctrl+j", "ctrl+shift+m"] {
+        // Exactly as return: unknown effect in a text input or unknown role.
+        for role in [None, Some("TextArea"), Some("TextField")] {
+            assert_eq!(
+                reasons(&press(chord, None, role)),
+                ["submit:unknown-effect"],
+                "{chord}"
+            );
+        }
+        // Never relaxed by role context.
+        assert_eq!(
+            verdict(&press(chord, Some("Reply to Jack"), Some("TextField"))),
+            Verdict::Confirm
+        );
+        // A search field runs a search.
+        assert_eq!(
+            verdict(&press(chord, None, Some("SearchField"))),
+            Verdict::Allow
+        );
+        // On a known button it presses that button, back-out included.
+        assert_eq!(
+            reasons(&press(chord, Some("Send"), Some("Button"))),
+            ["word:send"]
+        );
+        assert_eq!(
+            reasons(&press(chord, Some("Cancel"), Some("Button"))),
+            ["back-out:cancel"]
+        );
+        // The dialog text is read, as for return.
+        let mut ok = press(chord, Some("OK"), Some("Button"));
+        ok.context = Some("Delete 3 items?".into());
+        assert!(reasons(&ok).contains(&"context:delete".to_owned()));
+    }
+}
+
+#[test]
+fn ctrl_chords_confirm_unless_listed_safe() {
+    use reflex_gate::SAFE_CTRL_CHORDS;
+    for (chord, why) in SAFE_CTRL_CHORDS {
+        assert!(!why.is_empty());
+        assert_eq!(
+            WordGate::new().assess(&press(chord, None, Some("TextField"))),
+            reflex_types::GateDecision::allow(),
+            "{chord}"
+        );
+    }
+    for chord in [
+        "ctrl+d",
+        "ctrl+c",
+        "ctrl+k",
+        "ctrl+o",
+        "ctrl+z",
+        "ctrl+u",
+        "ctrl+w",
+        "ctrl+x",
+        "ctrl+shift+k",
+        "ctrl+cmd+d",
+        "ctrl+alt+a",
+    ] {
+        let r = reasons(&press(chord, None, Some("TextField")));
+        assert_eq!(r.len(), 1, "{chord}: {r:?}");
+        assert!(r[0].starts_with("ctrl-chord:"), "{chord}: {r:?}");
+    }
+    // Risky-table and return-like ctrl chords keep their own reason.
+    assert_eq!(
+        reasons(&press("ctrl+cmd+q", None, None)),
+        ["chord:ctrl+cmd+q"]
+    );
+    assert!(!reasons(&press("ctrl+return", None, Some("TextArea")))
+        .iter()
+        .any(|r| r.starts_with("ctrl-chord:")));
+}
+
+#[test]
+fn plain_keys_outside_a_text_input_are_shortcuts() {
+    for (chord, role) in [
+        ("delete", Some("Row")),
+        ("delete", None),
+        ("#", Some("Row")),
+        ("shift+3", Some("Table")),
+        ("e", None),
+        ("j", Some("Row")),
+    ] {
+        assert_eq!(
+            reasons(&press(chord, None, role)),
+            ["key:outside-text-input"],
+            "{chord} {role:?}"
+        );
+    }
+    for (chord, role) in [
+        ("delete", Some("TextField")),
+        ("e", Some("TextArea")),
+        ("tab", None),
+        ("escape", None),
+        ("down", Some("Row")),
+        ("pagedown", None),
+        ("cmd+k", None),
+    ] {
+        assert_eq!(
+            verdict(&press(chord, None, role)),
+            Verdict::Allow,
+            "{chord} {role:?}"
+        );
+    }
+    // Apple Mail's Send shortcut is in the table.
+    assert_eq!(
+        reasons(&press("cmd+shift+d", None, Some("TextArea"))),
+        ["chord:cmd+shift+d"]
+    );
+}

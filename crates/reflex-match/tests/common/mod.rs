@@ -165,11 +165,10 @@ impl DecisionModel for Scripted {
                 probs[reflex_decide::CONFIRM_YES] = self.yes;
                 Ok(DecideAnswer { probs })
             }
-            DecideKind::Slot => {
-                let mut probs = vec![0.0; n];
-                probs[0] = 1.0;
-                Ok(DecideAnswer { probs })
-            }
+            // No confident pick among slot candidates: the user is asked.
+            DecideKind::Slot => Ok(DecideAnswer {
+                probs: vec![1.0 / n as f32; n],
+            }),
         }
     }
 }

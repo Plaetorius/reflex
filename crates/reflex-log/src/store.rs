@@ -1,4 +1,5 @@
 use crate::error::{Error, Result};
+use crate::hash::Hasher;
 use crate::record::{Record, Source};
 use crate::time;
 use std::fmt;
@@ -6,6 +7,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+
+/// File name of the request log.
+pub const REQUESTS_FILE: &str = "requests.jsonl";
+
+/// File name of the optional action log.
+pub const ACTIONS_FILE: &str = "actions.jsonl";
 
 /// The JSONL file that holds the log.
 #[derive(Debug, Clone)]
@@ -36,9 +43,18 @@ impl fmt::Debug for CorruptLine {
     }
 }
 
+/// One non-blank line of the file, as returned by [`Log::entries`].
+#[derive(Debug, Clone, Copy)]
+pub enum EntryRef<'a> {
+    /// A valid record.
+    Record(&'a Record),
+    /// A line that is not a valid record.
+    Corrupt(&'a CorruptLine),
+}
+
 #[derive(Debug, Clone)]
 enum Entry {
-    Record(Record),
+    Record(Box<Record>),
     Corrupt(CorruptLine),
 }
 
@@ -54,7 +70,7 @@ impl Log {
     /// All valid records, in file order.
     pub fn records(&self) -> impl Iterator<Item = &Record> {
         self.entries.iter().filter_map(|e| match e {
-            Entry::Record(r) => Some(r),
+            Entry::Record(r) => Some(&**r),
             Entry::Corrupt(_) => None,
         })
     }
@@ -67,10 +83,28 @@ impl Log {
         })
     }
 
+    /// Every non-blank line in file order, valid or not.
+    pub fn entries(&self) -> impl Iterator<Item = EntryRef<'_>> {
+        self.entries.iter().map(|e| match e {
+            Entry::Record(r) => EntryRef::Record(r),
+            Entry::Corrupt(c) => EntryRef::Corrupt(c),
+        })
+    }
+
+    /// Number of non-blank lines, valid or not.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// True when the file holds no non-blank line.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// The record with this id, for editing.
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Record> {
         self.entries.iter_mut().find_map(|e| match e {
-            Entry::Record(r) if r.id == id => Some(r),
+            Entry::Record(r) if r.id == id => Some(&mut **r),
             _ => None,
         })
     }
@@ -104,12 +138,28 @@ impl Store {
         Store { path: path.into() }
     }
 
-    /// `~/Library/Application Support/Reflex/requests.jsonl`.
-    pub fn default_path() -> Result<PathBuf> {
+    /// `~/Library/Application Support/Reflex/logs/`, resolved from `HOME`
+    /// at run time.
+    pub fn default_dir() -> Result<PathBuf> {
         let home = std::env::var_os("HOME")
             .filter(|h| !h.is_empty())
             .ok_or(Error::NoHome)?;
-        Ok(PathBuf::from(home).join("Library/Application Support/Reflex/requests.jsonl"))
+        Ok(PathBuf::from(home).join("Library/Application Support/Reflex/logs"))
+    }
+
+    /// `~/Library/Application Support/Reflex/logs/requests.jsonl`: the one log
+    /// the app writes to and the CLI labels and reports on.
+    pub fn default_path() -> Result<PathBuf> {
+        Ok(Self::default_dir()?.join(REQUESTS_FILE))
+    }
+
+    /// Where earlier versions kept the hand-captured log:
+    /// `~/Library/Application Support/Reflex/requests.jsonl`.
+    pub fn legacy_path() -> Result<PathBuf> {
+        Ok(Self::default_dir()?
+            .parent()
+            .map(|p| p.join(REQUESTS_FILE))
+            .unwrap_or_default())
     }
 
     /// The path of the backing file.
@@ -126,10 +176,47 @@ impl Store {
         Ok(())
     }
 
+    /// The sidecar lock file. Writers (an append, or a rewrite from reading
+    /// the file to the rename) hold it exclusively; [`Store::load`] holds it
+    /// shared. So no append lands on a file being replaced, and no reader
+    /// sees half a line. Appends hold it for one `write`. The log itself
+    /// cannot carry the lock because a rewrite replaces it.
+    fn lock(&self, exclusive: bool) -> Result<File> {
+        self.ensure_parent()?;
+        let name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| REQUESTS_FILE.into());
+        let lock_path = self.path.with_file_name(format!(".{name}.lock"));
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts
+            .open(&lock_path)
+            .map_err(Error::io("open", &lock_path))?;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{flock, FlockOperation};
+            let op = if exclusive {
+                FlockOperation::LockExclusive
+            } else {
+                FlockOperation::LockShared
+            };
+            flock(&file, op).map_err(|e| Error::io("lock", &lock_path)(e.into()))?;
+        }
+        #[cfg(not(unix))]
+        let _ = exclusive;
+        Ok(file)
+    }
+
     /// Opens the file for appending, creating it (mode 0600) if needed, and
     /// makes sure the next write starts on a fresh line.
     fn open_append(&self) -> Result<File> {
-        self.ensure_parent()?;
         let mut opts = OpenOptions::new();
         opts.create(true).append(true).read(true);
         #[cfg(unix)]
@@ -157,28 +244,44 @@ impl Store {
         Ok(file)
     }
 
-    fn write_record(&self, file: &mut File, record: &Record) -> Result<()> {
-        let mut line = serde_json::to_vec(record).map_err(|_| Error::Encode)?;
+    /// Appends any serializable value as one JSON line.
+    ///
+    /// Under the exclusive lock, the file is opened afresh (so a rewrite's
+    /// rename is always seen) and the whole line goes out in one
+    /// `write_all` on an `O_APPEND` file, so appenders in several threads or
+    /// processes never interleave inside a line.
+    pub fn append_json<T: serde::Serialize>(&self, value: &T) -> Result<()> {
+        let mut line = serde_json::to_vec(value).map_err(|_| Error::Encode)?;
         line.push(b'\n');
-        // One write_all of a whole line on an O_APPEND file: concurrent
-        // appenders never interleave inside a line on a local file system.
+        let _lock = self.lock(true)?;
+        let mut file = self.open_append()?;
         file.write_all(&line)
+            .and_then(|()| file.flush())
             .map_err(Error::io("append to", &self.path))
     }
 
     /// Appends one record as one line.
     pub fn append(&self, record: &Record) -> Result<()> {
-        let mut file = self.open_append()?;
-        self.write_record(&mut file, record)
+        self.append_json(record)
     }
 
     /// Records one request now. The text is trimmed and must not be empty.
     pub fn add(&self, source: Source, text: &str) -> Result<Record> {
+        self.add_with(source, text, None)
+    }
+
+    /// [`Store::add`], storing the salted hash of the text when `hasher` is
+    /// given.
+    pub fn add_with(&self, source: Source, text: &str, hasher: Option<&Hasher>) -> Result<Record> {
         let text = text.trim();
         if text.is_empty() {
             return Err(Error::EmptyText);
         }
-        let record = Record::new(source, text);
+        let mut record = Record::new(source, text);
+        if let Some(h) = hasher {
+            record.text = h.hash(text);
+            record.hashed = true;
+        }
         self.append(&record)?;
         Ok(record)
     }
@@ -186,8 +289,17 @@ impl Store {
     /// Reads requests from `reader`, one per line, until EOF. Each non-blank
     /// line is trimmed and appended as soon as it is read. Returns how many
     /// requests were recorded.
-    pub fn capture<R: BufRead>(&self, mut reader: R, source: Source) -> Result<usize> {
-        let mut file = None;
+    pub fn capture<R: BufRead>(&self, reader: R, source: Source) -> Result<usize> {
+        self.capture_with(reader, source, None)
+    }
+
+    /// [`Store::capture`], storing salted hashes when `hasher` is given.
+    pub fn capture_with<R: BufRead>(
+        &self,
+        mut reader: R,
+        source: Source,
+        hasher: Option<&Hasher>,
+    ) -> Result<usize> {
         let mut buf = Vec::new();
         let mut count = 0;
         loop {
@@ -199,16 +311,10 @@ impl Store {
                 break;
             }
             let line = String::from_utf8_lossy(&buf);
-            let text = line.trim();
-            if text.is_empty() {
+            if line.trim().is_empty() {
                 continue;
             }
-            if file.is_none() {
-                file = Some(self.open_append()?);
-            }
-            if let Some(f) = file.as_mut() {
-                self.write_record(f, &Record::new(source, text))?;
-            }
+            self.add_with(source, &line, hasher)?;
             count += 1;
         }
         Ok(count)
@@ -217,6 +323,10 @@ impl Store {
     /// Reads the whole file. A missing file is an empty log. Lines that are
     /// not valid records are returned as [`CorruptLine`]s, not as an error.
     pub fn load(&self) -> Result<Log> {
+        if !self.path.exists() {
+            return Ok(Log::default());
+        }
+        let _lock = self.lock(false)?;
         match fs::read(&self.path) {
             Ok(raw) => Ok(parse(raw)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Log::default()),
@@ -231,6 +341,7 @@ impl Store {
     /// changed since loading, nothing is written and [`Error::FileChanged`]
     /// is returned. On success `log` is reloaded from what was written.
     pub fn save(&self, log: &mut Log) -> Result<()> {
+        let _lock = self.lock(true)?;
         let current = match fs::read(&self.path) {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -256,7 +367,6 @@ impl Store {
             out.push(b'\n');
         }
 
-        self.ensure_parent()?;
         let tmp = self.temp_path();
         let written = write_new(&tmp, &out).and_then(|()| {
             fs::rename(&tmp, &self.path).map_err(Error::io("rename onto", &self.path))
@@ -275,7 +385,7 @@ impl Store {
             .path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "requests.jsonl".into());
+            .unwrap_or_else(|| REQUESTS_FILE.into());
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         self.path
             .with_file_name(format!(".{name}.tmp-{}-{n}", std::process::id()))
@@ -316,7 +426,7 @@ fn parse(raw: Vec<u8>) -> Log {
                 Ok(r) if !time::is_utc_iso8601(&r.ts) => {
                     corrupt("timestamp is not UTC ISO 8601".into())
                 }
-                Ok(r) => Entry::Record(r),
+                Ok(r) => Entry::Record(Box::new(r)),
             },
         };
         entries.push(entry);
@@ -334,5 +444,8 @@ fn describe(e: &serde_json::Error) -> String {
         Category::Data => "not a valid record (missing or wrong field)",
         Category::Io => "unreadable",
     };
-    format!("{what} at column {}", e.column())
+    match e.column() {
+        0 => what.to_owned(),
+        c => format!("{what} at column {c}"),
+    }
 }

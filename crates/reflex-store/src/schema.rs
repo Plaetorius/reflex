@@ -100,9 +100,18 @@ CREATE TABLE route_times (
 CREATE INDEX route_times_route ON route_times (routine_id, route_key, seq);
 ";
 
+/// Version 4 (D30): where a row came from when that is a user's file.
+/// `routines.origin` is `user` for a routine from the user's routes folder,
+/// `entities.origin` is `file` for an entry of the user's `entities.yaml`.
+/// `NULL` otherwise.
+const V4: &str = "
+ALTER TABLE routines ADD COLUMN origin TEXT;
+ALTER TABLE entities ADD COLUMN origin TEXT;
+";
+
 /// Every migration, in order. Migration `i` takes the schema from version
 /// `i` to `i + 1`.
-const MIGRATIONS: &[&str] = &[V1, V2, V3];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
 
 /// The schema version this build creates and understands.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;

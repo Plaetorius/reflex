@@ -29,6 +29,7 @@ preparation, an `Escalate` to tier 3.
   `undo: None` means the caller must tell the user that nothing can undo it
   automatically. When the final agrees with the commit, the result is
   `Confirmed`, and nothing runs twice.
+- The `Intended` sentence never shows a slot marked `secure` in its spec.
 - `Release` lists apps launched hidden during the utterance that the request
   did not use.
 - Every decision carries `request_end_unix_ms`: the end-of-utterance or key
@@ -53,7 +54,11 @@ preparation, an `Escalate` to tier 3.
   Each frame has aliases, object types, required slots and a risk class.
 - The leading verb selects the frame. The frame then restricts:
   - fuzzy name matching to its object types;
-  - the tier 2 shortlist to routines with that `verb`.
+  - the tier 2 shortlist to routines of that frame, or of a frame with the
+    same intent that shares an object type (`frames::SHARED_FRAMES`: open,
+    show and switch to; close and quit; search and find; message, send and
+    reply). "show me my calendar" keeps the `open` routine on the shortlist;
+    "close" never brings `open` routines in.
 - A frame never lowers risk: a reversible routine said with an irreversible
   verb is treated as irreversible.
 - A bare verb asks for the missing slot only.
@@ -83,8 +88,12 @@ preparation, an `Escalate` to tier 3.
 - Negation words, negative examples and opposites veto a match. The veto is
   explained in `Decision::explanation`.
 - Entity slots resolve through the Store's entity cache, by the slot spec's
-  `Resolve`/`Missing` rules. Tier 1 writes nothing to the cache: `ResolvedBy`
-  has no tier 1 variant, and a fuzzy hit should not become a fact.
+  `Resolve`/`Missing` rules. A fuzzy or phonetic hit lowers the match's
+  confidence. For an irreversible routine or frame, a name heard only
+  approximately is never acted on: the result is `Ask` with that one
+  candidate ("Send to John?"), whatever the scores.
+- Tier 1 writes nothing to the cache. Whoever confirms a name (the user
+  answering an `Ask`, an app API) records it with its `ResolvedBy`.
 - Only `active` routines act. A `shadow` or `demoted` routine that would
   have fired is listed in `Decision::would_have_fired`.
 
@@ -103,6 +112,25 @@ preparation, an `Escalate` to tier 3.
   - matches an opposite;
   - starts like a negative example;
   - names an app other than the routine's.
+- **Residue rule** (`MatchConfig::residue_rule`, on by default). After the
+  guard, the request's content words must be accounted for by the routine:
+  a literal word of any of its triggers (or one phonetically close), its
+  app, its frame's aliases, the words a slot was found in, or a function
+  word (`normalize::FUNCTION_WORDS`). A paraphrase swaps words, so the
+  unexplained words are offset by the trigger words the request leaves out
+  (for the closest trigger). Anything left over ("for an hour", "forever",
+  "in five minutes", "and write to john") means the routine does not cover
+  the request, and the whole request goes to tier 3.
+- **Entity slots on a paraphrase.** `EntityResolver::find_in` returns
+  scored spans: exact names first, then longer, then higher scores, with
+  overlapping spans dropped. When different spans name different entities,
+  the slot is ambiguous and asked, never filled with the first. The
+  decision's confidence is the minimum of the model's probability and every
+  entity's name score. I chose the minimum over the product because the model
+  read the same words the name came from, so the two are not independent.
+  The product would also turn two signals that each clear `accept` (0.9 and
+  0.9) into a refusal (0.81). A name scoring below `accept`, or heard only
+  approximately for an irreversible routine, is asked with that candidate.
 
 **Tier 3** is behind the `Escalator` trait. This crate makes no network
 call. `reflex-plan`'s `Planner` is not used directly, because it needs an
@@ -130,6 +158,15 @@ renamed copies of every routine, for latency only) and `--json PATH`.
 - `data/routines.json`: 40 routines. The first 18 are copied from
   `reflex-decide/data/routines.json` (the catalog's `note` says so), with
   `verb` fields and real routes added. Two of them are shadow routines.
+  - Every routine has a `verb`.
+  - 31 have a `goal`. Where `maps/*.yaml` has the same routine, the verb
+    and goal are the map's (9 routines, listed in the note). The other
+    goals are hand-written guesses at the accessibility state, unchecked
+    against the apps.
+  - Nine relative actions (scroll, a volume step, the next song, a new or
+    closed tab, a new note, a screenshot) have no goal, because none
+    exists. A goal that already holds makes a routine do nothing, and these
+    have no end state that holds before they run.
 - `data/entities.json`: 23 cached entities. They include two Slack
   contacts both named "Jack", to exercise ambiguity.
 - `data/utterances.jsonl`: 272 labeled utterances, with these tags:
@@ -167,49 +204,46 @@ Latencies are wall-clock times of `Matcher::on_event` in a release build,
 and they vary between runs.
 
 **H2 results.** The tier 2 model is `FakeDecider` (keyword heuristic) with a
-`HashEmbedder` shortlist.
+`HashEmbedder` shortlist. The second column is the same run with
+`--no-residue`.
 
-| Metric | Result |
-|---|---|
-| Tier 1 hit rate | 76.5% (137/179) |
-| Tier 2 hit rate (FakeDecider) | 12.3% (22/179) |
-| Wrong-routine rate (H2; claim < 1%, kill > 3%) | 1.5% (4/272) |
-| — of which from tier 1 | 0.0% (0/272) |
-| Wrong fire on negation | 0.0% (0/35) |
-| Wrong fire on opposite | 0.0% (0/20) |
-| None-correct rate | 95.7% (89/93) |
-| Slots correct | 100.0% (35/35) |
-| Shadow logged | 100.0% (5/5) |
-| Tier 1 latency per partial | p50 7.7 µs, p95 21.8 µs (1284 calls) |
-| Pipeline latency per final | p50 11.3 µs, p95 70.5 µs (272 calls) |
+| Metric | Default | `--no-residue` |
+|---|---|---|
+| Tier 1 hit rate | 76.5% (137/179) | 76.5% (137/179) |
+| Tier 2 hit rate (FakeDecider) | 11.2% (20/179) | 13.4% (24/179) |
+| Wrong-routine rate (H2; claim < 1%, kill > 3%) | 0.0% (0/272) | 1.5% (4/272) |
+| Wrong fire on negation | 0.0% (0/35) | 0.0% (0/35) |
+| Wrong fire on opposite | 0.0% (0/20) | 0.0% (0/20) |
+| None-correct rate | 100.0% (93/93) | 95.7% (89/93) |
+| Accuracy | 91.9% (250/272) | 91.9% (250/272) |
+| Slots correct (on fires) | 100.0% (27/27) | 100.0% (27/27) |
+| Shadow logged | 100.0% (5/5) | 100.0% (5/5) |
+| Tier 1 latency per partial | p50 3.4 µs, p95 13.1 µs (1284 calls) | |
+| Pipeline latency per final | p50 5.4 µs, p95 73.9 µs (272 calls) | |
 
-All four wrong fires come from FakeDecider at tier 2, on requests with a
-qualifier no routine carries:
+The residue rule removes the four wrong fires ("mute the sound for an
+hour", "close slack forever", "lock the screen in five minutes", "open mail
+and write to john"). It costs four tier 2 hits, whose extra words it cannot
+tell from a change of meaning: "scroll down to the bottom of the page",
+"turn the volume up a little", "make it louder" and "search for rust
+tutorials on the web". Those go to tier 3 instead.
 
-- "mute the sound for an hour"
-- "close slack forever"
-- "lock the screen in five minutes"
-- "open mail and write to john", which fired `mail.open`
-
-With `--no-decider`, the wrong-routine rate is 0.0% (0/272) and accuracy is
-87.1%.
-
-"Hit" means the matcher settled on the expected routine: it fired it, or it
-asked for one of its slots. Without a decider, more ambiguous-entity cases
-stay at tier 1 as `Ask`, so the tier 1 hit rate is higher there: 80.4%
-(144/179).
+With `--no-decider`: wrong-routine 0.0% (0/272), accuracy 87.1%, tier 1 hit
+80.4% (144/179). "Hit" means the matcher settled on the expected routine: it
+fired it or asked for one of its slots. Without a decider, more
+ambiguous-entity cases stay at tier 1 as `Ask`.
 
 **Tier 2 shortlist, with and without the verb-frame restriction.** The model
 is FakeDecider, so this measures the shortlist, not a model.
 
-| Set | Restricted to the frame | Unrestricted |
+| Set | Restricted (shared frames) | Unrestricted |
 |---|---|---|
-| All labeled | 72.1% (129/179) | 74.3% (133/179) |
-| Paraphrase | 44.0% (11/25) | 48.0% (12/25) |
+| All labeled | 76.0% (136/179) | 74.3% (133/179) |
+| Paraphrase | 52.0% (13/25) | 48.0% (12/25) |
 
-On this set the restriction costs a little: paraphrases whose leading verb
-is not the routine's verb ("show me my calendar" for an `open` routine) are
-filtered out.
+Before the shared frames, the restriction was 72.1% (129/179) and 44.0%
+(11/25): a paraphrase verb ("show me my calendar") selected another frame
+than the routine's (`open`).
 
 **H13 policy simulation.** This is a simulation with assumed costs, not a
 measurement. No app ran. The assumed costs are:
@@ -235,6 +269,12 @@ on 14 of 30 requests: it runs steps that the second clause makes redundant,
 or that it later has to undo.
 
 ## Known gaps
+
+- The residue rule is lexical. It sends tier 3 a paraphrase with a
+  harmless extra word ("a little", "make it"), and it would let through a
+  qualifier that happens to be a trigger word of the same routine.
+- Verbs with no shipped frame (scroll, turn on/off, turn up/down, skip,
+  set, create, lock, take) tie their routines to no frame.
 
 - The slot text is the normalized (lowercased, number-folded) transcript.
 - A negation inside a free-text slot vetoes the whole request.

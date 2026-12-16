@@ -1,7 +1,11 @@
 # reflex-log
 
-A small local logger for the requests you speak or type, with a labeling CLI
-and a report. It tests two hypotheses before the rest of Reflex is trusted:
+The local request log of Reflex. It records every request: the ones the
+running app handled (the tier that handled it, the route used,
+time-to-done, time-to-first-action, success or failure) and the ones you
+capture by hand. A CLI labels them, reports on them and follows the log live.
+
+The report answers two hypotheses before the rest of Reflex is trusted:
 
 - **H1**: 60% or more of your requests resolve at tier 1 (reflex: an exact
   routine trigger) or tier 2 (decide: a small local model picks among known
@@ -15,30 +19,89 @@ Nothing leaves the machine. The crate has no network code.
 
 ## Storage
 
-One JSONL file, by default `~/Library/Application Support/Reflex/requests.jsonl`.
-Every command takes `--file <path>` to use another file. The file and its
+One JSONL file, by default
+`~/Library/Application Support/Reflex/logs/requests.jsonl`. The home directory
+is resolved at run time, and no absolute path is ever written into a record.
+Every CLI command takes `--file <path>` to use another file. The file and its
 directory are created on first write, with mode `0600`.
 
-Each line is one record:
+Each line has a `kind`:
 
-```json
-{"id":"r18f1...-77e1-0","ts":"2026-12-15T09:00:00.000Z","source":"voice","text":"dm jack I'm late","label":{"tier":"reflex","routine":"slack.dm","reversible":false}}
-```
+- `captured`: a request you added by hand. A line with no `kind` is read as
+  `captured`, so files from earlier versions stay readable.
 
-`label` is `null` until you label the request. `tier` is `reflex`, `decide`
-or `plan` (`reflex_types::Tier`). `ts` is UTC, ISO 8601.
+  ```json
+  {"kind":"captured","id":"r18f1...","ts":"2026-12-15T09:00:00.000Z","source":"voice","text":"dm jack I'm late","label":null}
+  ```
 
-- Each append writes one whole line in a single write call on a file opened in
-  append mode, so concurrent appenders do not interleave inside a line.
-- Labeling rewrites the file through a temp file and a rename. Lines appended
-  by another process while you label are kept. If the file is replaced
-  outright, the rewrite stops and writes nothing.
+- `run`: a request the app handled. It is the app's `RequestRecord` from
+  `reflex-types`, with `kind`, `ts` (the end of the request, UTC) and `label`
+  added. No other field is added.
+
+  ```json
+  {"kind":"run","ts":"2026-12-15T09:00:00.000Z","label":null,"request_id":"q42","request":"dm jack I'm late","tier":"reflex","routine":"slack.dm","app":"slack","route":"slack.dm#url","request_end_unix_ms":1765789200000,"first_action_unix_ms":1765789200120,"done_unix_ms":1765789200410,"steps_run":2,"steps_skipped":0,"confirmations":0,"ok":true}
+  ```
+
+`label` is `null` until you label the request. `tier` is `reflex`, `decide` or
+`plan` (`reflex_types::Tier`).
+
+Earlier versions kept the hand-captured log at
+`~/Library/Application Support/Reflex/requests.jsonl`. The first CLI command
+that uses the default location moves that file to the new place. If both
+files exist, the CLI warns and prints the command that merges them.
+
+How the file is written:
+
+- A sidecar lock file (`.requests.jsonl.lock`) coordinates writers:
+  - Each append takes it exclusively, opens the log afresh and writes the
+    whole line in one call. Appends from several threads or processes never
+    interleave inside a line.
+  - Reading takes the lock shared, so a reader never sees half a line.
+  - Labeling rewrites the file through a temp file and a rename, holding the
+    lock from reading the file to the rename. Lines the app appends while you
+    label are kept, and no append can land on the file being replaced.
 - A line that is not a valid record is reported by line number on stderr
   (`warning: line 3 skipped: invalid JSON at column 12 (the line is kept in the file)`),
-  never with its content. It is kept verbatim on rewrite.
+  never with its content. It is counted in the report and kept verbatim on
+  rewrite.
 
-Errors and warnings never contain request text. Only `label` (the prompt) and
-`export` print requests, to your own terminal.
+## The app's recorder
+
+`RequestLog` implements `reflex_types::Recorder`. The app creates one and
+shares it between threads:
+
+```rust
+use reflex_log::{LogOptions, RequestLog};
+let log = RequestLog::open_default(LogOptions::from_env())?;
+// executor: recorder.record_request(&request_record);
+```
+
+- `record_request` appends one `run` line per request.
+- `record` (one `ActionRecord` per action) is off by default. With
+  `LogOptions { record_actions: true, .. }`, actions go to `actions.jsonl` next
+  to the request log. Action records hold the actions as rendered, which can
+  include typed text; the caller redacts secure fields.
+- `Recorder` methods cannot return errors. Failed appends are counted in
+  `RequestLog::errors()`; `write_request` and `write_action` return them.
+
+## Privacy
+
+- Request text is your own words. It stays on this machine. Errors and
+  warnings never contain it. Only `label`, `tail`, `misses`, `export` and the
+  slowest-ten table in `report` print it, and only to your terminal. The JSON
+  report leaves it out.
+- **Hashed mode** (off by default): set `REFLEX_LOG_HASH=1` (read by
+  `LogOptions::from_env()` and by `add` and `capture`), or set
+  `hash_requests: true` in `LogOptions`.
+  - Each request is stored as `sha256:<hex>`: the hash of a per-install random
+    salt plus the request, after trimming, lowercasing and collapsing spaces.
+  - The salt sits in `.request-hash-salt` beside the log (mode 0600).
+  - Identical requests still group together in `misses`. Labeling is
+    impractical, because you see hashes, so leave it off during the H1 study.
+  - In hashed mode the action log also hashes the request and redacts the
+    text of typing actions.
+  - Hashing protects a copied log file, not a compromised machine: whoever has
+    the salt can test guesses.
 
 ## Commands
 
@@ -47,12 +110,14 @@ Build with `cargo build -p reflex-log --release`. The binary is
 
 | Command | What it does |
 |---|---|
-| `add <text>...` | Records one typed request. Words are joined with spaces. |
+| `add <text>...` | Records one typed request by hand. Words are joined with spaces. |
 | `capture [--source voice\|typed]` | Records one request per stdin line until EOF. Blank lines are skipped. Default source `typed`. |
-| `label` | Asks about each unlabeled request. |
+| `label` | Asks about each unlabeled request, hand-captured or handled by the app. |
 | `label --all` | Walks every request so wrong labels can be corrected. |
-| `relabel <id>...` | Labels the requests with these ids again (ids come from `export`). |
-| `report [--json]` | The H1 and H2 numbers, as a table or as JSON. |
+| `relabel <id>...` | Labels the requests with these ids again (ids from `export`, `tail` or the report). |
+| `report [--json]` | H1 and H2, and what the app did: per tier and per route, success rate and median and p95 time-to-done and time-to-first-action; the slowest ten; the tier 3 count. |
+| `misses` | Requests the app sent to tier 3, grouped and most frequent first: the candidates for new hand-written routes. |
+| `tail [-n N] [--no-follow]` | Prints the last N requests (default 10), then each new one as it arrives, until Ctrl-C. |
 | `export` | All records as JSONL on stdout. |
 | `help` | Usage. |
 
@@ -63,18 +128,26 @@ reflex-log add open slack and dm jack
 reflex-log add -- -5 degrees on the thermostat     # text starting with '-' goes after --
 reflex-log capture                                 # type one request per line, Ctrl-D to end
 my-transcriber | reflex-log capture --source voice
+reflex-log tail                                    # watch the app while you try things
 reflex-log label
 reflex-log label --all
-reflex-log relabel r18f18bdae817fc60-77e1-0
+reflex-log relabel q42
 reflex-log report
-reflex-log report --json > h1.json
+reflex-log report --json > report.json
+reflex-log misses
 reflex-log export > backup.jsonl
 reflex-log --file /tmp/try.jsonl report            # any command on another file
 ```
 
+`tail` prints one line per request. For an app request the line shows the
+time, the tier, the route, the time-to-done (or `not done`), `ok` or `FAILED`,
+and the text.
+
 ### Labeling
 
-For each request, `label` shows the time, the source and the text, then asks:
+For each request, `label` shows the time, the source and the text. For an
+app request it also shows what the app did (`app: tier 1, route slack.dm#url,
+ok, done in 410 ms`). Then it asks:
 
 1. `tier (1/2/3, s = skip, q = quit)`: the cheapest tier that would resolve it.
    1 = a fixed trigger phrase would catch it exactly; 2 = a small local model
@@ -92,17 +165,29 @@ pipe them in.
 
 ### Report
 
-The report shows:
+From your labels:
 
 - **H1**: labeled requests at tier 1 or 2 over all labeled requests, as
   `numerator/denominator = percent`.
 - Under 20 labeled requests it prints `not enough data` next to the counts.
   From 20 on it states the verdict: `supported` (60% or more), `not supported`
   (30% up to under 60%), or `killed` (under 30%).
-- Counts per tier, per routine, requests with no routine, and the number of
-  distinct routines (H2 inputs).
-- The reversible share, counts by source, the first and last timestamps, and
-  the number of distinct UTC days.
+- Labeled requests per tier, per routine, with no routine, and the number of
+  distinct routines (H2 inputs). The reversible share.
+
+From the app's run records:
+
+- Success rate, and the number of requests whose goal was never observed.
+- How many requests fell through to tier 3. `misses` lists them.
+- Per tier that handled the request, and per route: requests, ok%, and the
+  median and p95 of time-to-done and of time-to-first-action, in ms.
+  Percentiles use the nearest-rank method, so the median of an even count is
+  the lower middle sample.
+- The ten slowest requests by time-to-done, with id, tier, route and outcome.
+  The table shows their text; the JSON does not.
+
+Overall: counts by source (voice, typed, app), the first and last timestamps,
+and the number of distinct UTC days.
 
 `--json` prints the same numbers. Exit codes: 0 success, 1 error, 2 usage error.
 
@@ -116,19 +201,22 @@ CARGO_TARGET_DIR=target/reflex-log cargo clippy -p reflex-log --all-targets -- -
 cargo fmt -p reflex-log -- --check
 ```
 
-The tests use temp files only. Several run the built binary end to end.
+The tests use temp files and temp `HOME` directories only. Several run the built binary
+end to end.
 
 ## How to run the one-week study
 
 The goal is one honest week of your real requests, labeled, so the report can
 say whether H1 holds before the rest of Reflex is trusted.
 
-**Every day, as you go.** Each time you want the computer to do something,
-log it right away, before doing it by hand. Use `reflex-log add <what you
-want>`, or keep a terminal open on `reflex-log capture` and type one request
-per line. If you dictate, pipe the transcript into
-`reflex-log capture --source voice`. Do not filter: small, odd and failed
-requests all count. Write them the way you would say them to an assistant.
+**Every day, as you go.** Requests you give the Reflex app are logged by the
+app itself. For anything you do without the app, log it right away, before
+doing it by hand: `reflex-log add <what you want>`, or keep a terminal open on
+`reflex-log capture` and type one request per line. If you dictate, pipe the
+transcript into `reflex-log capture --source voice`. Do not filter: small, odd
+and failed requests all count. Write them the way you would say them to an
+assistant. `reflex-log tail` in a spare terminal shows each request as it
+lands.
 
 **Every evening, about five minutes.** Run `reflex-log label` while you still
 remember the context.
@@ -143,7 +231,8 @@ remember the context.
 - Fix mistakes with `reflex-log label --all` or `reflex-log relabel <id>`.
 
 **After seven days.** Run `reflex-log report`, then save the numbers with
-`reflex-log report --json > h1.json`.
+`reflex-log report --json > h1.json`. `reflex-log misses` lists what the app
+had to send to tier 3: the first routes worth writing by hand.
 
 - Check that the date range spans seven days and that at least 20 requests are
   labeled. The verdict needs 20 and is more trustworthy with many more.

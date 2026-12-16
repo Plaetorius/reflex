@@ -31,6 +31,8 @@ fn tree() -> AxTree {
     AxTree {
         app: "fixture".into(),
         captured_unix_ms: 1,
+        partial: false,
+        pid: None,
         frontmost: true,
         window_title: None,
         root,

@@ -32,8 +32,8 @@ use crate::EntityResolver;
 use reflex_decide::{confirm_question, intent_question, slot_question, Shortlist, CONFIRM_YES};
 use reflex_types::{
     render_url, AppId, CancelToken, DecideAnswer, DecideContext, DecideError, DecisionModel,
-    Embedder, ObjectType, Resolve, RiskClass, Route, Routine, RoutineId, SlotValue, SlotValues,
-    Status, Store, StoreError, Tier, TranscriptEvent, TranscriptUpdate,
+    Embedder, Entity, ObjectType, Resolve, RiskClass, Route, Routine, RoutineId, SlotValue,
+    SlotValues, Status, Store, StoreError, Tier, TranscriptEvent, TranscriptUpdate,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -55,6 +55,10 @@ pub struct MatchConfig {
     /// A partial with no trigger match and at least this many words opens
     /// the tier 3 connection. Default 3.
     pub connect_after_words: usize,
+    /// After tier 2 picks a routine, escalate instead of acting when the
+    /// request has content words the routine does not account for
+    /// ([`Tier1::residue`]). Default true.
+    pub residue_rule: bool,
 }
 
 impl Default for MatchConfig {
@@ -64,6 +68,7 @@ impl Default for MatchConfig {
             shortlist_k: 5,
             restrict_to_frame: true,
             connect_after_words: 3,
+            residue_rule: true,
         }
     }
 }
@@ -1092,6 +1097,19 @@ impl Matcher {
                     why.push_str(&format!("; slot {slot:?} is always asked"));
                     (slot, Some(heard), Vec::new())
                 }
+                PendingSlot::Confirm {
+                    slot,
+                    heard,
+                    candidate,
+                    score,
+                } => {
+                    why.push_str(&format!(
+                        "; {heard:?} only approximately names {:?} (similarity {score:.2}) \
+                         in slot {slot:?}, confirm with the user",
+                        entity_label(&candidate)
+                    ));
+                    (slot, Some(heard), vec![candidate])
+                }
             };
             return Ok(self.decision(
                 req,
@@ -1180,7 +1198,8 @@ impl Matcher {
 
     /// The routines put to the decision model for a text: `hints` first,
     /// then the shortlist. With `restrict` and a verb frame, only routines
-    /// of that frame (falling back to all when the frame has none).
+    /// of that frame or of a frame it shares candidates with
+    /// ([`Frames::shares`]), falling back to all when there is none.
     pub fn shortlist_for(
         &self,
         text: &str,
@@ -1201,7 +1220,7 @@ impl Matcher {
             self.tier1
                 .routine(id)
                 .and_then(|r| self.tier1.frames().of_routine(r))
-                .is_some_and(|f| &f.verb == verb)
+                .is_some_and(|f| self.tier1.frames().shares(verb, &f.verb))
         };
         let all = shortlist
             .top_k(text, shortlist.len())
@@ -1287,6 +1306,19 @@ impl Matcher {
         let Some(routine) = self.tier1.routine(&id) else {
             return Ok(self.escalate(req, None, p, why, None));
         };
+        if self.config.residue_rule {
+            let left = self
+                .tier1
+                .residue(&id, &req.words, &self.slot_words(routine, &req.words));
+            if !left.is_empty() {
+                why.push_str(&format!(
+                    "; tier 2 picked {id} ({p:.2}) but it does not account for {:?}: \
+                     the whole request goes to tier 3",
+                    left.join(" ")
+                ));
+                return Ok(self.escalate(req, Some(id), p, why, None));
+            }
+        }
         let th = routine.thresholds;
         why.push_str(&format!("; tier 2 picked {id} with probability {p:.2}"));
         if p >= th.accept {
@@ -1304,7 +1336,17 @@ impl Matcher {
         self.race(req, routine, decider.clone(), p, why)
     }
 
-    /// A routine chosen by tier 2: find its slots, then settle.
+    /// A routine chosen by tier 2 with probability `p`: find its slots,
+    /// then settle.
+    ///
+    /// The confidence of the decision is the minimum of `p` and the name
+    /// score of every entity slot. The minimum, not the product: the model
+    /// read the same words the name came from, so the two are not
+    /// independent, and the product would turn two signals that each clear
+    /// `accept` (0.9 and 0.9) into a refusal (0.81). The minimum says the
+    /// decision is as sure as its least sure part. A name below `accept`,
+    /// or one heard only approximately for an irreversible routine, is
+    /// asked about with that one candidate.
     fn tier2_fire(
         &self,
         req: &Req<'_>,
@@ -1313,62 +1355,127 @@ impl Matcher {
         why: String,
         race: Option<RaceReport>,
     ) -> Result<Decision, MatchError> {
-        let (slots, pending) = self.slots_from_paraphrase(routine, &req.words)?;
+        let irreversible = self.tier1.irreversible(&routine.id)
+            || self
+                .tier1
+                .frames()
+                .leading(&req.words)
+                .is_some_and(|h| h.frame.risk == RiskClass::Irreversible);
+        let (slots, pending, names) =
+            self.slots_from_paraphrase(routine, &req.words, irreversible)?;
+        let confidence = names.into_iter().fold(p, f32::min);
         let mut d = self.settle(
             req,
             Tier::Decide,
             routine.id.clone(),
             slots,
             pending,
-            p,
+            confidence,
             why,
         )?;
         d.race = race;
         Ok(d)
     }
 
+    /// Positions of the request words that name a cached entity for one of
+    /// the routine's entity slots.
+    fn slot_words(&self, routine: &Routine, words: &[String]) -> HashSet<usize> {
+        let resolver = self.tier1.resolver();
+        routine
+            .slots
+            .values()
+            .filter(|spec| spec.resolve == Resolve::EntityCache)
+            .flat_map(|spec| resolver.find_in(words, spec.app.as_ref(), spec.ty))
+            .flat_map(|span| span.start..span.start + span.words.len())
+            .collect()
+    }
+
     /// Slot values of a routine for a request that matched none of its
     /// triggers: entity slots are found by scanning the request for cached
-    /// names; other slots cannot be placed and count as missing.
+    /// names; other slots cannot be placed and count as missing. Also
+    /// returns the name score of each entity slot filled.
     fn slots_from_paraphrase(
         &self,
         routine: &Routine,
         words: &[String],
-    ) -> Result<(SlotValues, Vec<PendingSlot>), MatchError> {
+        irreversible: bool,
+    ) -> Result<(SlotValues, Vec<PendingSlot>, Vec<f32>), MatchError> {
         let mut slots = SlotValues::new();
         let mut pending = Vec::new();
+        let mut scores = Vec::new();
         let resolver = self.tier1.resolver();
+        let accept = routine.thresholds.accept;
         for (name, spec) in &routine.slots {
             if !self.tier1.needs(&routine.id, name) {
                 continue;
             }
-            let span = match spec.resolve {
-                Resolve::EntityCache => resolver
-                    .find_in(words, spec.app.as_ref(), spec.ty)
-                    .into_iter()
-                    .next(),
-                _ => None,
+            let spans = match spec.resolve {
+                Resolve::EntityCache => resolver.find_in(words, spec.app.as_ref(), spec.ty),
+                _ => Vec::new(),
             };
-            let Some(span) = span else {
+            if spans.is_empty() {
                 pending.push(PendingSlot::Missing { slot: name.clone() });
                 continue;
-            };
-            match resolver.resolve(&span, spec.app.as_ref(), spec.ty, true)? {
-                EntityLookup::Resolved(e, _) => {
+            }
+            // Every distinct place in the request that names someone is
+            // resolved. Two places naming different entities are ambiguous:
+            // the slot is asked, never filled with the first.
+            let mut found: Vec<(Entity, f32)> = Vec::new();
+            let mut ambiguous: Vec<Entity> = Vec::new();
+            let mut not_found = None;
+            for span in &spans {
+                match resolver.resolve(&span.words, spec.app.as_ref(), spec.ty, true)? {
+                    EntityLookup::Resolved(e, s) => {
+                        if !found.iter().any(|(f, _)| *f == e) {
+                            found.push((e, s));
+                        }
+                    }
+                    EntityLookup::Ambiguous(c) => ambiguous.extend(c),
+                    EntityLookup::NotFound => {
+                        not_found.get_or_insert_with(|| span.words.join(" "));
+                    }
+                }
+            }
+            let heard = spans
+                .iter()
+                .map(|s| s.words.join(" "))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !ambiguous.is_empty() || found.len() > 1 {
+                let mut candidates: Vec<Entity> = found.into_iter().map(|(e, _)| e).collect();
+                for e in ambiguous {
+                    if !candidates.contains(&e) {
+                        candidates.push(e);
+                    }
+                }
+                pending.push(PendingSlot::Ambiguous {
+                    slot: name.clone(),
+                    heard,
+                    candidates,
+                });
+                continue;
+            }
+            match found.pop() {
+                Some((e, s)) if s < 1.0 && (irreversible || s < accept) => {
+                    scores.push(s);
+                    pending.push(PendingSlot::Confirm {
+                        slot: name.clone(),
+                        heard,
+                        candidate: e,
+                        score: s,
+                    });
+                }
+                Some((e, s)) => {
+                    scores.push(s);
                     slots.insert(name.clone(), SlotValue::Entity(e));
                 }
-                EntityLookup::Ambiguous(candidates) => pending.push(PendingSlot::Ambiguous {
+                None => pending.push(PendingSlot::NotFound {
                     slot: name.clone(),
-                    heard: span.join(" "),
-                    candidates,
-                }),
-                EntityLookup::NotFound => pending.push(PendingSlot::NotFound {
-                    slot: name.clone(),
-                    heard: span.join(" "),
+                    heard: not_found.unwrap_or(heard),
                 }),
             }
         }
-        Ok((slots, pending))
+        Ok((slots, pending, scores))
     }
 
     /// A shaky tier 2 match: tier 3 starts on one thread while the decision

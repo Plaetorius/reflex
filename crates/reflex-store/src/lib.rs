@@ -23,14 +23,24 @@
 //! The [`yaml`](parse_yaml) functions parse and validate hand-written app maps
 //! and routines without a database; [`SqliteStore::load_dir`] loads a whole
 //! directory of them. YAML is untrusted: see [`Trust`] and [`apply_trust`].
+//!
+//! [`SqliteStore::load_at_start`] is the one call the app makes at start
+//! (decision D30): the bundled maps embedded in the build, the user's own
+//! routes folder and `entities.yaml`, and generated "open X" routines for
+//! installed apps. See [`Startup`].
 #![forbid(unsafe_code)]
 
 mod schema;
 mod sqlite;
+mod startup;
 mod yaml;
 
 pub use schema::SCHEMA_VERSION;
 pub use sqlite::{default_path, AppRouteTimes, SqliteStore, KEPT_DURATIONS, KEPT_ROUTE_TIMES};
+pub use startup::{
+    bundled_map_files, default_app_dirs, open_routines, parse_entities, InstalledApp, Startup,
+    StartupReport, UserFiles, ENTITIES_TEMPLATE,
+};
 pub use yaml::{
     apply_trust, check_doc, parse_yaml, parse_yaml_file, parse_yaml_file_with_trust, FileIssue,
     LoadReport, ParsedFile, Trust, TrustNote, YamlDoc, MAX_FILES, MAX_FILE_BYTES,

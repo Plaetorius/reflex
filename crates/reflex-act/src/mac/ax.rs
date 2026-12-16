@@ -94,7 +94,12 @@ impl Element {
     }
 
     fn children(&self) -> Vec<Element> {
-        let Some(array) = self.copy_attr("AXChildren").ok().flatten() else {
+        self.elements("AXChildren")
+    }
+
+    /// The elements of an array attribute; empty when it is not an array.
+    fn elements(&self, attr: &str) -> Vec<Element> {
+        let Some(array) = self.copy_attr(attr).ok().flatten() else {
             return Vec::new();
         };
         let a = array.get();
@@ -110,6 +115,12 @@ impl Element {
                 .map(Element)
                 .collect()
         }
+    }
+
+    /// Whether both handles name the same accessibility element.
+    fn same_as(&self, other: &Element) -> bool {
+        // SAFETY: both are valid CF objects held by their `Owned`.
+        unsafe { ffi::CFEqual(self.0.get(), other.0.get()) != 0 }
     }
 
     /// The raw role, as the platform names it (`AXTextArea`).
@@ -161,6 +172,16 @@ impl Element {
     /// Sets `AXFocused` to true.
     pub fn focus(&self) -> Result<(), ActError> {
         self.set_true("AXFocused")
+    }
+
+    /// Sets `AXFrontmost` to true on an application element: the
+    /// accessibility server brings the app forward with its key window.
+    /// Unlike `NSRunningApplication activateWithOptions:`, this is not
+    /// subject to the cooperative activation of macOS 14 and later, which
+    /// ignores an activation request from a process that is not active
+    /// itself (a command-line tool or a background agent).
+    pub fn set_frontmost(&self) -> Result<(), ActError> {
+        self.set_true("AXFrontmost")
     }
 
     /// Sets `AXSelected` to true.
@@ -237,8 +258,9 @@ impl Mirror {
         let limits = Limits {
             max_depth: config.max_depth,
             timeout_s: config.messaging_timeout.as_secs_f32(),
+            deadline: std::time::Instant::now() + config.snapshot_budget,
         };
-        let (root, elements) = build(app, 0, &mut left, &limits)?;
+        let (root, elements) = build(app, 0, &mut left, &limits, false)?;
         Ok(Mirror { root, elements })
     }
 
@@ -253,13 +275,20 @@ impl Mirror {
 struct Limits {
     max_depth: usize,
     timeout_s: f32,
+    deadline: std::time::Instant,
 }
 
+/// The same walk as `MacAx`'s (reflex-ax `mac.rs`, `Walk::node`): children
+/// in `AXChildren` order, plus at the root every `AXWindows` window left
+/// out of it; the first menu of the menu bar (the Apple menu) is kept
+/// without its subtree; the node limit and the snapshot time budget stop
+/// the walk. Any difference shifts paths, so this must follow that walk.
 fn build(
     element: Element,
     depth: usize,
     left: &mut usize,
     limits: &Limits,
+    prune: bool,
 ) -> Result<(AxNode, ElementTree), ActError> {
     *left = left.saturating_sub(1);
     element.set_timeout(limits.timeout_s);
@@ -268,14 +297,23 @@ fn build(
         element,
         children: Vec::new(),
     };
-    if depth < limits.max_depth {
-        for child in tree.element.children() {
-            if *left == 0 {
+    if depth < limits.max_depth && !prune {
+        let mut children = tree.element.children();
+        if depth == 0 {
+            for w in tree.element.elements("AXWindows") {
+                if !children.iter().any(|c| c.same_as(&w)) {
+                    children.push(w);
+                }
+            }
+        }
+        let menu_bar = node.role == "MenuBar";
+        for (i, child) in children.into_iter().enumerate() {
+            if *left == 0 || std::time::Instant::now() >= limits.deadline {
                 break;
             }
             // A child that vanished or did not answer is left out, as in
             // `MacAx`, so paths stay aligned with the gated tree.
-            if let Ok((n, t)) = build(child, depth + 1, left, limits) {
+            if let Ok((n, t)) = build(child, depth + 1, left, limits, menu_bar && i == 0) {
                 node.children.push(n);
                 tree.children.push(t);
             }
@@ -299,4 +337,14 @@ pub fn focused_app_pid(timeout_s: f32) -> Option<i32> {
     // out-pointer.
     let err = unsafe { ffi::AXUIElementGetPid(app.get(), &mut pid) };
     (err == ffi::kAXErrorSuccess && pid > 0).then_some(pid)
+}
+
+/// `AXHidden` and `AXFrontmost` of a process's application element, read
+/// now from the accessibility server. `None` for an attribute that did not
+/// answer.
+pub fn app_flags(pid: i32, timeout_s: f32) -> (Option<bool>, Option<bool>) {
+    match Element::application(pid, timeout_s) {
+        Ok(app) => (app.bool_attr("AXHidden"), app.bool_attr("AXFrontmost")),
+        Err(_) => (None, None),
+    }
 }

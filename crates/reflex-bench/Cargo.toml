@@ -1,13 +1,35 @@
 [package]
 name = "reflex-bench"
-description = "Placeholder, owned by a work package. See docs/PLAN.md."
+description = "Reflex benchmark: seven clocks per action in JSONL logs, summaries, replay, the fixture task suite, confirmation metrics, the reaction benchmark and failure injection."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "reflex-bench"
+path = "src/bin/reflex-bench.rs"
+
 [dependencies]
+reflex-types.workspace = true
+# The executor. Its `mac` module (MacInput, MacKillSwitch) is compiled into
+# it on macOS; this crate never names it. See README "No real input".
+reflex-act.workspace = true
+reflex-ax.workspace = true
+reflex-gate.workspace = true
+reflex-plan.workspace = true
+reflex-store.workspace = true
+fixture-app.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile = "3"

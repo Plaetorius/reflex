@@ -178,3 +178,102 @@ fn unrelated_change_does_not_finish_wait_and_idle_wait_does_not_poll() {
     );
     assert_eq!(source.1.load(Ordering::SeqCst), 1);
 }
+
+/// The fixture, with every snapshot counted and optionally marked partial.
+struct Wrapped {
+    world: Arc<FixtureWorld>,
+    snapshots: AtomicUsize,
+    partial: bool,
+}
+impl Wrapped {
+    fn new(partial: bool) -> Arc<Self> {
+        Arc::new(Wrapped {
+            world: Arc::new(FixtureWorld::new()),
+            snapshots: AtomicUsize::new(0),
+            partial,
+        })
+    }
+}
+impl AxSource for Wrapped {
+    fn trusted(&self) -> bool {
+        self.world.trusted()
+    }
+    fn frontmost(&self) -> Result<AppId, AxError> {
+        self.world.frontmost()
+    }
+    fn snapshot(&self, app: &AppId) -> Result<AxTree, AxError> {
+        self.snapshots.fetch_add(1, Ordering::SeqCst);
+        let mut tree = self.world.snapshot(app)?;
+        tree.partial = self.partial;
+        Ok(tree)
+    }
+    fn subscribe(&self, app: &AppId) -> Result<Receiver<AxEvent>, AxError> {
+        self.world.subscribe(app)
+    }
+}
+
+#[test]
+fn a_partial_tree_never_passes() {
+    let source = Wrapped::new(true);
+    let checker = EventChecker::new(source.clone());
+    let w = source.world.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(40));
+        open_maria(&w);
+    });
+    // True on what was read, both at the start and after the event, but the
+    // tree is partial, so it is unknown and the wait runs out.
+    for p in [
+        "window.title contains Fixture",
+        "window.title contains Maria",
+    ] {
+        let (outcome, tree) = checker.wait_for_with_tree(
+            &app_id(),
+            &pred(p),
+            Duration::from_millis(250),
+            &CancelToken::new(),
+        );
+        assert_eq!(outcome, CheckOutcome::TimedOut, "{p}");
+        assert!(tree.unwrap().partial);
+    }
+}
+
+/// Answers from the fixture's own tree, counting its calls.
+struct Quick(Arc<FixtureWorld>, AtomicUsize);
+impl reflex_ax::QuickCheck for Quick {
+    fn quick_check(&self, app: &AppId, p: &Predicate) -> Option<Result<bool, AxError>> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        Some(self.0.snapshot(app).map(|t| reflex_ax::eval(p, &t)))
+    }
+}
+
+#[test]
+fn the_quick_path_answers_events_and_a_snapshot_records_the_pass() {
+    let source = Wrapped::new(false);
+    let quick = Arc::new(Quick(source.world.clone(), AtomicUsize::new(0)));
+    let checker = EventChecker::new(source.clone()).with_quick(quick.clone());
+    let w = source.world.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        w.perform(
+            Some(&app_id()),
+            &StepAction::AxPress(reflex_types::Selector::id("mute")),
+            false,
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(50));
+        open_maria(&w);
+    });
+    let (outcome, tree) = checker.wait_for_with_tree(
+        &app_id(),
+        &pred("window.title contains Maria"),
+        Duration::from_secs(2),
+        &CancelToken::new(),
+    );
+    assert!(outcome.passed());
+    assert!(tree.unwrap().window_title.unwrap().contains("Maria"));
+    // One snapshot at the start and one for the record; the unrelated event
+    // and the passing one were judged by the quick path.
+    assert_eq!(source.snapshots.load(Ordering::SeqCst), 2);
+    assert!(quick.1.load(Ordering::SeqCst) >= 2);
+}

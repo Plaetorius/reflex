@@ -56,7 +56,7 @@ CARGO_TARGET_DIR=target/reflex-decide cargo run --release -p reflex-decide --fea
   --bin reflex-decide-bench -- --model <model.gguf> --prefix-cache --json <out.json>
 ```
 
-Options: `--runtime llama|candle`, `--tokenizer <json>` (candle), `--template raw|chatml`, `--style letter|slot`, `--prefix-cache`, `--cpu`, `--warmup <n>`, `--restriction off|on|both`, `--routines <json> --questions <jsonl> [--frames <json>]` for another set, `--repeat <n>`, `--temperature <t>`. Run with `--help` for the full list. Results and the model choice are in `MODELS.md`.
+Options: `--runtime llama|candle`, `--tokenizer <json>` (candle), `--template raw|chatml`, `--style letter|slot`, `--prefix-cache`, `--cpu`, `--warmup <n>`, `--restriction off|on|both`, `--routines <json> --questions <jsonl> [--frames <json>]` for another set, `--repeat <n>`, `--temperature <t>`. Run with `--help` for the full list. Results, the model choice and the **state when paused** (tier 2 is deferred by "MVP first", D30) are in `MODELS.md`.
 
 ## Question file format
 

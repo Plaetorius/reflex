@@ -1,6 +1,6 @@
 //! The executor: policy over an input sink.
 
-use crate::{AppControl, ExecConfig, RunContext, RunOutcome, StepOutcome};
+use crate::{AppControl, ExecConfig, ExecError, RunContext, RunOutcome, StepOutcome};
 use reflex_types::{
     AxSource, CancelToken, Checker, Confirmer, ExecMode, Feedback, InputSink, KillSwitch, PlanStep,
     Recorder, Routine, SafetyGate, SlotValues, SpeedMode, Step,
@@ -141,6 +141,34 @@ impl Executor {
         cancel: &CancelToken,
     ) -> RunOutcome {
         crate::engine::run_routine(self, routine, slots, ctx, cancel)
+    }
+
+    /// Runs the routine a matcher committed to: looks `routine` up in
+    /// `store` (the matcher's view, `Store::all_routines` semantics: the
+    /// routine table, then the app maps), then [`Executor::run_routine`].
+    /// Put the request-end time (`RunContext::with_request_end`) and, when
+    /// the matcher decided it, the route order
+    /// (`RunContext::with_route_order`) in `ctx`. The request record is in
+    /// `RunOutcome::request`, and was sent to the recorder.
+    pub fn run_committed(
+        &self,
+        store: &dyn reflex_types::Store,
+        routine: &reflex_types::RoutineId,
+        slots: &SlotValues,
+        ctx: &RunContext,
+        cancel: &CancelToken,
+    ) -> Result<RunOutcome, ExecError> {
+        let found = match store.routine(routine) {
+            Ok(Some(r)) => Some(r),
+            Ok(None) => store
+                .all_routines(None)
+                .map_err(|e| ExecError::UnknownRoutine(format!("{routine}: {e}")))?
+                .into_iter()
+                .find(|r| &r.id == routine),
+            Err(e) => return Err(ExecError::UnknownRoutine(format!("{routine}: {e}"))),
+        };
+        let found = found.ok_or_else(|| ExecError::UnknownRoutine(routine.to_string()))?;
+        Ok(self.run_routine(&found, slots, ctx, cancel))
     }
 
     /// Runs one streamed step, for tier 3. `index` is the step's position in

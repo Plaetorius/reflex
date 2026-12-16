@@ -1,0 +1,630 @@
+//! [`LocalTranscriber`]: push-to-talk speech-to-text behind
+//! [`reflex_types::Transcriber`], served by a helper process on this machine.
+//!
+//! The helper loads the models once, in the background, when the transcriber
+//! is made. It captures the microphone itself (AVAudioEngine), only between
+//! `start` (key down) and `stop` (key up), so audio crosses one pipe, from the
+//! helper to this process, once per utterance (for
+//! [`Transcriber::last_utterance_audio`]). Nothing is written to disk and
+//! nothing leaves the machine: this module has no network or file-writing code.
+
+use crate::locate::{self, ModelDirs};
+use crate::protocol::{self, HelperLine, MicPermission};
+use crate::session::Session;
+use reflex_types::{AudioClip, Transcriber, TranscriptEvent, VoiceError};
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Where the audio comes from.
+#[derive(Debug, Clone)]
+pub enum Input {
+    /// The default input device, captured by the helper while the key is held.
+    Microphone,
+    /// These 16 kHz mono samples, played in real time from each `start()`,
+    /// then silence until `stop()`. For tests and for running without a
+    /// microphone.
+    Samples(Arc<[f32]>),
+}
+
+/// How to build a [`LocalTranscriber`].
+#[derive(Debug, Clone)]
+pub struct TranscriberConfig {
+    /// Audio source.
+    pub input: Input,
+    /// Models directory. `None`: [`locate::models_dir`].
+    pub models_dir: Option<PathBuf>,
+    /// Helper executable. `None`: [`locate::locate_helper`].
+    pub helper: Option<PathBuf>,
+    /// How long the speech model must hear silence after the end of speech
+    /// before it ends an utterance while the key is still held. Key up always
+    /// ends the utterance at once.
+    pub end_of_utterance_debounce_ms: u32,
+    /// Chunk size for [`Input::Samples`].
+    pub chunk_ms: u32,
+}
+
+impl Default for TranscriberConfig {
+    fn default() -> Self {
+        Self {
+            input: Input::Microphone,
+            models_dir: None,
+            helper: None,
+            end_of_utterance_debounce_ms: 320,
+            chunk_ms: 80,
+        }
+    }
+}
+
+/// The helper program and its arguments. [`LocalTranscriber::with_command`]
+/// takes one to run a different helper that speaks the same protocol (the
+/// fake helper in tests).
+#[derive(Debug, Clone)]
+pub struct HelperCommand {
+    /// Executable.
+    pub program: PathBuf,
+    /// Arguments. `--live` is added.
+    pub args: Vec<OsString>,
+}
+
+/// Whether the transcriber can transcribe yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Readiness {
+    /// Models are loading. `start()` already records; transcription follows
+    /// when loading ends.
+    Loading,
+    /// Models are loaded.
+    Ready {
+        /// How long the helper took to load them.
+        load_ms: u64,
+    },
+    /// The transcriber cannot work; `start()` returns this error.
+    Failed(VoiceError),
+}
+
+/// Push-to-talk speech-to-text on this machine. See the module docs.
+pub struct LocalTranscriber {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    command: HelperCommand,
+    input: Input,
+    chunk: Duration,
+    st: Mutex<State>,
+    ready_cv: Condvar,
+}
+
+struct State {
+    generation: u64,
+    proc: Option<Proc>,
+    readiness: Readiness,
+    mic: MicPermission,
+    /// Key presses whose events are still coming, oldest first. The helper
+    /// handles them in order, so its events always belong to the front one.
+    sessions: VecDeque<Live>,
+    holding: bool,
+    restarts_left: u32,
+    restarted: bool,
+    last_clip: Option<AudioClip>,
+    last_error: Option<VoiceError>,
+    shutting_down: bool,
+}
+
+struct Proc {
+    child: Child,
+    stdin: Arc<Mutex<ChildStdin>>,
+    log_tail: Arc<Mutex<VecDeque<String>>>,
+    feeder_stop: Option<Arc<AtomicBool>>,
+}
+
+struct Live {
+    tx: Sender<TranscriptEvent>,
+    session: Session,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic while holding the lock leaves plain data behind; keep going.
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl LocalTranscriber {
+    /// Checks that the helper and the models are installed, starts the helper
+    /// and returns at once; the models load in the background (see
+    /// [`readiness`](Self::readiness)). Missing models are a
+    /// [`VoiceError::Unavailable`] that names the download command; nothing is
+    /// downloaded.
+    pub fn new(config: TranscriberConfig) -> Result<Self, VoiceError> {
+        let helper = match config.helper {
+            Some(h) if h.is_file() => h,
+            Some(h) => {
+                return Err(VoiceError::Unavailable(format!(
+                    "the speech helper was not found at {}. Build it with {}",
+                    h.display(),
+                    locate::BUILD_HELPER_COMMAND
+                )));
+            }
+            None => locate::locate_helper()?,
+        };
+        let root = match config.models_dir {
+            Some(d) => d,
+            None => locate::models_dir()?,
+        };
+        let dirs = ModelDirs::find(&root)?;
+        let args = vec![
+            "--mode".into(),
+            "two-model".into(),
+            "--eou-dir".into(),
+            dirs.streaming.into_os_string(),
+            "--tdt-dir".into(),
+            dirs.offline.into_os_string(),
+            "--eou-debounce-ms".into(),
+            config.end_of_utterance_debounce_ms.to_string().into(),
+        ];
+        Self::start_helper(
+            HelperCommand {
+                program: helper,
+                args,
+            },
+            config.input,
+            config.chunk_ms,
+        )
+    }
+
+    /// Runs `command` as the helper instead of the installed one. For tests
+    /// and diagnostics.
+    pub fn with_command(
+        command: HelperCommand,
+        input: Input,
+        chunk_ms: u32,
+    ) -> Result<Self, VoiceError> {
+        Self::start_helper(command, input, chunk_ms)
+    }
+
+    fn start_helper(
+        mut command: HelperCommand,
+        input: Input,
+        chunk_ms: u32,
+    ) -> Result<Self, VoiceError> {
+        command.args.push("--live".into());
+        let inner = Arc::new(Inner {
+            command,
+            input,
+            chunk: Duration::from_millis(u64::from(chunk_ms.max(10))),
+            st: Mutex::new(State {
+                generation: 0,
+                proc: None,
+                readiness: Readiness::Loading,
+                mic: MicPermission::Unknown,
+                sessions: VecDeque::new(),
+                holding: false,
+                restarts_left: 1,
+                restarted: false,
+                last_clip: None,
+                last_error: None,
+                shutting_down: false,
+            }),
+            ready_cv: Condvar::new(),
+        });
+        {
+            let mut st = lock(&inner.st);
+            spawn(&inner, &mut st)?;
+        }
+        Ok(Self { inner })
+    }
+
+    /// Whether the models are loaded.
+    pub fn readiness(&self) -> Readiness {
+        lock(&self.inner.st).readiness.clone()
+    }
+
+    /// Waits until the models are loaded or loading failed. Returns the load
+    /// time the helper measured.
+    pub fn wait_ready(&self, timeout: Duration) -> Result<u64, VoiceError> {
+        let deadline = Instant::now() + timeout;
+        let mut st = lock(&self.inner.st);
+        loop {
+            match &st.readiness {
+                Readiness::Ready { load_ms } => return Ok(*load_ms),
+                Readiness::Failed(e) => return Err(e.clone()),
+                Readiness::Loading => {}
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(VoiceError::Runtime(format!(
+                    "speech models still loading after {} s",
+                    timeout.as_secs()
+                )));
+            }
+            st = self
+                .inner
+                .ready_cv
+                .wait_timeout(st, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    /// Microphone permission as the helper last read it. `Unknown` until the
+    /// helper reported it, and always for [`Input::Samples`] helpers that do
+    /// not report it.
+    pub fn mic_permission(&self) -> MicPermission {
+        lock(&self.inner.st).mic
+    }
+
+    /// The last error that did not stop the transcriber (the helper exited and
+    /// was restarted, microphone refused, no input device). Cleared on read.
+    pub fn take_error(&self) -> Option<VoiceError> {
+        lock(&self.inner.st).last_error.take()
+    }
+}
+
+/// Starts a helper process and its reader threads. Called with the state lock.
+fn spawn(inner: &Arc<Inner>, st: &mut State) -> Result<(), VoiceError> {
+    let mut child = Command::new(&inner.command.program)
+        .args(&inner.command.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            VoiceError::Unavailable(format!(
+                "cannot start the speech helper {}: {e}",
+                inner.command.program.display()
+            ))
+        })?;
+    let (Some(stdin), Some(stdout), Some(stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        let _ = child.kill();
+        return Err(VoiceError::Runtime("speech helper has no pipes".into()));
+    };
+    st.generation += 1;
+    let generation = st.generation;
+    let log_tail = Arc::new(Mutex::new(VecDeque::new()));
+    let tail = Arc::clone(&log_tail);
+    std::thread::spawn(move || keep_tail(stderr, &tail));
+    let inner2 = Arc::clone(inner);
+    std::thread::spawn(move || read_events(&inner2, generation, stdout));
+    st.proc = Some(Proc {
+        child,
+        stdin: Arc::new(Mutex::new(stdin)),
+        log_tail,
+        feeder_stop: None,
+    });
+    st.readiness = Readiness::Loading;
+    Ok(())
+}
+
+/// Keeps the last 40 lines of helper stderr in memory, for error messages.
+fn keep_tail(stderr: impl Read, tail: &Mutex<VecDeque<String>>) {
+    let mut r = BufReader::new(stderr);
+    let mut line = String::new();
+    while r.read_line(&mut line).unwrap_or(0) > 0 {
+        let mut t = lock(tail);
+        t.push_back(line.trim_end().to_string());
+        if t.len() > 40 {
+            t.pop_front();
+        }
+        line.clear();
+    }
+}
+
+fn tail_text(p: &Proc) -> String {
+    let t = lock(&p.log_tail);
+    if t.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; helper log: {}",
+            t.iter().cloned().collect::<Vec<_>>().join(" | ")
+        )
+    }
+}
+
+fn write_frame(stdin: &Mutex<ChildStdin>, bytes: &[u8]) -> Result<(), VoiceError> {
+    let mut w = lock(stdin);
+    w.write_all(bytes)
+        .and_then(|_| w.flush())
+        .map_err(|e| VoiceError::Runtime(format!("speech helper pipe closed: {e}")))
+}
+
+fn read_events(inner: &Arc<Inner>, generation: u64, stdout: impl Read) {
+    let mut r = BufReader::new(stdout);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match r.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut st = lock(&inner.st);
+        if st.generation != generation {
+            return;
+        }
+        match protocol::parse_line(trimmed) {
+            Ok(l) => handle_line(inner, &mut st, l),
+            Err(e) => st.last_error = Some(VoiceError::Runtime(e)),
+        }
+    }
+    helper_exited(inner, generation);
+}
+
+fn send_all(live: &Live, events: Vec<TranscriptEvent>) {
+    for e in events {
+        // The caller may have dropped the receiver; that is fine.
+        let _ = live.tx.send(e);
+    }
+}
+
+fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
+    let now = now_ms();
+    match l {
+        HelperLine::Ready { load_ms } => {
+            st.readiness = Readiness::Ready { load_ms };
+            inner.ready_cv.notify_all();
+        }
+        HelperLine::Mic(p) => st.mic = p,
+        HelperLine::Partial { text, at_unix_ms } => {
+            if let Some(live) = st.sessions.front_mut() {
+                let evs = live.session.partial(text, at_unix_ms.unwrap_or(now));
+                send_all(live, evs);
+            }
+        }
+        HelperLine::Eou { at_unix_ms } => {
+            if let Some(live) = st.sessions.front_mut() {
+                let evs = live.session.end_of_utterance(at_unix_ms.unwrap_or(now));
+                send_all(live, evs);
+            }
+        }
+        HelperLine::Final { text, at_unix_ms } => {
+            if let Some(live) = st.sessions.front_mut() {
+                let evs = live.session.final_text(text, at_unix_ms.unwrap_or(now));
+                send_all(live, evs);
+            }
+        }
+        HelperLine::Clip {
+            started_unix_ms,
+            samples,
+        } => {
+            st.last_clip = Some(AudioClip {
+                started_unix_ms,
+                sample_rate: crate::audio::SAMPLE_RATE,
+                samples,
+            });
+        }
+        HelperLine::Done => {
+            if let Some(mut live) = st.sessions.pop_front() {
+                let evs = live.session.done(now);
+                send_all(&live, evs);
+                // Dropping `live` closes the caller's channel.
+            }
+            if st.restarted {
+                // The restarted helper finished a key press: it may restart again.
+                st.restarted = false;
+                st.restarts_left = 1;
+            }
+        }
+        HelperLine::Error { kind, message } => match kind.as_str() {
+            "not_permitted" => {
+                if !matches!(st.mic, MicPermission::Restricted) {
+                    st.mic = MicPermission::Denied;
+                }
+                st.last_error = Some(VoiceError::NotPermitted);
+            }
+            "load" => {
+                st.readiness = Readiness::Failed(VoiceError::Unavailable(message));
+                inner.ready_cv.notify_all();
+            }
+            "no_input" => st.last_error = Some(VoiceError::Unavailable(message)),
+            _ => st.last_error = Some(VoiceError::Runtime(message)),
+        },
+        HelperLine::Other(_) => {}
+    }
+}
+
+fn helper_exited(inner: &Arc<Inner>, generation: u64) {
+    let mut st = lock(&inner.st);
+    if st.generation != generation || st.shutting_down {
+        return;
+    }
+    let Some(mut p) = st.proc.take() else { return };
+    if let Some(stop) = &p.feeder_stop {
+        stop.store(true, Ordering::SeqCst);
+    }
+    // Give the exit status a moment to be collected for the message.
+    let status = (0..50)
+        .find_map(|_| match p.child.try_wait() {
+            Ok(Some(s)) => Some(s.to_string()),
+            _ => {
+                std::thread::sleep(Duration::from_millis(10));
+                None
+            }
+        })
+        .unwrap_or_else(|| {
+            let _ = p.child.kill();
+            let _ = p.child.wait();
+            "killed".into()
+        });
+    // Audio of the open key presses was in the helper and is lost: close
+    // their channels.
+    st.sessions.clear();
+    st.holding = false;
+    let why = format!("speech helper exited ({status}){}", tail_text(&p));
+    if matches!(st.readiness, Readiness::Failed(_)) {
+        return;
+    }
+    if st.restarts_left > 0 {
+        st.restarts_left -= 1;
+        st.restarted = true;
+        st.last_error = Some(VoiceError::Runtime(format!("{why}; restarted")));
+        if let Err(e) = spawn(inner, &mut st) {
+            st.readiness = Readiness::Failed(e);
+        }
+    } else {
+        st.readiness = Readiness::Failed(VoiceError::Runtime(format!(
+            "{why}, after one restart already; speech is off until the app restarts"
+        )));
+    }
+    inner.ready_cv.notify_all();
+}
+
+/// Plays `samples` then silence in real time, one chunk per period, until
+/// `stop` is set. The stop flag is checked under the stdin lock, so no audio
+/// follows the end frame.
+fn feed(
+    samples: Arc<[f32]>,
+    chunk: Duration,
+    stdin: Arc<Mutex<ChildStdin>>,
+    stop: Arc<AtomicBool>,
+) {
+    let n = (chunk.as_secs_f64() * f64::from(crate::audio::SAMPLE_RATE)).round() as usize;
+    let silence = vec![0.0f32; n];
+    let t0 = Instant::now();
+    let mut k: usize = 0;
+    loop {
+        let due = t0 + chunk * (k as u32 + 1);
+        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait);
+        }
+        let start = k * n;
+        let part: &[f32] = if start < samples.len() {
+            &samples[start..(start + n).min(samples.len())]
+        } else {
+            &silence
+        };
+        let mut w = lock(&stdin);
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        if w.write_all(&protocol::audio_frame(part)).is_err() || w.flush().is_err() {
+            return;
+        }
+        k += 1;
+    }
+}
+
+impl Inner {
+    fn key_up(&self, st: &mut State) {
+        if !st.holding {
+            return;
+        }
+        st.holding = false;
+        let now = now_ms();
+        if let Some(live) = st.sessions.back_mut() {
+            let evs = live.session.key_up(now);
+            send_all(live, evs);
+        }
+        let Some(p) = st.proc.as_mut() else { return };
+        let result = match &self.input {
+            Input::Microphone => write_frame(&p.stdin, &protocol::frame(protocol::MIC_STOP, &[])),
+            Input::Samples(_) => {
+                let mut w = lock(&p.stdin);
+                if let Some(stop) = p.feeder_stop.take() {
+                    stop.store(true, Ordering::SeqCst);
+                }
+                w.write_all(&protocol::frame(protocol::END, &[]))
+                    .and_then(|_| w.flush())
+                    .map_err(|e| VoiceError::Runtime(format!("speech helper pipe closed: {e}")))
+            }
+        };
+        if let Err(e) = result {
+            st.last_error = Some(e);
+        }
+    }
+}
+
+impl Transcriber for LocalTranscriber {
+    fn start(&self) -> Result<Receiver<TranscriptEvent>, VoiceError> {
+        let inner = &self.inner;
+        let mut st = lock(&inner.st);
+        if let Readiness::Failed(e) = &st.readiness {
+            return Err(e.clone());
+        }
+        if matches!(inner.input, Input::Microphone)
+            && matches!(st.mic, MicPermission::Denied | MicPermission::Restricted)
+        {
+            return Err(VoiceError::NotPermitted);
+        }
+        // A second key down without a key up ends the first press.
+        inner.key_up(&mut st);
+        let Some(p) = st.proc.as_mut() else {
+            return Err(VoiceError::Runtime("speech helper is not running".into()));
+        };
+        match &inner.input {
+            Input::Microphone => {
+                write_frame(&p.stdin, &protocol::frame(protocol::MIC_START, &[]))?;
+            }
+            Input::Samples(samples) => {
+                write_frame(
+                    &p.stdin,
+                    &protocol::frame(protocol::BEGIN, &now_ms().to_le_bytes()),
+                )?;
+                let stop = Arc::new(AtomicBool::new(false));
+                p.feeder_stop = Some(Arc::clone(&stop));
+                let (samples, chunk, stdin) =
+                    (Arc::clone(samples), inner.chunk, Arc::clone(&p.stdin));
+                std::thread::spawn(move || feed(samples, chunk, stdin, stop));
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        st.sessions.push_back(Live {
+            tx,
+            session: Session::new(),
+        });
+        st.holding = true;
+        Ok(rx)
+    }
+
+    fn stop(&self) {
+        let mut st = lock(&self.inner.st);
+        self.inner.key_up(&mut st);
+    }
+
+    fn last_utterance_audio(&self) -> Option<AudioClip> {
+        lock(&self.inner.st).last_clip.clone()
+    }
+}
+
+impl Drop for LocalTranscriber {
+    fn drop(&mut self) {
+        let proc = {
+            let mut st = lock(&self.inner.st);
+            st.shutting_down = true;
+            self.inner.key_up(&mut st);
+            st.sessions.clear();
+            st.proc.take()
+        };
+        let Some(mut p) = proc else { return };
+        if let Some(stop) = &p.feeder_stop {
+            stop.store(true, Ordering::SeqCst);
+        }
+        let _ = write_frame(&p.stdin, &protocol::frame(protocol::QUIT, &[]));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = p.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = p.child.kill();
+        let _ = p.child.wait();
+    }
+}

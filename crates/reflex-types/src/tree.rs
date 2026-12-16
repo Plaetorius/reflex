@@ -179,6 +179,17 @@ pub struct AxTree {
     /// When the tree was read, in Unix milliseconds. Zero when unknown.
     #[serde(default)]
     pub captured_unix_ms: u64,
+    /// True when the tree is incomplete: the walk hit a node, depth or
+    /// time limit, or a subtree could not be read. Anything that decides
+    /// on safety treats a partial tree as unknown, never as "nothing
+    /// there": a risk word may sit in the part that was not read.
+    #[serde(default)]
+    pub partial: bool,
+    /// The process the tree was read from, when the source knows it. The
+    /// sink must act on this process and refuse when it would use another:
+    /// two instances of one app are different targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i32>,
     /// True when the app was frontmost at capture time.
     #[serde(default)]
     pub frontmost: bool,
@@ -379,6 +390,8 @@ mod tests {
         AxTree {
             app: "fixture".into(),
             captured_unix_ms: 0,
+            partial: false,
+            pid: None,
             frontmost: true,
             window_title: Some("Main".into()),
             root,

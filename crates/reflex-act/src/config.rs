@@ -75,6 +75,11 @@ pub struct ExecConfig {
     /// Most re-gates per step when the state changes between the gate and
     /// delivery. One more change and the step is stopped.
     pub max_regates: u32,
+    /// Whether `click` steps (pixel clicks) may run. Off by default (the
+    /// MVP configuration, D30): a `click` step is then refused before the
+    /// gate with [`crate::ExecError::ClickDisabled`] and nothing moves the
+    /// pointer.
+    pub allow_click: bool,
 }
 
 impl Default for ExecConfig {
@@ -85,6 +90,7 @@ impl Default for ExecConfig {
             poll: DEFAULT_POLL,
             pauses: Pauses::default(),
             max_regates: DEFAULT_MAX_REGATES,
+            allow_click: false,
         }
     }
 }

@@ -41,11 +41,11 @@ mod normalize;
 mod words;
 
 pub use gate::{
-    is_button_like_role, is_text_input_role, WordGate, BUTTON_LIKE_ROLES,
+    is_button_like_role, is_return_like, is_text_input_role, WordGate, BUTTON_LIKE_ROLES,
     DEFAULT_ADVISORY_THRESHOLD, DEFAULT_COUNTDOWN_MS, TEXT_INPUT_ROLES,
 };
 pub use normalize::{normalize, normalize_joined};
 pub use words::{
     Concept, Lang, AFFIRMATIVE_WORDS, BACK_OUT_WORDS, CONTEXT_WORDS, FREE_TEXT_KEYS, RISKY_CHORDS,
-    RISK_WORDS,
+    RISK_WORDS, SAFE_CTRL_CHORDS,
 };

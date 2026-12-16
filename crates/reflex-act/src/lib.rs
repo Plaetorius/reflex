@@ -62,6 +62,7 @@
 
 mod config;
 mod context;
+mod delivery;
 mod doubles;
 mod engine;
 mod error;
@@ -85,3 +86,4 @@ pub use outcome::{
     RouteResult, RouteSkip, RouteUsed, RunOutcome, RunStatus, SkipReason, StepOutcome, StepStatus,
 };
 pub use prepare::{AppControl, Preparation, PrepareFor, Prepared};
+pub use resolve::MENU_SEPARATOR;

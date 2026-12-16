@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 /// Settings shared by both planners. Every limit is a bound on what a
 /// runaway or hostile model can make the planner do.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlannerConfig {
     /// Upper bound on output tokens per turn, passed to the provider.
     pub max_tokens: u32,
@@ -44,6 +44,12 @@ pub struct PlannerConfig {
     /// URL schemes allowed in `open` steps besides `http`, `https` and the
     /// target app map's schemes. Denied schemes are ignored.
     pub extra_url_schemes: Vec<String>,
+    /// Most a request may cost, in US dollars, as the provider reports it
+    /// in `LlmUsage::cost_usd` (an estimate from listed prices). Checked
+    /// after each model turn: when reached, no further turn is sent and the
+    /// request fails. `None`, or a provider that reports no cost, means no
+    /// limit.
+    pub max_request_cost_usd: Option<f64>,
     /// Realtime backend only: screen frames may be sent to the provider.
     /// False by default, and while false the realtime planner refuses to
     /// plan, so frames never leave the machine by default.
@@ -63,6 +69,7 @@ impl Default for PlannerConfig {
             idle_timeout: Duration::from_secs(30),
             limits: TurnLimits::default(),
             extra_url_schemes: Vec::new(),
+            max_request_cost_usd: Some(0.02),
             allow_frames: false,
         }
     }
@@ -424,6 +431,7 @@ impl Run<'_> {
                 if self.stats.turns >= self.cfg().max_turns {
                     return Ok(true);
                 }
+                self.check_cost()?;
                 let t0 = Instant::now();
                 self.send_changed_frame()?;
                 self.commit()?;
@@ -434,9 +442,10 @@ impl Run<'_> {
                 if self.stats.turns >= self.cfg().max_turns {
                     return Ok(true);
                 }
+                self.check_cost()?;
                 self.stats.replans += 1;
                 let t0 = Instant::now();
-                let tree = self.observer.tree();
+                let tree = self.target_tree();
                 let text = prompt::feedback_text(
                     self.delivered.len(),
                     &Feedback::CheckFailed(why),
@@ -450,6 +459,35 @@ impl Run<'_> {
                 self.observation_us = Some(us(t0.elapsed()));
                 Ok(false)
             }
+        }
+    }
+
+    /// The target app's tree. A tree of any other app is never sent: when
+    /// the request names an app and the observer returns another app's
+    /// tree, the model is told no tree is available.
+    fn target_tree(&self) -> Option<reflex_types::AxTree> {
+        let tree = self.observer.tree()?;
+        match &self.request.app {
+            Some(app) if *app != tree.app => None,
+            _ => Some(tree),
+        }
+    }
+
+    /// Fails the request when what it has cost reaches
+    /// `max_request_cost_usd`.
+    fn check_cost(&mut self) -> Result<(), Fail> {
+        let Some(limit) = self.cfg().max_request_cost_usd else {
+            return Ok(());
+        };
+        let mut spent = self.usage_acc;
+        if let Some(s) = &self.session {
+            spent.add(&usage_diff(&s.usage(), &self.usage_base));
+        }
+        match spent.cost_usd {
+            Some(c) if c >= limit => Err(Fail::Plan(PlanError::Llm(LlmError::Provider(format!(
+                "request budget reached: ${c:.4} of ${limit:.4}"
+            ))))),
+            _ => Ok(()),
         }
     }
 
@@ -547,7 +585,7 @@ impl Run<'_> {
 
     fn start_turn(&mut self, note: Option<String>) -> Result<(), Fail> {
         let t0 = Instant::now();
-        let tree = self.observer.tree();
+        let tree = self.target_tree();
         let mut text = prompt::user_turn(self.request, tree.as_ref(), self.cfg().limits);
         if let Some(note) = note.filter(|n| !n.is_empty()) {
             text.push_str(&note);
@@ -671,6 +709,7 @@ impl Run<'_> {
         self.stats.rejections.push(safe.clone());
         if self.stats.invalid_lines >= self.cfg().max_invalid_lines {
             self.needs_drain = true;
+            self.try_cancel_turn();
             return Err(Fail::Plan(PlanError::Malformed(format!(
                 "{} invalid lines; last: {safe}",
                 self.stats.invalid_lines
@@ -693,6 +732,7 @@ impl Run<'_> {
         let line = match item {
             Err(LineError::TooManySteps { limit }) => {
                 self.needs_drain = true;
+                self.try_cancel_turn();
                 return Err(Fail::Plan(PlanError::Malformed(format!(
                     "more than {limit} steps in one request"
                 ))));

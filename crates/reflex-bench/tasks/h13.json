@@ -1,0 +1,2268 @@
+{
+ "requests": [
+  {
+   "name": "open-maria-u3-and-mute-cold",
+   "text": "open maria garcia and mute",
+   "words": [
+    {
+     "word": "open",
+     "end_ms": 300
+    },
+    {
+     "word": "maria",
+     "end_ms": 645
+    },
+    {
+     "word": "garcia",
+     "end_ms": 1035
+    },
+    {
+     "word": "and",
+     "end_ms": 1290
+    },
+    {
+     "word": "mute",
+     "end_ms": 1590
+    }
+   ],
+   "first_clause_words": 3,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U3",
+       "expect": "window.title contains \"Maria Garcia\"",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "ax_set": {
+        "target": {
+         "identifier": "mute"
+        },
+        "value": "1"
+       },
+       "expect": "value(id=mute) == \"1\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U3",
+     "expect": "window.title contains \"Maria Garcia\"",
+     "irreversible": false
+    },
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Maria Garcia\" && value(id=mute) == \"1\"",
+   "setup": [
+    {
+     "quit": "fixture"
+    }
+   ],
+   "app_running": false,
+   "needs_connection": false
+  },
+  {
+   "name": "open-wei-u4-and-mute-cold",
+   "text": "open wei chen and mute",
+   "words": [
+    {
+     "word": "open",
+     "end_ms": 300
+    },
+    {
+     "word": "wei",
+     "end_ms": 555
+    },
+    {
+     "word": "chen",
+     "end_ms": 855
+    },
+    {
+     "word": "and",
+     "end_ms": 1110
+    },
+    {
+     "word": "mute",
+     "end_ms": 1410
+    }
+   ],
+   "first_clause_words": 3,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U4",
+       "expect": "window.title contains \"Wei Chen\"",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "ax_set": {
+        "target": {
+         "identifier": "mute"
+        },
+        "value": "1"
+       },
+       "expect": "value(id=mute) == \"1\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U4",
+     "expect": "window.title contains \"Wei Chen\"",
+     "irreversible": false
+    },
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Wei Chen\" && value(id=mute) == \"1\"",
+   "setup": [
+    {
+     "quit": "fixture"
+    }
+   ],
+   "app_running": false,
+   "needs_connection": false
+  },
+  {
+   "name": "open-jack-u1-and-mute",
+   "text": "open jack smith and mute",
+   "words": [
+    {
+     "word": "open",
+     "end_ms": 300
+    },
+    {
+     "word": "jack",
+     "end_ms": 600
+    },
+    {
+     "word": "smith",
+     "end_ms": 945
+    },
+    {
+     "word": "and",
+     "end_ms": 1200
+    },
+    {
+     "word": "mute",
+     "end_ms": 1500
+    }
+   ],
+   "first_clause_words": 3,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U1",
+       "expect": "window.title contains \"Jack Smith\"",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "ax_set": {
+        "target": {
+         "identifier": "mute"
+        },
+        "value": "1"
+       },
+       "expect": "value(id=mute) == \"1\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U1",
+     "expect": "window.title contains \"Jack Smith\"",
+     "irreversible": false
+    },
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Jack Smith\" && value(id=mute) == \"1\"",
+   "setup": [],
+   "app_running": true,
+   "needs_connection": false
+  },
+  {
+   "name": "open-jack-u2-and-mute",
+   "text": "open jack jones and mute",
+   "words": [
+    {
+     "word": "open",
+     "end_ms": 300
+    },
+    {
+     "word": "jack",
+     "end_ms": 600
+    },
+    {
+     "word": "jones",
+     "end_ms": 945
+    },
+    {
+     "word": "and",
+     "end_ms": 1200
+    },
+    {
+     "word": "mute",
+     "end_ms": 1500
+    }
+   ],
+   "first_clause_words": 3,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U2",
+       "expect": "window.title contains \"Jack Jones\"",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "ax_set": {
+        "target": {
+         "identifier": "mute"
+        },
+        "value": "1"
+       },
+       "expect": "value(id=mute) == \"1\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U2",
+     "expect": "window.title contains \"Jack Jones\"",
+     "irreversible": false
+    },
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Jack Jones\" && value(id=mute) == \"1\"",
+   "setup": [],
+   "app_running": true,
+   "needs_connection": false
+  },
+  {
+   "name": "launch-and-show-u3",
+   "text": "open the app and show maria garcia",
+   "words": [
+    {
+     "word": "open",
+     "end_ms": 300
+    },
+    {
+     "word": "the",
+     "end_ms": 555
+    },
+    {
+     "word": "app",
+     "end_ms": 810
+    },
+    {
+     "word": "and",
+     "end_ms": 1065
+    },
+    {
+     "word": "show",
+     "end_ms": 1365
+    },
+    {
+     "word": "maria",
+     "end_ms": 1710
+    },
+    {
+     "word": "garcia",
+     "end_ms": 2100
+    }
+   ],
+   "first_clause_words": 3,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "launch": "fixture",
+       "expect": "frontmost(fixture)",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U3",
+       "expect": "window.title contains \"Maria Garcia\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U3",
+     "expect": "window.title contains \"Maria Garcia\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Maria Garcia\"",
+   "setup": [
+    {
+     "quit": "fixture"
+    }
+   ],
+   "app_running": false,
+   "needs_connection": false
+  },
+  {
+   "name": "launch-and-show-u4",
+   "text": "open the app and show wei chen",
+   "words": [
+    {
+     "word": "open",
+     "end_ms": 300
+    },
+    {
+     "word": "the",
+     "end_ms": 555
+    },
+    {
+     "word": "app",
+     "end_ms": 810
+    },
+    {
+     "word": "and",
+     "end_ms": 1065
+    },
+    {
+     "word": "show",
+     "end_ms": 1365
+    },
+    {
+     "word": "wei",
+     "end_ms": 1620
+    },
+    {
+     "word": "chen",
+     "end_ms": 1920
+    }
+   ],
+   "first_clause_words": 3,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "launch": "fixture",
+       "expect": "frontmost(fixture)",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U4",
+       "expect": "window.title contains \"Wei Chen\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U4",
+     "expect": "window.title contains \"Wei Chen\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Wei Chen\"",
+   "setup": [
+    {
+     "quit": "fixture"
+    }
+   ],
+   "app_running": false,
+   "needs_connection": false
+  },
+  {
+   "name": "launch-and-show-u1",
+   "text": "open the app and show jack smith",
+   "words": [
+    {
+     "word": "open",
+     "end_ms": 300
+    },
+    {
+     "word": "the",
+     "end_ms": 555
+    },
+    {
+     "word": "app",
+     "end_ms": 810
+    },
+    {
+     "word": "and",
+     "end_ms": 1065
+    },
+    {
+     "word": "show",
+     "end_ms": 1365
+    },
+    {
+     "word": "jack",
+     "end_ms": 1665
+    },
+    {
+     "word": "smith",
+     "end_ms": 2010
+    }
+   ],
+   "first_clause_words": 3,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "launch": "fixture",
+       "expect": "frontmost(fixture)",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U1",
+       "expect": "window.title contains \"Jack Smith\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U1",
+     "expect": "window.title contains \"Jack Smith\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Jack Smith\"",
+   "setup": [
+    {
+     "quit": "fixture"
+    }
+   ],
+   "app_running": false,
+   "needs_connection": false
+  },
+  {
+   "name": "launch-and-show-u2",
+   "text": "open the app and show jack jones",
+   "words": [
+    {
+     "word": "open",
+     "end_ms": 300
+    },
+    {
+     "word": "the",
+     "end_ms": 555
+    },
+    {
+     "word": "app",
+     "end_ms": 810
+    },
+    {
+     "word": "and",
+     "end_ms": 1065
+    },
+    {
+     "word": "show",
+     "end_ms": 1365
+    },
+    {
+     "word": "jack",
+     "end_ms": 1665
+    },
+    {
+     "word": "jones",
+     "end_ms": 2010
+    }
+   ],
+   "first_clause_words": 3,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "launch": "fixture",
+       "expect": "frontmost(fixture)",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U2",
+       "expect": "window.title contains \"Jack Jones\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U2",
+     "expect": "window.title contains \"Jack Jones\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Jack Jones\"",
+   "setup": [
+    {
+     "quit": "fixture"
+    }
+   ],
+   "app_running": false,
+   "needs_connection": false
+  },
+  {
+   "name": "find-and-open-u1",
+   "text": "find jack and open jack smith",
+   "words": [
+    {
+     "word": "find",
+     "end_ms": 300
+    },
+    {
+     "word": "jack",
+     "end_ms": 600
+    },
+    {
+     "word": "and",
+     "end_ms": 855
+    },
+    {
+     "word": "open",
+     "end_ms": 1155
+    },
+    {
+     "word": "jack",
+     "end_ms": 1455
+    },
+    {
+     "word": "smith",
+     "end_ms": 1800
+    }
+   ],
+   "first_clause_words": 2,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "press": "cmd+k",
+       "expect": "focused(id=search)",
+       "irreversible": false
+      },
+      {
+       "type": "Jack",
+       "expect": "children(id=results) == 2",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "choose": "Jack Smith",
+       "expect": "window.title contains \"Jack Smith\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U1",
+     "expect": "window.title contains \"Jack Smith\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Jack Smith\"",
+   "setup": [],
+   "app_running": true,
+   "needs_connection": true
+  },
+  {
+   "name": "find-and-open-u2",
+   "text": "find jack and open jack jones",
+   "words": [
+    {
+     "word": "find",
+     "end_ms": 300
+    },
+    {
+     "word": "jack",
+     "end_ms": 600
+    },
+    {
+     "word": "and",
+     "end_ms": 855
+    },
+    {
+     "word": "open",
+     "end_ms": 1155
+    },
+    {
+     "word": "jack",
+     "end_ms": 1455
+    },
+    {
+     "word": "jones",
+     "end_ms": 1800
+    }
+   ],
+   "first_clause_words": 2,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "press": "cmd+k",
+       "expect": "focused(id=search)",
+       "irreversible": false
+      },
+      {
+       "type": "Jack",
+       "expect": "children(id=results) == 2",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "choose": "Jack Jones",
+       "expect": "window.title contains \"Jack Jones\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U2",
+     "expect": "window.title contains \"Jack Jones\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Jack Jones\"",
+   "setup": [],
+   "app_running": true,
+   "needs_connection": true
+  },
+  {
+   "name": "find-and-open-u3-cold",
+   "text": "find maria and open maria garcia",
+   "words": [
+    {
+     "word": "find",
+     "end_ms": 300
+    },
+    {
+     "word": "maria",
+     "end_ms": 645
+    },
+    {
+     "word": "and",
+     "end_ms": 900
+    },
+    {
+     "word": "open",
+     "end_ms": 1200
+    },
+    {
+     "word": "maria",
+     "end_ms": 1545
+    },
+    {
+     "word": "garcia",
+     "end_ms": 1935
+    }
+   ],
+   "first_clause_words": 2,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "launch": "fixture",
+       "expect": "frontmost(fixture)",
+       "irreversible": false
+      },
+      {
+       "press": "cmd+k",
+       "expect": "focused(id=search)",
+       "irreversible": false
+      },
+      {
+       "type": "Maria",
+       "expect": "children(id=results) == 1",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "choose": "Maria Garcia",
+       "expect": "window.title contains \"Maria Garcia\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U3",
+     "expect": "window.title contains \"Maria Garcia\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Maria Garcia\"",
+   "setup": [
+    {
+     "quit": "fixture"
+    }
+   ],
+   "app_running": false,
+   "needs_connection": true
+  },
+  {
+   "name": "find-and-open-u4",
+   "text": "find wei and open wei chen",
+   "words": [
+    {
+     "word": "find",
+     "end_ms": 300
+    },
+    {
+     "word": "wei",
+     "end_ms": 555
+    },
+    {
+     "word": "and",
+     "end_ms": 810
+    },
+    {
+     "word": "open",
+     "end_ms": 1110
+    },
+    {
+     "word": "wei",
+     "end_ms": 1365
+    },
+    {
+     "word": "chen",
+     "end_ms": 1665
+    }
+   ],
+   "first_clause_words": 2,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "press": "cmd+k",
+       "expect": "focused(id=search)",
+       "irreversible": false
+      },
+      {
+       "type": "Wei",
+       "expect": "children(id=results) == 1",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "choose": "Wei Chen",
+       "expect": "window.title contains \"Wei Chen\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U4",
+     "expect": "window.title contains \"Wei Chen\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Wei Chen\"",
+   "setup": [],
+   "app_running": true,
+   "needs_connection": true
+  },
+  {
+   "name": "open-u3-and-send-cold",
+   "text": "open maria garcia and send hello",
+   "words": [
+    {
+     "word": "open",
+     "end_ms": 300
+    },
+    {
+     "word": "maria",
+     "end_ms": 645
+    },
+    {
+     "word": "garcia",
+     "end_ms": 1035
+    },
+    {
+     "word": "and",
+     "end_ms": 1290
+    },
+    {
+     "word": "send",
+     "end_ms": 1590
+    },
+    {
+     "word": "hello",
+     "end_ms": 1935
+    }
+   ],
+   "first_clause_words": 3,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U3",
+       "expect": "window.title contains \"Maria Garcia\"",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "type": "hello",
+       "expect": "value(id=message) == \"hello\"",
+       "irreversible": false
+      },
+      {
+       "ax_press": {
+        "identifier": "send"
+       },
+       "expect": "exists(id=transcript-0, title=\"hello\")",
+       "risk": "send",
+       "irreversible": true
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U3",
+     "expect": "window.title contains \"Maria Garcia\"",
+     "irreversible": false
+    },
+    {
+     "type": "hello",
+     "expect": "value(id=message) == \"hello\"",
+     "irreversible": false
+    },
+    {
+     "ax_press": {
+      "identifier": "send"
+     },
+     "expect": "exists(id=transcript-0, title=\"hello\")",
+     "risk": "send",
+     "irreversible": true
+    }
+   ],
+   "goal": "window.title contains \"Maria Garcia\" && exists(id=transcript-0, title=\"hello\")",
+   "setup": [
+    {
+     "quit": "fixture"
+    }
+   ],
+   "app_running": false,
+   "needs_connection": false
+  },
+  {
+   "name": "open-u4-and-send",
+   "text": "open wei chen and send on my way",
+   "words": [
+    {
+     "word": "open",
+     "end_ms": 300
+    },
+    {
+     "word": "wei",
+     "end_ms": 555
+    },
+    {
+     "word": "chen",
+     "end_ms": 855
+    },
+    {
+     "word": "and",
+     "end_ms": 1110
+    },
+    {
+     "word": "send",
+     "end_ms": 1410
+    },
+    {
+     "word": "on",
+     "end_ms": 1620
+    },
+    {
+     "word": "my",
+     "end_ms": 1830
+    },
+    {
+     "word": "way",
+     "end_ms": 2085
+    }
+   ],
+   "first_clause_words": 3,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U4",
+       "expect": "window.title contains \"Wei Chen\"",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "type": "on my way",
+       "expect": "value(id=message) == \"on my way\"",
+       "irreversible": false
+      },
+      {
+       "ax_press": {
+        "identifier": "send"
+       },
+       "expect": "exists(id=transcript-0, title=\"on my way\")",
+       "risk": "send",
+       "irreversible": true
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U4",
+     "expect": "window.title contains \"Wei Chen\"",
+     "irreversible": false
+    },
+    {
+     "type": "on my way",
+     "expect": "value(id=message) == \"on my way\"",
+     "irreversible": false
+    },
+    {
+     "ax_press": {
+      "identifier": "send"
+     },
+     "expect": "exists(id=transcript-0, title=\"on my way\")",
+     "risk": "send",
+     "irreversible": true
+    }
+   ],
+   "goal": "window.title contains \"Wei Chen\" && exists(id=transcript-0, title=\"on my way\")",
+   "setup": [],
+   "app_running": true,
+   "needs_connection": false
+  },
+  {
+   "name": "open-u1-and-send",
+   "text": "open jack smith and send thanks",
+   "words": [
+    {
+     "word": "open",
+     "end_ms": 300
+    },
+    {
+     "word": "jack",
+     "end_ms": 600
+    },
+    {
+     "word": "smith",
+     "end_ms": 945
+    },
+    {
+     "word": "and",
+     "end_ms": 1200
+    },
+    {
+     "word": "send",
+     "end_ms": 1500
+    },
+    {
+     "word": "thanks",
+     "end_ms": 1890
+    }
+   ],
+   "first_clause_words": 3,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U1",
+       "expect": "window.title contains \"Jack Smith\"",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "type": "thanks",
+       "expect": "value(id=message) == \"thanks\"",
+       "irreversible": false
+      },
+      {
+       "ax_press": {
+        "identifier": "send"
+       },
+       "expect": "exists(id=transcript-0, title=\"thanks\")",
+       "risk": "send",
+       "irreversible": true
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U1",
+     "expect": "window.title contains \"Jack Smith\"",
+     "irreversible": false
+    },
+    {
+     "type": "thanks",
+     "expect": "value(id=message) == \"thanks\"",
+     "irreversible": false
+    },
+    {
+     "ax_press": {
+      "identifier": "send"
+     },
+     "expect": "exists(id=transcript-0, title=\"thanks\")",
+     "risk": "send",
+     "irreversible": true
+    }
+   ],
+   "goal": "window.title contains \"Jack Smith\" && exists(id=transcript-0, title=\"thanks\")",
+   "setup": [],
+   "app_running": true,
+   "needs_connection": false
+  },
+  {
+   "name": "open-u2-and-send-cold",
+   "text": "open jack jones and send see you",
+   "words": [
+    {
+     "word": "open",
+     "end_ms": 300
+    },
+    {
+     "word": "jack",
+     "end_ms": 600
+    },
+    {
+     "word": "jones",
+     "end_ms": 945
+    },
+    {
+     "word": "and",
+     "end_ms": 1200
+    },
+    {
+     "word": "send",
+     "end_ms": 1500
+    },
+    {
+     "word": "see",
+     "end_ms": 1755
+    },
+    {
+     "word": "you",
+     "end_ms": 2010
+    }
+   ],
+   "first_clause_words": 3,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U2",
+       "expect": "window.title contains \"Jack Jones\"",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "type": "see you",
+       "expect": "value(id=message) == \"see you\"",
+       "irreversible": false
+      },
+      {
+       "ax_press": {
+        "identifier": "send"
+       },
+       "expect": "exists(id=transcript-0, title=\"see you\")",
+       "risk": "send",
+       "irreversible": true
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U2",
+     "expect": "window.title contains \"Jack Jones\"",
+     "irreversible": false
+    },
+    {
+     "type": "see you",
+     "expect": "value(id=message) == \"see you\"",
+     "irreversible": false
+    },
+    {
+     "ax_press": {
+      "identifier": "send"
+     },
+     "expect": "exists(id=transcript-0, title=\"see you\")",
+     "risk": "send",
+     "irreversible": true
+    }
+   ],
+   "goal": "window.title contains \"Jack Jones\" && exists(id=transcript-0, title=\"see you\")",
+   "setup": [
+    {
+     "quit": "fixture"
+    }
+   ],
+   "app_running": false,
+   "needs_connection": false
+  },
+  {
+   "name": "mute-and-open-u3",
+   "text": "mute and open maria garcia",
+   "words": [
+    {
+     "word": "mute",
+     "end_ms": 300
+    },
+    {
+     "word": "and",
+     "end_ms": 555
+    },
+    {
+     "word": "open",
+     "end_ms": 855
+    },
+    {
+     "word": "maria",
+     "end_ms": 1200
+    },
+    {
+     "word": "garcia",
+     "end_ms": 1590
+    }
+   ],
+   "first_clause_words": 1,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "ax_set": {
+        "target": {
+         "identifier": "mute"
+        },
+        "value": "1"
+       },
+       "expect": "value(id=mute) == \"1\"",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U3",
+       "expect": "window.title contains \"Maria Garcia\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    },
+    {
+     "open": "reflexfixture://user?id=U3",
+     "expect": "window.title contains \"Maria Garcia\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Maria Garcia\" && value(id=mute) == \"1\"",
+   "setup": [],
+   "app_running": true,
+   "needs_connection": false
+  },
+  {
+   "name": "mute-and-open-u4",
+   "text": "mute and open wei chen",
+   "words": [
+    {
+     "word": "mute",
+     "end_ms": 300
+    },
+    {
+     "word": "and",
+     "end_ms": 555
+    },
+    {
+     "word": "open",
+     "end_ms": 855
+    },
+    {
+     "word": "wei",
+     "end_ms": 1110
+    },
+    {
+     "word": "chen",
+     "end_ms": 1410
+    }
+   ],
+   "first_clause_words": 1,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "ax_set": {
+        "target": {
+         "identifier": "mute"
+        },
+        "value": "1"
+       },
+       "expect": "value(id=mute) == \"1\"",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U4",
+       "expect": "window.title contains \"Wei Chen\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    },
+    {
+     "open": "reflexfixture://user?id=U4",
+     "expect": "window.title contains \"Wei Chen\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Wei Chen\" && value(id=mute) == \"1\"",
+   "setup": [],
+   "app_running": true,
+   "needs_connection": false
+  },
+  {
+   "name": "mute-and-open-u1",
+   "text": "mute and open jack smith",
+   "words": [
+    {
+     "word": "mute",
+     "end_ms": 300
+    },
+    {
+     "word": "and",
+     "end_ms": 555
+    },
+    {
+     "word": "open",
+     "end_ms": 855
+    },
+    {
+     "word": "jack",
+     "end_ms": 1155
+    },
+    {
+     "word": "smith",
+     "end_ms": 1500
+    }
+   ],
+   "first_clause_words": 1,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "ax_set": {
+        "target": {
+         "identifier": "mute"
+        },
+        "value": "1"
+       },
+       "expect": "value(id=mute) == \"1\"",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U1",
+       "expect": "window.title contains \"Jack Smith\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    },
+    {
+     "open": "reflexfixture://user?id=U1",
+     "expect": "window.title contains \"Jack Smith\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Jack Smith\" && value(id=mute) == \"1\"",
+   "setup": [],
+   "app_running": true,
+   "needs_connection": false
+  },
+  {
+   "name": "open-u3-and-type-cold",
+   "text": "open maria garcia and type draft for later",
+   "words": [
+    {
+     "word": "open",
+     "end_ms": 300
+    },
+    {
+     "word": "maria",
+     "end_ms": 645
+    },
+    {
+     "word": "garcia",
+     "end_ms": 1035
+    },
+    {
+     "word": "and",
+     "end_ms": 1290
+    },
+    {
+     "word": "type",
+     "end_ms": 1590
+    },
+    {
+     "word": "draft",
+     "end_ms": 1935
+    },
+    {
+     "word": "for",
+     "end_ms": 2190
+    },
+    {
+     "word": "later",
+     "end_ms": 2535
+    }
+   ],
+   "first_clause_words": 3,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U3",
+       "expect": "window.title contains \"Maria Garcia\"",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "type": "draft for later",
+       "expect": "value(id=message) == \"draft for later\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U3",
+     "expect": "window.title contains \"Maria Garcia\"",
+     "irreversible": false
+    },
+    {
+     "type": "draft for later",
+     "expect": "value(id=message) == \"draft for later\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Maria Garcia\" && value(id=message) == \"draft for later\"",
+   "setup": [
+    {
+     "quit": "fixture"
+    }
+   ],
+   "app_running": false,
+   "needs_connection": false
+  },
+  {
+   "name": "open-u4-and-type",
+   "text": "open wei chen and type running late",
+   "words": [
+    {
+     "word": "open",
+     "end_ms": 300
+    },
+    {
+     "word": "wei",
+     "end_ms": 555
+    },
+    {
+     "word": "chen",
+     "end_ms": 855
+    },
+    {
+     "word": "and",
+     "end_ms": 1110
+    },
+    {
+     "word": "type",
+     "end_ms": 1410
+    },
+    {
+     "word": "running",
+     "end_ms": 1845
+    },
+    {
+     "word": "late",
+     "end_ms": 2145
+    }
+   ],
+   "first_clause_words": 3,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U4",
+       "expect": "window.title contains \"Wei Chen\"",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "type": "running late",
+       "expect": "value(id=message) == \"running late\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U4",
+     "expect": "window.title contains \"Wei Chen\"",
+     "irreversible": false
+    },
+    {
+     "type": "running late",
+     "expect": "value(id=message) == \"running late\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Wei Chen\" && value(id=message) == \"running late\"",
+   "setup": [],
+   "app_running": true,
+   "needs_connection": false
+  },
+  {
+   "name": "open-u2-and-type-cold",
+   "text": "open jack jones and type call me",
+   "words": [
+    {
+     "word": "open",
+     "end_ms": 300
+    },
+    {
+     "word": "jack",
+     "end_ms": 600
+    },
+    {
+     "word": "jones",
+     "end_ms": 945
+    },
+    {
+     "word": "and",
+     "end_ms": 1200
+    },
+    {
+     "word": "type",
+     "end_ms": 1500
+    },
+    {
+     "word": "call",
+     "end_ms": 1800
+    },
+    {
+     "word": "me",
+     "end_ms": 2010
+    }
+   ],
+   "first_clause_words": 3,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U2",
+       "expect": "window.title contains \"Jack Jones\"",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "type": "call me",
+       "expect": "value(id=message) == \"call me\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U2",
+     "expect": "window.title contains \"Jack Jones\"",
+     "irreversible": false
+    },
+    {
+     "type": "call me",
+     "expect": "value(id=message) == \"call me\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Jack Jones\" && value(id=message) == \"call me\"",
+   "setup": [
+    {
+     "quit": "fixture"
+    }
+   ],
+   "app_running": false,
+   "needs_connection": false
+  },
+  {
+   "name": "close-and-open-u3",
+   "text": "close the conversation and open maria garcia",
+   "words": [
+    {
+     "word": "close",
+     "end_ms": 345
+    },
+    {
+     "word": "the",
+     "end_ms": 600
+    },
+    {
+     "word": "conversation",
+     "end_ms": 1260
+    },
+    {
+     "word": "and",
+     "end_ms": 1515
+    },
+    {
+     "word": "open",
+     "end_ms": 1815
+    },
+    {
+     "word": "maria",
+     "end_ms": 2160
+    },
+    {
+     "word": "garcia",
+     "end_ms": 2550
+    }
+   ],
+   "first_clause_words": 3,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "press": "escape",
+       "expect": "window.title == \"Fixture\"",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U3",
+       "expect": "window.title contains \"Maria Garcia\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U3",
+     "expect": "window.title contains \"Maria Garcia\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Maria Garcia\"",
+   "setup": [
+    {
+     "open": "reflexfixture://user?id=U1"
+    }
+   ],
+   "app_running": true,
+   "needs_connection": false
+  },
+  {
+   "name": "close-and-open-u4",
+   "text": "close the conversation and open wei chen",
+   "words": [
+    {
+     "word": "close",
+     "end_ms": 345
+    },
+    {
+     "word": "the",
+     "end_ms": 600
+    },
+    {
+     "word": "conversation",
+     "end_ms": 1260
+    },
+    {
+     "word": "and",
+     "end_ms": 1515
+    },
+    {
+     "word": "open",
+     "end_ms": 1815
+    },
+    {
+     "word": "wei",
+     "end_ms": 2070
+    },
+    {
+     "word": "chen",
+     "end_ms": 2370
+    }
+   ],
+   "first_clause_words": 3,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "press": "escape",
+       "expect": "window.title == \"Fixture\"",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U4",
+       "expect": "window.title contains \"Wei Chen\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U4",
+     "expect": "window.title contains \"Wei Chen\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Wei Chen\"",
+   "setup": [
+    {
+     "open": "reflexfixture://user?id=U1"
+    }
+   ],
+   "app_running": true,
+   "needs_connection": false
+  },
+  {
+   "name": "close-and-open-u2",
+   "text": "close the conversation and open jack jones",
+   "words": [
+    {
+     "word": "close",
+     "end_ms": 345
+    },
+    {
+     "word": "the",
+     "end_ms": 600
+    },
+    {
+     "word": "conversation",
+     "end_ms": 1260
+    },
+    {
+     "word": "and",
+     "end_ms": 1515
+    },
+    {
+     "word": "open",
+     "end_ms": 1815
+    },
+    {
+     "word": "jack",
+     "end_ms": 2115
+    },
+    {
+     "word": "jones",
+     "end_ms": 2460
+    }
+   ],
+   "first_clause_words": 3,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "press": "escape",
+       "expect": "window.title == \"Fixture\"",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U2",
+       "expect": "window.title contains \"Jack Jones\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U2",
+     "expect": "window.title contains \"Jack Jones\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Jack Jones\"",
+   "setup": [
+    {
+     "open": "reflexfixture://user?id=U1"
+    }
+   ],
+   "app_running": true,
+   "needs_connection": false
+  },
+  {
+   "name": "search-jack-and-mute",
+   "text": "search jack and mute",
+   "words": [
+    {
+     "word": "search",
+     "end_ms": 390
+    },
+    {
+     "word": "jack",
+     "end_ms": 690
+    },
+    {
+     "word": "and",
+     "end_ms": 945
+    },
+    {
+     "word": "mute",
+     "end_ms": 1245
+    }
+   ],
+   "first_clause_words": 2,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "press": "cmd+k",
+       "expect": "focused(id=search)",
+       "irreversible": false
+      },
+      {
+       "type": "Jack",
+       "expect": "children(id=results) == 2",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "ax_set": {
+        "target": {
+         "identifier": "mute"
+        },
+        "value": "1"
+       },
+       "expect": "value(id=mute) == \"1\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "press": "cmd+k",
+     "expect": "focused(id=search)",
+     "irreversible": false
+    },
+    {
+     "type": "Jack",
+     "expect": "children(id=results) == 2",
+     "irreversible": false
+    },
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "children(id=results) == 2 && value(id=mute) == \"1\"",
+   "setup": [],
+   "app_running": true,
+   "needs_connection": false
+  },
+  {
+   "name": "search-maria-and-mute",
+   "text": "search maria and mute",
+   "words": [
+    {
+     "word": "search",
+     "end_ms": 390
+    },
+    {
+     "word": "maria",
+     "end_ms": 735
+    },
+    {
+     "word": "and",
+     "end_ms": 990
+    },
+    {
+     "word": "mute",
+     "end_ms": 1290
+    }
+   ],
+   "first_clause_words": 2,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "press": "cmd+k",
+       "expect": "focused(id=search)",
+       "irreversible": false
+      },
+      {
+       "type": "Maria",
+       "expect": "children(id=results) == 1",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "ax_set": {
+        "target": {
+         "identifier": "mute"
+        },
+        "value": "1"
+       },
+       "expect": "value(id=mute) == \"1\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "press": "cmd+k",
+     "expect": "focused(id=search)",
+     "irreversible": false
+    },
+    {
+     "type": "Maria",
+     "expect": "children(id=results) == 1",
+     "irreversible": false
+    },
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "children(id=results) == 1 && value(id=mute) == \"1\"",
+   "setup": [],
+   "app_running": true,
+   "needs_connection": false
+  },
+  {
+   "name": "search-wei-and-mute",
+   "text": "search wei and mute",
+   "words": [
+    {
+     "word": "search",
+     "end_ms": 390
+    },
+    {
+     "word": "wei",
+     "end_ms": 645
+    },
+    {
+     "word": "and",
+     "end_ms": 900
+    },
+    {
+     "word": "mute",
+     "end_ms": 1200
+    }
+   ],
+   "first_clause_words": 2,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "press": "cmd+k",
+       "expect": "focused(id=search)",
+       "irreversible": false
+      },
+      {
+       "type": "Wei",
+       "expect": "children(id=results) == 1",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "ax_set": {
+        "target": {
+         "identifier": "mute"
+        },
+        "value": "1"
+       },
+       "expect": "value(id=mute) == \"1\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "press": "cmd+k",
+     "expect": "focused(id=search)",
+     "irreversible": false
+    },
+    {
+     "type": "Wei",
+     "expect": "children(id=results) == 1",
+     "irreversible": false
+    },
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "children(id=results) == 1 && value(id=mute) == \"1\"",
+   "setup": [],
+   "app_running": true,
+   "needs_connection": false
+  },
+  {
+   "name": "open-u3-and-mute-already-muted",
+   "text": "open maria garcia and mute",
+   "words": [
+    {
+     "word": "open",
+     "end_ms": 300
+    },
+    {
+     "word": "maria",
+     "end_ms": 645
+    },
+    {
+     "word": "garcia",
+     "end_ms": 1035
+    },
+    {
+     "word": "and",
+     "end_ms": 1290
+    },
+    {
+     "word": "mute",
+     "end_ms": 1590
+    }
+   ],
+   "first_clause_words": 3,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U3",
+       "expect": "window.title contains \"Maria Garcia\"",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "ax_set": {
+        "target": {
+         "identifier": "mute"
+        },
+        "value": "1"
+       },
+       "expect": "value(id=mute) == \"1\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U3",
+     "expect": "window.title contains \"Maria Garcia\"",
+     "irreversible": false
+    },
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Maria Garcia\" && value(id=mute) == \"1\"",
+   "setup": [
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     }
+    }
+   ],
+   "app_running": true,
+   "needs_connection": false
+  },
+  {
+   "name": "open-u4-and-mute-already-muted",
+   "text": "open wei chen and mute",
+   "words": [
+    {
+     "word": "open",
+     "end_ms": 300
+    },
+    {
+     "word": "wei",
+     "end_ms": 555
+    },
+    {
+     "word": "chen",
+     "end_ms": 855
+    },
+    {
+     "word": "and",
+     "end_ms": 1110
+    },
+    {
+     "word": "mute",
+     "end_ms": 1410
+    }
+   ],
+   "first_clause_words": 3,
+   "clauses": [
+    {
+     "steps": [
+      {
+       "open": "reflexfixture://user?id=U4",
+       "expect": "window.title contains \"Wei Chen\"",
+       "irreversible": false
+      }
+     ]
+    },
+    {
+     "steps": [
+      {
+       "ax_set": {
+        "target": {
+         "identifier": "mute"
+        },
+        "value": "1"
+       },
+       "expect": "value(id=mute) == \"1\"",
+       "irreversible": false
+      }
+     ]
+    }
+   ],
+   "resolved": [
+    {
+     "open": "reflexfixture://user?id=U4",
+     "expect": "window.title contains \"Wei Chen\"",
+     "irreversible": false
+    },
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Wei Chen\" && value(id=mute) == \"1\"",
+   "setup": [
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     }
+    }
+   ],
+   "app_running": true,
+   "needs_connection": false
+  }
+ ]
+}

@@ -3,6 +3,7 @@
 use crate::normalize::{normalize, normalize_joined, percent_decode, split_identifier};
 use crate::words::{
     AFFIRMATIVE_WORDS, BACK_OUT_WORDS, CONTEXT_WORDS, FREE_TEXT_KEYS, RISKY_CHORDS, RISK_WORDS,
+    SAFE_CTRL_CHORDS,
 };
 use reflex_types::{GateDecision, GateInput, KeyChord, SafetyGate, Selector, StepAction, Verdict};
 use std::collections::{HashMap, HashSet};
@@ -87,7 +88,9 @@ enum Kind {
 /// | `target_secure` is `Some(true)` | `secure-field` | Confirm |
 /// | `declared_risk` is a non-empty string | `declared:<label>` | Confirm |
 /// | `Press` of a chord in [`RISKY_CHORDS`] | `chord:<chord>` | Confirm |
-/// | `Press` of `return`/`enter`, any modifiers, unless the role is `SearchField` or a button-like role with a known label | `submit:unknown-effect` | Confirm |
+/// | `Press` of `delete` or a single character, no modifier but `shift`, when the role is not a text input (or unknown) | `key:outside-text-input` | Confirm |
+/// | `Press` of a `ctrl` chord that is not return-like, not risky and not in [`SAFE_CTRL_CHORDS`] | `ctrl-chord:<chord>` | Confirm |
+/// | `Press` of `return`/`enter` (any modifiers), `ctrl+m` or `ctrl+j`, unless the role is `SearchField` or a button-like role with a known label | `submit:unknown-effect` | Confirm |
 /// | `Press` of `space` outside a text input with no known label; `AxPress`, `Click` or `Choose` with no label, title or item text | `unknown-target` | Confirm |
 /// | `target_secure` is `None` and the action writes text (`Type`, `AxSet`) | `secure-unknown` | Confirm |
 /// | `advisory_score` is NaN or at or above the threshold | `advisory:<score>` | Confirm |
@@ -115,6 +118,8 @@ pub struct WordGate {
     free_text_keys: HashSet<String>,
     /// Parsed [`RISKY_CHORDS`], with the chord as written.
     chords: Vec<(KeyChord, &'static str)>,
+    /// Parsed [`SAFE_CTRL_CHORDS`].
+    safe_ctrl: Vec<KeyChord>,
     countdown_ms: u64,
     threshold: f32,
 }
@@ -148,6 +153,10 @@ impl WordGate {
             chords: RISKY_CHORDS
                 .iter()
                 .map(|(c, _)| (c.parse().expect("RISKY_CHORDS entries parse"), *c))
+                .collect(),
+            safe_ctrl: SAFE_CTRL_CHORDS
+                .iter()
+                .map(|(c, _)| c.parse().expect("SAFE_CTRL_CHORDS entries parse"))
                 .collect(),
             countdown_ms: DEFAULT_COUNTDOWN_MS,
             threshold: DEFAULT_ADVISORY_THRESHOLD,
@@ -344,7 +353,7 @@ impl WordGate {
                 if let Some((_, name)) = self.chords.iter().find(|(c, _)| *c == k) {
                     out.push(format!("chord:{name}"));
                 }
-                if k.key == "return" {
+                if is_return_like(&k) {
                     // Return submits whatever has focus. It stays Allow only in
                     // a search field (a search can be run again) or on a
                     // button-like element whose label is known, where the word
@@ -361,6 +370,25 @@ impl WordGate {
                     if !typing && !label_known {
                         out.push("unknown-target".to_owned());
                     }
+                }
+                // Outside a text input, a plain key is an app shortcut, not
+                // typing: `delete` deletes the selected message in Mail, `#`
+                // deletes in Gmail. Only `delete` and single characters, with
+                // no modifier but `shift`; arrows, tab, escape and pages move.
+                let plain = !k.mods.cmd && !k.mods.ctrl && !k.mods.alt;
+                let shortcut_key = k.key == "delete" || k.key.chars().count() == 1;
+                if plain && shortcut_key && !role.is_some_and(is_text_input_role) {
+                    out.push("key:outside-text-input".to_owned());
+                }
+                // Control chords have effects the label rules cannot see:
+                // end of input, interrupt, kill line, app shortcuts. Only
+                // the listed cursor-moving and window chords pass.
+                if k.mods.ctrl
+                    && !is_return_like(&k)
+                    && !self.chords.iter().any(|(c, _)| *c == k)
+                    && !self.safe_ctrl.contains(&k)
+                {
+                    out.push(format!("ctrl-chord:{k}"));
                 }
             }
             StepAction::AxPress(sel) | StepAction::Click(sel)
@@ -392,12 +420,12 @@ impl WordGate {
             }
             StepAction::Choose(item) => labels.push(item),
             StepAction::Press(chord) => {
-                let key = chord.parse::<KeyChord>().ok()?.key;
+                let k = chord.parse::<KeyChord>().ok()?;
                 let on_button = input
                     .target_role
                     .as_deref()
                     .is_some_and(is_button_like_role);
-                if !(on_button && (key == "return" || key == "space")) {
+                if !(on_button && (is_return_like(&k) || k.key == "space")) {
                     return None;
                 }
             }
@@ -437,7 +465,7 @@ impl WordGate {
         match &input.action {
             StepAction::AxPress(_) | StepAction::Click(_) | StepAction::Choose(_) => true,
             StepAction::Press(chord) => match chord.parse::<KeyChord>() {
-                Ok(k) if k.key == "return" => true,
+                Ok(k) if is_return_like(&k) => true,
                 Ok(k) if k.key == "space" => {
                     !input.target_role.as_deref().is_some_and(is_text_input_role)
                 }
@@ -473,12 +501,21 @@ fn known(text: Option<&str>) -> bool {
     text.is_some_and(|t| !normalize(t).is_empty())
 }
 
+/// True when a chord submits like `return`: `return` or `enter` with any
+/// modifiers, and `ctrl+m` (carriage return) or `ctrl+j` (line feed), with or
+/// without `shift`, which macOS text fields and terminals treat as return.
+/// Every place the gate special-cases `return` goes through this.
+pub fn is_return_like(k: &KeyChord) -> bool {
+    k.key == "return"
+        || (k.mods.ctrl && !k.mods.cmd && !k.mods.alt && (k.key == "m" || k.key == "j"))
+}
+
 /// True when a key chord only edits or moves inside a text input.
 fn is_editing_chord(chord: &str) -> bool {
     let Ok(k) = chord.parse::<KeyChord>() else {
         return false;
     };
-    if k.mods.cmd || k.mods.ctrl || k.mods.alt {
+    if is_return_like(&k) || k.mods.cmd || k.mods.ctrl || k.mods.alt {
         return false;
     }
     if EDITING_KEYS.contains(&k.key.as_str()) {

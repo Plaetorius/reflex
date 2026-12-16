@@ -29,6 +29,8 @@ fn tree(root: AxNode) -> AxTree {
     AxTree {
         app: "fixture".into(),
         captured_unix_ms: 7,
+        partial: false,
+        pid: None,
         frontmost: true,
         window_title: None,
         root,

@@ -22,7 +22,8 @@ use crate::{
 use reflex_types::{
     ActError, ActionRecord, AppId, AxError, AxNode, AxTree, CancelToken, CheckKind, CheckOutcome,
     CheckRecord, Clocks, ConfirmationRecord, ExecMode, GateDecision, GateInput, Predicate,
-    RequestRecord, Routine, Rung, SlotValues, Step, StepAction, TemplateError, Verdict,
+    RequestRecord, Routine, Rung, SlotType, SlotValue, SlotValues, Step, StepAction, TemplateError,
+    Verdict,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -43,6 +44,16 @@ struct StepCtx<'a> {
     /// Whether a step whose postcondition already holds may be skipped:
     /// true in a routine run, false for a streamed plan step.
     may_skip: bool,
+    /// Whether the target app was named (by the caller or the routine's
+    /// `valid_for`), not guessed from the frontmost app. Only a named app
+    /// receives a URL the step opens.
+    named_app: bool,
+    /// Names of the routine's secure slots (`SlotSpec::secure`).
+    secure_slots: &'a [String],
+    /// Names of the routine's slots that say what an action reaches (a
+    /// contact, channel, app, file, folder, URL or setting), shown in the
+    /// confirmation of a risky step.
+    target_slots: &'a [String],
 }
 
 /// A step with its placeholders filled.
@@ -166,6 +177,9 @@ struct Identity {
     node: Option<NodeIdentity>,
     /// Text of the dialog around the node, as the gate saw it.
     context: Option<String>,
+    /// The process the tree was read from: another instance of the app is
+    /// another target.
+    pid: Option<i32>,
 }
 
 /// One gate decision and everything it was made on.
@@ -225,6 +239,9 @@ fn assess(
     tree: Option<&AxTree>,
     app: Option<&AppId>,
 ) -> Result<Gated, ExecError> {
+    if matches!(action, StepAction::Click(_)) && !exec.config.allow_click {
+        return Err(ExecError::ClickDisabled);
+    }
     let kind = target_kind(action);
     let path = tree.and_then(|t| landing_path(&t.root, action));
     let node = match (tree, &path) {
@@ -232,6 +249,10 @@ fn assess(
         _ => None,
     };
     if is_live(exec) && kind == TargetKind::Element && node.is_none() {
+        // In a tree read only in part, a missing element may be unread.
+        if tree.is_some_and(|t| t.partial) {
+            return Err(ExecError::TargetUnknown(describe_target(action)));
+        }
         return Err(ActError::NotFound(describe_target(action)).into());
     }
     if let Some(problem) = control_char_problem(action, node.as_ref().map(|n| n.role.as_str())) {
@@ -242,8 +263,11 @@ fn assess(
         let app = app.cloned().unwrap_or_else(|| AppId::from("unknown"));
         return Err(ExecError::NotFrontmost(app));
     }
-    // `None` only when the window could not be read.
-    let context = tree.and_then(|t| dialog_context(&t.root, path.as_deref()));
+    // `None` when the window could not be read, or was read only in part:
+    // the risk word may sit in the part that was not read.
+    let context = tree
+        .filter(|t| !t.partial)
+        .and_then(|t| dialog_context(&t.root, path.as_deref()));
     let input = gate_input(step, action, node.as_ref(), context);
     let decision = exec.gate.assess(&input);
     let identity = Identity {
@@ -259,6 +283,7 @@ fn assess(
             )
         }),
         context: input.context.clone(),
+        pid: tree.and_then(|t| t.pid),
     };
     Ok(Gated {
         path,
@@ -414,6 +439,14 @@ struct Draft<'a> {
     secrets: Vec<String>,
     /// When the first delivery returned.
     delivered_unix_ms: Option<u64>,
+    /// True when the step's text uses a secure slot: treated like writing
+    /// into a secure field wherever it lands.
+    uses_secure_slot: bool,
+    /// The action as shown and recorded when it uses a secure slot: the
+    /// template rendered with every secure value masked.
+    masked: Option<StepAction>,
+    /// The non-secret slot values of a risky step, for its confirmation.
+    slot_note: Option<String>,
 }
 
 impl<'a> Draft<'a> {
@@ -452,6 +485,9 @@ impl<'a> Draft<'a> {
             regates: 0,
             secrets: Vec::new(),
             delivered_unix_ms: None,
+            uses_secure_slot: false,
+            masked: None,
+            slot_note: None,
         }
     }
 
@@ -459,7 +495,8 @@ impl<'a> Draft<'a> {
     /// action reveals must be redacted (secure or unknown target).
     fn take_gate(&mut self, gated: &Gated) {
         self.gate = Some(gated.decision.clone());
-        self.redact = self.action.reveals_text() && gated.input.target_secure != Some(false);
+        self.redact = self.uses_secure_slot
+            || (self.action.reveals_text() && gated.input.target_secure != Some(false));
     }
 
     /// Time since the engine took the step, without waits for the user and
@@ -541,12 +578,23 @@ impl<'a> Draft<'a> {
             StepStatus::Failed(e) => Some(self.scrub(e.to_string())),
             StepStatus::Stopped => Some(ActError::Stopped.to_string()),
         };
-        let redacted = self.redact && self.action.reveals_text();
-        let action = if redacted {
-            self.action.redacted()
+        let redacted = self.redact && (self.action.reveals_text() || self.uses_secure_slot);
+        let shown = self.masked.clone().unwrap_or_else(|| self.action.clone());
+        let action = if self.redact && shown.reveals_text() {
+            shown.redacted()
         } else {
-            self.action.clone()
+            shown
         };
+        let partial = [&self.before, &self.after]
+            .iter()
+            .any(|t| t.as_ref().is_some_and(|t| t.partial));
+        if partial {
+            self.notes.push(
+                "partial: a tree read for this step was incomplete (a node, depth or time \
+                 limit, or an unreadable subtree)"
+                    .to_owned(),
+            );
+        }
         if !self.extra_observation.is_zero() {
             let up = self.clocks.observation_us.unwrap_or(0);
             self.clocks.observation_us = Some(up.saturating_add(micros(self.extra_observation)));
@@ -592,9 +640,75 @@ impl<'a> Draft<'a> {
     }
 }
 
+/// The names of the slots any template of `action` uses; `None` when a
+/// template does not parse (then every slot counts as used).
+fn slots_in(action: &StepAction) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    for t in action.templates() {
+        names.extend(reflex_types::placeholders(t).ok()?);
+    }
+    Some(names)
+}
+
+/// Fills what the draft needs from the slots: the secrets to hide, whether
+/// a secure slot is used (and the action with it masked), and for a risky
+/// step the non-secret slot values to show in its confirmation.
+fn take_slots(
+    d: &mut Draft<'_>,
+    step: &Step,
+    rendered: &StepAction,
+    slots: &SlotValues,
+    sc: &StepCtx<'_>,
+) {
+    let secure_slots = sc.secure_slots;
+    d.secrets = secrets_of(&step.action, rendered, slots);
+    let used = slots_in(&step.action);
+    let is_used = |name: &String| used.as_ref().is_none_or(|u| u.contains(name));
+    let secure_used: Vec<&String> = secure_slots
+        .iter()
+        .filter(|n| slots.contains_key(*n) && is_used(n))
+        .collect();
+    if !secure_used.is_empty() {
+        d.uses_secure_slot = true;
+        d.redact = true;
+        for name in &secure_used {
+            if let Some(v) = slots.get(*name) {
+                d.secrets.push(v.display().to_owned());
+            }
+        }
+        let mut masked = slots.clone();
+        for name in &secure_used {
+            masked.insert((*name).clone(), SlotValue::Text(REDACTED.to_owned()));
+        }
+        d.masked = Some(
+            step.action
+                .render(&masked)
+                .unwrap_or_else(|_| step.action.clone()),
+        );
+    }
+    if step.risk.is_some() {
+        let shown: Vec<String> = slots
+            .iter()
+            .filter(|(n, v)| {
+                sc.target_slots.contains(n)
+                    && !secure_slots.contains(n)
+                    && !d.secrets.iter().any(|s| s == v.display())
+            })
+            .map(|(n, v)| format!("{n}: \"{}\"", v.display()))
+            .collect();
+        if !shown.is_empty() {
+            d.slot_note = Some(shown.join(", "));
+        }
+    }
+}
+
 /// Shows a confirmation for `gated` and records it. Returns the answer.
 fn ask(exec: &Executor, d: &mut Draft<'_>, gated: &Gated, app: Option<&AppId>) -> bool {
-    let text = describe(&d.action, gated.node.as_ref(), d.redact, app);
+    let shown = d.masked.as_ref().unwrap_or(&d.action);
+    let mut text = describe(shown, gated.node.as_ref(), d.redact, app);
+    if let Some(note) = &d.slot_note {
+        text.push_str(&format!(" ({note})"));
+    }
     let asked = Instant::now();
     let approved = exec.confirmer.confirm(&text, &gated.decision);
     let waited = asked.elapsed();
@@ -665,7 +779,7 @@ fn execute(
         Err(e) => return d.finish(StepStatus::Failed(e)),
     };
     d.action = prepared.action.clone();
-    d.secrets = secrets_of(&step.action, &prepared.action, slots);
+    take_slots(&mut d, step, &prepared.action, slots, sc);
 
     // c. Observe. A step whose deterministic postcondition already holds
     // is skipped: nothing to gate, nothing delivered (amendment 2). A step
@@ -679,7 +793,9 @@ fn execute(
         &state,
         &step.risk,
     ) {
-        if reflex_ax::eval(predicate, tree) {
+        // On a partial tree nothing is "already" true: a negation or a
+        // count may hold only because a node was not read.
+        if !tree.partial && reflex_ax::eval(predicate, tree) {
             d.check = Some(CheckRecord {
                 predicate: d.predicate_text(predicate),
                 kind: CheckKind::Predicate,
@@ -772,7 +888,11 @@ fn execute(
     };
     d.before = state;
     let background = exec.mode == ExecMode::Background;
-    let result = exec.sink.perform(Some(app), &delivered, background);
+    // The sink acts on the process the gate judged, and refuses another.
+    let to = sink_app(&delivered, app, sc.named_app);
+    let result = crate::delivery::with_pid(gated.identity.pid, || {
+        exec.sink.perform(to, &delivered, background)
+    });
     d.clocks.dispatch_us = Some(d.dispatch());
     if let Err(e) = result {
         return d.finish(StepStatus::Failed(e.into()));
@@ -821,6 +941,13 @@ fn execute(
         }
     }
     d.finish(status)
+}
+
+/// The app handed to the sink with `action`: the target, except for a URL
+/// open when the target was only guessed from the frontmost app; that URL
+/// goes to its scheme's default handler instead.
+fn sink_app<'a>(action: &StepAction, app: &'a AppId, named: bool) -> Option<&'a AppId> {
+    (named || !matches!(action, StepAction::Open(_))).then_some(app)
 }
 
 /// What was delivered, for a retry.
@@ -912,7 +1039,11 @@ fn check_and_recover(
                 };
             }
             let background = exec.mode == ExecMode::Background;
-            if let Err(e) = exec.sink.perform(Some(app), delivery.action, background) {
+            let to = sink_app(delivery.action, app, d.sc.named_app);
+            let sent = crate::delivery::with_pid(delivery.identity.pid, || {
+                exec.sink.perform(to, delivery.action, background)
+            });
+            if let Err(e) = sent {
                 d.check = Some(record(d, false));
                 d.after = again;
                 return StepStatus::Failed(e.into());
@@ -922,6 +1053,12 @@ fn check_and_recover(
             continue;
         }
 
+        if fresh_tree.is_some_and(|t| t.partial) {
+            d.notes.push(
+                "the fresh read was partial: the failure could not be confirmed on a full tree"
+                    .to_owned(),
+            );
+        }
         let seen = d.explain(predicate, fresh.as_ref().map_err(|e| format!(": {e}")));
         let explanation = d.scrub(format!("{failure}: {seen}"));
         d.check = Some(record(d, false));
@@ -965,6 +1102,8 @@ fn finish_run(mut out: RunOutcome, status: RunStatus, start: Instant) -> RunOutc
             (false, false)
         }
         RunStatus::CheckFailed { .. } | RunStatus::GoalNotReached { .. } => (true, true),
+        // Never escalated: a fallback could repeat the risky action.
+        RunStatus::DeliveredGoalUnverified { .. } => (false, true),
         RunStatus::NoRoute => (true, false),
         RunStatus::Failed(e) if e.is_refusal() => (false, false),
         // The app is in the background: a state of the world, not a fault
@@ -987,6 +1126,9 @@ struct RunFacts {
     app: Option<AppId>,
     /// When the goal (or, without a goal, the last step) was seen done.
     done_unix_ms: Option<u64>,
+    /// A risk-labelled step was delivered: the run must not be handed to a
+    /// fallback that could repeat it.
+    risky_delivered: bool,
 }
 
 pub(crate) fn run_routine(
@@ -1000,6 +1142,14 @@ pub(crate) fn run_routine(
         .request_end_unix_ms
         .unwrap_or_else(reflex_types::now_unix_ms);
     let (mut out, facts) = run_routine_inner(exec, routine, slots, ctx, cancel);
+    if facts.risky_delivered && out.escalate {
+        // A risky action was delivered: escalating would hand the request
+        // to another tier, which could do it a second time.
+        out.escalate = false;
+        out.notes.push(
+            "a risk-labelled step was delivered: not escalated, so it is not repeated".to_owned(),
+        );
+    }
     let ok = out.status == RunStatus::Done;
     let done = facts.done_unix_ms.filter(|_| ok);
     let route_key = out.route.and_then(|r| routine.route_key(r.index));
@@ -1079,7 +1229,7 @@ fn skip_all(
             };
             let mut d = Draft::new(exec, step, &sc);
             if let Ok(p) = prepare(step, slots) {
-                d.secrets = secrets_of(&step.action, &p.action, slots);
+                take_slots(&mut d, step, &p.action, slots, &sc);
                 d.action = p.action;
             }
             d.notes
@@ -1110,10 +1260,12 @@ fn run_routine_inner(
         model_checked: 0,
         route_result: None,
         request: None,
+        notes: Vec::new(),
     };
     let mut facts = RunFacts {
         app: None,
         done_unix_ms: None,
+        risky_delivered: false,
     };
     let fatal: Vec<String> = routine
         .validate()
@@ -1134,8 +1286,34 @@ fn run_routine_inner(
         let status = RunStatus::Failed(ExecError::NoTargetApp);
         return (finish_run(out, status, start), facts);
     }
-    // Validation refuses a goal that does not parse.
-    let goal = routine.goal_predicate().and_then(Result::ok);
+    // Validation refuses a goal that does not parse. The goal is rendered
+    // with the slot values before it is evaluated; a goal that cannot be
+    // rendered is refused before anything is delivered.
+    let goal = match routine.goal_predicate().and_then(Result::ok) {
+        Some(g) => match g.render(slots) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                let status = RunStatus::Failed(ExecError::Render(e));
+                return (finish_run(out, status, start), facts);
+            }
+        },
+        None => None,
+    };
+    let named_app = ctx.app.is_some() || routine.valid_for.is_some();
+    let secure_slots: Vec<String> = routine
+        .slots
+        .iter()
+        .filter(|(_, spec)| spec.secure)
+        .map(|(n, _)| n.clone())
+        .collect();
+    // Slots that say where an action lands (a person, a channel, a file),
+    // shown in a risky step's confirmation. Free text and numbers are not.
+    let target_slots: Vec<String> = routine
+        .slots
+        .iter()
+        .filter(|(_, spec)| !spec.secure && !matches!(spec.ty, SlotType::String | SlotType::Number))
+        .map(|(n, _)| n.clone())
+        .collect();
     let routine_id = ctx.routine.clone().or_else(|| Some(routine.id.clone()));
     let mut out = out;
     let mut upstream = Some(ctx.upstream);
@@ -1144,9 +1322,8 @@ fn run_routine_inner(
     // holds, the first route that exists is reported with every step
     // skipped.
     if let (Some(goal), Some(tree)) = (&goal, observe(exec, app.as_ref())) {
-        if reflex_ax::eval(goal, &tree) {
-            let first = routine
-                .routes_by_time_to_done()
+        if !tree.partial && reflex_ax::eval(goal, &tree) {
+            let first = route_order(routine, ctx)
                 .into_iter()
                 .find(|&i| missing_slot(&routine.routes[i].steps(), slots).is_none());
             if let Some(index) = first {
@@ -1160,6 +1337,9 @@ fn run_routine_inner(
                     upstream: ctx.upstream,
                     pace_after: false,
                     may_skip: true,
+                    secure_slots: &secure_slots,
+                    target_slots: &target_slots,
+                    named_app,
                 };
                 out.steps = skip_all(exec, &route.steps(), slots, &sc, &tree);
                 for o in &out.steps {
@@ -1171,11 +1351,15 @@ fn run_routine_inner(
                 });
             }
             facts.done_unix_ms = Some(reflex_types::now_unix_ms());
+            out.notes.push(GOAL_ALREADY_TRUE.to_owned());
             return (finish_run(out, RunStatus::Done, start), facts);
         }
     }
 
-    'routes: for index in routine.routes_by_time_to_done() {
+    // Text revealed into a secure or unknown target by this run, hidden
+    // from the goal's explanation.
+    let mut secrets: Vec<String> = Vec::new();
+    'routes: for index in route_order(routine, ctx) {
         let route = &routine.routes[index];
         let rung = route.rung();
         let steps = route.steps();
@@ -1190,6 +1374,12 @@ fn run_routine_inner(
         }
         let last = steps.len().saturating_sub(1);
         for (i, step) in steps.iter().enumerate() {
+            // Before a risk-labelled step no step is skipped: a loose
+            // postcondition (a title that `contains`, a window that exists)
+            // can hold for another conversation, and the risky step would
+            // then act there. Earlier steps are reversible navigation;
+            // running them again is safe.
+            let risky_later = steps[i + 1..].iter().any(|s| s.risk.is_some());
             let sc = StepCtx {
                 ctx,
                 app: app.as_ref(),
@@ -1198,13 +1388,21 @@ fn run_routine_inner(
                 rung,
                 upstream: upstream.unwrap_or_default(),
                 pace_after: i < last,
-                may_skip: true,
+                may_skip: !risky_later,
+                secure_slots: &secure_slots,
+                target_slots: &target_slots,
+                named_app,
             };
             let outcome = execute(exec, step, slots, &sc, cancel);
             if i == 0 {
-                if let StepStatus::Failed(ExecError::Act(ActError::Unsupported(why))) =
-                    &outcome.status
-                {
+                let unsupported = match &outcome.status {
+                    StepStatus::Failed(ExecError::Act(ActError::Unsupported(why))) => {
+                        Some(why.clone())
+                    }
+                    StepStatus::Failed(e @ ExecError::ClickDisabled) => Some(e.to_string()),
+                    _ => None,
+                };
+                if let Some(why) = unsupported {
                     // The route's first action had no effect: the route does
                     // not exist. Nothing was delivered, so falling through
                     // repeats nothing. A confirmation given for it is not
@@ -1213,13 +1411,21 @@ fn run_routine_inner(
                     out.skipped.push(RouteSkip {
                         index,
                         rung,
-                        reason: SkipReason::Unsupported(why.clone()),
+                        reason: SkipReason::Unsupported(why),
                         confirmation: outcome.record.confirmation.clone(),
                     });
                     continue 'routes;
                 }
             }
             out.route = Some(RouteUsed { index, rung });
+            if step.risk.is_some() && outcome.deliveries > 0 {
+                facts.risky_delivered = true;
+            }
+            if outcome.redacted {
+                if let Ok(rendered) = step.action.render(slots) {
+                    secrets.extend(secrets_of(&step.action, &rendered, slots));
+                }
+            }
             send(exec, &outcome.record);
             upstream = None;
             let status = outcome.status.clone();
@@ -1246,13 +1452,34 @@ fn run_routine_inner(
                         RunStatus::Done
                     }
                     CheckOutcome::Cancelled => RunStatus::Stopped,
-                    other => {
-                        let seen = match exec.source.snapshot(app) {
-                            Ok(tree) => goal_explanation(&out, goal, &tree),
+                    other => 'goal: {
+                        let fresh = exec.source.snapshot(app);
+                        if let Ok(tree) = &fresh {
+                            // One fresh read before the failure is final.
+                            if reflex_ax::eval(goal, tree) {
+                                facts.done_unix_ms = Some(reflex_types::now_unix_ms());
+                                break 'goal RunStatus::Done;
+                            }
+                            if tree.partial {
+                                out.notes.push(
+                                    "partial: the goal's fresh read was incomplete, so its \
+                                     failure is not confirmed on a full tree"
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                        let seen = match &fresh {
+                            Ok(tree) => goal_explanation(&out, &secrets, goal, tree),
                             Err(e) => format!("the tree could not be read: {e}"),
                         };
-                        RunStatus::GoalNotReached {
-                            explanation: format!("goal {}: {seen}", describe_check(&other)),
+                        let explanation = format!("goal {}: {seen}", describe_check(&other));
+                        if facts.risky_delivered {
+                            // The risky action may have happened: the run
+                            // is never handed to a fallback that could
+                            // repeat it.
+                            RunStatus::DeliveredGoalUnverified { explanation }
+                        } else {
+                            RunStatus::GoalNotReached { explanation }
                         }
                     }
                 }
@@ -1267,19 +1494,45 @@ fn run_routine_inner(
     (finish_run(out, RunStatus::NoRoute, start), facts)
 }
 
-/// Why the goal does not hold. When a step of the run revealed text into a
-/// secure or unknown target, the goal is printed redacted and the values on
-/// screen are not described.
-fn goal_explanation(out: &RunOutcome, goal: &Predicate, tree: &AxTree) -> String {
-    if out.steps.iter().any(|s| s.redacted) {
-        format!(
-            "expected {}; values on screen are not shown after writing into a secure or \
-             unknown target",
-            goal.redacted()
-        )
-    } else {
-        reflex_ax::explain(goal, tree)
+/// The routes to try, in order: the caller's order when given (indexes out
+/// of range or repeated dropped), else by time-to-done.
+fn route_order(routine: &Routine, ctx: &RunContext) -> Vec<usize> {
+    match &ctx.route_order {
+        Some(order) => {
+            let mut seen = Vec::new();
+            for &i in order {
+                if i < routine.routes.len() && !seen.contains(&i) {
+                    seen.push(i);
+                }
+            }
+            seen
+        }
+        None => routine.routes_by_time_to_done(),
     }
+}
+
+/// What a run reports when its goal held before anything was done.
+pub(crate) const GOAL_ALREADY_TRUE: &str = "goal already true, nothing sent";
+
+/// Why the goal does not hold. When a step of the run revealed text into a
+/// secure or unknown target, the goal is printed with every operand holding
+/// one of `secrets` hidden (and every value operand), and the values on
+/// screen are not described.
+fn goal_explanation(
+    out: &RunOutcome,
+    secrets: &[String],
+    goal: &Predicate,
+    tree: &AxTree,
+) -> String {
+    if !out.steps.iter().any(|s| s.redacted) {
+        return reflex_ax::explain(goal, tree);
+    }
+    let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    format!(
+        "expected {}; values on screen are not shown after writing into a secure or unknown \
+         target",
+        goal.redacted_of(&secrets)
+    )
 }
 
 fn describe_check(outcome: &CheckOutcome) -> String {
@@ -1309,6 +1562,9 @@ pub(crate) fn run_step(
         upstream: ctx.upstream,
         pace_after: true,
         may_skip: false,
+        secure_slots: &[],
+        target_slots: &[],
+        named_app: ctx.app.is_some(),
     };
     let refusal = preflight(exec)
         .err()

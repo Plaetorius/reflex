@@ -1,0 +1,608 @@
+//! The HTTP transport: [`AnthropicProvider`] and [`AnthropicSession`] over
+//! a blocking `ureq` agent with rustls. Compiled only with the `anthropic`
+//! feature.
+//!
+//! Threads: each model turn runs on its own short-lived thread, which
+//! sends the request, reads the event stream and hands raw bytes to the
+//! session over a channel. The caller's thread decodes and folds them in
+//! `recv`. A cancelled turn sets a flag: the turn thread drops the
+//! response at its next read, which closes the connection (it is not put
+//! back in the pool), and the session ignores anything it sent.
+//!
+//! Connection: the agent keeps one idle connection per host, so turns
+//! after the first reuse the TLS connection `connect` opened. A turn that
+//! was cancelled costs one new connection on the next turn.
+
+use super::{
+    http_error, worst_case_cost, AnthropicConfig, Conversation, SpendGuard, SpendRecord,
+    SseDecoder, StreamFold, StreamItem, TurnUsage, API_VERSION, KEY_ENV_VAR, PROVIDER_NAME,
+};
+use crate::keys::{ApiKey, ChainKeySource, EnvKeySource, KeySource};
+use reflex_types::{
+    now_unix_ms, CancelToken, Capabilities, LlmError, LlmProvider, LlmSession, LlmUsage,
+    SessionConfig, SessionInput, SessionOutput,
+};
+use std::collections::VecDeque;
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Keys from the macOS Keychain (service `dev.reflex.tier3`, account
+/// `anthropic`), then from the `ANTHROPIC_API_KEY` environment variable.
+pub fn default_key_source() -> Arc<dyn KeySource> {
+    let env: Box<dyn KeySource> = Box::new(EnvKeySource::new().var(PROVIDER_NAME, KEY_ENV_VAR));
+    #[cfg(target_os = "macos")]
+    let chain: Vec<Box<dyn KeySource>> = vec![Box::new(crate::keys::KeychainKeySource), env];
+    #[cfg(not(target_os = "macos"))]
+    let chain: Vec<Box<dyn KeySource>> = vec![env];
+    Arc::new(ChainKeySource(chain))
+}
+
+/// Where the time of one model turn went, measured on this machine.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TurnTiming {
+    /// From starting to send the request to the response headers. The API
+    /// sends its headers together with the first event, after it has read
+    /// the prompt, so this is network plus prompt reading, not network
+    /// alone; [`LlmSession::round_trip`] is the network-only figure.
+    pub headers: Option<Duration>,
+    /// From starting to send to the first output text: the above, plus
+    /// reading the prompt and any thinking.
+    pub first_text: Option<Duration>,
+    /// From starting to send to the end of the message.
+    pub done: Option<Duration>,
+    /// Token counts the API reported.
+    pub usage: TurnUsage,
+    /// Estimated cost, from the listed prices.
+    pub cost_usd: Option<f64>,
+    /// True when the turn was cancelled before it ended.
+    pub cancelled: bool,
+}
+
+/// Claude, for the text backend. See the module documentation of
+/// `reflex_plan::anthropic` for what is sent.
+pub struct AnthropicProvider {
+    cfg: AnthropicConfig,
+    keys: Arc<dyn KeySource>,
+    guard: Arc<SpendGuard>,
+    name: String,
+    timings: Arc<Mutex<Vec<TurnTiming>>>,
+}
+
+impl std::fmt::Debug for AnthropicProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnthropicProvider")
+            .field("model", &self.cfg.model)
+            .field("guard", &self.guard)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AnthropicProvider {
+    /// A provider with these settings and keys, and the default spend
+    /// guard ([`SpendGuard::with_defaults`]).
+    pub fn new(cfg: AnthropicConfig, keys: Arc<dyn KeySource>) -> Result<Self, LlmError> {
+        cfg.check()?;
+        Ok(AnthropicProvider {
+            name: format!("{PROVIDER_NAME}/{}", cfg.model),
+            cfg,
+            keys,
+            guard: Arc::new(SpendGuard::with_defaults()),
+            timings: Arc::default(),
+        })
+    }
+
+    /// Uses this spend guard instead of the default one.
+    pub fn with_guard(mut self, guard: Arc<SpendGuard>) -> Self {
+        self.guard = guard;
+        self
+    }
+
+    /// The spend guard, for the app's doctor and menu.
+    pub fn guard(&self) -> &Arc<SpendGuard> {
+        &self.guard
+    }
+
+    /// The settings.
+    pub fn config(&self) -> &AnthropicConfig {
+        &self.cfg
+    }
+
+    /// Timing of every turn so far, oldest first.
+    pub fn turn_timings(&self) -> Vec<TurnTiming> {
+        self.timings.lock().map(|t| t.clone()).unwrap_or_default()
+    }
+
+    fn agent(&self) -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .https_only(self.cfg.base_url.starts_with("https://"))
+            .timeout_connect(Some(self.cfg.connect_timeout))
+            .timeout_per_read(Some(self.cfg.read_timeout))
+            // A redirect would carry the key to another host: never follow
+            // one. A 3xx then fails as a non-200 status.
+            .max_redirects(0)
+            .max_idle_connections_per_host(1)
+            // Drop an idle connection before the server is likely to: a
+            // request on a connection the server closed fails and is not
+            // retried.
+            .max_idle_age(Duration::from_secs(30))
+            .user_agent("reflex-plan")
+            .build()
+            .into()
+    }
+}
+
+fn net_error(e: &ureq::Error) -> LlmError {
+    let what = match e {
+        ureq::Error::Timeout(_) => "timed out",
+        ureq::Error::HostNotFound => "host not found",
+        ureq::Error::ConnectionFailed => "connection failed",
+        ureq::Error::Io(_) => "connection error",
+        _ => "transport error",
+    };
+    LlmError::Provider(format!("anthropic: network {what}"))
+}
+
+/// True when the request provably never left this machine: name lookup or
+/// connection setup failed, so nothing was written to the API.
+fn never_sent(e: &ureq::Error) -> bool {
+    matches!(
+        e,
+        ureq::Error::HostNotFound
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect)
+    )
+}
+
+/// `GET /v1/models/{model}`: checks the key and the model and warms the
+/// connection. Returns how long it took.
+fn probe(agent: &ureq::Agent, cfg: &AnthropicConfig, key: &ApiKey) -> Result<Duration, LlmError> {
+    let url = format!("{}/v1/models/{}", cfg.base(), cfg.model);
+    let t0 = Instant::now();
+    let resp = agent
+        .get(&url)
+        .header("x-api-key", key.expose())
+        .header("anthropic-version", API_VERSION)
+        .call()
+        .map_err(|e| net_error(&e))?;
+    let took = t0.elapsed();
+    let status = resp.status().as_u16();
+    let retry = header(&resp, "retry-after");
+    let body = resp
+        .into_body()
+        .with_config()
+        .limit(64 * 1024)
+        .read_to_vec()
+        .map_err(|e| net_error(&e))?;
+    if status != 200 {
+        return Err(http_error(status, &body, retry.as_deref()));
+    }
+    Ok(took)
+}
+
+fn header<B>(resp: &ureq::http::Response<B>, name: &str) -> Option<String> {
+    resp.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+impl LlmProvider for AnthropicProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    fn connect(
+        &self,
+        config: &SessionConfig,
+        cancel: &CancelToken,
+    ) -> Result<Box<dyn LlmSession>, LlmError> {
+        if cancel.is_cancelled() {
+            return Err(LlmError::Cancelled);
+        }
+        let key = self.keys.key(PROVIDER_NAME)?;
+        let agent = self.agent();
+        let rtt = probe(&agent, &self.cfg, &key)?;
+        if cancel.is_cancelled() {
+            return Err(LlmError::Cancelled);
+        }
+        Ok(Box::new(AnthropicSession {
+            cfg: self.cfg.clone(),
+            system: config.clone(),
+            key: Arc::new(key),
+            agent,
+            conv: Conversation::new(),
+            active: None,
+            queued: VecDeque::new(),
+            usage: LlmUsage::default(),
+            closed: false,
+            guard: Arc::clone(&self.guard),
+            request: now_unix_ms(),
+            last_probe: Some((Instant::now(), rtt)),
+            timings: Arc::clone(&self.timings),
+        }))
+    }
+}
+
+/// What a turn thread hands to the session.
+enum Chunk {
+    Headers,
+    Bytes(Vec<u8>),
+    /// A non-200 status: the API refused the request; nothing is billed.
+    HttpError(LlmError),
+    /// The transport failed. `sent` is false only when the request provably
+    /// never left.
+    Failed {
+        error: LlmError,
+        sent: bool,
+    },
+    End,
+}
+
+struct Active {
+    rx: Receiver<Chunk>,
+    abort: Arc<AtomicBool>,
+    decoder: SseDecoder,
+    fold: StreamFold,
+    started: Instant,
+    timing: TurnTiming,
+    max_tokens: u32,
+    /// Input tokens estimated from the body size, for a turn the API never
+    /// reported usage for.
+    est_input_tokens: u64,
+}
+
+/// One open session with Claude. History is kept here, so each turn sends
+/// the conversation so far; prompt caching makes the repeated prefix cheap.
+pub struct AnthropicSession {
+    cfg: AnthropicConfig,
+    system: SessionConfig,
+    key: Arc<ApiKey>,
+    agent: ureq::Agent,
+    conv: Conversation,
+    active: Option<Active>,
+    queued: VecDeque<SessionOutput>,
+    usage: LlmUsage,
+    closed: bool,
+    guard: Arc<SpendGuard>,
+    /// Start time of the current planner request, in Unix ms.
+    request: u64,
+    last_probe: Option<(Instant, Duration)>,
+    timings: Arc<Mutex<Vec<TurnTiming>>>,
+}
+
+impl std::fmt::Debug for AnthropicSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnthropicSession")
+            .field("model", &self.cfg.model)
+            .field("messages", &self.conv.len())
+            .field("closed", &self.closed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How long a round-trip measurement is reused before a new probe.
+const PROBE_MAX_AGE: Duration = Duration::from_secs(120);
+
+impl AnthropicSession {
+    /// Ends the active turn: keeps what the model said in the history,
+    /// records the usage and the timing.
+    fn finish(&mut self, cancelled: bool) {
+        let Some(mut a) = self.active.take() else {
+            return;
+        };
+        let done = a.fold.is_done();
+        if !done {
+            a.abort.store(true, Ordering::SeqCst);
+        }
+        self.conv.push_assistant(a.fold.assistant_blocks());
+        let mut usage = a.fold.usage();
+        if !done {
+            // The stream was cut before the API said how much it wrote:
+            // count the most it could have, and the estimated input when
+            // the API never reported it. Spend accounting fails closed.
+            usage.output_tokens = usage.output_tokens.max(u64::from(a.max_tokens));
+            if usage.prompt_tokens() == 0 {
+                usage.input_tokens = a.est_input_tokens;
+            }
+        }
+        let prices = self.cfg.prices;
+        let u = usage.to_llm_usage(prices.as_ref());
+        self.usage.add(&u);
+        a.timing.usage = usage;
+        a.timing.cost_usd = u.cost_usd;
+        a.timing.cancelled = cancelled;
+        if a.timing.done.is_none() && done {
+            a.timing.done = Some(a.started.elapsed());
+        }
+        if usage != TurnUsage::default() {
+            // A ledger write error is not a reason to lose the answer; the
+            // spend is still counted in memory.
+            let _ = self.guard.record(SpendRecord {
+                at_unix_ms: now_unix_ms(),
+                model: self.cfg.model.clone(),
+                request: self.request,
+                usage,
+                cost_usd: u.cost_usd.unwrap_or(0.0),
+            });
+        }
+        if let Ok(mut t) = self.timings.lock() {
+            t.push(a.timing);
+        }
+    }
+
+    /// Fails the active turn. When the request may have reached the API,
+    /// its cost is recorded (worst case where the API reported none) and
+    /// the history keeps it; when it provably did not, or the API refused
+    /// it with a non-200 status, nothing is recorded and the request is
+    /// dropped from the history.
+    fn fail(&mut self, e: LlmError, may_have_reached: bool) -> LlmError {
+        if may_have_reached {
+            self.finish(false);
+        } else {
+            self.active = None;
+            self.conv.drop_last_user();
+        }
+        e
+    }
+
+    fn take_bytes(&mut self, bytes: &[u8]) -> Result<(), LlmError> {
+        let Some(a) = self.active.as_mut() else {
+            return Ok(());
+        };
+        let mut text = String::new();
+        let mut done = false;
+        for ev in a.decoder.push(bytes)? {
+            match a.fold.apply(&ev)? {
+                Some(StreamItem::Text(t)) => {
+                    if a.timing.first_text.is_none() {
+                        a.timing.first_text = Some(a.started.elapsed());
+                    }
+                    text.push_str(&t);
+                }
+                Some(StreamItem::Done) => {
+                    a.timing.done = Some(a.started.elapsed());
+                    done = true;
+                }
+                None => {}
+            }
+        }
+        if !text.is_empty() {
+            self.queued.push_back(SessionOutput::Delta(text));
+        }
+        if done {
+            self.finish(false);
+            self.queued.push_back(SessionOutput::TurnDone);
+        }
+        Ok(())
+    }
+}
+
+fn run_turn(
+    agent: ureq::Agent,
+    url: String,
+    key: Arc<ApiKey>,
+    body: Vec<u8>,
+    abort: Arc<AtomicBool>,
+    tx: Sender<Chunk>,
+) {
+    let send = || {
+        agent
+            .post(&url)
+            .header("x-api-key", key.expose())
+            .header("anthropic-version", API_VERSION)
+            .header("content-type", "application/json")
+            .header("accept", "text/event-stream")
+            .send(&body[..])
+    };
+    // No retry: once request bytes may have been written, a second send
+    // could make the model answer twice, and ureq cannot say whether any
+    // were.
+    let resp = match send() {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = tx.send(Chunk::Failed {
+                error: net_error(&e),
+                sent: !never_sent(&e),
+            });
+            return;
+        }
+    };
+    let status = resp.status().as_u16();
+    if status != 200 {
+        let retry = header(&resp, "retry-after");
+        let body = resp
+            .into_body()
+            .with_config()
+            .limit(64 * 1024)
+            .read_to_vec()
+            .unwrap_or_default();
+        let _ = tx.send(Chunk::HttpError(http_error(
+            status,
+            &body,
+            retry.as_deref(),
+        )));
+        return;
+    }
+    let _ = tx.send(Chunk::Headers);
+    let mut reader = resp.into_body().into_reader();
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        if abort.load(Ordering::SeqCst) {
+            // Dropping the reader before the end closes the connection.
+            return;
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => {
+                let _ = tx.send(Chunk::End);
+                return;
+            }
+            // After the session stopped listening, keep reading to the end
+            // so the connection goes back to the pool.
+            Ok(n) => {
+                let _ = tx.send(Chunk::Bytes(buf[..n].to_vec()));
+            }
+            Err(_) => {
+                let _ = tx.send(Chunk::Failed {
+                    error: LlmError::Provider("anthropic: network error while streaming".into()),
+                    sent: true,
+                });
+                return;
+            }
+        }
+    }
+}
+
+impl LlmSession for AnthropicSession {
+    fn send(&mut self, input: SessionInput) -> Result<(), LlmError> {
+        if self.closed {
+            return Err(LlmError::Closed);
+        }
+        match input {
+            SessionInput::Text { text, .. } => {
+                self.conv.push_text(text);
+                Ok(())
+            }
+            SessionInput::Audio(_) => Err(LlmError::Unsupported(
+                "anthropic text backend: audio is never sent".into(),
+            )),
+            SessionInput::Frame(_) => Err(LlmError::Unsupported(
+                "anthropic text backend: frames are never sent".into(),
+            )),
+        }
+    }
+
+    fn commit(&mut self) -> Result<(), LlmError> {
+        if self.closed {
+            return Err(LlmError::Closed);
+        }
+        if self.active.is_some() {
+            // The previous turn was not read to the end: stop it.
+            self.finish(true);
+        }
+        self.queued.clear();
+        if !self.conv.commit_user() {
+            return Err(LlmError::Provider("anthropic: nothing to send".into()));
+        }
+        self.conv.trim(self.cfg.max_history_bytes);
+        let body = self.conv.request_body(&self.cfg, &self.system).to_string();
+        let max_tokens = self.cfg.max_tokens(&self.system);
+        let est_input_tokens = (body.len() as u64).div_ceil(3);
+        if let Some(prices) = &self.cfg.prices {
+            let estimate = worst_case_cost(prices, body.len(), max_tokens);
+            if let Err(e) = self.guard.check(estimate) {
+                self.conv.drop_last_user();
+                return Err(e);
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let abort = Arc::new(AtomicBool::new(false));
+        let url = format!("{}/v1/messages", self.cfg.base());
+        let (agent, key, flag) = (
+            self.agent.clone(),
+            Arc::clone(&self.key),
+            Arc::clone(&abort),
+        );
+        std::thread::Builder::new()
+            .name("reflex-anthropic-turn".into())
+            .spawn(move || run_turn(agent, url, key, body.into_bytes(), flag, tx))
+            .map_err(|_| LlmError::Provider("anthropic: cannot start a thread".into()))?;
+        self.active = Some(Active {
+            rx,
+            abort,
+            decoder: SseDecoder::new(),
+            fold: StreamFold::new(),
+            started: Instant::now(),
+            timing: TurnTiming::default(),
+            max_tokens,
+            est_input_tokens,
+        });
+        Ok(())
+    }
+
+    fn recv(&mut self, timeout: Duration) -> Result<SessionOutput, LlmError> {
+        if self.closed {
+            return Ok(SessionOutput::Closed);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(out) = self.queued.pop_front() {
+                return Ok(out);
+            }
+            let Some(a) = self.active.as_mut() else {
+                return Ok(SessionOutput::Idle);
+            };
+            let left = deadline.saturating_duration_since(Instant::now());
+            match a.rx.recv_timeout(left) {
+                Ok(Chunk::Headers) => {
+                    a.timing.headers = Some(a.started.elapsed());
+                }
+                Ok(Chunk::Bytes(b)) => {
+                    if let Err(e) = self.take_bytes(&b) {
+                        return Err(self.fail(e, true));
+                    }
+                }
+                Ok(Chunk::End) => {
+                    // The stream ended without `message_stop`.
+                    return Err(self.fail(
+                        LlmError::Provider("anthropic: stream ended early".into()),
+                        true,
+                    ));
+                }
+                Ok(Chunk::HttpError(e)) => return Err(self.fail(e, false)),
+                Ok(Chunk::Failed { error, sent }) => return Err(self.fail(error, sent)),
+                Err(RecvTimeoutError::Timeout) => return Ok(SessionOutput::Idle),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(self.fail(
+                        LlmError::Provider("anthropic: stream thread ended".into()),
+                        true,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn cancel_turn(&mut self) -> Result<(), LlmError> {
+        if self.active.is_some() {
+            self.finish(true);
+        }
+        self.queued.clear();
+        Ok(())
+    }
+
+    /// The planners call this once at the start of every request, so it
+    /// also marks a new request for the spend ledger. A measurement younger
+    /// than two minutes is reused, so a request does not wait for a probe.
+    fn round_trip(&mut self) -> Result<Duration, LlmError> {
+        if self.closed {
+            return Err(LlmError::Closed);
+        }
+        self.request = now_unix_ms();
+        if let Some((at, rtt)) = self.last_probe {
+            if at.elapsed() < PROBE_MAX_AGE {
+                return Ok(rtt);
+            }
+        }
+        let rtt = probe(&self.agent, &self.cfg, &self.key)?;
+        self.last_probe = Some((Instant::now(), rtt));
+        Ok(rtt)
+    }
+
+    fn usage(&self) -> LlmUsage {
+        self.usage
+    }
+
+    fn close(&mut self) {
+        if self.active.is_some() {
+            self.finish(true);
+        }
+        self.closed = true;
+    }
+}

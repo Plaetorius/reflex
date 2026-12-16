@@ -12,6 +12,14 @@ build = "build.rs"
 name = "reflex-voice-bench"
 path = "src/bin/reflex-voice-bench/main.rs"
 
+# Test double for the speech helper: speaks the pipe protocol, loads no model,
+# opens no microphone. Used by this crate's tests and usable by the app's.
+[[bin]]
+name = "reflex-voice-fake-helper"
+path = "src/bin/reflex-voice-fake-helper.rs"
+test = false
+doc = false
+
 [features]
 default = []
 # Microphone capture for `reflex-voice-bench record` (cpal, CoreAudio).
@@ -25,6 +33,7 @@ reflex-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+base64 = "0.23"
 hound = "3.5"
 libc = "0.2"
 cpal = { version = "0.15", optional = true }

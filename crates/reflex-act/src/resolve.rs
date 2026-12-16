@@ -74,10 +74,69 @@ const ACTIVATABLE_ROLES: &[&str] = &[
 /// Rows and items a `choose` picks, before falling back to any titled node.
 const CHOICE_ROLES: &[&str] = &["Row", "Cell", "MenuItem", "Outline", "ListItem"];
 
-/// The path of the item a `choose` with this label picks: the first row-like
-/// node titled `label` in document order, else the first node with that
-/// title.
+/// Separates the levels of a menu command in a `choose` label:
+/// `File > New Note` is the item "New Note" of the menu bar's "File" menu.
+pub const MENU_SEPARATOR: &str = " > ";
+
+/// The path of the menu item a menu command names (`File > New Note`,
+/// levels split on [`MENU_SEPARATOR`]): the first level is a `MenuBarItem`
+/// of the app's `MenuBar`, each next level a `MenuItem` inside the menu the
+/// previous level opens (through its `Menu` child), compared without regard
+/// to case or surrounding spaces. `None` when a level is missing: nothing
+/// else is ever picked in its place.
+pub(crate) fn menu_path(root: &AxNode, command: &str) -> Option<Vec<usize>> {
+    let mut levels = command.split(MENU_SEPARATOR).map(str::trim);
+    let first = levels.next()?;
+    let bar = root
+        .children
+        .iter()
+        .position(|c| role_in(c, &["MenuBar"]))?;
+    let mut path = vec![bar];
+    let mut node = &root.children[bar];
+    let mut wanted: (&str, &[&str]) = (first, &["MenuBarItem"]);
+    loop {
+        // The item is a direct child, or a child of the `Menu` the parent
+        // opens.
+        let mut found = None;
+        for (i, c) in node.children.iter().enumerate() {
+            if is_titled(c, wanted.0, wanted.1) {
+                found = Some((vec![i], c));
+                break;
+            }
+            if role_in(c, &["Menu"]) {
+                if let Some((j, m)) = c
+                    .children
+                    .iter()
+                    .enumerate()
+                    .find(|(_, m)| is_titled(m, wanted.0, wanted.1))
+                {
+                    found = Some((vec![i, j], m));
+                    break;
+                }
+            }
+        }
+        let (steps, next) = found?;
+        path.extend(steps);
+        node = next;
+        match levels.next() {
+            Some(level) => wanted = (level, &["MenuItem"]),
+            None => return Some(path),
+        }
+    }
+}
+
+fn is_titled(node: &AxNode, title: &str, roles: &[&str]) -> bool {
+    role_in(node, roles) && node.title.as_deref().is_some_and(|t| same_text(t, title))
+}
+
+/// The path of the item a `choose` with this label picks. A label holding
+/// [`MENU_SEPARATOR`] is a menu command, resolved by [`menu_path`] only.
+/// Otherwise the first row-like node titled `label` in document order, else
+/// the first node with that title.
 pub(crate) fn choice_path(root: &AxNode, label: &str) -> Option<Vec<usize>> {
+    if label.contains(MENU_SEPARATOR) {
+        return menu_path(root, label);
+    }
     let mut row = None;
     let mut any = None;
     walk_paths(root, &mut |path, n| {
@@ -214,15 +273,18 @@ pub(crate) fn pinned_action(tree: &AxTree, action: &StepAction, path: &[usize]) 
 }
 
 /// The label of the element a key press activates, when it is known: the
-/// title of a focused button-like element for `return` or `space` with no
-/// modifier. Otherwise `None`, the effect being unknown (a `return` in a
-/// text field may submit through a default button the tree does not name).
+/// title of the focused button-like element for `space` with no modifier,
+/// which presses the focused control. Otherwise `None`, the effect being
+/// unknown. `return` and `enter` press the window's default button, not
+/// the focused control, and the tree does not name the default button
+/// (`AXDefaultButton` is not in `AxNode`), so their label is always `None`
+/// and the gate's `submit:unknown-effect` applies.
 pub(crate) fn press_label(chord: &str, focused: Option<&AxNode>) -> Option<String> {
     let k = chord.parse::<KeyChord>().ok()?;
     if k.mods.cmd || k.mods.ctrl || k.mods.alt {
         return None;
     }
-    if !matches!(k.key.as_str(), "return" | "space") {
+    if k.key != "space" {
         return None;
     }
     let node = focused?;
@@ -261,11 +323,24 @@ pub(crate) fn control_char_problem(
 }
 
 /// Roles of a container whose text explains what its buttons do.
-const DIALOG_ROLES: &[&str] = &["Sheet", "Dialog", "Alert", "SystemDialog"];
-/// Subroles that make a window a dialog or an alert.
-const DIALOG_SUBROLES: &[&str] = &["Dialog", "SystemDialog", "Alert", "FloatingWindow"];
-/// Longest context handed to the gate, in characters.
-pub(crate) const CONTEXT_MAX_CHARS: usize = 400;
+const DIALOG_ROLES: &[&str] = &["Sheet", "Dialog", "Alert", "SystemDialog", "Popover"];
+/// Subroles that make a window or group a dialog, an alert, a floating
+/// panel, or a web dialog (`ApplicationDialog`, `ApplicationAlertDialog`).
+const DIALOG_SUBROLES: &[&str] = &[
+    "Dialog",
+    "SystemDialog",
+    "Alert",
+    "FloatingWindow",
+    "SystemFloatingWindow",
+    "ApplicationDialog",
+    "ApplicationAlertDialog",
+];
+/// Roles whose title and (non-secure) value are dialog text.
+const TEXT_ROLES: &[&str] = &["StaticText", "TextArea", "Heading", "Group", "WebArea"];
+/// Longest dialog text handed to the gate, in characters. A dialog with
+/// more text is passed as unknown (`None`), never cut: a risk word past a
+/// cut would be invisible while the context looked fully known.
+pub(crate) const CONTEXT_CEILING_CHARS: usize = 20_000;
 
 fn is_dialog(node: &AxNode) -> bool {
     role_in(node, DIALOG_ROLES)
@@ -275,58 +350,66 @@ fn is_dialog(node: &AxNode) -> bool {
             .is_some_and(|s| DIALOG_SUBROLES.contains(&bare_role(s)))
 }
 
-/// The gate's context for the node at `path` in `root`, by the contract
-/// of `GateInput::context`: the text of the nearest dialog, sheet or alert
-/// that encloses the node (the node itself included), or `""` when none
-/// does. The text is the container's title, then the title or value of
-/// every static text inside it, in document order, joined by newlines and
-/// cut to [`CONTEXT_MAX_CHARS`]; a secure node and everything under it is
-/// left out, and a container with no text gives its role. Without a path
-/// (nothing focused) the target is unknown: `""` when the tree holds no
-/// dialog at all, `None` when it holds one.
+fn is_standard_window(node: &AxNode) -> bool {
+    bare_role(&node.role) == "Window"
+        && node
+            .subrole
+            .as_deref()
+            .is_some_and(|s| bare_role(s) == "StandardWindow")
+}
+
+/// The gate's context for the node at `path` in `root`, by the contract of
+/// `GateInput::context` (`None` unknown, `Some("")` read and in no dialog,
+/// `Some(text)` the dialog's text). The gate fails closed on `None`, so it
+/// is given whenever the answer is not certain:
+///
+/// - Nearest enclosing dialog, sheet, alert, popover or web dialog (the
+///   node itself included): its title, then the title and value of every
+///   static text, text area, heading, group and web area inside it, in
+///   document order, newline-joined. Secure nodes and everything under them
+///   are left out. No readable text, or more than
+///   [`CONTEXT_CEILING_CHARS`]: `None`.
+/// - No such container, and the node sits in a standard window (role
+///   `Window`, subrole `StandardWindow`): `Some("")`.
+/// - Anything else (no target, a window of another kind or none, a tree
+///   without subroles): `None`. Modality is not in the tree, so a window
+///   is only trusted when it says it is a standard one.
 pub(crate) fn dialog_context(root: &AxNode, path: Option<&[usize]>) -> Option<String> {
-    let Some(path) = path else {
-        let mut any = false;
-        walk_paths(root, &mut |_, n| any |= is_dialog(n));
-        return (!any).then(String::new);
-    };
+    let path = path?;
     let mut chain = vec![root];
     let mut node = root;
     for &i in path {
         node = node.children.get(i)?;
         chain.push(node);
     }
-    let Some(dialog) = chain.into_iter().rev().find(|n| is_dialog(n)) else {
-        return Some(String::new());
+    let Some(dialog) = chain.iter().rev().find(|n| is_dialog(n)) else {
+        return chain
+            .iter()
+            .any(|n| is_standard_window(n))
+            .then(String::new);
     };
     let mut parts: Vec<String> = Vec::new();
-    if let Some(t) = dialog
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
-        parts.push(t.to_owned());
-    }
-    fn texts(n: &AxNode, parts: &mut Vec<String>) {
+    let mut push = |t: Option<&str>| {
+        if let Some(t) = t.map(str::trim).filter(|t| !t.is_empty()) {
+            parts.push(t.to_owned());
+        }
+    };
+    push(dialog.title.as_deref());
+    fn texts(n: &AxNode, push: &mut dyn FnMut(Option<&str>)) {
         if n.secure {
             return;
         }
-        if bare_role(&n.role) == "StaticText" {
-            let t = n.value.as_deref().or(n.title.as_deref()).map(str::trim);
-            if let Some(t) = t.filter(|t| !t.is_empty()) {
-                parts.push(t.to_owned());
-            }
+        if TEXT_ROLES.contains(&bare_role(&n.role)) {
+            push(n.title.as_deref());
+            push(n.value.as_deref());
         }
         for c in &n.children {
-            texts(c, parts);
+            texts(c, push);
         }
     }
     for c in &dialog.children {
-        texts(c, &mut parts);
+        texts(c, &mut push);
     }
-    if parts.is_empty() {
-        parts.push(bare_role(&dialog.role).to_owned());
-    }
-    Some(parts.join("\n").chars().take(CONTEXT_MAX_CHARS).collect())
+    let text = parts.join("\n");
+    (!text.is_empty() && text.chars().count() <= CONTEXT_CEILING_CHARS).then_some(text)
 }

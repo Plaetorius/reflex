@@ -26,6 +26,7 @@ Options:
                          latency with more routines (accuracy is then not meaningful)
   --no-decider           tier 1 only: no decision model, everything else escalates
   --no-frames            do not restrict the tier 2 shortlist to the verb frame
+  --no-residue           let tier 2 act on requests with words its pick does not explain
   --json <path>          write the full report as JSON
   --verbose              list every utterance that was not correct
   --help                 this text";
@@ -37,6 +38,7 @@ struct Args {
     copies: usize,
     decider: bool,
     frames: bool,
+    residue: bool,
     json: Option<PathBuf>,
     verbose: bool,
 }
@@ -49,6 +51,7 @@ fn parse_args() -> Result<Args, String> {
         copies: 0,
         decider: true,
         frames: true,
+        residue: true,
         json: None,
         verbose: false,
     };
@@ -67,6 +70,7 @@ fn parse_args() -> Result<Args, String> {
             "--json" => a.json = Some(value("--json")?.into()),
             "--no-decider" => a.decider = false,
             "--no-frames" => a.frames = false,
+            "--no-residue" => a.residue = false,
             "--verbose" => a.verbose = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n\n{USAGE}")),
@@ -116,6 +120,7 @@ fn run() -> Result<(), String> {
     }
     let config = MatchConfig {
         restrict_to_frame: args.frames,
+        residue_rule: args.residue,
         ..MatchConfig::default()
     };
     let apps = bench::installed_apps();

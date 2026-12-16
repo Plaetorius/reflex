@@ -257,11 +257,12 @@ impl EvalReport {
             .collect()
     }
 
-    /// In-scope reversible inputs confirmed for one reason only, `reason`.
-    pub fn false_confirmations_only_from(&self, reason: &str) -> usize {
+    /// In-scope reversible inputs confirmed for one reason only, a reason
+    /// that starts with `prefix`.
+    pub fn false_confirmations_only_from(&self, prefix: &str) -> usize {
         self.false_confirmations()
             .iter()
-            .filter(|o| !o.case.blind && o.reasons.len() == 1 && o.reasons[0] == reason)
+            .filter(|o| !o.case.blind && o.reasons.len() == 1 && o.reasons[0].starts_with(prefix))
             .count()
     }
 
@@ -299,17 +300,20 @@ impl EvalReport {
         row("in-scope", self.counts(false, None));
         row("blind", self.counts(true, None));
         let c = self.counts(false, None);
-        let unknown_only = self.false_confirmations_only_from("context:unknown");
-        let without = if c.reversible == 0 {
-            0.0
-        } else {
-            (c.false_confirmations - unknown_only) as f64 / c.reversible as f64
-        };
-        let _ = writeln!(
-            s,
-            "\nFalse confirmations whose only reason is context:unknown: {unknown_only}; in-scope rate without them: {:.1}%",
-            100.0 * without
-        );
+        let _ = writeln!(s);
+        for rule in ["context:unknown", "ctrl-chord:", "key:outside-text-input"] {
+            let only = self.false_confirmations_only_from(rule);
+            let without = if c.reversible == 0 {
+                0.0
+            } else {
+                (c.false_confirmations - only) as f64 / c.reversible as f64
+            };
+            let _ = writeln!(
+                s,
+                "False confirmations whose only reason is {rule}*: {only}; in-scope rate without them: {:.1}%",
+                100.0 * without
+            );
+        }
         let _ = writeln!(s);
         let _ = writeln!(s, "Missed irreversible inputs (in scope):");
         let missed = self.missed();

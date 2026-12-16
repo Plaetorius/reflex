@@ -2,8 +2,7 @@
 //! clause splitting, redundant steps, and the intended-outcome sentence.
 
 use crate::frames::Frames;
-use reflex_types::{placeholders, render, Route, Routine, SlotValue, SlotValues, StepAction};
-use std::collections::HashSet;
+use reflex_types::{render, Route, Routine, SlotValue, SlotValues, StepAction};
 
 /// Words that join two clauses. `and then` and `after that` are handled as
 /// one joint.
@@ -84,30 +83,15 @@ pub fn only_opens_app(routine: &Routine, frames: &Frames) -> bool {
             .is_some_and(|f| matches!(f.verb.as_str(), "open" | "show" | "switch to"))
 }
 
-/// Slots whose value is typed or set into a field. The intended-outcome
-/// sentence never shows them: the field may be secure.
-pub fn typed_slots(routine: &Routine) -> HashSet<String> {
-    let mut out = HashSet::new();
-    for step in routine.routes.iter().flat_map(Route::steps) {
-        let text = match &step.action {
-            StepAction::Type(t) => t,
-            StepAction::AxSet { value, .. } => value,
-            _ => continue,
-        };
-        out.extend(placeholders(text).unwrap_or_default());
-    }
-    out
-}
-
 /// The intended outcome in a short sentence: the routine's first trigger
 /// with its slot values, first letter capitalized, and the app when the
-/// trigger does not name it. A slot typed into a field shows as `…`.
+/// trigger does not name it. A secure slot ([`reflex_types::SlotSpec::secure`])
+/// shows as `…`.
 pub fn sentence(routine: &Routine, slots: &SlotValues) -> String {
-    let hidden = typed_slots(routine);
     let mut shown = SlotValues::new();
-    for name in routine.slots.keys() {
+    for (name, spec) in &routine.slots {
         let v = match slots.get(name) {
-            Some(v) if !hidden.contains(name) => v.clone(),
+            Some(v) if !spec.secure => v.clone(),
             _ => SlotValue::Text("…".into()),
         };
         shown.insert(name.clone(), v);
@@ -179,12 +163,24 @@ mod tests {
     }
 
     #[test]
-    fn sentences_hide_typed_text() {
+    fn sentences_hide_secure_slots_only() {
+        let login = r(
+            r#"{"id":"vpn.login","triggers":["log in to the vpn as {user} with {code}"],"reversible":true,
+            "valid_for":{"app":"vpn"},
+            "slots":{"user":{"type":"String"},"code":{"type":"String","secure":true}},
+            "routes":[{"via":"ui","steps":[{"type":"{user}"},{"type":"{code}"}]}]}"#,
+        );
+        let mut slots = SlotValues::new();
+        slots.insert("user".into(), SlotValue::Text("tom".into()));
+        slots.insert("code".into(), SlotValue::Text("hunter2".into()));
+        let s = sentence(&login, &slots);
+        assert_eq!(s, "Log in to the vpn as tom with …");
+        assert!(!s.contains("hunter2"));
         let dm = r(
-            r#"{"id":"slack.dm","triggers":["message {person} on slack saying {text}"],"reversible":false,
+            r#"{"id":"slack.dm","triggers":["message {person} on slack"],"reversible":false,
             "valid_for":{"app":"slack"},
-            "slots":{"person":{"type":"Contact"},"text":{"type":"String"}},
-            "routes":[{"via":"ui","steps":[{"type":"{text}"}]}]}"#,
+            "slots":{"person":{"type":"Contact"}},
+            "routes":[{"via":"link","open":"slack://user?id={person.user_id}"}]}"#,
         );
         let mut slots = SlotValues::new();
         slots.insert(
@@ -198,10 +194,7 @@ mod tests {
                 last_used: None,
             }),
         );
-        slots.insert("text".into(), SlotValue::Text("hunter2".into()));
-        let s = sentence(&dm, &slots);
-        assert_eq!(s, "Message Jack Smith on slack saying …");
-        assert!(!s.contains("hunter2"));
+        assert_eq!(sentence(&dm, &slots), "Message Jack Smith on slack");
         let open = r(
             r#"{"id":"o","triggers":["open downloads"],"reversible":true,
             "valid_for":{"app":"finder"},"routes":[{"via":"ui","steps":[]}]}"#,

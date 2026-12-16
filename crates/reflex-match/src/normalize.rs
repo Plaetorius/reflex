@@ -69,6 +69,21 @@ const TRAILING_FILLERS: &[&[&str]] = &[
     &["okay"],
 ];
 
+/// Words that carry no request content of their own: articles, pronouns,
+/// prepositions, conjunctions, auxiliaries and politeness. The residue rule
+/// ([`crate::Tier1::residue`]) ignores them.
+pub const FUNCTION_WORDS: &[&str] = &[
+    "a", "an", "the", "this", "that", "these", "those", "my", "me", "i", "you", "your", "it",
+    "its", "we", "our", "us", "to", "for", "in", "on", "of", "at", "with", "from", "and", "or",
+    "so", "can", "could", "would", "will", "should", "do", "does", "please", "just", "now",
+    "right", "some", "all", "is", "are", "be", "want", "like", "let", "lets",
+];
+
+/// True when `word` is in [`FUNCTION_WORDS`].
+pub fn is_function_word(word: &str) -> bool {
+    FUNCTION_WORDS.contains(&word)
+}
+
 /// Words that are never matched fuzzily, in either direction: negations and
 /// verbs that have an opposite. Fuzzy matching only ever applies to names.
 pub const PROTECTED: &[&str] = &[

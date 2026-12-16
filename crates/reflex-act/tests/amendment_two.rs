@@ -704,7 +704,11 @@ fn gate_on(edit: Option<fn(&mut AxTree)>, target: Selector) -> (GateInput, GateD
 
 #[test]
 fn context_is_empty_when_the_tree_was_read_and_no_dialog_encloses_the_target() {
-    let (input, decision) = gate_on(Some(mute_titled_ok), Selector::id(ids::MUTE));
+    fn in_a_standard_window(tree: &mut AxTree) {
+        mute_titled_ok(tree);
+        tree.root.children[0].subrole = Some("AXStandardWindow".into());
+    }
+    let (input, decision) = gate_on(Some(in_a_standard_window), Selector::id(ids::MUTE));
     assert_eq!(input.target_label.as_deref(), Some("OK"));
     assert_eq!(input.context.as_deref(), Some(""));
     assert_eq!(decision.verdict, Verdict::Allow, "{:?}", decision.reasons);
@@ -741,7 +745,7 @@ fn context_is_unknown_when_the_window_could_not_be_read() {
 }
 
 #[test]
-fn context_never_holds_secure_text_and_is_bounded() {
+fn context_never_holds_secure_text_and_is_not_cut() {
     fn long_dialog(tree: &mut AxTree) {
         in_a_delete_dialog(tree);
         let window = &mut tree.root.children[0];
@@ -756,5 +760,6 @@ fn context_never_holds_secure_text_and_is_bounded() {
     let (input, _) = gate_on(Some(long_dialog), Selector::id(ids::MUTE));
     let context = input.context.unwrap();
     assert!(!context.contains("zq-secret-xv"));
-    assert!(context.chars().count() <= 400);
+    // Not cut: every word of the dialog reaches the gate.
+    assert!(context.chars().count() > 2_000);
 }

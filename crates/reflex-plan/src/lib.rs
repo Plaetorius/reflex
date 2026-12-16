@@ -13,10 +13,13 @@
 //! handed to the caller, which gates, runs and checks it and returns
 //! [`reflex_types::Feedback`]; the planner sends that back to the model.
 //!
-//! No provider is wired yet: the human chooses one after the survey in
-//! `MODELS.md`. This crate has no network code. [`ScriptedProvider`] is the
-//! test double every test runs on.
+//! One real provider exists: Claude over the Anthropic Messages API, for
+//! the text backend ([`anthropic`]). Its HTTP transport is behind the
+//! off-by-default cargo feature `anthropic`; without it this crate has no
+//! network code. [`ScriptedProvider`] is the test double the default tests
+//! run on.
 
+pub mod anthropic;
 mod backend;
 mod engine;
 mod frames;

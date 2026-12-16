@@ -116,3 +116,19 @@ pub fn flags(chord: &KeyChord) -> ffi::CGEventFlags {
     }
     f
 }
+
+/// The modifier keys a chord holds, as (key code, flag), in the order they
+/// are pressed: command 55, shift 56, option 58, control 59.
+pub fn modifier_keys(chord: &KeyChord) -> Vec<(u16, ffi::CGEventFlags)> {
+    let m = chord.mods;
+    [
+        (m.cmd, 55, ffi::kCGEventFlagMaskCommand),
+        (m.shift, 56, ffi::kCGEventFlagMaskShift),
+        (m.alt, 58, ffi::kCGEventFlagMaskAlternate),
+        (m.ctrl, 59, ffi::kCGEventFlagMaskControl),
+    ]
+    .into_iter()
+    .filter(|(on, _, _)| *on)
+    .map(|(_, code, flag)| (code, flag))
+    .collect()
+}

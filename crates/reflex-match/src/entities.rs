@@ -7,9 +7,10 @@
 //! with every cached name of the right app and kind, and the names that come
 //! close are looked up exactly.
 //!
-//! The resolver never writes to the store. The entity cache records who
-//! resolved a name ([`reflex_types::ResolvedBy`]: the decision model, the
-//! user or an app API), and tier 1 is none of those.
+//! The resolver never writes to the store. A name tier 1 matched is only
+//! as good as the hearing of it; whoever confirms it (the user answering an
+//! `Ask`, an app API) records it, with the matching
+//! [`reflex_types::ResolvedBy`].
 
 use crate::normalize::{fold_numbers, is_protected, raw_words};
 use crate::phonetic::similarity;
@@ -161,33 +162,70 @@ impl EntityResolver {
         })
     }
 
-    /// Spans of the words that name a cached entity of `kind` in `app`,
-    /// longest first. Used by tier 2, where the request is a paraphrase and
-    /// no trigger says where the name is.
-    pub fn find_in(
-        &self,
-        words: &[String],
-        app: Option<&AppId>,
-        kind: SlotType,
-    ) -> Vec<Vec<String>> {
-        let mut spans: Vec<Vec<String>> = Vec::new();
-        for len in (1..=3usize).rev() {
+    /// Spans of the words that may name a cached entity of `kind` in
+    /// `app`, with their best name score, for tier 2, where the request is
+    /// a paraphrase and no trigger says where the name is.
+    ///
+    /// Exact names come before fuzzy ones, then longer spans before shorter
+    /// ones, then higher scores. A span that overlaps one already listed is
+    /// left out, so `jack smith` hides the `jack` inside it, and what
+    /// remains are the distinct places in the request that name someone.
+    pub fn find_in(&self, words: &[String], app: Option<&AppId>, kind: SlotType) -> Vec<NameSpan> {
+        let mut found: Vec<NameSpan> = Vec::new();
+        for len in 1..=3usize {
             for start in 0..words.len().saturating_sub(len - 1) {
                 let span = &words[start..start + len];
-                if span.iter().any(|w| is_protected(w)) {
-                    continue;
-                }
-                let hit = self.index.iter().any(|i| {
-                    i.kind == kind
-                        && app.is_none_or(|a| *a == i.app)
-                        && name_score(span, &i.words).is_some()
-                });
-                if hit && !spans.iter().any(|s| s == span) {
-                    spans.push(span.to_vec());
+                let best = self
+                    .index
+                    .iter()
+                    .filter(|i| i.kind == kind && app.is_none_or(|a| *a == i.app))
+                    .filter_map(|i| name_score(span, &i.words))
+                    .fold(None, |b: Option<f32>, s| Some(b.map_or(s, |b| b.max(s))));
+                if let Some(score) = best {
+                    found.push(NameSpan {
+                        start,
+                        words: span.to_vec(),
+                        score,
+                    });
                 }
             }
         }
-        spans
+        found.sort_by(|a, b| {
+            let exact = |s: &NameSpan| s.score >= 1.0;
+            exact(b)
+                .cmp(&exact(a))
+                .then(b.words.len().cmp(&a.words.len()))
+                .then(b.score.total_cmp(&a.score))
+                .then(a.start.cmp(&b.start))
+        });
+        let mut kept: Vec<NameSpan> = Vec::new();
+        for s in found {
+            if !kept.iter().any(|k| k.overlaps(&s)) {
+                kept.push(s);
+            }
+        }
+        kept
+    }
+}
+
+/// Words of a request that may name a cached entity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NameSpan {
+    /// Index of the first word in the request.
+    pub start: usize,
+    /// The words.
+    pub words: Vec<String>,
+    /// The best similarity to a cached name, 1.0 for an exact name.
+    pub score: f32,
+}
+
+impl NameSpan {
+    fn end(&self) -> usize {
+        self.start + self.words.len()
+    }
+
+    fn overlaps(&self, other: &NameSpan) -> bool {
+        self.start < other.end() && other.start < self.end()
     }
 }
 
@@ -228,5 +266,36 @@ mod tests {
         assert_eq!(name_score(&w("jack"), &w("Maria Garcia")), None);
         assert_eq!(name_score(&w("mute"), &w("Mute")), None);
         assert_eq!(name_score(&w("a b c"), &w("x y")), None);
+    }
+
+    fn resolver(names: &[&str]) -> EntityResolver {
+        EntityResolver {
+            store: None,
+            index: names
+                .iter()
+                .map(|n| IndexedName {
+                    words: w(n),
+                    name: (*n).into(),
+                    app: "slack".into(),
+                    kind: SlotType::Contact,
+                })
+                .collect(),
+            margin: 0.05,
+        }
+    }
+
+    #[test]
+    fn find_in_prefers_exact_and_longest_and_drops_overlaps() {
+        let r = resolver(&["Jack Smith", "Jack", "John"]);
+        let spans = r.find_in(&w("tell jack smith and jon hi"), None, SlotType::Contact);
+        let got: Vec<(String, bool)> = spans
+            .iter()
+            .map(|s| (s.words.join(" "), s.score >= 1.0))
+            .collect();
+        assert_eq!(
+            got,
+            [("jack smith".to_string(), true), ("jon".to_string(), false)]
+        );
+        assert!(spans[1].score < 1.0);
     }
 }

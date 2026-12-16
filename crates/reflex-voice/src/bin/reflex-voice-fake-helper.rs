@@ -1,0 +1,231 @@
+//! A stand-in for the `reflex-voice-coreml` helper that loads no model and
+//! opens no microphone. It speaks the same pipe protocol (see
+//! `src/protocol.rs`), so the library and the app can be tested offline.
+//!
+//! It "recognises" a fixed script: one more word of `--script` per
+//! `--ms-per-word` of non-silent audio received. `M` (microphone) produces
+//! fake non-silent audio every 100 ms until `S`.
+//!
+//! Options (all optional):
+//! - `--script TEXT` (default "open slack")
+//! - `--ms-per-word N` (default 100)
+//! - `--load-ms N`: delay before `ready` (default 0)
+//! - `--final-delay-ms N`: time to compute a final (default 20)
+//! - `--mic-status S`: authorized, denied, not_determined, restricted
+//!   (default authorized); `not_determined` acts like the user clicking
+//!   "Don't Allow" at the first key down
+//! - `--die-on-begin K`: exit abruptly when the K-th key press of this process
+//!   begins
+//! - `--model-eou-after-words N`: send a model end of utterance and a final
+//!   once N words were recognised, then start a new segment
+
+use reflex_voice::protocol::{self, encode_pcm16};
+use serde_json::json;
+use std::io::{BufReader, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+enum Cmd {
+    Begin(f64),
+    Audio(Vec<f32>),
+    End,
+    Failed(&'static str, String),
+}
+
+fn now_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
+}
+
+fn send(v: serde_json::Value) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{v}");
+    let _ = out.flush();
+}
+
+fn arg(name: &str) -> Option<String> {
+    let a: Vec<String> = std::env::args().collect();
+    a.iter()
+        .position(|x| x == name)
+        .and_then(|i| a.get(i + 1).cloned())
+}
+
+fn num(name: &str, default: u64) -> u64 {
+    arg(name).and_then(|s| s.parse().ok()).unwrap_or(default)
+}
+
+fn read_frame(r: &mut impl Read) -> Option<(u8, Vec<u8>)> {
+    let mut head = [0u8; 5];
+    r.read_exact(&mut head).ok()?;
+    let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body).ok()?;
+    Some((head[0], body))
+}
+
+fn main() {
+    let script: Vec<String> = arg("--script")
+        .unwrap_or_else(|| "open slack".into())
+        .split_whitespace()
+        .map(String::from)
+        .collect();
+    let ms_per_word = num("--ms-per-word", 100).max(1) as f64;
+    let final_delay = Duration::from_millis(num("--final-delay-ms", 20));
+    let die_on_begin = num("--die-on-begin", 0);
+    let eou_after = num("--model-eou-after-words", 0) as usize;
+    let mic_status = arg("--mic-status").unwrap_or_else(|| "authorized".into());
+    let live = std::env::args().any(|a| a == "--live");
+
+    let (tx, rx) = mpsc::channel::<Cmd>();
+    if live {
+        send(json!({"ev": "mic", "status": mic_status}));
+    }
+
+    // Reader: frames are accepted from the start, as in the real helper.
+    let mic_on = Arc::new(AtomicBool::new(false));
+    let mic_lock = Arc::new(Mutex::new(()));
+    {
+        let tx = tx.clone();
+        let mic_on = Arc::clone(&mic_on);
+        let mic_lock = Arc::clone(&mic_lock);
+        let mic_status = mic_status.clone();
+        std::thread::spawn(move || {
+            let mut r = BufReader::new(std::io::stdin());
+            while let Some((tag, body)) = read_frame(&mut r) {
+                match tag {
+                    protocol::BEGIN => {
+                        let start = if body.len() == 8 {
+                            let mut b = [0u8; 8];
+                            b.copy_from_slice(&body);
+                            u64::from_le_bytes(b) as f64
+                        } else {
+                            now_ms()
+                        };
+                        let _ = tx.send(Cmd::Begin(start));
+                    }
+                    protocol::AUDIO => {
+                        let s = body
+                            .chunks_exact(4)
+                            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                            .collect();
+                        let _ = tx.send(Cmd::Audio(s));
+                    }
+                    protocol::END => {
+                        let _ = tx.send(Cmd::End);
+                    }
+                    protocol::MIC_START if live => {
+                        if mic_status != "authorized" {
+                            if mic_status == "not_determined" {
+                                send(json!({"ev": "mic", "status": "denied"}));
+                            }
+                            let _ = tx.send(Cmd::Failed(
+                                "not_permitted",
+                                "microphone permission is not granted".into(),
+                            ));
+                            continue;
+                        }
+                        let _g = mic_lock.lock();
+                        mic_on.store(true, Ordering::SeqCst);
+                        let _ = tx.send(Cmd::Begin(now_ms()));
+                        let (tx, mic_on, mic_lock) =
+                            (tx.clone(), Arc::clone(&mic_on), Arc::clone(&mic_lock));
+                        std::thread::spawn(move || loop {
+                            std::thread::sleep(Duration::from_millis(100));
+                            let _g = mic_lock.lock();
+                            if !mic_on.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            let _ = tx.send(Cmd::Audio(vec![0.5; 1600]));
+                        });
+                    }
+                    protocol::MIC_STOP if live => {
+                        let _g = mic_lock.lock();
+                        if mic_on.swap(false, Ordering::SeqCst) {
+                            let _ = tx.send(Cmd::End);
+                        }
+                    }
+                    protocol::QUIT => std::process::exit(0),
+                    _ => {}
+                }
+            }
+            std::process::exit(0);
+        });
+    }
+
+    std::thread::sleep(Duration::from_millis(num("--load-ms", 0)));
+    send(json!({"ev": "ready", "load_ms": num("--load-ms", 0)}));
+
+    let mut begins = 0u64;
+    let mut start = 0.0f64;
+    let mut samples: Vec<f32> = Vec::new();
+    let mut speech_ms = 0.0f64;
+    let mut seg_from = 0usize; // first word of the current segment
+    let mut shown = 0usize; // words shown so far
+    let mut finals = 0u32;
+    let at = |start: f64, n: usize| (start + n as f64 / 16.0) as u64;
+    for cmd in rx {
+        match cmd {
+            Cmd::Begin(s) => {
+                begins += 1;
+                if begins == die_on_begin {
+                    std::process::exit(3);
+                }
+                start = s;
+                samples.clear();
+                speech_ms = 0.0;
+                seg_from = 0;
+                shown = 0;
+                finals = 0;
+            }
+            Cmd::Audio(s) => {
+                speech_ms += s.iter().filter(|x| x.abs() > 0.01).count() as f64 / 16.0;
+                samples.extend_from_slice(&s);
+                let words = ((speech_ms / ms_per_word) as usize).min(script.len());
+                if words > shown {
+                    shown = words;
+                    let text = script[seg_from..shown].join(" ");
+                    send(
+                        json!({"ev": "partial", "text": text, "at_unix_ms": at(start, samples.len())}),
+                    );
+                    if eou_after > 0 && shown - seg_from >= eou_after && shown < script.len() {
+                        send(json!({"ev": "eou", "at_unix_ms": at(start, samples.len())}));
+                        std::thread::sleep(final_delay);
+                        send(
+                            json!({"ev": "final", "text": text, "at_unix_ms": at(start, samples.len())}),
+                        );
+                        seg_from = shown;
+                        finals += 1;
+                    }
+                }
+            }
+            Cmd::End => {
+                if live {
+                    let pcm: Vec<i16> = samples
+                        .iter()
+                        .map(|x| (x.clamp(-1.0, 1.0) * 32767.0) as i16)
+                        .collect();
+                    send(
+                        json!({"ev": "clip", "started_unix_ms": start as u64, "pcm16": encode_pcm16(&pcm)}),
+                    );
+                }
+                if finals == 0 || shown > seg_from {
+                    let end = at(start, samples.len());
+                    send(json!({"ev": "eou", "at_unix_ms": end}));
+                    std::thread::sleep(final_delay);
+                    send(
+                        json!({"ev": "final", "text": script[seg_from..shown].join(" "), "at_unix_ms": end}),
+                    );
+                }
+                send(json!({"ev": "done"}));
+            }
+            Cmd::Failed(kind, message) => {
+                send(json!({"ev": "error", "kind": kind, "message": message}));
+                send(json!({"ev": "done"}));
+            }
+        }
+    }
+}

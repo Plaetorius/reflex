@@ -29,6 +29,10 @@ pub struct RunContext {
     /// time-to-first-action count from here. When `None`, the moment the
     /// executor was called is used, which hides the time spent upstream.
     pub request_end_unix_ms: Option<u64>,
+    /// The order in which to try the routine's routes, as route indexes,
+    /// when the caller (the matcher) decided it. Indexes out of range or
+    /// repeated are dropped. When `None`, `Routine::routes_by_time_to_done`.
+    pub route_order: Option<Vec<usize>>,
 }
 
 impl RunContext {
@@ -42,12 +46,19 @@ impl RunContext {
             app: None,
             upstream: Clocks::default(),
             request_end_unix_ms: None,
+            route_order: None,
         }
     }
 
     /// Sets when the user's request ended, Unix milliseconds.
     pub fn with_request_end(mut self, unix_ms: u64) -> Self {
         self.request_end_unix_ms = Some(unix_ms);
+        self
+    }
+
+    /// Sets the order in which to try the routine's routes.
+    pub fn with_route_order(mut self, order: Vec<usize>) -> Self {
+        self.route_order = Some(order);
         self
     }
 

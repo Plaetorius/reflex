@@ -339,9 +339,14 @@ fn scans_only_the_specified_action_text() {
     });
     x.target_secure = Some(false);
     assert_eq!(WordGate::new().assess(&x), GateDecision::allow());
+    // The chord text is not read as a word: backspace in a text field allows.
+    let mut backspace = GateInput::new(StepAction::Press("delete".into()));
+    backspace.target_role = Some("TextField".into());
+    assert_eq!(WordGate::new().assess(&backspace), GateDecision::allow());
+    // Outside a text input, a plain delete is an app shortcut and confirms.
     assert_eq!(
-        assess(StepAction::Press("delete".into())).verdict,
-        Verdict::Allow
+        assess(StepAction::Press("delete".into())).reasons,
+        ["key:outside-text-input"]
     );
     assert_eq!(
         assess(StepAction::Launch("Delete".into())).verdict,

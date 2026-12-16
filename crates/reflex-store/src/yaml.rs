@@ -47,6 +47,14 @@ pub enum Trust {
     /// and link templates, and can never replace a bundled map.
     #[default]
     External,
+    /// The user's own folder (`~/Library/Application Support/Reflex/routes`,
+    /// decision D30): he writes those files himself, so they are believed
+    /// like a bundled map (`source: app_map`, `status` as written, links and
+    /// calls kept) but stored with their own provenance, `user`. A user
+    /// routine file may override a bundled routine of the same id, and a
+    /// user map the bundled map of the same app; the start-up load reports
+    /// each override. Files are still validated.
+    User,
 }
 
 impl Trust {
@@ -55,15 +63,16 @@ impl Trust {
         match self {
             Trust::Bundled => "bundled",
             Trust::External => "external",
+            Trust::User => "user",
         }
     }
 
     /// Reads a stored provenance. Anything unknown is external.
     pub(crate) fn from_stored(text: &str) -> Trust {
-        if text == "bundled" {
-            Trust::Bundled
-        } else {
-            Trust::External
+        match text {
+            "bundled" => Trust::Bundled,
+            "user" => Trust::User,
+            _ => Trust::External,
         }
     }
 }
@@ -116,7 +125,7 @@ fn trust_routine(r: &mut Routine, trust: Trust, notes: &mut Vec<TrustNote>) {
     r.stats = Stats::default();
     r.promotion = Promotion::default();
     match trust {
-        Trust::Bundled => r.source = Source::AppMap,
+        Trust::Bundled | Trust::User => r.source = Source::AppMap,
         Trust::External => {
             r.source = Source::Community;
             if r.status != Status::Shadow {
@@ -184,8 +193,8 @@ pub(crate) fn trust_map(map: &mut AppMap, trust: Trust) -> Vec<TrustNote> {
 /// Whatever the trust, every routine gets default `stats` and `promotion`;
 /// the `source` a file declares is never kept.
 ///
-/// - [`Trust::Bundled`]: routines get `source = AppMap` and keep their
-///   status. Nothing else changes.
+/// - [`Trust::Bundled`] and [`Trust::User`]: routines get `source = AppMap`
+///   and keep their status. Nothing else changes.
 /// - [`Trust::External`], in a map file or a routine file alike: routines
 ///   get `source = Community` and `status = Shadow`, and every route that
 ///   uses a direct call or opens a URL is dropped, since those need the
@@ -219,7 +228,7 @@ pub enum YamlDoc {
 
 impl YamlDoc {
     /// Every routine in the document.
-    fn routines(&self) -> &[Routine] {
+    pub(crate) fn routines(&self) -> &[Routine] {
         match self {
             YamlDoc::Map(map) => &map.routines,
             YamlDoc::Routines(rs) => rs,
@@ -239,7 +248,7 @@ pub struct FileIssue {
 }
 
 impl FileIssue {
-    fn new(file: &Path, message: String) -> Self {
+    pub(crate) fn new(file: &Path, message: String) -> Self {
         FileIssue {
             file: file.to_owned(),
             routine: None,
@@ -370,7 +379,7 @@ pub fn check_doc(path: &Path, doc: &YamlDoc) -> (Vec<FileIssue>, Vec<FileIssue>)
 /// links, files that change between the check and the read, and (on Unix)
 /// files with other hard links, so a read cannot leave the directory it was
 /// pointed at.
-fn read_limited(path: &Path) -> Result<String, String> {
+pub(crate) fn read_limited(path: &Path) -> Result<String, String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| format!("cannot read: {e}"))?;
     if meta.file_type().is_symlink() {
         return Err("is a symbolic link; links are never followed".into());
@@ -422,7 +431,17 @@ pub fn parse_yaml_file(path: &Path) -> Result<ParsedFile, Vec<FileIssue>> {
 /// rejected. What the trust rules changed or dropped is in the warnings.
 pub fn parse_yaml_file_with_trust(path: &Path, trust: Trust) -> Result<ParsedFile, Vec<FileIssue>> {
     let text = read_limited(path).map_err(|m| vec![FileIssue::new(path, m)])?;
-    let mut doc = parse_yaml(&text).map_err(|m| vec![FileIssue::new(path, m)])?;
+    parse_text_with_trust(path, &text, trust)
+}
+
+/// [`parse_yaml_file_with_trust`] on text already read; `path` only names it
+/// in issues.
+pub(crate) fn parse_text_with_trust(
+    path: &Path,
+    text: &str,
+    trust: Trust,
+) -> Result<ParsedFile, Vec<FileIssue>> {
+    let mut doc = parse_yaml(text).map_err(|m| vec![FileIssue::new(path, m)])?;
     let notes = apply_trust(&mut doc, trust);
     let (warnings, errors) = check_doc(path, &doc);
     if errors.is_empty() {
@@ -446,16 +465,16 @@ fn is_yaml(path: &Path) -> bool {
 
 /// What the directory walk found.
 #[derive(Default)]
-struct Walk {
-    files: Vec<PathBuf>,
-    warnings: Vec<FileIssue>,
-    errors: Vec<FileIssue>,
+pub(crate) struct Walk {
+    pub(crate) files: Vec<PathBuf>,
+    pub(crate) warnings: Vec<FileIssue>,
+    pub(crate) errors: Vec<FileIssue>,
 }
 
 /// Collects YAML files under `dir`, sorted, recursing into subdirectories.
 /// Symbolic links are never followed, to a file or a directory: a link to a
 /// directory or a YAML file is reported as a warning and skipped.
-fn collect(dir: &Path, walk: &mut Walk) {
+pub(crate) fn collect(dir: &Path, walk: &mut Walk) {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {

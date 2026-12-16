@@ -32,7 +32,17 @@ pub enum ObjectType {
 }
 
 impl ObjectType {
-    /// The slot type that holds an object of this kind.
+    /// Every slot type that can hold an object of this kind. A
+    /// conversation is with a contact or in a channel.
+    pub fn slot_types(self) -> Vec<SlotType> {
+        match self {
+            ObjectType::Conversation => vec![SlotType::Contact, SlotType::Channel],
+            other => vec![other.slot_type()],
+        }
+    }
+
+    /// The main slot type that holds an object of this kind. See
+    /// [`ObjectType::slot_types`] for all of them.
     pub fn slot_type(self) -> SlotType {
         match self {
             ObjectType::App => SlotType::App,

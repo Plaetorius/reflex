@@ -1,5 +1,14 @@
-//! `reflex-log`: a tiny local logger for the requests one user speaks or types,
-//! with a labeling flow and a report that answers hypotheses H1 and H2.
+//! `reflex-log`: the local request log of Reflex.
+//!
+//! - The running app records every request it handled through
+//!   [`RequestLog`], an implementation of [`reflex_types::Recorder`]: the
+//!   tier, the route, time-to-done, time-to-first-action and success.
+//! - Requests can also be captured by hand (`add`, `capture`), for the
+//!   one-week study.
+//! - Both kinds share one JSONL file, which the CLI labels, reports on and
+//!   follows (`tail`).
+//!
+//! The report answers hypotheses H1 and H2:
 //!
 //! - H1: 60% or more of requests resolve at tier 1 or 2 (kill under 30%).
 //! - H2: the matcher fires the wrong routine under 1% of the time. This crate
@@ -17,14 +26,18 @@
 
 pub mod cli;
 mod error;
+pub mod hash;
 pub mod label;
 mod record;
+pub mod recorder;
 pub mod report;
 mod store;
+pub mod tail;
 pub mod time;
 
 pub use error::{Error, Result};
 pub use label::{label_selected, label_session, LabelSummary, Selection};
 pub use record::{tier_from_number, tier_number, Label, Record, Source};
+pub use recorder::{LogOptions, RequestLog};
 pub use report::{render_text, Report, Verdict};
-pub use store::{CorruptLine, Log, Store};
+pub use store::{CorruptLine, EntryRef, Log, Store, ACTIONS_FILE, REQUESTS_FILE};

@@ -22,6 +22,8 @@ impl Observer for Trees {
         Some(AxTree {
             app: AppId::from("fixture"),
             captured_unix_ms: n as u64,
+            partial: false,
+            pid: None,
             frontmost: true,
             window_title: None,
             root,

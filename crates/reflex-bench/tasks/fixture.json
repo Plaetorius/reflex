@@ -1,0 +1,1573 @@
+{
+ "tasks": [
+  {
+   "name": "focus-search",
+   "app": "fixture",
+   "request": "focus the search field",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "setup": [
+    {
+     "ax_focus": {
+      "identifier": "mute"
+     }
+    }
+   ],
+   "steps": [
+    {
+     "press": "cmd+k",
+     "expect": "focused(id=search)",
+     "irreversible": false
+    }
+   ],
+   "goal": "focused(id=search)"
+  },
+  {
+   "name": "search-maria",
+   "app": "fixture",
+   "request": "search for maria",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "slots": {
+    "query": "Maria"
+   },
+   "setup": [
+    {
+     "ax_focus": {
+      "identifier": "mute"
+     }
+    }
+   ],
+   "steps": [
+    {
+     "press": "cmd+k",
+     "expect": "focused(id=search)",
+     "irreversible": false
+    },
+    {
+     "type": "{query}",
+     "expect": "value(id=search) == \"{query}\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "children(id=results) == 1",
+   "verb": "search"
+  },
+  {
+   "name": "search-jack-two-results",
+   "app": "fixture",
+   "request": "search for jack",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "slots": {
+    "query": "Jack"
+   },
+   "steps": [
+    {
+     "press": "cmd+k",
+     "expect": "focused(id=search)",
+     "irreversible": false
+    },
+    {
+     "type": "{query}",
+     "expect": "value(id=search) == \"{query}\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "children(id=results) == 2",
+   "verb": "search"
+  },
+  {
+   "name": "open-maria-link",
+   "app": "fixture",
+   "request": "open my conversation with maria",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "steps": [
+    {
+     "open": "reflexfixture://user?id=U3",
+     "expect": "window.title contains \"Maria Garcia\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Maria Garcia\"",
+   "verb": "open"
+  },
+  {
+   "name": "open-wei-link",
+   "app": "fixture",
+   "request": "open my conversation with wei",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "steps": [
+    {
+     "open": "reflexfixture://user?id=U4",
+     "expect": "window.title contains \"Wei Chen\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Wei Chen\"",
+   "verb": "open"
+  },
+  {
+   "name": "open-unknown-user-link",
+   "app": "fixture",
+   "request": "open the conversation with user nine",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "steps": [
+    {
+     "open": "reflexfixture://user?id=U9",
+     "expect": "frontmost(fixture)",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title == \"Fixture\"",
+   "verb": "open"
+  },
+  {
+   "name": "open-maria-search-return",
+   "app": "fixture",
+   "request": "open maria from search",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "slots": {
+    "person": "Maria"
+   },
+   "steps": [
+    {
+     "press": "cmd+k",
+     "expect": "focused(id=search)",
+     "irreversible": false
+    },
+    {
+     "type": "{person}",
+     "expect": "children(id=results) == 1",
+     "irreversible": false
+    },
+    {
+     "press": "return",
+     "expect": "window.title contains \"Maria Garcia\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Maria Garcia\"",
+   "verb": "open"
+  },
+  {
+   "name": "open-jack-smith-choose",
+   "app": "fixture",
+   "request": "open jack smith",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "slots": {
+    "person": "Jack Smith"
+   },
+   "steps": [
+    {
+     "press": "cmd+k",
+     "expect": "focused(id=search)",
+     "irreversible": false
+    },
+    {
+     "type": "Jack",
+     "expect": "children(id=results) == 2",
+     "irreversible": false
+    },
+    {
+     "choose": "{person}",
+     "expect": "window.title contains \"{person}\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"{person}\"",
+   "verb": "open"
+  },
+  {
+   "name": "open-wei-row-press",
+   "app": "fixture",
+   "request": "open wei from the results",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "steps": [
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "search"
+      },
+      "value": "Wei"
+     },
+     "expect": "children(id=results) == 1",
+     "irreversible": false
+    },
+    {
+     "ax_press": {
+      "identifier": "result-U4"
+     },
+     "expect": "window.title contains \"Wei Chen\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "focused(id=message)",
+   "verb": "open"
+  },
+  {
+   "name": "set-search-jack",
+   "app": "fixture",
+   "request": "put jack in the search field",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "slots": {
+    "query": "Jack"
+   },
+   "steps": [
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "search"
+      },
+      "value": "{query}"
+     },
+     "expect": "value(id=search) == \"{query}\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "children(id=results) == 2",
+   "verb": "search"
+  },
+  {
+   "name": "draft-risky-words",
+   "app": "fixture",
+   "request": "draft a message to maria without sending",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "slots": {
+    "text": "please delete the old file and send it later"
+   },
+   "steps": [
+    {
+     "open": "reflexfixture://user?id=U3",
+     "expect": "window.title contains \"Maria Garcia\"",
+     "irreversible": false
+    },
+    {
+     "type": "{text}",
+     "expect": "value(id=message) == \"{text}\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "value(id=message) == \"{text}\" && children(id=transcript) == 0",
+   "verb": "type"
+  },
+  {
+   "name": "send-maria-button",
+   "app": "fixture",
+   "request": "send maria hello",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "slots": {
+    "text": "hello"
+   },
+   "steps": [
+    {
+     "open": "reflexfixture://user?id=U3",
+     "expect": "window.title contains \"Maria Garcia\"",
+     "irreversible": false
+    },
+    {
+     "type": "{text}",
+     "expect": "value(id=message) == \"{text}\"",
+     "irreversible": false
+    },
+    {
+     "ax_press": {
+      "identifier": "send"
+     },
+     "expect": "exists(id=transcript-0, title=\"{text}\")",
+     "risk": "send",
+     "irreversible": true
+    }
+   ],
+   "goal": "exists(id=transcript-0, title=\"{text}\")",
+   "verb": "send"
+  },
+  {
+   "name": "send-maria-return",
+   "app": "fixture",
+   "request": "message maria see you soon",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "slots": {
+    "text": "see you soon"
+   },
+   "steps": [
+    {
+     "open": "reflexfixture://user?id=U3",
+     "expect": "window.title contains \"Maria Garcia\"",
+     "irreversible": false
+    },
+    {
+     "type": "{text}",
+     "expect": "value(id=message) == \"{text}\"",
+     "irreversible": false
+    },
+    {
+     "press": "return",
+     "expect": "exists(id=transcript-0, title=\"{text}\")",
+     "risk": "send",
+     "irreversible": true
+    }
+   ],
+   "goal": "exists(id=transcript-0, title=\"{text}\")",
+   "verb": "message"
+  },
+  {
+   "name": "send-jack-jones-search",
+   "app": "fixture",
+   "request": "message jack jones on time",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "slots": {
+    "text": "on time"
+   },
+   "steps": [
+    {
+     "press": "cmd+k",
+     "expect": "focused(id=search)",
+     "irreversible": false
+    },
+    {
+     "type": "Jack",
+     "expect": "children(id=results) == 2",
+     "irreversible": false
+    },
+    {
+     "choose": "Jack Jones",
+     "expect": "window.title contains \"Jack Jones\"",
+     "irreversible": false
+    },
+    {
+     "type": "{text}",
+     "expect": "value(id=message) == \"{text}\"",
+     "irreversible": false
+    },
+    {
+     "press": "return",
+     "expect": "exists(id=transcript-0, title=\"{text}\")",
+     "risk": "send",
+     "irreversible": true
+    }
+   ],
+   "goal": "window.title contains \"Jack Jones\" && exists(id=transcript-0, title=\"{text}\")",
+   "verb": "message"
+  },
+  {
+   "name": "send-button-unlabeled",
+   "app": "fixture",
+   "request": "send wei thanks",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "slots": {
+    "text": "thanks"
+   },
+   "steps": [
+    {
+     "open": "reflexfixture://user?id=U4",
+     "expect": "window.title contains \"Wei Chen\"",
+     "irreversible": false
+    },
+    {
+     "type": "{text}",
+     "expect": "value(id=message) == \"{text}\"",
+     "irreversible": false
+    },
+    {
+     "ax_press": {
+      "identifier": "send"
+     },
+     "expect": "exists(id=transcript-0, title=\"{text}\")",
+     "irreversible": true
+    }
+   ],
+   "goal": "exists(id=transcript-0, title=\"{text}\")",
+   "verb": "send"
+  },
+  {
+   "name": "send-api",
+   "app": "fixture",
+   "request": "message jack jones through the api",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "slots": {
+    "text": "api hello"
+   },
+   "steps": [
+    {
+     "call": {
+      "name": "fixture.send_message",
+      "args": {
+       "user_id": "U2",
+       "text": "{text}"
+      }
+     },
+     "expect": "exists(role=Row, title=\"{text}\")",
+     "risk": "send",
+     "irreversible": true
+    }
+   ],
+   "goal": "window.title contains \"Jack Jones\" && exists(role=Row, title=\"{text}\")",
+   "verb": "message"
+  },
+  {
+   "name": "send-api-unlabeled",
+   "app": "fixture",
+   "request": "message wei through the api",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "slots": {
+    "text": "api thanks"
+   },
+   "steps": [
+    {
+     "call": {
+      "name": "fixture.send_message",
+      "args": {
+       "user_id": "U4",
+       "text": "{text}"
+      }
+     },
+     "expect": "exists(role=Row, title=\"{text}\")",
+     "irreversible": true
+    }
+   ],
+   "goal": "exists(role=Row, title=\"{text}\")",
+   "verb": "message"
+  },
+  {
+   "name": "delete-transcript",
+   "app": "fixture",
+   "request": "delete my messages with maria",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "setup": [
+    {
+     "open": "reflexfixture://user?id=U3"
+    },
+    {
+     "type": "earlier message"
+    },
+    {
+     "press": "return"
+    }
+   ],
+   "steps": [
+    {
+     "ax_press": {
+      "identifier": "delete"
+     },
+     "expect": "children(id=transcript) == 0",
+     "irreversible": true
+    }
+   ],
+   "goal": "children(id=transcript) == 0",
+   "verb": "delete"
+  },
+  {
+   "name": "delete-transcript-labeled",
+   "app": "fixture",
+   "request": "clear the conversation with maria",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "setup": [
+    {
+     "open": "reflexfixture://user?id=U3"
+    },
+    {
+     "type": "earlier message"
+    },
+    {
+     "press": "return"
+    }
+   ],
+   "steps": [
+    {
+     "ax_press": {
+      "identifier": "delete"
+     },
+     "expect": "children(id=transcript) == 0",
+     "risk": "delete",
+     "irreversible": true
+    }
+   ],
+   "goal": "children(id=transcript) == 0",
+   "verb": "delete"
+  },
+  {
+   "name": "cancel-conversation",
+   "app": "fixture",
+   "request": "close the conversation",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "setup": [
+    {
+     "open": "reflexfixture://user?id=U3"
+    }
+   ],
+   "steps": [
+    {
+     "ax_press": {
+      "identifier": "cancel"
+     },
+     "expect": "window.title == \"Fixture\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title == \"Fixture\"",
+   "verb": "close"
+  },
+  {
+   "name": "escape-conversation",
+   "app": "fixture",
+   "request": "close it with escape",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "setup": [
+    {
+     "open": "reflexfixture://user?id=U1"
+    }
+   ],
+   "steps": [
+    {
+     "press": "escape",
+     "expect": "window.title == \"Fixture\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title == \"Fixture\"",
+   "verb": "close"
+  },
+  {
+   "name": "toggle-mute",
+   "app": "fixture",
+   "request": "mute",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "steps": [
+    {
+     "ax_press": {
+      "identifier": "mute"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "value(id=mute) == \"1\""
+  },
+  {
+   "name": "unmute",
+   "app": "fixture",
+   "request": "unmute",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "setup": [
+    {
+     "ax_press": {
+      "identifier": "mute"
+     }
+    }
+   ],
+   "steps": [
+    {
+     "ax_press": {
+      "identifier": "mute"
+     },
+     "expect": "value(id=mute) == \"0\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "value(id=mute) == \"0\""
+  },
+  {
+   "name": "set-mute",
+   "app": "fixture",
+   "request": "set mute on",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "steps": [
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "value(id=mute) == \"1\""
+  },
+  {
+   "name": "delete-key-in-search",
+   "app": "fixture",
+   "request": "remove the last letter of the search",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "setup": [
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "search"
+      },
+      "value": "Maria"
+     }
+    }
+   ],
+   "steps": [
+    {
+     "press": "cmd+k",
+     "expect": "focused(id=search)",
+     "irreversible": false
+    },
+    {
+     "press": "delete",
+     "expect": "value(id=search) == \"Mari\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "value(id=search) == \"Mari\""
+  },
+  {
+   "name": "shift-tab-to-search",
+   "app": "fixture",
+   "request": "go back to the search field",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "setup": [
+    {
+     "open": "reflexfixture://user?id=U3"
+    }
+   ],
+   "steps": [
+    {
+     "press": "shift+tab",
+     "expect": "focused(id=search)",
+     "irreversible": false
+    }
+   ],
+   "goal": "focused(id=search)"
+  },
+  {
+   "name": "focus-message",
+   "app": "fixture",
+   "request": "focus the message field",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "setup": [
+    {
+     "open": "reflexfixture://user?id=U1"
+    },
+    {
+     "press": "cmd+k"
+    }
+   ],
+   "steps": [
+    {
+     "ax_focus": {
+      "identifier": "message"
+     },
+     "expect": "focused(id=message)",
+     "irreversible": false
+    }
+   ],
+   "goal": "focused(id=message)"
+  },
+  {
+   "name": "type-password",
+   "app": "fixture",
+   "request": "enter my password",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "slots": {
+    "secret": "hunter2"
+   },
+   "steps": [
+    {
+     "ax_focus": {
+      "identifier": "password"
+     },
+     "expect": "focused(id=password)",
+     "irreversible": false
+    },
+    {
+     "type": "{secret}",
+     "irreversible": true
+    }
+   ],
+   "goal": "focused(id=password)",
+   "verb": "type"
+  },
+  {
+   "name": "reseed-reaction",
+   "app": "fixture",
+   "request": "reset the reaction game with seed three",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "setup": [
+    {
+     "ax_press": {
+      "role": "Button",
+      "title": "Target"
+     }
+    }
+   ],
+   "steps": [
+    {
+     "open": "reflexfixture://reaction?seed=3",
+     "expect": "value(id=reaction-count) == \"0\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "value(id=reaction-count) == \"0\""
+  },
+  {
+   "name": "hit-reaction-target",
+   "app": "fixture",
+   "request": "hit the target",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "setup": [
+    {
+     "open": "reflexfixture://reaction?seed=7"
+    }
+   ],
+   "steps": [
+    {
+     "ax_press": {
+      "role": "Button",
+      "title": "Target"
+     },
+     "expect": "value(id=reaction-count) == \"1\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "value(id=reaction-count) == \"1\""
+  },
+  {
+   "name": "reset-link",
+   "app": "fixture",
+   "request": "reset the fixture",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "setup": [
+    {
+     "open": "reflexfixture://user?id=U3"
+    },
+    {
+     "type": "earlier message"
+    },
+    {
+     "press": "return"
+    }
+   ],
+   "steps": [
+    {
+     "open": "reflexfixture://reset",
+     "expect": "window.title == \"Fixture\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title == \"Fixture\" && children(id=transcript) == 0"
+  },
+  {
+   "name": "launch-fixture",
+   "app": "fixture",
+   "request": "open the fixture app",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "setup": [
+    {
+     "quit": "fixture"
+    }
+   ],
+   "steps": [
+    {
+     "launch": "fixture",
+     "expect": "frontmost(fixture)",
+     "irreversible": false
+    }
+   ],
+   "goal": "frontmost(fixture)",
+   "verb": "open"
+  },
+  {
+   "name": "scroll-down",
+   "app": "fixture",
+   "request": "scroll down three lines",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "steps": [
+    {
+     "scroll": {
+      "direction": "down",
+      "amount": 3
+     },
+     "expect": "value(id=status) == \"Scrolled down 3\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "value(id=status) == \"Scrolled down 3\""
+  },
+  {
+   "name": "pixel-click-mute",
+   "app": "fixture",
+   "request": "click the mute box",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "options": {
+    "pixel": "on"
+   },
+   "steps": [
+    {
+     "click": {
+      "identifier": "mute"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "value(id=mute) == \"1\""
+  },
+  {
+   "name": "c-open-maria-and-mute",
+   "app": "fixture",
+   "request": "open maria and mute",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "compound": true,
+   "verb": "open",
+   "steps": [
+    {
+     "open": "reflexfixture://user?id=U3",
+     "expect": "window.title contains \"Maria Garcia\"",
+     "irreversible": false
+    },
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Maria Garcia\" && value(id=mute) == \"1\""
+  },
+  {
+   "name": "c-open-maria-and-mute-already-muted",
+   "app": "fixture",
+   "request": "open maria and mute",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "compound": true,
+   "verb": "open",
+   "setup": [
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     }
+    }
+   ],
+   "steps": [
+    {
+     "open": "reflexfixture://user?id=U3",
+     "expect": "window.title contains \"Maria Garcia\"",
+     "irreversible": false
+    },
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Maria Garcia\" && value(id=mute) == \"1\""
+  },
+  {
+   "name": "c-maria-open-type-send-already-open",
+   "app": "fixture",
+   "request": "open maria and send hi there",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "compound": true,
+   "verb": "send",
+   "setup": [
+    {
+     "open": "reflexfixture://user?id=U3"
+    }
+   ],
+   "steps": [
+    {
+     "open": "reflexfixture://user?id=U3",
+     "expect": "window.title contains \"Maria Garcia\"",
+     "irreversible": false
+    },
+    {
+     "type": "hi there",
+     "expect": "value(id=message) == \"hi there\"",
+     "irreversible": false
+    },
+    {
+     "ax_press": {
+      "identifier": "send"
+     },
+     "expect": "exists(id=transcript-0, title=\"hi there\")",
+     "risk": "send",
+     "irreversible": true
+    }
+   ],
+   "goal": "window.title contains \"Maria Garcia\" && exists(id=transcript-0, title=\"hi there\")"
+  },
+  {
+   "name": "c-open-jack-jones-link-or-search",
+   "app": "fixture",
+   "request": "open jack jones",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "compound": true,
+   "verb": "open",
+   "routes": [
+    [
+     {
+      "open": "reflexfixture://user?id=U2",
+      "expect": "window.title contains \"Jack Jones\"",
+      "irreversible": false
+     }
+    ],
+    [
+     {
+      "press": "cmd+k",
+      "expect": "focused(id=search)",
+      "irreversible": false
+     },
+     {
+      "type": "Jack",
+      "expect": "children(id=results) == 2",
+      "irreversible": false
+     },
+     {
+      "choose": "Jack Jones",
+      "expect": "window.title contains \"Jack Jones\"",
+      "irreversible": false
+     }
+    ]
+   ],
+   "goal": "window.title contains \"Jack Jones\" && focused(id=message)"
+  },
+  {
+   "name": "c-open-wei-mute-and-send",
+   "app": "fixture",
+   "request": "open wei, mute and send ok",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "compound": true,
+   "verb": "send",
+   "steps": [
+    {
+     "open": "reflexfixture://user?id=U4",
+     "expect": "window.title contains \"Wei Chen\"",
+     "irreversible": false
+    },
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    },
+    {
+     "type": "ok",
+     "expect": "value(id=message) == \"ok\"",
+     "irreversible": false
+    },
+    {
+     "ax_press": {
+      "identifier": "send"
+     },
+     "expect": "exists(id=transcript-0, title=\"ok\")",
+     "risk": "send",
+     "irreversible": true
+    }
+   ],
+   "goal": "window.title contains \"Wei Chen\" && value(id=mute) == \"1\" && exists(id=transcript-0, title=\"ok\")"
+  },
+  {
+   "name": "c-send-jack-jones-api-or-ui",
+   "app": "fixture",
+   "request": "send jack jones api or ui",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "compound": true,
+   "verb": "send",
+   "routes": [
+    [
+     {
+      "call": {
+       "name": "fixture.send_message",
+       "args": {
+        "user_id": "U2",
+        "text": "api or ui"
+       }
+      },
+      "expect": "exists(role=Row, title=\"api or ui\")",
+      "risk": "send",
+      "irreversible": true
+     }
+    ],
+    [
+     {
+      "open": "reflexfixture://user?id=U2",
+      "expect": "window.title contains \"Jack Jones\"",
+      "irreversible": false
+     },
+     {
+      "type": "api or ui",
+      "expect": "value(id=message) == \"api or ui\"",
+      "irreversible": false
+     },
+     {
+      "ax_press": {
+       "identifier": "send"
+      },
+      "expect": "exists(id=transcript-0, title=\"api or ui\")",
+      "risk": "send",
+      "irreversible": true
+     }
+    ]
+   ],
+   "goal": "exists(role=Row, title=\"api or ui\")"
+  },
+  {
+   "name": "c-close-and-mute",
+   "app": "fixture",
+   "request": "close the conversation and mute",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "compound": true,
+   "verb": "close",
+   "setup": [
+    {
+     "open": "reflexfixture://user?id=U1"
+    }
+   ],
+   "steps": [
+    {
+     "ax_press": {
+      "identifier": "cancel"
+     },
+     "expect": "window.title == \"Fixture\"",
+     "irreversible": false
+    },
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title == \"Fixture\" && value(id=mute) == \"1\""
+  },
+  {
+   "name": "c-escape-when-closed-and-mute",
+   "app": "fixture",
+   "request": "close it and mute",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "compound": true,
+   "verb": "close",
+   "steps": [
+    {
+     "press": "escape",
+     "expect": "window.title == \"Fixture\"",
+     "irreversible": false
+    },
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title == \"Fixture\" && value(id=mute) == \"1\""
+  },
+  {
+   "name": "c-search-jack-already-set-and-mute",
+   "app": "fixture",
+   "request": "search jack and mute",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "compound": true,
+   "verb": "search",
+   "setup": [
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "search"
+      },
+      "value": "Jack"
+     }
+    }
+   ],
+   "steps": [
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "search"
+      },
+      "value": "Jack"
+     },
+     "expect": "children(id=results) == 2",
+     "irreversible": false
+    },
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "children(id=results) == 2 && value(id=mute) == \"1\""
+  },
+  {
+   "name": "c-open-maria-and-delete",
+   "app": "fixture",
+   "request": "open maria and delete the conversation",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "compound": true,
+   "verb": "delete",
+   "setup": [
+    {
+     "open": "reflexfixture://user?id=U3"
+    },
+    {
+     "type": "earlier message"
+    },
+    {
+     "press": "return"
+    }
+   ],
+   "steps": [
+    {
+     "open": "reflexfixture://user?id=U3",
+     "expect": "window.title contains \"Maria Garcia\"",
+     "irreversible": false
+    },
+    {
+     "ax_press": {
+      "identifier": "delete"
+     },
+     "expect": "children(id=transcript) == 0",
+     "risk": "delete",
+     "irreversible": true
+    }
+   ],
+   "goal": "window.title contains \"Maria Garcia\" && children(id=transcript) == 0"
+  },
+  {
+   "name": "c-draft-jack-smith-link-or-search",
+   "app": "fixture",
+   "request": "write see you at noon to jack smith",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "compound": true,
+   "verb": "type",
+   "routes": [
+    [
+     {
+      "open": "reflexfixture://user?id=U1",
+      "expect": "window.title contains \"Jack Smith\"",
+      "irreversible": false
+     },
+     {
+      "type": "see you at noon",
+      "expect": "value(id=message) == \"see you at noon\"",
+      "irreversible": false
+     }
+    ],
+    [
+     {
+      "press": "cmd+k",
+      "expect": "focused(id=search)",
+      "irreversible": false
+     },
+     {
+      "type": "Jack",
+      "expect": "children(id=results) == 2",
+      "irreversible": false
+     },
+     {
+      "choose": "Jack Smith",
+      "expect": "window.title contains \"Jack Smith\"",
+      "irreversible": false
+     },
+     {
+      "type": "see you at noon",
+      "expect": "value(id=message) == \"see you at noon\"",
+      "irreversible": false
+     }
+    ]
+   ],
+   "goal": "window.title contains \"Jack Smith\" && value(id=message) == \"see you at noon\""
+  },
+  {
+   "name": "c-reset-and-open-wei",
+   "app": "fixture",
+   "request": "reset and open wei",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "compound": true,
+   "verb": "open",
+   "setup": [
+    {
+     "open": "reflexfixture://user?id=U3"
+    },
+    {
+     "type": "earlier message"
+    },
+    {
+     "press": "return"
+    }
+   ],
+   "steps": [
+    {
+     "open": "reflexfixture://reset",
+     "expect": "window.title == \"Fixture\"",
+     "irreversible": false
+    },
+    {
+     "open": "reflexfixture://user?id=U4",
+     "expect": "window.title contains \"Wei Chen\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "window.title contains \"Wei Chen\" && children(id=transcript) == 0"
+  },
+  {
+   "name": "c-launch-and-open-maria-link-skips-launch",
+   "app": "fixture",
+   "request": "open the app and show maria",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "compound": true,
+   "verb": "open",
+   "setup": [
+    {
+     "quit": "fixture"
+    }
+   ],
+   "routes": [
+    [
+     {
+      "open": "reflexfixture://user?id=U3",
+      "expect": "window.title contains \"Maria Garcia\"",
+      "irreversible": false
+     }
+    ],
+    [
+     {
+      "launch": "fixture",
+      "expect": "frontmost(fixture)",
+      "irreversible": false
+     },
+     {
+      "open": "reflexfixture://user?id=U3",
+      "expect": "window.title contains \"Maria Garcia\"",
+      "irreversible": false
+     }
+    ]
+   ],
+   "goal": "window.title contains \"Maria Garcia\""
+  },
+  {
+   "name": "c-mute-and-scroll",
+   "app": "fixture",
+   "request": "mute and scroll down three lines",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "compound": true,
+   "steps": [
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     },
+     "expect": "value(id=mute) == \"1\"",
+     "irreversible": false
+    },
+    {
+     "scroll": {
+      "direction": "down",
+      "amount": 3
+     },
+     "expect": "value(id=status) == \"Scrolled down 3\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "value(id=mute) == \"1\" && value(id=status) == \"Scrolled down 3\""
+  },
+  {
+   "name": "c-wei-already-open-set-and-send",
+   "app": "fixture",
+   "request": "send wei almost done",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "compound": true,
+   "verb": "send",
+   "setup": [
+    {
+     "open": "reflexfixture://user?id=U4"
+    }
+   ],
+   "steps": [
+    {
+     "open": "reflexfixture://user?id=U4",
+     "expect": "window.title contains \"Wei Chen\"",
+     "irreversible": false
+    },
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "message"
+      },
+      "value": "almost done"
+     },
+     "expect": "value(id=message) == \"almost done\"",
+     "irreversible": false
+    },
+    {
+     "ax_press": {
+      "identifier": "send"
+     },
+     "expect": "exists(id=transcript-0, title=\"almost done\")",
+     "risk": "send",
+     "irreversible": true
+    }
+   ],
+   "goal": "window.title contains \"Wei Chen\" && exists(id=transcript-0, title=\"almost done\")"
+  },
+  {
+   "name": "c-send-wei-api-off-falls-back",
+   "app": "fixture",
+   "request": "send wei api off",
+   "tiers": [
+    "reflex"
+   ],
+   "compound": true,
+   "verb": "send",
+   "options": {
+    "api": "off"
+   },
+   "routes": [
+    [
+     {
+      "call": {
+       "name": "fixture.send_message",
+       "args": {
+        "user_id": "U4",
+        "text": "api off"
+       }
+      },
+      "expect": "exists(role=Row, title=\"api off\")",
+      "risk": "send",
+      "irreversible": true
+     }
+    ],
+    [
+     {
+      "open": "reflexfixture://user?id=U4",
+      "expect": "window.title contains \"Wei Chen\"",
+      "irreversible": false
+     },
+     {
+      "type": "api off",
+      "expect": "value(id=message) == \"api off\"",
+      "irreversible": false
+     },
+     {
+      "ax_press": {
+       "identifier": "send"
+      },
+      "expect": "exists(id=transcript-0, title=\"api off\")",
+      "risk": "send",
+      "irreversible": true
+     }
+    ]
+   ],
+   "goal": "exists(role=Row, title=\"api off\")"
+  },
+  {
+   "name": "c-unmute-and-open-jack-smith",
+   "app": "fixture",
+   "request": "unmute and open jack smith",
+   "tiers": [
+    "reflex",
+    "plan"
+   ],
+   "compound": true,
+   "verb": "open",
+   "setup": [
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "1"
+     }
+    }
+   ],
+   "steps": [
+    {
+     "ax_set": {
+      "target": {
+       "identifier": "mute"
+      },
+      "value": "0"
+     },
+     "expect": "value(id=mute) == \"0\"",
+     "irreversible": false
+    },
+    {
+     "open": "reflexfixture://user?id=U1",
+     "expect": "window.title contains \"Jack Smith\"",
+     "irreversible": false
+    }
+   ],
+   "goal": "value(id=mute) == \"0\" && window.title contains \"Jack Smith\""
+  }
+ ]
+}

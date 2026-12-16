@@ -21,13 +21,27 @@ pub const DEFAULT_SLICE: Duration = Duration::from_millis(20);
 /// event channel and takes a fresh snapshot only when an event arrives. A
 /// burst of events already queued is drained first, so one snapshot covers
 /// it. With no events the tree is read exactly once, however long the
-/// timeout.
+/// timeout. A partial tree ([`AxTree::partial`]) never passes: it is
+/// unknown, so the checker keeps waiting and a timeout returns it as is.
 ///
 /// Generic over the source: `EventChecker::new(Arc<FixtureWorld>)` and
 /// `EventChecker::new(Arc<dyn AxSource>)` both work.
 pub struct EventChecker<S: AxSource + ?Sized = dyn AxSource> {
     source: Arc<S>,
     slice: Duration,
+    quick: Option<Arc<dyn QuickCheck>>,
+}
+
+/// A cheaper way to answer some predicates than a full snapshot, tried by
+/// [`EventChecker`] after each event before it falls back to a snapshot.
+///
+/// The answer must follow the same rule as [`crate::eval`] on a complete
+/// tree of the same process the source reads. `None` means "not supported
+/// here"; `Some(Err(_))` means "could not answer"; both make the checker take
+/// a snapshot instead.
+pub trait QuickCheck: Send + Sync {
+    /// Answers `predicate` for `app` without a walk, when it can.
+    fn quick_check(&self, app: &AppId, predicate: &Predicate) -> Option<Result<bool, AxError>>;
 }
 
 impl<S: AxSource + ?Sized> Clone for EventChecker<S> {
@@ -35,6 +49,7 @@ impl<S: AxSource + ?Sized> Clone for EventChecker<S> {
         EventChecker {
             source: Arc::clone(&self.source),
             slice: self.slice,
+            quick: self.quick.clone(),
         }
     }
 }
@@ -43,6 +58,7 @@ impl<S: AxSource + ?Sized> std::fmt::Debug for EventChecker<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EventChecker")
             .field("slice", &self.slice)
+            .field("quick", &self.quick.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -53,7 +69,18 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
         EventChecker {
             source,
             slice: DEFAULT_SLICE,
+            quick: None,
         }
+    }
+
+    /// Tries `quick` after each event before taking a snapshot. When it
+    /// answers true the check passes at once (`feedback` is then the quick
+    /// read's cost) and one snapshot is taken afterwards for the record;
+    /// when it answers false the checker waits for the next event without a
+    /// snapshot. `MacAx` implements [`QuickCheck`].
+    pub fn with_quick(mut self, quick: Arc<dyn QuickCheck>) -> Self {
+        self.quick = Some(quick);
+        self
     }
 
     /// Sets the longest single wait on the event channel (default
@@ -96,7 +123,7 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
             Ok(t) => t,
             Err(e) => return (CheckOutcome::Error(e), None),
         };
-        if eval(predicate, &tree) {
+        if judged_true(predicate, &tree) {
             let outcome = CheckOutcome::Passed {
                 app_response: Duration::ZERO,
                 feedback: eval_start.elapsed(),
@@ -120,26 +147,49 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
                     return (CheckOutcome::Error(e), Some(tree));
                 }
             };
-            // One snapshot covers the whole burst. If the channel closed
-            // behind it, the state those events announced is still judged
-            // and the next turn reports the closed channel.
+            // One read covers the whole burst. If the channel closed behind
+            // it, the state those events announced is still judged and the
+            // next turn reports the closed channel.
             drain(&events);
+            // The first event of the burst is the earliest moment the app
+            // reported the change, so `feedback` errs long rather than short.
+            let passed = || CheckOutcome::Passed {
+                app_response: first.at.saturating_duration_since(start),
+                feedback: first.at.elapsed(),
+            };
+            match self
+                .quick
+                .as_ref()
+                .and_then(|q| q.quick_check(app, predicate))
+            {
+                Some(Ok(true)) => {
+                    let outcome = passed();
+                    // For the record only: the verdict is already given.
+                    if let Ok(t) = self.source.snapshot(app) {
+                        tree = t;
+                    }
+                    return (outcome, Some(tree));
+                }
+                Some(Ok(false)) => continue,
+                Some(Err(_)) | None => {}
+            }
             tree = match self.source.snapshot(app) {
                 Ok(t) => t,
                 Err(e) => return (CheckOutcome::Error(e), Some(tree)),
             };
-            if eval(predicate, &tree) {
-                // The first event of the burst is the earliest moment the
-                // app reported the change, so `feedback` errs long rather
-                // than short.
-                let outcome = CheckOutcome::Passed {
-                    app_response: first.at.saturating_duration_since(start),
-                    feedback: first.at.elapsed(),
-                };
-                return (outcome, Some(tree));
+            if judged_true(predicate, &tree) {
+                return (passed(), Some(tree));
             }
         }
     }
+}
+
+/// True when the tree shows the predicate true. A partial tree is unknown,
+/// never evidence: something cut away could change the answer either way
+/// (a `!exists(..)` or a `count(..)` most obviously), so it never passes and
+/// the checker waits for the next event.
+fn judged_true(predicate: &Predicate, tree: &AxTree) -> bool {
+    !tree.partial && eval(predicate, tree)
 }
 
 /// Empties the events already queued.

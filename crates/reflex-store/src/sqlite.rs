@@ -74,6 +74,9 @@ pub(crate) fn engine(e: impl Display) -> StoreError {
 /// immediate transaction.
 pub struct SqliteStore {
     conn: Mutex<Connection>,
+    /// The generated "open X" routines of installed apps, kept in memory
+    /// only. See [`SqliteStore::load_at_start`].
+    pub(crate) generated: Mutex<BTreeMap<RoutineId, Routine>>,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -115,17 +118,18 @@ impl SqliteStore {
         schema::migrate(&mut conn)?;
         Ok(SqliteStore {
             conn: Mutex::new(conn),
+            generated: Mutex::new(BTreeMap::new()),
         })
     }
 
     /// The connection. A panic in another thread cannot leave a transaction
     /// open (it rolls back on drop), so a poisoned lock is safe to reuse.
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Runs `f` in an immediate transaction and commits when it succeeds.
-    fn write<T>(
+    pub(crate) fn write<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
@@ -183,15 +187,7 @@ impl SqliteStore {
         for r in routines {
             check_routine(r)?;
         }
-        self.write(|c| {
-            for r in routines {
-                guard_app_map_id(c, r)?;
-                let merged = merge_import(read_routine(c, &r.id)?, r.clone(), trust)?;
-                check_routine(&merged)?;
-                write_routine(c, &merged)?;
-            }
-            Ok(())
-        })
+        self.write(|c| store_routines(c, routines, trust))
     }
 
     /// Stores an app map with the given provenance, after applying the trust
@@ -209,52 +205,7 @@ impl SqliteStore {
         map: &AppMap,
         trust: Trust,
     ) -> Result<Vec<TrustNote>, StoreError> {
-        let mut map = map.clone();
-        let mut notes = trust_map(&mut map, trust);
-        validate_map(&map)?;
-        self.write(|c| {
-            if trust == Trust::External {
-                restrict_external_map(c, &mut map, &mut notes)?;
-            } else {
-                settle_table_routines(c, &map, &mut notes)?;
-            }
-            let old_map: Option<String> = c
-                .query_row(
-                    "SELECT body FROM app_maps WHERE app = ?1",
-                    [map.app.as_str()],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(engine)?;
-            if let Some(old) = old_map {
-                let old: AppMap = from_json(&old)?;
-                for r in &old.routines {
-                    let new = map.routines.iter().find(|n| n.id == r.id);
-                    drop_changed_routes(c, r, new)?;
-                }
-            }
-            for r in &mut map.routines {
-                r.stats.routes.clear();
-            }
-            c.execute(
-                "INSERT INTO app_maps (app, bundle_id, body, provenance) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (app) DO UPDATE
-                 SET bundle_id = excluded.bundle_id, body = excluded.body,
-                     provenance = excluded.provenance",
-                params![
-                    map.app.as_str(),
-                    map.bundle_id,
-                    to_json(&map)?,
-                    trust.as_str()
-                ],
-            )
-            .map_err(engine)?;
-            if trust == Trust::Bundled {
-                reevaluate_external_maps(c, &mut notes)?;
-            }
-            Ok(())
-        })?;
-        Ok(notes)
+        self.write(|c| store_map(c, map, trust))
     }
 
     /// Records one run of one route of a routine (amendment 2): `route_key`
@@ -281,7 +232,14 @@ impl SqliteStore {
         done_ms: u64,
     ) -> Result<RouteStats, StoreError> {
         self.write(|c| {
-            let (routine, app) = resolve_routine(c, id)?.ok_or_else(|| not_found_routine(id))?;
+            let generated = || {
+                let g = self.generated.lock().unwrap_or_else(|e| e.into_inner());
+                g.get(id)
+                    .map(|r| (r.clone(), r.valid_for.as_ref().map(|v| v.app.clone())))
+            };
+            let (routine, app) = resolve_routine(c, id)?
+                .or_else(generated)
+                .ok_or_else(|| not_found_routine(id))?;
             if !route_keys(&routine).iter().any(|(k, _)| k == route_key) {
                 return Err(StoreError::NotFound(format!(
                     "route {route_key} of routine {id}"
@@ -400,6 +358,129 @@ impl SqliteStore {
     }
 }
 
+/// Stores imported routines on `c`. See
+/// [`SqliteStore::put_imported_routines`].
+pub(crate) fn store_routines(
+    c: &Connection,
+    routines: &[Routine],
+    trust: Trust,
+) -> Result<(), StoreError> {
+    for r in routines {
+        guard_app_map_id(c, r)?;
+        let stored = read_routine(c, &r.id)?;
+        let merged = merge_import(stored.clone(), r.clone(), trust)?;
+        check_routine(&merged)?;
+        if stored.is_none() {
+            // A routine that starts overriding a map routine of the same id
+            // keeps only the records of the routes they share.
+            if let Some((_, mapped)) = bundled_map_routines(c)?.get(&r.id) {
+                drop_changed_routes(c, mapped, Some(&merged))?;
+            }
+        }
+        write_routine(c, &merged)?;
+    }
+    Ok(())
+}
+
+/// Stores an app map on `c`. See [`SqliteStore::put_app_map_with_trust`].
+pub(crate) fn store_map(
+    c: &Connection,
+    map: &AppMap,
+    trust: Trust,
+) -> Result<Vec<TrustNote>, StoreError> {
+    let mut map = map.clone();
+    let mut notes = trust_map(&mut map, trust);
+    validate_map(&map)?;
+    if trust == Trust::External {
+        restrict_external_map(c, &mut map, &mut notes)?;
+    } else {
+        settle_table_routines(c, &map, &mut notes)?;
+    }
+    let old_map: Option<String> = c
+        .query_row(
+            "SELECT body FROM app_maps WHERE app = ?1",
+            [map.app.as_str()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(engine)?;
+    if let Some(old) = old_map {
+        let old: AppMap = from_json(&old)?;
+        for r in &old.routines {
+            let new = map.routines.iter().find(|n| n.id == r.id);
+            drop_changed_routes(c, r, new)?;
+        }
+    }
+    for r in &mut map.routines {
+        r.stats.routes.clear();
+    }
+    c.execute(
+        "INSERT INTO app_maps (app, bundle_id, body, provenance) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (app) DO UPDATE
+         SET bundle_id = excluded.bundle_id, body = excluded.body,
+             provenance = excluded.provenance",
+        params![
+            map.app.as_str(),
+            map.bundle_id,
+            to_json(&map)?,
+            trust.as_str()
+        ],
+    )
+    .map_err(engine)?;
+    if trust != Trust::External {
+        reevaluate_external_maps(c, &mut notes)?;
+    }
+    Ok(notes)
+}
+
+/// Deletes a stored map and the route records of its routines that no other
+/// routine still uses.
+pub(crate) fn delete_map(c: &Connection, app: &str) -> Result<(), StoreError> {
+    let body: Option<String> = c
+        .query_row("SELECT body FROM app_maps WHERE app = ?1", [app], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(engine)?;
+    let Some(body) = body else { return Ok(()) };
+    c.execute("DELETE FROM app_maps WHERE app = ?1", [app])
+        .map_err(engine)?;
+    let map: AppMap = from_json(&body)?;
+    let still_used = all_map_routines(c)?;
+    for r in &map.routines {
+        if !still_used.contains_key(&r.id) && read_routine(c, &r.id)?.is_none() {
+            forget_routine_routes(c, &r.id)?;
+        }
+    }
+    Ok(())
+}
+
+/// Deletes a routine-table entry with its durations. Its route records are
+/// kept for a map routine of the same id, minus the routes it defines
+/// differently.
+pub(crate) fn delete_table_routine(c: &Connection, id: &RoutineId) -> Result<bool, StoreError> {
+    let old = read_routine(c, id)?;
+    c.execute(
+        "DELETE FROM run_durations WHERE routine_id = ?1",
+        [id.as_str()],
+    )
+    .map_err(engine)?;
+    let n = c
+        .execute("DELETE FROM routines WHERE id = ?1", [id.as_str()])
+        .map_err(engine)?;
+    if n > 0 {
+        match all_map_routines(c)?.remove(id) {
+            Some((_, mapped)) => {
+                if let Some(old) = &old {
+                    drop_changed_routes(c, old, Some(&mapped))?;
+                }
+            }
+            None => forget_routine_routes(c, id)?,
+        }
+    }
+    Ok(n > 0)
+}
+
 /// The kept successful times of one route.
 fn route_times(c: &Connection, id: &RoutineId, key: &str) -> Result<Vec<u64>, StoreError> {
     let mut stmt = c
@@ -416,11 +497,11 @@ fn not_found_routine(id: &RoutineId) -> StoreError {
     StoreError::NotFound(format!("routine {id}"))
 }
 
-fn to_json<T: Serialize>(v: &T) -> Result<String, StoreError> {
+pub(crate) fn to_json<T: Serialize>(v: &T) -> Result<String, StoreError> {
     serde_json::to_string(v).map_err(engine)
 }
 
-fn from_json<T: DeserializeOwned>(s: &str) -> Result<T, StoreError> {
+pub(crate) fn from_json<T: DeserializeOwned>(s: &str) -> Result<T, StoreError> {
     serde_json::from_str(s).map_err(|e| engine(format!("corrupt record: {e}")))
 }
 
@@ -438,13 +519,13 @@ fn enum_from_text<T: DeserializeOwned>(s: String) -> Result<T, StoreError> {
 }
 
 /// The lookup key of a name: trimmed and lowercased.
-fn name_key(name: &str) -> String {
+pub(crate) fn name_key(name: &str) -> String {
     name.trim().to_lowercase()
 }
 
 /// The identity of an entity row: name key, app, kind and identifiers. The
 /// identifiers are a sorted map, so their JSON is canonical.
-fn entity_key(e: &Entity) -> Result<(String, String, String, String), StoreError> {
+pub(crate) fn entity_key(e: &Entity) -> Result<(String, String, String, String), StoreError> {
     Ok((
         name_key(&e.name),
         e.app.as_str().to_owned(),
@@ -633,7 +714,7 @@ fn all_map_routines(c: &Connection) -> Result<BTreeMap<RoutineId, (AppId, Routin
     let rows: Vec<(String, String)> = {
         let mut stmt = c
             .prepare(
-                "SELECT body, provenance FROM app_maps WHERE provenance <> 'bundled' ORDER BY app",
+                "SELECT body, provenance FROM app_maps WHERE provenance NOT IN ('bundled', 'user') ORDER BY app",
             )
             .map_err(engine)?;
         let rows = stmt
@@ -675,7 +756,7 @@ fn resolve_routine(
         .map(|(app, r)| (r, Some(app))))
 }
 
-fn read_routine(c: &Connection, id: &RoutineId) -> Result<Option<Routine>, StoreError> {
+pub(crate) fn read_routine(c: &Connection, id: &RoutineId) -> Result<Option<Routine>, StoreError> {
     let body: Option<String> = c
         .query_row(
             "SELECT body FROM routines WHERE id = ?1",
@@ -751,6 +832,10 @@ fn merge_import(
                 incoming.promotion = old.promotion;
             }
         }
+        Trust::User => {
+            // The user's file says what the status is (D30).
+            incoming.promotion = old.promotion;
+        }
         Trust::Bundled => {
             incoming.promotion = old.promotion;
             if unchanged && incoming.status == Status::Active {
@@ -774,7 +859,7 @@ impl BundledIndex {
     fn load(c: &Connection) -> Result<Self, StoreError> {
         let maps: Vec<AppMap> = bodies(
             c,
-            "SELECT body FROM app_maps WHERE provenance = 'bundled' ORDER BY app",
+            "SELECT body FROM app_maps WHERE provenance IN ('bundled', 'user') ORDER BY app",
             [],
         )?;
         let mut idx = BundledIndex {
@@ -870,7 +955,7 @@ fn reevaluate_external_maps(c: &Connection, notes: &mut Vec<TrustNote>) -> Resul
     );
     let rows: Vec<(String, String)> = {
         let mut stmt = c
-            .prepare("SELECT app, body FROM app_maps WHERE provenance <> 'bundled' ORDER BY app")
+            .prepare("SELECT app, body FROM app_maps WHERE provenance NOT IN ('bundled', 'user') ORDER BY app")
             .map_err(engine)?;
         let rows = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -932,12 +1017,12 @@ fn reevaluate_external_maps(c: &Connection, notes: &mut Vec<TrustNote>) -> Resul
 
 /// Every routine inside a bundled app map, by id, with the map's app. The
 /// first map in app order wins a clash.
-fn bundled_map_routines(
+pub(crate) fn bundled_map_routines(
     c: &Connection,
 ) -> Result<BTreeMap<RoutineId, (AppId, Routine)>, StoreError> {
     let maps: Vec<AppMap> = bodies(
         c,
-        "SELECT body FROM app_maps WHERE provenance = 'bundled' ORDER BY app",
+        "SELECT body FROM app_maps WHERE provenance IN ('bundled', 'user') ORDER BY app",
         [],
     )?;
     let mut out = BTreeMap::new();
@@ -1071,6 +1156,8 @@ impl Store for SqliteStore {
     /// status filter applies after that precedence, so a demoted table entry
     /// hides an active map routine of the same id. Between maps, a bundled
     /// map's routine wins over an external map's routine of the same id.
+    /// The generated "open X" routines of installed apps come last: any
+    /// stored routine of the same id hides one.
     fn all_routines(&self, status: Option<Status>) -> Result<Vec<Routine>, StoreError> {
         let mut by_id: BTreeMap<RoutineId, Routine> = BTreeMap::new();
         let maps = self.app_maps()?;
@@ -1092,6 +1179,19 @@ impl Store for SqliteStore {
             if !hides_app_map {
                 by_id.insert(r.id.clone(), r);
             }
+        }
+        let records = all_route_stats(&self.conn())?;
+        for (id, r) in self
+            .generated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            by_id.entry(id.clone()).or_insert_with(|| {
+                let mut r = r.clone();
+                overlay_routes(&mut r, &records);
+                r
+            });
         }
         Ok(by_id
             .into_values()
@@ -1140,20 +1240,7 @@ impl Store for SqliteStore {
     }
 
     fn delete_routine(&self, id: &RoutineId) -> Result<bool, StoreError> {
-        self.write(|c| {
-            c.execute(
-                "DELETE FROM run_durations WHERE routine_id = ?1",
-                [id.as_str()],
-            )
-            .map_err(engine)?;
-            let n = c
-                .execute("DELETE FROM routines WHERE id = ?1", [id.as_str()])
-                .map_err(engine)?;
-            if n > 0 && !all_map_routines(c)?.contains_key(id) {
-                forget_routine_routes(c, id)?;
-            }
-            Ok(n > 0)
-        })
+        self.write(|c| delete_table_routine(c, id))
     }
 
     fn record_run(&self, id: &RoutineId, ok: bool, elapsed_ms: u64) -> Result<(), StoreError> {
@@ -1189,13 +1276,37 @@ impl Store for SqliteStore {
         })
     }
 
-    /// The name is stored trimmed of surrounding whitespace.
+    /// The name is stored trimmed of surrounding whitespace. An entry from
+    /// the user's `entities.yaml` with the same name, app, kind and ids is
+    /// never overwritten; only its `last_used` moves forward.
     fn put_entity(&self, entity: &Entity) -> Result<(), StoreError> {
         let (name, app, kind, ids) = entity_key(entity)?;
         let mut stored = entity.clone();
         stored.name = entity.name.trim().to_owned();
-        let body = to_json(&stored)?;
         self.write(|c| {
+            let file_row: Option<String> = c
+                .query_row(
+                    "SELECT body FROM entities WHERE name_key = ?1 AND app = ?2 AND kind = ?3
+                     AND ids_key = ?4 AND origin = 'file'",
+                    params![name, app, kind, ids],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(engine)?;
+            if let Some(body) = file_row {
+                // A hand-written entry is never overwritten: only its last
+                // use moves forward.
+                let mut kept: Entity = from_json(&body)?;
+                kept.last_used = kept.last_used.max(entity.last_used.clone());
+                c.execute(
+                    "UPDATE entities SET last_used = ?1, body = ?2 WHERE name_key = ?3
+                     AND app = ?4 AND kind = ?5 AND ids_key = ?6",
+                    params![kept.last_used, to_json(&kept)?, name, app, kind, ids],
+                )
+                .map_err(engine)?;
+                return Ok(());
+            }
+            let body = to_json(&stored)?;
             c.execute(
                 "INSERT INTO entities (name_key, app, kind, ids_key, last_used, body)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -1334,7 +1445,7 @@ impl Store for SqliteStore {
                 let body: Option<String> = self
                     .conn()
                     .query_row(
-                        "SELECT body FROM app_maps WHERE app = ?1 AND provenance = 'bundled'",
+                        "SELECT body FROM app_maps WHERE app = ?1 AND provenance IN ('bundled', 'user')",
                         [app.as_str()],
                         |r| r.get(0),
                     )

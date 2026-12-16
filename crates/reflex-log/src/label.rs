@@ -149,6 +149,17 @@ pub fn label_selected<R: BufRead, W: Write>(
             record.text
         );
         write_out(out, &header)?;
+        if let Some(run) = &record.run {
+            let handled = format!(
+                "  app: tier {}, route {}, {}{}\n",
+                tier_number(run.tier),
+                run.route.as_deref().unwrap_or("(none)"),
+                if run.ok { "ok" } else { "failed" },
+                run.time_to_done_ms()
+                    .map_or_else(String::new, |ms| format!(", done in {ms} ms"))
+            );
+            write_out(out, &handled)?;
+        }
         if let Some(l) = &record.label {
             let current = format!(
                 "  current label: tier {}, routine {}, {}\n",

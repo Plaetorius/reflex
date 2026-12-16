@@ -28,7 +28,7 @@
 use fixture_app::{app_id, ids, titles, REACTION_CELLS};
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFArray, CFRetained, CFString, CFType};
-use reflex_ax::{EventChecker, MacAx};
+use reflex_ax::{eval, CutReason, EventChecker, MacAx, MacAxConfig};
 use reflex_types::{
     now_unix_ms, AxError as RxError, AxEventKind, AxNode, AxSource, AxTree, CancelToken,
     CheckOutcome, Checker, Predicate, Selector,
@@ -283,6 +283,15 @@ fn snapshot_follows_the_fixture_contract() {
     let after = now_unix_ms();
 
     assert_eq!(tree.app, app_id());
+    assert_eq!(
+        tree.pid,
+        Some(fx.pid),
+        "the tree names the process it was read from"
+    );
+    assert!(!tree.partial, "nothing was cut from the fixture's tree");
+    assert_eq!(fx.ax.resolve_pid(&app_id()).unwrap(), fx.pid);
+    let (_, cuts) = fx.ax.snapshot_with_cuts(&app_id()).unwrap();
+    assert!(cuts.is_empty(), "unexpected cuts: {cuts:?}");
     assert_eq!(tree.root.role, "Application");
     assert_eq!(tree.window_title.as_deref(), Some("Fixture"));
     assert!(
@@ -526,4 +535,211 @@ fn a_pinned_process_that_quits_is_not_found() {
         ax.snapshot(&app_id()),
         Err(RxError::AppNotFound(_))
     ));
+}
+
+/// A limit to try, the config that sets it, and the cut reason it gives.
+type Case = (&'static str, MacAxConfig, fn(&CutReason) -> bool);
+
+#[test]
+#[ignore]
+fn every_limit_marks_the_tree_partial_and_says_where() {
+    let _serial = serial();
+    let fx = Fixture::start();
+    let base = MacAxConfig::default();
+    let cases: [Case; 3] = [
+        (
+            "node cap of 5",
+            MacAxConfig {
+                max_nodes: 5,
+                ..base
+            },
+            |r| matches!(r, CutReason::NodeLimit),
+        ),
+        (
+            "depth cap of 1",
+            MacAxConfig {
+                max_depth: 1,
+                ..base
+            },
+            |r| matches!(r, CutReason::DepthLimit),
+        ),
+        (
+            "zero budget",
+            MacAxConfig {
+                snapshot_budget: Duration::ZERO,
+                ..base
+            },
+            |r| matches!(r, CutReason::TimeLimit),
+        ),
+    ];
+    for (name, config, expected) in cases {
+        let ax = MacAx::with_config(config);
+        ax.pin_process(app_id(), fx.pid);
+        let (tree, cuts) = ax.snapshot_with_cuts(&app_id()).expect(name);
+        fx.check_alive();
+        assert!(tree.partial, "{name}: the tree is not marked partial");
+        assert_eq!(tree.pid, Some(fx.pid), "{name}");
+        assert!(!cuts.is_empty(), "{name}: no cut reported");
+        assert!(
+            cuts.iter().any(|c| expected(&c.reason)),
+            "{name}: cuts {cuts:?}"
+        );
+        for cut in &cuts {
+            assert!(
+                tree.root.at_path(&cut.path).is_some(),
+                "{name}: cut path {:?} does not address a node",
+                cut.path
+            );
+        }
+        // The plain snapshot carries the same flag.
+        assert!(ax.snapshot(&app_id()).unwrap().partial, "{name}");
+        // A partial tree is unknown: the checker does not pass on it.
+        let outcome = EventChecker::new(Arc::new(ax)).wait_for(
+            &app_id(),
+            &"window.title contains Fixture".parse().unwrap(),
+            Duration::from_millis(200),
+            &CancelToken::new(),
+        );
+        assert_eq!(outcome, CheckOutcome::TimedOut, "{name}");
+        println!(
+            "{name}: {} nodes kept, cuts {:?}",
+            tree.root.size(),
+            cuts.iter()
+                .map(|c| (&c.path, &c.reason))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn a_scoped_subscription_ends_its_observer_without_a_notification() {
+    let _serial = serial();
+    let fx = Fixture::start();
+    // A reader of its own, so the fixture helpers' plain subscriptions (which
+    // linger until the next notification) do not share its observer.
+    let ax = MacAx::new();
+    ax.pin_process(app_id(), fx.pid);
+    let sub = ax.subscribe_scoped(&app_id()).expect("subscribe");
+    assert_eq!(ax.observer_threads(), 1);
+    // It is a receiver like any other.
+    fx.open_url("reflexfixture://user?id=U3");
+    sub.recv_timeout(Duration::from_secs(5))
+        .expect("no event through the scoped subscription");
+    // Let the burst settle, so no notification lands after the drop.
+    while sub.recv_timeout(Duration::from_millis(300)).is_ok() {}
+    let t = Instant::now();
+    drop(sub);
+    while ax.observer_threads() != 0 && t.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let ended = t.elapsed();
+    fx.check_alive();
+    assert_eq!(
+        ax.observer_threads(),
+        0,
+        "the observer thread is still running"
+    );
+    assert_eq!(ax.active_subscriptions(), 0);
+    assert!(ended < Duration::from_millis(400), "ended after {ended:?}");
+    println!(
+        "measured on the native fixture on this machine: the observer ended {ended:?} after the \
+         scoped subscription was dropped, with no notification"
+    );
+}
+
+#[test]
+#[ignore]
+fn quick_answers_match_a_snapshot_and_feedback_is_measured() {
+    let _serial = serial();
+    let fx = Fixture::start();
+    let predicates: Vec<Predicate> = [
+        "window.title contains Maria",
+        "window.title == \"Fixture\"",
+        "frontmost(fixture)",
+        "focused(id=message)",
+        "focused(role=TextField)",
+        "focused.value == \"\"",
+        "!focused(id=search) && window.title contains Garcia",
+    ]
+    .iter()
+    .map(|s| s.parse().unwrap_or_else(|e| panic!("{s}: {e:?}")))
+    .collect();
+    for (state, title) in [
+        ("reset", "Fixture"),
+        ("user?id=U3", "Fixture - Maria Garcia"),
+    ] {
+        fx.open_url(&format!("reflexfixture://{state}"));
+        fx.wait_title_is(title);
+        thread::sleep(Duration::from_millis(200));
+        let tree = fx.snapshot();
+        for p in &predicates {
+            let quick = fx
+                .ax
+                .quick_eval(&app_id(), p)
+                .unwrap_or_else(|| panic!("{p} not answered quickly"))
+                .unwrap_or_else(|e| panic!("{p}: {e:?}"));
+            assert_eq!(quick, eval(p, &tree), "{state}: {p}");
+        }
+    }
+    // A predicate that needs the tree is not answered quickly.
+    let exists: Predicate = "exists(id=send)".parse().unwrap();
+    assert!(fx.ax.quick_eval(&app_id(), &exists).is_none());
+
+    // Cost at rest, median of 30, per predicate.
+    for p in &predicates {
+        let at_rest: Vec<Duration> = (0..30)
+            .map(|_| {
+                let t = Instant::now();
+                fx.ax.quick_eval(&app_id(), p).unwrap().unwrap();
+                t.elapsed()
+            })
+            .collect();
+        println!(
+            "measured on the native fixture on this machine: quick_eval of `{p}` at rest, \
+             median of 30 = {:?}",
+            median(at_rest)
+        );
+    }
+    let maria = &predicates[0];
+
+    // Feedback after a deep link, quick path against snapshot path,
+    // alternating so both see the same conditions.
+    let plain = EventChecker::new(fx.ax.clone());
+    let quick = EventChecker::new(fx.ax.clone()).with_quick(fx.ax.clone());
+    let (mut fq, mut fs) = (Vec::new(), Vec::new());
+    for round in 0..20 {
+        fx.open_url("reflexfixture://reset");
+        fx.wait_title_is("Fixture");
+        let app = fx.app.clone();
+        let link = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            open_in(&app, "reflexfixture://user?id=U3")
+        });
+        let checker = if round % 2 == 0 { &quick } else { &plain };
+        let outcome = checker.wait_for(
+            &app_id(),
+            maria,
+            Duration::from_secs(5),
+            &CancelToken::new(),
+        );
+        assert!(link.join().unwrap());
+        fx.check_alive();
+        let CheckOutcome::Passed { feedback, .. } = outcome else {
+            panic!("expected a pass, got {outcome:?}");
+        };
+        if round % 2 == 0 {
+            fq.push(feedback)
+        } else {
+            fs.push(feedback)
+        }
+    }
+    println!(
+        "measured on the native fixture on this machine: feedback after a deep link, 10 rounds \
+         each: quick path median {:?} (max {:?}), snapshot path median {:?} (max {:?})",
+        median(fq.clone()),
+        fq.iter().max().unwrap(),
+        median(fs.clone()),
+        fs.iter().max().unwrap()
+    );
 }

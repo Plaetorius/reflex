@@ -1,0 +1,241 @@
+//! The pipe protocol between this crate and its speech helper process.
+//!
+//! The full description is at the top of
+//! `swift/Sources/ReflexVoiceCoreML.swift`. In short: the library writes binary
+//! frames `[tag u8][len u32 LE][payload]` to the helper's stdin, and the helper
+//! writes one JSON object per line to its stdout. The fake helper
+//! (`reflex-voice-fake-helper`) speaks the same protocol for tests.
+
+use base64::Engine as _;
+
+/// Begin an utterance fed through [`AUDIO`] frames. Payload: empty, or the
+/// Unix ms of the first sample as a little-endian `u64`.
+pub const BEGIN: u8 = b'B';
+/// Audio: little-endian `f32` samples, 16 kHz mono, in `[-1, 1]`.
+pub const AUDIO: u8 = b'A';
+/// End of fed audio (key up).
+pub const END: u8 = b'E';
+/// Open the default microphone and begin an utterance (key down).
+pub const MIC_START: u8 = b'M';
+/// Close the microphone and end the utterance (key up).
+pub const MIC_STOP: u8 = b'S';
+/// Ask for a usage line.
+pub const USAGE: u8 = b'U';
+/// Quit.
+pub const QUIT: u8 = b'Q';
+
+/// Encodes one frame.
+pub fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(5 + payload.len());
+    v.push(tag);
+    v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    v.extend_from_slice(payload);
+    v
+}
+
+/// Encodes an [`AUDIO`] frame.
+pub fn audio_frame(samples: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(samples.len() * 4);
+    for s in samples {
+        bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    frame(AUDIO, &bytes)
+}
+
+/// Microphone permission as the helper reads it from macOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicPermission {
+    /// The helper has not reported it yet.
+    Unknown,
+    /// Granted.
+    Authorized,
+    /// Never asked. The first key down asks.
+    NotDetermined,
+    /// Refused by the user.
+    Denied,
+    /// Blocked by policy.
+    Restricted,
+}
+
+impl MicPermission {
+    fn parse(s: &str) -> Self {
+        match s {
+            "authorized" => Self::Authorized,
+            "not_determined" => Self::NotDetermined,
+            "denied" => Self::Denied,
+            "restricted" => Self::Restricted,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// One line from the helper.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HelperLine {
+    /// Models are loaded.
+    Ready {
+        /// Load time the helper measured.
+        load_ms: u64,
+    },
+    /// Microphone permission status.
+    Mic(MicPermission),
+    /// The utterance so far.
+    Partial {
+        /// Text.
+        text: String,
+        /// End of the audio it reflects, if the helper said.
+        at_unix_ms: Option<u64>,
+    },
+    /// End of utterance.
+    Eou {
+        /// End of the audio it reflects, if the helper said.
+        at_unix_ms: Option<u64>,
+    },
+    /// Final transcript of the segment that just ended.
+    Final {
+        /// Text.
+        text: String,
+        /// End of the audio it reflects, if the helper said.
+        at_unix_ms: Option<u64>,
+    },
+    /// The audio of the held utterance.
+    Clip {
+        /// Unix ms of the first sample.
+        started_unix_ms: u64,
+        /// 16 kHz mono samples.
+        samples: Vec<i16>,
+    },
+    /// All events of the utterance were sent.
+    Done,
+    /// Something failed.
+    Error {
+        /// `not_permitted`, `no_input`, `load`, `runtime`, or empty.
+        kind: String,
+        /// What failed.
+        message: String,
+    },
+    /// Diagnostics or usage lines, which the library ignores.
+    Other(serde_json::Value),
+}
+
+/// Parses one line. A line that is not a JSON object with a known `ev` is an
+/// error, so a protocol mismatch is loud.
+pub fn parse_line(line: &str) -> Result<HelperLine, String> {
+    let v: serde_json::Value = serde_json::from_str(line)
+        .map_err(|e| format!("helper sent a non-JSON line {line:?}: {e}"))?;
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let at = v.get("at_unix_ms").and_then(|x| x.as_u64());
+    Ok(match v.get("ev").and_then(|e| e.as_str()) {
+        Some("ready") => HelperLine::Ready {
+            load_ms: v.get("load_ms").and_then(|x| x.as_u64()).unwrap_or(0),
+        },
+        Some("mic") => HelperLine::Mic(MicPermission::parse(&s("status"))),
+        Some("partial") => HelperLine::Partial {
+            text: s("text"),
+            at_unix_ms: at,
+        },
+        Some("eou") => HelperLine::Eou { at_unix_ms: at },
+        Some("final") => HelperLine::Final {
+            text: s("text"),
+            at_unix_ms: at,
+        },
+        Some("clip") => {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(s("pcm16"))
+                .map_err(|e| format!("helper sent a bad clip: {e}"))?;
+            HelperLine::Clip {
+                started_unix_ms: v
+                    .get("started_unix_ms")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0),
+                samples: bytes
+                    .chunks_exact(2)
+                    .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                    .collect(),
+            }
+        }
+        Some("done") => HelperLine::Done,
+        Some("error") => HelperLine::Error {
+            kind: s("kind"),
+            message: s("message"),
+        },
+        Some("trace" | "usage") => HelperLine::Other(v),
+        _ => return Err(format!("helper sent an unknown line {line:?}")),
+    })
+}
+
+/// Encodes 16-bit samples the way the helper sends a clip. Used by the fake
+/// helper.
+pub fn encode_pcm16(samples: &[i16]) -> String {
+    let mut bytes = Vec::with_capacity(samples.len() * 2);
+    for s in samples {
+        bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_are_tag_len_payload() {
+        assert_eq!(frame(BEGIN, &[]), vec![b'B', 0, 0, 0, 0]);
+        assert_eq!(frame(AUDIO, &[1, 2, 3]), vec![b'A', 3, 0, 0, 0, 1, 2, 3]);
+        let a = audio_frame(&[1.0]);
+        assert_eq!(&a[..5], &[b'A', 4, 0, 0, 0]);
+        assert_eq!(f32::from_le_bytes([a[5], a[6], a[7], a[8]]), 1.0);
+    }
+
+    #[test]
+    fn parses_lines() {
+        assert_eq!(
+            parse_line(r#"{"ev":"ready","load_ms":256}"#),
+            Ok(HelperLine::Ready { load_ms: 256 })
+        );
+        assert_eq!(
+            parse_line(r#"{"ev":"mic","status":"denied"}"#),
+            Ok(HelperLine::Mic(MicPermission::Denied))
+        );
+        assert_eq!(
+            parse_line(r#"{"ev":"partial","text":"open sl","at_unix_ms":5}"#),
+            Ok(HelperLine::Partial {
+                text: "open sl".into(),
+                at_unix_ms: Some(5)
+            })
+        );
+        assert_eq!(
+            parse_line(r#"{"ev":"eou"}"#),
+            Ok(HelperLine::Eou { at_unix_ms: None })
+        );
+        assert_eq!(
+            parse_line(r#"{"ev":"error","kind":"not_permitted","message":"no"}"#),
+            Ok(HelperLine::Error {
+                kind: "not_permitted".into(),
+                message: "no".into()
+            })
+        );
+        assert!(matches!(
+            parse_line(r#"{"ev":"trace","audio_ms":1}"#),
+            Ok(HelperLine::Other(_))
+        ));
+        assert!(parse_line("garbage").is_err());
+        assert!(parse_line(r#"{"ev":"what"}"#).is_err());
+    }
+
+    #[test]
+    fn clip_round_trips() {
+        let samples = vec![0i16, 1, -1, i16::MAX, i16::MIN];
+        let line = format!(
+            r#"{{"ev":"clip","started_unix_ms":7,"pcm16":"{}"}}"#,
+            encode_pcm16(&samples)
+        );
+        assert_eq!(
+            parse_line(&line),
+            Ok(HelperLine::Clip {
+                started_unix_ms: 7,
+                samples
+            })
+        );
+    }
+}

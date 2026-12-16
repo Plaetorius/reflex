@@ -628,8 +628,13 @@ pub struct BenchReport {
     #[serde(default)]
     pub set_size: usize,
     /// The command that produced the report, when the caller records it.
+    /// Never holds an absolute path: see [`display_path`].
     #[serde(default)]
     pub command: Option<String>,
+    /// The model weights: file name, Hugging Face repository and revision,
+    /// when the caller knows them. Never a path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weights: Option<Weights>,
     /// The questions missed.
     pub misses: Vec<Miss>,
     /// In a restricted run, what the frame did, per kind (`intent`,
@@ -639,6 +644,56 @@ pub struct BenchReport {
     /// The restricted run of the same model and set, when both were run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restricted: Option<Box<BenchReport>>,
+}
+
+/// Which weights a run used, without saying where they are on disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Weights {
+    /// File name only.
+    pub file: String,
+    /// Hugging Face repository id, when known.
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// Repository revision (commit), when known.
+    #[serde(default)]
+    pub revision: Option<String>,
+}
+
+/// A path as it may appear in a report or a log: under the home directory
+/// it is written from `~`; any other absolute path is cut to its file name.
+/// Relative paths are kept. Reports are committed to a public repository,
+/// and an absolute path carries the account name.
+pub fn display_path(path: &str, home: Option<&str>) -> String {
+    let home = home
+        .map(|h| h.trim_end_matches('/'))
+        .filter(|h| !h.is_empty());
+    if let Some(h) = home {
+        if path == h {
+            return "~".into();
+        }
+        if let Some(rest) = path.strip_prefix(h).filter(|r| r.starts_with('/')) {
+            return format!("~{rest}");
+        }
+    }
+    if Path::new(path).is_absolute() {
+        return Path::new(path)
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+    }
+    path.to_owned()
+}
+
+/// `text` with every occurrence of the home directory written as `~`, for
+/// messages that embed a path.
+pub fn redact_home(text: &str, home: Option<&str>) -> String {
+    match home
+        .map(|h| h.trim_end_matches('/'))
+        .filter(|h| !h.is_empty())
+    {
+        Some(h) => text.replace(h, "~"),
+        None => text.to_owned(),
+    }
 }
 
 /// Untimed warm-up calls.
@@ -934,6 +989,7 @@ pub fn run_mode(
         warmup: None,
         set_size: set.len(),
         command: None,
+        weights: None,
         misses,
         restricted: None,
     }
@@ -1231,6 +1287,20 @@ mod tests {
             vec!["confirm", "intent", "slot"]
         );
         assert!(r.load_ms.is_none() && r.warmup.is_none() && r.command.is_none());
+    }
+
+    #[test]
+    fn paths_are_shown_without_the_account() {
+        let home = Some("/home/someone");
+        assert_eq!(display_path("/home/someone/m/a.gguf", home), "~/m/a.gguf");
+        assert_eq!(display_path("/home/someone", home), "~");
+        assert_eq!(display_path("/home/someone2/a.gguf", home), "a.gguf");
+        assert_eq!(display_path("/tmp/x/a.gguf", None), "a.gguf");
+        assert_eq!(display_path("results/a.json", home), "results/a.json");
+        assert_eq!(
+            redact_home("/home/someone/a.gguf: not found", home),
+            "~/a.gguf: not found"
+        );
     }
 
     #[test]

@@ -170,8 +170,17 @@ impl StepAction {
         matches!(self, StepAction::Type(_) | StepAction::AxSet { .. })
     }
 
-    /// Every template string in the action, for placeholder validation.
-    fn templates(&self) -> Vec<&str> {
+    /// The app a `launch` step starts, as written (it may hold a slot).
+    pub fn launches_app(&self) -> Option<&str> {
+        match self {
+            StepAction::Launch(app) => Some(app),
+            _ => None,
+        }
+    }
+
+    /// Every template string in the action: each text that may hold a
+    /// `{slot}` placeholder.
+    pub fn templates(&self) -> Vec<&str> {
         fn sel(s: &Selector) -> Vec<&str> {
             [&s.title, &s.title_contains, &s.identifier]
                 .into_iter()

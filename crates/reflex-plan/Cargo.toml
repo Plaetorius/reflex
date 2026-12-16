@@ -1,6 +1,6 @@
 [package]
 name = "reflex-plan"
-description = "Tier 3: a cloud model behind one session trait, as a text plan backend and a realtime backend. No provider is wired yet."
+description = "Tier 3: a cloud model behind one session trait, as a text plan backend and a realtime backend. Claude (text) behind the `anthropic` feature."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,21 @@ reflex-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# Blocking HTTP client with rustls, only for the `anthropic` feature.
+ureq = { version = "3.6", optional = true, default-features = false, features = ["rustls"] }
+
+[features]
+default = []
+# The Anthropic Messages API transport. Off by default: without it the
+# crate has no network code path.
+anthropic = ["dep:ureq"]
+
+[dev-dependencies]
+fixture-app.workspace = true
+
+[[example]]
+name = "ask"
+required-features = ["anthropic"]
 
 [lints]
 workspace = true

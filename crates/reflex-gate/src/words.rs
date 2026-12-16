@@ -348,12 +348,19 @@ pub const FREE_TEXT_KEYS: &[&str] = &[
 /// are here. Matched after parsing, so `cmd+backspace` is `cmd+delete` and
 /// `enter` is `return`; modifiers must match exactly.
 ///
+/// A fixed table cannot list every app's shortcuts. App-specific ones are
+/// covered by declared risk: an app map landmark or routine step that names a
+/// shortcut with a risky name carries a risk label, which the executor passes
+/// as `GateInput::declared_risk`. Sources are the vendors' published shortcut
+/// lists, cited from memory and not re-fetched when this table was written.
+///
 /// Not here: `cmd+q` and `cmd+w`. Quitting and closing are what
 /// `StepAction::Quit` does, which the specification does not list as risky,
 /// and a document app asks before dropping unsaved work. That question's
 /// "Don't Save" button is a risk word, so the discarding press is gated.
 #[rustfmt::skip]
 pub const RISKY_CHORDS: &[(&str, &str)] = &[
+    // Apple Support, "Mac keyboard shortcuts" (Finder and system shortcuts).
     ("cmd+delete", "moves the selection to the Trash, or deletes a message"),
     ("cmd+alt+delete", "deletes the selection immediately in Finder"),
     ("cmd+shift+delete", "empties the Trash"),
@@ -363,8 +370,43 @@ pub const RISKY_CHORDS: &[(&str, &str)] = &[
     ("ctrl+cmd+q", "locks the screen"),
     ("cmd+alt+escape", "opens Force Quit"),
     ("cmd+alt+shift+escape", "force quits the front app, losing unsaved work"),
+    // Apple Support, "Keyboard shortcuts in Mail on Mac": Message > Send.
+    ("cmd+shift+d", "sends the message in Apple Mail"),
+    // Google, "Keyboard shortcuts for Gmail": Send is cmd+enter. Microsoft,
+    // "Keyboard shortcuts for Outlook for Mac": Send is cmd+return. Slack's
+    // "send with cmd+enter" preference.
     ("cmd+return", "sends or submits in many apps"),
     ("cmd+shift+return", "sends or submits in some apps"),
     ("ctrl+return", "sends or submits in some apps"),
     ("ctrl+shift+return", "sends or submits in some apps"),
+];
+
+/// The only `ctrl` chords that pass without a confirmation, with what they
+/// do. Any other chord holding `ctrl` (and not return-like or in
+/// [`RISKY_CHORDS`]) confirms: `ctrl+d` ends input and closes a shell,
+/// `ctrl+c` interrupts a process, `ctrl+k` kills a line, and apps bind
+/// their own shortcuts to the rest. Modifiers must match exactly.
+#[rustfmt::skip]
+pub const SAFE_CTRL_CHORDS: &[(&str, &str)] = &[
+    ("ctrl+a", "cursor to line start"),
+    ("ctrl+e", "cursor to line end"),
+    ("ctrl+b", "cursor back one character"),
+    ("ctrl+f", "cursor forward one character"),
+    ("ctrl+p", "cursor up a line, or previous history entry"),
+    ("ctrl+n", "cursor down a line, or next history entry"),
+    ("ctrl+shift+a", "select to line start"),
+    ("ctrl+shift+e", "select to line end"),
+    ("ctrl+shift+b", "extend selection back"),
+    ("ctrl+shift+f", "extend selection forward"),
+    ("ctrl+shift+p", "extend selection up"),
+    ("ctrl+shift+n", "extend selection down"),
+    ("ctrl+tab", "next tab"),
+    ("ctrl+shift+tab", "previous tab"),
+    ("ctrl+left", "previous Space"),
+    ("ctrl+right", "next Space"),
+    ("ctrl+up", "Mission Control"),
+    ("ctrl+down", "App Exposé"),
+    ("ctrl+space", "switch input source"),
+    ("ctrl+cmd+f", "full screen"),
+    ("ctrl+cmd+space", "Character Viewer"),
 ];
