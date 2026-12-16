@@ -200,6 +200,9 @@ struct State {
     shutting_down: bool,
     /// Release tail asked for at each key up, in ms (0: none).
     release_tail_ms: u32,
+    /// Test support: fed presses advance only on
+    /// [`LocalTranscriber::step_feed`], not in real time.
+    stepped_feed: bool,
     /// The tail the helper granted at the latest key up.
     last_release_tail_ms: Option<u32>,
     /// Microphone presses started and whose capture ended, on this helper:
@@ -235,11 +238,15 @@ struct Feed {
     end_at: AtomicU64,
     /// Which release tail answer belongs to this press (0: none asked).
     tail_no: AtomicU64,
+    /// Test support: with a step gate, samples may be fed only up to the
+    /// count it holds ([`LocalTranscriber::step_feed`]); `None`: real time.
+    step: Option<(Mutex<u64>, Condvar)>,
 }
 
 impl Feed {
-    fn new(stdin: Arc<Mutex<ChildStdin>>) -> Self {
+    fn new(stdin: Arc<Mutex<ChildStdin>>, stepped: bool) -> Self {
         Self {
+            step: stepped.then(|| (Mutex::new(0), Condvar::new())),
             stdin,
             ended: AtomicBool::new(false),
             fed: AtomicU64::new(0),
@@ -430,6 +437,7 @@ impl LocalTranscriber {
                 last_error: None,
                 shutting_down: false,
                 release_tail_ms: 0,
+                stepped_feed: false,
                 last_release_tail_ms: None,
                 mic_started: 0,
                 mic_ended: 0,
@@ -525,6 +533,48 @@ impl LocalTranscriber {
             self.inner.cut_tail(&mut st);
         }
         discard_live(&mut st);
+    }
+
+    /// Test support, not for the app: with `true`, presses of fed input
+    /// ([`Input::Samples`], [`Input::Wavs`]) started from now on feed no
+    /// audio in real time but only as [`step_feed`](Self::step_feed) allows,
+    /// so tests decide exactly how much was fed at key up, in a release
+    /// tail, or at a cancel. No effect on the microphone.
+    #[doc(hidden)]
+    pub fn set_stepped_feed(&self, on: bool) {
+        lock(&self.inner.st).stepped_feed = on;
+    }
+
+    /// Test support, not for the app: lets the live fed press (stepped, see
+    /// [`set_stepped_feed`](Self::set_stepped_feed)) feed `ms` more of its
+    /// audio, and waits, at most `timeout`, until it did, reached its end
+    /// (key up plus the tail), or stopped capturing. Returns the samples
+    /// fed so far in that press; 0 without a stepped fed press.
+    #[doc(hidden)]
+    pub fn step_feed(&self, ms: u32, timeout: Duration) -> u64 {
+        let f = {
+            let st = lock(&self.inner.st);
+            st.proc.as_ref().and_then(|p| p.feed.clone())
+        };
+        let Some(f) = f else { return 0 };
+        let Some((allowed, cv)) = &f.step else {
+            return 0;
+        };
+        let target = {
+            let mut a = lock(allowed);
+            *a += samples_of(ms);
+            cv.notify_all();
+            *a
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            let fed = f.fed.load(Ordering::SeqCst);
+            let end_at = f.end_at.load(Ordering::SeqCst);
+            if fed >= target.min(end_at) || !f.capturing() || Instant::now() >= deadline {
+                return fed;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Sets the release tail ([`TranscriberConfig::release_tail_ms`]), from
@@ -1151,10 +1201,22 @@ fn feed(samples: Arc<[f32]>, chunk: Duration, feed: Arc<Feed>, inner: Weak<Inner
     let t0 = Instant::now();
     loop {
         let fed = feed.fed.load(Ordering::SeqCst);
-        let len = n.min(feed.end_at.load(Ordering::SeqCst).saturating_sub(fed));
-        let due = t0 + Duration::from_secs_f64((fed + len) as f64 / rate);
-        if let Some(wait) = due.checked_duration_since(Instant::now()) {
-            std::thread::sleep(wait);
+        let mut len = n.min(feed.end_at.load(Ordering::SeqCst).saturating_sub(fed));
+        if let Some((allowed, cv)) = &feed.step {
+            // Test support: no further than the steps allow.
+            let mut a = lock(allowed);
+            while *a <= fed && feed.capturing() {
+                a = cv
+                    .wait_timeout(a, Duration::from_millis(10))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+            len = len.min(a.saturating_sub(fed));
+        } else {
+            let due = t0 + Duration::from_secs_f64((fed + len) as f64 / rate);
+            if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
         }
         let mut w = lock(&feed.stdin);
         if !feed.capturing() {
@@ -1321,6 +1383,7 @@ impl Transcriber for LocalTranscriber {
         // starts clean.
         inner.key_up(&mut st, false);
         inner.cut_tail(&mut st);
+        let stepped = st.stepped_feed;
         let Some(p) = st.proc.as_mut() else {
             return Err(VoiceError::Runtime("speech helper is not running".into()));
         };
@@ -1341,7 +1404,7 @@ impl Transcriber for LocalTranscriber {
                     &p.stdin,
                     &protocol::frame(protocol::BEGIN, &now_ms().to_le_bytes()),
                 )?;
-                let f = Arc::new(Feed::new(Arc::clone(&p.stdin)));
+                let f = Arc::new(Feed::new(Arc::clone(&p.stdin), stepped));
                 p.feed = Some(Arc::clone(&f));
                 let (chunk, weak) = (inner.chunk, Arc::downgrade(inner));
                 std::thread::spawn(move || feed(samples, chunk, f, weak));

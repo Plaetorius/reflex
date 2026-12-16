@@ -4,6 +4,13 @@
 //! The fake helper shows one word of its script per 100 ms of sound fed. A
 //! press plays 300 ms of sound and the key goes up at 150 ms: the last word
 //! is still being said at key up and ends 150 ms after it.
+//!
+//! No test here depends on how fast the machine is. Fed presses are stepped
+//! ([`LocalTranscriber::set_stepped_feed`]): audio goes to the helper only
+//! when a test calls [`step`], so how much was fed at key up, in a tail or at
+//! a cancel is exact, and a tail never runs out on its own while a test
+//! looks at it. Microphone presses wait on the helper's words, and the tail
+//! that must be cut runs for minutes unless something cuts it.
 
 use reflex_voice::{
     HelperCommand, Input, LocalTranscriber, Transcriber, TranscriptEvent, TranscriptUpdate,
@@ -14,18 +21,9 @@ use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(10);
 const SCRIPT: &str = "one two three";
-/// A script long enough that a whole 500 ms tail after the first word
-/// always adds words: a press released after `one` reaches at least six
-/// words when its tail runs out, so a tail cut sooner is plain in the text
-/// however late the test thread acts within that tail.
-const LONG: &str = "one two three four five six seven eight nine ten";
 
 fn fake(args: &[&str], input: Input) -> LocalTranscriber {
-    fake_saying(SCRIPT, args, input)
-}
-
-fn fake_saying(script: &str, args: &[&str], input: Input) -> LocalTranscriber {
-    let mut all = vec!["--script", script, "--ms-per-word", "100"];
+    let mut all = vec!["--script", SCRIPT, "--ms-per-word", "100"];
     all.extend_from_slice(args);
     let t = LocalTranscriber::with_command(
         HelperCommand {
@@ -40,28 +38,41 @@ fn fake_saying(script: &str, args: &[&str], input: Input) -> LocalTranscriber {
     t
 }
 
+/// A fake fed `speech(ms)`, stepped.
+fn stepped(ms: usize) -> LocalTranscriber {
+    let t = fake(&[], speech(ms));
+    t.set_stepped_feed(true);
+    t
+}
+
 /// 16 kHz samples: `ms` of sound, then silence.
 fn speech(ms: usize) -> Input {
     Input::Samples(Arc::from(vec![0.5f32; ms * 16]))
 }
 
-/// Everything until the channel closes, with the time each event arrived.
-fn collect(rx: &Receiver<TranscriptEvent>) -> Vec<(Instant, TranscriptUpdate)> {
+/// Feeds `ms` more of the live press (no further than its tail): returns
+/// the ms fed in that press so far.
+fn step(t: &LocalTranscriber, ms: u32) -> u64 {
+    t.step_feed(ms, WAIT) / 16
+}
+
+/// Everything until the channel closes.
+fn collect(rx: &Receiver<TranscriptEvent>) -> Vec<TranscriptUpdate> {
     let deadline = Instant::now() + WAIT;
     let mut out = Vec::new();
     loop {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(e) => out.push((Instant::now(), e.update)),
+            Ok(e) => out.push(e.update),
             Err(RecvTimeoutError::Disconnected) => return out,
             Err(RecvTimeoutError::Timeout) => panic!("channel did not close; got {out:?}"),
         }
     }
 }
 
-fn final_text(events: &[(Instant, TranscriptUpdate)]) -> String {
+fn final_text(events: &[TranscriptUpdate]) -> String {
     let f: Vec<&str> = events
         .iter()
-        .filter_map(|(_, e)| match e {
+        .filter_map(|e| match e {
             TranscriptUpdate::Final(s) if !s.is_empty() => Some(s.as_str()),
             _ => None,
         })
@@ -69,8 +80,8 @@ fn final_text(events: &[(Instant, TranscriptUpdate)]) -> String {
     f.join(" ")
 }
 
-/// Waits for a partial of at least `n` words: at least `n` × 100 ms of sound
-/// was fed. Only while the key is held (partials after key up are dropped).
+/// Waits for a partial of at least `n` words. Only while the key is held
+/// (partials after key up are dropped).
 fn wait_words(rx: &Receiver<TranscriptEvent>, n: usize) {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -82,163 +93,125 @@ fn wait_words(rx: &Receiver<TranscriptEvent>, n: usize) {
     }
 }
 
-/// The first `n` words of `script`.
-fn words(script: &str, n: usize) -> String {
-    script
-        .split_whitespace()
-        .take(n)
-        .collect::<Vec<_>>()
-        .join(" ")
+fn clip_ms(t: &LocalTranscriber) -> usize {
+    t.last_utterance_audio().expect("clip").samples.len() / 16
 }
 
-/// The latest press's audio, in whole 100 ms words of sound (all of
-/// `speech(1000)` is sound): what its final must say.
-fn clip_words(t: &LocalTranscriber) -> usize {
-    t.last_utterance_audio()
-        .expect("clip")
-        .samples
-        .len()
-        .min(1000 * 16)
-        / 1600
-}
-
-fn final_at(events: &[(Instant, TranscriptUpdate)]) -> Instant {
-    events
-        .iter()
-        .find(|(_, e)| matches!(e, TranscriptUpdate::Final(_)))
-        .map(|(at, _)| *at)
-        .expect("a final")
-}
-
-/// A press held `hold`, released with [`Transcriber::stop`]: its final
-/// text and the time from key up to the final.
-fn press(t: &LocalTranscriber, hold: Duration) -> (String, Duration) {
+/// A stepped press: `held` ms fed, key up, then the tail fed in full.
+fn press(t: &LocalTranscriber, held: u32) -> String {
     let rx = t.start().unwrap();
-    std::thread::sleep(hold);
-    let up = Instant::now();
+    assert_eq!(step(t, held), u64::from(held));
     t.stop();
-    let ev = collect(&rx);
-    (final_text(&ev), final_at(&ev) - up)
+    step(t, 500);
+    assert!(t.wait_capture_ended(WAIT));
+    final_text(&collect(&rx))
 }
 
 #[test]
 fn a_word_ending_after_key_up_is_whole_with_the_tail_and_cut_without() {
-    let t = fake(&[], speech(300));
+    let t = stepped(300);
     t.set_release_tail_ms(250);
-    let (text, _) = press(&t, Duration::from_millis(150));
-    assert_eq!(text, SCRIPT);
+    assert_eq!(press(&t, 150), SCRIPT);
     assert_eq!(t.last_release_tail_ms(), Some(250));
-    // Same press, same clip: the tail's audio is in it.
-    let clip = t.last_utterance_audio().expect("clip");
-    assert!(clip.samples.len() >= 300 * 16, "{}", clip.samples.len());
+    // Same press, same clip: the tail's audio is in it, all of it.
+    assert_eq!(clip_ms(&t), 150 + 250);
 
     t.set_release_tail_ms(0);
-    let (text, _) = press(&t, Duration::from_millis(150));
-    assert_eq!(text, "one");
+    assert_eq!(press(&t, 150), "one");
     assert_eq!(t.last_release_tail_ms(), Some(0));
+    assert_eq!(clip_ms(&t), 150);
 }
 
 #[test]
 fn capture_is_reported_until_the_tail_ends() {
-    // Sound all through, so the helper grants the tail however late the
-    // key goes up; the longest tail, so the check just after key up lands
-    // inside it.
-    let t = fake(&[], speech(1000));
-    t.set_release_tail_ms(500);
+    let t = stepped(300);
+    t.set_release_tail_ms(250);
     let rx = t.start().unwrap();
     assert!(t.is_capturing());
-    // Key up once a word was heard: at least 100 ms were fed.
-    wait_words(&rx, 1);
-    let up = Instant::now();
+    step(&t, 150);
     t.stop();
-    // Still recording during the tail.
+    // Still recording during the tail, until its last sample is fed.
     assert!(t.is_capturing());
+    assert_eq!(step(&t, 200), 350);
+    assert!(t.is_capturing());
+    // Nothing final while capturing.
+    let early: Vec<TranscriptUpdate> = rx.try_iter().map(|e| e.update).collect();
+    assert!(final_text(&early).is_empty(), "{early:?}");
+    // The tail ends at 250 ms however much more is allowed.
+    assert_eq!(step(&t, 500), 400);
     assert!(t.wait_capture_ended(WAIT));
-    let ended = up.elapsed();
     assert!(!t.is_capturing());
-    let ev = collect(&rx);
-    // Capture ended when the whole tail was fed, not at key up: the clip
-    // is what was fed by key up (100 ms at least) and then 500 ms more.
-    assert_eq!(t.last_release_tail_ms(), Some(500));
-    let clip = t.last_utterance_audio().expect("clip").samples.len();
-    assert!(clip >= (100 + 500) * 16, "{clip}");
     // The final comes after capture ended.
-    assert!(final_at(&ev) - up >= ended);
-    assert_eq!(final_text(&ev), SCRIPT);
+    assert_eq!(final_text(&collect(&rx)), SCRIPT);
+    assert_eq!(clip_ms(&t), 400);
 }
 
 #[test]
 fn no_tail_when_speech_had_ended_at_key_up() {
-    let t = fake(&[], speech(300));
+    let t = stepped(300);
     t.set_release_tail_ms(500);
+    let rx = t.start().unwrap();
     // 200 ms of silence after the sound before key up.
-    let (text, after_up) = press(&t, Duration::from_millis(500));
-    assert_eq!(text, SCRIPT);
+    step(&t, 500);
+    t.stop();
+    // No step after key up: capture can only end because the helper gave
+    // no tail.
+    assert!(t.wait_capture_ended(WAIT));
+    assert_eq!(final_text(&collect(&rx)), SCRIPT);
     assert_eq!(t.last_release_tail_ms(), Some(0));
-    // The final waits for no tail: far below 500 ms.
-    assert!(after_up < Duration::from_millis(250), "{after_up:?}");
+    assert_eq!(clip_ms(&t), 500);
 }
 
 #[test]
 fn a_cancel_has_no_tail() {
-    let t = fake(&[], speech(300));
+    let t = stepped(300);
     t.set_release_tail_ms(250);
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(150));
+    step(&t, 150);
     t.cancel();
     assert!(!t.is_capturing());
     assert_eq!(t.last_release_tail_ms(), Some(0));
     assert_eq!(final_text(&collect(&rx)), "one");
+    assert_eq!(clip_ms(&t), 150);
 }
 
 #[test]
 fn a_cancel_during_the_tail_stops_it_at_once() {
-    // No sleeps: the tail is the longest there is, and the cancel follows
-    // key up at once, so it lands inside the tail unless the test thread
-    // stalls for most of 500 ms. Sound all through, so the tail is granted.
-    let t = fake_saying(LONG, &[], speech(1000));
+    let t = stepped(300);
     t.set_release_tail_ms(500);
     let rx = t.start().unwrap();
-    // Key up once a word was heard: 100 ms fed at least, so the whole
-    // tail would reach six words.
-    wait_words(&rx, 1);
+    step(&t, 150);
     t.stop();
+    assert_eq!(step(&t, 110), 260);
     assert!(t.is_capturing());
     t.cancel();
     assert!(!t.is_capturing());
-    let text = final_text(&collect(&rx));
-    // The final is exactly the audio fed until the cancel ...
-    let n = clip_words(&t);
-    assert_eq!(text, words(LONG, n));
-    // ... which stopped well short of the whole tail.
-    assert!((1..6).contains(&n), "{text:?}");
+    // Cut 110 ms into the tail: two words, never three.
+    assert_eq!(final_text(&collect(&rx)), "one two");
+    assert_eq!(clip_ms(&t), 260);
 }
 
 #[test]
 fn key_down_during_the_tail_ends_it_and_starts_a_clean_press() {
-    let t = fake_saying(LONG, &[], speech(1000));
+    let t = stepped(300);
     t.set_release_tail_ms(500);
     let first = t.start().unwrap();
-    wait_words(&first, 1);
+    step(&t, 150);
     t.stop();
+    assert_eq!(step(&t, 110), 260);
     assert!(t.is_capturing());
-    // Key down again at once, while the first press is in its tail.
+    // Key down again while the first press is in its tail.
     let second = t.start().unwrap();
-    let ev = collect(&first);
-    // The first press ended there: its final is its audio, short of the
-    // whole tail (see `a_cancel_during_the_tail_stops_it_at_once`). Its
-    // clip came before the second press's audio began.
-    let n = clip_words(&t);
-    assert_eq!(final_text(&ev), words(LONG, n));
-    assert!((1..6).contains(&n), "{:?}", final_text(&ev));
-    // The second press hears its own audio from its start: all ten words
-    // need the whole second of sound, so none of it went to the first.
-    wait_words(&second, 10);
+    assert_eq!(final_text(&collect(&first)), "one two");
+    assert_eq!(clip_ms(&t), 260);
+    // The second press hears its own audio from its start, whole.
+    assert_eq!(step(&t, 400), 400);
     t.stop();
-    let ev = collect(&second);
-    assert_eq!(final_text(&ev), LONG);
-    // Its final comes after its capture ended.
-    assert!(!t.is_capturing());
+    // Silence at key up: no tail, capture ends with no further step.
+    assert!(t.wait_capture_ended(WAIT));
+    assert_eq!(final_text(&collect(&second)), SCRIPT);
+    assert_eq!(t.last_release_tail_ms(), Some(0));
+    assert_eq!(clip_ms(&t), 400);
 }
 
 #[test]
@@ -246,14 +219,16 @@ fn microphone_tail_is_reported_and_kept_in_the_capture_line() {
     let t = fake(&[], Input::Microphone);
     t.set_release_tail_ms(250);
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(250));
+    wait_words(&rx, 1);
     let up = Instant::now();
     t.stop();
-    assert!(t.is_capturing());
+    // The fake's tail starts when it reads the key up, after `up`, and
+    // lasts 250 ms: capture cannot end sooner, however slow the machine.
     assert!(t.wait_capture_ended(WAIT));
-    assert!(up.elapsed() >= Duration::from_millis(200));
-    let ev = collect(&rx);
-    assert!(final_at(&ev) - up >= Duration::from_millis(200));
+    assert!(up.elapsed() >= Duration::from_millis(250));
+    assert!(!t.is_capturing());
+    // How many words the tail adds depends on the fake's 100 ms ticks.
+    assert!(final_text(&collect(&rx)).starts_with("one"));
     assert_eq!(t.last_release_tail_ms(), Some(250));
     let c = t.last_capture().expect("capture line");
     assert_eq!(c.release_tail_ms, Some(250));
@@ -261,46 +236,42 @@ fn microphone_tail_is_reported_and_kept_in_the_capture_line() {
 
 #[test]
 fn microphone_cancel_and_key_down_end_the_tail() {
-    let t = fake(&[], Input::Microphone);
+    // A granted tail would run ten minutes: only a cancel or a key down
+    // ends it within these tests' waits.
+    let t = fake(&["--mic-tail-timer-ms", "600000"], Input::Microphone);
     t.set_release_tail_ms(500);
+
     // Cancel: no tail at all.
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(250));
-    let up = Instant::now();
+    wait_words(&rx, 1);
     t.cancel();
     assert!(t.wait_capture_ended(WAIT));
     collect(&rx);
-    assert!(
-        up.elapsed() < Duration::from_millis(300),
-        "{:?}",
-        up.elapsed()
-    );
     assert_eq!(t.last_release_tail_ms(), Some(0));
+    assert_eq!(
+        t.last_capture().expect("capture line").release_tail_ms,
+        Some(0)
+    );
 
     // Cancel during a tail.
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(250));
-    let up = Instant::now();
+    wait_words(&rx, 1);
     t.stop();
-    std::thread::sleep(Duration::from_millis(50));
+    assert!(t.is_capturing());
     t.cancel();
     assert!(t.wait_capture_ended(WAIT));
-    assert!(
-        up.elapsed() < Duration::from_millis(300),
-        "{:?}",
-        up.elapsed()
-    );
     collect(&rx);
+    assert_eq!(t.last_release_tail_ms(), Some(500));
 
     // Key down during a tail: the first press ends, the second records.
     let first = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(250));
+    wait_words(&first, 1);
     t.stop();
-    std::thread::sleep(Duration::from_millis(50));
+    assert!(t.is_capturing());
     let second = t.start().unwrap();
     collect(&first);
     assert!(t.is_capturing());
-    std::thread::sleep(Duration::from_millis(250));
+    wait_words(&second, 1);
     t.cancel();
     assert!(t.wait_capture_ended(WAIT));
     collect(&second);

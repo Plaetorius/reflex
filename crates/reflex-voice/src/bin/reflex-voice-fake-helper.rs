@@ -28,6 +28,9 @@
 //! - `--model-eou-after-words N`: send a model end of utterance and a final
 //!   once N words were recognised, then start a new segment
 //! - `--encoder-id ID`: echoed in sound lines (default `fake-encoder-v1`)
+//! - `--mic-tail-timer-ms N`: how long a granted microphone tail runs before
+//!   it ends by itself (default: the tail asked). Tests set it long so the
+//!   tail ends only by a cancel or a key down.
 //!
 //! With phrases (`P` frame), context phrases (`C`) or front phrases (`F`), a final equal to one
 //! ignoring case becomes that phrase, after a `hypotheses` line.
@@ -263,11 +266,14 @@ fn main() {
                         tail_on = true;
                         tail_granted = asked;
                         send(json!({"ev": "tail", "ms": asked}));
+                        let timer = arg("--mic-tail-timer-ms")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(u64::from(asked));
                         let n = *press;
                         let (tx, mic_on, mic_lock) =
                             (tx.clone(), Arc::clone(&mic_on), Arc::clone(&mic_lock));
                         std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_millis(u64::from(asked)));
+                            std::thread::sleep(Duration::from_millis(timer));
                             let press = mic_lock.lock().unwrap_or_else(|e| e.into_inner());
                             if *press == n {
                                 end_mic(&tx, &mic_on, asked);
