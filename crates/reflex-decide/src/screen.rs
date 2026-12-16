@@ -1,23 +1,33 @@
 //! On-screen text for a tier 2 question: secure values dropped and
 //! sensitive-looking spans masked before anything reaches a prompt.
 //!
-//! Two layers:
+//! Three layers, in this order:
 //!
-//! 1. [`screen_text`] renders an accessibility tree with every secure
-//!    field's value cleared ([`reflex_types::AxNode::scrub_secure`]), so a
-//!    password value is never in the text at all.
-//! 2. [`redact_sensitive`] masks spans that look like secrets or personal
-//!    numbers: e-mail addresses, runs of 8 or more digits (card, account and
-//!    phone numbers, one-time codes of that length), long mixed letter and
-//!    digit tokens (API keys, session ids), and the value after a word like
-//!    "password" or "token". Every question built by [`crate::question`]
-//!    applies it to screen text, so a caller that passes raw text is covered
-//!    too.
+//! 1. [`screen_text`] clears every secure field's value first
+//!    ([`reflex_types::AxNode::scrub_secure`]), so a password value never
+//!    enters any of the steps below.
+//! 2. It then redacts each **raw** title, identifier, description, value and
+//!    the window title before [`AxTree::to_text`] quotes and escapes them. A
+//!    node whose title, identifier or description names a secret ("API key",
+//!    "token", ...) has its whole value masked, whatever its shape.
+//! 3. [`redact_sensitive`] runs on the result again, and every question
+//!    built by [`crate::question`] applies it to screen text, so a caller
+//!    that passes raw or already rendered text is covered too.
+//!
+//! [`redact_sensitive`] splits text into segments at whitespace, line breaks
+//! (real or escaped as `\n`), quotes, `=`, `:`, `?`, `&`, brackets, commas,
+//! semicolons and `|`, and tests every segment. It masks e-mail addresses,
+//! long tokens and runs of 8 or more digits. After a segment that names a
+//! secret (password, token, secret, key, auth, bearer, cookie, session, pin,
+//! otp, ...) the value that follows is masked whatever its shape: the next
+//! segment on the same line, a whole quoted string, or the whole next line
+//! when the key ends its line. It fails closed: an ordinary word after a
+//! secret-looking key is masked too.
 //!
 //! The masks are heuristics. They do not make arbitrary screen text safe;
 //! they keep the common shapes of secrets out of a prompt.
 
-use reflex_types::AxTree;
+use reflex_types::{AxNode, AxTree};
 
 /// Mask for an e-mail address.
 pub const MASK_EMAIL: &str = "(email)";
@@ -31,22 +41,64 @@ pub const MASK_SECRET: &str = "(secret)";
 /// Digits in a run that is masked as a number. Separators (space, dash, dot)
 /// between digit groups do not break a run.
 pub const MIN_DIGIT_RUN: usize = 8;
-/// Length from which a word of letters and digits mixed is a token.
+/// Length from which a segment of letters and digits mixed is a token.
 pub const MIN_TOKEN_LEN: usize = 20;
+/// Length from which a segment of mixed-case letters alone is a token.
+pub const MIN_LETTER_TOKEN_LEN: usize = 32;
 
-/// Words after which the next word is a secret value.
-const SECRET_KEYS: &[&str] = &[
-    "password", "passwd", "passcode", "pin", "token", "secret", "apikey", "api_key", "api-key",
-    "otp", "cvv", "cvc",
+/// Parts of a segment (split at `-`, `_`, `.`) that make it a secret key.
+const KEY_PARTS: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "pass",
+    "passcode",
+    "passphrase",
+    "pin",
+    "token",
+    "secret",
+    "key",
+    "apikey",
+    "auth",
+    "authorization",
+    "bearer",
+    "cookie",
+    "session",
+    "sessionid",
+    "sid",
+    "otp",
+    "cvv",
+    "cvc",
+    "credential",
+    "credentials",
+    "signature",
+    "sig",
 ];
 
-/// Renders a tree for a tier 2 prompt: secure values cleared, then
-/// [`AxTree::to_text`] with `max_nodes`, then [`redact_sensitive`]. A
-/// partial tree starts with a line saying so, so a missing element is not
+/// Words that make a segment a secret key wherever they appear in it
+/// (`accessToken`, `x-api-key`, `newPassword`).
+const KEY_WORDS: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "token",
+    "secret",
+    "apikey",
+    "bearer",
+    "cookie",
+    "credential",
+    "privatekey",
+];
+
+/// Renders a tree for a tier 2 prompt. See the module docs for the order.
+/// A partial tree starts with a line saying so, so a missing element is not
 /// read as absent.
 pub fn screen_text(tree: &AxTree, max_nodes: usize) -> String {
     let mut tree = tree.clone();
+    // Secure values go before anything reads the tree.
     tree.root.scrub_secure();
+    redact_node(&mut tree.root);
+    tree.window_title = tree.window_title.as_deref().map(redact_sensitive);
     let text = redact_sensitive(&tree.to_text(max_nodes));
     if tree.partial {
         format!("(partial: the tree was not fully read; an element missing here may exist)\n{text}")
@@ -55,110 +107,246 @@ pub fn screen_text(tree: &AxTree, max_nodes: usize) -> String {
     }
 }
 
-fn is_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '/' | '=' | '.')
+/// Redacts the raw text fields of a node and its children.
+fn redact_node(node: &mut AxNode) {
+    let labelled_secret = [&node.title, &node.identifier, &node.description]
+        .into_iter()
+        .flatten()
+        .any(|t| names_secret(t));
+    if let Some(v) = &mut node.value {
+        *v = if labelled_secret && !v.is_empty() {
+            MASK_SECRET.to_owned()
+        } else {
+            redact_sensitive(v)
+        };
+    }
+    for t in [&mut node.title, &mut node.identifier, &mut node.description]
+        .into_iter()
+        .flatten()
+    {
+        *t = redact_sensitive(t);
+    }
+    for c in &mut node.children {
+        redact_node(c);
+    }
 }
 
-fn looks_like_email(word: &str) -> bool {
-    let Some((user, host)) = word.split_once('@') else {
+/// True when any segment of `text` is a secret key.
+fn names_secret(text: &str) -> bool {
+    lex(text)
+        .iter()
+        .any(|t| matches!(t, Tok::Seg(s) if is_secret_key(s)))
+}
+
+/// True when a segment names a secret: one of its `-`/`_`/`.` parts is in
+/// [`KEY_PARTS`], or it contains one of [`KEY_WORDS`].
+fn is_secret_key(segment: &str) -> bool {
+    let lower = segment.to_lowercase();
+    lower
+        .split(['-', '_', '.'])
+        .any(|part| KEY_PARTS.contains(&part))
+        || KEY_WORDS.iter().any(|w| lower.contains(w))
+}
+
+fn looks_like_email(segment: &str) -> bool {
+    let s = segment.trim_matches(|c: char| !c.is_alphanumeric());
+    let Some((user, host)) = s.split_once('@') else {
         return false;
     };
-    !user.is_empty()
-        && host.contains('.')
-        && !host.starts_with('.')
-        && !host.ends_with('.')
-        && host
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '.' || c == '-')
+    !user.is_empty() && host.contains('.') && !host.starts_with('.')
 }
 
-fn looks_like_token(word: &str) -> bool {
-    word.chars().count() >= MIN_TOKEN_LEN
-        && word.chars().all(is_token_char)
-        && word.chars().any(|c| c.is_ascii_digit())
-        && word.chars().any(|c| c.is_ascii_alphabetic())
+fn looks_like_token(segment: &str) -> bool {
+    let n = segment.chars().count();
+    let tokenish = segment
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '/' | '.' | '~' | '%'));
+    let digit = segment.chars().any(|c| c.is_ascii_digit());
+    let alpha = segment.chars().any(|c| c.is_ascii_alphabetic());
+    let upper = segment.chars().any(|c| c.is_ascii_uppercase());
+    let lower = segment.chars().any(|c| c.is_ascii_lowercase());
+    tokenish
+        && ((n >= MIN_TOKEN_LEN && digit && alpha) || (n >= MIN_LETTER_TOKEN_LEN && upper && lower))
 }
 
-/// The last name-like part of `text` (after any quote, parenthesis or
-/// `=`), lower-cased: `value="Password` gives `password`.
-fn key_tail(text: &str) -> String {
-    text.trim_end_matches(['"', '\''])
-        .rsplit(['"', '\'', '(', '='])
-        .next()
-        .unwrap_or("")
-        .to_lowercase()
+/// A piece of text: a segment to test, or a separator kept as it is.
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    Seg(String),
+    /// A real double quote, which opens or closes a quoted value.
+    Quote,
+    /// A line break, real or escaped (`\n`, `\r`).
+    Newline(String),
+    /// Any other separator, escapes included.
+    Other(String),
 }
 
-fn is_secret_key(text: &str) -> bool {
-    SECRET_KEYS.contains(&key_tail(text).as_str())
+fn is_separator(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '\'' | '`'
+                | '='
+                | ':'
+                | '?'
+                | '&'
+                | '['
+                | ']'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | ','
+                | ';'
+                | '|'
+                | '\u{FF3B}'
+                | '\u{FF3D}'
+        )
 }
 
-/// One word, masked when it is an e-mail address, a long token, a
-/// `key=value` pair with a secret key, or the value after a secret key
-/// written as a label (`Password:`).
-fn mask_word(word: &str, after_key: &mut bool) -> String {
-    let quotes = ['"', '\''];
-    // `token=abc123`, `value="pin:1234"`: mask what follows the separator.
-    for (pos, sep) in word.match_indices(['=', ':']) {
-        let (k, rest) = (&word[..pos], &word[pos + sep.len()..]);
-        if is_secret_key(k) && !rest.trim_matches(quotes).is_empty() {
-            *after_key = false;
-            let close = if rest.ends_with(quotes) {
-                &rest[rest.len() - 1..]
-            } else {
-                ""
-            };
-            return format!("{k}{sep}{MASK_SECRET}{close}");
+fn lex(text: &str) -> Vec<Tok> {
+    let mut toks = Vec::new();
+    let mut seg = String::new();
+    let mut chars = text.chars().peekable();
+    let flush = |seg: &mut String, toks: &mut Vec<Tok>| {
+        if !seg.is_empty() {
+            toks.push(Tok::Seg(std::mem::take(seg)));
         }
-    }
-    // `Password:` or `"token" =`: the next word is the secret.
-    let label = word.trim_end_matches(quotes);
-    if let Some(key) = label.strip_suffix([':', '=']) {
-        if is_secret_key(key) {
-            *after_key = true;
-            return word.to_owned();
-        }
-    }
-    // Keep surrounding quotes and punctuation, judge the core.
-    let core = word.trim_matches(|c: char| !(c.is_alphanumeric() || c == '@' || c == '_'));
-    let lead = &word[..word.find(core).unwrap_or(0)];
-    let trail = &word[lead.len() + core.len()..];
-    let mask = if std::mem::take(after_key) && !core.is_empty() {
-        Some(MASK_SECRET)
-    } else if looks_like_email(core) {
-        Some(MASK_EMAIL)
-    } else if looks_like_token(core) {
-        Some(MASK_TOKEN)
-    } else {
-        None
     };
-    match mask {
-        Some(m) => format!("{lead}{m}{trail}"),
-        None => word.to_owned(),
-    }
-}
-
-/// Masks word by word; whitespace is kept as it was.
-fn mask_words(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut after_key = false;
-    let mut word = String::new();
-    for c in text.chars() {
-        if c.is_whitespace() {
-            if !word.is_empty() {
-                out.push_str(&mask_word(&word, &mut after_key));
-                word.clear();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            flush(&mut seg, &mut toks);
+            match chars.peek().copied() {
+                Some(e @ ('n' | 'r')) => {
+                    chars.next();
+                    let mut nl = format!("\\{e}");
+                    // An escaped `\r\n` is one line break too.
+                    let mut ahead = chars.clone();
+                    if e == 'r' && ahead.next() == Some('\\') && ahead.next() == Some('n') {
+                        chars.next();
+                        chars.next();
+                        nl.push_str("\\n");
+                    }
+                    toks.push(Tok::Newline(nl));
+                }
+                Some(e @ ('t' | '"' | '\\' | '\'')) => {
+                    chars.next();
+                    toks.push(Tok::Other(format!("\\{e}")));
+                }
+                _ => toks.push(Tok::Other("\\".into())),
             }
-            if c == '\n' {
-                after_key = false;
+        } else if c == '"' {
+            flush(&mut seg, &mut toks);
+            toks.push(Tok::Quote);
+        } else if c == '\n' || c == '\r' {
+            flush(&mut seg, &mut toks);
+            // `\r\n` is one line break.
+            if c == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+                toks.push(Tok::Newline("\r\n".into()));
+            } else {
+                toks.push(Tok::Newline(c.to_string()));
             }
-            out.push(c);
+        } else if is_separator(c) {
+            flush(&mut seg, &mut toks);
+            toks.push(Tok::Other(c.to_string()));
         } else {
-            word.push(c);
+            seg.push(c);
         }
     }
-    if !word.is_empty() {
-        out.push_str(&mask_word(&word, &mut after_key));
+    flush(&mut seg, &mut toks);
+    toks
+}
+
+/// After a secret key: how its value will be found.
+#[derive(Debug, Clone, Copy)]
+struct Pending {
+    /// A line break was passed: the value is the whole next line.
+    next_line: bool,
+}
+
+fn is_key_separator(t: Option<&Tok>) -> bool {
+    matches!(t, Some(Tok::Other(s)) if s == "=" || s == ":")
+}
+
+/// Masks e-mails, tokens and the values of secret keys, segment by
+/// segment. Separators are kept; a masked quoted string or line becomes one
+/// mask.
+fn mask_segments(text: &str) -> String {
+    let toks = lex(text);
+    let mut out = String::with_capacity(text.len());
+    let mut in_quote = false;
+    let mut pending: Option<Pending> = None;
+    let mut i = 0;
+    while i < toks.len() {
+        match &toks[i] {
+            Tok::Quote => {
+                out.push('"');
+                if !in_quote && pending.is_some() {
+                    // The value is the whole quoted string; with no closing
+                    // quote, the rest of the text.
+                    let close = toks[i + 1..]
+                        .iter()
+                        .position(|t| *t == Tok::Quote)
+                        .map_or(toks.len(), |p| i + 1 + p);
+                    if toks[i + 1..close].iter().any(|t| matches!(t, Tok::Seg(_))) {
+                        out.push_str(MASK_SECRET);
+                    }
+                    pending = None;
+                    if close < toks.len() {
+                        out.push('"');
+                    }
+                    i = close + 1;
+                    continue;
+                }
+                in_quote = !in_quote;
+            }
+            Tok::Newline(s) => {
+                out.push_str(s);
+                pending = match pending {
+                    // A second line break with no value: give up waiting.
+                    Some(Pending { next_line: true }) => None,
+                    Some(_) => Some(Pending { next_line: true }),
+                    None => None,
+                };
+            }
+            Tok::Other(s) => out.push_str(s),
+            Tok::Seg(s) => match pending {
+                Some(Pending { next_line: true }) => {
+                    // The value is the whole line: up to the next break.
+                    let end = toks[i..]
+                        .iter()
+                        .position(|t| matches!(t, Tok::Newline(_)))
+                        .map_or(toks.len(), |p| i + p);
+                    let quotes = toks[i..end].iter().filter(|t| **t == Tok::Quote).count();
+                    if quotes % 2 == 1 {
+                        in_quote = !in_quote;
+                    }
+                    out.push_str(MASK_SECRET);
+                    pending = None;
+                    i = end;
+                    continue;
+                }
+                Some(_) => {
+                    out.push_str(MASK_SECRET);
+                    // `password: token: x`, `title="API key" value="..."`:
+                    // a masked segment that is itself a key keeps waiting.
+                    if !(is_secret_key(s) || is_key_separator(toks.get(i + 1))) {
+                        pending = None;
+                    }
+                }
+                None if is_secret_key(s) => {
+                    out.push_str(s);
+                    pending = Some(Pending { next_line: false });
+                }
+                None if looks_like_email(s) => out.push_str(MASK_EMAIL),
+                None if looks_like_token(s) => out.push_str(MASK_TOKEN),
+                None => out.push_str(s),
+            },
+        }
+        i += 1;
     }
     out
 }
@@ -205,58 +393,151 @@ fn mask_digit_runs(text: &str) -> String {
 
 /// Masks sensitive-looking spans in screen text. See the module docs.
 pub fn redact_sensitive(text: &str) -> String {
-    mask_digit_runs(&mask_words(text))
+    mask_digit_runs(&mask_segments(text))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reflex_types::AxNode;
 
-    #[test]
-    fn secure_values_never_reach_the_text() {
-        let mut pw = AxNode::new("TextField");
-        pw.identifier = Some("password".into());
-        pw.secure = true;
-        pw.value = Some("correct horse battery".into());
-        let mut name = AxNode::new("TextField");
-        name.value = Some("hello".into());
-        let mut root = AxNode::new("Window");
-        root.children = vec![pw, name];
-        let tree = AxTree {
+    fn tree(root: AxNode) -> AxTree {
+        AxTree {
             app: "notes".into(),
             captured_unix_ms: 0,
-            partial: true,
+            partial: false,
             cuts: Vec::new(),
             pid: None,
             frontmost: true,
             window_title: None,
             root,
-        };
-        let text = screen_text(&tree, 50);
-        assert!(!text.contains("correct horse"), "{text}");
+        }
+    }
+
+    fn node(role: &str, title: Option<&str>, value: Option<&str>) -> AxNode {
+        let mut n = AxNode::new(role);
+        n.title = title.map(str::to_owned);
+        n.value = value.map(str::to_owned);
+        n
+    }
+
+    fn assert_hidden(text: &str, secrets: &[&str]) {
+        for s in secrets {
+            assert!(!text.contains(s), "{s:?} leaked in {text:?}");
+        }
+    }
+
+    #[test]
+    fn secure_values_are_dropped_before_anything_else() {
+        // A secure value shaped to slip past every mask: plain words.
+        let mut pw = node("TextField", Some("Name"), Some("correct horse battery"));
+        pw.secure = true;
+        let mut root = node("Window", None, None);
+        root.children = vec![pw, node("TextField", None, Some("hello"))];
+        let mut t = tree(root);
+        t.partial = true;
+        let text = screen_text(&t, 50);
+        assert_hidden(&text, &["correct", "horse", "battery"]);
         assert!(text.contains("secure"));
         assert!(text.contains("hello"));
         assert!(text.starts_with("(partial"), "{text}");
     }
 
     #[test]
-    fn sensitive_shapes_are_masked() {
-        let t = redact_sensitive(
-            "Contact jane.doe@example.com now\ncard 4111 1111 1111 1111 exp 12/29\n\
-             key sk_live_abcdef0123456789XYZ ok\npassword: hunter2 and then\ntoken=abc123",
+    fn a_node_whose_value_is_an_api_key() {
+        let mut root = node("Window", None, None);
+        root.children = vec![
+            node("StaticText", None, Some("sk_live_51HxYzAbCdEf0123456789")),
+            // Labelled as a key: masked whatever its shape.
+            node("TextField", Some("API key"), Some("short")),
+            node("TextField", Some("Name"), Some("Ada")),
+        ];
+        let mut t = tree(root);
+        t.window_title = Some("Settings - jane@example.com".into());
+        let text = screen_text(&t, 50);
+        assert_hidden(&text, &["sk_live", "0123456789", "short", "jane@"]);
+        assert!(text.contains("Ada"), "{text}");
+    }
+
+    #[test]
+    fn key_value_and_url_query_forms() {
+        let t = redact_sensitive("token=abc123 then x");
+        assert_eq!(t, "token=(secret) then x");
+        let t = redact_sensitive("https://example.com/cb?token=abc&x=1&api_key=Z9&next=home");
+        assert_hidden(&t, &["abc", "Z9"]);
+        assert!(t.contains("x=1"), "{t}");
+        assert!(t.contains("next=home"), "{t}");
+        let t = redact_sensitive("Authorization: Bearer eyJhbGciOi");
+        assert_hidden(&t, &["eyJhbGciOi"]);
+        let t = redact_sensitive("set-cookie:sid=s%3Aq;Path=/");
+        assert_hidden(&t, &["s%3Aq"]);
+    }
+
+    #[test]
+    fn json_and_quoted_values() {
+        let t = redact_sensitive(r#"{"password": "correct horse", "user": "ada"}"#);
+        assert_hidden(&t, &["correct", "horse"]);
+        assert!(t.contains(r#""user": "ada""#), "{t}");
+        // Rendered tree attributes: title names the key, value follows.
+        let t = redact_sensitive(r#"TextField title="API key" value="plainword""#);
+        assert_hidden(&t, &["plainword"]);
+        // Escaped quotes inside a rendered value do not end it early.
+        let t = redact_sensitive(r#"value="secret: \"hunter2\"""#);
+        assert_hidden(&t, &["hunter2"]);
+    }
+
+    #[test]
+    fn a_label_on_one_line_and_the_value_on_the_next() {
+        // Real line break.
+        let t = redact_sensitive("Your password\nhunter two\nDone");
+        assert_hidden(&t, &["hunter", "two"]);
+        assert!(t.ends_with("\nDone"), "{t}");
+        // Escaped, as in a rendered multi-line value.
+        let t = redact_sensitive(r#"value="Password:\nhunter2\nbye""#);
+        assert_hidden(&t, &["hunter2"]);
+        let t = redact_sensitive("pin:\r\n4321 ok");
+        assert_hidden(&t, &["4321"]);
+    }
+
+    #[test]
+    fn bracketed_quoted_and_punctuated_secrets() {
+        for (text, secret) in [
+            ("[sk_live_abcdef0123456789XYZ]", "sk_live"),
+            ("('ghp_0123456789abcdefABCDEF')", "ghp_"),
+            ("<token:abc>", "abc"),
+            ("{secret=xyz}", "xyz"),
+            ("key|value123", "value123"),
+            ("tab\tpassword\tqwerty", "qwerty"),
+            (r"tab\tpassword\tqwerty", "qwerty"),
+        ] {
+            assert_hidden(&redact_sensitive(text), &[secret]);
+        }
+    }
+
+    #[test]
+    fn emails_inside_punctuation() {
+        for text in [
+            "<jane.doe@example.com>",
+            "(jane.doe@example.com)",
+            "\"jane.doe@example.com\",",
+            "mailto:jane.doe@example.com?subject=x",
+            "Write to jane.doe@example.com.",
+        ] {
+            let t = redact_sensitive(text);
+            assert_hidden(&t, &["jane.doe", "example.com"]);
+            assert!(t.contains(MASK_EMAIL), "{t}");
+        }
+    }
+
+    #[test]
+    fn numbers_need_eight_digits() {
+        assert_eq!(redact_sensitive("1234567"), "1234567");
+        assert_eq!(redact_sensitive("12345678"), MASK_NUMBER);
+        assert_eq!(redact_sensitive("call 555-123-4567."), "call (number).");
+        assert_eq!(redact_sensitive("a 1234 5678 b"), "a (number) b");
+        assert_hidden(
+            &redact_sensitive("card 4111 1111 1111 1111 exp 12/29"),
+            &["4111"],
         );
-        assert!(!t.contains("jane.doe"), "{t}");
-        assert!(t.contains(MASK_EMAIL));
-        assert!(!t.contains("4111"), "{t}");
-        assert!(t.contains(MASK_NUMBER));
-        assert!(t.contains("12/29"), "short numbers stay: {t}");
-        assert!(!t.contains("sk_live"), "{t}");
-        assert!(t.contains(MASK_TOKEN));
-        assert!(!t.contains("hunter2"), "{t}");
-        assert!(t.contains("password: (secret) and then"), "{t}");
-        assert!(!t.contains("abc123"), "{t}");
-        assert!(t.contains("token=(secret)"), "{t}");
     }
 
     #[test]
@@ -270,14 +551,6 @@ mod tests {
         ] {
             assert_eq!(redact_sensitive(s), s);
         }
-    }
-
-    #[test]
-    fn digit_runs_need_eight_digits() {
-        assert_eq!(redact_sensitive("1234567"), "1234567");
-        assert_eq!(redact_sensitive("12345678"), MASK_NUMBER);
-        assert_eq!(redact_sensitive("call 555-123-4567."), "call (number).");
-        assert_eq!(redact_sensitive("a 1234 5678 b"), "a (number) b");
     }
 
     #[test]
@@ -302,9 +575,7 @@ mod tests {
         );
         for style in [PromptStyle::Letter, PromptStyle::AnswerSlot] {
             let text = build_prompt(&q, &["A", "B"], style).text();
-            for secret in ["jack@example.org", "s3cr3t", "9012"] {
-                assert!(!text.contains(secret), "{style:?}: {text}");
-            }
+            assert_hidden(&text, &["jack@example.org", "s3cr3t", "9012"]);
             assert!(text.contains("Jack Smith"));
         }
     }
