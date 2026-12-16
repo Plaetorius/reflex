@@ -30,6 +30,10 @@ pub struct Executor {
     pub(crate) target: Option<crate::target::Observer>,
     /// Reads that element's frame for the observer.
     pub(crate) frames: Option<Arc<dyn FrameReader>>,
+    /// The pixel route's switch (off by default, D30).
+    pub(crate) pixel_route: bool,
+    /// Posts the pixel route's click.
+    pub(crate) pointer: Option<Arc<dyn crate::Pointer>>,
     pub(crate) mode: ExecMode,
     pub(crate) speed: SpeedMode,
     pub(crate) config: ExecConfig,
@@ -47,6 +51,8 @@ impl std::fmt::Debug for Executor {
             .field("quick", &self.quick.is_some())
             .field("target", &self.target.is_some())
             .field("frames", &self.frames.is_some())
+            .field("pixel_route", &self.pixel_route)
+            .field("pointer", &self.pointer.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -115,6 +121,31 @@ impl ExecutorBuilder {
         self
     }
 
+    /// Switches the pixel route on or off. Off by default (decision D30).
+    ///
+    /// When on, an `ax_press` or `click` step whose element has no
+    /// accessibility press (the sink answers `Unsupported`) gets one left
+    /// click at the centre of the element's frame, read at that moment with
+    /// the reader from [`ExecutorBuilder::frames`], posted through the
+    /// [`crate::Pointer`] from [`ExecutorBuilder::pointer`]. Drive mode only,
+    /// only for a step the gate allowed without confirmation, never on a
+    /// secure field or at the menu bar, and only when the target is the app
+    /// in front and its own window is the one under the point. A pixel
+    /// click is never sent again after a timeout (D51). Without a pointer
+    /// or a frame reader nothing is clicked.
+    pub fn pixel_route(mut self, on: bool) -> Self {
+        self.exec.pixel_route = on;
+        self
+    }
+
+    /// Sets what posts the pixel route's click and answers what is under a
+    /// point (`reflex_act::mac::MacPointer` on macOS). Unused while the pixel
+    /// route is off.
+    pub fn pointer(mut self, pointer: Arc<dyn crate::Pointer>) -> Self {
+        self.exec.pointer = Some(pointer);
+        self
+    }
+
     /// Sets the durations.
     pub fn config(mut self, config: ExecConfig) -> Self {
         self.exec.config = config;
@@ -150,6 +181,8 @@ impl Executor {
                 quick: None,
                 target: None,
                 frames: None,
+                pixel_route: false,
+                pointer: None,
                 mode: ExecMode::default(),
                 speed: SpeedMode::default(),
                 config: ExecConfig::default(),
@@ -166,6 +199,12 @@ impl Executor {
     /// The speed mode.
     pub fn speed(&self) -> SpeedMode {
         self.speed
+    }
+
+    /// Whether the pixel route is switched on
+    /// ([`ExecutorBuilder::pixel_route`]).
+    pub fn pixel_route(&self) -> bool {
+        self.pixel_route
     }
 
     /// The durations in use.

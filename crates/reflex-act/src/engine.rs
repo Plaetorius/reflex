@@ -976,6 +976,8 @@ struct Draft<'a> {
     masked: Option<StepAction>,
     /// The non-secret slot values of a risky step, for its confirmation.
     slot_note: Option<String>,
+    /// The step was delivered by a pixel click: never sent again (D51).
+    pixel: bool,
 }
 
 impl<'a> Draft<'a> {
@@ -1023,6 +1025,7 @@ impl<'a> Draft<'a> {
             uses_secure_slot: false,
             masked: None,
             slot_note: None,
+            pixel: false,
         }
     }
 
@@ -2132,9 +2135,36 @@ fn execute_step(
         crate::delivery::with_target(gated.identity.pid, d.before.as_ref(), || {
             exec.sink.perform(to, &delivered, background)
         });
+    let mut result = result.map_err(|e| precise.unwrap_or_else(|| e.into()));
+    // The element has no accessibility press: the pixel route, when it is
+    // switched on, is the last fallback.
+    if let Err(ExecError::Act(ActError::Unsupported(_))) = &result {
+        match pixel_click(exec, &delivered, &gated, d.before.as_ref(), app, cancel) {
+            Pixel::Off => {}
+            Pixel::NotUsed(why) => d.notes.push(format!("pixel route not used: {why}")),
+            Pixel::Clicked => {
+                d.pixel = true;
+                d.notes.push(
+                    "no accessibility press: delivered by one pixel click at the centre of its frame"
+                        .to_owned(),
+                );
+                result = Ok(());
+            }
+            Pixel::Refused(why, e) => {
+                d.notes.push(format!("pixel route: {why}: not clicked"));
+                result = Err(e);
+            }
+            Pixel::Stopped => {
+                d.clocks.dispatch_us = Some(d.dispatch());
+                d.notes
+                    .push("pixel route: stopped before the click: not clicked".to_owned());
+                return d.finish(StepStatus::Stopped);
+            }
+        }
+    }
     d.clocks.dispatch_us = Some(d.dispatch());
     if let Err(e) = result {
-        return d.finish(StepStatus::Failed(precise.unwrap_or_else(|| e.into())));
+        return d.finish(StepStatus::Failed(e));
     }
     d.deliveries += 1;
     d.delivered_unix_ms = Some(reflex_types::now_unix_ms());
@@ -2240,6 +2270,162 @@ fn fire_target(
     );
 }
 
+/// What the pixel route did for a press or click whose element has no
+/// accessibility press.
+enum Pixel {
+    /// The route is switched off: nothing changes, no note.
+    Off,
+    /// The route does not apply to this step; the step keeps its own
+    /// failure. Nothing was read or clicked.
+    NotUsed(&'static str),
+    /// One click was posted.
+    Clicked,
+    /// The route applied but the click was refused; nothing was clicked.
+    Refused(&'static str, ExecError),
+    /// A stop arrived before the click; nothing was clicked.
+    Stopped,
+}
+
+/// Roles that sit in the menu bar or an open menu.
+const MENU_ROLES: [&str; 4] = ["MenuBar", "MenuBarItem", "Menu", "MenuItem"];
+
+/// True when the node at `path`, or a node above it, is part of a menu.
+fn in_menu(tree: &AxTree, path: &[usize]) -> bool {
+    let is_menu = |n: &AxNode| {
+        let role = bare_role(&n.role);
+        MENU_ROLES.iter().any(|r| role.eq_ignore_ascii_case(r))
+    };
+    let mut node = &tree.root;
+    if is_menu(node) {
+        return true;
+    }
+    for &i in path {
+        match node.children.get(i) {
+            Some(n) => node = n,
+            // A path that does not address a node is not known to be safe.
+            None => return true,
+        }
+        if is_menu(node) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The pixel route (switched on with `ExecutorBuilder::pixel_route`): one
+/// left click at the centre of the target's frame, read now, for an
+/// `ax_press` or `click` whose element has no accessibility press.
+///
+/// Never in a dry run (the engine returned before delivery), in background
+/// mode, for a step the gate did not allow outright (a confirmed step
+/// included), for a secure or unknown element, for anything in a menu or at
+/// the menu bar, or without a frame. The front process must be the target's
+/// and the topmost window under the point must be the target's own, below
+/// the menu bar; otherwise nothing is clicked. A stop is checked right
+/// before the frame read and right before the click. The point goes to the
+/// pointer and nowhere else: no note, record or trace holds it.
+fn pixel_click(
+    exec: &Executor,
+    action: &StepAction,
+    gated: &Gated,
+    tree: Option<&AxTree>,
+    app: &AppId,
+    cancel: &CancelToken,
+) -> Pixel {
+    use crate::pixel::ScreenPoint;
+    if !exec.pixel_route {
+        return Pixel::Off;
+    }
+    if !matches!(action, StepAction::AxPress(_) | StepAction::Click(_)) {
+        return Pixel::NotUsed("only a press or a click");
+    }
+    let Some(pointer) = exec.pointer.as_ref() else {
+        return Pixel::NotUsed("no pointer is set");
+    };
+    if exec.mode != ExecMode::Drive {
+        return Pixel::NotUsed("a pixel click moves the pointer: drive mode only");
+    }
+    if gated.decision.verdict != Verdict::Allow {
+        return Pixel::NotUsed("the gate did not allow the step without confirmation");
+    }
+    let (Some(node), Some(path), Some(tree)) = (gated.node.as_ref(), gated.path.as_ref(), tree)
+    else {
+        return Pixel::NotUsed("the target element is not known");
+    };
+    if node.secure {
+        return Pixel::NotUsed("never on a secure field");
+    }
+    if in_menu(tree, path) {
+        return Pixel::NotUsed("never at the menu bar or in a menu");
+    }
+    let Some(pid) = gated.identity.pid else {
+        return Pixel::NotUsed("the target's process is not known");
+    };
+    let Some(reader) = exec.frames.as_ref() else {
+        return Pixel::NotUsed("no frame reader is set");
+    };
+    if stop_requested(exec, cancel) {
+        return Pixel::Stopped;
+    }
+    let target = reflex_ax::FrameTarget::Path { tree, path };
+    let frame = match reader.frame(&target) {
+        Ok(Some(f))
+            if f.x.is_finite()
+                && f.y.is_finite()
+                && f.w.is_finite()
+                && f.h.is_finite()
+                && f.w > 0.0
+                && f.h > 0.0 =>
+        {
+            f
+        }
+        _ => {
+            return Pixel::Refused(
+                "the target's frame could not be read or is empty",
+                ActError::NotFound(format!("no frame for {}", describe_target(action))).into(),
+            )
+        }
+    };
+    let point = ScreenPoint {
+        x: frame.x + frame.w / 2.0,
+        y: frame.y + frame.h / 2.0,
+    };
+    if pointer.front_pid() != Some(pid) {
+        return Pixel::Refused(
+            "the target is not the app in front",
+            ExecError::NotFrontmost(app.clone()),
+        );
+    }
+    match pointer.window_at(point) {
+        Some(w) if w.pid == pid && !w.menu_bar => {}
+        Some(w) if w.menu_bar => {
+            return Pixel::Refused(
+                "the point is at the menu bar",
+                ExecError::NotFrontmost(app.clone()),
+            )
+        }
+        Some(_) => {
+            return Pixel::Refused(
+                "another window covers the target",
+                ExecError::NotFrontmost(app.clone()),
+            )
+        }
+        None => {
+            return Pixel::Refused(
+                "the window under the target could not be read",
+                ExecError::NotFrontmost(app.clone()),
+            )
+        }
+    }
+    if stop_requested(exec, cancel) {
+        return Pixel::Stopped;
+    }
+    match pointer.click(point) {
+        Ok(()) => Pixel::Clicked,
+        Err(e) => Pixel::Refused("the click could not be posted", e.into()),
+    }
+}
+
 /// The app handed to the sink with `action`: the target, except for a URL
 /// open when the target was only guessed from the frontmost app; that URL
 /// goes to its scheme's default handler instead.
@@ -2337,7 +2523,9 @@ fn check_and_recover(
         // timeout cannot tell a lost input from one the app has not applied
         // yet. Only an action whose second delivery equals the first is
         // sent again ([`resend_is_idempotent`]).
-        let idempotent = resend_is_safe(&step.action, d.sc.run.later.borrow().as_deref());
+        // A pixel click is never sent again, whatever the step's action.
+        let idempotent =
+            !d.pixel && resend_is_safe(&step.action, d.sc.run.later.borrow().as_deref());
         // The first input right after the engine brought the app forward
         // may have been dropped while the app was not ready, even when
         // other parts of the screen moved: sent once more under the same

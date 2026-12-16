@@ -444,7 +444,7 @@ in front. Any check that needs the tree passes only on a tree.
   nothing is delivered and the pointer does not move. A route whose first
   step is a click is skipped like an unsupported route, so the next route
   is tried. `MacInput` never moves the pointer in any configuration (its
-  `click` is `Unsupported`).
+  `click` is `Unsupported`); only the pixel route below does, and it is off.
 - **Menu commands through accessibility.** A `choose` label holding
   `MENU_SEPARATOR` (`" > "`) is a menu-bar command: `Edit > Search` is the
   `MenuItem` "Search" of the `MenuBarItem` "Edit" of the app's `MenuBar`
@@ -463,6 +463,43 @@ in front. Any check that needs the tree passes only on a tree.
   change is needed.
 - **Routines without a goal** run, and are done when the last step's check
   passes; time-to-done ends there.
+
+## Pixel route (off by default, D30)
+
+The last fallback for an `ax_press` or `click` step whose element has no
+accessibility press: the sink answers `Unsupported` (`MacInput` does so for
+an `ax_press` on an element without the `AXPress` action). It is switched
+on with `ExecutorBuilder::pixel_route(true)` and needs a `Pointer`
+(`ExecutorBuilder::pointer`; `mac::MacPointer` on macOS, `FakePointer` in
+tests) and a frame reader (`ExecutorBuilder::frames`). Off, nothing changes:
+the step keeps its own failure and no pointer event is ever posted.
+
+When on, one left click goes to the centre of the target element's frame,
+read through the `FrameReader` at that moment. The point is handed to the
+pointer and dropped: never stored, never in a note, record or trace. The
+step's note says only that a pixel click was used. Nothing is clicked, and
+the step fails visibly with a note, when:
+
+- the run is a dry run (it never reaches delivery), or in background mode
+  (a click moves the pointer);
+- the gate did not allow the step outright (a step the user confirmed
+  included);
+- the element is secure, unknown, or in the menu bar or a menu, or the
+  window server places the point at the menu bar's level (D50);
+- no frame can be read, or it is empty (`NotFound`);
+- the target is not the app in front, or the topmost window under the
+  point is not the target process's own (`NotFrontmost`; `MacPointer`
+  reads `CGWindowListCopyWindowInfo`, front to back, transparent windows
+  included; `MacPointer::ignoring(pid)` skips an embedding app's own
+  click-through overlay);
+- a stop arrives (checked before the frame read and right before the
+  click; the step ends `Stopped`).
+
+A pixel click is never sent again after a timeout (D51): the step waits
+once more for its check, then fails. Events are built by `MacInput`'s own
+event code and carry `REFLEX_EVENT_TAG`, so the kill switch does not take
+them for the user's input. Not tried on a real app: the route was tested
+on the in-memory fixture with fakes only.
 
 ## Embedding
 

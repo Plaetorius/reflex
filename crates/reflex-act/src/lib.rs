@@ -46,6 +46,10 @@
 //!    that acts on an element first hands it a [`TargetHint`]: role, own
 //!    title (none for a secure field), action, and its on-screen [`Frame`]
 //!    read within [`TARGET_FRAME_BOUND`]. Nothing of it is recorded.
+//!    When the sink has no accessibility press for an `ax_press` or `click`
+//!    and the pixel route is switched on ([`ExecutorBuilder::pixel_route`],
+//!    off by default), one click goes to the centre of the element's frame
+//!    through the [`Pointer`]; see the crate README, "Pixel route".
 //! 6. **Check.** A predicate is waited for with the step's `timeout_ms` or
 //!    [`ExecConfig::check_timeout`]. An unchecked step is recorded as debt.
 //!    A step that declares `check: model` is also recorded as debt with kind
@@ -72,6 +76,7 @@ mod engine;
 mod error;
 mod executor;
 pub mod outcome;
+mod pixel;
 mod prepare;
 mod resolve;
 mod results;
@@ -95,6 +100,7 @@ pub use delivery::report as report_delivery_failure;
 pub use doubles::{AutoConfirmer, ManualKillSwitch, MemoryRecorder};
 pub use error::{ExecError, Unlocated};
 pub use executor::{Executor, ExecutorBuilder};
+pub use pixel::{ClickHook, FakePointer, Pointer, ScreenPoint, WindowAt};
 pub use prepare::{
     no_launch_reason, AppControl, AppProcess, Preparation, PrepareFor, Prepared, RECENT_QUIT,
     UNDO_WINDOW,

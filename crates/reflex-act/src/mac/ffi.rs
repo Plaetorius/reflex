@@ -1,8 +1,8 @@
 //! Raw C declarations from CoreFoundation, HIServices (Accessibility) and
 //! CoreGraphics (Quartz events). Signatures follow the macOS SDK headers:
-//! `CFBase.h`, `CFString.h`, `CFArray.h`, `CFRunLoop.h`, `CFMachPort.h`,
-//! `AXUIElement.h`, `CGEvent.h`, `CGEventSource.h`, `CGEventTypes.h` and
-//! `CGRemoteOperation.h`.
+//! `CFBase.h`, `CFString.h`, `CFArray.h`, `CFDictionary.h`, `CFNumber.h`, `CFRunLoop.h`, `CFMachPort.h`,
+//! `AXUIElement.h`, `CGEvent.h`, `CGEventSource.h`, `CGEventTypes.h`,
+//! `CGRemoteOperation.h`, `CGWindow.h` and `CGGeometry.h`.
 #![allow(non_upper_case_globals, non_snake_case, missing_docs)]
 
 use std::ffi::c_void;
@@ -17,6 +17,9 @@ pub type Boolean = u8;
 pub type CFRunLoopRef = *mut c_void;
 pub type CFRunLoopSourceRef = *mut c_void;
 pub type CFMachPortRef = *mut c_void;
+pub type CFDictionaryRef = *const c_void;
+pub type CFNumberRef = *const c_void;
+pub type CFNumberType = isize;
 
 pub type AXUIElementRef = *const c_void;
 pub type AXErrorCode = i32;
@@ -28,6 +31,33 @@ pub type CGEventType = u32;
 pub type CGEventMask = u64;
 pub type CGEventFlags = u64;
 pub type CGEventField = u32;
+pub type CGMouseButton = u32;
+pub type CGWindowListOption = u32;
+pub type CGWindowID = u32;
+
+/// `CGPoint` (`CGGeometry.h`), in global display points.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CGPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// `CGSize` (`CGGeometry.h`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CGSize {
+    pub width: f64,
+    pub height: f64,
+}
+
+/// `CGRect` (`CGGeometry.h`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CGRect {
+    pub origin: CGPoint,
+    pub size: CGSize,
+}
 pub type CGEventTapCallBack = unsafe extern "C" fn(
     proxy: CGEventTapProxy,
     kind: CGEventType,
@@ -51,6 +81,16 @@ pub const kCGScrollEventUnitLine: u32 = 1;
 pub const kCGKeyboardEventAutorepeat: CGEventField = 8;
 pub const kCGKeyboardEventKeycode: CGEventField = 9;
 pub const kCGEventSourceUserData: CGEventField = 42;
+pub const kCGMouseEventClickState: CGEventField = 1;
+pub const kCGMouseButtonLeft: CGMouseButton = 0;
+
+pub const kCFNumberSInt32Type: CFNumberType = 3;
+
+pub const kCGWindowListOptionOnScreenOnly: CGWindowListOption = 1 << 0;
+pub const kCGWindowListExcludeDesktopElements: CGWindowListOption = 1 << 4;
+pub const kCGNullWindowID: CGWindowID = 0;
+/// `kCGMainMenuWindowLevel` (`CGWindowLevel.h`).
+pub const kCGMainMenuWindowLevel: i32 = 24;
 
 pub const kCGEventFlagMaskShift: CGEventFlags = 0x0002_0000;
 pub const kCGEventFlagMaskControl: CGEventFlags = 0x0004_0000;
@@ -97,6 +137,8 @@ extern "C" {
 
     pub fn CFArrayGetCount(a: CFArrayRef) -> CFIndex;
     pub fn CFArrayGetValueAtIndex(a: CFArrayRef, idx: CFIndex) -> *const c_void;
+    pub fn CFDictionaryGetValue(d: CFDictionaryRef, key: *const c_void) -> *const c_void;
+    pub fn CFNumberGetValue(n: CFNumberRef, kind: CFNumberType, out: *mut c_void) -> Boolean;
 
     pub fn CFMachPortCreateRunLoopSource(
         alloc: CFAllocatorRef,
@@ -164,6 +206,22 @@ extern "C" {
     /// Checks the Input Monitoring permission. Never prompts (unlike
     /// `CGRequestListenEventAccess`, which this crate never calls).
     pub fn CGPreflightListenEventAccess() -> bool;
+
+    pub static kCGWindowOwnerPID: CFStringRef;
+    pub static kCGWindowLayer: CFStringRef;
+    pub static kCGWindowBounds: CFStringRef;
+    pub fn CGEventCreateMouseEvent(
+        source: CGEventSourceRef,
+        kind: CGEventType,
+        position: CGPoint,
+        button: CGMouseButton,
+    ) -> CGEventRef;
+    pub fn CGWindowListCopyWindowInfo(
+        option: CGWindowListOption,
+        relative_to: CGWindowID,
+    ) -> CFArrayRef;
+    pub fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CGRect)
+        -> bool;
 }
 
 /// An owned Core Foundation reference, released on drop.

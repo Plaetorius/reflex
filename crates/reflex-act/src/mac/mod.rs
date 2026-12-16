@@ -6,6 +6,8 @@
 //! - [`MacKillSwitch`]: a [`reflex_types::KillSwitch`] over a listen-only
 //!   event tap: Esc twice stops, real input counts as user activity.
 //! - [`MacSystem`]: the system commands' means ([`crate::system`]).
+//! - [`MacPointer`]: the pixel route's [`crate::Pointer`] (off unless the
+//!   executor's pixel route is switched on).
 //!
 //! Neither calls an API that prompts for a permission.
 
@@ -15,6 +17,7 @@ mod input;
 mod keys;
 mod killswitch;
 mod layout;
+mod pointer;
 mod system;
 
 pub use input::{
@@ -22,6 +25,7 @@ pub use input::{
     DEFAULT_ACTIVATION_TIMEOUT, DEFAULT_LAUNCH_TIMEOUT, REFLEX_EVENT_TAG,
 };
 pub use killswitch::{input_monitoring_permitted, MacKillSwitch, DEFAULT_ESC_INTERVAL};
+pub use pointer::MacPointer;
 pub use system::{
     automation_consent, request_automation, MacAutomation, MacSystem, FINDER_BUNDLE,
     SCREENSHOT_BUNDLE, SYSTEM_EVENTS_BUNDLE,

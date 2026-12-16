@@ -317,7 +317,9 @@ pub struct AppState {
 ///   always for `type`, and for `ax_set` except a newline into a
 ///   multi-line text area (`AXTextArea`).
 /// - `scroll`: scroll-wheel events in lines.
-/// - `click`: `Unsupported` (pixel clicks need the vision backend).
+/// - `click`: `Unsupported` (pixel clicks need the vision backend). An
+///   `ax_press` on an element without the press action is `Unsupported`
+///   too; the executor's pixel route ([`super::MacPointer`]) may then click.
 ///
 /// Every posted event carries [`REFLEX_EVENT_TAG`].
 ///
@@ -1262,6 +1264,43 @@ impl Events {
     }
 }
 
+impl Events {
+    /// A pointer move to `point`, then a left button down and up there.
+    fn click(&mut self, point: ffi::CGPoint) -> Result<(), ActError> {
+        for kind in [
+            ffi::kCGEventMouseMoved,
+            ffi::kCGEventLeftMouseDown,
+            ffi::kCGEventLeftMouseUp,
+        ] {
+            // SAFETY: `self.source` is valid; the result is owned or null,
+            // checked by `push`.
+            let ev = self.push(unsafe {
+                ffi::CGEventCreateMouseEvent(self.source, kind, point, ffi::kCGMouseButtonLeft)
+            })?;
+            if kind != ffi::kCGEventMouseMoved {
+                // SAFETY: `ev` is valid; a documented integer field. One
+                // click, never a double click.
+                unsafe { ffi::CGEventSetIntegerValueField(ev, ffi::kCGMouseEventClickState, 1) };
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Posts one left click at `(x, y)` (global points, top-left origin) at the
+/// HID level, tagged with [`REFLEX_EVENT_TAG`]. The caller has checked the
+/// window under the point; nothing is checked here.
+pub(crate) fn post_click(x: f64, y: f64) -> Result<(), ActError> {
+    let mut events = Events::new()?;
+    events.click(ffi::CGPoint { x, y })?;
+    for &ev in &events.list {
+        // SAFETY: each event is a valid, owned CGEvent alive until `events`
+        // is dropped below.
+        unsafe { ffi::CGEventPost(ffi::kCGHIDEventTap, ev) };
+    }
+    Ok(())
+}
+
 impl Drop for Events {
     fn drop(&mut self) {
         // SAFETY: every event and the source are owned (+1) by this value
@@ -1304,7 +1343,14 @@ impl InputSink for MacInput {
             StepAction::Quit(name) => self.quit(name),
             StepAction::AxPress(sel) => {
                 let el = self.by_selector(app, sel)?;
-                acted(app, el.press())
+                match el.press() {
+                    // The element has no press action: `Unsupported`, so the
+                    // executor may try its last fallback (the pixel route).
+                    Err(reflex_types::AxError::Platform(m)) if no_press_action(&m) => Err(
+                        ActError::Unsupported("the element has no accessibility press".into()),
+                    ),
+                    other => acted(app, other),
+                }
             }
             StepAction::AxFocus(sel) => {
                 let el = self.by_selector(app, sel)?;
@@ -1457,6 +1503,13 @@ fn ax_failure(app: &AppId, e: reflex_types::AxError) -> ActError {
     }
 }
 
+/// True for the accessibility layer's message for an element without the
+/// action (`kAXErrorActionUnsupported`): `reflex_ax` reports it as a
+/// platform error that carries the code.
+fn no_press_action(message: &str) -> bool {
+    message.contains(&format!("error {} ", ffi::kAXErrorActionUnsupported))
+}
+
 /// The result of acting on a located element, as the sink returns it.
 fn acted<T>(app: Option<&AppId>, r: Result<T, reflex_types::AxError>) -> Result<T, ActError> {
     let fallback = AppId::from("the app");
@@ -1489,7 +1542,18 @@ fn locate_failure(app: &AppId, e: reflex_ax::LocateError) -> ActError {
 mod tests {
     //! The verified-location rules, on plain data: no app is launched or
     //! looked up.
-    use super::{counted, launch_from, verified_ok, LaunchFrom, NotVerified, Pin};
+    use super::{counted, launch_from, no_press_action, verified_ok, LaunchFrom, NotVerified, Pin};
+
+    #[test]
+    fn only_the_missing_action_code_reads_as_no_press() {
+        assert!(no_press_action(
+            "accessibility error -25206 reading fixture"
+        ));
+        assert!(!no_press_action(
+            "accessibility error -25205 reading fixture"
+        ));
+        assert!(!no_press_action("fixture did not answer (error -25204)"));
+    }
 
     /// The exact-path rule only: no other copy is accepted.
     fn none(_: i32, _: &Path, _: &Path) -> bool {
