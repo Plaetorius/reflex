@@ -1235,13 +1235,7 @@ impl Quick<'_> {
                 Some(el) => {
                     let el = MacEl::new(el, self.names, self.timeout);
                     let read = el.read().map_err(|e| e.0)?;
-                    let mut node = node_of(&read);
-                    node.focused = true;
-                    if fill_value(&el, &mut node).is_some() {
-                        // The value could not be read: no verdict from here.
-                        return Err(AXError::CannotComplete);
-                    }
-                    Some(node)
+                    Some(quick_node(&el, &read).ok_or(AXError::CannotComplete)?)
                 }
             };
             self.focused = Some(node);
@@ -1291,6 +1285,24 @@ impl Quick<'_> {
             Truth::Unknown => Err(AXError::CannotComplete),
         }
     }
+}
+
+/// The focused element as a node for the quick path, or `None` when any of
+/// its own reads failed (an attribute, or the value): no verdict is drawn
+/// from partly read data, so the caller falls back to a snapshot, where the
+/// failure is a cut. A role or subrole that could not be read would also
+/// mark the element secure ([`node_of`]) and hide that the value was
+/// withheld, not read.
+fn quick_node<E: Element>(el: &E, read: &Read<E>) -> Option<AxNode> {
+    if !read.failed.is_empty() {
+        return None;
+    }
+    let mut node = node_of(read);
+    node.focused = true;
+    if fill_value(el, &mut node).is_some() {
+        return None;
+    }
+    Some(node)
 }
 
 /// Which facts a quick predicate needs.
@@ -1612,6 +1624,42 @@ impl Observe {
 mod tests {
     use super::*;
     use crate::walk::normalize;
+
+    #[test]
+    fn the_quick_path_draws_nothing_from_a_partly_read_focus() {
+        use crate::fake::{el, Fake};
+        let field = |fail_subrole: bool, fail_attr: bool, fail_value: bool| Fake {
+            subrole: Some("AXSecureTextField"),
+            fail_subrole,
+            fail_attr,
+            fail_value,
+            value: Some("abc"),
+            ..el(1, "AXTextField", vec![])
+        };
+        // Subrole, title or value unread: no node, so a snapshot decides.
+        for f in [
+            field(true, false, false),
+            field(false, true, false),
+            Fake {
+                subrole: None,
+                ..field(false, false, true)
+            },
+        ] {
+            let read = f.read().unwrap();
+            assert!(quick_node(&f, &read).is_none(), "{f:?}");
+        }
+        // Read in full: a known secure field (value never asked), and a
+        // plain one with its value.
+        let secure = field(false, false, false);
+        let node = quick_node(&secure, &secure.read().unwrap()).unwrap();
+        assert!(node.secure && node.focused && node.value.is_none());
+        let plain = Fake {
+            subrole: None,
+            ..field(false, false, false)
+        };
+        let node = quick_node(&plain, &plain.read().unwrap()).unwrap();
+        assert_eq!(node.value.as_deref(), Some("abc"));
+    }
 
     #[test]
     fn instances_resolve_to_one_or_are_ambiguous() {

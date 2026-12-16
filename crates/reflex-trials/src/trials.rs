@@ -16,7 +16,7 @@ use crate::observe::ax_error_kind;
 use crate::shape::modal_count;
 use crate::stats::Summary;
 use reflex_act::{ExecError, Executor, RunContext, RunStatus, StepOutcome, StepStatus};
-use reflex_ax::eval;
+use reflex_ax::proven;
 use reflex_store::{parse_yaml_file_with_trust, Trust, YamlDoc};
 use reflex_types::{
     now_unix_ms, ActError, AppId, AxSource, AxTree, CancelToken, Predicate, Route, Routine,
@@ -470,7 +470,7 @@ pub fn run_once(
     };
     let before = source.snapshot(&spec.app).ok();
     if let (Some(g), Some(t)) = (spec.trial.guard, &before) {
-        if g.parse::<Predicate>().is_ok_and(|p| eval(&p, t)) {
+        if g.parse::<Predicate>().is_ok_and(|p| proven(&p, t)) {
             result.refused = Some("guard_holds_new_step_would_be_skipped".into());
             return result;
         }
@@ -496,7 +496,7 @@ pub fn run_once(
                 .goal_predicate()
                 .and_then(Result::ok)
                 .zip(before.as_ref())
-                .is_some_and(|(g, t)| eval(&g, t));
+                .is_some_and(|(g, t)| proven(&g, t));
         if goal_holds {
             result.refused = Some("not_exercised_goal_holds_after_before".into());
             return result;
@@ -657,7 +657,7 @@ fn poll_until(
             n += 1;
             let at = t.captured_unix_ms;
             for (slot, (_, p)) in first.iter_mut().zip(preds) {
-                if slot.is_none() && eval(p, &t) {
+                if slot.is_none() && proven(p, &t) {
                     *slot = Some(at);
                 }
             }

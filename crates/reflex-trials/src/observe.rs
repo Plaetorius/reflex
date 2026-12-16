@@ -8,7 +8,7 @@
 
 use crate::shape::{safe_token, TreeStats};
 use crate::stats::Summary;
-use reflex_ax::eval;
+use reflex_ax::proven;
 use reflex_types::{AppId, AxError, AxEventKind, AxSource, AxTree, Predicate};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -196,7 +196,7 @@ pub fn run_probes(probes: &[Probe], tree: Option<&AxTree>) -> Vec<ProbeResult> {
             let (outcome, eval_us) = match (parsed, tree) {
                 (Some(pred), Some(t)) => {
                     let t0 = Instant::now();
-                    let v = eval(&pred, t);
+                    let v = proven(&pred, t);
                     (Some(v), Some(t0.elapsed().as_micros() as u64))
                 }
                 _ => (None, None),

@@ -217,6 +217,10 @@ impl AxSource for Wrapped {
         self.snapshots.fetch_add(1, Ordering::SeqCst);
         let mut tree = self.world.snapshot(app)?;
         tree.partial = self.partial;
+        if self.partial {
+            // Cut at the root, as a walk records it.
+            tree.cuts = vec![vec![]];
+        }
         if self.unread_focus {
             unread(&mut tree.root);
         }

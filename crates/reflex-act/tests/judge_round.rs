@@ -36,6 +36,8 @@ impl AxSource for Unread {
         }
         let mut tree = self.world.snapshot(app)?;
         tree.partial = true;
+        // Cut at the root, as a real walk records it.
+        tree.cuts = vec![vec![]];
         fn unread(n: &mut AxNode) {
             n.value = None;
             n.children.iter_mut().for_each(unread);

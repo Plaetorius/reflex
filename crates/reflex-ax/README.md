@@ -5,15 +5,28 @@ The accessibility layer of Reflex and its model-free checker.
 - `eval(&Predicate, &AxTree) -> bool`: a pure evaluator for every
   `Predicate` variant. No I/O, no model. A secure node never satisfies a
   value predicate. A missing element satisfies nothing: `list.count == 0`
-  is false when there is no list.
+  is false when there is no list. Two-valued, so `!(value(pw) == x)` is
+  true on a secure node: for reports and measurements only, never for a
+  decision (use `judge` / `proven`).
 - `judge(&Predicate, &AxTree) -> Truth`: the verdict, `True`, `False` or
   `Unknown`, and the one rule for passing. `proven` is `judge == True`.
-  - On a complete tree, `judge` equals `eval`.
+  - `focused.value` and `value(..)` on a secure node (read as secure, or
+    marked secure because the read that would tell failed) are unknown on
+    every tree, plain or negated: the value is withheld, so no check
+    passes or fails on it. Predicates that do not read the value
+    (`exists`, `focused(role=..)`) are unaffected.
+  - Otherwise, on a complete tree, `judge` equals `eval`.
   - On a partial tree, only what was read decides:
     - `exists` is true when a match is present and unknown otherwise;
     - `focused`, `focused.value` and `value(..)` are decided when the node
       is present and its value was read (`Some`). They are unknown when
       the node is absent or its read failed (`None`);
+    - a node with a cut at its own path (`AxTree::cuts`; every node whose
+      role, subrole, title, value or other attribute failed to read has
+      one) gives no verdict from what may be missing: a `focused(..)`
+      mismatch on it is unknown. A partial tree with no cut paths
+      recorded counts every node as cut. Cuts carry no reason, so a node
+      whose value alone failed is treated the same way;
     - `window.title` is decided when it was read;
     - `frontmost` is true when the tree says so, and unknown otherwise;
     - `count` and `children`: the present matches are a lower bound, so
@@ -23,7 +36,9 @@ The accessibility layer of Reflex and its model-free checker.
 
     So `focused(role=TextArea) && !(focused.value contains "x")` is decided
     on Notes' always-partial trees. `quick_eval` judges with the same
-    function, over the few facts it reads.
+    function, over the few facts it reads; when any read of the focused
+    element fails (an attribute or its value) it gives no answer and the
+    caller takes a snapshot.
 - `identifier_is_safe_to_record(id, &ShownTexts::of(tree))`: the one rule for
   whether an identifier may be printed, logged or saved. Some apps build
   identifiers from user content; Calendar embeds calendar names in menu

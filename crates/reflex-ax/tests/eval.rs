@@ -227,8 +227,11 @@ fn a_partial_tree_proves_only_what_present_nodes_show() {
         t.partial = false;
         assert_eq!(eval(&p, &t), holds, "eval {text}");
         assert_eq!(proven(&p, &t), holds, "complete {text}");
+        // Cut somewhere at the root, as a walk records it.
         t.partial = true;
+        t.cuts = vec![vec![]];
         assert_eq!(proven(&p, &t), on_partial, "partial {text}");
+        t.cuts.clear();
     }
 }
 
@@ -256,6 +259,7 @@ fn explanations_leave_out_identifiers_built_from_shown_text() {
 fn an_empty_value_proves_only_when_it_was_read() {
     let mut t = tree();
     t.partial = true;
+    t.cuts = vec![vec![]];
     let mut area = AxNode::new("TextArea");
     area.identifier = Some("editor".into());
     area.focused = true;
@@ -291,13 +295,19 @@ fn notes(condition: &str) -> AxTree {
     t.window_title = Some("Notes".into());
     match condition {
         "complete" => {}
-        "present" => t.partial = true,
+        "present" => {
+            t.partial = true;
+            t.cuts = vec![vec![]];
+        }
         "absent" => {
             t.partial = true;
+            t.cuts = vec![vec![]];
             t.root.children.pop();
         }
         "failed" => {
+            // The walk puts a cut at a node whose value read failed.
             t.partial = true;
+            t.cuts = vec![vec![1]];
             t.root.children[1].value = None;
         }
         other => panic!("{other}"),
@@ -330,7 +340,9 @@ fn three_valued_verdicts_over_complete_and_partial_trees() {
         ("children(role=List) != 1", [T, T, T, T]),
         ("window.title contains Notes", [T, T, T, T]),
         ("value(id=editor) contains hello", [T, T, U, U]),
-        ("!focused(role=Button)", [T, T, U, T]),
+        // With the area's own read failed in part, a mismatch may come
+        // from what was not read (cuts carry no reason).
+        ("!focused(role=Button)", [T, T, U, U]),
         (
             "focused.value == \"\" || exists(role=TextArea)",
             [T, T, U, T],
@@ -359,4 +371,74 @@ fn three_valued_verdicts_over_complete_and_partial_trees() {
     assert_eq!(judge(&empty, &t), T);
     t.root.children[1].value = None;
     assert_eq!(judge(&empty, &t), U);
+}
+
+/// A focused text field. `how`: "unread" (its subrole read failed, so the
+/// walk marked it secure and cut it), "secure" (read as secure), "plain".
+fn field(how: &str) -> AxTree {
+    let mut f = AxNode::new("TextField");
+    f.identifier = Some("pw".into());
+    f.focused = true;
+    let mut t = tree();
+    t.root.children[0].focused = false;
+    t.root.children.push(f);
+    t.partial = true;
+    t.cuts = vec![vec![]];
+    let f = &mut t.root.children[3];
+    match how {
+        "unread" => {
+            f.secure = true;
+            t.cuts.push(vec![3]);
+        }
+        "secure" => {
+            f.secure = true;
+            f.subrole = Some("SecureTextField".into());
+        }
+        "plain" => f.value = Some("abc".into()),
+        other => panic!("{other}"),
+    }
+    t
+}
+
+#[test]
+fn a_secure_value_gives_no_verdict_known_or_possibly_secure() {
+    use Truth::{False as F, True as T, Unknown as U};
+    // (predicate, [unread, secure, plain])
+    // A secure value, known or possible, decides nothing: unknown plain or
+    // negated, on a partial tree and on a complete one.
+    let table: [(&str, [Truth; 3]); 9] = [
+        ("focused.value == \"\"", [U, U, F]),
+        ("!(focused.value == \"\")", [U, U, T]),
+        ("focused.value contains b", [U, U, T]),
+        ("!(focused.value contains b)", [U, U, F]),
+        ("value(id=pw) == abc", [U, U, T]),
+        ("!(value(id=pw) == abc)", [U, U, F]),
+        // Predicates that do not read the value are unaffected.
+        ("focused(role=TextField)", [T, T, T]),
+        ("exists(id=pw) && !(focused.value == x)", [U, U, T]),
+        // A mismatch on the cut node may come from an unread attribute.
+        ("!focused(role=Button)", [U, T, T]),
+    ];
+    for (text, expected) in table {
+        let p = parsed(text);
+        for (how, want) in ["unread", "secure", "plain"].iter().zip(expected) {
+            assert_eq!(judge(&p, &field(how)), want, "{text} on {how}");
+            if how != &"unread" {
+                // Complete: the same verdicts.
+                let mut t = field(how);
+                t.partial = false;
+                t.cuts.clear();
+                assert_eq!(judge(&p, &t), want, "{text} on complete {how}");
+            }
+        }
+    }
+    // `eval` stays two-valued: a negated secure value holds there, which is
+    // why nothing that decides may use it.
+    let mut t = field("secure");
+    t.partial = false;
+    t.cuts.clear();
+    assert!(eval(&parsed("!(focused.value == x)"), &t));
+    // Value predicates never pass on a secure node, so `||` still decides
+    // through another part.
+    assert_eq!(judge(&parsed("focused.value == x || exists(id=pw)"), &t), T);
 }

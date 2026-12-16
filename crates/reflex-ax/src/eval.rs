@@ -24,6 +24,10 @@ const MAX_QUOTE: usize = 80;
 ///   nothing has focus or the focused node is secure.
 /// - `Value`: the value of the addressed node compares true. False when the
 ///   node is missing or secure: a secure value is never read.
+///
+/// Two-valued, so a secure value's `false` turns into `true` under `!`.
+/// Anything that decides (a check, a skip, a goal) must use [`judge`] or
+/// [`proven`], where such a value is unknown.
 /// - `Count`: the number of nodes matching the selector, index ignored.
 /// - `ChildCount`: the number of children of the addressed node. **False
 ///   when the node is missing, whatever the comparison**: a missing element
@@ -131,17 +135,23 @@ impl Facts {
 /// directions come from: a checker passes on [`Truth::True`] only, and
 /// [`Truth::False`] means "certainly not yet".
 ///
-/// On a complete tree it is [`eval`]. On a partial tree
+/// `focused.value` and `value(..)` on a secure node are unknown on every
+/// tree, complete or partial: its value is never read, so no check can
+/// pass or fail on it (a negation included). A node is secure when it was
+/// read as one, or when the read that would tell failed.
+///
+/// Otherwise, on a complete tree it is [`eval`]. On a partial tree
 /// ([`AxTree::partial`]) only what was read decides:
 ///
 /// - `exists(..)`: true when a match is present, unknown otherwise;
 /// - `focused(..)`: decided when the focused element is present (focus is
 ///   unique), unknown when it is not; with an index, false when the
 ///   focused element does not match at all, unknown otherwise (the index
-///   could shift);
+///   could shift). A mismatch on a node with a cut at its own path (some of
+///   its attributes may be unread) is unknown;
 /// - `focused.value`, `value(..)`: decided when the node is present and its
-///   value was read (`Some`, `Some("")` meaning read and empty); a secure
-///   node is false; a node absent, or whose read failed (`None`), unknown;
+///   value was read (`Some`, `Some("")` meaning read and empty); a node
+///   absent, or whose read failed (`None`), unknown;
 /// - `window.title`: decided when read, unknown when absent;
 /// - `frontmost`: true when the tree says so, unknown when it says no (a
 ///   failed read also says no); false for another app;
@@ -166,18 +176,51 @@ pub fn proven(predicate: &Predicate, tree: &AxTree) -> bool {
 /// [`judge`] with what is known outside the node tree given explicitly.
 pub(crate) fn judge_with(predicate: &Predicate, tree: &AxTree, facts: Facts) -> Truth {
     use Truth::Unknown;
+    match predicate {
+        Predicate::Not(inner) => return !judge_with(inner, tree, facts),
+        Predicate::All(parts) => {
+            let mut all = Truth::True;
+            for p in parts {
+                match judge_with(p, tree, facts) {
+                    Truth::False => return Truth::False,
+                    Unknown => all = Unknown,
+                    Truth::True => {}
+                }
+            }
+            return all;
+        }
+        Predicate::Any(parts) => {
+            let mut any = Truth::False;
+            for p in parts {
+                match judge_with(p, tree, facts) {
+                    Truth::True => return Truth::True,
+                    Unknown => any = Unknown,
+                    Truth::False => {}
+                }
+            }
+            return any;
+        }
+        _ => {}
+    }
+    // A secure node's value is withheld (never read), on any tree and
+    // whether the node is known secure or only may be: nothing about the
+    // value follows, in either direction.
+    let valued = match predicate {
+        Predicate::FocusedValue { .. } => tree.root.focused_node(),
+        Predicate::Value { target, .. } => tree.root.find(target),
+        _ => None,
+    };
+    if valued.is_some_and(|n| n.secure) {
+        return Unknown;
+    }
     if !tree.partial {
         return Truth::of(eval(predicate, tree));
     }
-    // A read value, compared; secure is decided false, not read unknown.
+    // A read value, compared; not read is unknown.
     let compare = |node: &AxNode, op: &reflex_types::TextOp, text: &str| {
-        if node.secure {
-            Truth::False
-        } else {
-            node.value
-                .as_deref()
-                .map_or(Unknown, |v| Truth::of(op.test(v, text)))
-        }
+        node.value
+            .as_deref()
+            .map_or(Unknown, |v| Truth::of(op.test(v, text)))
     };
     match predicate {
         Predicate::Exists(sel) => {
@@ -187,9 +230,11 @@ pub(crate) fn judge_with(predicate: &Predicate, tree: &AxTree, facts: Facts) -> 
                 Unknown
             }
         }
+        // A match is read evidence; a mismatch on a node whose own read
+        // failed in part (a title, a role) may come from the missing data.
         Predicate::Focused(sel) => match tree.root.focused_node() {
-            Some(node) if sel.index.is_none() => Truth::of(sel.matches(node)),
-            Some(node) if !sel.matches(node) => Truth::False,
+            Some(node) if sel.matches(node) && sel.index.is_none() => Truth::True,
+            Some(node) if !sel.matches(node) && !cut_at(tree, node) => Truth::False,
             Some(_) => Unknown,
             None if facts.focus_read => Truth::False,
             None => Unknown,
@@ -224,30 +269,38 @@ pub(crate) fn judge_with(predicate: &Predicate, tree: &AxTree, facts: Facts) -> 
             Some(node) => at_least(node.children.len(), *op, *n),
             None => Unknown,
         },
-        Predicate::Not(inner) => !judge_with(inner, tree, facts),
-        Predicate::All(parts) => {
-            let mut all = Truth::True;
-            for p in parts {
-                match judge_with(p, tree, facts) {
-                    Truth::False => return Truth::False,
-                    Unknown => all = Unknown,
-                    Truth::True => {}
-                }
-            }
-            all
-        }
-        Predicate::Any(parts) => {
-            let mut any = Truth::False;
-            for p in parts {
-                match judge_with(p, tree, facts) {
-                    Truth::True => return Truth::True,
-                    Unknown => any = Unknown,
-                    Truth::False => {}
-                }
-            }
-            any
-        }
+        // Handled above.
+        Predicate::Not(_) | Predicate::All(_) | Predicate::Any(_) => Unknown,
     }
+}
+
+/// True when `node` (a node of `tree`) may have lost some of its own
+/// attributes: a cut at its own path ([`AxTree::cuts`]), or a partial tree
+/// that records no cut paths. The walk puts a cut at every node whose role,
+/// subrole, title, value or other attribute could not be read.
+fn cut_at(tree: &AxTree, node: &AxNode) -> bool {
+    fn path_to(n: &AxNode, target: &AxNode, path: &mut Vec<usize>) -> bool {
+        if std::ptr::eq(n, target) {
+            return true;
+        }
+        for (i, c) in n.children.iter().enumerate() {
+            path.push(i);
+            if path_to(c, target, path) {
+                return true;
+            }
+            path.pop();
+        }
+        false
+    }
+    if !tree.partial {
+        return false;
+    }
+    if tree.cuts.is_empty() {
+        return true;
+    }
+    let mut path = Vec::new();
+    // A node not found in the tree is treated as cut.
+    !path_to(&tree.root, node, &mut path) || tree.cuts.contains(&path)
 }
 
 /// A comparison whose left side is only known to be at least `k`.
