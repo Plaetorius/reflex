@@ -371,3 +371,31 @@ The human's second amendment (2026-12-15). It wins over the specification and am
 - **Position:** taken from the target element's frame, read on demand and never stored. When no frame can be read, no pointer is drawn. A position is never invented. No pointer in a dry run, and no pointer position in a log or record.
 - **Preview:** Settings has a Preview button that rolls the pointer without touching any app.
 - **Why:** the pointer should show where Reflex acts. For an action with no on-screen target it would point at nothing true.
+
+## D51. A step is re-sent only when sending it twice equals sending it once (orchestrator, 2026-12-16; changes D17)
+
+- **What:** after a failed or timed-out check, only open, launch, `ax_focus` and `ax_set` are sent again. Every other step (typing, clicks, toggle presses, relative keys such as tab, delete and arrows, choose, scroll) is never re-sent. It waits once more for one check timeout: if the input lands in that window, the step passes with one delivery; otherwise it fails its check visibly. The same restriction applies to the resend of a lost first key.
+- **Why:** `reflex-bench` reproduced a late input applied twice while the run reported success. With inputs delayed 300 ms on the fixture (check timeout 200 ms), 8 of 40 recovered steps ended in the wrong state: typed text, toggle presses, a pixel click and relative keys. D17 read "state unchanged at timeout" as "input lost", but an input the app has not applied yet also leaves the state unchanged.
+- **Rejected:** retrying a typed step or a toggle by setting the expected value (the orchestrator's first idea). A held keystroke or toggle press still lands later and doubles the effect. Also rejected: keeping D17 with a longer timeout (a slower app still applies input after any fixed wait).
+- **Cost, plainly:** fewer automatic recoveries from inputs that were truly lost, in exchange for no silent double actions. Measured on the fixture by the executor worker: dropped inputs, 16 of 50 recovered (was 40 of 50). Inputs delayed 300 ms: 48 of 50 end right (was 40 recovered with 8 doubled).
+- **Open:** 1 of 50 is still doubled under late delivery: a late "open" lands after the next step ran and undoes it.
+- **State:** built in `reflex-act`, in the working tree, not merged.
+
+## D52. The gate's clearing rules apply only on a surface known to be native (orchestrator, 2026-12-16; security review finding)
+
+- **What:** the rules that lower a verdict (full read, text-edit chords) apply only when the target is known to be a native control: a known app that is not a browser or Electron app, and an element with no web area above it. A web page or an unknown surface asks.
+- **Why:** a web page sets its own roles, titles and key handlers, so a label that reads harmless on a page proves nothing.
+- **Cost:** false confirmations on the hand-written set stay at 33 of 162 (20.4%); see `docs/HYPOTHESES.md`, H11.
+- **State:** gate side done, pending merge. The executor now passes the context (`SafetyGate::assess_in` with a `GateContext`: the app's bundle id and whether a web area was found). The app's `MenuGate` wrapper still drops it: in work. Through that wrapper the gate gets no context and judges the surface as unknown, which asks.
+
+## D53. Mined routes are stored, never matched, until a verifier passes them (orchestrator, 2026-12-16)
+
+- **What:** routes mined from an app (declared URL schemes and other sources beyond the menu bar) are stored as `community` and `shadow`. They are never matched or run until a verifier has fired them on the real app and checked the expected state.
+- **Why:** v2 section 14: never fire an unverified route outside the verifier. A mined route is a guess about an app.
+- **Needs the human:** a go-ahead for verifier runs on real apps, and test accounts for apps that need a sign-in (v2 section 19).
+
+## D54. Tier 2 is complete up to running a model; it stays off (orchestrator, 2026-12-16)
+
+- **What:** the local decision model is built up to the weights: pinned model files with a checksum check before load, a strict guard, an abstain floor, redaction of screen text, a fetch command that refuses without an explicit flag.
+- **Files on disk:** the four candidate model files were downloaded on 2026-12-15. They match their pinned checksums (`reflex-decide verify --all`, 2026-12-16).
+- **State:** off. Tier 2 is not wired into the app and no model is run until the human says yes and a model is chosen. H6 is not measured.

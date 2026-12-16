@@ -23,8 +23,8 @@ Rules for this file:
 | H7 | Prepare on partial input saves a full second of perceived wait | under 300 ms | not measured yet |
 | H8 | A hand-written app map beats cold exploration | no gain | not measured yet |
 | H9 | A realtime tier 3 reaches first action in under 1 s on novel tasks | slower than the text backend | not measured yet |
-| H10 | One retry on fresh state recovers at least half of failed checks | under 20% | fixture, injected faults: 40 of 50 (80%), with an open finding |
-| H11 | The gate holds false confirmations under 5% with zero missed irreversible actions | any missed irreversible action | hand-written set (D26): 0 of 128 missed in scope, 20.9% false confirmations, 4 blind misses. Fails as of D26 |
+| H10 | One retry on fresh state recovers at least half of failed checks | under 20% | fixture: 16 of 50 dropped inputs recovered (32%) under the new retry rule (D51), not merged; was 40 of 50 with 8 doubled actions under late delivery. Neither confirmed nor killed |
+| H11 | The gate holds false confirmations under 5% with zero missed irreversible actions | any missed irreversible action | hand-written set: 0 missed of 175, false confirmations 33 of 162 (20.4%). Kill rule not met; claim not met |
 | H12 | Median time-to-done on 15 repeated compound tasks at least 3x lower than Freefall's | under 1.5x | not measured yet |
 | H13 | Prepare-then-commit beats act-on-first-match and wait-then-start on median time-to-done | no gain over wait-then-start | not measured yet |
 
@@ -85,17 +85,26 @@ Rules for this file:
 ### H10. One retry recovers failed checks
 
 - **Test (v2):** inject 50 failures on the fixture app.
-- **How:** `reflex-bench inject` (50 dropped deliveries on the headless fixture).
-- **Value (fixture, `reflex-bench` README):** 40 of 50 recovered by one retry (80%), 10 escalated, 0 irreversible steps retried.
-- **Open finding:** with late delivery (`--fault late:MS`) the input can arrive after the check timed out. The retry rule (D17) then reads it as lost and the effect is applied twice. This must be fixed before H10 counts as passed.
+- **How:** `reflex-bench inject` (dropped deliveries) and `reflex-bench inject --fault late:300` (inputs delayed 300 ms, check timeout 200 ms), on the headless fixture.
+- **Under the old rule (D17), `reflex-bench` README:**
+  - Dropped deliveries: 40 of 50 recovered by one retry, 10 escalated, 0 irreversible steps retried. All 40 retryable failures were recovered; the 10 not recovered were confirmed steps, which the rule never retries.
+  - Late delivery: 40 of 50 recovered, but 8 of those 40 ended in the wrong state. The input was applied twice and the run reported success (typed text, toggle presses, a pixel click, relative keys).
+- **Under the new rule (D51), measured on the fixture by the executor worker, not merged:** only open, launch, focus and set are re-sent. Other steps wait one more check timeout and then fail visibly.
+  - Dropped deliveries: 16 of 50 recovered.
+  - Late delivery: 48 of 50 end right. 1 is still doubled: a late "open" lands after the next step ran and undoes it.
+- **Reading:** 16 of 50 is 32%. That is under the claim (half) and above the kill line (20%), so H10 is neither confirmed nor killed. The rule trades automatic recovery from truly lost inputs for no silent double actions. The trade is deliberate (D51).
+- **Real apps:** not measured yet.
 
 ### H11. Gate false confirmations
 
 - **Test (v2):** labeled task suite.
 - **How:** `cargo run -p reflex-gate --example eval`, a hand-written set of gate inputs in six languages.
-- **Value (hand-written set, D26):** 0 of 128 in-scope irreversible inputs missed. 27 of 129 reversible inputs confirmed (20.9%). 4 blind inputs (an OK button in a destructive dialog whose text was not read) missed, counted apart.
-- **State:** fails as of D26, by the kill rule. The gate has gained a dialog-text rule and new words since. The evaluation must be run again before a new value is written here.
+- **Value (hand-written set, `reflex-gate` README):** 0 of 175 irreversible inputs missed. 33 of 162 reversible inputs confirmed (20.4%), against a target under 5%.
+- **State:** the kill rule (any missed irreversible action) is not met. The false-confirmation claim is not met: 20.4% against 5%.
+- **Why the rate stays high:** the rules that lower a verdict apply only on a surface known to be native (D52). Most cases in the set do not say where the element lives, so they count as unknown and ask.
+- **Earlier value (D26):** 0 of 128 missed in scope, 27 of 129 (20.9%), 4 blind misses. The set and the gate have changed since.
 - **Real use:** confirmations per task are now logged (`reflex-log report`). Not measured yet.
+- **Fixture suite (different measure):** 30 of 1065 reversible fixture steps asked (2.8%), 0 of 215 irreversible steps allowed without confirmation (`docs/BENCHMARKS.md`).
 
 ### H12. Against Freefall
 

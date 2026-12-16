@@ -18,9 +18,12 @@ Legend: `[x]` done, `[ ]` open, `[~]` in work.
 - [ ] 6.1 input trait for sources without text (intent candidates with confidence)
 - [ ] Section 12 logging: `intents` and `retries` on the request record
 - [~] 8.5 gate word list audit against v2's list
+- [~] Gate clearing rules only on native surfaces (D52): gate side done, pending merge
+- [~] Gate context in the executor (D52): executor passes it; the app's `MenuGate` wrapper still drops it
+- [~] Retry only steps whose second send equals one (D51): built in `reflex-act`, not merged; 1 late open still doubles
 - [ ] Window predicates (`window.minimized`, `window.full_screen`, `hidden(app)`)
 - [ ] Plan errors: "goal not reached", "plan not allowed for this app"
-- [~] Automation permission step for Apple Event calls
+- [~] Automation permission step for Apple Event calls (shell side done)
 - [ ] Menu-bar click reported dead on the human's Mac: find the cause
 - [ ] Menu scanner on by default (`menus.enabled`) — needs the human: one real menu command
 - [ ] Spoken "yes" to a prompt — needs the human
@@ -38,13 +41,15 @@ Legend: `[x]` done, `[ ]` open, `[~]` in work.
 ## C. Measure (M3)
 
 - [~] `reflex-bench`: one command for measured numbers
+- [ ] Late-fault injection (`--fault late:MS`) in the `results` output
+- [ ] Bench latencies from a run on an idle machine (`docs/BENCHMARKS.md` withholds them)
 - [x] `docs/HYPOTHESES.md`
 - [ ] A labeled week of real use; H1 — needs the human
 
 ## D. Tier 2 (M4)
 
-- [ ] Local decision model behind the tier 2 trait (crate compiles, paused)
-- [ ] Weights download — needs the human (approval)
+- [x] Tier 2 up to the weights: pinned models with checksum check, guard, abstain floor, screen text redaction, fetch refuses without a flag (D54)
+- [ ] Tier 2 wired into the app, and a model chosen — needs the human (yes and model choice; files already on disk, D54)
 
 ## E. Tier 3 complete (M5)
 
@@ -62,16 +67,17 @@ Legend: `[x]` done, `[ ]` open, `[~]` in work.
 - [x] Settings, History, Practice windows; launch at login
 - [x] Cat mascot, menu-bar cat, app icon, Dock menu
 - [x] Yarn ball pointer for presses and clicks, tied to the pill; preview
-- [ ] Overlay replies (short answers in the pill)
-- [ ] Pointing and "show me"
-- [ ] Spoken replies
-- [ ] Background mode and speed modes exposed in Settings
+- [ ] Overlay replies (short answers in the pill) — shell side done; engine side open
+- [ ] Pointing and "show me" — shell side done (annotations); engine side open
+- [ ] Spoken replies (local, optional) — shell side done; engine side open
+- [ ] Background mode and speed modes in Settings — shell side done; engine side open
+- [ ] Yarn string drawn over the pill text: fix
 - [ ] Signed release build (identity) — needs the human for anything public
 
 ## H. Registry (M8)
 
 - [x] Menu-bar scanner (switchable)
-- [ ] Route mining beyond menus
+- [~] Route mining beyond menus: mined routes stored only, never matched before a verifier passes them (D53); in the working tree, not merged
 - [ ] Verifier and re-verification on app update
 - [ ] Verifier runs on real apps — needs the human (go-ahead, test accounts)
 
