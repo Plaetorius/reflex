@@ -2450,10 +2450,31 @@ impl Tier1 {
                 .filter(|n| !n.is_empty())
         };
         let holds = |seq: &[String]| names().any(|n| seq.windows(n.len()).any(|w| w == &n[..]));
+        // A trigger the words fit may name its app with the last word of
+        // a name of two words or more in the other number (`apple note`
+        // of Apple Notes). Never a one-word name: `note` names nothing.
+        let other_number = |n: &Vec<String>| -> Option<Vec<String>> {
+            let (last, head) = n.split_last()?;
+            if head.is_empty() || last.chars().count() < 3 {
+                return None;
+            }
+            let flipped = match last.strip_suffix('s') {
+                Some(one) if one.chars().count() >= 3 => one.to_owned(),
+                _ => format!("{last}s"),
+            };
+            let mut v = head.to_vec();
+            v.push(flipped);
+            Some(v)
+        };
+        let holds_variant = |seq: &[String]| {
+            names()
+                .filter_map(other_number)
+                .any(|n| seq.windows(n.len()).any(|w| w == &n[..]))
+        };
         holds(words)
             || trigger.is_some_and(|t| {
                 let lits: Vec<String> = t.literals().map(str::to_owned).collect();
-                holds(&lits)
+                holds(&lits) || holds_variant(&lits)
             })
             || fuzzy.iter().any(|f| {
                 let w = fold_numbers(raw_words(&f.name));

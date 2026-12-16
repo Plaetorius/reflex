@@ -216,3 +216,25 @@ fn a_required_slot_left_empty_is_asked_for_only() {
     let ds = m.on_typed("pause", T0).unwrap();
     assert!(!any(&ds, |a| matches!(a, Action::Ask { .. })), "{ds:#?}");
 }
+
+/// A trigger that names its app in the other number (`apple note` of
+/// Apple Notes) names the app when the request fits it; a generic `note`
+/// never does.
+#[test]
+fn a_trigger_naming_its_app_in_the_other_number_is_in_scope() {
+    let mut m = calendar_apps();
+    let notes = "notes.new_note_with_text";
+    for front in [None, Some("com.brave.Browser")] {
+        for text in [
+            "new apple note saying hello",
+            "write hello in a new apple note",
+        ] {
+            assert_eq!(says(&mut m, front, text), [notes], "{front:?} {text}");
+        }
+        // No app named: not Notes' routine.
+        assert!(
+            !says(&mut m, front, "new note saying hello").contains(&notes.to_owned()),
+            "{front:?}"
+        );
+    }
+}

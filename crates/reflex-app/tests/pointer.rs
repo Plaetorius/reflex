@@ -78,33 +78,52 @@ impl H {
 }
 
 #[test]
-fn a_live_step_sends_one_pointer_then_the_end_hides_it() {
+fn a_step_that_sets_a_value_shows_no_pointer() {
+    // Only presses and clicks are shown; "mute fixture" sets a value.
     let mut h = harness(ExecMode::Background, true, true);
     h.session.handle(Input::Typed("mute fixture".into()));
     let seen = h.pointers();
-    assert_eq!(seen.len(), 2, "{seen:?}");
-    match &seen[0] {
-        UiEvent::Pointer(p) => {
-            assert_eq!((p.x, p.y, p.w, p.h), (FRAME.x, FRAME.y, FRAME.w, FRAME.h));
-            assert_eq!(p.action, PointerAction::Type);
-            // Never the value set.
-            assert_ne!(p.label.as_deref(), Some("1"));
-        }
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(seen[1], UiEvent::PointerHide);
-    // The protocol message the shell gets.
-    let out = Out::from(seen[0].clone());
-    assert!(matches!(
-        out,
-        Out::Pointer {
-            action: PointerAction::Type,
-            ..
-        }
-    ));
+    assert!(
+        seen.iter().all(|e| !matches!(e, UiEvent::Pointer(_))),
+        "{seen:?}"
+    );
     // No coordinate in any record.
     let all = format!("{:?}{:?}", h.recorder.records(), h.recorder.requests());
     assert!(!all.contains("7123") && !all.contains("8231"), "{all}");
+}
+
+#[test]
+fn only_a_press_or_click_of_a_control_on_screen_is_shown() {
+    let hint = |action: TargetAction, frame: Option<Frame>| TargetHint {
+        frame,
+        role: Some("Button".into()),
+        title: Some("Send".into()),
+        action,
+        secure: false,
+    };
+    let press = PointerTarget::of(&hint(TargetAction::Press, Some(FRAME))).unwrap();
+    assert_eq!(
+        (press.x, press.y, press.w, press.h),
+        (FRAME.x, FRAME.y, FRAME.w, FRAME.h)
+    );
+    assert_eq!(press.action, PointerAction::Press);
+    assert!(matches!(
+        Out::from(UiEvent::Pointer(press)),
+        Out::Pointer {
+            action: PointerAction::Press,
+            ..
+        }
+    ));
+    assert!(PointerTarget::of(&hint(TargetAction::Click, Some(FRAME))).is_some());
+    assert!(PointerTarget::of(&hint(TargetAction::Type, Some(FRAME))).is_none());
+    assert!(PointerTarget::of(&hint(TargetAction::Focus, Some(FRAME))).is_none());
+    // An item of a closed menu has no size: it is not on screen.
+    let flat = Frame {
+        w: 0.0,
+        h: 0.0,
+        ..FRAME
+    };
+    assert!(PointerTarget::of(&hint(TargetAction::Press, Some(flat))).is_none());
 }
 
 #[test]
@@ -136,12 +155,11 @@ fn a_secure_target_has_no_label_and_no_frame_means_no_pointer() {
         frame,
         role: Some("TextField".into()),
         title: Some("Password".into()),
-        action: TargetAction::Focus,
+        action: TargetAction::Press,
         secure,
     };
     let open = PointerTarget::of(&hint(false, Some(FRAME))).unwrap();
     assert_eq!(open.label.as_deref(), Some("Password"));
-    assert_eq!(open.action, PointerAction::Focus);
     let secure = PointerTarget::of(&hint(true, Some(FRAME))).unwrap();
     assert_eq!(secure.label, None);
     assert!(PointerTarget::of(&hint(false, None)).is_none());

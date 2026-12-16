@@ -263,23 +263,26 @@ pub struct PointerTarget {
 impl Eq for PointerTarget {}
 
 impl PointerTarget {
-    /// The pointer for a hint, or `None` when it has no frame (a position
+    /// The pointer for a press or click hint, or `None` otherwise or when it has no frame (a position
     /// is never made up). A secure field's title is never sent.
     pub fn of(hint: &reflex_act::TargetHint) -> Option<PointerTarget> {
         use crate::protocol::PointerAction as P;
         use reflex_act::TargetAction as T;
-        let f = hint.frame?;
+        // Only a press or click of a control is shown: typing and focus
+        // changes need no pointer. A control with no size is not on screen
+        // (an item of a closed menu), so it is not shown either.
+        let action = match hint.action {
+            T::Press => P::Press,
+            T::Click => P::Click,
+            T::Type | T::Focus => return None,
+        };
+        let f = hint.frame.filter(|f| f.w > 0.0 && f.h > 0.0)?;
         Some(PointerTarget {
             x: f.x,
             y: f.y,
             w: f.w,
             h: f.h,
-            action: match hint.action {
-                T::Press => P::Press,
-                T::Click => P::Click,
-                T::Type => P::Type,
-                T::Focus => P::Focus,
-            },
+            action,
             label: if hint.secure {
                 None
             } else {
