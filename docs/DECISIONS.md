@@ -308,3 +308,33 @@ The human's second amendment (2026-12-15). It wins over the specification and am
 - **What:** `start_mode` defaults to `real`. The spec's rule "Dry-run is the default" is replaced, by the human, for the app.
 - **Kept:** the visible indicator (REAL in the menu bar and on the pill), the click to go back to dry, `--dry`, the safety gate and every confirm prompt.
 - **One-shot `reflex run`:** dry unless `--real` is given; the configuration does not count there, so scripts and tests never send input by accident.
+
+## D43. Audio may be kept on the machine when the human switches it on (the human's decision, 2026-12-16)
+
+- **What:** `keep_audio: true` saves each talk-key press as a WAV plus its transcript in the `recordings` folder of the support directory. Default off; off when the settings file cannot be read.
+- **Why:** recognition of short commands failed about half the time on real speech, and the synthetic voice does not fail the same way. Real presses are the test set.
+- **Kept:** no network code in the voice crate; folder 0700, files 0600; `reflex recordings clear` deletes them.
+
+## D44. The recognizer prefers known command phrases, under fixed rules (2026-12-16)
+
+- **What:** each final transcript is compared by text with the phrases of the active routines (up to 2000); the 16 closest are scored with the speech model; one may replace the final.
+- **Never:** a phrase that lacks a negation or correction word the speech had; a phrase that drops heard words other than fillers; a phrase far from what was heard. When the streaming and final models disagree on a negation, the reading with the negation wins.
+- **Raw text:** `TranscriptUpdate::Heard` carries what the recognizer itself heard, just before the `Final` it belongs to. A consumer that cannot pair them treats the raw text as unknown.
+- **Numbers (synthetic `say` voices, 180 commands, measured by our benchmark):** exact command 61% without phrases, 87% with; key up to final p50 89 ms, p95 116 ms. Real speech: not measured yet.
+
+## D45. A confirm prompt can be answered by voice (2026-12-16)
+
+- **Yes words:** "yes", "confirm", "do it", "go ahead", and only as the whole raw transcript. "okay", "yeah" and "yep" are what the model writes for fillers and noise, so they confirm nothing.
+- **Conditions for yes:** the prompt open at key down, reported fully shown by the shell, past the same guard time as the Return key (500 ms), raw text known for every final of the press. Anything else can mean no, never yes.
+- **No model decides.** The transcript comes from the local speech models only.
+
+## D46. A copy of an app at another path is accepted only by signature (2026-12-16)
+
+- **Why:** self-updating apps (Discord) run from their own update folder, not from the installed path.
+- **Rule:** the running process must satisfy a code requirement anchored to Apple's chain, with the Team ID of the verified copy (itself checked first) and the same identifier; all architectures and nested code; ad-hoc signatures refused; trust cached per process identity (pid and start time). An app at its exact verified path pays no check.
+
+## D47. Discord messages (the human asked for it, 2026-12-16)
+
+- **Route:** keyboard: quick switcher, name, Return, text, Return. No ids, no API.
+- **Checks:** the switcher field has focus before the name is typed; the window title equals the name exactly before any text; the message box is empty before and holds exactly the text after; the send step has risk `send`, so the gate always asks.
+- **State:** `shadow` in the repo until one supervised run. The human fears a bot ban: no trial loops, one supervised run per change, workers never run against Discord.
