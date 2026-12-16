@@ -71,20 +71,40 @@ struct RunState {
     /// mode, or an activation of its own) and no key has been delivered
     /// since: the next key step first waits for the app to take input.
     activated: std::cell::Cell<bool>,
-    /// A dry run's one read of the target app, shared by the goal check and
-    /// every step: nothing is delivered, so the state does not change, and
-    /// a large tree (Calendar's, near the node limit, ~0.75 s) is read
-    /// once instead of once per step.
-    dry_tree: std::cell::RefCell<Option<(Option<AppId>, Option<AxTree>)>>,
+    /// The read of the target app made before anything was delivered in
+    /// this run, shared by the goal check and the steps until the first
+    /// delivery (always, in a dry run): the state has not been changed by
+    /// the run, and a large tree (Calendar's, near the node limit, ~0.75 s)
+    /// is read once per request instead of once per step.
+    tree_before_input: std::cell::RefCell<Option<(Option<AppId>, Option<AxTree>)>>,
+    /// Something was delivered in this run: a tree read before is stale.
+    delivered: std::cell::Cell<bool>,
 }
 
-/// [`observe`] for a step or a goal check of a run: in a dry run the
-/// last read of the same app is reused.
+impl RunState {
+    /// Called after a step that delivered something.
+    fn delivered(&self) {
+        self.delivered.set(true);
+        self.tree_before_input.borrow_mut().take();
+    }
+
+    /// The tree read before any input, when one was read for `app`.
+    fn read_before_input(&self, app: Option<&AppId>) -> Option<AxTree> {
+        match &*self.tree_before_input.borrow() {
+            Some((a, tree)) if a.as_ref() == app => tree.clone(),
+            _ => None,
+        }
+    }
+}
+
+/// [`observe`] for a step or a goal check of a run: until the run
+/// delivers anything (in a dry run, always), the last read of the same app
+/// is reused.
 fn observe_in(exec: &Executor, app: Option<&AppId>, run: &RunState) -> Option<AxTree> {
-    if is_live(exec) {
+    if is_live(exec) && run.delivered.get() {
         return observe(exec, app);
     }
-    let mut cached = run.dry_tree.borrow_mut();
+    let mut cached = run.tree_before_input.borrow_mut();
     match &*cached {
         Some((a, tree)) if a.as_ref() == app => tree.clone(),
         _ => {
@@ -277,6 +297,7 @@ fn assess(
     action: &StepAction,
     tree: Option<&AxTree>,
     app: Option<&AppId>,
+    front_hint: Option<bool>,
 ) -> Result<Gated, ExecError> {
     if matches!(action, StepAction::Click(_)) && !exec.config.allow_click {
         return Err(ExecError::ClickDisabled);
@@ -298,7 +319,9 @@ fn assess(
         return Err(ActError::Invalid(problem).into());
     }
     let frontmost_matters = posts_to_frontmost(exec, action);
-    if frontmost_matters && !tree.is_some_and(|t| t.frontmost) {
+    // From the tree when one was read, else from facts read without one.
+    let front = tree.map(|t| t.frontmost).or(front_hint).unwrap_or(false);
+    if frontmost_matters && !front {
         let app = app.cloned().unwrap_or_else(|| AppId::from("unknown"));
         return Err(ExecError::NotFrontmost(app));
     }
@@ -314,7 +337,7 @@ fn assess(
     let input = gate_input(step, action, node.as_ref(), context);
     let decision = exec.gate.assess(&input);
     let identity = Identity {
-        frontmost: frontmost_matters.then(|| tree.is_some_and(|t| t.frontmost)),
+        frontmost: frontmost_matters.then_some(front),
         path: path.clone().filter(|_| kind != TargetKind::None),
         node: node.as_ref().map(|n| {
             (
@@ -620,6 +643,65 @@ fn proven_now(
     }
 }
 
+/// Judges `predicate` without a full tree: from tree-free facts, else
+/// from the executor's quick check (`reflex_ax::QuickCheck`: targeted reads
+/// that skip the menu bar). `None` when neither can be asked (no quick
+/// check, or a predicate it does not support): only a tree answers then.
+/// `Some(Unknown)` when the quick check was asked and gave no verdict.
+fn quick_truth(exec: &Executor, app: Option<&AppId>, predicate: &Predicate) -> Option<Truth> {
+    let free = free_truth_for(exec, app, predicate);
+    if free != Truth::Unknown {
+        return Some(free);
+    }
+    let (Some(q), Some(app)) = (&exec.quick, app) else {
+        return None;
+    };
+    match q.quick_check(app, predicate)? {
+        Ok(b) => Some(truth_of(b)),
+        Err(_) => Some(Truth::Unknown),
+    }
+}
+
+/// Whether `app` is in front, judged without its tree; `None` unknown.
+fn front_hint(exec: &Executor, app: &AppId) -> Option<bool> {
+    match tree_free(exec, app, &Predicate::Frontmost(app.clone())) {
+        Truth::True => Some(true),
+        Truth::False => Some(false),
+        Truth::Unknown => None,
+    }
+}
+
+/// True when the step needs the target's tree to be carried out or gated:
+/// an element to resolve, text to type (secure state, window), or a key
+/// the gate judges by what has focus or by the enclosing dialog (`return`,
+/// `enter`, `space`, a key with no `cmd`/`ctrl`). A `cmd`/`ctrl` shortcut,
+/// a launch, an open, a quit or a call needs none.
+fn needs_tree(action: &StepAction) -> bool {
+    match action {
+        StepAction::Launch(_)
+        | StepAction::Open(_)
+        | StepAction::Quit(_)
+        | StepAction::Call { .. } => false,
+        StepAction::Press(chord) => !chord.parse::<reflex_types::KeyChord>().is_ok_and(|c| {
+            let key = c.key.to_ascii_lowercase();
+            let return_like = matches!(key.as_str(), "return" | "enter")
+                || (c.mods.ctrl && matches!(key.as_str(), "m" | "j"));
+            (c.mods.cmd || c.mods.ctrl) && !return_like && key != "space"
+        }),
+        _ => true,
+    }
+}
+
+/// The tree kept as a step's "after" state: none for a routine step (it
+/// is for records only, and a full read costs ~0.75 s on a large app),
+/// a fresh read for a plan step (its trace keeps it).
+fn after_tree(exec: &Executor, app: &AppId, sc: &StepCtx<'_>) -> Option<AxTree> {
+    if sc.route.is_some() {
+        return None;
+    }
+    exec.source.snapshot(app).ok()
+}
+
 /// Polls a predicate that needs no tree and names a process (`running`):
 /// the process list is asked fresh at every read until it is proven, the
 /// timeout passes ([`CheckOutcome::TimedOut`], also when the source never
@@ -711,6 +793,9 @@ struct Draft<'a> {
     after: Option<AxTree>,
     passed_late: bool,
     unreadable: bool,
+    /// The step reads no tree: its action and its gate need none (see
+    /// [`needs_tree`]); the front is judged without one.
+    light: bool,
     /// This step's key delivery is the first since the engine brought the
     /// app forward in this run.
     first_after_activation: bool,
@@ -767,6 +852,7 @@ impl<'a> Draft<'a> {
             after: None,
             passed_late: false,
             unreadable: false,
+            light: false,
             first_after_activation: false,
             check_timeout: None,
             user_pause: Duration::ZERO,
@@ -1292,9 +1378,14 @@ fn reobserve(
     d: &mut Draft<'_>,
 ) -> (Option<AxTree>, Result<Gated, ExecError>) {
     let t = Instant::now();
+    if d.light {
+        let hint = front_hint(exec, app);
+        d.extra_observation += t.elapsed();
+        return (None, assess(exec, step, &d.action, None, Some(app), hint));
+    }
     let fresh = exec.source.snapshot(app).ok();
     d.extra_observation += t.elapsed();
-    let gated = assess(exec, step, &d.action, fresh.as_ref(), Some(app));
+    let gated = assess(exec, step, &d.action, fresh.as_ref(), Some(app), None);
     (fresh, gated)
 }
 
@@ -1330,7 +1421,21 @@ fn execute(
     // is skipped: nothing to gate, nothing delivered (amendment 2). A step
     // with a risk label always runs, gated: its effect may not be visible
     // in the predicate (a second message with the same text).
-    let mut state = observe_in(exec, sc.app, sc.run);
+    // A routine step whose action and gate need no tree reads none: its
+    // skip check and the front are judged from facts read without one
+    // (Calendar's full tree costs ~0.75 s). Unknown there, the tree is
+    // read as for any step. Plan steps keep their trees for the trace.
+    d.light = sc.route.is_some() && !needs_tree(&d.action);
+    let mut front = None;
+    if d.light && posts_to_frontmost(exec, &d.action) {
+        front = sc.app.and_then(|a| front_hint(exec, a));
+        d.light = front.is_some();
+    }
+    let mut state = if d.light {
+        None
+    } else {
+        observe_in(exec, sc.app, sc.run)
+    };
     if let (true, CheckKind::Predicate, Some(predicate), None) = (
         sc.may_skip,
         step.check_kind(),
@@ -1345,7 +1450,31 @@ fn execute(
         // hold before).
         // `running(..)` is asked fresh; a check that needs no tree is judged
         // without one.
-        if !step.always && proven_now(exec, sc.app, predicate, state.as_ref()) {
+        // A light step whose check the quick path cannot answer uses a
+        // tree this run already read before any input, if any; otherwise it
+        // is not skipped (unknown never skips) and nothing is read for it.
+        let quick = if d.light && !step.always {
+            quick_truth(exec, sc.app, predicate)
+        } else {
+            None
+        };
+        if d.light && !step.always && quick.is_none() {
+            // Only a tree answers this check: read it (shared until the
+            // run delivers anything).
+            d.light = false;
+            front = None;
+            state = observe_in(exec, sc.app, sc.run);
+        }
+        let proven = !step.always
+            && match quick {
+                Some(Truth::Unknown) => sc
+                    .run
+                    .read_before_input(sc.app)
+                    .is_some_and(|t| proven_now(exec, sc.app, predicate, Some(&t))),
+                Some(t) if d.light => t == Truth::True,
+                _ => proven_now(exec, sc.app, predicate, state.as_ref()),
+            };
+        if proven {
             d.before = state;
             d.check = Some(CheckRecord {
                 predicate: d.predicate_text(predicate),
@@ -1359,7 +1488,7 @@ fn execute(
     }
 
     // Resolve the target, refuse what must not reach the gate.
-    let mut first = assess(exec, step, &d.action, state.as_ref(), sc.app);
+    let mut first = assess(exec, step, &d.action, state.as_ref(), sc.app, front);
     // In drive mode a target that lost the front (another app took it back
     // after an earlier step brought it forward) is activated once more and
     // read again; only then is the step refused as not frontmost.
@@ -1373,9 +1502,13 @@ fn execute(
                     d.notes
                         .push("the target had lost the front: activated it once more".to_owned());
                     let t = Instant::now();
-                    state = observe(exec, sc.app);
+                    if d.light {
+                        front = front_hint(exec, app);
+                    } else {
+                        state = observe(exec, sc.app);
+                    }
                     d.extra_observation += t.elapsed();
-                    first = assess(exec, step, &d.action, state.as_ref(), sc.app);
+                    first = assess(exec, step, &d.action, state.as_ref(), sc.app, front);
                 }
                 Err(e) => d.notes.push(format!(
                     "the target had lost the front and could not be activated again: {}",
@@ -1458,6 +1591,9 @@ fn execute(
             match keys_go_to_target(exec, app, &mut d) {
                 Ok(false) => {}
                 Ok(true) => {
+                    // An activation may move focus: from here the state is
+                    // read and compared in full, even for a light step.
+                    d.light = false;
                     wait_ready(exec, app, cancel, &mut d);
                     d.first_after_activation = true;
                     if let Some(status) = before_delivery(exec, cancel, &mut d) {
@@ -1471,7 +1607,9 @@ fn execute(
                 }
             }
         }
-        if !depends_on_state(exec, &d.action) {
+        // A light step's gate depends on nothing on screen, and the front
+        // was proven just above: nothing to read again.
+        if !depends_on_state(exec, &d.action) || d.light {
             break;
         }
         let (fresh, next) = reobserve(exec, step, app, &mut d);
@@ -1562,7 +1700,7 @@ fn execute(
                 kind,
                 passed: false,
             });
-            d.after = exec.source.snapshot(app).ok();
+            d.after = after_tree(exec, app, sc);
             StepStatus::Done
         }
     };
@@ -1625,12 +1763,12 @@ fn check_and_recover(
                 d.clocks.app_response_us = Some(micros(app_response));
                 d.clocks.feedback_us = Some(micros(feedback));
                 d.check = Some(record(d, true));
-                d.after = exec.source.snapshot(app).ok();
+                d.after = after_tree(exec, app, d.sc);
                 return StepStatus::Done;
             }
             CheckOutcome::Cancelled => {
                 d.check = Some(record(d, false));
-                d.after = exec.source.snapshot(app).ok();
+                d.after = after_tree(exec, app, d.sc);
                 return StepStatus::Stopped;
             }
             CheckOutcome::TimedOut => format!("timed out after {} ms", timeout.as_millis()),
@@ -1708,6 +1846,7 @@ fn check_and_recover(
                     }
                 };
                 if activated {
+                    d.light = false;
                     wait_ready(exec, app, cancel, d);
                     if let Some(status) = before_delivery(exec, cancel, d) {
                         d.check = Some(record(d, false));
@@ -2083,11 +2222,22 @@ fn run_routine_inner(
         .iter()
         .any(|r| r.steps().iter().any(|s| s.always));
     if let (Some(goal), false) = (&goal, has_always) {
-        let tree = observe_in(exec, app.as_ref(), &run_state);
+        // Answered without a full tree when the quick path can; otherwise
+        // read once (and, in a dry run, shared with the steps).
+        let (proven, tree) = match quick_truth(exec, app.as_ref(), goal) {
+            Some(Truth::True) => (true, None),
+            Some(Truth::False) => (false, None),
+            // A goal no fast read settles is read in full: a routine that
+            // toggles must not run when its goal already holds.
+            _ => {
+                let tree = observe_in(exec, app.as_ref(), &run_state);
+                (proven_now(exec, app.as_ref(), goal, tree.as_ref()), tree)
+            }
+        };
         // Only a proven goal skips the routine; unknown runs it. A goal
         // that needs no tree (`!running(x)`, the app not running) is judged
         // without one.
-        if proven_now(exec, app.as_ref(), goal, tree.as_ref()) {
+        if proven {
             let first = route_order(routine, ctx, background)
                 .into_iter()
                 .find(|&i| missing_slot(&routine.routes[i].steps(), slots).is_none());
@@ -2170,6 +2320,9 @@ fn run_routine_inner(
                 route: Some(index),
             };
             let outcome = execute(exec, step, slots, &sc, cancel);
+            if outcome.deliveries > 0 {
+                run_state.delivered();
+            }
             if i == 0 {
                 let unsupported = match &outcome.status {
                     StepStatus::Failed(ExecError::Act(ActError::Unsupported(why))) => {

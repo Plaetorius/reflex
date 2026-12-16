@@ -315,6 +315,31 @@ has no tree left, and an app not running before a quit routine is a goal
 already true. A process list that does not answer is unknown, which
 never passes, negated or not: the check or goal fails at its timeout.
 
+**Full reads.** A full snapshot of a large app is slow (Calendar's tree
+reaches the 3000-node limit, 2601 nodes of them its menu bar: ~0.75 s), so
+the engine reads one only when nothing cheaper settles the question:
+
+- The goal before acting, and a step's "already holds" check, are judged
+  first without a tree: `frontmost` and `running` from tree-free facts,
+  anything else the executor's `QuickCheck` supports (`reflex_ax::MacAx`:
+  targeted reads that skip the menu bar). A goal the quick path cannot
+  settle is read in full (a routine that toggles must not run when its
+  goal holds). A step's check that it tried and could not settle is not
+  read for: unknown never skips, so the step runs.
+- A routine step whose action and gate need no tree reads none: `launch`,
+  `open`, `quit`, `call`, and a `cmd`/`ctrl` shortcut other than
+  `return`/`enter`/`space` (the gate judges those keys by the chord only).
+  In drive mode its front is judged without the tree, and before delivery
+  it is proven again (`keys_go_to_target`); only after an activation of
+  its own is the state read and compared in full. An element to resolve,
+  typed text, or a key judged by focus or by the enclosing dialog still
+  reads the tree.
+- A tree read before the run delivers anything is shared by the goal
+  check and the steps (in a dry run, for the whole run).
+- A routine step keeps no "after" tree (records fall back to the "before"
+  tree, or to the form of an identifier); plan steps keep theirs for the
+  trace.
+
 **Unanswered reads.** A source error while a step or goal is checked (the
 app "did not answer", is not registered yet, has no window yet: a cold
 start) is unknown, not a failed check: the check is tried again until the

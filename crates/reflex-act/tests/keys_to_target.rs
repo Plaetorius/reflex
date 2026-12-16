@@ -281,14 +281,16 @@ fn launch_then(exec: &Executor, action: StepAction, check: &str) -> RunOutcome {
 fn wrong_app(out: &RunOutcome) {
     let press = out.steps.last().unwrap();
     assert!(
-        matches!(&press.status, StepStatus::Failed(ExecError::WrongAppInFront(a)) if a.as_str() == APP),
+        // Refused before any key: at the gate (the front, judged without
+        // the tree, is another app) or right before delivery.
+        matches!(&press.status, StepStatus::Failed(ExecError::WrongAppInFront(a) | ExecError::NotFrontmost(a)) if a.as_str() == APP),
         "{:?} {:?}",
         press.status,
         press.notes
     );
     assert!(matches!(
         out.status,
-        RunStatus::Failed(ExecError::WrongAppInFront(_))
+        RunStatus::Failed(ExecError::WrongAppInFront(_) | ExecError::NotFrontmost(_))
     ));
     assert!(!out.escalate, "a wrong-app failure never escalates");
     assert_eq!(reflex_act::outcome::of_step(press), "wrong_app_in_front");
