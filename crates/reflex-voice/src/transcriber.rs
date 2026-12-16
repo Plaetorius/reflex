@@ -467,20 +467,36 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
                 st.restarts_left = 1;
             }
         }
-        HelperLine::Error { kind, message } => match kind.as_str() {
-            "not_permitted" => {
-                if !matches!(st.mic, MicPermission::Restricted) {
-                    st.mic = MicPermission::Denied;
+        HelperLine::Error { kind, message } => {
+            // These end a key press that recorded nothing: its channel closes
+            // without a final and the caller reads the cause from take_error.
+            let press_failed = match kind.as_str() {
+                "not_permitted" | "permission_requested" => {
+                    st.last_error = Some(VoiceError::NotPermitted);
+                    true
                 }
-                st.last_error = Some(VoiceError::NotPermitted);
+                "no_input" => {
+                    st.last_error = Some(VoiceError::Unavailable(message));
+                    true
+                }
+                "load" => {
+                    let e = VoiceError::Unavailable(message);
+                    st.last_error = Some(e.clone());
+                    st.readiness = Readiness::Failed(e);
+                    inner.ready_cv.notify_all();
+                    false
+                }
+                _ => {
+                    st.last_error = Some(VoiceError::Runtime(message));
+                    false
+                }
+            };
+            if press_failed {
+                if let Some(live) = st.sessions.front_mut() {
+                    live.session.fail();
+                }
             }
-            "load" => {
-                st.readiness = Readiness::Failed(VoiceError::Unavailable(message));
-                inner.ready_cv.notify_all();
-            }
-            "no_input" => st.last_error = Some(VoiceError::Unavailable(message)),
-            _ => st.last_error = Some(VoiceError::Runtime(message)),
-        },
+        }
         HelperLine::Sound { sound, error, .. } => {
             st.sounds += 1;
             // A late line for an earlier press is not the latest press's sound.
@@ -615,11 +631,10 @@ impl Transcriber for LocalTranscriber {
         if let Readiness::Failed(e) = &st.readiness {
             return Err(e.clone());
         }
-        if matches!(inner.input, Input::Microphone)
-            && matches!(st.mic, MicPermission::Denied | MicPermission::Restricted)
-        {
-            return Err(VoiceError::NotPermitted);
-        }
+        // A refused microphone is not refused here from what the helper said
+        // before: the user may have granted it since. The helper reads the
+        // permission again at each press; a refused press closes its channel
+        // without a final and `take_error` says `NotPermitted`.
         // A second key down without a key up ends the first press.
         inner.key_up(&mut st);
         let Some(p) = st.proc.as_mut() else {

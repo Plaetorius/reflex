@@ -12,10 +12,14 @@
 //! - `--load-ms N`: delay before `ready` (default 0)
 //! - `--final-delay-ms N`: time to compute a final (default 20)
 //! - `--mic-status S`: authorized, denied, not_determined, restricted
-//!   (default authorized); `not_determined` acts like the user clicking
-//!   "Don't Allow" at the first key down
+//!   (default authorized). Like the real helper, a press with
+//!   `not_determined` fails with `permission_requested` (the macOS prompt is
+//!   shown) and the status then becomes `--after-prompt S` (default denied:
+//!   the user clicked "Don't Allow")
 //! - `--die-on-begin K`: exit abruptly when the K-th key press of this process
 //!   begins
+//! - `--die-after-words N`: exit abruptly once N words were recognised in a
+//!   press (the helper dying mid-utterance)
 //! - `--model-eou-after-words N`: send a model end of utterance and a final
 //!   once N words were recognised, then start a new segment
 //! - `--encoder-id ID`: echoed in sound lines (default `fake-encoder-v1`)
@@ -103,6 +107,7 @@ fn main() {
     let ms_per_word = num("--ms-per-word", 100).max(1) as f64;
     let final_delay = Duration::from_millis(num("--final-delay-ms", 20));
     let die_on_begin = num("--die-on-begin", 0);
+    let die_after_words = num("--die-after-words", 0) as usize;
     let eou_after = num("--model-eou-after-words", 0) as usize;
     let mic_status = arg("--mic-status").unwrap_or_else(|| "authorized".into());
     let live = std::env::args().any(|a| a == "--live");
@@ -120,7 +125,8 @@ fn main() {
         let tx = tx.clone();
         let mic_on = Arc::clone(&mic_on);
         let mic_lock = Arc::clone(&mic_lock);
-        let mic_status = mic_status.clone();
+        let mut mic_status = mic_status.clone();
+        let after_prompt = arg("--after-prompt").unwrap_or_else(|| "denied".into());
         std::thread::spawn(move || {
             let mut r = BufReader::new(std::io::stdin());
             while let Some((tag, body)) = read_frame(&mut r) {
@@ -146,10 +152,17 @@ fn main() {
                         let _ = tx.send(Cmd::End);
                     }
                     protocol::MIC_START if live => {
+                        send(json!({"ev": "mic", "status": mic_status}));
+                        if mic_status == "not_determined" {
+                            mic_status = after_prompt.clone();
+                            send(json!({"ev": "mic", "status": mic_status}));
+                            let _ = tx.send(Cmd::Failed(
+                                "permission_requested",
+                                "macOS is asking for microphone permission".into(),
+                            ));
+                            continue;
+                        }
                         if mic_status != "authorized" {
-                            if mic_status == "not_determined" {
-                                send(json!({"ev": "mic", "status": "denied"}));
-                            }
                             let _ = tx.send(Cmd::Failed(
                                 "not_permitted",
                                 "microphone permission is not granted".into(),
@@ -215,6 +228,10 @@ fn main() {
                 let words = ((speech_ms / ms_per_word) as usize).min(script.len());
                 if words > shown {
                     shown = words;
+                    if die_after_words > 0 && shown >= die_after_words {
+                        send(json!({"ev": "partial", "text": script[seg_from..shown].join(" ")}));
+                        std::process::exit(3);
+                    }
                     let text = script[seg_from..shown].join(" ");
                     send(
                         json!({"ev": "partial", "text": text, "at_unix_ms": at(start, samples.len())}),

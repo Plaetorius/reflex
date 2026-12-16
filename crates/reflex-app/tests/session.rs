@@ -712,29 +712,97 @@ impl reflex_app::lookup::AppFinder for FakeFinder {
     }
 }
 
-/// An app the fixture world can launch, under a name tier 1 does not know.
-/// Its path is never shown or recorded.
-fn beta(name: &str) -> reflex_store::InstalledApp {
-    reflex_store::InstalledApp {
-        name: name.into(),
-        bundle_id: "dev.reflex.fixture".into(),
-        path: "/Applications/Private Folder/Zorblax Beta.app".into(),
+const ZORB_ID: &str = "com.example.zorblax";
+
+/// A folder standing in for the Applications folder, with an app bundle
+/// in a subfolder whose name must never be shown or recorded.
+struct Apps2 {
+    dir: tempfile::TempDir,
+}
+
+impl Apps2 {
+    fn new() -> Self {
+        Apps2 {
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+    /// A bundle `name` with `bundle_id` under `Private Folder`.
+    fn bundle(&self, name: &str, bundle_id: &str) -> reflex_store::InstalledApp {
+        let path = self
+            .dir
+            .path()
+            .join("Private Folder")
+            .join(format!("{name}.app"));
+        std::fs::create_dir_all(path.join("Contents")).unwrap();
+        std::fs::write(
+            path.join("Contents").join("Info.plist"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>{bundle_id}</string>
+<key>CFBundleName</key><string>{name}</string>
+</dict></plist>"#
+            ),
+        )
+        .unwrap();
+        reflex_store::InstalledApp {
+            name: name.into(),
+            bundle_id: bundle_id.into(),
+            path,
+        }
+    }
+    fn places(&self) -> reflex_store::AppPlaces {
+        reflex_store::AppPlaces {
+            trusted: vec![self.dir.path().to_owned()],
+            never: Vec::new(),
+        }
     }
 }
 
-fn with_finder(mode: ExecMode, answer: reflex_store::AppLookup) -> (H, Arc<FakeFinder>) {
+/// A finder answering `answer`, the loader verifying against `apps`, and
+/// in real mode a sink that accepts the launch of any bundle (recorded in
+/// the returned list) with the launched app reported in front.
+fn with_finder(
+    mode: ExecMode,
+    apps: &Apps2,
+    answer: reflex_store::AppLookup,
+) -> (H, Arc<FakeFinder>, Arc<Mutex<Vec<String>>>) {
     let finder = Arc::new(FakeFinder {
         answer,
         calls: AtomicUsize::new(0),
     });
-    let f = finder.clone();
-    let h = harness(mode, Answer::new(true), move |p| p.app_finder = Some(f));
-    (h, finder)
+    let launched = Arc::new(Mutex::new(Vec::new()));
+    let (f, l, places) = (finder.clone(), launched.clone(), apps.places());
+    let h = harness(mode, Answer::new(true), move |p| {
+        p.app_finder = Some(f);
+        p.loader = Arc::new(
+            reflex_app::setup::FixtureLoader::new()
+                .unwrap()
+                .with_app_places(places),
+        );
+        p.quick = Some(Arc::new(FrontOnceLaunched(l.clone())));
+        p.sink = Arc::new(LaunchSink {
+            world: Arc::new(FixtureWorld::new()),
+            launched: l,
+        });
+    });
+    (h, finder, launched)
 }
 
 fn no_path_anywhere(h: &H) {
     let shown = format!("{:?}{:?}", h.events(), h.recorder.requests());
     assert!(!shown.contains("Private Folder"), "{shown}");
+}
+
+fn notices(h: &H) -> Vec<String> {
+    h.events()
+        .into_iter()
+        .filter_map(|e| match e {
+            UiEvent::Notice(n) => Some(n),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The fixture sink, but a launch of any bundle is accepted and recorded
@@ -772,28 +840,33 @@ impl reflex_ax::QuickCheck for FrontOnceLaunched {
     }
 }
 
+fn outcomes(h: &H) -> Vec<Option<String>> {
+    h.recorder
+        .requests()
+        .iter()
+        .map(|r| r.outcome.clone())
+        .collect()
+}
+
 #[test]
-fn an_unknown_app_found_by_lookup_is_opened_and_then_known() {
-    let finder = Arc::new(FakeFinder {
-        answer: reflex_store::AppLookup::One(beta("Zorblax Beta")),
-        calls: AtomicUsize::new(0),
-    });
-    let launched = Arc::new(Mutex::new(Vec::new()));
-    let (f, l) = (finder.clone(), launched.clone());
-    let mut h = harness(ExecMode::Drive, Answer::new(true), move |p| {
-        p.app_finder = Some(f);
-        p.quick = Some(Arc::new(FrontOnceLaunched(l.clone())));
-        p.sink = Arc::new(LaunchSink {
-            world: Arc::new(FixtureWorld::new()),
-            launched: l,
-        });
-    });
-    h.session.handle(Input::Typed("open zorblax beta".into()));
+fn a_found_app_opens_even_when_the_query_is_not_one_of_its_names() {
+    // "open zorb": not a name variant of "Zorblax Beta". The routine the
+    // store returns runs directly instead of the text being matched again.
+    let apps = Apps2::new();
+    let app = apps.bundle("Zorblax Beta", ZORB_ID);
+    let (mut h, finder, launched) =
+        with_finder(ExecMode::Drive, &apps, reflex_store::AppLookup::One(app));
+    h.session.handle(Input::Typed("open zorb".into()));
     assert_eq!(finder.calls.load(Ordering::SeqCst), 1);
     assert!(
+        notices(&h).contains(&"Found Zorblax Beta".to_string()),
+        "{:?}",
         h.events()
-            .iter()
-            .any(|e| matches!(e, UiEvent::Notice(n) if n == "Found Zorblax Beta")),
+    );
+    assert!(
+        h.events().iter().any(
+            |e| matches!(e, UiEvent::Intended(s) if s.eq_ignore_ascii_case("Open Zorblax Beta"))
+        ),
         "{:?}",
         h.events()
     );
@@ -802,18 +875,40 @@ fn an_unknown_app_found_by_lookup_is_opened_and_then_known() {
         "{:?}",
         h.events()
     );
-    assert_eq!(
-        *launched.lock().unwrap(),
-        vec!["dev.reflex.fixture".to_string()]
-    );
+    assert_eq!(*launched.lock().unwrap(), vec![ZORB_ID.to_string()]);
     let r = &h.recorder.requests()[0];
-    assert_eq!(r.tier, reflex_types::Tier::Reflex);
+    assert_eq!(r.tier, Tier::Reflex);
     assert_eq!(r.outcome.as_deref(), Some("done"), "{r:?}");
-    // The second time it is matched at tier 1: no lookup.
+    // The same request again: remembered, no lookup.
+    h.session.handle(Input::Typed("open zorb".into()));
+    assert_eq!(finder.calls.load(Ordering::SeqCst), 1, "{:?}", h.events());
+    assert!(matches!(h.last_status(), Some(Status::Done { .. })));
+    // Its full name is a tier 1 trigger now: no lookup either.
     h.session.handle(Input::Typed("open zorblax beta".into()));
     assert_eq!(finder.calls.load(Ordering::SeqCst), 1, "{:?}", h.events());
-    assert!(
-        matches!(h.last_status(), Some(Status::Done { .. })),
+    assert_eq!(launched.lock().unwrap().len(), 3);
+    assert_eq!(outcomes(&h), vec![Some("done".into()); 3]);
+    // A reload forgets what was found.
+    h.session.handle(Input::Reload);
+    h.session.handle(Input::Typed("open zorb".into()));
+    assert_eq!(finder.calls.load(Ordering::SeqCst), 2, "{:?}", h.events());
+    no_path_anywhere(&h);
+}
+
+#[test]
+fn a_found_app_in_dry_run_delivers_nothing_and_is_remembered() {
+    let apps = Apps2::new();
+    let app = apps.bundle("Zorblax Beta", ZORB_ID);
+    let (mut h, finder, launched) =
+        with_finder(ExecMode::DryRun, &apps, reflex_store::AppLookup::One(app));
+    h.session.handle(Input::Typed("open zorb".into()));
+    h.session.handle(Input::Typed("open zorb".into()));
+    assert_eq!(finder.calls.load(Ordering::SeqCst), 1);
+    assert!(launched.lock().unwrap().is_empty());
+    assert!(h.world.action_log().is_empty());
+    assert_eq!(
+        outcomes(&h),
+        vec![Some("dry_run".into()); 2],
         "{:?}",
         h.events()
     );
@@ -821,29 +916,43 @@ fn an_unknown_app_found_by_lookup_is_opened_and_then_known() {
 }
 
 #[test]
-fn a_found_app_in_dry_run_delivers_nothing() {
-    let (mut h, finder) = with_finder(
-        ExecMode::DryRun,
-        reflex_store::AppLookup::One(beta("Zorblax Beta")),
-    );
+fn an_app_known_under_a_longer_name_is_opened_without_found() {
+    let apps = Apps2::new();
+    let app = apps.bundle("Zorblax Beta", ZORB_ID);
+    let (mut h, finder, _l) =
+        with_finder(ExecMode::DryRun, &apps, reflex_store::AppLookup::One(app));
     h.session.handle(Input::Typed("open zorblax beta".into()));
     assert_eq!(finder.calls.load(Ordering::SeqCst), 1);
-    assert!(h.world.action_log().is_empty());
-    let r = &h.recorder.requests()[0];
-    assert_eq!(
-        r.outcome.as_deref(),
-        Some("dry_run"),
-        "{r:?} {:?}",
-        h.events()
+    let before = h.events().len();
+    // Known now, but "zorb" is not one of its names: looked up again, and
+    // only the sentence says what runs.
+    h.session.handle(Input::Typed("open zorb".into()));
+    assert_eq!(finder.calls.load(Ordering::SeqCst), 2);
+    let later = &h.events()[before..];
+    assert!(
+        !later
+            .iter()
+            .any(|e| matches!(e, UiEvent::Notice(n) if n.starts_with("Found"))),
+        "{later:?}"
     );
-    no_path_anywhere(&h);
+    assert!(
+        later.iter().any(
+            |e| matches!(e, UiEvent::Intended(s) if s.eq_ignore_ascii_case("Open Zorblax Beta"))
+        ),
+        "{later:?}"
+    );
+    assert_eq!(outcomes(&h), vec![Some("dry_run".into()); 2]);
 }
 
 #[test]
-fn several_apps_ask_for_the_full_name() {
-    let (mut h, _f) = with_finder(
+fn several_apps_ask_for_the_full_name_and_nothing_is_learnt() {
+    let apps = Apps2::new();
+    let a = apps.bundle("Zorblax Beta", ZORB_ID);
+    let b = apps.bundle("Zorblax Nightly", "com.example.zorblax-nightly");
+    let (mut h, finder, launched) = with_finder(
         ExecMode::Drive,
-        reflex_store::AppLookup::Many(vec![beta("Zorblax Beta"), beta("Zorblax Nightly")]),
+        &apps,
+        reflex_store::AppLookup::Many(vec![a, b]),
     );
     h.session.handle(Input::Typed("open zorblax".into()));
     assert!(
@@ -852,31 +961,77 @@ fn several_apps_ask_for_the_full_name() {
         "{:?}",
         h.events()
     );
-    assert!(h.world.action_log().is_empty());
-    assert_eq!(
-        h.recorder.requests()[0].outcome.as_deref(),
-        Some("needs_slot")
+    h.session.handle(Input::Typed("open zorblax".into()));
+    assert_eq!(finder.calls.load(Ordering::SeqCst), 2, "not remembered");
+    assert!(launched.lock().unwrap().is_empty());
+    assert_eq!(outcomes(&h), vec![Some("needs_slot".into()); 2]);
+    no_path_anywhere(&h);
+}
+
+#[test]
+fn an_app_only_outside_the_app_folders_is_never_opened() {
+    let apps = Apps2::new();
+    let app = apps.bundle("Zorblax Beta", ZORB_ID);
+    let (mut h, finder, launched) = with_finder(
+        ExecMode::Drive,
+        &apps,
+        reflex_store::AppLookup::Elsewhere(vec![app]),
     );
+    h.session.handle(Input::Typed("open zorb".into()));
+    h.session.handle(Input::Typed("open zorb".into()));
+    assert!(
+        notices(&h).contains(
+            &"Found Zorblax Beta outside Applications. Open it yourself or move it to Applications."
+                .to_string()
+        ),
+        "{:?}",
+        h.events()
+    );
+    assert_eq!(finder.calls.load(Ordering::SeqCst), 2, "not remembered");
+    assert!(launched.lock().unwrap().is_empty());
+    assert!(!h.events().iter().any(|e| matches!(e, UiEvent::Intended(_))));
+    assert_eq!(outcomes(&h), vec![Some("no_match".into()); 2]);
+    no_path_anywhere(&h);
+}
+
+#[test]
+fn an_app_the_store_refuses_is_not_opened_and_the_reason_is_not_shown() {
+    // Found in a folder the store does not trust.
+    let apps = Apps2::new();
+    let elsewhere = Apps2::new();
+    let app = elsewhere.bundle("Zorblax Beta", ZORB_ID);
+    let (mut h, finder, launched) =
+        with_finder(ExecMode::Drive, &apps, reflex_store::AppLookup::One(app));
+    h.session.handle(Input::Typed("open zorb".into()));
+    h.session.handle(Input::Typed("open zorb".into()));
+    assert_eq!(finder.calls.load(Ordering::SeqCst), 2, "not remembered");
+    let n = notices(&h);
+    assert!(
+        n.contains(&"Could not verify Zorblax Beta".to_string()),
+        "{n:?}"
+    );
+    assert!(!format!("{n:?}").contains("folder"), "{n:?}");
+    assert!(launched.lock().unwrap().is_empty());
+    assert_eq!(outcomes(&h), vec![Some("no_match".into()); 2]);
     no_path_anywhere(&h);
 }
 
 #[test]
 fn nothing_found_is_no_match() {
-    let (mut h, finder) = with_finder(ExecMode::Drive, reflex_store::AppLookup::None);
+    let apps = Apps2::new();
+    let (mut h, finder, _l) = with_finder(ExecMode::Drive, &apps, reflex_store::AppLookup::None);
     h.session.handle(Input::Typed("open zorblax beta".into()));
     assert_eq!(finder.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        h.recorder.requests()[0].outcome.as_deref(),
-        Some("no_match")
-    );
+    assert_eq!(outcomes(&h), vec![Some("no_match".into())]);
+    assert!(matches!(h.last_status(), Some(Status::Failed(_))));
 }
 
 #[test]
 fn only_an_open_request_looks_an_app_up() {
-    let (mut h, finder) = with_finder(
-        ExecMode::DryRun,
-        reflex_store::AppLookup::One(beta("Zorblax Beta")),
-    );
+    let apps = Apps2::new();
+    let app = apps.bundle("Zorblax Beta", ZORB_ID);
+    let (mut h, finder, _l) =
+        with_finder(ExecMode::DryRun, &apps, reflex_store::AppLookup::One(app));
     for text in [
         "quit zorblax beta",
         "close zorblax beta",
@@ -886,4 +1041,84 @@ fn only_an_open_request_looks_an_app_up() {
         h.session.handle(Input::Typed(text.into()));
     }
     assert_eq!(finder.calls.load(Ordering::SeqCst), 0, "{:?}", h.events());
+}
+
+#[test]
+fn a_found_app_opened_for_real_becomes_a_learned_phrase_and_a_dry_run_does_not() {
+    use reflex_app::StoreLoader;
+    for (mode, durable) in [(ExecMode::Drive, true), (ExecMode::DryRun, false)] {
+        let apps = Apps2::new();
+        let app = apps.bundle("Zorblax Beta", ZORB_ID);
+        let finder = Arc::new(FakeFinder {
+            answer: reflex_store::AppLookup::One(app),
+            calls: AtomicUsize::new(0),
+        });
+        let loader = Arc::new(
+            reflex_app::setup::FixtureLoader::new()
+                .unwrap()
+                .with_app_places(apps.places()),
+        );
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        let (f, l, ld) = (finder.clone(), launched.clone(), loader.clone());
+        let mut h = harness(mode, Answer::new(true), move |p| {
+            p.app_finder = Some(f);
+            p.loader = ld;
+            p.quick = Some(Arc::new(FrontOnceLaunched(l.clone())));
+            p.sink = Arc::new(LaunchSink {
+                world: Arc::new(FixtureWorld::new()),
+                launched: l,
+            });
+        });
+        h.session.handle(Input::Typed("Open zorb.".into()));
+        let learned = loader.learned_phrases().unwrap();
+        if durable {
+            assert_eq!(learned.len(), 1, "{:?}", h.events());
+            assert_eq!(learned[0].phrase, "open zorb");
+            assert_eq!(learned[0].routine.as_str(), format!("open.{ZORB_ID}"));
+            assert_eq!(learned[0].origin, reflex_types::PhraseOrigin::AppLookup);
+        } else {
+            assert!(learned.is_empty(), "{learned:?}");
+        }
+        // Either way the same request needs no lookup now.
+        h.session.handle(Input::Typed("open zorb".into()));
+        assert_eq!(finder.calls.load(Ordering::SeqCst), 1, "{:?}", h.events());
+        no_path_anywhere(&h);
+    }
+}
+
+#[test]
+fn an_app_found_on_demand_reaches_the_platform_with_its_location() {
+    let apps = Apps2::new();
+    let app = apps.bundle("Zorblax Beta", ZORB_ID);
+    let real = std::fs::canonicalize(&app.path).unwrap();
+    let seen: Arc<Mutex<Vec<Vec<reflex_store::InstalledApp>>>> = Arc::new(Mutex::new(Vec::new()));
+    let finder = Arc::new(FakeFinder {
+        answer: reflex_store::AppLookup::One(app),
+        calls: AtomicUsize::new(0),
+    });
+    let (f, sn, places) = (finder.clone(), seen.clone(), apps.places());
+    let mut h = harness(ExecMode::DryRun, Answer::new(true), move |p| {
+        p.app_finder = Some(f);
+        p.loader = Arc::new(
+            reflex_app::setup::FixtureLoader::new()
+                .unwrap()
+                .with_app_places(places),
+        );
+        p.on_load = Some(Arc::new(move |_store, installed| {
+            sn.lock().unwrap().push(installed.to_vec());
+        }));
+    });
+    assert_eq!(seen.lock().unwrap().len(), 1, "at start");
+    assert!(
+        seen.lock().unwrap()[0].is_empty(),
+        "the fixture scans no app"
+    );
+    h.session.handle(Input::Typed("open zorb".into()));
+    let last = seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last.len(), 1, "{last:?}");
+    assert_eq!(last[0].bundle_id, ZORB_ID);
+    assert_eq!(last[0].path, real, "the resolved location");
+    // A reload starts again from the scan.
+    h.session.handle(Input::Reload);
+    assert!(seen.lock().unwrap().last().unwrap().is_empty());
 }

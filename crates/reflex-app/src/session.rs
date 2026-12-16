@@ -45,7 +45,7 @@ use reflex_types::{
     PlanRequest, Planner, Recorder, Routine, RoutineId, SafetyGate, Selector, SlotValue,
     SlotValues, SpeedMode, StepAction, Store, Term, Tier, Transcriber, TranscriptUpdate, Verdict,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -96,14 +96,63 @@ pub trait StoreLoader: Send + Sync {
     }
 
     /// Adds an app found on demand to the store the last load returned
-    /// (`SqliteStore::add_found_app`), until the next load. Returns the
-    /// routine that opens it; `None` when none can (or this loader keeps no
-    /// catalogue).
+    /// (`SqliteStore::add_found_app`), until the next load. Says which
+    /// routine opens it, that none does, or why it was refused (a reason
+    /// that may name a path: never shown or recorded). By default this
+    /// loader keeps no catalogue: no routine.
     fn add_found_app(
         &self,
         _app: &reflex_store::InstalledApp,
-    ) -> Result<Option<RoutineId>, String> {
-        Ok(None)
+    ) -> Result<reflex_store::FoundAppAdded, String> {
+        Ok(reflex_store::FoundAppAdded::NoRoutine)
+    }
+
+    /// Learns a phrase for an existing routine (D38,
+    /// `SqliteStore::learn_phrase`). By default this loader keeps no
+    /// phrases: refused.
+    fn learn_phrase(
+        &self,
+        _phrase: &reflex_types::LearnedPhrase,
+    ) -> Result<reflex_store::Learned, String> {
+        Ok(reflex_store::Learned::Refused(
+            reflex_store::PhraseRefusal::NoSuchRoutine,
+        ))
+    }
+
+    /// Counts one run through a learned phrase; the store drops a phrase
+    /// with more failures than successes.
+    fn record_phrase_result(
+        &self,
+        _phrase: &str,
+        _ok: bool,
+    ) -> Result<reflex_store::PhraseResult, String> {
+        Ok(reflex_store::PhraseResult::Unknown)
+    }
+
+    /// Forgets a learned phrase. True when there was one.
+    fn forget_phrase(&self, _phrase: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// The installed apps in the catalogue with their verified bundle
+    /// location: the start-up scan and the apps added on demand since the
+    /// last load. Empty by default (no installed app is known).
+    fn installed_apps(&self) -> Vec<reflex_store::InstalledApp> {
+        Vec::new()
+    }
+
+    /// Every learned phrase.
+    fn learned_phrases(&self) -> Result<Vec<reflex_types::LearnedPhrase>, String> {
+        Ok(Vec::new())
+    }
+
+    /// The learned phrases that may be exported, and the ones held back
+    /// (D39). Writes and sends nothing.
+    fn export_phrases(
+        &self,
+        _ctx: &reflex_store::ExportContext,
+    ) -> Result<reflex_store::PhraseExport, String> {
+        Ok(reflex_store::PhraseExport::default())
     }
 }
 
@@ -136,9 +185,11 @@ pub fn summarize(store: &dyn Store, sources: Vec<String>) -> LoadSummary {
     }
 }
 
-/// Called after every load, with the new store: the platform layer
-/// registers app ids and bundle ids there.
-pub type OnLoad = Arc<dyn Fn(&dyn Store) + Send + Sync>;
+/// Called after every load and after an app found on demand was added,
+/// with the store and the installed apps whose bundle location the
+/// catalogue knows ([`StoreLoader::installed_apps`]): the platform layer
+/// registers app ids, bundle ids and verified locations there.
+pub type OnLoad = Arc<dyn Fn(&dyn Store, &[reflex_store::InstalledApp]) + Send + Sync>;
 
 /// Reads, and clears, the cause of a failed press of the talk key.
 pub type SpeechError = Arc<dyn Fn() -> Option<String> + Send + Sync>;
@@ -196,6 +247,9 @@ pub struct Parts {
     /// Finds an app tier 1 does not know, for "open X" (see
     /// [`crate::lookup`]). `None`: no lookup.
     pub app_finder: Option<Arc<dyn crate::lookup::AppFinder>>,
+    /// Picks an existing routine for a request nothing else matched (D38,
+    /// see [`crate::pick`]). `None`: no pick.
+    pub picker: Option<Arc<dyn crate::pick::RoutinePicker>>,
     /// Vocabulary correction (D35), when wired.
     pub vocab: Option<crate::vocab::VocabParts>,
 }
@@ -255,6 +309,11 @@ struct Request {
     already: bool,
     /// The app lookup ran for this request (at most once).
     looked_up: bool,
+    /// The routine picker ran for this request (at most once).
+    picked: bool,
+    /// The learned phrase this request learned or ran through, for "undo
+    /// that" right after.
+    phrase: Option<String>,
     asked: bool,
     stopped: bool,
     /// The talk key was part of a shortcut: run nothing.
@@ -295,6 +354,20 @@ pub struct Session {
     connected: Arc<AtomicBool>,
     connecting: Option<JoinHandle<()>>,
     vocab: VocabState,
+    /// App queries resolved by an on-demand lookup ("zorb" → the routine
+    /// that opens Zorblax Beta), so the same request runs again without
+    /// a lookup. Names only; emptied on reload, which also drops the apps
+    /// found on demand from the store.
+    found: HashMap<String, RoutineId>,
+    /// Learned phrases (normalized, slot values as `{name}`) and their
+    /// routines, as last loaded: a tier 1 run through one is counted.
+    learned: HashMap<String, RoutineId>,
+    /// Wordings whose suggested routine the user declined this session:
+    /// not offered again for the same wording.
+    declined: HashSet<(String, RoutineId)>,
+    /// The phrase the last request learned or ran through, for "undo
+    /// that".
+    last_phrase: Option<String>,
 }
 
 /// What the session keeps for vocabulary correction.
@@ -423,13 +496,16 @@ fn build_executor(parts: &Parts, mode: ExecMode, capture: &Arc<Capture>) -> Arc<
     Arc::new(b.build())
 }
 
+/// A lookup still running after this long says so ("Looking for X…").
+const LOOKING_NOTICE_AFTER: Duration = Duration::from_millis(100);
+
 impl Session {
     /// Loads the routes and builds the matcher and the executor.
     pub fn new(parts: Parts, events: EventSink) -> Result<Session, SessionError> {
         let loaded = parts.loader.load().map_err(SessionError::Load)?;
 
         if let Some(on_load) = &parts.on_load {
-            on_load(loaded.store.as_ref());
+            on_load(loaded.store.as_ref(), &parts.loader.installed_apps());
         }
         let correction = parts
             .vocab
@@ -456,7 +532,12 @@ impl Session {
             connected: Arc::new(AtomicBool::new(false)),
             connecting: None,
             vocab: VocabState::default(),
+            found: HashMap::new(),
+            learned: HashMap::new(),
+            declined: HashSet::new(),
+            last_phrase: None,
         };
+        session.refresh_learned();
         session.start_vocabulary();
         Ok(session)
     }
@@ -545,6 +626,7 @@ impl Session {
         };
         match self.install(loaded.store) {
             Ok(()) => {
+                self.found.clear();
                 self.summary = loaded.summary;
                 self.emit(UiEvent::Notice(format!(
                     "routes reloaded: {} routines ({} active), {} skipped files",
@@ -562,7 +644,7 @@ impl Session {
     /// found on demand.
     fn install(&mut self, store: Arc<dyn Store>) -> Result<(), String> {
         if let Some(on_load) = &self.parts.on_load {
-            on_load(store.as_ref());
+            on_load(store.as_ref(), &self.parts.loader.installed_apps());
         }
         let correction = self
             .vocab
@@ -574,75 +656,412 @@ impl Session {
         self.vocab.version = None;
         self.enable_correction();
         self.store = store;
+        self.refresh_learned();
         Ok(())
+    }
+
+    fn refresh_learned(&mut self) {
+        self.learned = self
+            .parts
+            .loader
+            .learned_phrases()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| (p.phrase, p.routine))
+            .collect();
+    }
+
+    /// The countdown of a prompt the session asks itself; 0 lets the
+    /// confirmer use the configured one.
+    fn own_countdown_ms(&self) -> u64 {
+        self.parts
+            .vocab
+            .as_ref()
+            .map_or(0, |v| v.confirm_countdown_ms)
     }
 
     /// "Open X" where tier 1 knows no X: looks the app up (once per
     /// request, only for a final or typed request in an open phrasing).
-    /// One app: added to the store, the routines installed again, and the
-    /// request matched again at tier 1, so it runs through the normal path
-    /// (gate, dry run, records). Several: the user is asked for the full
-    /// name. None, or not an open request: `false`, and the caller goes on
-    /// (fallback or no match).
+    /// One app the store verifies and can open: the routine that opens it
+    /// runs directly, as if tier 1 had matched it (gate, dry run, records;
+    /// "Found X" first when the app was not known before), and the query
+    /// is remembered for the next time. Several: the user is asked for the
+    /// full name. Only outside the app folders, refused or no routine: no
+    /// match, nothing launched. `false` when nothing was found or this is
+    /// not an open request: the caller goes on (fallback or no match).
     fn try_lookup(&mut self, req: &mut Request, d: &Decision) -> bool {
+        use reflex_store::{AppLookup, FoundAppAdded};
         if req.looked_up || !matches!(d.stage, Stage::Final | Stage::Typed) {
             return false;
+        }
+        let Some(query) = crate::lookup::open_query(&req.text) else {
+            return false;
+        };
+        if let Some(id) = self.found.get(&query).cloned() {
+            if self.matcher.tier1().routine(&id).is_some() {
+                req.looked_up = true;
+                self.run_found(req, d, &id);
+                return true;
+            }
+            self.found.remove(&query);
         }
         let Some(finder) = self.parts.app_finder.clone() else {
             return false;
         };
-        let Some(query) = crate::lookup::open_query(&req.text) else {
-            return false;
-        };
         req.looked_up = true;
         // Off the session's thread, so Esc twice and cancel still count
-        // while the system index answers.
+        // while the system index answers (up to a few seconds).
         let (tx, rx) = std::sync::mpsc::channel();
+        let q = query.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(finder.find(&query));
+            let _ = tx.send(finder.find(&q));
         });
+        let started = std::time::Instant::now();
+        let mut told = false;
         let found = loop {
             if self.stop_requested(req) {
                 req.stopped = true;
                 return true;
             }
-            match rx.recv_timeout(Duration::from_millis(50)) {
+            if !told && started.elapsed() >= LOOKING_NOTICE_AFTER {
+                told = true;
+                self.emit(UiEvent::Notice(format!("Looking for {query}…")));
+            }
+            match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(f) => break f,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
             }
         };
+        let names = |apps: &[reflex_store::InstalledApp]| {
+            apps.iter()
+                .take(reflex_store::MAX_LOOKUP_RESULTS)
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         match found {
-            reflex_store::AppLookup::None => false,
-            reflex_store::AppLookup::Many(apps) => {
-                let names: Vec<&str> = apps.iter().take(5).map(|a| a.name.as_str()).collect();
+            AppLookup::None => false,
+            AppLookup::Many(apps) => {
                 self.emit(UiEvent::Ask(format!(
                     "Several apps match: {}. Say the full name.",
-                    names.join(", ")
+                    names(&apps)
                 )));
                 req.fail(crate::outcome::NEEDS_SLOT, "several apps match");
                 true
             }
-            reflex_store::AppLookup::One(app) => {
-                let added = self.parts.loader.add_found_app(&app);
-                let installed = match added {
-                    Ok(Some(_)) => self.install(self.store.clone()),
-                    Ok(None) => Err("no routine opens it".into()),
-                    Err(e) => Err(e),
+            AppLookup::Elsewhere(apps) => {
+                // Never opened: a bundle outside the app folders may be a
+                // look-alike. Names only, never where it is.
+                self.emit(UiEvent::Notice(format!(
+                    "Found {} outside Applications. Open it yourself or move it to Applications.",
+                    names(&apps)
+                )));
+                req.fail(crate::outcome::NO_MATCH, "no match");
+                true
+            }
+            AppLookup::One(app) => {
+                let id = match self.parts.loader.add_found_app(&app) {
+                    Ok(FoundAppAdded::Opens(id)) => id,
+                    Ok(FoundAppAdded::NoRoutine) => {
+                        req.fail(crate::outcome::NO_MATCH, "no match");
+                        return true;
+                    }
+                    // The reason may name a path: a fixed line instead.
+                    Ok(FoundAppAdded::Refused(_)) => {
+                        self.emit(UiEvent::Notice(format!("Could not verify {}", app.name)));
+                        req.fail(crate::outcome::NO_MATCH, "no match");
+                        return true;
+                    }
+                    Err(_) => {
+                        req.fail(crate::outcome::NO_MATCH, "no match");
+                        return true;
+                    }
                 };
-                if installed.is_err() {
-                    req.fail(crate::outcome::NO_MATCH, "no match");
-                    return true;
+                // Known already under a longer name: its sentence says
+                // enough ("Open Zorblax Beta").
+                if self.matcher.tier1().routine(&id).is_none() {
+                    if self.install(self.store.clone()).is_err() {
+                        req.fail(crate::outcome::NO_MATCH, "no match");
+                        return true;
+                    }
+                    self.emit(UiEvent::Notice(format!("Found {}", app.name)));
                 }
-                self.emit(UiEvent::Notice(format!("Found {}", app.name)));
-                let end = req.end_ms.unwrap_or_else(now_unix_ms);
-                match self.matcher.on_typed(&req.text, end) {
-                    Ok(decisions) => self.process(req, decisions),
-                    Err(e) => req.fail(crate::outcome::ENGINE_ERROR, format!("matcher: {e}")),
-                }
+                self.run_found(req, d, &id);
+                self.remember_found(req, query, &id);
                 true
             }
         }
+    }
+
+    /// Remembers what a lookup resolved. In real mode, after a run that
+    /// reached its goal, the wording becomes a learned phrase of the routine
+    /// (origin `app_lookup`), so it matches at tier 1 from now on, across
+    /// restarts. In dry run, or when the store refuses it, the session keeps
+    /// it in memory until the next reload. A failed run teaches nothing.
+    fn remember_found(&mut self, req: &mut Request, query: String, id: &RoutineId) {
+        if self.mode == ExecMode::DryRun {
+            self.found.insert(query, id.clone());
+            return;
+        }
+        if req.failure.is_some() || req.stopped || req.runs == 0 {
+            return;
+        }
+        let phrase = phrase_of(&req.text);
+        let lp = reflex_types::LearnedPhrase {
+            phrase: phrase.clone(),
+            routine: id.clone(),
+            origin: reflex_types::PhraseOrigin::AppLookup,
+            template: true,
+            successes: 1,
+            failures: 0,
+            last_used_unix_ms: now_unix_ms(),
+        };
+        match self.parts.loader.learn_phrase(&lp) {
+            Ok(reflex_store::Learned::Added | reflex_store::Learned::Updated) => {
+                req.phrase = Some(phrase);
+                if self.install(self.store.clone()).is_err() {
+                    self.found.insert(query, id.clone());
+                }
+            }
+            Ok(reflex_store::Learned::Refused(_)) | Err(_) => {
+                self.found.insert(query, id.clone());
+            }
+        }
+    }
+
+    /// The model picks one of the existing routines (D38): only for a final
+    /// or typed request nothing matched, once per request, when a picker is
+    /// configured. Offered: active, reversible routines with no declared
+    /// risk, no quit step and no irreversible verb, never one the user
+    /// declined for the same wording this session; at most
+    /// [`crate::pick::MAX_ROUTINE_OPTIONS`], ranked by shared words.
+    /// `false`: nothing was picked (or it failed), and the caller goes on
+    /// as for no match.
+    fn try_pick(&mut self, req: &mut Request, d: &Decision) -> bool {
+        use crate::pick::Picked;
+        if req.picked || !matches!(d.stage, Stage::Final | Stage::Typed) {
+            return false;
+        }
+        let Some(picker) = self.parts.picker.clone() else {
+            return false;
+        };
+        req.picked = true;
+        // Sent: the words as heard. A corrected transcript may hold a term
+        // read from the screen or the stored vocabulary: never that form.
+        let sent = req
+            .corrected
+            .as_ref()
+            .filter(|c| !c.corrections.is_empty())
+            .map_or_else(|| req.text.clone(), |c| c.raw.clone());
+        let wording = phrase_of(&sent);
+        let tier1 = self.matcher.tier1();
+        let routines: Vec<Routine> = tier1
+            .routines()
+            .filter(|r| {
+                crate::pick::offerable(r)
+                    && !tier1.irreversible(&r.id)
+                    && !self.declined.contains(&(wording.clone(), r.id.clone()))
+            })
+            .cloned()
+            .collect();
+        if routines.is_empty() {
+            return false;
+        }
+        let options = crate::pick::options(&sent, &routines, self.matcher.app_names());
+        self.emit(UiEvent::Notice("Thinking…".into()));
+        // Off the session's thread: Esc twice and cancel still count while
+        // the model answers.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = req.cancel.clone();
+        {
+            let (sent, options, cancel) = (sent.clone(), options.clone(), cancel.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(picker.pick(&sent, &options, &cancel));
+            });
+        }
+        let answer = loop {
+            if self.stop_requested(req) {
+                cancel.cancel();
+                req.stopped = true;
+                return true;
+            }
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(a) => break a,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
+            }
+        };
+        match crate::pick::classify(answer) {
+            Picked::Cancelled => {
+                req.stopped = true;
+                true
+            }
+            Picked::Budget(line) => {
+                self.emit(UiEvent::Notice(line.into()));
+                req.fail(crate::outcome::NO_MATCH, line);
+                true
+            }
+            Picked::Failed(why) => {
+                self.emit(UiEvent::Notice(format!("could not ask the model: {why}")));
+                false
+            }
+            Picked::Nothing => false,
+            // Only an offered routine: whatever the picker says beyond the
+            // list counts as nothing.
+            Picked::Routine(p) if !options.iter().any(|o| Some(&o.id) == p.routine.as_ref()) => {
+                false
+            }
+            Picked::Routine(p) => self.offer_pick(req, d, &sent, &wording, p),
+        }
+    }
+
+    /// Asks "Did you mean: <sentence>?" (always, before and besides
+    /// anything the gate asks later), then runs the routine through the
+    /// normal path with the picked slots, tier `plan`. A run that reached
+    /// its goal in real mode teaches the wording as a learned phrase.
+    fn offer_pick(
+        &mut self,
+        req: &mut Request,
+        d: &Decision,
+        sent: &str,
+        wording: &str,
+        p: reflex_plan::pick::RoutinePick,
+    ) -> bool {
+        let Some(id) = p.routine.clone() else {
+            return false;
+        };
+        let tier1 = self.matcher.tier1();
+        let Some(routine) = tier1.routine(&id).cloned() else {
+            return false;
+        };
+        if !crate::pick::offerable(&routine) || tier1.irreversible(&id) {
+            return false;
+        }
+        let Some(slots) = self.picked_slots(&routine, &p.slots) else {
+            return false;
+        };
+        let sentence = reflex_match::plan::sentence(&routine, &slots, self.matcher.app_names());
+        let question = format!("Did you mean: {sentence}?");
+        let decision = reflex_types::GateDecision {
+            verdict: reflex_types::Verdict::Confirm,
+            reasons: vec!["a model suggested this routine".into()],
+            countdown_ms: self.own_countdown_ms(),
+        };
+        req.tier = Tier::Plan;
+        if !self.parts.confirmer.confirm(&question, &decision) {
+            self.declined.insert((wording.to_owned(), id.clone()));
+            self.emit(UiEvent::Step(format!("{question} not confirmed")));
+            req.fail(
+                crate::outcome::PICK_DECLINED,
+                "suggestion declined, nothing sent",
+            );
+            return true;
+        }
+        let mut picked = d.clone();
+        picked.tier = Tier::Plan;
+        picked.action = Action::Fire;
+        picked.routine = Some(id.clone());
+        picked.slots = slots.clone();
+        picked.route = None;
+        picked.explanation = "picked by the model, confirmed by the user".into();
+        let failed_before = req.failure.is_some();
+        self.fire(req, &picked, &id, &slots);
+        let reached = !failed_before && req.failure.is_none() && !req.stopped && req.runs > 0;
+        if reached && self.mode != ExecMode::DryRun {
+            self.learn_pick(req, sent, &slots, &routine);
+        }
+        true
+    }
+
+    /// The picked slot values as tier 1 would have filled them: a trigger
+    /// of the routine is written out with the values and matched again, so
+    /// entity resolution, `accept` thresholds and the secure flag apply as
+    /// for any tier 1 match. `None` when no trigger takes the values or the
+    /// match is not complete and confident.
+    fn picked_slots(
+        &self,
+        routine: &Routine,
+        values: &std::collections::BTreeMap<String, String>,
+    ) -> Option<SlotValues> {
+        if routine.slots.is_empty() {
+            return Some(SlotValues::new());
+        }
+        routine.triggers.iter().find_map(|t| {
+            let text = fill_trigger(t, values)?;
+            let r = self.matcher.tier1().match_text(&text).ok()?;
+            match r.outcome {
+                reflex_match::Tier1Outcome::Match(m) if m.routine == routine.id && m.complete() => {
+                    Some(m.slots)
+                }
+                _ => None,
+            }
+        })
+    }
+
+    /// Learns the wording of an accepted pick that reached its goal: slot
+    /// values replaced by `{name}` (`reflex_store::templated`); nothing
+    /// when a value cannot be replaced. The store may refuse it (a trigger
+    /// already, an irreversible routine): then nothing is said.
+    fn learn_pick(&mut self, req: &mut Request, sent: &str, slots: &SlotValues, routine: &Routine) {
+        let Some(phrase) = reflex_store::templated(sent, slots, routine) else {
+            return;
+        };
+        let lp = reflex_types::LearnedPhrase {
+            phrase: phrase.clone(),
+            routine: routine.id.clone(),
+            origin: reflex_types::PhraseOrigin::ModelChoice,
+            template: true,
+            successes: 1,
+            failures: 0,
+            last_used_unix_ms: now_unix_ms(),
+        };
+        if let Ok(reflex_store::Learned::Added | reflex_store::Learned::Updated) =
+            self.parts.loader.learn_phrase(&lp)
+        {
+            self.emit(UiEvent::Notice(format!(
+                "Learned: \u{201c}{phrase}\u{201d}"
+            )));
+            req.phrase = Some(phrase);
+            let _ = self.install(self.store.clone());
+        }
+    }
+
+    /// Counts a real tier 1 run that came through a learned phrase. A
+    /// phrase the store drops (more failures than successes) leaves the
+    /// matcher at once.
+    fn count_phrase(&mut self, req: &mut Request, routine: &Routine, slots: &SlotValues, ok: bool) {
+        let Some(key) = reflex_store::templated(&req.text, slots, routine) else {
+            return;
+        };
+        if self.learned.get(&key) != Some(&routine.id) {
+            return;
+        }
+        match self.parts.loader.record_phrase_result(&key, ok) {
+            Ok(reflex_store::PhraseResult::Recorded(_)) => req.phrase = Some(key),
+            Ok(reflex_store::PhraseResult::Deleted(_)) => {
+                self.emit(UiEvent::Notice(format!(
+                    "Forgot \u{201c}{key}\u{201d}: it failed more often than it worked"
+                )));
+                let _ = self.install(self.store.clone());
+            }
+            Ok(reflex_store::PhraseResult::Unknown) | Err(_) => {}
+        }
+    }
+
+    /// Runs the routine that opens a found app, as if tier 1 had matched it
+    /// without slots: the same fire path (sentence, gate, confirmations,
+    /// dry run, records), tier 1.
+    fn run_found(&mut self, req: &mut Request, d: &Decision, id: &RoutineId) {
+        let mut found = d.clone();
+        found.tier = Tier::Reflex;
+        found.action = Action::Fire;
+        found.routine = Some(id.clone());
+        found.slots = SlotValues::default();
+        found.route = None;
+        found.explanation = "opens an app found by name".into();
+        req.tier = Tier::Reflex;
+        self.fire(req, &found, id, &SlotValues::default());
     }
 
     fn begin(&mut self, text: &str, voice: bool, inherit: Vec<MCorrected>) -> Request {
@@ -672,6 +1091,8 @@ impl Session {
             failure_kind: None,
             already: false,
             looked_up: false,
+            picked: false,
+            phrase: None,
             asked: false,
             stopped: false,
             dropped: false,
@@ -976,7 +1397,10 @@ impl Session {
                     }
                 },
                 Action::Escalate => {
-                    if d.stage == Stage::Partial || self.try_lookup(req, &d) {
+                    if d.stage == Stage::Partial
+                        || self.try_lookup(req, &d)
+                        || self.try_pick(req, &d)
+                    {
                         continue;
                     }
                     self.fallback(req, &d);
@@ -985,9 +1409,11 @@ impl Session {
                 // correction is wired; here it has nothing to act on.
                 Action::Control(ControlRequest::UndoCorrection) => req.undo = true,
                 Action::Nothing => {
+                    let vetoed = d.explanation.contains("vetoed");
                     if d.stage != Stage::Partial
                         && !d.explanation.contains("empty request")
                         && !self.try_lookup(req, &d)
+                        && (vetoed || !self.try_pick(req, &d))
                     {
                         req.fail_once(crate::outcome::NO_MATCH, || {
                             if d.explanation.contains("vetoed") {
@@ -1176,6 +1602,10 @@ impl Session {
         let out = self.exec.run_routine(&routine, slots, &ctx, &req.cancel);
         self.capture.set_rendering(None);
         self.report_run(req, &routine, &out);
+        if d.tier == Tier::Reflex && self.mode != ExecMode::DryRun && !self.stop_requested(req) {
+            let ok = matches!(out.status, RunStatus::Done);
+            self.count_phrase(req, &routine, slots, ok);
+        }
         if out.escalate && self.parts.planner.is_some() && !self.stop_requested(req) {
             self.emit(UiEvent::Notice(format!(
                 "{id} did not reach its goal: asking the fallback"
@@ -1216,10 +1646,26 @@ impl Session {
         };
         let kind = crate::outcome::of_run(out);
         if let Some(f) = failure {
+            let app = match &out.status {
+                RunStatus::Failed(e) => crate::outcome::app_of_error(e).cloned(),
+                _ => None,
+            }
+            .or_else(|| routine.valid_for.as_ref().map(|v| v.app.clone()));
+            let f = self.user_line(kind, app.as_ref()).unwrap_or(f);
             req.fail(kind, f);
         } else if kind == crate::outcome::GOAL_ALREADY_TRUE {
             req.already = true;
         }
+    }
+
+    /// The table's line for a kind about one app ([`crate::outcome::user_line`]),
+    /// the app by its display name.
+    fn user_line(&self, kind: &str, app: Option<&AppId>) -> Option<String> {
+        let name = app.map_or_else(
+            || "The app".to_owned(),
+            |a| self.matcher.app_names().display(a.as_str()),
+        );
+        crate::outcome::user_line(kind, &name)
     }
 
     // ----- Fallback -----
@@ -1378,7 +1824,13 @@ impl Session {
                 StepStatus::Failed(e) => e.to_string(),
                 other => format!("{other:?}"),
             };
-            req.fail(crate::outcome::of_step(bad), why);
+            let kind = crate::outcome::of_step(bad);
+            let app = match &bad.status {
+                StepStatus::Failed(e) => crate::outcome::app_of_error(e).cloned(),
+                _ => None,
+            };
+            let why = self.user_line(kind, app.as_ref()).unwrap_or(why);
+            req.fail(kind, why);
         } else if steps.is_empty() {
             req.fail(
                 crate::outcome::PLANNER_FAILED,
@@ -1395,6 +1847,9 @@ impl Session {
     // ----- End of a request -----
 
     fn finish(&mut self, mut req: Request) {
+        if !req.undo {
+            self.last_phrase = req.phrase.take();
+        }
         if let Some(prep) = req.prep.take() {
             let quit = self.exec.release(prep);
             if !quit.is_empty() {
@@ -1683,8 +2138,24 @@ impl Session {
     /// runs it again with the words as heard; after, reverses nothing and
     /// only lowers the alias.
     fn undo_correction(&mut self) {
+        // Right after a request that learned a phrase or ran through one:
+        // the phrase is forgotten too.
+        let forgot = match self.last_phrase.take() {
+            Some(p) => {
+                if let Ok(true) = self.parts.loader.forget_phrase(&p) {
+                    let _ = self.install(self.store.clone());
+                    self.emit(UiEvent::Notice(format!("Forgot \u{201c}{p}\u{201d}")));
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
         let Some(last) = self.vocab.last.as_mut() else {
-            self.emit(UiEvent::Notice("nothing to undo".into()));
+            if !forgot {
+                self.emit(UiEvent::Notice("nothing to undo".into()));
+            }
             return;
         };
         let Some(idx) = last
@@ -1878,6 +2349,38 @@ enum Guard {
 /// of the request this one continues. Only the request's own corrections
 /// ever change `text`: an inherited correction belongs to an earlier
 /// transcript, so it can refuse or ask, never rewrite.
+/// A wording as phrases are stored: lower case, single spaces, without
+/// the punctuation that ends a typed line.
+fn phrase_of(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(|c: char| c.is_ascii_punctuation())
+        .trim()
+        .to_lowercase()
+}
+
+/// A trigger written out with slot values: each `{name}` or
+/// `{name.field}` replaced by the value of `name`. `None` when a
+/// placeholder has no value.
+fn fill_trigger(
+    trigger: &str,
+    values: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = trigger;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let close = after.find('}')?;
+        let name = after[..close].split('.').next().unwrap_or("");
+        out.push_str(values.get(name)?);
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
 fn weigh(
     own: Option<&MCorrected>,
     confirm_correction: bool,
@@ -2235,6 +2738,7 @@ impl Observer for TreeObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reflex_act::ExecError;
     use reflex_types::{Correction, TermSource};
 
     fn corrected(source: TermSource, confirm: Vec<usize>) -> MCorrected {
@@ -2421,5 +2925,80 @@ mod tests {
         assert!(on_screen_target(&corrected(TermSource::OnScreen, vec![]), true).is_some());
         assert!(on_screen_target(&corrected(TermSource::OnScreen, vec![]), false).is_none());
         assert!(on_screen_target(&corrected(TermSource::Entity, vec![0]), true).is_none());
+    }
+
+    #[test]
+    fn a_failed_run_about_one_app_shows_the_tables_line() {
+        let parts = crate::setup::fixture_parts(
+            Arc::new(fixture_app::FixtureWorld::new()),
+            ExecMode::Drive,
+            Arc::new(Yes::default()),
+            Arc::new(reflex_act::MemoryRecorder::new()),
+        )
+        .unwrap();
+        let s = Session::new(parts, Arc::new(|_| {})).unwrap();
+        let routine = s
+            .matcher
+            .tier1()
+            .routine(&RoutineId::from("fixture.mute"))
+            .cloned()
+            .unwrap();
+        let fixture = AppId::from("fixture");
+        let display = s.matcher.app_names().display("fixture");
+        let cases: Vec<(ExecError, String)> = vec![
+            (
+                ExecError::UnverifiedApp(fixture.clone()),
+                format!(
+                    "{display} is running from an unexpected location. Quit that copy and try again."
+                ),
+            ),
+            (
+                ExecError::WrongAppInFront(fixture.clone()),
+                format!("{display} was not in front, so nothing was sent."),
+            ),
+            (
+                ExecError::NoWindow(fixture.clone()),
+                format!("{display} has no window here to type into."),
+            ),
+            (
+                reflex_types::AxError::AppNotFound("fixture".into()).into(),
+                format!("{display} is not responding yet."),
+            ),
+        ];
+        for (e, line) in cases {
+            let mut s = Session::new(
+                crate::setup::fixture_parts(
+                    Arc::new(fixture_app::FixtureWorld::new()),
+                    ExecMode::Drive,
+                    Arc::new(Yes::default()),
+                    Arc::new(reflex_act::MemoryRecorder::new()),
+                )
+                .unwrap(),
+                Arc::new(|_| {}),
+            )
+            .unwrap();
+            let mut req = s.begin("mute fixture", false, Vec::new());
+            let out = RunOutcome {
+                status: RunStatus::Failed(e.clone()),
+                route: None,
+                skipped: Vec::new(),
+                steps: Vec::new(),
+                elapsed: Duration::ZERO,
+                escalate: false,
+                demote: false,
+                unchecked: 0,
+                model_checked: 0,
+                route_result: None,
+                request: None,
+                notes: Vec::new(),
+            };
+            s.report_run(&mut req, &routine, &out);
+            assert_eq!(req.failure.as_deref(), Some(line.as_str()), "{e:?}");
+            assert_eq!(
+                req.failure_kind,
+                Some(crate::outcome::of_error(&e)),
+                "{e:?}"
+            );
+        }
     }
 }

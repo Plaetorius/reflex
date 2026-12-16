@@ -275,6 +275,11 @@ impl Matcher {
             }
             None => EntityResolver::empty(),
         };
+        // An app no candidate or map names (found on demand after the
+        // installed list was read): named from its generated open routine.
+        for r in &routines {
+            app_names.add_from_open_routine(r);
+        }
         let mut bundles = HashMap::new();
         for n in &names {
             if let Some(b) = &n.bundle_id {
@@ -421,6 +426,18 @@ impl Matcher {
     /// apps or the app maps, else a readable form of its id.
     pub fn app_display_name(&self, app: &AppId) -> String {
         self.app_names.display(app.as_str())
+    }
+
+    /// Records the display name of an app, replacing what the matcher had
+    /// for any of `keys` (its bundle identifier, other names). For an app
+    /// the matcher was not built with: found on demand
+    /// (`SqliteStore::add_found_app`) after the installed list was read.
+    /// Call it after building or rebuilding the matcher, with the found
+    /// app's `name` and `bundle_id`, so its sentence reads `Open Zorblax
+    /// (Beta)`. Without it, the name comes from the app's generated open
+    /// routine (`Open Zorblax Beta`), never from its bundle identifier.
+    pub fn add_app_name(&mut self, display: &str, keys: &[&str]) {
+        self.app_names.set(display, keys);
     }
 
     /// The display names of the apps this matcher knows, for

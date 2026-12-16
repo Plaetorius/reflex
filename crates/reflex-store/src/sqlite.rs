@@ -80,6 +80,9 @@ pub struct SqliteStore {
     /// The installed apps the generated routines were made from: the last
     /// load's, plus any added with [`SqliteStore::add_found_app`].
     pub(crate) installed: Mutex<Vec<crate::InstalledApp>>,
+    /// The bundled phrases: the embedded `maps/phrases.yaml` unless
+    /// replaced with [`SqliteStore::set_bundled_phrases`].
+    pub(crate) bundled_phrases: Mutex<Vec<crate::ExportedPhrase>>,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -123,6 +126,7 @@ impl SqliteStore {
             conn: Mutex::new(conn),
             generated: Mutex::new(BTreeMap::new()),
             installed: Mutex::new(Vec::new()),
+            bundled_phrases: Mutex::new(crate::phrases::embedded_phrases()),
         })
     }
 
@@ -1123,6 +1127,65 @@ fn validate_map(map: &AppMap) -> Result<(), StoreError> {
         .try_for_each(|r| check_routine(r).map(drop))
 }
 
+impl SqliteStore {
+    /// [`Store::all_routines`], with the bundled and learned phrases added
+    /// as triggers when `phrases` is true.
+    pub(crate) fn collect_routines(
+        &self,
+        status: Option<Status>,
+        phrases: bool,
+    ) -> Result<Vec<Routine>, StoreError> {
+        let mut by_id: BTreeMap<RoutineId, Routine> = BTreeMap::new();
+        let maps = self.app_maps()?;
+        for map in &maps {
+            for r in &map.routines {
+                let keep_bundled = by_id
+                    .get(&r.id)
+                    .is_some_and(|prev| prev.source == Source::AppMap);
+                if !keep_bundled {
+                    by_id.insert(r.id.clone(), r.clone());
+                }
+            }
+        }
+        for r in self.routines(None)? {
+            // A non-app-map entry never overrides an app-map routine.
+            let hides_app_map = by_id
+                .get(&r.id)
+                .is_some_and(|prev| prev.source == Source::AppMap && r.source != Source::AppMap);
+            if !hides_app_map {
+                by_id.insert(r.id.clone(), r);
+            }
+        }
+        let records = all_route_stats(&self.conn())?;
+        for (id, r) in self
+            .generated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            by_id.entry(id.clone()).or_insert_with(|| {
+                let mut r = r.clone();
+                overlay_routes(&mut r, &records);
+                r
+            });
+        }
+        let mut all: Vec<Routine> = by_id.into_values().collect();
+        if phrases {
+            self.overlay_phrases(&mut all)?;
+        }
+        Ok(all
+            .into_iter()
+            .filter(|r| status.is_none_or(|s| r.status == s))
+            .collect())
+    }
+
+    /// Every routine, generated ones included, without bundled or learned
+    /// phrases.
+    pub(crate) fn base_routines(&self) -> Result<Vec<Routine>, StoreError> {
+        self.collect_routines(None, false)
+    }
+}
+
 impl Store for SqliteStore {
     /// Validates and stores the routine as given. This is the learner's
     /// path: trust fields are taken as given, and `validate` still refuses an
@@ -1163,44 +1226,7 @@ impl Store for SqliteStore {
     /// The generated "open X" routines of installed apps come last: any
     /// stored routine of the same id hides one.
     fn all_routines(&self, status: Option<Status>) -> Result<Vec<Routine>, StoreError> {
-        let mut by_id: BTreeMap<RoutineId, Routine> = BTreeMap::new();
-        let maps = self.app_maps()?;
-        for map in &maps {
-            for r in &map.routines {
-                let keep_bundled = by_id
-                    .get(&r.id)
-                    .is_some_and(|prev| prev.source == Source::AppMap);
-                if !keep_bundled {
-                    by_id.insert(r.id.clone(), r.clone());
-                }
-            }
-        }
-        for r in self.routines(None)? {
-            // A non-app-map entry never overrides an app-map routine.
-            let hides_app_map = by_id
-                .get(&r.id)
-                .is_some_and(|prev| prev.source == Source::AppMap && r.source != Source::AppMap);
-            if !hides_app_map {
-                by_id.insert(r.id.clone(), r);
-            }
-        }
-        let records = all_route_stats(&self.conn())?;
-        for (id, r) in self
-            .generated
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-        {
-            by_id.entry(id.clone()).or_insert_with(|| {
-                let mut r = r.clone();
-                overlay_routes(&mut r, &records);
-                r
-            });
-        }
-        Ok(by_id
-            .into_values()
-            .filter(|r| status.is_none_or(|s| r.status == s))
-            .collect())
+        self.collect_routines(status, true)
     }
 
     /// The routine-table entry, except that a non-app-map entry never

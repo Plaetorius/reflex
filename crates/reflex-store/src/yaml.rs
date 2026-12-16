@@ -536,7 +536,9 @@ impl SqliteStore {
     /// an earlier file of the same load already brought is an error for the
     /// later file, which is not loaded: the first file in path order wins and
     /// nothing is silently replaced. Use [`Trust::Bundled`] only for the
-    /// `maps/` directory shipped with Reflex.
+    /// `maps/` directory shipped with Reflex; with it, `phrases.yaml` (the
+    /// bundled phrase file, see [`parse_phrase_file`](crate::parse_phrase_file))
+    /// is not read as a map.
     pub fn load_dir_with_trust(&self, dir: &Path, trust: Trust) -> Result<LoadReport, StoreError> {
         if !dir.is_dir() {
             return Err(StoreError::NotFound(format!("directory {}", dir.display())));
@@ -545,6 +547,11 @@ impl SqliteStore {
 
         let mut walk = Walk::default();
         collect(dir, &mut walk);
+        if trust == Trust::Bundled {
+            // The bundled phrase file sits with the maps and is not one.
+            walk.files
+                .retain(|p| p.file_name().and_then(|n| n.to_str()) != Some("phrases.yaml"));
+        }
         let mut report = LoadReport {
             warnings: walk.warnings,
             errors: walk.errors,

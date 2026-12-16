@@ -212,9 +212,15 @@ It does not know what you meant. So:
 ## Privacy
 
 - Request text is your own words. It stays on this machine. Errors and
-  warnings never contain it. Only `label`, `tail`, `misses`, `export` and the
-  slowest-ten table in `report` print it, and only to your terminal. The JSON
-  report leaves it out.
+  warnings never contain it. Only `label`, `tail`, `misses`, `export`, `failures --text`,
+  the slowest-ten table and the unmatched-requests list in `report` print it,
+  and only to your terminal. The JSON report leaves it out.
+- **Outcomes are fixed kinds, never free text.** The report, `tail` and
+  `failures` show an outcome only if it is one of the known kinds (the list in
+  `reflex_log::outcomes::KNOWN_OUTCOMES`, the same as reflex-act's and
+  reflex-app's), `unknown` when the record has none (records from before the
+  field existed), and `other` for anything else. A stray string is never
+  printed.
 - **A voice vector can identify a speaker.** The encoder vectors in
   `sounds.jsonl` are a voiceprint of sorts, even without audio. They stay on
   this machine, follow the log's on/off switch, are never part of a tier 3
@@ -250,6 +256,7 @@ Build with `cargo build -p reflex-log --release`. The binary is
 | `relabel <id>...` | Labels the requests with these ids again (ids from `export`, `tail` or the report). |
 | `report [--json]` | H1 and H2; what the app did: per tier and per route, success rate and median and p95 time-to-done and time-to-first-action, the slowest ten, the tier 3 count; transcript corrections: per rule, the term error rate on reviewed requests, and proxies. |
 | `misses` | Requests the app sent to tier 3, grouped and most frequent first: the candidates for new hand-written routes. |
+| `failures [-n N] [--text]` | The last N failed requests (default 20), newest first: time, tier, routine, outcome, id (the JSON form of `recent_failures` also carries the route). Real runs only: dry runs and successes never appear. No request text unless `--text`. |
 | `tail [-n N] [--no-follow]` | Prints the last N requests (default 10), then each new one as it arrives, until Ctrl-C. |
 | `sounds [--prune [--keep N]]` | Counts of the sound log: samples, successful samples, per routine and per entity, and how many reach 10 successful samples. Never prints vectors. `--prune` keeps the newest N (default 200) per routine and per entity. |
 | `forget [--yes]` | Deletes the request log, `sounds.jsonl`, `corrections.jsonl`, `actions.jsonl` and the hash salt. Asks first without `--yes`. |
@@ -270,6 +277,7 @@ reflex-log relabel q42
 reflex-log report
 reflex-log report --json > report.json
 reflex-log misses
+reflex-log failures -n 10
 reflex-log export > backup.jsonl
 reflex-log sounds
 reflex-log sounds --prune --keep 200
@@ -278,8 +286,9 @@ reflex-log --file /tmp/try.jsonl report            # any command on another file
 ```
 
 `tail` prints one line per request. For an app request the line shows the
-time, the tier, the route, the time-to-done (or `not done`), `ok` or `FAILED`,
-and the text.
+time, the tier, the route, the time-to-done (or `not done`), and `ok`,
+`dry run` or `FAILED <outcome>`, then the text. A dry run is never shown as
+failed.
 
 ### Labeling
 
@@ -315,14 +324,28 @@ From your labels:
 
 From the app's run records:
 
+- **Dry runs** (the app planned but sent no input) are counted on their own
+  line. They are never failures and never enter the success rate, the
+  latency percentiles or the slowest ten. Everything below counts real runs.
 - Success rate, and the number of requests whose goal was never observed.
 - How many requests fell through to tier 3. `misses` lists them.
 - Per tier that handled the request, and per route: requests, ok%, and the
   median and p95 of time-to-done and of time-to-first-action, in ms.
   Percentiles use the nearest-rank method, so the median of an even count is
   the lower middle sample.
+- Time-to-done percentiles and the slowest ten use real runs that succeeded
+  only.
 - The ten slowest requests by time-to-done, with id, tier, route and outcome.
   The table shows their text; the JSON does not.
+- **Outcomes**: one row per outcome kind with its count and share of all
+  requests, then the counts among real runs, dry runs, typed, spoken, and
+  requests with no source recorded. Old records without an outcome count as
+  `unknown`.
+- **Top failing routines** (ten at most): real failed runs per routine (or
+  `(none)`), with the outcome kinds behind them.
+- **Requests with no match**: the count of `no_match` outcomes. The text
+  report then lists the unmatched requests, grouped, under a heading marking
+  them local only; the JSON keeps only the count.
 
 Overall: counts by source (voice, typed, app), the first and last timestamps,
 and the number of distinct UTC days.

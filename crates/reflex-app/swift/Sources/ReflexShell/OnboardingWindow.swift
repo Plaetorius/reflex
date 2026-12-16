@@ -92,12 +92,19 @@ final class OnboardingWindow: NSObject, NSWindowDelegate {
     }
 
     var isShown: Bool { window.isVisible }
+    private var previousApp: NSRunningApplication?
 
     /// `automatic`: shown at launch (a later showing starts at the
     /// permissions when the first run is already finished).
     func show(automatic: Bool = false) {
         if automatic { model.flow.startForLaunch() }
         refresh()
+        // Remember the app in front: requests act on the front app, so it
+        // gets the front back when this window closes.
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            previousApp = front
+        }
         NSApp.activate()
         if !window.isVisible { window.center() }
         window.makeKeyAndOrderFront(nil)
@@ -188,5 +195,11 @@ final class OnboardingWindow: NSObject, NSWindowDelegate {
         timer = nil
         if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
         activeObserver = nil
+        // Give the front back (with a Dock icon, Reflex would otherwise
+        // stay the front app and a request would be about Reflex).
+        if NSApp.isActive, let app = previousApp, !app.isTerminated {
+            app.activate()
+        }
+        previousApp = nil
     }
 }

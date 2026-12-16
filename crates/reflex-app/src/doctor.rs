@@ -167,6 +167,15 @@ pub fn checks(config: &Config) -> Vec<Check> {
         fb.planner.is_some() || config.fallback.provider == crate::config::FallbackProvider::None,
         fb.note,
     ));
+    out.push(check(
+        "Routine pick",
+        true,
+        match (&fb.picker, config.fallback.plan_steps) {
+            (Some(_), false) => "on: the model picks among existing routines; step planning off",
+            (Some(_), true) => "on, then step planning when no routine fits (plan_steps)",
+            (None, _) => "off: needs fallback.provider anthropic in a build with that feature",
+        },
+    ));
     let key = fallback::key_present();
     out.push(check(
         "Anthropic key",

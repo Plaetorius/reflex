@@ -90,12 +90,54 @@ fn summary_of(store: &SqliteStore, report: &StartupReport, sources: Vec<String>)
     s
 }
 
+/// Apps a loader added on demand since its last load, at their resolved
+/// bundle location (the store verified it there).
+#[derive(Debug, Default)]
+struct FoundApps(std::sync::Mutex<Vec<InstalledApp>>);
+
+impl FoundApps {
+    fn clear(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// Keeps an app the store took into its catalogue.
+    fn note(&self, app: &InstalledApp, added: &reflex_store::FoundAppAdded) {
+        match added {
+            reflex_store::FoundAppAdded::Opens(_) | reflex_store::FoundAppAdded::NoRoutine => {
+                let path = std::fs::canonicalize(&app.path).unwrap_or_else(|_| app.path.clone());
+                let mut found = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                found.retain(|a| !a.bundle_id.eq_ignore_ascii_case(&app.bundle_id));
+                found.push(InstalledApp {
+                    path,
+                    ..app.clone()
+                });
+            }
+            reflex_store::FoundAppAdded::Refused(_) => {}
+        }
+    }
+
+    /// `scanned` and the found apps, one per bundle id.
+    fn with(&self, scanned: &[InstalledApp]) -> Vec<InstalledApp> {
+        let mut all = scanned.to_vec();
+        for a in self.0.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if !all
+                .iter()
+                .any(|s| s.bundle_id.eq_ignore_ascii_case(&a.bundle_id))
+            {
+                all.push(a.clone());
+            }
+        }
+        all
+    }
+}
+
 /// Loads the bundled maps (embedded in the build), the user's routes folder
 /// and `entities.yaml`, and an "open" routine for every installed app, with
 /// [`SqliteStore::load_at_start`].
 pub struct DiskLoader {
     store: Arc<SqliteStore>,
     startup: Startup,
+    found: FoundApps,
 }
 
 impl DiskLoader {
@@ -122,6 +164,7 @@ impl DiskLoader {
                 installed_apps: apps,
                 verbose: false,
             },
+            found: FoundApps::default(),
         })
     }
 }
@@ -134,6 +177,8 @@ impl StoreLoader for DiskLoader {
             .store
             .load_at_start_with_vocabulary(&self.startup, &reflex_match::vocab::spoken_forms)
             .map_err(|e| e.to_string())?;
+        // A load starts again from the scan: apps found on demand are gone.
+        self.found.clear();
         let mut sources = vec![format!(
             "bundled maps (built in): {}",
             report.bundled_maps.len()
@@ -158,8 +203,49 @@ impl StoreLoader for DiskLoader {
         })
     }
 
-    fn add_found_app(&self, app: &reflex_store::InstalledApp) -> Result<Option<RoutineId>, String> {
-        self.store.add_found_app(app).map_err(|e| e.to_string())
+    fn add_found_app(
+        &self,
+        app: &reflex_store::InstalledApp,
+    ) -> Result<reflex_store::FoundAppAdded, String> {
+        let added = self.store.add_found_app(app).map_err(|e| e.to_string())?;
+        self.found.note(app, &added);
+        Ok(added)
+    }
+
+    fn installed_apps(&self) -> Vec<InstalledApp> {
+        self.found.with(&self.startup.installed_apps)
+    }
+
+    fn learn_phrase(
+        &self,
+        phrase: &reflex_types::LearnedPhrase,
+    ) -> Result<reflex_store::Learned, String> {
+        self.store.learn_phrase(phrase).map_err(|e| e.to_string())
+    }
+
+    fn record_phrase_result(
+        &self,
+        phrase: &str,
+        ok: bool,
+    ) -> Result<reflex_store::PhraseResult, String> {
+        self.store
+            .record_phrase_result(phrase, ok)
+            .map_err(|e| e.to_string())
+    }
+
+    fn forget_phrase(&self, phrase: &str) -> Result<bool, String> {
+        self.store.forget_phrase(phrase).map_err(|e| e.to_string())
+    }
+
+    fn learned_phrases(&self) -> Result<Vec<reflex_types::LearnedPhrase>, String> {
+        self.store.learned_phrases().map_err(|e| e.to_string())
+    }
+
+    fn export_phrases(
+        &self,
+        ctx: &reflex_store::ExportContext,
+    ) -> Result<reflex_store::PhraseExport, String> {
+        self.store.export_shareable(ctx).map_err(|e| e.to_string())
     }
 
     fn record_route(&self, routine: &RoutineId, route_key: &str, ok: bool, done_ms: Option<u64>) {
@@ -236,6 +322,8 @@ impl crate::vocab::TermStore for SqliteTerms {
 /// plus the fixture's contacts as entities. No user file, no installed app.
 pub struct FixtureLoader {
     store: Arc<SqliteStore>,
+    places: Option<reflex_store::AppPlaces>,
+    found: FoundApps,
 }
 
 impl FixtureLoader {
@@ -243,7 +331,16 @@ impl FixtureLoader {
     pub fn new() -> Result<Self, String> {
         Ok(FixtureLoader {
             store: Arc::new(SqliteStore::open_in_memory().map_err(|e| e.to_string())?),
+            places: None,
+            found: FoundApps::default(),
         })
+    }
+
+    /// Apps found on demand are verified against these folders instead of
+    /// the standard ones (tests put a bundle in a temporary folder).
+    pub fn with_app_places(mut self, places: reflex_store::AppPlaces) -> Self {
+        self.places = Some(places);
+        self
     }
 }
 
@@ -253,6 +350,7 @@ impl StoreLoader for FixtureLoader {
             .store
             .load_at_start(&Startup::default())
             .map_err(|e| e.to_string())?;
+        self.found.clear();
         for e in fixture_entities() {
             self.store.put_entity(&e).map_err(|e| e.to_string())?;
         }
@@ -270,8 +368,53 @@ impl StoreLoader for FixtureLoader {
         })
     }
 
-    fn add_found_app(&self, app: &reflex_store::InstalledApp) -> Result<Option<RoutineId>, String> {
-        self.store.add_found_app(app).map_err(|e| e.to_string())
+    fn add_found_app(
+        &self,
+        app: &reflex_store::InstalledApp,
+    ) -> Result<reflex_store::FoundAppAdded, String> {
+        let added = match &self.places {
+            Some(places) => self.store.add_found_app_in(app, places),
+            None => self.store.add_found_app(app),
+        };
+        let added = added.map_err(|e| e.to_string())?;
+        self.found.note(app, &added);
+        Ok(added)
+    }
+
+    fn installed_apps(&self) -> Vec<InstalledApp> {
+        self.found.with(&[])
+    }
+
+    fn learn_phrase(
+        &self,
+        phrase: &reflex_types::LearnedPhrase,
+    ) -> Result<reflex_store::Learned, String> {
+        self.store.learn_phrase(phrase).map_err(|e| e.to_string())
+    }
+
+    fn record_phrase_result(
+        &self,
+        phrase: &str,
+        ok: bool,
+    ) -> Result<reflex_store::PhraseResult, String> {
+        self.store
+            .record_phrase_result(phrase, ok)
+            .map_err(|e| e.to_string())
+    }
+
+    fn forget_phrase(&self, phrase: &str) -> Result<bool, String> {
+        self.store.forget_phrase(phrase).map_err(|e| e.to_string())
+    }
+
+    fn learned_phrases(&self) -> Result<Vec<reflex_types::LearnedPhrase>, String> {
+        self.store.learned_phrases().map_err(|e| e.to_string())
+    }
+
+    fn export_phrases(
+        &self,
+        ctx: &reflex_store::ExportContext,
+    ) -> Result<reflex_store::PhraseExport, String> {
+        self.store.export_shareable(ctx).map_err(|e| e.to_string())
     }
 }
 
@@ -307,7 +450,57 @@ pub fn fixture_parts(
         exec_config: ExecConfig::default(),
         on_load: None,
         app_finder: None,
+        picker: None,
     })
+}
+
+/// One app name the input sink learns: its bundle id, and the verified
+/// location of the bundle when the catalogue knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registration {
+    /// The name routines use: an app map's app id, or a bundle id.
+    pub name: String,
+    /// The bundle id.
+    pub bundle_id: String,
+    /// The `.app` folder the catalogue found it at; `None` for an app map
+    /// whose app is not installed (registered without a location).
+    pub path: Option<PathBuf>,
+}
+
+/// What the input sink is told after a load: each app map's app id, with
+/// the installed copy's location when the app is installed, and every
+/// installed app by its bundle id (generated routines launch by bundle id)
+/// with its location. A location makes the sink strict: it launches that
+/// copy and refuses a running copy from anywhere else (`unverified_app`).
+/// `maps` holds each app map's app id and bundle id.
+pub fn registrations(maps: &[(String, String)], installed: &[InstalledApp]) -> Vec<Registration> {
+    let path_of = |bundle: &str| {
+        installed
+            .iter()
+            .find(|a| a.bundle_id.eq_ignore_ascii_case(bundle))
+            .map(|a| a.path.clone())
+    };
+    let mut out: Vec<Registration> = maps
+        .iter()
+        .map(|(app, bundle)| Registration {
+            name: app.clone(),
+            bundle_id: bundle.clone(),
+            path: path_of(bundle),
+        })
+        .collect();
+    for a in installed {
+        if !out
+            .iter()
+            .any(|r| r.name.eq_ignore_ascii_case(&a.bundle_id))
+        {
+            out.push(Registration {
+                name: a.bundle_id.clone(),
+                bundle_id: a.bundle_id.clone(),
+                path: Some(a.path.clone()),
+            });
+        }
+    }
+    out
 }
 
 /// A pin of an app id to one process or one bundle copy (docs/PLAN.md rule
@@ -347,10 +540,21 @@ pub fn mac_parts(
     }
     let on_load = {
         let (ax, input) = (ax.clone(), input.clone());
-        Arc::new(move |store: &dyn Store| {
-            for m in store.app_maps().unwrap_or_default() {
-                ax.register(m.app.clone(), &m.bundle_id);
-                input.register(m.app.as_str(), &m.bundle_id);
+        Arc::new(move |store: &dyn Store, installed: &[InstalledApp]| {
+            let maps: Vec<(String, String)> = store
+                .app_maps()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| {
+                    ax.register(m.app.clone(), &m.bundle_id);
+                    (m.app.as_str().to_owned(), m.bundle_id)
+                })
+                .collect();
+            for r in registrations(&maps, installed) {
+                match &r.path {
+                    Some(path) => input.register_at(&r.name, &r.bundle_id, path),
+                    None => input.register(&r.name, &r.bundle_id),
+                }
             }
         })
     };
@@ -377,5 +581,50 @@ pub fn mac_parts(
         exec_config: ExecConfig::default(),
         on_load: Some(on_load),
         app_finder: Some(Arc::new(crate::lookup::SystemApps)),
+        picker: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(name: &str, bundle: &str, path: &str) -> InstalledApp {
+        InstalledApp {
+            name: name.into(),
+            bundle_id: bundle.into(),
+            path: PathBuf::from(path),
+        }
+    }
+
+    #[test]
+    fn installed_apps_are_registered_at_their_location_and_others_without() {
+        let map = |app: &str, bundle: &str| (app.to_owned(), bundle.to_owned());
+        let maps = vec![
+            map("notes", "com.example.Notes"),
+            map("absent", "com.example.Absent"),
+        ];
+        let installed = vec![
+            app("Notes", "com.example.notes", "/Applications/Notes.app"),
+            app(
+                "Zorblax",
+                "com.example.zorblax",
+                "/Applications/Zorblax.app",
+            ),
+        ];
+        let r = registrations(&maps, &installed);
+        let find = |n: &str| r.iter().find(|x| x.name == n).cloned().unwrap();
+        assert_eq!(
+            find("notes").path,
+            Some(PathBuf::from("/Applications/Notes.app")),
+            "an installed app map: strict"
+        );
+        assert_eq!(find("absent").path, None, "not installed: no location");
+        assert_eq!(
+            find("com.example.zorblax").path,
+            Some(PathBuf::from("/Applications/Zorblax.app")),
+            "launched by bundle id: strict"
+        );
+        assert_eq!(r.len(), 4, "{r:?}");
     }
 }

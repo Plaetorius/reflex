@@ -252,18 +252,61 @@ runs in this order, in one transaction:
 does not know: the Spotlight index (`/usr/bin/mdfind` with fixed arguments
 listing every application bundle; the query never reaches the process) plus
 a fresh scan of the standard app folders, so an app installed after start
-is found. Only `.app` bundles with a bundle id; never Reflex, nested
-bundles (helpers, uninstallers, updaters), `LSUIElement` or
-`LSBackgroundOnly` apps, `/System/Library` outside the scanned folders, or
-an app whose name says it uninstalls or updates. Names fold as above; an
-exact name wins, then every query word in order, then a prefix. One app is
-`AppLookup::One`, several `Many` (at most 5: `/Applications` first, then
-most recently used), none `None`. `find_app_in(query, index, dirs)` takes
-any `AppIndex` (tests use a fake). `open_routine_for(app, handwritten)`
-gives the generated open routine (also for an app with a hand-written
-open: the phrasings that one lacks), and `SqliteStore::add_found_app(app)` adds
-the app to the in-memory catalogue (its open and quit routines, made as at
-start) until the next load. Nothing is logged and paths are not recorded.
+is found. Every path is resolved (symlinks followed) first. Only an app
+whose real location is in a trusted folder (`AppPlaces::standard`: the
+start-up scan's folders and their plain subfolders) comes back as
+`AppLookup::One` or `Many` (at most 5: `/Applications` first, then most
+recently used). When no trusted app matches, matches elsewhere on disk come
+back as `Elsewhere`, to be named and not opened. Never returned at all:
+`/tmp`, `/var`, `/Volumes`, `/System/Library`, the user's Downloads,
+`Library/Caches` and Trash (a never-folder wins even inside a trusted one),
+bundles inside other bundles, `LSUIElement` or `LSBackgroundOnly` apps,
+Reflex, bundles without a bundle id, and apps whose name says they
+uninstall or update. The quarantine attribute is not read. Names fold as
+above; an exact name wins, then every query word in order, then a prefix.
+`find_app_in(query, index, places)` takes any `AppIndex` (tests use a
+fake). `open_routine_for(app, handwritten)` gives the generated open routine
+(also for an app with a hand-written open: the phrasings that one lacks).
+`SqliteStore::add_found_app(app)` adds the app to the in-memory catalogue
+until the next load, only after checking it again on disk: real path in a
+trusted folder, the same bundle id in its `Info.plist`, and no other copy
+of that bundle id in the catalogue; otherwise `FoundAppAdded::Refused`. The
+generated routine still launches by bundle id, which the system resolves
+again when it runs. Nothing is logged and paths are not recorded.
+`OPEN_PHRASINGS` lists the open phrasings.
+
+**Learned phrases (D38).** `learn_phrase` stores a wording for an existing
+routine (table `learned_phrases`, schema 7, keyed by the normalized
+phrase). Refused: a bundled origin; an empty phrase, over 120 characters or
+16 words, or with a control character; a placeholder that is not one of the
+routine's slots (or any placeholder when `template` is false); a literal
+phrase (`template: false`) for a routine with slots; a routine that does not
+exist or is irreversible (`reversible: false`, a declared risk, a quit step,
+or the verb quit, close, exit, send, delete, remove, pay, buy, post or
+publish, so the hand-written quits are refused though marked reversible); a phrase that is already a trigger or bundled phrase, or a negative
+or opposite of a routine of the same app; a phrase learned for another
+routine, unless taught by the user. `record_phrase_result` counts a run and
+deletes a phrase left with more failures than successes;
+`forget_phrase`, `learned_phrases`. Every `all_routines` adds the bundled
+phrases, then the learned ones, as triggers, unless a phrase is already a
+trigger or negative of any routine, its routine is irreversible (same rule),
+or it is a literal phrase on a routine with slots; status never changes. `templated(text, slots, routine)` replaces each slot value by
+`{name}`, or gives `None` when a value is not in the text.
+
+**Export (D39).** `export_shareable(&ExportContext)` returns what may ship
+and what is held back, with a fixed reason; it writes and sends nothing.
+An allowlist: shareable (a template, not taught by hand), at least 2
+successes and no failure; a bundled routine, or a generated `open.<bundle
+id>` routine whose app name becomes `{app}` against the pattern
+`open.{app}`; no entity name, vocabulary term or spoken form (installed-app
+names aside), alias or context term, as whole words; every other word from
+the bundled maps' triggers, negatives, opposites and landmark names or a
+fixed list of common English words, numbers only 0 to 31, no `@ / \ . :`;
+not already bundled, generated or kept. `write_phrase_file` and
+`parse_phrase_file` read and write `maps/phrases.yaml`: a header comment and
+`phrases:`, one `- { phrase: "...", routine: "..." }` per line. The file is
+embedded at build like the maps (and is not read as a map); its
+`open.{app}` entries reach every generated open routine.
 
 The app scan itself is `reflex_ax::scan_url_schemes` (it already reads the
 bundle id, display name and path of every `.app` in a folder and its

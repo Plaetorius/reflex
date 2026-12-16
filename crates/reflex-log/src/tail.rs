@@ -1,6 +1,7 @@
 //! `tail`: print the last requests and follow the log as new ones arrive.
 
 use crate::error::{Error, Result};
+use crate::outcomes::outcome_kind;
 use crate::record::{tier_number, Record};
 use crate::report::{tier_name, NO_ROUTE};
 use crate::store::{EntryRef, Store};
@@ -51,7 +52,13 @@ pub fn format_line(r: &Record) -> String {
                 tier_name(run.tier),
                 run.route.as_deref().unwrap_or(NO_ROUTE),
                 done,
-                if run.ok { "ok" } else { "FAILED" },
+                if run.dry_run {
+                    "dry run".to_owned()
+                } else if run.ok {
+                    "ok".to_owned()
+                } else {
+                    format!("FAILED {}", outcome_kind(run))
+                },
                 r.text
             )
         }

@@ -82,6 +82,26 @@ pub fn default_frames() -> Vec<VerbFrame> {
         frame("play", &["resume", "put on"], &[Media], &[], Reversible),
         frame("pause", &["hold"], &[Media], &[], Reversible),
         frame("type", &["write", "enter"], &[Text], &["text"], Reversible),
+        // Make something new: a note, a document, a tab. The note routines
+        // take the text as a String slot (Text) and name the app they make
+        // it in (App, so a fuzzily heard app name still counts). Reversible:
+        // what was made can be deleted.
+        frame(
+            "new",
+            &[
+                "create",
+                "create a",
+                "create an",
+                "create a new",
+                "make a",
+                "make a new",
+                "add a new",
+                "start a new",
+            ],
+            &[Text, File, App, Tab],
+            &[],
+            Reversible,
+        ),
         frame(
             "message",
             &["dm", "text", "email", "write to", "write an email to"],
@@ -124,7 +144,8 @@ pub fn default_frames() -> Vec<VerbFrame> {
 /// Frames close enough in meaning to share tier 2 candidates. Each group
 /// names one intent: bring something forward (open, show, switch to), put
 /// it away (close, quit), look something up (search, find), address
-/// someone (message, send, reply). Frames of a group overlap in object
+/// someone (message, send, reply), write something down (new, type: a
+/// new note is written text). Frames of a group overlap in object
 /// types (an app or a window for the first group), and none mixes
 /// opposite intents or a reversible frame with an irreversible one.
 pub const SHARED_FRAMES: &[&[&str]] = &[
@@ -132,6 +153,7 @@ pub const SHARED_FRAMES: &[&[&str]] = &[
     &["close", "quit"],
     &["search", "find"],
     &["message", "send", "reply"],
+    &["new", "type"],
 ];
 
 /// A frame recognized at the start of an utterance.
@@ -248,6 +270,26 @@ mod tests {
         assert!(!f.shares("close", "open"));
         assert!(!f.shares("open", "delete"));
         assert!(!f.shares("type", "message"));
+        assert!(f.shares("new", "type"));
+        assert!(!f.shares("new", "delete"));
+    }
+
+    #[test]
+    fn new_and_create_are_one_reversible_frame() {
+        let f = Frames::default();
+        for said in ["new", "create", "create a", "create a new", "make a new"] {
+            let frame = f.by_verb(said).unwrap();
+            assert_eq!(frame.verb, "new", "{said}");
+            assert_eq!(frame.risk, RiskClass::Reversible);
+            assert!(frame.objects.contains(&ObjectType::Text));
+        }
+        let hit = f.leading(&normalize("create a note saying hi")).unwrap();
+        assert_eq!((hit.frame.verb.as_str(), hit.words), ("new", 2));
+        // `start` alone stays open's alias.
+        assert_eq!(
+            f.leading(&normalize("start slack")).unwrap().frame.verb,
+            "open"
+        );
     }
 
     use super::*;

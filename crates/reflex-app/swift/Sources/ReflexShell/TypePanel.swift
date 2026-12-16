@@ -12,7 +12,13 @@
 //   missing) or back to dry run. A click on the badge never expands the
 //   field; a drag that starts on it still moves the pill. REAL stays red,
 //   and the menu bar's REAL indicator stays. Results show in a small line
-//   attached above the pill, which hides after the linger time.
+//   attached above the pill (RequestDisplay decides the text and how long
+//   it stays; nothing stays after a request ended). While the engine works
+//   on a "Looking for …" / "Thinking…" notice, the line shows a spinner.
+//   The engine's confirm prompt ("Did you mean: …?") is attached above the
+//   pill too: Return says yes, Esc says no, a ring shows the countdown. It
+//   takes key while open and, like submit, gives the keyboard back before
+//   the answer is sent (ConfirmPrompt decides the order).
 //   Drag it anywhere on its background; the spot is remembered and kept on
 //   a screen. Hover shows a small close button; right-click has Hide pill,
 //   Reset position and Permissions….
@@ -51,7 +57,7 @@ final class CommandPanelWindow: NSPanel {
 /// pill's menu. The
 /// drag is tracked here rather than left to the window server, so it works
 /// the same on a non-activating panel that is not key.
-private final class DragSurface: NSView {
+private class DragSurfaceBase: NSView {
     var onClick: (NSPoint) -> Void = { _ in }
     var onDragEnd: () -> Void = {}
     var onMenu: (NSEvent, NSView) -> Void = { _, _ in }
@@ -83,6 +89,8 @@ private final class DragSurface: NSView {
 
     override func rightMouseDown(with event: NSEvent) { onMenu(event, self) }
 }
+
+private final class DragSurface: DragSurfaceBase {}
 
 /// The text field. Collapsed, it lets clicks through to the surface (which
 /// expands the pill) so it never swallows a drag; expanded, it takes them.
@@ -232,6 +240,106 @@ func glassCapsule(content: NSView, radius: CGFloat) -> NSView {
     return fx
 }
 
+/// Three dots that pulse while the engine works (a progress line).
+private final class SpinnerView: NSView {
+    var phase = 0 { didSet { needsDisplay = true } }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        let d: CGFloat = 3.6
+        let gap: CGFloat = 2.6
+        let total = 3 * d + 2 * gap
+        var x = bounds.midX - total / 2
+        for i in 0..<3 {
+            let a: CGFloat = i == phase % 3 ? 0.95 : 0.35
+            NSColor.labelColor.withAlphaComponent(a).setFill()
+            NSBezierPath(ovalIn: NSRect(x: x, y: bounds.midY - d / 2, width: d, height: d)).fill()
+            x += d + gap
+        }
+    }
+}
+
+/// The countdown ring of the attached confirm prompt.
+private final class RingView: NSView {
+    var fraction: CGFloat = 1 { didSet { needsDisplay = true } }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        let r = bounds.insetBy(dx: 2, dy: 2)
+        let track = NSBezierPath(ovalIn: r)
+        track.lineWidth = 2.2
+        NSColor.labelColor.withAlphaComponent(0.15).setStroke()
+        track.stroke()
+        let arc = NSBezierPath()
+        let c = NSPoint(x: r.midX, y: r.midY)
+        arc.appendArc(withCenter: c, radius: r.width / 2, startAngle: 90, endAngle: 90 - 360 * fraction, clockwise: true)
+        arc.lineWidth = 2.2
+        arc.lineCapStyle = .round
+        NSColor.controlAccentColor.setStroke()
+        arc.stroke()
+    }
+}
+
+/// A small drawn button with its key ("Yes ⏎", "No esc"), so it renders
+/// offscreen too. A click answers; the keys work without clicking.
+private final class KeyButton: NSView {
+    let title: String
+    let key: String
+    let prominent: Bool
+    var onPress: () -> Void = {}
+    init(title: String, key: String, prominent: Bool) {
+        self.title = title
+        self.key = key
+        self.prominent = prominent
+        super.init(frame: .zero)
+    }
+    required init?(coder: NSCoder) { fatalError("not used") }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { onPress() }
+    var fittingWidth: CGFloat { label.size().width + 20 }
+    private var label: NSAttributedString {
+        let s = NSMutableAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+            .foregroundColor: prominent ? NSColor.white : NSColor.labelColor,
+        ])
+        s.append(NSAttributedString(string: "  " + key, attributes: [
+            .font: NSFont.systemFont(ofSize: 10, weight: .medium),
+            .foregroundColor: prominent ? NSColor.white.withAlphaComponent(0.75) : NSColor.secondaryLabelColor,
+        ]))
+        return s
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+                                xRadius: bounds.height / 2, yRadius: bounds.height / 2)
+        if prominent {
+            NSGradient(starting: NSColor(calibratedRed: 0.43, green: 0.36, blue: 0.98, alpha: 1),
+                       ending: NSColor(calibratedRed: 0.30, green: 0.22, blue: 0.82, alpha: 1))?.draw(in: path, angle: -90)
+        } else {
+            NSColor.labelColor.withAlphaComponent(0.08).setFill()
+            path.fill()
+            NSColor.labelColor.withAlphaComponent(0.15).setStroke()
+            path.lineWidth = 0.75
+            path.stroke()
+        }
+        let l = label
+        let size = l.size()
+        l.draw(at: NSPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2))
+    }
+}
+
+/// The confirm prompt's content: takes key while open so Return and Esc
+/// answer without a click.
+private final class ConfirmView: DragSurfaceBase {
+    var onAnswer: (Bool) -> Void = { _ in }
+    override var acceptsFirstResponder: Bool { true }
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 36, 76: onAnswer(true)   // Return, Enter
+        case 53: onAnswer(false)      // Esc
+        default: super.keyDown(with: event)
+        }
+    }
+    override func cancelOperation(_ sender: Any?) { onAnswer(false) }
+}
+
 /// The panel's root: lays the pill, the result line and the close button
 /// out from its current size (also during the expand animation), and shows
 /// the close button on hover.
@@ -266,8 +374,23 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private let resultLabel = PassThroughLabel(labelWithString: "")
     private let restartButton = NSButton(title: "Restart", target: nil, action: nil)
     private let closeDot = CloseDot()
+    private let spinner = SpinnerView()
+    private let confirmContent = ConfirmView()
+    private let confirmQuestion = PassThroughLabel(labelWithString: "")
+    private let confirmDetail = PassThroughLabel(labelWithString: "")
+    private let ring = RingView()
+    private let yesButton = KeyButton(title: "Yes", key: "⏎", prominent: true)
+    private let noButton = KeyButton(title: "No", key: "esc", prominent: false)
     private let pill: NSView
     private let resultRow: NSView
+    private let confirmRow: NSView
+    private var confirmModel = ConfirmPrompt()
+    private var confirmTimer: Timer?
+    /// Offscreen renders set the countdown without a clock.
+    private var renderRing: CGFloat?
+    private var lineStyle: LineStyle = .normal
+    private var currentLine: DisplayLine?
+    private var spinnerTimer: Timer?
     private(set) var model = CommandFieldModel()
     private let renderMode: Bool
 
@@ -290,6 +413,11 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// A click on the badge: switch the mode (the shell runs the menu's
     /// Dry run or Real input path for the mode shown).
     var onToggleMode: (Mode) -> Void = { _ in }
+    /// A line hid after its time (RequestDisplay forgets it).
+    var onLineHidden: (DisplayLine) -> Void = { _ in }
+    /// Sends the confirm prompt's answer. Called only after the prompt is
+    /// hidden and the panel is no longer key.
+    var onConfirmSend: (ShellMessage) -> Void = { _ in }
     /// The shortcut as shown in the tooltip ("⌥Space").
     var shortcut = HotKeySpec.default.display { didSet { refreshTooltip() } }
 
@@ -351,6 +479,32 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         }
         resultRow.isHidden = true
         closeDot.isHidden = true
+        resultSurface.addSubview(spinner)
+        spinner.isHidden = true
+
+        // The confirm prompt, attached above the pill.
+        confirmQuestion.font = .systemFont(ofSize: 12, weight: .semibold)
+        confirmQuestion.lineBreakMode = .byTruncatingTail
+        confirmQuestion.maximumNumberOfLines = 1
+        confirmDetail.font = .systemFont(ofSize: 10.5)
+        confirmDetail.textColor = .secondaryLabelColor
+        confirmDetail.lineBreakMode = .byTruncatingTail
+        confirmDetail.maximumNumberOfLines = 1
+        for v in [ring, confirmQuestion, confirmDetail, yesButton, noButton] as [NSView] {
+            confirmContent.addSubview(v)
+        }
+        let confirmRadius: CGFloat = 16
+        if renderMode {
+            let solid = SolidCapsule()
+            solid.radius = confirmRadius
+            confirmContent.frame = solid.bounds
+            confirmContent.autoresizingMask = [.width, .height]
+            solid.addSubview(confirmContent)
+            confirmRow = solid
+        } else {
+            confirmRow = glassCapsule(content: confirmContent, radius: confirmRadius)
+        }
+        confirmRow.isHidden = true
 
         super.init()
         panel.isFloatingPanel = true
@@ -379,9 +533,14 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             s.onMenu = { [weak self] e, v in self?.showMenu(e, in: v) }
         }
         closeDot.onPress = { [weak self] in self?.onHide() }
+        confirmContent.onDragEnd = { [weak self] in self?.dragEnded() }
+        confirmContent.onAnswer = { [weak self] yes in self?.answerConfirm(yes) }
+        yesButton.onPress = { [weak self] in self?.answerConfirm(true) }
+        noButton.onPress = { [weak self] in self?.answerConfirm(false) }
 
         root.frame = NSRect(origin: .zero, size: panel.frame.size)
         root.addSubview(resultRow)
+        root.addSubview(confirmRow)
         root.addSubview(pill)
         root.addSubview(closeDot)
         root.layoutPill = { [weak self] in self?.layoutViews() }
@@ -429,20 +588,105 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     }
 
     /// A result line attached to the pill (only while the pill is shown),
-    /// in small type. It hides after the linger time; a line meant to stay
-    /// (`fade` false, e.g. a permission message) stays longer.
-    func showResult(_ text: NSAttributedString, fade: Bool, linger: TimeInterval) {
+    /// in small type. `line.hideAfter` says when it hides (nil: it stays,
+    /// only while a request is busy); a progress line shows a spinner.
+    /// `attributed` overrides the
+    /// text's look (a corrected transcript).
+    func showLine(_ line: DisplayLine, attributed: NSAttributedString? = nil) {
         resultGeneration += 1
         let mine = resultGeneration
-        resultLabel.attributedStringValue = TypePanel.small(text)
-        resultLabel.toolTip = text.string
-        resultShown = !text.string.isEmpty
+        currentLine = line
+        lineStyle = line.style
+        let colour: NSColor
+        switch line.style {
+        case .subtle: colour = .secondaryLabelColor
+        case .failure: colour = NSColor.systemRed.blended(withFraction: 0.15, of: .labelColor) ?? .systemRed
+        default: colour = .labelColor
+        }
+        resultLabel.attributedStringValue = TypePanel.small(
+            attributed ?? NSAttributedString(string: line.text, attributes: [.foregroundColor: colour]))
+        resultLabel.toolTip = line.text
+        resultShown = !line.text.isEmpty
+        setSpinner(line.style == .progress)
         place(animated: false)
-        let wait = fade ? linger : max(linger * 3, 8)
+        guard let wait = line.hideAfter else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
             guard let self, self.resultGeneration == mine else { return }
             self.resultShown = false
+            self.currentLine = nil
+            self.setSpinner(false)
             self.place(animated: false)
+            self.onLineHidden(line)
+        }
+    }
+
+    private func setSpinner(_ on: Bool) {
+        spinner.isHidden = !on
+        spinnerTimer?.invalidate()
+        spinnerTimer = nil
+        guard on, !renderMode else { return }
+        spinnerTimer = Timer.scheduledTimer(withTimeInterval: 0.28, repeats: true) { [weak self] _ in
+            self?.spinner.phase += 1
+        }
+    }
+
+    // MARK: Confirm prompt (attached)
+
+    private var now: Double { Date().timeIntervalSinceReferenceDate }
+
+    /// The engine's confirm prompt, attached above the pill.
+    func showConfirm(id: UInt64, question: String, reasons: [String], countdownMs: UInt64) {
+        applyConfirm(confirmModel.open(id: id, question: question, reasons: reasons,
+                                       countdownMs: countdownMs, now: now))
+    }
+
+    /// The engine closed a prompt.
+    func closeConfirm(id: UInt64) { applyConfirm(confirmModel.closed(id: id)) }
+
+    /// The engine went away.
+    func resetConfirm() { applyConfirm(confirmModel.reset()) }
+
+    var confirmOpen: Bool { confirmModel.isOpen }
+
+    private func answerConfirm(_ yes: Bool) { applyConfirm(confirmModel.answer(yes, now: now)) }
+
+    private func applyConfirm(_ effects: [ConfirmEffect]) {
+        for e in effects {
+            switch e {
+            case .show(_, let question, let detail):
+                confirmQuestion.stringValue = question
+                confirmQuestion.toolTip = question
+                confirmDetail.stringValue = detail.isEmpty ? "Return says yes · Esc says no" : detail
+                confirmRow.isHidden = false
+                place(animated: false)
+                // Key while open, so Return and Esc answer without a click.
+                panel.makeKeyAndOrderFront(nil)
+                panel.makeFirstResponder(confirmContent)
+                confirmTimer?.invalidate()
+                confirmTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+                    guard let self else { return }
+                    self.ring.fraction = CGFloat(self.confirmModel.remaining(now: self.now))
+                    self.applyConfirm(self.confirmModel.tick(now: self.now))
+                }
+            case .hide:
+                confirmTimer?.invalidate()
+                confirmTimer = nil
+                confirmRow.isHidden = true
+                if panel.firstResponder === confirmContent { panel.makeFirstResponder(nil) }
+            case .resignKey:
+                // Ordering out gives the keyboard back to the app in front.
+                panel.orderOut(nil)
+                if panel.isKeyWindow { panel.resignKey() }
+            case .send(let m):
+                guard !panel.isVisible, !panel.isKeyWindow else {
+                    NSSound.beep()
+                    continue
+                }
+                onConfirmSend(m)
+            case .showPill:
+                place(animated: false)
+                if model.pinned { panel.orderFrontRegardless() }
+            }
         }
     }
 
@@ -588,7 +832,15 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     // MARK: Layout
 
     private var expanded: Bool { renderExpanded ?? (model.isOpen || !model.pinned) }
-    private var rowShown: Bool { engineDown || resultShown }
+    private var confirmShown: Bool { !confirmRow.isHidden }
+    private var rowShown: Bool { !confirmShown && (engineDown || resultShown) }
+
+    /// What sits above the pill: the confirm prompt, the result line, or
+    /// nothing.
+    private var above: CGSize? {
+        if confirmShown { return PillGeometry.confirmSize }
+        return resultWidth.map { CGSize(width: $0, height: PillGeometry.resultHeight) }
+    }
 
     /// Result text in the pill's small type, cut with "…" at the end.
     private static func small(_ text: NSAttributedString) -> NSAttributedString {
@@ -618,7 +870,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let h = PillGeometry.collapsed.height
         let target = PillGeometry.pillSize(expanded: expanded).width
         // During the animated resize the pill follows the panel's width.
-        let pillW = rowShown ? min(target, b.width - 2 * m) : b.width - 2 * m
+        let pillW = (rowShown || confirmShown) ? min(target, b.width - 2 * m) : b.width - 2 * m
         if engineDown {
             resultLabel.attributedStringValue = TypePanel.small(NSAttributedString(
                 string: "The engine is not running. Nothing is sent.",
@@ -644,7 +896,22 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                                  width: rowW, height: PillGeometry.resultHeight)
         let rh = PillGeometry.resultHeight
         let buttonW = engineDown ? restartButton.frame.width + 6 : 0
-        resultLabel.frame = NSRect(x: 11, y: (rh - 15) / 2, width: rowW - 22 - buttonW, height: 15)
+        let spinW: CGFloat = spinner.isHidden ? 0 : 22
+        spinner.frame = NSRect(x: 9, y: (rh - 10) / 2, width: 18, height: 10)
+        resultLabel.frame = NSRect(x: 11 + spinW, y: (rh - 15) / 2, width: rowW - 22 - buttonW - spinW, height: 15)
+
+        // The confirm prompt: ring, question, detail, No and Yes.
+        let cs = PillGeometry.confirmSize
+        confirmRow.frame = NSRect(x: ((b.width - cs.width) / 2).rounded(), y: m + h + PillGeometry.resultGap,
+                                  width: cs.width, height: cs.height)
+        ring.frame = NSRect(x: 12, y: (cs.height - 20) / 2, width: 20, height: 20)
+        if let renderRing { ring.fraction = renderRing }
+        let bh: CGFloat = 20
+        let yesW = yesButton.fittingWidth, noW = noButton.fittingWidth
+        yesButton.frame = NSRect(x: cs.width - 12 - yesW, y: 9, width: yesW, height: bh)
+        noButton.frame = NSRect(x: yesButton.frame.minX - 6 - noW, y: 9, width: noW, height: bh)
+        confirmQuestion.frame = NSRect(x: 42, y: cs.height - 26, width: cs.width - 54, height: 16)
+        confirmDetail.frame = NSRect(x: 42, y: 11, width: max(10, noButton.frame.minX - 8 - 42), height: 14)
         restartButton.setFrameOrigin(NSPoint(x: rowW - 8 - restartButton.frame.width,
                                              y: (rh - restartButton.frame.height) / 2))
         closeDot.frame = NSRect(x: pill.frame.minX - 7, y: pill.frame.maxY - 9, width: 16, height: 16)
@@ -655,11 +922,11 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// pop-up sits near the top of the active screen instead.
     private func place(animated: Bool) {
         if engineDown { layoutViews() }  // sets the engine-down text before measuring
-        let size = PillGeometry.panelSize(expanded: expanded, resultWidth: resultWidth)
+        let size = PillGeometry.panelSize(expanded: expanded, above: above)
         let screens = NSScreen.screens.map(\.visibleFrame)
         var frame: CGRect
         if model.pinned || renderExpanded != nil {
-            frame = PillGeometry.panelFrame(anchor: anchor(), expanded: expanded, resultWidth: resultWidth)
+            frame = PillGeometry.panelFrame(anchor: anchor(), expanded: expanded, above: above)
             frame = PillGeometry.clamp(frame, to: screens)
         } else {
             let mouse = NSEvent.mouseLocation
@@ -696,19 +963,23 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     // MARK: Offscreen render (--render-ui)
 
     /// Sets a look for an offscreen render: nothing is shown or focused.
-    func prepareRender(expanded: Bool, text: String, result: String?, hover: Bool, mode: Mode,
-                       badgeHover: Bool = false) {
+    func prepareRender(expanded: Bool, text: String, result: DisplayLine?, hover: Bool, mode: Mode,
+                       badgeHover: Bool = false, confirm: (question: String, detail: String, ring: CGFloat)? = nil) {
         renderExpanded = expanded
         badge.hovered = badgeHover
         model = CommandFieldModel()
         field.stringValue = text
         setMode(mode)
-        resultShown = result != nil
-        if let result {
-            resultLabel.attributedStringValue = TypePanel.small(NSAttributedString(string: result))
-        }
         engineDown = false
-        let size = PillGeometry.panelSize(expanded: expanded, resultWidth: resultWidth)
+        resultShown = false
+        if let result { showLine(DisplayLine(text: result.text, style: result.style, hideAfter: nil)) }
+        if let confirm {
+            confirmQuestion.stringValue = confirm.question
+            confirmDetail.stringValue = confirm.detail
+            renderRing = confirm.ring
+            confirmRow.isHidden = false
+        }
+        let size = PillGeometry.panelSize(expanded: expanded, above: above)
         root.frame = NSRect(origin: .zero, size: size)
         layoutViews()
         closeDot.isHidden = !hover

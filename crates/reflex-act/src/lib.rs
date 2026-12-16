@@ -80,6 +80,11 @@ pub use config::{
     DEFAULT_MAX_REGATES, DEFAULT_POLL, DEFAULT_USER_IDLE_WINDOW,
 };
 pub use context::{PriorConfirmation, RunContext};
+/// For an [`reflex_types::InputSink`] inside `perform`: reports the precise
+/// [`ExecError`] behind the `ActError` it returns (an app copy that is not
+/// the verified one, an element not reached). The engine records it in
+/// place of the flattened error. Ignored outside a delivery.
+pub use delivery::report as report_delivery_failure;
 pub use doubles::{AutoConfirmer, ManualKillSwitch, MemoryRecorder};
 pub use error::{ExecError, Unlocated};
 pub use executor::{Executor, ExecutorBuilder};

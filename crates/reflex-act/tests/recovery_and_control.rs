@@ -279,7 +279,9 @@ fn unreadable_state_is_redacted_and_requests_confirmation() {
 }
 
 #[test]
-fn trusted_source_with_unreadable_snapshot_still_confirms_unknown_typing() {
+fn trusted_source_with_unreadable_snapshot_types_nothing() {
+    // Unread, the tree shows no window to receive the text: refused before
+    // the gate (`no_window`), so nothing is typed and nothing is asked.
     let world = Arc::new(FixtureWorld::new());
     world
         .perform(
@@ -310,8 +312,13 @@ fn trusted_source_with_unreadable_snapshot_still_confirms_unknown_typing() {
         0,
         &CancelToken::new(),
     );
-    assert_eq!(outcome.status, StepStatus::Done);
-    assert_eq!(confirmer.calls(), 1);
+    assert_eq!(
+        outcome.status,
+        StepStatus::Failed(ExecError::NoWindow(app_id()))
+    );
+    assert_eq!(confirmer.calls(), 0);
+    assert_eq!(outcome.deliveries, 0);
+    assert_eq!(world.model().message(), "");
 }
 
 #[test]

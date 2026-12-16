@@ -146,9 +146,25 @@ const V6: &str = "
 UPDATE terms SET source = 'project_name' WHERE source = 'project';
 ";
 
+/// Version 7 (D38): phrases learned for existing routines, keyed by the
+/// normalized phrase. Bundled phrases are not stored here: they ship in the
+/// binary.
+const V7: &str = "
+CREATE TABLE learned_phrases (
+    phrase    TEXT PRIMARY KEY NOT NULL,
+    routine   TEXT NOT NULL,
+    origin    TEXT NOT NULL,
+    template  INTEGER NOT NULL,
+    successes INTEGER NOT NULL DEFAULT 0,
+    failures  INTEGER NOT NULL DEFAULT 0,
+    last_used INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX learned_phrases_routine ON learned_phrases (routine);
+";
+
 /// Every migration, in order. Migration `i` takes the schema from version
 /// `i` to `i + 1`.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7];
 
 /// The schema version this build creates and understands.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;

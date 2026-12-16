@@ -5,7 +5,7 @@
 //! Privacy: the path of a found app is never put in a record or a
 //! protocol message; only its display name is shown ("Found X").
 
-use reflex_store::{AppLookup, InstalledApp};
+use reflex_store::AppLookup;
 use std::sync::OnceLock;
 
 /// Finds an installed app by name.
@@ -27,32 +27,14 @@ impl AppFinder for SystemApps {
     }
 }
 
-/// The open phrasings of the store's generated "open X" routines ("open",
-/// "launch", "switch to", ...), longest first. Taken from the generator
-/// itself, by generating the routine of a probe app and reading its
-/// triggers, so the two lists cannot drift apart.
-pub fn open_verbs() -> &'static [String] {
-    static VERBS: OnceLock<Vec<String>> = OnceLock::new();
+/// The open phrasings of the store's generated "open X" routines
+/// ([`reflex_store::OPEN_PHRASINGS`]), longest first so "switch to" wins
+/// over a shorter phrasing it starts with.
+pub fn open_verbs() -> &'static [&'static str] {
+    static VERBS: OnceLock<Vec<&'static str>> = OnceLock::new();
     VERBS.get_or_init(|| {
-        const PROBE: &str = "zqxprobe";
-        let probe = InstalledApp {
-            name: PROBE.into(),
-            bundle_id: "dev.reflex.zqxprobe".into(),
-            path: std::path::PathBuf::new(),
-        };
-        let mut verbs: Vec<String> = reflex_store::open_routine_for(&probe, &[])
-            .map(|r| r.triggers)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|t| {
-                t.to_lowercase()
-                    .strip_suffix(&format!(" {PROBE}"))
-                    .map(|v| v.trim().to_owned())
-            })
-            .filter(|v| !v.is_empty() && !v.contains('{'))
-            .collect();
+        let mut verbs = reflex_store::OPEN_PHRASINGS.to_vec();
         verbs.sort_by_key(|v| std::cmp::Reverse(v.len()));
-        verbs.dedup();
         verbs
     })
 }
@@ -63,7 +45,7 @@ pub fn open_verbs() -> &'static [String] {
 pub fn open_query(text: &str) -> Option<String> {
     let lower = text.trim().to_lowercase();
     open_verbs().iter().find_map(|v| {
-        let rest = lower.strip_prefix(v.as_str())?;
+        let rest = lower.strip_prefix(v)?;
         if !rest.starts_with(char::is_whitespace) {
             return None;
         }
@@ -80,17 +62,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_open_phrasings_come_from_the_generator() {
+    fn the_open_phrasings_are_the_stores() {
         let v = open_verbs();
         for verb in ["open", "launch", "switch to", "go to"] {
-            assert!(v.iter().any(|x| x == verb), "{v:?}");
+            assert!(v.contains(&verb), "{v:?}");
         }
-        assert!(!v.iter().any(|x| x == "quit" || x == "close"), "{v:?}");
+        assert!(!v.contains(&"quit") && !v.contains(&"close"), "{v:?}");
     }
 
     #[test]
     fn only_an_open_phrasing_with_a_rest_is_a_query() {
-        assert_eq!(open_query("open T3 Code"), Some("t3 code".into()));
+        assert_eq!(open_query("open Zorblax Code"), Some("zorblax code".into()));
         assert_eq!(open_query("Switch to  Zed Beta."), Some("zed beta".into()));
         assert_eq!(open_query("open"), None);
         assert_eq!(open_query("quit zed"), None);

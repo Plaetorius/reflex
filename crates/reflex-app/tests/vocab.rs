@@ -849,3 +849,40 @@ fn every_encoded_form_is_redacted_when_the_heard_text_is_plain() {
     let out = reflex_app::vocab::redact_all(text, &hidden);
     assert_eq!(out, "a zed b zed c zed d zed e");
 }
+
+// ----- The routine picker (D38) gets the words as heard -----
+
+#[derive(Default)]
+struct PickSpy(Mutex<Vec<String>>);
+
+impl reflex_app::pick::RoutinePicker for PickSpy {
+    fn pick(
+        &self,
+        request: &str,
+        _options: &[reflex_plan::pick::RoutineOption],
+        _cancel: &CancelToken,
+    ) -> Result<reflex_plan::pick::RoutinePick, reflex_plan::pick::PickError> {
+        self.0.lock().unwrap().push(request.to_owned());
+        Ok(reflex_plan::pick::RoutinePick::default())
+    }
+}
+
+#[test]
+fn the_picker_gets_the_raw_transcript_never_the_corrected_form() {
+    // Any corrected transcript goes as heard: a correction may come from
+    // the screen or the stored vocabulary, and neither leaves the machine.
+    let spy = Arc::new(PickSpy::default());
+    let s = spy.clone();
+    let mut h = harness(ExecMode::DryRun, true, maria(), vec![], move |p| {
+        p.picker = Some(s);
+    });
+    h.say(UNMATCHED_MISHEARD);
+    assert!(h.corrected(), "{:?}", h.events());
+    let seen = spy.0.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![UNMATCHED_MISHEARD.to_string()],
+        "{:?}",
+        h.events()
+    );
+}

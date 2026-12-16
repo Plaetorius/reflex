@@ -101,6 +101,14 @@ fn start(mode: ExecMode) -> Peer {
 }
 
 fn start_with(mode: ExecMode, info: ServeInfo) -> Peer {
+    start_parts(mode, info, |_| {})
+}
+
+fn start_parts(
+    mode: ExecMode,
+    info: ServeInfo,
+    tweak: impl FnOnce(&mut reflex_app::Parts) + Send + 'static,
+) -> Peer {
     let (engine_in, to_engine) = pipe();
     let (from_engine_raw, engine_out) = pipe();
     let world = Arc::new(FixtureWorld::new());
@@ -110,7 +118,11 @@ fn start_with(mode: ExecMode, info: ServeInfo) -> Peer {
             BufReader::new(engine_in),
             engine_out,
             info,
-            move |confirmer| fixture_parts(w, mode, confirmer, Arc::new(MemoryRecorder::new())),
+            move |confirmer| {
+                let mut parts = fixture_parts(w, mode, confirmer, Arc::new(MemoryRecorder::new()))?;
+                tweak(&mut parts);
+                Ok(parts)
+            },
         )
     });
     let (tx, from_engine) = mpsc::channel();
@@ -491,5 +503,171 @@ fn the_hello_carries_the_engine_permissions_and_check_permissions_reads_them_aga
     );
     assert_eq!(fake.reads.load(std::sync::atomic::Ordering::SeqCst), 2);
     p.finished();
+    p.quit();
+}
+
+// ----- On-demand app lookup, as the shell sees it -----
+
+/// A lookup that answers after `delay`.
+struct SlowFinder {
+    answer: reflex_store::AppLookup,
+    delay: Duration,
+}
+
+impl reflex_app::lookup::AppFinder for SlowFinder {
+    fn find(&self, _query: &str) -> reflex_store::AppLookup {
+        std::thread::sleep(self.delay);
+        self.answer.clone()
+    }
+}
+
+/// An app bundle in a temporary folder the loader trusts.
+fn found_app(dir: &std::path::Path) -> reflex_store::InstalledApp {
+    let path = dir.join("Zorblax Beta.app");
+    std::fs::create_dir_all(path.join("Contents")).unwrap();
+    std::fs::write(
+        path.join("Contents").join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.example.zorblax</string>
+<key>CFBundleName</key><string>Zorblax Beta</string>
+</dict></plist>"#,
+    )
+    .unwrap();
+    reflex_store::InstalledApp {
+        name: "Zorblax Beta".into(),
+        bundle_id: "com.example.zorblax".into(),
+        path,
+    }
+}
+
+fn start_finding(answer: reflex_store::AppLookup, delay: Duration, dir: &std::path::Path) -> Peer {
+    let places = reflex_store::AppPlaces {
+        trusted: vec![dir.to_owned()],
+        never: Vec::new(),
+    };
+    let mut p = start_parts(ExecMode::DryRun, info(), move |parts| {
+        parts.app_finder = Some(Arc::new(SlowFinder { answer, delay }));
+        parts.loader = Arc::new(
+            reflex_app::setup::FixtureLoader::new()
+                .unwrap()
+                .with_app_places(places),
+        );
+    });
+    p.until("hello", |m| matches!(m, Out::Hello { .. }));
+    p.send(&In::Hello {
+        protocol: PROTOCOL_VERSION,
+    });
+    p
+}
+
+fn notice(seen: &[Out], text: &str) -> Option<usize> {
+    seen.iter()
+        .position(|m| matches!(m, Out::Notice { text: t } if t == text))
+}
+
+#[test]
+fn a_slow_lookup_says_so_and_every_request_ends_with_a_final_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = found_app(dir.path());
+    let mut p = start_finding(
+        reflex_store::AppLookup::One(app),
+        Duration::from_millis(800),
+        dir.path(),
+    );
+    // Found: "Looking for" well before the answer, then the app opens.
+    let sent = std::time::Instant::now();
+    p.send(&In::Typed {
+        text: "open zorb".into(),
+    });
+    let looking = p.until(
+        "looking notice",
+        |m| matches!(m, Out::Notice { text } if text == "Looking for zorb…"),
+    );
+    assert!(
+        sent.elapsed() < Duration::from_millis(400),
+        "{:?} {looking:?}",
+        sent.elapsed()
+    );
+    let seen = p.finished();
+    assert!(notice(&seen, "Found Zorblax Beta").is_some(), "{seen:?}");
+    assert!(
+        matches!(
+            seen.last(),
+            Some(Out::Status {
+                state: State::Done,
+                dry_run: true,
+                ..
+            })
+        ),
+        "{seen:?}"
+    );
+    // The same request again: no lookup, so no "Looking for".
+    p.send(&In::Typed {
+        text: "open zorb".into(),
+    });
+    let seen = p.finished();
+    assert!(notice(&seen, "Looking for zorb…").is_none(), "{seen:?}");
+    assert!(matches!(
+        seen.last(),
+        Some(Out::Status {
+            state: State::Done,
+            ..
+        })
+    ));
+    // No match without a lookup: a final status too.
+    p.send(&In::Typed {
+        text: "rearrange the zebra sock drawer".into(),
+    });
+    let seen = p.finished();
+    assert!(
+        matches!(
+            seen.last(),
+            Some(Out::Status {
+                state: State::Failed,
+                ..
+            })
+        ),
+        "{seen:?}"
+    );
+    p.quit();
+}
+
+#[test]
+fn a_lookup_that_finds_nothing_ends_with_a_final_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = start_finding(
+        reflex_store::AppLookup::None,
+        Duration::from_millis(300),
+        dir.path(),
+    );
+    p.send(&In::Typed {
+        text: "open zorblax".into(),
+    });
+    let seen = p.finished();
+    assert!(notice(&seen, "Looking for zorblax…").is_some(), "{seen:?}");
+    assert!(
+        matches!(
+            seen.last(),
+            Some(Out::Status {
+                state: State::Failed,
+                ..
+            })
+        ),
+        "{seen:?}"
+    );
+    // And the engine takes the next request.
+    p.send(&In::Typed {
+        text: "open the fixture conversation with maria garcia".into(),
+    });
+    let seen = p.finished();
+    assert!(matches!(
+        seen.last(),
+        Some(Out::Status {
+            state: State::Done,
+            ..
+        })
+    ));
     p.quit();
 }

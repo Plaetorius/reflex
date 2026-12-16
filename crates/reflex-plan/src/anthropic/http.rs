@@ -14,11 +14,12 @@
 //! was cancelled costs one new connection on the next turn.
 
 use super::{
-    http_error, worst_case_cost, AnthropicConfig, Conversation, PlanningTurn, SpendGuard,
-    SpendRecord, SseDecoder, StreamFold, StreamItem, TurnUsage, API_VERSION, KEY_ENV_VAR,
-    PROVIDER_NAME,
+    http_error, worst_case_cost, AnthropicConfig, Conversation, PlanningTurn, PriceCard,
+    SpendGuard, SpendRecord, SseDecoder, StreamFold, StreamItem, TurnUsage, API_VERSION,
+    KEY_ENV_VAR, PROVIDER_NAME,
 };
 use crate::keys::{ApiKey, ChainKeySource, EnvKeySource, KeySource};
+use crate::pick::{self, PickError, RoutineOption, RoutinePick, PICK_MAX_TOKENS};
 use crate::spoken::{self, SpokenForms, SpokenLimits};
 use reflex_types::{
     now_unix_ms, CancelToken, Capabilities, LlmError, LlmProvider, LlmSession, LlmUsage,
@@ -71,6 +72,8 @@ pub struct AnthropicProvider {
     guard: Arc<SpendGuard>,
     name: String,
     timings: Arc<Mutex<Vec<TurnTiming>>>,
+    /// Agent for calls outside a session (spoken forms, routine picks).
+    shared: std::sync::OnceLock<ureq::Agent>,
 }
 
 impl std::fmt::Debug for AnthropicProvider {
@@ -93,6 +96,7 @@ impl AnthropicProvider {
             keys,
             guard: Arc::new(SpendGuard::with_defaults()),
             timings: Arc::default(),
+            shared: std::sync::OnceLock::new(),
         })
     }
 
@@ -656,7 +660,8 @@ pub fn generate_spoken_forms(
             return out;
         }
     };
-    let agent = provider.agent();
+    let key = Arc::new(key);
+    let agent = provider.shared_agent();
     let guard = &provider.guard;
     for batch in names.chunks(limits.max_terms_per_call.max(1)) {
         if guard.planning_busy() {
@@ -677,23 +682,11 @@ pub fn generate_spoken_forms(
             out.error = Some(e.to_string());
             return out;
         }
-        let est_input = (body.len() as u64).div_ceil(3);
-        let (text, usage, error) =
-            spoken_call(&agent, &provider.cfg, &key, body, max_tokens, est_input);
+        let shot = provider.one_shot(&agent, &key, &prices, body, max_tokens, None);
+        let (text, usage, error) = (shot.text, shot.usage, shot.error);
         if usage != TurnUsage::default() {
-            let cost = prices.cost(&usage);
-            let at = now_unix_ms();
-            // A ledger write error is not a reason to lose the answer; the
-            // spend is still counted in memory.
-            let _ = guard.record(SpendRecord {
-                at_unix_ms: at,
-                model: provider.cfg.model.clone(),
-                request: at,
-                usage,
-                cost_usd: cost,
-            });
             out.calls += 1;
-            out.cost_usd += cost;
+            out.cost_usd += shot.cost_usd;
             out.usage.input_tokens += usage.input_tokens;
             out.usage.cache_creation_input_tokens += usage.cache_creation_input_tokens;
             out.usage.cache_read_input_tokens += usage.cache_read_input_tokens;
@@ -710,93 +703,211 @@ pub fn generate_spoken_forms(
     out
 }
 
-/// One streamed spoken-forms call, read to the end on this thread.
-/// Returns the text, the usage to record (worst case when the stream was
-/// cut after the request may have reached the API; zero when it provably
-/// did not or the API refused it) and the error, if any.
-fn spoken_call(
-    agent: &ureq::Agent,
-    cfg: &AnthropicConfig,
-    key: &ApiKey,
-    body: String,
-    max_tokens: u32,
-    est_input: u64,
-) -> (String, TurnUsage, Option<LlmError>) {
-    let worst = |reported: TurnUsage| {
-        let mut u = reported;
-        u.output_tokens = u.output_tokens.max(u64::from(max_tokens));
-        if u.prompt_tokens() == 0 {
-            u.input_tokens = est_input;
-        }
-        u
-    };
-    let url = format!("{}/v1/messages", cfg.base());
-    let resp = agent
-        .post(&url)
-        .header("x-api-key", key.expose())
-        .header("anthropic-version", API_VERSION)
-        .header("content-type", "application/json")
-        .header("accept", "text/event-stream")
-        .send(body.as_bytes());
-    let resp = match resp {
-        Ok(r) => r,
-        Err(e) => {
-            let usage = if never_sent(&e) {
-                TurnUsage::default()
-            } else {
-                worst(TurnUsage::default())
-            };
-            return (String::new(), usage, Some(net_error(&e)));
-        }
-    };
-    let status = resp.status().as_u16();
-    if status != 200 {
-        let retry = header(&resp, "retry-after");
-        let b = resp
-            .into_body()
-            .with_config()
-            .limit(64 * 1024)
-            .read_to_vec()
-            .unwrap_or_default();
-        return (
-            String::new(),
-            TurnUsage::default(),
-            Some(http_error(status, &b, retry.as_deref())),
-        );
+/// What one call outside a session produced.
+struct OneShot {
+    text: String,
+    /// The usage recorded: as reported, the worst case when the request
+    /// may have reached the API without a reported usage, zero when it
+    /// provably did not or the API refused it.
+    usage: TurnUsage,
+    cost_usd: f64,
+    error: Option<LlmError>,
+}
+
+impl AnthropicProvider {
+    /// The agent for calls outside a session, built once so later calls
+    /// reuse its idle connection. Same settings as [`Self::agent`].
+    fn shared_agent(&self) -> ureq::Agent {
+        self.shared.get_or_init(|| self.agent()).clone()
     }
-    let bytes = resp
-        .into_body()
-        .with_config()
-        .limit(1024 * 1024)
-        .read_to_vec();
-    let mut decoder = SseDecoder::new();
-    let mut fold = StreamFold::new();
-    let mut text = String::new();
-    let mut error = None;
-    match bytes {
-        Ok(b) => match decoder.push(&b) {
-            Ok(events) => {
-                for ev in &events {
-                    match fold.apply(ev) {
-                        Ok(Some(StreamItem::Text(t))) => text.push_str(&t),
-                        Ok(_) => {}
+
+    /// One streamed call outside any session, on the same transport as a
+    /// session turn ([`run_turn`]: no retry, no redirect, the agent's
+    /// timeouts), recorded in the spend guard's ledger. The caller has
+    /// checked the guard. A cancel stops reading at once; the call is then
+    /// recorded at the worst case, since it may have reached the API.
+    fn one_shot(
+        &self,
+        agent: &ureq::Agent,
+        key: &Arc<ApiKey>,
+        prices: &PriceCard,
+        body: String,
+        max_tokens: u32,
+        cancel: Option<&CancelToken>,
+    ) -> OneShot {
+        let est_input = (body.len() as u64).div_ceil(3);
+        let (tx, rx) = mpsc::channel();
+        let abort = Arc::new(AtomicBool::new(false));
+        let url = format!("{}/v1/messages", self.cfg.base());
+        let (a, k, flag) = (agent.clone(), Arc::clone(key), Arc::clone(&abort));
+        let spawned = std::thread::Builder::new()
+            .name("reflex-anthropic-call".into())
+            .spawn(move || run_turn(a, url, k, body.into_bytes(), flag, tx));
+        if spawned.is_err() {
+            return OneShot {
+                text: String::new(),
+                usage: TurnUsage::default(),
+                cost_usd: 0.0,
+                error: Some(LlmError::Provider(
+                    "anthropic: cannot start a thread".into(),
+                )),
+            };
+        }
+        let mut decoder = SseDecoder::new();
+        let mut fold = StreamFold::new();
+        let mut text = String::new();
+        // The failure, and whether the request may have reached the API.
+        let mut failed: Option<(LlmError, bool)> = None;
+        'read: loop {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                abort.store(true, Ordering::SeqCst);
+                failed = Some((LlmError::Cancelled, true));
+                break;
+            }
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(Chunk::Headers) => {}
+                Ok(Chunk::Bytes(b)) => {
+                    let events = match decoder.push(&b) {
+                        Ok(ev) => ev,
                         Err(e) => {
-                            error = Some(e);
+                            failed = Some((e, true));
                             break;
                         }
+                    };
+                    for ev in &events {
+                        match fold.apply(ev) {
+                            Ok(Some(StreamItem::Text(t))) => text.push_str(&t),
+                            Ok(_) => {}
+                            Err(e) => {
+                                failed = Some((e, true));
+                                break 'read;
+                            }
+                        }
+                    }
+                    if fold.is_done() {
+                        break;
                     }
                 }
+                Ok(Chunk::End) => {
+                    failed = Some((
+                        LlmError::Provider("anthropic: stream ended early".into()),
+                        true,
+                    ));
+                    break;
+                }
+                Ok(Chunk::HttpError(e)) => {
+                    failed = Some((e, false));
+                    break;
+                }
+                Ok(Chunk::Failed { error, sent }) => {
+                    failed = Some((error, sent));
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    failed = Some((
+                        LlmError::Provider("anthropic: stream thread ended".into()),
+                        true,
+                    ));
+                    break;
+                }
             }
-            Err(e) => error = Some(e),
-        },
-        Err(e) => error = Some(net_error(&e)),
+        }
+        if failed.is_some() {
+            abort.store(true, Ordering::SeqCst);
+        }
+        let (usage, error) = match failed {
+            None => (fold.usage(), None),
+            Some((e, false)) => (TurnUsage::default(), Some(e)),
+            Some((e, true)) => {
+                // Fail closed: count the most the call could have cost.
+                let mut u = fold.usage();
+                u.output_tokens = u.output_tokens.max(u64::from(max_tokens));
+                if u.prompt_tokens() == 0 {
+                    u.input_tokens = est_input;
+                }
+                (u, Some(e))
+            }
+        };
+        let mut cost_usd = 0.0;
+        if usage != TurnUsage::default() {
+            cost_usd = prices.cost(&usage);
+            let at = now_unix_ms();
+            // A ledger write error is not a reason to lose the answer; the
+            // spend is still counted in memory.
+            let _ = self.guard.record(SpendRecord {
+                at_unix_ms: at,
+                model: self.cfg.model.clone(),
+                request: at,
+                usage,
+                cost_usd,
+            });
+        }
+        if error.is_some() {
+            text.clear();
+        }
+        OneShot {
+            text,
+            usage,
+            cost_usd,
+            error,
+        }
     }
-    if error.is_none() && !fold.is_done() {
-        error = Some(LlmError::Provider("anthropic: stream ended early".into()));
-    }
-    if fold.is_done() {
-        (text, fold.usage(), error)
-    } else {
-        (String::new(), worst(fold.usage()), error)
+
+    /// Asks the model which of `options` the request means, or none (D38).
+    /// It only picks: it never writes steps, and nothing it says is
+    /// trusted beyond the list (see [`pick::parse_pick`]).
+    ///
+    /// Sent: the request text and, per option, its id, sentence, up to
+    /// three phrases and its slot names ([`pick::request_body`]). Nothing
+    /// else.
+    ///
+    /// The same rules as a planning turn: the spend guard is checked on
+    /// the worst case before anything is sent and the call is recorded in
+    /// its ledger; one HTTP path ([`run_turn`]), no retry, no redirect.
+    /// The call counts as planning for [`SpendGuard::planning_busy`]. A
+    /// model with no listed price is refused. `cancel` stops it at once,
+    /// with `LlmError::Cancelled`.
+    pub fn pick_routine(
+        &self,
+        request: &str,
+        options: &[RoutineOption],
+        cancel: &CancelToken,
+    ) -> Result<RoutinePick, PickError> {
+        let body = pick::request_body(&self.cfg, request, options)
+            .map_err(PickError::Input)?
+            .to_string();
+        if cancel.is_cancelled() {
+            return Err(PickError::Llm(LlmError::Cancelled));
+        }
+        let Some(prices) = self.cfg.prices else {
+            return Err(PickError::Llm(LlmError::Provider(
+                "anthropic: no listed price for this model; nothing sent".into(),
+            )));
+        };
+        self.guard
+            .check(worst_case_cost(&prices, body.len(), PICK_MAX_TOKENS))
+            .map_err(PickError::Llm)?;
+        let key = Arc::new(self.keys.key(PROVIDER_NAME).map_err(PickError::Llm)?);
+        let _planning = self.guard.planning_turn();
+        let shot = self.one_shot(
+            &self.shared_agent(),
+            &key,
+            &prices,
+            body,
+            PICK_MAX_TOKENS,
+            Some(cancel),
+        );
+        let usage = shot.usage.to_llm_usage(Some(&prices));
+        if let Some(e) = shot.error {
+            return Err(PickError::Llm(e));
+        }
+        let v = pick::parse_pick(&shot.text, request, options);
+        Ok(RoutinePick {
+            routine: v.routine,
+            slots: v.slots,
+            rejected: v.rejected,
+            usage,
+        })
     }
 }

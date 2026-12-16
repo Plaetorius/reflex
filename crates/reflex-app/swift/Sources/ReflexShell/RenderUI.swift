@@ -54,20 +54,32 @@ enum RenderUI {
                 }
             }
             let appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)!
-            let pills: [(String, Bool, String, String?, Bool, Mode, Bool)] = [
-                ("collapsed", false, "", nil, false, .dryRun, false),
-                ("collapsed-real", false, "", nil, false, .real, false),
-                ("expanded-text", true, "open calendar", nil, false, .dryRun, false),
-                ("result", false, "", "Dry run: would open Calendar. Turn on Real input in the menu to act.", false, .dryRun, false),
-                ("real-on", false, "", "Real input ON. Esc Esc stops.", false, .real, false),
-                ("hover", false, "", nil, true, .dryRun, false),
-                ("badge-hover-dry", false, "", nil, true, .dryRun, true),
-                ("badge-hover-real", false, "", nil, true, .real, true),
+            typealias Confirm = (question: String, detail: String, ring: CGFloat)
+            func line(_ t: String, _ st: LineStyle = .normal) -> DisplayLine { DisplayLine(text: t, style: st, hideAfter: nil) }
+            let pills: [(String, Bool, String, DisplayLine?, Bool, Mode, Bool, Confirm?)] = [
+                ("collapsed", false, "", nil, false, .dryRun, false, nil),
+                ("collapsed-real", false, "", nil, false, .real, false, nil),
+                ("expanded-text", true, "open calendar", nil, false, .dryRun, false, nil),
+                ("result", false, "", line("Dry run: would open Calendar. Turn on Real input in the menu to act.", .success),
+                 false, .dryRun, false, nil),
+                ("real-on", false, "", line("Real input ON. Esc Esc stops."), false, .real, false, nil),
+                ("hover", false, "", nil, true, .dryRun, false, nil),
+                ("badge-hover-dry", false, "", nil, true, .dryRun, true, nil),
+                ("badge-hover-real", false, "", nil, true, .real, true, nil),
+                ("thinking", false, "", line("Thinking…", .progress), false, .dryRun, false, nil),
+                ("looking", false, "", line("Looking for obsidian…", .progress), false, .dryRun, false, nil),
+                ("still-working", false, "", line(RequestDisplay.stillWorking, .progress), false, .dryRun, false, nil),
+                ("learned", false, "", line("Learned: \u{201C}open my notes\u{201D}", .subtle), false, .dryRun, false, nil),
+                ("no-match", false, "", line("No match for \u{201C}open flurb\u{201D}", .failure), false, .dryRun, false, nil),
+                ("confirm-attached", false, "", nil, false, .real, false,
+                 ("Did you mean: open Obsidian?", "Return says yes · Esc says no", 0.7)),
+                ("confirm-reasons", false, "", nil, false, .real, false,
+                 ("Quit Safari?", "Asks because: closes windows", 0.35)),
             ]
-            for (label, expanded, text, result, hover, mode, badgeHover) in pills {
+            for (label, expanded, text, result, hover, mode, badgeHover, confirmRow) in pills {
                 let panel = TypePanel(renderMode: true)
                 panel.prepareRender(expanded: expanded, text: text, result: result, hover: hover, mode: mode,
-                                    badgeHover: badgeHover)
+                                    badgeHover: badgeHover, confirm: confirmRow)
                 let name = "pill-\(label)-\(schemeName).png"
                 if write(view: panel.renderView, appearance: appearance, dark: scheme == .dark,
                          to: dir.appendingPathComponent(name)) { written += 1 }

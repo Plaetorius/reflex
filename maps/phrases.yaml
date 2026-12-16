@@ -1,0 +1,16 @@
+# Bundled phrases (D39): wordings learned on someone's machine, exported
+# through the privacy filter of reflex-store (`export_shareable`) and read
+# by a human before they were committed here. Each one is an extra trigger
+# of a routine at tier 1, on every install.
+#
+# One entry per line:
+#   - { phrase: "pull up my week", routine: calendar.view_week }
+#   - { phrase: "pull up {app}", routine: "open.{app}" }
+#
+# `routine` is the id of a routine in these bundled maps, or the pattern
+# "open.{app}", which applies the phrase to the generated "open X" routine of
+# every installed app, `{app}` standing for each of its names. `{name}`
+# placeholders are the routine's slots. Nothing personal belongs here: no
+# names of people, projects, files or private apps, no addresses, no numbers
+# beyond small ones. This file is not an app map.
+phrases: []

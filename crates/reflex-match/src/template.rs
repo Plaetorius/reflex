@@ -1,10 +1,12 @@
 //! Trigger templates compiled to words and slots, and their alignment with
 //! the words of an utterance.
 
-use crate::normalize::{fold_numbers, is_protected, raw_words, strip_fillers};
+use crate::normalize::{
+    fold_numbers, is_function_word, is_negation, is_protected, raw_words, strip_fillers,
+};
 use crate::phonetic::similarity;
 use reflex_types::{tokens, ObjectType, Token};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 /// One piece of a compiled template.
@@ -84,6 +86,8 @@ pub(crate) struct Alignment {
     pub literals: usize,
     /// Literal words that matched only fuzzily.
     pub fuzzy: Vec<FuzzyHit>,
+    /// Literal words that matched as a one-letter typo (at most one).
+    pub typos: usize,
     /// Number of utterance words consumed (equals the utterance length
     /// unless the alignment was a prefix one).
     pub consumed: usize,
@@ -94,6 +98,52 @@ pub(crate) struct Alignment {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Vocabulary {
     names: HashMap<String, Vec<ObjectType>>,
+    /// Every literal word of every trigger, negative and opposite: a heard
+    /// word in this set is a word the catalog uses, never a typo of
+    /// another.
+    known: HashSet<String>,
+}
+
+/// Whether an alignment lets one literal word be heard with a one-letter
+/// typo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Typos {
+    /// Every literal word must match (names may still match fuzzily).
+    Off,
+    /// For a trigger of a reversible routine: one content word after the
+    /// verb position ([`Vocabulary::typo_score`]).
+    Trigger,
+    /// For a negative or an opposite, which only ever block: any word,
+    /// verbs included, so `clsoe obsidian` is still `close obsidian` to the
+    /// open routine's negatives and never escapes them.
+    Veto,
+}
+
+/// Score of a literal word heard with a one-letter typo.
+pub(crate) const TYPO_SCORE: f32 = 0.94;
+
+/// True when `a` becomes `b` by one insertion, deletion, substitution or
+/// swap of two adjacent letters.
+fn one_edit(a: &str, b: &str) -> bool {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a == b || a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let (ra, rb) = (&a[pre..], &b[pre..]);
+    let suf = ra
+        .iter()
+        .rev()
+        .zip(rb.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (ma, mb) = (&ra[..ra.len() - suf], &rb[..rb.len() - suf]);
+    match (ma.len(), mb.len()) {
+        (0, 1) | (1, 0) | (1, 1) => true,
+        (2, 2) => ma[0] == mb[1] && ma[1] == mb[0],
+        _ => false,
+    }
 }
 
 impl Vocabulary {
@@ -107,6 +157,40 @@ impl Vocabulary {
                 }
             }
         }
+    }
+
+    /// Records the literal words of a trigger, negative or opposite.
+    pub fn add_known(&mut self, template: &Template) {
+        for w in template.literals() {
+            self.known.insert(w.to_owned());
+        }
+    }
+
+    /// Score of a heard word taken for a literal word with a one-letter
+    /// typo (`wek` for `week`), or `None`. Only content words: the literal
+    /// has four letters or more and is not a protected word (a verb such as
+    /// `open` or `close`, a negation) or a function word, and the heard
+    /// word is not a word any trigger, negative or opposite uses, nor a
+    /// known name, nor protected. So `close` is never a typo of `open`, and
+    /// `weak` is not one of `week` when a trigger says `weak`. The first
+    /// letter must agree.
+    ///
+    /// For a veto ([`Typos::Veto`]) the literal may be any word of four
+    /// letters or more, a verb included, and the first letters need not
+    /// agree: a veto only ever blocks.
+    fn typo_score(&self, heard: &str, literal: &str, mode: Typos) -> Option<f32> {
+        let content = |w: &str| !is_protected(w) && !is_negation(w) && !is_function_word(w);
+        let veto = mode == Typos::Veto;
+        let ok = mode != Typos::Off
+            && literal.chars().count() >= 4
+            && heard.chars().count() >= 3
+            && (veto || content(literal))
+            && content(heard)
+            && !self.known.contains(heard)
+            && !self.names.contains_key(heard)
+            && (veto || heard.chars().next() == literal.chars().next())
+            && one_edit(heard, literal);
+        ok.then_some(TYPO_SCORE)
     }
 
     /// True when `word` is a known app name.
@@ -167,12 +251,27 @@ pub(crate) fn align(
     prefix: bool,
     allowed: Option<&[ObjectType]>,
 ) -> Option<Alignment> {
+    align_with(template, words, vocab, prefix, allowed, Typos::Off)
+}
+
+/// [`align`], and one literal word may be heard with a one-letter typo as
+/// `typos` allows ([`Vocabulary::typo_score`]). For a trigger the first
+/// part is the verb position: never a typo there.
+pub(crate) fn align_with(
+    template: &Template,
+    words: &[String],
+    vocab: &Vocabulary,
+    prefix: bool,
+    allowed: Option<&[ObjectType]>,
+    typos: Typos,
+) -> Option<Alignment> {
     let mut best: Option<Alignment> = None;
     let mut state = Alignment {
         conf: 1.0,
         captures: Vec::new(),
         literals: 0,
         fuzzy: Vec::new(),
+        typos: 0,
         consumed: 0,
     };
     search(
@@ -184,6 +283,7 @@ pub(crate) fn align(
             vocab,
             prefix,
             allowed,
+            typos,
         },
         &mut state,
         &mut best,
@@ -195,6 +295,7 @@ struct Ctx<'a> {
     vocab: &'a Vocabulary,
     prefix: bool,
     allowed: Option<&'a [ObjectType]>,
+    typos: Typos,
 }
 
 fn search(
@@ -219,12 +320,24 @@ fn search(
     match &parts[pi] {
         Part::Lit(lit) => {
             let Some(heard) = words.get(wi) else { return };
-            let Some(score) = ctx.vocab.word_score(heard, lit, ctx.allowed) else {
-                return;
+            let mut typo = false;
+            let score = match ctx.vocab.word_score(heard, lit, ctx.allowed) {
+                Some(s) => s,
+                None if state.typos == 0 && (pi > 0 || ctx.typos == Typos::Veto) => {
+                    match ctx.vocab.typo_score(heard, lit, ctx.typos) {
+                        Some(s) => {
+                            typo = true;
+                            s
+                        }
+                        None => return,
+                    }
+                }
+                None => return,
             };
             let saved_conf = state.conf;
             state.conf *= score;
             state.literals += 1;
+            state.typos += usize::from(typo);
             let fuzzy = score < 1.0;
             if fuzzy {
                 state.fuzzy.push(FuzzyHit {
@@ -237,6 +350,7 @@ fn search(
             if fuzzy {
                 state.fuzzy.pop();
             }
+            state.typos -= usize::from(typo);
             state.literals -= 1;
             state.conf = saved_conf;
         }
@@ -284,6 +398,53 @@ mod tests {
             false,
             None,
         )
+    }
+
+    #[test]
+    fn one_letter_typos_of_content_words_only() {
+        assert!(one_edit("wek", "week"));
+        assert!(one_edit("weeek", "week"));
+        assert!(!one_edit("wkee", "week"));
+        assert!(one_edit("weke", "week"));
+        assert!(!one_edit("week", "week"));
+        assert!(!one_edit("wk", "week"));
+        let mut v = vocab();
+        let t = Template::compile("pull up my week").unwrap();
+        v.add_known(&t);
+        v.add_known(&Template::compile("close slack").unwrap());
+        v.add_known(&Template::compile("weak signal").unwrap());
+        let words = normalize("pull up my wek");
+        let a = align_with(&t, &words, &v, false, None, Typos::Trigger).unwrap();
+        assert_eq!((a.typos, a.conf), (1, TYPO_SCORE));
+        // Off by default, never in the verb position, never a known word.
+        assert!(align(&t, &words, &v, false, None).is_none());
+        let pul = normalize("pul up my week");
+        assert!(align_with(&t, &pul, &v, false, None, Typos::Trigger).is_none());
+        let weak = normalize("pull up my weak");
+        assert!(align_with(&t, &weak, &v, false, None, Typos::Trigger).is_none());
+        // At most one typo.
+        let two = normalize("pull up my wek wek");
+        let t2 = Template::compile("pull up my week view").unwrap();
+        assert!(align_with(&t2, &two, &v, false, None, Typos::Trigger).is_none());
+        // Protected words are never typos of each other or of anything.
+        let o = Template::compile("show the opne panel").unwrap();
+        let w = normalize("show the open panel");
+        assert!(align_with(&o, &w, &v, false, None, Typos::Trigger).is_none());
+        // A veto sees a typo of a verb: `clsoe slack` is `close slack`.
+        let close = Template::compile("close slack").unwrap();
+        let typo = normalize("clsoe slack");
+        assert!(align_with(&close, &typo, &v, false, None, Typos::Trigger).is_none());
+        assert!(align_with(&close, &typo, &v, false, None, Typos::Veto).is_some());
+        // But a real word is never a typo of another, even for a veto.
+        assert!(align_with(
+            &close,
+            &normalize("pull slack"),
+            &v,
+            false,
+            None,
+            Typos::Veto
+        )
+        .is_none());
     }
 
     #[test]

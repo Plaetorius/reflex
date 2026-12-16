@@ -7,6 +7,7 @@ use crate::corrections::CorrectionLog;
 use crate::error::{Error, Result};
 use crate::hash::Hasher;
 use crate::label::{label_selected, Selection};
+use crate::outcomes;
 use crate::record::Source;
 use crate::recorder::{forget, hash_from_env};
 use crate::report;
@@ -35,9 +36,12 @@ COMMANDS:
     relabel <id>...            label the requests with these ids again (ids from `export`)
     report [--json]            H1 and H2, and per tier and route: success, median and p95
                                time-to-done and time-to-first-action, the slowest ten;
-                               transcript corrections per rule, term error rate on reviewed
-                               requests, and proxies
+                               outcomes (real vs dry run, typed vs spoken), top failing
+                               routines, no-match count; transcript corrections per rule,
+                               term error rate on reviewed requests, and proxies
     misses                     requests the app sent to tier 3, most frequent first
+    failures [-n N] [--text]   the last N (default 20) real requests that did not succeed:
+                               time, tier, routine, outcome, id; --text adds the request text
     tail [-n N] [--no-follow]  print the last N requests (default 10) and follow new ones
     sounds [--prune [--keep N]]
                                counts of the sound log (vectors are never printed): samples,
@@ -75,6 +79,7 @@ enum Command {
     Report { json: bool },
     Export,
     Misses,
+    Failures { n: usize, text: bool },
     Sounds { prune: Option<usize> },
     Forget { yes: bool },
     Tail { lines: usize, follow: bool },
@@ -227,6 +232,25 @@ fn parse(args: &[String]) -> Result<Parsed> {
                 lines = n.parse().map_err(|_| usage("-n needs a number"))?;
             }
             Command::Tail { lines, follow }
+        }
+        "failures" => {
+            let (mut n, mut text) = (outcomes::RECENT_FAILURES, false);
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                let v = match a {
+                    Arg::Flag(f) if f == "--text" => {
+                        text = true;
+                        continue;
+                    }
+                    Arg::Flag(f) if f == "-n" => match it.next() {
+                        Some(Arg::Pos(v)) => v.as_str(),
+                        _ => return Err(usage("-n needs a number")),
+                    },
+                    _ => return Err(usage("unknown option for `failures`")),
+                };
+                n = v.parse().map_err(|_| usage("-n needs a number"))?;
+            }
+            Command::Failures { n, text }
         }
         "forget" => {
             no_positionals("forget")?;
@@ -412,6 +436,13 @@ fn execute<R: BufRead, O: Write, E: Write>(
                 render_text(&report)
             };
             out.write_all(text.as_bytes()).map_err(out_err)
+        }
+        Command::Failures { n, text } => {
+            let log = store.load()?;
+            warn_corrupt(&log, err);
+            let failures = outcomes::recent_failures(&log, n);
+            out.write_all(outcomes::render_failures(&failures, text).as_bytes())
+                .map_err(out_err)
         }
         Command::Misses => {
             let log = store.load()?;

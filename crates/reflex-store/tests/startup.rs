@@ -78,6 +78,7 @@ fn every_embedded_map_loads_and_bundled_hints_are_hidden() {
                 .path()
                 .extension()
                 .is_some_and(|x| x == "yaml")
+                && e.as_ref().unwrap().file_name() != "phrases.yaml"
         })
         .count();
     assert_eq!(bundled_map_files().len(), on_disk);
@@ -651,6 +652,7 @@ fn a_name_two_apps_share_only_by_a_qualifier_is_dropped_for_both() {
 
 #[test]
 fn trigger_counts_stay_bounded() {
+    assert_eq!(reflex_store::OPEN_PHRASINGS, OPEN_VERBS);
     // A typical app has one name: 8 open and 3 quit triggers.
     let one = [app("Slackish", "dev.example.slackish")];
     assert_eq!(open_routines(&one, &[])[0].triggers.len(), 8);

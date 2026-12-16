@@ -25,6 +25,7 @@ mod engine;
 mod frames;
 mod keys;
 mod parser;
+pub mod pick;
 pub mod prompt;
 mod realtime;
 mod scripted;

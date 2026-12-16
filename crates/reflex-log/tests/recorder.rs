@@ -72,10 +72,10 @@ fn run(
         steps_run: 2,
         steps_skipped: 1,
         confirmations: 0,
-        ok,
         source: None,
         dry_run: false,
         outcome: None,
+        ok,
     }
 }
 

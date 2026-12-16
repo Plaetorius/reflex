@@ -53,6 +53,8 @@ fn maps() -> Vec<(PathBuf, String, AppMap)> {
         .expect("maps/ exists")
         .map(|e| e.expect("readable entry").path())
         .filter(|p| p.extension().is_some_and(|e| e == "yaml" || e == "yml"))
+        // The bundled phrase file is not an app map: see its own test.
+        .filter(|p| p.file_name().is_none_or(|n| n != PHRASES_FILE))
         .collect();
     files.sort();
     assert!(!files.is_empty(), "no YAML file in maps/");
@@ -686,5 +688,31 @@ fn every_goal_and_check_parses_and_renders_with_sample_values() {
                 .render(&sample_slots(&text))
                 .unwrap_or_else(|e| panic!("{}: {text:?} does not render: {e}", r.id));
         }
+    }
+}
+
+/// The bundled phrase file, `maps/phrases.yaml` (D39). Not an app map.
+const PHRASES_FILE: &str = "phrases.yaml";
+
+#[test]
+fn the_bundled_phrase_file_parses_and_names_bundled_routines() {
+    let text = std::fs::read_to_string(maps_dir().join(PHRASES_FILE)).expect("maps/phrases.yaml");
+    let entries = reflex_store::parse_phrase_file(&text)
+        .unwrap_or_else(|e| panic!("maps/phrases.yaml does not load: {e}"));
+    let all = maps();
+    let all_routines = routines(&all);
+    for e in &entries {
+        if e.routine == reflex_store::APP_PATTERN {
+            continue;
+        }
+        let routine = all_routines
+            .iter()
+            .find(|(_, r)| r.id.as_str() == e.routine)
+            .unwrap_or_else(|| panic!("{:?}: no bundled routine {:?}", e.phrase, e.routine));
+        assert!(
+            routine.1.reversible,
+            "{:?} is for an irreversible routine",
+            e.phrase
+        );
     }
 }

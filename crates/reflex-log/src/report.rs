@@ -3,6 +3,7 @@
 //! time-to-first-action).
 
 use crate::corrections::{CorrectionLog, CorrectionsReport};
+use crate::outcomes::OutcomeReport;
 use crate::record::{tier_number, Source};
 use crate::store::Log;
 use crate::time;
@@ -186,12 +187,15 @@ pub struct Slow {
 /// What the app did with the requests it handled (`kind: run` records).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Runs {
-    /// All app requests.
+    /// All real app requests (dry runs excluded). Success is over real
+    /// runs; time-to-done over real runs that succeeded.
     pub overall: RunStats,
-    /// Requests whose goal was never observed true.
+    /// Dry runs: nothing was delivered. Not failures, not latency samples.
+    pub dry_runs: usize,
+    /// Real requests whose goal was never observed true.
     pub never_done: usize,
-    /// Requests that fell through to tier 3: the candidates for new
-    /// hand-written routes (`reflex-log misses` lists them).
+    /// Requests that fell through to tier 3, real or dry: the candidates
+    /// for new hand-written routes (`reflex-log misses` lists them).
     pub fell_through_to_tier3: usize,
     /// Per tier that handled the request, keyed `reflex`, `decide`, `plan`.
     pub per_tier: BTreeMap<String, RunStats>,
@@ -231,6 +235,8 @@ pub struct Report {
     pub dates: Dates,
     /// What the app did.
     pub runs: Runs,
+    /// Why app requests ended as they did.
+    pub outcomes: OutcomeReport,
     /// Transcript corrections (D35).
     pub corrections: CorrectionsReport,
 }
@@ -288,6 +294,7 @@ impl Report {
         let mut per_route: BTreeMap<String, Acc> = BTreeMap::new();
         let mut never_done = 0;
         let mut tier3 = 0;
+        let mut dry_runs = 0;
         let mut slow = Vec::new();
 
         for r in log.records() {
@@ -308,6 +315,14 @@ impl Report {
             }
 
             if let Some(run) = &r.run {
+                if run.tier == Tier::Plan {
+                    tier3 += 1;
+                }
+                // A dry run delivers nothing: `ok` is false by construction.
+                // It is never a failure and never a latency sample.
+                dry_runs += usize::from(run.dry_run);
+            }
+            if let Some(run) = r.run.as_ref().filter(|run| !run.dry_run) {
                 let route = run.route.clone().unwrap_or_else(|| NO_ROUTE.to_owned());
                 for acc in [
                     &mut overall,
@@ -316,16 +331,16 @@ impl Report {
                 ] {
                     acc.requests += 1;
                     acc.ok += usize::from(run.ok);
-                    acc.done.extend(run.time_to_done_ms());
+                    // Time-to-done over real runs that succeeded only.
+                    if run.ok {
+                        acc.done.extend(run.time_to_done_ms());
+                    }
                     acc.first.extend(run.time_to_first_action_ms());
                 }
                 if run.done_unix_ms.is_none() {
                     never_done += 1;
                 }
-                if run.tier == Tier::Plan {
-                    tier3 += 1;
-                }
-                if let Some(ms) = run.time_to_done_ms() {
+                if let Some(ms) = run.time_to_done_ms().filter(|_| run.ok) {
                     slow.push(Slow {
                         id: r.id.clone(),
                         tier: run.tier,
@@ -390,6 +405,7 @@ impl Report {
             },
             runs: Runs {
                 overall: overall.finish(),
+                dry_runs,
                 never_done,
                 fell_through_to_tier3: tier3,
                 per_tier: per_tier.into_iter().map(|(k, a)| (k, a.finish())).collect(),
@@ -399,6 +415,7 @@ impl Report {
                     .collect(),
                 slowest: slow,
             },
+            outcomes: OutcomeReport::build(log),
             corrections: CorrectionsReport::build(corrections, log),
         }
     }
@@ -552,22 +569,31 @@ pub fn render_text(r: &Report) -> String {
     let _ = writeln!(s, "distinct routines  {}", r.distinct_routines);
 
     render_runs(&mut s, &r.runs);
+    r.outcomes.render(&mut s);
     r.corrections.render(&mut s);
     s
 }
 
 fn render_runs(s: &mut String, runs: &Runs) {
     let _ = writeln!(s);
-    let _ = writeln!(s, "App runs (times in ms)");
-    if runs.overall.requests == 0 {
+    let _ = writeln!(
+        s,
+        "App runs (times in ms; time-to-done over real runs that succeeded)"
+    );
+    if runs.overall.requests == 0 && runs.dry_runs == 0 {
         let _ = writeln!(s, "no requests handled by the app yet");
         return;
     }
     let _ = writeln!(
         s,
-        "succeeded          {}, never done {}",
+        "succeeded          {}, never done {} (real runs)",
         runs.overall.success.render(),
         runs.never_done
+    );
+    let _ = writeln!(
+        s,
+        "dry runs           {} (not failures, not in the times below)",
+        runs.dry_runs
     );
     let _ = writeln!(
         s,

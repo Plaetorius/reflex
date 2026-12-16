@@ -22,6 +22,7 @@ thread_local! {
     static EXPECTED_PID: Cell<Option<i32>> = const { Cell::new(None) };
     static GATED_TREE: RefCell<Option<Rc<AxTree>>> = const { RefCell::new(None) };
     static FAILURE: RefCell<Option<ExecError>> = const { RefCell::new(None) };
+    static DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Runs `f` with `pid` as the process the delivery must reach and `tree` as
@@ -36,7 +37,9 @@ pub(crate) fn with_target<R>(
     let pid_before = EXPECTED_PID.with(|c| c.replace(pid));
     let tree_before = GATED_TREE.with(|c| c.replace(tree));
     let failure_before = FAILURE.with(|c| c.take());
+    DEPTH.with(|c| c.set(c.get() + 1));
     let out = f();
+    DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
     EXPECTED_PID.with(|c| c.set(pid_before));
     GATED_TREE.with(|c| *c.borrow_mut() = tree_before);
     let failure = FAILURE.with(|c| c.replace(failure_before));
@@ -44,10 +47,12 @@ pub(crate) fn with_target<R>(
 }
 
 /// Reports why the current delivery failed, more precisely than the
-/// `ActError` the sink returns.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn report(e: ExecError) {
-    FAILURE.with(|c| *c.borrow_mut() = Some(e));
+/// `ActError` the sink returns. Outside a delivery it is dropped, so it
+/// can never be taken for a later delivery's reason.
+pub fn report(e: ExecError) {
+    if DEPTH.with(Cell::get) > 0 {
+        FAILURE.with(|c| *c.borrow_mut() = Some(e));
+    }
 }
 
 /// The process the gated tree was read from, during a delivery; `None`

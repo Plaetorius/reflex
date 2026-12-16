@@ -17,14 +17,31 @@ pub struct Fallback {
     pub vocab_planner: Option<Arc<dyn crate::vocab::VocabularyPlanner>>,
     /// Extra spoken forms for public names, under the same spend guard.
     pub forms: Option<Arc<dyn crate::vocab::SpokenFormsSource>>,
+    /// Picks an existing routine for an unmatched request (D38), under the
+    /// same spend guard.
+    pub picker: Option<Arc<dyn crate::pick::RoutinePicker>>,
 }
 
 impl std::fmt::Debug for Fallback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Fallback")
             .field("planner", &self.planner.is_some())
+            .field("picker", &self.picker.is_some())
             .field("note", &self.note)
             .finish()
+    }
+}
+
+impl Fallback {
+    /// The step planner when the configuration lets it plan steps
+    /// (`fallback.plan_steps`), else `None`: an unmatched request the model
+    /// picks no routine for says "no match".
+    pub fn step_planner(&self, cfg: &FallbackConfig) -> Option<Arc<dyn Planner>> {
+        if cfg.plan_steps {
+            self.planner.clone()
+        } else {
+            None
+        }
     }
 }
 
@@ -40,8 +57,10 @@ pub fn model_of(cfg: &FallbackConfig) -> String {
     }
 }
 
-/// Builds the fallback planner the configuration asks for. Opening the
-/// connection waits for the first request that needs it.
+/// Builds the fallback the configuration asks for: the routine picker, and
+/// the step planner (used only when `plan_steps` is on; see
+/// [`Fallback::step_planner`]). Opening the connection waits for the first
+/// request that needs it.
 pub fn build(cfg: &FallbackConfig) -> Fallback {
     match cfg.provider {
         FallbackProvider::None => Fallback {
@@ -49,6 +68,7 @@ pub fn build(cfg: &FallbackConfig) -> Fallback {
             note: "no fallback configured: unmatched requests say \"no match\"".into(),
             vocab_planner: None,
             forms: None,
+            picker: None,
         },
         FallbackProvider::Anthropic => anthropic(cfg),
     }
@@ -68,6 +88,7 @@ fn anthropic(cfg: &FallbackConfig) -> Fallback {
                     note: format!("fallback {PROVIDER_NAME}/{model} not available: {e}"),
                     vocab_planner: None,
                     forms: None,
+                    picker: None,
                 }
             }
         };
@@ -75,8 +96,13 @@ fn anthropic(cfg: &FallbackConfig) -> Fallback {
     let planner = Arc::new(TextPlanner::new(provider.clone(), PlannerConfig::default()));
     Fallback {
         planner: Some(planner.clone()),
-        note: format!("fallback: {PROVIDER_NAME}/{model} (text backend)"),
+        note: if cfg.plan_steps {
+            format!("fallback: {PROVIDER_NAME}/{model}: routine pick, then step planning")
+        } else {
+            format!("fallback: {PROVIDER_NAME}/{model}: routine pick (plan_steps off)")
+        },
         vocab_planner: Some(planner),
+        picker: Some(Arc::new(crate::pick::AnthropicPicker(provider.clone()))),
         forms: Some(Arc::new(AnthropicForms(provider))),
     }
 }
@@ -107,6 +133,7 @@ fn anthropic(cfg: &FallbackConfig) -> Fallback {
         planner: None,
         vocab_planner: None,
         forms: None,
+        picker: None,
         note: format!(
             "fallback {PROVIDER_NAME}/{} is configured but this build has no network \
              transport: rebuild with --features anthropic",

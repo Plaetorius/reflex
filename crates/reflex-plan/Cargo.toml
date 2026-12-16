@@ -32,5 +32,9 @@ required-features = ["anthropic"]
 name = "spoken"
 required-features = ["anthropic"]
 
+[[example]]
+name = "pick"
+required-features = ["anthropic"]
+
 [lints]
 workspace = true

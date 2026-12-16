@@ -264,6 +264,10 @@ fn assess(
         let app = app.cloned().unwrap_or_else(|| AppId::from("unknown"));
         return Err(ExecError::NotFrontmost(app));
     }
+    if is_live(exec) && needs_window(action) && !has_window(tree) {
+        let app = app.cloned().unwrap_or_else(|| AppId::from("unknown"));
+        return Err(ExecError::NoWindow(app));
+    }
     // `None` when the window could not be read, or was read only in part:
     // the risk word may sit in the part that was not read.
     let context = tree
@@ -963,9 +967,13 @@ fn front_now(exec: &Executor, app: &AppId) -> bool {
 /// proved. If not, the existing activation is tried once (bounded by the
 /// app control's own timeout) and the front read again; still not in
 /// front, or unreadable, nothing is posted.
-fn keys_go_to_target(exec: &Executor, app: &AppId, d: &mut Draft<'_>) -> Result<(), ExecError> {
+///
+/// `Ok(true)` when it activated the app: what has focus may now differ
+/// from what the gate judged, so the caller checks for a stop again and
+/// re-observes before anything leaves.
+fn keys_go_to_target(exec: &Executor, app: &AppId, d: &mut Draft<'_>) -> Result<bool, ExecError> {
     if front_now(exec, app) {
-        return Ok(());
+        return Ok(false);
     }
     let Some(apps) = exec.apps.as_ref() else {
         d.notes
@@ -977,17 +985,43 @@ fn keys_go_to_target(exec: &Executor, app: &AppId, d: &mut Draft<'_>) -> Result<
         d.notes.push(
             "the target was not in front right before the keys: activated it once more".to_owned(),
         );
-        return Ok(());
+        return Ok(true);
     }
     d.notes.push(match activated {
-        Ok(()) => "the target was not in front right before the keys, nor after one activation:                    nothing sent"
+        Ok(()) => "the target was not in front right before the keys, nor after one \
+                   activation: nothing sent"
             .to_owned(),
         Err(e) => format!(
-            "the target was not in front right before the keys and could not be activated ({}):              nothing sent",
+            "the target was not in front right before the keys and could not be activated \
+             ({}): nothing sent",
             ExecError::from(e).kind()
         ),
     });
     Err(ExecError::WrongAppInFront(app.clone()))
+}
+
+/// True for keys that need a window to receive them: `type`, and a key
+/// press without `cmd` or `ctrl` (with one it is a shortcut, which the
+/// app's menus answer without a window).
+fn needs_window(action: &StepAction) -> bool {
+    match action {
+        StepAction::Type(_) => true,
+        StepAction::Press(chord) => chord
+            .parse::<reflex_types::KeyChord>()
+            .is_ok_and(|c| !(c.mods.cmd || c.mods.ctrl)),
+        _ => false,
+    }
+}
+
+/// True when the tree shows a window to receive keys. A window on another
+/// Space, or minimised, is not listed. An unread tree shows none.
+fn has_window(tree: Option<&AxTree>) -> bool {
+    tree.is_some_and(|t| {
+        t.root
+            .children
+            .iter()
+            .any(|n| matches!(n.role.as_str(), "Window" | "Sheet"))
+    })
 }
 
 /// Reads the target again and assesses it. Time goes to the observation
@@ -1127,6 +1161,25 @@ fn execute(
             d.before = state;
             return d.finish(status);
         }
+        // Keys leave only to the target in front, proven now. An
+        // activation here may change what has focus: stop check again,
+        // then the state is read and compared with what the gate judged
+        // below, and the gate (and a confirmation) runs again if it moved.
+        if sends_keys(exec, &d.action) {
+            match keys_go_to_target(exec, app, &mut d) {
+                Ok(false) => {}
+                Ok(true) => {
+                    if let Some(status) = before_delivery(exec, cancel, &mut d) {
+                        d.before = state;
+                        return d.finish(status);
+                    }
+                }
+                Err(e) => {
+                    d.before = state;
+                    return d.finish(StepStatus::Failed(e));
+                }
+            }
+        }
         if !depends_on_state(exec, &d.action) {
             break;
         }
@@ -1172,11 +1225,6 @@ fn execute(
     };
     d.before = state;
     let background = exec.mode == ExecMode::Background;
-    if sends_keys(exec, &delivered) {
-        if let Err(e) = keys_go_to_target(exec, app, &mut d) {
-            return d.finish(StepStatus::Failed(e));
-        }
-    }
     // The sink acts on the process the gate judged, and refuses another.
     let to = sink_app(&delivered, app, sc.named_app);
     let (result, precise) =
@@ -1328,6 +1376,26 @@ fn check_and_recover(
                 d.after = fresh.ok();
                 return status;
             }
+            // The retry's keys go only to the target in front, proven now;
+            // after an activation, a stop check again, and the state read
+            // next must still be the one the gate judged.
+            if sends_keys(exec, delivery.action) {
+                let activated = match keys_go_to_target(exec, app, d) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        d.check = Some(record(d, false));
+                        d.after = fresh.ok();
+                        return StepStatus::Failed(e);
+                    }
+                };
+                if activated {
+                    if let Some(status) = before_delivery(exec, cancel, d) {
+                        d.check = Some(record(d, false));
+                        d.after = fresh.ok();
+                        return status;
+                    }
+                }
+            }
             // The retry goes out only onto the state the gate judged.
             let (again, gated) = reobserve(exec, step, app, d);
             if !gated.is_ok_and(|g| &g.identity == delivery.identity) {
@@ -1341,13 +1409,6 @@ fn check_and_recover(
                 };
             }
             let background = exec.mode == ExecMode::Background;
-            if sends_keys(exec, delivery.action) {
-                if let Err(e) = keys_go_to_target(exec, app, d) {
-                    d.check = Some(record(d, false));
-                    d.after = again;
-                    return StepStatus::Failed(e);
-                }
-            }
             let to = sink_app(delivery.action, app, d.sc.named_app);
             let (sent, precise) =
                 crate::delivery::with_target(delivery.identity.pid, d.before.as_ref(), || {
@@ -1433,7 +1494,15 @@ fn finish_run(mut out: RunOutcome, status: RunStatus, start: Instant) -> RunOutc
         RunStatus::Failed(e) if e.is_refusal() => (false, false),
         // The app is in the background: a state of the world, not a fault
         // of the routine or the tier.
-        RunStatus::Failed(ExecError::NotFrontmost(_)) => (false, false),
+        // Never to another route or tier: keys due while another app is in
+        // front, or with no window to receive them, would go elsewhere; an
+        // unverified copy would be launched or reached again.
+        RunStatus::Failed(
+            ExecError::NotFrontmost(_)
+            | ExecError::WrongAppInFront(_)
+            | ExecError::NoWindow(_)
+            | ExecError::UnverifiedApp(_),
+        ) => (false, false),
         // The routine addresses an element that is not there: it is stale.
         RunStatus::Failed(ExecError::Act(ActError::NotFound(_))) => (true, true),
         RunStatus::Failed(_) => (true, false),

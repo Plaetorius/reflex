@@ -365,12 +365,29 @@ fn a_press_without_a_snapshot_reaches_the_gate_with_no_role() {
     let world = Arc::new(FixtureWorld::new());
     let (mut rig, gate) = recording_rig(&world);
     rig.source = EditedSource::new(&world, None);
-    let out = run(&rig.build(), press("return"));
+    // A shortcut: without a window an unmodified key is refused before the
+    // gate (`no_window`), a `cmd` chord still reaches it.
+    let out = run(&rig.build(), press("cmd+return"));
     let input = gate.inputs.lock().unwrap()[0].clone();
     assert_eq!(input.target_role, None);
     assert_eq!(input.target_label, None);
     assert_eq!(input.target_secure, None);
     assert_eq!(out.status, StepStatus::NotConfirmed);
+    assert!(world.action_log().is_empty());
+}
+
+#[test]
+fn an_unmodified_press_without_a_snapshot_is_refused_before_the_gate() {
+    let world = Arc::new(FixtureWorld::new());
+    let (mut rig, gate) = recording_rig(&world);
+    rig.source = EditedSource::new(&world, None);
+    let out = run(&rig.build(), press("return"));
+    assert!(gate.inputs.lock().unwrap().is_empty());
+    assert!(
+        matches!(out.status, StepStatus::Failed(ExecError::NoWindow(_))),
+        "{:?}",
+        out.status
+    );
     assert!(world.action_log().is_empty());
 }
 

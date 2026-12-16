@@ -240,6 +240,40 @@ Measured with `examples/spoken.rs` before D37, when dependency names were still 
 | Xcode | x code |
 | TablePlus | table plus, table p l u s |
 
+### Picking an existing routine
+
+`AnthropicProvider::pick_routine(request, &options, &cancel)` asks the model which of the given routines a request means, or none (D38). It is not planning: the model only picks and never writes steps.
+
+- **What is sent:** the request text, and for each `RoutineOption` its id, its sentence, up to 3 phrases and its slot names. Nothing else: no screen content, no vocabulary, no entity cache, no paths, no user or machine identifiers. A test compares the body the fake API received with exactly that.
+  - The request and the options each go in an untrusted block. The prompt says both are data, that the listed routines are the only ones that exist, and to answer null when unsure.
+- **The answer is held to a JSON schema:** `output_config.format`, of the form `{"routine": string|null, "slots": [{"name", "value"}]}`.
+  - The schema is the same on every call, so the API compiles it only once. That is why the slots are a list of pairs: an object keyed by slot name would need a new schema per call.
+  - An object of slots is also accepted on the way back.
+- **Nothing the model says is trusted beyond the list.** The pick becomes none, with a typed `PickRejection`, when:
+  - the id was not offered (`UnknownRoutine`);
+  - a slot is not one of that routine's slots (`UnknownSlot`);
+  - a slot value does not occur in the request text, ignoring case and whitespace (`InventedValue`);
+  - the answer is not the expected JSON (`Malformed`).
+  - Unknown fields are ignored. Slot values come back in the request's own spelling.
+- **Limits, checked before sending:**
+  - at most `MAX_ROUTINE_OPTIONS` = 40 options;
+  - at most `MAX_PICK_BODY_BYTES` = 32 KiB of body;
+  - `PICK_MAX_TOKENS` = 256 tokens of output;
+  - no empty request, and no duplicate ids.
+- **Same rules as planning:**
+  - The spend guard is checked on the worst case, and the call is recorded in the ledger.
+  - It uses the same HTTP path as a planning turn: no retry, no redirect, the same timeouts.
+  - It counts as planning for `SpendGuard::planning_busy`.
+  - A model with no listed price is refused.
+  - `cancel` stops it at once, and the call is then recorded at the worst case.
+- **Reversibility is not known here.** The caller filters irreversible routines out of the options.
+
+**Cost per call is an estimate, not a measurement.** With 40 typical options, about 160 bytes each, the request is roughly 1,900 input tokens: about 230 for the system prompt, 1,600 for the options and 20 for the request. The answer is about 25 output tokens. At listed prices that is about $0.0002 per call. The guard's worst-case estimate for the same call is about $0.0004.
+
+The tokens the API adds for the schema are not known. The call is not cached: the prompt is below the 512-token minimum.
+
+    CARGO_TARGET_DIR=target/reflex-plan cargo run -p reflex-plan --features anthropic --example pick -- "show me this week"
+
 ### Smoke test against the fixture
 
     CARGO_TARGET_DIR=target/reflex-plan cargo run -p reflex-plan --features anthropic --example ask -- "search for Maria"
@@ -263,4 +297,4 @@ The default tests touch no network, real provider or real Keychain.
 
       CARGO_TARGET_DIR=target/reflex-plan cargo test -p reflex-plan --features anthropic --test anthropic_http -- --ignored
 
-`tests/security.rs`, `tests/turn_control.rs`, `tests/vocabulary.rs` and `tests/spoken_forms.rs` were written by this package's worker, not by the separate test writer: it was added after the test-writer plugin was disabled, and the hook still refused the file, so they were written through the shell.
+`tests/security.rs`, `tests/turn_control.rs`, `tests/vocabulary.rs`, `tests/spoken_forms.rs` and `tests/pick.rs` were written by this package's worker, not by the separate test writer: it was added after the test-writer plugin was disabled, and the hook still refused the file, so they were written through the shell.

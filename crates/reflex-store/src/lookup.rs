@@ -3,6 +3,13 @@
 //! scan of the standard app folders. Deterministic and local: no model, no
 //! fuzzy guessing, no UI.
 //!
+//! Only an app in a trusted folder (the folders the start-up scan reads,
+//! judged by the bundle's real location after symlinks) is returned for
+//! opening. A match anywhere else is returned as [`AppLookup::Elsewhere`],
+//! for the caller to name and not open; downloads, temporary and cache
+//! folders, mounted volumes, the Trash and bundles inside other bundles are
+//! never returned at all.
+//!
 //! The query never reaches another process. [`SpotlightIndex`] runs
 //! `/usr/bin/mdfind` with fixed arguments that list every application
 //! bundle ([`SpotlightIndex::ARGS`]); the matching happens here. Nothing is
@@ -27,8 +34,92 @@ pub enum AppLookup {
     One(InstalledApp),
     /// Several do, best first, at most [`MAX_LOOKUP_RESULTS`].
     Many(Vec<InstalledApp>),
+    /// No app in a trusted folder answers to the name, but these do,
+    /// elsewhere on disk (best first, at most [`MAX_LOOKUP_RESULTS`]). Not
+    /// to be opened automatically: a bundle names itself, and one outside
+    /// the app folders may be a look-alike.
+    Elsewhere(Vec<InstalledApp>),
     /// None does.
     None,
+}
+
+/// Where apps may be found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppPlaces {
+    /// Folders whose apps may be opened: an app directly in one, or in a
+    /// plain subfolder of one (such as `Utilities`), judged after
+    /// symlinks are resolved.
+    pub trusted: Vec<PathBuf>,
+    /// Folders whose apps are never returned, not even as
+    /// [`AppLookup::Elsewhere`]. A `.Trash` or `.Trashes` folder anywhere
+    /// is never searched either.
+    pub never: Vec<PathBuf>,
+}
+
+impl AppPlaces {
+    /// The start-up scan's folders ([`default_app_dirs`](crate::default_app_dirs))
+    /// as trusted; never: `/tmp`, `/private/tmp`, `/var`, `/private/var`,
+    /// `/Volumes`, `/System/Library`, and the user's `Downloads`,
+    /// `Library/Caches` and `.Trash` (when `HOME` is set).
+    pub fn standard() -> Self {
+        let mut never: Vec<PathBuf> = [
+            "/tmp",
+            "/private/tmp",
+            "/var",
+            "/private/var",
+            "/Volumes",
+            "/System/Library",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            let home = PathBuf::from(home);
+            for sub in ["Downloads", "Library/Caches", ".Trash"] {
+                never.push(home.join(sub));
+            }
+        }
+        AppPlaces {
+            trusted: crate::default_app_dirs(),
+            never,
+        }
+    }
+
+    /// The trusted folders, resolved (a folder that does not exist is left
+    /// out).
+    pub(crate) fn trusted_roots(&self) -> Vec<PathBuf> {
+        self.trusted
+            .iter()
+            .filter_map(|d| fs::canonicalize(d).ok())
+            .collect()
+    }
+
+    /// True when `real` (a resolved bundle path) is in a never-folder.
+    pub(crate) fn is_never(&self, real: &Path) -> bool {
+        real.components()
+            .any(|c| matches!(c.as_os_str().to_str(), Some(".Trash" | ".Trashes")))
+            || self.never.iter().any(|n| {
+                real.starts_with(n) || fs::canonicalize(n).is_ok_and(|n| real.starts_with(n))
+            })
+    }
+}
+
+/// True when `real`, a resolved bundle path, is directly in one of `roots`
+/// or in a plain (non-bundle) subfolder of one.
+pub(crate) fn in_trusted(real: &Path, roots: &[PathBuf]) -> bool {
+    let Some(parent) = real.parent() else {
+        return false;
+    };
+    roots.iter().any(|r| r == parent)
+        || (!is_bundle(parent)
+            && parent
+                .parent()
+                .is_some_and(|g| roots.iter().any(|r| r == g)))
+}
+
+fn is_bundle(p: &Path) -> bool {
+    p.extension()
+        .is_some_and(|e| BUNDLE_EXTENSIONS.iter().any(|b| e.eq_ignore_ascii_case(b)))
 }
 
 /// One application bundle an index knows about.
@@ -157,19 +248,25 @@ fn parse_date(s: &str) -> Option<i64> {
 /// Finds an installed app by name: the Spotlight index plus a fresh scan
 /// of [`default_app_dirs`](crate::default_app_dirs). See [`find_app_in`].
 pub fn find_app(query: &str) -> AppLookup {
-    find_app_in(query, &SpotlightIndex, &crate::default_app_dirs())
+    find_app_in(query, &SpotlightIndex, &AppPlaces::standard())
 }
 
-/// Finds an installed app by name in `index` and in a fresh scan of
-/// `app_dirs` (each folder and its direct subfolders, as the start-up
-/// scan), so an app installed after start is found.
+/// Finds an installed app by name in `index` and in a fresh scan of the
+/// trusted folders of `places` (each folder and its direct subfolders, as
+/// the start-up scan), so an app installed after start is found.
+///
+/// Every path is resolved (symlinks followed) first. An app whose real
+/// location is in a trusted folder may be returned as [`AppLookup::One`] or
+/// [`AppLookup::Many`]; when no trusted app matches, matches elsewhere come
+/// back as [`AppLookup::Elsewhere`]; an app in a never-folder of `places`
+/// is not returned, even when the never-folder is inside a trusted one.
 ///
 /// Only a real `.app` bundle with a `CFBundleIdentifier` counts. Never
 /// returned: Reflex itself (`dev.reflex.*`); a bundle inside another
 /// bundle (helpers, nested uninstallers and updaters); an agent or
-/// background-only app (`LSUIElement`, `LSBackgroundOnly`); anything under
-/// `/System/Library/` that is not in `app_dirs`; and an app whose name
-/// says it uninstalls or updates.
+/// background-only app (`LSUIElement`, `LSBackgroundOnly`); and an app
+/// whose name says it uninstalls or updates. The quarantine attribute is
+/// not read (no safe std API).
 ///
 /// The query and the names are folded as the generated routines' names
 /// (lower case, punctuation a word break, bracketed and trailing
@@ -178,36 +275,44 @@ pub fn find_app(query: &str) -> AppLookup {
 /// of the query in a name, in order; a name starting with the query. One
 /// app gives [`AppLookup::One`]; several give [`AppLookup::Many`], ranked by
 /// tier, then apps in `/Applications` first, then most recently used.
-pub fn find_app_in(query: &str, index: &dyn AppIndex, app_dirs: &[PathBuf]) -> AppLookup {
+pub fn find_app_in(query: &str, index: &dyn AppIndex, places: &AppPlaces) -> AppLookup {
     let q = fold_name(query);
     if q.is_empty() {
         return AppLookup::None;
     }
     let q_words: Vec<&str> = q.split(' ').collect();
 
-    // Every candidate path: scanned folders first, then the index.
-    let mut paths: BTreeMap<PathBuf, (bool, Option<i64>)> = BTreeMap::new();
-    for dir in app_dirs {
+    // Every candidate, by its real path: scanned folders, then the index.
+    let roots = places.trusted_roots();
+    let mut paths: BTreeMap<PathBuf, Option<i64>> = BTreeMap::new();
+    for dir in &places.trusted {
         for p in scan_dir(dir) {
-            paths.entry(p).or_insert((true, None));
+            if let Ok(real) = fs::canonicalize(&p) {
+                paths.entry(real).or_insert(None);
+            }
         }
     }
     for found in index.application_bundles() {
-        let e = paths.entry(found.path).or_insert((false, None));
-        e.1 = e.1.max(found.last_used);
+        if let Ok(real) = fs::canonicalize(&found.path) {
+            let e = paths.entry(real).or_insert(None);
+            *e = (*e).max(found.last_used);
+        }
     }
 
     struct Hit {
+        trusted: bool,
         tier: u8,
         app: InstalledApp,
         in_applications: bool,
         last_used: Option<i64>,
     }
     let mut best: BTreeMap<String, Hit> = BTreeMap::new();
-    for (path, (scanned, last_used)) in paths {
-        if !scanned && path.starts_with("/System/Library") {
+    for (path, last_used) in paths {
+        // A never-folder wins, even inside a trusted one.
+        if places.is_never(&path) {
             continue;
         }
+        let trusted = in_trusted(&path, &roots);
         let Some(app) = read_app(&path) else {
             continue;
         };
@@ -222,6 +327,7 @@ pub fn find_app_in(query: &str, index: &dyn AppIndex, app_dirs: &[PathBuf]) -> A
             continue;
         };
         let hit = Hit {
+            trusted,
             tier,
             in_applications: path.starts_with("/Applications"),
             last_used,
@@ -229,17 +335,32 @@ pub fn find_app_in(query: &str, index: &dyn AppIndex, app_dirs: &[PathBuf]) -> A
         };
         let key = hit.app.bundle_id.to_lowercase();
         let better = best.get(&key).is_none_or(|old| rank(&hit) < rank(old));
-        fn rank(h: &Hit) -> (u8, bool, std::cmp::Reverse<Option<i64>>) {
-            (h.tier, !h.in_applications, std::cmp::Reverse(h.last_used))
+        fn rank(h: &Hit) -> (bool, u8, bool, std::cmp::Reverse<Option<i64>>) {
+            (
+                !h.trusted,
+                h.tier,
+                !h.in_applications,
+                std::cmp::Reverse(h.last_used),
+            )
         }
         if better {
             best.insert(key, hit);
         }
     }
-    let Some(top) = best.values().map(|h| h.tier).min() else {
+    // Trusted apps first: matches elsewhere count only when none is.
+    let trusted = best.values().any(|h| h.trusted);
+    let Some(top) = best
+        .values()
+        .filter(|h| h.trusted == trusted)
+        .map(|h| h.tier)
+        .min()
+    else {
         return AppLookup::None;
     };
-    let mut hits: Vec<Hit> = best.into_values().filter(|h| h.tier == top).collect();
+    let mut hits: Vec<Hit> = best
+        .into_values()
+        .filter(|h| h.trusted == trusted && h.tier == top)
+        .collect();
     hits.sort_by(|a, b| {
         (
             !a.in_applications,
@@ -256,6 +377,13 @@ pub fn find_app_in(query: &str, index: &dyn AppIndex, app_dirs: &[PathBuf]) -> A
     });
     hits.truncate(MAX_LOOKUP_RESULTS);
     let mut apps: Vec<InstalledApp> = hits.into_iter().map(|h| h.app).collect();
+    if !trusted {
+        return if apps.is_empty() {
+            AppLookup::None
+        } else {
+            AppLookup::Elsewhere(apps)
+        };
+    }
     match apps.len() {
         0 => AppLookup::None,
         1 => AppLookup::One(apps.remove(0)),
@@ -312,7 +440,7 @@ const BUNDLE_EXTENSIONS: [&str; 8] = [
 const MAINTENANCE_WORDS: [&str; 4] = ["uninstall", "uninstaller", "updater", "update"];
 
 /// The app at `path`, when it is one the lookup may return.
-fn read_app(path: &Path) -> Option<InstalledApp> {
+pub(crate) fn read_app(path: &Path) -> Option<InstalledApp> {
     if !is_app(path) || !path.is_dir() {
         return None;
     }
@@ -363,6 +491,21 @@ fn read_app(path: &Path) -> Option<InstalledApp> {
         bundle_id,
         path: path.to_owned(),
     })
+}
+
+/// What [`SqliteStore::add_found_app`](crate::SqliteStore::add_found_app)
+/// did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FoundAppAdded {
+    /// The app is in the catalogue; this routine opens it.
+    Opens(reflex_types::RoutineId),
+    /// The app is in the catalogue, but no routine opens it (every name
+    /// taken, or a name that cannot be used).
+    NoRoutine,
+    /// Not added, and why: the bundle is not in a trusted folder, cannot be
+    /// read, no longer has the bundle id it was found with, or its bundle
+    /// id already belongs to another copy in the catalogue.
+    Refused(String),
 }
 
 #[cfg(test)]

@@ -245,24 +245,74 @@ fn microphone_path_with_fake_capture() {
 }
 
 #[test]
-fn denied_microphone_is_not_permitted() {
+fn denied_microphone_closes_the_press_with_not_permitted() {
     let t = fake(&["--mic-status", "denied"], Input::Microphone);
     t.wait_ready(WAIT).unwrap();
     assert_eq!(t.mic_permission(), MicPermission::Denied);
-    assert_eq!(t.start().unwrap_err(), VoiceError::NotPermitted);
+    // Asked again at each press (the user may have granted it since): the
+    // press opens, records nothing, and closes without any event.
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    t.stop();
+    assert_eq!(collect(&rx), vec![]);
+    assert_eq!(t.take_error(), Some(VoiceError::NotPermitted));
 }
 
 #[test]
-fn refused_at_first_prompt_closes_the_press_then_not_permitted() {
-    let t = fake(&["--mic-status", "not_determined"], Input::Microphone);
+fn first_press_asks_for_permission_and_the_next_one_records_once_granted() {
+    let t = fake(
+        &[
+            "--mic-status",
+            "not_determined",
+            "--after-prompt",
+            "authorized",
+        ],
+        Input::Microphone,
+    );
     t.wait_ready(WAIT).unwrap();
     assert_eq!(t.mic_permission(), MicPermission::NotDetermined);
     let rx = t.start().unwrap();
     std::thread::sleep(Duration::from_millis(100));
     t.stop();
-    assert_eq!(collect(&rx), vec![EndOfUtterance, Final(String::new())]);
+    // No empty transcript: the channel closes with nothing, the cause is typed.
+    assert_eq!(collect(&rx), vec![]);
     assert_eq!(t.take_error(), Some(VoiceError::NotPermitted));
-    assert_eq!(t.start().unwrap_err(), VoiceError::NotPermitted);
+    assert_eq!(t.mic_permission(), MicPermission::Authorized);
+    // No restart needed after the grant.
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(450));
+    t.stop();
+    assert_eq!(finals(&collect(&rx)), vec!["open slack".to_string()]);
+}
+
+#[test]
+fn refused_at_first_prompt_stays_not_permitted() {
+    let t = fake(&["--mic-status", "not_determined"], Input::Microphone);
+    t.wait_ready(WAIT).unwrap();
+    for _ in 0..2 {
+        let rx = t.start().unwrap();
+        t.stop();
+        // An instant tap: the key-up end of utterance may go out before the
+        // refusal arrives. Never a final.
+        let ev = collect(&rx);
+        assert!(ev.is_empty() || ev == vec![EndOfUtterance], "{ev:?}");
+        assert_eq!(t.take_error(), Some(VoiceError::NotPermitted));
+    }
+    assert_eq!(t.mic_permission(), MicPermission::Denied);
+}
+
+#[test]
+fn helper_exit_mid_utterance_closes_the_press_and_restarts() {
+    let t = fake(&["--die-after-words", "1"], speech(400));
+    t.wait_ready(WAIT).unwrap();
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    t.stop();
+    // At most the partials and the key-up end of utterance; never a final.
+    let ev = collect(&rx);
+    assert!(finals(&ev).is_empty(), "{ev:?}");
+    t.wait_ready(WAIT).expect("restarted");
+    assert!(matches!(t.take_error(), Some(VoiceError::Runtime(m)) if m.contains("restarted")));
 }
 
 #[test]

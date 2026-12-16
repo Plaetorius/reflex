@@ -36,7 +36,7 @@ use crate::entities::{EntityLookup, EntityResolver};
 use crate::frames::{frame_allows, Frames};
 use crate::normalize::{is_function_word, is_negation, normalize, without_negations};
 use crate::phonetic::similarity;
-use crate::template::{align, Alignment, FuzzyHit, Part, Template, Vocabulary};
+use crate::template::{align, align_with, Alignment, FuzzyHit, Part, Template, Typos, Vocabulary};
 use reflex_types::{
     placeholders, render, AppId, Entity, Missing, ObjectType, Resolve, RiskClass, Route, Routine,
     RoutineId, SlotType, SlotValue, SlotValues, Status, StoreError, VerbFrame,
@@ -349,11 +349,17 @@ impl Tier1 {
         for (name, kind) in resolver.names() {
             vocab.add(name, object_of(kind));
         }
+        let routines: Vec<Compiled> = routines
+            .into_iter()
+            .map(|r| Compiled::new(r, &frames))
+            .collect();
+        for c in &routines {
+            for t in c.triggers.iter().chain(&c.negatives).chain(&c.opposites) {
+                vocab.add_known(t);
+            }
+        }
         Tier1 {
-            routines: routines
-                .into_iter()
-                .map(|r| Compiled::new(r, &frames))
-                .collect(),
+            routines,
             vocab,
             resolver,
             frames,
@@ -418,7 +424,39 @@ impl Tier1 {
     }
 
     /// Matches normalized words.
+    ///
+    /// When nothing matches and the words start with an alias of a
+    /// reversible verb frame (`create a`), they are tried once more with the
+    /// frame's own verb in its place (`new`): `create a note in obsidian
+    /// saying hello` matches `new note in obsidian saying {text}`. Only
+    /// within one frame, so a verb never stands for another frame's verb
+    /// (`close` is never `open`), and never for an irreversible frame.
     pub fn match_words(&self, words: Vec<String>) -> Result<Tier1Result, StoreError> {
+        let first = self.match_words_once(words)?;
+        if !matches!(first.outcome, Tier1Outcome::NoMatch) {
+            return Ok(first);
+        }
+        let Some(hit) = self.frames.leading(&first.words) else {
+            return Ok(first);
+        };
+        let verb = crate::normalize::normalize(&hit.frame.verb);
+        if hit.frame.risk != RiskClass::Reversible
+            || first.words[..hit.words] == verb[..]
+            || hit.words == first.words.len()
+        {
+            return Ok(first);
+        }
+        let mut swapped = verb;
+        swapped.extend_from_slice(&first.words[hit.words..]);
+        let second = self.match_words_once(swapped)?;
+        // A veto found with the frame's verb stands.
+        Ok(match second.outcome {
+            Tier1Outcome::NoMatch | Tier1Outcome::MissingObject { .. } => first,
+            _ => second,
+        })
+    }
+
+    fn match_words_once(&self, words: Vec<String>) -> Result<Tier1Result, StoreError> {
         let frame = self.frames.leading(&words);
         if words.is_empty() {
             return Ok(Tier1Result {
@@ -537,8 +575,14 @@ impl Tier1 {
     ) -> Result<Option<Candidate>, StoreError> {
         let allowed = frame.map(|f| f.objects.as_slice());
         let mut best: Option<(usize, Alignment)> = None;
+        // A one-letter typo in a content word, for reversible routines only.
+        let typos = if c.irreversible {
+            Typos::Off
+        } else {
+            Typos::Trigger
+        };
         for (i, t) in c.triggers.iter().enumerate() {
-            if let Some(a) = align(t, words, &self.vocab, false, allowed) {
+            if let Some(a) = align_with(t, words, &self.vocab, false, allowed, typos) {
                 let better = best.as_ref().is_none_or(|(_, b)| {
                     a.conf > b.conf || (a.conf == b.conf && a.literals > b.literals)
                 });
@@ -561,10 +605,11 @@ impl Tier1 {
                 ))));
             }
         }
+        // Vetoes allow the same typo: a typo never escapes a negative.
         if let Some(neg) = c
             .negatives
             .iter()
-            .find(|t| align(t, words, &self.vocab, true, None).is_some())
+            .find(|t| align_with(t, words, &self.vocab, true, None, Typos::Veto).is_some())
         {
             return Ok(Some(Candidate::Vetoed(format!(
                 "negative example {:?} of {}",
@@ -574,7 +619,7 @@ impl Tier1 {
         if let Some(opp) = c
             .opposites
             .iter()
-            .find(|t| align(t, words, &self.vocab, false, None).is_some())
+            .find(|t| align_with(t, words, &self.vocab, false, None, Typos::Veto).is_some())
         {
             return Ok(Some(Candidate::Vetoed(format!(
                 "opposite {:?} of {}",
@@ -785,17 +830,19 @@ impl Tier1 {
                 return Some(format!("negation {w:?} in the request"));
             }
         }
+        // A one-letter typo of a word, a verb included, does not escape an
+        // opposite or a negative: tier 2 never runs `open x` for `clsoe x`.
         if let Some(t) = c
             .opposites
             .iter()
-            .find(|t| align(t, words, &self.vocab, false, None).is_some())
+            .find(|t| align_with(t, words, &self.vocab, false, None, Typos::Veto).is_some())
         {
             return Some(format!("request matches opposite {:?}", t.text));
         }
         if let Some(t) = c
             .negatives
             .iter()
-            .find(|t| align(t, words, &self.vocab, true, None).is_some())
+            .find(|t| align_with(t, words, &self.vocab, true, None, Typos::Veto).is_some())
         {
             return Some(format!("request starts like negative example {:?}", t.text));
         }

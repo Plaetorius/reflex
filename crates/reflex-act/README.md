@@ -439,13 +439,34 @@ risk-labelled step was delivered, no end escalates.
   and every retry (the executor's quick check, or the source), activates
   it once if not, and otherwise sends nothing
   (`ExecError::WrongAppInFront`, kind `wrong_app_in_front`); an earlier
-  launch check is never taken as proof. The sink checks the system's
+  launch check is never taken as proof. After such an activation the
+  stop check runs again and the state is read again: keys leave only if
+  what will receive them is what the gate judged; otherwise the gate (and
+  a confirmation it asks for) runs again, and a retry is not sent. `type`,
+  and a key press without `cmd`/`ctrl`, also need the target's tree to show
+  a window (one on another Space or minimised is not listed; an unread
+  tree shows none): otherwise nothing is sent (`ExecError::NoWindow`, kind
+  `no_window`). Shortcuts with `cmd`/`ctrl` need no window. Neither
+  failure, nor `not_frontmost`, is escalated to another route or tier. The sink checks the system's
   front process (`reflex_ax::front_pid`) again right before every event.
   Scroll in drive mode goes to the HID level, with the same check. The
   target process is the one the gated tree came from; a delivery is
   refused when it is no longer an instance of the app, or, when the tree
   did not say, when several instances run. `pin_bundle(app, path)` and
-  `pin_process(app, pid)` tie an app to one copy: lookups, launches, URL
+  `pin_process(app, pid)` tie an app to one copy (for test copies such
+  as the fixture: other copies are ignored, not refused). By contrast
+  `register_at(app, bundle_id, path)` gives an app the catalogue's
+  verified location: launches open that exact bundle folder, URL opens go
+  to it, and a process of the bundle counts as the app only when its
+  bundle URL, canonicalised, is that path. If any process of the bundle
+  runs from another path, the app is refused (`ExecError::UnverifiedApp`,
+  kind `unverified_app`): not activated, reached, quit or sent input, and
+  not escalated; a launched process is checked the same way before the
+  step can pass. This fails closed on purpose: a copy run from a
+  quarantined location may be translocated by Gatekeeper to a random
+  `/private/var/folders/.../AppTranslocation/` path and is refused too,
+  as is a copy whose path cannot be read. Without a verified location
+  nothing changes. The pins: lookups, launches, URL
   opens, keyboard checks and quits then concern that copy only, and a dead
   pin is `NotFound`, never another instance. Pin a run with one call,
   `MacInput::pin_run(&reader, app, pid)`, which pins the `MacAx` reader

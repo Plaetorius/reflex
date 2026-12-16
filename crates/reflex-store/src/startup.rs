@@ -17,6 +17,7 @@
 //! [`SqliteStore::reload`] does the same again when a file changed. A broken
 //! file is skipped and reported; it never stops the load.
 
+use crate::lookup::{in_trusted, read_app, AppPlaces, FoundAppAdded};
 use crate::sqlite::{
     delete_map, delete_table_routine, engine, entity_key, from_json, store_map, store_routines,
     to_json, SqliteStore,
@@ -489,7 +490,8 @@ impl SqliteStore {
     /// Makes the generated routines those of `apps` against `handwritten`
     /// and keeps `apps`. Returns how many open and quit routines.
     fn set_generated(&self, apps: Vec<InstalledApp>, handwritten: &[Routine]) -> (usize, usize) {
-        let mut fresh = open_routines(&apps, handwritten);
+        let templates = crate::phrases::app_templates(&self.bundled_phrases());
+        let mut fresh = app_routines(AppVerb::Open, &apps, handwritten, &templates);
         let open = fresh.len();
         let quit = quit_routines(&apps, handwritten);
         let quit_n = quit.len();
@@ -507,13 +509,58 @@ impl SqliteStore {
     /// rule against every app already known. Kept until the next load,
     /// which starts again from [`Startup::installed_apps`].
     ///
+    /// Only a verified app is added. Its path is resolved (symlinks
+    /// followed) and must be in a trusted folder of [`AppPlaces::standard`];
+    /// its `Info.plist` is read again there and must give the same bundle
+    /// id; and no other copy (another real path) of that bundle id may be in
+    /// the catalogue already. Otherwise [`FoundAppAdded::Refused`].
+    ///
     /// Returns the routine that now opens it: the generated
     /// `open.<bundle id>` (also for an app with a hand-written open, which
     /// no longer suppresses it), else the hand-written routine without
-    /// slots that launches it (every generated trigger was taken); `None`
-    /// when neither exists.
-    pub fn add_found_app(&self, app: &InstalledApp) -> Result<Option<RoutineId>, StoreError> {
-        let key = app.bundle_id.trim().to_lowercase();
+    /// slots that launches it (every generated trigger was taken).
+    ///
+    /// The routine launches by bundle id, which the system resolves again
+    /// when it runs: this cannot pin the copy that was checked here.
+    pub fn add_found_app(&self, app: &InstalledApp) -> Result<FoundAppAdded, StoreError> {
+        self.add_found_app_in(app, &AppPlaces::standard())
+    }
+
+    /// [`SqliteStore::add_found_app`] with the trusted folders of `places`.
+    pub fn add_found_app_in(
+        &self,
+        app: &InstalledApp,
+        places: &AppPlaces,
+    ) -> Result<FoundAppAdded, StoreError> {
+        let refuse = |why: &str| Ok(FoundAppAdded::Refused(why.to_owned()));
+        let Ok(real) = std::fs::canonicalize(&app.path) else {
+            return refuse("the bundle cannot be read");
+        };
+        if places.is_never(&real) || !in_trusted(&real, &places.trusted_roots()) {
+            return refuse("the bundle is not in an applications folder");
+        }
+        let Some(verified) = read_app(&real) else {
+            return refuse("the bundle cannot be read or may not be opened");
+        };
+        if !verified
+            .bundle_id
+            .eq_ignore_ascii_case(app.bundle_id.trim())
+        {
+            return refuse("the bundle no longer has the bundle id it was found with");
+        }
+        let key = verified.bundle_id.to_lowercase();
+        let same_id = |a: &&InstalledApp| a.bundle_id.trim().eq_ignore_ascii_case(&key);
+        let known: Vec<InstalledApp> = self
+            .installed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(other) = known.iter().find(same_id) {
+            let other_real = std::fs::canonicalize(&other.path).unwrap_or(other.path.clone());
+            if other_real != real {
+                return refuse("another copy of this bundle id is already in the catalogue");
+            }
+        }
         let generated_ids: BTreeSet<RoutineId> = self
             .generated
             .lock()
@@ -526,16 +573,12 @@ impl SqliteStore {
             .into_iter()
             .filter(|r| !generated_ids.contains(&r.id))
             .collect();
-        let mut apps = self
-            .installed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if !apps
-            .iter()
-            .any(|a| a.bundle_id.trim().eq_ignore_ascii_case(&key))
-        {
-            apps.push(app.clone());
+        let mut apps = known;
+        if !apps.iter().any(|a| same_id(&a)) {
+            apps.push(InstalledApp {
+                path: real,
+                ..verified
+            });
         }
         self.set_generated(apps, &handwritten);
         let id = RoutineId::from(format!("open.{key}"));
@@ -545,7 +588,7 @@ impl SqliteStore {
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&id)
         {
-            return Ok(Some(id));
+            return Ok(FoundAppAdded::Opens(id));
         }
         Ok(handwritten
             .iter()
@@ -556,7 +599,9 @@ impl SqliteStore {
                     .flat_map(Route::steps)
                     .any(|s| AppVerb::Open.target(&s.action).as_deref() == Some(key.as_str()))
             })
-            .map(|r| r.id.clone()))
+            .map_or(FoundAppAdded::NoRoutine, |r| {
+                FoundAppAdded::Opens(r.id.clone())
+            }))
     }
 
     /// Loads again after a file changed: the same as
@@ -1136,12 +1181,25 @@ fn sync_entities(c: &Connection, entities: &[Entity]) -> Result<(), StoreError> 
 }
 
 /// Lowercase, with runs of whitespace made one space.
-fn norm(s: &str) -> String {
+pub(crate) fn norm(s: &str) -> String {
     s.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
 }
+
+/// The phrasings of a generated "open X" routine, in trigger order: each
+/// is followed by every spoken name of the app.
+pub const OPEN_PHRASINGS: &[&str] = &[
+    "open",
+    "launch",
+    "start",
+    "switch to",
+    "go to",
+    "show",
+    "bring up",
+    "focus",
+];
 
 /// Which generated routine: open or quit an installed app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1177,16 +1235,7 @@ impl AppVerb {
     }
     fn trigger_verbs(self) -> &'static [&'static str] {
         match self {
-            AppVerb::Open => &[
-                "open",
-                "launch",
-                "start",
-                "switch to",
-                "go to",
-                "show",
-                "bring up",
-                "focus",
-            ],
+            AppVerb::Open => OPEN_PHRASINGS,
             AppVerb::Quit => &["quit", "close", "exit"],
         }
     }
@@ -1275,7 +1324,8 @@ impl AppVerb {
 /// id that cannot be a trigger or an id (empty, braces, whitespace in the
 /// bundle id) is left out.
 pub fn open_routines(apps: &[InstalledApp], handwritten: &[Routine]) -> Vec<Routine> {
-    app_routines(AppVerb::Open, apps, handwritten)
+    let templates = crate::phrases::app_templates(&crate::phrases::embedded_phrases());
+    app_routines(AppVerb::Open, apps, handwritten, &templates)
 }
 
 /// One "quit X" routine per installed app, built by the same generator as
@@ -1293,7 +1343,7 @@ pub fn open_routines(apps: &[InstalledApp], handwritten: &[Routine]) -> Vec<Rout
 /// - one `quit: <bundle id>` step; goal and check
 ///   `!frontmost("<bundle id>")`, as in the bundled maps.
 pub fn quit_routines(apps: &[InstalledApp], handwritten: &[Routine]) -> Vec<Routine> {
-    app_routines(AppVerb::Quit, apps, handwritten)
+    app_routines(AppVerb::Quit, apps, handwritten, &[])
 }
 
 /// The generated open routine of one app, as [`open_routines`] makes it,
@@ -1339,7 +1389,15 @@ fn app_negatives(handwritten: &[Routine], bundle_key: &str) -> HashSet<String> {
 }
 
 /// The generator behind [`open_routines`] and [`quit_routines`].
-fn app_routines(kind: AppVerb, apps: &[InstalledApp], handwritten: &[Routine]) -> Vec<Routine> {
+///
+/// `app_templates` (open only) are the bundled `open.{app}` phrases: each
+/// is added after the phrasings once per name, `{app}` replaced by it.
+fn app_routines(
+    kind: AppVerb,
+    apps: &[InstalledApp],
+    handwritten: &[Routine],
+    app_templates: &[String],
+) -> Vec<Routine> {
     let mut triggers: HashSet<String> = handwritten
         .iter()
         .flat_map(|r| r.triggers.iter().map(|t| norm(t)))
@@ -1384,10 +1442,20 @@ fn app_routines(kind: AppVerb, apps: &[InstalledApp], handwritten: &[Routine]) -
         } else {
             app_negatives(handwritten, &key)
         };
-        let fresh: Vec<String> = phrase(kind.trigger_verbs(), variants)
+        let from_templates = app_templates.iter().flat_map(|t| {
+            variants
+                .iter()
+                .map(move |name| t.replace(crate::phrases::APP_PLACEHOLDER, name))
+        });
+        let mut fresh: Vec<String> = Vec::new();
+        for t in phrase(kind.trigger_verbs(), variants)
             .into_iter()
-            .filter(|t| !triggers.contains(t) && !refused.contains(t))
-            .collect();
+            .chain(from_templates)
+        {
+            if !triggers.contains(&t) && !refused.contains(&t) && !fresh.contains(&t) {
+                fresh.push(t);
+            }
+        }
         if fresh.is_empty() {
             continue;
         }

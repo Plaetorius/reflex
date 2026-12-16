@@ -22,6 +22,7 @@ pub mod fallback;
 pub mod lookup;
 pub mod outcome;
 pub mod paths;
+pub mod pick;
 pub mod protocol;
 pub mod record;
 pub mod serve;

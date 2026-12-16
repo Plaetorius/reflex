@@ -271,3 +271,20 @@ The human's second amendment (2026-12-15). It wins over the specification and am
 - **Why:** three security reviews in a row found ways a private package name could be classed as public (patch tables, registry redirects in parent folders, user configuration, environment variables). Whether a name is public depends on settings in too many places to scan soundly, and a miss sends a private name to the cloud.
 - **Cost:** dependency names get spoken forms from the rules on the machine only. Those already give the forms the feature was specified with ("NextJS" to "next j s", "next js").
 - **The human can reverse this** if LLM-made forms for dependencies turn out to matter in practice.
+
+## D38. Model picks among existing routines; accepted choices become learned phrases (the human, 2026-12-16)
+
+- **Flow for a request no saved phrase matches:** (1) saved phrases, no model; (2) if it reads as an app name, the local app lookup, no model; (3) a small model is asked one question: which of the existing routines does this request mean, or none; (4) the first time, the user is shown the choice and accepts or declines; (5) if accepted and the run reaches its goal, the wording is stored as a learned phrase of that routine, so the next time it matches at step 1.
+- **The model only picks.** It chooses from routines that already exist and never writes steps. The safety gate and every step check stay deterministic and run on every use of a learned phrase.
+- **What is sent:** the request text and, per candidate routine, its id, its sentence and a few of its phrases. No screen content, no entity names beyond what the request itself contains.
+- **Never learned automatically:** phrases for irreversible routines (quit, send, delete, pay, post), a choice the user declined, a run that failed, a result with several candidates.
+- **This brings part of the learner forward** from the deferred list of the MVP-first scope: phrases for existing routines only. Learning new routines stays deferred.
+- **Requires the cloud fallback to be on** (D31 budget applies). The human asked for the flow to be built; the fallback is switched on in their config as part of it.
+
+## D39. Learned phrases can be exported as shipped "training data", after a privacy filter and a human review (the human, 2026-12-16)
+
+- **What:** the store of learned phrases can be exported to a file that is reviewed and then bundled with the app, so a fresh install already matches those wordings at tier 1.
+- **Filter before export:** only phrases marked shareable (templates with slot values replaced by placeholders, not taught by hand), for routines that exist in the bundled maps or are generated for an app by name pattern; a phrase is dropped if it contains an entity name from the user's cache, an on-screen or project term, a path, an address, a long digit run, or a name of an app that is not a public installed-app name. App-specific phrases are generalised to a pattern over the app name where the routine is generated ("pull up {app}").
+- **Review:** the export is a plain text file the human reads before it is committed. Nothing is uploaded; the file ships in the repository.
+- **Trial artifacts:** trial runs now move to the Trash the artifacts they themselves created (D29 exception, the human asked for the leftovers to be removed).
+- **Badge switch:** the pill's DRY/REAL badge toggles the mode on click (the human asked); the app still starts in dry run and REAL stays visibly marked.

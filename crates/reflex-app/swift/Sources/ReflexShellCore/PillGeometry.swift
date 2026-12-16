@@ -30,19 +30,33 @@ public enum PillGeometry {
         min(max((textWidth + 24).rounded(.up), expandedWidth), maxResultWidth)
     }
 
+    /// The confirm prompt attached above the pill.
+    public static let confirmSize = CGSize(width: 340, height: 62)
+
     /// The panel's size: the pill, the result line above it when shown
     /// (`resultWidth`, nil when none), and the margin all round.
     public static func panelSize(expanded: Bool, resultWidth: CGFloat?) -> CGSize {
+        panelSize(expanded: expanded, above: resultWidth.map { CGSize(width: $0, height: resultHeight) })
+    }
+
+    /// The panel's size with whatever sits above the pill (the result line
+    /// or the confirm prompt), nil when nothing.
+    public static func panelSize(expanded: Bool, above: CGSize?) -> CGSize {
         let pill = pillSize(expanded: expanded)
-        let width = max(pill.width, resultWidth ?? 0)
-        let height = pill.height + (resultWidth != nil ? resultGap + resultHeight : 0)
+        let width = max(pill.width, above?.width ?? 0)
+        let height = pill.height + (above.map { resultGap + $0.height } ?? 0)
         return CGSize(width: width + 2 * margin, height: height + 2 * margin)
     }
 
     /// The panel frame for an anchor: the anchor is the pill's bottom
     /// centre, so the pill grows sideways and the result line upward.
     public static func panelFrame(anchor: CGPoint, expanded: Bool, resultWidth: CGFloat?) -> CGRect {
-        let size = panelSize(expanded: expanded, resultWidth: resultWidth)
+        panelFrame(anchor: anchor, expanded: expanded,
+                   above: resultWidth.map { CGSize(width: $0, height: resultHeight) })
+    }
+
+    public static func panelFrame(anchor: CGPoint, expanded: Bool, above: CGSize?) -> CGRect {
+        let size = panelSize(expanded: expanded, above: above)
         return CGRect(x: (anchor.x - size.width / 2).rounded(), y: (anchor.y - margin).rounded(),
                       width: size.width, height: size.height)
     }

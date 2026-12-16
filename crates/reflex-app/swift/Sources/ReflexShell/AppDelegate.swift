@@ -51,7 +51,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var engineReportsPermissions = false
     /// The engine's intended outcome for the current request, for the dry
     /// run result line.
-    private var lastIntended: String?
+    /// What the result line shows for the engine's messages, and how long.
+    private var display = RequestDisplay()
+    private var lineGeneration = 0
     private var linger: TimeInterval = 2.5
     private static let pillShownKey = "requestPillShown"
     private static let pillHintKey = "requestPillHintGiven"
@@ -74,6 +76,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
         refreshTitle()
         confirm.onAnswer = { [weak self] id, yes in self?.engine?.send(.confirm(id: id, yes: yes)) }
+        typePanel.onConfirmSend = { [weak self] m in self?.engine?.send(m) }
+        typePanel.onLineHidden = { [weak self] l in self?.display.hidden(l) }
         // The panel calls this only after it is closed and no longer key.
         typePanel.send = { [weak self] m in self?.engine?.send(m) }
         typePanel.onRestart = { [weak self] in self?.startEngine() }
@@ -275,23 +279,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let hint { overlay.show(hint, fade: true) }
     }
 
-    /// One result line: on the pill when it is shown, else the overlay.
+    /// A shell-side line (permission guidance, engine stopped, hints).
+    /// `fade` false keeps it up longer; it still hides.
     private func say(_ text: String, fade: Bool) {
-        onboarding.showResult(text)
-        if typePanel.pinned {
-            typePanel.showResult(NSAttributedString(string: text, attributes: [.foregroundColor: NSColor.labelColor]),
-                                 fade: fade, linger: linger)
-        } else {
-            overlay.show(text, fade: fade)
-        }
+        show(display.say(text, stays: !fade))
     }
 
-    private func sayCorrected(_ parts: [(text: String, corrected: Bool)]) {
+    /// One result line from RequestDisplay: on the pill when it is shown,
+    /// else the overlay. A progress line that is still the latest after
+    /// 10 s, with no end of the request, becomes "Still working…".
+    private func show(_ line: DisplayLine?, corrected parts: [(text: String, corrected: Bool)]? = nil) {
+        guard let line else { return }
+        lineGeneration += 1
+        let mine = lineGeneration
+        onboarding.showResult(line.text)
         if typePanel.pinned {
-            typePanel.showResult(Overlay.corrected(parts, base: .labelColor, mark: .systemOrange),
-                                 fade: false, linger: linger)
+            typePanel.showLine(line, attributed: parts.map { Overlay.corrected($0, base: .labelColor, mark: .systemOrange) })
         } else {
-            overlay.showCorrected(parts)
+            overlay.show(line, attributed: parts.map { Overlay.corrected($0, base: .white, mark: .systemYellow) })
+        }
+        if line.style == .progress && line.text != RequestDisplay.stillWorking {
+            DispatchQueue.main.asyncAfter(deadline: .now() + RequestDisplay.progressTimeout) { [weak self] in
+                guard let self, self.lineGeneration == mine else { return }
+                self.show(self.display.progressTimedOut())
+            }
         }
     }
 
@@ -374,6 +385,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         talkKey?.stop()
         talkKey = nil
         confirm.dismiss()
+        typePanel.resetConfirm()
+        display.engineGone()
+        show(display.line)
         refreshTitle()
         if quitting { return }
         let line = "Engine stopped" + (why.map { ": \($0)" } ?? " (exit \(code))")
@@ -406,6 +420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             overlay.atTop = h.overlay.position != "bottom"
             overlay.linger = Double(h.overlay.lingerMs) / 1000
             linger = overlay.linger
+            display.linger = linger
             if let p = h.permissions {
                 engineReportsPermissions = true
                 permissions.setEngine(accessibility: p.accessibility, inputMonitoring: p.inputMonitoring)
@@ -421,48 +436,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             setState(line)
             listening = state == .listening
             refreshTitle()
-            switch state {
-            case .listening:
-                lastIntended = nil
-                say("Listening…", fade: false)
-            case .working: lastIntended = nil
-            case .idle: break
-            case .done, .failed, .stopped:
-                if state == .failed { permissions.refresh() }
-                let text = ResultLine.status(state, line: line, dryRun: dryRun, intended: lastIntended,
-                                             reason: reason, guidance: permissions.requestGuidance)
-                // A permission message stays until the next line.
-                say(text, fade: text == line || state == .done)
-                refreshPermissionLine()
-            }
+            // Every terminal status (and idle) gives the line a hide time:
+            // nothing stays up after a request ended.
+            if state == .failed { permissions.refresh() }
+            let guidance = state == .failed ? permissions.requestGuidance : nil
+            show(display.status(state, line: line, dryRun: dryRun, reason: reason, guidance: guidance))
+            if [.done, .failed, .stopped].contains(state) { refreshPermissionLine() }
         case .partial(let t):
             lastTranscript = t
-            say(t, fade: false)
+            show(display.transcript(t))
         case .corrected(let text, let parts):
             lastTranscript = text
-            sayCorrected(parts.map { ($0.text, $0.heard != nil) })
-        case .intended(let t):
-            lastIntended = t
-            say(t, fade: false)
-        case .ask(let t): say(t, fade: true)
-        case .reply(let t): say(t, fade: true)
+            show(display.transcript(text), corrected: parts.map { ($0.text, $0.heard != nil) })
+        case .intended(let t): show(display.intendedOutcome(t))
+        case .ask(let t): show(display.ask(t))
+        case .reply(let t): show(display.reply(t))
         case .step: break
         case .notice(let t):
             // The engine repeats each speech status as a notice for older
-            // shells; this shell shows it in the menu only.
+            // shells; this shell shows it in the menu only. Request
+            // progress ("Looking for …", "Found …", "Learned: …") is shown
+            // on the line only: in the menu it would outlive the request.
             if t == speechLine { break }
-            setNote(t)
-            say(t, fade: true)
+            if NoticeKind.of(t) == .other { setNote(t) }
+            show(display.notice(t))
         case .mode(let m):
             let wasReal = mode == .real
             mode = m
             refreshTitle()
             if m == .real && !wasReal { say("Real input ON. Esc Esc stops.", fade: true) }
         case .confirm(let id, let description, let reasons, let ms):
-            confirm.show(id: id, description: description, reasons: reasons, countdownMs: ms)
-        case .confirmClosed(let id, _, _): confirm.close(id: id)
+            // Attached to the pill when it is shown; the separate panel
+            // otherwise.
+            if typePanel.pinned {
+                typePanel.showConfirm(id: id, question: description, reasons: reasons, countdownMs: ms)
+            } else {
+                confirm.show(id: id, description: description, reasons: reasons, countdownMs: ms)
+            }
+        case .confirmClosed(let id, _, _):
+            confirm.close(id: id)
+            typePanel.closeConfirm(id: id)
         case .spend(let line): showSpend(line)
-        case .error(let message): setNote("Engine: \(message)")
+        case .error(let message):
+            // The engine could not use a line: nothing runs. Say so where
+            // the request was made, not only in the menu.
+            setNote("Engine: \(message)")
+            show(display.error(message))
         case .speech(let sp): showSpeech(sp)
         case .permissions(let p):
             engineReportsPermissions = true

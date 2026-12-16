@@ -35,8 +35,12 @@ $R repl                                # one typed request per line
 $R routes                              # sources, counts, skipped files and why, the routines
 $R routes --all                        # also the generated "open <app>" routines
 $R apps                                # installed apps and their bundle ids
-$R doctor                              # permissions, fallback key present (never printed), spend,
-                                       # speech helper and models, where the files are
+$R doctor                              # permissions, fallback key present (never printed), routine
+                                       # pick on or off, spend, speech helper and models, the files
+$R phrases list                        # learned phrases: routine, successes, failures, origin
+$R phrases forget "pull up my week"    # forget one
+$R phrases export                      # what may ship (D39) and what is held back, and why
+$R phrases export --out phrases.yaml   # also writes the phrase file there (and nowhere else)
 $R serve                               # the engine for Reflex.app (see the protocol below)
 ```
 
@@ -143,11 +147,31 @@ red on the pill and in the menu bar. The engine starts in `start_mode` from
 config.yaml, which defaults to dry.
 
 Results appear
-in a small line attached above the pill, and the line hides after the
-linger time. It shows the intended outcome, then "Done", "Failed: why", or
-in dry run "Dry run: would open Obsidian. Turn on Real input in the menu to
-act." The confirm prompt is still its own panel. Edit last transcript…
-with the pill hidden uses the same field near the top of the screen.
+in a small line attached above the pill. It shows the intended outcome,
+then "Done", "Failed: why" (in red), or in dry run "Dry run: would open
+Obsidian. Turn on Real input in the menu to act." While the engine works on
+a slow step, "Looking for <app>…" and "Thinking…" show with three pulsing
+dots; if nothing else arrives within 10 s the line reads "Still working…".
+"Found <App>" stays until the request ends. "Learned: “<phrase>”" is grey
+and goes after 2 s. A question such as "Several apps match: …" stays
+readable after the failed status that follows it. Lines may stay only
+while a request runs: every final status (and `idle`, an engine `error` or
+the engine exiting) gives the line a hide time, so the pill never looks
+stuck after a request ended. An engine `error` (a line it could not use)
+shows on the line too, not only in the menu. Progress notices are not
+copied to the menu's note line, where they would outlive the request.
+Edit last transcript… with the pill hidden uses the same field near the
+top of the screen.
+
+When the pill is shown, the engine's confirm prompt (for example "Did you
+mean: open Obsidian?") is attached above it in the same glass: the
+question, the gate's reasons, **No esc** and **Yes ⏎**, and a ring that
+counts down. Return says yes and Esc says no, without a click. The prompt
+takes the keyboard while it is open; on an answer it hides and gives the
+keyboard back before the answer is sent, then the pill comes back, as on
+submit. Return in the first half second does not say yes. A timeout sends
+nothing (the engine treats it as no and closes the prompt). With the pill
+hidden the separate confirm panel below is used.
 
 The field is a non-activating panel. It takes your typing, but the app that
 was in front stays in front, and that app is what the request acts on.
@@ -196,7 +220,7 @@ one, the shell uses Option+Space.
   soon as the request is recognized (before any action), then the result
   ("Done in 412 ms", "Failed: why"), then fades. When the fallback's budget
   is reached, the refusal shows here as the failure reason.
-- **Confirm prompt**: the executor's plain sentence, the gate's reasons, a
+- **Confirm prompt** (the separate panel, when the pill is hidden): the executor's plain sentence, the gate's reasons, a
   countdown (the gate's, default 8 s), and Confirm and Cancel. Return
   confirms and Esc cancels. The prompt is a non-activating panel: it
   becomes the key window so it gets those keys, but Reflex never becomes
@@ -280,7 +304,8 @@ target/reflex-app/swift/debug/Reflex --render-ui /tmp/reflex-ui --icon crates/re
 This writes PNG files of every onboarding step, in dark and light, with no
 permission granted and with all granted. It also writes the pill
 collapsed, collapsed in real mode, expanded with text, with a result line,
-and on hover. It starts no engine, shows no window, registers no shortcut,
+on hover, "Thinking…" / "Looking for …" / "Still working…" with the dots,
+"Learned: …", a failure, and the attached confirm prompt. It starts no engine, shows no window, registers no shortcut,
 and asks for no permission; the permission states are fakes. Glass and
 vibrancy do not render offscreen, so the files show a solid stand-in
 background.
@@ -288,23 +313,82 @@ background.
 ## Apps found on demand
 
 When tier 1 finds no routine and the request starts with one of the open
-phrasings of the generated "open X" routines (open, launch, start, switch
-to, go to, show, bring up, focus; read from the store's generator, not
-copied), the rest is looked up as an app name (`reflex_store::find_app`:
-the system's list of application bundles and the app folders; the query
-never leaves the process). Once per request, cancelled by Esc twice.
+phrasings of the generated "open X" routines (`reflex_store::OPEN_PHRASINGS`:
+open, launch, start, switch to, go to, show, bring up, focus), the rest is
+looked up as an app name (`reflex_store::find_app`: the system's list of
+application bundles and the app folders; the query never leaves the
+process). Once per request, cancelled by Esc twice. A lookup still running
+after 100 ms says "Looking for <query>…".
 
-- One app: it is added to the catalogue until the next load, the routines
-  are installed again (the same path as a reload), a notice says "Found
-  <name>", and the request is matched again at tier 1, so it runs through
-  the normal path: same gate, same dry run, same records (tier `reflex`).
-  The next identical request matches at once, without a lookup.
+- One app: the store verifies it and adds it to the catalogue until the
+  next load (`add_found_app`). The routine it returns runs directly, as if
+  tier 1 had matched it without slots: same sentence ("Open <App
+  Name>"), gate, confirmations, dry run and records (tier `reflex`). If
+  the app was not known before, the routines are installed again (the same
+  path as a reload) and a notice says "Found <name>" first. The query is
+  remembered for the session (emptied on reload), so the same request runs
+  again without a lookup, even when the query is not one of the app's
+  names.
+- The store refuses it (not verifiable in an app folder): "Could not
+  verify <name>", outcome `no_match`; the store's reason is never shown.
+- No routine can open it: outcome `no_match`.
+- Only outside the app folders: "Found <name> outside Applications. Open it
+  yourself or move it to Applications.", outcome `no_match`; never launched.
 - Several: "Several apps match: A, B, C. Say the full name." (at most 5),
   outcome `needs_slot`.
-- None, or no routine can open it: unchanged (fallback, or no match).
+- None: unchanged (fallback, or no match).
 
-The path of a found app is never recorded or sent to the shell. Quit and
-close phrasings never trigger a lookup.
+Only a single verified app is remembered. The path of a found app is never
+recorded or sent to the shell. Quit and close phrasings never trigger a
+lookup. Every request, found or not, ends with a final `status`.
+
+## The model picks a routine (D38)
+
+With `fallback.provider: anthropic` (and a build with the `anthropic`
+feature), a final or typed request that no saved phrase matches and that is
+not an app to open goes to the model with one question: which of these
+existing routines does it mean, or none. The order is: tier 1 (saved and
+learned phrases), the app lookup, the routine pick, then step planning only
+when `plan_steps: true`, else "no match".
+
+- **Offered:** active, reversible routines only; never shadow ones, never
+  one with a declared risk or a quit step, never a verb such as quit,
+  close, exit, send, delete, remove, pay, buy, post or publish, and never
+  one declined for the same wording this session. At most 40, ranked by
+  how many words of the request (common words left out) occur in the
+  routine's triggers and sentence. Each with its sentence, up to three of
+  its phrases and its slot names.
+- **Sent:** that list and the request text, as typed or as heard (a
+  transcript the vocabulary corrected goes uncorrected). Nothing from the
+  screen, the vocabulary or the entity cache. "Thinking…" shows at once.
+  Esc twice and cancel stop it. A refusal of the spend guard says "Daily
+  budget reached" (or monthly) and ends as `no_match`.
+- **Asked first, always:** "Did you mean: <sentence>?" on the confirm
+  prompt, with the configured countdown; running out is a no. This is
+  besides anything the gate asks later. Declined: outcome `pick_declined`,
+  nothing runs, nothing is learned, and that routine is not offered again
+  for that wording this session.
+- **Accepted:** the routine runs through the normal path (gate, dry run,
+  records), tier `plan`, with the routine's id in the record. Slot values
+  are copied from the request; a trigger is written out with them and
+  matched again at tier 1, so entities resolve as for any match.
+- **Learned:** when the run reached its goal in real mode, the wording is
+  stored as a learned phrase of the routine (slot values as `{name}`), and
+  "Learned: “…”" shows. The next time it matches at tier 1 with no call.
+  Dry run never learns. A real tier 1 run through a learned phrase counts a
+  success or a failure; the store drops a phrase with more failures than
+  successes. "Undo that" right after a learning or a run through a learned
+  phrase forgets it.
+
+An app found by the lookup and opened for real is stored the same way
+(origin `app_lookup`), so the same wording matches at tier 1 after a
+restart too (once the start-up scan knows the app).
+
+`reflex phrases export` filters the learned phrases for shipping (D39): the
+store's allowlist, plus the login name, full name, computer and host names
+and home folder parts of this Mac. It prints what is kept and what is held
+back with the reason, writes the phrase file only with `--out`, never sends
+anything, and ends by asking you to read the file before committing it.
 
 ## Vocabulary correction (D35)
 
@@ -368,7 +452,8 @@ command_key: option+space     # brings up the command field: modifiers (command,
 start_mode: dry               # dry | real
 fallback:
   provider: none              # none | anthropic (key in the Keychain or ANTHROPIC_API_KEY, never here)
-  model: ""                   # empty: the provider's default
+  model: ""                   # empty: the provider's default; e.g. claude-haiku-5-5
+  plan_steps: false           # true: the model may also plan steps when it picks no routine
 overlay:
   position: top               # top | bottom
   linger_ms: 2500
@@ -452,6 +537,8 @@ swift test --package-path crates/reflex-app/swift --scratch-path target/reflex-a
   world, with fakes for speech, the fallback model, hidden launches and the
   prompt.
 - `tests/serve.rs`: the protocol both ways with a fake shell on two pipes.
+- `tests/pick.rs`: the routine pick with a recording fake picker.
+- `tests/phrases.rs`: `reflex phrases` on the fixture store.
 - The Swift tests cover message decoding (and the encoding of the shell's
   messages), and the shell's pure state: the close, resign key, send order
   on submit (pop-up and pill), nothing sent while the engine is down,
@@ -464,9 +551,26 @@ No test opens a window, registers a hotkey, or touches a real app.
 ## Not built (deferred)
 
 Overlay pointing and annotations, show-me mode, spoken replies, a settings
-UI beyond the menu, a history UI, tier 2, the learner, the sound cache's
+UI beyond the menu, a history UI, tier 2, the learner beyond phrases for
+existing routines (D38), the sound cache's
 matching (only sound records are written), anything specific to people,
 channels or messaging beyond what the matcher passes through.
+
+## Which copy of an app is used
+
+After each load, and after an app is found on demand, the input sink learns
+every app it may act on. An app whose bundle location the catalogue knows
+(the start-up scan of the app folders, or an app the lookup found and the
+store verified) is registered at that location: the executor launches that
+exact copy and refuses a running copy from anywhere else, with outcome
+`unverified_app`. App maps for apps that are not installed are registered
+by bundle id alone, as before.
+
+Failures about one app show one short line, from one table
+(`outcome::user_line`): "<App> was not in front, so nothing was sent.",
+"<App> has no window here to type into.", "<App> is not responding yet.",
+"<App> is running from an unexpected location. Quit that copy and try
+again."
 
 ## Known gaps
 

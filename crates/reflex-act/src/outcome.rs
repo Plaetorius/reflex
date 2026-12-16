@@ -31,6 +31,12 @@ pub const REFUSED_BY_GATE: &str = "refused_by_gate";
 /// Keys were due and the target was not the app in front (or the front
 /// could not be read), even after one activation: nothing was sent.
 pub const WRONG_APP_IN_FRONT: &str = "wrong_app_in_front";
+/// Typed text, or a key without `cmd`/`ctrl`, was due and the target
+/// showed no window to receive it (or could not be read): nothing sent.
+pub const NO_WINDOW: &str = "no_window";
+/// A copy of the app other than the verified one runs or was launched:
+/// not activated, nothing sent.
+pub const UNVERIFIED_APP: &str = "unverified_app";
 /// Anything else: a bug, a bad routine or an unexpected platform error.
 pub const ENGINE_ERROR: &str = "engine_error";
 
@@ -47,6 +53,8 @@ pub const ALL: &[&str] = &[
     UNLOCATED,
     REFUSED_BY_GATE,
     WRONG_APP_IN_FRONT,
+    NO_WINDOW,
+    UNVERIFIED_APP,
     ENGINE_ERROR,
 ];
 
@@ -60,9 +68,11 @@ pub fn of_error(e: &ExecError) -> &'static str {
         | ExecError::Unlocated(_)
         | ExecError::TargetUnknown(_) => UNLOCATED,
         ExecError::WrongAppInFront(_) | ExecError::NotFrontmost(_) => WRONG_APP_IN_FRONT,
-        ExecError::Ax(AxError::AppNotFound(_)) | ExecError::Ax(AxError::Platform(_)) => {
-            APP_UNREACHABLE
-        }
+        ExecError::NoWindow(_) => NO_WINDOW,
+        ExecError::UnverifiedApp(_) => UNVERIFIED_APP,
+        ExecError::Ax(AxError::AppNotFound(_))
+        | ExecError::Ax(AxError::Platform(_))
+        | ExecError::Ax(AxError::Ambiguous { .. }) => APP_UNREACHABLE,
         ExecError::ClickDisabled | ExecError::PrepareRefused(_) => REFUSED_BY_GATE,
         _ => ENGINE_ERROR,
     }

@@ -3,6 +3,7 @@
 // It never takes focus.
 
 import AppKit
+import ReflexShellCore
 
 final class Overlay {
     private let panel: NSPanel
@@ -48,13 +49,22 @@ final class Overlay {
     /// Shows one line. `fade` lets it disappear after the linger time;
     /// otherwise it stays until the next line.
     func show(_ text: String, fade: Bool) {
-        show(NSAttributedString(string: text, attributes: [.foregroundColor: NSColor.white]), fade: fade)
+        show(NSAttributedString(string: text, attributes: [.foregroundColor: NSColor.white]), hideAfter: fade ? linger : nil)
+    }
+
+    /// Shows one line from RequestDisplay: hides after `line.hideAfter`
+    /// (nil: stays, only while a request is busy). `attributed` overrides
+    /// the look (a corrected transcript).
+    func show(_ line: DisplayLine, attributed: NSAttributedString? = nil) {
+        let colour: NSColor = line.style == .subtle ? NSColor.white.withAlphaComponent(0.7) : .white
+        show(attributed ?? NSAttributedString(string: line.text, attributes: [.foregroundColor: colour]),
+             hideAfter: line.hideAfter)
     }
 
     /// Shows a corrected transcript: corrected words underlined and
     /// tinted, so they can be told apart from what was heard as said.
     func showCorrected(_ parts: [(text: String, corrected: Bool)]) {
-        show(Overlay.corrected(parts, base: .white, mark: .systemYellow), fade: false)
+        show(Overlay.corrected(parts, base: .white, mark: .systemYellow), hideAfter: nil)
     }
 
     /// A corrected transcript as one attributed line: corrected words
@@ -72,7 +82,7 @@ final class Overlay {
         return line
     }
 
-    private func show(_ text: NSAttributedString, fade: Bool) {
+    private func show(_ text: NSAttributedString, hideAfter: Double?) {
         generation += 1
         let mine = generation
         label.attributedStringValue = text
@@ -84,8 +94,8 @@ final class Overlay {
         }
         panel.alphaValue = 1
         panel.orderFrontRegardless()
-        guard fade else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + linger) { [weak self] in
+        guard let wait = hideAfter else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
             guard let self, self.generation == mine else { return }
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.4

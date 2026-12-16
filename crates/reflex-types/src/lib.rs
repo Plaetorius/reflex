@@ -24,6 +24,7 @@ mod exec;
 mod frame;
 mod ids;
 mod keys;
+mod learn;
 mod llm;
 mod predicate;
 mod risk;
@@ -51,6 +52,7 @@ pub use exec::{
 pub use frame::{ObjectType, RiskClass, VerbFrame};
 pub use ids::{now_unix_ms, AppId, RoutineId, Tier};
 pub use keys::{KeyChord, KeyError, Modifiers};
+pub use learn::{LearnedPhrase, PhraseOrigin};
 pub use llm::{
     Annotation, AnnotationKind, Capabilities, Feedback, LlmError, LlmProvider, LlmSession,
     LlmUsage, Observer, PlanBackend, PlanError, PlanEvent, PlanRequest, PlanStep, PlanTiming,

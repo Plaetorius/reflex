@@ -24,7 +24,14 @@ Commands:
   repl              typed requests, one per line, until end of input
   routes            what was loaded: counts, skipped files and why
   apps              installed apps and their bundle ids
-  doctor            permissions, fallback key (never shown), spend, speech, files
+  doctor            permissions, fallback key (never shown), routine pick, spend,
+                    speech, files
+  phrases list      learned phrases: routine, successes, failures, origin
+  phrases forget \"<phrase>\"
+                    forget one learned phrase
+  phrases export [--out <path>]
+                    the phrases that may ship (D39), and the ones held back
+                    and why; writes the file only with --out, sends nothing
   serve             the engine for the menu-bar app: JSON lines on stdin and
                     stdout (see the README). Reflex.app starts it
   help              this text
@@ -37,6 +44,7 @@ Options:
   --pin APP=PID          only this process counts as APP (live tests, rule 11)
   --pin-bundle APP=PATH  launches and links for APP use this .app copy
   --all                  with `routes`: also list generated \"open\" routines
+  --out PATH             with `phrases export`: write the phrase file there
 ";
 
 /// Where requests act.
@@ -61,6 +69,8 @@ pub struct Options {
     pub pins: Vec<Pin>,
     /// `--all`.
     pub all: bool,
+    /// `--out`.
+    pub out: Option<PathBuf>,
     /// The command and its arguments.
     pub command: Vec<String>,
 }
@@ -77,6 +87,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         },
         pins: Vec::new(),
         all: false,
+        out: None,
         command: Vec::new(),
     };
     let mut it = args.iter();
@@ -89,6 +100,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--real" => o.real = true,
             "--dry" => o.dry = true,
             "--all" => o.all = true,
+            "--out" => {
+                o.out = Some(PathBuf::from(it.next().ok_or("--out needs a path")?));
+            }
             "--target" => {
                 o.target = match it.next().map(String::as_str) {
                     Some("mac") => Target::Mac,
@@ -297,7 +311,8 @@ fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Bui
     if config.fallback.provider != crate::config::FallbackProvider::None {
         eprintln!("note: {}", fb.note);
     }
-    parts.planner = fb.planner;
+    parts.planner = fb.step_planner(&config.fallback);
+    parts.picker = fb.picker.clone();
     let session = Session::new(parts, sink).map_err(|e| e.to_string())?;
     Ok(Built {
         session,
@@ -411,6 +426,7 @@ pub fn main(args: &[String]) -> i32 {
             0
         }
         "serve" => serve_command(&o),
+        "phrases" => phrases(&o),
         other => {
             eprintln!("reflex: unknown command {other:?}\n\n{USAGE}");
             2
@@ -533,7 +549,8 @@ fn serve_command(o: &Options) -> i32 {
         speech: speech_status,
         permissions: Some(Arc::new(crate::doctor::ProcessPermissions)),
     };
-    let planner = fb.planner;
+    let planner = fb.step_planner(&config.fallback);
+    let picker = fb.picker.clone();
     let (vocab_planner, forms) = (fb.vocab_planner, fb.forms);
     let project_dirs = config.project_paths();
     let countdown_ms = config.confirm_countdown_ms;
@@ -584,6 +601,7 @@ fn serve_command(o: &Options) -> i32 {
         parts.speech_error = speech_error;
         parts.sound_wait = sound_wait;
         parts.planner = planner;
+        parts.picker = picker;
         Ok(parts)
     });
     match result {
@@ -593,6 +611,193 @@ fn serve_command(o: &Options) -> i32 {
             1
         }
     }
+}
+
+fn phrases(o: &Options) -> i32 {
+    let loader = match loader_for(o.target) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("reflex: {e}");
+            return 1;
+        }
+    };
+    // Loaded as at start, so generated routines and installed app names
+    // are known to the export filter.
+    if let Err(e) = loader.load() {
+        eprintln!("reflex: {e}");
+        return 1;
+    }
+    let mut out = std::io::stdout().lock();
+    match phrases_command(
+        loader.as_ref(),
+        &o.command[1..],
+        o.out.as_deref(),
+        private_terms(),
+        &mut out,
+    ) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("reflex phrases: {e}");
+            1
+        }
+    }
+}
+
+/// `reflex phrases list | forget <phrase> | export`, on a loaded store.
+/// `export` writes the phrase file to `out_file` only, and only when it is
+/// given; `private_terms` are held back on top of what the store knows.
+/// Nothing is sent anywhere.
+pub fn phrases_command(
+    loader: &dyn StoreLoader,
+    args: &[String],
+    out_file: Option<&std::path::Path>,
+    private_terms: Vec<String>,
+    w: &mut dyn Write,
+) -> Result<(), String> {
+    let io = |e: std::io::Error| e.to_string();
+    match args.first().map(String::as_str) {
+        Some("list") | None => {
+            let all = loader.learned_phrases()?;
+            for p in &all {
+                writeln!(
+                    w,
+                    "\"{}\" -> {}  (successes {}, failures {}, {})",
+                    p.phrase,
+                    p.routine,
+                    p.successes,
+                    p.failures,
+                    origin_name(p.origin)
+                )
+                .map_err(io)?;
+            }
+            writeln!(w, "{} learned phrases", all.len()).map_err(io)?;
+            Ok(())
+        }
+        Some("forget") => {
+            let phrase = args[1..].join(" ");
+            if phrase.trim().is_empty() {
+                return Err(
+                    "give the phrase, for example: reflex phrases forget \"pull up my week\""
+                        .into(),
+                );
+            }
+            if loader.forget_phrase(&phrase)? {
+                writeln!(w, "Forgot \"{}\"", phrase.trim()).map_err(io)?;
+                Ok(())
+            } else {
+                Err(format!("no learned phrase \"{}\"", phrase.trim()))
+            }
+        }
+        Some("export") => {
+            let ctx = reflex_store::ExportContext {
+                private_terms,
+                ..reflex_store::ExportContext::default()
+            };
+            let export = loader.export_phrases(&ctx)?;
+            writeln!(w, "Kept ({}), for the phrase file:", export.kept.len()).map_err(io)?;
+            for k in &export.kept {
+                writeln!(w, "  \"{}\" -> {}", k.phrase, k.routine).map_err(io)?;
+            }
+            writeln!(
+                w,
+                "Held back ({}), never written to the file:",
+                export.held_back.len()
+            )
+            .map_err(io)?;
+            for h in &export.held_back {
+                writeln!(
+                    w,
+                    "  \"{}\" -> {}: {}",
+                    h.phrase,
+                    h.routine,
+                    h.reason.as_str()
+                )
+                .map_err(io)?;
+            }
+            match out_file {
+                Some(path) => {
+                    std::fs::write(path, reflex_store::write_phrase_file(&export.kept))
+                        .map_err(|e| format!("writing {}: {e}", path.display()))?;
+                    writeln!(
+                        w,
+                        "Wrote {} phrases to {}. Read the file before committing it.",
+                        export.kept.len(),
+                        path.display()
+                    )
+                    .map_err(io)?;
+                }
+                None => writeln!(
+                    w,
+                    "Nothing written (give --out <path> to write the file). Read the file before \
+                     committing it."
+                )
+                .map_err(io)?,
+            }
+            Ok(())
+        }
+        Some(other) => Err(format!(
+            "unknown phrases command {other:?}: list, forget or export"
+        )),
+    }
+}
+
+fn origin_name(o: reflex_types::PhraseOrigin) -> &'static str {
+    match o {
+        reflex_types::PhraseOrigin::ModelChoice => "model choice",
+        reflex_types::PhraseOrigin::AppLookup => "app lookup",
+        reflex_types::PhraseOrigin::User => "taught by hand",
+        reflex_types::PhraseOrigin::Bundled => "bundled",
+    }
+}
+
+/// Words that name this user or this machine, for the export filter: the
+/// login name, the full name, the computer and host names, and the parts
+/// of the home folder path. Read locally, never printed or sent.
+pub fn private_terms() -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    for var in ["USER", "LOGNAME"] {
+        if let Ok(v) = std::env::var(var) {
+            terms.push(v);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        for c in std::path::Path::new(&home).components() {
+            if let std::path::Component::Normal(s) = c {
+                terms.push(s.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let run = |cmd: &str, args: &[&str]| {
+        std::process::Command::new(cmd)
+            .args(args)
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    };
+    #[cfg(target_os = "macos")]
+    {
+        terms.extend(run("/usr/bin/id", &["-F"]));
+        terms.extend(run("/usr/sbin/scutil", &["--get", "ComputerName"]));
+        terms.extend(run("/usr/sbin/scutil", &["--get", "LocalHostName"]));
+    }
+    terms.extend(run("/bin/hostname", &[]));
+    let mut out: Vec<String> = Vec::new();
+    for t in terms {
+        // Also as words: "Someones-MacBook.local" holds "someones".
+        let words: Vec<&str> = t
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() > 2)
+            .collect();
+        for w in std::iter::once(t.trim()).chain(words.iter().copied()) {
+            let w = w.trim().to_lowercase();
+            if !w.is_empty() && !out.contains(&w) {
+                out.push(w);
+            }
+        }
+    }
+    out
 }
 
 fn routes(o: &Options) -> i32 {

@@ -49,7 +49,9 @@
 //                                     for the last step) and, for two-model, where the model
 //                                     aligned its first and newest tokens in the audio
 //     {"ev":"usage","user_s":F,"sys_s":F,"max_rss_bytes":N,"phys_footprint_bytes":N,"peak_phys_footprint_bytes":N}
-//     {"ev":"error","message":"...","kind":"not_permitted|no_input|runtime"}
+//     {"ev":"error","message":"...","kind":"not_permitted|permission_requested|no_input|load|runtime"}
+//                                     not_permitted, permission_requested and no_input end a
+//                                     key press that recorded nothing; done follows.
 //     at_unix_ms is the end of the audio the event reflects: utterance start plus
 //     the audio received so far.
 //
@@ -67,6 +69,9 @@
 //       are never compared.
 //   --check-mic: print the microphone permission status as one mic line and exit.
 //       Never prompts and never opens the microphone.
+//   --self-test [--seconds N]: records N s (default 3) from the default input, prints
+//       partials, final, timings, input device and permission, and exits. Writes nothing
+//       to disk. Models from $REFLEX_MODELS_DIR or ~/Library/Caches/Reflex/models.
 
 import AVFoundation
 @preconcurrency import CoreML
@@ -95,10 +100,16 @@ let clock = Clock()
 
 final class Out: @unchecked Sendable {
     private let lock = NSLock()
+    /// When set (self-test), events go here instead of stdout.
+    var hook: (([String: Any]) -> Void)?
     func send(_ obj: [String: Any]) {
         var obj = obj
         if let ev = obj["ev"] as? String, ["partial", "eou", "final"].contains(ev), obj["at_unix_ms"] == nil {
             obj["at_unix_ms"] = clock.atMs
+        }
+        if let hook {
+            hook(obj)
+            return
         }
         guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) else { return }
         lock.lock()
@@ -484,32 +495,56 @@ func micStatus() -> String {
     }
 }
 
-/// True when the microphone may be used. Asks the user once if they were never
-/// asked; macOS shows the prompt in the name of the responsible app (the app
-/// that launched this helper, or the terminal in development).
-func micAllowed() -> Bool {
-    switch AVCaptureDevice.authorizationStatus(for: .audio) {
-    case .authorized: return true
-    case .notDetermined:
-        let done = DispatchSemaphore(value: 0)
-        let granted = Flag()
-        AVCaptureDevice.requestAccess(for: .audio) { ok in
-            granted.set(ok)
-            done.signal()
+/// The permission as a fresh process sees it. TCC answers each process
+/// itself; this guards against a status this long-running helper read before
+/// the user changed it in System Settings. Costs one short process launch,
+/// only when this process does not see "authorized".
+func freshMicStatus() -> String {
+    guard let exe = Bundle.main.executableURL else { return micStatus() }
+    let p = Process()
+    p.executableURL = exe
+    p.arguments = ["--check-mic"]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = FileHandle.nullDevice
+    do { try p.run() } catch { return micStatus() }
+    p.waitUntilExit()
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        let status = obj["status"] as? String
+    else { return micStatus() }
+    return status
+}
+
+enum MicAccess {
+    case allowed
+    /// The macOS prompt was just shown; this press cannot record.
+    case requested
+    /// Denied or restricted.
+    case refused(String)
+}
+
+/// Whether the microphone may be used now. Never blocks on the user: if
+/// permission was never asked, the macOS prompt is shown (in the name of
+/// the responsible app: the app that launched this helper, or the terminal
+/// in development) and this key press fails at once with "requested"; the
+/// next press records once the user clicked Allow. No restart is needed:
+/// the status is read again at every key press.
+func micAccess() -> MicAccess {
+    var status = micStatus()
+    if status != "authorized" { status = freshMicStatus() }
+    out.send(["ev": "mic", "status": status])
+    switch status {
+    case "authorized": return .allowed
+    case "not_determined":
+        AVCaptureDevice.requestAccess(for: .audio) { _ in
+            out.send(["ev": "mic", "status": micStatus()])
         }
-        done.wait()
-        out.send(["ev": "mic", "status": micStatus()])
-        return granted.get()
-    default: return false
+        return .requested
+    default: return .refused(status)
     }
 }
 
-final class Flag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var v = false
-    func set(_ x: Bool) { lock.withLock { v = x } }
-    func get() -> Bool { lock.withLock { v } }
-}
 
 enum Cmd {
     case begin(Double)
@@ -533,8 +568,17 @@ final class Mic: @unchecked Sendable {
 
     func start() {
         stop()
-        guard micAllowed() else {
-            sink.yield(.failed(kind: "not_permitted", message: "microphone permission is not granted (status: \(micStatus()))"))
+        switch micAccess() {
+        case .allowed: break
+        case .requested:
+            sink.yield(.failed(
+                kind: "permission_requested",
+                message: "macOS is asking for microphone permission: click Allow, then press the talk key again"))
+            return
+        case .refused(let status):
+            sink.yield(.failed(
+                kind: "not_permitted",
+                message: "microphone permission is \(status): turn it on in System Settings > Privacy & Security > Microphone"))
             return
         }
         let engine = AVAudioEngine()
@@ -604,6 +648,171 @@ final class Mic: @unchecked Sendable {
     }
 }
 
+// MARK: - Self-test
+
+/// The outermost app bundle among this process's ancestors (the app that
+/// launchd started): the app macOS most likely attributes microphone
+/// permission to (the responsible process). A guess; macOS does not tell a
+/// process who is responsible for it.
+func responsibleAppGuess() -> String? {
+    func parent(_ pid: pid_t) -> pid_t? {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return nil }
+        return info.kp_eproc.e_ppid
+    }
+    func path(_ pid: pid_t) -> String? {
+        var buf = [CChar](repeating: 0, count: 4096)
+        return proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 ? String(cString: buf) : nil
+    }
+    var pid = getppid()
+    var outermost: String?
+    for _ in 0..<32 {
+        guard let p = path(pid) else { break }
+        if let r = p.range(of: ".app/") { outermost = String(p[..<r.lowerBound]) + ".app" }
+        guard let pp = parent(pid), pp > 1 else { break }
+        pid = pp
+    }
+    return outermost
+}
+
+func say(_ s: String) { FileHandle.standardOutput.write(Data((s + "\n").utf8)) }
+
+/// `--self-test [--seconds N]`: records N seconds (default 3) from the
+/// default input device, prints the partials, the final, the timings and
+/// the device, and exits. Writes nothing to disk; the audio lives in memory
+/// until the process exits. Exit codes: 0 done, 2 no microphone permission,
+/// 3 models missing, 4 no input device or capture failed, 5 load failed.
+func selfTest() async -> Int32 {
+    let seconds = max(0.5, Double(arg("--seconds") ?? "") ?? 3)
+    let app = responsibleAppGuess() ?? "the app or terminal that ran this command"
+    let device = AVCaptureDevice.default(for: .audio)
+    say("reflex-voice-coreml self-test")
+    say("input device: \(device?.localizedName ?? "none found")")
+    say("permission is attributed to (probably): \(app)")
+    var status = micStatus()
+    if status == "not_determined" {
+        say("macOS will now ask for microphone access; click Allow.")
+        _ = await AVCaptureDevice.requestAccess(for: .audio)
+        status = micStatus()
+    }
+    say("microphone permission: \(status)")
+    guard status == "authorized" else {
+        say("""
+            To grant it: System Settings > Privacy & Security > Microphone, turn on \(app).
+            If it is not listed, run this test again from that app so macOS asks.
+            """)
+        return 2
+    }
+    guard device != nil else {
+        say("no audio input device: connect or enable a microphone")
+        return 4
+    }
+
+    let root = ProcessInfo.processInfo.environment["REFLEX_MODELS_DIR"]
+        ?? (NSHomeDirectory() + "/Library/Caches/Reflex/models")
+    let eouDir = arg("--eou-dir") ?? root + "/parakeet-eou-120m-coreml/160ms"
+    let tdtDir = arg("--tdt-dir") ?? root + "/parakeet-tdt-0.6b-v2-coreml"
+    for d in [eouDir + "/streaming_encoder.mlmodelc", tdtDir + "/Encoder.mlmodelc"]
+    where !FileManager.default.fileExists(atPath: d) {
+        say("speech models missing: \(d)\nInstall them with crates/reflex-voice/scripts/download-models.sh eou tdt")
+        return 3
+    }
+    AppLogger.minimumLevel = .warning
+    let t0 = Date()
+    let engine: TwoModelEngine
+    do {
+        engine = try await TwoModelEngine(
+            eouDir: URL(fileURLWithPath: eouDir), tdtDir: URL(fileURLWithPath: tdtDir), debounceMs: 320)
+    } catch {
+        say("model load failed: \(error.localizedDescription)")
+        return 5
+    }
+    engine.leadInSamples = 5120
+    say(String(format: "models loaded in %.0f ms", Date().timeIntervalSince(t0) * 1000))
+
+    // Times relative to the moment the microphone was asked to open.
+    let times = SelfTestTimes()
+    out.hook = { obj in times.event(obj) }
+    let (stream, sink) = AsyncStream<Cmd>.makeStream()
+    let mic = Mic(sink: sink)
+    say(String(format: "recording %.1f s: speak now", seconds))
+    times.down = Date()
+    mic.start()
+    Task.detached {
+        try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
+        times.up = Date()
+        mic.stop()
+    }
+    var captured = 0
+    for await cmd in stream {
+        do {
+            switch cmd {
+            case .begin(let start):
+                clock.begin(start)
+                try await engine.begin()
+            case .audio(let s):
+                clock.add(s.count)
+                captured += s.count
+                try await engine.audio(s)
+            case .end:
+                try await engine.end()
+                times.report(captured: Double(captured) / 16000, held: seconds)
+                return 0
+            case .failed(_, let message):
+                say("capture failed: \(message)")
+                return message.contains("permission") ? 2 : 4
+            case .usage: break
+            }
+        } catch {
+            say("speech failed: \(error)")
+            return 5
+        }
+    }
+    return 5
+}
+
+final class SelfTestTimes: @unchecked Sendable {
+    private let lock = NSLock()
+    var down = Date()
+    var up: Date?
+    private var firstPartial: Double?
+    private var finalAfterUp: Double?
+    private var finals: [String] = []
+
+    func event(_ obj: [String: Any]) {
+        lock.withLock {
+            let ms = Date().timeIntervalSince(down) * 1000
+            switch obj["ev"] as? String {
+            case "partial":
+                if firstPartial == nil { firstPartial = ms }
+                say(String(format: "  partial %6.0f ms  %@", ms, obj["text"] as? String ?? ""))
+            case "eou":
+                say(String(format: "  -- end of utterance %6.0f ms", ms))
+            case "final":
+                let text = obj["text"] as? String ?? ""
+                finals.append(text)
+                if let up { finalAfterUp = Date().timeIntervalSince(up) * 1000 }
+                say(String(format: "  FINAL   %6.0f ms  \"%@\"", ms, text))
+            default: break
+            }
+        }
+    }
+
+    func report(captured: Double, held: Double) {
+        lock.withLock {
+            say("transcript: \"\(finals.joined(separator: " "))\"")
+            say(String(format: "audio captured: %.2f s of %.2f s held (the rest is lost while the microphone opens)", captured, held))
+            say("first partial: " + (firstPartial.map { String(format: "%.0f ms after the microphone was asked to open", $0) } ?? "none"))
+            say("key up to final: " + (finalAfterUp.map { String(format: "%.0f ms", $0) } ?? "no final after key up"))
+            if finals.joined().trimmingCharacters(in: .whitespaces).isEmpty {
+                say("no speech recognised: check the input device and its level in System Settings > Sound > Input")
+            }
+        }
+    }
+}
+
 // MARK: - Main
 
 func arg(_ name: String) -> String? {
@@ -637,6 +846,9 @@ struct Main {
         if CommandLine.arguments.contains("--check-mic") {
             out.send(["ev": "mic", "status": micStatus()])
             exit(0)
+        }
+        if CommandLine.arguments.contains("--self-test") {
+            exit(await selfTest())
         }
         // Keep FluidAudio's info and debug lines, some of which carry transcript
         // text, out of the unified log and the console.

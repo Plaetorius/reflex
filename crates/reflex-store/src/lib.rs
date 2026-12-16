@@ -31,6 +31,7 @@
 #![forbid(unsafe_code)]
 
 mod lookup;
+mod phrases;
 mod schema;
 mod sqlite;
 mod startup;
@@ -38,14 +39,20 @@ mod vocab;
 mod yaml;
 
 pub use lookup::{
-    find_app, find_app_in, AppIndex, AppLookup, IndexedApp, SpotlightIndex, MAX_LOOKUP_RESULTS,
+    find_app, find_app_in, AppIndex, AppLookup, AppPlaces, FoundAppAdded, IndexedApp,
+    SpotlightIndex, MAX_LOOKUP_RESULTS,
+};
+pub use phrases::{
+    parse_phrase_file, templated, write_phrase_file, ExportContext, ExportedPhrase, HeldBack,
+    HoldReason, Learned, PhraseExport, PhraseRefusal, PhraseResult, APP_PATTERN, APP_PLACEHOLDER,
+    MAX_PHRASE_CHARS, MAX_PHRASE_WORDS, MIN_EXPORT_SUCCESSES,
 };
 pub use schema::SCHEMA_VERSION;
 pub use sqlite::{default_path, AppRouteTimes, SqliteStore, KEPT_DURATIONS, KEPT_ROUTE_TIMES};
 pub use startup::{
     bundled_map_files, default_app_dirs, open_routine_for, open_routines, parse_entities,
     quit_routines, InstalledApp, Startup, StartupReport, UserFiles, ENTITIES_TEMPLATE,
-    MAX_NAME_VARIANTS, NO_GENERATED_QUIT,
+    MAX_NAME_VARIANTS, NO_GENERATED_QUIT, OPEN_PHRASINGS,
 };
 pub use vocab::{
     project_key, project_terms, project_terms_in, ProjectEnv, SpokenForms, HAND_WRITTEN_CONFIDENCE,

@@ -20,7 +20,7 @@ use reflex_types::{ActError, AxError};
 
 pub use reflex_act::outcome::{
     APP_UNREACHABLE, CHECK_FAILED, DONE, DRY_RUN, ENGINE_ERROR, GOAL_ALREADY_TRUE, NOT_CONFIRMED,
-    PERMISSION, REFUSED_BY_GATE, STOPPED, UNLOCATED, WRONG_APP_IN_FRONT,
+    NO_WINDOW, PERMISSION, REFUSED_BY_GATE, STOPPED, UNLOCATED, UNVERIFIED_APP, WRONG_APP_IN_FRONT,
 };
 
 /// No routine matched, no app was found and no fallback took it.
@@ -45,6 +45,9 @@ pub const PLANNER_FAILED: &str = "planner_failed";
 pub const HEARD_DIFFERENTLY: &str = "heard_differently";
 /// Speech produced no transcript.
 pub const NO_SPEECH: &str = "no_speech";
+/// The model suggested a routine and the user declined "Did you mean …?"
+/// (or let it time out): nothing ran, nothing was learned (D38).
+pub const PICK_DECLINED: &str = "pick_declined";
 
 /// Every kind: the executor's and the session's.
 pub const ALL: &[&str] = &[
@@ -59,6 +62,8 @@ pub const ALL: &[&str] = &[
     UNLOCATED,
     REFUSED_BY_GATE,
     WRONG_APP_IN_FRONT,
+    NO_WINDOW,
+    UNVERIFIED_APP,
     ENGINE_ERROR,
     NO_MATCH,
     NEEDS_SLOT,
@@ -69,6 +74,7 @@ pub const ALL: &[&str] = &[
     PLANNER_FAILED,
     HEARD_DIFFERENTLY,
     NO_SPEECH,
+    PICK_DECLINED,
 ];
 
 /// True for the kinds that mean the request did what was asked (or showed
@@ -84,8 +90,61 @@ pub fn of_error(e: &ExecError) -> &'static str {
         ExecError::Ax(AxError::NotTrusted) => PERMISSION_ACCESSIBILITY,
         ExecError::Act(ActError::NoKillSwitch) => PERMISSION_INPUT_MONITORING,
         ExecError::Ax(AxError::Ambiguous { .. }) => APP_UNREACHABLE,
-        other => reflex_act::outcome::of_error(other),
+        ExecError::UnverifiedApp(_) => UNVERIFIED_APP,
+        // Listed one by one, so a new executor error is a compile error
+        // here rather than a silent default.
+        ExecError::Act(_)
+        | ExecError::Ax(_)
+        | ExecError::Render(_)
+        | ExecError::Predicate(_)
+        | ExecError::InvalidRoutine(_)
+        | ExecError::NotFrontmost(_)
+        | ExecError::NoTargetApp
+        | ExecError::PrepareRefused(_)
+        | ExecError::TargetUnknown(_)
+        | ExecError::ClickDisabled
+        | ExecError::UnknownRoutine(_)
+        | ExecError::Unlocated(_)
+        | ExecError::WrongAppInFront(_)
+        | ExecError::NoWindow(_) => reflex_act::outcome::of_error(e),
     }
+}
+
+/// The app an executor error names, when it names one.
+pub fn app_of_error(e: &ExecError) -> Option<&reflex_types::AppId> {
+    match e {
+        ExecError::NotFrontmost(a)
+        | ExecError::WrongAppInFront(a)
+        | ExecError::NoWindow(a)
+        | ExecError::UnverifiedApp(a) => Some(a),
+        ExecError::Act(_)
+        | ExecError::Ax(_)
+        | ExecError::Render(_)
+        | ExecError::Predicate(_)
+        | ExecError::InvalidRoutine(_)
+        | ExecError::NoTargetApp
+        | ExecError::PrepareRefused(_)
+        | ExecError::TargetUnknown(_)
+        | ExecError::ClickDisabled
+        | ExecError::UnknownRoutine(_)
+        | ExecError::Unlocated(_) => None,
+    }
+}
+
+/// The one line the overlay and the status line show for a kind that is
+/// about one app, with `app` its display name. The one table of these
+/// lines; `None` for the other kinds, whose line comes from the run.
+pub fn user_line(kind: &str, app: &str) -> Option<String> {
+    let line = match kind {
+        WRONG_APP_IN_FRONT => format!("{app} was not in front, so nothing was sent."),
+        NO_WINDOW => format!("{app} has no window here to type into."),
+        APP_UNREACHABLE => format!("{app} is not responding yet."),
+        UNVERIFIED_APP => {
+            format!("{app} is running from an unexpected location. Quit that copy and try again.")
+        }
+        _ => return None,
+    };
+    Some(line)
 }
 
 /// The kind of a step (plan steps): reflex-act's, but for the errors above.
@@ -139,6 +198,8 @@ mod tests {
             (ActError::NotFound("Secret Button".into()).into(), UNLOCATED),
             (AxError::AppNotFound("notes".into()).into(), APP_UNREACHABLE),
             (ExecError::NotFrontmost("notes".into()), WRONG_APP_IN_FRONT),
+            (ExecError::UnverifiedApp("notes".into()), UNVERIFIED_APP),
+            (ExecError::NoWindow("notes".into()), NO_WINDOW),
             (
                 ExecError::WrongAppInFront("notes".into()),
                 WRONG_APP_IN_FRONT,
@@ -152,6 +213,27 @@ mod tests {
             assert!(ALL.contains(&kind));
         }
         assert!(is_success(GOAL_ALREADY_TRUE) && !is_success(NO_MATCH));
+    }
+
+    #[test]
+    fn app_kinds_have_one_short_line() {
+        assert_eq!(
+            user_line(UNVERIFIED_APP, "Notes").as_deref(),
+            Some("Notes is running from an unexpected location. Quit that copy and try again.")
+        );
+        assert_eq!(
+            user_line(WRONG_APP_IN_FRONT, "Notes").as_deref(),
+            Some("Notes was not in front, so nothing was sent.")
+        );
+        assert_eq!(
+            user_line(NO_WINDOW, "Notes").as_deref(),
+            Some("Notes has no window here to type into.")
+        );
+        assert_eq!(
+            user_line(APP_UNREACHABLE, "Notes").as_deref(),
+            Some("Notes is not responding yet.")
+        );
+        assert_eq!(user_line(NO_MATCH, "Notes"), None);
     }
 
     #[test]

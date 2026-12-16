@@ -29,6 +29,7 @@ pub mod corrections;
 mod error;
 pub mod hash;
 pub mod label;
+pub mod outcomes;
 mod record;
 pub mod recorder;
 pub mod report;

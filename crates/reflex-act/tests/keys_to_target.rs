@@ -18,6 +18,8 @@ use std::time::Duration;
 
 const APP: &str = "obsidian";
 const OTHER: &str = "t3code";
+const BODY: &str = "Body";
+const DELETE: &str = "Delete note";
 
 /// The desktop: which app is in front, what was sent to whom.
 struct Desk {
@@ -25,6 +27,12 @@ struct Desk {
     /// The app's window title: none before the launch, `Vault` after it,
     /// `Untitled` after a press that reached it.
     title: Mutex<Option<String>>,
+    /// The app shows a window on this Space.
+    window: AtomicBool,
+    /// The title of the element with keyboard focus.
+    focus: Mutex<&'static str>,
+    /// Where focus lands when the app is activated again, if it moves.
+    focus_on_activation: Mutex<Option<&'static str>>,
     /// The front cannot be read (the quick check errs).
     front_unknown: AtomicBool,
     /// Another app takes the front right after the app comes forward
@@ -44,6 +52,9 @@ impl Desk {
         Arc::new(Desk {
             front: Mutex::new(OTHER.into()),
             title: Mutex::new(None),
+            window: AtomicBool::new(true),
+            focus: Mutex::new(BODY),
+            focus_on_activation: Mutex::new(None),
             front_unknown: AtomicBool::new(false),
             steal_after_launch: AtomicBool::new(false),
             steal_after_press: AtomicBool::new(false),
@@ -93,6 +104,11 @@ impl AxSource for Reader {
             root: AxNode {
                 role: "Application".into(),
                 enabled: true,
+                children: if self.0.window.load(Ordering::SeqCst) {
+                    vec![window(*self.0.focus.lock().unwrap())]
+                } else {
+                    vec![]
+                },
                 ..AxNode::default()
             },
         })
@@ -101,6 +117,25 @@ impl AxSource for Reader {
         let (tx, rx) = channel();
         self.0.senders.lock().unwrap().push(tx);
         Ok(rx)
+    }
+}
+
+/// A note window: a text area and a button, one of them focused.
+fn window(focus: &str) -> AxNode {
+    let el = |role: &str, title: &str| AxNode {
+        role: role.into(),
+        title: Some(title.into()),
+        enabled: true,
+        focused: focus == title,
+        ..AxNode::default()
+    };
+    AxNode {
+        role: "Window".into(),
+        subrole: Some("AXStandardWindow".into()),
+        title: Some("Vault".into()),
+        enabled: true,
+        children: vec![el("TextArea", BODY), el("Button", DELETE)],
+        ..AxNode::default()
     }
 }
 
@@ -164,6 +199,9 @@ impl AppControl for Apps {
         self.0.activations.fetch_add(1, Ordering::SeqCst);
         if self.0.activation_works.load(Ordering::SeqCst) {
             self.0.set_front(app.as_str());
+            if let Some(f) = *self.0.focus_on_activation.lock().unwrap() {
+                *self.0.focus.lock().unwrap() = f;
+            }
             Ok(())
         } else {
             Err(ActError::Platform("it stayed in the back".into()))
@@ -172,13 +210,17 @@ impl AppControl for Apps {
 }
 
 fn exec(desk: &Arc<Desk>) -> Executor {
+    exec_with(desk, Arc::new(AutoConfirmer::yes()))
+}
+
+fn exec_with(desk: &Arc<Desk>, confirmer: Arc<AutoConfirmer>) -> Executor {
     let source: Arc<dyn AxSource> = Arc::new(Reader(desk.clone()));
     Executor::builder(
         Arc::new(Sink(desk.clone())),
         source.clone(),
         Arc::new(EventChecker::new(source)),
         Arc::new(WordGate::new()),
-        Arc::new(AutoConfirmer::yes()),
+        confirmer,
         Arc::new(ManualKillSwitch::new()),
     )
     .mode(ExecMode::Drive)
@@ -218,12 +260,17 @@ fn routine(steps: Vec<Step>) -> Routine {
 
 /// Launch, then cmd+n, whose check is `press_check`.
 fn launch_then_press(desk: &Arc<Desk>, press_check: &str) -> RunOutcome {
+    launch_then(&exec(desk), StepAction::Press("cmd+n".into()), press_check)
+}
+
+/// Launch, then `action`, whose check is `check`.
+fn launch_then(exec: &Executor, action: StepAction, check: &str) -> RunOutcome {
     let steps = vec![
         Step::new(StepAction::Launch(APP.into())).expecting("window.title == Vault"),
-        Step::new(StepAction::Press("cmd+n".into())).expecting(press_check),
+        Step::new(action).expecting(check),
     ];
     let ctx = RunContext::new("k1", "new note", Tier::Reflex).with_app(APP);
-    exec(desk).run_routine(
+    exec.run_routine(
         &routine(steps),
         &SlotValues::new(),
         &ctx,
@@ -243,6 +290,7 @@ fn wrong_app(out: &RunOutcome) {
         out.status,
         RunStatus::Failed(ExecError::WrongAppInFront(_))
     ));
+    assert!(!out.escalate, "a wrong-app failure never escalates");
     assert_eq!(reflex_act::outcome::of_step(press), "wrong_app_in_front");
     assert_eq!(
         out.request.as_ref().and_then(|r| r.outcome.as_deref()),
@@ -318,4 +366,117 @@ fn the_normal_path_is_unchanged() {
         out.request.as_ref().and_then(|r| r.outcome.as_deref()),
         Some(reflex_act::outcome::DONE)
     );
+}
+
+#[test]
+fn an_activation_that_moves_focus_runs_the_gate_again_and_a_refusal_sends_nothing() {
+    let desk = Desk::new();
+    desk.steal_after_launch.store(true, Ordering::SeqCst);
+    desk.activation_works.store(true, Ordering::SeqCst);
+    *desk.focus_on_activation.lock().unwrap() = Some(DELETE);
+    let confirmer = Arc::new(AutoConfirmer::no());
+    let e = exec_with(&desk, confirmer.clone());
+    let out = launch_then(
+        &e,
+        StepAction::Press("space".into()),
+        "window.title == Untitled",
+    );
+    let press = &out.steps[1];
+    assert_eq!(press.status, StepStatus::NotConfirmed, "{:?}", press.notes);
+    assert_eq!(press.regates, 1, "the gate ran again on the new focus");
+    assert_eq!(confirmer.calls(), 1, "asked about the new target");
+    assert!(desk.keys_sent().is_empty(), "nothing under the old verdict");
+}
+
+#[test]
+fn an_activation_that_moves_focus_sends_only_after_the_new_confirmation() {
+    let desk = Desk::new();
+    desk.steal_after_launch.store(true, Ordering::SeqCst);
+    desk.activation_works.store(true, Ordering::SeqCst);
+    *desk.focus_on_activation.lock().unwrap() = Some(DELETE);
+    let confirmer = Arc::new(AutoConfirmer::yes());
+    let e = exec_with(&desk, confirmer.clone());
+    let out = launch_then(
+        &e,
+        StepAction::Press("space".into()),
+        "window.title == Untitled",
+    );
+    let press = &out.steps[1];
+    assert_eq!(press.status, StepStatus::Done, "{:?}", press.notes);
+    assert_eq!(press.regates, 1);
+    assert_eq!(confirmer.calls(), 1);
+    assert!(press.record.confirmation.is_some());
+    assert_eq!(desk.keys_sent(), vec![APP.to_owned()]);
+}
+
+#[test]
+fn a_retry_after_an_activation_that_moved_focus_is_not_sent() {
+    let desk = Desk::new();
+    desk.steal_after_press.store(true, Ordering::SeqCst);
+    desk.activation_works.store(true, Ordering::SeqCst);
+    *desk.focus_on_activation.lock().unwrap() = Some(DELETE);
+    let out = launch_then_press(&desk, "window.title == Never");
+    let press = &out.steps[1];
+    assert!(
+        matches!(press.status, StepStatus::CheckFailed { .. }),
+        "{:?} {:?}",
+        press.status,
+        press.notes
+    );
+    assert_eq!(
+        desk.keys_sent(),
+        vec![APP.to_owned()],
+        "the first press only"
+    );
+    assert_eq!(press.deliveries, 1);
+    assert!(
+        press.notes.iter().any(|n| n.contains("not retried")),
+        "{:?}",
+        press.notes
+    );
+}
+
+/// Launch, then `action`, with no window on this Space.
+fn windowless(action: StepAction) -> (Arc<Desk>, RunOutcome) {
+    let desk = Desk::new();
+    desk.window.store(false, Ordering::SeqCst);
+    let out = launch_then(&exec(&desk), action, "window.title == Untitled");
+    (desk, out)
+}
+
+#[test]
+fn typing_with_no_window_sends_nothing() {
+    let (desk, out) = windowless(StepAction::Type("hello".into()));
+    assert_eq!(
+        out.steps[1].status,
+        StepStatus::Failed(ExecError::NoWindow(AppId::from(APP)))
+    );
+    assert!(desk.keys_sent().is_empty());
+    assert_eq!(
+        out.request.as_ref().and_then(|r| r.outcome.as_deref()),
+        Some(reflex_act::outcome::NO_WINDOW)
+    );
+    assert!(!out.escalate);
+}
+
+#[test]
+fn an_unmodified_key_with_no_window_sends_nothing() {
+    let (desk, out) = windowless(StepAction::Press("return".into()));
+    assert_eq!(
+        out.steps[1].status,
+        StepStatus::Failed(ExecError::NoWindow(AppId::from(APP)))
+    );
+    assert!(desk.keys_sent().is_empty());
+}
+
+#[test]
+fn a_shortcut_needs_no_window() {
+    let (desk, out) = windowless(StepAction::Press("cmd+n".into()));
+    assert_eq!(
+        out.steps[1].status,
+        StepStatus::Done,
+        "{:?}",
+        out.steps[1].notes
+    );
+    assert_eq!(desk.keys_sent(), vec![APP.to_owned()]);
 }

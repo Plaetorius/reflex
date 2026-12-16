@@ -12,6 +12,10 @@
 //! - A final with no end of utterance before it gets one.
 //! - When the helper says it is done and an end of utterance is still waiting
 //!   for its final, an empty final closes it.
+//! - A key press that could not record (no microphone permission, no input
+//!   device) is failed: it sends nothing more, not even at key up, and its
+//!   channel closes without a final, so the caller reads the cause from
+//!   `LocalTranscriber::take_error` instead of seeing an empty transcript.
 
 use reflex_types::{TranscriptEvent, TranscriptUpdate};
 
@@ -22,6 +26,7 @@ pub struct Session {
     said_since_final: bool,
     finals: u32,
     key_up: bool,
+    failed: bool,
 }
 
 fn ev(at_unix_ms: u64, update: TranscriptUpdate) -> TranscriptEvent {
@@ -39,9 +44,19 @@ impl Session {
         self.key_up
     }
 
+    /// The press could not record. Nothing more is sent for it.
+    pub fn fail(&mut self) {
+        self.failed = true;
+    }
+
+    /// Whether [`fail`](Self::fail) was called.
+    pub fn is_failed(&self) -> bool {
+        self.failed
+    }
+
     /// The helper sent a partial.
     pub fn partial(&mut self, text: String, at: u64) -> Vec<TranscriptEvent> {
-        if self.eou_sent || text.is_empty() {
+        if self.failed || self.eou_sent || text.is_empty() {
             return vec![];
         }
         self.said_since_final = true;
@@ -50,7 +65,7 @@ impl Session {
 
     /// The helper sent an end of utterance.
     pub fn end_of_utterance(&mut self, at: u64) -> Vec<TranscriptEvent> {
-        if self.eou_sent {
+        if self.failed || self.eou_sent {
             return vec![];
         }
         self.eou_sent = true;
@@ -59,6 +74,9 @@ impl Session {
 
     /// The helper sent a final.
     pub fn final_text(&mut self, text: String, at: u64) -> Vec<TranscriptEvent> {
+        if self.failed {
+            return vec![];
+        }
         let mut out = self.end_of_utterance(at);
         out.push(ev(at, TranscriptUpdate::Final(text)));
         self.eou_sent = false;
@@ -71,6 +89,9 @@ impl Session {
     /// one, or everything said was already finalized.
     pub fn key_up(&mut self, at: u64) -> Vec<TranscriptEvent> {
         self.key_up = true;
+        if self.failed {
+            return vec![];
+        }
         if self.finals == 0 || self.said_since_final {
             self.end_of_utterance(at)
         } else {
@@ -80,6 +101,9 @@ impl Session {
 
     /// The helper sent everything for this key press.
     pub fn done(&mut self, at: u64) -> Vec<TranscriptEvent> {
+        if self.failed {
+            return vec![];
+        }
         if self.eou_sent || self.said_since_final || self.finals == 0 {
             self.final_text(String::new(), at)
         } else {
@@ -159,6 +183,21 @@ mod tests {
         let mut s = Session::new();
         s.key_up(1);
         assert_eq!(updates(s.done(2)), vec![Final(String::new())]);
+    }
+
+    #[test]
+    fn failed_press_sends_nothing() {
+        let mut s = Session::new();
+        s.fail();
+        assert!(s.key_up(1).is_empty());
+        assert!(s.partial("x".into(), 2).is_empty());
+        assert!(s.final_text(String::new(), 3).is_empty());
+        assert!(s.done(4).is_empty());
+        // Failed after key up: the end of utterance already went out, no final follows.
+        let mut s = Session::new();
+        assert_eq!(updates(s.key_up(1)), vec![EndOfUtterance]);
+        s.fail();
+        assert!(s.done(2).is_empty());
     }
 
     #[test]

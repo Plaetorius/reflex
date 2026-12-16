@@ -69,6 +69,18 @@ pub enum ExecError {
     /// before delivery, still after one activation. Nothing was posted.
     #[error("{0} is not the app in front: refusing to send keys another app would receive")]
     WrongAppInFront(reflex_types::AppId),
+    /// A `type` step, or a key press without `cmd`/`ctrl`, and the target's
+    /// tree shows no window to receive it (the window is on another Space,
+    /// minimised, or the tree could not be read). Nothing was posted.
+    /// Shortcuts with `cmd` or `ctrl` need no window.
+    #[error("{0} shows no window to receive the keys")]
+    NoWindow(reflex_types::AppId),
+    /// The app has a verified location (`MacInput::register_at`) and a copy
+    /// of it running, or just launched, comes from another path (a second
+    /// copy in Downloads or a build folder, a translocated copy). It was
+    /// not activated and nothing was sent to it.
+    #[error("{0} runs from a copy other than the verified one")]
+    UnverifiedApp(reflex_types::AppId),
 }
 
 /// Why the element a gated path names was not reached. Each case has its
@@ -161,6 +173,8 @@ impl ExecError {
             ExecError::UnknownRoutine(_) => "unknown_routine",
             ExecError::Unlocated(u) => u.kind(),
             ExecError::WrongAppInFront(_) => "wrong_app_in_front",
+            ExecError::NoWindow(_) => "no_window",
+            ExecError::UnverifiedApp(_) => "unverified_app",
         }
     }
 

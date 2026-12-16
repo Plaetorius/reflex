@@ -23,11 +23,92 @@ use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-/// Which copy of an app counts as the app; see [`MacInput::pin_bundle`].
-#[derive(Debug, Clone, Default)]
+/// Which copy of an app counts as the app; see [`MacInput::pin_bundle`]
+/// and [`MacInput::register_at`].
+#[derive(Debug, Clone, Default, PartialEq)]
 struct Pin {
+    /// `pin_bundle`: only processes from this copy count; others are
+    /// ignored, as if not running.
     path: Option<PathBuf>,
     pid: Option<i32>,
+    /// `register_at`: the catalogue's verified copy. Any process of the
+    /// bundle from another path is a refusal (`unverified_app`), never
+    /// ignored and never used.
+    verified: Option<PathBuf>,
+}
+
+/// The copy a launch opens, and whether as a new instance.
+#[derive(Debug, Clone, PartialEq)]
+enum LaunchFrom {
+    /// This bundle folder.
+    Path(PathBuf),
+    /// Whatever copy LaunchServices names for this bundle id.
+    BundleId(String),
+}
+
+/// Where `pin` says a launch comes from: a `pin_bundle` copy (as a new
+/// instance, so it starts even while another copy runs), else the verified
+/// copy, else the bundle id as before.
+fn launch_from(pin: &Pin, bundle: &str) -> (LaunchFrom, bool) {
+    if let Some(p) = &pin.path {
+        return (LaunchFrom::Path(p.clone()), true);
+    }
+    if let Some(v) = &pin.verified {
+        return (LaunchFrom::Path(v.clone()), false);
+    }
+    (LaunchFrom::BundleId(bundle.to_owned()), false)
+}
+
+/// A process of the bundle came from a copy other than the verified one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NotVerified;
+
+/// Narrows the running processes of a bundle (each with its canonical
+/// bundle path) to those that count as the app under `pin`: the pinned
+/// process, the pinned copy. With a verified location, every remaining one
+/// must come from it, or the whole lookup is refused: a second copy is
+/// never activated, reached or quit as the app. Unreadable path = not
+/// verified.
+fn counted<T>(pin: &Pin, running: Vec<(i32, Option<PathBuf>, T)>) -> Result<Vec<T>, NotVerified> {
+    let mut out = Vec::new();
+    for (pid, path, item) in running {
+        if pin.pid.is_some_and(|p| p != pid) {
+            continue;
+        }
+        if pin
+            .path
+            .as_deref()
+            .is_some_and(|p| path.as_deref() != Some(p))
+        {
+            continue;
+        }
+        if let Some(v) = pin.verified.as_deref() {
+            if path.as_deref() != Some(v) {
+                return Err(NotVerified);
+            }
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
+/// Whether a process from `path` may count as the app under `pin`'s
+/// verified location (always, without one).
+fn verified_ok(pin: &Pin, path: Option<&Path>) -> bool {
+    pin.verified.as_deref().is_none_or(|v| path == Some(v))
+}
+
+/// The refusal for an unverified copy: reported precisely to the engine,
+/// returned as the `ActError` the traits carry. Names no path.
+fn unverified(app: &str) -> ActError {
+    crate::delivery::report(ExecError::UnverifiedApp(AppId::from(app)));
+    ActError::Invalid(format!(
+        "{app} runs from a copy other than the verified one: not used"
+    ))
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
 /// The canonical path of the bundle `app` was started from.
@@ -234,11 +315,45 @@ impl MacInput {
         looks_like_bundle.then(|| name.to_owned())
     }
 
+    /// Maps a short app name to a bundle id and the verified location of its
+    /// bundle (the catalogue's `.app` folder). From then on:
+    ///
+    /// - a launch opens that exact folder (`NSWorkspace openApplicationAtURL`
+    ///   with its URL), never whatever copy LaunchServices names for the id;
+    /// - a running process of the bundle counts as the app only when its
+    ///   bundle URL, canonicalised, is that path. If any process of the
+    ///   bundle runs from another path (a second copy in Downloads or a
+    ///   build folder, or a translocated copy under `/private/var/folders`),
+    ///   lookups for the app are refused with `ExecError::UnverifiedApp`
+    ///   (kind `unverified_app`): it is not activated, reached, quit or
+    ///   sent input;
+    /// - after a launch, the launched process's bundle path is checked the
+    ///   same way before the step can pass;
+    /// - URL opens for the app go to that folder (`open -a`).
+    ///
+    /// `path` is canonicalised here (symlinks resolved). Calling
+    /// [`Self::register`] for the same name afterwards keeps the location.
+    pub fn register_at(&self, name: &str, bundle_id: &str, path: &Path) {
+        self.register(name, bundle_id);
+        let path = canonical(path);
+        self.edit_pin(name, |pin| pin.verified = Some(path));
+    }
+
+    /// The verified location of `app`, when one was registered.
+    pub fn verified_path(&self, app: &str) -> Option<PathBuf> {
+        self.pin(app).verified
+    }
+
     /// Ties `app` to the copy of its bundle at `path` (an `.app` folder):
     /// launches open that copy, URL opens for `app` go to it (`open -a`),
     /// and only processes started from it count as the app.
+    ///
+    /// For test copies of one bundle (the fixture): other copies are
+    /// ignored, not refused. [`Self::register_at`] is the strict form for
+    /// a catalogue-verified app; both use the same canonical path, and
+    /// when both are set the pinned copy must also be the verified one.
     pub fn pin_bundle(&self, app: &str, path: &Path) {
-        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        let path = canonical(path);
         self.edit_pin(app, |pin| pin.path = Some(path));
     }
 
@@ -259,12 +374,13 @@ impl MacInput {
         self.pin_process(app, pid);
     }
 
-    /// Removes the pins of `app`.
+    /// Removes the pins of `app` (`pin_bundle`, `pin_process`); a verified
+    /// location stays.
     pub fn unpin(&self, app: &str) {
-        self.pins
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&app.trim().to_lowercase());
+        self.edit_pin(app, |pin| {
+            pin.path = None;
+            pin.pid = None;
+        });
     }
 
     fn edit_pin(&self, app: &str, edit: impl FnOnce(&mut Pin)) {
@@ -288,19 +404,17 @@ impl MacInput {
 
     /// The running instances that count as `app`: every instance of its
     /// bundle, narrowed by its pins.
+    /// Refused when the app has a verified location and a process of its
+    /// bundle runs from another path.
     fn instances(&self, app: &str) -> Result<Vec<Retained<NSRunningApplication>>, ActError> {
         let bundle = self.bundle_of(app)?;
         let pin = self.pin(app);
-        Ok(self
+        let running = self
             .running(&bundle)
             .into_iter()
-            .filter(|a| pin.pid.is_none_or(|p| a.processIdentifier() == p))
-            .filter(|a| {
-                pin.path
-                    .as_deref()
-                    .is_none_or(|p| bundle_path(a).as_deref() == Some(p))
-            })
-            .collect())
+            .map(|a| (a.processIdentifier(), bundle_path(&a), a))
+            .collect();
+        counted(&pin, running).map_err(|NotVerified| unverified(app))
     }
 
     /// The process ids of every running instance that counts as `app`
@@ -349,7 +463,7 @@ impl MacInput {
     /// frontmost one; anything else is ambiguous and refused.
     fn resolve(&self, app: &str) -> Result<i32, ActError> {
         let pin = self.pin(app);
-        if pin.pid.is_none() && pin.path.is_none() {
+        if pin == Pin::default() {
             let bundle = self.bundle_of(app)?;
             return reflex_ax::MacAx::new()
                 .resolve_pid(&AppId::from(bundle))
@@ -452,7 +566,12 @@ impl MacInput {
         // its scheme; a pinned copy by its path (`open -a`). An unknown app
         // leaves the choice to the default handler.
         if let Some(app) = app {
-            if let Some(path) = self.pin(app.as_str()).path {
+            let pin = self.pin(app.as_str());
+            if pin.verified.is_some() {
+                // A copy from elsewhere must not receive it either.
+                self.instances(app.as_str())?;
+            }
+            if let Some(path) = pin.path.or(pin.verified) {
                 cmd.arg("-a").arg(path);
             } else if let Some(bundle) = self.bundle_id(app.as_str()) {
                 cmd.arg("-b").arg(bundle);
@@ -483,24 +602,36 @@ impl MacInput {
     /// failed is a failed step, never a silent success. Returns the pid.
     fn open_app(&self, name: &str, activates: bool, hides: bool) -> Result<i32, ActError> {
         let workspace = NSWorkspace::sharedWorkspace();
-        let pinned = self.pin(name).path;
-        let url = match &pinned {
-            Some(path) => NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy())),
-            None => {
-                let bundle = self.bundle_of(name)?;
-                workspace
-                    .URLForApplicationWithBundleIdentifier(&NSString::from_str(&bundle))
-                    .ok_or_else(|| {
-                        ActError::Unsupported(format!("no app with bundle id {bundle}"))
-                    })?
-            }
-        };
+        let pin = self.pin(name);
+        let bundle = self.bundle_of(name)?;
+        if pin.verified.is_some() {
+            // A copy from elsewhere already running would be reused.
+            self.instances(name)?;
+        }
         // A pinned copy is started even when a copy at another path runs:
         // without a new instance LaunchServices would reuse that one. The
         // callers only launch when no pinned instance runs.
-        let new_instance = pinned.is_some();
+        let (from, new_instance) = launch_from(&pin, &bundle);
+        let url = match &from {
+            LaunchFrom::Path(path) => {
+                NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))
+            }
+            LaunchFrom::BundleId(bundle) => workspace
+                .URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle))
+                .ok_or_else(|| ActError::Unsupported(format!("no app with bundle id {bundle}")))?,
+        };
         match self.ls_open(&url, activates, hides, new_instance, self.launch_timeout) {
-            Ok(pid) => Ok(pid),
+            // The process LaunchServices started (or reused) must come from
+            // the verified copy before the step can pass.
+            Ok(pid) => {
+                let path = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+                    .and_then(|a| bundle_path(&a));
+                if verified_ok(&pin, path.as_deref()) {
+                    Ok(pid)
+                } else {
+                    Err(unverified(name))
+                }
+            }
             Err(None) => Err(ActError::Platform(format!(
                 "launching {name}: LaunchServices did not answer within {} ms",
                 self.launch_timeout.as_millis()
@@ -1024,4 +1155,107 @@ fn locate_failure(app: &AppId, e: reflex_ax::LocateError) -> ActError {
     let text = unlocated.to_string();
     crate::delivery::report(ExecError::Unlocated(unlocated));
     ActError::NotFound(text)
+}
+
+#[cfg(test)]
+mod tests {
+    //! The verified-location rules, on plain data: no app is launched or
+    //! looked up.
+    use super::{counted, launch_from, verified_ok, LaunchFrom, NotVerified, Pin};
+    use std::path::{Path, PathBuf};
+
+    const APPS: &str = "/Applications/Obsidian.app";
+    const DOWNLOADS: &str = "/Users/someone/Downloads/Obsidian.app";
+    const TRANSLOCATED: &str = "/private/var/folders/xy/T/AppTranslocation/ABC/d/Obsidian.app";
+
+    fn verified() -> Pin {
+        Pin {
+            verified: Some(PathBuf::from(APPS)),
+            ..Pin::default()
+        }
+    }
+
+    fn proc(pid: i32, path: &str) -> (i32, Option<PathBuf>, i32) {
+        (pid, Some(PathBuf::from(path)), pid)
+    }
+
+    #[test]
+    fn a_verified_app_is_launched_from_its_path() {
+        assert_eq!(
+            launch_from(&verified(), "md.obsidian"),
+            (LaunchFrom::Path(PathBuf::from(APPS)), false)
+        );
+    }
+
+    #[test]
+    fn without_a_path_the_launch_is_by_bundle_id_as_before() {
+        assert_eq!(
+            launch_from(&Pin::default(), "md.obsidian"),
+            (LaunchFrom::BundleId("md.obsidian".into()), false)
+        );
+    }
+
+    #[test]
+    fn a_pinned_test_copy_is_launched_as_a_new_instance_as_before() {
+        let pin = Pin {
+            path: Some(PathBuf::from("/tmp/build/Fixture-copy")),
+            ..Pin::default()
+        };
+        assert_eq!(
+            launch_from(&pin, "dev.reflex.fixture"),
+            (
+                LaunchFrom::Path(PathBuf::from("/tmp/build/Fixture-copy")),
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn a_running_copy_from_another_path_is_refused_not_used() {
+        let pin = verified();
+        assert_eq!(counted(&pin, vec![proc(10, APPS)]), Ok(vec![10]));
+        assert_eq!(counted(&pin, vec![proc(11, DOWNLOADS)]), Err(NotVerified));
+        // Even next to the verified copy: fail closed.
+        assert_eq!(
+            counted(&pin, vec![proc(10, APPS), proc(11, DOWNLOADS)]),
+            Err(NotVerified)
+        );
+        assert_eq!(
+            counted(&pin, vec![proc(12, TRANSLOCATED)]),
+            Err(NotVerified)
+        );
+        assert_eq!(
+            counted(&pin, vec![(13, None, 13)]),
+            Err(NotVerified),
+            "unreadable path"
+        );
+    }
+
+    #[test]
+    fn without_a_path_every_copy_counts_as_before() {
+        let all = vec![proc(10, APPS), proc(11, DOWNLOADS)];
+        assert_eq!(counted(&Pin::default(), all), Ok(vec![10, 11]));
+    }
+
+    #[test]
+    fn a_pinned_test_copy_ignores_other_copies_as_before() {
+        let pin = Pin {
+            path: Some(PathBuf::from(DOWNLOADS)),
+            ..Pin::default()
+        };
+        assert_eq!(
+            counted(&pin, vec![proc(10, APPS), proc(11, DOWNLOADS)]),
+            Ok(vec![11])
+        );
+    }
+
+    #[test]
+    fn a_launched_process_must_come_from_the_verified_copy() {
+        let pin = verified();
+        assert!(verified_ok(&pin, Some(Path::new(APPS))));
+        assert!(!verified_ok(&pin, Some(Path::new(DOWNLOADS))));
+        assert!(!verified_ok(&pin, Some(Path::new(TRANSLOCATED))));
+        assert!(!verified_ok(&pin, None));
+        assert!(verified_ok(&Pin::default(), Some(Path::new(DOWNLOADS))));
+    }
 }

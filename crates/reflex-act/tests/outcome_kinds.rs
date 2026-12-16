@@ -123,7 +123,7 @@ fn every_kind_is_distinct_and_a_plain_word() {
         assert!(seen.insert(*k), "{k} twice");
         assert!(k.chars().all(|c| c.is_ascii_lowercase() || c == '_'), "{k}");
     }
-    assert_eq!(ALL.len(), 12);
+    assert_eq!(ALL.len(), 14);
 }
 
 #[test]
@@ -182,7 +182,7 @@ fn check_failed() {
 fn app_unreachable() {
     let mut rig = Rig::new(ExecMode::Background);
     rig.mute = true;
-    let step = Step::new(StepAction::Press("tab".into())).expecting("window.title == Never");
+    let step = Step::new(StepAction::Press("cmd+k".into())).expecting("window.title == Never");
     let out = rig.run(vec![step], None);
     assert_eq!(kind(&out), outcome::APP_UNREACHABLE, "{:?}", out.status);
 }
@@ -220,4 +220,27 @@ fn engine_error() {
     let step = Step::new(StepAction::Press("hyper+x".into()));
     let out = Rig::new(ExecMode::Background).run(vec![step], None);
     assert_eq!(kind(&out), outcome::ENGINE_ERROR, "{:?}", out.status);
+}
+
+#[test]
+fn several_unpinned_copies_are_unreachable_and_a_wrong_front_or_no_window_has_its_kind() {
+    use reflex_act::ExecError;
+    let ambiguous = ExecError::Ax(AxError::Ambiguous {
+        app: AppId::from("fixture"),
+        instances: 2,
+    });
+    assert_eq!(outcome::of_error(&ambiguous), outcome::APP_UNREACHABLE);
+    let app = AppId::from("fixture");
+    assert_eq!(
+        outcome::of_error(&ExecError::WrongAppInFront(app.clone())),
+        outcome::WRONG_APP_IN_FRONT
+    );
+    assert_eq!(
+        outcome::of_error(&ExecError::NoWindow(app.clone())),
+        outcome::NO_WINDOW
+    );
+    assert_eq!(
+        outcome::of_error(&ExecError::UnverifiedApp(app)),
+        outcome::UNVERIFIED_APP
+    );
 }

@@ -123,13 +123,52 @@ is the app that launched the helper, not the helper itself:
   the binary (for example Terminal.app). It needs its own grant. In the runs
   recorded below, the host app had already been granted it, and the helper
   reported `authorized`.
-- `mic_permission()` reports `Authorized`, `NotDetermined`, `Denied` or
-  `Restricted`. Once it is `Denied` or `Restricted`, `start()` returns
-  `VoiceError::NotPermitted`. If the user refuses at the first prompt, that
-  press closes with an empty final and the next `start()` returns
-  `NotPermitted`.
+- The helper reads the permission again at every key press, from a fresh
+  process if this one does not see "authorized". A grant made in System
+  Settings while Reflex runs therefore works at the next press, with no
+  restart.
+- **Never asked:** the first press shows the macOS prompt and fails at once.
+  It does not wait for the answer. Its channel closes with no event, and
+  `take_error()` gives `VoiceError::NotPermitted`. After the user clicks
+  Allow, the next press records.
+- **Denied or restricted:** each press closes its channel with no event, and
+  `take_error()` gives `NotPermitted`. A press that could not record never
+  produces an empty transcript. `mic_permission()` reports the last status
+  the helper read: `Authorized`, `NotDetermined`, `Denied` or `Restricted`.
 - `reflex-voice-coreml --check-mic` prints the status without prompting and
   without opening the microphone.
+
+### Self-test (records the microphone)
+
+```sh
+reflex-voice-coreml --self-test             # in the app: Reflex.app/Contents/MacOS/reflex-voice-coreml
+reflex-voice-coreml --self-test --seconds 5
+```
+
+The self-test records 3 seconds (or N) from the default input device. It
+prints:
+
+- the input device;
+- the permission status, and the app it is probably attributed to;
+- the model load time;
+- each partial, with its time since the microphone was asked to open;
+- the final, and the time from the end of recording to the final;
+- how much of the held time was actually captured.
+
+Nothing is written to disk.
+
+Without permission it prints what to turn on, and exits with code 2. Other
+exit codes:
+
+| Code | Meaning |
+|---|---|
+| 3 | models missing |
+| 4 | no input device |
+| 5 | model load or speech failed |
+
+Run from a terminal, it tests the terminal's microphone permission, not
+Reflex's: macOS attributes the permission to the app that started the
+process.
 
 ## Privacy
 

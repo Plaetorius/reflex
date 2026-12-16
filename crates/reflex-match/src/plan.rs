@@ -139,6 +139,68 @@ impl AppNames {
         capitalize(last)
     }
 
+    /// Records an app like [`AppNames::add`], but `display` replaces the
+    /// display name already recorded for any of its keys: for a caller
+    /// that knows the app's real name (an app found on demand after the
+    /// matcher was built).
+    pub fn set(&mut self, display: &str, keys: &[&str]) {
+        let display = display.trim();
+        if display.is_empty() {
+            return;
+        }
+        if let Some(i) = std::iter::once(display)
+            .chain(keys.iter().copied())
+            .find_map(|k| self.display.get(&k.trim().to_lowercase()).copied())
+        {
+            self.apps[i].0 = display.to_owned();
+        }
+        self.add(display, keys);
+    }
+
+    /// True when `app` (a bundle identifier or any name) has a recorded
+    /// display name.
+    pub fn knows(&self, app: &str) -> bool {
+        self.display.contains_key(&app.trim().to_lowercase())
+    }
+
+    /// Records the app of a generated "open <app>" routine
+    /// ([`reflex_types::Source::AppMap`], verb `open`, no slot) whose app
+    /// has no display name yet: the name its first trigger says after the
+    /// verb, each word capitalized (`open zorblax beta` gives
+    /// `Zorblax Beta`). The store wrote that name from the app's display
+    /// name, lower-cased; this is the closest readable form when nothing
+    /// else knows the app. Returns true when it recorded one.
+    pub fn add_from_open_routine(&mut self, routine: &Routine) -> bool {
+        let Some(v) = &routine.valid_for else {
+            return false;
+        };
+        let app = v.app.as_str();
+        if routine.source != reflex_types::Source::AppMap
+            || routine.verb.as_deref() != Some("open")
+            || !routine.slots.is_empty()
+            || self.knows(app)
+        {
+            return false;
+        }
+        let Some(name) = routine.triggers.iter().find_map(|t| {
+            let t = t.trim();
+            ["open ", "launch ", "start ", "switch to ", "go to "]
+                .iter()
+                .find_map(|verb| t.strip_prefix(verb))
+                .map(str::trim)
+                .filter(|n| !n.is_empty() && !n.contains(['{', '}']))
+        }) else {
+            return false;
+        };
+        let display = name
+            .split_whitespace()
+            .map(capitalize)
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.add(&display, &[app, name]);
+        true
+    }
+
     /// How `app` is shown.
     pub fn display(&self, app: &str) -> String {
         match self.display.get(&app.to_lowercase()) {
@@ -237,6 +299,18 @@ pub fn sentence(routine: &Routine, slots: &SlotValues, apps: &AppNames) -> Strin
             _ => SlotValue::Text("…".into()),
         };
         shown.insert(name.clone(), v);
+    }
+    // An "open <app>" routine reads "Open <App>" whichever phrasing its
+    // first trigger has (a generated one may start with "launch" when the
+    // hand-written routine took "open calendar").
+    if just_opens(routine) {
+        if let Some(v) = routine
+            .valid_for
+            .as_ref()
+            .filter(|v| v.app.as_str() != "system")
+        {
+            return format!("Open {}", apps.display(v.app.as_str()));
+        }
     }
     let base = routine.triggers.first().cloned().unwrap_or_default();
     // Field placeholders such as `{person.name}` render the display value.
@@ -375,13 +449,57 @@ mod tests {
             "Open Obsidian"
         );
         // A hand-written open routine whose trigger uses a name the table
-        // does not know gets no suffix either.
+        // does not know reads as what it runs, with no suffix.
         let mine = r(r#"{"id":"open.editor","triggers":["open my editor"],
             "reversible":true,"verb":"open","valid_for":{"app":"md.obsidian"},
             "routes":[{"via":"ui","steps":[{"launch":"md.obsidian"}]}]}"#);
         assert_eq!(
             sentence(&mine, &SlotValues::new(), &app_names()),
-            "Open my editor"
+            "Open Obsidian"
+        );
+    }
+
+    #[test]
+    fn open_routines_read_open_and_a_name_for_unknown_apps() {
+        // The hand-written routine took "open calendar": the generated one's
+        // first trigger is "launch calendar", its sentence still "Open".
+        let gen = r(
+            r#"{"id":"open.com.apple.ical","triggers":["launch calendar","go to calendar"],
+            "reversible":true,"verb":"open","valid_for":{"app":"com.apple.iCal"},"source":"app_map",
+            "routes":[{"via":"ui","steps":[{"launch":"com.apple.iCal"}]}]}"#,
+        );
+        assert_eq!(
+            sentence(&gen, &SlotValues::new(), &app_names()),
+            "Open Calendar"
+        );
+        // An app found after the build: named from its generated routine.
+        let found = r(
+            r#"{"id":"open.com.zorblax.beta","triggers":["open zorblax beta"],
+            "reversible":true,"verb":"open","valid_for":{"app":"com.zorblax.beta"},"source":"app_map",
+            "routes":[{"via":"ui","steps":[{"launch":"com.zorblax.beta"}]}]}"#,
+        );
+        let mut apps = app_names();
+        assert!(apps.add_from_open_routine(&found));
+        assert_eq!(
+            sentence(&found, &SlotValues::new(), &apps),
+            "Open Zorblax Beta"
+        );
+        // A known display name is never replaced by it.
+        assert!(!apps.add_from_open_routine(&gen));
+        apps.add("Zorblax (Beta)", &["com.zorblax.beta"]);
+        assert_eq!(apps.display("com.zorblax.beta"), "Zorblax Beta");
+        // The real name, given later, replaces it.
+        apps.set("Zorblax (Beta)", &["com.zorblax.beta"]);
+        assert_eq!(
+            sentence(&found, &SlotValues::new(), &apps),
+            "Open Zorblax (Beta)"
+        );
+        let mut exact = AppNames::new();
+        exact.add("Zorblax (Beta)", &["com.zorblax.beta"]);
+        assert!(!exact.add_from_open_routine(&found));
+        assert_eq!(
+            sentence(&found, &SlotValues::new(), &exact),
+            "Open Zorblax (Beta)"
         );
     }
 

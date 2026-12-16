@@ -282,6 +282,10 @@ pub struct Fallback {
     pub provider: FallbackProvider,
     /// The model name; empty means the provider's default.
     pub model: String,
+    /// Free step planning for a request no routine fits, after the model
+    /// found no routine to pick. Off by default: the model only picks
+    /// among existing routines (D38).
+    pub plan_steps: bool,
 }
 
 impl Default for Fallback {
@@ -289,6 +293,7 @@ impl Default for Fallback {
         Fallback {
             provider: FallbackProvider::None,
             model: String::new(),
+            plan_steps: false,
         }
     }
 }
@@ -405,12 +410,19 @@ command_key: option+space
 # real: deliver real input from the start (the menu bar shows REAL).
 start_mode: dry
 
-# The model that takes requests no route matches.
+# The model for requests no saved phrase matches.
 # provider: none (say \"no match\") or anthropic (key from the Keychain or
 # the ANTHROPIC_API_KEY environment variable, never from this file).
+# With anthropic, the model picks one of your existing routines (it never
+# writes steps); you are asked \"Did you mean ...?\" first, and an accepted
+# choice that worked is remembered as a phrase. Only the request text and
+# the candidate routines are sent. Daily and monthly budgets apply.
+# model: empty for the provider's default, for example claude-haiku-5-5.
+# plan_steps: true also lets the model plan steps when no routine fits.
 fallback:
   provider: none
   model: \"\"
+  plan_steps: false
 
 # The one-line overlay.
 overlay:
