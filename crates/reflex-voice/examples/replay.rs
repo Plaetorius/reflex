@@ -23,6 +23,13 @@
 //!   (`set_front_phrases`), for the presses of `--front-presses 7,8,9`
 //!   (1-based; default every press).
 //!
+//! - `--short-ms N`: only the presses of N ms or less;
+//! - `--diag`: per press, the capture timing of the index (`first_sample_ms`,
+//!   `start_ms`), where speech energy starts and ends in the clip, the level
+//!   of its first 20 ms against the speech threshold (speech already at the
+//!   first sample suggests a clipped first sound), and the final model's
+//!   encoder frames (80 ms each) for the clip and for its speech.
+//!
 //! Labels: a press whose index line has `said` (practice mode), or whose
 //! file is in `DIR/labels.jsonl`, is scored right or wrong against it for
 //! the kept transcript and each replay. Case, punctuation and filler words
@@ -66,6 +73,275 @@ fn pct(v: &mut [u128], p: f64) -> u128 {
     v[((v.len() - 1) as f64 * p).round() as usize]
 }
 
+/// `--diag` line for one kept file.
+fn diag(path: &std::path::Path, e: &IndexEntry) -> String {
+    let Ok(samples) = reflex_voice::audio::read_wav_16k(path) else {
+        return "unreadable".into();
+    };
+    let det = reflex_voice::audio::SpeechDetector::default();
+    let level = |f: &[f32]| {
+        let ms =
+            f.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / f.len().max(1) as f64;
+        10.0 * ms.max(1e-12).log10()
+    };
+    let levels: Vec<f64> = samples.chunks_exact(320).map(level).collect();
+    let floor = reflex_voice::score::percentile(&levels, 10.0).unwrap_or(-100.0);
+    let threshold = (floor + det.above_floor_db).max(det.min_level_dbfs);
+    let first = levels.first().copied().unwrap_or(-100.0);
+    let bounds = det.bounds(&samples);
+    let frames = |n: usize| n.div_ceil(1280);
+    format!(
+        "dur {} ms, first sample {:?} ms, engine {:?} ms, speech {}, first 20 ms {:.0} dB (threshold {:.0}){}, frames {} (speech {})",
+        e.duration_ms,
+        e.first_sample_ms.map(|x| x.round()),
+        e.start_ms.map(|x| x.round()),
+        bounds.map_or("none".into(), |b| format!(
+            "{:.0}-{:.0} ms",
+            b.start_s * 1000.0,
+            b.end_s * 1000.0
+        )),
+        first,
+        threshold,
+        if first >= threshold { " SPEECH AT START" } else { "" },
+        frames(samples.len()),
+        bounds.map_or(0, |b| frames(((b.end_s - b.start_s) * 16_000.0) as usize)),
+    )
+}
+
+/// The two pooled vectors compared: the whole clip (`utterance`) and the
+/// words only (mean of the word vectors, weighted by their length).
+fn pooled(s: &reflex_voice::UtteranceSound) -> [Vec<f32>; 2] {
+    let mut w = vec![0f32; s.utterance.len()];
+    let mut total = 0f32;
+    for word in &s.words {
+        let len = (word.end_ms.saturating_sub(word.start_ms)).max(1) as f32;
+        for (a, b) in w.iter_mut().zip(&word.vector) {
+            *a += b * len;
+        }
+        total += len;
+    }
+    if total == 0.0 {
+        w = s.utterance.clone();
+    }
+    [s.utterance.clone(), w]
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    let (mut d, mut na, mut nb) = (0f32, 0f32, 0f32);
+    for (x, y) in a.iter().zip(b) {
+        d += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    d / (na.sqrt() * nb.sqrt()).max(1e-9)
+}
+
+/// `--loo`: leave-one-out nearest neighbour on the pooled vectors, with the
+/// labels (`said`) and, separately, with weak labels (the kept transcript
+/// and this replay agree on a phrase of the list).
+fn loo(
+    entries: &[IndexEntry],
+    replay: &[String],
+    list: &[String],
+    sounds: &[Option<reflex_voice::UtteranceSound>],
+) {
+    for (name, labels) in [
+        (
+            "labels",
+            entries
+                .iter()
+                .map(|e| e.said.as_deref().map(content))
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "weak labels",
+            entries
+                .iter()
+                .zip(replay)
+                .map(|(e, r)| {
+                    let (k, r) = (content(&e.transcript), content(r));
+                    e.said
+                        .as_deref()
+                        .map(content)
+                        .or_else(|| (k == r && list.contains(&k)).then_some(k))
+                })
+                .collect(),
+        ),
+    ] {
+        let items: Vec<(usize, String, [Vec<f32>; 2])> = labels
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| Some((i, l.clone()?, pooled(sounds.get(i)?.as_ref()?))))
+            .collect();
+        let mut counts: std::collections::BTreeMap<&str, usize> = Default::default();
+        for (_, l, _) in &items {
+            *counts.entry(l.as_str()).or_default() += 1;
+        }
+        println!(
+            "== leave-one-out, {name}: {} presses, {} commands {:?}",
+            items.len(),
+            counts.len(),
+            counts.values().collect::<Vec<_>>()
+        );
+        for (vi, vname) in [(0, "whole clip"), (1, "words only")] {
+            for rule in ["best", "mean"] {
+                let (mut right, mut tried, mut margins_right, mut margins_wrong) =
+                    (0, 0, Vec::new(), Vec::new());
+                for (i, (_, label, v)) in items.iter().enumerate() {
+                    // Only commands with another example can be found.
+                    if counts[label.as_str()] < 2 {
+                        continue;
+                    }
+                    let mut per: std::collections::BTreeMap<&str, Vec<f32>> = Default::default();
+                    for (j, (_, l, w)) in items.iter().enumerate() {
+                        if i != j {
+                            per.entry(l.as_str())
+                                .or_default()
+                                .push(cosine(&v[vi], &w[vi]));
+                        }
+                    }
+                    let mut scored: Vec<(f32, &str)> = per
+                        .iter()
+                        .map(|(l, c)| {
+                            let s = if rule == "best" {
+                                c.iter().cloned().fold(f32::MIN, f32::max)
+                            } else {
+                                c.iter().sum::<f32>() / c.len() as f32
+                            };
+                            (s, *l)
+                        })
+                        .collect();
+                    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    tried += 1;
+                    let margin = scored.get(1).map_or(1.0, |s| scored[0].0 - s.0);
+                    if vi == 0 && rule == "best" {
+                        println!(
+                            "     press {:>3}: nearest {:?} {:.3}, next {:?} {:.3}{}",
+                            items[i].0 + 1,
+                            scored[0].1,
+                            scored[0].0,
+                            scored.get(1).map_or("-", |s| s.1),
+                            scored.get(1).map_or(0.0, |s| s.0),
+                            if scored[0].1 == label { "" } else { "  WRONG" }
+                        );
+                    }
+                    if scored[0].1 == label {
+                        right += 1;
+                        margins_right.push(margin);
+                    } else {
+                        margins_wrong.push(margin);
+                    }
+                }
+                let range = |m: &[f32]| {
+                    if m.is_empty() {
+                        "-".to_string()
+                    } else {
+                        let lo = m.iter().cloned().fold(f32::MAX, f32::min);
+                        let hi = m.iter().cloned().fold(f32::MIN, f32::max);
+                        format!("{lo:.3}..{hi:.3}")
+                    }
+                };
+                println!(
+                    "   {vname}, {rule} per command: {right}/{tried} right; margin right {} wrong {}",
+                    range(&margins_right),
+                    range(&margins_wrong)
+                );
+            }
+        }
+    }
+}
+
+/// `--loo`, second part: the transcriber's press verdict for each short
+/// press (under 1200 ms), with exemplars from every other labelled press
+/// (labels, else weak labels), default thresholds.
+fn verdicts(
+    entries: &[IndexEntry],
+    replay: &[String],
+    list: &[String],
+    sounds: &[(
+        Option<reflex_voice::UtteranceSound>,
+        Option<reflex_voice::Hypotheses>,
+    )],
+) {
+    use reflex_voice::exemplars::{
+        verdict, Confidence, ExemplarConfig, Exemplars, PressOutcome, RecognizerSide,
+    };
+    let label = |i: usize| -> Option<String> {
+        let e = &entries[i];
+        let (k, r) = (content(&e.transcript), content(&replay[i]));
+        e.said
+            .as_deref()
+            .map(content)
+            .or_else(|| (k == r && list.contains(&k)).then_some(k))
+    };
+    let ok = PressOutcome {
+        succeeded: true,
+        ..PressOutcome::default()
+    };
+    println!("== press verdicts, short presses, exemplars from the other labelled presses");
+    let mut tally: std::collections::BTreeMap<String, usize> = Default::default();
+    for (i, e) in entries.iter().enumerate() {
+        let Some((Some(sound), hyp)) = sounds.get(i) else {
+            continue;
+        };
+        if e.duration_ms >= 1200 {
+            continue;
+        }
+        let mut store = Exemplars::new(
+            &sound.encoder,
+            sound.utterance.len(),
+            ExemplarConfig::default(),
+        );
+        for (j, (other, _)) in sounds.iter().enumerate() {
+            if let (true, Some(l), Some(o)) = (i != j, label(j), other) {
+                let _ = store.add(&l, &o.encoder, &o.utterance, ok, j as u64);
+            }
+        }
+        let key = content(&replay[i]);
+        let side = RecognizerSide {
+            text: &replay[i],
+            is_phrase: !key.is_empty() && list.contains(&key),
+            low_confidence: false,
+            lead: hyp.as_ref().and_then(|h| h.lead),
+            short: true,
+            best_candidate: hyp
+                .as_ref()
+                .filter(|h| h.chosen.is_none())
+                .and_then(|h| h.candidates.first())
+                .filter(|(_, s)| *s >= -8.0)
+                .map(|(p, _)| p.as_str()),
+        };
+        let m = store.nearest(&sound.utterance, |c| list.contains(&c.to_string()));
+        let v = verdict(&side, m, Some(&store));
+        let truth = label(i);
+        let named = v.command.as_deref().map(content);
+        let outcome = match (&truth, v.confidence) {
+            (None, _) => "no label",
+            (Some(t), Confidence::High) if named.as_ref() == Some(t) => "high, right",
+            (Some(_), Confidence::High) => "HIGH, WRONG",
+            (Some(t), Confidence::Low) if named.as_ref() == Some(t) => "low, right",
+            (Some(_), Confidence::Low) => "low, wrong",
+        };
+        *tally
+            .entry(format!("{:?} / {outcome}", v.source))
+            .or_default() += 1;
+        println!(
+            "{:>3} {:?} {:?} -> {:?}{}  [{outcome}]",
+            i + 1,
+            v.source,
+            v.confidence,
+            named,
+            v.sound.as_ref().map_or(String::new(), |m| format!(
+                "  sound {:?} {:.3} lead {:.3} n {}",
+                m.command, m.similarity, m.lead, m.count
+            )),
+        );
+    }
+    for (k, n) in tally {
+        println!("   {k}: {n}");
+    }
+}
+
 fn lines(path: &str) -> Result<Vec<String>, std::io::Error> {
     Ok(std::fs::read_to_string(path)?
         .lines()
@@ -76,6 +352,8 @@ fn lines(path: &str) -> Result<Vec<String>, std::io::Error> {
 }
 
 /// One pass over the directory: the text of each press.
+// The options of one pass, passed as they are: a struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 fn pass(
     t: &LocalTranscriber,
     entries: &[IndexEntry],
@@ -84,8 +362,13 @@ fn pass(
     front: &[String],
     front_presses: &Option<Vec<usize>>,
     verbose: bool,
+    sounds: &mut Vec<(
+        Option<reflex_voice::UtteranceSound>,
+        Option<reflex_voice::Hypotheses>,
+    )>,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let mut out = Vec::new();
+    sounds.clear();
     let mut lat = Vec::new();
     for (i, e) in entries.iter().enumerate() {
         let n = i + 1;
@@ -158,9 +441,25 @@ fn pass(
                 if let Some(why) = &h.refused {
                     println!("     phrase refused: {why}");
                 }
+                if h.short || h.lead.is_some() {
+                    println!(
+                        "     lead {}{}{}",
+                        h.lead.map_or("-".into(), |l| format!("{l:.2}")),
+                        if h.short { "  short" } else { "" },
+                        if h.low_confidence {
+                            "  LOW CONFIDENCE"
+                        } else {
+                            ""
+                        }
+                    );
+                }
             }
         }
         out.push(text);
+        sounds.push((
+            t.wait_utterance_sound(Duration::from_secs(3)),
+            t.last_hypotheses(),
+        ));
     }
     println!(
         "{} presses; key up to final p50 {} ms, p95 {} ms, max {} ms",
@@ -185,6 +484,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(n) = arg("--limit") {
         entries.truncate(n.parse()?);
     }
+    if let Some(n) = arg("--short-ms") {
+        let n: u64 = n.parse()?;
+        entries.retain(|e| e.duration_ms <= n);
+    }
+    if std::env::args().any(|a| a == "--diag") {
+        for (i, e) in entries.iter().enumerate() {
+            println!("{:>3} {}  {}", i + 1, e.file, diag(&dir.join(&e.file), e));
+        }
+    }
     let front = arg("--front")
         .map(|p| lines(&p))
         .transpose()?
@@ -200,9 +508,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         input: Input::Wavs(TestWavs::new(TestSource::Files(played))),
         models_dir: arg("--models").map(PathBuf::from),
         helper: arg("--helper").map(PathBuf::from),
+        short_mode_ms: arg("--short-mode-ms")
+            .map(|s| s.parse())
+            .transpose()?
+            .unwrap_or(0),
         ..TranscriberConfig::default()
     })?;
     t.wait_ready(Duration::from_secs(600))?;
+    let mut sounds = Vec::new();
     let mut columns: Vec<(&str, Vec<String>)> = vec![(
         "kept",
         entries.iter().map(|e| e.transcript.clone()).collect(),
@@ -211,7 +524,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("== without phrases");
         columns.push((
             "no phrases",
-            pass(&t, &entries, tail, hold, &[], &None, true)?,
+            pass(&t, &entries, tail, hold, &[], &None, true, &mut sounds)?,
         ));
         t.set_phrases(lines(&p)?);
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -222,13 +535,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("== with phrases: {n} ready in {ms:.0} ms");
         columns.push((
             "phrases",
-            pass(&t, &entries, tail, hold, &front, &front_presses, true)?,
+            pass(
+                &t,
+                &entries,
+                tail,
+                hold,
+                &front,
+                &front_presses,
+                true,
+                &mut sounds,
+            )?,
         ));
     } else {
         columns.push((
             "now",
-            pass(&t, &entries, tail, hold, &front, &front_presses, true)?,
+            pass(
+                &t,
+                &entries,
+                tail,
+                hold,
+                &front,
+                &front_presses,
+                true,
+                &mut sounds,
+            )?,
         ));
+    }
+    if std::env::args().any(|a| a == "--loo") {
+        let last = &columns.last().expect("a pass").1;
+        let list: Vec<String> = arg("--phrases")
+            .map(|p| lines(&p))
+            .transpose()?
+            .unwrap_or_default()
+            .iter()
+            .map(|p| content(p))
+            .collect();
+        let only: Vec<_> = sounds.iter().map(|s| s.0.clone()).collect();
+        loo(&entries, last, &list, &only);
+        verdicts(&entries, last, &list, &sounds);
     }
     let labelled = entries.iter().filter(|e| e.said.is_some()).count();
     if labelled == 0 {

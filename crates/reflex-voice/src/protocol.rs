@@ -145,6 +145,14 @@ pub struct Hypotheses {
     /// Why the library refused the helper's chosen phrase
     /// ([`crate::phrase_guard`]); `chosen` is then `None`.
     pub refused: Option<String>,
+    /// How far the best phrase's score led the next one (log-probability),
+    /// when two or more were scored.
+    pub lead: Option<f32>,
+    /// Short-utterance mode applied to this final (see the README).
+    pub short: bool,
+    /// Short-utterance mode found no phrase clearly best: the text is the
+    /// plain transcript and deserves little trust.
+    pub low_confidence: bool,
 }
 
 /// One line from the helper.
@@ -289,6 +297,12 @@ pub fn parse_line(line: &str) -> Result<HelperLine, String> {
             encode_ms: v.get("encode_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
             search_ms: v.get("search_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
             refused: None,
+            lead: v.get("lead").and_then(|x| x.as_f64()).map(|x| x as f32),
+            short: v.get("short").and_then(|x| x.as_bool()).unwrap_or(false),
+            low_confidence: v
+                .get("low_confidence")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
         }),
         Some("phrases") => HelperLine::PhrasesReady {
             count: v.get("count").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
@@ -514,5 +528,14 @@ mod tests {
         assert_eq!(h.heard, "Close slog.");
         assert_eq!(h.chosen.as_deref(), Some("close Slack"));
         assert_eq!(h.candidates[1], ("close Safari".to_string(), -7.0));
+        assert_eq!((h.lead, h.short, h.low_confidence), (None, false, false));
+        let l = parse_line(
+            r#"{"ev":"hypotheses","heard":"Back.","candidates":[],"lead":1.5,"short":true,"low_confidence":true}"#,
+        )
+        .unwrap();
+        let HelperLine::Hypotheses(h) = l else {
+            panic!("{l:?}")
+        };
+        assert_eq!((h.lead, h.short, h.low_confidence), (Some(1.5), true, true));
     }
 }

@@ -267,8 +267,9 @@ started the helper with `--no-mic` and sent one P frame.
 0. **Trailing silence.** The final model reads the segment with 500 ms
    of silence after it (`--final-tail-ms`). Without it, a word cut off by
    key up is read worse: on kept real presses, the audio as cut at key up
-   gave "Open T tree." and "Close is the lug.", the same audio followed by
-   silence "Open T3." and "Close a slog.". This was the main reason the
+   gave a wrong word for the app name in "open T3" and an extra word in a
+   "close slack", the same audio followed by silence gave "open T3" right
+   and the extra word gone. This was the main reason the
    phrase preference did not fire live: `replay` used to add 600 ms of
    silence after each file and so did not reproduce what the app heard.
 1. **Exact match.** A phrase equal to the heard text (letters and digits)
@@ -287,7 +288,7 @@ started the helper with `--no-mic` and sent one P frame.
      first word is the heard first word, or starts with the same letter and
      is at least 0.35 alike ("clues" and "close"), with at most one word
      more than was heard and a whole-text similarity of 0.3, up to 256. At
-     2000 phrases about 180 begin with "close"; for "Close lyke" the text
+     2000 phrases about 180 begin with "close"; for a misheard "close slack" the text
      shortlist alone kept 16 of them ("close time", "close slides", ...)
      and not "close slack";
    - **the front-app phrases,** always.
@@ -306,7 +307,11 @@ started the helper with `--no-mic` and sent one P frame.
      most 3 below if it has fewer words than was heard ("Switch back to
      Safari" stays), or at most 5 below when only a verb was heard and the
      phrase adds its object ("Close." does not become "close time");
-   - it is at least 1 above the next phrase (`--phrase-gap`).
+   - it is at least 3 above the next phrase (`--phrase-gap`; it was 1
+     until real speech showed a misheard "close chrome" becoming another
+     "close ..." phrase with a lead of 1.6, while every right replacement led by 3.3 or more. Three
+     unlabelled "close chrome"-like presses with leads of 1.2 to 2.1 are no
+     longer replaced; the exemplars below name two of them).
 
    A front-app phrase's score counts 3 higher in both tests when two or
    more words were heard.
@@ -367,19 +372,93 @@ presses of which 10 labelled, the app's own 2000-phrase list, `replay
 |---|---|---|---|
 | Right, of the 10 labelled | 4 | 5 | 8 |
 
-- The two still wrong: "open brave" heard as "Open grave.", where the audio
+- The two still wrong: "open brave" heard as "open grave", where the audio
   itself favours "open drive" (the joint scores "open brave" 1.1 lower), and
   a press cut short after "close", which stays as heard.
-- None of the 20 unlabelled presses changed for the worse. One ("Crown.",
-  kept as "Crowning.") became "chrome".
+- None of the 20 unlabelled presses changed for the worse. One misheard
+  single word became "chrome".
 - With "close Slack" and 9 other Slack phrases as front phrases on all 30
   presses: the same results. The three misheard "close slack" presses were
   already right without them, and no other press was replaced.
 - Phrase work per press, after the final model: 0 to 47 ms (28 to 47 ms for
   the verb shortlists of "close"). Key up to final p50 78 ms, p95 105 ms,
   max 135 ms.
-- Two replays of the same audio can differ (one press gave "Clothes." and
-  then "Close."); the audio is played in real time and chunked differently.
+- Two replays of the same audio can differ (one press gave two different
+  single words); the audio is played in real time and chunked differently.
+
+### Short presses
+
+**Measured** with `replay --short-ms 1200 --diag --phrases`, on 34 kept
+presses under 1.2 s (6 of them labelled), the app's 2000 phrases:
+
+| Cause | Presses |
+|---|---|
+| (a) first sound clipped: speech energy in the first 20 ms of the clip | 1 (heard right) |
+| (b) 2 encoder frames of speech or fewer | 6 (an empty tap, noise heard as a filler word, two "quit" heard as said, two unclear) |
+| (c) a phrase chosen that was not said | 1 live (another "close ..." phrase; the exemplars say "close chrome"), 1 in replay before the lead of 3 |
+| (d) empty transcript, live | 2 (both no speech: a 242 ms tap and noise) |
+| (e) key released before the word ended: speech up to the last 40 ms | 9 (one labelled wrong: "close slack" cut to one word) |
+
+Labelled short presses right: live 2 of 6, now 4 of 6. The capture starts
+40 to 60 ms after key down and speech began 180 ms or more after the first
+sample in every short press, so leading padding or a faster start would
+change nothing here; the microphone stays closed until the key goes down.
+A press released early (e) loses audio that was never captured; only a
+longer capture after key up could keep it, which was not measured.
+
+**Short-utterance mode** (`TranscriberConfig::short_mode_ms`, helper
+`--short-mode-ms`, default 0, off): a segment with less audio than this
+whose transcript is no phrase is also scored against every phrase of one or
+two words (about 800 of the 2000), and a phrase must lead the next by 3
+(`--short-gap`); otherwise the transcript stays and the hypotheses say
+`low_confidence`. Off by default because, on the 34 short presses at 1200
+ms, it replaced a bare "quit" by "stop", lost one "go back" (lead 0.84) and cost
+about 110 ms per short press; it fixed no labelled press.
+
+**Per press:** `Hypotheses` (`last_hypotheses()`) now has `lead` (how far
+the best phrase led the next), `short` and `low_confidence`.
+
+**Personal sound matching** ([`exemplars`](src/exemplars.rs)). The app
+gives the transcriber pooled whole-clip vectors of the user's own confirmed
+presses (vectors only, never audio) with their command; each short press
+is compared with them, and a verdict combines that with the recognizer.
+
+- Store: `Exemplars::new(encoder, dim, ExemplarConfig)`, `add(command,
+  encoder, vector, PressOutcome, unix_ms)` (refused unless the action
+  succeeded, or a practice take was heard right, and it was neither
+  corrected nor undone), `forget`, `count`, `to_bytes` / `from_bytes` (about
+  1 kB per exemplar, 8-bit vectors). At most 20 per command (oldest
+  dropped) and 500 commands.
+- Transcriber: `set_exemplars(Option<Exemplars>)`,
+  `set_short_press_ms(ms)` (default 1200), and after each `Final`,
+  `wait_press_verdict(timeout) -> Option<PressVerdict>` (waits for the
+  sound vectors, about 35 ms). `PressVerdict { short, confidence (High or
+  Low), score_lead, sound_lead, source (Agree, Score, Exemplars, Disagree),
+  command, sound }`. The `Final` event is unchanged: carrying this in it
+  needs a field in `reflex_types::TranscriptUpdate::Final`.
+- Rules: a command counts from 1 exemplar, and only if one of the phrase
+  lists holds it. A match is clear at cosine 0.80 or more with a lead of
+  0.10. Recognizer phrase and clear match agree (or the recognizer's
+  best phrase, too thin to choose, and the match agree): High. They
+  disagree: Low, the match's command given. Match alone: Low, suggested;
+  High only with `ExemplarConfig::may_fire_alone` (default off) and 3
+  exemplars or more. No clear match: the recognizer alone, as before.
+- Choice of measure, leave-one-out with `replay --loo` on real presses
+  (whole-clip vector, best exemplar per command): 7 of 7 with the 10
+  labels (two commands with more than one example) and 27 of 27 with
+  weak labels (34 presses where the kept transcript and the replay agree
+  on a phrase; 16 commands with 1 to 5 examples). Mean per command and the
+  words-only vector each got 1 to 3 wrong. Leads when right: 0.026 to
+  0.41.
+- Verdicts simulated on the 34 short presses, exemplars from every other
+  labelled press: 11 Agree (10 right, 1 unlabelled), 0 Disagree, 5
+  suggestions by sound alone (all unlabelled: "quit chrome" twice, "close
+  chrome" twice, "go back"), 1 High wrong from the recognizer alone (the
+  "open brave" heard as "open grave", where the sound match was thin).
+- Not known yet: how many exemplars a command needs (the data has 1 to 5
+  per command), and whether sound alone is right: none of the 5
+  suggestions is labelled. The weak labels come from the recognizer, so
+  they favour presses it already got right.
 
 **Empty finals and press length (synthetic):**
 
@@ -457,7 +536,11 @@ Replay a kept directory in either of two ways:
   without and with the phrases; `--front FILE [--front-presses 7,8,9]` adds
   front-app phrases. For labelled presses it ends with right or wrong for
   the kept transcript and each replay (case, punctuation and filler words
-  ignored), and the totals.
+  ignored), and the totals. `--short-ms N` keeps the presses of N ms or
+  less; `--diag` prints each press's capture timing, where speech starts
+  and ends in the clip and its encoder frames; `--short-mode-ms N` turns
+  short-utterance mode on; `--loo` adds the leave-one-out comparison of
+  the sound vectors and the press verdicts above.
 
 ### Input probe (does not record)
 

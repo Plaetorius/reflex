@@ -209,7 +209,7 @@ fn front_phrases_win_with_a_smaller_lead_but_never_over_an_exact_phrase() {
 fn a_lone_verb_does_not_get_a_guessed_object() {
     let list = app_list();
     let choose = |time: f64| {
-        check(json!({"phrases": list, "heard": "Close.", "scores": {"close time": time, "close tab": time - 2.0}}))
+        check(json!({"phrases": list, "heard": "Close.", "scores": {"close time": time, "close tab": time - 4.0}}))
             .map(|r| r["chosen"].as_str().map(String::from))
     };
     let Some(c) = choose(-7.6) else {
@@ -225,4 +225,49 @@ fn a_lone_verb_does_not_get_a_guessed_object() {
     )
     .unwrap();
     assert_eq!(r["chosen"], "close slack");
+}
+
+#[test]
+fn a_thin_lead_keeps_what_was_heard() {
+    // A misheard command scoring one phrase 1.58 above another, as
+    // measured on real speech: neither may replace it.
+    let Some(r) = check(json!({"phrases": app_list(), "heard": "Close cram.",
+        "scores": {"close screen": -4.68, "close chrome": -6.26}}))
+    else {
+        return;
+    };
+    assert!(r["chosen"].is_null(), "{r}");
+    assert!((r["lead"].as_f64().unwrap() - 1.58).abs() < 0.01);
+}
+
+#[test]
+fn short_mode_scores_the_short_commands_and_flags_a_thin_lead() {
+    let mut list = app_list();
+    list.extend(["go back", "switch back", "mute", "stop"].map(String::from));
+    let req = |audio_ms: f64, scores: Value| {
+        check(
+            json!({"phrases": list, "heard": "Back.", "audio_ms": audio_ms,
+            "short_mode_ms": 1200.0, "scores": scores}),
+        )
+    };
+    let Some(r) = req(600.0, json!({"go back": -7.75, "stop": -9.16})) else {
+        return;
+    };
+    assert_eq!(r["short"], true);
+    let short = texts(&r, "shortlist");
+    // Every phrase of one or two words is in, three-word ones are not.
+    for p in ["mute", "stop", "switch back", "close slack"] {
+        assert!(short.contains(&p.to_string()), "{p}");
+    }
+    assert!(!short.contains(&"menu item 1 in app001".to_string()));
+    // A lead under 3: nothing chosen, low confidence.
+    assert!(r["chosen"].is_null(), "{r}");
+    assert_eq!(r["low_confidence"], true);
+    let r = req(600.0, json!({"go back": -5.0, "stop": -9.0})).unwrap();
+    assert_eq!(r["chosen"], "go back");
+    assert_eq!(r["low_confidence"], false);
+    // A long press is not short.
+    let r = req(1500.0, json!({"go back": -7.75})).unwrap();
+    assert_eq!(r["short"], false);
+    assert_eq!(r["low_confidence"], false);
 }

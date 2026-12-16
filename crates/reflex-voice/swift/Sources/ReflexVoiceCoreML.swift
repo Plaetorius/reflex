@@ -64,7 +64,10 @@
 //     the final model's, or the streaming partial when that was empty) and "partial"
 //     (the streaming model's last partial of the segment).
 //     {"ev":"hypotheses","heard":"...","chosen":"...","candidates":[{"text","score",
-//      "similarity"}],"compute_ms":F,"shortlist_ms":F,"encode_ms":F,"search_ms":F,"listed":N}
+//      "similarity"}],"compute_ms":F,"shortlist_ms":F,"encode_ms":F,"search_ms":F,"listed":N,
+//      "lead":F,"short":true,"low_confidence":true}  lead: how far the best phrase led the
+//                                     next (absent with fewer than two); short and
+//                                     low_confidence: short-utterance mode (absent if not)
 //                                     just before a final, when phrases are set and what was
 //                                     heard is not empty: the greedy transcript, the phrase
 //                                     that replaced it (absent if none), and the shortlisted
@@ -95,7 +98,10 @@
 //   Optional: --phrase-margin F (two-model): how much lower (log-probability) than the
 //       greedy transcript a phrase may score and still replace it (default 8).
 //   Optional: --phrase-gap F (two-model): how much the best phrase must beat the next
-//       one to replace the transcript (default 1).
+//       one to replace the transcript (default 3).
+//   Optional: --short-mode-ms N (two-model): short-utterance mode for segments of less
+//       than N ms of audio (default 0, off; Phrases.swift). --short-gap F: the lead
+//       it needs (default 3).
 //   Optional: --final-tail-ms N (two-model): silence appended after each segment
 //       before the final model reads it (default 500).
 //   Optional: --no-mic (with --live): audio comes in A frames only; the audio engine
@@ -104,7 +110,8 @@
 //       are never compared.
 //   --shortlist-check: reads one JSON object on stdin, {"phrases","context","front":
 //       [String], "heard","partial": String, optional "scores": {phrase: F} and
-//       "margin","gap": F}, prints the shortlist ({"exact","confusable","shortlist",
+//       "margin","gap": F, and "audio_ms","short_mode_ms": F for short-utterance mode},
+//       prints the shortlist ({"exact","confusable","shortlist",
 //       "ms"}) and, with scores, the phrase the rules would choose ("chosen"). No
 //       model, no audio: for tests of the shortlist and the choice rules.
 //   --check-mic: print the microphone permission status as one mic line and exit.
@@ -332,7 +339,10 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
     /// may score and still replace it, and by how much it must beat the next
     /// phrase. Tuned on synthetic speech (README, "Preferring known phrases").
     var phraseMargin: Float = 8
-    var phraseGap: Float = 1
+    /// 3, not 1: on kept real speech, a misheard "close chrome" became
+    /// another "close ..." phrase with a lead of 1.6 over the next, while
+    /// every right replacement led by 3.8 or more (README).
+    var phraseGap: Float = 3
 
     init(eouDir: URL, tdtDir: URL, debounceMs: Int) async throws {
         let cfg = MLModelConfiguration()
@@ -408,10 +418,11 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
             // The final model reads a word cut off at the very end of its input
             // worse than the same word followed by silence: on 10 kept presses
             // of real speech, the audio as cut at key up (about 100 ms after the
-            // last word) gave "Open T tree." and "Close is the lug." where the
-            // same audio with 600 ms of silence after it gave "Open T3." and
-            // "Close a slog." (`replay --tail-ms 100` against `--tail-ms 600`,
-            // README "Preferring known phrases"). So silence is appended.
+            // last word) gave a wrong app name in two commands where the same
+            // audio with 600 ms of silence after it gave one right and the
+            // other close enough for the phrases (`replay --tail-ms 100`
+            // against `--tail-ms 600`, README "Preferring known phrases").
+            // So silence is appended.
             var padded = samples
             if finalTailSamples > 0 { padded.append(contentsOf: [Float](repeating: 0, count: finalTailSamples)) }
             // TDT needs at least one second of audio; pad short segments with silence.
@@ -431,7 +442,7 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
             if let scorer, let early {
                 text = try await preferPhrase(
                     scorer, frames: { try await early.value }, heard: text, partial: partial,
-                    tokens: timings.map { $0.tokenId })
+                    tokens: timings.map { $0.tokenId }, audioMs: Double(samples.count) / 16)
             }
             // The final model sometimes returns nothing for a short segment
             // whose start was cut, while the streaming model heard words
@@ -470,11 +481,13 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
     /// hypotheses line when any phrase was close, and returns the text of
     /// the final: the chosen phrase, or what was heard.
     func preferPhrase(
-        _ scorer: PhraseScorer, frames: () async throws -> [[Float]], heard: String, partial: String, tokens: [Int]
+        _ scorer: PhraseScorer, frames: () async throws -> [[Float]], heard: String, partial: String, tokens: [Int],
+        audioMs: Double
     ) async throws -> String {
         let t = Date()
         guard let d = try await scorer.decide(
-            heard: heard, partial: partial, tokens: tokens, margin: phraseMargin, gap: phraseGap, encode: frames)
+            heard: heard, partial: partial, tokens: tokens, margin: phraseMargin, gap: phraseGap, audioMs: audioMs,
+            encode: frames)
         else { return heard }
         var obj: [String: Any] = [
             "ev": "hypotheses", "heard": heard,
@@ -485,6 +498,9 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
             "encode_ms": d.encodeMs, "search_ms": d.searchMs, "listed": d.listed,
         ]
         if let chosen = d.chosen { obj["chosen"] = chosen }
+        if let lead = d.lead { obj["lead"] = Double(lead) }
+        if d.short { obj["short"] = true }
+        if d.lowConfidence { obj["low_confidence"] = true }
         out.send(obj)
         return d.chosen ?? heard
     }
@@ -1281,13 +1297,17 @@ func shortlistCheck() -> Int32 {
     let (g, c, f) = (list("phrases"), list("context"), list("front"))
     let heard = obj["heard"] as? String ?? ""
     let partial = obj["partial"] as? String ?? ""
-    let rules = ShortlistRules()
+    var rules = ShortlistRules()
+    rules.shortModeMs = obj["short_mode_ms"] as? Double ?? 0
+    let audioMs = obj["audio_ms"] as? Double ?? .infinity
     let t = Date()
-    let sl = rules.make(heard: heard, partial: partial, global: g, context: c, front: f) ?? Shortlist()
+    var sl = rules.make(heard: heard, partial: partial, global: g, context: c, front: f) ?? Shortlist()
+    let isShort = rules.isShort(audioMs: audioMs, exact: sl.exact != nil)
+    if isShort { sl.items = rules.withShortSet(sl.items, global: g, context: c, front: f) }
     let ms = Date().timeIntervalSince(t) * 1000
     let item = { (c: Candidate) -> [String: Any] in ["text": c.text, "similarity": Double(c.sim), "front": c.front] }
     var res: [String: Any] = [
-        "shortlist": sl.items.map(item), "confusable": sl.confusable.map(item), "ms": ms,
+        "shortlist": sl.items.map(item), "confusable": sl.confusable.map(item), "ms": ms, "short": isShort,
     ]
     if let e = sl.exact { res["exact"] = e }
     if let scores = obj["scores"] as? [String: Double] {
@@ -1298,11 +1318,14 @@ func shortlistCheck() -> Int32 {
             let e = scored.first { $0.text == exact }
             chosen = e.map { e in rules.chooseOverExact(exact: e.score, rivals: scored.filter { $0.text != exact }) ?? exact } ?? exact
         } else {
+            let gap = Float(obj["gap"] as? Double ?? 3)
             chosen = rules.choose(
-                scored, heard: heard,
-                margin: Float(obj["margin"] as? Double ?? 8), gap: Float(obj["gap"] as? Double ?? 1))
+                scored, heard: heard, margin: Float(obj["margin"] as? Double ?? 8),
+                gap: isShort ? max(gap, rules.shortGap) : gap)
         }
         if let chosen { res["chosen"] = chosen }
+        if let lead = rules.lead(scored, heard: heard) { res["lead"] = Double(lead) }
+        res["low_confidence"] = isShort && chosen == nil
     }
     guard let line = try? JSONSerialization.data(withJSONObject: res) else { return 2 }
     FileHandle.standardOutput.write(line + Data("\n".utf8))
@@ -1403,6 +1426,8 @@ struct Main {
                 if let m = Float(arg("--phrase-margin") ?? "") { two.phraseMargin = m }
                 if let g = Float(arg("--phrase-gap") ?? "") { two.phraseGap = g }
                 if let ms = Int(arg("--final-tail-ms") ?? "") { two.finalTailSamples = max(0, ms) * 16 }
+                if let ms = Double(arg("--short-mode-ms") ?? "") { two.scorer?.rules.shortModeMs = ms }
+                if let g = Float(arg("--short-gap") ?? "") { two.scorer?.rules.shortGap = g }
                 engine = two
             case "unified":
                 guard let d = arg("--unified-dir") else {

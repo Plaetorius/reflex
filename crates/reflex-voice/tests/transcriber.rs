@@ -1031,3 +1031,93 @@ fn agreeing_models_keep_the_final_text() {
     assert_eq!(last.as_deref(), Some("Close brave."));
     assert_eq!(refused, None);
 }
+
+/// The fake utterance vector of a script: the mean of its word vectors.
+fn fake_utterance(script: &str) -> Vec<f32> {
+    let words: Vec<Vec<f32>> = script
+        .split_whitespace()
+        .map(reflex_voice::fake::word_vector)
+        .collect();
+    (0..reflex_voice::fake::DIM)
+        .map(|i| words.iter().map(|w| w[i]).sum::<f32>() / words.len() as f32)
+        .collect()
+}
+
+#[test]
+fn a_press_verdict_combines_the_phrase_and_the_exemplars() {
+    use reflex_voice::exemplars::{
+        Confidence, ExemplarConfig, Exemplars, PressOutcome, VerdictSource,
+    };
+    let ok = PressOutcome {
+        succeeded: true,
+        ..PressOutcome::default()
+    };
+    let enc = reflex_voice::fake::ENCODER;
+    let dim = reflex_voice::fake::DIM;
+    let press = |t: &LocalTranscriber| {
+        let rx = t.start().unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        t.stop();
+        collect(&rx);
+        t.wait_press_verdict(WAIT).expect("a verdict")
+    };
+    let t = fake(&["--script", "go back"], speech(250));
+    t.wait_ready(WAIT).unwrap();
+    // No phrases, no exemplars: the plain text, low confidence.
+    let v = press(&t);
+    assert!(v.short);
+    assert_eq!(
+        (v.confidence, v.source),
+        (Confidence::Low, VerdictSource::Score)
+    );
+    // A phrase: high, from the recognizer alone.
+    t.set_phrases(vec!["go back".into(), "close slack".into()]);
+    let v = press(&t);
+    assert_eq!(
+        (v.confidence, v.source),
+        (Confidence::High, VerdictSource::Score)
+    );
+    // Exemplars that agree.
+    let mut ex = Exemplars::new(enc, dim, ExemplarConfig::default());
+    ex.add("Go back", enc, &fake_utterance("go back"), ok, 1)
+        .unwrap();
+    ex.add("close Slack", enc, &fake_utterance("close slack"), ok, 2)
+        .unwrap();
+    t.set_exemplars(Some(ex.clone()));
+    let v = press(&t);
+    assert_eq!(
+        (v.confidence, v.source),
+        (Confidence::High, VerdictSource::Agree)
+    );
+    // Exemplars that say otherwise (this sound kept as "close slack"): ask.
+    let mut wrong = Exemplars::new(enc, dim, ExemplarConfig::default());
+    wrong
+        .add("close slack", enc, &fake_utterance("go back"), ok, 1)
+        .unwrap();
+    wrong
+        .add("go back", enc, &fake_utterance("close slack"), ok, 2)
+        .unwrap();
+    t.set_exemplars(Some(wrong));
+    let v = press(&t);
+    assert_eq!(
+        (v.confidence, v.source),
+        (Confidence::Low, VerdictSource::Disagree)
+    );
+    assert_eq!(v.command.as_deref(), Some("close slack"));
+    // A command the lists do not contain is never named by sound.
+    t.set_phrases(vec!["go back".into()]);
+    let mut other = Exemplars::new(enc, dim, ExemplarConfig::default());
+    other
+        .add("mute", enc, &fake_utterance("go back"), ok, 1)
+        .unwrap();
+    t.set_exemplars(Some(other));
+    let v = press(&t);
+    assert_eq!(v.source, VerdictSource::Score);
+    assert_eq!(v.sound, None);
+    // A long press is not compared.
+    t.set_exemplars(Some(ex));
+    t.set_short_press_ms(100);
+    let v = press(&t);
+    assert!(!v.short);
+    assert_eq!(v.source, VerdictSource::Score);
+}

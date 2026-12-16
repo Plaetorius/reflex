@@ -231,6 +231,11 @@ pub struct IndexEntry {
     pub said: Option<String>,
     /// Kept in practice mode (`"practice": true`).
     pub practice: bool,
+    /// From the press's `capture`: key down to the first captured sample,
+    /// and the audio engine's start time, in ms, when known.
+    pub first_sample_ms: Option<f64>,
+    /// See `first_sample_ms`.
+    pub start_ms: Option<f64>,
 }
 
 fn json_lines(path: &Path) -> io::Result<Vec<serde_json::Value>> {
@@ -261,6 +266,10 @@ pub fn read_index(dir: &Path) -> io::Result<Vec<IndexEntry>> {
             Some(IndexEntry {
                 said: str_of(v, "said").or_else(|| labels.get(&file).cloned()),
                 practice: v.get("practice").and_then(|x| x.as_bool()).unwrap_or(false),
+                first_sample_ms: v
+                    .pointer("/capture/first_sample_ms")
+                    .and_then(|x| x.as_f64()),
+                start_ms: v.pointer("/capture/start_ms").and_then(|x| x.as_f64()),
                 transcript: str_of(v, "transcript").unwrap_or_default(),
                 duration_ms: v.get("duration_ms").and_then(|x| x.as_u64()).unwrap_or(0),
                 file,
@@ -321,6 +330,9 @@ mod tests {
         assert_eq!(idx[0].file, a);
         assert_eq!(idx[0].transcript, "Open calendar.");
         assert_eq!(idx[0].duration_ms, 500);
+        assert_eq!(idx[0].first_sample_ms, Some(31.5));
+        assert_eq!(idx[0].start_ms, Some(20.0));
+        assert_eq!(idx[1].first_sample_ms, None);
         let line = std::fs::read_to_string(dir.join(INDEX)).unwrap();
         let v: serde_json::Value = serde_json::from_str(line.lines().next().unwrap()).unwrap();
         assert_eq!(v["utc"], "2026-12-15T21:24:01.123Z");

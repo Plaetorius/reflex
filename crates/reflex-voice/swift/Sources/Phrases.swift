@@ -13,10 +13,10 @@
 //      the streaming model's last partial) by edit similarity over letters
 //      and digits; the best `shortlist` at least `minSimilarity` close;
 //    - by verb: when two or more words were heard, every phrase whose first
-//      word is the heard first word or looks like it ("Clothes lyke" keeps
+//      word is the heard first word or looks like it (a misheard "close" keeps
 //      every "close ..." phrase), up to `verbGroup`. At 2000 phrases about
 //      180 begin with "close", and the text shortlist alone dropped "close
-//      slack" for "Close lyke" behind "close time" and "close slides";
+//      slack" for a misheard one behind "close time" and "close slides";
 //    - the front-app phrases (set by the caller), always.
 //    If none, nothing else runs.
 // 3. Otherwise the encoder runs on the segment, and a Viterbi search over a
@@ -276,6 +276,32 @@ struct ShortlistRules {
     /// speech, a press cut short after "close" scored "close time" 7.6 and
     /// 8.2 below what was heard in two replays, against `margin` 8.
     var guessedObjectMargin: Float = 5
+    /// Short-utterance mode, off at 0 (`--short-mode-ms N`): when the
+    /// segment holds less than this much audio and what was heard is no
+    /// phrase, every phrase of at most `shortMaxWords` words (global, front
+    /// and context lists, at most `shortMax`) is scored as well, and the best
+    /// must lead the next by `shortGap`. Otherwise the plain transcript stays
+    /// and the decision is marked low confidence.
+    var shortModeMs: Double = 0
+    var shortMaxWords = 2
+    var shortGap: Float = 3
+    var shortMax = 1000
+
+    /// Whether short-utterance mode applies to a segment of `audioMs`.
+    func isShort(audioMs: Double, exact: Bool) -> Bool { shortModeMs > 0 && audioMs < shortModeMs && !exact }
+
+    /// `items` plus every phrase of at most `shortMaxWords` words.
+    func withShortSet(_ items: [Candidate], global g: PhraseList, context c: PhraseList, front f: PhraseList) -> [Candidate] {
+        var out = items
+        var seen = Set(items.map(\.text))
+        for (list, isFront) in [(c, false), (f, true), (g, false)] {
+            for (i, w) in list.words.enumerated() where !w.isEmpty && w.count <= shortMaxWords {
+                guard out.count < items.count + shortMax else { return out }
+                if seen.insert(list.phrases[i]).inserted { out.append(Candidate(text: list.phrases[i], sim: 0, front: isFront)) }
+            }
+        }
+        return out
+    }
 
     func minSim(_ key: [UInt8]) -> Float { key.count <= shortLetters ? minSimilarityShort : minSimilarity }
 
@@ -365,10 +391,21 @@ struct ShortlistRules {
     }
 
     /// Step 3's choice among scored phrases, or nil.
+    func ranked(_ cands: [Scored], heard: String) -> [(c: Scored, eff: Float)] {
+        let bonus = wordLetters(heard).count >= 2 ? frontBonus : 0
+        return cands.map { (c: $0, eff: $0.score + ($0.front ? bonus : 0)) }.sorted { $0.eff > $1.eff }
+    }
+
+    /// How far the best phrase leads the next (front bonus included), nil
+    /// with fewer than two.
+    func lead(_ cands: [Scored], heard: String) -> Float? {
+        let r = ranked(cands, heard: heard)
+        return r.count < 2 ? nil : r[0].eff - r[1].eff
+    }
+
     func choose(_ cands: [Scored], heard: String, margin: Float, gap: Float) -> String? {
         let heardWords = wordLetters(heard)
-        let bonus = heardWords.count >= 2 ? frontBonus : 0
-        let ranked = cands.map { (c: $0, eff: $0.score + ($0.front ? bonus : 0)) }.sorted { $0.eff > $1.eff }
+        let ranked = ranked(cands, heard: heard)
         guard let best = ranked.first else { return nil }
         let words = wordLetters(best.c.text)
         var allowed = words.count < heardWords.count ? min(margin, fewerWordsMargin) : margin
@@ -771,13 +808,20 @@ final class PhraseScorer: @unchecked Sendable {
         var encodeMs: Double
         var searchMs: Double
         var listed: Int
+        /// Short-utterance mode applied to this final.
+        var short = false
+        /// How far the best phrase led the next, when two were scored.
+        var lead: Float? = nil
+        /// Short-utterance mode found no phrase clearly best: the plain
+        /// transcript stands and should not be trusted much.
+        var lowConfidence = false
     }
 
     /// Decides for one final. `encode` gives the encoder frames of the
     /// segment (the caller may have started it early); it is awaited only
     /// when a phrase is close enough to need it.
     func decide(
-        heard: String, partial: String, tokens: [Int], margin: Float, gap: Float,
+        heard: String, partial: String, tokens: [Int], margin: Float, gap: Float, audioMs: Double = .infinity,
         encode: () async throws -> [[Float]]
     ) async throws -> Decision? {
         let t0 = Date()
@@ -788,6 +832,8 @@ final class PhraseScorer: @unchecked Sendable {
         let t1 = Date()
         let shortlistMs = t1.timeIntervalSince(t0) * 1000
         var short = sl.items
+        let isShort = rules.isShort(audioMs: audioMs, exact: sl.exact != nil)
+        if isShort { short = rules.withShortSet(short, global: g, context: c, front: f) }
         if let exact = sl.exact {
             if sl.confusable.isEmpty {
                 // Exact match and no rival: no model.
@@ -798,7 +844,9 @@ final class PhraseScorer: @unchecked Sendable {
             short = [Candidate(text: exact, sim: 1, front: false)] + sl.confusable
         }
         if short.isEmpty {
-            return Decision(chosen: nil, candidates: [], shortlistMs: shortlistMs, encodeMs: 0, searchMs: 0, listed: listed)
+            return Decision(
+                chosen: nil, candidates: [], shortlistMs: shortlistMs, encodeMs: 0, searchMs: 0, listed: listed,
+                short: isShort, lowConfidence: isShort)
         }
         // 3. Joint scoring of the shortlist. The prediction network runs on
         // the CPU while the encoder (started by the caller) may still run.
@@ -839,11 +887,12 @@ final class PhraseScorer: @unchecked Sendable {
             }
         } else if greedy.isFinite {
             // No comparison without a finite score for what was heard.
-            chosen = rules.choose(scored, heard: heard, margin: margin, gap: gap)
+            chosen = rules.choose(scored, heard: heard, margin: margin, gap: isShort ? max(gap, rules.shortGap) : gap)
         }
         return Decision(
             chosen: chosen, candidates: cands, shortlistMs: shortlistMs, encodeMs: encodeMs, searchMs: searchMs,
-            listed: listed)
+            listed: listed, short: isShort, lead: rules.lead(scored, heard: heard),
+            lowConfidence: isShort && chosen == nil)
     }
 
     /// Compares the prediction network run here with the Core ML decoder on

@@ -62,6 +62,12 @@ pub struct TranscriberConfig {
     /// as the matcher knows them. Empty: none. Change them later with
     /// [`LocalTranscriber::set_phrases`].
     pub phrases: Vec<String>,
+    /// Short-utterance mode (README, "Short presses"): a press segment with
+    /// less audio than this, whose transcript is no phrase, is also scored
+    /// against every phrase of one or two words, and a phrase replaces it
+    /// only with a clear lead; otherwise the final is marked low confidence
+    /// in [`LocalTranscriber::last_hypotheses`]. 0: off.
+    pub short_mode_ms: u32,
 }
 
 impl Default for TranscriberConfig {
@@ -74,6 +80,7 @@ impl Default for TranscriberConfig {
             chunk_ms: 80,
             keep_audio_dir: None,
             phrases: Vec::new(),
+            short_mode_ms: 0,
         }
     }
 }
@@ -161,6 +168,12 @@ struct State {
     last_hypotheses: Option<Hypotheses>,
     /// What the models heard for the latest final, before any phrase.
     last_heard: Option<String>,
+    /// The text of the latest final, as sent.
+    last_final: Option<String>,
+    /// The user's own presses, as vectors (see [`crate::exemplars`]).
+    exemplars: Option<crate::exemplars::Exemplars>,
+    /// A press with less audio than this is short (verdicts).
+    short_press_ms: u32,
     /// The streaming model's last partial of the current utterance.
     last_partial: Option<String>,
     /// The helper's last "phrases ready" report: count and build time.
@@ -246,7 +259,7 @@ impl LocalTranscriber {
             None => locate::models_dir()?,
         };
         let dirs = ModelDirs::find(&root)?;
-        let args = vec![
+        let mut args: Vec<std::ffi::OsString> = vec![
             "--mode".into(),
             "two-model".into(),
             "--eou-dir".into(),
@@ -258,6 +271,10 @@ impl LocalTranscriber {
             "--encoder-id".into(),
             ENCODER_ID.into(),
         ];
+        if config.short_mode_ms > 0 {
+            args.push("--short-mode-ms".into());
+            args.push(config.short_mode_ms.to_string().into());
+        }
         let t = Self::start_helper(
             HelperCommand {
                 program: helper,
@@ -320,6 +337,9 @@ impl LocalTranscriber {
                 front: Vec::new(),
                 last_hypotheses: None,
                 last_heard: None,
+                last_final: None,
+                exemplars: None,
+                short_press_ms: 1200,
                 last_partial: None,
                 phrases_ready: None,
                 presses: 0,
@@ -540,7 +560,70 @@ impl LocalTranscriber {
         }
         st.last_sound.clone()
     }
+
+    /// Hands over the user's exemplars (see [`crate::exemplars`]), or
+    /// `None` to stop comparing. The app owns them and their storage; it
+    /// adds to its copy and sets it again (setting is a move, no I/O).
+    pub fn set_exemplars(&self, exemplars: Option<crate::exemplars::Exemplars>) {
+        lock(&self.inner.st).exemplars = exemplars;
+    }
+
+    /// Presses with less audio than this are short (default 1200 ms): only
+    /// short presses are compared with the exemplars.
+    pub fn set_short_press_ms(&self, ms: u32) {
+        lock(&self.inner.st).short_press_ms = ms;
+    }
+
+    /// The latest press's verdict: how sure the recognizer and the
+    /// exemplars are of its command ([`crate::exemplars::PressVerdict`]:
+    /// `short`, `confidence`, `score_lead`, `sound_lead`, `source`,
+    /// `command`). Waits for the press's sound vectors (about 35 ms after
+    /// its final) up to `timeout`; without them, or without exemplars, the
+    /// verdict rests on the recognizer alone. `None` before the press's
+    /// first final. A side channel: the `Final` event itself is unchanged.
+    pub fn wait_press_verdict(&self, timeout: Duration) -> Option<crate::exemplars::PressVerdict> {
+        let sound = self.wait_utterance_sound(timeout);
+        let st = lock(&self.inner.st);
+        let text = st.last_final.clone()?;
+        let short = st.last_clip.as_ref().is_some_and(|c| {
+            (c.samples.len() as u64) * 1000
+                < u64::from(st.short_press_ms) * u64::from(c.sample_rate)
+        });
+        let listed: std::collections::HashSet<String> = st
+            .phrases
+            .iter()
+            .chain(&st.context)
+            .chain(&st.front)
+            .map(|p| crate::exemplars::normalize(p))
+            .collect();
+        let key = crate::exemplars::normalize(&text);
+        let h = st.last_hypotheses.as_ref();
+        let side = crate::exemplars::RecognizerSide {
+            text: &text,
+            is_phrase: !key.is_empty() && listed.contains(&key),
+            low_confidence: h.is_some_and(|h| h.low_confidence),
+            lead: h.and_then(|h| h.lead),
+            short,
+            best_candidate: h
+                .filter(|h| h.chosen.is_none())
+                .and_then(|h| h.candidates.first())
+                .filter(|(_, score)| *score >= -PHRASE_MARGIN)
+                .map(|(p, _)| p.as_str()),
+        };
+        let store = st.exemplars.as_ref();
+        let sound_match = match (short, store, &sound) {
+            (true, Some(e), Some(s)) if s.encoder == e.encoder() => {
+                e.nearest(&s.utterance, |c| listed.contains(c))
+            }
+            _ => None,
+        };
+        Some(crate::exemplars::verdict(&side, sound_match, store))
+    }
 }
+
+/// The helper's default phrase margin (`--phrase-margin`): a best phrase
+/// scoring further below what was heard is no candidate for a verdict.
+const PHRASE_MARGIN: f32 = 8.0;
 
 /// Starts a helper process and its reader threads. Called with the state lock.
 fn spawn(inner: &Arc<Inner>, st: &mut State) -> Result<(), VoiceError> {
@@ -712,6 +795,9 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
                     encode_ms: 0.0,
                     search_ms: 0.0,
                     refused: None,
+                    lead: None,
+                    short: false,
+                    low_confidence: false,
                 });
                 h.chosen = None;
                 h.refused = Some(why);
@@ -731,6 +817,7 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
                 }
             }
             st.last_heard = reported.clone();
+            st.last_final = Some(text.clone());
             // With a phrase list set, what was heard goes just before the
             // final; unreported, nothing (the consumer treats it as unknown).
             let lists = !st.phrases.is_empty() || !st.context.is_empty() || !st.front.is_empty();
@@ -1030,6 +1117,7 @@ impl Transcriber for LocalTranscriber {
         st.last_capture = None;
         st.last_hypotheses = None;
         st.last_heard = None;
+        st.last_final = None;
         st.last_partial = None;
         Ok(rx)
     }

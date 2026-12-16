@@ -48,6 +48,7 @@
 
 pub mod audio;
 pub mod commands;
+pub mod exemplars;
 pub mod fake;
 pub mod keep;
 pub mod locate;
