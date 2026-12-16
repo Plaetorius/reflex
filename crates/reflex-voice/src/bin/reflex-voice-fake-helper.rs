@@ -4,7 +4,8 @@
 //!
 //! It "recognises" a fixed script: one more word of `--script` per
 //! `--ms-per-word` of non-silent audio received. `M` (microphone) produces
-//! fake non-silent audio every 100 ms until `S`.
+//! fake non-silent audio every 100 ms until `S`, which sends a `capture` line
+//! (first sample 100 ms after key down) before the end of the utterance.
 //!
 //! Options (all optional):
 //! - `--script TEXT` (default "open slack")
@@ -186,6 +187,10 @@ fn main() {
                     protocol::MIC_STOP if live => {
                         let _g = mic_lock.lock();
                         if mic_on.swap(false, Ordering::SeqCst) {
+                            // Fake audio starts 100 ms after key down.
+                            send(json!({"ev": "capture", "first_sample_ms": 100.0,
+                                "start_ms": 0.0, "prepared": true, "tail_ms": 0.0,
+                                "tail_complete": true}));
                             let _ = tx.send(Cmd::End);
                         }
                     }

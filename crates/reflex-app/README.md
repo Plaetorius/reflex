@@ -602,6 +602,7 @@ overlay:
   linger_ms: 2500
 confirm_countdown_ms: 8000    # when the gate gives no countdown
 project_dirs: []              # e.g. ["~/code/myapp"]: project terms when the window title names one
+log_text: true                # false: logs keep routine, outcome and timings, never the request text
 menus:
   enabled: false              # true: read app menus and use their routines (off until it has run on real apps)
 ```
@@ -684,6 +685,16 @@ swift test --package-path crates/reflex-app/swift --scratch-path target/reflex-a
 - `tests/serve.rs`: the protocol both ways with a fake shell on two pipes.
 - `tests/pick.rs`: the routine pick with a recording fake picker.
 - `tests/phrases.rs`: `reflex phrases` on the fixture store.
+- `tests/voice_e2e.rs` (`scripts/voice-e2e.sh`): voice to action end to
+  end. It starts `reflex --dry serve` in a temporary support folder with
+  `REFLEX_VOICE_TEST_DIR` set to WAV files made by `say` at test time (never
+  kept), holds the talk key over the protocol for each file, and checks the
+  transcript, the routine, the outcome and the time from key up to the
+  decision. Nothing is pressed unless the engine says dry run and that the
+  test audio source is active; the microphone is never opened. Skipped
+  without the speech models or the speech helper.
+- `tests/log_text.rs`: `log_text: false` keeps routine, outcome and timings
+  and drops every request text from the logs.
 - `tests/menus.rs`: menu scans with a fake source returning synthetic
   menus: read on no match then matched and run through the shortcut, not
   read again, read again for a new version, unsafe items neither run nor

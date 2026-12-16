@@ -6,8 +6,8 @@
 //! not marked `always`. Scripted desk: no real app, no real input.
 
 use reflex_act::{
-    AppControl, AutoConfirmer, ExecConfig, Executor, ManualKillSwitch, MemoryRecorder, RunContext,
-    RunOutcome, StepStatus,
+    AppControl, AutoConfirmer, ExecConfig, ExecError, Executor, ManualKillSwitch, MemoryRecorder,
+    RouteSkip, RunContext, RunOutcome, RunStatus, SkipReason, StepStatus,
 };
 use reflex_ax::{EventChecker, QuickCheck};
 use reflex_gate::WordGate;
@@ -33,9 +33,22 @@ struct Desk {
     readiness_reads: AtomicUsize,
     reads: AtomicUsize,
     senders: Mutex<Vec<Sender<AxEvent>>>,
-    /// The menu item reads disabled (and ignores a press) until then: the
-    /// stale menu state an app keeps for a while after a background read.
-    menu_enabled_at: Mutex<Option<Instant>>,
+    /// Reads of the menu item, made with the app in front, that still show
+    /// it disabled (the stale menu state an app keeps after a read made in
+    /// the background). Counted in reads, not time, so a loaded machine
+    /// sees the same sequence.
+    stale_reads: Mutex<usize>,
+    /// The item read disabled at the last read: a press on it is ignored.
+    disabled_now: AtomicBool,
+    /// Like the real app: a read made in the background leaves the menu
+    /// items disabled for this long after it (zero: never).
+    stale_after_background_read: Duration,
+    stale_until: Mutex<Option<Instant>>,
+    /// The menu item is not in the tree at all.
+    menu_missing: AtomicBool,
+    /// In the background the app shows its main window (it is running with
+    /// a window open); in front it is ready `warmup` after activation.
+    window_in_background: bool,
 }
 
 impl Desk {
@@ -50,14 +63,52 @@ impl Desk {
             readiness_reads: AtomicUsize::new(0),
             reads: AtomicUsize::new(0),
             senders: Mutex::new(Vec::new()),
-            menu_enabled_at: Mutex::new(None),
+            stale_reads: Mutex::new(0),
+            disabled_now: AtomicBool::new(false),
+            stale_after_background_read: Duration::ZERO,
+            stale_until: Mutex::new(None),
+            menu_missing: AtomicBool::new(false),
+            window_in_background: false,
         })
     }
-    fn menu_enabled(&self) -> bool {
-        self.menu_enabled_at
-            .lock()
-            .unwrap()
-            .is_none_or(|t| Instant::now() >= t)
+    /// The app as measured live: its window takes input `warmup` after it
+    /// comes forward, and a background read of its menus leaves them
+    /// disabled for `stale` after the read.
+    fn measured(warmup: Duration, stale: Duration) -> Arc<Self> {
+        let mut d = Arc::into_inner(Desk::new(false, warmup)).unwrap();
+        d.stale_after_background_read = stale;
+        d.window_in_background = true;
+        Arc::new(d)
+    }
+    fn in_front(&self) -> bool {
+        *self.front.lock().unwrap() == APP
+    }
+    /// Reads the menu item's enabled state (one read).
+    fn read_menu(&self) -> bool {
+        let now = Instant::now();
+        let mut until = self.stale_until.lock().unwrap();
+        if !self.in_front() && !self.stale_after_background_read.is_zero() {
+            *until = Some(now + self.stale_after_background_read);
+        }
+        let time_stale = until.is_some_and(|t| now < t);
+        let count_stale = self.in_front() && {
+            let mut n = self.stale_reads.lock().unwrap();
+            let stale = *n > 0;
+            *n = n.saturating_sub(1);
+            stale
+        };
+        let disabled = time_stale || count_stale;
+        self.disabled_now.store(disabled, Ordering::SeqCst);
+        !disabled
+    }
+    /// A press on the item now is ignored.
+    fn menu_ignores_press(&self) -> bool {
+        self.disabled_now.load(Ordering::SeqCst)
+            || self
+                .stale_until
+                .lock()
+                .unwrap()
+                .is_some_and(|t| Instant::now() < t)
     }
     fn ready(&self) -> bool {
         self.ready_at
@@ -104,7 +155,7 @@ impl AxSource for Reader {
             role: "MenuItem".into(),
             title: Some("Tomorrow".into()),
             identifier: Some("tomorrow".into()),
-            enabled: self.0.menu_enabled(),
+            enabled: self.0.read_menu(),
             ..AxNode::default()
         };
         Ok(AxTree {
@@ -123,7 +174,11 @@ impl AxSource for Reader {
                     subrole: Some("AXStandardWindow".into()),
                     title: Some("Calendar".into()),
                     enabled: true,
-                    children: vec![field, clock, tomorrow],
+                    children: if self.0.menu_missing.load(Ordering::SeqCst) {
+                        vec![field, clock]
+                    } else {
+                        vec![field, clock, tomorrow]
+                    },
                     ..AxNode::default()
                 }],
                 ..AxNode::default()
@@ -163,7 +218,7 @@ impl InputSink for Sink {
             | StepAction::AxPress(_)
             | StepAction::Choose(_) => {
                 d.keys_sent.fetch_add(1, Ordering::SeqCst);
-                let stale = matches!(action, StepAction::AxPress(_)) && !d.menu_enabled();
+                let stale = matches!(action, StepAction::AxPress(_)) && d.menu_ignores_press();
                 let dropped = !d.ready() || stale || d.drop_next.swap(false, Ordering::SeqCst);
                 if !dropped {
                     d.weeks.fetch_add(1, Ordering::SeqCst);
@@ -193,11 +248,21 @@ impl AppControl for Apps {
     }
     fn has_main_window(&self, _: &AppId) -> Result<Option<bool>, ActError> {
         self.0.readiness_reads.fetch_add(1, Ordering::SeqCst);
-        Ok(Some(self.0.ready()))
+        let d = &self.0;
+        Ok(Some(d.ready() || (d.window_in_background && !d.in_front())))
     }
 }
 
 fn run(desk: &Arc<Desk>, steps: Vec<Step>, reversible: bool) -> (RunOutcome, Duration) {
+    run_routes(desk, vec![steps], None, reversible)
+}
+
+fn run_routes(
+    desk: &Arc<Desk>,
+    routes: Vec<Vec<Step>>,
+    order: Option<Vec<usize>>,
+    reversible: bool,
+) -> (RunOutcome, Duration) {
     let source: Arc<dyn AxSource> = Arc::new(Reader(desk.clone()));
     let exec = Executor::builder(
         Arc::new(Sink(desk.clone())),
@@ -226,7 +291,10 @@ fn run(desk: &Arc<Desk>, steps: Vec<Step>, reversible: bool) -> (RunOutcome, Dur
         goal: None,
         verb: None,
         reversible,
-        routes: vec![Route::Ui { steps }],
+        routes: routes
+            .into_iter()
+            .map(|steps| Route::Ui { steps })
+            .collect(),
         stats: Stats::default(),
         valid_for: Some(ValidFor {
             app: APP.into(),
@@ -237,7 +305,10 @@ fn run(desk: &Arc<Desk>, steps: Vec<Step>, reversible: bool) -> (RunOutcome, Dur
         thresholds: Thresholds::default(),
         promotion: Promotion::default(),
     };
-    let ctx = RunContext::new("r1", "next week", Tier::Reflex).with_app(APP);
+    let mut ctx = RunContext::new("r1", "next week", Tier::Reflex).with_app(APP);
+    if let Some(order) = order {
+        ctx = ctx.with_route_order(order);
+    }
     let t = Instant::now();
     let out = exec.run_routine(&routine, &SlotValues::new(), &ctx, &CancelToken::new());
     (out, t.elapsed())
@@ -418,12 +489,14 @@ fn a_menu_press_with_no_activation_before_it_is_not_resent_for_this_reason() {
 #[test]
 fn a_menu_item_still_disabled_after_an_activation_is_pressed_once_it_is_enabled() {
     let desk = Desk::new(false, Duration::ZERO);
-    *desk.menu_enabled_at.lock().unwrap() = Some(Instant::now() + Duration::from_millis(300));
-    let (out, took) = run(&desk, vec![launch(), menu_tomorrow()], true);
+    // Disabled at the gate's read and the next few, then enabled.
+    *desk.stale_reads.lock().unwrap() = STALE_READS;
+    let (out, _) = run(&desk, vec![launch(), menu_tomorrow()], true);
     let press = &out.steps[1];
     assert_eq!(press.status, StepStatus::Done, "{:?}", press.notes);
     assert_eq!(press.deliveries, 1, "pressed once, when enabled");
     assert_eq!(desk.weeks.load(Ordering::SeqCst), 1);
+    assert_eq!(*desk.stale_reads.lock().unwrap(), 0, "all read");
     assert!(
         press
             .notes
@@ -432,24 +505,33 @@ fn a_menu_item_still_disabled_after_an_activation_is_pressed_once_it_is_enabled(
         "{:?}",
         press.notes
     );
-    assert!(took >= Duration::from_millis(300), "{took:?}");
-    assert!(took < Duration::from_millis(1000), "{took:?}");
 }
 
+/// Reads that show the item disabled: more than the launch step makes, so
+/// the press step's gate sees it disabled.
+const STALE_READS: usize = 6;
+
 #[test]
-fn a_menu_item_that_stays_disabled_is_waited_for_at_most_the_cap() {
+fn a_menu_item_that_stays_disabled_is_not_pressed() {
     let desk = Desk::new(false, Duration::ZERO);
-    *desk.menu_enabled_at.lock().unwrap() = Some(Instant::now() + Duration::from_secs(30));
-    let (out, took) = run(&desk, vec![launch(), menu_tomorrow()], true);
+    *desk.stale_reads.lock().unwrap() = usize::MAX;
+    let (out, _) = run(&desk, vec![launch(), menu_tomorrow()], true);
     let press = &out.steps[1];
     assert!(
         press.notes.iter().any(|n| n.contains("stayed disabled")),
         "{:?}",
         press.notes
     );
-    assert_ne!(press.status, StepStatus::Done);
-    assert_eq!(desk.weeks.load(Ordering::SeqCst), 0);
-    assert!(took < Duration::from_millis(2500), "{took:?}");
+    assert!(
+        matches!(
+            &press.status,
+            StepStatus::Failed(ExecError::Act(ActError::Unsupported(_)))
+        ),
+        "{:?}",
+        press.status
+    );
+    assert_eq!(press.deliveries, 0);
+    assert_eq!(desk.keys_sent.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -461,4 +543,174 @@ fn an_enabled_menu_item_is_not_waited_for() {
         .notes
         .iter()
         .any(|n| n.contains("enabled") || n.contains("disabled")));
+}
+
+// ----- Route choice from the background, and falling back -----
+
+fn shortcut() -> Step {
+    Step::new(StepAction::Press("cmd+2".into())).expecting("window.title == \"Week 1\"")
+}
+
+/// Route 0: bring forward and press the shortcut. Route 1: bring forward
+/// and press the menu item. The caller puts the menu route first, as the
+/// matcher does today (an AX press sits on a faster rung than a key).
+fn both_routes(desk: &Arc<Desk>) -> (RunOutcome, Duration) {
+    run_routes(
+        desk,
+        vec![vec![launch(), shortcut()], vec![launch(), menu_tomorrow()]],
+        Some(vec![1, 0]),
+        true,
+    )
+}
+
+fn route_used(out: &RunOutcome) -> usize {
+    out.route.as_ref().map(|r| r.index).expect("a route ran")
+}
+
+#[test]
+fn from_the_background_the_shortcut_route_goes_first_and_is_fast() {
+    // As measured on Calendar: input 100 ms after activation, menu items
+    // disabled for 1 s after a background read.
+    let desk = Desk::measured(Duration::from_millis(100), Duration::from_millis(1000));
+    let (out, took) = both_routes(&desk);
+    assert!(matches!(out.status, RunStatus::Done), "{:?}", out.status);
+    assert_eq!(route_used(&out), 0, "{:?}", out.notes);
+    assert_eq!(desk.weeks.load(Ordering::SeqCst), 1);
+    assert!(out.skipped.is_empty(), "{:?}", out.skipped);
+    eprintln!("background request with the shortcut route: {took:?}");
+    assert!(took < Duration::from_millis(600), "{took:?}");
+}
+
+#[test]
+fn in_front_the_given_order_is_kept() {
+    let desk = Desk::new(true, Duration::ZERO);
+    let (out, _) = both_routes(&desk);
+    assert!(matches!(out.status, RunStatus::Done), "{:?}", out.status);
+    assert_eq!(route_used(&out), 1);
+}
+
+#[test]
+fn a_proven_route_keeps_its_place_from_the_background() {
+    let desk = Desk::new(false, Duration::ZERO);
+    let source: Arc<dyn AxSource> = Arc::new(Reader(desk.clone()));
+    let exec = Executor::builder(
+        Arc::new(Sink(desk.clone())),
+        source.clone(),
+        Arc::new(EventChecker::new(source)),
+        Arc::new(WordGate::new()),
+        Arc::new(AutoConfirmer::yes()),
+        Arc::new(ManualKillSwitch::new()),
+    )
+    .mode(ExecMode::Drive)
+    .speed(SpeedMode::Fast)
+    .apps(Arc::new(Apps(desk.clone())))
+    .quick(Arc::new(Front(desk.clone())))
+    .config(ExecConfig {
+        check_timeout: Duration::from_millis(250),
+        ..ExecConfig::default()
+    })
+    .build();
+    let mut routine = Routine {
+        id: "calendar.next.week".into(),
+        triggers: vec!["next week".into()],
+        negatives: vec![],
+        opposites: vec![],
+        slots: Default::default(),
+        goal: None,
+        verb: None,
+        reversible: true,
+        routes: vec![
+            Route::Ui {
+                steps: vec![launch(), shortcut()],
+            },
+            Route::Ui {
+                steps: vec![launch(), menu_tomorrow()],
+            },
+        ],
+        stats: Stats::default(),
+        valid_for: Some(ValidFor {
+            app: APP.into(),
+            versions: None,
+        }),
+        source: Source::AppMap,
+        status: Status::Shadow,
+        thresholds: Thresholds::default(),
+        promotion: Promotion::default(),
+    };
+    routine.stats.routes.insert(
+        "ui#1".into(),
+        RouteStats {
+            runs: 5,
+            ok: 5,
+            done_p50_ms: Some(150),
+        },
+    );
+    let ctx = RunContext::new("r1", "next week", Tier::Reflex).with_app(APP);
+    let out = exec.run_routine(&routine, &SlotValues::new(), &ctx, &CancelToken::new());
+    assert!(matches!(out.status, RunStatus::Done), "{:?}", out.status);
+    assert_eq!(route_used(&out), 1, "evidence beats the tie-break");
+}
+
+#[test]
+fn a_menu_item_that_stays_disabled_falls_back_to_the_next_route() {
+    let desk = Desk::new(true, Duration::ZERO);
+    *desk.stale_reads.lock().unwrap() = usize::MAX;
+    let (out, _) = both_routes(&desk);
+    assert!(matches!(out.status, RunStatus::Done), "{:?}", out.status);
+    assert_eq!(route_used(&out), 0);
+    assert_eq!(desk.weeks.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        desk.keys_sent.load(Ordering::SeqCst),
+        1,
+        "the item was never pressed"
+    );
+    assert!(
+        matches!(
+            &out.skipped[..],
+            [RouteSkip {
+                index: 1,
+                reason: SkipReason::Unusable(_),
+                ..
+            }]
+        ),
+        "{:?}",
+        out.skipped
+    );
+}
+
+#[test]
+fn a_missing_menu_item_falls_back_to_the_next_route() {
+    let desk = Desk::new(true, Duration::ZERO);
+    desk.menu_missing.store(true, Ordering::SeqCst);
+    let (out, _) = both_routes(&desk);
+    assert!(matches!(out.status, RunStatus::Done), "{:?}", out.status);
+    assert_eq!(route_used(&out), 0);
+    assert_eq!(desk.weeks.load(Ordering::SeqCst), 1);
+    assert!(
+        matches!(
+            &out.skipped[..],
+            [RouteSkip {
+                index: 1,
+                reason: SkipReason::Unusable(_),
+                ..
+            }]
+        ),
+        "{:?}",
+        out.skipped
+    );
+}
+
+#[test]
+fn a_missing_menu_item_on_the_last_route_still_fails_as_not_found() {
+    let desk = Desk::new(true, Duration::ZERO);
+    desk.menu_missing.store(true, Ordering::SeqCst);
+    let (out, _) = run(&desk, vec![menu_tomorrow()], true);
+    assert!(
+        matches!(
+            out.status,
+            RunStatus::Failed(ExecError::Act(ActError::NotFound(_)))
+        ),
+        "{:?}",
+        out.status
+    );
 }

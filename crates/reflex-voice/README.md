@@ -138,6 +138,32 @@ is the app that launched the helper, not the helper itself:
 - `reflex-voice-coreml --check-mic` prints the status without prompting and
   without opening the microphone.
 
+### Key down and key up timing
+
+- **Between presses** the helper keeps an audio engine allocated, with its
+  tap installed and `prepare()` done, but not started. The input device is
+  not running, so the microphone is closed and the indicator is off. A
+  non-recording probe showed `prepare()` does not start the device. The
+  engine is prepared at launch only if permission is already granted (no
+  prompt). It is made again when the default input device or the engine's
+  configuration changes.
+- **Key down** only starts the engine. The utterance's start time is taken
+  when `start()` returns.
+- **Key up** does not cut the tail. The press ends when the buffer that holds
+  the key-up instant arrives (300 ms at most), and the audio after key up is
+  trimmed. This can add up to one buffer to the time before the final.
+- **Timing per press.** The helper sends a `capture` line with:
+  - the time from key down to the first captured sample;
+  - the engine start time;
+  - whether the engine was prepared ahead;
+  - how the tail ended.
+- **Where to read it.** `LocalTranscriber::last_capture()` returns it, and
+  the library writes it to stderr as one line,
+  `reflex-voice: capture: key down to first captured sample N ms …`. The
+  `ptt` example and `--self-test` print it too.
+- With file input (`Input::Samples`, the test WAVs), the helper gets
+  `--no-mic` and prepares no engine.
+
 ### Self-test (records the microphone)
 
 ```sh
@@ -313,8 +339,9 @@ WER was 12.5%. The tests ran under `sandbox-exec` with the network denied.
 Microphone, run once with `ptt --seconds 6` while `say` played "message Jack
 on Slack" through the speakers. The partials and the final arrived (final
 "Message Jack on Slack.", 78 ms after key up). The clip held 5.70 s of a
-6.01 s press, so about 0.3 s of audio after key down is lost while
-AVAudioEngine starts.
+6.01 s press, so about 0.3 s was lost. That run predates the prepared
+engine and the key-up tail wait below; the gap with them has not been
+measured with a microphone yet.
 
 ## Running the benchmark
 

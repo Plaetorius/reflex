@@ -52,7 +52,7 @@ pub mod session;
 pub mod test_audio;
 mod transcriber;
 
-pub use protocol::MicPermission;
+pub use protocol::{CaptureTiming, MicPermission};
 pub use reflex_types::{
     AudioClip, Transcriber, TranscriptEvent, TranscriptUpdate, UtteranceSound, VoiceError,
     WordSound,

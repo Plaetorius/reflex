@@ -886,6 +886,14 @@ fn app_name_variants(apps: &[InstalledApp]) -> AppNameTable {
             .collect();
         table.variants.insert(key.clone(), kept);
     }
+    for (bundle, alias) in APP_ALIASES {
+        if owners.contains_key(alias) {
+            continue;
+        }
+        if let Some(names) = table.variants.get_mut(*bundle) {
+            names.push((*alias).to_owned());
+        }
+    }
     table
 }
 
@@ -1264,17 +1272,25 @@ pub(crate) fn norm(s: &str) -> String {
 }
 
 /// The phrasings of a generated "open X" routine, in trigger order: each
-/// is followed by every spoken name of the app.
+/// is followed by every spoken name of the app. The generated open also
+/// has every name alone ("slack"), after these.
 pub const OPEN_PHRASINGS: &[&str] = &[
     "open",
     "launch",
     "start",
     "switch to",
     "go to",
+    "go back to",
+    "back to",
     "show",
     "bring up",
     "focus",
 ];
+
+/// Spoken names of an app that its name does not give, as (bundle id
+/// lowercased, name): each is added to the app's names when that app is
+/// installed and no installed app has the name already.
+const APP_ALIASES: &[(&str, &str)] = &[("com.apple.music", "itunes")];
 
 /// How long a generated quit step waits for the app to exit, in
 /// milliseconds. The executor's launch timeout lives in reflex-act, which
@@ -1366,10 +1382,13 @@ impl AppVerb {
             AppVerb::Quit => Some("quit"),
         }
     }
-    /// True when a hand-written routine of the same verb for the app
-    /// suppresses the generated one whole (quit: the hand-written quits
-    /// are shadow on purpose). An open is only kept off the hand-written
-    /// routines' triggers and the app's negatives.
+    /// True when an active hand-written routine of the same verb for the
+    /// app suppresses the generated one whole (quit). An open is only kept
+    /// off the hand-written routines' triggers and the app's negatives. A
+    /// quit is kept off the active hand-written triggers only: a shadow
+    /// routine never answers, so a shadow quit (`slack.quit`) leaves the
+    /// generated quit whole, and another routine's negatives ("quit slack"
+    /// of `slack.open`) only keep that routine off the phrase.
     fn suppressed_by_hand_written(self) -> bool {
         matches!(self, AppVerb::Quit)
     }
@@ -1386,8 +1405,9 @@ impl AppVerb {
 ///
 /// - id `open.<bundle id, lowercased>`, verb `open`, `active`, source
 ///   `app_map`, `valid_for` the bundle id;
-/// - triggers `open x`, `launch x` and `switch to x`, with `x` the display
-///   name lowercased; negatives `quit x`, `close x`, `exit x`; opposites
+/// - triggers each of [`OPEN_PHRASINGS`] with `x`, then `x` alone, for
+///   every spoken name `x` of the app (display name lowercased, short
+///   names, and an alias such as "itunes" for Music); negatives `quit x`, `close x`, `exit x`; opposites
 ///   `quit x`, `close x`;
 /// - goal and check `frontmost("<bundle id>")`.
 ///
@@ -1408,10 +1428,13 @@ pub fn open_routines(apps: &[InstalledApp], handwritten: &[Routine]) -> Vec<Rout
 }
 
 /// One "quit X" routine per installed app, built by the same generator as
-/// [`open_routines`] with the same precedence (a hand-written routine
-/// without slots that quits the bundle id, a taken id, or taken triggers
-/// win: unlike open, a hand-written quit suppresses the generated quit
-/// whole), except for the apps in [`NO_GENERATED_QUIT`]:
+/// [`open_routines`], except for the apps in [`NO_GENERATED_QUIT`]. Only
+/// active hand-written routines take precedence: an active routine
+/// without slots that quits the bundle id suppresses the generated quit
+/// whole, and a trigger of an active routine is dropped. A shadow quit
+/// (which never answers) and the negatives of other routines change
+/// nothing, so every such app keeps one active routine answering
+/// "quit x", "close x" and "exit x". A taken id still wins.
 ///
 /// - id `quit.<bundle id, lowercased>`, verb `quit`, `active`, source
 ///   `app_map`, not reversible, and the step declares risk `quit`, so the
@@ -1477,13 +1500,16 @@ fn app_routines(
     handwritten: &[Routine],
     app_templates: &[String],
 ) -> Vec<Routine> {
+    let answers = |r: &&Routine| !kind.suppressed_by_hand_written() || r.status == Status::Active;
     let mut triggers: HashSet<String> = handwritten
         .iter()
+        .filter(answers)
         .flat_map(|r| r.triggers.iter().map(|t| norm(t)))
         .collect();
     let ids: HashSet<&RoutineId> = handwritten.iter().map(|r| &r.id).collect();
     let covered: HashSet<String> = handwritten
         .iter()
+        .filter(answers)
         .filter(|r| r.slots.is_empty())
         .flat_map(|r| r.routes.iter().flat_map(Route::steps))
         .filter_map(|s| kind.target(&s.action))
@@ -1497,7 +1523,7 @@ fn app_routines(
         let Some(variants) = names.variants.get(&key).filter(|v| !v.is_empty()) else {
             continue;
         };
-        // A hand-written quit suppresses the generated quit whole; a
+        // An active hand-written quit suppresses the generated quit whole; a
         // hand-written open only takes its own triggers (below).
         let suppressed = kind.suppressed_by_hand_written() && covered.contains(&key);
         if kind.excluded(&key) || suppressed || !done.insert(key.clone()) {
@@ -1526,9 +1552,15 @@ fn app_routines(
                 .iter()
                 .map(move |name| t.replace(crate::phrases::APP_PLACEHOLDER, name))
         });
+        // An open also answers to every name alone.
+        let bare: &[String] = match kind {
+            AppVerb::Open => variants,
+            AppVerb::Quit => &[],
+        };
         let mut fresh: Vec<String> = Vec::new();
         for t in phrase(kind.trigger_verbs(), variants)
             .into_iter()
+            .chain(bare.iter().cloned())
             .chain(from_templates)
         {
             if !triggers.contains(&t) && !refused.contains(&t) && !fresh.contains(&t) {

@@ -312,6 +312,10 @@ pub enum SkipReason {
     /// A slot value the route needs is missing, or has no such field (a
     /// link needing `{person.user_id}` when the slot is plain text).
     MissingSlot(String),
+    /// A later step presses an element that is not there or stayed
+    /// disabled; nothing of that step was sent. The steps before it (no
+    /// risk label) were run; the next route runs its own.
+    Unusable(String),
 }
 
 /// A route that was skipped before it had any effect.

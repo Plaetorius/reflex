@@ -353,6 +353,91 @@ pub fn merge(facts: &RequestFacts, runs: &[RequestRecord]) -> RequestRecord {
     }
 }
 
+/// A recorder that passes records on without request text (config
+/// `log_text: false`): the request of every request and action record is
+/// empty, an action's typed text is redacted, a correction record (raw and
+/// corrected transcripts) is not passed on, and a sound record keeps its
+/// vectors but not its entity names. Routine, outcome and timings are kept.
+pub struct TextFree(pub Arc<dyn Recorder>);
+
+impl Recorder for TextFree {
+    fn record(&self, record: &ActionRecord) {
+        let mut r = record.clone();
+        r.request = String::new();
+        r.action = without_text(&r.action);
+        // A check can hold a slot value ("window.title == …"): only its
+        // kind and result are kept.
+        if let Some(c) = r.check.as_mut() {
+            c.predicate = TEXT_MARK.to_owned();
+        }
+        r.error = r.error.map(|_| TEXT_MARK.to_owned());
+        self.0.record(&r);
+    }
+
+    fn record_request(&self, record: &RequestRecord) {
+        let mut r = record.clone();
+        r.request = String::new();
+        self.0.record_request(&r);
+    }
+
+    fn record_sound(&self, record: &reflex_types::SoundRecord) {
+        let mut r = record.clone();
+        for e in &mut r.entities {
+            e.entity = String::new();
+        }
+        self.0.record_sound(&r);
+    }
+
+    fn record_correction(&self, _record: &reflex_types::CorrectionRecord) {}
+}
+
+/// What replaces a text in a record written without text.
+const TEXT_MARK: &str = "<redacted>";
+
+/// An action with every text that may come from the request replaced: a
+/// key chord, an app id, a scroll and an element's role or identifier are
+/// kept; typed text, URLs, titles and labels are not.
+fn without_text(action: &reflex_types::StepAction) -> reflex_types::StepAction {
+    use reflex_types::StepAction as A;
+    if matches!(
+        action,
+        A::Press(_) | A::Launch(_) | A::Quit(_) | A::Scroll { .. }
+    ) {
+        return action.clone();
+    }
+    fn walk(v: &mut serde_json::Value, key: Option<&str>) {
+        match v {
+            serde_json::Value::String(s) if !matches!(key, Some("role" | "identifier")) => {
+                *s = TEXT_MARK.to_owned();
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(|x| walk(x, key)),
+            serde_json::Value::Object(o) => {
+                for (k, x) in o.iter_mut() {
+                    walk(x, Some(k.as_str()));
+                }
+            }
+            _ => {}
+        }
+    }
+    serde_json::to_value(action)
+        .ok()
+        .and_then(|mut v| {
+            walk(&mut v, None);
+            serde_json::from_value(v).ok()
+        })
+        .unwrap_or_else(|| action.redacted())
+}
+
+/// The recorder for the logs: as is, or [`TextFree`] when `log_text` is
+/// false.
+pub fn for_logs(inner: Arc<dyn Recorder>, log_text: bool) -> Arc<dyn Recorder> {
+    if log_text {
+        inner
+    } else {
+        Arc::new(TextFree(inner))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -242,6 +242,15 @@ fn microphone_path_with_fake_capture() {
     assert_well_formed(&ev);
     assert_eq!(finals(&ev), vec!["open slack".to_string()]);
     assert!(t.last_utterance_audio().is_some());
+    // The capture line comes before the final.
+    let c = t.last_capture().expect("capture timing");
+    assert_eq!(c.first_sample_ms, Some(100.0));
+    assert!(c.prepared && c.tail_complete);
+    assert!(
+        c.to_string()
+            .starts_with("key down to first captured sample 100 ms"),
+        "{c}"
+    );
 }
 
 #[test]
@@ -431,6 +440,7 @@ fn test_dir_plays_the_next_wav_at_each_press_without_the_microphone() {
         got.extend(finals(&ev));
     }
     assert_eq!(got, ["one", "one two", "one two three"]);
+    assert_eq!(t.last_capture(), None, "no capture timing for file input");
     assert_eq!(t.take_error(), None);
     // After the last file the press is refused and nothing is sent.
     match t.start() {

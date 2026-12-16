@@ -12,16 +12,28 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The open phrasings, in trigger order.
-const OPEN_VERBS: [&str; 8] = [
+const OPEN_VERBS: [&str; 10] = [
     "open",
     "launch",
     "start",
     "switch to",
     "go to",
+    "go back to",
+    "back to",
     "show",
     "bring up",
     "focus",
 ];
+
+/// The generated open triggers of one name: every phrasing, then the name
+/// alone.
+fn open_triggers(name: &str) -> Vec<String> {
+    OPEN_VERBS
+        .iter()
+        .map(|v| format!("{v} {name}"))
+        .chain([name.to_owned()])
+        .collect()
+}
 
 fn app(name: &str, bundle: &str) -> InstalledApp {
     InstalledApp {
@@ -122,6 +134,7 @@ fn installed_apps_get_open_routines_and_hand_written_ones_win() {
     let expected: Vec<String> = ["example notes", "notes"]
         .iter()
         .flat_map(|n| OPEN_VERBS.map(|v| format!("{v} {n}")))
+        .chain(["example notes".to_owned(), "notes".to_owned()])
         .collect();
     assert_eq!(notes.triggers, expected);
     assert_eq!(notes.verb.as_deref(), Some("open"));
@@ -172,13 +185,7 @@ fn a_trigger_taken_by_a_hand_written_routine_is_dropped() {
     taken.routes.clear(); // launches nothing: only the trigger clashes
     let out = open_routines(&[app("Mail", "dev.example.othermail")], &[taken]);
     assert_eq!(out.len(), 1);
-    assert_eq!(
-        out[0].triggers,
-        OPEN_VERBS[1..]
-            .iter()
-            .map(|v| format!("{v} mail"))
-            .collect::<Vec<_>>()
-    );
+    assert_eq!(out[0].triggers, open_triggers("mail")[1..].to_vec());
 }
 
 #[test]
@@ -508,7 +515,18 @@ fn a_hand_written_quit_wins_over_the_generated_one() {
     let q = quit_routines(&[app("Obsidian", "dev.example.other")], &[mine]);
     assert_eq!(q[0].triggers, ["quit obsidian", "exit obsidian"]);
 
-    // At start, the bundled chrome.quit and mail.quit win.
+    // A shadow quit never answers: the generated quit keeps every trigger.
+    let mut shadow = quit_routines(&[app("Obsidian", "md.obsidian")], &[]).remove(0);
+    shadow.id = RoutineId::from("obsidian.quit");
+    shadow.status = Status::Shadow;
+    let q = quit_routines(&[app("Obsidian", "md.obsidian")], &[shadow]);
+    assert_eq!(
+        q[0].triggers,
+        ["quit obsidian", "close obsidian", "exit obsidian"]
+    );
+
+    // At start, the bundled chrome.quit and mail.quit are shadow: the
+    // generated quits answer, and the hand-written ones stay in shadow.
     let store = SqliteStore::open_in_memory().unwrap();
     let startup = Startup {
         installed_apps: vec![
@@ -519,15 +537,18 @@ fn a_hand_written_quit_wins_over_the_generated_one() {
         ..Startup::default()
     };
     let report = store.load_at_start(&startup).unwrap();
-    assert_eq!(report.generated_quit, 1, "{report}");
+    assert_eq!(report.generated_quit, 3, "{report}");
     let all = ids(&store);
-    assert!(all.contains(&"quit.md.obsidian".to_owned()));
     assert!(all.contains(&"chrome.quit".to_owned()));
-    assert!(!all
-        .iter()
-        .any(|i| i == "quit.com.google.chrome" || i == "quit.com.apple.mail"));
     let active = store.all_routines(Some(Status::Active)).unwrap();
-    assert!(by_id(&active, "quit.md.obsidian").is_some());
+    for id in [
+        "quit.md.obsidian",
+        "quit.com.google.chrome",
+        "quit.com.apple.mail",
+    ] {
+        assert!(by_id(&active, id).is_some(), "{id}");
+    }
+    assert!(by_id(&active, "chrome.quit").is_none());
 }
 
 fn triggers_of(rs: &[reflex_types::Routine], id: &str) -> Vec<String> {
@@ -556,7 +577,7 @@ fn an_app_with_a_qualifier_answers_to_its_short_name() {
     }
     // The full name comes first.
     assert_eq!(o[0], "open t3 code beta");
-    assert_eq!(o.len(), 16, "8 phrasings x 2 names");
+    assert_eq!(o.len(), 22, "10 phrasings and the name alone x 2 names");
     let q = triggers_of(&quit, "quit.com.t3tools.t3code");
     assert!(q.contains(&"quit t3 code".to_owned()));
     assert!(q.contains(&"close t3 code beta".to_owned()));
@@ -596,7 +617,7 @@ fn a_shared_short_name_belongs_to_the_app_whose_full_name_it_is() {
     assert!(triggers_of(&open, "open.com.apple.dt.xcode").contains(&"open xcode".to_owned()));
     assert_eq!(
         triggers_of(&open, "open.com.apple.dt.xcode16"),
-        OPEN_VERBS.map(|v| format!("{v} xcode 16"))
+        open_triggers("xcode 16")
     );
 }
 
@@ -660,15 +681,15 @@ fn a_name_two_apps_share_only_by_a_qualifier_is_dropped_for_both() {
 #[test]
 fn trigger_counts_stay_bounded() {
     assert_eq!(reflex_store::OPEN_PHRASINGS, OPEN_VERBS);
-    // A typical app has one name: 8 open and 3 quit triggers.
+    // A typical app has one name: 11 open and 3 quit triggers.
     let one = [app("Slackish", "dev.example.slackish")];
-    assert_eq!(open_routines(&one, &[])[0].triggers.len(), 8);
+    assert_eq!(open_routines(&one, &[])[0].triggers.len(), 11);
     assert_eq!(quit_routines(&one, &[])[0].triggers.len(), 3);
     // Never more than MAX_NAME_VARIANTS names per app.
     let mut many = app("Foo Bar 2 (Beta)", "dev.example.many");
     many.path = PathBuf::from("Foo Bar Two Preview.app");
     let open = open_routines(&[many], &[]);
-    assert!(open[0].triggers.len() <= 8 * reflex_store::MAX_NAME_VARIANTS);
+    assert!(open[0].triggers.len() <= 11 * reflex_store::MAX_NAME_VARIANTS);
     // 110 apps: report the total for a typical spread.
     let apps: Vec<InstalledApp> = (0..110)
         .map(|i| {
@@ -710,17 +731,15 @@ fn a_hand_written_open_takes_only_its_own_triggers_and_negatives() {
     assert!(triggers_of(&all, "calendar.open").contains(&"open calendar".to_owned()));
     assert!(triggers_of(&all, "open.md.obsidian").contains(&"focus obsidian".to_owned()));
     assert!(triggers_of(&all, "open.com.apple.notes").contains(&"show notes".to_owned()));
-    // Every generated open trigger is unique across all routines.
+    // Every trigger is unique across the active routines.
     let mut seen = std::collections::HashSet::new();
-    for r in &all {
+    for r in all.iter().filter(|r| r.status == Status::Active) {
         for t in &r.triggers {
             assert!(seen.insert(t.clone()), "{t} twice");
         }
     }
-    // Quit keeps whole-routine suppression: chrome.quit is shadow on purpose.
-    assert!(!all
-        .iter()
-        .any(|r| r.id.as_str() == "quit.com.google.chrome"));
+    // chrome.quit is shadow: it never answers, so the generated quit does.
+    assert!(triggers_of(&all, "quit.com.google.chrome").contains(&"close google chrome".to_owned()));
     assert!(triggers_of(&all, "open.com.google.chrome").contains(&"go to google chrome".to_owned()));
 
     // A negative of the app's hand-written routines is never a generated
@@ -792,4 +811,149 @@ fn short_names_drop_generic_words_and_use_distinct_words() {
     let open = open_routines(&apps, &[mine]);
     assert!(owner(&open, "open brave").is_empty());
     assert_eq!(owner(&open, "go to brave"), ["open.com.brave.browser"]);
+}
+
+/// The active routines that answer `phrase`: it is one of their triggers
+/// and none of their negatives.
+fn answering<'a>(rs: &'a [reflex_types::Routine], phrase: &str) -> Vec<&'a str> {
+    rs.iter()
+        .filter(|r| r.status == Status::Active)
+        .filter(|r| r.triggers.iter().any(|t| t == phrase))
+        .filter(|r| !r.negatives.iter().any(|n| n == phrase))
+        .map(|r| r.id.as_str())
+        .collect()
+}
+
+#[test]
+fn every_mapped_app_has_one_active_quit_answer() {
+    // Every app of the repo's maps folder, installed under its first name.
+    let maps = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../maps");
+    let mut apps = Vec::new();
+    for entry in std::fs::read_dir(&maps).unwrap() {
+        let path = entry.unwrap().path();
+        let is_yaml = path.extension().is_some_and(|e| e == "yaml");
+        if !is_yaml || path.file_name().is_some_and(|n| n == "phrases.yaml") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let map: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).unwrap();
+        let bundle = map["bundle_id"].as_str().unwrap().to_owned();
+        let name = map["names"][0].as_str().unwrap().to_owned();
+        apps.push((name, bundle));
+    }
+    assert!(apps.len() >= 8, "{apps:?}");
+    let store = SqliteStore::open_in_memory().unwrap();
+    let startup = Startup {
+        installed_apps: apps.iter().map(|(n, b)| app(n, b)).collect(),
+        ..Startup::default()
+    };
+    let report = store.load_at_start(&startup).unwrap();
+    assert!(report.is_ok(), "{report}");
+    let all = store.all_routines(None).unwrap();
+    let mut checked = 0;
+    for (name, bundle) in &apps {
+        if reflex_store::NO_GENERATED_QUIT.contains(&bundle.to_lowercase().as_str()) {
+            continue;
+        }
+        let name = name.to_lowercase();
+        for verb in ["quit", "close", "exit"] {
+            let phrase = format!("{verb} {name}");
+            let who = answering(&all, &phrase);
+            assert_eq!(who.len(), 1, "{phrase}: {who:?}");
+        }
+        checked += 1;
+    }
+    // Slack, Safari, Mail, Chrome and System Settings have a shadow quit.
+    assert!(checked >= 8, "{checked}");
+    for (phrase, id) in [
+        ("close slack", "quit.com.tinyspeck.slackmacgap"),
+        ("quit slack", "quit.com.tinyspeck.slackmacgap"),
+        ("close safari", "quit.com.apple.safari"),
+        ("close mail", "quit.com.apple.mail"),
+        ("close chrome", "quit.com.google.chrome"),
+        ("close system settings", "quit.com.apple.systempreferences"),
+    ] {
+        assert_eq!(answering(&all, phrase), [id], "{phrase}");
+    }
+    // The shadow quits are kept, still shadow.
+    let slack_quit = by_id(&all, "slack.quit").unwrap();
+    assert_eq!(slack_quit.status, Status::Shadow);
+}
+
+#[test]
+fn an_active_hand_written_quit_still_suppresses_the_generated_one() {
+    let mut mine = quit_routines(&[app("Slack", "com.tinyspeck.slackmacgap")], &[]).remove(0);
+    mine.id = RoutineId::from("slack.quit");
+    mine.status = Status::Active;
+    // slack.open's negatives do not touch the generated quit.
+    let mut open = open_routines(&[app("Slack", "com.tinyspeck.slackmacgap")], &[]).remove(0);
+    open.id = RoutineId::from("slack.open");
+    open.negatives = vec!["quit slack".into(), "close slack".into()];
+    let apps = [app("Slack", "com.tinyspeck.slackmacgap")];
+    let q = quit_routines(&apps, std::slice::from_ref(&open));
+    assert_eq!(q[0].triggers, ["quit slack", "close slack", "exit slack"]);
+    assert!(quit_routines(&apps, &[open, mine]).is_empty());
+}
+
+#[test]
+fn open_answers_to_go_back_to_and_to_the_name_alone() {
+    let apps = [
+        app("Slack", "com.tinyspeck.slackmacgap"),
+        app("T3 Code (Beta)", "com.t3tools.t3code"),
+    ];
+    let open = open_routines(&apps, &[]);
+    let slack = triggers_of(&open, "open.com.tinyspeck.slackmacgap");
+    for t in [
+        "go to slack",
+        "go back to slack",
+        "back to slack",
+        "show slack",
+        "slack",
+    ] {
+        assert!(slack.contains(&t.to_owned()), "{t} missing from {slack:?}");
+    }
+    let t3 = triggers_of(&open, "open.com.t3tools.t3code");
+    for t in ["t3 code", "t3 code beta", "back to t3 code"] {
+        assert!(t3.contains(&t.to_owned()), "{t} missing from {t3:?}");
+    }
+    // Quit never answers to the name alone.
+    for r in quit_routines(&apps, &[]) {
+        assert!(
+            r.triggers.iter().all(|t| t.contains(' ')),
+            "{:?}",
+            r.triggers
+        );
+    }
+    // A hand-written trigger of the same words wins over the name alone.
+    let mut mine = open
+        .iter()
+        .find(|r| r.id.as_str().contains("slack"))
+        .unwrap()
+        .clone();
+    mine.id = RoutineId::from("mine.slack");
+    mine.triggers = vec!["slack".into()];
+    mine.routes.clear();
+    let open = open_routines(&apps, &[mine]);
+    let slack = triggers_of(&open, "open.com.tinyspeck.slackmacgap");
+    assert!(!slack.contains(&"slack".to_owned()), "{slack:?}");
+    assert!(slack.contains(&"go back to slack".to_owned()));
+}
+
+#[test]
+fn itunes_opens_and_quits_music_unless_an_itunes_is_installed() {
+    let music = app("Music", "com.apple.Music");
+    let apps = [music.clone(), app("Obsidian", "md.obsidian")];
+    let open = open_routines(&apps, &[]);
+    let quit = quit_routines(&apps, &[]);
+    assert_eq!(answering(&open, "open itunes"), ["open.com.apple.music"]);
+    assert_eq!(answering(&open, "itunes"), ["open.com.apple.music"]);
+    assert_eq!(answering(&quit, "quit itunes"), ["quit.com.apple.music"]);
+    assert_eq!(answering(&quit, "close itunes"), ["quit.com.apple.music"]);
+    assert_eq!(answering(&open, "open music"), ["open.com.apple.music"]);
+
+    let apps = [music, app("iTunes", "com.apple.iTunes")];
+    let open = open_routines(&apps, &[]);
+    let quit = quit_routines(&apps, &[]);
+    assert_eq!(answering(&open, "open itunes"), ["open.com.apple.itunes"]);
+    assert_eq!(answering(&quit, "quit itunes"), ["quit.com.apple.itunes"]);
 }

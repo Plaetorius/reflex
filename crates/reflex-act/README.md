@@ -461,9 +461,18 @@ risk-labelled step was delivered, no end escalates.
   An `ax_press` or `choose` whose target reads disabled when gated is held
   back in drive mode: the target is read again every 25 ms, for at most
   1 s, until it reads enabled, then the gate runs again on what changed.
-  An app keeps the disabled state of its menu items for about a second
-  after they were read while it was in the background, even once it is in
-  front, and it ignores a press on them during that time. The sink checks the system's
+  Still disabled, it is not pressed: the step fails as unsupported. An app
+  keeps the disabled state of its menu items for about a second after they
+  were read while it was in the background, even once it is in front, and
+  it ignores a press on them during that time. So when the target app is
+  not in front at the start of a run (judged without reading its tree),
+  routes with no proven time-to-done are reordered: API and link routes,
+  then routes that only send keys, then routes that press an element.
+  Proven routes keep their measured order first; in front, the given
+  order is kept. A press step after the first whose element is missing or
+  stayed disabled, with nothing of it sent and no risk label on it or
+  before it, hands the run to the next route (`SkipReason::Unusable`); on
+  the last route the failure stands. The goal still decides success. The sink checks the system's
   front process (`reflex_ax::front_pid`) again right before every event.
   Scroll in drive mode goes to the HID level, with the same check. The
   target process is the one the gated tree came from; a delivery is

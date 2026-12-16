@@ -372,6 +372,12 @@ pub struct Config {
     pub project_dirs: Vec<String>,
     /// Routines read from app menus.
     pub menus: Menus,
+    /// Keep the request text in the logs (`logs/requests.jsonl` and the
+    /// files beside it). When false every record is written with its
+    /// request text empty (routine, outcome and timings kept), typed text
+    /// in actions redacted, and no correction record and no entity name is
+    /// written. What the session learns in memory is not affected.
+    pub log_text: bool,
 }
 
 impl Config {
@@ -400,6 +406,7 @@ impl Default for Config {
             confirm_countdown_ms: 15000,
             project_dirs: Vec::new(),
             menus: Menus::default(),
+            log_text: true,
         }
     }
 }
@@ -451,6 +458,11 @@ confirm_countdown_ms: 15000
 # dependency and repository names help correct what you said.
 # Example: project_dirs: [\"~/code/myapp\"]
 project_dirs: []
+
+# Keep what you said or typed in the request log (logs/requests.jsonl).
+# false: every record is kept without its text (routine, outcome and
+# timings stay), and no transcript or correction is written to disk.
+log_text: true
 
 # Routines read from each app's menu bar, so a request works in an app with
 # no hand-written map. Off until it has run on real apps: when false, no

@@ -70,6 +70,49 @@ impl MicPermission {
     }
 }
 
+/// Where the audio of one microphone press went, measured by the helper
+/// (the `capture` line). Times in ms.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaptureTiming {
+    /// From key down (the helper receiving it) to the capture time of the
+    /// first sample delivered. `None` when no audio arrived.
+    pub first_sample_ms: Option<f64>,
+    /// Time `engine.start()` took.
+    pub start_ms: f64,
+    /// Whether the audio engine was prepared before the key went down.
+    pub prepared: bool,
+    /// From key down to key up. `None` if the press ended otherwise.
+    pub held_ms: Option<f64>,
+    /// How far past key up the delivered audio reaches; about 0 when the
+    /// buffer holding key up arrived (the audio after key up is cut).
+    pub tail_ms: Option<f64>,
+    /// Whether the buffer holding key up arrived before the helper gave up.
+    pub tail_complete: bool,
+}
+
+impl std::fmt::Display for CaptureTiming {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ms = |x: Option<f64>| x.map_or("none".to_string(), |v| format!("{v:.0} ms"));
+        write!(
+            f,
+            "key down to first captured sample {} (engine start {:.0} ms, {}); audio after key up {}{}",
+            ms(self.first_sample_ms),
+            self.start_ms,
+            if self.prepared {
+                "engine prepared ahead"
+            } else {
+                "engine made at key down"
+            },
+            ms(self.tail_ms),
+            if self.tail_complete {
+                ""
+            } else {
+                ", key-up buffer not seen"
+            }
+        )
+    }
+}
+
 /// One line from the helper.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HelperLine {
@@ -119,6 +162,9 @@ pub enum HelperLine {
         /// Why there are none, if it failed.
         error: Option<String>,
     },
+    /// Capture timing of the microphone press that just ended, before its
+    /// clip.
+    Capture(CaptureTiming),
     /// Something failed.
     Error {
         /// `not_permitted`, `no_input`, `load`, `runtime`, or empty.
@@ -168,6 +214,18 @@ pub fn parse_line(line: &str) -> Result<HelperLine, String> {
         }
         Some("done") => HelperLine::Done,
         Some("sound") => parse_sound(&v)?,
+        Some("capture") => {
+            let f = |k: &str| v.get(k).and_then(|x| x.as_f64());
+            let b = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+            HelperLine::Capture(CaptureTiming {
+                first_sample_ms: f("first_sample_ms"),
+                start_ms: f("start_ms").unwrap_or(0.0),
+                prepared: b("prepared"),
+                held_ms: f("held_ms"),
+                tail_ms: f("tail_ms"),
+                tail_complete: b("tail_complete"),
+            })
+        }
         Some("error") => HelperLine::Error {
             kind: s("kind"),
             message: s("message"),
@@ -338,5 +396,29 @@ mod tests {
                 samples
             })
         );
+    }
+
+    #[test]
+    fn capture_line() {
+        let l = parse_line(
+            r#"{"ev":"capture","first_sample_ms":42.5,"start_ms":30,"prepared":true,"held_ms":900,"tail_ms":0.4,"tail_complete":true}"#,
+        )
+        .unwrap();
+        let HelperLine::Capture(c) = l else {
+            panic!("{l:?}")
+        };
+        assert_eq!(c.first_sample_ms, Some(42.5));
+        assert_eq!(c.held_ms, Some(900.0));
+        assert!(c.prepared && c.tail_complete);
+        assert_eq!(
+            c.to_string(),
+            "key down to first captured sample 42 ms (engine start 30 ms, engine prepared ahead); audio after key up 0 ms"
+        );
+        let l = parse_line(r#"{"ev":"capture","start_ms":5,"prepared":false}"#).unwrap();
+        let HelperLine::Capture(c) = l else {
+            panic!("{l:?}")
+        };
+        assert_eq!(c.first_sample_ms, None);
+        assert!(c.to_string().ends_with("key-up buffer not seen"), "{c}");
     }
 }

@@ -131,6 +131,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 c.samples.len() as f64 / f64::from(c.sample_rate)
             );
         }
+        if let Some(c) = t.last_capture() {
+            println!("[capture: {c}]");
+        }
         if let Some(e) = t.take_error() {
             eprintln!("error: {e}");
         }

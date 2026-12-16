@@ -296,7 +296,10 @@ fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Bui
         lines.clone(),
         Duration::from_millis(config.confirm_countdown_ms),
     ));
-    let recorder: Arc<dyn Recorder> = Arc::new(PrintingRecorder(recorder_for(o.target)));
+    let recorder: Arc<dyn Recorder> = Arc::new(PrintingRecorder(crate::record::for_logs(
+        recorder_for(o.target),
+        config.log_text,
+    )));
     let last = Arc::new(std::sync::Mutex::new(None));
     let sink = {
         let last = last.clone();
@@ -616,10 +619,11 @@ fn serve_command(o: &Options) -> i32 {
     let (vocab_planner, forms) = (fb.vocab_planner, fb.forms);
     let project_dirs = config.project_paths();
     let menus_enabled = config.menus.enabled;
+    let log_text = config.log_text;
     let countdown_ms = config.confirm_countdown_ms;
     let stdin = std::io::stdin().lock();
     let result = crate::serve::serve(stdin, std::io::stdout(), info, move |confirmer| {
-        let recorder = recorder_for(target);
+        let recorder = crate::record::for_logs(recorder_for(target), log_text);
         let mut parts = match target {
             Target::Fixture => {
                 setup::fixture_parts(Arc::new(FixtureWorld::new()), mode, confirmer, recorder)?

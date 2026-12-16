@@ -9,7 +9,7 @@
 //! nothing leaves the machine: this module has no network or file-writing code.
 
 use crate::locate::{self, ModelDirs};
-use crate::protocol::{self, HelperLine, MicPermission};
+use crate::protocol::{self, CaptureTiming, HelperLine, MicPermission};
 use crate::session::Session;
 use reflex_types::{AudioClip, Transcriber, TranscriptEvent, UtteranceSound, VoiceError};
 use std::collections::VecDeque;
@@ -127,6 +127,7 @@ struct State {
     last_clip: Option<AudioClip>,
     /// Sound vectors of the latest key press, once they arrived.
     last_sound: Option<UtteranceSound>,
+    last_capture: Option<CaptureTiming>,
     /// Key presses started on the current helper, and sound lines received
     /// from it (one per press, in order). The latest press's sound is in when
     /// they are equal.
@@ -231,6 +232,11 @@ impl LocalTranscriber {
         chunk_ms: u32,
     ) -> Result<Self, VoiceError> {
         command.args.push("--live".into());
+        if !matches!(input, Input::Microphone) {
+            // Audio comes from the caller: the helper does not prepare the
+            // audio engine ahead.
+            command.args.push("--no-mic".into());
+        }
         let inner = Arc::new(Inner {
             command,
             input,
@@ -246,6 +252,7 @@ impl LocalTranscriber {
                 restarted: false,
                 last_clip: None,
                 last_sound: None,
+                last_capture: None,
                 presses: 0,
                 sounds: 0,
                 last_error: None,
@@ -291,6 +298,14 @@ impl LocalTranscriber {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
+    }
+
+    /// Capture timing of the last microphone press: time from key down to
+    /// the first captured sample, and how the tail at key up went. `None`
+    /// until the helper reported it for the current press (it comes before
+    /// the final), and for file or sample input.
+    pub fn last_capture(&self) -> Option<CaptureTiming> {
+        lock(&self.inner.st).last_capture.clone()
     }
 
     /// Microphone permission as the helper last read it. `Unknown` until the
@@ -441,6 +456,12 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
             inner.ready_cv.notify_all();
         }
         HelperLine::Mic(p) => st.mic = p,
+        HelperLine::Capture(c) => {
+            // One line per microphone press, so a real press shows where its
+            // first audio went. No transcript in it.
+            eprintln!("reflex-voice: capture: {c}");
+            st.last_capture = Some(c);
+        }
         HelperLine::Partial { text, at_unix_ms } => {
             if let Some(live) = st.sessions.front_mut() {
                 let evs = live.session.partial(text, at_unix_ms.unwrap_or(now));
@@ -684,6 +705,7 @@ impl Transcriber for LocalTranscriber {
         st.holding = true;
         st.presses += 1;
         st.last_sound = None;
+        st.last_capture = None;
         Ok(rx)
     }
 

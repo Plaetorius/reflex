@@ -1211,9 +1211,9 @@ fn wait_ready(exec: &Executor, app: &AppId, cancel: &CancelToken, d: &mut Draft<
 /// Polls a fresh tree until the element the press lands on is enabled,
 /// every [`READY_POLL`] up to [`READY_CAP`], then goes on (the press is
 /// then judged and sent as before). Time goes to the observation clock.
-fn wait_enabled(exec: &Executor, app: &AppId, cancel: &CancelToken, d: &mut Draft<'_>) {
+fn wait_enabled(exec: &Executor, app: &AppId, cancel: &CancelToken, d: &mut Draft<'_>) -> bool {
     let start = Instant::now();
-    loop {
+    let seen = loop {
         let enabled = exec.source.snapshot(app).ok().and_then(|t| {
             landing_path(&t.root, &d.action).and_then(|p| t.root.at_path(&p).map(|n| n.enabled))
         });
@@ -1222,21 +1222,19 @@ fn wait_enabled(exec: &Executor, app: &AppId, cancel: &CancelToken, d: &mut Draf
                 "waited {} ms for the target to be enabled",
                 start.elapsed().as_millis()
             ));
-            break;
+            break true;
         }
+        // A stop is answered by the delivery loop's own stop check.
         if stop_requested(exec, cancel) {
-            break;
+            break true;
         }
         if start.elapsed() >= READY_CAP {
-            d.notes.push(format!(
-                "the target stayed disabled for {} ms: went on",
-                READY_CAP.as_millis()
-            ));
-            break;
+            break false;
         }
         thread::sleep(READY_POLL);
-    }
+    };
     d.extra_observation += start.elapsed();
+    seen
 }
 
 /// True for keys that need a window to receive them: `type`, and a key
@@ -1409,8 +1407,21 @@ fn execute(
     // just brought forward (by this run or the one before) keeps its menu
     // items disabled until it has updated its menus: wait for the target
     // to be enabled; the loop below then sees the change and gates again.
-    if is_live(exec) && is_press(&d.action) && gated.node.as_ref().is_some_and(|n| !n.enabled) {
-        wait_enabled(exec, app, cancel, &mut d);
+    // Still disabled at the cap: nothing is pressed, and the step fails as
+    // unusable, so the routine's next route is tried.
+    if needs_ready(exec, &d.action)
+        && is_press(&d.action)
+        && gated.node.as_ref().is_some_and(|n| !n.enabled)
+        && !wait_enabled(exec, app, cancel, &mut d)
+    {
+        let why = format!(
+            "{} stayed disabled for {} ms",
+            describe_target(&d.action),
+            READY_CAP.as_millis()
+        );
+        d.notes.push(format!("{why}: not pressed"));
+        d.before = state;
+        return d.finish(StepStatus::Failed(ActError::Unsupported(why).into()));
     }
     loop {
         if let Some(status) = before_delivery(exec, cancel, &mut d) {
@@ -2020,6 +2031,8 @@ fn run_routine_inner(
         None => None,
     };
     let named_app = ctx.app.is_some() || routine.valid_for.is_some();
+    // Judged before anything reads the app's tree.
+    let background = in_background(exec, app.as_ref());
     let secure_slots: Vec<String> = routine
         .slots
         .iter()
@@ -2053,7 +2066,7 @@ fn run_routine_inner(
         // that needs no tree (`!running(x)`, the app not running) is judged
         // without one.
         if proven_now(exec, app.as_ref(), goal, tree.as_ref()) {
-            let first = route_order(routine, ctx)
+            let first = route_order(routine, ctx, background)
                 .into_iter()
                 .find(|&i| missing_slot(&routine.routes[i].steps(), slots).is_none());
             if let Some(index) = first {
@@ -2093,7 +2106,10 @@ fn run_routine_inner(
     // Text revealed into a secure or unknown target by this run, hidden
     // from the goal's explanation.
     let mut secrets: Vec<String> = Vec::new();
-    'routes: for index in route_order(routine, ctx) {
+    let order = route_order(routine, ctx, background);
+    'routes: for (pos, &index) in order.iter().enumerate() {
+        // A later route exists to fall back to.
+        let more = pos + 1 < order.len();
         let route = &routine.routes[index];
         let rung = route.rung();
         let steps = route.steps();
@@ -2107,6 +2123,7 @@ fn run_routine_inner(
             continue;
         }
         let last = steps.len().saturating_sub(1);
+        let route_start = out.steps.len();
         for (i, step) in steps.iter().enumerate() {
             // Before a risk-labelled step no step is skipped: a loose
             // postcondition (a title that `contains`, a window that exists)
@@ -2153,6 +2170,30 @@ fn run_routine_inner(
                     });
                     continue 'routes;
                 }
+            }
+            if let Some(why) =
+                unusable(&outcome, step, &steps[..i], facts.risky_delivered).filter(|_| more)
+            {
+                // A later step's element is missing or stayed disabled, and
+                // nothing of it was sent: the earlier steps are reversible
+                // navigation (no risk label), so the next route may run them
+                // again. Their records stay sent; the run reports the route
+                // that ran. The goal still decides success.
+                out.steps.truncate(route_start);
+                out.notes.push(format!(
+                    "route {} gave up at step {i}: {why}; trying the next route",
+                    routine
+                        .route_key(index)
+                        .unwrap_or_else(|| index.to_string())
+                ));
+                out.skipped.push(RouteSkip {
+                    index,
+                    rung,
+                    reason: SkipReason::Unusable(why),
+                    confirmation: outcome.record.confirmation.clone(),
+                });
+                out.route = None;
+                continue 'routes;
             }
             out.route = Some(RouteUsed { index, rung });
             if step.risk.is_some() && outcome.deliveries > 0 {
@@ -2287,7 +2328,50 @@ fn wait_main_window(exec: &Executor, app: Option<&AppId>, cancel: &CancelToken) 
 
 /// The routes to try, in order: the caller's order when given (indexes out
 /// of range or repeated dropped), else by time-to-done.
-fn route_order(routine: &Routine, ctx: &RunContext) -> Vec<usize> {
+///
+/// When the target app is not in front, the cheapest route from there goes
+/// first among the routes with no proven time-to-done: a route that only
+/// sends keys after bringing the app forward before one that presses an
+/// element. An app just brought forward keeps its menu items disabled for
+/// about a second after they were read in the background, and ignores a
+/// press on them; a shortcut is answered at once. Proven routes keep their
+/// measured order ahead of the rest, and API and link routes stay ahead of
+/// UI routes. In front, the order is unchanged.
+fn route_order(routine: &Routine, ctx: &RunContext, background: bool) -> Vec<usize> {
+    let mut order = given_order(routine, ctx);
+    if background {
+        let proven = |i: usize| {
+            routine
+                .route_key(i)
+                .and_then(|k| routine.stats.routes.get(&k))
+                .and_then(reflex_types::RouteStats::proven_ms)
+                .is_some()
+        };
+        // Stable: equal keys keep the given order.
+        order.sort_by_key(|&i| {
+            let route = &routine.routes[i];
+            if proven(i) {
+                0
+            } else if route.rung() <= Rung::Link {
+                1
+            } else if !route.steps().iter().any(|s| is_press(&s.action)) {
+                2
+            } else {
+                3
+            }
+        });
+    }
+    order
+}
+
+/// True when the target app is known not to be in front, judged without
+/// reading its tree (a background read of the menus is what leaves them
+/// disabled once the app comes forward). Unknown keeps the given order.
+fn in_background(exec: &Executor, app: Option<&AppId>) -> bool {
+    app.is_some_and(|a| tree_free(exec, a, &Predicate::Frontmost(a.clone())) == Truth::False)
+}
+
+fn given_order(routine: &Routine, ctx: &RunContext) -> Vec<usize> {
     match &ctx.route_order {
         Some(order) => {
             let mut seen = Vec::new();
@@ -2299,6 +2383,33 @@ fn route_order(routine: &Routine, ctx: &RunContext) -> Vec<usize> {
             seen
         }
         None => routine.routes_by_time_to_done(),
+    }
+}
+
+/// Why a step after the first leaves its route for the next one: it presses
+/// an element that is not there or stayed disabled, nothing of it was sent,
+/// and no earlier step of the route carries a risk label (nor was a risky
+/// step delivered in this run).
+fn unusable(
+    outcome: &StepOutcome,
+    step: &Step,
+    before: &[Step],
+    risky_delivered: bool,
+) -> Option<String> {
+    if !is_press(&step.action)
+        || outcome.deliveries > 0
+        || risky_delivered
+        || step.risk.is_some()
+        || before.iter().any(|s| s.risk.is_some())
+    {
+        return None;
+    }
+    match &outcome.status {
+        StepStatus::Failed(ExecError::Act(ActError::NotFound(what))) => {
+            Some(format!("{what} is not there"))
+        }
+        StepStatus::Failed(ExecError::Act(ActError::Unsupported(why))) => Some(why.clone()),
+        _ => None,
     }
 }
 

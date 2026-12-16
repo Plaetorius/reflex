@@ -23,7 +23,9 @@
 //     'E' end of input (key up). Flush, emit what is left, then {"ev":"done"}.
 //     'M' open the default microphone and begin an utterance (key down; --live only).
 //         Asks for microphone permission if it was never asked.
-//     'S' close the microphone and end the utterance (key up; --live only).
+//     'S' key up (--live only): the utterance ends with the buffer that holds the key-up
+//         instant (at most 300 ms later), then the microphone closes. Between presses
+//         the audio engine is kept prepared but not started, so the microphone is closed.
 //     'U' usage request. Emits {"ev":"usage",...}.
 //     'Q' quit.
 //   helper -> Rust, on stdout, one JSON object per line:
@@ -44,6 +46,13 @@
 //                                     the utterance and over each word (word times from the
 //                                     final model's token times). No utterance field when
 //                                     there was no audio; "error" when it failed.
+//     {"ev":"capture","first_sample_ms":F,"start_ms":F,"prepared":B,"held_ms":F,"tail_ms":F,
+//      "tail_complete":B}  (--live only) one per microphone press, before its clip: time
+//                                     from key down to the first captured sample, engine
+//                                     start time, whether the engine was prepared ahead,
+//                                     and how far past key up the captured audio reaches
+//                                     (0 when the key-up buffer arrived; tail_complete false
+//                                     when it did not within 300 ms)
 //     {"ev":"trace",...}              diagnostics sent just before a new partial: audio_ms
 //                                     (audio received since key down), proc_ms (model time
 //                                     for the last step) and, for two-model, where the model
@@ -65,6 +74,8 @@
 //   Optional: --eou-debounce-ms N (two-model only, default 1280, FluidAudio's default).
 //   Optional: --live: microphone frames, mic status and clip events (used by the
 //       reflex-voice library; the benchmark runs without it).
+//   Optional: --no-mic (with --live): audio comes in A frames only; the audio engine
+//       is not prepared ahead.
 //   Optional: --encoder-id ID: echoed in sound lines, so vectors of different encoders
 //       are never compared.
 //   --check-mic: print the microphone permission status as one mic line and exit.
@@ -559,19 +570,124 @@ enum Cmd {
     case failed(kind: String, message: String)
 }
 
+/// The default input device's id, or 0.
+func defaultInputDevice() -> AudioDeviceID {
+    var dev = AudioDeviceID(0)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultInputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev) == noErr
+    else { return 0 }
+    return dev
+}
+
+func hostMs(_ from: UInt64, _ to: UInt64) -> Double {
+    (AVAudioTime.seconds(forHostTime: to) - AVAudioTime.seconds(forHostTime: from)) * 1000
+}
+
+/// An engine with its input tap installed and `prepare()` done, but not
+/// started: the input device is not running, so the microphone is closed.
+private struct Prepared {
+    let engine: AVAudioEngine
+    let device: AudioDeviceID
+    let conv: AVAudioConverter
+    let observer: NSObjectProtocol
+}
+
 /// Captures the default input device with AVAudioEngine, converted to 16 kHz
-/// mono f32, only between `start` and `stop`. A new engine is made for each
-/// utterance so a change of default device is picked up at the next key down.
+/// mono f32, only between `start` and `stop`.
+///
+/// Between presses the engine is kept prepared but stopped (`warmUp`), so a key
+/// down only starts it. The microphone runs only from `start` until the
+/// buffer that holds the key-up instant has arrived (at most `tailWaitMs`
+/// after `stop`); the audio after the key-up instant is cut. The engine is
+/// made again when the default input device or the engine's configuration
+/// changes. After each press a `capture` line reports the time from key down
+/// to the first captured sample.
 final class Mic: @unchecked Sendable {
-    private let lock = NSLock()
-    private var engine: AVAudioEngine?
-    private var active = false
+    static let tailWaitMs = 300
     private let sink: AsyncStream<Cmd>.Continuation
+    /// Owns `prepared`; engine work happens here, off the audio thread.
+    private let queue = DispatchQueue(label: "reflex-voice.mic")
+    private var prepared: Prepared?
+
+    private let lock = NSLock()
+    // Under `lock`: the press in progress.
+    private var press = 0
+    private var active = false
+    private var begun = false
+    private var pending: [Float] = []
+    private var keyDownHost: UInt64 = 0
+    private var keyUpHost: UInt64?
+    private var firstHost: UInt64?
+    private var lastEndHost: UInt64?
+    private var startMs = 0.0
+    private var wasPrepared = false
 
     init(sink: AsyncStream<Cmd>.Continuation) { self.sink = sink }
 
+    /// Prepares the engine ahead of the first key press, if the microphone is
+    /// already allowed (never prompts). Does not start it.
+    func warmUp() {
+        queue.async { self.prepareIfAllowed() }
+    }
+
+    /// `warmUp`, waiting for it (self-test).
+    func warmUpNow() {
+        queue.sync { self.prepareIfAllowed() }
+    }
+
+    private func prepareIfAllowed() {
+        guard prepared == nil, micStatus() == "authorized" else { return }
+        prepared = build()
+    }
+
+    /// On `queue`.
+    private func build() -> Prepared? {
+        let engine = AVAudioEngine()
+        let device = defaultInputDevice()
+        let input = engine.inputNode
+        let inFmt = input.outputFormat(forBus: 0)
+        guard inFmt.sampleRate > 0, inFmt.channelCount > 0,
+            let outFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false),
+            let conv = AVAudioConverter(from: inFmt, to: outFmt)
+        else { return nil }
+        conv.downmix = true
+        let rate = inFmt.sampleRate
+        input.installTap(onBus: 0, bufferSize: 1600, format: inFmt) { [weak self] buf, when in
+            self?.captured(buf, when, conv: conv, outFmt: outFmt, rate: rate)
+        }
+        engine.prepare()
+        let observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.queue.async { self.drop(engine) }
+        }
+        return Prepared(engine: engine, device: device, conv: conv, observer: observer)
+    }
+
+    /// On `queue`.
+    private func teardown(_ p: Prepared) {
+        NotificationCenter.default.removeObserver(p.observer)
+        p.engine.inputNode.removeTap(onBus: 0)
+        p.engine.stop()
+    }
+
+    /// The engine's configuration changed (device or format): ends any press
+    /// and makes the engine again. On `queue`.
+    private func drop(_ engine: AVAudioEngine) {
+        guard let p = prepared, p.engine === engine else { return }
+        prepared = nil
+        teardown(p)
+        if !finish(press: nil, complete: false) { prepareIfAllowed() }
+    }
+
     func start() {
-        stop()
+        let down = mach_absolute_time()
+        // A press still waiting for its tail ends now.
+        finish(press: nil, complete: false)
         switch micAccess() {
         case .allowed: break
         case .requested:
@@ -585,70 +701,153 @@ final class Mic: @unchecked Sendable {
                 message: "microphone permission is \(status): turn it on in System Settings > Privacy & Security > Microphone"))
             return
         }
-        let engine = AVAudioEngine()
-        let input = engine.inputNode
-        let inFmt = input.outputFormat(forBus: 0)
-        guard inFmt.sampleRate > 0, inFmt.channelCount > 0,
-            let outFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false),
-            let conv = AVAudioConverter(from: inFmt, to: outFmt)
-        else {
-            sink.yield(.failed(kind: "no_input", message: "no audio input device"))
-            return
-        }
-        conv.downmix = true
-        let ratio = 16000 / inFmt.sampleRate
-        lock.withLock {
-            active = true
-            self.engine = engine
-            sink.yield(.begin(unixMs()))
-        }
-        input.installTap(onBus: 0, bufferSize: 1600, format: inFmt) { [weak self] buf, _ in
-            guard let self else { return }
-            let cap = AVAudioFrameCount(Double(buf.frameLength) * ratio) + 64
-            guard let outBuf = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: cap) else { return }
-            var fed = false
-            var err: NSError?
-            conv.convert(to: outBuf, error: &err) { _, status in
-                if fed {
-                    status.pointee = .noDataNow
-                    return nil
-                }
-                fed = true
-                status.pointee = .haveData
-                return buf
+        queue.sync {
+            var ready = true
+            if let p = prepared, p.device != defaultInputDevice() {
+                prepared = nil
+                teardown(p)
             }
-            guard err == nil, outBuf.frameLength > 0, let ch = outBuf.floatChannelData else { return }
-            let samples = Array(UnsafeBufferPointer(start: ch[0], count: Int(outBuf.frameLength)))
-            // Under the lock so no audio is queued after the end of the utterance.
-            self.lock.withLock {
-                if self.active { self.sink.yield(.audio(samples)) }
+            if prepared == nil {
+                ready = false
+                prepared = build()
             }
-        }
-        engine.prepare()
-        do {
-            try engine.start()
-        } catch {
-            input.removeTap(onBus: 0)
+            guard let p = prepared else {
+                sink.yield(.failed(kind: "no_input", message: "no audio input device"))
+                return
+            }
+            p.conv.reset()
             lock.withLock {
-                active = false
-                self.engine = nil
+                press += 1
+                active = true
+                begun = false
+                pending = []
+                keyDownHost = down
+                keyUpHost = nil
+                firstHost = nil
+                lastEndHost = nil
+                wasPrepared = ready
+            }
+            let t = mach_absolute_time()
+            do {
+                try p.engine.start()
+            } catch {
+                lock.withLock { active = false }
+                prepared = nil
+                teardown(p)
                 sink.yield(.failed(kind: "no_input", message: "cannot start audio input: \(error.localizedDescription)"))
+                return
+            }
+            let started = mach_absolute_time()
+            // The utterance starts when the engine has started; audio that
+            // arrived meanwhile follows at once.
+            lock.withLock {
+                startMs = hostMs(t, started)
+                sink.yield(.begin(unixMs()))
+                begun = true
+                if !pending.isEmpty {
+                    sink.yield(.audio(pending))
+                    pending = []
+                }
             }
         }
     }
 
+    /// Key up: the press ends when the buffer holding this instant has
+    /// arrived, or after `tailWaitMs`.
     func stop() {
-        let e: AVAudioEngine? = lock.withLock {
-            guard active else { return nil }
-            active = false
-            sink.yield(.end)
-            let e = engine
-            engine = nil
-            return e
+        let n: Int? = lock.withLock {
+            guard active, keyUpHost == nil else { return nil }
+            keyUpHost = mach_absolute_time()
+            return press
         }
-        guard let e else { return }
-        e.inputNode.removeTap(onBus: 0)
-        e.stop()
+        guard let n else { return }
+        queue.asyncAfter(deadline: .now() + .milliseconds(Mic.tailWaitMs)) { [weak self] in
+            self?.finish(press: n, complete: false)
+        }
+    }
+
+    /// Audio thread.
+    private func captured(
+        _ buf: AVAudioPCMBuffer, _ when: AVAudioTime, conv: AVAudioConverter, outFmt: AVAudioFormat, rate: Double
+    ) {
+        let frames = Double(buf.frameLength)
+        let bufHost = when.isHostTimeValid
+            ? when.hostTime
+            : mach_absolute_time() - min(mach_absolute_time(), AVAudioTime.hostTime(forSeconds: frames / rate))
+        let (n, upHost): (Int?, UInt64?) = lock.withLock { (active ? press : nil, keyUpHost) }
+        guard let n else { return }
+        // The buffer that holds the key-up instant is the last one; what
+        // follows key up is cut.
+        var last = false
+        if let upHost {
+            let keep = hostMs(bufHost, upHost) / 1000 * rate
+            if keep < frames {
+                buf.frameLength = AVAudioFrameCount(max(0, keep))
+                last = true
+            }
+        }
+        var samples: [Float] = []
+        if buf.frameLength > 0 {
+            let cap = AVAudioFrameCount(Double(buf.frameLength) * 16000 / rate) + 64
+            if let outBuf = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: cap) {
+                var fed = false
+                var err: NSError?
+                conv.convert(to: outBuf, error: &err) { _, status in
+                    if fed {
+                        status.pointee = .noDataNow
+                        return nil
+                    }
+                    fed = true
+                    status.pointee = .haveData
+                    return buf
+                }
+                if err == nil, outBuf.frameLength > 0, let ch = outBuf.floatChannelData {
+                    samples = Array(UnsafeBufferPointer(start: ch[0], count: Int(outBuf.frameLength)))
+                }
+            }
+        }
+        // Under the lock so no audio is queued after the end of the utterance.
+        lock.withLock {
+            guard active, press == n else { return }
+            if firstHost == nil { firstHost = bufHost }
+            lastEndHost = bufHost + AVAudioTime.hostTime(forSeconds: Double(buf.frameLength) / rate)
+            guard !samples.isEmpty else { return }
+            if begun { sink.yield(.audio(samples)) } else { pending += samples }
+        }
+        if last {
+            queue.async { [weak self] in self?.finish(press: n, complete: true) }
+        }
+    }
+
+    /// Ends press `n` (or whichever is open): a `capture` line, then the end
+    /// of the utterance; the engine is then stopped and prepared again for
+    /// the next press. Any thread but the audio thread. False when no press
+    /// was open.
+    @discardableResult
+    private func finish(press n: Int?, complete: Bool) -> Bool {
+        let ended: Bool = lock.withLock {
+            guard active, n == nil || n == press else { return false }
+            active = false
+            guard begun else { return true }
+            var obj: [String: Any] = [
+                "ev": "capture", "prepared": wasPrepared, "start_ms": startMs, "tail_complete": complete,
+            ]
+            if let firstHost { obj["first_sample_ms"] = hostMs(keyDownHost, firstHost) }
+            if let keyUpHost {
+                obj["held_ms"] = hostMs(keyDownHost, keyUpHost)
+                if let lastEndHost { obj["tail_ms"] = hostMs(keyUpHost, lastEndHost) }
+            }
+            out.send(obj)
+            sink.yield(.end)
+            return true
+        }
+        guard ended else { return false }
+        // Queued, so a key down right after waits for it (`start` uses queue.sync).
+        queue.async { [self] in
+            prepared?.engine.stop()
+            if let p = prepared { p.engine.prepare() } else { prepareIfAllowed() }
+        }
+        return true
     }
 }
 
@@ -657,17 +856,13 @@ final class Mic: @unchecked Sendable {
 /// Whether any process has the default input device's IO running, and its
 /// IO buffer size in frames.
 func inputDeviceState() -> (running: Bool?, bufferFrames: UInt32?, name: String) {
-    var dev = AudioDeviceID(0)
-    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    let dev = defaultInputDevice()
+    guard dev != 0 else { return (nil, nil, "none") }
     var addr = AudioObjectPropertyAddress(
-        mSelector: kAudioHardwarePropertyDefaultInputDevice,
+        mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
         mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev) == noErr,
-        dev != 0
-    else { return (nil, nil, "none") }
     var running = UInt32(0)
-    size = UInt32(MemoryLayout<UInt32>.size)
-    addr.mSelector = kAudioDevicePropertyDeviceIsRunningSomewhere
+    var size = UInt32(MemoryLayout<UInt32>.size)
     let r = AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &running) == noErr ? running != 0 : nil
     var frames = UInt32(0)
     size = UInt32(MemoryLayout<UInt32>.size)
@@ -821,6 +1016,7 @@ func selfTest() async -> Int32 {
     out.hook = { obj in times.event(obj) }
     let (stream, sink) = AsyncStream<Cmd>.makeStream()
     let mic = Mic(sink: sink)
+    mic.warmUpNow()
     say(String(format: "recording %.1f s: speak now", seconds))
     times.down = Date()
     mic.start()
@@ -879,6 +1075,8 @@ final class SelfTestTimes: @unchecked Sendable {
                 finals.append(text)
                 if let up { finalAfterUp = Date().timeIntervalSince(up) * 1000 }
                 say(String(format: "  FINAL   %6.0f ms  \"%@\"", ms, text))
+            case "capture":
+                say(captureLine(obj))
             default: break
             }
         }
@@ -887,7 +1085,7 @@ final class SelfTestTimes: @unchecked Sendable {
     func report(captured: Double, held: Double) {
         lock.withLock {
             say("transcript: \"\(finals.joined(separator: " "))\"")
-            say(String(format: "audio captured: %.2f s of %.2f s held (the rest is lost while the microphone opens)", captured, held))
+            say(String(format: "audio captured: %.2f s of %.2f s held (see the capture line for where the rest went)", captured, held))
             say("first partial: " + (firstPartial.map { String(format: "%.0f ms after the microphone was asked to open", $0) } ?? "none"))
             say("key up to final: " + (finalAfterUp.map { String(format: "%.0f ms", $0) } ?? "no final after key up"))
             if finals.joined().trimmingCharacters(in: .whitespaces).isEmpty {
@@ -895,6 +1093,14 @@ final class SelfTestTimes: @unchecked Sendable {
             }
         }
     }
+}
+
+/// The capture line in words.
+func captureLine(_ o: [String: Any]) -> String {
+    func f(_ k: String) -> String { (o[k] as? Double).map { String(format: "%.0f ms", $0) } ?? "none" }
+    return "capture: key down to first captured sample \(f("first_sample_ms")) (engine start \(f("start_ms")), "
+        + "engine \((o["prepared"] as? Bool ?? false) ? "prepared ahead" : "made at key down")); "
+        + "audio after key up \(f("tail_ms"))\((o["tail_complete"] as? Bool ?? false) ? "" : ", key-up buffer not seen")"
 }
 
 // MARK: - Main
@@ -946,7 +1152,11 @@ struct Main {
 
         let (stream, sink) = AsyncStream<Cmd>.makeStream()
         let mic = Mic(sink: sink)
-        if live { out.send(["ev": "mic", "status": micStatus()]) }
+        if live {
+            out.send(["ev": "mic", "status": micStatus()])
+            // Engine allocated and prepared, not started: the microphone stays closed.
+            if !CommandLine.arguments.contains("--no-mic") { mic.warmUp() }
+        }
         // Read frames from the start, so key down and audio during model
         // loading are queued, not lost.
         let reader = Thread {
