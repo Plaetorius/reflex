@@ -46,7 +46,7 @@ use reflex_types::{
     placeholders, render, AppId, Entity, Missing, ObjectType, Resolve, RiskClass, Route, Routine,
     RoutineId, SlotType, SlotValue, SlotValues, Status, StoreError, VerbFrame,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// A slot that tier 1 could not fill by itself.
 #[derive(Debug, Clone, PartialEq)]
@@ -239,6 +239,11 @@ pub(crate) struct Compiled {
     /// One of the store's generated `open.<bundle>` or `quit.<bundle>`
     /// routines ([`is_generated_app_routine`]).
     pub generated_app: bool,
+    /// Generated from the app's menu bar ([`is_menu_routine`]).
+    pub menu: bool,
+    /// For a menu routine: the spoken names of its app (those its app's
+    /// generated open and quit routines use), as words.
+    pub own_names: Vec<Vec<String>>,
     pub triggers: Vec<Template>,
     pub negatives: Vec<Template>,
     pub opposites: Vec<Template>,
@@ -398,6 +403,8 @@ impl Compiled {
             relax: Relax::default(),
             frame_verb: None,
             generated_app: is_generated_app_routine(&routine),
+            menu: is_menu_routine(&routine),
+            own_names: Vec::new(),
             routine,
         }
     }
@@ -581,6 +588,20 @@ pub(crate) fn is_generated_app_routine(r: &Routine) -> bool {
         && r.valid_for.is_some()
 }
 
+/// True for a routine the store generated from an app's menu bar
+/// (`reflex_store::menu_routines`): id `menu.<bundle>.<path>`, source app
+/// map, valid for an app, and a step with the declared risk
+/// [`reflex_store::MENU_RISK`].
+pub(crate) fn is_menu_routine(r: &Routine) -> bool {
+    r.id.as_str().starts_with("menu.")
+        && r.source == reflex_types::Source::AppMap
+        && r.valid_for.is_some()
+        && r.routes
+            .iter()
+            .flat_map(Route::steps)
+            .any(|s| s.risk.as_deref() == Some(reflex_store::MENU_RISK))
+}
+
 enum Candidate {
     Ok(Box<Tier1Match>),
     Vetoed(String),
@@ -623,6 +644,7 @@ impl Tier1 {
         for c in &mut routines {
             c.relax(&frames, &apps);
         }
+        let mut spoken: HashMap<String, Vec<Vec<String>>> = HashMap::new();
         for c in &routines {
             for t in &c.triggers {
                 vocab.add_trigger(t);
@@ -640,8 +662,23 @@ impl Tier1 {
                     let skip = frames.leading(&lead).map_or(0, |h| h.words);
                     if skip < lead.len() {
                         vocab.add(&lead[skip..].join(" "), ObjectType::App);
+                        if let Some(v) = &c.routine.valid_for {
+                            let names = spoken.entry(v.app.as_str().to_lowercase()).or_default();
+                            let name = lead[skip..].to_vec();
+                            if !names.contains(&name) {
+                                names.push(name);
+                            }
+                        }
                     }
                 }
+            }
+        }
+        for c in routines.iter_mut().filter(|c| c.menu) {
+            if let Some(v) = &c.routine.valid_for {
+                c.own_names = spoken
+                    .get(&v.app.as_str().to_lowercase())
+                    .cloned()
+                    .unwrap_or_default();
             }
         }
         Tier1 {
@@ -810,6 +847,10 @@ impl Tier1 {
             }
             // A bare app name is matched by the strict pass only, exactly.
             if c.generated_app && hit.is_none() {
+                continue;
+            }
+            // A menu routine: its app named, or its app in front.
+            if c.menu && !self.menu_allowed(c, words, None, hearing) {
                 continue;
             }
             let mut tries: Vec<&[String]> = vec![words];
@@ -1068,6 +1109,7 @@ impl Tier1 {
                 crate::plan::route_opens_app(&c.routine)
             };
             if !c.active()
+                || c.menu
                 || !c.routine.slots.is_empty()
                 || v.app.as_str() == "system"
                 || !self.frames.shares(said, verb)
@@ -1272,8 +1314,12 @@ impl Tier1 {
         if matches.iter().any(|m| !m.free_text) {
             matches.retain(|m| !m.free_text);
         }
-        // A hand-written routine beats a generated open or quit routine.
-        let generated = |m: &Tier1Match| self.compiled(&m.routine).is_some_and(|c| c.generated_app);
+        // A hand-written routine beats a generated open, quit or menu
+        // routine.
+        let generated = |m: &Tier1Match| {
+            self.compiled(&m.routine)
+                .is_some_and(|c| c.generated_app || c.menu)
+        };
         if matches.iter().any(|m| !generated(m)) {
             matches.retain(|m| !generated(m));
         }
@@ -1381,6 +1427,9 @@ impl Tier1 {
             return Ok(None);
         };
         if bare && (a.conf < 1.0 || !a.fuzzy.is_empty() || a.typos > 0) {
+            return Ok(None);
+        }
+        if c.menu && !self.menu_allowed(c, words, Some(&c.triggers[ti]), hearing) {
             return Ok(None);
         }
         self.finish(c, ti, a, words, words, frame)
@@ -1571,6 +1620,42 @@ impl Tier1 {
             }
         }
         Ok(None)
+    }
+
+    /// Whether a menu routine may match `words`: never on a partial
+    /// transcript or at the end of the utterance (final only); from any app
+    /// when the request names the routine's app (its words hold one of the
+    /// app's names, or `trigger`, aligned with every word, names it);
+    /// otherwise only when its app is the frontmost app. With the frontmost
+    /// app unknown, a menu trigger that does not name its app matches
+    /// nothing.
+    fn menu_allowed(
+        &self,
+        c: &Compiled,
+        words: &[String],
+        trigger: Option<&Template>,
+        hearing: Hearing,
+    ) -> bool {
+        if hearing == Hearing::Partial {
+            return false;
+        }
+        let names = || c.own_names.iter().chain(&c.relax.app_names);
+        let holds = |seq: &[String]| {
+            names().any(|n| !n.is_empty() && seq.windows(n.len()).any(|w| w == &n[..]))
+        };
+        let named = holds(words)
+            || trigger.is_some_and(|t| {
+                let lits: Vec<String> = t.literals().map(str::to_owned).collect();
+                holds(&lits)
+            });
+        if named {
+            return true;
+        }
+        let (Some(front), Some(v)) = (&self.frontmost, &c.routine.valid_for) else {
+            return false;
+        };
+        self.apps.display(front.as_str()).to_lowercase()
+            == self.apps.display(v.app.as_str()).to_lowercase()
     }
 
     /// True when the routine opens or quits an app and does nothing else:

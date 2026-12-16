@@ -983,3 +983,91 @@ fn bare_app_names_and_approximate_names_wait_for_the_final() {
         dump(&ds)
     );
 }
+
+/// Brave and Safari with their "File > New Tab" menu routines, and Notes.
+fn with_menus() -> Matcher {
+    let list = vec![
+        app("Brave Browser", "com.brave.Browser"),
+        app("Safari", "com.apple.Safari"),
+        app("Notes", "com.apple.Notes"),
+    ];
+    let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    store
+        .load_at_start(&Startup {
+            user: None,
+            installed_apps: list.clone(),
+            verbose: false,
+        })
+        .expect("load");
+    let items = [reflex_types::MenuItem {
+        path: vec!["File".into(), "New Tab".into()],
+        shortcut: Some("cmd+t".into()),
+        enabled: true,
+    }];
+    for a in &list[..2] {
+        let rs = reflex_store::menu_routines(a, &items);
+        let n = store
+            .add_menu_routines(&a.bundle_id, "1", &rs)
+            .expect("menus");
+        assert_eq!(n, 1, "{}", a.name);
+    }
+    let routines = store.all_routines(None).expect("routines");
+    let cands = StaticCandidates(
+        list.iter()
+            .map(|a| CandidateItem::app(&a.name, &a.bundle_id))
+            .collect(),
+    );
+    let store: Arc<dyn Store> = store;
+    Matcher::build(
+        routines,
+        Some(store),
+        Some(&cands),
+        Frames::default(),
+        MatchConfig::default(),
+    )
+    .expect("matcher")
+}
+
+#[test]
+fn a_menu_routine_without_its_app_named_needs_its_app_in_front() {
+    let mut m = with_menus();
+    let brave = "menu.com.brave.browser.file.new_tab";
+    let safari = "menu.com.apple.safari.file.new_tab";
+    let cases: [(Option<&str>, &str, Option<&str>); 6] = [
+        (Some("com.brave.Browser"), "new tab", Some(brave)),
+        (Some("com.apple.Safari"), "new tab", Some(safari)),
+        (Some("com.apple.Notes"), "new tab", None),
+        (Some("com.apple.Notes"), "new tab in brave", Some(brave)),
+        (
+            Some("com.apple.Notes"),
+            "open a new tab in safari",
+            Some(safari),
+        ),
+        (None, "new tab", None),
+    ];
+    for (front, text, want) in cases {
+        m.set_frontmost_app(front.map(reflex_types::AppId::from));
+        let words: Vec<&str> = text.split(' ').collect();
+        let partials: Vec<String> = (1..=words.len()).map(|n| words[..n].join(" ")).collect();
+        let partials: Vec<&str> = partials.iter().map(String::as_str).collect();
+        let ds = feed(&mut m, &stream(&partials, &format!("{text}.")));
+        // Final only: nothing before it names a menu routine.
+        assert!(
+            !ds.iter().filter(|d| d.stage != Stage::Final).any(|d| d
+                .routine
+                .as_ref()
+                .is_some_and(|r| r.as_str().starts_with("menu."))),
+            "{front:?} {text}: {}",
+            dump(&ds)
+        );
+        let got = fired(&ds);
+        match want {
+            Some(id) => assert_eq!(got, [id], "{front:?} {text}: {}", dump(&ds)),
+            None => assert!(
+                !got.iter().any(|r| r.starts_with("menu.")),
+                "{front:?} {text}: {}",
+                dump(&ds)
+            ),
+        }
+    }
+}
