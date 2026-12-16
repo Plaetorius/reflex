@@ -949,16 +949,19 @@ fn bare_app_names_and_approximate_names_wait_for_the_final() {
 
 /// Brave and Safari with their "File > New Tab" menu routines, and Notes.
 fn with_menus() -> Matcher {
-    let list = vec![
-        app("Brave Browser", "com.brave.Browser"),
-        app("Safari", "com.apple.Safari"),
-        app("Notes", "com.apple.Notes"),
-    ];
+    let (store, routines) = menu_store();
+    menu_matcher(store, routines)
+}
+
+/// The store of [`with_menus`] and every routine it generates: the scanned
+/// "File > New Tab" of Brave and Safari and their standard window
+/// commands.
+fn menu_store() -> (Arc<SqliteStore>, Vec<Routine>) {
     let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
     store
         .load_at_start(&Startup {
             user: None,
-            installed_apps: list.clone(),
+            installed_apps: menu_apps(),
             verbose: false,
         })
         .expect("load");
@@ -967,7 +970,7 @@ fn with_menus() -> Matcher {
         shortcut: Some("cmd+t".into()),
         enabled: true,
     }];
-    for a in &list[..2] {
+    for a in &menu_apps()[..2] {
         let rs = reflex_store::menu_routines(a, &items);
         let n = store
             .add_menu_routines(&a.bundle_id, "1", &rs)
@@ -975,8 +978,21 @@ fn with_menus() -> Matcher {
         assert_eq!(n, 1, "{}", a.name);
     }
     let routines = store.all_routines(None).expect("routines");
+    (store, routines)
+}
+
+fn menu_apps() -> Vec<InstalledApp> {
+    vec![
+        app("Brave Browser", "com.brave.Browser"),
+        app("Safari", "com.apple.Safari"),
+        app("Notes", "com.apple.Notes"),
+    ]
+}
+
+fn menu_matcher(store: Arc<SqliteStore>, routines: Vec<Routine>) -> Matcher {
     let cands = StaticCandidates(
-        list.iter()
+        menu_apps()
+            .iter()
             .map(|a| CandidateItem::app(&a.name, &a.bundle_id))
             .collect(),
     );
@@ -1033,4 +1049,156 @@ fn a_menu_routine_without_its_app_named_needs_its_app_in_front() {
             ),
         }
     }
+}
+
+/// The standard close commands carry the risk `close`, not `menu`; they
+/// are menu routines all the same, so a bare "close window" is the
+/// frontmost app's only, and nothing without a frontmost app.
+#[test]
+fn a_standard_close_command_needs_its_app_named_or_in_front() {
+    let (store, mut routines) = menu_store();
+    let brave = "menu.com.brave.browser.standard.close_window";
+    let safari = "menu.com.apple.safari.standard.close_window";
+    for r in &mut routines {
+        if [brave, safari].contains(&r.id.as_str()) {
+            // Shadow until a live run; active here so a match fires.
+            assert!(
+                r.routes
+                    .iter()
+                    .flat_map(reflex_types::Route::steps)
+                    .any(|s| s.risk.as_deref() == Some(reflex_store::CLOSE_RISK)),
+                "{}",
+                r.id
+            );
+            r.status = reflex_types::Status::Active;
+        }
+    }
+    let mut m = menu_matcher(store, routines);
+    let cases: [(Option<&str>, &str, Option<&str>); 8] = [
+        (Some("com.brave.Browser"), "close window", Some(brave)),
+        (Some("com.apple.Safari"), "close window", Some(safari)),
+        (Some("com.apple.Safari"), "close this window", Some(safari)),
+        (Some("com.apple.Notes"), "close window", None),
+        (None, "close window", None),
+        (None, "close this window", None),
+        (
+            Some("com.apple.Notes"),
+            "close window in brave",
+            Some(brave),
+        ),
+        (
+            Some("com.brave.Browser"),
+            "close window in safari",
+            Some(safari),
+        ),
+    ];
+    for (front, text, want) in cases {
+        m.set_frontmost_app(front.map(reflex_types::AppId::from));
+        let words: Vec<&str> = text.split(' ').collect();
+        let partials: Vec<String> = (1..=words.len()).map(|n| words[..n].join(" ")).collect();
+        let partials: Vec<&str> = partials.iter().map(String::as_str).collect();
+        let ds = feed(&mut m, &stream(&partials, &format!("{text}.")));
+        // On partials nothing fires and nothing names a menu routine.
+        let early: Vec<&Decision> = ds.iter().filter(|d| d.stage != Stage::Final).collect();
+        assert!(
+            !early.iter().any(|d| d.fires()
+                || d.routine
+                    .as_ref()
+                    .is_some_and(|r| r.as_str().starts_with("menu."))),
+            "{front:?} {text}: {}",
+            dump(&ds)
+        );
+        let got = fired(&ds);
+        match want {
+            Some(id) => assert_eq!(got, [id], "{front:?} {text}: {}", dump(&ds)),
+            None => assert!(
+                !got.iter().any(|r| r.starts_with("menu.")),
+                "{front:?} {text}: {}",
+                dump(&ds)
+            ),
+        }
+    }
+}
+
+/// A scanned menu routine takes the verb `open` when its title starts with
+/// no other verb; its sentence is still its own command, never "Open
+/// <App>".
+#[test]
+fn a_menu_routine_reads_as_its_command_not_as_opening_its_app() {
+    let m = with_menus();
+    let items = [reflex_types::MenuItem {
+        path: vec!["View".into(), "Reload Page".into()],
+        shortcut: Some("cmd+r".into()),
+        enabled: true,
+    }];
+    let scanned = reflex_store::menu_routines(&menu_apps()[0], &items);
+    let [r] = scanned.as_slice() else {
+        panic!("one routine: {scanned:?}");
+    };
+    assert_eq!(r.verb.as_deref(), Some("open"));
+    let s = reflex_match::plan::sentence(r, &Default::default(), m.app_names());
+    assert_eq!(s, "Reload page in Brave Browser");
+    let id = RoutineId::from("menu.com.brave.browser.file.new_tab");
+    let r = m.tier1().routine(&id).expect("menu routine").clone();
+    let s = reflex_match::plan::sentence(&r, &Default::default(), m.app_names());
+    assert_eq!(s, "New tab in Brave Browser");
+    let id = RoutineId::from("menu.com.apple.safari.standard.close_window");
+    let r = m.tier1().routine(&id).expect("standard routine").clone();
+    let s = reflex_match::plan::sentence(&r, &Default::default(), m.app_names());
+    assert_eq!(s, "Close window in Safari");
+}
+
+/// Normalization is for matching: the search query keeps the user's own
+/// characters, typed or spoken.
+#[test]
+fn a_literal_slot_keeps_the_characters_said() {
+    let store = loaded();
+    let mut m = matcher_over(&store);
+    let cases = [
+        ("google rust & co", "rust & co"),
+        ("google c++ templates", "c++ templates"),
+        ("search for C# vs F#", "C# vs F#"),
+        ("google 1+1", "1+1"),
+        ("google #rustlang", "#rustlang"),
+        ("google 50% off shoes", "50% off shoes"),
+        ("google O'Reilly's books", "O'Reilly's books"),
+        (
+            "google rock\u{2019}n\u{2019}roll",
+            "rock\u{2019}n\u{2019}roll",
+        ),
+        (
+            "google cr\u{e8}me br\u{fb}l\u{e9}e",
+            "cr\u{e8}me br\u{fb}l\u{e9}e",
+        ),
+        ("google Z\u{fc}rich weather", "Z\u{fc}rich weather"),
+        ("google rust\u{7}\u{1b} co", "rust co"),
+        ("google rust um tutorials", "rust tutorials"),
+    ];
+    for (text, want) in cases {
+        let d = fires_one(&mut m, text);
+        assert_eq!(
+            d.routine.as_ref().map(|r| r.as_str()),
+            Some(reflex_store::WEB_SEARCH_ID),
+            "{text}"
+        );
+        assert_eq!(
+            d.slots.get("text"),
+            Some(&SlotValue::Text(want.to_owned())),
+            "{text}"
+        );
+        let typed = m.on_typed(text, T0).expect("typed");
+        let fire = typed.iter().find(|d| d.fires()).expect("typed fire");
+        assert_eq!(
+            fire.slots.get("text"),
+            Some(&SlotValue::Text(want.to_owned())),
+            "typed {text}"
+        );
+    }
+    // A negation inside the text still vetoes the request.
+    let ds = say(&mut m, "google don't open slack");
+    assert!(
+        !fired(&ds).contains(&reflex_store::WEB_SEARCH_ID.to_owned()),
+        "{}",
+        dump(&ds)
+    );
 }

@@ -727,7 +727,11 @@ impl Matcher {
                             &req,
                             Tier::Reflex,
                             Action::Intended {
-                                sentence: sentence(&routine, &m.slots, &self.app_names),
+                                sentence: sentence(
+                                    &routine,
+                                    &self.literal_slots(text, &m.routine, m.slots.clone()),
+                                    &self.app_names,
+                                ),
                             },
                             Some(m.routine.clone()),
                             SlotValues::new(),
@@ -1252,6 +1256,10 @@ impl Matcher {
             }),
             _ => None,
         };
+        let slots = match &routine {
+            Some(id) => self.literal_slots(req.text, id, slots),
+            None => slots,
+        };
         Decision {
             tier,
             action,
@@ -1271,6 +1279,34 @@ impl Matcher {
             correction: None,
             confirm_correction: false,
         }
+    }
+
+    /// The slot values taken literally from the request (resolve
+    /// `literal` or `decide`, any type but a number) in the user's own
+    /// characters: matching captured them as normalized words, and
+    /// [`crate::normalize::literal_span`] finds them back in `text`. A value
+    /// not found there as said (corrected, sound-alike) stays as matched.
+    fn literal_slots(&self, text: &str, routine: &RoutineId, mut slots: SlotValues) -> SlotValues {
+        let Some(r) = self.tier1.routine(routine) else {
+            return slots;
+        };
+        for (name, v) in slots.iter_mut() {
+            let SlotValue::Text(t) = v else {
+                continue;
+            };
+            let literal = r.slots.get(name).is_some_and(|spec| {
+                matches!(spec.resolve, Resolve::Literal | Resolve::Decide)
+                    && spec.ty != reflex_types::SlotType::Number
+            });
+            if !literal {
+                continue;
+            }
+            let words: Vec<String> = t.split_whitespace().map(str::to_owned).collect();
+            if let Some(said) = crate::normalize::literal_span(text, &words) {
+                *t = said;
+            }
+        }
+        slots
     }
 
     fn context(&self, req: &Req<'_>) -> DecideContext {

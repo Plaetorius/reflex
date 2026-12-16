@@ -104,6 +104,17 @@ preparation, an `Escalate` to tier 3.
   - Corpus of real misheard commands: `tests/misheard.rs`
     (`cargo test -p reflex-match --test misheard -- --nocapture` prints the
     table).
+- Slot values taken literally (resolve `literal` or `decide`, any type but
+  a number) keep the user's characters: matching captures normalized words,
+  and the decision carries the span of the transcript they came from
+  (`normalize::literal_span`), so `google rust & co` searches `rust & co`.
+  Glued punctuation stays (`c++`, `50%`, `#rust`), trailing sentence
+  punctuation, disfluencies and control or invisible characters go.
+- Menu routines (id `menu.`, source app map, valid for an app, the scanned
+  ones and the standard window commands alike, whatever their risk) match
+  on the final only, and only when the request names their app or their
+  app is frontmost. Their sentence is their command (`Reload page in
+  Brave Browser`), never `Open <App>`.
 - Negation words, negative examples and opposites veto a match. The veto is
   explained in `Decision::explanation`.
 - Entity slots resolve through the Store's entity cache, by the slot spec's
@@ -428,7 +439,8 @@ spelling match at exactly the threshold.
 - Verbs with no shipped frame (scroll, turn on/off, turn up/down, skip,
   set, create, lock, take) tie their routines to no frame.
 
-- The slot text is the normalized (lowercased, number-folded) transcript.
+- A literal slot value that a correction or a sound-alike changed cannot
+  be found back in the transcript, so it stays normalized.
 - A negation inside a free-text slot vetoes the whole request.
 - "un mute" is vetoed, not mapped to unmute.
 - The routes in the catalog have not been tried against real apps.

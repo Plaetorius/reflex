@@ -14,6 +14,8 @@
 //!    phrases (`can you`, `please`, `i want to`, ...) are dropped only at the
 //!    start or the end, so they are kept inside free text such as a message.
 
+use std::ops::Range;
+
 /// Words that negate a request. A negation word outside a trigger's own
 /// literal words vetoes that trigger.
 ///
@@ -170,39 +172,55 @@ pub fn is_protected(word: &str) -> bool {
 /// Splits text into lowercase words, before number folding and filler
 /// removal.
 pub fn raw_words(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text
-        .chars()
-        .map(|c| match c {
-            '\u{2019}' | '\u{2018}' | '`' => '\'',
-            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' => '-',
-            c => c,
+    word_spans(text).into_iter().map(|(w, _)| w).collect()
+}
+
+/// [`raw_words`], each word with the byte range of `text` it was read
+/// from.
+pub fn word_spans(text: &str) -> Vec<(String, Range<usize>)> {
+    let chars: Vec<(usize, char)> = text
+        .char_indices()
+        .map(|(i, c)| {
+            let c = match c {
+                '\u{2019}' | '\u{2018}' | '`' => '\'',
+                '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' => '-',
+                c => c,
+            };
+            (i, c)
         })
         .collect();
     let mut words = Vec::new();
     let mut cur = String::new();
-    for (i, &c) in chars.iter().enumerate() {
-        let prev_alpha = i > 0 && chars[i - 1].is_alphabetic();
-        let next_alpha = chars.get(i + 1).is_some_and(|n| n.is_alphabetic());
+    let mut from = 0;
+    let mut to = 0;
+    for (k, &(at, c)) in chars.iter().enumerate() {
+        let prev_alpha = k > 0 && chars[k - 1].1.is_alphabetic();
+        let next_alpha = chars.get(k + 1).is_some_and(|n| n.1.is_alphabetic());
+        let end = chars.get(k + 1).map_or(text.len(), |n| n.0);
         if c.is_alphanumeric() {
+            if cur.is_empty() {
+                from = at;
+            }
             cur.extend(c.to_lowercase());
+            to = end;
         } else if c == '\'' && prev_alpha && next_alpha {
             // Inside a word: dropped, so `don't` is `dont`.
         } else if c == '-' && prev_alpha && next_alpha {
             // Between letters: joins, so `un-mute` is `unmute`.
         } else if matches!(c, '/' | ':' | '.')
-            && i > 0
-            && chars[i - 1].is_ascii_digit()
-            && chars.get(i + 1).is_some_and(char::is_ascii_digit)
+            && k > 0
+            && chars[k - 1].1.is_ascii_digit()
+            && chars.get(k + 1).is_some_and(|n| n.1.is_ascii_digit())
         {
             // Between digits: kept, so a date, a time or a decimal stays
             // one word with its separators (`12/25/2026`, `3:30`).
             cur.push(c);
         } else if !cur.is_empty() {
-            words.push(std::mem::take(&mut cur));
+            words.push((std::mem::take(&mut cur), from..to));
         }
     }
     if !cur.is_empty() {
-        words.push(cur);
+        words.push((cur, from..to));
     }
     words
 }
@@ -245,33 +263,49 @@ fn tens(word: &str) -> Option<u32> {
 /// Replaces number words with digits: `three` is `3`, `twenty five` is `25`,
 /// `forty` is `40`. Other words are kept.
 pub fn fold_numbers(words: Vec<String>) -> Vec<String> {
+    fold_number_spans(words.into_iter().map(|w| (w, 0..0)).collect())
+        .into_iter()
+        .map(|(w, _)| w)
+        .collect()
+}
+
+/// [`fold_numbers`] over words with their byte ranges: a folded pair
+/// covers both words' ranges.
+pub fn fold_number_spans(words: Vec<(String, Range<usize>)>) -> Vec<(String, Range<usize>)> {
     let mut out = Vec::with_capacity(words.len());
     let mut i = 0;
     while i < words.len() {
-        if let Some(t) = tens(&words[i]) {
+        let (w, r) = &words[i];
+        if let Some(t) = tens(w) {
             match words
                 .get(i + 1)
-                .and_then(|w| unit(w))
+                .and_then(|(w, _)| unit(w))
                 .filter(|u| (1..10).contains(u))
             {
                 Some(u) => {
-                    out.push((t + u).to_string());
+                    out.push(((t + u).to_string(), r.start..words[i + 1].1.end));
                     i += 2;
                 }
                 None => {
-                    out.push(t.to_string());
+                    out.push((t.to_string(), r.clone()));
                     i += 1;
                 }
             }
-        } else if let Some(u) = unit(&words[i]) {
-            out.push(u.to_string());
+        } else if let Some(u) = unit(w) {
+            out.push((u.to_string(), r.clone()));
             i += 1;
         } else {
-            out.push(words[i].clone());
+            out.push((w.clone(), r.clone()));
             i += 1;
         }
     }
     out
+}
+
+/// True when `word` is a disfluency (`um`, `uh`, ...), dropped wherever it
+/// appears.
+pub fn is_disfluency(word: &str) -> bool {
+    DISFLUENCIES.contains(&word)
 }
 
 fn starts_with(words: &[String], phrase: &[&str]) -> bool {
@@ -309,6 +343,94 @@ pub fn normalize(text: &str) -> Vec<String> {
         .filter(|w| !DISFLUENCIES.contains(&w.as_str()))
         .collect();
     strip_fillers(fold_numbers(words))
+}
+
+/// The user's own characters for a slot value captured as normalized
+/// words: the span of `text` whose normalized words are `value`, so
+/// `google rust & co` gives `rust & co`, not `rust co`. Normalization is for
+/// matching; the value keeps what was said.
+///
+/// - Punctuation glued to the span's ends is kept (`c++`, `50%`, `#rust`),
+///   except sentence punctuation after it (`cats.` is `cats`).
+/// - Disfluencies inside the span are dropped, as in matching.
+/// - Control and invisible formatting characters (zero-width, bidi) become
+///   spaces, and whitespace runs one space.
+///
+/// `None` when `value` is not a run of `text`'s words (a corrected or
+/// sound-alike word), or when it is found more than once with different
+/// characters: the caller keeps the normalized value.
+pub fn literal_span(text: &str, value: &[String]) -> Option<String> {
+    let n = value.len();
+    if n == 0 {
+        return None;
+    }
+    let tokens: Vec<(String, Range<usize>)> = fold_number_spans(word_spans(text))
+        .into_iter()
+        .filter(|(w, _)| !is_disfluency(w))
+        .collect();
+    let mut found: Option<String> = None;
+    for i in 0..tokens.len().saturating_sub(n - 1) {
+        if !tokens[i..i + n].iter().zip(value).all(|((w, _), v)| w == v) {
+            continue;
+        }
+        let s = restore(text, tokens[i].1.start, tokens[i + n - 1].1.end);
+        match &found {
+            Some(f) if *f != s => return None,
+            _ => found = Some(s),
+        }
+    }
+    found.filter(|s| !s.is_empty())
+}
+
+/// A control character or an invisible formatting one (zero-width, bidi
+/// controls, word joiner, byte order mark).
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+        )
+}
+
+/// Glued punctuation: not a letter, a digit, whitespace or invisible.
+fn glued(c: char) -> bool {
+    !c.is_alphanumeric() && !c.is_whitespace() && !invisible(c)
+}
+
+/// `text[start..end]` widened over punctuation glued to its ends, cleaned:
+/// see [`literal_span`].
+fn restore(text: &str, start: usize, end: usize) -> String {
+    let before = &text[..start];
+    let lead: usize = before
+        .chars()
+        .rev()
+        .take_while(|&c| glued(c))
+        .map(char::len_utf8)
+        .sum();
+    // Only punctuation that starts a word: `rust&co` gives `co`.
+    let start = match before[..start - lead].chars().next_back() {
+        Some(c) if !c.is_whitespace() && !invisible(c) => start,
+        _ => start - lead,
+    };
+    let after = &text[end..];
+    let tail: String = after.chars().take_while(|&c| glued(c)).collect();
+    let next = after[tail.len()..].chars().next();
+    let tail = match next {
+        Some(c) if !c.is_whitespace() && !invisible(c) => "",
+        _ => tail.trim_end_matches(['.', ',', '!', '?', ';', ':', '\u{2026}']),
+    };
+    let span = format!("{}{tail}", &text[start..end]);
+    let span: String = span
+        .chars()
+        .map(|c| if invisible(c) { ' ' } else { c })
+        .collect();
+    span.split_whitespace()
+        .filter(|chunk| {
+            let w = raw_words(chunk);
+            w.is_empty() || !w.iter().all(|w| is_disfluency(w))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The words with every negation removed, together with an auxiliary right
@@ -405,5 +527,70 @@ mod tests {
         assert_eq!(w("open slack"), ["open", "slack"]);
         assert!(is_negation("dont") && is_negation("un") && !is_negation("unmute"));
         assert!(is_protected("mute") && is_protected("not") && !is_protected("slack"));
+    }
+
+    fn lit(text: &str) -> Option<String> {
+        // The value as tier 1 captures it: the normalized words after
+        // the verb.
+        let words = normalize(text);
+        literal_span(text, &words[1..])
+    }
+
+    #[test]
+    fn literal_spans_keep_the_users_characters() {
+        assert_eq!(lit("google rust & co").as_deref(), Some("rust & co"));
+        assert_eq!(lit("google c++").as_deref(), Some("c++"));
+        assert_eq!(lit("google C++ vs C#").as_deref(), Some("C++ vs C#"));
+        assert_eq!(lit("google 1+1").as_deref(), Some("1+1"));
+        assert_eq!(lit("google #rustlang").as_deref(), Some("#rustlang"));
+        assert_eq!(lit("google 50% off").as_deref(), Some("50% off"));
+        assert_eq!(
+            lit("google O'Reilly's books").as_deref(),
+            Some("O'Reilly's books")
+        );
+        assert_eq!(
+            lit("google cr\u{e8}me br\u{fb}l\u{e9}e").as_deref(),
+            Some("cr\u{e8}me br\u{fb}l\u{e9}e")
+        );
+        assert_eq!(lit("google Z\u{fc}rich").as_deref(), Some("Z\u{fc}rich"));
+        assert_eq!(
+            lit("google \u{65e5}\u{672c}").as_deref(),
+            Some("\u{65e5}\u{672c}")
+        );
+        // Sentence punctuation after the value is not part of it.
+        assert_eq!(lit("google cats.").as_deref(), Some("cats"));
+        assert_eq!(lit("google c++?").as_deref(), Some("c++"));
+        // Number words are kept as said.
+        assert_eq!(
+            lit("google twenty five cats").as_deref(),
+            Some("twenty five cats")
+        );
+    }
+
+    #[test]
+    fn literal_spans_drop_control_characters_and_disfluencies() {
+        assert_eq!(
+            lit("google rust\u{7}\u{1b}[31m co").as_deref(),
+            Some("rust [31m co")
+        );
+        assert_eq!(lit("google rust\u{202e}oc").as_deref(), Some("rust oc"));
+        assert_eq!(lit("google rust\n\tco").as_deref(), Some("rust co"));
+        assert_eq!(
+            lit("google rust um tutorials").as_deref(),
+            Some("rust tutorials")
+        );
+        // Punctuation glued to an earlier word stays with it.
+        assert_eq!(
+            literal_span("rust&co", &["co".to_owned()]).as_deref(),
+            Some("co")
+        );
+        // Not in the text, or found twice with different characters.
+        assert_eq!(literal_span("google rust", &["go".to_owned()]), None);
+        assert_eq!(literal_span("Rust rust", &["rust".to_owned()]), None);
+        assert_eq!(
+            literal_span("rust rust", &["rust".to_owned()]).as_deref(),
+            Some("rust")
+        );
+        assert_eq!(literal_span("rust", &[]), None);
     }
 }

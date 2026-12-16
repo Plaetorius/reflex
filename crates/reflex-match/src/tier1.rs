@@ -636,17 +636,15 @@ pub(crate) fn is_generated_app_routine(r: &Routine) -> bool {
 }
 
 /// True for a routine the store generated from an app's menu bar
-/// (`reflex_store::menu_routines`): id `menu.<bundle>.<path>`, source app
-/// map, valid for an app, and a step with the declared risk
-/// [`reflex_store::MENU_RISK`].
+/// (`reflex_store::menu_routines`, and the standard window commands of
+/// `reflex_store::standard_window_routines`): id `menu.<bundle>.<path>`,
+/// source app map, valid for an app. Keyed on what the routine is, not on
+/// its declared risk: a standard close command carries the risk `close`,
+/// not [`reflex_store::MENU_RISK`], and is a menu routine all the same.
 pub(crate) fn is_menu_routine(r: &Routine) -> bool {
     r.id.as_str().starts_with("menu.")
         && r.source == reflex_types::Source::AppMap
         && r.valid_for.is_some()
-        && r.routes
-            .iter()
-            .flat_map(Route::steps)
-            .any(|s| s.risk.as_deref() == Some(reflex_store::MENU_RISK))
 }
 
 enum Candidate {

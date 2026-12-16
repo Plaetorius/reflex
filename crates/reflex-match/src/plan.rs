@@ -332,8 +332,13 @@ pub fn sentence(routine: &Routine, slots: &SlotValues, apps: &AppNames) -> Strin
 /// An "open <app>" routine: verb `open`, `launch` or `switch to`, no
 /// slot, and a first route that opens the app. Its sentence never gets
 /// ` in <App>`, even when its trigger uses a name the table does not know.
+///
+/// A menu routine is never one: it brings its app forward first, but its
+/// sentence is its own command (`Export as PDF in Preview`), whatever verb
+/// its title gave it.
 fn just_opens(routine: &Routine) -> bool {
-    routine.slots.is_empty()
+    !crate::tier1::is_menu_routine(routine)
+        && routine.slots.is_empty()
         && routine
             .verb
             .as_deref()
