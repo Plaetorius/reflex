@@ -28,7 +28,7 @@ pub use control::{control_request, ControlRequest};
 pub use correct::{Context, CorrectConfig, Corrected, Corrector};
 pub use index::Vocabulary;
 pub use learn::{
-    learn_from_success, learn_from_user_correction, reinforce, undo, UndoEffect,
+    learn_from_success, learn_from_user_correction, learns, reinforce, undo, UndoEffect,
     CONFIRMED_MATCH_START, RAISE_STEP, UNDONE_MATCH, UNDO_STEP, USER_CORRECTION_START,
 };
 pub use screen::{refresh_on_screen, terms_on_screen, MAX_SCREEN_TERMS, MAX_SCREEN_TERM_CHARS};

@@ -387,22 +387,31 @@ impl Matcher {
                 d.confirm_correction =
                     d.confirm_correction || !c.confirm.is_empty() || irreversible;
                 d.explanation = format!("corrected {:?} to {:?}; {}", c.raw, c.text, d.explanation);
-                // A restart of the corrected text covers all of it: shown
-                // against the words heard. Anything else, as before.
+                // A restart of the corrected text: the vocabulary's own
+                // entries are kept as they are (their source decides what
+                // may be stored, sent or acted on), and the restart is
+                // appended as one more entry over every word heard.
                 let tokens = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
-                match &mut d.correction {
-                    Some(own)
-                        if own.raw == c.text
-                            && matches!(own.corrections.as_slice(),
-                                [x] if x.first_word == 0 && x.heard == tokens(&c.text)) =>
-                    {
-                        own.raw = c.raw.clone();
-                        own.corrections[0].heard = tokens(&c.raw);
-                        own.corrections[0].last_word =
-                            c.raw.split_whitespace().count().saturating_sub(1);
-                    }
-                    _ => d.correction = Some(c.clone()),
+                let restart =
+                    d.correction
+                        .as_ref()
+                        .and_then(|own| match own.corrections.as_slice() {
+                            [x] if own.raw == c.text
+                                && x.first_word == 0
+                                && x.heard == tokens(&c.text) =>
+                            {
+                                Some((own.text.clone(), x.clone()))
+                            }
+                            _ => None,
+                        });
+                let mut merged = c.clone();
+                if let Some((text, mut x)) = restart {
+                    x.heard = tokens(&c.raw);
+                    x.last_word = c.raw.split_whitespace().count().saturating_sub(1);
+                    merged.text = text;
+                    merged.corrections.push(x);
                 }
+                d.correction = Some(merged);
             }
         }
         Ok(out)
@@ -1133,7 +1142,14 @@ impl Matcher {
                 r => r,
             };
             if let Some((rest, why)) = restarted {
-                let said = rest.join(" ");
+                // The user's own characters when the rest is the end of
+                // the text (a false start or a correction); the words
+                // otherwise (a stutter).
+                let tokens: Vec<&str> = text.split_whitespace().collect();
+                let said = (0..tokens.len())
+                    .map(|k| tokens[k..].join(" "))
+                    .find(|t| normalize(t) == rest)
+                    .unwrap_or_else(|| rest.join(" "));
                 let clauses = self.clauses(&rest, false)?;
                 let mut out = self.commit_clauses(&said, &clauses, at, start, Some(end), stage)?;
                 let n = text.split_whitespace().count();
@@ -1143,9 +1159,7 @@ impl Matcher {
                     corrections: vec![reflex_types::Correction {
                         heard: text.split_whitespace().collect::<Vec<_>>().join(" "),
                         canonical: said.clone(),
-                        // The shared types have no rule for a restart; the
-                        // nearest is a spelling-level rewrite.
-                        rule: reflex_types::CorrectionRule::Fuzzy,
+                        rule: reflex_types::CorrectionRule::Restart,
                         confidence: 1.0,
                         source: reflex_types::TermSource::User,
                         first_word: 0,

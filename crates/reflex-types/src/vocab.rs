@@ -118,6 +118,10 @@ pub enum CorrectionRule {
     Phonetic,
     /// The span was close in spelling to one of the term's spoken forms.
     Fuzzy,
+    /// The speaker restarted or corrected themselves: words before the
+    /// command that was meant were dropped. Not a vocabulary match: it is
+    /// never learned as an alias.
+    Restart,
 }
 
 /// One replacement in a transcript.

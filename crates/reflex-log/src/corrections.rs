@@ -276,6 +276,7 @@ pub fn rule_name(rule: CorrectionRule) -> &'static str {
         CorrectionRule::Alias => "alias",
         CorrectionRule::Phonetic => "phonetic",
         CorrectionRule::Fuzzy => "fuzzy",
+        CorrectionRule::Restart => "restart",
     }
 }
 

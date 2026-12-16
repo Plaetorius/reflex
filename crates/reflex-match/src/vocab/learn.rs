@@ -46,7 +46,7 @@ pub fn learn_from_success(corrected: &Corrected) -> Vec<(String, Alias)> {
     corrected
         .corrections
         .iter()
-        .filter(|c| c.rule != CorrectionRule::Alias && c.confidence < 1.0)
+        .filter(|c| learns(c.rule) && c.rule != CorrectionRule::Alias && c.confidence < 1.0)
         .map(|c| {
             (
                 c.canonical.clone(),
@@ -100,11 +100,32 @@ pub struct UndoEffect {
     pub change: f32,
 }
 
+/// True when a correction made by `rule` teaches or unteaches an alias. A
+/// restart (a stutter, false start or self-correction taken off) is about
+/// how the request was said, not about a term: it is never learned, and
+/// undoing it changes no alias.
+pub fn learns(rule: CorrectionRule) -> bool {
+    rule != CorrectionRule::Restart
+}
+
 /// The effect of undoing `last`, the most recent correction. `stored` is
 /// the alias the corrector applied, for an alias replacement.
+///
+/// For a restart ([`learns`] is false) nothing is learned: the effect
+/// has no change, and its alias is `stored` as it was (or one of
+/// confidence 0 with no heard text). The caller must not store it.
 pub fn undo(last: &Correction, stored: Option<&Alias>) -> UndoEffect {
     let heard = heard_of(&last.heard);
     let (alias, before) = match last.rule {
+        CorrectionRule::Restart => {
+            let alias = stored.cloned().unwrap_or(Alias {
+                heard: String::new(),
+                confidence: 0.0,
+                learned_from: AliasOrigin::UserCorrection,
+            });
+            let before = alias.confidence;
+            (alias, before)
+        }
         CorrectionRule::Alias => {
             let before = stored.map_or(last.confidence, |a| a.confidence);
             (

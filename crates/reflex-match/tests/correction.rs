@@ -503,3 +503,89 @@ fn frames_protect_verbs_in_a_bare_corrector() {
     assert!(c.is_protected("send") && c.is_protected("delete") && c.is_protected("the"));
     assert!(!c.correct("send it now", &v, &ctx()).changed());
 }
+
+/// A restart (a stutter or false start taken off) on top of a vocabulary
+/// correction keeps the vocabulary's own entries, with their source: an
+/// on-screen term stays on-screen, so it is never stored, never sent in a
+/// search URL, and an irreversible routine still asks.
+#[test]
+fn a_restart_keeps_the_source_of_every_other_correction() {
+    let screen = || {
+        vec![with_alias(
+            "Grafana",
+            TermSource::OnScreen,
+            "graffana",
+            0.99,
+        )]
+    };
+    // Web search: the query word from the screen keeps its source and span.
+    let mut m = corrected_matcher(screen());
+    // The catalog's web search is Safari's: Safari in front.
+    m.set_frontmost_app(Some("safari".into()));
+    let ds = feed(&mut m, &utterance("quick search the web for rust graffana"));
+    let d = ds
+        .iter()
+        .find(|d| d.fires())
+        .unwrap_or_else(|| panic!("{ds:#?}"));
+    assert_eq!(d.routine.as_ref().unwrap().as_str(), "safari.search");
+    let c = d.correction.as_ref().expect("shown");
+    assert_eq!(c.raw, "quick search the web for rust graffana");
+    assert_eq!(c.text, "search the web for rust Grafana");
+    let screen_entry = c
+        .corrections
+        .iter()
+        .find(|x| x.source == TermSource::OnScreen)
+        .expect("the on-screen correction is kept");
+    assert!(!screen_entry.source.may_be_stored());
+    assert_eq!((screen_entry.first_word, screen_entry.last_word), (6, 6));
+    assert_eq!(screen_entry.canonical, "Grafana");
+    assert!(c
+        .corrections
+        .iter()
+        .any(|x| x.rule == CorrectionRule::Restart && x.source == TermSource::User));
+    // A routine that closes an app: the on-screen source stays, and it
+    // asks.
+    let mut m = corrected_matcher(vec![with_alias(
+        "Slack",
+        TermSource::OnScreen,
+        "slak",
+        0.99,
+    )]);
+    let ds = feed(&mut m, &utterance("quick close slak"));
+    assert_eq!(fired(&ds), ["slack.close"], "{ds:#?}");
+    for d in ds.iter().filter(|d| d.fires()) {
+        let c = d.correction.as_ref().expect("shown");
+        assert!(
+            c.corrections.iter().any(|x| !x.source.may_be_stored()),
+            "{c:#?}"
+        );
+        assert!(d.confirm_correction, "{d:#?}");
+    }
+}
+
+/// A restart alone is labelled as one, from the user, and is never
+/// learned or unlearned as an alias.
+#[test]
+fn a_restart_alone_is_labelled_and_never_learned() {
+    let mut m = corrected_matcher(vec![term("Safari", TermSource::InstalledApp)]);
+    let ds = feed(&mut m, &utterance("quick quit safari"));
+    let d = ds.iter().find(|d| d.fires()).expect("fires");
+    let c = d.correction.as_ref().expect("shown");
+    let [x] = c.corrections.as_slice() else {
+        panic!("{c:#?}")
+    };
+    assert_eq!(
+        (x.rule, x.source, x.heard.as_str(), c.text.as_str()),
+        (
+            CorrectionRule::Restart,
+            TermSource::User,
+            "quick quit safari",
+            "quit safari"
+        )
+    );
+    assert!(d.confirm_correction);
+    assert!(learn_from_success(c).is_empty());
+    assert!(!reflex_match::vocab::learns(CorrectionRule::Restart));
+    let u = undo(x, None);
+    assert_eq!(u.change, 0.0);
+}
