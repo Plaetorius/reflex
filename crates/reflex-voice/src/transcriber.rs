@@ -145,8 +145,10 @@ struct State {
     press_finals: Vec<String>,
     /// Whether the front press's clip arrived.
     press_clip: bool,
-    /// The caller's phrases, sent again to a restarted helper.
+    /// The caller's phrases and context phrases, sent again to a restarted
+    /// helper.
     phrases: Vec<String>,
+    context: Vec<String>,
     last_hypotheses: Option<Hypotheses>,
     /// The helper's last "phrases ready" report: count and build time.
     phrases_ready: Option<(usize, f64)>,
@@ -284,6 +286,7 @@ impl LocalTranscriber {
                 press_finals: Vec::new(),
                 press_clip: false,
                 phrases: Vec::new(),
+                context: Vec::new(),
                 last_hypotheses: None,
                 phrases_ready: None,
                 presses: 0,
@@ -342,11 +345,12 @@ impl LocalTranscriber {
     }
 
     /// Replaces the phrases the recognizer should prefer: app names and
-    /// routine triggers, spelled as the matcher knows them. A final whose
-    /// audio fits one of them about as well as what the model heard becomes
-    /// that phrase, exactly as given here. The list is prepared in the
-    /// background (well under a second for a few hundred phrases, a target);
-    /// presses before that use the previous list. Empty: none.
+    /// routine triggers, spelled as the matcher knows them. A final close to
+    /// one of them in text, whose audio fits it about as well as what the
+    /// model heard, becomes that phrase, exactly as given here. Setting a
+    /// list only normalises its strings (no model), so it is in use at once
+    /// and never delays a press; the cost per final does not grow with the
+    /// list beyond a text comparison. Empty: none.
     pub fn set_phrases(&self, phrases: Vec<String>) {
         let mut st = lock(&self.inner.st);
         st.phrases = phrases;
@@ -354,6 +358,19 @@ impl LocalTranscriber {
         if let Some(p) = &st.proc {
             let body = serde_json::to_vec(&st.phrases).unwrap_or_default();
             let _ = write_frame(&p.stdin, &protocol::frame(protocol::PHRASES, &body));
+        }
+    }
+
+    /// Replaces the context phrases: words that make sense only now, such
+    /// as yes/no/okay while a confirmation prompt is open. They are compared
+    /// together with [`LocalTranscriber::set_phrases`]'s list, from the next
+    /// final on, until replaced; pass an empty list when the prompt closes.
+    pub fn set_context_phrases(&self, phrases: Vec<String>) {
+        let mut st = lock(&self.inner.st);
+        st.context = phrases;
+        if let Some(p) = &st.proc {
+            let body = serde_json::to_vec(&st.context).unwrap_or_default();
+            let _ = write_frame(&p.stdin, &protocol::frame(protocol::CONTEXT, &body));
         }
     }
 
@@ -447,10 +464,15 @@ fn spawn(inner: &Arc<Inner>, st: &mut State) -> Result<(), VoiceError> {
         log_tail,
         feeder_stop: None,
     });
-    if !st.phrases.is_empty() {
-        if let Some(p) = &st.proc {
-            let body = serde_json::to_vec(&st.phrases).unwrap_or_default();
-            let _ = write_frame(&p.stdin, &protocol::frame(protocol::PHRASES, &body));
+    if let Some(p) = &st.proc {
+        for (tag, list) in [
+            (protocol::PHRASES, &st.phrases),
+            (protocol::CONTEXT, &st.context),
+        ] {
+            if !list.is_empty() {
+                let body = serde_json::to_vec(list).unwrap_or_default();
+                let _ = write_frame(&p.stdin, &protocol::frame(tag, &body));
+            }
         }
     }
     st.readiness = Readiness::Loading;

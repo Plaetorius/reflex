@@ -562,3 +562,19 @@ fn phrases_are_sent_again_to_a_restarted_helper() {
     t.stop();
     assert_eq!(finals(&collect(&rx)), vec!["OPEN SLACK".to_string()]);
 }
+
+#[test]
+fn context_phrases_apply_until_replaced() {
+    let t = fake(&["--script", "yes"], speech(200));
+    t.wait_ready(WAIT).unwrap();
+    t.set_context_phrases(vec!["Yes".into()]);
+    let press = |t: &LocalTranscriber| {
+        let rx = t.start().unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        t.stop();
+        finals(&collect(&rx))
+    };
+    assert_eq!(press(&t), vec!["Yes".to_string()]);
+    t.set_context_phrases(vec![]);
+    assert_eq!(press(&t), vec!["yes".to_string()]);
+}

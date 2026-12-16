@@ -233,66 +233,74 @@ REFLEX_VOICE_TEST_DIR=. cargo run --release -p reflex-voice --example ptt -- --s
 
 ### Preferring known phrases
 
-Use `TranscriberConfig::phrases: Vec<String>` at start, or
-`LocalTranscriber::set_phrases(Vec<String>)` at any time, to give the app
-names and routine triggers the matcher knows, spelled as it knows them.
+**Two lists from the caller:**
 
-**What the helper does with them:**
+- **Global list:** `TranscriberConfig::phrases: Vec<String>` at start, or
+  `LocalTranscriber::set_phrases(Vec<String>)` at any time. This is for app
+  names and routine triggers, spelled as the matcher knows them.
+- **Context list:** `LocalTranscriber::set_context_phrases(Vec<String>)`.
+  This is for words that make sense only now, such as yes/no/okay while a
+  confirmation prompt is open. It is compared together with the global list
+  until replaced; pass an empty list when the prompt closes.
 
-- **Preparation.** It builds a token trie of the phrases in the background.
-  Each phrase gets several spellings: as given and lower case, capitalised
-  or not, with and without a period. Names are also tried as they are said:
-  "iTerm" as "i Term", "T3" as "T 3" and "T three". It runs the final model's prediction
-  network once per trie node; 81 phrases took 611 ms.
-- **Readiness.** `phrases_ready()` reports the list as in use once the
-  helper says so.
-- **Scoring each final.** The final model's encoder runs again on the
-  segment. Then, with the full joint (`RNNTJoint.mlmodelc`, fetched by
-  `download-models.sh tdt`), a beam-pruned Viterbi search finds each
-  phrase's best TDT alignment score. The greedy transcript is scored the
-  same way.
-- **Replacing the transcript.** A phrase replaces the transcript, exactly as
-  the caller spelled it, when both hold:
-  - it scores at most 8 below the greedy transcript (log-probability,
-    `--phrase-margin`);
-  - it is at least 1 above the next phrase (`--phrase-gap`).
-- **What the caller can read.** `last_hypotheses()` gives what the model
-  heard, the phrase chosen, and the best phrases with their scores, so the
-  matcher can also choose or confirm.
-- **Empty finals.** If the final model returns nothing while the streaming
-  model heard words, the final is those words, not "".
+Setting either list only normalises its strings, so it is in use at once and
+never delays a press. 2000 phrases took 1 ms. `phrases_ready()` confirms it.
 
-A phrase must explain all the audio. "Open Slack now" therefore keeps its
-extra word, and off-list apps ("open Notion", "close Zoom") were never
-replaced in the runs below.
+**Each final, in order (helper, `Phrases.swift`):**
+
+1. **Shortlist by text.** Each phrase is compared with what was heard (the
+   final and the streaming model's last partial) by edit similarity over
+   letters and digits. A phrase is kept if its similarity is at least 0.5,
+   or 0.75 for phrases of 5 letters or fewer (so "Yeah." is not "yes"). At
+   most 16 are kept. If none, nothing else runs.
+2. **Exact match.** A phrase equal to the heard text (letters and digits)
+   replaces it, with no model run.
+3. **Joint scoring of the shortlist only.** The final model's encoder pass
+   starts beside the final model at key up. The prediction network (an LSTM
+   run in Swift with Accelerate, cached by token prefix across presses) and
+   the full joint (`RNNTJoint.mlmodelc`, fetched by `download-models.sh tdt`)
+   give each shortlisted phrase its best TDT alignment score, with a Viterbi
+   search over a trie of a few spellings per phrase. The heard tokens are
+   scored the same way.
+4. **Replacement.** The best phrase replaces the transcript, exactly as the
+   caller spelled it, when both hold:
+   - it scores at most 8 below the heard tokens (`--phrase-margin`), or at
+     most 3 below if it has fewer words than was heard ("Switch back to
+     Safari" stays);
+   - it is at least 1 above the next phrase (`--phrase-gap`).
+
+`last_hypotheses()` gives what was heard, the phrase chosen, the shortlisted
+phrases with their scores, and the time spent. If the final model returns
+nothing while the streaming model heard words, the final is those words.
 
 **Measured on synthetic speech only.** Source: `say`, 6 voices, every other
-voice at rate 230, 81 phrases, 20 target commands. One copy in three had its
-first 120 ms of speech cut. Measured with the `replay` example; numbers
-below:
+voice at rate 230. 180 target commands, of which 60 had the first 120 ms of
+speech cut, plus 66 other utterances. A 2000-phrase list (commands over 170
+app names, routine triggers and yes/no/okay) was set globally, the worst
+case. Each press was held 300 ms past the file. Measured with
+`replay --tail-ms 300`:
 
-| | Without phrases | With phrases |
+| | Without phrases | 2000 phrases |
 |---|---|---|
-| Exact command, all 180 | 107 (59.4%) | 169 (93.9%) |
-| Plain copies (120) | 87 | 116 |
-| Onset-cut copies (60) | 20 | 53 |
-| Empty finals | 5 | 0 |
-| A wrong phrase chosen | n/a | 5 (4 "open iTunes" for "open iTerm", 1 "today") |
-| Off-list sentences replaced (30) | n/a | 0 |
-| Near commands replaced (36) | n/a | 0 |
-| Scoring time per final, p50 / max | n/a | 47 / 72 ms |
-| Key up to final, p50 / p95 / max | | 128 / 139 / 154 ms |
+| Exact command (180) | 109 (60.6%) | 162 (90.0%) |
+| Onset-cut copies (60) | | 47 |
+| A wrong phrase chosen | n/a | 1 ("Open itims." became "open UTM", meant "open iTerm") |
+| Off-list utterances replaced (34) | n/a | 0 |
+| Near commands that are in the list, replaced by the meant phrase | n/a | 16 of 16 |
+| Key up to final, p50 / p95 / max | 81 / 90 / 95 ms | 91 / 121 / 183 ms |
+| Added per press (paired), p50 / p95 / max | | 10 / 38 / 121 ms |
+| Phrase work after the final model, p50 / p95 / max | | 0 / 30 / 55 ms (0 for 129 of 245 finals) |
+| Lists ready after setting | | 1 ms |
 
-How the two columns were run:
+The 34 off-list utterances were 30 sentences plus "open Slack now", "week
+view please", "switch back to Safari" and a misheard "close Zoom". The
+"open Obsidian" audio never became "okay": "okay" is never shortlisted for
+it. Earlier, with an 81-phrase list and no shortlist, the same set gave
+169/180, with 5 wrong phrases and 47 ms of scoring per final.
 
-- **Without phrases:** held 600 ms past the file. Some finals then came
-  before key up, so no latency is given for this column. The real-models
-  test measured 79 / 102 ms (p50 / p95).
-- **With phrases:** held 300 ms past the file.
-- **Not in the table:** the "i Term" spellings were added after this run. On
-  a 48-file subset, they fixed one more "open iTerm" and changed nothing
-  else. `say`'s "iTerm" is heard as "Open it on" or "Open items", and the
-  model prefers iTunes there.
+Real speech, with the human's own voice and microphone, has not been
+measured yet. To measure it, keep presses (below), then run `replay --dir`
+with `--phrases`.
 
 **Empty finals and press length (synthetic):**
 

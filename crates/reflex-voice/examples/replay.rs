@@ -137,10 +137,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|(p, s)| format!("{p:?} {s:.2}"))
                 .collect();
             println!(
-                "     heard {:?}  chosen {:?}  scored in {:.0} ms  top {}",
+                "     heard {:?}  chosen {:?}  scored in {:.0} ms (encoder {:.0}, search {:.0})  top {}",
                 h.heard,
                 h.chosen,
                 h.compute_ms,
+                h.encode_ms,
+                h.search_ms,
                 top.join(", ")
             );
         }

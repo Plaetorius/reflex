@@ -27,8 +27,10 @@
 //         instant (at most 300 ms later), then the microphone closes. Between presses
 //         the audio engine is kept prepared but not started, so the microphone is closed.
 //     'P' + UTF-8 JSON array of strings: the caller's phrases (app names, routine
-//         triggers). Replaces the previous list; built in the background. Each final
-//         is then scored against them (two-model, needs RNNTJoint.mlmodelc).
+//         triggers). Replaces the previous list at once (strings are only normalised).
+//         Each final is compared with them (two-model, needs RNNTJoint.mlmodelc).
+//     'C' + UTF-8 JSON array of strings: context phrases (for example yes/no while a
+//         prompt is open), compared together with the P list until replaced.
 //     'U' usage request. Emits {"ev":"usage",...}.
 //     'Q' quit.
 //   helper -> Rust, on stdout, one JSON object per line:
@@ -56,12 +58,14 @@
 //                                     and how far past key up the captured audio reaches
 //                                     (0 when the key-up buffer arrived; tail_complete false
 //                                     when it did not within 300 ms)
-//     {"ev":"hypotheses","heard":"...","chosen":"...","candidates":[{"text","score"}],
-//      "tokenizer_agrees":B,"compute_ms":F}  just before a final, when phrases are set:
-//                                     the greedy transcript, the phrase that replaced it
-//                                     (absent if none), and the best phrases with their score
-//                                     (log-probability relative to the greedy transcript)
-//     {"ev":"phrases","count":N,"nodes":N,"build_ms":F}  the last P list is in use
+//     {"ev":"hypotheses","heard":"...","chosen":"...","candidates":[{"text","score",
+//      "similarity"}],"compute_ms":F,"shortlist_ms":F,"encode_ms":F,"search_ms":F,"listed":N}
+//                                     just before a final, when phrases are set and what was
+//                                     heard is not empty: the greedy transcript, the phrase
+//                                     that replaced it (absent if none), and the shortlisted
+//                                     phrases with their score (log-probability relative to
+//                                     the greedy transcript) and text similarity
+//     {"ev":"phrases","count":N,"build_ms":F}  the last P list is in use
 //     {"ev":"trace",...}              diagnostics sent just before a new partial: audio_ms
 //                                     (audio received since key down), proc_ms (model time
 //                                     for the last step) and, for two-model, where the model
@@ -231,11 +235,15 @@ protocol Engine {
     /// The caller's phrases, preferred over the greedy transcript when the
     /// audio supports them about as well. Ignored by engines without it.
     func setPhrases(_ list: [String])
+    /// Phrases for the coming presses only (for example yes/no while a
+    /// prompt is open), scored with the global list.
+    func setContext(_ list: [String])
 }
 
 extension Engine {
     func sound(clip: [Float]) throws -> [String: Any]? { nil }
     func setPhrases(_ list: [String]) {}
+    func setContext(_ list: [String]) {}
 }
 
 /// Encoder frames of the final model: 80 ms each (10 ms mel hop, 8x subsampling).
@@ -380,11 +388,20 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
             var padded = samples
             if padded.count < 16000 { padded.append(contentsOf: [Float](repeating: 0, count: 16000 - padded.count)) }
             var decoderState = try TdtDecoderState()
+            // With phrases, the encoder pass they may need starts now, beside
+            // the final model, instead of after it.
+            var early: Task<[[Float]], Error>? = nil
+            if let scorer, !scorer.isEmpty, padded.count <= encoderWindowSamples {
+                let audio = padded
+                early = Task.detached { try self.encode(audio) }
+            }
             let result = try await tdt.transcribe(padded, decoderState: &decoderState)
             text = result.text
             timings = result.tokenTimings ?? []
-            if let scorer, let set = scorer.phrases, padded.count <= encoderWindowSamples {
-                text = try preferPhrase(scorer, set, audio: padded, heard: text, tokens: timings.map { $0.tokenId })
+            if let scorer, let early {
+                text = try await preferPhrase(
+                    scorer, frames: { try await early.value }, heard: text, partial: partial,
+                    tokens: timings.map { $0.tokenId })
             }
             // The final model sometimes returns nothing for a short segment
             // whose start was cut, while the streaming model heard words
@@ -407,31 +424,37 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
     }
 
     func setPhrases(_ list: [String]) {
-        if let scorer { scorer.setPhrases(list) } else if !list.isEmpty { log("phrases ignored: RNNTJoint.mlmodelc missing") }
+        guard let scorer else {
+            if !list.isEmpty { log("phrases ignored: RNNTJoint.mlmodelc missing") }
+            return
+        }
+        let ms = scorer.setPhrases(list)
+        out.send(["ev": "phrases", "count": list.count, "build_ms": ms])
     }
 
-    /// Scores the phrases on `audio`, sends a hypotheses line, and returns
-    /// the text of the final: the best phrase if it scores within
-    /// `phraseMargin` of the greedy transcript and `phraseGap` above the next
-    /// phrase, else the greedy transcript.
-    func preferPhrase(_ scorer: PhraseScorer, _ set: PhraseSet, audio: [Float], heard: String, tokens: [Int]) throws -> String {
+    func setContext(_ list: [String]) { scorer?.setContext(list) }
+
+    /// Compares what was heard with the phrases (see Phrases.swift), sends a
+    /// hypotheses line when any phrase was close, and returns the text of
+    /// the final: the chosen phrase, or what was heard.
+    func preferPhrase(
+        _ scorer: PhraseScorer, frames: () async throws -> [[Float]], heard: String, partial: String, tokens: [Int]
+    ) async throws -> String {
         let t = Date()
-        let frames = try encode(audio)
-        let r = try scorer.score(frames: frames, greedyTokens: tokens, text: heard, set: set)
-        var chosen: String? = nil
-        if let best = r.candidates.first, best.score >= -phraseMargin,
-            r.candidates.count < 2 || best.score - r.candidates[1].score >= phraseGap
-        {
-            chosen = best.text
-        }
+        guard let d = try await scorer.decide(
+            heard: heard, partial: partial, tokens: tokens, margin: phraseMargin, gap: phraseGap, encode: frames)
+        else { return heard }
         var obj: [String: Any] = [
             "ev": "hypotheses", "heard": heard,
-            "candidates": r.candidates.prefix(5).map { ["text": $0.text, "score": Double($0.score)] },
-            "tokenizer_agrees": r.tokenizerAgrees, "compute_ms": Date().timeIntervalSince(t) * 1000,
+            "candidates": d.candidates.prefix(5).map {
+                ["text": $0.text, "score": Double($0.score), "similarity": Double($0.similarity)]
+            },
+            "compute_ms": Date().timeIntervalSince(t) * 1000, "shortlist_ms": d.shortlistMs,
+            "encode_ms": d.encodeMs, "search_ms": d.searchMs, "listed": d.listed,
         ]
-        if let chosen { obj["chosen"] = chosen }
+        if let chosen = d.chosen { obj["chosen"] = chosen }
         out.send(obj)
-        return chosen ?? heard
+        return d.chosen ?? heard
     }
 
     /// The final model's encoder frames for `clip`, 15 s windows.
@@ -647,6 +670,8 @@ enum Cmd {
     case usage
     /// The caller's phrase list (frame P).
     case phrases([String])
+    /// The caller's context phrases (frame C).
+    case context([String])
     /// The utterance could not start; report it and close it.
     case failed(kind: String, message: String)
 }
@@ -1124,7 +1149,7 @@ func selfTest() async -> Int32 {
             case .failed(_, let message):
                 say("capture failed: \(message)")
                 return message.contains("permission") ? 2 : 4
-            case .usage, .phrases: break
+            case .usage, .phrases, .context: break
             }
         } catch {
             say("speech failed: \(error)")
@@ -1218,6 +1243,19 @@ struct Main {
             out.send(["ev": "mic", "status": micStatus()])
             exit(0)
         }
+        if CommandLine.arguments.contains("--check-phrases") {
+            // Diagnostics: the prediction network run in Swift against the Core ML decoder.
+            let dir = URL(fileURLWithPath: arg("--tdt-dir") ?? "")
+            do {
+                let s = try PhraseScorer(tdtDir: dir)
+                let worst = try s.checkAgainst(decoderURL: dir.appendingPathComponent("Decoder.mlmodelc"))
+                say("prediction network: largest difference from Core ML \(worst)")
+                exit(worst < 0.05 ? 0 : 1)
+            } catch {
+                say("check failed: \(error.localizedDescription)")
+                exit(1)
+            }
+        }
         if CommandLine.arguments.contains("--probe-input") {
             exit(probeInput())
         }
@@ -1255,6 +1293,9 @@ struct Main {
                 case UInt8(ascii: "P"):
                     let list = (try? JSONSerialization.jsonObject(with: body)) as? [String] ?? []
                     sink.yield(.phrases(list))
+                case UInt8(ascii: "C"):
+                    let list = (try? JSONSerialization.jsonObject(with: body)) as? [String] ?? []
+                    sink.yield(.context(list))
                 case UInt8(ascii: "M") where live: mic.start()
                 case UInt8(ascii: "S") where live: mic.stop()
                 case UInt8(ascii: "Q"):
@@ -1326,6 +1367,7 @@ struct Main {
                     out.send(["ev": "done"])
                 case .usage: out.send(usage())
                 case .phrases(let list): engine.setPhrases(list)
+                case .context(let list): engine.setContext(list)
                 case .failed(let kind, let message):
                     out.send(["ev": "error", "kind": kind, "message": message])
                     out.send(["ev": "done"])

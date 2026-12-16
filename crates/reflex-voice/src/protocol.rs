@@ -23,6 +23,9 @@ pub const MIC_STOP: u8 = b'S';
 /// The caller's phrases (app names, routine triggers): a UTF-8 JSON array of
 /// strings. Replaces the previous list. Each final is scored against them.
 pub const PHRASES: u8 = b'P';
+/// Context phrases (for example yes/no while a prompt is open): a UTF-8
+/// JSON array of strings, compared together with [`PHRASES`] until replaced.
+pub const CONTEXT: u8 = b'C';
 /// Ask for a usage line.
 pub const USAGE: u8 = b'U';
 /// Quit.
@@ -128,8 +131,13 @@ pub struct Hypotheses {
     /// the audio under the phrase minus that under the heard transcript (0 or
     /// more: at least as likely as what was heard).
     pub candidates: Vec<(String, f32)>,
-    /// Time the helper spent scoring.
+    /// Time the helper spent on the phrases for this final, in all.
     pub compute_ms: f64,
+    /// Of which: the encoder pass (0 when no phrase was close enough to
+    /// need it) and the search.
+    pub encode_ms: f64,
+    /// See `encode_ms`.
+    pub search_ms: f64,
 }
 
 /// One line from the helper.
@@ -260,6 +268,8 @@ pub fn parse_line(line: &str) -> Result<HelperLine, String> {
                 })
                 .unwrap_or_default(),
             compute_ms: v.get("compute_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            encode_ms: v.get("encode_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            search_ms: v.get("search_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
         }),
         Some("phrases") => HelperLine::PhrasesReady {
             count: v.get("count").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
