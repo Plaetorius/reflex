@@ -46,9 +46,10 @@
 //! (`AXChildren`, plus at the top any window the app leaves out of them), so
 //! a path means the same thing here as in the snapshot.
 
-use crate::walk::{fill_value, node_of, Element, Read};
+use crate::walk::{fill_value, node_of, Chain, Element, Read};
 use reflex_types::{AxNode, AxTree};
 use std::fmt;
+use std::rc::Rc;
 
 /// What tells an element apart from its siblings: role, identifier and
 /// title, as the snapshot holds them (a title falls back to the
@@ -232,6 +233,9 @@ pub(crate) fn locate<E: Element>(
         }
         Err(e) => return Err(unreadable(0, format!("AXWindows: {e}"))),
     }
+    // As in the walk, an element listed below itself is left out.
+    let mut chain = Chain::new(&root, None);
+    children.retain(|c| !chain.holds(c));
     let mut reads = 1;
     let mut parent = snapshot;
     let mut current = root;
@@ -312,7 +316,7 @@ pub(crate) fn locate<E: Element>(
                     for &i in m {
                         let Ok(read) = &live[i] else { continue };
                         let mut fp = Fingerprint::default();
-                        live_fingerprint(&children[i], read, 0, &mut fp, &mut reads);
+                        live_fingerprint(&children[i], read, 0, &mut fp, &mut reads, &chain);
                         if reads > max_reads {
                             return Err(Refusal::TooLarge);
                         }
@@ -346,7 +350,9 @@ pub(crate) fn locate<E: Element>(
             .map_err(|e| unreadable(depth, e.to_string()))?;
         current = children.swap_remove(chosen);
         if depth + 1 < path.len() {
+            chain = Chain::new(&current, Some(chain));
             children = read.children.map_err(|e| unreadable(depth + 1, e))?;
+            children.retain(|c| !chain.holds(c));
         }
         parent = target;
     }
@@ -498,6 +504,7 @@ fn live_fingerprint<E: Element>(
     depth: usize,
     out: &mut Fingerprint,
     reads: &mut usize,
+    up: &Rc<Chain<E>>,
 ) -> bool {
     let seen = Seen::of(read);
     let empty_web_area =
@@ -522,14 +529,16 @@ fn live_fingerprint<E: Element>(
         }
         return true;
     }
-    for k in kids {
+    // As in the walk, an element listed below itself is left out.
+    let chain = Chain::new(el, Some(Rc::clone(up)));
+    for k in kids.iter().filter(|k| !chain.holds(k)) {
         if out.nodes >= FP_NODES {
             out.parts.push(Part::Rest);
             return false;
         }
         *reads += 1;
         let more = match k.read() {
-            Ok(r) => live_fingerprint(k, &r, depth + 1, out, reads),
+            Ok(r) => live_fingerprint(k, &r, depth + 1, out, reads, &chain),
             Err(_) => {
                 out.parts.push(Part::Rest);
                 false

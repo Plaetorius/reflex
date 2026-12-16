@@ -5,6 +5,7 @@
 use crate::eval::{proven_knowing, RunningFacts};
 use reflex_types::{
     AppId, AxError, AxEvent, AxSource, AxTree, CancelToken, CheckOutcome, Checker, Predicate,
+    Selector,
 };
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
@@ -66,6 +67,21 @@ pub struct EventChecker<S: AxSource + ?Sized = dyn AxSource> {
 pub trait QuickCheck: Send + Sync {
     /// Answers `predicate` for `app` without a walk, when it can.
     fn quick_check(&self, app: &AppId, predicate: &Predicate) -> Option<Result<bool, AxError>>;
+
+    /// A partial tree holding the element `target` addresses, read without
+    /// a full walk, for a caller that needs a tree path to act on it (a
+    /// gate, a sink). Along the way to the element it has the shape of a
+    /// snapshot, so [`reflex_types::AxNode::find_path`] gives the same node
+    /// and the path locates it as one from a snapshot; the rest is cut.
+    ///
+    /// `None` when not supported for this selector, `Some(Err(_))` when the
+    /// element was not found or could not be read: the caller then takes a
+    /// snapshot. The default supports nothing; `MacAx` supports menu items
+    /// ([`crate::MacAx::menu_tree`]).
+    fn target_tree(&self, app: &AppId, target: &Selector) -> Option<Result<AxTree, AxError>> {
+        let _ = (app, target);
+        None
+    }
 }
 
 impl<S: AxSource + ?Sized> Clone for EventChecker<S> {

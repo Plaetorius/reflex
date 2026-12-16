@@ -27,6 +27,8 @@ pub(crate) struct Fake {
     pub(crate) value_reads: Rc<Cell<usize>>,
     /// No identifier: elements alike in role and title cannot be told apart.
     pub(crate) anon: bool,
+    /// Read as `AXEnabled = false`.
+    pub(crate) disabled: bool,
 }
 
 thread_local! {
@@ -72,7 +74,7 @@ impl Element for Fake {
             title: self.title.filter(|_| !self.fail_attr).map(str::to_owned),
             description: None,
             identifier: (!self.anon).then(|| format!("e{}", self.id)),
-            enabled: None,
+            enabled: self.disabled.then_some(false),
             selected: None,
             children: if self.fail_children {
                 Err("timed out".into())

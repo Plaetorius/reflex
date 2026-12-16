@@ -88,6 +88,7 @@ fn main() {
                     CutReason::TimeLimit => "time",
                     CutReason::RowLimit => "rows",
                     CutReason::EmptyWebArea => "empty_web_area",
+                    CutReason::NotSearched => "not_searched",
                     CutReason::ReadFailed(_) => "read_failed",
                 })
                 .or_default() += 1;

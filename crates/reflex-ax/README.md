@@ -227,12 +227,31 @@ The accessibility layer of Reflex and its model-free checker.
     targeted search that stops once every element they name is found. It
     reads the focused element first, then toolbars, the focused window
     (breadth first), the other windows, and long tables last (at most
-    `max_rows` rows each). It never reads the menu bar, which is most of
-    the 3000-node limit in apps such as Calendar. Only a match's value is
-    read. A named element that is not found leaves the answer unknown, an
-    error, so the checker takes a snapshot. Other predicates give `None`.
-    `examples/check_timing.rs` compares the time and verdict of both
-    paths on a running app, read-only.
+    `max_rows` rows each). It skips the menu bar and any element listed as
+    its own child. Only a match's value is read. A named element that is
+    not found leaves the answer unknown, an error, so the checker takes a
+    snapshot. Other predicates give `None`.
+  - A selector with role `MenuItem` or `MenuBarItem` (and no index) is
+    looked up in the menu bar alone (`menu_tree`). Its `value(..)` (the
+    check mark, `1`/`0`) needs no identifier. With an identifier the menu
+    bar is read level by level. Without one it is read depth first in
+    document order, which meets a snapshot's first match. Each menu opened
+    on the way is read whole, so the path has a snapshot's shape and
+    `element_at` locates it. `QuickCheck::target_tree` gives that tree to
+    a caller that needs a path to act on, such as a gate or a sink.
+  - An element listed below itself is read once. Calendar's application
+    element lists itself as its first child. Followed as given, a snapshot
+    repeated the menu bar at every level down to the depth limit: 3000
+    nodes, partial, about 720 ms. Every walk now leaves out a child that is
+    already on its own path (snapshot, search, menu lookup, menu reader,
+    `element_at`), deliberately and not as a cut. Calendar then gives 190
+    nodes, complete, in about 46 ms. An element listed twice but not below
+    itself is kept, so a well-formed app's snapshot is unchanged.
+  - `examples/check_timing.rs` compares, read-only on a running app, the
+    time and verdict of both check paths (`menu:<selector>` times
+    `menu_tree` against a snapshot). Calendar, View > Week by identifier:
+    lookup median 27.6 ms against a snapshot's 728 ms. Same node 9/9,
+    located 9/9.
   - Roles lose their `AX` prefix. A secure text field is a `TextField` with
     `secure: true`, and its `AXValue` is never requested. When the read
     that would tell failed (the role, or a text field's subrole), the

@@ -80,10 +80,10 @@
 use crate::eval::{judge_with, Facts, RunningFacts, Truth};
 use crate::locate::{locate, Cuts, Identity, Refusal};
 use crate::menus::{leaves, skips_contents, Keys, RawItem, RawMenu, MAX_DEPTH};
-use crate::search::{search, targets};
+use crate::search::{is_menu, lookup, targets};
 use crate::signing::{process_meets, verified_requirement, ProcessIdentity};
 use crate::walk::{
-    cut_paths, fill_value, node_of, walk, Cut, CutReason, Element, Focus, Limits, Read,
+    cut_paths, fill_value, node_of, walk, walk_menu, Cut, CutReason, Element, Focus, Limits, Read,
 };
 use objc2_app_kit::NSRunningApplication;
 use objc2_application_services::{
@@ -602,6 +602,84 @@ impl MacAx {
         Ok((tree, root_cuts))
     }
 
+    /// A tree holding the first element in the menu bar that `target`
+    /// matches, read without a full walk, and the element's path in it;
+    /// `None` when the menu bar holds no match (or a limit stopped the read
+    /// before one).
+    ///
+    /// Only the app's direct children and the menu bar are read, depth
+    /// first in document order, every item of a menu opened on the way
+    /// included. Along the way to the element the tree therefore has the
+    /// shape a snapshot has, so the path works with
+    /// [`MacAx::element_at`] and [`AxNode::find_path`] gives it, and the
+    /// node (role, title, identifier, `enabled`, its check mark as value)
+    /// is the one a snapshot holds. Everything else is a cut
+    /// ([`CutReason::NotSearched`]), so the tree is partial. `frontmost` and
+    /// `window_title` are read as for a snapshot.
+    ///
+    /// For a selector that names a menu item, this matches a snapshot's
+    /// first match when the app's windows hold no element it matches (a
+    /// closed menu's items are not in a window's tree).
+    pub fn menu_tree(
+        &self,
+        app: &AppId,
+        target: &Selector,
+    ) -> Result<Option<(AxTree, Vec<usize>)>, RxError> {
+        if !self.trusted() {
+            return Err(RxError::NotTrusted);
+        }
+        let pid = self.pid(app)?;
+        self.first_contact(pid);
+        let names = Names::new();
+        let timeout = self.timeout_secs();
+        let root = MacEl::application(pid, &names, timeout);
+        let mut root_cuts = Vec::new();
+        let mut note = |what: &str, e: &dyn std::fmt::Display| {
+            root_cuts.push(Cut {
+                path: Vec::new(),
+                reason: CutReason::ReadFailed(format!("{what}: {e}")),
+            });
+        };
+        let frontmost = match front_pid() {
+            Some(front) => front == pid,
+            None => {
+                note("frontmost app", &"unknown");
+                false
+            }
+        };
+        let window_title = match window_title(&root.el, &names, timeout) {
+            Ok(t) => t,
+            Err(e) => {
+                note("window title", &AxErr(e));
+                None
+            }
+        };
+        let limits = Limits {
+            max_depth: self.config.max_depth,
+            max_nodes: self.config.max_nodes,
+            max_rows: self.config.max_rows,
+            deadline: Instant::now() + self.config.snapshot_budget,
+        };
+        let (mut node, mut cuts, path) =
+            walk_menu(root, target, limits).map_err(|e| platform(app, e.0))?;
+        let Some(path) = path else {
+            return Ok(None);
+        };
+        node.scrub_secure();
+        root_cuts.append(&mut cuts);
+        let tree = AxTree {
+            app: app.clone(),
+            captured_unix_ms: now_unix_ms(),
+            partial: !root_cuts.is_empty(),
+            pid: Some(pid),
+            frontmost,
+            window_title,
+            root: node,
+            cuts: cut_paths(&root_cuts),
+        };
+        Ok(Some((tree, path)))
+    }
+
     /// Answers a simple predicate from a few targeted reads instead of a
     /// walk, or `None` when the predicate needs the tree.
     ///
@@ -745,6 +823,20 @@ impl MacAx {
 impl crate::QuickCheck for MacAx {
     fn quick_check(&self, app: &AppId, predicate: &Predicate) -> Option<Result<bool, RxError>> {
         self.quick_eval(app, predicate)
+    }
+
+    /// [`MacAx::menu_tree`] for a menu item or menu bar item selector.
+    fn target_tree(&self, app: &AppId, target: &Selector) -> Option<Result<AxTree, RxError>> {
+        if !is_menu(target) {
+            return None;
+        }
+        Some(match self.menu_tree(app, target) {
+            Ok(Some((tree, _))) => Ok(tree),
+            Ok(None) => Err(RxError::Platform(format!(
+                "no menu item in {app} matches {target}"
+            ))),
+            Err(e) => Err(e),
+        })
     }
 }
 
@@ -1222,6 +1314,7 @@ fn value_text(v: &CFType, role: &str) -> Option<String> {
 
 /// An `AXUIElement` as a walker [`Element`]. Created, used and released on
 /// one thread, inside one call.
+#[derive(Clone)]
 struct MacEl<'a> {
     el: CFRetained<AXUIElement>,
     names: &'a Names,
@@ -1538,8 +1631,9 @@ impl Quick<'_> {
         }
     }
 
-    /// The first match of each selector found by a targeted search (see
-    /// [`search`]), within the snapshot limits.
+    /// The first match of each selector found by a targeted search, or for
+    /// a menu item by a read of the menu bar ([`lookup`]), within the
+    /// snapshot limits.
     fn search(&self, wanted: &[Selector]) -> Result<Vec<AxNode>, AXError> {
         let focused = copy_attr(&self.root.el, &self.names.focused_element)?
             .and_then(|v| v.downcast::<AXUIElement>().ok())
@@ -1550,7 +1644,8 @@ impl Quick<'_> {
             element: focused.as_ref(),
             window: window.as_ref(),
         };
-        Ok(search(self.root, focus, wanted, self.limits))
+        let app = || MacEl::application(self.pid, self.names, self.timeout);
+        lookup(app, self.root, focus, wanted, self.limits).map_err(|e| e.0)
     }
 }
 
@@ -1715,7 +1810,7 @@ impl MenuReader {
             };
             let title = text(attrs.get(M_TITLE)).unwrap_or_default();
             let items = match elements(attrs.get(M_CHILDREN)).first() {
-                Some(menu) if i > 0 => self.items(menu, 1),
+                Some(menu) if i > 0 => self.items(menu, 1, &[]),
                 _ => Vec::new(),
             };
             out.push((title, items));
@@ -1724,7 +1819,10 @@ impl MenuReader {
     }
 
     /// The items of the menu `menu`, at `depth` menus from the bar.
-    fn items(&self, menu: &AXUIElement, depth: usize) -> Vec<RawItem> {
+    /// `up` holds the menus above `menu`: a submenu that is one of them, or
+    /// `menu` itself, is not read again (an element listed below itself,
+    /// see `walk::Chain`).
+    fn items(&self, menu: &AXUIElement, depth: usize, up: &[&AXUIElement]) -> Vec<RawItem> {
         let Some(attrs) = self.read(menu) else {
             return Vec::new();
         };
@@ -1752,7 +1850,13 @@ impl MenuReader {
                 if skips_contents(t) || depth >= MAX_DEPTH {
                     Vec::new()
                 } else {
-                    self.items(sub, depth + 1)
+                    let mut path = up.to_vec();
+                    path.push(menu);
+                    if path.iter().any(|m| *m == &**sub) {
+                        Vec::new()
+                    } else {
+                        self.items(sub, depth + 1, &path)
+                    }
                 }
             });
             out.push(RawItem {

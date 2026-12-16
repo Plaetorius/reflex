@@ -21,9 +21,10 @@
 //! Each element costs one batched read of its attributes; a value is read
 //! only for a match, and never for a secure element.
 
-use crate::walk::{fill_value, has_rows, node_of, Element, Focus, Limits};
+use crate::walk::{fill_value, has_rows, node_of, walk_menu, Chain, Element, Focus, Limits};
 use reflex_types::{AxNode, Predicate, Selector};
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::time::Instant;
 
 /// The selectors `p` names through `exists(..)` and `value(..)`, added to
@@ -31,9 +32,12 @@ use std::time::Instant;
 /// cannot answer by search.
 ///
 /// `exists(..)` takes any selector without an index: any match proves it.
-/// `value(..)` needs an identifier and no index: a snapshot takes the first
-/// match in document order, the search the first it meets, which is the
-/// same element only when the selector names one element.
+/// `value(..)` needs no index, and an identifier or a menu role
+/// ([`is_menu`]): a snapshot takes the first match in document order, the
+/// search the first it meets, which is the same element only when the
+/// selector names one element. A menu selector is answered by a read of
+/// the menu bar in document order ([`crate::walk::walk_menu`]), which meets
+/// the same first match.
 pub(crate) fn targets(p: &Predicate, out: &mut Vec<Selector>) -> bool {
     let sel = match p {
         Predicate::Exists(sel) => match sel.index.is_none() && !sel.is_empty() {
@@ -41,7 +45,7 @@ pub(crate) fn targets(p: &Predicate, out: &mut Vec<Selector>) -> bool {
             false => return false,
         },
         Predicate::Value { target, .. } => {
-            match target.index.is_none() && target.identifier.is_some() {
+            match target.index.is_none() && (target.identifier.is_some() || is_menu(target)) {
                 true => target,
                 false => return false,
             }
@@ -54,6 +58,46 @@ pub(crate) fn targets(p: &Predicate, out: &mut Vec<Selector>) -> bool {
         out.push(sel.clone());
     }
     true
+}
+
+/// True when `sel` names a menu item or a menu bar item (by role), without
+/// an index: such an element is looked for in the menu bar only
+/// ([`crate::walk::walk_menu`]), never by [`search`], which skips it.
+pub(crate) fn is_menu(sel: &Selector) -> bool {
+    sel.index.is_none()
+        && sel.role.as_deref().is_some_and(|r| {
+            let r = r.strip_prefix("AX").unwrap_or(r);
+            r.eq_ignore_ascii_case("MenuItem") || r.eq_ignore_ascii_case("MenuBarItem")
+        })
+}
+
+/// The first match of each selector in `wanted`, without children: a menu
+/// item or menu bar item ([`is_menu`]) from a read of the menu bar in
+/// document order ([`walk_menu`], one per selector, each from a fresh
+/// `app()` element), every other one from [`search`] under `root`. An
+/// error is a failure to read the application element.
+pub(crate) fn lookup<E: Element>(
+    app: impl Fn() -> E,
+    root: &E,
+    focus: Focus<'_, E>,
+    wanted: &[Selector],
+    limits: Limits,
+) -> Result<Vec<AxNode>, E::Error> {
+    let (menu, rest): (Vec<&Selector>, Vec<&Selector>) = wanted.iter().partition(|s| is_menu(s));
+    let mut found = Vec::new();
+    for sel in menu {
+        let (tree, _, path) = walk_menu(app(), sel, limits)?;
+        if let Some(node) = path.as_deref().and_then(|p| tree.at_path(p)) {
+            let mut node = node.clone();
+            node.children.clear();
+            found.push(node);
+        }
+    }
+    if !rest.is_empty() {
+        let rest: Vec<Selector> = rest.into_iter().cloned().collect();
+        found.extend(search(root, focus, &rest, limits));
+    }
+    Ok(found)
 }
 
 /// The order of reading, lowest first.
@@ -88,22 +132,26 @@ pub(crate) fn search<E: Element>(
     };
     if let Some(f) = focus.element {
         // Its subtree is reached through the window.
-        s.visit(f, usize::MAX, FOCUS);
+        s.visit(f, usize::MAX, FOCUS, None);
     }
+    let top = Chain::new(root, None);
     if let Some(w) = focus.window {
-        s.visit(w, 1, WINDOW);
+        s.visit(w, 1, WINDOW, Some(Rc::clone(&top)));
     }
-    s.visit(root, 0, REST);
+    s.visit(root, 0, REST, None);
     while s.left > 0 {
-        let Some((el, depth, tier)) = s.queues.iter_mut().find_map(|q| q.pop_front()) else {
+        let Some((el, depth, tier, up)) = s.queues.iter_mut().find_map(|q| q.pop_front()) else {
             break;
         };
-        if !s.visit(&el, depth, tier) {
+        if !s.visit(&el, depth, tier, Some(up)) {
             break;
         }
     }
     s.hits.into_iter().flatten().collect()
 }
+
+/// An element to read: itself, its depth, its tier, the path above it.
+type Queued<E> = (E, usize, usize, Rc<Chain<E>>);
 
 struct Search<'a, E> {
     wanted: &'a [Selector],
@@ -112,17 +160,19 @@ struct Search<'a, E> {
     left: usize,
     focused: Option<&'a E>,
     window: Option<&'a E>,
-    /// Elements to read, with their depth, by tier.
-    queues: [VecDeque<(E, usize, usize)>; TIERS],
+    /// Elements to read, with their depth and the path to their parent,
+    /// by tier.
+    queues: [VecDeque<Queued<E>>; TIERS],
     read: usize,
     limits: Limits,
 }
 
 impl<E: Element> Search<'_, E> {
-    /// Reads `el`, takes it for every wanted selector it is the first match
-    /// of, and queues its children. False once a limit stops the search or
-    /// every wanted element is found.
-    fn visit(&mut self, el: &E, depth: usize, tier: usize) -> bool {
+    /// Reads `el` (below the path `up`), takes it for every wanted selector
+    /// it is the first match of, and queues its children, except one on its
+    /// own path ([`Chain`]). False once a limit stops the search or every
+    /// wanted element is found.
+    fn visit(&mut self, el: &E, depth: usize, tier: usize, up: Option<Rc<Chain<E>>>) -> bool {
         if self.left == 0 {
             return false;
         }
@@ -171,6 +221,7 @@ impl<E: Element> Search<'_, E> {
                 }
             }
         }
+        let chain = Chain::new(el, up);
         let rows = has_rows(&node.role);
         let next = if rows {
             ROWS
@@ -184,10 +235,10 @@ impl<E: Element> Search<'_, E> {
                 break;
             }
             // The focused window was read first, with its own tier.
-            if depth == 0 && self.window.is_some_and(|w| w.same(&c)) {
+            if (depth == 0 && self.window.is_some_and(|w| w.same(&c))) || chain.holds(&c) {
                 continue;
             }
-            self.queues[next].push_back((c, depth + 1, next));
+            self.queues[next].push_back((c, depth + 1, next, Rc::clone(&chain)));
         }
         true
     }
@@ -198,7 +249,8 @@ mod tests {
     use super::*;
     use crate::eval::{judge, judge_with, Facts, Truth, NO_RUNNING};
     use crate::fake::{el, reads, register, Fake};
-    use crate::walk::{cut_paths, walk};
+    use crate::locate::{locate, Cuts};
+    use crate::walk::{cut_paths, walk, walk_menu};
     use reflex_types::{AppId, AxTree};
     use std::time::Duration;
 
@@ -272,7 +324,8 @@ mod tests {
             window: Some(&w),
         };
         let before = reads();
-        let found = search(root, focus, &wanted, limits(max_nodes));
+        let found =
+            lookup(|| root.clone(), root, focus, &wanted, limits(max_nodes)).expect("root read");
         let mut top = AxNode::new("Application");
         top.children = found;
         let tree = AxTree {
@@ -404,6 +457,176 @@ mod tests {
             quick(&pred("value(id=e7) == \"1\""), &root, 3000).0,
             Truth::Unknown
         );
+    }
+
+    fn item(id: usize, title: &'static str, value: &'static str) -> Fake {
+        Fake {
+            title: Some(title),
+            value: Some(value),
+            ..el(id, "AXMenuItem", vec![])
+        }
+    }
+
+    fn top(id: usize, title: &'static str, items: Vec<Fake>) -> Fake {
+        Fake {
+            title: Some(title),
+            ..el(id, "AXMenuBarItem", vec![el(id + 1, "AXMenu", items)])
+        }
+    }
+
+    /// App(0) > [MenuBar(1) > [Apple(10), File(20) > [New(22), Open
+    /// Recent(23) > 30 items], View(30) > [Day(32)="0", Week(33)="1",
+    /// Year(34) disabled]], Window(2) > Button(3)].
+    fn menu_app() -> Fake {
+        let mut recent = item(23, "Open Recent", "0");
+        recent.children = vec![el(
+            24,
+            "AXMenu",
+            (100..130).map(|i| item(i, "Recent", "0")).collect(),
+        )];
+        let year = Fake {
+            disabled: true,
+            ..item(34, "Year", "0")
+        };
+        let bar = el(
+            1,
+            "AXMenuBar",
+            vec![
+                top(10, "Apple", vec![item(12, "About", "0")]),
+                top(20, "File", vec![item(22, "New", "0"), recent]),
+                top(
+                    30,
+                    "View",
+                    vec![item(32, "Day", "0"), item(33, "Week", "1"), year],
+                ),
+            ],
+        );
+        let window = el(2, "AXWindow", vec![el(3, "AXButton", vec![])]);
+        let mut root = el(0, "AXApplication", vec![bar, window.clone()]);
+        root.windows = vec![window];
+        register(root)
+    }
+
+    fn tree_of(root: AxNode, cuts: &[crate::walk::Cut]) -> AxTree {
+        AxTree {
+            app: AppId::from("app"),
+            captured_unix_ms: 0,
+            partial: !cuts.is_empty(),
+            pid: None,
+            frontmost: false,
+            window_title: None,
+            root,
+            cuts: cut_paths(cuts),
+        }
+    }
+
+    #[test]
+    fn a_menu_item_is_read_from_the_menu_bar_alone_as_a_snapshot_has_it() {
+        let root = menu_app();
+        let no_focus = Focus {
+            element: None,
+            window: None,
+        };
+        let (full, full_cuts) = walk(root.clone(), no_focus, limits(3000)).expect("walk");
+        let full = tree_of(full, &full_cuts);
+        for text in [
+            "role=MenuItem, id=e33",
+            "role=MenuItem, title=Week",
+            "role=MenuItem, title=Year",
+            "role=MenuItem, title=Recent",
+            "role=MenuBarItem, title=View",
+            // Missing, and inside the Apple menu (read by title only).
+            "role=MenuItem, title=Month",
+            "role=MenuItem, title=About",
+        ] {
+            let sel: Selector = text.parse().expect("selector");
+            let before = reads();
+            let (node, cuts, path) = walk_menu(root.clone(), &sel, limits(3000)).expect("menu");
+            let read = reads() - before;
+            if sel.identifier.is_some() {
+                // Level by level: the 30 items of the earlier submenu are
+                // not read.
+                assert_eq!(read, 13, "{text}");
+            }
+            let tree = tree_of(node, &cuts);
+            assert!(tree.partial, "{text}");
+            assert_eq!(path, full.root.find_path(&sel), "{text}");
+            let Some(path) = path else { continue };
+            assert_eq!(tree.root.find_path(&sel).as_ref(), Some(&path), "{text}");
+            // The same node: identity, enabled state, check mark.
+            let (a, b) = (
+                tree.root.at_path(&path).unwrap(),
+                full.root.at_path(&path).unwrap(),
+            );
+            assert_eq!(
+                (&a.role, &a.title, &a.identifier, a.enabled, &a.value),
+                (&b.role, &b.title, &b.identifier, b.enabled, &b.value),
+                "{text}"
+            );
+            // The path locates the same live element as a snapshot's.
+            let el = locate(root.clone(), &tree.root, Cuts::of(&tree), &path, 3000)
+                .unwrap_or_else(|r| panic!("{text}: {r:?}"));
+            let el2 = locate(root.clone(), &full.root, Cuts::of(&full), &path, 3000).unwrap();
+            assert_eq!(el.id, el2.id, "{text}");
+        }
+    }
+
+    #[test]
+    fn menu_predicates_give_the_full_evaluation_answer() {
+        let root = menu_app();
+        let no_focus = || Focus {
+            element: None,
+            window: None,
+        };
+        let (full, cuts) = walk(root.clone(), no_focus(), limits(3000)).expect("walk");
+        let full = tree_of(full, &cuts);
+        let quick = |p: &Predicate| {
+            let mut wanted = Vec::new();
+            assert!(targets(p, &mut wanted), "{p}");
+            let found = lookup(|| root.clone(), &root, no_focus(), &wanted, limits(3000)).unwrap();
+            let mut tree = tree_of(AxNode::new("Application"), &[]);
+            tree.partial = true;
+            tree.cuts = vec![Vec::new()];
+            tree.root.children = found;
+            let facts = Facts {
+                frontmost_read: false,
+                title_read: false,
+                focus_read: false,
+                running: &NO_RUNNING,
+            };
+            judge_with(p, &tree, facts)
+        };
+        for (text, decided) in [
+            ("exists(role=MenuItem, title=Week)", true),
+            ("value(role=MenuItem, title=Week) == \"1\"", true),
+            ("value(role=MenuItem, title=Day) == \"1\"", true),
+            ("value(role=MenuItem, id=e34) == \"0\"", true),
+            ("!exists(role=MenuItem, title=Year)", true),
+            ("exists(role=MenuItem, title=Week) && exists(id=e3)", true),
+            // Missing: unknown here, so the checker takes a snapshot.
+            ("exists(role=MenuItem, title=Month)", false),
+        ] {
+            let p = pred(text);
+            let (q, f) = (quick(&p), judge(&p, &full));
+            if decided {
+                assert_eq!(q, f, "{text}");
+            } else {
+                assert_eq!(q, Truth::Unknown, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_search_reads_an_element_listed_below_itself_once() {
+        let mut root = app();
+        let copy = root.clone();
+        // The application as its own first child, as Calendar's is.
+        root.children.insert(0, copy);
+        let root = register(root);
+        // Not found: everything readable is read, each element once.
+        let (t, read) = quick(&pred("exists(id=e999)"), &root, 3000);
+        assert_eq!(t, Truth::Unknown);
+        assert_eq!(read, 1 + 1 + 1 + 1 + 3 + 2 + 1 + 6, "{read}");
     }
 
     #[test]

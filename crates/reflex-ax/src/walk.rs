@@ -5,8 +5,9 @@
 //! never asks a secure element for its value, and records every place where
 //! the tree is incomplete as a [`Cut`]. A snapshot with any cut is partial.
 
-use reflex_types::AxNode;
+use reflex_types::{AxNode, Selector};
 use std::fmt;
+use std::rc::Rc;
 use std::time::Instant;
 
 /// What one read of an element returned. Attributes the element does not
@@ -39,7 +40,7 @@ impl<E> Read<E> {
 }
 
 /// One element of a platform's accessibility tree.
-pub(crate) trait Element: Sized {
+pub(crate) trait Element: Sized + Clone {
     /// Why a whole element could not be read.
     type Error: fmt::Display;
 
@@ -61,6 +62,39 @@ pub(crate) trait Element: Sized {
     fn same(&self, other: &Self) -> bool;
 }
 
+/// The elements on the path from the root of a walk to one element, that
+/// element included.
+///
+/// Some apps list an element below itself: Calendar's application element
+/// is its own first child. Read as given, every level repeats the levels
+/// above it until the depth limit. A child already on the path is
+/// therefore left out of every walk (snapshot, search, menu lookup) and of
+/// [`crate::locate`], deliberately and not as a cut. An element listed
+/// twice elsewhere (not as its own ancestor) is kept: that tree is finite.
+pub(crate) struct Chain<E> {
+    el: E,
+    up: Option<Rc<Chain<E>>>,
+}
+
+impl<E: Element> Chain<E> {
+    /// The path to `el`, below the path `up`.
+    pub(crate) fn new(el: &E, up: Option<Rc<Chain<E>>>) -> Rc<Chain<E>> {
+        Rc::new(Chain { el: el.clone(), up })
+    }
+
+    /// True when `el` is on this path.
+    pub(crate) fn holds(&self, el: &E) -> bool {
+        let mut at = Some(self);
+        while let Some(c) = at {
+            if c.el.same(el) {
+                return true;
+            }
+            at = c.up.as_deref();
+        }
+        false
+    }
+}
+
 /// Why part of a tree is missing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CutReason {
@@ -77,6 +111,9 @@ pub enum CutReason {
     /// build their accessibility tree lazily, so an empty one is taken as
     /// not built yet rather than as empty.
     EmptyWebArea,
+    /// Left out by a targeted read that reads one part of the tree only
+    /// (see [`crate::MacAx::menu_tree`]).
+    NotSearched,
     /// A read failed: an attribute of the node (or its value), its list of
     /// children, or one of its children, which is left out.
     ReadFailed(String),
@@ -90,6 +127,7 @@ impl fmt::Display for CutReason {
             CutReason::TimeLimit => f.write_str("time budget ran out"),
             CutReason::RowLimit => f.write_str("row limit reached"),
             CutReason::EmptyWebArea => f.write_str("web area with no children"),
+            CutReason::NotSearched => f.write_str("outside a targeted read"),
             CutReason::ReadFailed(e) => write!(f, "read failed: {e}"),
         }
     }
@@ -237,7 +275,7 @@ pub(crate) fn walk<E: Element>(
     // The ancestors of the focused element, found through parents before
     // anything else is read.
     let chain = focus.element.and_then(|f| ancestors(&root, f));
-    let mut top = w.read_slot(root, 0, false)?;
+    let mut top = w.read_slot(root, 0, false, None)?;
 
     // 1. The focus chain.
     if let (Some(f), Some(chain)) = (focus.element, &chain) {
@@ -275,6 +313,65 @@ pub(crate) fn walk<E: Element>(
     let mut cuts = Vec::new();
     let node = finish(top, &mut Vec::new(), &mut cuts, &w.stop);
     Ok((node, cuts))
+}
+
+/// What [`walk_menu`] read: the tree, its cuts, and the path of the match.
+pub(crate) type MenuWalk = (AxNode, Vec<Cut>, Option<Vec<usize>>);
+
+/// Reads the app's direct children and then its menu bar only, until an
+/// element matching `wanted` is met: level by level when `wanted` has an
+/// identifier (which names one element, so a deep submenu earlier in the
+/// bar is not read first), else depth first in document order, which meets
+/// the snapshot's first match.
+///
+/// Every child of a node opened on the way is read (a menu's items all, as
+/// in a snapshot), so the tree has the same shape along the way and a path
+/// in it is located as one from a snapshot. The Apple menu is read by title
+/// only, as in [`walk`]. What is left unread is a cut: a limit's reason
+/// when one stopped the read, else [`CutReason::NotSearched`].
+///
+/// Returns the tree, its cuts, and the path of the first match in it
+/// ([`AxNode::find_path`]), `None` when the menu bar holds none or the read
+/// stopped before one.
+pub(crate) fn walk_menu<E: Element>(
+    root: E,
+    wanted: &Selector,
+    limits: Limits,
+) -> Result<MenuWalk, E::Error> {
+    let mut w = Walker {
+        focused: None,
+        left: limits.max_nodes,
+        limits,
+        stop: None,
+    };
+    let mut top = w.read_slot(root, 0, false, None)?;
+    w.shallow(&mut top);
+    let mut found = false;
+    for i in 0..top.kids.len() {
+        if w.kid_role(&top, i) == Some("MenuBar") {
+            if let Some(Kid::Read(bar)) = top.kids.get_mut(i) {
+                found = if wanted.identifier.is_some() {
+                    let mut k = 1;
+                    loop {
+                        match w.level(bar, k, wanted) {
+                            (_, true) => break true,
+                            (false, _) => break false,
+                            _ if w.stop.is_some() => break false,
+                            _ => k += 1,
+                        }
+                    }
+                } else {
+                    w.seek(bar, wanted)
+                };
+            }
+            break;
+        }
+    }
+    let stop = w.stop.clone().or(Some(CutReason::NotSearched));
+    let mut cuts = Vec::new();
+    let node = finish(top, &mut Vec::new(), &mut cuts, &stop);
+    let path = if found { node.find_path(wanted) } else { None };
+    Ok((node, cuts, path))
 }
 
 /// The ancestors of `focused` below `root`, outermost first, or `None` when
@@ -316,6 +413,8 @@ struct Slot<E> {
     depth: usize,
     kids: Vec<Kid<E>>,
     cuts: Vec<CutReason>,
+    /// The path from the root to this node.
+    chain: Rc<Chain<E>>,
 }
 
 impl<E: Element> Slot<E> {
@@ -350,8 +449,16 @@ impl<E: Element> Walker<'_, E> {
         self.stop.is_none()
     }
 
-    fn read_slot(&mut self, el: E, depth: usize, title_only: bool) -> Result<Slot<E>, E::Error> {
+    /// Reads `el`, below the path `up`.
+    fn read_slot(
+        &mut self,
+        el: E,
+        depth: usize,
+        title_only: bool,
+        up: Option<Rc<Chain<E>>>,
+    ) -> Result<Slot<E>, E::Error> {
         self.left = self.left.saturating_sub(1);
+        let chain = Chain::new(&el, up);
         let read = el.read()?;
         let mut node = node_of(&read);
         node.focused = self.focused.is_some_and(|f| f.same(&el));
@@ -367,6 +474,7 @@ impl<E: Element> Walker<'_, E> {
                 depth,
                 kids: Vec::new(),
                 cuts,
+                chain,
             });
         }
         if let Some(e) = fill_value(&el, &mut node) {
@@ -393,6 +501,8 @@ impl<E: Element> Walker<'_, E> {
                 Err(e) => cuts.push(CutReason::ReadFailed(format!("AXWindows: {e}"))),
             }
         }
+        // An element listed below itself is read once (see `Chain`).
+        children.retain(|c| !chain.holds(c));
         let mut kids = Vec::new();
         if children.is_empty() {
             if node.role == "WebArea" {
@@ -420,6 +530,7 @@ impl<E: Element> Walker<'_, E> {
             depth,
             kids,
             cuts,
+            chain,
         })
     }
 
@@ -439,7 +550,8 @@ impl<E: Element> Walker<'_, E> {
             _ => unreachable!("checked above"),
         };
         let title_only = is_title_only(&slot.node.role, i);
-        slot.kids[i] = match self.read_slot(el, slot.depth + 1, title_only) {
+        let up = Some(Rc::clone(&slot.chain));
+        slot.kids[i] = match self.read_slot(el, slot.depth + 1, title_only, up) {
             Ok(s) => Kid::Read(Box::new(s)),
             Err(e) => Kid::Failed(format!("child {i}: {e}")),
         };
@@ -478,6 +590,50 @@ impl<E: Element> Walker<'_, E> {
                 return;
             }
         }
+    }
+
+    /// Reads every node `k` levels below `slot` (all children of their
+    /// parents) and tells whether there is any, and whether one matches.
+    fn level(&mut self, slot: &mut Slot<E>, k: usize, wanted: &Selector) -> (bool, bool) {
+        if k == 1 {
+            self.shallow(slot);
+            let matched = slot
+                .kids
+                .iter()
+                .any(|kid| matches!(kid, Kid::Read(c) if wanted.matches(&c.node)));
+            return (!slot.kids.is_empty(), matched);
+        }
+        let mut any = false;
+        for i in 0..slot.kids.len() {
+            if let Kid::Read(child) = &mut slot.kids[i] {
+                let (a, m) = self.level(child, k - 1, wanted);
+                any |= a;
+                if m {
+                    return (true, true);
+                }
+            }
+            if self.stop.is_some() {
+                break;
+            }
+        }
+        (any, false)
+    }
+
+    /// Reads the children of `slot`, then looks for a match of `wanted`
+    /// below it depth first in document order. True when one is read.
+    fn seek(&mut self, slot: &mut Slot<E>, wanted: &Selector) -> bool {
+        self.shallow(slot);
+        for i in 0..slot.kids.len() {
+            if let Kid::Read(child) = &mut slot.kids[i] {
+                if wanted.matches(&child.node) || self.seek(child, wanted) {
+                    return true;
+                }
+            }
+            if self.stop.is_some() {
+                return false;
+            }
+        }
+        false
     }
 
     /// Reads the chain of ancestors from `top` down to `focused`, then the
@@ -613,6 +769,66 @@ mod tests {
             ["e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7", "e9"]
         );
         assert_eq!(tree.children[0].role, "Window");
+    }
+
+    /// `app()` with the application listed again as its own first child,
+    /// as Calendar's is, and the window listed again inside its group.
+    fn cyclic() -> Fake {
+        let mut root = app();
+        let mut window = root.windows[0].clone();
+        // Window(1) > Group(3) > [.., Window(1) again].
+        let again = window.clone();
+        window.children[1].children.push(again);
+        root.children[0] = window.clone();
+        root.windows = vec![window];
+        let copy = root.clone();
+        root.children.insert(0, copy);
+        register(root)
+    }
+
+    #[test]
+    fn an_element_listed_below_itself_is_read_once() {
+        let (well, well_cuts) = walk(app(), NO_FOCUS, limits(40, 1000)).unwrap();
+        let (tree, cuts) = walk(cyclic(), NO_FOCUS, limits(40, 1000)).unwrap();
+        // The self-listed application and the window inside its own group
+        // are left out, not cut: the same tree as the well-formed app's.
+        assert!(cuts.is_empty() && well_cuts.is_empty(), "{cuts:?}");
+        assert_eq!(tree, well);
+        // Without the rule the walk would have run to the depth limit.
+        assert!(tree.size() < 12, "{}", tree.size());
+    }
+
+    #[test]
+    fn an_element_listed_twice_but_not_below_itself_is_kept() {
+        let mut root = app();
+        let button = root.windows[0].children[0].clone();
+        // Button(2) also listed inside Group(3): a finite tree, unchanged.
+        root.windows[0].children[1].children.push(button);
+        root.children[0] = root.windows[0].clone();
+        let root = register(root);
+        let (tree, _) = walk(root, NO_FOCUS, limits(40, 1000)).unwrap();
+        assert_eq!(ids(&tree).iter().filter(|i| *i == "e2").count(), 2);
+    }
+
+    #[test]
+    fn a_path_through_a_cyclic_app_locates_the_element() {
+        use crate::locate::{locate, Cuts};
+        let root = cyclic();
+        let (node, cuts) = walk(root.clone(), NO_FOCUS, limits(40, 1000)).unwrap();
+        let tree = reflex_types::AxTree {
+            app: "app".into(),
+            captured_unix_ms: 0,
+            partial: !cuts.is_empty(),
+            pid: None,
+            frontmost: false,
+            window_title: None,
+            root: node,
+            cuts: cut_paths(&cuts),
+        };
+        let sel = Selector::id("e5");
+        let path = tree.root.find_path(&sel).unwrap();
+        let el = locate(root, &tree.root, Cuts::of(&tree), &path, 1000).unwrap();
+        assert_eq!(el.id, 5);
     }
 
     #[test]
