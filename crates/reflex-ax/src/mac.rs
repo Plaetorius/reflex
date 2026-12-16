@@ -80,6 +80,7 @@
 use crate::eval::{judge_with, Facts, RunningFacts, Truth};
 use crate::locate::{locate, Cuts, Identity, Refusal};
 use crate::menus::{leaves, skips_contents, Keys, RawItem, RawMenu, MAX_DEPTH};
+use crate::signing::{accepts_copy, signature_of, Signature};
 use crate::walk::{
     cut_paths, fill_value, node_of, walk, Cut, CutReason, Element, Focus, Limits, Read,
 };
@@ -156,6 +157,11 @@ pub struct MacAx {
     /// Verified bundle locations, canonical, by bundle identifier in lower
     /// case (see [`MacAx::register_at`]).
     verified: Mutex<HashMap<String, PathBuf>>,
+    /// Signatures of verified copies, by path.
+    signatures: Mutex<HashMap<PathBuf, Signature>>,
+    /// Whether the copy a process runs from counts, by (pid, path): the
+    /// signature check runs once per process.
+    accepted: Mutex<HashMap<(i32, PathBuf), bool>>,
     hubs: Arc<Mutex<HashMap<libc::pid_t, Arc<Hub>>>>,
     threads: Arc<AtomicUsize>,
     /// Processes already asked to build their full tree (see
@@ -184,6 +190,8 @@ impl MacAx {
             registry: Mutex::new(registry),
             pinned: Mutex::new(HashMap::new()),
             verified: Mutex::new(HashMap::new()),
+            signatures: Mutex::new(HashMap::new()),
+            accepted: Mutex::new(HashMap::new()),
             hubs: Arc::new(Mutex::new(HashMap::new())),
             threads: Arc::new(AtomicUsize::new(0)),
             contacted: Mutex::new(HashSet::new()),
@@ -206,8 +214,14 @@ impl MacAx {
     /// and ties the bundle to one verified copy: the `.app` folder at
     /// `path`. From then on a running process of that bundle counts as the
     /// app only when the bundle it was started from, with symlinks resolved,
-    /// is that folder. The rule is the executor's (`MacInput::register_at`
-    /// in reflex-act):
+    /// is that folder, or when that bundle is validly signed (checked
+    /// strictly) by the same non-empty Team Identifier as the verified copy
+    /// and has the same bundle identifier: a self-updating app that runs
+    /// from a versioned folder beside its launcher (Discord) counts; an
+    /// ad-hoc signed, unsigned or other team's copy does not, and an app
+    /// with no team keeps the exact-path rule (see [`crate::copy_is_accepted`]).
+    /// The signature check runs once per process and path. Otherwise the
+    /// rule is the executor's (`MacInput::register_at` in reflex-act):
     ///
     /// - if any process of the bundle runs from another copy (a second copy
     ///   in Downloads or a build folder, a translocated copy), or from a
@@ -229,6 +243,29 @@ impl MacAx {
     pub fn register_at(&self, app_id: impl Into<AppId>, bundle_id: &str, path: &Path) {
         self.register(app_id, bundle_id);
         lock(&self.verified).insert(bundle_id.trim().to_lowercase(), canonical(path));
+        lock(&self.accepted).clear();
+    }
+
+    /// Whether process `pid`, running bundle `bid` from `path`, counts as
+    /// the app whose verified copy is at `verified` (the rule of
+    /// [`MacAx::register_at`]); cached per (pid, path).
+    fn accepts(&self, bid: &str, verified: &Path, pid: i32, path: &Path) -> bool {
+        if path == verified {
+            return true;
+        }
+        let key = (pid, path.to_path_buf());
+        if let Some(&ok) = lock(&self.accepted).get(&key) {
+            return ok;
+        }
+        let ver = lock(&self.signatures).get(verified).cloned();
+        let ver = ver.unwrap_or_else(|| {
+            let s = signature_of(verified);
+            lock(&self.signatures).insert(verified.to_path_buf(), s.clone());
+            s
+        });
+        let ok = accepts_copy(bid, verified, &ver, path, &signature_of(path));
+        lock(&self.accepted).insert(key, ok);
+        ok
     }
 
     /// The verified location registered for `app`'s bundle, if any.
@@ -261,7 +298,12 @@ impl MacAx {
             Some(_) => Vec::new(),
             None => running_of(&bid, verified.is_some()),
         };
-        running_truth(Some(&procs), verified.as_deref())
+        let accept = |pid: i32, path: &Path| {
+            verified
+                .as_deref()
+                .is_none_or(|v| self.accepts(&bid, v, pid, path))
+        };
+        running_truth(Some(&procs), verified.is_some().then_some(&accept))
     }
 
     /// The leaf commands of `app`'s menu bar (see [`crate::menus`] for what
@@ -348,14 +390,25 @@ impl MacAx {
                 return Err(not_found());
             }
             // A pinned process from another copy is not the app.
+            let bid = self.bundle_id(app).unwrap_or_default();
             return match verified {
-                Some(v) if bundle_path_of(pid).as_deref() != Some(v.as_path()) => Err(not_found()),
+                Some(v)
+                    if !bundle_path_of(pid).is_some_and(|p| self.accepts(&bid, &v, pid, &p)) =>
+                {
+                    Err(not_found())
+                }
                 _ => Ok(pid),
             };
         }
         let bid = self.bundle_id(app).ok_or_else(not_found)?;
         let procs = running_of(&bid, verified.is_some());
-        let pids = verified_pids(&procs, verified.as_deref()).ok_or_else(not_found)?;
+        let accept = |pid: i32, path: &Path| {
+            verified
+                .as_deref()
+                .is_none_or(|v| self.accepts(&bid, v, pid, path))
+        };
+        let pids =
+            verified_pids(&procs, verified.is_some().then_some(&accept)).ok_or_else(not_found)?;
         let front = front_pid();
         let candidates: Vec<(i32, bool)> = pids
             .into_iter()
@@ -687,10 +740,13 @@ impl AxSource for MacAx {
             .map(|s| s.to_string())
             .ok_or_else(|| RxError::Platform("no frontmost app with a bundle identifier".into()))?;
         if let (Some(v), Some(pid)) = (self.verified_for(&bid), front) {
-            if bundle_path_of(pid).as_deref() != Some(v.as_path()) {
-                // Not the app: a copy other than the verified one.
+            if !bundle_path_of(pid).is_some_and(|p| self.accepts(&bid, &v, pid, &p)) {
+                // Not the app: neither the verified copy nor one signed
+                // validly by the same team.
                 return Err(RxError::Platform(
-                    "the frontmost app runs from an unverified copy".into(),
+                    "the frontmost app runs from a copy that is neither the verified one nor \
+                     validly signed by the same team (ad-hoc and unsigned copies never count)"
+                        .into(),
                 ));
             }
         }
@@ -1498,13 +1554,20 @@ fn running_of(bid: &str, paths: bool) -> Vec<Proc> {
         .collect()
 }
 
+/// Whether the copy a process runs from counts as the app: the verified
+/// copy, or one signed by the same team (see [`MacAx::register_at`]).
+type Accept<'a> = &'a dyn Fn(i32, &Path) -> bool;
+
 /// The processes that count as the app, or `None` when the app is not
-/// identified: with a verified location, every process of the bundle must
-/// run from it (an unreadable location does not), else none counts. The
-/// executor's rule (`counted` in reflex-act).
-fn verified_pids(procs: &[Proc], verified: Option<&Path>) -> Option<Vec<i32>> {
-    if let Some(v) = verified {
-        if procs.iter().any(|(_, p)| p.as_deref() != Some(v)) {
+/// identified: with a verified copy (`accept`), every process of the bundle
+/// must run from an accepted copy (an unreadable location is not), else
+/// none counts. The executor's rule (`counted` in reflex-act).
+fn verified_pids(procs: &[Proc], accept: Option<Accept>) -> Option<Vec<i32>> {
+    if let Some(ok) = accept {
+        if procs
+            .iter()
+            .any(|(pid, p)| !p.as_deref().is_some_and(|p| ok(*pid, p)))
+        {
             return None;
         }
     }
@@ -1512,16 +1575,22 @@ fn verified_pids(procs: &[Proc], verified: Option<&Path>) -> Option<Vec<i32>> {
 }
 
 /// `running(app)` over a process list (`None` when it could not be read):
-/// true when a process runs from the verified location (any process, with
-/// none), unknown when one runs from a location that cannot be read, false
-/// otherwise. A process from another copy is not the app.
-fn running_truth(procs: Option<&[Proc]>, verified: Option<&Path>) -> Truth {
+/// true when a process runs from an accepted copy (any process, with no
+/// verified copy), unknown when one runs from a location that cannot be
+/// read, false otherwise. A process from another copy is not the app.
+fn running_truth(procs: Option<&[Proc]>, accept: Option<Accept>) -> Truth {
     let Some(procs) = procs else {
         return Truth::Unknown;
     };
-    match verified {
+    match accept {
         None => Truth::of(!procs.is_empty()),
-        Some(v) if procs.iter().any(|(_, p)| p.as_deref() == Some(v)) => Truth::True,
+        Some(ok)
+            if procs
+                .iter()
+                .any(|(pid, p)| p.as_deref().is_some_and(|p| ok(*pid, p))) =>
+        {
+            Truth::True
+        }
         Some(_) if procs.iter().any(|(_, p)| p.is_none()) => Truth::Unknown,
         Some(_) => Truth::False,
     }
@@ -1972,6 +2041,8 @@ mod tests {
         let ours = (10, Some(v.to_path_buf()));
         let other = (11, Some(PathBuf::from("/Users/x/Downloads/Obsidian.app")));
         let unread = (12, None);
+        let exact = |_: i32, p: &Path| p == v;
+        let exact: Accept = &exact;
         // No location: every process counts, as before.
         assert_eq!(
             verified_pids(&[ours.clone(), other.clone()], None),
@@ -1984,16 +2055,34 @@ mod tests {
         // With one: only processes from it; any other copy, or an unread
         // location, and the app is not identified.
         assert_eq!(
-            verified_pids(std::slice::from_ref(&ours), Some(v)),
+            verified_pids(std::slice::from_ref(&ours), Some(exact)),
             Some(vec![10])
         );
-        assert_eq!(verified_pids(&[ours.clone(), other.clone()], Some(v)), None);
         assert_eq!(
-            verified_pids(&[ours.clone(), unread.clone()], Some(v)),
+            verified_pids(&[ours.clone(), other.clone()], Some(exact)),
             None
         );
-        assert_eq!(verified_pids(std::slice::from_ref(&other), Some(v)), None);
-        assert_eq!(verified_pids(&[], Some(v)), Some(vec![]));
+        assert_eq!(
+            verified_pids(&[ours.clone(), unread.clone()], Some(exact)),
+            None
+        );
+        assert_eq!(
+            verified_pids(std::slice::from_ref(&other), Some(exact)),
+            None
+        );
+        assert_eq!(verified_pids(&[], Some(exact)), Some(vec![]));
+        // A rule that also accepts the other copy (signed by the same
+        // team): both count; an unread location still does not.
+        let team = |pid: i32, p: &Path| p == v || pid == 11;
+        let team: Accept = &team;
+        assert_eq!(
+            verified_pids(&[ours.clone(), other.clone()], Some(team)),
+            Some(vec![10, 11])
+        );
+        assert_eq!(
+            verified_pids(&[other.clone(), unread.clone()], Some(team)),
+            None
+        );
     }
 
     #[test]
@@ -2015,13 +2104,21 @@ mod tests {
             (Some(vec![other.clone()]), Some(v), F),
             (Some(vec![other.clone(), unread.clone()]), Some(v), U),
         ];
+        let exact = |_: i32, p: &Path| p == v;
         for (procs, verified, want) in cases {
+            let accept = verified.map(|_| &exact as Accept);
             assert_eq!(
-                running_truth(procs.as_deref(), verified),
+                running_truth(procs.as_deref(), accept),
                 want,
                 "{procs:?} {verified:?}"
             );
         }
+        // Another copy signed by the same team runs: true.
+        let team = |pid: i32, p: &Path| p == v || pid == 11;
+        assert_eq!(
+            running_truth(Some(std::slice::from_ref(&other)), Some(&team as Accept)),
+            T
+        );
     }
 
     #[test]

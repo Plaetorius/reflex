@@ -28,6 +28,8 @@ mod walk;
 
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(target_os = "macos")]
+mod signing;
 
 pub use checker::{EventChecker, QuickCheck, DEFAULT_SLICE};
 pub use eval::{
@@ -44,3 +46,5 @@ pub use walk::{Cut, CutReason};
 
 #[cfg(target_os = "macos")]
 pub use mac::{front_pid, LocateError, MacAx, MacAxConfig, MacElement, MacSubscription};
+#[cfg(target_os = "macos")]
+pub use signing::copy_is_accepted;

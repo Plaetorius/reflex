@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// Which copy of an app counts as the app; see [`MacInput::pin_bundle`]
@@ -63,13 +63,32 @@ fn launch_from(pin: &Pin, bundle: &str) -> (LaunchFrom, bool) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NotVerified;
 
+/// Whether process `pid`, started from the bundle at `candidate`, counts as
+/// the app whose verified copy is at `verified` though the paths differ
+/// (`reflex_ax::copy_is_accepted`: a strictly valid signature of the same
+/// non-empty team, same bundle id). Arguments: pid, verified, candidate.
+type Accepts<'a> = &'a dyn Fn(i32, &Path, &Path) -> bool;
+
+/// Whether a process from `path` counts under the verified location `v`:
+/// the exact path, or a copy `accept` accepts. Unreadable path = no.
+fn from_verified(v: &Path, pid: i32, path: Option<&Path>, accept: Accepts<'_>) -> bool {
+    match path {
+        Some(p) => p == v || accept(pid, v, p),
+        None => false,
+    }
+}
+
 /// Narrows the running processes of a bundle (each with its canonical
 /// bundle path) to those that count as the app under `pin`: the pinned
 /// process, the pinned copy. With a verified location, every remaining one
-/// must come from it, or the whole lookup is refused: a second copy is
-/// never activated, reached or quit as the app. Unreadable path = not
-/// verified.
-fn counted<T>(pin: &Pin, running: Vec<(i32, Option<PathBuf>, T)>) -> Result<Vec<T>, NotVerified> {
+/// must come from it or be a copy `accept` accepts, or the whole lookup is
+/// refused: any other copy is never activated, reached or quit as the app.
+/// Unreadable path = not verified.
+fn counted<T>(
+    pin: &Pin,
+    running: Vec<(i32, Option<PathBuf>, T)>,
+    accept: Accepts<'_>,
+) -> Result<Vec<T>, NotVerified> {
     let mut out = Vec::new();
     for (pid, path, item) in running {
         if pin.pid.is_some_and(|p| p != pid) {
@@ -83,7 +102,7 @@ fn counted<T>(pin: &Pin, running: Vec<(i32, Option<PathBuf>, T)>) -> Result<Vec<
             continue;
         }
         if let Some(v) = pin.verified.as_deref() {
-            if path.as_deref() != Some(v) {
+            if !from_verified(v, pid, path.as_deref(), accept) {
                 return Err(NotVerified);
             }
         }
@@ -92,10 +111,57 @@ fn counted<T>(pin: &Pin, running: Vec<(i32, Option<PathBuf>, T)>) -> Result<Vec<
     Ok(out)
 }
 
-/// Whether a process from `path` may count as the app under `pin`'s
+/// Whether process `pid` from `path` may count as the app under `pin`'s
 /// verified location (always, without one).
-fn verified_ok(pin: &Pin, path: Option<&Path>) -> bool {
-    pin.verified.as_deref().is_none_or(|v| path == Some(v))
+fn verified_ok(pin: &Pin, pid: i32, path: Option<&Path>, accept: Accepts<'_>) -> bool {
+    pin.verified
+        .as_deref()
+        .is_none_or(|v| from_verified(v, pid, path, accept))
+}
+
+/// Answers of the signature rule, by process and bundle path: the first
+/// check of a copy reads two signatures (about 0.5 s), later ones are a
+/// lookup. A process that restarts has a new pid and is checked again.
+type AcceptedCache = Arc<Mutex<HashMap<(i32, PathBuf), bool>>>;
+
+/// The signature rule for `bundle`, cached in `cache`.
+fn accepted_cached(cache: &AcceptedCache, bundle: &str, pid: i32, v: &Path, p: &Path) -> bool {
+    let key = (pid, p.to_path_buf());
+    if let Some(&ok) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return ok;
+    }
+    let ok = reflex_ax::copy_is_accepted(bundle, v, p);
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, ok);
+    ok
+}
+
+/// Checks, off the caller's thread, every running process of `bundle` that
+/// runs from a copy other than `verified`, so a later lookup in a timed
+/// step finds the answer cached. Reads signatures on disk only: nothing is
+/// launched, activated or sent.
+fn warm_in_background(cache: AcceptedCache, bundle: String, verified: PathBuf) {
+    let spawned = std::thread::Builder::new()
+        .name("reflex-copy-check".into())
+        .spawn(move || {
+            let procs: Vec<(i32, Option<PathBuf>)> =
+                NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
+                    &bundle,
+                ))
+                .iter()
+                .filter(|a| !a.isTerminated())
+                .map(|a| (a.processIdentifier(), bundle_path(&a)))
+                .collect();
+            for (pid, path) in procs {
+                if let Some(p) = path.filter(|p| *p != verified) {
+                    accepted_cached(&cache, &bundle, pid, &verified, &p);
+                }
+            }
+        });
+    // No thread: the first lookup pays the check instead.
+    drop(spawned);
 }
 
 /// The refusal for an unverified copy: reported precisely to the engine,
@@ -201,6 +267,8 @@ pub struct MacInput {
     activation_hook: Option<ActivationHook>,
     activation_timeout: Duration,
     launch_timeout: Duration,
+    /// The signature rule's answers (see [`accepted_cached`]).
+    accepted: AcceptedCache,
 }
 
 /// Called with the target's pid right before Reflex activates another app.
@@ -252,6 +320,7 @@ impl MacInput {
         MacInput {
             bundles: RwLock::new(bundles),
             pins: RwLock::new(HashMap::new()),
+            accepted: Arc::new(Mutex::new(HashMap::new())),
             calls: None,
             ax: MacAxConfig::default(),
             activation_hook: None,
@@ -321,9 +390,16 @@ impl MacInput {
     /// - a launch opens that exact folder (`NSWorkspace openApplicationAtURL`
     ///   with its URL), never whatever copy LaunchServices names for the id;
     /// - a running process of the bundle counts as the app only when its
-    ///   bundle URL, canonicalised, is that path. If any process of the
-    ///   bundle runs from another path (a second copy in Downloads or a
-    ///   build folder, or a translocated copy under `/private/var/folders`),
+    ///   bundle URL, canonicalised, is that path, or when that bundle is a
+    ///   copy `reflex_ax::copy_is_accepted` accepts: a strictly valid
+    ///   signature by the same non-empty Team ID as the verified copy, with
+    ///   the same bundle id (a self-updating app that runs from its own
+    ///   versioned folder, as Discord does). The signature check is cached
+    ///   per process and path, and run off the caller's thread here and in
+    ///   [`Self::warm_copy_checks`]. If any process of the bundle runs from
+    ///   another copy (a second copy in Downloads or a build folder, an
+    ///   unsigned, ad-hoc or other team's copy, or a translocated copy
+    ///   under `/private/var/folders` that fails that check),
     ///   lookups for the app are refused with `ExecError::UnverifiedApp`
     ///   (kind `unverified_app`): it is not activated, reached, quit or
     ///   sent input;
@@ -336,7 +412,31 @@ impl MacInput {
     pub fn register_at(&self, name: &str, bundle_id: &str, path: &Path) {
         self.register(name, bundle_id);
         let path = canonical(path);
-        self.edit_pin(name, |pin| pin.verified = Some(path));
+        self.accepted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.edit_pin(name, |pin| pin.verified = Some(path.clone()));
+        warm_in_background(self.accepted.clone(), bundle_id.to_owned(), path);
+    }
+
+    /// Checks now, off the caller's thread, the signatures of the running
+    /// copies of `app` that are not at its verified location, so the first
+    /// lookup in a timed step does not pay for it (about 0.5 s per copy).
+    /// Call it when the app is first seen or prepared. Reads files only:
+    /// nothing is launched, activated or sent. Nothing for an app with no
+    /// verified location.
+    pub fn warm_copy_checks(&self, app: &str) {
+        let (Some(verified), Ok(bundle)) = (self.pin(app).verified, self.bundle_of(app)) else {
+            return;
+        };
+        warm_in_background(self.accepted.clone(), bundle, verified);
+    }
+
+    /// The signature rule for a process of `app`'s bundle, cached.
+    fn accepts(&self, bundle: &str) -> impl Fn(i32, &Path, &Path) -> bool + '_ {
+        let bundle = bundle.to_owned();
+        move |pid, v, p| accepted_cached(&self.accepted, &bundle, pid, v, p)
     }
 
     /// The verified location of `app`, when one was registered.
@@ -414,7 +514,7 @@ impl MacInput {
             .into_iter()
             .map(|a| (a.processIdentifier(), bundle_path(&a), a))
             .collect();
-        counted(&pin, running).map_err(|NotVerified| unverified(app))
+        counted(&pin, running, &self.accepts(&bundle)).map_err(|NotVerified| unverified(app))
     }
 
     /// The process ids of every running instance that counts as `app`
@@ -626,7 +726,7 @@ impl MacInput {
             Ok(pid) => {
                 let path = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
                     .and_then(|a| bundle_path(&a));
-                if verified_ok(&pin, path.as_deref()) {
+                if verified_ok(&pin, pid, path.as_deref(), &self.accepts(&bundle)) {
                     Ok(pid)
                 } else {
                     Err(unverified(name))
@@ -1162,6 +1262,11 @@ mod tests {
     //! The verified-location rules, on plain data: no app is launched or
     //! looked up.
     use super::{counted, launch_from, verified_ok, LaunchFrom, NotVerified, Pin};
+
+    /// The exact-path rule only: no other copy is accepted.
+    fn none(_: i32, _: &Path, _: &Path) -> bool {
+        false
+    }
     use std::path::{Path, PathBuf};
 
     const APPS: &str = "/Applications/Obsidian.app";
@@ -1213,19 +1318,22 @@ mod tests {
     #[test]
     fn a_running_copy_from_another_path_is_refused_not_used() {
         let pin = verified();
-        assert_eq!(counted(&pin, vec![proc(10, APPS)]), Ok(vec![10]));
-        assert_eq!(counted(&pin, vec![proc(11, DOWNLOADS)]), Err(NotVerified));
+        assert_eq!(counted(&pin, vec![proc(10, APPS)], &none), Ok(vec![10]));
+        assert_eq!(
+            counted(&pin, vec![proc(11, DOWNLOADS)], &none),
+            Err(NotVerified)
+        );
         // Even next to the verified copy: fail closed.
         assert_eq!(
-            counted(&pin, vec![proc(10, APPS), proc(11, DOWNLOADS)]),
+            counted(&pin, vec![proc(10, APPS), proc(11, DOWNLOADS)], &none),
             Err(NotVerified)
         );
         assert_eq!(
-            counted(&pin, vec![proc(12, TRANSLOCATED)]),
+            counted(&pin, vec![proc(12, TRANSLOCATED)], &none),
             Err(NotVerified)
         );
         assert_eq!(
-            counted(&pin, vec![(13, None, 13)]),
+            counted(&pin, vec![(13, None, 13)], &none),
             Err(NotVerified),
             "unreadable path"
         );
@@ -1234,7 +1342,7 @@ mod tests {
     #[test]
     fn without_a_path_every_copy_counts_as_before() {
         let all = vec![proc(10, APPS), proc(11, DOWNLOADS)];
-        assert_eq!(counted(&Pin::default(), all), Ok(vec![10, 11]));
+        assert_eq!(counted(&Pin::default(), all, &none), Ok(vec![10, 11]));
     }
 
     #[test]
@@ -1244,7 +1352,7 @@ mod tests {
             ..Pin::default()
         };
         assert_eq!(
-            counted(&pin, vec![proc(10, APPS), proc(11, DOWNLOADS)]),
+            counted(&pin, vec![proc(10, APPS), proc(11, DOWNLOADS)], &none),
             Ok(vec![11])
         );
     }
@@ -1252,10 +1360,98 @@ mod tests {
     #[test]
     fn a_launched_process_must_come_from_the_verified_copy() {
         let pin = verified();
-        assert!(verified_ok(&pin, Some(Path::new(APPS))));
-        assert!(!verified_ok(&pin, Some(Path::new(DOWNLOADS))));
-        assert!(!verified_ok(&pin, Some(Path::new(TRANSLOCATED))));
-        assert!(!verified_ok(&pin, None));
-        assert!(verified_ok(&Pin::default(), Some(Path::new(DOWNLOADS))));
+        assert!(verified_ok(&pin, 1, Some(Path::new(APPS)), &none));
+        assert!(!verified_ok(&pin, 1, Some(Path::new(DOWNLOADS)), &none));
+        assert!(!verified_ok(&pin, 1, Some(Path::new(TRANSLOCATED)), &none));
+        assert!(!verified_ok(&pin, 1, None, &none));
+        assert!(verified_ok(
+            &Pin::default(),
+            1,
+            Some(Path::new(DOWNLOADS)),
+            &none
+        ));
+    }
+
+    // ----- Copies accepted by signature (`reflex_ax::copy_is_accepted`) -----
+
+    const DISCORD: &str = "/Applications/Discord.app";
+    const UPDATED: &str =
+        "/Users/someone/Library/Application Support/Discord/app-1.0.9/Discord.app";
+    const OTHER_TEAM: &str = "/Users/someone/Downloads/Discord.app";
+    const UNSIGNED: &str = "/tmp/build/Discord.app";
+
+    fn discord() -> Pin {
+        Pin {
+            verified: Some(PathBuf::from(DISCORD)),
+            ..Pin::default()
+        }
+    }
+
+    /// A fake of the signature rule: only the updater's copy is validly
+    /// signed by the verified copy's team.
+    fn signed(_: i32, verified: &Path, candidate: &Path) -> bool {
+        verified == Path::new(DISCORD) && candidate == Path::new(UPDATED)
+    }
+
+    #[test]
+    fn a_copy_accepted_by_signature_counts() {
+        let pin = discord();
+        assert_eq!(
+            counted(&pin, vec![proc(20, UPDATED)], &signed),
+            Ok(vec![20])
+        );
+        assert_eq!(
+            counted(&pin, vec![proc(19, DISCORD), proc(20, UPDATED)], &signed),
+            Ok(vec![19, 20])
+        );
+        assert!(verified_ok(&pin, 20, Some(Path::new(UPDATED)), &signed));
+    }
+
+    #[test]
+    fn another_teams_copy_is_refused() {
+        let pin = discord();
+        assert_eq!(
+            counted(&pin, vec![proc(21, OTHER_TEAM)], &signed),
+            Err(NotVerified)
+        );
+        assert_eq!(
+            counted(&pin, vec![proc(20, UPDATED), proc(21, OTHER_TEAM)], &signed),
+            Err(NotVerified),
+            "fail closed next to an accepted copy"
+        );
+        assert!(!verified_ok(&pin, 21, Some(Path::new(OTHER_TEAM)), &signed));
+    }
+
+    #[test]
+    fn an_unsigned_copy_at_another_path_is_refused() {
+        let pin = discord();
+        assert_eq!(
+            counted(&pin, vec![proc(22, UNSIGNED)], &signed),
+            Err(NotVerified)
+        );
+        assert!(!verified_ok(&pin, 22, Some(Path::new(UNSIGNED)), &signed));
+        assert!(!verified_ok(&pin, 23, None, &signed), "unreadable path");
+    }
+
+    #[test]
+    fn the_exact_path_passes_without_a_signature_check() {
+        let pin = discord();
+        let never = |_: i32, _: &Path, _: &Path| -> bool { panic!("no check for the exact path") };
+        assert_eq!(counted(&pin, vec![proc(19, DISCORD)], &never), Ok(vec![19]));
+        assert!(verified_ok(&pin, 19, Some(Path::new(DISCORD)), &never));
+    }
+
+    #[test]
+    fn the_signature_rule_is_asked_with_the_verified_and_the_candidate_path() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let record = |pid: i32, v: &Path, c: &Path| {
+            seen.borrow_mut().push((pid, v.to_owned(), c.to_owned()));
+            false
+        };
+        let _ = counted(&discord(), vec![proc(24, OTHER_TEAM)], &record);
+        assert_eq!(
+            seen.into_inner(),
+            vec![(24, PathBuf::from(DISCORD), PathBuf::from(OTHER_TEAM))]
+        );
     }
 }

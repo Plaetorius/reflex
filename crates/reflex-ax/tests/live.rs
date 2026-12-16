@@ -1129,3 +1129,30 @@ fn menus_are_read_from_the_menu_bar_quickly() {
     }
     fx.check_alive();
 }
+
+/// Local check, run by hand: the running Discord (a Squirrel install whose
+/// process runs from a versioned folder, not `/Applications`) counts as the
+/// app registered at `/Applications/Discord.app`. Reads the process list
+/// and signatures only: nothing is sent to Discord, no tree is read (a
+/// snapshot would set an attribute on it). Prints no path.
+#[test]
+#[ignore]
+fn a_running_discord_copy_signed_by_the_same_team_is_accepted() {
+    let launcher = Path::new("/Applications/Discord.app");
+    let app = reflex_types::AppId::from("discord");
+    let ax = MacAx::new();
+    ax.register_at(app.clone(), "com.hnc.Discord", launcher);
+    let t = Instant::now();
+    let pid = ax
+        .resolve_pid(&app)
+        .expect("Discord is running and accepted");
+    let first = t.elapsed();
+    let t = Instant::now();
+    assert_eq!(ax.resolve_pid(&app).unwrap(), pid);
+    assert_eq!(ax.is_running(&app), Truth::True);
+    let cached = t.elapsed();
+    println!(
+        "measured on this machine: Discord accepted by team signature; first resolution \
+         {first:?} (signature checks), cached resolution and running {cached:?}"
+    );
+}
