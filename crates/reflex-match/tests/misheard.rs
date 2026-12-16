@@ -116,24 +116,31 @@ fn verdict(m: &mut Matcher, text: &str, meant: Option<&str>) -> (Verdict, String
 
 /// The table of the corpus (`cargo test -p reflex-match --test misheard --
 /// --nocapture`). No line may fire a routine other than the one meant.
+///
+/// Run twice: with Calendar in front, where its view commands were said
+/// (a Calendar routine is a candidate only with Calendar in front or
+/// named, plan v2 section 7.4), and with no app in front.
 #[test]
 fn misheard_corpus_never_fires_a_wrong_routine() {
-    let mut m = apps();
-    let mut counts = [0usize; 3];
-    let mut table = String::from("| heard | meant | verdict | detail |\n|---|---|---|---|\n");
-    for (text, meant) in CORPUS {
-        let (v, note) = verdict(&mut m, text, *meant);
-        counts[v as usize] += 1;
-        table.push_str(&format!(
-            "| {text} | {} | {v:?} | {note} |\n",
-            meant.unwrap_or("nothing")
-        ));
+    for front in [Some("com.apple.iCal"), None] {
+        let mut m = apps();
+        m.set_frontmost_app(front.map(reflex_types::AppId::from));
+        let mut counts = [0usize; 3];
+        let mut table = String::from("| heard | meant | verdict | detail |\n|---|---|---|---|\n");
+        for (text, meant) in CORPUS {
+            let (v, note) = verdict(&mut m, text, *meant);
+            counts[v as usize] += 1;
+            table.push_str(&format!(
+                "| {text} | {} | {v:?} | {note} |\n",
+                meant.unwrap_or("nothing")
+            ));
+        }
+        println!(
+            "in front: {front:?}\n{table}\nright {} / nothing {} / wrong {}\n",
+            counts[0], counts[1], counts[2]
+        );
+        assert_eq!(counts[Verdict::Wrong as usize], 0, "\n{table}");
     }
-    println!(
-        "{table}\nright {} / nothing {} / wrong {}",
-        counts[0], counts[1], counts[2]
-    );
-    assert_eq!(counts[Verdict::Wrong as usize], 0, "\n{table}");
 }
 
 /// The meant phrasings themselves fire the meant routines, so the corpus
@@ -141,6 +148,8 @@ fn misheard_corpus_never_fires_a_wrong_routine() {
 #[test]
 fn the_meant_phrasings_fire_the_meant_routines() {
     let mut m = apps();
+    // The view commands are Calendar's: Calendar in front.
+    m.set_frontmost_app(Some("com.apple.iCal".into()));
     for (text, id) in [
         ("day view", DAY),
         ("week view", WEEK),
@@ -222,7 +231,11 @@ fn a_transcript_equally_close_to_two_triggers_matches_nothing() {
         .expect("day view")
         .clone();
     let build = |rs: Vec<Routine>| {
-        Matcher::build(rs, None, None, Frames::default(), MatchConfig::default()).expect("m")
+        let mut m =
+            Matcher::build(rs, None, None, Frames::default(), MatchConfig::default()).expect("m");
+        // Calendar routines: Calendar in front (plan v2, section 7.4).
+        m.set_frontmost_app(Some("calendar".into()));
+        m
     };
     let dark = variant(&base, "test.dark", &["show the dark view in calendar"]);
     let dock = variant(&base, "test.dock", &["show the dock view in calendar"]);

@@ -526,3 +526,88 @@ fn urls_and_chords_compare_exactly_titles_do_not() {
     steps(&mut a)[4]["ax_press"]["identifier"] = json!("SEND");
     rejected(lift(a), "step 4 is not the step");
 }
+
+// Second review, fix 1: text typed by key presses is never lifted.
+#[test]
+fn a_run_that_types_by_key_press_is_refused_before_any_call() {
+    let run = verified_trace(
+        "search for a",
+        vec![
+            plan_step(press("cmd+k"), "focused(id=search)"),
+            plan_step(press("a"), "value(id=search) == \"a\""),
+        ],
+    );
+    let answer = json!({"routine": {"id": "x", "triggers": ["search for a"], "reversible": false,
+        "goal": "focused(id=search)",
+        "routes": [{"via": "ui", "steps": [
+            {"press": "cmd+k", "expect": "focused(id=search)"},
+            {"press": "a", "expect": "value(id=search) == \"a\""}]}]}});
+    let (r, provider) = lift_answer(&run, &answer.to_string());
+    rejected(r, "step 1 types text by key press");
+    assert_eq!(provider.connect_attempts(), 0);
+    let out: LiftOutput = serde_json::from_value(answer).unwrap();
+    let risks = vec![None, None];
+    let errs = check_lifted(&run.0, &run.1, &risks, out).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.contains("types text by key press")),
+        "{errs:?}"
+    );
+}
+
+// Second review, fix 2: a placeholder count that differs is unproven.
+#[test]
+fn a_run_slot_split_into_two_routine_slots_is_rejected() {
+    let mut a = good_answer();
+    a["routine"]["slots"]["first"] = json!({"type": "String"});
+    a["routine"]["slots"]["last"] = json!({"type": "String"});
+    a["bindings"]["first"] = json!("maria");
+    a["bindings"]["last"] = json!("garcia");
+    steps(&mut a)[2]["ax_press"]["title"] = json!("{first} {last}");
+    steps(&mut a)[2]["expect"] = json!("window.title contains \"{first} {last}\"");
+    rejected(lift(a), "not one-to-one");
+}
+
+// Second review, fix 2: a multi-word value inside a URL is found.
+#[test]
+fn a_value_percent_encoded_in_a_url_is_a_leak() {
+    let mut open = plan_step(
+        StepAction::Open("https://example.com/search?q={q}".into()),
+        "exists(role=Window)",
+    );
+    open.slots.insert("q".into(), "hello there".into());
+    let run = traced(
+        "search the web for hello there",
+        vec![(open, Some(fixture_tree(None)))],
+    );
+    let answer = json!({"routine": {"id": "x", "triggers": ["search the web for {q}"],
+        "slots": {"q": {"type": "String"}}, "reversible": false, "goal": "exists(role=Window)",
+        "routes": [{"via": "ui", "steps": [
+            {"open": "https://example.com/search?q=hello%20there", "expect": "exists(role=Window)"}]}]},
+        "bindings": {"q": "hello there"}});
+    rejected(
+        lift_answer(&run, &answer.to_string()).0,
+        "step 0 holds a value",
+    );
+}
+
+// Second review, fix 3: unpaired or unused slots fail closed.
+#[test]
+fn a_slot_missing_from_the_reproducing_trigger_is_rejected() {
+    let mut a = good_answer();
+    a["routine"]["slots"]["extra"] = json!({"type": "String"});
+    a["bindings"]["extra"] = json!("saying");
+    rejected(lift(a), "not in the trigger that reproduces the request");
+}
+
+#[test]
+fn a_placeholder_over_literal_text_with_two_candidate_slots_is_rejected() {
+    let mut steps_ = message_steps(Some("send"));
+    steps_[1].0.action = StepAction::Type("Maria Garcia".into());
+    steps_[1].0.slots.clear();
+    steps_[1].0.expect = Some("value(id=search) == \"Maria Garcia\"".into());
+    let run = traced(REQUEST, steps_);
+    let mut a = good_answer();
+    a["routine"]["slots"]["who"] = json!({"type": "Contact", "resolve": "entity_cache"});
+    a["bindings"]["who"] = json!("maria garcia");
+    rejected(lift_answer(&run, &a.to_string()).0, "ambiguous");
+}

@@ -65,13 +65,18 @@ impl TraceSecrets {
         self.steps.iter().map(|s| &s.slots)
     }
 
-    /// The text each step really wrote (typed or set), rendered with its
+    /// The text each step really wrote (typed, set, or a key press that
+    /// types a character), rendered with its
     /// slot values; the template as written when it does not render.
     pub(crate) fn written_texts(&self) -> impl Iterator<Item = String> + '_ {
         self.steps.iter().filter_map(|s| {
             let t = match &s.action {
                 reflex_types::StepAction::Type(t) => t,
                 reflex_types::StepAction::AxSet { value, .. } => value,
+                // A chord that types a character is typed text.
+                reflex_types::StepAction::Press(c) if s.action.reveals_text() => {
+                    return Some(c.clone())
+                }
                 _ => return None,
             };
             Some(

@@ -9,6 +9,8 @@ repository.workspace = true
 
 [dependencies]
 reflex-types.workspace = true
+# The model-free predicate evaluator, for the step loop's goal check.
+reflex-ax.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -23,6 +25,8 @@ anthropic = ["dep:ureq"]
 
 [dev-dependencies]
 fixture-app.workspace = true
+# The deterministic safety gate, for the end-to-end step loop test.
+reflex-gate.workspace = true
 
 [[example]]
 name = "ask"

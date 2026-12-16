@@ -32,7 +32,7 @@
 
 use crate::promote::SlotFingerprint;
 use crate::recorder::TraceSecrets;
-use reflex_plan::slot_values;
+use reflex_plan::{slot_values, REDACTED};
 use reflex_types::{
     placeholders, render, tokens, CheckKind, Predicate, Promotion, Route, Routine, RoutineId,
     Selector, SlotValue, SlotValues, Source, Stats, Status, StepAction, Thresholds, Token, Trace,
@@ -247,21 +247,90 @@ fn pair(
     ok_r && ok_t
 }
 
-/// Pairs the placeholders of two templates that are placeholders only, in
-/// order. True when nothing contradicts the pairings so far.
+/// Pairs the placeholders of two templates in order. False (unproven)
+/// when either does not parse or when the run's template has placeholders
+/// and the routine's a different number. When the run's template is
+/// literal, each routine placeholder is recorded in `unpaired`: its value
+/// is proven only by rendering, and only if no other slot has the same
+/// value (checked by the caller).
 fn pair_templates(
     routine_tpl: &str,
     trace_tpl: &str,
     r2t: &mut BTreeMap<String, String>,
     t2r: &mut BTreeMap<String, String>,
+    unpaired: &mut BTreeSet<String>,
 ) -> bool {
     let (Ok(rs), Ok(ts)) = (placeholders(routine_tpl), placeholders(trace_tpl)) else {
-        return true;
+        return false;
     };
-    if rs.len() != ts.len() || ts.is_empty() {
+    if ts.is_empty() {
+        unpaired.extend(rs);
         return true;
     }
+    if rs.len() != ts.len() {
+        return false;
+    }
     rs.iter().zip(&ts).all(|(r, t)| pair(r, t, r2t, t2r))
+}
+
+/// True when the step types a character through a key press: its text
+/// cannot be generalised to a placeholder, so the run cannot be lifted.
+/// A chord that the trace holds redacted counts too.
+pub(crate) fn types_by_key(real: &StepAction, traced: &StepAction) -> bool {
+    let redacted = matches!(traced, StepAction::Press(c) if c.contains(REDACTED));
+    redacted || (matches!(real, StepAction::Press(_)) && real.reveals_text())
+}
+
+/// Percent-decodes `%XX` sequences and `+` (as a space). Invalid sequences
+/// are kept as they are.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+                match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(b) => {
+                        out.push(b);
+                        i += 3;
+                    }
+                    None => {
+                        out.push(b'%');
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Percent-encodes everything but unreserved characters.
+fn percent_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// True when a text looks like a URL or an encoded value.
+fn url_like(t: &str) -> bool {
+    t.contains("://") || t.contains('%') || t.contains('+')
 }
 
 /// Text written by a step: typed text or a value set.
@@ -322,6 +391,15 @@ pub fn check_lifted(
     };
     if secrets.len() != trace.steps.len() || !(0..trace.steps.len()).all(same_kind) {
         return Err(vec!["the run's values cannot be verified".into()]);
+    }
+    if let Some(i) = (0..trace.steps.len()).find(|&i| {
+        secrets
+            .step(i)
+            .is_none_or(|real| types_by_key(&real.action, &trace.steps[i].step.action))
+    }) {
+        return Err(vec![format!(
+            "step {i} types text by key press, which cannot be generalised"
+        )]);
     }
     let LiftOutput {
         mut routine,
@@ -393,6 +471,7 @@ pub fn check_lifted(
     // values, with its check and risk.
     let mut step_checks: Vec<Predicate> = Vec::new();
     let (mut r2t, mut t2r) = (BTreeMap::new(), BTreeMap::new());
+    let mut unpaired: BTreeSet<String> = BTreeSet::new();
     let mut one_to_one = true;
     for (i, (rs, ts)) in steps.iter().zip(&trace.steps).enumerate() {
         let Some(real) = secrets.step(i) else {
@@ -426,11 +505,19 @@ pub fn check_lifted(
         let (rt, tt) = (rs.action.templates(), real.action.templates());
         if rt.len() == tt.len() {
             for (r, t) in rt.iter().zip(&tt) {
-                one_to_one &= pair_templates(r, t, &mut r2t, &mut t2r);
+                one_to_one &= pair_templates(r, t, &mut r2t, &mut t2r, &mut unpaired);
             }
+        } else {
+            one_to_one = false;
         }
-        if let (Some(r), Some(t)) = (&rs.expect, &real.expect) {
-            one_to_one &= pair_templates(r, t, &mut r2t, &mut t2r);
+        match (&rs.expect, &real.expect) {
+            (Some(r), Some(t)) => {
+                one_to_one &= pair_templates(r, t, &mut r2t, &mut t2r, &mut unpaired);
+            }
+            // A routine check with placeholders against no check of the
+            // run is unproven (and rejected below as a changed check).
+            (Some(r), None) => one_to_one &= placeholders(r).is_ok_and(|p| p.is_empty()),
+            _ => {}
         }
         match (rs.action.render(&bound), real.action.render(&real_values)) {
             (Ok(a), Ok(b)) if action_eq(&a, &b) => {}
@@ -478,6 +565,20 @@ pub fn check_lifted(
     if !one_to_one {
         errs.push("the slot mapping between the routine and the run is not one-to-one".into());
     }
+    // A placeholder where the run had literal text is proven only by its
+    // rendered value; if another slot has the same value, which slot it
+    // is cannot be told.
+    for name in &unpaired {
+        let value = bindings.get(name).map(|v| normalize(v));
+        let same = bindings
+            .values()
+            .filter(|v| Some(normalize(v)) == value)
+            .count();
+        if value.is_none() || same > 1 {
+            errs.push("a slot where the run had literal text is ambiguous".into());
+            break;
+        }
+    }
     // Each paired slot's claimed value is the run's value for that slot.
     for (r, t) in &r2t {
         let real = secrets
@@ -516,8 +617,16 @@ pub fn check_lifted(
         .iter()
         .find(|t| render(t, &texts).is_ok_and(|r| normalize(&r) == request))
         .cloned();
-    if reproducing.is_none() {
-        errs.push("no trigger reproduces the request".into());
+    match &reproducing {
+        None => errs.push("no trigger reproduces the request".into()),
+        Some(t) => {
+            let used: BTreeSet<String> = placeholders(t).unwrap_or_default().into_iter().collect();
+            if routine.slots.keys().any(|k| !used.contains(k)) {
+                errs.push(
+                    "a declared slot is not in the trigger that reproduces the request".into(),
+                );
+            }
+        }
     }
     for (what, list) in [
         ("trigger", &routine.triggers),
@@ -579,6 +688,13 @@ fn leaks(
             }
         }
     }
+    // Raw forms, for the percent-encoded variants below.
+    let mut raw: Vec<String> = secrets
+        .steps_values()
+        .flat_map(|v| v.values().cloned())
+        .collect();
+    raw.extend(secrets.written_texts());
+    raw.extend(bindings.values().cloned());
     let mut secrets_set = values;
     // Never exempt: what was really typed, what the model says came from
     // the request, and the names and identifiers of people and places
@@ -589,10 +705,25 @@ fn leaks(
         secrets_set.insert(normalize(&e.name));
         secrets_set.extend(e.ids.values().map(|v| normalize(v)));
     }
+    for e in &trace.entities {
+        raw.push(e.name.clone());
+        raw.extend(e.ids.values().cloned());
+    }
+    // A value as it sits encoded in a URL.
+    for r in &raw {
+        secrets_set.insert(normalize(&percent_encode(r)));
+        secrets_set.insert(normalize(&percent_encode(r).replace("%20", "+")));
+    }
     secrets_set.retain(|s| !s.is_empty());
 
     let mut fields: Vec<(String, String)> = Vec::new();
-    let mut add = |what: String, text: &str| fields.push((what, normalize(&literal_text(text))));
+    let mut add = |what: String, text: &str| {
+        let lit = literal_text(text);
+        if url_like(&lit) {
+            fields.push((what.clone(), normalize(&percent_decode(&lit))));
+        }
+        fields.push((what, normalize(&lit)));
+    };
     for (i, t) in routine.triggers.iter().enumerate() {
         add(format!("trigger {i}"), t);
     }
@@ -624,6 +755,9 @@ fn leaks(
             }
             if let StepAction::Call { name, .. } = &step.action {
                 add(format!("step {i}"), name);
+            }
+            if let StepAction::Press(chord) = &step.action {
+                add(format!("step {i}"), chord);
             }
             if let Some(e) = &step.expect {
                 add(format!("the check of step {i}"), e);
@@ -669,6 +803,16 @@ mod tests {
         assert!(contains_words("message maria garcia", "maria garcia"));
         assert!(!contains_words("message mariana", "maria"));
         assert!(!contains_words("anything", ""));
+    }
+
+    #[test]
+    fn percent_coding_round_trips_and_bad_sequences_stay() {
+        assert_eq!(
+            percent_decode("hello%20there+again%2"),
+            "hello there again%2"
+        );
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_encode("a b/é"), "a%20b%2F%C3%A9");
     }
 
     #[test]

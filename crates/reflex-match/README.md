@@ -44,6 +44,26 @@ preparation, an `Escalate` to tier 3.
   route already produces its effect. For example, `open slack` before a deep
   link into Slack is dropped. A repeated clause is also dropped.
 - `Matcher::resolve_intents` returns the ordered plan without events.
+- Skipping an intent whose goal already holds is the executor's
+  (`reflex-act`): the matcher cannot read the screen.
+
+**Matching scope (plan v2, section 7.4).** A routine is a candidate, at
+tier 1, for sound-alikes and on the tier 2 shortlist, only when:
+
+- it is global: a system route (no app, or the `system` app), or an
+  app-level routine (a generated open or quit routine, or one whose every
+  route only launches or quits its app: `open calendar`, `quit slack`);
+- or its app is in front (`Matcher::set_frontmost_app`);
+- or the request names its app: the words, the trigger it matched as
+  written (`new note in obsidian saying {text}`), a typo the alignment took
+  for the app's name, or another clause of the same request (`open slack
+  and dm john`).
+
+With no app in front (a typed request from the command line) only the
+first and last apply. Out of scope, a routine's negatives, opposites and
+negations still veto: they make nothing run. The search for an undo
+(`Correct`) ignores the scope. "month view" now needs Calendar in front or
+named; "turn wifi off" of the catalog needs its `settings` app.
 
 **Verb frames.**
 
@@ -61,7 +81,12 @@ preparation, an `Escalate` to tier 3.
     "close" never brings `open` routines in.
 - A frame never lowers risk: a reversible routine said with an irreversible
   verb is treated as irreversible.
-- A bare verb asks for the missing slot only.
+- A request that ends with a required slot empty asks for that slot only:
+  a verb followed by nothing or only lead-in words (`send a message to`,
+  `open the`), or, on a whole final or typed request, a trigger up to its
+  last slot (`dm`), when one routine in scope fits and its spec says
+  `missing: ask` (`missing: fail` does not match). A frame with no required
+  slot (play, pause, new) asks for nothing.
 - Candidate names (installed apps, tabs, entities, recent files) come
   through the `CandidateSource` trait. The bench and tests use
   `StaticCandidates`.
@@ -179,7 +204,9 @@ cargo fmt -p reflex-match -- --check
 CARGO_TARGET_DIR=target/reflex-match cargo run --release -p reflex-match --bin reflex-match-bench
 ```
 
-The bench flags are `--verbose` (lists every utterance that was not
+The bench flags are `--front-expected` (puts the expected routine's app in
+front for each utterance; without it no app is in front, as for a typed
+request), `--verbose` (lists every utterance that was not
 correct), `--no-decider` (tier 1 only), `--no-frames`, `--copies N` (adds N
 renamed copies of every routine, for latency only) and `--json PATH`.
 
@@ -232,6 +259,15 @@ CARGO_TARGET_DIR=target/reflex-match cargo run --release -p reflex-match --bin r
 
 Latencies are wall-clock times of `Matcher::on_event` in a release build,
 and they vary between runs.
+
+**Matching scope (section 7.4), measured 2026-12-16.** The table below
+predates the scope and matches today's run with `--front-expected`: 92.6%
+(252/272), wrong-routine 0/272, shadow logged 3/5 (shadow lines expect no
+routine, so no app is put in front for them). With no app in front (the
+default run): accuracy 71.3% (194/272), wrong-routine 0/272, tier 1 hit
+52.5% (94/179), H13 prepare-then-commit 24/30 correct plans (six requests
+use app routines without naming the app). The misheard corpus: 7 right,
+0 wrong with Calendar in front; 6 right, 0 wrong with nothing in front.
 
 **H2 results.** The tier 2 model is `FakeDecider` (keyword heuristic) with a
 `HashEmbedder` shortlist. The second column is the same run with

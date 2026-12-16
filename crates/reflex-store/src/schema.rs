@@ -178,9 +178,17 @@ CREATE TABLE menu_scans (
 );
 ";
 
+/// Version 9: the shortcuts of every scanned menu item, kept or left out
+/// (JSON, `ScannedShortcut`), so a chord bound to a skipped item is
+/// never taken for free. `NULL` for a scan stored before: that app gets no
+/// standard window commands until it is scanned again.
+const V9: &str = "
+ALTER TABLE menu_scans ADD COLUMN shortcuts TEXT;
+";
+
 /// Every migration, in order. Migration `i` takes the schema from version
 /// `i` to `i + 1`.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9];
 
 /// The schema version this build creates and understands.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;

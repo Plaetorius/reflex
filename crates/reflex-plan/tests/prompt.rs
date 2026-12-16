@@ -118,6 +118,7 @@ fn user_turn_carries_request_scrubs_secrets_limits_tree_and_balances_blocks() {
         TurnLimits {
             tree_nodes: 10,
             block_bytes: 10000,
+            ..TurnLimits::default()
         },
     );
     assert!(t.contains("more elements"));

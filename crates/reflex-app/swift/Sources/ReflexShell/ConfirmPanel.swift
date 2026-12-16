@@ -15,17 +15,41 @@
 // Confirm is turned off and only Cancel remains: a yes is never given to
 // text that cannot be read in full. It is also the fallback for a prompt
 // too long to sit attached above the request pill.
+//
+// It springs in (a fade and a short rise; a fade only with reduced motion)
+// and a thin bar depletes smoothly with the countdown. Neither delays the
+// keys: the guard time above is the only wait.
 
 import AppKit
 import ReflexShellCore
 
+/// The countdown as a thin bar that depletes; orange near the end.
+private final class CountdownBar: NSView {
+    var fraction: CGFloat = 1 { didSet { if fraction != oldValue { needsDisplay = true } } }
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 3) }
+    override func draw(_ dirtyRect: NSRect) {
+        let b = bounds
+        let track = NSBezierPath(roundedRect: b, xRadius: b.height / 2, yRadius: b.height / 2)
+        NSColor.labelColor.withAlphaComponent(0.1).setFill()
+        track.fill()
+        let w = b.width * min(max(fraction, 0), 1)
+        guard w > 0.5 else { return }
+        let bar = NSBezierPath(roundedRect: NSRect(x: b.minX, y: b.minY, width: w, height: b.height),
+                               xRadius: b.height / 2, yRadius: b.height / 2)
+        (CountdownTint.of(remaining: Double(fraction)) == .warning ? NSColor.systemOrange : NSColor.controlAccentColor).setFill()
+        bar.fill()
+    }
+}
+
 final class ConfirmPanel: NSObject, NSWindowDelegate {
+    private let bar = CountdownBar()
     private let panel: NSPanel
     private let sentence = NSTextField(wrappingLabelWithString: "")
     private let reasons = NSTextField(wrappingLabelWithString: "")
     private let countdown = NSTextField(labelWithString: "")
     private var id: UInt64?
     private var deadline = Date()
+    private var total: Double = 1
     private var shownAt = Date()
     private var timer: Timer?
     private var confirmButton: NSButton?
@@ -69,13 +93,15 @@ final class ConfirmPanel: NSObject, NSWindowDelegate {
         confirmButton = confirm
         let buttons = NSStackView(views: [countdown, NSView(), cancel, confirm])
         buttons.orientation = .horizontal
-        let stack = NSStackView(views: [sentence, reasons, buttons])
+        let stack = NSStackView(views: [sentence, reasons, buttons, bar])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
         stack.edgeInsets = NSEdgeInsets(top: 16, left: 20, bottom: 16, right: 20)
         buttons.translatesAutoresizingMaskIntoConstraints = false
         stack.addConstraint(buttons.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40))
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        stack.addConstraint(bar.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40))
         panel.contentView = stack
         self.stack = stack
     }
@@ -89,13 +115,17 @@ final class ConfirmPanel: NSObject, NSWindowDelegate {
         reasons.isHidden = why.isEmpty
         shownAt = Date()
         deadline = shownAt.addingTimeInterval(Double(countdownMs) / 1000)
+        total = max(Double(countdownMs) / 1000, 0.001)
         tick()
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
+        // A frame-rate tick, so the bar depletes smoothly.
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.tick() }
         fitToText()
         panel.center()
+        let wasVisible = panel.isVisible
         // Key, so Return and Esc reach it; never activates Reflex.
         panel.makeKeyAndOrderFront(nil)
+        if !wasVisible { springIn() }
         onShown(id, fullyShown)
     }
 
@@ -144,8 +174,25 @@ final class ConfirmPanel: NSObject, NSWindowDelegate {
             dismiss()
             return
         }
-        countdown.stringValue = (fullyShown ? "" : "Too long to show in full. ")
-            + "Cancels in \(Int(left.rounded(.up))) s"
+        bar.fraction = CGFloat(left / total)
+        let text = (fullyShown ? "" : "Too long to show in full. ") + "Cancels in \(Int(left.rounded(.up))) s"
+        if countdown.stringValue != text { countdown.stringValue = text }
+    }
+
+    /// Fades in and rises a little into place (visual only: the keys
+    /// already work, after the guard time).
+    private func springIn() {
+        let reduced = MotionPrefs(defaults: .standard)
+            .reduced(systemReduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        let target = panel.frame
+        panel.alphaValue = 0
+        if !reduced { panel.setFrame(target.offsetBy(dx: 0, dy: -12), display: false) }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = reduced ? Motion.fadeIn : Motion.duration(Motion.appear)
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 1.25, 0.4, 1)
+            panel.animator().alphaValue = 1
+            if !reduced { panel.animator().setFrame(target, display: true) }
+        }
     }
 
     private func answer(_ yes: Bool) {

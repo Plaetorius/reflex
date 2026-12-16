@@ -527,7 +527,7 @@ pub fn main(args: &[String]) -> i32 {
 }
 
 /// The kept presses in `dir`: one WAV each.
-fn recordings_in(dir: &std::path::Path) -> Result<usize, String> {
+pub(crate) fn recordings_in(dir: &std::path::Path) -> Result<usize, String> {
     match std::fs::read_dir(dir) {
         Ok(rd) => Ok(rd
             .filter_map(Result::ok)
@@ -591,6 +591,9 @@ struct Speech {
     /// missing models or no microphone permission is a status, never an
     /// error at start.
     status: Option<crate::protocol::SpeechInfo>,
+    /// Starts or stops keeping presses (config `keep_audio`) while the
+    /// engine runs.
+    keep_audio: Option<Box<dyn Fn(bool) + Send>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -659,6 +662,10 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
                 ));
                 None
             };
+            let k = t.clone();
+            let keep_audio: Box<dyn Fn(bool) + Send> = Box::new(move |on: bool| {
+                k.set_keep_audio_dir(on.then(paths::recordings_dir).flatten())
+            });
             let c = t.clone();
             let context: crate::serve::ContextSink =
                 Arc::new(move |list: Vec<String>| c.set_context_phrases(list));
@@ -675,6 +682,7 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
                         .map_err(|e| e.to_string())
                 })),
                 notes,
+                keep_audio: Some(keep_audio),
                 status: Some(SpeechInfo {
                     state: SpeechState::Loading,
                     line: "Speech: loading models".into(),
@@ -728,6 +736,7 @@ fn serve_command(o: &Options) -> i32 {
         context: context_phrases,
         phrases_active,
         status: speech_status,
+        keep_audio: keep_audio_switch,
     } = sp;
     notes.extend(speech_notes);
     if target == Target::Mac {
@@ -738,6 +747,7 @@ fn serve_command(o: &Options) -> i32 {
     if has_fallback {
         notes.push(fb.note.clone());
     }
+    let log_text_flag = Arc::new(std::sync::atomic::AtomicBool::new(config.log_text));
     let info = crate::serve::ServeInfo {
         phrases_active,
         context_phrases,
@@ -759,17 +769,38 @@ fn serve_command(o: &Options) -> i32 {
         speech_ready,
         speech: speech_status,
         permissions: Some(Arc::new(crate::doctor::ProcessPermissions)),
+        settings: Some(crate::settings::SettingsHost {
+            config_path: paths::config_file(),
+            values: (&config).into(),
+            fallback_config: config.fallback.clone(),
+            log_text: Some(log_text_flag.clone()),
+            keep_audio: keep_audio_switch,
+            // The same build as at start: the stored key and the spend
+            // guard apply.
+            build_fallback: Some(Box::new(|cfg: &crate::config::Fallback| {
+                let fb = fallback::build(cfg);
+                (crate::settings::FallbackSwap::of(&fb, cfg), fb.note.clone())
+            })),
+            recordings: Box::new(|| {
+                paths::recordings_dir()
+                    .and_then(|d| recordings_in(&d).ok())
+                    .map(|n| n as u64)
+            }),
+            spend: Box::new(fallback::spend_figures),
+        }),
     };
     let planner = fb.step_planner(&config.fallback);
     let picker = fb.picker.clone();
     let (vocab_planner, forms) = (fb.vocab_planner, fb.forms);
     let project_dirs = config.project_paths();
     let menus_enabled = config.menus.enabled;
-    let log_text = config.log_text;
     let countdown_ms = config.confirm_countdown_ms;
     let stdin = std::io::stdin().lock();
     let result = crate::serve::serve(stdin, std::io::stdout(), info, move |confirmer| {
-        let recorder = crate::record::for_logs(recorder_for(target), log_text);
+        let recorder: Arc<dyn Recorder> = Arc::new(crate::record::LogTextSwitch::new(
+            recorder_for(target),
+            log_text_flag,
+        ));
         let mut parts = match target {
             Target::Fixture => {
                 setup::fixture_parts(Arc::new(FixtureWorld::new()), mode, confirmer, recorder)?

@@ -155,8 +155,34 @@ pub struct CorrectedPart {
     pub heard: Option<String>,
 }
 
+/// The engine's settings, for the Settings window: the five the shell can
+/// change with [`In::SetSetting`], and three figures for information.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsInfo {
+    /// Keep each talk-key press's audio and transcript on this Mac.
+    pub keep_audio: bool,
+    /// Keep the request text in the request log.
+    pub log_text: bool,
+    /// Use routines read from app menus.
+    pub menus_enabled: bool,
+    /// The cloud fallback for unmatched requests is configured.
+    pub fallback_enabled: bool,
+    /// The shortest countdown of a confirm prompt, in milliseconds.
+    pub confirm_countdown_ms: u64,
+    /// How many presses are kept. Absent when the folder cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recordings: Option<u64>,
+    /// Fallback spend today (UTC), from the spend guard's ledger. Absent
+    /// when the ledger cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_today_usd: Option<f64>,
+    /// Fallback spend this month (UTC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_month_usd: Option<f64>,
+}
+
 /// A message from the engine to the shell.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Out {
     /// First message. Says the protocol version and the settings the shell
@@ -310,6 +336,12 @@ pub enum Out {
         /// One line to show.
         line: String,
     },
+    /// The engine's settings: the answer to [`In::GetSettings`] and to
+    /// every [`In::SetSetting`], applied or not. Added in version 1.
+    Settings {
+        /// The full state.
+        settings: SettingsInfo,
+    },
 }
 
 /// A message from the shell to the engine.
@@ -375,6 +407,21 @@ pub enum In {
     /// Ask the engine to read its own permissions again; answered with
     /// [`Out::Permissions`] in any state. Never prompts. Added in version 1.
     CheckPermissions,
+    /// Ask for the settings; answered with [`Out::Settings`] in any state.
+    /// Added in version 1.
+    GetSettings,
+    /// Change one setting and keep it in `config.yaml`; answered with
+    /// [`Out::Settings`] (after an [`Out::Error`] for an unknown key, a
+    /// wrong type or a value out of range, which change nothing). Keys:
+    /// `keep_audio`, `log_text`, `menus_enabled`, `fallback_enabled`
+    /// (booleans) and `confirm_countdown_ms` (3000 to 60000). Added in
+    /// version 1.
+    SetSetting {
+        /// The setting.
+        key: String,
+        /// Its new value.
+        value: serde_json::Value,
+    },
     /// Stop the engine.
     Quit,
 }
@@ -485,6 +532,34 @@ mod tests {
     }
 
     #[test]
+    fn settings_messages_have_the_shapes_the_shell_sends_and_decodes() {
+        assert_eq!(decode(r#"{"type":"get_settings"}"#), Ok(In::GetSettings));
+        // The shell sorts its keys.
+        assert_eq!(
+            decode(r#"{"key":"confirm_countdown_ms","type":"set_setting","value":20000}"#),
+            Ok(In::SetSetting {
+                key: "confirm_countdown_ms".into(),
+                value: serde_json::json!(20000)
+            })
+        );
+        assert!(decode(r#"{"type":"set_setting","key":"log_text"}"#).is_err());
+        let s = SettingsInfo {
+            keep_audio: false,
+            log_text: true,
+            menus_enabled: false,
+            fallback_enabled: true,
+            confirm_countdown_ms: 15000,
+            recordings: Some(12),
+            spend_today_usd: Some(0.04),
+            spend_month_usd: Some(1.2),
+        };
+        assert_eq!(
+            encode(&Out::Settings { settings: s }),
+            r#"{"type":"settings","settings":{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":true,"confirm_countdown_ms":15000,"recordings":12,"spend_today_usd":0.04,"spend_month_usd":1.2}}"#
+        );
+    }
+
+    #[test]
     fn permissions_messages_have_the_shapes_the_shell_decodes() {
         let p = |a, i| Permissions {
             accessibility: a,
@@ -565,6 +640,18 @@ mod tests {
                 ],
             },
             Out::Bye,
+            Out::Settings {
+                settings: SettingsInfo {
+                    keep_audio: true,
+                    log_text: false,
+                    menus_enabled: true,
+                    fallback_enabled: false,
+                    confirm_countdown_ms: 8000,
+                    recordings: None,
+                    spend_today_usd: Some(0.02),
+                    spend_month_usd: None,
+                },
+            },
             Out::Speech {
                 state: SpeechState::Unavailable,
                 line: "Speech: off".into(),
@@ -584,6 +671,11 @@ mod tests {
             In::Undo,
             In::Edit {
                 text: "open notes".into(),
+            },
+            In::GetSettings,
+            In::SetSetting {
+                key: "log_text".into(),
+                value: serde_json::json!(false),
             },
             In::Quit,
         ];

@@ -166,6 +166,15 @@ pub fn spend_line() -> String {
     }
 }
 
+/// Spend today and this month in US dollars, from the same ledger as
+/// [`spend_line`]; `None` when it cannot be read.
+pub fn spend_figures() -> Option<(f64, f64)> {
+    SpendGuard::with_defaults()
+        .report()
+        .ok()
+        .map(|r| (r.today_usd, r.month_usd))
+}
+
 /// One line for a spend report.
 pub fn describe_spend(r: &SpendReport) -> String {
     format!(

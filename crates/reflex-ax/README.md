@@ -275,6 +275,49 @@ The accessibility layer of Reflex and its model-free checker.
       receiver) that removes itself on drop; the thread then ends within one
       250 ms run-loop slice, without waiting for a notification.
 
+- App activation history, for "switch back" (`apps.rs`, `mac_apps.rs`):
+  - `ActivationHistory`: the apps that became frontmost, newest first, one
+    entry per process (bundle id, pid, Unix ms), bounded (default 16).
+    `skipping(bundle_id)` never records Reflex's own processes.
+    `previous(front, live)` is the rule: the newest entry that is not the
+    frontmost process and still runs. Reflex in front gives the app before
+    it; an unreadable front skips the newest entry.
+  - `AppActivations::previous_app()` / `recent()`; `FakeActivations` for
+    tests.
+  - `MacActivations::start(history)` (macOS): fed by `NSWorkspace`
+    `didActivateApplication` / `didTerminateApplication`, no polling, no
+    permission. These notifications are posted on the main thread, so they
+    arrive only while the process's main thread runs its run loop. Each
+    `previous_app()` also reads the front process (`front_pid`) and records
+    it, and `record(bundle_id, pid)` takes activations from another source
+    (a host shell). Liveness: the pid exists and still has the recorded
+    bundle id. `examples/activations.rs` prints the history while you
+    switch apps by hand (read-only).
+- Direct window actions (`windows.rs`, `mac_windows.rs`):
+  - `WindowAction`: `Minimize`, `Restore`, `EnterFullScreen`,
+    `ExitFullScreen`, `Close` (presses `AXCloseButton`), `Raise`
+    (`AXRaise`). `done(&WindowState)` is the post-state rule
+    (`minimized`, `full_screen`, window gone, `main`), three-valued.
+  - `WindowControl` (platform trait): `target_window` (focused, else main
+    window; for `Restore`, the first minimized one), `act`, `window_state`,
+    `set_hidden` (macOS: `NSRunningApplication.hide`/`unhide`), `is_hidden`
+    (the app's live `AXHidden`). `act` checks the attribute is present and
+    settable, the close button present and enabled, `AXRaise` listed, and
+    otherwise returns a `WindowError` having done nothing.
+    `WindowError::keys_may_help()` is true for `Unsupported`, `NotSettable`
+    and `Refused`: fall back to the shortcut. Never after `NotReached`:
+    the action was made.
+  - `perform(control, app, action, events, timeout)` and `perform_hide`:
+    skip when the goal holds, act, then read the state at the start, after
+    each notification and at 150 ms, 400 ms and 1 s (not a poll).
+    `MacAx::window_action` / `MacAx::hide_app` subscribe first, then call
+    them. `FakeWindows` for tests.
+  - Subscriptions now also register `AXWindowMiniaturized`,
+    `AXWindowDeminiaturized`, `AXWindowResized` (as `WindowChanged`) and
+    `AXApplicationHidden` / `AXApplicationShown` (as `Other`).
+  - `tests/live_windows.rs` (ignored) drives this package's own fixture
+    window only.
+
 ## Tests
 
 Default tests need no permission, no real app and no network:

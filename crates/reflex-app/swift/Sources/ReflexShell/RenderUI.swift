@@ -56,44 +56,66 @@ enum RenderUI {
             let appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)!
             typealias Confirm = (question: String, detail: String, ring: CGFloat)
             func line(_ t: String, _ st: LineStyle = .normal) -> DisplayLine { DisplayLine(text: t, style: st, hideAfter: nil) }
-            let pills: [(String, Bool, String, DisplayLine?, Bool, Mode, Bool, Confirm?)] = [
-                ("collapsed", false, "", nil, false, .dryRun, false, nil),
-                ("collapsed-real", false, "", nil, false, .real, false, nil),
-                ("expanded-text", true, "open calendar", nil, false, .dryRun, false, nil),
-                ("result", false, "", line("Dry run: would open Calendar. Turn on Real input in the menu to act.", .success),
-                 false, .dryRun, false, nil),
-                ("real-on", false, "", line("Real input ON. Esc Esc stops."), false, .real, false, nil),
-                ("hover", false, "", nil, true, .dryRun, false, nil),
-                ("badge-hover-dry", false, "", nil, true, .dryRun, true, nil),
-                ("badge-hover-real", false, "", nil, true, .real, true, nil),
-                ("thinking", false, "", line("Thinking…", .progress), false, .dryRun, false, nil),
-                ("looking", false, "", line("Looking for obsidian…", .progress), false, .dryRun, false, nil),
-                ("still-working", false, "", line(RequestDisplay.stillWorking, .progress), false, .dryRun, false, nil),
-                ("learned", false, "", line("Learned: \u{201C}open my notes\u{201D}", .subtle), false, .dryRun, false, nil),
-                ("no-match", false, "", line("No match for \u{201C}open flurb\u{201D}", .failure), false, .dryRun, false, nil),
-                ("confirm-attached", false, "", nil, false, .real, false,
+            let pills: [(String, Bool, String, DisplayLine?, Bool, Mode, Confirm?)] = [
+                ("idle", false, "", nil, false, .real, nil),
+                ("hover", false, "", nil, true, .real, nil),
+                ("dry-run", false, "", nil, false, .dryRun, nil),
+                ("dry-run-hover", false, "", nil, true, .dryRun, nil),
+                ("expanded-text", true, "open calendar", nil, false, .real, nil),
+                ("expanded-dry-run", true, "", nil, false, .dryRun, nil),
+                ("result-dry-run", false, "", line("Dry run: would open Calendar. Turn on Real input in the menu to act.", .success),
+                 false, .dryRun, nil),
+                ("real-on", false, "", line("Real input ON. Esc Esc stops."), false, .real, nil),
+                ("thinking", false, "", line("Thinking…", .progress), false, .real, nil),
+                ("looking", false, "", line("Looking for obsidian…", .progress), false, .real, nil),
+                ("still-working", false, "", line(RequestDisplay.stillWorking, .progress), false, .real, nil),
+                ("done", false, "", line("Done in 12 ms", .success), false, .real, nil),
+                ("learned", false, "", line("Learned: \u{201C}open my notes\u{201D}", .subtle), false, .real, nil),
+                ("failed", false, "", line("No match for \u{201C}open flurb\u{201D}", .failure), false, .real, nil),
+                ("confirm-attached", false, "", nil, false, .real,
                  ("Did you mean: open Obsidian?", "Return or say yes · Esc or say no", 0.7)),
-                ("confirm-reasons", false, "", nil, false, .real, false,
-                 ("Quit Safari?", "Asks because: closes windows", 0.35)),
-                ("listening", false, "", line(RequestDisplay.listeningText, .listening), false, .dryRun, false, nil),
-                ("listening-partial", false, "", line("open my notes in", .listening), false, .dryRun, false, nil),
-                ("heard", false, "", line(RequestDisplay.heardPrefix + "open my notes in Obsidian"), false, .dryRun, false, nil),
-                ("speech-loading", false, "", line(RequestDisplay.speechLoadingText, .progress), false, .dryRun, false, nil),
-                ("confirm-long", false, "", nil, false, .real, false,
+                ("confirm-reasons", false, "", nil, false, .real,
+                 ("Quit Safari?", "Asks because: closes windows", 0.2)),
+                ("listening", false, "", line(RequestDisplay.listeningText, .listening), false, .real, nil),
+                ("listening-partial", false, "", line("open my notes in", .listening), false, .real, nil),
+                ("heard", false, "", line(RequestDisplay.heardPrefix + "open my notes in Obsidian"), false, .real, nil),
+                ("speech-loading", false, "", line(RequestDisplay.speechLoadingText, .progress), false, .real, nil),
+                ("confirm-long", false, "", nil, false, .real,
                  ("Send the message \u{201C}Running ten minutes late, start without me and I will catch up\u{201D} to Alex in Messages?",
                   ConfirmPrompt.detail(["declared:send", "irreversible", "contacts a person", "first time for this app"]), 0.9)),
                 ("mic-permission", false, "", DisplayLine(text: "Failed: no microphone permission for Reflex", style: .failure,
                                                           hideAfter: nil, action: .openMicrophoneSettings),
-                 false, .dryRun, false, nil),
+                 false, .real, nil),
             ]
-            for (label, expanded, text, result, hover, mode, badgeHover, confirmRow) in pills {
+            for (label, expanded, text, result, hover, mode, confirmRow) in pills {
                 let panel = TypePanel(renderMode: true)
                 panel.prepareRender(expanded: expanded, text: text, result: result, hover: hover, mode: mode,
-                                    badgeHover: badgeHover, confirm: confirmRow)
+                                    confirm: confirmRow)
                 let name = "pill-\(label)-\(schemeName).png"
                 if write(view: panel.renderView, appearance: appearance, dark: scheme == .dark,
                          to: dir.appendingPathComponent(name)) { written += 1 }
             }
+            // Reflex's cursor: arriving with a label, mid-press, and bare.
+            let ghosts: [(String, PointerAction, String?, CGFloat, CGFloat, CGFloat)] = [
+                ("label", .click, "Send", 0, 0, 1),
+                ("press", .press, "Add to Cart", 1.7, 0.5, 0.88),
+                ("bare", .focus, nil, 0, 0, 1),
+            ]
+            for (label, action, text, ring, alpha, squeeze) in ghosts {
+                let v = GhostCursorView(frame: NSRect(origin: .zero, size: GhostCursorView.size))
+                v.action = action
+                v.label = text
+                v.ring = ring
+                v.ringAlpha = alpha
+                v.squeeze = squeeze
+                if write(view: v, appearance: appearance, dark: scheme == .dark,
+                         to: dir.appendingPathComponent("ghost-\(label)-\(schemeName).png")) { written += 1 }
+            }
+            let settings = SettingsModel(center: PermissionCenter(system: FakePermissions(granted: true)))
+            settings.mode = .real
+            let sv = SettingsView(model: settings, toggleLogin: { _ in }, solidBackground: true)
+                .environment(\.colorScheme, scheme)
+            if write(swiftUI: sv, to: dir.appendingPathComponent("settings-\(schemeName).png")) { written += 1 }
         }
         print("render-ui: wrote \(written) files to \(dir.path)")
         return 0

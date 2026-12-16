@@ -109,13 +109,19 @@ fn wire_shapes_schema_and_examples_are_observable() {
         r#"{"action":{"press":"cmd+k"},"oops":1}"#,
         r#"{"reply":3}"#,
         r#"{"done":false}"#,
+        r#"{"goal":1}"#,
         "[1]",
         r#"{"foo":1}"#,
         "no json",
     ] {
         assert!(parse_line(bad).is_err(), "{bad}");
     }
-    assert_eq!(line_schema()["oneOf"].as_array().unwrap().len(), 4);
+    // step, goal, reply, annotate, done.
+    assert_eq!(line_schema()["oneOf"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        parse_line(r#"{"goal":"focused(id=search)"}"#),
+        Ok(WireLine::Goal("focused(id=search)".into()))
+    );
     for line in EXAMPLE_LINES {
         assert!(parse_line(line).is_ok(), "{line}");
     }

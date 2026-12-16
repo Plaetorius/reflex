@@ -7,8 +7,8 @@
 // speech helper, no models. Speech that is missing shows as a line in the
 // menu (the engine's note or notice), never as an alert.
 //
-// Real input is only ever the user's explicit choice (the menu, a click on
-// the pill's DRY badge, or the onboarding's "Turn on Real input" button),
+// Real input is only ever the user's explicit choice (the menu, Settings,
+// or the onboarding's "Turn on Real input" button),
 // and only when Accessibility
 // and Input Monitoring are granted; otherwise the shell asks for them and
 // stays in dry run.
@@ -37,6 +37,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let overlay = Overlay()
     private let confirm = ConfirmPanel()
     private let micTest = MicTestWindow()
+    /// Reflex's own cursor: shows where the engine acts. Drawn only.
+    private let ghost = GhostCursorWindow()
     /// A click on the menu's note line does this (the microphone line).
     private var noteAction: LineAction?
     private let typePanel = TypePanel()
@@ -112,11 +114,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         typePanel.onHide = { [weak self] in self?.hidePill() }
         typePanel.onPermissions = { [weak self] in self?.openPermissions() }
-        // The badge is a switch, through exactly the menu's paths: Real
-        // input is checked for permissions there and stays dry without them.
-        typePanel.onToggleMode = { [weak self] shown in
-            shown == .real ? self?.chooseDry() : self?.chooseReal()
-        }
         // The shortcut works before the engine is up, so the field can say
         // the engine is not running and offer a restart.
         setCommandKey(HotKeySpec.default)
@@ -532,6 +529,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         talkKey = nil
         confirm.dismiss()
         typePanel.resetConfirm()
+        ghost.hide()
         display.engineGone()
         show(display.line)
         refreshTitle()
@@ -652,6 +650,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             settingsWindow.permissionsChanged()
             refreshPermissionLine()
         case .settings(let s): settingsWindow.received(s)
+        case .pointer(let p):
+            // Visual only: the engine acts through accessibility.
+            let prefs = MotionPrefs(defaults: .standard)
+            if prefs.showCursor {
+                ghost.point(at: p, reduced: prefs.reduced(
+                    systemReduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion))
+            }
+        case .pointerHide: ghost.hide()
         case .bye, .unknown: break
         }
     }

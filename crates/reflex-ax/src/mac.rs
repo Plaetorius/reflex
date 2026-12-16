@@ -815,7 +815,7 @@ impl MacAx {
         })
     }
 
-    fn timeout_secs(&self) -> f32 {
+    pub(crate) fn timeout_secs(&self) -> f32 {
         self.config.messaging_timeout.as_secs_f32().max(0.001)
     }
 }
@@ -1136,7 +1136,7 @@ fn platform(app: &AppId, e: AXError) -> RxError {
     }
 }
 
-fn set_timeout(el: &AXUIElement, secs: f32) {
+pub(crate) fn set_timeout(el: &AXUIElement, secs: f32) {
     // SAFETY: `el` is a valid element borrowed for the call. The call only
     // stores a per-element timeout in this process and sends nothing.
     unsafe {
@@ -1146,7 +1146,10 @@ fn set_timeout(el: &AXUIElement, secs: f32) {
 
 /// One attribute of an element. `Ok(None)` when the element has no such
 /// attribute or no value for it.
-fn copy_attr(el: &AXUIElement, name: &CFString) -> Result<Option<CFRetained<CFType>>, AXError> {
+pub(crate) fn copy_attr(
+    el: &AXUIElement,
+    name: &CFString,
+) -> Result<Option<CFRetained<CFType>>, AXError> {
     let mut out: *const CFType = ptr::null();
     // SAFETY: `out` is a live local pointer the call writes into. On
     // success the value follows the Copy rule (+1 retain), so ownership is
@@ -1164,7 +1167,10 @@ fn copy_attr(el: &AXUIElement, name: &CFString) -> Result<Option<CFRetained<CFTy
 /// Several attributes of an element in one round trip. Slots the element
 /// could not answer hold an `AXValue` of error type, which every caller
 /// ignores because it downcasts to the type it expects.
-fn copy_attrs(el: &AXUIElement, names: &CFArray) -> Result<Vec<CFRetained<CFType>>, AXError> {
+pub(crate) fn copy_attrs(
+    el: &AXUIElement,
+    names: &CFArray,
+) -> Result<Vec<CFRetained<CFType>>, AXError> {
     let mut out: *const CFArray = ptr::null();
     // SAFETY: as in `copy_attr`: `out` is a live local, the result follows
     // the Copy rule and is owned once by `CFRetained`. `names` is an array
@@ -1257,7 +1263,7 @@ fn text(v: Option<&CFRetained<CFType>>) -> Option<String> {
 
 /// The accessibility elements of an array attribute value. Anything that is
 /// not an array, and any item that is not an element, is left out.
-fn elements(v: Option<&CFRetained<CFType>>) -> Vec<CFRetained<AXUIElement>> {
+pub(crate) fn elements(v: Option<&CFRetained<CFType>>) -> Vec<CFRetained<AXUIElement>> {
     let Some(arr) = v.and_then(|v| v.downcast_ref::<CFArray>()) else {
         return Vec::new();
     };
@@ -1270,7 +1276,7 @@ fn elements(v: Option<&CFRetained<CFType>>) -> Vec<CFRetained<AXUIElement>> {
         .collect()
 }
 
-fn flag(v: Option<&CFRetained<CFType>>) -> Option<bool> {
+pub(crate) fn flag(v: Option<&CFRetained<CFType>>) -> Option<bool> {
     let v = v?;
     if let Some(b) = v.downcast_ref::<CFBoolean>() {
         return Some(b.as_bool());
@@ -1900,7 +1906,9 @@ impl Needs {
 }
 
 /// Notifications every subscription registers on the application element.
-const NOTIFICATIONS: [&str; 13] = [
+/// The window and hide notifications let the post-state of a direct window
+/// action (`crate::windows::perform`) be read when it happens.
+const NOTIFICATIONS: [&str; 18] = [
     "AXFocusedUIElementChanged",
     "AXValueChanged",
     "AXTitleChanged",
@@ -1914,6 +1922,11 @@ const NOTIFICATIONS: [&str; 13] = [
     "AXApplicationActivated",
     "AXApplicationDeactivated",
     "AXRowCountChanged",
+    "AXWindowMiniaturized",
+    "AXWindowDeminiaturized",
+    "AXWindowResized",
+    "AXApplicationHidden",
+    "AXApplicationShown",
 ];
 
 /// Notifications registered on the focused element as well, and moved with
@@ -1930,7 +1943,11 @@ fn kind_of(name: &str) -> AxEventKind {
         "AXTitleChanged" => AxEventKind::TitleChanged,
         "AXCreated" | "AXWindowCreated" => AxEventKind::Created,
         "AXUIElementDestroyed" => AxEventKind::Destroyed,
-        "AXFocusedWindowChanged" | "AXMainWindowChanged" => AxEventKind::WindowChanged,
+        "AXFocusedWindowChanged"
+        | "AXMainWindowChanged"
+        | "AXWindowMiniaturized"
+        | "AXWindowDeminiaturized"
+        | "AXWindowResized" => AxEventKind::WindowChanged,
         "AXSelectedChildrenChanged" | "AXSelectedRowsChanged" => AxEventKind::SelectionChanged,
         "AXApplicationActivated" | "AXApplicationDeactivated" => AxEventKind::AppActivation,
         other => AxEventKind::Other(other.to_owned()),
@@ -2082,7 +2099,7 @@ unsafe extern "C-unwind" fn on_notification(
     }
 }
 
-fn alive(pid: libc::pid_t) -> bool {
+pub(crate) fn alive(pid: libc::pid_t) -> bool {
     // SAFETY: signal 0 sends nothing; it only checks that the process
     // exists. EPERM means it exists under another user.
     let rc = unsafe { libc::kill(pid, 0) };

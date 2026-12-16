@@ -195,6 +195,33 @@ public enum SettingChange: Equatable, Sendable {
     }
 }
 
+/// What the engine is doing at a pointer target, for the shell's own
+/// drawn cursor (it never moves the real one).
+public enum PointerAction: String, Codable, Equatable, Sendable {
+    case press, click, type, focus
+}
+
+/// The element the engine is acting on, from a `pointer` message: its
+/// frame in global screen points, origin at the top-left of the main
+/// display, y down (the accessibility API's space). The shell converts it.
+public struct PointerTarget: Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let w: Double
+    public let h: Double
+    public let action: PointerAction
+    /// A short name to show by the cursor ("Send"), or nil.
+    public let label: String?
+    public init(x: Double, y: Double, w: Double, h: Double, action: PointerAction, label: String?) {
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+        self.action = action
+        self.label = label
+    }
+}
+
 /// The engine's first message.
 public struct Hello: Equatable, Sendable {
     public let protocolVersion: UInt32
@@ -239,6 +266,11 @@ public enum EngineMessage: Equatable, Sendable {
     case permissions(EnginePermissions)
     /// The engine's settings, in answer to `get_settings` or `set_setting`.
     case settings(EngineSettings)
+    /// The engine acts on this element: the shell's cursor glides there.
+    /// Purely visual; the engine acts through accessibility.
+    case pointer(PointerTarget)
+    /// Hide the shell's cursor now.
+    case pointerHide
     /// A type this shell does not know (a newer engine). Ignored.
     case unknown(String)
 }
@@ -287,9 +319,17 @@ private struct Raw: Decodable {
     let message: String?
     let parts: [CorrectedPart]?
     let settings: Lenient<EngineSettings>?
+    let x: Double?
+    let y: Double?
+    let w: Double?
+    let h: Double?
+    /// Lenient: an action this shell does not know is a missing field.
+    let action: Lenient<PointerAction>?
+    let label: String?
 
     enum CodingKeys: String, CodingKey {
         case type, version, mode, overlay, spend, notes, speech, permissions, settings, state, line, ms, reason, text, id
+        case x, y, w, h, action, label
         case description, reasons, confirmed, message, parts
         case protocolVersion = "protocol"
         case talkKey = "talk_key"
@@ -357,6 +397,18 @@ extension EngineMessage {
             return .permissions(try need(raw.permissions?.value, "permissions"))
         case "settings":
             return .settings(try need(raw.settings?.value, "settings"))
+        case "pointer":
+            func finite(_ v: Double?, _ field: String) throws -> Double {
+                guard let v, v.isFinite else { throw DecodeError.missing(type: raw.type, field: field) }
+                return v
+            }
+            let w = try finite(raw.w, "w"), h = try finite(raw.h, "h")
+            guard w >= 0 else { throw DecodeError.missing(type: raw.type, field: "w") }
+            guard h >= 0 else { throw DecodeError.missing(type: raw.type, field: "h") }
+            return .pointer(PointerTarget(
+                x: try finite(raw.x, "x"), y: try finite(raw.y, "y"), w: w, h: h,
+                action: try need(raw.action?.value, "action"), label: raw.label))
+        case "pointer_hide": return .pointerHide
         case "speech":
             // Decoded from the same fields as the hello's speech object.
             let info = try? JSONDecoder().decode(SpeechInfo.self, from: Data(line.utf8))

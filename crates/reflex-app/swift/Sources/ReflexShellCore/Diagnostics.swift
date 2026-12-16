@@ -83,6 +83,9 @@ public struct DiagnosticsLog: Equatable, Sendable {
             return "permissions accessibility=\(p.accessibility) input_monitoring=\(p.inputMonitoring)"
         case .settings: return "settings"
         case .bye: return "bye"
+        // The action only: a label can be on-screen text.
+        case .pointer(let p): return "pointer \(p.action.rawValue)"
+        case .pointerHide: return "pointer_hide"
         case .spend, .unknown: return nil
         }
     }

@@ -9,10 +9,16 @@
 //!   directory registers.
 //! - `MacAx` (macOS only): an [`reflex_types::AxSource`] over the macOS
 //!   Accessibility API (`AXUIElement`, `AXObserver`).
+//! - [`AppActivations`] and [`ActivationHistory`]: where "switch back" goes,
+//!   from app activation notifications (`MacActivations` on macOS).
+//! - [`WindowControl`] and [`perform`]: direct window actions (minimize,
+//!   full screen, close, raise) and hiding an app, each with a typed error
+//!   that says when to fall back to keys and a post-state to check.
 //!
 //! Everything except `MacAx` compiles on any platform. Platform code sits
 //! behind the `AxSource` trait so Windows and Linux can follow.
 
+mod apps;
 mod checker;
 mod eval;
 #[cfg(test)]
@@ -27,12 +33,18 @@ mod scan;
 mod search;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod walk;
+mod windows;
 
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
+mod mac_apps;
+#[cfg(target_os = "macos")]
+mod mac_windows;
+#[cfg(target_os = "macos")]
 mod signing;
 
+pub use apps::{Activation, ActivationHistory, AppActivations, FakeActivations};
 pub use checker::{EventChecker, QuickCheck, DEFAULT_SLICE};
 pub use eval::{
     eval, explain, explain_redacting, judge, judge_knowing, proven, proven_knowing, RunningFacts,
@@ -45,8 +57,16 @@ pub use record::{
 };
 pub use scan::{scan_url_schemes, AppSchemes, ScanReport, SkippedBundle};
 pub use walk::{Cut, CutReason};
+pub use windows::{
+    perform, perform_hide, FakeWindow, FakeWindowRef, FakeWindows, Performed, WindowAction,
+    WindowControl, WindowError, WindowState,
+};
 
 #[cfg(target_os = "macos")]
 pub use mac::{front_pid, LocateError, MacAx, MacAxConfig, MacElement, MacSubscription};
+#[cfg(target_os = "macos")]
+pub use mac_apps::MacActivations;
+#[cfg(target_os = "macos")]
+pub use mac_windows::MacWindow;
 #[cfg(target_os = "macos")]
 pub use signing::{copy_is_accepted, process_is_accepted, ProcessIdentity};

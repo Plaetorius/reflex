@@ -1,6 +1,8 @@
 // The overlay: one line, small, borderless, non-activating, click-through,
 // above other windows, near the top (or bottom) centre of the main screen.
-// It never takes focus.
+// It never takes focus. It glides in from the screen edge it sits by and
+// glides back out (a fade only with reduced motion); the text is always set
+// before any motion.
 
 import AppKit
 import ReflexShellCore
@@ -88,23 +90,53 @@ final class Overlay {
         return line
     }
 
+    private var reduced: Bool {
+        MotionPrefs(defaults: .standard)
+            .reduced(systemReduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    }
+
+    /// Whether the line is up (not hidden or on its way out).
+    private var up = false
+
     private func show(_ text: NSAttributedString, hideAfter: Double?) {
         generation += 1
         let mine = generation
         label.attributedStringValue = text
         let width = min(max(label.intrinsicContentSize.width + 28, 160), 720)
-        if let screen = NSScreen.main {
-            let f = screen.visibleFrame
-            let y = atTop ? f.maxY - 36 - 8 : f.minY + 48
-            panel.setFrame(NSRect(x: f.midX - width / 2, y: y, width: width, height: 36), display: true)
+        guard let screen = NSScreen.main else { return }
+        let f = screen.visibleFrame
+        let y = atTop ? f.maxY - 36 - 8 : f.minY + 48
+        let target = NSRect(x: f.midX - width / 2, y: y, width: width, height: 36)
+        if up {
+            // Already shown: the new text at once, at its new width.
+            panel.setFrame(target, display: true)
+            panel.alphaValue = 1
+        } else {
+            up = true
+            // In from the edge it sits by: down from the top, up from the
+            // bottom, with a little overshoot.
+            let slide = reduced ? 0 : Motion.overlaySlide
+            panel.setFrame(target.offsetBy(dx: 0, dy: atTop ? slide : -slide), display: true)
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = Motion.duration(Motion.appear)
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 1.25, 0.4, 1)
+                panel.animator().setFrame(target, display: true)
+                panel.animator().alphaValue = 1
+            }
         }
-        panel.alphaValue = 1
         panel.orderFrontRegardless()
         guard let wait = hideAfter else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
             guard let self, self.generation == mine else { return }
+            self.up = false
+            let slide = self.reduced ? 0 : Motion.overlaySlide * 0.6
+            let away = self.panel.frame.offsetBy(dx: 0, dy: self.atTop ? slide : -slide)
             NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.4
+                ctx.duration = 0.25
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                self.panel.animator().setFrame(away, display: true)
                 self.panel.animator().alphaValue = 0
             }, completionHandler: { [weak self] in
                 guard let self, self.generation == mine else { return }
@@ -115,6 +147,7 @@ final class Overlay {
 
     func hide() {
         generation += 1
+        up = false
         panel.orderOut(nil)
     }
 }

@@ -1,0 +1,671 @@
+//! The engine side of the Settings window: `get_settings` and
+//! `set_setting` (see [`crate::protocol`]).
+//!
+//! A change is written to `config.yaml` first and applied only once it is
+//! written, so what runs never differs from what the file says because of
+//! a write that failed. The file is hand-edited: [`edit_yaml`] changes the
+//! one value on its line and keeps every other byte (comments included),
+//! and adds the key when it is absent. A file that cannot be read or does
+//! not parse is not changed, and nothing is applied: the session keeps its
+//! values (after a broken file at start, the fail-closed ones of
+//! [`crate::cli::load_config`]).
+//!
+//! What applies at once in the running engine:
+//!
+//! - `log_text`: the request log's [`crate::record::LogTextSwitch`], from
+//!   the next record.
+//! - `keep_audio`: the transcriber's keep folder, from the next press that
+//!   ends.
+//! - `confirm_countdown_ms`: the next prompt.
+//! - `menus_enabled` and `fallback_enabled`: the session, between requests
+//!   (a change during a request waits for its end).
+//!
+//! Turning the fallback on builds it exactly as at start
+//! ([`crate::fallback::build`]): the stored key and the spend guard apply.
+
+use crate::config::{Config, Fallback as FallbackConfig, FallbackProvider};
+use crate::events::Input;
+use crate::protocol::SettingsInfo;
+use reflex_types::Planner;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+/// The countdown values the shell may set, in milliseconds.
+pub const COUNTDOWN_RANGE: std::ops::RangeInclusive<u64> = 3000..=60000;
+
+/// One change asked by the shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// `keep_audio`.
+    KeepAudio(bool),
+    /// `log_text`.
+    LogText(bool),
+    /// `menus.enabled`.
+    MenusEnabled(bool),
+    /// `fallback.provider`: `anthropic` when on, `none` when off.
+    FallbackEnabled(bool),
+    /// `confirm_countdown_ms`.
+    ConfirmCountdownMs(u64),
+}
+
+impl Change {
+    /// Reads a `set_setting` key and value. `Err` for an unknown key, a
+    /// value of the wrong type or a countdown out of [`COUNTDOWN_RANGE`].
+    pub fn parse(key: &str, value: &serde_json::Value) -> Result<Change, String> {
+        let flag = || {
+            value
+                .as_bool()
+                .ok_or_else(|| format!("set_setting: {key} takes true or false, not {value}"))
+        };
+        Ok(match key {
+            "keep_audio" => Change::KeepAudio(flag()?),
+            "log_text" => Change::LogText(flag()?),
+            "menus_enabled" => Change::MenusEnabled(flag()?),
+            "fallback_enabled" => Change::FallbackEnabled(flag()?),
+            "confirm_countdown_ms" => {
+                let ms = value.as_u64().ok_or_else(|| {
+                    format!("set_setting: confirm_countdown_ms takes a whole number, not {value}")
+                })?;
+                if !COUNTDOWN_RANGE.contains(&ms) {
+                    return Err(format!(
+                        "set_setting: confirm_countdown_ms {ms} is out of range ({} to {})",
+                        COUNTDOWN_RANGE.start(),
+                        COUNTDOWN_RANGE.end()
+                    ));
+                }
+                Change::ConfirmCountdownMs(ms)
+            }
+            other => return Err(format!("set_setting: unknown key {other:?}")),
+        })
+    }
+
+    /// Where it is in `config.yaml`, and the value as written there.
+    fn yaml(&self) -> (&'static [&'static str], String) {
+        match *self {
+            Change::KeepAudio(v) => (&["keep_audio"], v.to_string()),
+            Change::LogText(v) => (&["log_text"], v.to_string()),
+            Change::MenusEnabled(v) => (&["menus", "enabled"], v.to_string()),
+            Change::FallbackEnabled(v) => (
+                &["fallback", "provider"],
+                if v { "anthropic" } else { "none" }.into(),
+            ),
+            Change::ConfirmCountdownMs(v) => (&["confirm_countdown_ms"], v.to_string()),
+        }
+    }
+
+    /// The configuration with this change.
+    pub fn apply_to(&self, c: &mut Config) {
+        match *self {
+            Change::KeepAudio(v) => c.keep_audio = v,
+            Change::LogText(v) => c.log_text = v,
+            Change::MenusEnabled(v) => c.menus.enabled = v,
+            Change::FallbackEnabled(v) => {
+                c.fallback.provider = match v {
+                    true => FallbackProvider::Anthropic,
+                    false => FallbackProvider::None,
+                }
+            }
+            Change::ConfirmCountdownMs(v) => c.confirm_countdown_ms = v,
+        }
+    }
+}
+
+/// The five values the shell can change, as in effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Values {
+    /// `keep_audio`.
+    pub keep_audio: bool,
+    /// `log_text`.
+    pub log_text: bool,
+    /// `menus.enabled`.
+    pub menus_enabled: bool,
+    /// `fallback.provider` is not `none`.
+    pub fallback_enabled: bool,
+    /// `confirm_countdown_ms`.
+    pub confirm_countdown_ms: u64,
+}
+
+impl From<&Config> for Values {
+    fn from(c: &Config) -> Self {
+        Values {
+            keep_audio: c.keep_audio,
+            log_text: c.log_text,
+            menus_enabled: c.menus.enabled,
+            fallback_enabled: c.fallback.provider != FallbackProvider::None,
+            confirm_countdown_ms: c.confirm_countdown_ms,
+        }
+    }
+}
+
+/// The length of a line without its `\n` or `\r\n`.
+fn body_len(line: &str) -> usize {
+    let l = line.strip_suffix('\n').unwrap_or(line);
+    l.strip_suffix('\r').unwrap_or(l).len()
+}
+
+/// Leading spaces of a line; `None` for a blank or comment-only line.
+fn indent_of(line: &str) -> Option<usize> {
+    let body = &line[..body_len(line)];
+    let rest = body.trim_start_matches(' ');
+    if rest.trim().is_empty() || rest.starts_with('#') {
+        None
+    } else {
+        Some(body.len() - rest.len())
+    }
+}
+
+/// When `line` (at `indent`) is `key:` followed by a value or nothing, the
+/// byte span of the value (empty at the end of the body when there is
+/// none): after the spaces past the colon, up to a ` #` comment or the end,
+/// trailing spaces excluded.
+fn value_span(line: &str, indent: usize, key: &str) -> Option<(usize, usize)> {
+    let body = &line[..body_len(line)];
+    let rest = body.get(indent..)?;
+    if body[..indent].bytes().any(|b| b != b' ') {
+        return None;
+    }
+    let after = rest.strip_prefix(key)?;
+    let colon = after.len() - after.trim_start_matches(' ').len();
+    let after_colon = after[colon..].strip_prefix(':')?;
+    // `keyx:` is another key.
+    let start = indent + key.len() + colon + 1;
+    let lead = after_colon.len() - after_colon.trim_start_matches([' ', '\t']).len();
+    let vstart = start + lead;
+    let value_part = &body[vstart..];
+    let vend_rel = if value_part.starts_with('#') {
+        0
+    } else {
+        value_part
+            .find(" #")
+            .or_else(|| value_part.find("\t#"))
+            .unwrap_or(value_part.len())
+    };
+    let vend = vstart + value_part[..vend_rel].trim_end().len();
+    Some((vstart, vend))
+}
+
+/// `text` with the value at `path` (one top-level key, or a top-level
+/// mapping and one key in it) set to `value`, every other byte kept. An
+/// absent key is added: a top-level one at the end of the file, a nested
+/// one after the last line of its mapping (the mapping itself at the end
+/// when absent). `Err` when the file has the key in a form this does not
+/// edit (a flow mapping such as `menus: {enabled: true}`, a value on the
+/// next line).
+pub fn edit_yaml(text: &str, path: &[&str], value: &str) -> Result<String, String> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let replace = |i: usize, (s, e): (usize, usize)| {
+        let mut out = String::with_capacity(text.len() + value.len());
+        for (n, l) in lines.iter().enumerate() {
+            if n == i {
+                out.push_str(&l[..s]);
+                // A key with no value gets one space after its colon.
+                if s == e && !l[..s].ends_with([' ', '\t']) {
+                    out.push(' ');
+                }
+                out.push_str(value);
+                out.push_str(&l[e..]);
+            } else {
+                out.push_str(l);
+            }
+        }
+        out
+    };
+    let ends_open = !text.is_empty() && !text.ends_with('\n');
+    let top = |key: &str| {
+        lines.iter().enumerate().find_map(|(i, l)| {
+            (indent_of(l) == Some(0))
+                .then(|| value_span(l, 0, key))?
+                .map(|s| (i, s))
+        })
+    };
+    match path {
+        [key] => match top(key) {
+            Some((i, span)) if span.0 == span.1 => {
+                // `key:` with nothing after it: the value is on the next
+                // lines, or it is null. Only the null form is edited.
+                let next = lines[i + 1..].iter().find_map(|l| indent_of(l));
+                if next.is_some_and(|n| n > 0) {
+                    return Err(format!("{key} has its value on the next line"));
+                }
+                Ok(replace(i, span))
+            }
+            Some((i, span)) => Ok(replace(i, span)),
+            None => {
+                let mut out = text.to_owned();
+                if ends_open {
+                    out.push_str(newline);
+                }
+                out.push_str(&format!("{key}: {value}{newline}"));
+                Ok(out)
+            }
+        },
+        [parent, key] => {
+            let Some((p, span)) = top(parent) else {
+                let mut out = text.to_owned();
+                if ends_open {
+                    out.push_str(newline);
+                }
+                out.push_str(&format!("{parent}:{newline}  {key}: {value}{newline}"));
+                return Ok(out);
+            };
+            if span.0 != span.1 {
+                return Err(format!(
+                    "{parent} is written on one line; change {parent}.{key} by hand"
+                ));
+            }
+            // The mapping: the lines after the parent up to the next line
+            // at column 0.
+            let mut child_indent = None;
+            let mut last = p;
+            for (i, l) in lines.iter().enumerate().skip(p + 1) {
+                let Some(ind) = indent_of(l) else { continue };
+                if ind == 0 {
+                    break;
+                }
+                last = i;
+                let ci = *child_indent.get_or_insert(ind);
+                if ind == ci {
+                    if let Some(span) = value_span(l, ci, key) {
+                        if span.0 == span.1 {
+                            return Err(format!("{parent}.{key} has its value on the next line"));
+                        }
+                        return Ok(replace(i, span));
+                    }
+                }
+            }
+            // Absent: added after the mapping's last line.
+            let ci = child_indent.unwrap_or(2);
+            let mut out = String::with_capacity(text.len() + 32);
+            for (n, l) in lines.iter().enumerate() {
+                out.push_str(l);
+                if n == last {
+                    if !l.ends_with('\n') {
+                        out.push_str(newline);
+                    }
+                    out.push_str(&format!("{}{key}: {value}{newline}", " ".repeat(ci)));
+                }
+            }
+            Ok(out)
+        }
+        _ => Err("a settings path has one or two keys".into()),
+    }
+}
+
+/// Why a change was not made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// The shell's message was wrong (unknown key, wrong type, out of
+    /// range): answered with an error.
+    Bad(String),
+    /// The configuration file could not be changed: answered with a
+    /// notice. Nothing was applied.
+    Config(String),
+}
+
+/// Writes one change to the configuration file at `path` and returns the
+/// configuration the file now holds. The file is created with the
+/// defaults when absent (as at start). Refused, the file untouched, when
+/// it cannot be read, does not parse, holds the key in a form
+/// [`edit_yaml`] does not edit, or would change anything else.
+pub fn persist(path: &Path, change: &Change) -> Result<Config, String> {
+    if !path.exists() {
+        Config::load_or_create(path).map_err(|e| e.to_string())?;
+    }
+    // A link is followed: the file it names is changed, the link stays.
+    let path =
+        std::fs::canonicalize(path).map_err(|e| format!("config file {}: {e}", path.display()))?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("config file {}: {e}", path.display()))?;
+    let before = Config::parse(&text).map_err(|e| {
+        format!(
+            "config file {} is not valid ({e}); fix it first",
+            path.display()
+        )
+    })?;
+    let (keys, value) = change.yaml();
+    let edited = edit_yaml(&text, keys, &value)
+        .map_err(|e| format!("config file {}: {e}", path.display()))?;
+    let mut want = before;
+    change.apply_to(&mut want);
+    match Config::parse(&edited) {
+        Ok(after) if after == want => {}
+        _ => {
+            return Err(format!(
+                "config file {}: could not change {} safely; edit it by hand",
+                path.display(),
+                keys.join(".")
+            ))
+        }
+    }
+    write_atomic(&path, edited.as_bytes())
+        .map_err(|e| format!("config file {}: {e}", path.display()))?;
+    Ok(want)
+}
+
+/// Replaces `path` with `bytes` through a file beside it and a rename, with
+/// the file's permissions, so a reader sees the old file or the new one.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let perms = std::fs::metadata(path)?.permissions();
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config.yaml".into());
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = dir.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    let result = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        // Before any byte is written: never more readable than the file.
+        std::fs::set_permissions(&tmp, perms)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// The fallback the session uses: its planners and picker, all `None` when
+/// off. Compared by identity.
+#[derive(Clone, Default)]
+pub struct FallbackSwap {
+    /// The step planner ([`crate::fallback::Fallback::step_planner`]).
+    pub planner: Option<Arc<dyn Planner>>,
+    /// The routine picker.
+    pub picker: Option<Arc<dyn crate::pick::RoutinePicker>>,
+    /// The planner for vocabulary correction.
+    pub vocab_planner: Option<Arc<dyn crate::vocab::VocabularyPlanner>>,
+    /// Extra spoken forms.
+    pub forms: Option<Arc<dyn crate::vocab::SpokenFormsSource>>,
+}
+
+impl FallbackSwap {
+    /// The parts of a built fallback, as the session takes them at start.
+    pub fn of(fb: &crate::fallback::Fallback, cfg: &FallbackConfig) -> Self {
+        FallbackSwap {
+            planner: fb.step_planner(cfg),
+            picker: fb.picker.clone(),
+            vocab_planner: fb.vocab_planner.clone(),
+            forms: fb.forms.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for FallbackSwap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FallbackSwap")
+            .field("planner", &self.planner.is_some())
+            .field("picker", &self.picker.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+fn same<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+impl PartialEq for FallbackSwap {
+    fn eq(&self, o: &Self) -> bool {
+        same(&self.planner, &o.planner)
+            && same(&self.picker, &o.picker)
+            && same(&self.vocab_planner, &o.vocab_planner)
+            && same(&self.forms, &o.forms)
+    }
+}
+
+impl Eq for FallbackSwap {}
+
+/// A change the session applies itself, between requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionSetting {
+    /// Use menu routines or not.
+    Menus(bool),
+    /// The countdown of the prompts the session asks itself.
+    Countdown(u64),
+    /// A new fallback (or none).
+    Fallback(FallbackSwap),
+}
+
+/// Builds the fallback when it is turned on, and its note.
+pub type FallbackBuilder = Box<dyn Fn(&FallbackConfig) -> (FallbackSwap, String) + Send>;
+
+/// What `reflex serve` needs to answer the Settings window.
+pub struct SettingsHost {
+    /// `config.yaml`. `None`: changes are refused (no support folder).
+    pub config_path: Option<PathBuf>,
+    /// The values in effect.
+    pub values: Values,
+    /// The fallback's other settings (model, plan steps), for turning it
+    /// on.
+    pub fallback_config: FallbackConfig,
+    /// The request log's switch (see [`crate::record::LogTextSwitch`]).
+    /// `None`: a change applies at the next start.
+    pub log_text: Option<Arc<AtomicBool>>,
+    /// Starts or stops keeping presses. `None`: no transcriber; a change
+    /// applies at the next start.
+    pub keep_audio: Option<Box<dyn Fn(bool) + Send>>,
+    /// Builds the fallback. `None`: a change applies at the next start.
+    pub build_fallback: Option<FallbackBuilder>,
+    /// How many presses are kept.
+    pub recordings: Box<dyn Fn() -> Option<u64> + Send>,
+    /// Fallback spend today and this month, in US dollars.
+    pub spend: Box<dyn Fn() -> Option<(f64, f64)> + Send>,
+}
+
+/// What a change asks of the rest of the engine.
+#[derive(Debug, Default)]
+pub struct Applied {
+    /// For the session.
+    pub session: Option<Input>,
+    /// The confirmer's new countdown.
+    pub countdown_ms: Option<u64>,
+    /// A line for the user.
+    pub notice: Option<String>,
+}
+
+impl SettingsHost {
+    /// The full state for the shell. Reads the recordings folder and the
+    /// spend ledger now.
+    pub fn snapshot(&self) -> SettingsInfo {
+        let v = self.values;
+        let spend = (self.spend)();
+        SettingsInfo {
+            keep_audio: v.keep_audio,
+            log_text: v.log_text,
+            menus_enabled: v.menus_enabled,
+            fallback_enabled: v.fallback_enabled,
+            confirm_countdown_ms: v.confirm_countdown_ms,
+            recordings: (self.recordings)(),
+            spend_today_usd: spend.map(|s| s.0),
+            spend_month_usd: spend.map(|s| s.1),
+        }
+    }
+
+    /// Handles one `set_setting`: checks it, writes it to `config.yaml`,
+    /// then applies it. Nothing is applied unless it was written.
+    pub fn set(&mut self, key: &str, value: &serde_json::Value) -> Result<Applied, Refused> {
+        let change = Change::parse(key, value).map_err(Refused::Bad)?;
+        let Some(path) = self.config_path.clone() else {
+            return Err(Refused::Config(
+                "settings: no support folder (HOME is not set); nothing changed".into(),
+            ));
+        };
+        let written = persist(&path, &change)
+            .map_err(|e| Refused::Config(format!("settings: {e}; nothing changed")))?;
+        let mut applied = Applied::default();
+        let restart = |what: &str| Some(format!("{what} takes effect when Reflex restarts"));
+        match change {
+            Change::LogText(on) => {
+                self.values.log_text = on;
+                match &self.log_text {
+                    Some(flag) => flag.store(on, Ordering::SeqCst),
+                    None => applied.notice = restart("log_text"),
+                }
+            }
+            Change::KeepAudio(on) => {
+                self.values.keep_audio = on;
+                match &self.keep_audio {
+                    Some(set) => {
+                        set(on);
+                        applied.notice = crate::cli::keep_audio_note(on);
+                    }
+                    None => applied.notice = restart("keep_audio"),
+                }
+            }
+            Change::ConfirmCountdownMs(ms) => {
+                self.values.confirm_countdown_ms = ms;
+                applied.countdown_ms = Some(ms);
+                applied.session = Some(Input::Setting(SessionSetting::Countdown(ms)));
+            }
+            Change::MenusEnabled(on) => {
+                self.values.menus_enabled = on;
+                applied.session = Some(Input::Setting(SessionSetting::Menus(on)));
+            }
+            Change::FallbackEnabled(on) => {
+                self.values.fallback_enabled = on;
+                // The model and plan_steps as the file says now.
+                self.fallback_config = written.fallback.clone();
+                match (&self.build_fallback, on) {
+                    (_, false) => {
+                        applied.session = Some(Input::Setting(SessionSetting::Fallback(
+                            FallbackSwap::default(),
+                        )));
+                        applied.notice =
+                            Some("fallback off: unmatched requests say \"no match\"".into());
+                    }
+                    (Some(build), true) => {
+                        let (swap, note) = build(&self.fallback_config);
+                        applied.session = Some(Input::Setting(SessionSetting::Fallback(swap)));
+                        applied.notice = Some(note);
+                    }
+                    (None, true) => applied.notice = restart("fallback"),
+                }
+            }
+        }
+        Ok(applied)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DEFAULT_FILE;
+
+    fn edit(text: &str, path: &[&str], v: &str) -> String {
+        edit_yaml(text, path, v).unwrap()
+    }
+
+    #[test]
+    fn only_the_value_changes_and_comments_stay() {
+        let t = "a: 1\nkeep_audio: false   # note\n# keep_audio: true\nb: 2\n";
+        assert_eq!(
+            edit(t, &["keep_audio"], "true"),
+            "a: 1\nkeep_audio: true   # note\n# keep_audio: true\nb: 2\n"
+        );
+        // `keep_audio_x` is another key; absent keys go at the end.
+        let t = "keep_audio_x: 1";
+        assert_eq!(
+            edit(t, &["keep_audio"], "true"),
+            "keep_audio_x: 1\nkeep_audio: true\n"
+        );
+        assert_eq!(edit("", &["log_text"], "false"), "log_text: false\n");
+        // CRLF is kept.
+        assert_eq!(
+            edit("log_text: true\r\nx: 1\r\n", &["log_text"], "false"),
+            "log_text: false\r\nx: 1\r\n"
+        );
+    }
+
+    #[test]
+    fn nested_values_are_found_added_or_refused() {
+        let t = "menus:\n  # comment\n  enabled: false  # off\nother: 1\n";
+        assert_eq!(
+            edit(t, &["menus", "enabled"], "true"),
+            "menus:\n  # comment\n  enabled: true  # off\nother: 1\n"
+        );
+        let t = "fallback:\n    model: \"\"\n\nlog_text: true\n";
+        assert_eq!(
+            edit(t, &["fallback", "provider"], "anthropic"),
+            "fallback:\n    model: \"\"\n    provider: anthropic\n\nlog_text: true\n"
+        );
+        assert_eq!(
+            edit("log_text: true\n", &["menus", "enabled"], "true"),
+            "log_text: true\nmenus:\n  enabled: true\n"
+        );
+        assert!(edit_yaml("menus: {enabled: false}\n", &["menus", "enabled"], "true").is_err());
+        // A deeper `enabled` is not the mapping's own.
+        let t = "menus:\n  x:\n    enabled: 1\n";
+        assert_eq!(
+            edit(t, &["menus", "enabled"], "true"),
+            "menus:\n  x:\n    enabled: 1\n  enabled: true\n"
+        );
+    }
+
+    #[test]
+    fn every_key_of_the_default_file_is_edited_in_place() {
+        for (key, value) in [
+            ("keep_audio", serde_json::json!(true)),
+            ("log_text", serde_json::json!(false)),
+            ("menus_enabled", serde_json::json!(true)),
+            ("fallback_enabled", serde_json::json!(true)),
+            ("confirm_countdown_ms", serde_json::json!(30000)),
+        ] {
+            let change = Change::parse(key, &value).unwrap();
+            let (path, v) = change.yaml();
+            let out = edit(DEFAULT_FILE, path, &v);
+            assert_eq!(
+                out.lines().count(),
+                DEFAULT_FILE.lines().count(),
+                "{key}: no line added"
+            );
+            let changed: Vec<_> = DEFAULT_FILE
+                .lines()
+                .zip(out.lines())
+                .filter(|(a, b)| a != b)
+                .collect();
+            assert_eq!(changed.len(), 1, "{key}: one line: {changed:?}");
+            let mut want = Config::default();
+            change.apply_to(&mut want);
+            assert_eq!(Config::parse(&out).unwrap(), want);
+        }
+    }
+
+    #[test]
+    fn bad_keys_types_and_ranges_are_refused() {
+        fn j(v: impl serde::Serialize) -> serde_json::Value {
+            serde_json::to_value(v).unwrap()
+        }
+        assert!(Change::parse("talk_key", &j("fn")).is_err());
+        assert!(Change::parse("log_text", &j(1)).is_err());
+        assert!(Change::parse("log_text", &j("true")).is_err());
+        assert!(Change::parse("confirm_countdown_ms", &j(true)).is_err());
+        assert!(Change::parse("confirm_countdown_ms", &j(2999)).is_err());
+        assert!(Change::parse("confirm_countdown_ms", &j(60001)).is_err());
+        assert!(Change::parse("confirm_countdown_ms", &j(-5)).is_err());
+        assert!(Change::parse("confirm_countdown_ms", &j(4000.5)).is_err());
+        assert_eq!(
+            Change::parse("confirm_countdown_ms", &j(3000)),
+            Ok(Change::ConfirmCountdownMs(3000))
+        );
+        assert!(Change::parse("x", &j(true))
+            .unwrap_err()
+            .contains("set_setting"));
+    }
+}

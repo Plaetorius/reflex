@@ -30,6 +30,7 @@ pub mod protocol;
 pub mod record;
 pub mod serve;
 pub mod session;
+pub mod settings;
 pub mod setup;
 pub mod vocab;
 

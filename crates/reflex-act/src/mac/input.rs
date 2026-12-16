@@ -257,10 +257,10 @@ pub const REFLEX_EVENT_TAG: i64 = 0x5245_464C_4558;
 const UNICODE_CHUNK: usize = 20;
 
 /// Carries out a `call` action: a direct API, MCP tool, AppleScript or App
-/// Intent. This is where an API registry plugs into [`MacInput`]; there is
-/// none yet, so without a handler every call is
-/// [`ActError::Unsupported`] and the executor falls through to the next
-/// route.
+/// Intent. This is where an API registry plugs into [`MacInput`]. The
+/// system calls ([`crate::system::SYSTEM_CALL_NAMES`]) are built in; any
+/// other call without a handler is [`ActError::Unsupported`] and the
+/// executor falls through to the next route.
 pub trait CallHandler: Send + Sync {
     /// Performs the call, or answers `Unsupported` when it has no such call.
     fn call(&self, name: &str, args: &BTreeMap<String, String>) -> Result<(), ActError>;
@@ -281,7 +281,10 @@ pub struct AppState {
 /// Delivers actions to macOS apps through Accessibility, Quartz events,
 /// LaunchServices (`/usr/bin/open`) and `NSRunningApplication`.
 ///
-/// - `call`: through the [`CallHandler`], `Unsupported` without one.
+/// - `call`: a system call ([`crate::system`]: volume, mute, media keys,
+///   lock screen, screenshot toolbar) through [`super::MacSystem`], unless
+///   [`MacInput::without_system_calls`]; any other through the
+///   [`CallHandler`], `Unsupported` without one.
 /// - `open`: `/usr/bin/open -u <url>` (with `-g` in background, so the app
 ///   is not brought forward), run with an argument vector, never a shell.
 ///   An unknown scheme is `Unsupported`.
@@ -328,6 +331,9 @@ pub struct MacInput {
     bundles: RwLock<HashMap<String, String>>,
     pins: RwLock<HashMap<String, Pin>>,
     calls: Option<Arc<dyn CallHandler>>,
+    /// Whether the system calls ([`crate::system::SYSTEM_CALL_NAMES`]) are
+    /// carried out here, before the plugged handler.
+    system: bool,
     ax: MacAxConfig,
     activation_hook: Option<ActivationHook>,
     activation_timeout: Duration,
@@ -387,6 +393,7 @@ impl MacInput {
             pins: RwLock::new(HashMap::new()),
             accepted: AcceptedCache::default(),
             calls: None,
+            system: true,
             ax: MacAxConfig::default(),
             activation_hook: None,
             activation_timeout: DEFAULT_ACTIVATION_TIMEOUT,
@@ -417,7 +424,16 @@ impl MacInput {
         self
     }
 
-    /// Plugs in the handler for `call` actions.
+    /// Turns off the system calls (volume, mute, media keys, lock screen,
+    /// screenshot toolbar; [`crate::system`]), which are on by default.
+    /// Each is then `Unsupported` unless the plugged handler has it.
+    pub fn without_system_calls(mut self) -> Self {
+        self.system = false;
+        self
+    }
+
+    /// Plugs in the handler for `call` actions other than the system
+    /// calls.
     pub fn with_calls(mut self, handler: Arc<dyn CallHandler>) -> Self {
         self.calls = Some(handler);
         self
@@ -1178,6 +1194,11 @@ impl InputSink for MacInput {
         background: bool,
     ) -> Result<(), ActError> {
         match action {
+            StepAction::Call { name, args }
+                if self.system && crate::system::SystemCalls::<super::MacSystem>::handles(name) =>
+            {
+                crate::system::SystemCalls::new(super::MacSystem).call(name, args)
+            }
             StepAction::Call { name, args } => match &self.calls {
                 Some(h) => h.call(name, args),
                 None => Err(ActError::Unsupported(format!(

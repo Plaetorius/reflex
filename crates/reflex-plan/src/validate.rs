@@ -20,15 +20,19 @@
 //!   role), and no invisible direction or zero-width character in choose
 //!   labels and selector titles (see [`is_invisible_format`]);
 //! - a `call` name is one the app map lists, in a routine's API route or a
-//!   `call` step. With no app map, no call is allowed.
+//!   `call` step. With no app map, no call is allowed;
+//! - in strict mode ([`Validator::strict`], used by the step loop): the step
+//!   has an `expect`, its `check` is absent or `predicate` (never `model` or
+//!   `unchecked`), and a `choose` is never `via: decide`. No model decides
+//!   whether a step worked or which item it lands on.
 //!
 //! The step's `risk` label is passed through untouched: it can only raise
 //! risk downstream, at the gate. The step handed over is the step as the
 //! model wrote it, placeholders included; the executor renders it.
 
 use reflex_types::{
-    Annotation, AppMap, KeyChord, KeyError, PlanStep, Predicate, Route, Selector, SlotValue,
-    SlotValues, StepAction, Store, TemplateError,
+    Annotation, AppMap, CheckKind, ChooseVia, KeyChord, KeyError, PlanStep, Predicate, Route,
+    Selector, SlotValue, SlotValues, StepAction, Store, TemplateError,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -60,6 +64,7 @@ pub struct Validator {
     calls: BTreeSet<String>,
     bundle: Option<String>,
     store: Option<Arc<dyn Store>>,
+    strict: bool,
 }
 
 impl std::fmt::Debug for Validator {
@@ -69,6 +74,7 @@ impl std::fmt::Debug for Validator {
             .field("calls", &self.calls)
             .field("bundle", &self.bundle)
             .field("store", &self.store.is_some())
+            .field("strict", &self.strict)
             .finish()
     }
 }
@@ -127,7 +133,17 @@ impl Validator {
             calls,
             bundle,
             store: None,
+            strict: false,
         }
+    }
+
+    /// Strict mode: every step must carry a deterministic `expect`, its
+    /// `check` must be the predicate (a `model` or `unchecked` check is
+    /// refused), and `choose` may not use the decision model. So only the
+    /// model-free checker decides whether a step worked.
+    pub fn strict(mut self, on: bool) -> Self {
+        self.strict = on;
+        self
     }
 
     /// Also allows a scheme when the store records it for the target app's
@@ -169,6 +185,27 @@ impl Validator {
     pub fn step(&self, step: &PlanStep) -> Result<(), Rejection> {
         let reject = |m: String| Err(Rejection(m));
         let slots = slot_values(step);
+        if self.strict {
+            if step.expect.as_deref().is_none_or(|e| e.trim().is_empty()) {
+                return reject(
+                    "every step needs \"expect\": a predicate the checker evaluates; a step \
+                     without one is not run"
+                        .into(),
+                );
+            }
+            if matches!(step.check, Some(CheckKind::Model | CheckKind::Unchecked)) {
+                return reject(
+                    "\"check\" must be the predicate in \"expect\": no model decides whether \
+                     a step worked"
+                        .into(),
+                );
+            }
+            if step.via == Some(ChooseVia::Decide) {
+                return reject(
+                    "choose \"via\": \"decide\" is not allowed: write the exact label".into(),
+                );
+            }
+        }
         if let StepAction::Press(chord) = &step.action {
             if let Err(e) = chord.parse::<KeyChord>() {
                 return reject(format!("press: {}", key_error_kind(&e)));

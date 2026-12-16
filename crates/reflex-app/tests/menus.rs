@@ -312,9 +312,12 @@ fn the_pick_list_holds_this_apps_menu_routines_only() {
         bundle_id: "com.example.other".into(),
         path: Default::default(),
     };
-    let made = reflex_store::menu_routines(&other, &[item(&["View", "Zoom Out"], Some("cmd+-"))]);
+    let made = reflex_store::menu_routines_with_skipped(
+        &other,
+        &[item(&["View", "Zoom Out"], Some("cmd+-"))],
+    );
     h.loader
-        .add_menu_routines("com.example.other", "1", &made)
+        .add_menu_scan("com.example.other", "1", &made)
         .unwrap();
     h.typed("make the text bigger");
     assert_eq!(h.reads(), 1);
@@ -459,8 +462,8 @@ fn with_menus_off_nothing_is_read_and_a_stored_menu_routine_is_never_used() {
         bundle_id: "fixture".into(),
         path: Default::default(),
     };
-    let made = reflex_store::menu_routines(&fixture, &fixture_menus());
-    assert!(loader.add_menu_routines("fixture", "1.0", &made).unwrap() > 0);
+    let made = reflex_store::menu_routines_with_skipped(&fixture, &fixture_menus());
+    assert!(loader.add_menu_scan("fixture", "1.0", &made).unwrap() > 0);
     let l = loader.clone();
     let mut h = harness(move |p| {
         p.loader = l;

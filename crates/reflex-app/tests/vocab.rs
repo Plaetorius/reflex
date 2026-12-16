@@ -1192,3 +1192,54 @@ fn read(loader: &reflex_app::setup::FixtureLoader) -> bool {
     use reflex_app::StoreLoader;
     loader.menu_scan_state("fixture").unwrap().is_some()
 }
+
+// ----- The web search never carries text read on the screen -----
+
+#[test]
+fn an_on_screen_correction_never_reaches_the_search_url() {
+    const SAID: &str = "search for zorb lax quantum";
+    let screen = vec![alias_term(
+        "Zorblax Quantum",
+        "zorb lax quantum",
+        TermSource::OnScreen,
+    )];
+    let mut h = harness(ExecMode::Drive, true, vec![], screen, |_| {});
+    h.say(SAID);
+    assert!(
+        h.corrected(),
+        "the screen term corrected it: {:?}",
+        h.events()
+    );
+    let log = serde_json::to_string(
+        &h.world
+            .action_log()
+            .into_iter()
+            .map(|e| e.action)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap()
+    .to_lowercase();
+    assert!(!log.contains("zorblax"), "screen text in an action: {log}");
+    assert!(
+        log.contains("https://www.google.com/search?q=zorb%20lax%20quantum"),
+        "the query goes as heard: {log} {:?}",
+        h.events()
+    );
+    // A stored term (not from the screen) still corrects the query.
+    let stored = vec![alias_term(
+        "Zorblax Quantum",
+        "zorb lax quantum",
+        TermSource::Entity,
+    )];
+    let mut h = harness(ExecMode::Drive, true, stored, vec![], |_| {});
+    h.say(SAID);
+    let log = serde_json::to_string(
+        &h.world
+            .action_log()
+            .into_iter()
+            .map(|e| e.action)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert!(log.contains("q=Zorblax%20Quantum"), "{log}");
+}

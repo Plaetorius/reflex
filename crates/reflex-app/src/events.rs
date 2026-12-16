@@ -32,6 +32,9 @@ pub enum Input {
     /// An app's menus were read in the background: put their routines in
     /// use, between requests.
     MenusScanned,
+    /// A setting changed from the Settings window (see [`crate::settings`]):
+    /// applied between requests.
+    Setting(crate::settings::SessionSetting),
     /// Stop the session loop.
     Shutdown,
 }

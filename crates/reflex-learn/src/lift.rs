@@ -197,6 +197,17 @@ impl Lifter {
                 "the run's values cannot be verified".into(),
             ]));
         }
+        // Text typed by key presses cannot become a placeholder: refuse
+        // before anything is sent.
+        if let Some(i) = (0..trace.steps.len()).find(|&i| {
+            secrets.step(i).is_none_or(|real| {
+                crate::check::types_by_key(&real.action, &trace.steps[i].step.action)
+            })
+        }) {
+            return Err(LiftError::Rejected(vec![format!(
+                "step {i} types text by key press, which cannot be generalised"
+            )]));
+        }
         let risks = step_risks(trace, self.gate.as_ref());
         let (answer, usage) = self.ask(&lift_input(trace, &risks), cancel)?;
         let output = parse_output(&answer).map_err(LiftError::Malformed)?;

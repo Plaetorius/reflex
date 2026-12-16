@@ -53,7 +53,9 @@ const CASES: &[Case] = &[
         routine: Some(&["calendar", "ical"]),
     },
     Case {
-        said: "week view",
+        // Names its app: a routine of an app that is not in front is only in
+        // scope when the request names that app (plan v2, 7.4).
+        said: "calendar week view",
         // The synthetic voice is often heard as "weak view"; the matcher
         // still finds the routine.
         heard: &["view"],

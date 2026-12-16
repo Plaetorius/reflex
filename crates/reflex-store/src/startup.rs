@@ -540,6 +540,7 @@ impl SqliteStore {
         // scanned app that its own menus do not already cover.
         let mut menus = self.stored_menu_routines()?;
         let mut standard = Vec::new();
+        let shortcuts = self.menu_scan_shortcuts()?;
         for key in self.menu_scanned_bundles()? {
             let of_app: Vec<Routine> = menus
                 .iter()
@@ -563,13 +564,26 @@ impl SqliteStore {
                 .unwrap_or(&key)
                 .to_owned();
             let app_names = names.get(&key).cloned().unwrap_or_default();
+            // A scan stored without its shortcuts gives no standard command.
+            let of_scan = shortcuts.get(&key).and_then(|s| s.as_deref());
             standard.extend(crate::everyday::standard_window_routines(
-                &bundle, &app_names, &of_app,
+                &bundle, &app_names, &of_app, of_scan,
             ));
         }
         let standard_ids: HashSet<RoutineId> = standard.iter().map(|r| r.id.clone()).collect();
         menus.extend(standard);
         let menus = crate::menus::admit_menu_routines(menus, &taken, &ids, &names);
+        // System commands (volume, media keys, lock, screenshot): hand-written
+        // triggers win, and so does any menu command of the same words.
+        let menu_triggers: HashSet<String> = menus
+            .iter()
+            .flat_map(|r| r.triggers.iter().map(|t| norm(t)))
+            .collect();
+        fresh.extend(crate::everyday::system_routines(
+            &hand_triggers,
+            &ids,
+            &menu_triggers,
+        ));
         // Counted: the routines read from menus, not the standard ones.
         let menu_n = menus
             .iter()
@@ -745,6 +759,48 @@ const GENERIC_WORDS: [&str; 16] = [
     "helper", "mac", "pro", "beta", "preview", "dev",
 ];
 
+/// First words that do not name one app: articles and common words, and
+/// vendor names that several apps start with ("Google Chrome", "Microsoft
+/// Word", "Apple Configurator"). The last word of a name is not checked
+/// against these.
+const COMMON_FIRST_WORDS: [&str; 24] = [
+    "the",
+    "my",
+    "app",
+    "new",
+    "open",
+    "get",
+    "all",
+    "one",
+    "free",
+    "simple",
+    "super",
+    "smart",
+    "quick",
+    "easy",
+    "google",
+    "microsoft",
+    "apple",
+    "adobe",
+    "amazon",
+    "mozilla",
+    "meta",
+    "jetbrains",
+    "zoho",
+    "ms",
+];
+
+/// A word with a digit that may name an app alone: two to eight ASCII
+/// letters and digits, at least one of each ("t3", "1password", "x2go").
+/// A number alone is never a name.
+fn distinctive_with_digit(w: &str) -> bool {
+    let n = w.chars().count();
+    (2..=8).contains(&n)
+        && w.chars().all(|c| c.is_ascii_alphanumeric())
+        && w.chars().any(|c| c.is_ascii_digit())
+        && w.chars().any(|c| c.is_ascii_alphabetic())
+}
+
 /// The spoken names of every installed app, and the names two apps would
 /// share.
 #[derive(Debug, Default)]
@@ -857,19 +913,28 @@ pub(crate) fn name_variants(app: &InstalledApp) -> (Vec<String>, Vec<String>) {
     }
     // The first and the last word of a name of several words, at least
     // three letters and not a generic or release word ("google chrome" is
-    // also "google" and "chrome"). A word two apps would share is dropped
-    // by the collision rule.
+    // also "chrome"). The first word may also be a word with a digit ("t3
+    // code" is also "t3"), and is never a common or vendor word
+    // ([`COMMON_FIRST_WORDS`]: "google", "the"). A word two apps would
+    // share is dropped by the collision rule.
     let mut words_of_names: Vec<String> = Vec::new();
     for v in &all {
         let ws: Vec<&str> = v.split(' ').collect();
         if ws.len() < 2 {
             continue;
         }
-        for w in [ws[0], ws[ws.len() - 1]] {
-            let ok = w.chars().count() >= 3
+        let first = ws[0];
+        let last = ws[ws.len() - 1];
+        for (w, is_first) in [(first, true), (last, false)] {
+            let plain = w.chars().count() >= 3
                 && w.chars().all(char::is_alphabetic)
                 && !GENERIC_WORDS.contains(&w)
                 && !RELEASE_WORDS.contains(&w);
+            let ok = if is_first {
+                (plain || distinctive_with_digit(w)) && !COMMON_FIRST_WORDS.contains(&w)
+            } else {
+                plain
+            };
             if ok && !all.iter().any(|x| x == w) && !words_of_names.iter().any(|x| x == w) {
                 words_of_names.push(w.to_owned());
             }

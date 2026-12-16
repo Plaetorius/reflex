@@ -657,7 +657,8 @@ network. The reference is `src/protocol.rs`, and the shell's copy is
 The engine speaks first, and its hello carries the protocol version (now
 `1`). A shell that does not know the version stops the child. Fields and
 messages marked as added in version 1 (`command_key`, `permissions`,
-`speech`, `check_permissions`) are backward compatible: optional in the
+`speech`, `check_permissions`, `get_settings`, `set_setting`, `settings`)
+are backward compatible: optional in the
 hello, and an older shell ignores unknown fields and message types, so the
 version stays `1`.
 
@@ -680,6 +681,7 @@ Engine to shell:
 | `bye` | | last line |
 | `permissions` | `permissions` {`accessibility`, `input_monitoring`} | answer to `check_permissions`: the engine process's own permissions, read at that moment |
 | `speech` | `state`, `line` | the speech status changed (models loaded or failed); a `notice` with the same line is sent too. Speech is optional: typed requests work in every state |
+| `settings` | `settings` {`keep_audio`, `log_text`, `menus_enabled`, `fallback_enabled`, `confirm_countdown_ms`, `recordings`?, `spend_today_usd`?, `spend_month_usd`?} | answer to `get_settings` and to every `set_setting`, applied or not: always the full state. `recordings` is the count of kept presses, the spend figures come from the spend guard's ledger; each is absent when it cannot be read |
 
 Shell to engine: `hello` {`protocol`} (optional), `typed` {`text`},
 `talk_down`, `talk_up`, `talk_cancel`, `confirm` {`id`, `yes`},
@@ -689,8 +691,51 @@ text is cut: a spoken yes needs it), `cancel`
 `reload`, `undo` (revert the last correction), `edit` {`text`} (the user
 corrected the last transcript: learned as a user correction, then run),
 `spend`, `check_permissions` (answered with `permissions` in any state,
-mid-request included, read afresh and never prompting), `quit`. Closing
-stdin is the same as `quit`.
+mid-request included, read afresh and never prompting), `get_settings`,
+`set_setting` {`key`, `value`}, `quit`. Closing stdin is the same as
+`quit`.
+
+### Settings (the Settings window)
+
+`get_settings` and `set_setting` are answered at once, in any state, with
+`settings`. Keys: `keep_audio`, `log_text`, `menus_enabled`,
+`fallback_enabled` (booleans) and `confirm_countdown_ms` (a whole number,
+3000 to 60000). An unknown key, a wrong type or a value out of range is
+answered with an `error` (its message names `set_setting`, which the shell
+treats as a refused change, not a request error), then `settings`;
+nothing changes.
+
+A change is written to `config.yaml` first (`src/settings.rs`): only the
+one value on its line changes, every other line and comment is kept byte
+for byte, an absent key is added (a nested one inside its mapping:
+`menus.enabled`, `fallback.provider` as `anthropic` or `none`). The file is
+replaced through a temporary file and a rename, with its permissions. A
+file that cannot be read or is not valid YAML for Reflex is not touched,
+the change is not applied, and a `notice` says why (after a broken file at
+start the engine runs in its careful defaults: dry run, no request text,
+no audio kept). Only then is the change applied, without a restart:
+
+- `log_text`: from the next record written to the log.
+- `keep_audio`: from the next talk-key press that ends (Mac target; the
+  fixture target has no microphone).
+- `confirm_countdown_ms`: from the next prompt.
+- `menus_enabled`, `fallback_enabled`: the session takes them between
+  requests (a change during one waits for its end). Turning the fallback on
+  builds it exactly as at start: the key must be stored (Keychain or
+  `ANTHROPIC_API_KEY`) and the spend guard applies; a `notice` gives the
+  result. Its `model` and `plan_steps` are read from the file then.
+
+Privacy settings (`log_text`, `keep_audio`) change only through an
+explicit `set_setting`; nothing else writes them.
+
+### The Settings and History windows
+
+The shell's Settings window shows the settings above (asked with
+`get_settings` when it opens, each control sends one `set_setting`), plus
+the shell's own launch at login. The History window reads the request log
+named by `log_file` in the hello (an absolute path; under `REFLEX_HOME` it
+is `logs/requests.jsonl` there), last requests first. Neither window holds
+logic.
 
 The permissions are the engine process's own (`AXIsProcessTrusted` and
 the Input Monitoring preflight, as `reflex doctor` reads them): macOS
@@ -722,6 +767,10 @@ swift test --package-path crates/reflex-app/swift --scratch-path target/reflex-a
   world, with fakes for speech, the fallback model, hidden launches and the
   prompt.
 - `tests/serve.rs`: the protocol both ways with a fake shell on two pipes.
+- `tests/settings.rs`: each setting written to a temporary `config.yaml`
+  (comments kept, permissions kept, absent keys added), refused for a
+  broken or unreadable file and for bad values, and applied to the running
+  session (fallback and menus on and off, the log text switch).
 - `tests/pick.rs`: the routine pick with a recording fake picker.
 - `tests/phrases.rs`: `reflex phrases` on the fixture store.
 - `tests/voice_e2e.rs` (`scripts/voice-e2e.sh`): voice to action end to
@@ -752,8 +801,7 @@ No test opens a window, registers a hotkey, or touches a real app.
 
 ## Not built (deferred)
 
-Overlay pointing and annotations, show-me mode, spoken replies, a settings
-UI beyond the menu, a history UI, tier 2, the learner beyond phrases for
+Overlay pointing and annotations, show-me mode, spoken replies, tier 2, the learner beyond phrases for
 existing routines (D38), the sound cache's
 matching (only sound records are written), anything specific to people,
 channels or messaging beyond what the matcher passes through.

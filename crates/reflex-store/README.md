@@ -239,7 +239,12 @@ runs in this order, in one transaction:
    trailing release words (beta, alpha, preview, nightly, canary, dev,
    insiders, desktop), "for mac" and version numbers taken off ("Xcode 16"
    is "xcode", "iTerm2" "iterm") unless what is left is a single generic
-   word. A name two installed apps would share is used for neither, unless
+   word. A name of several words also gives its last word and its first
+   word when they are distinctive: three letters or more and not generic
+   ("google chrome" is "chrome"), and for the first word also a short word
+   with a digit ("T3 Code" is "t3"); a common or vendor first word
+   (`COMMON_FIRST_WORDS`: "the", "google", "microsoft", "apple", ...) never
+   is. A name two installed apps would share is used for neither, unless
    it is the full name of exactly one of them ("code" stays VS Code's);
    `report.name_collisions` counts them, `report.collided_names` lists
    them when `verbose`. No quit is generated for Reflex (`dev.reflex.app`), the
@@ -288,8 +293,13 @@ leave the machine, money, session, software, move, record) in any element of
 its path, a reserved shortcut (`cmd+q`, `cmd+shift/option+w`,
 `cmd+delete`), the Apple menu, Services and recent-item lists;
 `menu_routines_with_skipped` gives the reasons. Disabled items are kept.
-`add_menu_routines(bundle, version, routines)` stores them (schema 8,
-replacing the app's earlier rows; only well-formed menu routines),
+`add_menu_scan(bundle, version, &MenuRoutines)` stores a whole scan: the
+routines (schema 8, replacing the app's earlier rows; only well-formed menu
+routines) and the shortcut of every item, kept or left out
+(`MenuRoutines::shortcuts`, schema 9 `menu_scans.shortcuts`: the chord and
+which standard command the item clearly is, never the title).
+`add_menu_routines(bundle, version, routines)` stores the routines only,
+and the app then gets no standard window commands;
 `menu_scan_state`, `forget_menu_routines`; they load with the generated
 routines at every start, after hand-written, open and quit routines, which
 keep any trigger a menu routine also has.
@@ -301,7 +311,12 @@ for hide (`cmd+h`, goal `!frontmost`), minimize (`cmd+m`), full screen
 asks every time), new window (`cmd+n`) and new tab (`cmd+t`). They are menu
 routines, so a bare trigger matches only while the app is in front. A
 scanned item wins: a command is left out when the scan has its trigger, or
-uses its shortcut for another command. Hide, minimize and full screen are
+when any item of the scan, kept or left out (an unsafe "Delete", a private
+or dynamic menu item), has its shortcut and is not clearly that command
+(`standard_commands_of`: by words for a usable item, by the whole title for
+a private one, never for an unsafe one). A scan stored without its
+shortcuts (before schema 9, or through `add_menu_routines`) gives no
+standard command until the app is scanned again. Hide, minimize and full screen are
 active; close, new window and new tab are shadow until a live run. Not
 stored; gone when the scan is forgotten.
 
@@ -312,6 +327,20 @@ app's session runs the previous app's open routine in its place) and
 `WEB_SEARCH_URL` in the default browser, the query percent-encoded by
 `render_url`; the open step has no check, as the default browser is not
 known). Hand-written triggers and ids win.
+
+**System routines.** `system_routines` adds, at every load and with no
+`valid_for`, one `call` route each (the call name is the routine id,
+carried out by `reflex_act::system`): `system.volume_up` ("volume up",
+"louder"), `system.volume_down` ("volume down", "quieter"), `system.mute`,
+`system.unmute`, `media.play_pause` ("play", "pause", "play pause"),
+`media.next` ("next track", "next song"), `media.previous` ("previous
+track"), all active; `system.lock_screen` ("lock the screen", "lock my
+mac"; risk `lock`, so the gate asks every time) and `system.screenshot`
+("take a screenshot", opens the system toolbar), shadow. A trigger that a
+hand-written routine or any admitted menu routine also has is dropped: the
+matcher ranks a routine that is not from a menu above a menu routine of the
+same words, so keeping "play" beside an app's scanned "Play" would beat the
+app's own command.
 
 **Learned phrases (D38).** `learn_phrase` stores a wording for an existing
 routine (table `learned_phrases`, schema 7, keyed by the normalized

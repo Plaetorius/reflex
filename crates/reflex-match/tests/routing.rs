@@ -18,6 +18,9 @@ fn primary(m: &mut reflex_match::Matcher, text: &str) -> Vec<reflex_match::Decis
 #[test]
 fn shadow_routine_is_logged_not_fired() {
     let mut m = tier1_only();
+    // The routine's app in front (plan v2, section 7.4: another app's
+    // routine is no candidate unless the request names its app).
+    m.set_frontmost_app(Some("notes".into()));
     let ds = feed(&mut m, &utterance("new note"));
     assert!(fired(&ds).is_empty(), "{ds:#?}");
     assert!(ds.iter().any(|d| d
@@ -29,6 +32,9 @@ fn shadow_routine_is_logged_not_fired() {
 #[test]
 fn two_cached_entities_with_the_same_name_ask() {
     let mut m = tier1_only();
+    // The routine's app in front (plan v2, section 7.4: another app's
+    // routine is no candidate unless the request names its app).
+    m.set_frontmost_app(Some("slack".into()));
     let ds = primary(&mut m, "dm jack");
     assert_eq!(ds.len(), 1, "{ds:#?}");
     match &ds[0].action {
@@ -55,6 +61,9 @@ fn bare_verb_asks_for_the_object_only() {
 #[test]
 fn irreversible_routine_confirms_a_phonetic_recipient() {
     let mut m = tier1_only();
+    // The routine's app in front (plan v2, section 7.4: another app's
+    // routine is no candidate unless the request names its app).
+    m.set_frontmost_app(Some("slack".into()));
     // "dm" is irreversible: "jon" probably means John, but it is asked.
     let ds = primary(&mut m, "dm jon");
     match &ds[0].action {
@@ -75,6 +84,9 @@ fn irreversible_routine_confirms_a_phonetic_recipient() {
 #[test]
 fn reversible_routine_takes_a_phonetic_entity_with_lower_confidence() {
     let mut m = tier1_only();
+    // The routine's app in front (plan v2, section 7.4: another app's
+    // routine is no candidate unless the request names its app).
+    m.set_frontmost_app(Some("slack".into()));
     let ds = primary(&mut m, "show my messages from jon");
     assert!(ds[0].fires(), "{ds:#?}");
     match ds[0].slots.get("person") {

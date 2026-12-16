@@ -5,6 +5,7 @@
 //!   `NSRunningApplication`.
 //! - [`MacKillSwitch`]: a [`reflex_types::KillSwitch`] over a listen-only
 //!   event tap: Esc twice stops, real input counts as user activity.
+//! - [`MacSystem`]: the system commands' means ([`crate::system`]).
 //!
 //! Neither calls an API that prompts for a permission.
 
@@ -13,12 +14,14 @@ mod ffi;
 mod input;
 mod keys;
 mod killswitch;
+mod system;
 
 pub use input::{
     yield_activation_to, ActivationHook, AppState, CallHandler, MacInput,
     DEFAULT_ACTIVATION_TIMEOUT, DEFAULT_LAUNCH_TIMEOUT, REFLEX_EVENT_TAG,
 };
 pub use killswitch::{input_monitoring_permitted, MacKillSwitch, DEFAULT_ESC_INTERVAL};
+pub use system::{MacSystem, SCREENSHOT_BUNDLE};
 
 /// True when this process has the Accessibility permission. Never prompts
 /// (`AXIsProcessTrusted`, not `AXIsProcessTrustedWithOptions` with a prompt).

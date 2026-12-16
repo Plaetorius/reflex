@@ -438,6 +438,61 @@ pub fn for_logs(inner: Arc<dyn Recorder>, log_text: bool) -> Arc<dyn Recorder> {
     }
 }
 
+/// The recorder for the logs whose `log_text` can change while the session
+/// runs (the Settings window): each record goes as is while the flag is
+/// true, through [`TextFree`] while it is false. The flag is read per
+/// record, so a change applies from the next record on.
+pub struct LogTextSwitch {
+    plain: Arc<dyn Recorder>,
+    free: TextFree,
+    log_text: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LogTextSwitch {
+    /// Wraps `inner`; `log_text` is shared with whoever changes it.
+    pub fn new(inner: Arc<dyn Recorder>, log_text: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        LogTextSwitch {
+            free: TextFree(inner.clone()),
+            plain: inner,
+            log_text,
+        }
+    }
+
+    fn on(&self) -> bool {
+        self.log_text.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Recorder for LogTextSwitch {
+    fn record(&self, record: &ActionRecord) {
+        match self.on() {
+            true => self.plain.record(record),
+            false => self.free.record(record),
+        }
+    }
+
+    fn record_request(&self, record: &RequestRecord) {
+        match self.on() {
+            true => self.plain.record_request(record),
+            false => self.free.record_request(record),
+        }
+    }
+
+    fn record_sound(&self, record: &reflex_types::SoundRecord) {
+        match self.on() {
+            true => self.plain.record_sound(record),
+            false => self.free.record_sound(record),
+        }
+    }
+
+    fn record_correction(&self, record: &reflex_types::CorrectionRecord) {
+        match self.on() {
+            true => self.plain.record_correction(record),
+            false => self.free.record_correction(record),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

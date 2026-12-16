@@ -13,6 +13,7 @@
 //! generated open or quit routine, always keeps a trigger a menu routine
 //! also has.
 
+use crate::everyday::{standard_commands_of, ItemTrust, ScannedShortcut};
 use crate::sqlite::{engine, SqliteStore};
 use crate::startup::{fold_name, norm, InstalledApp};
 use reflex_gate::{normalize, WordGate, RISK_WORDS};
@@ -296,6 +297,67 @@ pub struct MenuRoutines {
     pub routines: Vec<Routine>,
     /// Every item left out, with its path and why.
     pub skipped: Vec<(Vec<String>, MenuSkip)>,
+    /// The shortcut of every item that has one, kept or left out, without
+    /// its title: what [`crate::standard_window_routines`] needs to know
+    /// that a chord is taken. Stored by [`SqliteStore::add_menu_scan`].
+    pub shortcuts: Vec<ScannedShortcut>,
+}
+
+impl MenuSkip {
+    /// A short name of the reason, as stored with a shortcut.
+    pub fn label(&self) -> &'static str {
+        match self {
+            MenuSkip::Unsafe { .. } => "unsafe",
+            MenuSkip::ReservedShortcut => "reserved_shortcut",
+            MenuSkip::SystemMenu => "system_menu",
+            MenuSkip::PrivateSubmenu => "private",
+            MenuSkip::NoTitle => "no_title",
+            MenuSkip::AmbiguousTitle => "ambiguous_title",
+            MenuSkip::Duplicate => "duplicate",
+        }
+    }
+
+    /// How far the item's title may be trusted to say which standard
+    /// command it is.
+    fn trust(&self) -> ItemTrust {
+        match self {
+            MenuSkip::Unsafe { .. } | MenuSkip::ReservedShortcut | MenuSkip::SystemMenu => {
+                ItemTrust::Never
+            }
+            MenuSkip::PrivateSubmenu | MenuSkip::NoTitle => ItemTrust::ExactOnly,
+            MenuSkip::AmbiguousTitle | MenuSkip::Duplicate => ItemTrust::Title,
+        }
+    }
+}
+
+/// The shortcuts of every item of a scan, with what each clearly is (see
+/// [`ScannedShortcut`]). The title is never kept.
+fn scanned_shortcuts(
+    items: &[MenuItem],
+    skipped: &[(Vec<String>, MenuSkip)],
+) -> Vec<ScannedShortcut> {
+    let mut out = Vec::new();
+    for item in items {
+        let Some(chord) = item
+            .shortcut
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        else {
+            continue;
+        };
+        let why = skipped
+            .iter()
+            .find(|(p, _)| *p == item.path)
+            .map(|(_, r)| r);
+        let trust = why.map_or(ItemTrust::Title, MenuSkip::trust);
+        out.push(ScannedShortcut {
+            chord: chord.to_owned(),
+            same_as: standard_commands_of(&title_trigger(item.title()), chord, trust),
+            skipped: why.map(|r| r.label().to_owned()),
+        });
+    }
+    out
 }
 
 /// The first words of a title that name a reversible verb frame, and the
@@ -489,6 +551,7 @@ pub fn menu_routines_with_skipped(app: &InstalledApp, items: &[MenuItem]) -> Men
     if key.is_empty() || key.contains(char::is_whitespace) || key.contains(['{', '}']) {
         out.skipped
             .extend(items.iter().map(|i| (i.path.clone(), MenuSkip::NoTitle)));
+        out.shortcuts = scanned_shortcuts(items, &out.skipped);
         return out;
     }
     // Titles across every item, for the press-by-title route.
@@ -635,6 +698,7 @@ pub fn menu_routines_with_skipped(app: &InstalledApp, items: &[MenuItem]) -> Men
             promotion: Default::default(),
         });
     }
+    out.shortcuts = scanned_shortcuts(items, &out.skipped);
     out
 }
 
@@ -723,6 +787,21 @@ fn now_ms() -> u64 {
 }
 
 impl SqliteStore {
+    /// Stores a whole scan of one app ([`menu_routines_with_skipped`]): its
+    /// routines as [`SqliteStore::add_menu_routines`] does, and the
+    /// shortcuts of every item, kept or left out
+    /// ([`MenuRoutines::shortcuts`]), which the standard window commands
+    /// need ([`crate::standard_window_routines`]). Returns how many
+    /// routines were stored.
+    pub fn add_menu_scan(
+        &self,
+        bundle_id: &str,
+        version: &str,
+        scan: &MenuRoutines,
+    ) -> Result<usize, StoreError> {
+        self.store_menu_scan(bundle_id, version, &scan.routines, Some(&scan.shortcuts))
+    }
+
     /// Stores the menu routines of one app, replacing every earlier one of
     /// that bundle id, records `version` (the app's version or a hash of
     /// its item list) and the time as its scan state, and makes them
@@ -731,11 +810,25 @@ impl SqliteStore {
     /// also has. A routine that is not a well-formed menu routine of this
     /// bundle id (as [`menu_routines`] makes them) is not stored. Returns
     /// how many were stored.
+    ///
+    /// The shortcuts of the items left out are not known here, so the app
+    /// gets no standard window commands until it is stored with
+    /// [`SqliteStore::add_menu_scan`].
     pub fn add_menu_routines(
         &self,
         bundle_id: &str,
         version: &str,
         routines: &[Routine],
+    ) -> Result<usize, StoreError> {
+        self.store_menu_scan(bundle_id, version, routines, None)
+    }
+
+    fn store_menu_scan(
+        &self,
+        bundle_id: &str,
+        version: &str,
+        routines: &[Routine],
+        shortcuts: Option<&[ScannedShortcut]>,
     ) -> Result<usize, StoreError> {
         let key = bundle_id.trim().to_lowercase();
         if key.is_empty() {
@@ -743,6 +836,10 @@ impl SqliteStore {
         }
         let good: Vec<&Routine> = routines.iter().filter(|r| well_formed(r, &key)).collect();
         let n = good.len();
+        let shortcuts = shortcuts
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(engine)?;
         self.write(|c| {
             c.execute("DELETE FROM menu_routines WHERE bundle_id = ?1", [&key])
                 .map_err(engine)?;
@@ -755,12 +852,15 @@ impl SqliteStore {
                 .map_err(engine)?;
             }
             c.execute(
-                "INSERT INTO menu_scans (bundle_id, version, scanned_ms) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (bundle_id) DO UPDATE SET version = ?2, scanned_ms = ?3",
+                "INSERT INTO menu_scans (bundle_id, version, scanned_ms, shortcuts)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (bundle_id) DO UPDATE
+                 SET version = ?2, scanned_ms = ?3, shortcuts = ?4",
                 params![
                     key,
                     version,
-                    i64::try_from(now_ms()).unwrap_or(i64::MAX)
+                    i64::try_from(now_ms()).unwrap_or(i64::MAX),
+                    shortcuts
                 ],
             )
             .map_err(engine)?;
@@ -768,6 +868,30 @@ impl SqliteStore {
         })?;
         self.regenerate()?;
         Ok(n)
+    }
+
+    /// The stored shortcuts of every scanned app, by lowercased bundle id:
+    /// `None` for a scan stored without them, or whose record no longer
+    /// reads.
+    pub(crate) fn menu_scan_shortcuts(
+        &self,
+    ) -> Result<HashMap<String, Option<Vec<ScannedShortcut>>>, StoreError> {
+        let c = self.conn();
+        let mut st = c
+            .prepare("SELECT bundle_id, shortcuts FROM menu_scans")
+            .map_err(engine)?;
+        let rows = st
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .map_err(engine)?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (key, json) = row.map_err(engine)?;
+            let list = json.and_then(|j| serde_json::from_str::<Vec<ScannedShortcut>>(&j).ok());
+            out.insert(key, list);
+        }
+        Ok(out)
     }
 
     /// The version (or item-list hash) and time, Unix milliseconds, of the

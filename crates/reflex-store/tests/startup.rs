@@ -572,12 +572,18 @@ fn an_app_with_a_qualifier_answers_to_its_short_name() {
         "focus t3 code",
         "start t3 code",
         "open t3 code beta",
+        "open t3",
+        "go to t3",
     ] {
         assert!(o.contains(&t.to_owned()), "{t} missing from {o:?}");
     }
     // The full name comes first.
     assert_eq!(o[0], "open t3 code beta");
-    assert_eq!(o.len(), 22, "10 phrasings and the name alone x 2 names");
+    assert_eq!(
+        o.len(),
+        33,
+        "10 phrasings and the name alone x 3 names (t3 code beta, t3 code, t3)"
+    );
     let q = triggers_of(&quit, "quit.com.t3tools.t3code");
     assert!(q.contains(&"quit t3 code".to_owned()));
     assert!(q.contains(&"close t3 code beta".to_owned()));
@@ -800,8 +806,9 @@ fn short_names_drop_generic_words_and_use_distinct_words() {
     // Shared by two apps and the full name of neither: nobody's.
     assert!(owner(&open, "open google").is_empty());
     assert!(owner(&quit, "quit google").is_empty());
-    // Too short or generic: never a name alone.
-    assert!(owner(&open, "open t3").is_empty());
+    // A first word with a digit, of one app only, names it alone.
+    assert_eq!(owner(&open, "open t3"), ["open.com.t3tools.t3code"]);
+    // Generic: never a name alone.
     assert!(owner(&open, "open browser").is_empty());
     // A hand-written trigger keeps its routine.
     let mut mine = open_routines(&[app("Brave Browser", "com.brave.Browser")], &[]).remove(0);
@@ -956,4 +963,47 @@ fn itunes_opens_and_quits_music_unless_an_itunes_is_installed() {
     let quit = quit_routines(&apps, &[]);
     assert_eq!(answering(&open, "open itunes"), ["open.com.apple.itunes"]);
     assert_eq!(answering(&quit, "quit itunes"), ["quit.com.apple.itunes"]);
+}
+
+#[test]
+fn a_distinctive_first_word_names_one_app_and_a_shared_one_nobody() {
+    let owner = |rs: &[reflex_types::Routine], t: &str| -> Vec<String> {
+        rs.iter()
+            .filter(|r| r.triggers.iter().any(|x| x == t))
+            .map(|r| r.id.to_string())
+            .collect()
+    };
+    // "T3 Code" alone: "t3" is its name ("go back to t3", "open t3").
+    let apps = [
+        app("T3 Code", "com.example.t3code"),
+        app("Google Chrome", "com.google.Chrome"),
+        app("The Unarchiver", "com.example.unarchiver"),
+        app("Microsoft Word", "com.microsoft.Word"),
+    ];
+    let open = open_routines(&apps, &[]);
+    assert_eq!(owner(&open, "open t3"), ["open.com.example.t3code"]);
+    assert_eq!(owner(&open, "switch to t3"), ["open.com.example.t3code"]);
+    // Vendor and common first words are never a name; last words still are.
+    assert!(owner(&open, "open google").is_empty());
+    assert!(owner(&open, "open the").is_empty());
+    assert!(owner(&open, "open microsoft").is_empty());
+    assert_eq!(owner(&open, "open chrome"), ["open.com.google.chrome"]);
+    assert_eq!(
+        owner(&open, "open unarchiver"),
+        ["open.com.example.unarchiver"]
+    );
+
+    // Two apps share the first word: neither gets it.
+    let apps = [
+        app("T3 Code", "com.example.t3code"),
+        app("T3 Chat", "com.example.t3chat"),
+    ];
+    let open = open_routines(&apps, &[]);
+    assert!(owner(&open, "open t3").is_empty());
+    assert_eq!(owner(&open, "open t3 code"), ["open.com.example.t3code"]);
+    assert_eq!(owner(&open, "open t3 chat"), ["open.com.example.t3chat"]);
+
+    // A number alone is never a name.
+    let open = open_routines(&[app("2048 Game", "com.example.game")], &[]);
+    assert!(owner(&open, "open 2048").is_empty());
 }

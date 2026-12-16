@@ -6,7 +6,7 @@
 //! nothing brought forward), makes one routine per safe item
 //! ([`reflex_store::menu_routines_with_skipped`]: unsafe items are not
 //! generated at all) and stores them with the app's version
-//! ([`crate::session::StoreLoader::add_menu_routines`]). The session scans
+//! ([`crate::session::StoreLoader::add_menu_scan`]). The session scans
 //! the app in question when a request matched nothing, and the frontmost
 //! app in the background at start and after each request
 //! ([`MenuParts::background`]). Reflex's own menus are never read.
@@ -380,9 +380,9 @@ impl MenuScanner {
         let version = self
             .version_of(&installed)
             .unwrap_or_else(|| items_version(&items));
-        let stored =
-            self.loader
-                .add_menu_routines(&installed.bundle_id, &version, &made.routines)?;
+        let stored = self
+            .loader
+            .add_menu_scan(&installed.bundle_id, &version, &made)?;
         let with_shortcut = made
             .routines
             .iter()

@@ -242,9 +242,15 @@ pub(crate) struct Compiled {
     pub generated_app: bool,
     /// Generated from the app's menu bar ([`is_menu_routine`]).
     pub menu: bool,
-    /// For a menu routine: the spoken names of its app (those its app's
-    /// generated open and quit routines use), as words.
+    /// Only launches or quits its app ([`app_level`]).
+    pub app_level: bool,
+    /// The spoken names of the routine's app (those its app's generated
+    /// open and quit routines use), as words.
     pub own_names: Vec<Vec<String>>,
+    /// Every name [`AppNames`] knows for the routine's app, as words, for
+    /// the matching scope ([`Tier1::names_app`]). Empty for no app or the
+    /// `system` app.
+    pub scope_names: Vec<Vec<String>>,
     pub triggers: Vec<Template>,
     pub negatives: Vec<Template>,
     pub opposites: Vec<Template>,
@@ -356,6 +362,11 @@ fn has_required(parts: &[Part], optional: &[bool]) -> bool {
 /// articles, `my`, politeness, `to`.
 const OPTIONAL_WORDS: &[&str] = &["the", "a", "an", "my", "please", "to"];
 
+/// Words that may follow a bare verb before its object (`send a message
+/// to`, `open the`): a request of a verb and only these leaves the
+/// frame's required slot empty. No pronoun: `close it` names its object.
+const LEAD_INS: &[&str] = &["the", "a", "an", "my", "to", "for", "with", "about", "up"];
+
 /// The same for an irreversible routine: articles only.
 const OPTIONAL_ARTICLES: &[&str] = &["the", "a", "an", "my"];
 
@@ -414,7 +425,9 @@ impl Compiled {
             sound_forms: Vec::new(),
             generated_app: is_generated_app_routine(&routine),
             menu: is_menu_routine(&routine),
+            app_level: app_level(&routine),
             own_names: Vec::new(),
+            scope_names: Vec::new(),
             routine,
         }
     }
@@ -442,21 +455,21 @@ impl Compiled {
                     .unwrap_or_default();
                 frames.leading(&lead).map(|h| h.frame.verb)
             });
-        let mut names: Vec<Vec<String>> = Vec::new();
-        if reversible {
-            if let Some(v) = self.routine.valid_for.as_ref() {
-                if v.app.as_str() != "system" {
-                    for n in apps.names(v.app.as_str()) {
-                        let w = fold_numbers(raw_words(&n));
-                        if !w.is_empty() && !names.contains(&w) {
-                            names.push(w);
-                        }
+        let mut all_names: Vec<Vec<String>> = Vec::new();
+        if let Some(v) = self.routine.valid_for.as_ref() {
+            if v.app.as_str() != "system" {
+                for n in apps.names(v.app.as_str()) {
+                    let w = fold_numbers(raw_words(&n));
+                    if !w.is_empty() && !all_names.contains(&w) {
+                        all_names.push(w);
                     }
                 }
             }
-            // Longest first, so `apple calendar` goes whole.
-            names.sort_by_key(|n| std::cmp::Reverse(n.len()));
         }
+        // Longest first, so `apple calendar` goes whole.
+        all_names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+        self.scope_names = all_names.clone();
+        let names: Vec<Vec<String>> = if reversible { all_names } else { Vec::new() };
         self.relax = Relax {
             words: optional_words.iter().map(|w| (*w).to_owned()).collect(),
             app_names: names.clone(),
@@ -647,9 +660,52 @@ pub(crate) fn is_menu_routine(r: &Routine) -> bool {
         && r.valid_for.is_some()
 }
 
+/// True for an app-level routine: one of the store's generated open and
+/// quit routines, or a routine without slots whose every route only
+/// launches (brings forward) or quits an app (`open calendar`, `quit
+/// slack`). Not one that does anything after the launch (`show the month
+/// view`, whose route launches Calendar and then presses a key).
+fn app_level(r: &Routine) -> bool {
+    is_generated_app_routine(r)
+        || (r.slots.is_empty()
+            && !r.routes.is_empty()
+            && r.routes.iter().all(|r| {
+                let steps = r.steps();
+                matches!(r, Route::Ui { .. })
+                    && !steps.is_empty()
+                    && steps.iter().all(|s| {
+                        matches!(
+                            s.action,
+                            reflex_types::StepAction::Launch(_) | reflex_types::StepAction::Quit(_)
+                        )
+                    })
+            }))
+}
+
 enum Candidate {
     Ok(Box<Tier1Match>),
     Vetoed(String),
+}
+
+/// Whether the matching scope of plan v2, section 7.4 applies
+/// ([`Tier1::in_scope`]). Only the search for an undo leaves it off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope<'a> {
+    /// Applies. The words are the whole request a clause belongs to: an
+    /// app named anywhere in it is named for each of its clauses (`open
+    /// slack and dm jack`).
+    Scoped(&'a [String]),
+    Unscoped,
+}
+
+impl Scope<'_> {
+    /// The words of the whole request, when the scope applies.
+    fn request(&self) -> Option<&[String]> {
+        match self {
+            Scope::Scoped(w) => Some(w),
+            Scope::Unscoped => None,
+        }
+    }
 }
 
 impl Tier1 {
@@ -718,7 +774,7 @@ impl Tier1 {
                 }
             }
         }
-        for c in routines.iter_mut().filter(|c| c.menu) {
+        for c in routines.iter_mut() {
             if let Some(v) = &c.routine.valid_for {
                 c.own_names = spoken
                     .get(&v.app.as_str().to_lowercase())
@@ -838,13 +894,35 @@ impl Tier1 {
         words: Vec<String>,
         hearing: Hearing,
     ) -> Result<Tier1Result, StoreError> {
-        let strict = self.match_words_strict_as(words, hearing)?;
+        self.match_as(words, hearing, Scope::Scoped(&[]))
+    }
+
+    /// [`Tier1::match_words_as`] for one clause of `request`, the whole
+    /// request's words: an app `request` names counts as named by the
+    /// clause for the matching scope ([`Tier1::in_scope`]).
+    pub fn match_clause_as(
+        &self,
+        words: Vec<String>,
+        hearing: Hearing,
+        request: &[String],
+    ) -> Result<Tier1Result, StoreError> {
+        self.match_as(words, hearing, Scope::Scoped(request))
+    }
+
+    /// [`Tier1::match_words_as`], with or without the matching scope.
+    fn match_as(
+        &self,
+        words: Vec<String>,
+        hearing: Hearing,
+        scope: Scope<'_>,
+    ) -> Result<Tier1Result, StoreError> {
+        let strict = self.strict_as(words, hearing, scope)?;
         if hearing == Hearing::Partial {
             return Ok(strict);
         }
         if strict.confident().is_some_and(|m| m.free_text) {
             // A free-text slot took words: a loose match without one wins.
-            let loose = self.relaxed(&strict.words, hearing)?;
+            let loose = self.relaxed(&strict.words, hearing, scope)?;
             if loose.confident().is_some_and(|l| !l.free_text) {
                 return Ok(loose);
             }
@@ -853,7 +931,7 @@ impl Tier1 {
         if !matches!(strict.outcome, Tier1Outcome::NoMatch) {
             return Ok(strict);
         }
-        let loose = self.relaxed(&strict.words, hearing)?;
+        let loose = self.relaxed(&strict.words, hearing, scope)?;
         Ok(match loose.outcome {
             Tier1Outcome::NoMatch => Tier1Result {
                 shadow: if strict.shadow.is_empty() {
@@ -880,7 +958,12 @@ impl Tier1 {
     /// - negatives and opposites still veto, on the words as said;
     /// - matches that tie are ambiguous, unless exactly one is for the
     ///   frontmost app.
-    fn relaxed(&self, words: &[String], hearing: Hearing) -> Result<Tier1Result, StoreError> {
+    fn relaxed(
+        &self,
+        words: &[String],
+        hearing: Hearing,
+        scope: Scope<'_>,
+    ) -> Result<Tier1Result, StoreError> {
         let hit = self.frames.leading(words);
         let verb = hit.as_ref().map(|h| &h.frame);
         let mut active = Vec::new();
@@ -898,6 +981,12 @@ impl Tier1 {
             if c.menu && !self.menu_allowed(c, words, None, hearing) {
                 continue;
             }
+            let in_scope = match scope.request() {
+                None => true,
+                Some(req) => {
+                    self.scope_allows(c, words, None, &[]) || self.names_app(c, req, None, &[])
+                }
+            };
             let mut tries: Vec<&[String]> = vec![words];
             if !c.irreversible {
                 // Another app named: not this routine's request.
@@ -958,7 +1047,11 @@ impl Tier1 {
             let Some((ti, a, t_words)) = best else {
                 continue;
             };
+            // Out of scope: only a veto counts. A typo of the app's name
+            // that the alignment took for it names the app.
+            let in_scope = in_scope || self.scope_allows(c, words, None, &a.fuzzy);
             match self.finish(c, ti, a, t_words, words, verb)? {
+                Some(Candidate::Ok(_)) if !in_scope => {}
                 Some(Candidate::Ok(m)) if c.active() => active.push(*m),
                 Some(Candidate::Ok(m)) => inactive.push(*m),
                 Some(Candidate::Vetoed(rule)) if c.active() => {
@@ -1163,6 +1256,7 @@ impl Tier1 {
             };
             if !c.active()
                 || c.menu
+                || !self.scope_allows(c, words, None, &[])
                 || !c.routine.slots.is_empty()
                 || v.app.as_str() == "system"
                 || !self.frames.shares(said, verb)
@@ -1289,7 +1383,12 @@ impl Tier1 {
         let said = self.frames.leading(words).map(|x| x.words);
         let mut hits: Vec<(usize, usize, f32, Vec<String>)> = Vec::new();
         for (ci, c) in self.routines.iter().enumerate() {
-            if !c.active() || c.generated_app || c.menu || c.irreversible {
+            if !c.active()
+                || c.generated_app
+                || c.menu
+                || c.irreversible
+                || !self.scope_allows(c, words, None, &[])
+            {
                 continue;
             }
             for (ti, lits, key) in &c.sound_forms {
@@ -1408,7 +1507,7 @@ impl Tier1 {
     /// alias replaced by its verb ([`Tier1::match_words`] without the loose
     /// pass).
     pub fn match_words_strict(&self, words: Vec<String>) -> Result<Tier1Result, StoreError> {
-        self.match_words_strict_as(words, Hearing::Whole)
+        self.strict_as(words, Hearing::Whole, Scope::Scoped(&[]))
     }
 
     /// [`Tier1::match_words_strict`] for a request heard as `hearing`.
@@ -1417,7 +1516,17 @@ impl Tier1 {
         words: Vec<String>,
         hearing: Hearing,
     ) -> Result<Tier1Result, StoreError> {
-        let first = self.match_words_once(words, hearing)?;
+        self.strict_as(words, hearing, Scope::Scoped(&[]))
+    }
+
+    /// [`Tier1::match_words_strict_as`], with or without the matching scope.
+    fn strict_as(
+        &self,
+        words: Vec<String>,
+        hearing: Hearing,
+        scope: Scope<'_>,
+    ) -> Result<Tier1Result, StoreError> {
+        let first = self.match_words_once(words, hearing, scope)?;
         if !matches!(first.outcome, Tier1Outcome::NoMatch) {
             return Ok(first);
         }
@@ -1433,7 +1542,7 @@ impl Tier1 {
         }
         let mut swapped = verb;
         swapped.extend_from_slice(&first.words[hit.words..]);
-        let second = self.match_words_once(swapped, hearing)?;
+        let second = self.match_words_once(swapped, hearing, scope)?;
         // A veto found with the frame's verb stands.
         Ok(match second.outcome {
             Tier1Outcome::NoMatch | Tier1Outcome::MissingObject { .. } => first,
@@ -1453,6 +1562,7 @@ impl Tier1 {
         &self,
         words: Vec<String>,
         hearing: Hearing,
+        scope: Scope<'_>,
     ) -> Result<Tier1Result, StoreError> {
         let frame = self.frames.leading(&words);
         if words.is_empty() {
@@ -1468,7 +1578,7 @@ impl Tier1 {
         let mut inactive = Vec::new();
         let mut vetoes: Vec<(RoutineId, String)> = Vec::new();
         for c in &self.routines {
-            match self.candidate(c, &words, verb, hearing)? {
+            match self.candidate(c, &words, verb, hearing, scope)? {
                 Some(Candidate::Ok(m)) if c.active() => active.push(*m),
                 Some(Candidate::Ok(m)) => inactive.push(*m),
                 Some(Candidate::Vetoed(rule)) if c.active() => {
@@ -1489,15 +1599,20 @@ impl Tier1 {
             Tier1Outcome::Vetoed { routine, rule }
         } else if let Some(v) = self.negated(&words)? {
             v
-        } else if let Some(h) = frame.as_ref().filter(|h| h.words == words.len()) {
+        } else if let Some(m) = self.trailing_slot_empty(&words, hearing, scope) {
+            Tier1Outcome::Match(m)
+        } else if let Some((h, slot)) = frame.as_ref().and_then(|h| {
+            // A required slot left empty: the verb, and at most words that
+            // lead to an object (`send a message to`, `open the`).
+            let slot = h.frame.required_slots.first()?;
+            words[h.words..]
+                .iter()
+                .all(|w| LEAD_INS.contains(&w.as_str()))
+                .then_some((h, slot.clone()))
+        }) {
             Tier1Outcome::MissingObject {
                 verb: h.frame.verb.clone(),
-                slot: h
-                    .frame
-                    .required_slots
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "object".to_owned()),
+                slot,
             }
         } else {
             Tier1Outcome::NoMatch
@@ -1508,6 +1623,81 @@ impl Tier1 {
             outcome,
             shadow,
         })
+    }
+
+    /// A whole request that is a trigger up to its last part, a slot the
+    /// request leaves empty (`search the web for`, `google`): that
+    /// routine, asking for that slot only (plan v2, section 7.1). Only on a
+    /// whole final or typed request (a partial is still being said), for
+    /// one active routine in scope whose spec asks for the slot when it is
+    /// missing; with several, none.
+    fn trailing_slot_empty(
+        &self,
+        words: &[String],
+        hearing: Hearing,
+        scope: Scope<'_>,
+    ) -> Option<Tier1Match> {
+        if hearing != Hearing::Whole || words.is_empty() {
+            return None;
+        }
+        let mut found: Vec<Tier1Match> = Vec::new();
+        for c in self.routines.iter().filter(|c| c.active() && !c.menu) {
+            let in_scope = |t: &Template| match scope.request() {
+                None => true,
+                Some(req) => {
+                    self.scope_allows(c, words, Some(t), &[]) || self.names_app(c, req, None, &[])
+                }
+            };
+            for (ti, t) in c.triggers.iter().enumerate() {
+                let Some((Part::Slot(slot), head)) = t.parts.split_last() else {
+                    continue;
+                };
+                let asks = c
+                    .routine
+                    .slots
+                    .get(slot)
+                    .is_some_and(|spec| spec.missing == Missing::Ask);
+                let lits: Vec<&str> = head
+                    .iter()
+                    .map_while(|p| match p {
+                        Part::Lit(w) => Some(w.as_str()),
+                        Part::Slot(_) => None,
+                    })
+                    .collect();
+                if !asks
+                    || lits.len() != head.len()
+                    || lits.len() != words.len()
+                    || !lits.iter().zip(words).all(|(l, w)| *l == w.as_str())
+                    || !in_scope(t)
+                {
+                    continue;
+                }
+                if found.iter().any(|m| m.routine == c.routine.id) {
+                    continue;
+                }
+                found.push(Tier1Match {
+                    routine: c.routine.id.clone(),
+                    status: c.routine.status,
+                    irreversible: c.irreversible,
+                    app: c.routine.valid_for.as_ref().map(|v| v.app.clone()),
+                    frame: self.frames.leading(words).map(|h| h.frame.verb),
+                    trigger: t.text.clone(),
+                    trigger_index: ti,
+                    confidence: 1.0,
+                    accept: c.routine.thresholds.accept,
+                    literals: lits.len(),
+                    slots: SlotValues::new(),
+                    pending: vec![PendingSlot::Missing { slot: slot.clone() }],
+                    fuzzy: Vec::new(),
+                    free_text: false,
+                    sound_alike: None,
+                });
+            }
+        }
+        match found.len() {
+            1 => found.pop(),
+            _ => None,
+        }
     }
 
     /// Ranks the matches of active routines.
@@ -1602,6 +1792,7 @@ impl Tier1 {
         words: &[String],
         frame: Option<&VerbFrame>,
         hearing: Hearing,
+        scope: Scope<'_>,
     ) -> Result<Option<Candidate>, StoreError> {
         let bare = c.generated_app && frame.is_none();
         if bare && hearing != Hearing::Whole {
@@ -1635,7 +1826,19 @@ impl Tier1 {
         if c.menu && !self.menu_allowed(c, words, Some(&c.triggers[ti]), hearing) {
             return Ok(None);
         }
-        self.finish(c, ti, a, words, words, frame)
+        let in_scope = match scope.request() {
+            None => true,
+            Some(req) => {
+                self.scope_allows(c, words, Some(&c.triggers[ti]), &a.fuzzy)
+                    || self.names_app(c, req, None, &[])
+            }
+        };
+        // Out of scope, only a veto counts: a negation or an opposite of
+        // another app's routine still means nothing runs.
+        Ok(match self.finish(c, ti, a, words, words, frame)? {
+            Some(Candidate::Ok(_)) if !in_scope => None,
+            other => other,
+        })
     }
 
     /// Vetoes and slots of the alignment `a` of trigger `ti` with `words`.
@@ -1813,7 +2016,10 @@ impl Tier1 {
             let Ok(text) = render(opp, slots) else {
                 continue;
             };
-            if let Tier1Outcome::Match(m) = self.match_text(&text)?.outcome {
+            // Unscoped: the undo belongs to the routine that ran, whatever
+            // app is in front now.
+            let found = self.match_as(normalize(&text), Hearing::Whole, Scope::Unscoped)?;
+            if let Tier1Outcome::Match(m) = found.outcome {
                 let app_step = self
                     .compiled(&m.routine)
                     .is_some_and(|o| self.opens_or_quits_app(o));
@@ -1842,23 +2048,83 @@ impl Tier1 {
         if hearing == Hearing::Partial {
             return false;
         }
-        let names = || c.own_names.iter().chain(&c.relax.app_names);
-        let holds = |seq: &[String]| {
-            names().any(|n| !n.is_empty() && seq.windows(n.len()).any(|w| w == &n[..]))
+        self.names_app(c, words, trigger, &[]) || self.app_in_front(c)
+    }
+
+    /// True when the request names the routine's app: its words hold one of
+    /// the app's names, or `trigger`, aligned with every word, holds one
+    /// (`new note in obsidian`), or a word the alignment took for a name
+    /// (`fuzzy`, a typo of it) is one.
+    fn names_app(
+        &self,
+        c: &Compiled,
+        words: &[String],
+        trigger: Option<&Template>,
+        fuzzy: &[FuzzyHit],
+    ) -> bool {
+        let names = || {
+            c.own_names
+                .iter()
+                .chain(&c.scope_names)
+                .filter(|n| !n.is_empty())
         };
-        let named = holds(words)
+        let holds = |seq: &[String]| names().any(|n| seq.windows(n.len()).any(|w| w == &n[..]));
+        holds(words)
             || trigger.is_some_and(|t| {
                 let lits: Vec<String> = t.literals().map(str::to_owned).collect();
                 holds(&lits)
-            });
-        if named {
-            return true;
-        }
+            })
+            || fuzzy.iter().any(|f| {
+                let w = fold_numbers(raw_words(&f.name));
+                names().any(|n| *n == w)
+            })
+    }
+
+    /// True when the routine's app is the frontmost app.
+    fn app_in_front(&self, c: &Compiled) -> bool {
         let (Some(front), Some(v)) = (&self.frontmost, &c.routine.valid_for) else {
             return false;
         };
         self.apps.display(front.as_str()).to_lowercase()
             == self.apps.display(v.app.as_str()).to_lowercase()
+    }
+
+    /// True for a routine that is a candidate whatever app is in front
+    /// (plan v2, section 7.4): a system route (no app, or the `system`
+    /// app), or an app-level routine (`app_level`: launch, bring forward
+    /// or quit the app, nothing else). Never a menu routine.
+    fn global(&self, c: &Compiled) -> bool {
+        !c.menu
+            && (c
+                .routine
+                .valid_for
+                .as_ref()
+                .is_none_or(|v| v.app.as_str() == "system")
+                || c.app_level)
+    }
+
+    /// The matching scope (plan v2, section 7.4): a routine is a candidate
+    /// when it is global ([`Tier1::global`]), when the request names its
+    /// app ([`Tier1::names_app`]), or when its app is the frontmost app.
+    /// With no frontmost app known (a typed request from the command
+    /// line), only the first two.
+    fn scope_allows(
+        &self,
+        c: &Compiled,
+        words: &[String],
+        trigger: Option<&Template>,
+        fuzzy: &[FuzzyHit],
+    ) -> bool {
+        self.global(c) || self.app_in_front(c) || self.names_app(c, words, trigger, fuzzy)
+    }
+
+    /// True when the routine is in the matching scope for these words
+    /// (plan v2, section 7.4): global (a system route, or one that only
+    /// opens, brings forward or quits its app), its app named in the
+    /// words, or its app in front. The tier 2 shortlist uses it.
+    pub fn in_scope(&self, routine: &RoutineId, words: &[String]) -> bool {
+        self.compiled(routine)
+            .is_some_and(|c| self.scope_allows(c, words, None, &[]))
     }
 
     /// True when the routine opens or quits an app and does nothing else:

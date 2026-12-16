@@ -5,13 +5,11 @@
 //   capsule (about 168 x 30 pt) that is always on screen, on every Space and
 //   over full-screen apps. It does not take focus by existing. A click on it
 //   or the shortcut (default Option+Space) expands it to a one-line field
-//   (320 pt) that takes typing; after Return or Esc it collapses again. The
-//   DRY / REAL badge at its left shows the mode and is a switch (the human's
-//   choice): a click on it goes to Real input through the same path as the
-//   menu (permission check, prompts, guidance; it stays dry when one is
-//   missing) or back to dry run. A click on the badge never expands the
-//   field; a drag that starts on it still moves the pill. REAL stays red,
-//   and the menu bar's REAL indicator stays. Results show in a small line
+//   (320 pt) that takes typing; after Return or Esc it collapses again. It
+//   shows no mode badge: real input is the normal case and shows nothing;
+//   dry run shows a dashed outline and "dry run" in the placeholder, so it
+//   cannot be taken for real. The mode is switched in Settings and the
+//   menu (the menu bar's REAL indicator stays). Results show in a small line
 //   attached above the pill (RequestDisplay decides the text and how long
 //   it stays; nothing stays after a request ended). While the engine works
 //   on a "Looking for …" / "Thinking…" notice, the line shows a spinner.
@@ -25,8 +23,17 @@
 //   takes key while open and, like submit, gives the keyboard back before
 //   the answer is sent (ConfirmPrompt decides the order).
 //   Drag it anywhere on its background; the spot is remembered and kept on
-//   a screen. Hover shows a small close button; right-click has Hide pill,
+//   a screen. Hover fades in a small x at its top-left that hides the pill
+//   (the shortcut or the menu brings it back); right-click has Hide pill,
 //   Reset position and Permissions….
+//
+//   Motion (all visual, never delaying input or text, shorter or off with
+//   Reduce Motion or "Reduce animations"; timings in Motion): the pill
+//   scales in from the cursor and out when hidden; a glow breathes while
+//   the talk key is held; new words fade up as they are heard; a shimmer
+//   runs while a request works; a check and a short green glow on success,
+//   a shake and a red glow on failure; the result line and the confirm
+//   prompt spring in; the countdown ring depletes smoothly.
 // - The pop-up (pill hidden, e.g. Edit last transcript): the same field,
 //   expanded, near the top of the active screen; gone after Return or Esc.
 //
@@ -57,9 +64,8 @@ final class CommandPanelWindow: NSPanel {
 }
 
 /// The pill's surface outside the text: a drag moves the window, a click
-/// (no movement) is reported with where it was (PillClick decides: the
-/// badge switches the mode, elsewhere expands), a right-click shows the
-/// pill's menu. The
+/// (no movement) is reported with where it was (PillClick decides: it
+/// expands a collapsed pill), a right-click shows the pill's menu. The
 /// drag is tracked here rather than left to the window server, so it works
 /// the same on a non-activating panel that is not key.
 private class DragSurfaceBase: NSView {
@@ -126,69 +132,124 @@ private final class GlyphView: NSView {
     }
 }
 
-/// The DRY / REAL badge, drawn (so it renders offscreen too). It is a
-/// switch: clicks reach the surface under it (so a drag still moves the
-/// pill) and PillClick sends a click here to the mode switch. Hovering
-/// highlights it and shows the pointing hand.
-private final class BadgeView: NSView {
-    var mode: Mode = .dryRun { didSet { needsDisplay = true } }
-    var hovered = false { didSet { needsDisplay = true } }
-    private var area: NSTrackingArea?
+/// Dry run's mark: a quiet dashed outline round the pill (real input, the
+/// normal case, has none). Drawn, so it renders offscreen too.
+private final class DryOutline: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let area { removeTrackingArea(area) }
-        let a = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
-                               owner: self, userInfo: nil)
-        addTrackingArea(a)
-        area = a
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        hovered = true
-        NSCursor.pointingHand.set()
-    }
-    override func mouseMoved(with event: NSEvent) { NSCursor.pointingHand.set() }
-    override func mouseExited(with event: NSEvent) {
-        hovered = false
-        NSCursor.arrow.set()
-    }
-
     override func draw(_ dirtyRect: NSRect) {
-        let real = mode == .real
-        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
-                                xRadius: bounds.height / 2, yRadius: bounds.height / 2)
-        let fill: NSColor = real
-            ? (hovered ? NSColor.systemRed.blended(withFraction: 0.2, of: .white) ?? .systemRed : .systemRed)
-            : NSColor.labelColor.withAlphaComponent(hovered ? 0.22 : 0.12)
-        fill.setFill()
-        path.fill()
-        if hovered {
-            (real ? NSColor.white.withAlphaComponent(0.6) : NSColor.controlAccentColor.withAlphaComponent(0.8)).setStroke()
-            path.lineWidth = 1
-            path.stroke()
-        }
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 8.5, weight: .bold),
-            .foregroundColor: real ? NSColor.white : NSColor.secondaryLabelColor,
-            .kern: 0.4,
-        ]
-        let s = NSAttributedString(string: ResultLine.badge(mode), attributes: attrs)
-        let size = s.size()
-        s.draw(at: NSPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2))
+        let r = bounds.insetBy(dx: 1, dy: 1)
+        let path = NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2)
+        path.lineWidth = 1
+        path.setLineDash([3.5, 3], count: 2, phase: 0)
+        NSColor.secondaryLabelColor.withAlphaComponent(0.55).setStroke()
+        path.stroke()
     }
 }
 
-/// The close button shown on hover.
+/// A soft glow round the pill, drawn as fading rings outside it (nothing
+/// under the glass). `strength` is its alpha; the colour says the state.
+private final class GlowView: NSView {
+    var color: NSColor = .systemRed { didSet { needsDisplay = true } }
+    var strength: CGFloat = 0 { didSet { if strength != oldValue { needsDisplay = true } } }
+    /// The capsule the glow surrounds, in this view's coordinates.
+    var capsule: NSRect = .zero { didSet { needsDisplay = true } }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        guard strength > 0.01, capsule.width > 0 else { return }
+        let rings = 7
+        for i in 0..<rings {
+            let d = CGFloat(i) + 0.5
+            let r = capsule.insetBy(dx: -d, dy: -d)
+            let path = NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2)
+            path.lineWidth = 1.2
+            let fall = 1 - CGFloat(i) / CGFloat(rings)
+            color.withAlphaComponent(0.5 * strength * fall * fall).setStroke()
+            path.stroke()
+        }
+        // A bright edge on the pill itself.
+        let edge = NSBezierPath(roundedRect: capsule.insetBy(dx: 0.5, dy: 0.5),
+                                xRadius: capsule.height / 2, yRadius: capsule.height / 2)
+        edge.lineWidth = 1
+        color.withAlphaComponent(0.8 * strength).setStroke()
+        edge.stroke()
+    }
+}
+
+/// The working shimmer: a soft band that sweeps across the pill. `phase`
+/// is the band's centre as a fraction of the width (Motion.shimmer).
+private final class ShimmerView: NSView {
+    var phase: CGFloat? { didSet { needsDisplay = true } }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        guard let phase else { return }
+        let b = bounds
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(roundedRect: b, xRadius: b.height / 2, yRadius: b.height / 2).addClip()
+        let c = b.minX + b.width * phase
+        let band = b.width * 0.22
+        let tint = NSColor(calibratedRed: 0.55, green: 0.45, blue: 1.0, alpha: 1)
+        let g = NSGradient(colors: [tint.withAlphaComponent(0), tint.withAlphaComponent(0.26), tint.withAlphaComponent(0)])
+        g?.draw(in: NSRect(x: c - band, y: b.minY, width: 2 * band, height: b.height), angle: 0)
+        NSGraphicsContext.restoreGraphicsState()
+    }
+}
+
+/// The success check in the result line.
+private final class CheckGlyph: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        let conf = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [.white, .systemGreen]))
+        guard let img = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "Done")?
+            .withSymbolConfiguration(conf) else { return }
+        let s = img.size
+        img.draw(in: NSRect(x: bounds.midX - s.width / 2, y: bounds.midY - s.height / 2,
+                            width: s.width, height: s.height))
+    }
+}
+
+/// The x shown at the pill's top-left on hover: it fades in and out, and
+/// takes clicks only while shown.
 private final class CloseDot: NSView {
     var onPress: () -> Void = {}
+    private(set) var shown = false
+    private var pressedIn = false
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func mouseDown(with event: NSEvent) { onPress() }
+    override func hitTest(_ point: NSPoint) -> NSView? { shown ? super.hitTest(point) : nil }
+    override func mouseDown(with event: NSEvent) {
+        pressedIn = true
+        needsDisplay = true
+    }
+    override func mouseUp(with event: NSEvent) {
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        pressedIn = false
+        needsDisplay = true
+        if inside { onPress() }
+    }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
+
+    /// Fades in or out (at once when `animated` is false).
+    func set(shown on: Bool, animated: Bool) {
+        guard on != shown || (!animated && alphaValue != (on ? 1 : 0)) else { return }
+        shown = on
+        isHidden = false
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = on ? Motion.fadeIn : Motion.fadeOut
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                animator().alphaValue = on ? 1 : 0
+            }
+        } else {
+            alphaValue = on ? 1 : 0
+        }
+        window?.invalidateCursorRects(for: self)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         let r = bounds.insetBy(dx: 1, dy: 1)
         let circle = NSBezierPath(ovalIn: r)
-        NSColor.windowBackgroundColor.setFill()
+        (pressedIn ? NSColor.controlBackgroundColor.blended(withFraction: 0.2, of: .labelColor) ?? .controlBackgroundColor
+                   : NSColor.windowBackgroundColor).setFill()
         circle.fill()
         NSColor.labelColor.withAlphaComponent(0.25).setStroke()
         circle.lineWidth = 0.75
@@ -282,7 +343,7 @@ private final class MicGlyph: NSView {
 
 /// The countdown ring of the attached confirm prompt.
 private final class RingView: NSView {
-    var fraction: CGFloat = 1 { didSet { needsDisplay = true } }
+    var fraction: CGFloat = 1 { didSet { if fraction != oldValue { needsDisplay = true } } }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override func draw(_ dirtyRect: NSRect) {
         let r = bounds.insetBy(dx: 2, dy: 2)
@@ -295,7 +356,8 @@ private final class RingView: NSView {
         arc.appendArc(withCenter: c, radius: r.width / 2, startAngle: 90, endAngle: 90 - 360 * fraction, clockwise: true)
         arc.lineWidth = 2.2
         arc.lineCapStyle = .round
-        NSColor.controlAccentColor.setStroke()
+        // Calm, then orange near the end.
+        (CountdownTint.of(remaining: Double(fraction)) == .warning ? NSColor.systemOrange : NSColor.controlAccentColor).setStroke()
         arc.stroke()
     }
 }
@@ -375,13 +437,16 @@ private final class PillRoot: NSView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let area { removeTrackingArea(area) }
-        let a = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+        // Moved as well as entered: a pill that appears under the pointer
+        // gets no "entered", and should still show its x.
+        let a = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
                                owner: self, userInfo: nil)
         addTrackingArea(a)
         area = a
     }
 
     override func mouseEntered(with event: NSEvent) { onHover(true) }
+    override func mouseMoved(with event: NSEvent) { onHover(true) }
     override func mouseExited(with event: NSEvent) { onHover(false) }
 }
 
@@ -390,7 +455,13 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private let root = PillRoot()
     private let field = PillField(string: "")
     private let glyph = GlyphView()
-    private let badge = BadgeView()
+    private let dryOutline = DryOutline()
+    private let glow = GlowView()
+    private let shimmer = ShimmerView()
+    private let check = CheckGlyph()
+    /// The mode: dry run shows a dashed outline and says so in the
+    /// placeholder; real input shows nothing.
+    private var mode: Mode = .dryRun
     private let surface = DragSurface()
     private let resultSurface = DragSurface()
     private let resultLabel = PassThroughLabel(labelWithString: "")
@@ -418,6 +489,17 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private var lineStyle: LineStyle = .normal
     private var currentLine: DisplayLine?
     private var spinnerTimer: Timer?
+    /// The live transcript last shown, for fading in only the new words.
+    private var lastPartial: String?
+    private var flowTimer: Timer?
+    /// The success or failure glow fading out.
+    private var settleTimer: Timer?
+    /// The next showPill brings the pill back from hidden: it scales in.
+    private var appearPending = false
+    /// The next close hides the pill: it scales out instead of vanishing.
+    private var hidePending = false
+    /// Bumped by every appear or hide, so a stale hide does not order out.
+    private var visibilityGeneration = 0
     private(set) var model = CommandFieldModel()
     private let renderMode: Bool
 
@@ -437,9 +519,6 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     var onHide: () -> Void = {}
     /// Permissions… in the pill's menu.
     var onPermissions: () -> Void = {}
-    /// A click on the badge: switch the mode (the shell runs the menu's
-    /// Dry run or Real input path for the mode shown).
-    var onToggleMode: (Mode) -> Void = { _ in }
     /// The line was clicked and has an action (open Microphone settings).
     var onLineAction: (LineAction) -> Void = { _ in }
     /// A line hid after its time (RequestDisplay forgets it).
@@ -462,7 +541,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered, defer: true)
 
-        // The pill: badge, field, return mark, all on the drag surface.
+        // The pill: field and return mark, on the drag surface.
         field.placeholderString = "Ask Reflex"
         field.font = .systemFont(ofSize: 12.5)
         field.isBordered = false
@@ -474,7 +553,6 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         field.lineBreakMode = .byTruncatingTail
         surface.addSubview(glyph)
         surface.addSubview(field)
-        surface.addSubview(badge)
         let radius = PillGeometry.collapsed.height / 2
         if renderMode {
             let solid = SolidCapsule()
@@ -515,6 +593,8 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         spinner.isHidden = true
         resultSurface.addSubview(mic)
         mic.isHidden = true
+        resultSurface.addSubview(check)
+        check.isHidden = true
 
         // The confirm prompt, attached above the pill.
         // Both wrap and are never cut: the prompt grows to fit them, or
@@ -572,6 +652,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             s.onDragEnd = { [weak self] in self?.dragEnded() }
             s.onMenu = { [weak self] e, v in self?.showMenu(e, in: v) }
         }
+        // The same path as Hide pill in its menu.
         closeDot.onPress = { [weak self] in self?.onHide() }
         confirmContent.onDragEnd = { [weak self] in self?.dragEnded() }
         confirmContent.onAnswer = { [weak self] yes in self?.answerConfirm(yes) }
@@ -579,14 +660,21 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         noButton.onPress = { [weak self] in self?.answerConfirm(false) }
 
         root.frame = NSRect(origin: .zero, size: panel.frame.size)
+        root.wantsLayer = true
+        root.addSubview(glow)
         root.addSubview(resultRow)
         root.addSubview(confirmRow)
         root.addSubview(pill)
+        root.addSubview(shimmer)
+        root.addSubview(dryOutline)
         root.addSubview(closeDot)
+        for v in [resultRow, confirmRow, check] as [NSView] { v.wantsLayer = true }
+        closeDot.set(shown: false, animated: false)
         root.layoutPill = { [weak self] in self?.layoutViews() }
         root.onHover = { [weak self] on in
-            self?.hovering = on
-            self?.closeDot.isHidden = !(on && (self?.model.pinned ?? false))
+            guard let self else { return }
+            self.hovering = on
+            self.closeDot.set(shown: on && self.model.pinned, animated: !self.reduced)
         }
         panel.contentView = root
         layoutViews()
@@ -608,23 +696,42 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         apply(model.open(prefill: prefill, purpose: purpose))
     }
 
-    /// Show request pill on or off.
-    func setPinned(_ on: Bool) { apply(model.setPinned(on)) }
+    /// Show request pill on or off. Coming back it scales in from the
+    /// cursor; going away it scales out (after the keyboard is given back).
+    func setPinned(_ on: Bool) {
+        appearPending = on && !panel.isVisible
+        hidePending = !on
+        apply(model.setPinned(on))
+        appearPending = false
+        hidePending = false
+    }
     var pinned: Bool { model.pinned }
 
     /// The engine said hello (true) or exited (false).
     func setEngineUp(_ up: Bool) { apply(model.engine(up: up)) }
 
-    /// The DRY / REAL badge: shows the mode, and a click on it switches.
+    /// The mode. Real input shows nothing; dry run a dashed outline and
+    /// "dry run" in the placeholder. Switched in Settings and the menu.
     func setMode(_ mode: Mode) {
-        badge.mode = mode
+        self.mode = mode
+        let dry = mode == .dryRun
+        let base: [NSAttributedString.Key: Any] = [
+            .foregroundColor: NSColor.placeholderTextColor, .font: NSFont.systemFont(ofSize: 12.5)]
+        let p = NSMutableAttributedString(string: "Ask Reflex", attributes: base)
+        if dry {
+            p.append(NSAttributedString(string: "  ·  dry run", attributes: [
+                .foregroundColor: NSColor.tertiaryLabelColor, .font: NSFont.systemFont(ofSize: 11)]))
+        }
+        field.placeholderAttributedString = p
+        dryOutline.isHidden = !dry
+        refreshTooltip()
         layoutViews()
     }
 
-    /// The badge's tooltip, for the mode it shows.
-    private var badgeTooltip: String {
-        badge.mode == .real ? "Real input is ON. Click to go back to dry run."
-            : "Dry run: nothing is sent. Click to turn on Real input."
+    /// Motion is reduced: the system's Reduce Motion or Settings.
+    private var reduced: Bool {
+        MotionPrefs(defaults: .standard)
+            .reduced(systemReduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
     }
 
     /// A result line attached to the pill (only while the pill is shown),
@@ -635,6 +742,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     func showLine(_ line: DisplayLine, attributed: NSAttributedString? = nil) {
         resultGeneration += 1
         let mine = resultGeneration
+        let wasShown = resultShown && !resultRow.isHidden
         currentLine = line
         lineStyle = line.style
         let colour: NSColor
@@ -651,41 +759,224 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             text.append(NSAttributedString(string: "Open Settings ›", attributes: [
                 .foregroundColor: NSColor.controlAccentColor, .underlineStyle: NSUnderlineStyle.single.rawValue]))
         }
-        resultLabel.attributedStringValue = TypePanel.small(text)
+        // The text is set now, in full; only the new words' alpha moves.
+        let small = TypePanel.small(text)
+        resultLabel.attributedStringValue = small
         resultLabel.toolTip = line.action == nil ? line.text : line.text + "\nClick to open Microphone settings."
         resultShown = !line.text.isEmpty
+        flowIn(line, small, partial: attributed == nil && line.style == .listening
+               && line.text != RequestDisplay.listeningText)
         setSpinner(line.style == .progress, listening: line.style == .listening)
+        if line.style != .success { check.isHidden = true }
         place(animated: false)
+        if resultShown && !wasShown { springIn(resultRow) }
+        switch line.style {
+        case .success: settle(success: true)
+        case .failure: settle(success: false)
+        default: break
+        }
         guard let wait = line.hideAfter else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
             guard let self, self.resultGeneration == mine else { return }
             self.resultShown = false
             self.currentLine = nil
+            self.lastPartial = nil
             self.setSpinner(false)
+            self.check.isHidden = true
             self.place(animated: false)
             self.onLineHidden(line)
         }
     }
 
-    /// The dots for a progress line, the pulsing microphone while the talk
-    /// key is held.
+    /// New words of a live transcript fade up from faint (WordFlow); the
+    /// words already shown stay as they are.
+    private func flowIn(_ line: DisplayLine, _ full: NSAttributedString, partial: Bool) {
+        flowTimer?.invalidate()
+        flowTimer = nil
+        defer { lastPartial = partial ? line.text : nil }
+        guard partial, !renderMode, !reduced,
+              let start = WordFlow.newTextStart(previous: lastPartial ?? "", current: line.text),
+              start < full.length else { return }
+        let range = NSRange(location: start, length: (line.text as NSString).length - start)
+        guard NSMaxRange(range) <= full.length else { return }
+        let began = CACurrentMediaTime()
+        let paint = { [weak self] in
+            guard let self else { return }
+            let t = CACurrentMediaTime() - began
+            let s = NSMutableAttributedString(attributedString: full)
+            s.addAttribute(.foregroundColor, value: NSColor.labelColor.withAlphaComponent(WordFlow.alpha(at: t)), range: range)
+            self.resultLabel.attributedStringValue = s
+            if t >= WordFlow.duration {
+                self.flowTimer?.invalidate()
+                self.flowTimer = nil
+                self.resultLabel.attributedStringValue = full
+            }
+        }
+        paint()
+        flowTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { _ in paint() }
+    }
+
+    /// The dots for a progress line and the shimmer over the pill; the
+    /// pulsing microphone and the breathing glow while the talk key is held.
     private func setSpinner(_ on: Bool, listening: Bool = false) {
         spinner.isHidden = !on
         mic.isHidden = !listening
         mic.alpha = 1
         spinnerTimer?.invalidate()
         spinnerTimer = nil
+        if on || listening {
+            check.isHidden = true
+            settleTimer?.invalidate()
+            settleTimer = nil
+        }
+        let reduce = reduced
+        if listening { glow.color = NSColor(calibratedRed: 1.0, green: 0.36, blue: 0.48, alpha: 1) }
+        glow.strength = listening ? (renderMode ? 0.9 : Motion.glow(at: 0, reduced: reduce)) : (settleTimer == nil ? 0 : glow.strength)
+        shimmer.phase = on && !reduce ? (renderMode ? 0.55 : Motion.shimmer(at: 0)) : nil
         guard on || listening, !renderMode else { return }
-        var t = 0.0
-        spinnerTimer = Timer.scheduledTimer(withTimeInterval: listening ? 0.05 : 0.28, repeats: true) { [weak self] _ in
+        let began = CACurrentMediaTime()
+        var lastStep = 0
+        spinnerTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
             guard let self else { return }
+            let t = CACurrentMediaTime() - began
             if listening {
-                t += 0.05
                 self.mic.alpha = 0.55 + 0.45 * CGFloat((cos(t * 2 * .pi / 1.2) + 1) / 2)
+                self.glow.strength = Motion.glow(at: t, reduced: reduce)
             } else {
-                self.spinner.phase += 1
+                let step = Int(t / 0.28)
+                if step != lastStep {
+                    lastStep = step
+                    self.spinner.phase += 1
+                }
+                if !reduce { self.shimmer.phase = Motion.shimmer(at: t) }
             }
         }
+    }
+
+    /// The end of a request: a check and a short green glow, or a shake and
+    /// a short red glow. Visual only; the line is already shown.
+    private func settle(success: Bool) {
+        // The check means it was done: not in dry run, where nothing was.
+        check.isHidden = !(success && mode == .real)
+        layoutViews()
+        glow.color = success ? .systemGreen : .systemRed
+        settleTimer?.invalidate()
+        settleTimer = nil
+        if renderMode {
+            glow.strength = 0.8
+            return
+        }
+        let reduce = reduced
+        if !check.isHidden && !reduce { pop(check) }
+        if !success && !reduce { shake() }
+        let began = CACurrentMediaTime()
+        glow.strength = Motion.settle(at: 0)
+        settleTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            guard let self else { return timer.invalidate() }
+            let t = CACurrentMediaTime() - began
+            self.glow.strength = Motion.settle(at: t)
+            if t >= Motion.settleGlow {
+                timer.invalidate()
+                self.settleTimer = nil
+            }
+        }
+    }
+
+    // MARK: Motion helpers (layer animations only: the views' own state is
+    // already final, so nothing waits on them)
+
+    /// Scales `view` in about `origin` (its own coordinates; its centre when
+    /// nil) with the appear spring, fading in.
+    private func springIn(_ view: NSView, origin: CGPoint? = nil, from scale: CGFloat = Motion.appearScale) {
+        guard !renderMode, let layer = view.layer else { return }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0
+        fade.toValue = 1
+        fade.duration = Motion.fadeIn
+        layer.add(fade, forKey: "reflex.fade")
+        if reduced { return }
+        let o = origin ?? CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+        let spring = CASpringAnimation(keyPath: "transform")
+        spring.mass = Motion.appear.mass
+        spring.stiffness = Motion.appear.stiffness
+        spring.damping = Motion.appear.damping
+        spring.fromValue = TypePanel.scale(scale, about: o, in: layer)
+        spring.toValue = CATransform3DIdentity
+        spring.duration = Motion.duration(Motion.appear)
+        layer.add(spring, forKey: "reflex.spring")
+    }
+
+    /// The check pops in.
+    private func pop(_ view: NSView) {
+        guard let layer = view.layer else { return }
+        let spring = CASpringAnimation(keyPath: "transform")
+        spring.mass = Motion.pop.mass
+        spring.stiffness = Motion.pop.stiffness
+        spring.damping = Motion.pop.damping
+        spring.fromValue = TypePanel.scale(0.4, about: CGPoint(x: view.bounds.midX, y: view.bounds.midY), in: layer)
+        spring.toValue = CATransform3DIdentity
+        spring.duration = Motion.duration(Motion.pop)
+        layer.add(spring, forKey: "reflex.pop")
+    }
+
+    /// The failure shake, side to side, ending at rest.
+    private func shake() {
+        guard let layer = root.layer else { return }
+        let k = CAKeyframeAnimation(keyPath: "transform.translation.x")
+        k.values = Motion.shakeOffsets().map { NSNumber(value: Double($0)) }
+        k.duration = Motion.shakeDuration
+        k.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(k, forKey: "reflex.shake")
+    }
+
+    /// A scale of `s` about point `p` of a layer (whatever its anchor).
+    private static func scale(_ s: CGFloat, about p: CGPoint, in layer: CALayer) -> CATransform3D {
+        let a = CGPoint(x: layer.anchorPoint.x * layer.bounds.width, y: layer.anchorPoint.y * layer.bounds.height)
+        var t = CATransform3DMakeTranslation(p.x - a.x, p.y - a.y, 0)
+        t = CATransform3DScale(t, s, s, 1)
+        return CATransform3DTranslate(t, a.x - p.x, a.y - p.y, 0)
+    }
+
+    /// The pill (or pop-up) appears: it scales in from the cursor.
+    private func appear() {
+        visibilityGeneration += 1
+        panel.alphaValue = 1
+        root.layer?.removeAnimation(forKey: "reflex.out")
+        root.layer?.removeAnimation(forKey: "reflex.outFade")
+        springIn(root, origin: Motion.scaleOrigin(cursor: NSEvent.mouseLocation, frame: panel.frame))
+    }
+
+    /// Hides the panel: keyboard back first (by the caller), then it
+    /// scales and fades out and is ordered out. A show in the meantime
+    /// cancels the order-out.
+    private func disappear() {
+        visibilityGeneration += 1
+        let mine = visibilityGeneration
+        guard panel.isVisible, !renderMode, !reduced, let layer = root.layer else {
+            panel.orderOut(nil)
+            return
+        }
+        let origin = Motion.scaleOrigin(cursor: NSEvent.mouseLocation, frame: panel.frame)
+        let shrink = CABasicAnimation(keyPath: "transform")
+        shrink.toValue = TypePanel.scale(0.92, about: origin, in: layer)
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.toValue = 0
+        for a in [shrink, fade] {
+            a.duration = Motion.fadeOut
+            a.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            a.fillMode = .forwards
+            a.isRemovedOnCompletion = false
+        }
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self] in
+            guard let self, self.visibilityGeneration == mine else { return }
+            self.panel.orderOut(nil)
+            layer.removeAnimation(forKey: "reflex.out")
+            layer.removeAnimation(forKey: "reflex.outFade")
+        }
+        layer.add(shrink, forKey: "reflex.out")
+        layer.add(fade, forKey: "reflex.outFade")
+        CATransaction.commit()
     }
 
     // MARK: Confirm prompt (attached)
@@ -755,8 +1046,10 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                 confirmQuestion.toolTip = question
                 confirmDetail.stringValue = detail.isEmpty ? TypePanel.confirmHint : detail
                 confirmDetail.toolTip = nil
+                let wasHidden = confirmRow.isHidden
                 confirmRow.isHidden = false
                 place(animated: false)
+                if wasHidden { springIn(confirmRow) }
                 // Key while open, so Return and Esc answer without a click.
                 panel.makeKeyAndOrderFront(nil)
                 // Yes only once every word is on screen.
@@ -765,7 +1058,8 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                 onConfirmShown(id, fully)
                 panel.makeFirstResponder(confirmContent)
                 confirmTimer?.invalidate()
-                confirmTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+                // A frame-rate tick, so the ring depletes smoothly.
+                confirmTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
                     guard let self else { return }
                     self.ring.fraction = CGFloat(self.confirmModel.remaining(now: self.now))
                     self.applyConfirm(self.confirmModel.tick(now: self.now))
@@ -815,11 +1109,10 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             onLineAction(action)
             return
         }
-        let badgeFrame = view === surface ? badge.frame : .null
-        switch PillClick.at(p, badge: badgeFrame, expanded: expanded) {
-        case .toggleMode: onToggleMode(badge.mode)
+        // No badge any more: a click expands a collapsed pill.
+        switch PillClick.at(p, badge: .null, expanded: expanded) {
         case .expand: if !model.isOpen { toggle() }
-        case .none: break
+        case .toggleMode, .none: break
         }
     }
 
@@ -887,9 +1180,11 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             switch effect {
             case .open(let prefill, _):
                 field.stringValue = prefill
+                let comingIn = !panel.isVisible
                 place(animated: panel.isVisible)
                 // Key, so the field gets the typing; Reflex is not activated.
                 panel.makeKeyAndOrderFront(nil)
+                if comingIn { appear() }
                 panel.makeFirstResponder(field)
                 field.currentEditor()?.selectedRange = NSRange(location: (prefill as NSString).length, length: 0)
             case .setText(let text):
@@ -907,8 +1202,14 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                 // gives the keyboard back to the app in front.
                 panel.makeFirstResponder(nil)
                 field.stringValue = ""
-                closeDot.isHidden = true
-                panel.orderOut(nil)
+                closeDot.set(shown: false, animated: false)
+                if hidePending {
+                    // Hiding the pill: no send follows, so it may fade out.
+                    disappear()
+                } else {
+                    visibilityGeneration += 1
+                    panel.orderOut(nil)
+                }
             case .resignKey:
                 // orderOut already resigns key; this makes it explicit and
                 // certain before anything is sent.
@@ -925,14 +1226,15 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                 place(animated: false)
                 // Front, never key: the pill does not take focus by existing.
                 panel.orderFrontRegardless()
+                if appearPending { appear() } else { visibilityGeneration += 1 }
             }
         }
     }
 
     private func refreshTooltip() {
         field.toolTip = "Return runs it · Esc closes · ↑↓ recent · \(shortcut) focuses"
-        // Tooltips by area: the badge has its own (set in layoutViews).
-        surface.toolTip = nil
+        surface.toolTip = mode == .dryRun
+            ? "Dry run: nothing is sent. Switch to Real in Settings or the menu." : nil
     }
 
     // MARK: Layout
@@ -984,16 +1286,16 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         }
         pill.frame = NSRect(x: ((b.width - pillW) / 2).rounded(), y: m, width: pillW, height: h)
         let pb = pill.bounds
-        // DRY / REAL on the left, the field, the return mark on the right.
-        let badgeW: CGFloat = badge.mode == .real ? 32 : 28
-        badge.frame = NSRect(x: 8, y: (h - 14) / 2, width: badgeW, height: 14)
+        // The field, the return mark on the right. No mode badge.
         glyph.frame = NSRect(x: pb.width - 17 - 9, y: (h - 17) / 2, width: 17, height: 17)
-        let fieldX = badge.frame.maxX + 7
+        let fieldX: CGFloat = 14
         field.frame = NSRect(x: fieldX, y: (h - 17) / 2, width: max(10, glyph.frame.minX - 6 - fieldX), height: 17)
         field.font = .systemFont(ofSize: expanded ? 13 : 12.5)
         field.takesMouse = expanded
-        surface.removeAllToolTips()
-        surface.addToolTip(badge.frame.insetBy(dx: -4, dy: -6), owner: badgeTooltip as NSString, userData: nil)
+        dryOutline.frame = pill.frame
+        shimmer.frame = pill.frame
+        glow.frame = b
+        glow.capsule = pill.frame
 
         restartButton.isHidden = !engineDown
         resultRow.isHidden = !rowShown
@@ -1002,9 +1304,10 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                                  width: rowW, height: PillGeometry.resultHeight)
         let rh = PillGeometry.resultHeight
         let buttonW = engineDown ? restartButton.frame.width + 6 : 0
-        let spinW: CGFloat = spinner.isHidden && mic.isHidden ? 0 : 22
+        let spinW: CGFloat = spinner.isHidden && mic.isHidden && check.isHidden ? 0 : 22
         spinner.frame = NSRect(x: 9, y: (rh - 10) / 2, width: 18, height: 10)
         mic.frame = NSRect(x: 9, y: (rh - 16) / 2, width: 18, height: 16)
+        check.frame = NSRect(x: 9, y: (rh - 16) / 2, width: 18, height: 16)
         resultLabel.frame = NSRect(x: 11 + spinW, y: (rh - 15) / 2, width: rowW - 22 - buttonW - spinW, height: 15)
 
         // The confirm prompt: ring, question, detail, No and Yes.
@@ -1026,7 +1329,8 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         ring.frame = NSRect(x: 12, y: cs.height - ConfirmFit.topPad - 20, width: 20, height: 20)
         restartButton.setFrameOrigin(NSPoint(x: rowW - 8 - restartButton.frame.width,
                                              y: (rh - restartButton.frame.height) / 2))
-        closeDot.frame = NSRect(x: pill.frame.minX - 7, y: pill.frame.maxY - 9, width: 16, height: 16)
+        // The x sits on the pill's top-left corner.
+        closeDot.frame = NSRect(x: pill.frame.minX - 5, y: pill.frame.maxY - 11, width: 16, height: 16)
     }
 
     /// Sizes and places the panel. The pill keeps its anchor (bottom
@@ -1076,9 +1380,8 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     /// Sets a look for an offscreen render: nothing is shown or focused.
     func prepareRender(expanded: Bool, text: String, result: DisplayLine?, hover: Bool, mode: Mode,
-                       badgeHover: Bool = false, confirm: (question: String, detail: String, ring: CGFloat)? = nil) {
+                       confirm: (question: String, detail: String, ring: CGFloat)? = nil) {
         renderExpanded = expanded
-        badge.hovered = badgeHover
         model = CommandFieldModel()
         field.stringValue = text
         setMode(mode)
@@ -1097,7 +1400,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let size = PillGeometry.panelSize(expanded: expanded, above: above)
         root.frame = NSRect(origin: .zero, size: size)
         layoutViews()
-        closeDot.isHidden = !hover
+        closeDot.set(shown: hover, animated: false)
     }
 
     /// The root view, for an offscreen render (taken out of the panel, so

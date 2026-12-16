@@ -426,7 +426,12 @@ impl Matcher {
     }
 
     /// Sets the frontmost app, given to the decision model as context. It
-    /// also breaks a tie between loose tier 1 matches ([`Tier1`]).
+    /// sets the matching scope (plan v2, section 7.4): a routine of an app
+    /// is a candidate only when its app is in front or named by the
+    /// request, unless it only opens, brings forward or quits its app
+    /// ([`Tier1::in_scope`]). It also breaks a tie between loose tier 1
+    /// matches ([`Tier1`]). `None` (a typed request from the command line):
+    /// only global routines and those whose request names their app.
     pub fn set_frontmost_app(&mut self, app: Option<AppId>) {
         self.tier1.set_frontmost(app.clone());
         self.frontmost_app = app;
@@ -559,7 +564,7 @@ impl Matcher {
         'cuts: for cut in cuts(words) {
             let mut out: Vec<Clause> = Vec::new();
             for part in cut {
-                let mut r = self.tier1.match_words_as(part.clone(), clause_h)?;
+                let mut r = self.tier1.match_clause_as(part.clone(), clause_h, words)?;
                 let mut used = part.clone();
                 if r.confident().is_none() {
                     let app = out
@@ -572,7 +577,7 @@ impl Matcher {
                         let mut w = part.clone();
                         w.push(joint.into());
                         w.push(app.to_string());
-                        let r2 = self.tier1.match_words_as(w.clone(), clause_h)?;
+                        let r2 = self.tier1.match_clause_as(w.clone(), clause_h, words)?;
                         if r2.confident().is_some() {
                             r = r2;
                             used = w;
@@ -1479,7 +1484,9 @@ impl Matcher {
     /// The routines put to the decision model for a text: `hints` first,
     /// then the shortlist. With `restrict` and a verb frame, only routines
     /// of that frame or of a frame it shares candidates with
-    /// ([`Frames::shares`]), falling back to all when there is none.
+    /// ([`Frames::shares`]), falling back to all when there is none. Only
+    /// routines in the matching scope ([`Tier1::in_scope`]: global, their
+    /// app named, or their app in front), always.
     pub fn shortlist_for(
         &self,
         text: &str,
@@ -1490,11 +1497,8 @@ impl Matcher {
             return Ok(hints);
         };
         let k = self.config.shortlist_k.max(1);
-        let frame = self
-            .tier1
-            .frames()
-            .leading(&normalize(text))
-            .map(|h| h.frame.verb);
+        let words = normalize(text);
+        let frame = self.tier1.frames().leading(&words).map(|h| h.frame.verb);
         let in_frame = |id: &RoutineId| -> bool {
             let Some(verb) = &frame else { return true };
             self.tier1
@@ -1502,9 +1506,12 @@ impl Matcher {
                 .and_then(|r| self.tier1.frames().of_routine(r))
                 .is_some_and(|f| self.tier1.frames().shares(verb, &f.verb))
         };
-        let all = shortlist
+        let all: Vec<_> = shortlist
             .top_k(text, shortlist.len())
-            .map_err(MatchError::Shortlist)?;
+            .map_err(MatchError::Shortlist)?
+            .into_iter()
+            .filter(|c| self.tier1.in_scope(&c.id, &words))
+            .collect();
         let restricted = restrict && frame.is_some() && all.iter().any(|c| in_frame(&c.id));
         let mut ids = hints;
         for c in all {

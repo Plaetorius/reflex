@@ -470,10 +470,34 @@ the routine addresses an element that is not there (`TargetUnknown` does
 not). `NotConfirmed`, `Stopped` and live-mode refusals do neither. After a
 risk-labelled step was delivered, no end escalates.
 
+## System calls (`system` module)
+
+`call` steps named in `system::SYSTEM_CALL_NAMES`: `system.volume_up`,
+`system.volume_down` (one sixteenth of the range, as the keys; up unmutes
+first), `system.mute`, `system.unmute`, `media.play_pause`, `media.next`,
+`media.previous`, `system.lock_screen`, `system.screenshot`. A key press
+cannot do these: `MacInput` posts keys to one app's process. They take no
+arguments (any argument is `Invalid`). `SystemCalls` holds the logic over a
+`SystemControl`; volume and mute are read back after setting, and a device
+that kept its old value fails the step. On macOS, `mac::MacSystem`, all
+public APIs: CoreAudio for mute (`kAudioDevicePropertyMute`) and
+AudioToolbox for the virtual main volume (`AudioHardwareService*`,
+`kAudioHardwareServiceDeviceProperty_VirtualMainVolume`); media keys as
+system-defined events (`NSEvent otherEventWithType:` subtype 8,
+`NX_KEYTYPE_PLAY/NEXT/PREVIOUS`) posted at the HID level; lock screen as
+Control-Command-Q, Apple's documented shortcut, posted at the HID level (no
+public API locks the screen); the screenshot toolbar by launching
+Screenshot.app (`com.apple.screenshot.launcher`) through LaunchServices.
+Every event carries `REFLEX_EVENT_TAG`. `MacInput` runs them unless built
+`without_system_calls()`. They go through the engine like any step: a dry
+run never reaches them, the gate judges each, and `system.lock_screen`
+routines declare a risk so the gate asks. None was run on a real machine;
+the one live test (`live_volume_up_then_down`) is `#[ignore]`.
+
 ## macOS (`mac` module)
 
-- `MacInput`: `call` goes through a pluggable `CallHandler` (none yet, so
-  `Unsupported`); `open` runs `/usr/bin/open [-g] [-a <pinned bundle>] -u
+- `MacInput`: `call` runs a system call (below) or goes through a
+  pluggable `CallHandler` (`Unsupported` without one); `open` runs `/usr/bin/open [-g] [-a <pinned bundle>] -u
   <url>` with an argument vector (never a shell); `launch`/`quit` by bundle id from a small registry
   (`fixture` is `dev.reflex.fixture`), and quit is a normal terminate;
   `ax_press`, `ax_focus`, `ax_set`, `choose` find the node in the tree the

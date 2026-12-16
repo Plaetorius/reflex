@@ -11,6 +11,9 @@ use std::sync::Arc;
 
 fn decide(routine: &'static str, p: f32, text: &str) -> Decision {
     let mut m = with_model(Arc::new(Scripted::new(routine, p)));
+    // Every routine here is Slack's: Slack in front (plan v2, section
+    // 7.4: another app's routine is no candidate for tier 2 either).
+    m.set_frontmost_app(Some("slack".into()));
     let ds: Vec<_> = m
         .on_typed(text, T0)
         .unwrap()

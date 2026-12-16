@@ -40,23 +40,37 @@ pub struct ConfirmRequest {
 #[derive(Debug)]
 pub struct ChannelConfirmer {
     tx: Mutex<Sender<ConfirmRequest>>,
-    fallback: Duration,
+    /// The countdown when the gate gives none, in milliseconds; shared so
+    /// the Settings window can change it while the session runs.
+    fallback_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ChannelConfirmer {
     /// A confirmer sending to `tx`; `fallback` is the countdown when the
     /// gate gives none.
     pub fn new(tx: Sender<ConfirmRequest>, fallback: Duration) -> Self {
+        let ms = fallback.as_millis().min(u64::MAX as u128) as u64;
+        Self::shared(tx, Arc::new(std::sync::atomic::AtomicU64::new(ms)))
+    }
+
+    /// A confirmer whose fallback countdown (milliseconds) is read from
+    /// `fallback_ms` at each question.
+    pub fn shared(
+        tx: Sender<ConfirmRequest>,
+        fallback_ms: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
         ChannelConfirmer {
             tx: Mutex::new(tx),
-            fallback,
+            fallback_ms,
         }
     }
 }
 
 impl Confirmer for ChannelConfirmer {
     fn confirm(&self, description: &str, decision: &GateDecision) -> bool {
-        let countdown = countdown_of(decision, self.fallback);
+        let fallback =
+            Duration::from_millis(self.fallback_ms.load(std::sync::atomic::Ordering::SeqCst));
+        let countdown = countdown_of(decision, fallback);
         let (reply, answer) = mpsc::channel();
         let request = ConfirmRequest {
             description: description.to_owned(),

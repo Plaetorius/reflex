@@ -117,7 +117,7 @@ fn harness() -> H {
     // Brave's menus were read earlier.
     loader.load().unwrap();
     let brave = &installed()[1];
-    let made = reflex_store::menu_routines(
+    let made = reflex_store::menu_routines_with_skipped(
         brave,
         &[
             item(&["File", "New Tab"], Some("cmd+t")),
@@ -126,7 +126,7 @@ fn harness() -> H {
             item(&["View", "Go Back"], Some("cmd+[")),
         ],
     );
-    loader.add_menu_routines(BRAVE, "1", &made).unwrap();
+    loader.add_menu_scan(BRAVE, "1", &made).unwrap();
     let version_of: VersionOf = Arc::new(|_| Some("1.0".to_string()));
     parts.loader = loader.clone();
     parts.source = source.clone();

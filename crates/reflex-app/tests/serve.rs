@@ -95,6 +95,7 @@ fn info() -> ServeInfo {
         speech_ready: None,
         speech: None,
         permissions: None,
+        settings: None,
     }
 }
 
@@ -575,11 +576,11 @@ fn a_slow_lookup_says_so_and_every_request_ends_with_a_final_status() {
     let app = found_app(dir.path());
     let mut p = start_finding(
         reflex_store::AppLookup::One(app),
-        Duration::from_millis(800),
+        Duration::from_millis(2000),
         dir.path(),
     );
-    // Found: "Looking for" well before the answer, then the app opens.
-    let sent = std::time::Instant::now();
+    // Found: "Looking for" while the lookup still runs (judged by order,
+    // not by the clock), then the app opens.
     p.send(&In::Typed {
         text: "open zorb".into(),
     });
@@ -588,9 +589,15 @@ fn a_slow_lookup_says_so_and_every_request_ends_with_a_final_status() {
         |m| matches!(m, Out::Notice { text } if text == "Looking for zorb…"),
     );
     assert!(
-        sent.elapsed() < Duration::from_millis(400),
-        "{:?} {looking:?}",
-        sent.elapsed()
+        notice(&looking, "Found Zorblax Beta").is_none()
+            && !looking.iter().any(|m| matches!(
+                m,
+                Out::Status {
+                    state: State::Done | State::Failed | State::Stopped,
+                    ..
+                }
+            )),
+        "the notice comes before the answer: {looking:?}"
     );
     let seen = p.finished();
     assert!(notice(&seen, "Found Zorblax Beta").is_some(), "{seen:?}");
@@ -1085,10 +1092,17 @@ fn start_with_context(countdown: Duration) -> (Peer, Contexts) {
     (start_with(ExecMode::Drive, i), got)
 }
 
-fn last_context(got: &Contexts) -> Option<Vec<String>> {
-    // The sink is called from engine threads: give it a moment.
-    std::thread::sleep(Duration::from_millis(50));
-    got.lock().unwrap().last().cloned()
+/// The last context phrases once they are `want`, or what they are after
+/// a generous wait: the sink is called from engine threads.
+fn last_context(got: &Contexts, want: &[String]) -> Option<Vec<String>> {
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let last = got.lock().unwrap().last().cloned();
+        if last.as_deref() == Some(want) || std::time::Instant::now() >= until {
+            return last;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -1100,17 +1114,17 @@ fn the_answer_words_are_context_only_while_a_prompt_is_open() {
     // Answered.
     let (mut p, got) = start_with_context(Duration::from_secs(20));
     let id = open_prompt(&mut p);
-    assert_eq!(last_context(&got), Some(words.clone()));
+    assert_eq!(last_context(&got, &words), Some(words.clone()));
     p.send(&In::Confirm { id, yes: false });
     p.finished();
-    assert_eq!(last_context(&got), Some(vec![]), "answered");
+    assert_eq!(last_context(&got, &[]), Some(vec![]), "answered");
     p.quit();
 
     // Timed out.
     let (mut p, got) = start_with_context(Duration::from_millis(300));
     open_prompt(&mut p);
     p.finished();
-    assert_eq!(last_context(&got), Some(vec![]), "timed out");
+    assert_eq!(last_context(&got, &[]), Some(vec![]), "timed out");
     p.quit();
 
     // Cancelled.
@@ -1118,15 +1132,15 @@ fn the_answer_words_are_context_only_while_a_prompt_is_open() {
     open_prompt(&mut p);
     p.send(&In::Cancel);
     p.finished();
-    assert_eq!(last_context(&got), Some(vec![]), "cancelled");
+    assert_eq!(last_context(&got, &[]), Some(vec![]), "cancelled");
     p.quit();
 
     // The engine stops with a prompt open.
     let (mut p, got) = start_with_context(Duration::from_secs(20));
     open_prompt(&mut p);
-    assert_eq!(last_context(&got), Some(words));
+    assert_eq!(last_context(&got, &words), Some(words));
     p.quit();
-    assert_eq!(last_context(&got), Some(vec![]), "engine stop");
+    assert_eq!(last_context(&got, &[]), Some(vec![]), "engine stop");
 }
 
 #[test]
@@ -1228,4 +1242,100 @@ fn two_finals_in_one_press_each_use_their_own_heard() {
     answers_yes(Say::new(&["=> || yes=>yes"]));
     // The first final's heard is not reused for the second.
     answers_nothing(Say::new(&["yes=> || yes"]));
+}
+
+/// A settings host on a temporary `config.yaml` with the default text.
+fn settings_host(path: &std::path::Path) -> reflex_app::settings::SettingsHost {
+    std::fs::write(path, reflex_app::config::DEFAULT_FILE).unwrap();
+    let config = reflex_app::Config::default();
+    reflex_app::settings::SettingsHost {
+        config_path: Some(path.to_owned()),
+        values: (&config).into(),
+        fallback_config: config.fallback.clone(),
+        log_text: None,
+        keep_audio: None,
+        build_fallback: None,
+        recordings: Box::new(|| Some(2)),
+        spend: Box::new(|| Some((0.0, 0.5))),
+    }
+}
+
+fn settings_of(seen: &[Out]) -> reflex_app::protocol::SettingsInfo {
+    match seen.last() {
+        Some(Out::Settings { settings }) => settings.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn settings_are_read_changed_kept_and_applied_to_the_next_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    let log = dir.path().join("logs").join("requests.jsonl");
+    let mut i = info();
+    i.settings = Some(settings_host(&path));
+    i.log_file = Some(log.display().to_string());
+    // The headless fixture world: a send asks first.
+    let mut p = start_with(ExecMode::Drive, i);
+    // The History window reads the log the hello names.
+    match &p.until("hello", |_| true)[0] {
+        Out::Hello { log_file, .. } => assert_eq!(log_file.as_deref(), Some(log.to_str().unwrap())),
+        other => panic!("{other:?}"),
+    }
+    // Lines exactly as the shell writes them (sorted keys).
+    p.raw(r#"{"type":"get_settings"}"#);
+    let seen = p.until("settings", |m| matches!(m, Out::Settings { .. }));
+    let line = encode(seen.last().unwrap());
+    assert_eq!(
+        line,
+        r#"{"type":"settings","settings":{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":false,"confirm_countdown_ms":15000,"recordings":2,"spend_today_usd":0.0,"spend_month_usd":0.5}}"#
+    );
+    let t0 = std::time::Instant::now();
+    p.raw(r#"{"key":"confirm_countdown_ms","type":"set_setting","value":3000}"#);
+    let s = settings_of(&p.until("settings", |m| matches!(m, Out::Settings { .. })));
+    assert!(t0.elapsed() < Duration::from_secs(3));
+    assert_eq!(s.confirm_countdown_ms, 3000);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\nconfirm_countdown_ms: 3000\n"), "{text}");
+    // Wrong key, wrong type, out of range: an error, then the same state.
+    for bad in [
+        r#"{"key":"talk_key","type":"set_setting","value":"fn"}"#,
+        r#"{"key":"log_text","type":"set_setting","value":"no"}"#,
+        r#"{"key":"confirm_countdown_ms","type":"set_setting","value":61000}"#,
+    ] {
+        p.raw(bad);
+        let seen = p.until("settings", |m| matches!(m, Out::Settings { .. }));
+        assert!(
+            seen.iter()
+                .any(|m| matches!(m, Out::Error { message } if message.contains("set_setting"))),
+            "{bad}: {seen:?}"
+        );
+        assert_eq!(settings_of(&seen), s);
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    // The engine started with a 300 ms countdown: the next prompt has the
+    // new one (the gate may ask for longer).
+    p.send(&In::Typed {
+        text: "send hello to maria garcia in fixture".into(),
+    });
+    let seen = p.until("confirm", |m| matches!(m, Out::Confirm { .. }));
+    match seen.last() {
+        Some(Out::Confirm { countdown_ms, .. }) => assert!(*countdown_ms >= 3000, "{countdown_ms}"),
+        _ => unreachable!(),
+    }
+    p.send(&In::Cancel);
+    p.finished();
+    p.quit();
+}
+
+#[test]
+fn an_engine_without_settings_answers_with_an_error_the_shell_recognizes() {
+    let mut p = start(ExecMode::DryRun);
+    p.until("hello", |_| true);
+    p.send(&In::GetSettings);
+    let seen = p.until("error", |m| matches!(m, Out::Error { .. }));
+    assert!(
+        matches!(seen.last(), Some(Out::Error { message }) if message.contains("get_settings"))
+    );
+    p.quit();
 }

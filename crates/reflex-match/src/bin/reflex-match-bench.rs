@@ -27,6 +27,10 @@ Options:
   --no-decider           tier 1 only: no decision model, everything else escalates
   --no-frames            do not restrict the tier 2 shortlist to the verb frame
   --no-residue           let tier 2 act on requests with words its pick does not explain
+  --front-expected       put the expected routine's app in front for each utterance
+                         (default: no app in front, as for a typed request; the
+                         matching scope then keeps only global routines and those
+                         whose request names their app)
   --json <path>          write the full report as JSON
   --verbose              list every utterance that was not correct
   --help                 this text";
@@ -41,6 +45,7 @@ struct Args {
     residue: bool,
     json: Option<PathBuf>,
     verbose: bool,
+    front_expected: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -54,6 +59,7 @@ fn parse_args() -> Result<Args, String> {
         residue: true,
         json: None,
         verbose: false,
+        front_expected: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -72,6 +78,7 @@ fn parse_args() -> Result<Args, String> {
             "--no-frames" => a.frames = false,
             "--no-residue" => a.residue = false,
             "--verbose" => a.verbose = true,
+            "--front-expected" => a.front_expected = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n\n{USAGE}")),
         }
@@ -146,7 +153,21 @@ fn run() -> Result<(), String> {
     let mut partial_us = Vec::new();
     let mut final_us = Vec::new();
     let mut t0: u64 = 1_765_800_000_000;
+    // The app in front for an utterance: with `--front-expected`, the
+    // expected routine's app; otherwise none.
+    let front_for = |label: &LabeledUtterance| {
+        if !args.front_expected {
+            return None;
+        }
+        let id = label.expected.as_deref()?;
+        routines
+            .iter()
+            .find(|r| r.id.as_str() == id)
+            .and_then(|r| r.valid_for.as_ref())
+            .map(|v| v.app.clone())
+    };
     for label in &labels {
+        matcher.set_frontmost_app(front_for(label));
         let mut decisions = Vec::new();
         for ev in bench::simulate(&label.text, t0, 40) {
             let start = Instant::now();
@@ -177,6 +198,7 @@ fn run() -> Result<(), String> {
                     continue;
                 }
                 n += 1;
+                matcher.set_frontmost_app(front_for(l));
                 let want = l.expected.as_deref();
                 let pick = |restrict| {
                     matcher
@@ -192,6 +214,7 @@ fn run() -> Result<(), String> {
         }
     }
 
+    matcher.set_frontmost_app(None);
     let reqs = h13::parse(h13::TWO_CLAUSE).map_err(|e| e.to_string())?;
     let cost = h13::CostModel::default();
     let h13_runs: Vec<h13::RequestRun> = reqs
@@ -205,6 +228,14 @@ fn run() -> Result<(), String> {
             "FakeDecider (keyword heuristic) with HashEmbedder shortlist"
         } else {
             "none (tier 1 only)"
+        }
+    );
+    println!(
+        "app in front: {}\n",
+        if args.front_expected {
+            "the expected routine's app"
+        } else {
+            "none"
         }
     );
     print!("{}", report.to_table());

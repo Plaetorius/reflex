@@ -152,16 +152,17 @@ struct MiniPill: View {
             .frame(width: 22, height: 22)
             Text("Ask Reflex").font(.system(size: 14)).foregroundStyle(.secondary)
             Spacer(minLength: 24)
-            Text(ResultLine.badge(mode))
-                .font(.system(size: 9, weight: .bold)).kerning(0.4)
-                .foregroundStyle(mode == .real ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary))
-                .padding(.horizontal, 7).frame(height: 16)
-                .background(Capsule().fill(mode == .real ? AnyShapeStyle(Color.red) : AnyShapeStyle(.primary.opacity(0.1))))
+            // As on the real pill: no badge; dry run says so quietly.
+            if mode == .dryRun {
+                Text("dry run").font(.system(size: 11)).foregroundStyle(.tertiary)
+            }
         }
-        .padding(.leading, 7).padding(.trailing, 9)
+        .padding(.leading, 7).padding(.trailing, 12)
         .frame(width: 240, height: 36)
         .background(Capsule().fill(.background.opacity(0.9)))
         .overlay(Capsule().strokeBorder(.primary.opacity(0.12), lineWidth: 0.75))
+        .overlay(Capsule().strokeBorder(.secondary.opacity(mode == .dryRun ? 0.7 : 0),
+                                        style: StrokeStyle(lineWidth: 1, dash: [3.5, 3])).padding(1))
         .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
     }
 }

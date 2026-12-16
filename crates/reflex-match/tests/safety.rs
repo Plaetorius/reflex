@@ -36,6 +36,8 @@ fn opposite_verbs_are_never_fuzzy_matched() {
     assert_eq!(fires_on(&mut m, "mute the sound"), ["system.mute"]);
     assert_eq!(fires_on(&mut m, "unmute the fixture"), Vec::<String>::new());
     assert_eq!(fires_on(&mut m, "un mute"), Vec::<String>::new());
+    // A Settings routine: Settings in front (plan v2, section 7.4).
+    m.set_frontmost_app(Some("settings".into()));
     assert_eq!(fires_on(&mut m, "turn wifi on"), ["settings.wifi_on"]);
 }
 

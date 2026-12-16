@@ -1,9 +1,10 @@
 //! The line format between the model and the planner.
 //!
 //! The model writes newline-delimited JSON: one object per line, and one
-//! event per object. There are four kinds of line, told apart by their keys:
+//! event per object. There are five kinds of line, told apart by their keys:
 //!
 //! ```text
+//! {"goal": "focused(id=search)"}
 //! {"action": {"press": "cmd+k"}, "slots": {}, "expect": "focused(role=TextField)", "risk": null}
 //! {"reply": "Opening the search field."}
 //! {"annotate": {"kind": "circle", "target": {"identifier": "search"}, "text": "Search"}}
@@ -17,7 +18,12 @@
 //!   overlay.
 //! - An **annotate** line has exactly one key, `annotate`, holding an
 //!   [`Annotation`].
-//! - A **done** line, `{"done": true}`, says the request is finished.
+//! - A **goal** line, `{"goal": PREDICATE}`, declares the predicate that is
+//!   true once the whole request is done. Literal values only, no `{slot}`.
+//!   The planner checks it itself, on a fresh tree, with the model-free
+//!   evaluator; the model never decides that the request succeeded.
+//! - A **done** line, `{"done": true}`, says the model has nothing more to
+//!   write. With a goal, the request ends only when the goal holds.
 //!
 //! The flat step line is the simplest shape a model emits reliably: it is
 //! the step itself, with no wrapper. [`line_schema`] is the JSON Schema of
@@ -38,8 +44,11 @@ pub enum WireLine {
     Reply(String),
     /// Something for the overlay to draw.
     Annotate(Annotation),
-    /// The model says the request is finished.
+    /// The model says it has nothing more to write.
     Done,
+    /// The goal predicate of the request, as written. Not yet parsed: the
+    /// planner parses it and refuses one it cannot evaluate.
+    Goal(String),
 }
 
 /// A line of model output could not be used.
@@ -76,7 +85,8 @@ impl LineError {
         match self {
             LineError::Json(_) => "line is not a JSON object".into(),
             LineError::Shape(_) => {
-                "line has the wrong shape (not a valid step, reply, annotate or done line)".into()
+                "line has the wrong shape (not a valid step, goal, reply, annotate or done line)"
+                    .into()
             }
             other => other.to_string(),
         }
@@ -141,7 +151,7 @@ pub fn parse_line(line: &str) -> Result<WireLine, LineError> {
     if map.len() != 1 {
         let keys: Vec<&str> = map.keys().map(String::as_str).collect();
         return Err(LineError::Shape(detail(format!(
-            "expected one of action, reply, annotate, done; got keys {keys:?}"
+            "expected one of action, goal, reply, annotate, done; got keys {keys:?}"
         ))));
     }
     let Some((key, value)) = map.into_iter().next() else {
@@ -155,6 +165,10 @@ pub fn parse_line(line: &str) -> Result<WireLine, LineError> {
         "annotate" => serde_json::from_value::<Annotation>(value)
             .map(WireLine::Annotate)
             .map_err(|e| LineError::Shape(detail(format!("annotate: {e}")))),
+        "goal" => match value {
+            Value::String(s) => Ok(WireLine::Goal(s)),
+            _ => Err(LineError::Shape("goal must be a predicate string".into())),
+        },
         "done" => match value {
             Value::Bool(true) => Ok(WireLine::Done),
             _ => Err(LineError::Shape("done must be true".into())),
@@ -263,6 +277,7 @@ pub fn line_schema() -> Value {
         "title": "reflex-plan line",
         "oneOf": [
             step,
+            one_key("goal", text.clone()),
             one_key("reply", text),
             one_key("annotate", annotation),
             one_key("done", json!({"const": true}))

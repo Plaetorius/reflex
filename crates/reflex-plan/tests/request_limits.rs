@@ -72,13 +72,15 @@ fn a_request_stops_when_its_cost_reaches_the_cap() {
     let err = planner
         .plan(&request(), &obs, &CancelToken::new(), &mut |_| Feedback::Ok)
         .unwrap_err();
+    // $0.012 spent; a second turn as dear as the first could reach $0.024,
+    // past the $0.02 cap, so it is not sent.
     assert_eq!(
         err,
         PlanError::Llm(LlmError::Provider(
-            "request budget reached: $0.0240 of $0.0200".into()
+            "request budget reached: $0.0120 spent, the next turn could pass $0.0200".into()
         ))
     );
-    assert_eq!(p.commits(), 2, "no third turn was sent");
+    assert_eq!(p.commits(), 1, "no second turn was sent");
 }
 
 #[test]

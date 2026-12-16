@@ -90,6 +90,18 @@ fn fires_one(m: &mut Matcher, text: &str) -> Decision {
     fire.into_iter().next().unwrap()
 }
 
+/// Puts the app of `routine` in front: a routine of an app is a candidate
+/// only with its app in front or named by the request (plan v2, section
+/// 7.4).
+fn front_of(m: &mut Matcher, routine: &str) {
+    let app = m
+        .tier1()
+        .routine(&RoutineId::from(routine))
+        .and_then(|r| r.valid_for.as_ref())
+        .map(|v| v.app.clone());
+    m.set_frontmost_app(app);
+}
+
 fn learn(store: &SqliteStore, phrase: &str, routine: &str, template: bool) {
     let r = store
         .learn_phrase(&LearnedPhrase {
@@ -213,6 +225,7 @@ fn learned_phrases_match_exactly_with_a_typo_and_as_templates() {
     learn(&store, "pull up my week", "calendar.view_week", false);
     learn(&store, "jot {text}", "obsidian.new_note_with_text", true);
     let mut m = matcher_over(&store);
+    front_of(&mut m, "calendar.view_week");
     for text in ["pull up my week", "pull up my wek", "pull up my weeek"] {
         let d = fires_one(&mut m, text);
         assert_eq!(d.routine.unwrap().as_str(), "calendar.view_week", "{text}");
@@ -231,6 +244,7 @@ fn learned_phrases_match_exactly_with_a_typo_and_as_templates() {
     for text in ["pul up my week", "pull up my wk", "pull up my month"] {
         assert!(fired(&say(&mut m, text)).is_empty(), "{text}");
     }
+    front_of(&mut m, "obsidian.new_note_with_text");
     let d = fires_one(&mut m, "jot buy milk");
     assert_eq!(d.routine.unwrap().as_str(), "obsidian.new_note_with_text");
     assert_eq!(
@@ -319,6 +333,7 @@ fn tier1_fires(m: &mut Matcher, text: &str) -> Decision {
 fn calendar_views_match_loosely_at_tier_1() {
     let store = loaded();
     let mut m = matcher_over(&store);
+    front_of(&mut m, "calendar.view_week");
     for view in ["day", "week", "month", "year"] {
         let id = format!("calendar.view_{view}");
         for text in [
@@ -374,6 +389,7 @@ fn loose_matching_keeps_vetoes_other_apps_and_opposite_verbs_out() {
 fn today_is_matched_loosely() {
     let store = loaded();
     let mut m = matcher_over(&store);
+    front_of(&mut m, "calendar.today");
     for text in ["today", "show today", "go to today", "today in calendar"] {
         let d = tier1_fires(&mut m, text);
         assert_eq!(d.routine.unwrap().as_str(), "calendar.today", "{text}");
@@ -421,6 +437,7 @@ fn note_routines_match_loosely_and_keep_their_text() {
             "hello",
         ),
     ] {
+        front_of(&mut m, id);
         let d = tier1_fires(&mut m, text);
         assert_eq!(d.routine.as_ref().unwrap().as_str(), id, "{text}");
         assert_eq!(
@@ -430,6 +447,7 @@ fn note_routines_match_loosely_and_keep_their_text() {
         );
     }
     // The other app's name keeps each routine to its own requests.
+    front_of(&mut m, "obsidian.new_note_with_text");
     let ds = say(&mut m, "new note in notes saying hello");
     assert!(!fired(&ds).contains(&"obsidian.new_note_with_text".to_owned()));
 }
@@ -532,6 +550,7 @@ fn every_request_reaches_its_own_routine_never_a_free_text_slot() {
             Some(("text", "hello")),
         ),
     ] {
+        front_of(&mut m, id);
         let d = tier1_fires(&mut m, text);
         assert_eq!(
             d.routine.as_ref().unwrap().as_str(),
@@ -971,9 +990,9 @@ fn menu_store() -> (Arc<SqliteStore>, Vec<Routine>) {
         enabled: true,
     }];
     for a in &menu_apps()[..2] {
-        let rs = reflex_store::menu_routines(a, &items);
+        let scan = reflex_store::menu_routines_with_skipped(a, &items);
         let n = store
-            .add_menu_routines(&a.bundle_id, "1", &rs)
+            .add_menu_scan(&a.bundle_id, "1", &scan)
             .expect("menus");
         assert_eq!(n, 1, "{}", a.name);
     }

@@ -68,6 +68,9 @@ fn key_release_commits_when_it_comes_first() {
 #[test]
 fn irreversible_routine_gets_no_effective_prepare_and_waits_for_final() {
     let mut m = tier1_only();
+    // The routine's app in front (plan v2, section 7.4: another app's
+    // routine is no candidate unless the request names its app).
+    m.set_frontmost_app(Some("slack".into()));
     let mut ds = Vec::new();
     for (i, p) in ["dm", "dm jack", "dm jack smith"].iter().enumerate() {
         ds.extend(m.on_event(&partial(p, T0 + 40 * i as u64)).unwrap());
@@ -111,6 +114,9 @@ fn irreversible_verb_frame_never_connects_tier3_early() {
 #[test]
 fn contradicting_final_corrects_with_the_opposite() {
     let mut m = tier1_only();
+    // The routine's app in front (plan v2, section 7.4: another app's
+    // routine is no candidate unless the request names its app).
+    m.set_frontmost_app(Some("settings".into()));
     feed(&mut m, &[partial("turn wifi off", T0)]);
     let end = m.on_event(&eou(T0 + 60)).unwrap();
     assert_eq!(fired(&end), ["settings.wifi_off"]);
@@ -131,6 +137,9 @@ fn contradicting_final_corrects_with_the_opposite() {
 #[test]
 fn contradicting_final_without_a_known_opposite_says_so() {
     let mut m = tier1_only();
+    // The routine's app in front (plan v2, section 7.4: another app's
+    // routine is no candidate unless the request names its app).
+    m.set_frontmost_app(Some("music".into()));
     feed(&mut m, &[partial("next song", T0)]);
     assert_eq!(fired(&m.on_event(&eou(T0 + 60)).unwrap()), ["music.next"]);
     let last = m.on_event(&fin("scroll down", T0 + 300)).unwrap();
@@ -202,6 +211,9 @@ fn intended_sentence_hides_secure_slots() {
 #[test]
 fn intended_sentence_shows_ordinary_slots() {
     let mut m = tier1_only();
+    // The routine's app in front (plan v2, section 7.4: another app's
+    // routine is no candidate unless the request names its app).
+    m.set_frontmost_app(Some("finder".into()));
     let ds = feed(&mut m, &[partial("find the file invoice", T0)]);
     assert!(
         any(

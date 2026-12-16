@@ -69,6 +69,9 @@ pub struct ServeInfo {
     pub permissions: Option<Arc<dyn crate::doctor::PermissionSource>>,
     /// Speech status at start, for the hello. `None` sends none.
     pub speech: Option<crate::protocol::SpeechInfo>,
+    /// Answers `get_settings` and `set_setting`. `None`: both are answered
+    /// with an error.
+    pub settings: Option<crate::settings::SettingsHost>,
 }
 
 /// An open prompt: its waiting confirmer, and what the shell said about
@@ -383,8 +386,12 @@ where
     let context = info.context_phrases.clone();
     let phrases_active = info.phrases_active;
     let (ask_tx, ask_rx) = mpsc::channel::<ConfirmRequest>();
+    let countdown_ms = Arc::new(std::sync::atomic::AtomicU64::new(
+        info.confirm_countdown.as_millis().min(u64::MAX as u128) as u64,
+    ));
     let confirmer: Arc<dyn Confirmer> =
-        Arc::new(ChannelConfirmer::new(ask_tx, info.confirm_countdown));
+        Arc::new(ChannelConfirmer::shared(ask_tx, countdown_ms.clone()));
+    let mut settings = info.settings;
     {
         let (pending, out, context) = (pending.clone(), out_tx.clone(), context.clone());
         std::thread::spawn(move || {
@@ -568,6 +575,50 @@ where
                     .map(|f| f())
                     .unwrap_or_else(|| "no fallback configured".into());
                 let _ = out_tx.send(Out::Spend { line });
+                continue;
+            }
+            // Answered here at once, in any state; a change for the session
+            // reaches it between requests.
+            In::GetSettings => {
+                let _ = out_tx.send(match &settings {
+                    Some(h) => Out::Settings {
+                        settings: h.snapshot(),
+                    },
+                    None => Out::Error {
+                        message: "get_settings: this engine has no settings".into(),
+                    },
+                });
+                continue;
+            }
+            In::SetSetting { key, value } => {
+                let Some(host) = settings.as_mut() else {
+                    let _ = out_tx.send(Out::Error {
+                        message: "set_setting: this engine has no settings".into(),
+                    });
+                    continue;
+                };
+                match host.set(&key, &value) {
+                    Ok(applied) => {
+                        if let Some(ms) = applied.countdown_ms {
+                            countdown_ms.store(ms, Ordering::SeqCst);
+                        }
+                        if let Some(input) = applied.session {
+                            let _ = in_tx.send(input);
+                        }
+                        if let Some(text) = applied.notice {
+                            let _ = out_tx.send(Out::Notice { text });
+                        }
+                    }
+                    Err(crate::settings::Refused::Bad(message)) => {
+                        let _ = out_tx.send(Out::Error { message });
+                    }
+                    Err(crate::settings::Refused::Config(text)) => {
+                        let _ = out_tx.send(Out::Notice { text });
+                    }
+                }
+                let _ = out_tx.send(Out::Settings {
+                    settings: host.snapshot(),
+                });
                 continue;
             }
             In::Quit => break,

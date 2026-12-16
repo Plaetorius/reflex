@@ -740,7 +740,8 @@ fn discord_send_checks_the_recipient_before_any_text_and_asks_before_sending() {
             .expect("a step types the text");
         let before = steps[text - 1].expect.as_deref().unwrap_or_default();
         assert!(
-            before.contains("window.title == \"{person} - Discord\"")
+            before.contains("window.title == \"{person.title} - Discord\"")
+                && before.contains("window.title == \"@{person.title} - Discord\"")
                 && before.contains("focused.value == \"\""),
             "the recipient is not checked exactly, or a leftover draft is not refused, before the text: {before}"
         );
@@ -750,5 +751,56 @@ fn discord_send_checks_the_recipient_before_any_text_and_asks_before_sending() {
             Some("send"),
             "the send step lacks risk"
         );
+    }
+}
+
+#[test]
+fn discord_recipients_come_only_from_the_users_list_and_are_checked_exactly() {
+    let maps = maps();
+    let title = "(window.title == \"{person.title} - Discord\" || window.title == \"@{person.title} - Discord\")";
+    for id in ["discord.open_dm", "discord.send_dm"] {
+        let (_, r) = routines(&maps)
+            .into_iter()
+            .find(|(_, r)| r.id.as_str() == id)
+            .unwrap_or_else(|| panic!("{id}"));
+        assert_eq!(r.status, Status::Shadow, "{id}");
+        let person = &r.slots["person"];
+        assert_eq!(person.ty, SlotType::Contact, "{id}");
+        assert_eq!(person.resolve, reflex_types::Resolve::EntityCache, "{id}");
+        assert_eq!(person.app.as_ref().map(|a| a.as_str()), Some("discord"));
+        let goal = r.goal.as_deref().unwrap_or_default();
+        assert!(goal.starts_with(title), "{id} goal: {goal}");
+        assert!(!goal.contains("{person}"), "{id} goal: {goal}");
+        for route in &r.routes {
+            let steps = route.steps();
+            // The switcher gets the exact title, never the spoken name.
+            assert!(steps
+                .iter()
+                .any(|s| s.action == StepAction::Type("{person.title}".into())));
+            assert!(!steps
+                .iter()
+                .any(|s| s.action == StepAction::Type("{person}".into())));
+            let ret = steps
+                .iter()
+                .position(|s| s.action == StepAction::Press("return".into()))
+                .expect("return after the name");
+            let check = steps[ret].expect.as_deref().unwrap_or_default();
+            assert!(check.starts_with(title), "{id}: {check}");
+            for s in &steps {
+                let e = s.expect.as_deref().unwrap_or_default();
+                assert!(
+                    !e.contains("{person}"),
+                    "{id}: a check on the spoken name: {e}"
+                );
+                // Role-bound focus checks only.
+                if e.contains("focused(") {
+                    assert!(
+                        e.contains("focused(role=TextField)")
+                            || e.contains("focused(role=TextArea)"),
+                        "{id}: {e}"
+                    );
+                }
+            }
+        }
     }
 }

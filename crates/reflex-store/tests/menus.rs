@@ -675,3 +675,89 @@ fn a_menu_item_is_also_said_with_the_apps_names() {
         .flat_map(|r| &r.triggers)
         .any(|t| t.ends_with(" in google")));
 }
+
+/// The standard window commands (id segments) the store made for Notes.
+fn standard_of_notes(s: &SqliteStore) -> Vec<String> {
+    let prefix = "menu.com.example.notes.standard.";
+    ids(s)
+        .into_iter()
+        .filter_map(|id| id.strip_prefix(prefix).map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn a_chord_of_a_skipped_risky_item_is_never_pressed_as_a_standard_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store_with_notes(&dir.path().join("db.sqlite"));
+    // "Delete Window" on Command-W and "Send Now" on Command-T are left
+    // out as unsafe: no routine says the chords are taken, the scan does.
+    let scan = menu_routines_with_skipped(
+        &notes(),
+        &[
+            item(&["File", "Delete Window"], Some("cmd+w")),
+            item(&["File", "Send Now"], Some("cmd+t")),
+            item(&["View", "Show Toolbar"], Some("cmd+alt+t")),
+        ],
+    );
+    assert!(matches!(
+        skip_of(&scan, "Delete Window"),
+        MenuSkip::Unsafe { .. }
+    ));
+    s.add_menu_scan("com.example.Notes", "1", &scan).unwrap();
+    let got = standard_of_notes(&s);
+    for gone in ["close_window", "close_tab", "new_tab"] {
+        assert!(!got.contains(&gone.to_owned()), "{gone} in {got:?}");
+    }
+    assert!(got.contains(&"minimize".to_owned()), "{got:?}");
+}
+
+#[test]
+fn a_chord_of_a_skipped_private_item_is_never_pressed_but_window_minimize_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store_with_notes(&dir.path().join("db.sqlite"));
+    let scan = menu_routines_with_skipped(
+        &notes(),
+        &[
+            // A file name with Command-N: private, its title is not kept.
+            item(&["File", "Open Recent", "Plan.txt"], Some("cmd+n")),
+            // The Window menu is dynamic, so private; "Minimize" is
+            // exactly the command.
+            item(&["Window", "Minimize"], Some("cmd+m")),
+            item(&["View", "Show Toolbar"], Some("cmd+alt+t")),
+        ],
+    );
+    assert_eq!(skip_of(&scan, "Plan.txt"), MenuSkip::PrivateSubmenu);
+    assert_eq!(skip_of(&scan, "Minimize"), MenuSkip::PrivateSubmenu);
+    // Only the chord is kept for a private item, never its title.
+    let json = serde_json::to_string(&scan.shortcuts).unwrap();
+    assert!(!json.to_lowercase().contains("plan"), "{json}");
+    s.add_menu_scan("com.example.Notes", "1", &scan).unwrap();
+    let got = standard_of_notes(&s);
+    assert!(!got.contains(&"new_window".to_owned()), "{got:?}");
+    assert!(got.contains(&"minimize".to_owned()), "{got:?}");
+    assert!(got.contains(&"new_tab".to_owned()), "{got:?}");
+}
+
+#[test]
+fn a_scan_stored_without_its_shortcuts_gets_no_standard_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db.sqlite");
+    let s = store_with_notes(&db);
+    let items = [item(&["View", "Show Toolbar"], Some("cmd+alt+t"))];
+    // As a scan stored before the shortcuts were kept.
+    s.add_menu_routines("com.example.Notes", "1", &menu_routines(&notes(), &items))
+        .unwrap();
+    assert!(ids(&s).contains(&"menu.com.example.notes.view.show_toolbar".to_owned()));
+    assert!(standard_of_notes(&s).is_empty());
+    drop(s);
+    // Also after a restart, until the app is scanned again.
+    let s = store_with_notes(&db);
+    assert!(standard_of_notes(&s).is_empty());
+    s.add_menu_scan(
+        "com.example.Notes",
+        "2",
+        &menu_routines_with_skipped(&notes(), &items),
+    )
+    .unwrap();
+    assert!(!standard_of_notes(&s).is_empty());
+}

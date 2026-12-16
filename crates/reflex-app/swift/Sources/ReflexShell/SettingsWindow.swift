@@ -1,4 +1,5 @@
-// The Settings window: mode, launch at login, the engine's settings
+// The Settings window: mode, launch at login, Reflex's cursor and
+// animations (Swift-side, UserDefaults: MotionPrefs), the engine's settings
 // (`get_settings` / `set_setting`, answered by `settings`) and the
 // permissions. The look follows the onboarding (glass, the indigo glow,
 // rounded cards); the permission rows are the onboarding's PermissionCard
@@ -50,6 +51,10 @@ final class SettingsModel: ObservableObject {
     @Published var revision = 0
     /// The time the availability is judged at (a timer moves it).
     @Published var now = Date()
+    /// Reflex's cursor and the animations: this Mac only, never the engine.
+    @Published var motion = MotionPrefs(defaults: .standard) {
+        didSet { if motion != oldValue { motion.save(to: .standard) } }
+    }
 
     var onChooseMode: (Mode) -> Void = { _ in }
     var onChange: (SettingChange) -> Void = { _ in }
@@ -151,6 +156,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     }
 
     private func refresh() {
+        model.motion = MotionPrefs(defaults: .standard)
         model.center.refresh()
         model.loginItem = LoginItem.state
         model.now = Date()
@@ -188,21 +194,28 @@ struct SettingsView: View {
     var body: some View {
         ZStack {
             background
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    Text("Settings")
-                        .font(.system(size: 26, weight: .bold, design: .rounded))
-                        .padding(.top, 6)
-                    general
-                    engine
-                    permissions
-                }
-                .padding(.horizontal, 28)
-                .padding(.top, 34)
-                .padding(.bottom, 24)
+            // Offscreen renders draw no scroll view content: a plain stack.
+            if solidBackground {
+                content.frame(maxHeight: .infinity, alignment: .top)
+            } else {
+                ScrollView { content }
             }
         }
         .frame(width: 520, height: 640)
+    }
+
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text("Settings")
+                .font(.system(size: 26, weight: .bold, design: .rounded))
+                .padding(.top, 6)
+            general
+            engine
+            permissions
+        }
+        .padding(.horizontal, 28)
+        .padding(.top, 34)
+        .padding(.bottom, 24)
     }
 
     @ViewBuilder private var background: some View {
@@ -246,6 +259,14 @@ struct SettingsView: View {
                         .toggleStyle(.switch).labelsHidden()
                         .disabled(model.loginItem == .notFound)
                 }
+            }
+            SettingsRow(symbol: "cursorarrow.motionlines", tint: Brand.glow, title: "Show Reflex's cursor",
+                        detail: "A glowing pointer shows where Reflex acts. It never moves your own pointer.") {
+                Toggle("", isOn: $model.motion.showCursor).toggleStyle(.switch).labelsHidden()
+            }
+            SettingsRow(symbol: "sparkles", tint: Color(red: 0.85, green: 0.45, blue: 0.85), title: "Reduce animations",
+                        detail: "Fades instead of motion. Also follows the system's Reduce Motion.") {
+                Toggle("", isOn: $model.motion.reduceAnimations).toggleStyle(.switch).labelsHidden()
             }
         }
     }

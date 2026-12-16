@@ -9,8 +9,8 @@ use crate::vocabulary::Vocabulary;
 use crate::wire::{LineError, WireLine};
 use reflex_types::{
     now_unix_ms, AppMap, CancelToken, Feedback, LlmError, LlmProvider, LlmSession, LlmUsage,
-    Observer, PlanBackend, PlanError, PlanEvent, PlanRequest, PlanTiming, SessionConfig,
-    SessionInput, SessionOutput, Store,
+    Observer, PlanBackend, PlanError, PlanEvent, PlanRequest, PlanTiming, Predicate, SessionConfig,
+    SessionInput, SessionOutput, SlotValues, Store,
 };
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -55,6 +55,43 @@ pub struct PlannerConfig {
     /// False by default, and while false the realtime planner refuses to
     /// plan, so frames never leave the machine by default.
     pub allow_frames: bool,
+    /// Every step must carry a deterministic `expect`, and a `model` or
+    /// `unchecked` check or a `choose` via the decision model is refused
+    /// ([`crate::Validator::strict`]). Off in `Default` for older callers;
+    /// on in [`PlannerConfig::step_loop`].
+    pub require_expect: bool,
+    /// The model must write a `{"goal": PREDICATE}` line before its first
+    /// step. The planner then checks the goal itself, on a fresh tree of
+    /// the target app with the model-free evaluator (`reflex_ax::proven`):
+    /// when the model writes `done`, and when a turn ends with steps. The
+    /// request succeeds only when the goal holds; a `done` while it does
+    /// not is answered with `goal_not_reached` and a fresh tree, counted as
+    /// a re-plan. Off in `Default`; on in [`PlannerConfig::step_loop`]. A
+    /// goal line is checked the same way when this is off.
+    pub require_goal: bool,
+}
+
+impl PlannerConfig {
+    /// The settings for free step planning over the accessibility tree
+    /// (the app's `fallback.plan_steps`): a goal line first and an
+    /// `expect` on every step, so only deterministic code decides safety
+    /// and success; hard caps of 12 steps, 6 model turns, 2 re-plans, 2
+    /// invalid lines, 1,024 output tokens per turn and $0.02 per request;
+    /// compact trees ([`TurnLimits::step_loop`]).
+    pub fn step_loop() -> Self {
+        PlannerConfig {
+            max_tokens: 1024,
+            max_steps: 12,
+            max_invalid_lines: 2,
+            max_replans: 2,
+            max_turns: 6,
+            limits: TurnLimits::step_loop(),
+            max_request_cost_usd: Some(0.02),
+            require_expect: true,
+            require_goal: true,
+            ..PlannerConfig::default()
+        }
+    }
 }
 
 impl Default for PlannerConfig {
@@ -72,6 +109,8 @@ impl Default for PlannerConfig {
             extra_url_schemes: Vec::new(),
             max_request_cost_usd: Some(0.02),
             allow_frames: false,
+            require_expect: false,
+            require_goal: false,
         }
     }
 }
@@ -124,6 +163,20 @@ pub struct PlanStats {
     pub reconnect_time: Option<Duration>,
     /// Frames sent, in order (realtime only).
     pub frames: Vec<FrameSent>,
+    /// The goal predicate the model declared, as written, once it parsed.
+    /// The caller may pass it to the executor's end-of-plan wait. It is
+    /// model output and may quote typed text: redact it like an `expect`
+    /// before it is logged.
+    pub goal: Option<String>,
+    /// Whether the goal held when the request ended: `None` without a
+    /// goal, or when a step was not run (dry run), so it could not be
+    /// checked.
+    pub goal_reached: Option<bool>,
+    /// Times the planner evaluated the goal on a fresh tree.
+    pub goal_checks: usize,
+    /// Model turns refused because the next one could pass
+    /// `max_request_cost_usd` (0 or 1).
+    pub budget_stops: usize,
 }
 
 /// The warm session and its state, kept between requests.
@@ -141,8 +194,12 @@ pub(crate) struct Slot {
 
 /// The configuration a session is opened with.
 pub fn session_config(backend: PlanBackend, config: &PlannerConfig) -> SessionConfig {
+    let style = prompt::PromptStyle {
+        strict: config.require_goal && config.require_expect,
+        compact_tree: config.limits.compact_tree,
+    };
     SessionConfig {
-        system: prompt::system_prompt(backend),
+        system: prompt::system_prompt_styled(backend, style),
         max_tokens: config.max_tokens,
         json_schema: Some(crate::wire::line_schema()),
     }
@@ -254,7 +311,8 @@ impl Core {
             _ => None,
         };
         let map = request.app_map.as_ref().or(stored.as_ref());
-        let v = Validator::new(map, &self.config.extra_url_schemes);
+        let v =
+            Validator::new(map, &self.config.extra_url_schemes).strict(self.config.require_expect);
         match &self.store {
             Some(store) => v.with_store(Arc::clone(store)),
             None => v,
@@ -303,6 +361,10 @@ impl Core {
             usage_acc: LlmUsage::default(),
             usage_base: base,
             reconnected: None,
+            goal: None,
+            not_run: false,
+            spent_at_last_check: 0.0,
+            dearest_turn: 0.0,
         };
         let result = run.go();
         let mut slot = lock(&self.slot);
@@ -331,6 +393,19 @@ enum Flow {
     Ended { lines: usize },
     /// A check failed: re-plan with this explanation.
     Replan(String),
+}
+
+/// What a goal check found.
+enum GoalCheck {
+    /// The goal holds on a fresh tree.
+    Holds,
+    /// No goal, or a step was not run, so it cannot be checked.
+    Unknown,
+    /// It does not hold: the evaluator's explanation and the tree it read.
+    NotYet {
+        seen: String,
+        tree: Option<Box<reflex_types::AxTree>>,
+    },
 }
 
 enum Fail {
@@ -373,6 +448,14 @@ struct Run<'a> {
     usage_acc: LlmUsage,
     usage_base: LlmUsage,
     reconnected: Option<Duration>,
+    /// The parsed goal, once the model declared one.
+    goal: Option<Predicate>,
+    /// A step came back `not_run`: the goal cannot be checked.
+    not_run: bool,
+    /// Cost of the request at the last budget check, in US dollars.
+    spent_at_last_check: f64,
+    /// The most one model turn has cost so far, in US dollars.
+    dearest_turn: f64,
 }
 
 impl Run<'_> {
@@ -430,10 +513,47 @@ impl Run<'_> {
             self.start_turn(note)?;
         }
         match self.read_turn()? {
-            Flow::Done | Flow::Stop | Flow::Ended { lines: 0 } => Ok(true),
+            Flow::Stop => Ok(true),
+            Flow::Done => match self.goal_check() {
+                GoalCheck::Holds | GoalCheck::Unknown => Ok(true),
+                GoalCheck::NotYet { seen, tree } => {
+                    if self.stats.replans >= self.cfg().max_replans
+                        || self.stats.turns >= self.cfg().max_turns
+                    {
+                        return Err(self.goal_failed());
+                    }
+                    self.check_cost()?;
+                    // `done` may come before the end of its turn: finish
+                    // that turn first, so the next one is read whole.
+                    if self.needs_drain && !self.try_cancel_turn() {
+                        self.drain()?;
+                    }
+                    self.stats.replans += 1;
+                    let t0 = Instant::now();
+                    let text = prompt::goal_not_reached_text(
+                        &seen,
+                        tree.as_deref(),
+                        now_unix_ms(),
+                        self.cfg().limits,
+                    );
+                    self.send_text(text)?;
+                    self.send_changed_frame()?;
+                    self.commit()?;
+                    self.observation_us = Some(us(t0.elapsed()));
+                    Ok(false)
+                }
+            },
+            Flow::Ended { lines: 0 } => self.end_of_request(),
             Flow::Ended { .. } => {
+                // The model stopped writing without `done`. When the goal
+                // already holds, no further turn is needed.
+                if self.goal.is_some() && !self.not_run {
+                    if let GoalCheck::Holds = self.goal_check() {
+                        return Ok(true);
+                    }
+                }
                 if self.stats.turns >= self.cfg().max_turns {
-                    return Ok(true);
+                    return self.end_of_request();
                 }
                 self.check_cost()?;
                 let t0 = Instant::now();
@@ -444,7 +564,7 @@ impl Run<'_> {
             }
             Flow::Replan(why) => {
                 if self.stats.turns >= self.cfg().max_turns {
-                    return Ok(true);
+                    return self.end_of_request();
                 }
                 self.check_cost()?;
                 self.stats.replans += 1;
@@ -477,8 +597,58 @@ impl Run<'_> {
         }
     }
 
-    /// Fails the request when what it has cost reaches
-    /// `max_request_cost_usd`.
+    /// Evaluates the goal on a fresh tree of the target app, with the
+    /// model-free evaluator. Records the outcome in the stats.
+    fn goal_check(&mut self) -> GoalCheck {
+        let Some(goal) = self.goal.clone() else {
+            return GoalCheck::Unknown;
+        };
+        if self.not_run {
+            self.stats.goal_reached = None;
+            return GoalCheck::Unknown;
+        }
+        self.stats.goal_checks += 1;
+        let tree = self.target_tree().map(|mut t| {
+            t.root.scrub_secure();
+            t
+        });
+        let holds = tree.as_ref().is_some_and(|t| reflex_ax::proven(&goal, t));
+        self.stats.goal_reached = Some(holds);
+        if holds {
+            return GoalCheck::Holds;
+        }
+        let seen = match &tree {
+            Some(t) => reflex_ax::explain(&goal, t),
+            None => "the target app's tree could not be read".to_owned(),
+        };
+        GoalCheck::NotYet {
+            seen,
+            tree: tree.map(Box::new),
+        }
+    }
+
+    /// The request is over without a `done` or with no turn left: it
+    /// succeeds only when there is no goal, it cannot be checked, or it
+    /// holds.
+    fn end_of_request(&mut self) -> Result<bool, Fail> {
+        match self.goal_check() {
+            GoalCheck::Holds | GoalCheck::Unknown => Ok(true),
+            GoalCheck::NotYet { .. } => Err(self.goal_failed()),
+        }
+    }
+
+    fn goal_failed(&mut self) -> Fail {
+        self.stats.goal_reached = Some(false);
+        Fail::Plan(PlanError::Malformed(format!(
+            "the goal did not hold when the plan ended ({} step(s), {} re-plan(s))",
+            self.stats.steps, self.stats.replans
+        )))
+    }
+
+    /// Before a model turn: fails the request when what it has cost, plus
+    /// the dearest turn so far as the estimate of the next one, would pass
+    /// `max_request_cost_usd`. So a request stops before the turn that
+    /// would cross the cap, not after it.
     fn check_cost(&mut self) -> Result<(), Fail> {
         let Some(limit) = self.cfg().max_request_cost_usd else {
             return Ok(());
@@ -487,12 +657,18 @@ impl Run<'_> {
         if let Some(s) = &self.session {
             spent.add(&usage_diff(&s.usage(), &self.usage_base));
         }
-        match spent.cost_usd {
-            Some(c) if c >= limit => Err(Fail::Plan(PlanError::Llm(LlmError::Provider(format!(
-                "request budget reached: ${c:.4} of ${limit:.4}"
-            ))))),
-            _ => Ok(()),
+        let Some(c) = spent.cost_usd else {
+            return Ok(());
+        };
+        self.dearest_turn = self.dearest_turn.max(c - self.spent_at_last_check);
+        self.spent_at_last_check = c;
+        if c + self.dearest_turn > limit {
+            self.stats.budget_stops += 1;
+            return Err(Fail::Plan(PlanError::Llm(LlmError::Provider(format!(
+                "request budget reached: ${c:.4} spent, the next turn could pass ${limit:.4}"
+            )))));
         }
+        Ok(())
     }
 
     fn reopen(&mut self) -> Result<(), PlanError> {
@@ -762,6 +938,33 @@ impl Run<'_> {
         }
         match line {
             WireLine::Done => Ok(Some(Flow::Done)),
+            WireLine::Goal(text) => {
+                if self.goal.is_some() {
+                    return self.invalid(
+                        "a goal was already given for this request".into(),
+                        "a second goal line".into(),
+                    );
+                }
+                let parsed = match text.parse::<Predicate>() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let m = format!("goal does not parse: {}", e.message);
+                        return self.invalid(m.clone(), m);
+                    }
+                };
+                // Literal values only: a goal with a placeholder has no
+                // slots to fill it.
+                let goal = match parsed.render(&SlotValues::new()) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        let m = "goal must use literal values, no {placeholder}".to_owned();
+                        return self.invalid(m.clone(), m);
+                    }
+                };
+                self.goal = Some(goal);
+                self.stats.goal = Some(text);
+                Ok(None)
+            }
             WireLine::Reply(text) => Ok(self.show(PlanEvent::Reply(text))),
             WireLine::Annotate(a) => match self.validator.annotation(&a) {
                 Err(r) => self.invalid(r.0.clone(), r.0),
@@ -772,6 +975,10 @@ impl Run<'_> {
                     self.stats.dropped_steps += 1;
                     self.send_text(prompt::SHOW_ME_DROPPED.to_owned())?;
                     return Ok(None);
+                }
+                if self.cfg().require_goal && self.goal.is_none() {
+                    let m = "write the {\"goal\": PREDICATE} line before the first step".to_owned();
+                    return self.invalid(m.clone(), m);
                 }
                 if let Err(r) = self.validator.step(&step) {
                     return self.invalid(r.0.clone(), r.0);
@@ -792,6 +999,9 @@ impl Run<'_> {
                 self.delivered
                     .push(format!("step {index} {summary}: {}", feedback_word(&fb)));
                 let t0 = Instant::now();
+                if fb == Feedback::NotRun {
+                    self.not_run = true;
+                }
                 match fb {
                     Feedback::Ok | Feedback::NotRun => {
                         let text = prompt::feedback_text(

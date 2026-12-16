@@ -147,15 +147,16 @@ pub trait StoreLoader: Send + Sync {
         Ok(None)
     }
 
-    /// Stores an app's menu routines, replacing its earlier ones, with the
-    /// version they were read from (`SqliteStore::add_menu_routines`);
-    /// they are in the store at once. How many were stored. By default
-    /// this loader keeps none.
-    fn add_menu_routines(
+    /// Stores a scan of an app's menus, replacing its earlier one, with the
+    /// version it was read from (`SqliteStore::add_menu_scan`): its routines
+    /// and the shortcuts of every item (the standard window commands need
+    /// them). They are in the store at once. How many routines were
+    /// stored. By default this loader keeps none.
+    fn add_menu_scan(
         &self,
         _bundle_id: &str,
         _version: &str,
-        _routines: &[Routine],
+        _scan: &reflex_store::MenuRoutines,
     ) -> Result<usize, String> {
         Ok(0)
     }
@@ -527,6 +528,8 @@ pub struct Session {
     menus_pending: Arc<AtomicBool>,
     /// A background scan is running.
     menus_scanning: Arc<AtomicBool>,
+    /// Settings changed during a request, applied once it ends.
+    settings_pending: Vec<crate::settings::SessionSetting>,
 }
 
 /// What the session keeps for vocabulary correction.
@@ -742,6 +745,7 @@ impl Session {
             fronts: Default::default(),
             menus_pending: Arc::new(AtomicBool::new(false)),
             menus_scanning: Arc::new(AtomicBool::new(false)),
+            settings_pending: Vec::new(),
         };
         session.refresh_learned();
         session.start_vocabulary();
@@ -797,6 +801,11 @@ impl Session {
 
     /// Handles one input.
     pub fn handle(&mut self, input: Input) {
+        if self.current.is_none() && !self.settings_pending.is_empty() {
+            for s in std::mem::take(&mut self.settings_pending) {
+                self.apply_setting(s);
+            }
+        }
         match input {
             Input::Typed(text) => self.typed(&text, Vec::new()),
             Input::TalkDown => self.talk_down(),
@@ -824,8 +833,49 @@ impl Session {
                     self.apply_menus();
                 }
             }
+            Input::Setting(s) if self.current.is_some() => self.settings_pending.push(s),
+            Input::Setting(s) => self.apply_setting(s),
             Input::Shutdown => {}
         }
+    }
+
+    /// Applies a setting from the Settings window, between requests.
+    fn apply_setting(&mut self, s: crate::settings::SessionSetting) {
+        use crate::settings::SessionSetting;
+        match s {
+            SessionSetting::Menus(on) => {
+                if self.parts.menus.enabled == on {
+                    return;
+                }
+                self.parts.menus.enabled = on;
+                // The matcher takes or drops the menu routines.
+                if let Err(e) = self.install(self.store.clone()) {
+                    self.emit(UiEvent::Notice(format!("menus: {e}")));
+                }
+                self.scan_in_background();
+            }
+            SessionSetting::Countdown(ms) => {
+                if let Some(v) = self.parts.vocab.as_mut() {
+                    v.confirm_countdown_ms = ms;
+                }
+            }
+            SessionSetting::Fallback(f) => {
+                self.parts.planner = f.planner;
+                self.parts.picker = f.picker;
+                if let Some(v) = self.parts.vocab.as_mut() {
+                    v.planner = f.vocab_planner;
+                    v.forms = f.forms;
+                }
+                // A new planner opens its own connection when needed.
+                self.connected = Arc::new(AtomicBool::new(false));
+                self.connecting = None;
+            }
+        }
+    }
+
+    /// True when menu routines are in use.
+    pub fn menus_enabled(&self) -> bool {
+        self.parts.menus.enabled
     }
 
     fn set_mode(&mut self, mode: ExecMode) {
@@ -2085,6 +2135,8 @@ impl Session {
             self.switch_back(req, d);
             return;
         }
+        let as_heard;
+        let mut slots = slots;
         if crate::everyday::is_web_search(id) {
             if let Some(app) = self.named_app(&req.text) {
                 // "search for x in notes" asks for that app's search.
@@ -2094,6 +2146,20 @@ impl Session {
                 )));
                 req.fail(crate::outcome::NO_MATCH, format!("names {name}"));
                 return;
+            }
+            // The query goes to a third party: text read on the screen
+            // never does. Such a correction's words go as heard.
+            match web_query_as_heard(slots, d.correction.as_ref(), &req.inherited, &req.text) {
+                Ok(None) => {}
+                Ok(Some(s)) => {
+                    as_heard = s;
+                    slots = &as_heard;
+                }
+                Err(why) => {
+                    self.emit(UiEvent::Notice(format!("not searching the web: {why}")));
+                    req.fail(crate::outcome::CORRECTION_REFUSED, why);
+                    return;
+                }
             }
         }
         let Some(routine) = self.matcher.tier1().routine(id).cloned() else {
@@ -3165,6 +3231,70 @@ fn hidden_of(corrections: &[MCorrected]) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// The web search's slots with every word a correction took from a source
+/// that may not be stored (text read on the screen) put back as heard:
+/// `None` when no correction of the request, its own or inherited, has such
+/// a source. `Err` when that cannot be done cleanly: a slot that is not
+/// plain text, or one that, rebuilt, is not words of the request as heard
+/// or still holds a hidden name.
+fn web_query_as_heard(
+    slots: &SlotValues,
+    own: Option<&MCorrected>,
+    inherited: &[MCorrected],
+    text: &str,
+) -> Result<Option<SlotValues>, String> {
+    let unstorable = own
+        .into_iter()
+        .chain(inherited)
+        .flat_map(|c| c.corrections.iter())
+        .any(|x| !x.source.may_be_stored());
+    if !unstorable {
+        return Ok(None);
+    }
+    let mut hidden = own
+        .map(|c| crate::vocab::scrub(c).hidden)
+        .unwrap_or_default();
+    for x in hidden_of(inherited) {
+        if !hidden.contains(&x) {
+            hidden.push(x);
+        }
+    }
+    let base = own
+        .filter(|c| !c.corrections.is_empty())
+        .map_or_else(|| text.to_owned(), |c| crate::vocab::scrub(c).record.text);
+    let heard = format!(" {} ", words_of(&crate::vocab::redact(&base, &hidden)));
+    let refuse = || "a word read on the screen could not be taken out of the query".to_owned();
+    let mut out = slots.clone();
+    for value in out.values_mut() {
+        let reflex_types::SlotValue::Text(t) = value else {
+            return Err(refuse());
+        };
+        let rebuilt = crate::vocab::redact(t, &hidden);
+        let words = words_of(&rebuilt);
+        let leaks = hidden.iter().any(|(canonical, h)| {
+            let c = words_of(canonical);
+            !c.is_empty() && c != words_of(h) && format!(" {words} ").contains(&format!(" {c} "))
+        });
+        if leaks || words.is_empty() || !heard.contains(&format!(" {words} ")) {
+            return Err(refuse());
+        }
+        *t = rebuilt;
+    }
+    Ok(Some(out))
+}
+
+/// Lower-case words without the punctuation around them, single spaces.
+fn words_of(text: &str) -> String {
+    text.split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// What a path may do after [`Session::admit`].

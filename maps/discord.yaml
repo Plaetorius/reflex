@@ -18,20 +18,46 @@
 # assumption a supervised trial must confirm:
 # - the Quick Switcher input is a TextField and the message box a
 #   TextArea (an HTML input and a contenteditable, as in Obsidian);
-# - after switching, the window title holds the person's name;
+# - after switching, the window title is the conversation title followed
+#   by " - Discord" (with "@" before a user's name);
 # - the message box value is readable and empty for a fresh DM;
 # - focus lands in the message box after the switch.
 #
+# Recipients come only from the user's list. A person or a group chat
+# must be listed in the user's `entities.yaml` (the support folder of
+# Reflex), with app `discord`, kind `contact`, and the exact conversation
+# title as `id.title`: the name Discord shows for the chat, which is also
+# what the window title holds. A group chat is listed like a contact. The
+# entries below are made up:
+#
+#   - name: Sam                    # what you say
+#     aliases: [sammy]             # optional
+#     app: discord
+#     kind: contact
+#     id: { title: sam_example }   # Discord's name for the DM, exactly
+#
+#   - name: book club              # a group chat, listed like a contact
+#     app: discord
+#     kind: contact
+#     id: { title: "Book Club" }
+#
+# The Quick Switcher gets `{person.title}` typed, and every title check
+# compares the window title with `{person.title}` exactly (with or without
+# the "@" Discord puts before a user's name). A name that is not in the
+# list has no `title`, so neither routine can render a step or its goal:
+# nothing is launched, typed or sent.
+#
 # Known risk the checks cannot remove: the Quick Switcher opens its top
-# match. A name that is the start of another one ("Al" for "Alex") can
-# pick the other person, and `(window.title == "{person} - Discord" || window.title == "@{person} - Discord")` still
-# holds. The send step carries `risk: send`, so the gate always asks first.
+# match. Because the typed text is the exact title and the window title
+# must then equal it exactly, another conversation whose name merely
+# starts the same way stops the run before any text. The send step
+# carries `risk: send`, so the gate always asks first.
 
 app: discord
 bundle_id: com.hnc.Discord
 names: [Discord]
 url_schemes: []
-entities: []
+entities: [Contact]
 
 landmarks:
   - { name: quick_switcher, shortcut: cmd+k }
@@ -48,13 +74,14 @@ routines:
       - "block {person} on discord"
       - "call {person} on discord"
     slots:
-      # A name as spoken; no entity cache for Discord.
-      person: { type: String, resolve: literal, missing: ask }
-    # Closest true statement: the window title holds the name.
-    goal: '(window.title == "{person} - Discord" || window.title == "@{person} - Discord")'
+      # Only someone in the user's list (see the header): `id.title` is
+      # the exact conversation title.
+      person: { type: Contact, app: discord, resolve: entity_cache, missing: ask }
+    goal: '(window.title == "{person.title} - Discord" || window.title == "@{person.title} - Discord")'
     reversible: true
     # unverified: needs a live check (switcher input is a TextField; the
-    # title holds the DM name after Return; focus lands in the message box)
+    # title is the conversation title after Return; focus lands in the
+    # message box)
     status: shadow
     valid_for: { app: discord }
     routes:
@@ -66,8 +93,8 @@ routines:
             always: true
             expect: 'focused(role=TextField) && focused.value == ""'
             timeout_ms: 5000
-          - { type: "{person}", expect: 'focused(role=TextField) && focused.value == "{person}"', timeout_ms: 5000 }
-          - { press: return, expect: '(window.title == "{person} - Discord" || window.title == "@{person} - Discord")', timeout_ms: 5000 }
+          - { type: "{person.title}", expect: 'focused(role=TextField) && focused.value == "{person.title}"', timeout_ms: 5000 }
+          - { press: return, expect: '(window.title == "{person.title} - Discord" || window.title == "@{person.title} - Discord")', timeout_ms: 5000 }
 
   - id: discord.send_dm
     verb: send
@@ -83,12 +110,13 @@ routines:
       - "don't message {person} on discord"
       - "draft a discord message to {person}"
     slots:
-      person: { type: String, resolve: literal, missing: ask }
+      # Only someone in the user's list (see the header).
+      person: { type: Contact, app: discord, resolve: entity_cache, missing: ask }
       text: { type: String, resolve: literal, missing: ask }
-    # Weakest honest check: the DM is showing and the message box no longer
-    # holds the text. It cannot prove the message was delivered (how a sent
-    # message appears in the tree is unknown).
-    goal: '(window.title == "{person} - Discord" || window.title == "@{person} - Discord") && !(focused.value contains "{text}")'
+    # Weakest honest check: the conversation is showing and the message box
+    # no longer holds the text. It cannot prove the message was delivered
+    # (how a sent message appears in the tree is unknown).
+    goal: '(window.title == "{person.title} - Discord" || window.title == "@{person.title} - Discord") && !(focused.value contains "{text}")'
     reversible: false
     # unverified: needs a live check (everything listed in the header, and
     # how a sent message appears in the tree)
@@ -102,14 +130,14 @@ routines:
             always: true
             expect: 'focused(role=TextField) && focused.value == ""'
             timeout_ms: 5000
-          - { type: "{person}", expect: 'focused(role=TextField) && focused.value == "{person}"', timeout_ms: 5000 }
-          # The gate before any text: the person's DM is showing and an
+          - { type: "{person.title}", expect: 'focused(role=TextField) && focused.value == "{person.title}"', timeout_ms: 5000 }
+          # The gate before any text: the conversation is showing and an
           # empty message box has focus (a leftover draft stops the run).
           - press: return
-            expect: '(window.title == "{person} - Discord" || window.title == "@{person} - Discord") && focused(role=TextArea) && focused.value == ""'
+            expect: '(window.title == "{person.title} - Discord" || window.title == "@{person.title} - Discord") && focused(role=TextArea) && focused.value == ""'
             timeout_ms: 5000
           - { type: "{text}", expect: 'focused(role=TextArea) && focused.value == "{text}"', timeout_ms: 5000 }
           - press: return
             risk: send
-            expect: '(window.title == "{person} - Discord" || window.title == "@{person} - Discord") && !(focused.value contains "{text}")'
+            expect: '(window.title == "{person.title} - Discord" || window.title == "@{person.title} - Discord") && !(focused.value contains "{text}")'
             timeout_ms: 5000

@@ -218,14 +218,14 @@ impl StoreLoader for DiskLoader {
             .map_err(|e| e.to_string())
     }
 
-    fn add_menu_routines(
+    fn add_menu_scan(
         &self,
         bundle_id: &str,
         version: &str,
-        routines: &[reflex_types::Routine],
+        scan: &reflex_store::MenuRoutines,
     ) -> Result<usize, String> {
         self.store
-            .add_menu_routines(bundle_id, version, routines)
+            .add_menu_scan(bundle_id, version, scan)
             .map_err(|e| e.to_string())
     }
 
@@ -423,14 +423,14 @@ impl StoreLoader for FixtureLoader {
             .map_err(|e| e.to_string())
     }
 
-    fn add_menu_routines(
+    fn add_menu_scan(
         &self,
         bundle_id: &str,
         version: &str,
-        routines: &[reflex_types::Routine],
+        scan: &reflex_store::MenuRoutines,
     ) -> Result<usize, String> {
         self.store
-            .add_menu_routines(bundle_id, version, routines)
+            .add_menu_scan(bundle_id, version, scan)
             .map_err(|e| e.to_string())
     }
 

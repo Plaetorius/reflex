@@ -19,8 +19,12 @@ forced to `shadow` and loses its links and calls (D13, D21).
 | `obsidian.yaml` | `obsidian` | `md.obsidian` | 11 | 1 |
 | `notes.yaml` | `notes` | `com.apple.Notes` | 8 | 1 |
 | `calendar.yaml` | `calendar` | `com.apple.iCal` | 16 | 5 |
+| `discord.yaml` | `discord` | `com.hnc.Discord` | 2 | 0 |
 
-86 routines, 75 of them outside the fixture; 24 active. Obsidian, Notes and Calendar
+88 routines, 77 of them outside the fixture; 24 active. Discord's two
+routines (D47) take the recipient only from the user's `entities.yaml`
+(app `discord`, kind `contact`, `id.title` the exact conversation title;
+a group chat is listed like a contact): see the header of `discord.yaml`. Obsidian, Notes and Calendar
 are the MVP apps; their maps are written from the real-app trial of
 2026-12-15 (`crates/reflex-trials`).
 
