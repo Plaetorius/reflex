@@ -231,6 +231,66 @@ pub enum UiEvent {
     Mode(ExecMode),
     /// Practice mode's state changed (see [`crate::practice`]).
     Practice(crate::practice::PracticeState),
+    /// A live step is about to act on this element: for the shell's drawn
+    /// cursor only, never for a log or a record.
+    Pointer(PointerTarget),
+    /// The request that showed a pointer ended: hide it.
+    PointerHide,
+}
+
+/// Where a live step is about to act, for the shell's drawn cursor: the
+/// element's frame in global screen points (origin top left of the main
+/// display), what the step does, and the control's title when it may be
+/// shown (never for a secure field, never typed text or a value).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PointerTarget {
+    /// Left edge.
+    pub x: f64,
+    /// Top edge.
+    pub y: f64,
+    /// Width.
+    pub w: f64,
+    /// Height.
+    pub h: f64,
+    /// What the step does there.
+    pub action: crate::protocol::PointerAction,
+    /// The control's title, when known and not secure.
+    pub label: Option<String>,
+}
+
+// A frame read from the screen is never NaN in practice; equality is only
+// used to compare events in tests.
+impl Eq for PointerTarget {}
+
+impl PointerTarget {
+    /// The pointer for a hint, or `None` when it has no frame (a position
+    /// is never made up). A secure field's title is never sent.
+    pub fn of(hint: &reflex_act::TargetHint) -> Option<PointerTarget> {
+        use crate::protocol::PointerAction as P;
+        use reflex_act::TargetAction as T;
+        let f = hint.frame?;
+        Some(PointerTarget {
+            x: f.x,
+            y: f.y,
+            w: f.w,
+            h: f.h,
+            action: match hint.action {
+                T::Press => P::Press,
+                T::Click => P::Click,
+                T::Type => P::Type,
+                T::Focus => P::Focus,
+            },
+            label: if hint.secure {
+                None
+            } else {
+                hint.title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned)
+            },
+        })
+    }
 }
 
 /// Where the session sends its events. Called on the session's thread; it

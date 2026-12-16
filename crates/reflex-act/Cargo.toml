@@ -23,6 +23,7 @@ plist = "1"
 reflex-gate.workspace = true
 reflex-store.workspace = true
 fixture-app.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

@@ -428,6 +428,42 @@ fn without_text(action: &reflex_types::StepAction) -> reflex_types::StepAction {
         .unwrap_or_else(|| action.redacted())
 }
 
+/// The request log as the app writes it. With request hashing on, the log
+/// hashes request text but an action record still holds text that is not
+/// the request (URLs with their query, titles, chosen values, check
+/// predicates, errors): action records then go through [`TextFree`]'s
+/// action path, which keeps the routine, the gate's decision and every
+/// clock. Requests, sounds and corrections go to the log as is (it hashes
+/// them).
+pub fn for_request_log(log: Arc<dyn Recorder>, hashed: bool) -> Arc<dyn Recorder> {
+    if hashed {
+        Arc::new(HashedLog(TextFree(log)))
+    } else {
+        log
+    }
+}
+
+/// See [`for_request_log`].
+struct HashedLog(TextFree);
+
+impl Recorder for HashedLog {
+    fn record(&self, record: &ActionRecord) {
+        self.0.record(record);
+    }
+
+    fn record_request(&self, record: &RequestRecord) {
+        self.0 .0.record_request(record);
+    }
+
+    fn record_sound(&self, record: &reflex_types::SoundRecord) {
+        self.0 .0.record_sound(record);
+    }
+
+    fn record_correction(&self, record: &reflex_types::CorrectionRecord) {
+        self.0 .0.record_correction(record);
+    }
+}
+
 /// The recorder for the logs: as is, or [`TextFree`] when `log_text` is
 /// false.
 pub fn for_logs(inner: Arc<dyn Recorder>, log_text: bool) -> Arc<dyn Recorder> {

@@ -78,6 +78,7 @@
 //! [`AxNode::scrub_secure`] before it is returned.
 
 use crate::eval::{judge_with, Facts, RunningFacts, Truth};
+use crate::frame::{Frame, FrameError, FrameReader, FrameTarget};
 use crate::locate::{locate, Cuts, Identity, Refusal};
 use crate::menus::{leaves, skips_contents, Keys, RawItem, RawMenu, MAX_DEPTH};
 use crate::search::{is_menu, lookup, targets};
@@ -1090,6 +1091,13 @@ impl MacElement {
         Ok(node_of(&read).secure)
     }
 
+    /// Its frame on screen (`AXPosition`, `AXSize`, one round trip), in
+    /// global points from the top-left of the main display. `Ok(None)` when
+    /// either attribute is missing. Its value is never read.
+    pub fn frame(&self) -> Result<Option<Frame>, RxError> {
+        frame_of(&self.el).map_err(|e| platform(&self.app, e))
+    }
+
     fn check(&self, err: AXError) -> Result<(), RxError> {
         if err == AXError::Success {
             Ok(())
@@ -1097,6 +1105,88 @@ impl MacElement {
             Err(platform(&self.app, err))
         }
     }
+}
+
+impl FrameReader for MacAx {
+    /// A path is located as [`MacAx::element_at`] locates it (same process,
+    /// identity at every level); the focused element is the application's
+    /// `AXFocusedUIElement`, in the process given, if one was. Then
+    /// `AXPosition` and `AXSize` in one round trip, with the reader's
+    /// messaging timeout.
+    fn frame(&self, target: &FrameTarget<'_>) -> Result<Option<Frame>, FrameError> {
+        let unreachable = |e: &dyn std::fmt::Display| FrameError::Unreachable(e.to_string());
+        let unreadable = |e: RxError| FrameError::Unreadable(e.to_string());
+        match target {
+            FrameTarget::Path { tree, path } => self
+                .element_at(tree, path)
+                .map_err(|e| unreachable(&e))?
+                .frame()
+                .map_err(unreadable),
+            FrameTarget::Focused { app, pid } => {
+                if !self.trusted() {
+                    return Err(unreachable(&RxError::NotTrusted));
+                }
+                let now = self.pid(app).map_err(|e| unreachable(&e))?;
+                if pid.is_some_and(|p| p != now) {
+                    return Err(unreachable(&LocateError::ProcessChanged {
+                        tree: *pid,
+                        now,
+                    }));
+                }
+                let timeout = self.timeout_secs();
+                // SAFETY: as in `MacEl::application`: a new element under
+                // the Create rule, released by `CFRetained`.
+                let root = unsafe { AXUIElement::new_application(now) };
+                set_timeout(&root, timeout);
+                let el = copy_attr(&root, &CFString::from_static_str("AXFocusedUIElement"))
+                    .map_err(|e| unreachable(&AxErr(e)))?
+                    .and_then(|v| v.downcast::<AXUIElement>().ok())
+                    .ok_or_else(|| {
+                        FrameError::Unreachable(format!("{app} has no focused element"))
+                    })?;
+                set_timeout(&el, timeout);
+                frame_of(&el).map_err(|e| unreadable(platform(app, e)))
+            }
+        }
+    }
+}
+
+/// `AXPosition` and `AXSize` of `el` in one round trip. `Ok(None)` when
+/// either is missing or of another type.
+fn frame_of(el: &AXUIElement) -> Result<Option<Frame>, AXError> {
+    let names = [
+        CFString::from_static_str("AXPosition"),
+        CFString::from_static_str("AXSize"),
+    ];
+    let names = CFArray::from_retained_objects(&names);
+    // SAFETY: erasing the element type of an array of CFStrings, as in
+    // `Names::new`.
+    let names: CFRetained<CFArray> = unsafe { CFRetained::cast_unchecked(names) };
+    let values = copy_attrs(el, &names)?;
+    if let Some(e) = values.iter().find_map(|v| slot_error(v)) {
+        return Err(e);
+    }
+    let pair = |i: usize, kind: AXValueType| -> Option<[f64; 2]> {
+        let v = values.get(i)?.downcast_ref::<AXValue>()?;
+        // SAFETY: `v` is a valid AXValue for the duration of the call.
+        if unsafe { v.r#type() } != kind {
+            return None;
+        }
+        // A CGPoint and a CGSize are both two CGFloats, which are `f64` on
+        // every 64-bit macOS target.
+        let mut out = [0f64; 2];
+        // SAFETY: the type was checked just above, so the value is a CGPoint
+        // or CGSize: two f64 laid out as `[f64; 2]`, written into a live
+        // local of that size.
+        let ok = unsafe { v.value(kind, NonNull::from(&mut out).cast()) };
+        ok.then_some(out)
+    };
+    let (Some([x, y]), Some([w, h])) =
+        (pair(0, AXValueType::CGPoint), pair(1, AXValueType::CGSize))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Frame { x, y, w, h }))
 }
 
 /// Locks a mutex, recovering from a panic in another thread: every state

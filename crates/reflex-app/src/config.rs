@@ -389,6 +389,9 @@ pub struct Config {
     /// folder's `recordings` folder, on this Mac only (nothing is
     /// uploaded), to measure and improve recognition. Off by default.
     pub keep_audio: bool,
+    /// Show Reflex's own cursor where a live step acts (`reflex serve`
+    /// only). When false no element's position is read at all.
+    pub show_cursor: bool,
 }
 
 impl Config {
@@ -419,6 +422,7 @@ impl Default for Config {
             menus: Menus::default(),
             log_text: true,
             keep_audio: false,
+            show_cursor: true,
         }
     }
 }
@@ -486,6 +490,10 @@ log_text: true
 # For measuring recognition with your own voice. `reflex recordings count`
 # and `reflex recordings clear` show and delete them.
 keep_audio: false
+
+# Show Reflex's own cursor where it acts on screen (a live run only). false:
+# no element's position is read.
+show_cursor: true
 
 # Routines read from each app's menu bar, so a request works in an app with
 # no hand-written map. Off until it has run on real apps: when false, no

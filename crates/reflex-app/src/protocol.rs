@@ -169,6 +169,9 @@ pub struct SettingsInfo {
     pub fallback_enabled: bool,
     /// The shortest countdown of a confirm prompt, in milliseconds.
     pub confirm_countdown_ms: u64,
+    /// The engine sends where a live step acts (`pointer`).
+    #[serde(default = "default_true")]
+    pub show_cursor: bool,
     /// How many presses are kept. Absent when the folder cannot be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recordings: Option<u64>,
@@ -179,6 +182,10 @@ pub struct SettingsInfo {
     /// Fallback spend this month (UTC).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spend_month_usd: Option<f64>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// A message from the engine to the shell.
@@ -542,6 +549,15 @@ impl From<UiEvent> for Out {
                 last_heard: p.last_heard,
                 last_ok: p.last_ok,
             },
+            UiEvent::Pointer(p) => Out::Pointer {
+                x: p.x,
+                y: p.y,
+                w: p.w,
+                h: p.h,
+                action: p.action,
+                label: p.label,
+            },
+            UiEvent::PointerHide => Out::PointerHide,
         }
     }
 }
@@ -699,13 +715,14 @@ mod tests {
             menus_enabled: false,
             fallback_enabled: true,
             confirm_countdown_ms: 15000,
+            show_cursor: true,
             recordings: Some(12),
             spend_today_usd: Some(0.04),
             spend_month_usd: Some(1.2),
         };
         assert_eq!(
             encode(&Out::Settings { settings: s }),
-            r#"{"type":"settings","settings":{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":true,"confirm_countdown_ms":15000,"recordings":12,"spend_today_usd":0.04,"spend_month_usd":1.2}}"#
+            r#"{"type":"settings","settings":{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":true,"confirm_countdown_ms":15000,"show_cursor":true,"recordings":12,"spend_today_usd":0.04,"spend_month_usd":1.2}}"#
         );
     }
 
@@ -797,6 +814,7 @@ mod tests {
                     menus_enabled: true,
                     fallback_enabled: false,
                     confirm_countdown_ms: 8000,
+                    show_cursor: false,
                     recordings: None,
                     spend_today_usd: Some(0.02),
                     spend_month_usd: None,

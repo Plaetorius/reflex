@@ -14,6 +14,8 @@
 //! - [`WindowControl`] and [`perform`]: direct window actions (minimize,
 //!   full screen, close, raise) and hiding an app, each with a typed error
 //!   that says when to fall back to keys and a post-state to check.
+//! - [`FrameReader`]: the on-screen [`Frame`] of one element, read on
+//!   demand and never stored in a tree ([`FakeFrames`] for tests).
 //! - [`dialog_context`]: the dialog text around an element that the safety
 //!   gate is given, one rule for the executor and the learner.
 //!
@@ -26,6 +28,7 @@ mod dialog;
 mod eval;
 #[cfg(test)]
 mod fake;
+mod frame;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod locate;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -54,6 +57,7 @@ pub use eval::{
     eval, explain, explain_redacting, judge, judge_knowing, proven, proven_knowing, RunningFacts,
     Truth,
 };
+pub use frame::{FakeFrames, Frame, FrameError, FrameReader, FrameTarget};
 pub use locate::{Identity, Refusal};
 pub use record::{
     hide_unsafe_identifier, hide_unsafe_identifiers, identifier_is_safe_to_record, ShownTexts,

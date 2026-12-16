@@ -263,6 +263,38 @@ pub fn command_phrases<'a>(
     routines: impl Iterator<Item = &'a Routine>,
     learned: impl Iterator<Item = (&'a String, &'a RoutineId)>,
 ) -> Vec<String> {
+    let g = phrase_groups(routines, learned, |t| Some(app_phrasing(t)));
+    capped_phrases(
+        g.hand
+            .into_iter()
+            .map(|(_, t)| t)
+            .chain(g.generated)
+            .chain(g.learned),
+        MAX_PHRASES,
+    )
+}
+
+/// The phrases of a set of routines, by kind, for [`command_phrases`] and
+/// the front-app list ([`crate::front`]). Only active routines without a
+/// slot give phrases, and only their triggers without a slot.
+pub(crate) struct PhraseGroups {
+    /// Triggers of hand-written and menu routines, in the routines' order;
+    /// `true` for a menu routine's.
+    pub hand: Vec<(bool, String)>,
+    /// Triggers of the generated open and quit routines, ordered by the
+    /// rank function (stable), those it gives no rank left out.
+    pub generated: Vec<String>,
+    /// Learned phrases of these routines, sorted.
+    pub learned: Vec<String>,
+}
+
+/// Splits `routines` and their learned phrases into [`PhraseGroups`];
+/// `rank` orders the generated routines' triggers (`None`: left out).
+pub(crate) fn phrase_groups<'a>(
+    routines: impl Iterator<Item = &'a Routine>,
+    learned: impl Iterator<Item = (&'a String, &'a RoutineId)>,
+    rank: impl Fn(&str) -> Option<usize>,
+) -> PhraseGroups {
     let generated = |id: &RoutineId| {
         let id = id.as_str();
         id.starts_with("open.") || id.starts_with("quit.")
@@ -277,26 +309,34 @@ pub fn command_phrases<'a>(
         }
         let triggers = r.triggers.iter().filter(|t| !t.contains('{'));
         if !generated(&r.id) {
-            hand.extend(triggers.cloned());
+            let menu = crate::menus::is_menu_routine(r);
+            hand.extend(triggers.map(|t| (menu, t.clone())));
             continue;
         }
-        auto.extend(triggers.map(|t| (app_phrasing(t), t.clone())));
+        auto.extend(triggers.filter_map(|t| rank(t).map(|n| (n, t.clone()))));
     }
     // Stable: within a phrasing, the routines' own order.
     auto.sort_by_key(|(rank, _)| *rank);
-    let auto = auto.into_iter().map(|(_, t)| t);
     let mut learned: Vec<String> = learned
         .filter(|(p, id)| !p.contains('{') && slotless.get(id).copied().unwrap_or(false))
         .map(|(p, _)| p.clone())
         .collect();
     learned.sort();
+    PhraseGroups {
+        hand,
+        generated: auto.into_iter().map(|(_, t)| t).collect(),
+        learned,
+    }
+}
+
+/// Trimmed, without empty ones, deduplicated (case ignored, first kept),
+/// at most `cap`.
+pub(crate) fn capped_phrases(phrases: impl Iterator<Item = String>, cap: usize) -> Vec<String> {
     let mut seen = HashSet::new();
-    hand.into_iter()
-        .chain(auto)
-        .chain(learned)
+    phrases
         .map(|p| p.trim().to_owned())
         .filter(|p| !p.is_empty() && seen.insert(p.to_lowercase()))
-        .take(MAX_PHRASES)
+        .take(cap)
         .collect()
 }
 
@@ -385,6 +425,10 @@ pub struct Parts {
     pub menus: crate::menus::MenuParts,
     /// Where the command phrases go (the recognizer). `None`: nowhere.
     pub phrases: Option<PhraseSink>,
+    /// The recognizer's front-app phrases, kept in step with the app in
+    /// front (see [`crate::front`]); shared with the protocol reader,
+    /// which reports activations. `None`: none.
+    pub front_phrases: Option<Arc<crate::front::FrontPhrases>>,
     /// A phrase list is set for the transcriber, so a final may differ
     /// from what was heard: each final is paired with the `Heard` sent
     /// before it (see [`crate::events::RawPairing`]). A final whose raw text
@@ -406,9 +450,37 @@ pub struct Parts {
     /// `keep_audio` says (see [`crate::practice`]). `None`: practice
     /// presses are transcribed but not kept.
     pub keep_label: Option<crate::practice::KeepLabel>,
+    /// The shell's drawn cursor (see [`PointerParts`]).
+    pub pointer: PointerParts,
+    /// Drops the kept copy of the live press (see
+    /// [`crate::practice::DiscardPress`]), on a press dropped as part of a
+    /// shortcut or a practice take aborted. `None`: nothing is kept.
+    pub discard_press: Option<crate::practice::DiscardPress>,
     /// Texts misheard before, for the practice list (only when the log
     /// holds request text). `None`: none.
     pub practice_misheard: Option<crate::practice::MisheardSource>,
+}
+
+/// The shell's drawn cursor: just before a live step acts on an element,
+/// the session sends where it is ([`UiEvent::Pointer`]), and when the
+/// request ends, [`UiEvent::PointerHide`]. Never in a dry run (the
+/// executor fires no hint there), never written to a log or a record.
+#[derive(Clone, Default)]
+pub struct PointerParts {
+    /// The setting "Show Reflex's cursor" (config `show_cursor`). When
+    /// false the executor gets no observer, so no frame is ever read.
+    pub enabled: bool,
+    /// Reads an element's frame on screen (`MacAx` on macOS). `None`: no
+    /// hint has a frame, so nothing is sent.
+    pub frames: Option<Arc<dyn reflex_ax::FrameReader>>,
+}
+
+/// Whether pointers may be sent now (a request is running) and whether
+/// one was: one lock orders a late hint against the request's end.
+#[derive(Debug, Default)]
+struct PointerState {
+    live: bool,
+    shown: bool,
 }
 
 /// Stops the request in progress from any thread.
@@ -567,6 +639,8 @@ pub struct Session {
     menus_scanning: Arc<AtomicBool>,
     /// Settings changed during a request, applied once it ends.
     settings_pending: Vec<crate::settings::SessionSetting>,
+    /// The drawn cursor's state, shared with the executor's hint observer.
+    pointer: Arc<Mutex<PointerState>>,
 }
 
 /// What the session keeps for vocabulary correction.
@@ -684,6 +758,7 @@ fn build_executor(
     mode: ExecMode,
     capture: &Arc<Capture>,
     scope: &crate::confirms::Scope,
+    pointer: (&EventSink, &Arc<Mutex<PointerState>>),
 ) -> Arc<Executor> {
     // Always wrapped: a menu routine's prompt names its app and item even
     // when nothing is remembered.
@@ -716,8 +791,36 @@ fn build_executor(
     if let Some(q) = &parts.quick {
         b = b.quick(q.clone());
     }
+    if parts.pointer.enabled {
+        let (events, state) = (pointer.0.clone(), pointer.1.clone());
+        // On the executor's own hint thread, never on the delivery path;
+        // the event sink only queues.
+        b = b.on_target(Arc::new(move |hint: &reflex_act::TargetHint| {
+            let Some(target) = crate::events::PointerTarget::of(hint) else {
+                return;
+            };
+            let Ok(mut st) = state.lock() else {
+                return;
+            };
+            if st.live {
+                st.shown = true;
+                events(UiEvent::Pointer(target));
+            }
+        }));
+        if let Some(f) = &parts.pointer.frames {
+            b = b.frames(f.clone());
+        }
+    }
     Arc::new(b.build())
 }
+
+/// The pill's line when step planning was refused for the app in front
+/// (not on `fallback.plan_apps`). Names no app.
+pub const PLAN_OFF_LINE: &str = "Step planning is off for this app";
+
+/// The pill's line when step planning was refused because no app is known
+/// to be in front.
+pub const PLAN_NO_APP_LINE: &str = "Step planning needs an app in front";
 
 /// What a request says when the microphone may not be used.
 const MIC_LINE: &str = "Microphone permission needed";
@@ -746,7 +849,8 @@ impl Session {
         let capture = Arc::new(Capture::new(parts.recorder.clone()));
         let mode = parts.mode;
         let scope = crate::confirms::Scope::default();
-        let exec = build_executor(&parts, mode, &capture, &scope);
+        let pointer = Arc::new(Mutex::new(PointerState::default()));
+        let exec = build_executor(&parts, mode, &capture, &scope, (&events, &pointer));
         let menu_scanner = Arc::new(crate::menus::MenuScanner::new(
             parts.loader.clone(),
             parts.source.clone(),
@@ -786,6 +890,7 @@ impl Session {
             menus_pending: Arc::new(AtomicBool::new(false)),
             menus_scanning: Arc::new(AtomicBool::new(false)),
             settings_pending: Vec::new(),
+            pointer,
         };
         session.refresh_learned();
         session.start_vocabulary();
@@ -1127,6 +1232,12 @@ impl Session {
         self.practice.as_ref().and_then(|p| p.press)
     }
 
+    fn discard_press(&self) {
+        if let Some(d) = &self.parts.discard_press {
+            d();
+        }
+    }
+
     fn set_keep_label(&self, label: Option<String>) {
         if let Some(k) = &self.parts.keep_label {
             k(label);
@@ -1156,6 +1267,7 @@ impl Session {
             self.practice = None;
         } else {
             self.practice = Some(practice);
+            self.practice_phrases(true);
         }
         self.emit(UiEvent::Practice(state));
     }
@@ -1181,11 +1293,14 @@ impl Session {
             return;
         };
         if p.press.is_some() {
+            // A take cut short by stopping practice: not kept.
             if let Some(t) = &self.parts.transcriber {
                 t.stop();
             }
+            self.discard_press();
         }
         self.set_keep_label(None);
+        self.practice_phrases(false);
         self.emit(UiEvent::Practice(p.stopped()));
         self.emit(UiEvent::Status(Status::Idle));
     }
@@ -1193,6 +1308,7 @@ impl Session {
     fn end_practice(&mut self) {
         self.practice = None;
         self.set_keep_label(None);
+        self.practice_phrases(false);
     }
 
     /// A press during practice: the transcriber listens and the press is
@@ -1252,6 +1368,8 @@ impl Session {
         if let Some(t) = &self.parts.transcriber {
             t.stop();
         }
+        // The take is dropped: its audio is not kept.
+        self.discard_press();
         if let Some(p) = self.practice.as_mut() {
             p.press = None;
         }
@@ -1299,6 +1417,19 @@ impl Session {
                 }
                 self.scan_in_background();
             }
+            SessionSetting::ShowCursor(on) => {
+                if self.parts.pointer.enabled == on {
+                    return;
+                }
+                self.parts.pointer.enabled = on;
+                self.exec = build_executor(
+                    &self.parts,
+                    self.mode,
+                    &self.capture,
+                    &self.scope,
+                    (&self.events, &self.pointer),
+                );
+            }
             SessionSetting::Countdown(ms) => {
                 if let Some(v) = self.parts.vocab.as_mut() {
                     v.confirm_countdown_ms = ms;
@@ -1343,7 +1474,13 @@ impl Session {
         }
         self.mode = mode;
         self.pending_ask = None;
-        self.exec = build_executor(&self.parts, mode, &self.capture, &self.scope);
+        self.exec = build_executor(
+            &self.parts,
+            mode,
+            &self.capture,
+            &self.scope,
+            (&self.events, &self.pointer),
+        );
         self.emit(UiEvent::Mode(mode));
     }
 
@@ -1419,6 +1556,14 @@ impl Session {
     /// count, never the phrases. Sent from a background thread: the
     /// session never waits on the recognizer.
     fn publish_phrases(&self) {
+        if let Some(front) = &self.parts.front_phrases {
+            let maps = self.store.app_maps().unwrap_or_default();
+            front.set_table(crate::front::FrontTable::build(
+                self.matcher.tier1().routines(),
+                &maps,
+                self.learned.iter(),
+            ));
+        }
         let Some(sink) = self.parts.phrases.clone() else {
             return;
         };
@@ -1945,6 +2090,34 @@ impl Session {
         self.parts.source.frontmost().ok()
     }
 
+    /// The request ended (any outcome): no pointer is sent after this, and
+    /// one shown is hidden. Under the observer's lock, so a late hint never
+    /// follows the hide.
+    fn end_pointer(&self) {
+        let Ok(mut st) = self.pointer.lock() else {
+            return;
+        };
+        let shown = st.shown;
+        *st = PointerState::default();
+        if shown {
+            self.emit(UiEvent::PointerHide);
+        }
+    }
+
+    /// Tells the front-app phrases which app is in front (see
+    /// [`crate::front`]); returns at once.
+    fn note_front(&self, app: Option<&AppId>) {
+        if let Some(f) = &self.parts.front_phrases {
+            f.set_front(app.map(AppId::as_str));
+        }
+    }
+
+    fn practice_phrases(&self, on: bool) {
+        if let Some(f) = &self.parts.front_phrases {
+            f.set_practice(on);
+        }
+    }
+
     /// The app a request names at its end ("… in <app>"), by an installed
     /// or found app's name or bundle id.
     fn named_app(&self, text: &str) -> Option<AppId> {
@@ -2029,7 +2202,14 @@ impl Session {
         // without the app's name.
         self.front = self.frontmost();
         self.fronts.note(self.front.as_ref());
+        self.note_front(self.front.as_ref());
         self.matcher.set_frontmost_app(self.front.clone());
+        if let Ok(mut st) = self.pointer.lock() {
+            *st = PointerState {
+                live: true,
+                shown: false,
+            };
+        }
         // A stop from an earlier request does not carry over.
         self.parts.kill.reset();
         let cancel = self.stop.fresh();
@@ -2207,6 +2387,7 @@ impl Session {
         if let Some(t) = &self.parts.transcriber {
             t.stop();
         }
+        self.discard_press();
         self.emit(UiEvent::Notice(
             "talk key used in a shortcut: request dropped".into(),
         ));
@@ -2742,6 +2923,7 @@ impl Session {
         let out = self.exec.run_routine(&routine, slots, &ctx, &req.cancel);
         let now = self.frontmost();
         self.fronts.note(now.as_ref());
+        self.note_front(now.as_ref());
         self.set_scope(None);
         self.capture.set_rendering(None);
         self.report_run(req, &routine, &out);
@@ -2994,15 +3176,23 @@ impl Session {
             app.as_ref(),
             app_map.as_ref().map(|m| m.bundle_id.as_str()),
         ) {
-            let line = match &app {
-                Some(a) => format!(
-                    "step planning is not allowed in {} (fallback.plan_apps)",
-                    self.matcher.app_display_name(a)
+            let (line, short) = match &app {
+                Some(a) => (
+                    format!(
+                        "step planning is not allowed in {} (fallback.plan_apps)",
+                        self.matcher.app_display_name(a)
+                    ),
+                    PLAN_OFF_LINE,
                 ),
-                None => "step planning needs an app in front".to_owned(),
+                None => (
+                    "step planning needs an app in front".to_owned(),
+                    PLAN_NO_APP_LINE,
+                ),
             };
             self.emit(UiEvent::Notice(line));
-            req.fail_once(crate::outcome::NO_MATCH, || "no match".into());
+            // The outcome kind stays `no_match` (the shared types have no
+            // "plan not allowed" kind); the pill says plainly why.
+            req.fail_once(crate::outcome::NO_MATCH, || short.into());
             return;
         }
         // The planner is called only with what the guard admits: corrections
@@ -3166,6 +3356,7 @@ impl Session {
     // ----- End of a request -----
 
     fn finish(&mut self, mut req: Request) {
+        self.end_pointer();
         // The question this request asked stays open for the next one; any
         // other request ends an earlier question.
         self.pending_ask = req.ask.take().filter(|_| !req.dropped || req.asked);
@@ -3753,8 +3944,8 @@ fn weigh(
     let mut text = text.to_owned();
     let mut flagged = false;
     let mut shown = Vec::new();
-    if let Some(c) = own {
-        let mut c = c.clone();
+    if let Some(orig) = own {
+        let mut c = orig.clone();
         flagged = confirm_correction;
         if plan {
             // On-screen text never becomes the target: that span goes to
@@ -3766,9 +3957,30 @@ fn weigh(
                 })
                 .collect();
             if !bad.is_empty() {
+                let names: Vec<String> = bad
+                    .iter()
+                    .map(|&i| c.corrections[i].canonical.trim().to_lowercase())
+                    .filter(|n| !n.is_empty())
+                    .collect();
                 text = crate::vocab::revert(&c.raw, &c.corrections, &bad);
                 c = without_all(&c, &bad);
-                flagged = !c.confirm.is_empty();
+                // Reverting can leave a name read on the screen in the text,
+                // written there by another entry (one not asked about, a
+                // restart's kept words), not by the words as heard: then it
+                // stays flagged, so the user sees it before anything is sent.
+                let lower = text.to_lowercase();
+                let heard = c.raw.to_lowercase();
+                let still = names.iter().any(|n| {
+                    (lower.contains(n.as_str()) && !heard.contains(n.as_str()))
+                        || c.corrections
+                            .iter()
+                            .any(|x| x.canonical.to_lowercase().contains(n.as_str()))
+                });
+                flagged = !c.confirm.is_empty() || still;
+                if still && c.corrections.is_empty() {
+                    // Shown as it was, so the prompt has something to show.
+                    c = orig.clone();
+                }
             }
         } else if let Some(refusal) = on_screen_target(&c, irreversible) {
             return Guard::Refuse(refusal);
@@ -4340,6 +4552,63 @@ mod tests {
             weigh(Some(&own), true, &[], true, false, now),
             Guard::Go(now.into())
         );
+    }
+
+    fn restart(first: usize, last: usize) -> reflex_types::Correction {
+        reflex_types::Correction {
+            heard: String::new(),
+            canonical: String::new(),
+            rule: reflex_types::CorrectionRule::Restart,
+            confidence: 1.0,
+            source: TermSource::User,
+            first_word: first,
+            last_word: last,
+        }
+    }
+
+    #[test]
+    fn a_restart_with_an_on_screen_correction_goes_to_the_planner_as_heard() {
+        let raw = "okay quick post it to zed corp";
+        let mut c = on_screen(raw, 5, 6, "Zed Corp");
+        c.corrections.push(restart(0, 1));
+        c.text = crate::vocab::pieces(raw, &c.corrections)
+            .into_iter()
+            .map(|p| p.text)
+            .collect();
+        assert_eq!(c.text, "post it to Zed Corp");
+        match weigh(Some(&c), true, &[], true, false, &c.text) {
+            Guard::Go(text) => {
+                assert_eq!(text, "post it to zed corp");
+                assert!(!text.contains("Zed Corp"));
+            }
+            Guard::Confirm { text, .. } => assert!(!text.contains("Zed Corp"), "{text}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_on_screen_name_left_in_the_text_after_reverting_stays_flagged() {
+        // The same name twice: the entry asked about is reverted, the other
+        // still writes the screen's spelling.
+        let raw = "okay quick post zed corp to zed corp";
+        let mut c = on_screen(raw, 3, 4, "Zed Corp");
+        let mut other = c.corrections[0].clone();
+        other.first_word = 6;
+        other.last_word = 7;
+        c.corrections.push(other);
+        c.corrections.push(restart(0, 1));
+        c.confirm = vec![0];
+        c.text = crate::vocab::pieces(raw, &c.corrections)
+            .into_iter()
+            .map(|p| p.text)
+            .collect();
+        match weigh(Some(&c), false, &[], true, false, &c.text) {
+            Guard::Confirm { text, shown } => {
+                assert_eq!(text, "post zed corp to Zed Corp");
+                assert!(!shown.is_empty());
+            }
+            other => panic!("must stay flagged: {other:?}"),
+        }
     }
 
     #[test]

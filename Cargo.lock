@@ -1901,6 +1901,7 @@ dependencies = [
  "reflex-gate",
  "reflex-store",
  "reflex-types",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

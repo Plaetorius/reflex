@@ -1881,6 +1881,9 @@ fn execute(
     let background = exec.mode == ExecMode::Background;
     // The sink acts on the process the gate judged, and refuses another.
     let to = sink_app(&delivered, app, sc.named_app);
+    // The gate allowed it (and any confirmation was given): tell the
+    // observer, if any, where it lands. Never in a dry run (returned above).
+    fire_target(exec, &delivered, &gated.identity, d.before.as_ref(), app);
     let (result, precise) =
         crate::delivery::with_target(gated.identity.pid, d.before.as_ref(), || {
             exec.sink.perform(to, &delivered, background)
@@ -1938,6 +1941,59 @@ fn execute(
         }
     }
     d.finish(status)
+}
+
+/// Hands the observer set with `ExecutorBuilder::on_target` the element a
+/// live, gated step is about to act on. No observer: returns at once, and
+/// nothing is read. The frame is read within `TARGET_FRAME_BOUND`; the
+/// callback runs on the observer's own thread. Only the node's role, its
+/// own title (none when secure) and its secure state are passed on, never a
+/// value or the text typed.
+fn fire_target(
+    exec: &Executor,
+    action: &StepAction,
+    identity: &Identity,
+    tree: Option<&AxTree>,
+    app: &AppId,
+) {
+    use crate::target::{FrameJob, TargetAction, TargetHint};
+    let Some(observer) = exec.target.as_ref() else {
+        return;
+    };
+    let node = identity.node.as_ref();
+    let kind = match action {
+        StepAction::AxPress(_) | StepAction::Choose(_) => TargetAction::Press,
+        StepAction::Click(_) => TargetAction::Click,
+        StepAction::AxFocus(_) => TargetAction::Focus,
+        StepAction::AxSet { .. } => TargetAction::Type,
+        // Keys land on the focused element: only when there is one.
+        StepAction::Type(_) | StepAction::Press(_) if node.is_some() => TargetAction::Type,
+        _ => return,
+    };
+    let secure = node.is_some_and(|n| n.3);
+    let job = exec.frames.as_ref().and_then(|_| match action {
+        StepAction::Type(_) | StepAction::Press(_) => {
+            Some(FrameJob::Focused(app.clone(), identity.pid))
+        }
+        _ => match (tree, &identity.path) {
+            (Some(t), Some(p)) => Some(FrameJob::Path(Box::new(t.clone()), p.clone())),
+            _ => None,
+        },
+    });
+    let hint = TargetHint {
+        frame: None,
+        role: node.map(|n| n.0.clone()),
+        title: node.filter(|_| !secure).and_then(|n| n.1.clone()),
+        action: kind,
+        secure,
+    };
+    crate::target::announce(
+        observer,
+        exec.frames.as_ref(),
+        job,
+        crate::TARGET_FRAME_BOUND,
+        hint,
+    );
 }
 
 /// The app handed to the sink with `action`: the target, except for a URL
@@ -2094,6 +2150,13 @@ fn check_and_recover(
             }
             let background = exec.mode == ExecMode::Background;
             let to = sink_app(delivery.action, app, d.sc.named_app);
+            fire_target(
+                exec,
+                delivery.action,
+                delivery.identity,
+                d.before.as_ref(),
+                app,
+            );
             let (sent, precise) =
                 crate::delivery::with_target(delivery.identity.pid, d.before.as_ref(), || {
                     exec.sink.perform(to, delivery.action, background)

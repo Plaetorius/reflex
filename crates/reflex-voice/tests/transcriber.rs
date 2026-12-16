@@ -551,6 +551,165 @@ fn a_keep_label_marks_the_next_kept_press_only() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A fresh temporary directory for one test: `<tmp>/<name>-<pid>`, and its
+/// `kept` folder (not created).
+fn kept_dir(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let root = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("kept");
+    (root, dir)
+}
+
+/// One full press on the fake microphone: held 350 ms, then all events.
+fn mic_press(t: &LocalTranscriber) -> Vec<TranscriptUpdate> {
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(350));
+    t.stop();
+    collect(&rx)
+}
+
+fn wavs_in(dir: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .map(|r| {
+            r.filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .filter(|n| n.ends_with(".wav"))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+#[test]
+fn a_practice_press_is_kept_with_keep_audio_off_and_the_next_press_is_not() {
+    let (root, dir) = kept_dir("reflex-voice-practice");
+    let t = fake(&[], Input::Microphone);
+    t.wait_ready(WAIT).unwrap();
+    t.set_practice_keep(Some(reflex_voice::PracticeKeep {
+        dir: dir.clone(),
+        label: "open slack".into(),
+    }));
+    assert_eq!(finals(&mic_press(&t)), vec!["open slack".to_string()]);
+    // The next press has no practice target and the setting is off.
+    mic_press(&t);
+    // A target set and cleared before a press is not used.
+    t.set_practice_keep(Some(reflex_voice::PracticeKeep {
+        dir: dir.clone(),
+        label: "close slack".into(),
+    }));
+    t.set_practice_keep(None);
+    mic_press(&t);
+    let idx = reflex_voice::keep::read_index(&dir).unwrap();
+    assert_eq!(idx.len(), 1, "{idx:?}");
+    assert_eq!(idx[0].said.as_deref(), Some("open slack"));
+    assert!(idx[0].practice);
+    assert_eq!(idx[0].transcript, "open slack");
+    assert_eq!(wavs_in(&dir), vec![idx[0].file.clone()]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_cancelled_practice_press_leaves_no_file_and_no_index_line() {
+    let (root, dir) = kept_dir("reflex-voice-cancelled");
+    let t = fake(&[], Input::Microphone);
+    t.wait_ready(WAIT).unwrap();
+    // One kept take first, so the index exists and must keep its line.
+    let target = |label: &str| {
+        Some(reflex_voice::PracticeKeep {
+            dir: dir.clone(),
+            label: label.into(),
+        })
+    };
+    t.set_practice_keep(target("open slack"));
+    mic_press(&t);
+    t.set_practice_keep(target("close slack"));
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(350));
+    // The talk key turned out to be part of a shortcut.
+    t.cancel();
+    collect(&rx);
+    let idx = reflex_voice::keep::read_index(&dir).unwrap();
+    assert_eq!(idx.len(), 1, "{idx:?}");
+    assert_eq!(idx[0].said.as_deref(), Some("open slack"));
+    assert_eq!(wavs_in(&dir), vec![idx[0].file.clone()]);
+    // A cancelled first take writes nothing at all.
+    let (root2, dir2) = kept_dir("reflex-voice-cancelled-first");
+    t.set_practice_keep(Some(reflex_voice::PracticeKeep {
+        dir: dir2.clone(),
+        label: "open notes".into(),
+    }));
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    t.cancel();
+    collect(&rx);
+    assert!(!root2.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn turning_keep_audio_off_mid_press_does_not_change_the_press_under_way() {
+    let (root, dir) = kept_dir("reflex-voice-midpress");
+    let (_, other) = kept_dir("reflex-voice-midpress-other");
+    let t = fake(&[], Input::Microphone);
+    t.wait_ready(WAIT).unwrap();
+    t.set_keep_audio_dir(Some(dir.clone()));
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    t.set_keep_audio_dir(None);
+    std::thread::sleep(Duration::from_millis(200));
+    t.stop();
+    assert_eq!(finals(&collect(&rx)), vec!["open slack".to_string()]);
+    let idx = reflex_voice::keep::read_index(&dir).unwrap();
+    assert_eq!(idx.len(), 1, "{idx:?}");
+    assert_eq!(idx[0].transcript, "open slack");
+    assert_eq!(idx[0].said, None);
+    let wav = reflex_voice::audio::read_wav_16k(&dir.join(&idx[0].file)).unwrap();
+    assert_eq!(wav.len() as u64, idx[0].duration_ms * 16);
+    // Off from the next press on.
+    mic_press(&t);
+    assert_eq!(reflex_voice::keep::read_index(&dir).unwrap().len(), 1);
+    // A directory set mid-press does not reach the press under way either.
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    t.set_keep_audio_dir(Some(other.clone()));
+    std::thread::sleep(Duration::from_millis(200));
+    t.stop();
+    collect(&rx);
+    assert!(!other.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_discard_after_the_press_was_written_removes_it() {
+    let (root, dir) = kept_dir("reflex-voice-discard");
+    let t = fake(&[], Input::Microphone);
+    t.wait_ready(WAIT).unwrap();
+    t.set_keep_audio_dir(Some(dir.clone()));
+    mic_press(&t);
+    mic_press(&t);
+    let before = reflex_voice::keep::read_index(&dir).unwrap();
+    assert_eq!(before.len(), 2);
+    assert_eq!(wavs_in(&dir).len(), 2);
+    // The channel closed: the second press is on disk. Discard it.
+    t.discard_live_keep();
+    let after = reflex_voice::keep::read_index(&dir).unwrap();
+    assert_eq!(after, before[..1].to_vec());
+    assert_eq!(wavs_in(&dir), vec![before[0].file.clone()]);
+    // A second discard does not reach the earlier press.
+    t.discard_live_keep();
+    assert_eq!(reflex_voice::keep::read_index(&dir).unwrap().len(), 1);
+    // Discarded while held: never written; recognition still ends normally.
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    t.discard_live_keep();
+    std::thread::sleep(Duration::from_millis(150));
+    t.stop();
+    assert_eq!(finals(&collect(&rx)), vec!["open slack".to_string()]);
+    assert_eq!(reflex_voice::keep::read_index(&dir).unwrap().len(), 1);
+    assert_eq!(wavs_in(&dir).len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn front_phrases_reach_the_helper_and_are_sent_again_after_a_restart() {
     let t = fake(&["--die-on-begin", "2"], speech(300));

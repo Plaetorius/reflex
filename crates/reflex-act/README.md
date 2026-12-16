@@ -560,11 +560,29 @@ used only when no layout can be read; a shortcut on a character no layout
 types is refused (`Invalid`). Keys that are not characters (return, tab,
 arrows, F-keys, escape, delete) keep their fixed physical codes.
 
-**Target frames for a drawn cursor.** Not provided. `AxNode` carries no
-position or size (`reflex-types`: "A node never carries a position or a
-size") and the walk reads neither, so the tree the engine already read
-holds no frame. It needs `AXPosition` and `AXSize` read during the walk
-in `reflex-ax` and a field on the shared node type (orchestrator).
+**Target hints for a drawn pointer.** `ExecutorBuilder::on_target(Arc<dyn
+Fn(&TargetHint) + Send + Sync>)` and `ExecutorBuilder::frames(Arc<dyn
+reflex_ax::FrameReader>)` (`MacAx` on macOS). `TargetHint { frame:
+Option<Frame>, role, title, action: TargetAction, secure }`, `TargetAction
+{ Press, Click, Type, Focus }` (`ax_press`/`choose` → Press, `click` →
+Click, `type`/`ax_set`/a key `press` with a focused element → Type,
+`ax_focus` → Focus); `Frame` is re-exported from `reflex-ax`.
+
+- Fired just before the sink is called for a live step (and before its
+  retry), after the gate and any confirmation. Never in a dry run, for a
+  refused, skipped or unconfirmed step, or for a step with no element
+  (launch, open, quit, call, scroll, a key press with nothing focused).
+- `title` is the node's own title or description, never its value or the
+  typed text; `None` and `secure: true` for a secure field.
+- The frame is read on a short-lived thread from the element the step
+  addresses (its path in the gated tree; the focused element in the gated
+  process for `type` and `press`). Delivery waits at most
+  `TARGET_FRAME_BOUND` (25 ms, a target); a slower, failed or panicking
+  read gives `frame: None`. No frame reader: always `None`.
+- The callback runs on one dispatcher thread per executor, in step order;
+  a slow callback never delays delivery and a panic in it is caught.
+- No observer: nothing is read or spawned. The frame never reaches a
+  record, a trace or a log (`tests/target_hint.rs`).
 
 ## macOS (`mac` module)
 

@@ -327,6 +327,21 @@ The accessibility layer of Reflex and its model-free checker.
   - `tests/live_windows.rs` (ignored) drives this package's own fixture
     window only.
 
+- One element's frame on demand, for a drawn pointer (`frame.rs`):
+  - `Frame { x, y, w, h: f64 }` in global screen points, origin at the
+    top-left of the main display (the space of `AXPosition`/`AXSize`).
+    The tree never holds one (`AxNode` has no position or size), and
+    nothing here stores, records or logs it.
+  - `FrameReader::frame(&FrameTarget) -> Result<Option<Frame>,
+    FrameError>`. `FrameTarget::Path { tree, path }` is located as
+    `MacAx::element_at` locates it (same process, identity at every
+    level); `FrameTarget::Focused { app, pid }` is the app's
+    `AXFocusedUIElement` in that process. Then `AXPosition` and `AXSize` in
+    one batched read; `Ok(None)` when either is missing; the value is
+    never read. `MacElement::frame()` reads it on an element in hand.
+  - `FakeFrames` for tests (frames by path and for focus, a delay, a
+    failure, a read count). The macOS read is not covered by a test here.
+
 ## Tests
 
 Default tests need no permission, no real app and no network:

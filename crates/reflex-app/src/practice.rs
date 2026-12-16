@@ -28,10 +28,16 @@ const MAX_HAND: usize = 30;
 /// Most triggers taken from one hand-written routine.
 const PER_ROUTINE: usize = 2;
 
-/// Keeps the next talk-key presses with a label (`Some`), whatever the
-/// `keep_audio` setting says, or goes back to the setting (`None`). Wired to
-/// the recognizer's `set_keep_label` on this Mac.
+/// Keeps the next talk-key press, and that press only, with a label
+/// (`Some`), whatever the `keep_audio` setting says; `None` clears a label
+/// not yet used. Set before every practice press. Wired to the
+/// recognizer's `set_practice_keep` on this Mac: it never changes the
+/// standing `keep_audio` folder, so no keep state outlives practice.
 pub type KeepLabel = Arc<dyn Fn(Option<String>) + Send + Sync>;
+
+/// Drops the local copy of the live press, if it is kept (the recognizer's
+/// `discard_live_keep`): called on every aborted press.
+pub type DiscardPress = Arc<dyn Fn() + Send + Sync>;
 
 /// Texts heard before that matched nothing, newest first: read from the
 /// request log only when it holds request text.

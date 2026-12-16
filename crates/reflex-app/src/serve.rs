@@ -338,6 +338,7 @@ fn close_all(pending: &Pending, out: &Sender<Out>, reason: &str, context: &Optio
 fn end_answer(
     press: Option<AnswerPress>,
     transcriber: &Option<Arc<dyn Transcriber>>,
+    discard: &Option<crate::practice::DiscardPress>,
     dropped: bool,
 ) {
     if let Some(press) = press {
@@ -346,6 +347,12 @@ fn end_answer(
         }
         if let Some(t) = transcriber {
             t.stop();
+        }
+        // A dropped press (part of a shortcut) is not kept.
+        if dropped {
+            if let Some(d) = discard {
+                d();
+            }
         }
     }
 }
@@ -455,6 +462,8 @@ where
     });
     let transcriber = parts.transcriber.clone();
     let activations = parts.activations.clone();
+    let front = parts.front_phrases.clone();
+    let discard = parts.discard_press.clone();
     let sink = {
         let out = out_tx.clone();
         Arc::new(move |e: UiEvent| {
@@ -628,6 +637,11 @@ where
                 if let Some(a) = &activations {
                     a.record(&bundle_id, pid);
                 }
+                // The recognizer prefers this app's commands from the next
+                // press on; an empty bundle id: the front app is unknown.
+                if let Some(f) = &front {
+                    f.set_front(Some(&bundle_id));
+                }
                 continue;
             }
             In::Quit => break,
@@ -651,11 +665,11 @@ where
             }
             In::TalkDown => Input::TalkDown,
             In::TalkUp if answering.is_some() => {
-                end_answer(answering.take(), &transcriber, false);
+                end_answer(answering.take(), &transcriber, &discard, false);
                 continue;
             }
             In::TalkCancel if answering.is_some() => {
-                end_answer(answering.take(), &transcriber, true);
+                end_answer(answering.take(), &transcriber, &discard, true);
                 continue;
             }
             In::TalkUp => Input::TalkUp,

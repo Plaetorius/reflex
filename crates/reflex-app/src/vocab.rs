@@ -178,9 +178,9 @@ pub struct Piece {
 pub fn pieces(raw: &str, corrections: &[Correction]) -> Vec<Piece> {
     let words: Vec<&str> = raw.split_whitespace().collect();
     let mut sorted: Vec<&Correction> = corrections.iter().collect();
-    // A restart spans every word heard and its text already holds the
-    // other entries' words: it goes first, and the entries inside it are
-    // shown through it.
+    // A restart entry covers the words dropped (its canonical is empty, or
+    // the part of a hyphenated word kept); at the same position it goes
+    // first, and an entry overlapping one already shown is skipped.
     sorted.sort_by_key(|c| (c.first_word, c.rule != CorrectionRule::Restart));
     let mut out: Vec<Piece> = Vec::new();
     let mut plain = String::new();
@@ -201,12 +201,32 @@ pub fn pieces(raw: &str, corrections: &[Correction]) -> Vec<Piece> {
             plain.push_str(w);
             plain.push(' ');
         }
+        let dropped = c.canonical.trim().is_empty();
+        // Words dropped at the end: no space is left after the words
+        // before them.
+        if dropped && c.last_word + 1 == words.len() {
+            let trimmed = plain.trim_end().len();
+            plain.truncate(trimmed);
+            if plain.is_empty() {
+                if let Some(p) = out.last_mut().filter(|p| p.heard.is_none()) {
+                    let trimmed = p.text.trim_end().len();
+                    p.text.truncate(trimmed);
+                }
+            }
+        }
         push_plain(&mut plain, &mut out);
         out.push(Piece {
-            text: c.canonical.clone(),
+            text: if dropped {
+                String::new()
+            } else {
+                c.canonical.clone()
+            },
             heard: Some(words[c.first_word..=c.last_word].join(" ")),
         });
-        plain.push(' ');
+        // Words dropped write nothing, not even the space after them.
+        if !dropped {
+            plain.push(' ');
+        }
         i = c.last_word + 1;
     }
     for w in &words[i.min(words.len())..] {
@@ -451,6 +471,63 @@ mod tests {
             first_word: heard_first,
             last_word: heard_last,
         }
+    }
+
+    fn dropped(first: usize, last: usize, kept: &str) -> Correction {
+        Correction {
+            heard: String::new(),
+            canonical: kept.into(),
+            rule: CorrectionRule::Restart,
+            confidence: 1.0,
+            source: TermSource::User,
+            first_word: first,
+            last_word: last,
+        }
+    }
+
+    fn line(raw: &str, c: &[Correction]) -> String {
+        pieces(raw, c).into_iter().map(|p| p.text).collect()
+    }
+
+    #[test]
+    fn words_dropped_by_a_restart_leave_no_stray_space() {
+        let raw = "okay quick quit chrome";
+        let p = pieces(raw, &[dropped(0, 1, "")]);
+        assert_eq!(line(raw, &[dropped(0, 1, "")]), "quit chrome");
+        assert_eq!(p[0].text, "");
+        assert_eq!(p[0].heard.as_deref(), Some("okay quick"));
+        // A stutter in the middle, and words dropped at the end.
+        assert_eq!(
+            line("quit quit chrome", &[dropped(1, 1, "")]),
+            "quit chrome"
+        );
+        assert_eq!(line("quit chrome um", &[dropped(2, 2, "")]), "quit chrome");
+        // With a vocabulary correction after it.
+        assert_eq!(
+            line(
+                "okay quick open next j s",
+                &[fix(3, 5, "NextJS"), dropped(0, 1, "")]
+            ),
+            "open NextJS"
+        );
+        // A vocabulary correction, then words dropped at the end.
+        assert_eq!(
+            line(
+                "open next j s um",
+                &[fix(1, 3, "NextJS"), dropped(4, 4, "")]
+            ),
+            "open NextJS"
+        );
+        // A hyphenated word partly kept.
+        assert_eq!(
+            line("okay quick-quit chrome", &[dropped(0, 1, "quit")]),
+            "quit chrome"
+        );
+        // Undoing the restart puts its words back.
+        assert_eq!(
+            revert(raw, &[dropped(0, 1, "")], &[0]),
+            "okay quick quit chrome"
+        );
     }
 
     #[test]

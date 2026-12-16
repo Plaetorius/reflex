@@ -5,8 +5,9 @@
 //! is made. It captures the microphone itself (AVAudioEngine), only between
 //! `start` (key down) and `stop` (key up), so audio crosses one pipe, from the
 //! helper to this process, once per utterance (for
-//! [`Transcriber::last_utterance_audio`]). Nothing is written to disk and
-//! nothing leaves the machine: this module has no network or file-writing code.
+//! [`Transcriber::last_utterance_audio`]). Nothing leaves the machine: this
+//! module has no network code. Nothing is written to disk unless a press was
+//! given a keep target when it started (see [`crate::keep`]).
 
 use crate::locate::{self, ModelDirs};
 use crate::protocol::{self, CaptureTiming, HelperLine, Hypotheses, MicPermission};
@@ -139,14 +140,19 @@ struct State {
     /// Sound vectors of the latest key press, once they arrived.
     last_sound: Option<UtteranceSound>,
     last_capture: Option<CaptureTiming>,
-    /// Where to keep each microphone press, if anywhere.
+    /// The standing setting: where to keep each microphone press, if
+    /// anywhere. Read only when a press starts.
     keep_dir: Option<PathBuf>,
-    /// The label for the next press (practice mode), taken at its key down.
+    /// A label for the next press, kept only if the standing setting keeps
+    /// it ([`LocalTranscriber::set_keep_label`]). Taken at its key down.
     keep_label: Option<String>,
-    /// Finals of the front press so far, for the kept index line.
-    press_finals: Vec<String>,
-    /// Whether the front press's clip arrived.
-    press_clip: bool,
+    /// A one-press practice target ([`LocalTranscriber::set_practice_keep`]).
+    /// Taken at the next key down, whether that start succeeds or not.
+    practice_keep: Option<crate::keep::PracticeKeep>,
+    /// Number of the latest press started (never reset): the live press.
+    press_seq: u64,
+    /// What was written for the live press, once written.
+    live_written: Option<(u64, PathBuf, String)>,
     /// The caller's phrases and context phrases, sent again to a restarted
     /// helper.
     phrases: Vec<String>,
@@ -176,10 +182,22 @@ struct Proc {
 }
 
 struct Live {
+    /// The press's number ([`State::press_seq`] at its start).
+    id: u64,
     tx: Sender<TranscriptEvent>,
     session: Session,
-    /// What the user was asked to say in this press (practice mode), for
-    /// its kept index line.
+    /// Where this press is kept, decided at its start; `None`: not kept.
+    keep: Option<Keep>,
+    /// Finals of this press so far, for its kept index line.
+    finals: Vec<String>,
+    /// Whether this press's clip arrived.
+    clip: bool,
+}
+
+/// A press's keep decision.
+struct Keep {
+    dir: PathBuf,
+    /// What the user was asked to say (practice mode).
     label: Option<String>,
 }
 
@@ -294,8 +312,9 @@ impl LocalTranscriber {
                 last_capture: None,
                 keep_dir: None,
                 keep_label: None,
-                press_finals: Vec::new(),
-                press_clip: false,
+                practice_keep: None,
+                press_seq: 0,
+                live_written: None,
                 phrases: Vec::new(),
                 context: Vec::new(),
                 front: Vec::new(),
@@ -350,12 +369,47 @@ impl LocalTranscriber {
         }
     }
 
-    /// Starts or stops keeping a local copy of each microphone press in
-    /// `dir` (see [`crate::keep`] and [`TranscriberConfig::keep_audio_dir`]).
-    /// Takes effect from the next press that ends. `None` stops it. Has no
-    /// effect with file or sample input.
+    /// The standing setting (the user's `keep_audio`): keep a local copy of
+    /// each microphone press in `dir` (see [`crate::keep`] and
+    /// [`TranscriberConfig::keep_audio_dir`]), or of none with `None`. Read
+    /// when a press starts: it applies from the next press that starts, and
+    /// a press already under way stays as it was decided. Has no effect with
+    /// file or sample input.
     pub fn set_keep_audio_dir(&self, dir: Option<PathBuf>) {
         lock(&self.inner.st).keep_dir = dir;
+    }
+
+    /// Keeps the next press, and that press only, in `target.dir` with
+    /// `target.label` as its `said`, whatever the standing setting says
+    /// (practice mode: starting practice is the consent). The next
+    /// `start()` takes it, whether it succeeds or not, so it never reaches a
+    /// later press; `None` clears a target not yet taken. Presses with no
+    /// practice target follow only [`set_keep_audio_dir`](Self::set_keep_audio_dir).
+    /// It changes nothing in recognition. Has no effect with file or sample
+    /// input. Undo a take with [`discard_live_keep`](Self::discard_live_keep)
+    /// or [`cancel`](Self::cancel).
+    pub fn set_practice_keep(&self, target: Option<crate::keep::PracticeKeep>) {
+        lock(&self.inner.st).practice_keep = target;
+    }
+
+    /// Drops the local copy of the live press: the latest press started,
+    /// held or still being transcribed or already done, until the next
+    /// `start()`. Nothing more of it is written, and what was already
+    /// written for it (its WAV and its index line) is removed. Recognition
+    /// of the press goes on. Does nothing when that press is not kept.
+    pub fn discard_live_keep(&self) {
+        let mut st = lock(&self.inner.st);
+        discard_live(&mut st);
+    }
+
+    /// Aborts the live press: key up, as [`Transcriber::stop`], and
+    /// [`discard_live_keep`](Self::discard_live_keep). Use it when the press
+    /// is dropped (the talk key was part of a shortcut). The channel still
+    /// closes as after `stop`.
+    pub fn cancel(&self) {
+        let mut st = lock(&self.inner.st);
+        self.inner.key_up(&mut st);
+        discard_live(&mut st);
     }
 
     /// Replaces the phrases the recognizer should prefer: app names and
@@ -375,14 +429,14 @@ impl LocalTranscriber {
         }
     }
 
-    /// Labels the next key press for practice mode: the command the user
-    /// was shown and asked to read. When presses are kept
-    /// ([`LocalTranscriber::set_keep_audio_dir`]), that press's
-    /// `index.jsonl` line gets `"said": <label>` and `"practice": true`, so
-    /// the folder becomes a labelled test set (`replay` scores against it).
-    /// The label is taken by the next `start()` and used for that press
-    /// only; `None` clears a label not yet taken. It changes nothing in
-    /// recognition, and nothing is written when presses are not kept.
+    /// Labels the next key press with the command the user was shown, for
+    /// a press the standing setting keeps: when
+    /// [`LocalTranscriber::set_keep_audio_dir`] has a directory as the press
+    /// starts, its `index.jsonl` line gets `"said": <label>` and
+    /// `"practice": true`. The label is taken by the next `start()` and used
+    /// for that press only; `None` clears a label not yet taken. It never
+    /// makes a press kept: for practice whatever the setting, use
+    /// [`LocalTranscriber::set_practice_keep`]. Changes nothing in recognition.
     pub fn set_keep_label(&self, label: Option<String>) {
         lock(&self.inner.st).keep_label = label;
     }
@@ -677,14 +731,14 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
                 }
             }
             st.last_heard = reported.clone();
-            if st.keep_dir.is_some() && !text.is_empty() {
-                st.press_finals.push(text.clone());
-            }
             // With a phrase list set, what was heard goes just before the
             // final; unreported, nothing (the consumer treats it as unknown).
             let lists = !st.phrases.is_empty() || !st.context.is_empty() || !st.front.is_empty();
             let heard_event = if lists { reported } else { None };
             if let Some(live) = st.sessions.front_mut() {
+                if live.keep.is_some() && !text.is_empty() {
+                    live.finals.push(text.clone());
+                }
                 let evs = live
                     .session
                     .final_heard(text, heard_event, at_unix_ms.unwrap_or(now));
@@ -695,7 +749,9 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
             started_unix_ms,
             samples,
         } => {
-            st.press_clip = true;
+            if let Some(live) = st.sessions.front_mut() {
+                live.clip = true;
+            }
             st.last_clip = Some(AudioClip {
                 started_unix_ms,
                 sample_rate: crate::audio::SAMPLE_RATE,
@@ -703,23 +759,23 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
             });
         }
         HelperLine::Done => {
-            let finals = std::mem::take(&mut st.press_finals);
-            let had_clip = std::mem::take(&mut st.press_clip);
-            let label = st.sessions.front_mut().and_then(|l| l.label.take());
-            if let (true, Some(dir), Input::Microphone, Some(clip)) =
-                (had_clip, &st.keep_dir, &inner.input, &st.last_clip)
-            {
-                if let Err(e) = crate::keep::write_press(
-                    dir,
-                    clip,
-                    &finals.join(" "),
-                    st.last_capture.as_ref(),
-                    label.as_deref(),
-                ) {
-                    eprintln!("reflex-voice: keep audio in {}: {e}", dir.display());
-                }
-            }
             if let Some(mut live) = st.sessions.pop_front() {
+                // Written before the channel closes, so a caller that saw it
+                // close finds the file; a discard after that removes it.
+                if let (Some(keep), true, Input::Microphone, Some(clip)) =
+                    (live.keep.take(), live.clip, &inner.input, &st.last_clip)
+                {
+                    match crate::keep::write_press(
+                        &keep.dir,
+                        clip,
+                        &live.finals.join(" "),
+                        st.last_capture.as_ref(),
+                        keep.label.as_deref(),
+                    ) {
+                        Ok(file) => st.live_written = Some((live.id, keep.dir, file)),
+                        Err(e) => eprintln!("reflex-voice: keep audio: {e}"),
+                    }
+                }
                 let evs = live.session.done(now);
                 send_all(&live, evs);
                 // Dropping `live` closes the caller's channel.
@@ -857,6 +913,23 @@ fn feed(
     }
 }
 
+/// Forgets the live press's keep decision and removes what was written for
+/// it. Called with the state lock, so it never runs during a write.
+fn discard_live(st: &mut State) {
+    let id = st.press_seq;
+    if let Some(live) = st.sessions.iter_mut().find(|l| l.id == id) {
+        live.keep = None;
+        live.finals.clear();
+    }
+    if st.live_written.as_ref().is_some_and(|(w, _, _)| *w == id) {
+        if let Some((_, dir, file)) = st.live_written.take() {
+            if let Err(e) = crate::keep::remove_press(&dir, &file) {
+                eprintln!("reflex-voice: discard kept press: {e}");
+            }
+        }
+    }
+}
+
 impl Inner {
     fn key_up(&self, st: &mut State) {
         if !st.holding {
@@ -891,6 +964,22 @@ impl Transcriber for LocalTranscriber {
     fn start(&self) -> Result<Receiver<TranscriptEvent>, VoiceError> {
         let inner = &self.inner;
         let mut st = lock(&inner.st);
+        // The keep decision for this press, taken first so a one-press
+        // target never outlives this call, even when it fails.
+        let practice = st.practice_keep.take();
+        let label = st.keep_label.take();
+        // This call is the live press from now on, even if it fails: a
+        // discard never reaches an earlier one.
+        st.press_seq += 1;
+        st.live_written = None;
+        let keep = match (&inner.input, practice) {
+            (Input::Microphone, Some(p)) => Some(Keep {
+                dir: p.dir,
+                label: Some(p.label),
+            }),
+            (Input::Microphone, None) => st.keep_dir.clone().map(|dir| Keep { dir, label }),
+            _ => None,
+        };
         if let Readiness::Failed(e) = &st.readiness {
             return Err(e.clone());
         }
@@ -926,11 +1015,14 @@ impl Transcriber for LocalTranscriber {
             }
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let label = st.keep_label.take();
+        let id = st.press_seq;
         st.sessions.push_back(Live {
+            id,
             tx,
             session: Session::new(),
-            label,
+            keep,
+            finals: Vec::new(),
+            clip: false,
         });
         st.holding = true;
         st.presses += 1;

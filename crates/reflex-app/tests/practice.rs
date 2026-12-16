@@ -256,3 +256,140 @@ fn the_list_ends_practice_when_every_phrase_had_its_take() {
     h.press(OPEN_MARIA);
     assert_eq!(h.recorder.requests().len(), 1);
 }
+
+// ----- What is kept: the recognizer's per-press keep, faked -----
+
+/// The recognizer's keeping, as `reflex-voice` decides it: at each start,
+/// a practice target set before it (used up by that start) or the standing
+/// `keep_audio` folder; `discard` drops the live press's copy.
+#[derive(Default)]
+struct Keeper {
+    standing: bool,
+    target: Mutex<Option<String>>,
+    /// Kept presses: the label, `None` for a standing keep.
+    kept: Mutex<Vec<Option<String>>>,
+    /// The live press is kept (its index in `kept`).
+    live: Mutex<Option<usize>>,
+    starts: AtomicUsize,
+}
+
+struct KeepingMic(Arc<Keeper>);
+
+impl Transcriber for KeepingMic {
+    fn start(&self) -> Result<Receiver<TranscriptEvent>, VoiceError> {
+        let k = &self.0;
+        k.starts.fetch_add(1, Ordering::SeqCst);
+        let target = k.target.lock().unwrap().take();
+        let mut kept = k.kept.lock().unwrap();
+        *k.live.lock().unwrap() = match target {
+            Some(label) => {
+                kept.push(Some(label));
+                Some(kept.len() - 1)
+            }
+            None if k.standing => {
+                kept.push(None);
+                Some(kept.len() - 1)
+            }
+            None => None,
+        };
+        let (tx, rx) = mpsc::channel();
+        std::mem::forget(tx);
+        Ok(rx)
+    }
+    fn stop(&self) {}
+    fn last_utterance_audio(&self) -> Option<AudioClip> {
+        None
+    }
+    fn last_utterance_sound(&self) -> Option<UtteranceSound> {
+        None
+    }
+}
+
+fn keeping(standing: bool) -> (Session, Arc<Keeper>) {
+    let keeper = Arc::new(Keeper {
+        standing,
+        ..Keeper::default()
+    });
+    let mut parts = fixture_parts(
+        Arc::new(FixtureWorld::new()),
+        ExecMode::DryRun,
+        Arc::new(Yes),
+        Arc::new(MemoryRecorder::new()),
+    )
+    .unwrap();
+    parts.transcriber = Some(Arc::new(KeepingMic(keeper.clone())));
+    let k = keeper.clone();
+    parts.keep_label = Some(Arc::new(move |l: Option<String>| {
+        *k.target.lock().unwrap() = l;
+    }));
+    let k = keeper.clone();
+    parts.discard_press = Some(Arc::new(move || {
+        if let Some(i) = k.live.lock().unwrap().take() {
+            k.kept.lock().unwrap().remove(i);
+        }
+    }));
+    (Session::new(parts, Arc::new(|_| {})).unwrap(), keeper)
+}
+
+fn final_of(s: &mut Session, said: &str) {
+    for u in [
+        TranscriptUpdate::EndOfUtterance,
+        TranscriptUpdate::Final(said.into()),
+    ] {
+        s.handle(Input::Transcript(TranscriptEvent {
+            at_unix_ms: 1,
+            update: u,
+        }));
+    }
+}
+
+#[test]
+fn a_cancelled_practice_take_keeps_no_audio() {
+    let (mut s, keeper) = keeping(false);
+    s.handle(Input::PracticeStart);
+    s.handle(Input::TalkDown);
+    s.handle(Input::TalkCancel);
+    assert!(keeper.kept.lock().unwrap().is_empty(), "discarded");
+    s.handle(Input::PracticeStop);
+    assert!(keeper.target.lock().unwrap().is_none(), "no target left");
+    assert!(keeper.kept.lock().unwrap().is_empty());
+}
+
+#[test]
+fn practice_with_keep_audio_off_keeps_only_its_takes() {
+    let (mut s, keeper) = keeping(false);
+    s.handle(Input::PracticeStart);
+    s.handle(Input::TalkDown);
+    s.handle(Input::TalkUp);
+    final_of(&mut s, OPEN_MARIA);
+    let kept = keeper.kept.lock().unwrap().clone();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].is_some(), "kept with its label");
+    s.handle(Input::PracticeStop);
+    assert!(keeper.target.lock().unwrap().is_none(), "no target left");
+    // A normal press after practice: not kept.
+    s.handle(Input::TalkDown);
+    assert_eq!(keeper.starts.load(Ordering::SeqCst), 2, "it started");
+    s.handle(Input::TalkUp);
+    final_of(&mut s, OPEN_MARIA);
+    assert_eq!(keeper.kept.lock().unwrap().len(), 1);
+    // Practice stopped in the middle of a take: that take is dropped.
+    s.handle(Input::PracticeStart);
+    s.handle(Input::TalkDown);
+    s.handle(Input::PracticeStop);
+    assert_eq!(keeper.kept.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_press_dropped_as_a_shortcut_is_not_kept_even_with_keep_audio_on() {
+    let (mut s, keeper) = keeping(true);
+    s.handle(Input::TalkDown);
+    s.handle(Input::TalkCancel);
+    s.handle(Input::TranscriptClosed(1));
+    assert!(keeper.kept.lock().unwrap().is_empty());
+    s.handle(Input::TalkDown);
+    assert_eq!(keeper.starts.load(Ordering::SeqCst), 2);
+    s.handle(Input::TalkUp);
+    final_of(&mut s, OPEN_MARIA);
+    assert_eq!(keeper.kept.lock().unwrap().clone(), vec![None]);
+}

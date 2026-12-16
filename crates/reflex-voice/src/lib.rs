@@ -58,6 +58,7 @@ pub mod session;
 pub mod test_audio;
 mod transcriber;
 
+pub use keep::PracticeKeep;
 pub use protocol::{CaptureTiming, Hypotheses, MicPermission};
 pub use reflex_types::{
     AudioClip, Transcriber, TranscriptEvent, TranscriptUpdate, UtteranceSound, VoiceError,

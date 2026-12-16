@@ -521,11 +521,14 @@ pub fn fixture_parts(
         confirm_memory: None,
         menus: crate::menus::MenuParts::default(),
         phrases: None,
+        front_phrases: None,
         phrases_active: false,
         activations: None,
         plan_apps: Vec::new(),
         plan_stats: None,
         keep_label: None,
+        discard_press: None,
+        pointer: Default::default(),
         practice_misheard: None,
     })
 }
@@ -682,6 +685,7 @@ pub fn mac_parts(
         })
     };
     let source: Arc<dyn AxSource> = ax.clone();
+    let ax_frames: Arc<dyn reflex_ax::FrameReader> = ax.clone();
     Parts {
         loader,
         sink: input.clone(),
@@ -714,6 +718,7 @@ pub fn mac_parts(
             version: None,
         },
         phrases: None,
+        front_phrases: None,
         phrases_active: false,
         // Fed by the shell (`app_activated`) and, where the run loop
         // delivers them, the system's own notifications.
@@ -721,6 +726,12 @@ pub fn mac_parts(
         plan_apps: Vec::new(),
         plan_stats: None,
         keep_label: None,
+        discard_press: None,
+        // Off until the configuration says so (`show_cursor`).
+        pointer: crate::session::PointerParts {
+            enabled: false,
+            frames: Some(ax_frames),
+        },
         practice_misheard: None,
     }
 }

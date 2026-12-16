@@ -1,7 +1,7 @@
 //! The executor: policy over an input sink.
 
-use crate::{AppControl, ExecConfig, ExecError, RunContext, RunOutcome, StepOutcome};
-use reflex_ax::QuickCheck;
+use crate::{AppControl, ExecConfig, ExecError, RunContext, RunOutcome, StepOutcome, TargetHint};
+use reflex_ax::{FrameReader, QuickCheck};
 use reflex_types::{
     AxSource, CancelToken, Checker, Confirmer, ExecMode, Feedback, InputSink, KillSwitch, PlanStep,
     Recorder, Routine, SafetyGate, SlotValues, SpeedMode, Step,
@@ -26,6 +26,10 @@ pub struct Executor {
     /// Answers tree-free facts (which app is in front) when the app's tree
     /// cannot be read. Without one, the source's front app name is used.
     pub(crate) quick: Option<Arc<dyn QuickCheck>>,
+    /// Told the element a live step is about to act on (see `target`).
+    pub(crate) target: Option<crate::target::Observer>,
+    /// Reads that element's frame for the observer.
+    pub(crate) frames: Option<Arc<dyn FrameReader>>,
     pub(crate) mode: ExecMode,
     pub(crate) speed: SpeedMode,
     pub(crate) config: ExecConfig,
@@ -39,6 +43,8 @@ impl std::fmt::Debug for Executor {
             .field("config", &self.config)
             .field("recorder", &self.recorder.is_some())
             .field("quick", &self.quick.is_some())
+            .field("target", &self.target.is_some())
+            .field("frames", &self.frames.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -88,6 +94,25 @@ impl ExecutorBuilder {
         self
     }
 
+    /// Sets the observer told, just before a live step delivers its action
+    /// to an element, which element that is ([`TargetHint`]). It runs on a
+    /// thread of its own, in step order, never on the delivery path; a
+    /// panic in it is caught. It is never called in a dry run, nor for a
+    /// step that is refused, skipped or not confirmed. With no observer, no
+    /// frame is read. See [`crate::TARGET_FRAME_BOUND`].
+    pub fn on_target(mut self, observer: Arc<dyn Fn(&TargetHint) + Send + Sync>) -> Self {
+        self.exec.target = crate::target::Observer::start(observer);
+        self
+    }
+
+    /// Sets the reader of the target's frame for [`ExecutorBuilder::on_target`]
+    /// (`reflex_ax::MacAx` on macOS). Without one, every hint has
+    /// `frame: None`. Only read when an observer is set.
+    pub fn frames(mut self, frames: Arc<dyn FrameReader>) -> Self {
+        self.exec.frames = Some(frames);
+        self
+    }
+
     /// Sets the durations.
     pub fn config(mut self, config: ExecConfig) -> Self {
         self.exec.config = config;
@@ -121,6 +146,8 @@ impl Executor {
                 recorder: None,
                 apps: None,
                 quick: None,
+                target: None,
+                frames: None,
                 mode: ExecMode::default(),
                 speed: SpeedMode::default(),
                 config: ExecConfig::default(),

@@ -415,12 +415,27 @@ that produced audio adds:
   - for a practice press only: `said` (the command the user was shown) and
     `practice: true`.
 
-**Practice mode.** `LocalTranscriber::set_keep_label(Some(command))` before
-a press labels that press: the next `start()` takes the label, and the
-press's index line gets `said` and `practice`. One press only;
-`set_keep_label(None)` clears a label not yet taken. It changes nothing in
-recognition and writes nothing when presses are not kept. Presses kept
-without a label can be labelled by hand in `labels.jsonl` in the same
+**Per press.** Whether a press is kept, and where, is decided when it
+starts and stored on that press. Changing `set_keep_audio_dir` (the standing
+`keep_audio` setting) mid-press does not affect the press under way; it
+applies from the next press that starts.
+
+**Practice mode.** `LocalTranscriber::set_practice_keep(Some(PracticeKeep {
+dir, label }))` before a press keeps that press, and only that press, in
+`dir` with `said` and `practice`, whatever the standing setting says. The
+next `start()` takes the target even if it fails, so it never reaches a
+later press; `set_practice_keep(None)` clears a target not yet taken. It
+changes nothing in recognition. (`set_keep_label(Some(command))` still
+labels the next press, but only when the standing setting keeps it.)
+
+**Discard.** `LocalTranscriber::discard_live_keep()` drops the copy of the
+live press (the latest started, held, finishing or done, until the next
+`start()`): nothing more is written, and its WAV and index line are removed
+if already written. `LocalTranscriber::cancel()` is key up plus that
+discard, for a press that is dropped (the talk key was part of a shortcut).
+A WAV whose index line could not be written is removed too.
+
+Presses kept without a label can be labelled by hand in `labels.jsonl` in the same
 folder, one `{"file": "...", "said": "..."}` per line; a `said` in the index
 wins.
 
@@ -522,6 +537,10 @@ The default tests need no model, audio, Swift or network. They cover:
 - sound vectors from the fake helper (deterministic, `reflex_voice::fake`),
   cleared at the next press, and none for a tap with no speech;
 - the session state machine and the protocol;
+- keeping per press: a practice press kept with `keep_audio` off and the
+  next press not kept; a cancelled take leaves no file and no index line;
+  turning `keep_audio` off mid-press leaves that press whole; a discard
+  after the write removes the WAV and its line;
 - practice labels in the kept index and `labels.jsonl`; front phrases sent
   to the helper and again after a restart;
 - the helper's shortlist and choice rules (`tests/phrase_shortlist.rs`,

@@ -47,6 +47,8 @@ pub enum Change {
     FallbackEnabled(bool),
     /// `confirm_countdown_ms`.
     ConfirmCountdownMs(u64),
+    /// `show_cursor`.
+    ShowCursor(bool),
 }
 
 impl Change {
@@ -63,6 +65,7 @@ impl Change {
             "log_text" => Change::LogText(flag()?),
             "menus_enabled" => Change::MenusEnabled(flag()?),
             "fallback_enabled" => Change::FallbackEnabled(flag()?),
+            "show_cursor" => Change::ShowCursor(flag()?),
             "confirm_countdown_ms" => {
                 let ms = value.as_u64().ok_or_else(|| {
                     format!("set_setting: confirm_countdown_ms takes a whole number, not {value}")
@@ -91,6 +94,7 @@ impl Change {
                 if v { "anthropic" } else { "none" }.into(),
             ),
             Change::ConfirmCountdownMs(v) => (&["confirm_countdown_ms"], v.to_string()),
+            Change::ShowCursor(v) => (&["show_cursor"], v.to_string()),
         }
     }
 
@@ -107,6 +111,7 @@ impl Change {
                 }
             }
             Change::ConfirmCountdownMs(v) => c.confirm_countdown_ms = v,
+            Change::ShowCursor(v) => c.show_cursor = v,
         }
     }
 }
@@ -124,6 +129,8 @@ pub struct Values {
     pub fallback_enabled: bool,
     /// `confirm_countdown_ms`.
     pub confirm_countdown_ms: u64,
+    /// `show_cursor`.
+    pub show_cursor: bool,
 }
 
 impl From<&Config> for Values {
@@ -134,6 +141,7 @@ impl From<&Config> for Values {
             menus_enabled: c.menus.enabled,
             fallback_enabled: c.fallback.provider != FallbackProvider::None,
             confirm_countdown_ms: c.confirm_countdown_ms,
+            show_cursor: c.show_cursor,
         }
     }
 }
@@ -449,6 +457,9 @@ pub enum SessionSetting {
     Countdown(u64),
     /// A new fallback (or none).
     Fallback(FallbackSwap),
+    /// Send the drawn cursor's positions or not (see
+    /// [`crate::session::PointerParts`]).
+    ShowCursor(bool),
 }
 
 /// Builds the fallback when it is turned on, and its note.
@@ -500,6 +511,7 @@ impl SettingsHost {
             menus_enabled: v.menus_enabled,
             fallback_enabled: v.fallback_enabled,
             confirm_countdown_ms: v.confirm_countdown_ms,
+            show_cursor: v.show_cursor,
             recordings: (self.recordings)(),
             spend_today_usd: spend.map(|s| s.0),
             spend_month_usd: spend.map(|s| s.1),
@@ -541,6 +553,10 @@ impl SettingsHost {
                 self.values.confirm_countdown_ms = ms;
                 applied.countdown_ms = Some(ms);
                 applied.session = Some(Input::Setting(SessionSetting::Countdown(ms)));
+            }
+            Change::ShowCursor(on) => {
+                self.values.show_cursor = on;
+                applied.session = Some(Input::Setting(SessionSetting::ShowCursor(on)));
             }
             Change::MenusEnabled(on) => {
                 self.values.menus_enabled = on;
@@ -634,6 +650,7 @@ mod tests {
             ("menus_enabled", serde_json::json!(true)),
             ("fallback_enabled", serde_json::json!(true)),
             ("confirm_countdown_ms", serde_json::json!(30000)),
+            ("show_cursor", serde_json::json!(false)),
         ] {
             let change = Change::parse(key, &value).unwrap();
             let (path, v) = change.yaml();

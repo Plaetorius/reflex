@@ -79,3 +79,48 @@ fn the_report_lists_unmatched_texts_only_when_asked() {
     let with = run(&path, &["report"], true);
     assert!(with.contains(UNMATCHED), "{with}");
 }
+
+/// Hashed requests with action records on: no request word, query or
+/// contact name in any file of the log folder; the action clocks stay.
+#[test]
+fn hashed_log_with_action_records_holds_no_request_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = reflex_log::LogOptions {
+        hash_requests: true,
+        record_actions: true,
+    };
+    let log = reflex_log::RequestLog::open(dir.path().join("requests.jsonl"), options).unwrap();
+    let recorder = reflex_app::record::for_request_log(Arc::new(log), options.hash_requests);
+    let parts = fixture_parts(
+        Arc::new(fixture_app::FixtureWorld::new()),
+        ExecMode::Drive,
+        Arc::new(Yes),
+        recorder,
+    )
+    .unwrap();
+    let mut s = Session::new(parts, Arc::new(|_| {})).unwrap();
+    s.handle(Input::Typed(
+        "open the fixture conversation with maria garcia".into(),
+    ));
+    s.handle(Input::Typed("search the fixture for zebrasock".into()));
+    s.handle(Input::Typed(FAILING.into()));
+    let mut all = String::new();
+    for e in std::fs::read_dir(dir.path()).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_file() {
+            all.push_str(&std::fs::read_to_string(&p).unwrap_or_default());
+        }
+    }
+    let actions = std::fs::read_to_string(dir.path().join("actions.jsonl")).unwrap();
+    assert!(!actions.trim().is_empty(), "action records are written");
+    assert!(
+        actions.contains("\"dispatch_us\":") && !actions.contains("\"dispatch_us\":null"),
+        "the clocks stay: {actions}"
+    );
+    for word in ["maria", "garcia", "zebrasock", "mute fixture"] {
+        assert!(
+            !all.to_lowercase().contains(word),
+            "{word} reached a log file:\n{all}"
+        );
+    }
+}

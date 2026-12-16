@@ -42,6 +42,10 @@
 //!    when the kill switch cannot monitor
 //!    ([`reflex_types::ActError::NoKillSwitch`]) or the source is not
 //!    trusted ([`reflex_types::AxError::NotTrusted`]).
+//!    With an observer set ([`ExecutorBuilder::on_target`]), a live step
+//!    that acts on an element first hands it a [`TargetHint`]: role, own
+//!    title (none for a secure field), action, and its on-screen [`Frame`]
+//!    read within [`TARGET_FRAME_BOUND`]. Nothing of it is recorded.
 //! 6. **Check.** A predicate is waited for with the step's `timeout_ms` or
 //!    [`ExecConfig::check_timeout`]. An unchecked step is recorded as debt.
 //!    A step that declares `check: model` is also recorded as debt with kind
@@ -72,6 +76,7 @@ mod prepare;
 mod resolve;
 mod results;
 pub mod system;
+mod target;
 
 #[cfg(target_os = "macos")]
 pub mod mac;
@@ -95,3 +100,4 @@ pub use results::{
     RouteResult, RouteSkip, RouteUsed, RunOutcome, RunStatus, RunSummary, SkipReason, StepOutcome,
     StepStatus, StepSummary,
 };
+pub use target::{Frame, TargetAction, TargetCallback, TargetHint, TARGET_FRAME_BOUND};

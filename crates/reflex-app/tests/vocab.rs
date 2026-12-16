@@ -1348,3 +1348,54 @@ fn after_the_fallback_is_turned_off_nothing_calls_the_provider() {
         h.events()
     );
 }
+
+// ----- A restart (self-correction) with an on-screen correction -----
+
+const RESTART_OPEN: &str = "okay quick open the fixture conversation with marie garcia";
+
+#[test]
+fn a_restart_with_an_on_screen_name_reads_cleanly_and_leaves_no_screen_text() {
+    let spy = Arc::new(PlanSpy::default());
+    let screen = vec![alias_term(
+        "Maria Garcia",
+        "marie garcia",
+        TermSource::OnScreen,
+    )];
+    let mut h = harness(ExecMode::DryRun, true, vec![], screen, |p| {
+        with_fallback(spy.clone())(p);
+        p.sound_wait = Some(Arc::new(|_| Some(words_of(RESTART_OPEN))));
+    });
+    h.say(RESTART_OPEN);
+    std::thread::sleep(Duration::from_millis(200));
+    let events = h.events();
+    let line: Option<String> = events.iter().find_map(|e| match e {
+        UiEvent::Corrected(p) => Some(p.iter().map(|x| x.text.as_str()).collect()),
+        _ => None,
+    });
+    if let Some(line) = &line {
+        assert!(!line.starts_with(' ') && !line.contains("  "), "{line:?}");
+    }
+    let restarted = events
+        .iter()
+        .any(|e| matches!(e, UiEvent::Corrected(p) if p.iter().any(|x| x.text.is_empty())));
+    assert!(restarted, "the restart is shown: {events:?}");
+    // Nothing of the screen's spelling reaches the planner or any record.
+    for text in spy.0.lock().unwrap().iter() {
+        assert!(!text.contains("Maria Garcia"), "{text}");
+    }
+    for r in h.rec.inner.requests() {
+        assert!(!r.request.contains("Maria Garcia"), "{r:?}");
+    }
+    for a in h.rec.inner.records() {
+        assert!(!format!("{a:?}").contains("Maria Garcia"), "{a:?}");
+    }
+    for c in h.rec.corrections.lock().unwrap().iter() {
+        assert!(!format!("{c:?}").contains("Maria Garcia"), "{c:?}");
+    }
+    for s in h.rec.sounds.lock().unwrap().iter() {
+        assert!(
+            s.entities.iter().all(|e| e.entity != "Maria Garcia"),
+            "{s:?}"
+        );
+    }
+}

@@ -3,8 +3,14 @@
 //!
 //! Off unless the caller names a directory
 //! ([`crate::TranscriberConfig::keep_audio_dir`] or
-//! [`crate::LocalTranscriber::set_keep_audio_dir`]). Never active for file
-//! or sample input. Nothing is uploaded: this module only writes local files.
+//! [`crate::LocalTranscriber::set_keep_audio_dir`], the standing setting) or
+//! hands one press a [`PracticeKeep`]
+//! ([`crate::LocalTranscriber::set_practice_keep`]). Whether a press is kept,
+//! and where, is decided once, when the press starts, and stored on that
+//! press: a later change of the setting does not affect it.
+//! [`crate::LocalTranscriber::discard_live_keep`] drops the latest press's
+//! copy, written or not. Never active for file or sample input. Nothing is
+//! uploaded: this module only writes and removes local files.
 //!
 //! Layout of the directory:
 //! - `<UTC>-<NNNN>.wav`, for example `20261215T212401.123Z-0001.wav`: 16 kHz
@@ -15,7 +21,7 @@
 //!   `{"file","utc","started_unix_ms","duration_ms","transcript","capture"}`.
 //!   `capture` is the [`CaptureTiming`] of the press, or null. A practice
 //!   press (the caller showed a command and the user read it, see
-//!   [`crate::LocalTranscriber::set_keep_label`]) also has `"said"`, the
+//!   [`PracticeKeep`]) also has `"said"`, the
 //!   command shown, and `"practice": true`.
 //! - Optionally `labels.jsonl`, written by hand, one `{"file","said"}` per
 //!   line: labels for presses kept without one. [`read_index`] reads them;
@@ -29,7 +35,7 @@ use serde_json::json;
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The index file's name in the directory.
@@ -38,6 +44,18 @@ pub const INDEX: &str = "index.jsonl";
 pub const LABELS: &str = "labels.jsonl";
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+/// A keep target for one practice press: the directory to keep it in and
+/// the command the user was shown and asked to read (its `said`). Handed to
+/// [`crate::LocalTranscriber::set_practice_keep`]; used by the next press
+/// only, whatever the standing `keep_audio` setting says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PracticeKeep {
+    /// Where to keep the press (created 0700 if missing).
+    pub dir: PathBuf,
+    /// The command shown, written as `"said"` with `"practice": true`.
+    pub label: String,
+}
 
 /// `YYYYMMDDTHHMMSS.mmmZ` for Unix ms, and the RFC 3339 form.
 fn utc(unix_ms: u64) -> (String, String) {
@@ -101,17 +119,11 @@ pub fn write_press(
             Err(e) => return Err(e),
         }
     };
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: clip.sample_rate,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut w = hound::WavWriter::new(BufWriter::new(file), spec).map_err(io::Error::other)?;
-    for &s in &clip.samples {
-        w.write_sample(s).map_err(io::Error::other)?;
+    if let Err(e) = write_wav(file, clip) {
+        // No half-written audio stays behind.
+        let _ = std::fs::remove_file(dir.join(&name));
+        return Err(e);
     }
-    w.finalize().map_err(io::Error::other)?;
     let duration_ms = clip.samples.len() as u64 * 1000 / u64::from(clip.sample_rate.max(1));
     let mut line = json!({
         "file": name,
@@ -125,13 +137,84 @@ pub fn write_press(
         line["said"] = json!(said);
         line["practice"] = json!(true);
     }
-    let mut index = OpenOptions::new()
+    let appended = OpenOptions::new()
         .append(true)
         .create(true)
         .mode(0o600)
-        .open(dir.join(INDEX))?;
-    writeln!(index, "{line}")?;
+        .open(dir.join(INDEX))
+        .and_then(|mut index| writeln!(index, "{line}"));
+    if let Err(e) = appended {
+        // A WAV without its index line is not kept either.
+        let _ = remove_press(dir, &name);
+        return Err(e);
+    }
     Ok(name)
+}
+
+fn write_wav(file: std::fs::File, clip: &AudioClip) -> io::Result<()> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: clip.sample_rate,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::new(BufWriter::new(file), spec).map_err(io::Error::other)?;
+    for &s in &clip.samples {
+        w.write_sample(s).map_err(io::Error::other)?;
+    }
+    w.finalize().map_err(io::Error::other)
+}
+
+/// Removes everything kept for one press: its WAV `file` (whole or partial)
+/// and its line in `index.jsonl`. Other lines, including lines that do not
+/// parse, stay as they were; the index is replaced in one rename, still
+/// 0600. Missing files are not an error. `file` must be a bare name as
+/// [`write_press`] returned it.
+pub fn remove_press(dir: &Path, file: &str) -> io::Result<()> {
+    if file.is_empty() || file.contains('/') || file == "." || file == ".." {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a kept file name",
+        ));
+    }
+    match std::fs::remove_file(dir.join(file)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let index = dir.join(INDEX);
+    let text = match std::fs::read_to_string(&index) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let is_this = |l: &str| {
+        serde_json::from_str::<serde_json::Value>(l)
+            .ok()
+            .and_then(|v| v.get("file").and_then(|f| f.as_str()).map(|f| f == file))
+            .unwrap_or(false)
+    };
+    if !text.lines().any(is_this) {
+        return Ok(());
+    }
+    let mut kept = String::with_capacity(text.len());
+    for l in text.lines().filter(|l| !is_this(l)) {
+        kept.push_str(l);
+        kept.push('\n');
+    }
+    let tmp = dir.join(format!(".{INDEX}.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(kept.as_bytes()).and_then(|_| f.sync_all()))
+        .and_then(|_| std::fs::rename(&tmp, &index));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// One line of `index.jsonl`.
@@ -259,6 +342,44 @@ mod tests {
         assert_eq!(idx[0].said.as_deref(), Some("open notes"));
         assert_eq!(idx[1].said.as_deref(), Some("open calendar"));
         assert!(!idx[0].practice);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_press_drops_one_press_and_a_partial_wav() {
+        let root = std::env::temp_dir().join(format!("reflex-voice-remove-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("kept");
+        let clip = AudioClip {
+            started_unix_ms: 1_797_369_841_123,
+            sample_rate: 16_000,
+            samples: vec![100; 1600],
+        };
+        let a = write_press(&dir, &clip, "one", None, None).unwrap();
+        let b = write_press(&dir, &clip, "two", None, Some("open notes")).unwrap();
+        let mut index = OpenOptions::new()
+            .append(true)
+            .open(dir.join(INDEX))
+            .unwrap();
+        writeln!(index, "not json").unwrap();
+        drop(index);
+        remove_press(&dir, &b).unwrap();
+        assert!(!dir.join(&b).exists());
+        assert!(dir.join(&a).exists());
+        let text = std::fs::read_to_string(dir.join(INDEX)).unwrap();
+        assert!(!text.contains(&b) && text.contains(&a) && text.contains("not json"));
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir.join(INDEX)), 0o600);
+        // A partly written WAV with no index line yet: removed, index kept.
+        let partial = "20261215T212401.123Z-9999.wav";
+        std::fs::write(dir.join(partial), b"RIFF").unwrap();
+        remove_press(&dir, partial).unwrap();
+        assert!(!dir.join(partial).exists());
+        assert_eq!(read_index(&dir).unwrap().len(), 1);
+        // Removing again, or a name that is not a bare file, changes nothing.
+        remove_press(&dir, &b).unwrap();
+        assert!(remove_press(&dir, "../kept").is_err());
+        assert!(dir.join(&a).exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

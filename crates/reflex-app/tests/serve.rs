@@ -1288,7 +1288,7 @@ fn settings_are_read_changed_kept_and_applied_to_the_next_prompt() {
     let line = encode(seen.last().unwrap());
     assert_eq!(
         line,
-        r#"{"type":"settings","settings":{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":false,"confirm_countdown_ms":15000,"recordings":2,"spend_today_usd":0.0,"spend_month_usd":0.5}}"#
+        r#"{"type":"settings","settings":{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":false,"confirm_countdown_ms":15000,"show_cursor":true,"recordings":2,"spend_today_usd":0.0,"spend_month_usd":0.5}}"#
     );
     let t0 = std::time::Instant::now();
     p.raw(r#"{"key":"confirm_countdown_ms","type":"set_setting","value":3000}"#);
@@ -1337,6 +1337,39 @@ fn an_engine_without_settings_answers_with_an_error_the_shell_recognizes() {
     assert!(
         matches!(seen.last(), Some(Out::Error { message }) if message.contains("get_settings"))
     );
+    p.quit();
+}
+
+#[test]
+fn an_app_activation_from_the_shell_sets_the_front_phrases() {
+    let given: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Arc::default();
+    let g = given.clone();
+    let front = Arc::new(reflex_app::front::FrontPhrases::new(Arc::new(
+        move |l: Vec<String>| g.lock().unwrap().push(l),
+    )));
+    let f = front.clone();
+    let mut p = start_parts(ExecMode::DryRun, info(), move |parts| {
+        parts.front_phrases = Some(f);
+    });
+    p.until("hello", |_| true);
+    p.raw(&format!(
+        r#"{{"type":"app_activated","bundle_id":"{}","pid":11}}"#,
+        fixture_app::BUNDLE_ID
+    ));
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !front
+        .current()
+        .iter()
+        .any(|x| x == "clear the fixture search")
+    {
+        assert!(std::time::Instant::now() < until, "{:?}", front.current());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    p.raw(r#"{"type":"app_activated","bundle_id":"","pid":12}"#);
+    while !front.current().is_empty() {
+        assert!(std::time::Instant::now() < until, "{:?}", front.current());
+        std::thread::sleep(Duration::from_millis(5));
+    }
     p.quit();
 }
 

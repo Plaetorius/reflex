@@ -232,7 +232,9 @@ pub fn loader_for(target: Target) -> Result<Arc<dyn StoreLoader>, String> {
 /// (plan v2 section 12: the seven clocks per action). `reflex-log` writes
 /// no typed text, no `AxSet` value and no free-text call argument into an
 /// action record, and keeps every file at mode 0600; with `log_text: false`
-/// [`crate::record::for_logs`] also drops the request text first.
+/// [`crate::record::for_logs`] also drops the request text first. With
+/// hashing on, action records go through
+/// [`crate::record::for_request_log`]: no text but the clocks and kinds.
 pub fn log_options() -> reflex_log::LogOptions {
     reflex_log::LogOptions {
         record_actions: true,
@@ -245,8 +247,9 @@ pub fn recorder_for(target: Target) -> Arc<dyn Recorder> {
     if target == Target::Fixture {
         return Arc::new(reflex_act::MemoryRecorder::new());
     }
-    match paths::log_file().map(|p| reflex_log::RequestLog::open(p, log_options())) {
-        Some(Ok(log)) => Arc::new(log),
+    let options = log_options();
+    match paths::log_file().map(|p| reflex_log::RequestLog::open(p, options)) {
+        Some(Ok(log)) => crate::record::for_request_log(Arc::new(log), options.hash_requests),
         Some(Err(e)) => {
             eprintln!("warning: request log unavailable ({e}); requests are not logged");
             Arc::new(reflex_act::MemoryRecorder::new())
@@ -289,6 +292,8 @@ pub fn event_line(e: &UiEvent) -> Option<String> {
     Some(match e {
         UiEvent::Status(s) if s.is_final() => s.line(),
         UiEvent::Status(_) | UiEvent::Partial(_) => return None,
+        // The drawn cursor is the shell's; no frame is ever printed.
+        UiEvent::Pointer(_) | UiEvent::PointerHide => return None,
         UiEvent::Corrected(pieces) => format!(
             "corrected: {}",
             pieces
@@ -603,6 +608,8 @@ struct Speech {
     phrases: Option<crate::session::PhraseSink>,
     /// Gives the recognizer the phrases of the moment (a prompt's answers).
     context: Option<crate::serve::ContextSink>,
+    /// Gives the recognizer the commands about the app in front.
+    front: Option<crate::front::FrontSink>,
     /// A phrase list is set for the transcriber: a final with no `Heard`
     /// before it has an unknown raw text.
     phrases_active: bool,
@@ -615,6 +622,8 @@ struct Speech {
     keep_audio: Option<Box<dyn Fn(bool) + Send>>,
     /// Keeps practice presses with their label, whatever `keep_audio` says.
     keep_label: Option<crate::practice::KeepLabel>,
+    /// Drops the kept copy of an aborted press.
+    discard_press: Option<crate::practice::DiscardPress>,
 }
 
 #[cfg(target_os = "macos")]
@@ -655,7 +664,6 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
         .clone()
         .or_else(|| reflex_voice::locate::models_dir().ok());
     let phrase_model = models.as_deref().is_some_and(phrase_model_present);
-    let config_keeps = config.keep_audio_dir.is_some();
     match LocalTranscriber::new(config) {
         Ok(t) => {
             let t = Arc::new(t);
@@ -684,42 +692,33 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
                 ));
                 None
             };
-            // Whether `keep_audio` is on now: practice keeps presses while it
-            // runs, then this decides again.
-            let keeping = Arc::new(std::sync::atomic::AtomicBool::new(config_keeps));
-            let practicing = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let (k, on_now, busy) = (t.clone(), keeping.clone(), practicing.clone());
+            // The standing setting only: practice never changes it.
+            let k = t.clone();
             let keep_audio: Box<dyn Fn(bool) + Send> = Box::new(move |on: bool| {
-                on_now.store(on, std::sync::atomic::Ordering::SeqCst);
-                if !busy.load(std::sync::atomic::Ordering::SeqCst) {
-                    k.set_keep_audio_dir(on.then(paths::recordings_dir).flatten())
-                }
+                k.set_keep_audio_dir(on.then(paths::recordings_dir).flatten())
             });
             let l = t.clone();
-            // Starting practice is the consent: its presses are kept with
-            // their label even when keep_audio is off.
+            // Starting practice is the consent: each practice press, and
+            // that press only, is kept with its label even when keep_audio
+            // is off. Without a recordings folder nothing is kept.
             let keep_label: crate::practice::KeepLabel = Arc::new(move |label: Option<String>| {
-                use std::sync::atomic::Ordering::SeqCst;
-                match label {
-                    Some(label) => {
-                        practicing.store(true, SeqCst);
-                        l.set_keep_audio_dir(paths::recordings_dir());
-                        l.set_keep_label(Some(label));
-                    }
-                    None => {
-                        practicing.store(false, SeqCst);
-                        l.set_keep_label(None);
-                        let on = keeping.load(SeqCst);
-                        l.set_keep_audio_dir(on.then(paths::recordings_dir).flatten());
-                    }
-                }
+                l.set_practice_keep(label.and_then(|label| {
+                    paths::recordings_dir().map(|dir| reflex_voice::PracticeKeep { dir, label })
+                }))
             });
+            let d = t.clone();
+            let discard_press: crate::practice::DiscardPress =
+                Arc::new(move || d.discard_live_keep());
             let c = t.clone();
             let context: crate::serve::ContextSink =
                 Arc::new(move |list: Vec<String>| c.set_context_phrases(list));
+            let f = t.clone();
+            let front: crate::front::FrontSink =
+                Arc::new(move |list: Vec<String>| f.set_front_phrases(list));
             Speech {
                 phrases,
                 context: phrase_model.then_some(context),
+                front: phrase_model.then_some(front),
                 phrases_active: phrase_model,
                 transcriber: Some(t),
                 error: Some(Arc::new(move || errors.take_error())),
@@ -732,6 +731,7 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
                 notes,
                 keep_audio: Some(keep_audio),
                 keep_label: Some(keep_label),
+                discard_press: Some(discard_press),
                 status: Some(SpeechInfo {
                     state: SpeechState::Loading,
                     line: "Speech: loading models".into(),
@@ -756,6 +756,7 @@ fn serve_command(o: &Options) -> i32 {
     let config = load_config();
     let mode = mode_for(o, &config);
     let target = o.target;
+    let show_cursor = config.show_cursor;
     let pins = o.pins.clone();
     let mut notes = Vec::new();
     // The fixture target never opens the microphone.
@@ -783,10 +784,12 @@ fn serve_command(o: &Options) -> i32 {
         notes: speech_notes,
         phrases,
         context: context_phrases,
+        front: front_sink,
         phrases_active,
         status: speech_status,
         keep_audio: keep_audio_switch,
         keep_label,
+        discard_press,
     } = sp;
     notes.extend(speech_notes);
     if target == Target::Mac {
@@ -934,10 +937,16 @@ fn serve_command(o: &Options) -> i32 {
         };
         parts.transcriber = transcriber;
         parts.phrases = phrases;
+        parts.front_phrases = front_sink
+            .clone()
+            .map(|sink| Arc::new(crate::front::FrontPhrases::new(sink)));
         parts.phrases_active = phrases_active;
         parts.speech_error = speech_error;
         parts.sound_wait = sound_wait;
         parts.keep_label = keep_label;
+        parts.discard_press = discard_press;
+        // The drawn cursor: only `serve` has a shell to draw it.
+        parts.pointer.enabled = show_cursor;
         parts.practice_misheard = Some(practice_misheard);
         parts.planner = planner;
         parts.plan_stats = plan_stats;

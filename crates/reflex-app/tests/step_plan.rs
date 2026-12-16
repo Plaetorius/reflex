@@ -206,6 +206,11 @@ fn another_app_in_front_is_refused_before_anything_is_sent() {
         "{:?}",
         h.notices()
     );
+    // The pill says plainly why.
+    assert_eq!(
+        h.last_status(),
+        Some(Status::Failed(reflex_app::session::PLAN_OFF_LINE.into()))
+    );
 }
 
 #[test]
