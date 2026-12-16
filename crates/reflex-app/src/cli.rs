@@ -333,6 +333,7 @@ fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Bui
     }
     parts.planner = fb.step_planner(&config.fallback);
     parts.picker = fb.picker.clone();
+    parts.menus.enabled = config.menus.enabled;
     let session = Session::new(parts, sink).map_err(|e| e.to_string())?;
     Ok(Built {
         session,
@@ -603,6 +604,7 @@ fn serve_command(o: &Options) -> i32 {
     let picker = fb.picker.clone();
     let (vocab_planner, forms) = (fb.vocab_planner, fb.forms);
     let project_dirs = config.project_paths();
+    let menus_enabled = config.menus.enabled;
     let countdown_ms = config.confirm_countdown_ms;
     let stdin = std::io::stdin().lock();
     let result = crate::serve::serve(stdin, std::io::stdout(), info, move |confirmer| {
@@ -652,6 +654,7 @@ fn serve_command(o: &Options) -> i32 {
         parts.sound_wait = sound_wait;
         parts.planner = planner;
         parts.picker = picker;
+        parts.menus.enabled = menus_enabled;
         Ok(parts)
     });
     match result {
@@ -695,7 +698,15 @@ fn menus(o: &Options) -> i32 {
         &o.command[1..],
         &mut out,
     ) {
-        Ok(()) => 0,
+        Ok(()) => {
+            let forget = o.command.get(1).map(String::as_str) == Some("forget");
+            if !forget && !load_config().menus.enabled {
+                println!(
+                    "menus are off (menus.enabled: false in config.yaml): the routines are stored and not used"
+                );
+            }
+            0
+        }
         Err(e) => {
             eprintln!("reflex menus: {e}");
             1

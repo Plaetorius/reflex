@@ -338,6 +338,16 @@ impl Default for Overlay {
     }
 }
 
+/// Routines read from app menus (see [`crate::menus`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Menus {
+    /// Read app menus and use their routines. Off by default: when off,
+    /// no menu is read on a miss or in the background, and menu routines
+    /// already stored are neither matched nor offered to the model pick.
+    pub enabled: bool,
+}
+
 /// Everything in `config.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -359,6 +369,8 @@ pub struct Config {
     /// transcripts, picked when the folder's name is in the frontmost
     /// window's title. `~/` is the home folder.
     pub project_dirs: Vec<String>,
+    /// Routines read from app menus.
+    pub menus: Menus,
 }
 
 impl Config {
@@ -386,6 +398,7 @@ impl Default for Config {
             overlay: Overlay::default(),
             confirm_countdown_ms: 8000,
             project_dirs: Vec::new(),
+            menus: Menus::default(),
         }
     }
 }
@@ -437,6 +450,13 @@ confirm_countdown_ms: 8000
 # dependency and repository names help correct what you said.
 # Example: project_dirs: [\"~/code/myapp\"]
 project_dirs: []
+
+# Routines read from each app's menu bar, so a request works in an app with
+# no hand-written map. Off until it has run on real apps: when false, no
+# menu is read and menu routines already stored are not used.
+# `reflex menus <app>` reads one app's menus either way.
+menus:
+  enabled: false
 ";
 
 /// The config file could not be read.

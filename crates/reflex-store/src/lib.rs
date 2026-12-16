@@ -44,8 +44,8 @@ pub use lookup::{
     SpotlightIndex, MAX_LOOKUP_RESULTS,
 };
 pub use menus::{
-    menu_routines, menu_routines_with_skipped, MenuRoutines, MenuSkip, MENU_TITLE_ONLY_WORDS,
-    MENU_UNSAFE_WORDS,
+    menu_routines, menu_routines_with_skipped, MenuRoutines, MenuSkip, MENU_RISK,
+    MENU_TITLE_ONLY_WORDS, MENU_UNSAFE_WORDS,
 };
 pub use phrases::{
     parse_phrase_file, templated, write_phrase_file, ExportContext, ExportedPhrase, HeldBack,

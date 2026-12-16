@@ -1065,3 +1065,130 @@ fn a_pick_on_a_request_corrected_from_the_screen_is_never_learned() {
     assert!(h.corrected(), "{:?}", h.events());
     assert!(spy.learned.lock().unwrap().is_empty(), "{:?}", h.events());
 }
+
+/// A source with a menu bar over the harness's own, for the re-match after
+/// a menu scan.
+struct WithMenus {
+    inner: Arc<dyn reflex_types::AxSource>,
+    items: Vec<reflex_types::MenuItem>,
+}
+
+impl reflex_types::AxSource for WithMenus {
+    fn trusted(&self) -> bool {
+        self.inner.trusted()
+    }
+    fn frontmost(&self) -> Result<reflex_types::AppId, reflex_types::AxError> {
+        self.inner.frontmost()
+    }
+    fn snapshot(&self, app: &reflex_types::AppId) -> Result<AxTree, reflex_types::AxError> {
+        self.inner.snapshot(app)
+    }
+    fn subscribe(
+        &self,
+        app: &reflex_types::AppId,
+    ) -> Result<Receiver<reflex_types::AxEvent>, reflex_types::AxError> {
+        self.inner.subscribe(app)
+    }
+    fn running(&self, app: &reflex_types::AppId) -> Result<bool, reflex_types::AxError> {
+        self.inner.running(app)
+    }
+    fn menus(
+        &self,
+        _app: &reflex_types::AppId,
+    ) -> Result<Vec<reflex_types::MenuItem>, reflex_types::AxError> {
+        Ok(self.items.clone())
+    }
+}
+
+/// Menus on, the fixture's menu bar holding `titles` (with shortcuts).
+fn with_menus(
+    titles: &[(&str, &str)],
+    loader: Arc<reflex_app::setup::FixtureLoader>,
+) -> impl FnOnce(&mut reflex_app::Parts) {
+    let items: Vec<reflex_types::MenuItem> = titles
+        .iter()
+        .map(|(title, key)| reflex_types::MenuItem {
+            path: vec!["View".into(), (*title).into()],
+            shortcut: Some((*key).into()),
+            enabled: true,
+        })
+        .collect();
+    move |p| {
+        p.loader = loader;
+        p.menus = reflex_app::menus::MenuParts {
+            enabled: true,
+            background: false,
+            version: None,
+        };
+        p.source = Arc::new(WithMenus {
+            inner: p.source.clone(),
+            items,
+        });
+    }
+}
+
+#[test]
+fn after_a_menu_scan_a_screen_term_still_cannot_be_an_irreversible_target() {
+    // "show marie garcia" matches nothing until the menus are read; then
+    // the corrected "show maria garcia" is a menu item (irreversible), and
+    // its object came from the screen.
+    let screen = vec![alias_term(
+        "Maria Garcia",
+        "marie garcia",
+        TermSource::OnScreen,
+    )];
+    let loader = Arc::new(reflex_app::setup::FixtureLoader::new().unwrap());
+    let mut h = harness(
+        ExecMode::Drive,
+        true,
+        vec![],
+        screen,
+        with_menus(&[("Show Maria Garcia", "cmd+k")], loader.clone()),
+    );
+    h.say("show marie garcia");
+    assert!(read(&loader), "the menus were read");
+    assert!(h.corrected(), "{:?}", h.events());
+    let pressed = h
+        .world
+        .action_log()
+        .into_iter()
+        .any(|e| matches!(e.action, reflex_types::StepAction::Press(_)));
+    assert!(!pressed, "{:?}", h.events());
+    let r = h.rec.inner.requests();
+    assert_eq!(
+        r.last().and_then(|r| r.outcome.as_deref()),
+        Some(reflex_app::outcome::CORRECTION_REFUSED),
+        "{:?}",
+        h.events()
+    );
+}
+
+#[test]
+fn after_a_menu_scan_the_planner_still_gets_a_screen_term_as_heard() {
+    let spy = Arc::new(PlanSpy::default());
+    let screen = vec![alias_term(
+        "Maria Garcia",
+        "marie garcia",
+        TermSource::OnScreen,
+    )];
+    let fallback = with_fallback(spy.clone());
+    let loader = Arc::new(reflex_app::setup::FixtureLoader::new().unwrap());
+    let menus = with_menus(&[("Zoom In", "cmd+=")], loader.clone());
+    let mut h = harness(ExecMode::DryRun, true, vec![], screen, move |p| {
+        fallback(p);
+        menus(p);
+    });
+    h.say(UNMATCHED_MISHEARD);
+    assert!(read(&loader), "the menus were read");
+    let seen = spy.0.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{:?}", h.events());
+    assert_eq!(
+        seen[0], UNMATCHED_MISHEARD,
+        "the raw words, not the screen's"
+    );
+}
+
+fn read(loader: &reflex_app::setup::FixtureLoader) -> bool {
+    use reflex_app::StoreLoader;
+    loader.menu_scan_state("fixture").unwrap().is_some()
+}

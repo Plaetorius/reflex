@@ -425,11 +425,24 @@ anything, and ends by asking you to read the file before committing it.
 
 ## Routines read from app menus
 
+**Off by default** (`menus.enabled: false` in `config.yaml`). While off,
+no menu is read, on a miss or in the background, and menu routines already
+in the store are neither matched nor offered to the model pick.
+`reflex menus <app>` still reads and stores, and says the routines are not
+used.
+
 No app needs a hand-written map to be usable: Reflex reads an app's menu
 bar (`AxSource::menus`: the menu bar only, no input sent, nothing brought
 forward) and stores one routine per safe item (`reflex-store`: an item
 whose path holds a destroy, send, money, session or similar word, or a
-reserved shortcut, is not generated at all). Each runs through its
+reserved shortcut, is not generated at all). The store makes each one
+irreversible with the declared risk `menu`, so it runs only on the final
+transcript and asks on first use: "Run Notes's menu item “Show Sidebar”?".
+A yes is remembered in the confirms memory (D40: reasons `declared:menu`
+and/or `submit:unknown-effect` only, routine id `menu.…`, no other
+declared risk; `reflex confirms list` shows it), so it then runs without a
+prompt; a no is not. A menu routine stored before the store marked them
+asks the same way. Each runs through its
 keyboard shortcut first and presses the item by title otherwise, unless a
 route has proven faster. Its goal is only that the app is in front.
 
@@ -439,7 +452,9 @@ When it is read:
   scan (or a scan of another version): the app the request names at its
   end ("… in Notes", when it runs), else the frontmost app, is read on the
   spot, its routines are put in use and the request is matched again,
-  once, before the model pick. "Reading Notes's menus…" shows only when it
+  once, before the model pick, with the request's correction carried over
+  (a term read on the screen still asks, or is refused as an irreversible
+  target, or goes to the planner as heard). "Reading Notes's menus…" shows only when it
   takes more than 300 ms. A request that matched is never held up.
 - In the background, at start and after each request, the frontmost app
   when it has no scan, so the next request in it is already fast. One at a
@@ -451,7 +466,10 @@ When it is read:
 The version is a hash of the bundle's `Contents/Info.plist` (it changes
 with every update); when that cannot be read, the stored scan stands.
 
-The model pick (D38) is offered the menu routines of that app only: first
+The model pick (D38) is offered the menu routines of that app only, and
+only those of items with a keyboard shortcut (static commands: a history
+entry, bookmark, window or recent file has none, and its title never goes
+to the model): first
 the other routines that share a word with the request, then the app's menu
 routines best first (so "make the text bigger" can reach "Zoom In"), then
 the rest, at most 40. An accepted pick is learned as any other.
@@ -564,6 +582,8 @@ overlay:
   linger_ms: 2500
 confirm_countdown_ms: 8000    # when the gate gives no countdown
 project_dirs: []              # e.g. ["~/code/myapp"]: project terms when the window title names one
+menus:
+  enabled: false              # true: read app menus and use their routines (off until it has run on real apps)
 ```
 
 `REFLEX_HOME` moves the whole support folder (config, routes, entities,

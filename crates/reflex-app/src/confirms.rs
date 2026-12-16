@@ -13,6 +13,15 @@
 //!   irreversible by the matcher (never a planner step);
 //! - the run is not a dry run.
 //!
+//! A menu routine ([`crate::menus`]) asks on first use: its command step
+//! carries the declared risk `menu` (the store marks it; [`crate::menus::MenuGate`]
+//! adds it for a routine stored without the marker), the prompt names the
+//! app and the item ("Run Notes's menu item “Show Sidebar”?"), and a yes
+//! is remembered like the above: reasons only [`MENU_REASON`] and/or
+//! `submit:unknown-effect`, routine id starting with `menu.`, every
+//! declared risk of the routine `menu`. Any other declared risk is never
+//! remembered.
+//!
 //! The executor says which step a prompt is for ([`ConfirmAt`], through
 //! [`Confirmer::confirm_at`]); nothing here counts steps itself. A yes
 //! covers only the same routine, route index, step index, step action as
@@ -32,6 +41,10 @@ use std::sync::{Arc, Mutex};
 
 /// The gate reasons a yes may be remembered for.
 pub const REMEMBERABLE_REASONS: &[&str] = &["submit:unknown-effect"];
+
+/// The gate's reason for a menu routine's command step: the declared risk
+/// `menu`, remembered for menu routines only.
+pub const MENU_REASON: &str = "declared:menu";
 
 /// The file name in the support folder.
 pub const FILE_NAME: &str = "confirms.json";
@@ -60,6 +73,16 @@ pub fn rememberable(reasons: &[String]) -> bool {
         && reasons
             .iter()
             .all(|r| REMEMBERABLE_REASONS.contains(&r.as_str()))
+}
+
+/// True when a yes to these reasons may be remembered in this run: not
+/// empty, and each one is in [`REMEMBERABLE_REASONS`], or is
+/// [`MENU_REASON`] in a menu routine's run.
+pub fn rememberable_in(scope: &RunScope, reasons: &[String]) -> bool {
+    !reasons.is_empty()
+        && reasons.iter().all(|r| {
+            REMEMBERABLE_REASONS.contains(&r.as_str()) || (r == MENU_REASON && scope.menu.is_some())
+        })
 }
 
 fn sorted(reasons: &[String]) -> Vec<String> {
@@ -189,6 +212,27 @@ pub struct RunScope {
     /// True when a yes for one of its steps may be remembered and used
     /// (see the module documentation).
     pub eligible: bool,
+    /// For a menu routine (id `menu.…`): what its prompt names.
+    pub menu: Option<MenuPrompt>,
+}
+
+/// What the first-use prompt of a menu routine names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuPrompt {
+    /// The app's display name.
+    pub app: String,
+    /// The menu item's title as written in the app.
+    pub item: String,
+}
+
+impl MenuPrompt {
+    /// "Run Notes's menu item “Show Sidebar”?"
+    pub fn question(&self) -> String {
+        format!(
+            "Run {}'s menu item \u{201c}{}\u{201d}?",
+            self.app, self.item
+        )
+    }
 }
 
 /// The session's view of the routine running, shared with the confirmer.
@@ -200,8 +244,8 @@ pub type Scope = Arc<Mutex<Option<RunScope>>>;
 pub struct RememberingConfirmer {
     /// Asks the user.
     pub inner: Arc<dyn Confirmer>,
-    /// What was remembered.
-    pub memory: Arc<ConfirmMemory>,
+    /// What was remembered; `None`: nothing is (every prompt asks).
+    pub memory: Option<Arc<ConfirmMemory>>,
     /// The routine running.
     pub scope: Scope,
 }
@@ -213,15 +257,25 @@ impl Confirmer for RememberingConfirmer {
 
     fn confirm_at(&self, description: &str, decision: &GateDecision, at: &ConfirmAt) -> bool {
         let scope = self.scope.lock().ok().and_then(|s| s.clone());
-        let Some(scope) = scope.filter(|s| s.eligible && rememberable(&decision.reasons)) else {
+        // A menu item's prompt names the app and the item.
+        let question = scope
+            .as_ref()
+            .and_then(|s| s.menu.as_ref())
+            .filter(|_| decision.reasons.iter().any(|r| r == MENU_REASON))
+            .map(MenuPrompt::question);
+        let description = question.as_deref().unwrap_or(description);
+        let remembering = scope
+            .filter(|s| s.eligible && rememberable_in(s, &decision.reasons))
+            .zip(self.memory.as_ref());
+        let Some((scope, memory)) = remembering else {
             return self.inner.confirm_at(description, decision, at);
         };
-        if self.memory.covers(&scope.routine, at, &decision.reasons) {
+        if memory.covers(&scope.routine, at, &decision.reasons) {
             return true;
         }
         let yes = self.inner.confirm_at(description, decision, at);
         if yes {
-            self.memory.remember(&scope.routine, at, &decision.reasons);
+            memory.remember(&scope.routine, at, &decision.reasons);
         }
         yes
     }
@@ -314,10 +368,11 @@ mod tests {
         let yes = Arc::new(Yes::default());
         let c = RememberingConfirmer {
             inner: yes.clone(),
-            memory: Arc::new(ConfirmMemory::in_memory()),
+            memory: Some(Arc::new(ConfirmMemory::in_memory())),
             scope: Arc::new(Mutex::new(Some(RunScope {
                 routine: RoutineId::from("example.switch"),
                 eligible,
+                menu: None,
             }))),
         };
         (c, yes)
@@ -357,9 +412,13 @@ mod tests {
 
         c.confirm("x", &d);
         assert_eq!(asked(&yes), 6, "plain confirm always asks");
-        let before = c.memory.list().len();
+        let before = c.memory.as_ref().unwrap().list().len();
         c.confirm("x", &d);
-        assert_eq!(c.memory.list().len(), before, "and never remembers");
+        assert_eq!(
+            c.memory.as_ref().unwrap().list().len(),
+            before,
+            "and never remembers"
+        );
     }
 
     #[test]
@@ -379,10 +438,12 @@ mod tests {
         let d = submit();
         let a = at(0, 0, "press return");
         c.memory
+            .as_ref()
+            .unwrap()
             .remember(&RoutineId::from("example.switch"), &a, &d.reasons);
         c.confirm_at("x", &d, &a);
         c.confirm_at("x", &d, &a);
         assert_eq!(asked(&yes), 2);
-        assert_eq!(c.memory.list().len(), 1);
+        assert_eq!(c.memory.as_ref().unwrap().list().len(), 1);
     }
 }

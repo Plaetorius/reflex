@@ -70,7 +70,9 @@ fn a_menu_becomes_routines_shortcut_route_first() {
     let new = by_id(rs, "menu.com.example.notes.file.new_note");
     assert_eq!(new.triggers, ["new note"]);
     assert_eq!(new.verb.as_deref(), Some("new"));
-    assert!(new.reversible);
+    // Asked before first use: every command step declares risk "menu";
+    // validation then needs `reversible: false`.
+    assert!(!new.reversible);
     assert_eq!(new.status, Status::Active);
     assert!(
         new.validate().iter().all(|i| !i.fatal),
@@ -85,6 +87,9 @@ fn a_menu_becomes_routines_shortcut_route_first() {
     assert!(!r0[0].always);
     assert_eq!(r0[1].action, StepAction::Press("cmd+n".into()));
     assert!(r0[1].always);
+    assert_eq!(r0[0].risk, None);
+    assert_eq!(r0[1].risk.as_deref(), Some(reflex_store::MENU_RISK));
+    assert_eq!(new.routes[1].steps()[1].risk.as_deref(), Some("menu"));
     assert_eq!(r0[1].predicate().unwrap().unwrap(), goal);
     // Route 1: the menu item by role and exact title.
     match &new.routes[1].steps()[1].action {
@@ -411,4 +416,97 @@ fn the_format_menu_is_generated_but_a_format_command_is_not() {
         skip_of(&m, "Word"),
         MenuSkip::Unsafe { word: "delete", .. }
     ));
+}
+
+#[test]
+fn only_format_is_title_only_and_new_words_block_everywhere() {
+    assert_eq!(MENU_TITLE_ONLY_WORDS, ["format"]);
+    for parent in [
+        "Clear", "Update", "Record", "Call", "Order", "Report", "Block", "Accept", "Decline",
+        "Reset",
+    ] {
+        let m = menu_routines_with_skipped(
+            &notes(),
+            &[item(&["Edit", parent, "Thing"], Some("cmd+k"))],
+        );
+        assert!(m.routines.is_empty(), "{parent} > Thing let through");
+    }
+    for word in [
+        "push",
+        "submit",
+        "commit",
+        "approve",
+        "run",
+        "execute",
+        "transfer",
+        "confirm",
+        "lock",
+        "sleep",
+        "sign",
+        "log off",
+        "turn off",
+        "disable",
+        "enable",
+        "allow",
+        "deny",
+        "invite",
+        "join",
+        "leave",
+        "end",
+        "stop sharing",
+        "pull",
+        "deploy",
+        "save as",
+    ] {
+        assert!(
+            MENU_UNSAFE_WORDS.iter().any(|(_, l)| l.contains(&word)),
+            "{word} missing"
+        );
+        let m =
+            menu_routines_with_skipped(&notes(), &[item(&["Tools", &format!("{word} it")], None)]);
+        assert!(m.routines.is_empty(), "{word} let through");
+    }
+    // "Duplicate" stays allowed.
+    assert_eq!(
+        menu_routines(
+            &notes(),
+            &[item(&["File", "Duplicate"], Some("cmd+shift+s"))]
+        )
+        .len(),
+        1
+    );
+}
+
+#[test]
+fn a_menu_step_with_another_risk_or_none_is_not_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store_with_notes(&dir.path().join("db.sqlite"));
+    let rs = menu_routines(
+        &notes(),
+        &[item(&["View", "Show Toolbar"], Some("cmd+alt+t"))],
+    );
+    let set_risk = |risk: Option<&str>| {
+        let mut r = rs[0].clone();
+        for route in &mut r.routes {
+            if let reflex_types::Route::Ui { steps } = route {
+                steps[1].risk = risk.map(str::to_owned);
+            }
+        }
+        r
+    };
+    assert_eq!(
+        s.add_menu_routines("com.example.Notes", "1", &[set_risk(None)])
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        s.add_menu_routines("com.example.Notes", "1", &[set_risk(Some("send"))])
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        s.add_menu_routines("com.example.Notes", "1", &[set_risk(Some("menu"))])
+            .unwrap(),
+        1
+    );
 }

@@ -633,6 +633,8 @@ pub fn mac_parts(
         confirm_memory: crate::confirms::ConfirmMemory::default_location()
             .map(|p| Arc::new(crate::confirms::ConfirmMemory::at(p))),
         menus: crate::menus::MenuParts {
+            // Off until the config turns it on.
+            enabled: false,
             background: true,
             version: None,
         },

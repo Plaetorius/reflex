@@ -61,10 +61,23 @@ pub const MENU_UNSAFE_WORDS: &[(&str, &[&str])] = &[
             "report",
             "block",
             "unsubscribe",
+            "push",
+            "submit",
+            "commit",
+            "deploy",
+            "invite",
+            "stop sharing",
         ],
     ),
-    ("leave_machine", &["print", "export", "upload", "sync"]),
-    ("money", &["pay", "buy", "purchase", "order"]),
+    (
+        "leave_machine",
+        &["print", "export", "upload", "sync", "pull"],
+    ),
+    ("money", &["pay", "buy", "purchase", "order", "transfer"]),
+    ("decide", &["approve", "confirm", "allow", "deny"]),
+    ("run", &["run", "execute"]),
+    ("settings", &["disable", "enable", "turn off"]),
+    ("write", &["save as"]),
     (
         "session",
         &[
@@ -75,12 +88,23 @@ pub const MENU_UNSAFE_WORDS: &[(&str, &[&str])] = &[
             "restart",
             "shut down",
             "close all",
+            "log off",
+            "lock",
+            "sleep",
+            "sign",
+            "join",
+            "leave",
+            "end",
         ],
     ),
     ("software", &["uninstall", "install", "update", "eject"]),
     ("move", &["move to"]),
     ("record", &["record"]),
 ];
+
+/// The risk label of every menu command step: the app asks before the
+/// first use of a menu routine.
+pub const MENU_RISK: &str = "menu";
 
 /// Top-level menus never generated: the Apple menu acts on the whole
 /// system (sleep, lock, restart).
@@ -180,10 +204,7 @@ fn has_run(hay: &[String], needle: &str) -> bool {
 
 /// Unsafe words that block only the item's own title: they are common
 /// names of menus and submenus whose children are harmless (Format > Bold).
-pub const MENU_TITLE_ONLY_WORDS: &[&str] = &[
-    "format", "update", "record", "call", "order", "report", "block", "accept", "decline", "clear",
-    "reset",
-];
+pub const MENU_TITLE_ONLY_WORDS: &[&str] = &["format"];
 
 /// The unsafe word in `path`, if any: in the item's own title (the last
 /// element), any word of [`MENU_UNSAFE_WORDS`]; in a parent menu, any but
@@ -363,7 +384,7 @@ pub fn menu_routines_with_skipped(app: &InstalledApp, items: &[MenuItem]) -> Men
             s
         };
         let command = |action: StepAction| {
-            let mut s = Step::new(action).always();
+            let mut s = Step::new(action).always().with_risk(MENU_RISK);
             s.expect = Some(goal.clone());
             s
         };
@@ -401,7 +422,8 @@ pub fn menu_routines_with_skipped(app: &InstalledApp, items: &[MenuItem]) -> Men
             slots: BTreeMap::new(),
             goal: Some(goal.clone()),
             verb: Some(verb_of(&trigger).to_owned()),
-            reversible: true,
+            // Validation refuses a reversible routine with a risky step.
+            reversible: false,
             routes,
             stats: Default::default(),
             valid_for: Some(ValidFor {
@@ -424,7 +446,7 @@ pub fn menu_routines_with_skipped(app: &InstalledApp, items: &[MenuItem]) -> Men
 fn well_formed(r: &Routine, key: &str) -> bool {
     r.id.as_str().starts_with(&format!("menu.{key}."))
         && r.slots.is_empty()
-        && r.reversible
+        && !r.reversible
         && r.status == Status::Active
         && r.valid_for
             .as_ref()
@@ -433,13 +455,12 @@ fn well_formed(r: &Routine, key: &str) -> bool {
         && r.validate().iter().all(|i| !i.fatal)
         && r.routes.iter().all(|route| {
             matches!(route, Route::Ui { .. })
-                && route.steps().iter().all(|s| {
-                    s.risk.is_none()
-                        && match &s.action {
-                            StepAction::Launch(b) => b.eq_ignore_ascii_case(key),
-                            StepAction::Press(_) | StepAction::AxPress(_) => s.always,
-                            _ => false,
-                        }
+                && route.steps().iter().all(|s| match &s.action {
+                    StepAction::Launch(b) => s.risk.is_none() && b.eq_ignore_ascii_case(key),
+                    StepAction::Press(_) | StepAction::AxPress(_) => {
+                        s.always && s.risk.as_deref() == Some(MENU_RISK)
+                    }
+                    _ => false,
                 })
         })
         && r.triggers

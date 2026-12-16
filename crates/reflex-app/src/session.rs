@@ -500,10 +500,16 @@ fn build_matcher(
     store: &Arc<dyn Store>,
     candidates: Option<&Arc<dyn CandidateSource>>,
     correction: Option<Arc<Vocabulary>>,
+    menus: bool,
 ) -> Result<Matcher, SessionError> {
-    let routines = store
+    let mut routines = store
         .all_routines(None)
         .map_err(|e| SessionError::Matcher(e.to_string()))?;
+    // Menu routines are not used while menus are off: never matched, never
+    // offered to the pick (which takes the matcher's routines).
+    if !menus {
+        routines.retain(|r| !crate::menus::is_menu_routine(r));
+    }
     Matcher::build(
         routines,
         Some(store.clone()),
@@ -524,19 +530,24 @@ fn build_executor(
     capture: &Arc<Capture>,
     scope: &crate::confirms::Scope,
 ) -> Arc<Executor> {
-    let confirmer: Arc<dyn Confirmer> = match &parts.confirm_memory {
-        Some(memory) => Arc::new(crate::confirms::RememberingConfirmer {
-            inner: parts.confirmer.clone(),
-            memory: memory.clone(),
-            scope: scope.clone(),
-        }),
-        None => parts.confirmer.clone(),
-    };
+    // Always wrapped: a menu routine's prompt names its app and item even
+    // when nothing is remembered.
+    let confirmer: Arc<dyn Confirmer> = Arc::new(crate::confirms::RememberingConfirmer {
+        inner: parts.confirmer.clone(),
+        memory: parts.confirm_memory.clone(),
+        scope: scope.clone(),
+    });
+    // A menu routine's command step always asks on first use, marked by
+    // the store or not.
+    let gate: Arc<dyn SafetyGate> = Arc::new(crate::menus::MenuGate {
+        inner: parts.gate.clone(),
+        scope: scope.clone(),
+    });
     let mut b = Executor::builder(
         parts.sink.clone(),
         parts.source.clone(),
         parts.checker.clone(),
-        parts.gate.clone(),
+        gate,
         confirmer,
         parts.kill.clone(),
     )
@@ -571,7 +582,12 @@ impl Session {
             .vocab
             .as_ref()
             .map(|_| Arc::new(Vocabulary::build(Vec::new())));
-        let matcher = build_matcher(&loaded.store, parts.candidates.as_ref(), correction)?;
+        let matcher = build_matcher(
+            &loaded.store,
+            parts.candidates.as_ref(),
+            correction,
+            parts.menus.enabled,
+        )?;
         let capture = Arc::new(Capture::new(parts.recorder.clone()));
         let mode = parts.mode;
         let scope = crate::confirms::Scope::default();
@@ -729,8 +745,13 @@ impl Session {
             .vocab
             .on
             .then(|| Arc::new(Vocabulary::build(Vec::new())));
-        let m = build_matcher(&store, self.parts.candidates.as_ref(), correction)
-            .map_err(|e| e.to_string())?;
+        let m = build_matcher(
+            &store,
+            self.parts.candidates.as_ref(),
+            correction,
+            self.parts.menus.enabled,
+        )
+        .map_err(|e| e.to_string())?;
         self.matcher = m;
         for (name, bundle) in &self.found_names {
             self.matcher.add_app_name(name, &[bundle]);
@@ -970,7 +991,7 @@ impl Session {
             .routines()
             .filter(|r| {
                 crate::pick::offerable(r)
-                    && !tier1.irreversible(&r.id)
+                    && (crate::menus::first_use_only(r) || !tier1.irreversible(&r.id))
                     && !self.declined.contains(&(wording.clone(), r.id.clone()))
             })
             .cloned()
@@ -987,7 +1008,13 @@ impl Session {
         let menus: Vec<Routine> = match &app {
             Some(app) => menus
                 .into_iter()
-                .filter(|r| crate::menus::is_menu_routine_of(r, app.as_str()))
+                // Static commands only: an item with no shortcut may be
+                // user content (a history entry, a window, a recent
+                // file), never sent to the model.
+                .filter(|r| {
+                    crate::menus::is_menu_routine_of(r, app.as_str())
+                        && crate::menus::has_shortcut(r)
+                })
                 .collect(),
             None => Vec::new(),
         };
@@ -1058,7 +1085,9 @@ impl Session {
         let Some(routine) = tier1.routine(&id).cloned() else {
             return false;
         };
-        if !crate::pick::offerable(&routine) || tier1.irreversible(&id) {
+        if !crate::pick::offerable(&routine)
+            || (!crate::menus::first_use_only(&routine) && tier1.irreversible(&id))
+        {
             return false;
         }
         let Some(slots) = self.picked_slots(&routine, &p.slots) else {
@@ -1172,7 +1201,10 @@ impl Session {
     /// [`crate::menus::NOTICE_AFTER`]. `false`: nothing was scanned (or the
     /// scan failed), and the caller goes on.
     fn try_menus(&mut self, req: &mut Request, d: &Decision) -> bool {
-        if req.menus_tried || !matches!(d.stage, Stage::Final | Stage::Typed) {
+        if !self.parts.menus.enabled
+            || req.menus_tried
+            || !matches!(d.stage, Stage::Final | Stage::Typed)
+        {
             return false;
         }
         req.menus_tried = true;
@@ -1227,7 +1259,22 @@ impl Session {
         }
         let end = req.end_ms.unwrap_or_else(now_unix_ms);
         match self.matcher.on_typed(&req.text.clone(), end) {
-            Ok(decisions) => {
+            Ok(mut decisions) => {
+                // The request's correction goes with the new decisions, as
+                // the matcher attaches it to a final transcript's: the
+                // guard still asks, refuses a screen term as an
+                // irreversible target, and gives the planner the words as
+                // heard.
+                if let Some(c) = req.corrected.clone().filter(|c| !c.corrections.is_empty()) {
+                    for d in &mut decisions {
+                        let irreversible = d
+                            .routine
+                            .as_ref()
+                            .is_some_and(|r| self.matcher.tier1().irreversible(r));
+                        d.confirm_correction = !c.confirm.is_empty() || irreversible;
+                        d.correction = Some(c.clone());
+                    }
+                }
                 self.process(req, decisions);
                 true
             }
@@ -1279,7 +1326,10 @@ impl Session {
     /// scan, so the next request in it is already fast (when
     /// [`crate::menus::MenuParts::background`] is on). One at a time.
     fn scan_in_background(&self) {
-        if !self.parts.menus.background || self.menus_scanning.swap(true, Ordering::SeqCst) {
+        if !self.parts.menus.enabled
+            || !self.parts.menus.background
+            || self.menus_scanning.swap(true, Ordering::SeqCst)
+        {
             return;
         }
         let scanner = self.menu_scanner.clone();
@@ -1869,6 +1919,7 @@ impl Session {
         self.set_scope(Some(crate::confirms::RunScope {
             routine: id.clone(),
             eligible: self.may_remember_yes(&routine, d.tier),
+            menu: self.menu_prompt(&routine),
         }));
         let out = self.exec.run_routine(&routine, slots, &ctx, &req.cancel);
         self.set_scope(None);
@@ -1899,16 +1950,45 @@ impl Session {
     /// with no declared risk that the matcher does not treat as
     /// irreversible.
     fn may_remember_yes(&self, routine: &Routine, tier: Tier) -> bool {
+        // A menu routine is marked irreversible with the risk `menu`: the
+        // one exception, asked on first use then remembered.
         tier == Tier::Reflex
             && self.mode != ExecMode::DryRun
-            && routine.status == reflex_types::Status::Active
-            && routine.reversible
-            && !self.matcher.tier1().irreversible(&routine.id)
-            && !routine
-                .routes
-                .iter()
-                .flat_map(|r| r.steps())
-                .any(|s| s.risk.is_some())
+            && (crate::menus::first_use_only(routine)
+                || (routine.status == reflex_types::Status::Active
+                    && routine.reversible
+                    && !self.matcher.tier1().irreversible(&routine.id)
+                    && !routine
+                        .routes
+                        .iter()
+                        .flat_map(|r| r.steps())
+                        .any(|s| s.risk.is_some())))
+    }
+
+    /// What a menu routine's first-use prompt names: the app's display name
+    /// and the item's title as written in the app (the press-by-title
+    /// step's title, else the routine's trigger). `None` for any other
+    /// routine.
+    fn menu_prompt(&self, routine: &Routine) -> Option<crate::confirms::MenuPrompt> {
+        if !crate::menus::is_menu_routine(routine) {
+            return None;
+        }
+        let app = routine
+            .valid_for
+            .as_ref()
+            .map(|v| self.menu_scanner.installed(&v.app).name)
+            .unwrap_or_default();
+        let item = routine
+            .routes
+            .iter()
+            .flat_map(|r| r.steps())
+            .find_map(|s| match &s.action {
+                StepAction::AxPress(sel) => sel.title.clone(),
+                _ => None,
+            })
+            .or_else(|| routine.triggers.first().cloned())
+            .unwrap_or_default();
+        Some(crate::confirms::MenuPrompt { app, item })
     }
 
     fn report_run(&self, req: &mut Request, routine: &Routine, out: &RunOutcome) {

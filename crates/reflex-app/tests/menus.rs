@@ -74,13 +74,19 @@ impl AxSource for Menus {
     }
 }
 
-/// Says yes and counts.
-struct Yes(AtomicUsize);
+/// Answers every prompt the same way and keeps what it was asked.
+struct Yes {
+    yes: bool,
+    asked: Mutex<Vec<(String, Vec<String>)>>,
+}
 
 impl Confirmer for Yes {
-    fn confirm(&self, _d: &str, _g: &GateDecision) -> bool {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        true
+    fn confirm(&self, d: &str, g: &GateDecision) -> bool {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((d.to_owned(), g.reasons.clone()));
+        self.yes
     }
 }
 
@@ -109,14 +115,23 @@ struct H {
     loader: Arc<FixtureLoader>,
     version: Arc<Mutex<String>>,
     seen: Arc<Seen>,
+    prompt: Arc<Yes>,
 }
 
 fn harness(tweak: impl FnOnce(&mut reflex_app::Parts)) -> H {
     let world = Arc::new(FixtureWorld::new());
     let recorder = Arc::new(MemoryRecorder::new());
-    let confirmer = Arc::new(Yes(AtomicUsize::new(0)));
-    let mut parts =
-        fixture_parts(world.clone(), ExecMode::Drive, confirmer, recorder.clone()).unwrap();
+    let confirmer = Arc::new(Yes {
+        yes: true,
+        asked: Mutex::new(Vec::new()),
+    });
+    let mut parts = fixture_parts(
+        world.clone(),
+        ExecMode::Drive,
+        confirmer.clone(),
+        recorder.clone(),
+    )
+    .unwrap();
     let source = Arc::new(Menus {
         world: world.clone(),
         items: Mutex::new(fixture_menus()),
@@ -134,6 +149,7 @@ fn harness(tweak: impl FnOnce(&mut reflex_app::Parts)) -> H {
     parts.kill = Arc::new(ManualKillSwitch::new());
     parts.picker = Some(seen.clone());
     parts.menus = MenuParts {
+        enabled: true,
         background: false,
         version: Some(version_of),
     };
@@ -152,12 +168,16 @@ fn harness(tweak: impl FnOnce(&mut reflex_app::Parts)) -> H {
         loader,
         version,
         seen,
+        prompt: confirmer,
     }
 }
 
 impl H {
     fn typed(&mut self, text: &str) {
         self.session.handle(Input::Typed(text.into()));
+    }
+    fn asked(&self) -> Vec<(String, Vec<String>)> {
+        self.prompt.asked.lock().unwrap().clone()
     }
     fn reads(&self) -> usize {
         self.source.reads.load(Ordering::SeqCst)
@@ -425,4 +445,118 @@ fn the_menus_command_reads_and_forgets() {
     assert!(run(&["dev.reflex.app"]).is_err());
     let routines = loader.load().unwrap().store.all_routines(None).unwrap();
     assert!(reflex_app::cli::menu_counts(&routines).is_empty());
+}
+
+#[test]
+fn with_menus_off_nothing_is_read_and_a_stored_menu_routine_is_never_used() {
+    // Stored by an earlier scan.
+    let loader = Arc::new(FixtureLoader::new().unwrap());
+    loader.load().unwrap();
+    let fixture = reflex_store::InstalledApp {
+        name: "Fixture".into(),
+        bundle_id: "fixture".into(),
+        path: Default::default(),
+    };
+    let made = reflex_store::menu_routines(&fixture, &fixture_menus());
+    assert!(loader.add_menu_routines("fixture", "1.0", &made).unwrap() > 0);
+    let l = loader.clone();
+    let mut h = harness(move |p| {
+        p.loader = l;
+        p.menus = MenuParts::default();
+    });
+    h.typed(FOCUS);
+    h.typed("make the text bigger");
+    assert_eq!(h.reads(), 0, "nothing read");
+    assert!(h.pressed().is_empty());
+    assert_ne!(
+        h.recorder.requests()[0]
+            .routine
+            .as_ref()
+            .map(|r| r.as_str()),
+        Some(FOCUS_ID)
+    );
+    assert!(
+        !h.offered().iter().any(|id| id.starts_with("menu.")),
+        "{:?}",
+        h.offered()
+    );
+}
+
+#[test]
+fn a_menu_item_asks_on_first_use_and_a_yes_is_remembered() {
+    let memory = Arc::new(reflex_app::confirms::ConfirmMemory::in_memory());
+    let m = memory.clone();
+    let mut h = harness(move |p| p.confirm_memory = Some(m));
+    h.typed(FOCUS);
+    let asked = h.asked();
+    assert_eq!(asked.len(), 1, "{:?}", h.events.lock().unwrap());
+    assert_eq!(
+        asked[0].0,
+        "Run Fixture's menu item \u{201c}Focus Search Field\u{201d}?"
+    );
+    assert_eq!(asked[0].1, vec!["declared:menu".to_string()]);
+    assert_eq!(h.pressed().len(), 1);
+    let kept = memory.list();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].routine.as_str(), FOCUS_ID);
+    h.typed(FOCUS);
+    assert_eq!(h.asked().len(), 1, "remembered: no prompt");
+    assert_eq!(h.pressed().len(), 2);
+}
+
+#[test]
+fn a_no_to_a_menu_item_is_not_remembered() {
+    let memory = Arc::new(reflex_app::confirms::ConfirmMemory::in_memory());
+    let m = memory.clone();
+    let world = Arc::new(FixtureWorld::new());
+    let prompt = Arc::new(Yes {
+        yes: false,
+        asked: Mutex::new(Vec::new()),
+    });
+    let mut parts = fixture_parts(
+        world.clone(),
+        ExecMode::Drive,
+        prompt.clone(),
+        Arc::new(MemoryRecorder::new()),
+    )
+    .unwrap();
+    parts.source = Arc::new(Menus {
+        world: world.clone(),
+        items: Mutex::new(fixture_menus()),
+        reads: AtomicUsize::new(0),
+        front: Mutex::new(None),
+        delay: Mutex::new(Duration::ZERO),
+    });
+    parts.loader = Arc::new(FixtureLoader::new().unwrap());
+    parts.confirm_memory = Some(m);
+    parts.menus = MenuParts {
+        enabled: true,
+        background: false,
+        version: None,
+    };
+    let mut session = Session::new(parts, Arc::new(|_| {})).unwrap();
+    session.handle(Input::Typed(FOCUS.into()));
+    session.handle(Input::Typed(FOCUS.into()));
+    assert_eq!(prompt.asked.lock().unwrap().len(), 2, "asked again");
+    assert!(memory.list().is_empty());
+    assert!(
+        !world
+            .action_log()
+            .iter()
+            .any(|e| matches!(e.action, StepAction::Press(_) | StepAction::AxPress(_))),
+        "declined: nothing pressed: {:?}",
+        world.action_log()
+    );
+}
+
+#[test]
+fn the_pick_never_sees_an_item_without_a_shortcut() {
+    let mut h = harness(|_| {});
+    h.typed("make the text bigger");
+    let offered = h.offered();
+    assert!(offered.iter().any(|id| id == "menu.fixture.view.zoom_in"));
+    assert!(
+        !offered.iter().any(|id| id.contains("toggle_hidden_panel")),
+        "{offered:?}"
+    );
 }

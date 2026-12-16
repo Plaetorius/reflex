@@ -41,6 +41,10 @@ pub type VersionOf = Arc<dyn Fn(&InstalledApp) -> Option<String> + Send + Sync>;
 /// How the session uses menu scans.
 #[derive(Clone, Default)]
 pub struct MenuParts {
+    /// Menu routines are used at all (config `menus.enabled`, off by
+    /// default). When false, nothing is scanned, and menu routines already
+    /// stored are neither matched nor offered.
+    pub enabled: bool,
     /// Scan the frontmost app in the background, at start and after each
     /// request, when it has no scan. Off by default (tests, the fixture
     /// target); on for the Mac.
@@ -52,6 +56,7 @@ pub struct MenuParts {
 impl std::fmt::Debug for MenuParts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MenuParts")
+            .field("enabled", &self.enabled)
             .field("background", &self.background)
             .field("version", &self.version.is_some())
             .finish()
@@ -73,6 +78,53 @@ pub struct MenuScan {
     pub skipped: Vec<(Vec<String>, MenuSkip)>,
     /// Time to read, make and store, in milliseconds.
     pub elapsed_ms: u64,
+}
+
+/// The declared risk of a menu routine's command step.
+pub use reflex_store::MENU_RISK;
+
+/// True for a menu routine whose only declared risk is [`MENU_RISK`] (or
+/// none, for one stored before the marker), active: the one exception to
+/// "irreversible is never remembered nor offered". It asks on first use
+/// ([`MenuGate`]) and a yes may then be remembered.
+pub fn first_use_only(r: &Routine) -> bool {
+    is_menu_routine(r)
+        && r.status == reflex_types::Status::Active
+        && r.routes
+            .iter()
+            .flat_map(|x| x.steps())
+            .all(|s| s.risk.as_deref().is_none_or(|k| k.trim() == MENU_RISK))
+}
+
+/// The executor's gate: during a menu routine's run, every step other than
+/// bringing the app forward asks ([`crate::confirms::MENU_REASON`] added
+/// when the step carries no `menu` risk, for a routine stored before the
+/// store marked them); the confirmer remembers a yes. Every other decision
+/// is the inner gate's.
+pub struct MenuGate {
+    /// The gate.
+    pub inner: Arc<dyn reflex_types::SafetyGate>,
+    /// The routine running.
+    pub scope: crate::confirms::Scope,
+}
+
+impl reflex_types::SafetyGate for MenuGate {
+    fn assess(&self, input: &reflex_types::GateInput) -> reflex_types::GateDecision {
+        let mut d = self.inner.assess(input);
+        let menu = self
+            .scope
+            .lock()
+            .ok()
+            .and_then(|s| s.as_ref().map(|s| s.menu.is_some()))
+            .unwrap_or(false);
+        if menu && !matches!(input.action, StepAction::Launch(_)) {
+            if !d.reasons.iter().any(|r| r == crate::confirms::MENU_REASON) {
+                d.reasons.push(crate::confirms::MENU_REASON.to_owned());
+            }
+            d.verdict = reflex_types::Verdict::Confirm;
+        }
+        d
+    }
 }
 
 /// True for a routine made from a menu item.
@@ -112,6 +164,18 @@ pub fn shortcut_first(r: &Routine) -> Option<Vec<usize>> {
     // Stable: proven routes keep their order and stay first.
     order.sort_by_key(|&i| (!proven(i), proven(i) || !has_press(i)));
     Some(order)
+}
+
+/// True when the routine has a keyboard-shortcut route: its item is a
+/// static command, not user content (a history entry, a bookmark, a
+/// window or a recent file has none). Only these go to the model pick.
+pub fn has_shortcut(r: &Routine) -> bool {
+    r.routes.iter().any(|route| {
+        route
+            .steps()
+            .iter()
+            .any(|s| matches!(s.action, StepAction::Press(_)))
+    })
 }
 
 /// True for Reflex itself.
@@ -398,5 +462,116 @@ mod tests {
         let v1 = plist_version(&app).unwrap();
         std::fs::write(dir.path().join("Contents/Info.plist"), "v2").unwrap();
         assert_ne!(plist_version(&app).unwrap(), v1);
+    }
+
+    fn fixture_routine() -> Routine {
+        let app = InstalledApp {
+            name: "Example".into(),
+            bundle_id: "com.example.x".into(),
+            path: Default::default(),
+        };
+        reflex_store::menu_routines(&app, &[item(&["View", "Zoom In"], Some("cmd+="))]).remove(0)
+    }
+
+    fn unmarked(mut r: Routine) -> Routine {
+        for route in &mut r.routes {
+            if let reflex_types::Route::Ui { steps } = route {
+                for s in steps {
+                    s.risk = None;
+                }
+            }
+        }
+        r
+    }
+
+    #[test]
+    fn a_store_menu_routine_is_first_use_only_marked_or_not_and_no_other_risk_is() {
+        let r = fixture_routine();
+        assert!(!r.reversible, "the store makes them irreversible");
+        assert!(r
+            .routes
+            .iter()
+            .flat_map(|x| x.steps())
+            .any(|s| s.risk.as_deref() == Some(MENU_RISK)));
+        assert!(first_use_only(&r));
+        assert!(
+            first_use_only(&unmarked(r.clone())),
+            "stored before the marker"
+        );
+        let mut other = r.clone();
+        if let reflex_types::Route::Ui { steps } = &mut other.routes[0] {
+            steps[1].risk = Some("delete".into());
+        }
+        assert!(!first_use_only(&other), "any other risk");
+        let mut hand = r;
+        hand.id = reflex_types::RoutineId::from("notes.zoom_in");
+        assert!(!first_use_only(&hand), "only menu.* routines");
+    }
+
+    struct Allow;
+    impl reflex_types::SafetyGate for Allow {
+        fn assess(&self, _i: &reflex_types::GateInput) -> reflex_types::GateDecision {
+            reflex_types::GateDecision::allow()
+        }
+    }
+
+    fn input(action: StepAction) -> reflex_types::GateInput {
+        reflex_types::GateInput {
+            action,
+            target_label: None,
+            target_role: None,
+            context: Some(String::new()),
+            target_secure: Some(false),
+            declared_risk: None,
+            advisory_score: None,
+        }
+    }
+
+    #[test]
+    fn the_gate_asks_for_an_unmarked_menu_step_only_in_a_menu_run() {
+        let scope: crate::confirms::Scope = Default::default();
+        let gate = MenuGate {
+            inner: Arc::new(Allow),
+            scope: scope.clone(),
+        };
+        use reflex_types::SafetyGate;
+        let press = input(StepAction::Press("cmd+=".into()));
+        assert_eq!(gate.assess(&press).verdict, reflex_types::Verdict::Allow);
+        *scope.lock().unwrap() = Some(crate::confirms::RunScope {
+            routine: "menu.com.example.x.view.zoom_in".into(),
+            eligible: true,
+            menu: Some(crate::confirms::MenuPrompt {
+                app: "Example".into(),
+                item: "Zoom In".into(),
+            }),
+        });
+        let d = gate.assess(&press);
+        assert_eq!(d.verdict, reflex_types::Verdict::Confirm);
+        assert_eq!(d.reasons, vec![crate::confirms::MENU_REASON.to_string()]);
+        let launch = input(StepAction::Launch("com.example.x".into()));
+        assert_eq!(gate.assess(&launch).verdict, reflex_types::Verdict::Allow);
+        let s = scope.lock().unwrap().clone().unwrap();
+        let r = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(crate::confirms::rememberable_in(&s, &r(&["declared:menu"])));
+        assert!(crate::confirms::rememberable_in(
+            &s,
+            &r(&["declared:menu", "submit:unknown-effect"])
+        ));
+        for never in [
+            "declared:send",
+            "declared:delete",
+            "chord:cmd+q",
+            "secure-unknown",
+        ] {
+            assert!(
+                !crate::confirms::rememberable_in(&s, &r(&["declared:menu", never])),
+                "{never}"
+            );
+        }
+        let plain = crate::confirms::RunScope { menu: None, ..s };
+        assert!(!crate::confirms::rememberable_in(
+            &plain,
+            &r(&["declared:menu"])
+        ));
     }
 }
