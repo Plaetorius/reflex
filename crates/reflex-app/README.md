@@ -208,9 +208,11 @@ corrected. The terms come from four places:
 - **Project terms.** Dependency and repository names of the project in
   front. The project comes from the document's folder when the tree gives
   one, else from a `project_dirs` entry whose name is in the window title.
-- **Extra spoken forms.** Generated in the background for app and
-  dependency names only, only with the Claude fallback, never during a
-  request, and under the spend guard.
+- **Extra spoken forms.** Generated in the background for installed app
+  names only, only with the Claude fallback, never during a request, and
+  under the spend guard. Dependency names, the project's own name, names
+  of people and on-screen text never leave the machine; they get spoken
+  forms from rules on the machine.
 
 The overlay shows the corrected transcript with the corrected words
 underlined.

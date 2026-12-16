@@ -13,7 +13,8 @@
 //!   dropped too: on-screen text comes in only through [`OnScreenTerms`],
 //!   which says which app it was read from.
 //!
-//! Order: on-screen first, then project terms, then the rest by most
+//! Order: on-screen first, then project terms (dependencies and the
+//! project's own name), then the rest by most
 //! recent use. The list is bounded by count and by total bytes; what does
 //! not fit is left out. The block is untrusted text, rendered by
 //! `prompt::untrusted_block` like the tree: it can never add a step, since
@@ -97,7 +98,10 @@ impl Vocabulary {
             .iter()
             .filter(|t| t.source != TermSource::OnScreen)
             .collect();
-        active.sort_by_key(|t| (t.source != TermSource::Project, Reverse(t.last_used)));
+        active.sort_by_key(|t| {
+            let project = matches!(t.source, TermSource::Project | TermSource::ProjectName);
+            (!project, Reverse(t.last_used))
+        });
         let candidates = on_screen
             .iter()
             .map(String::as_str)

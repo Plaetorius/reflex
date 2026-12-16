@@ -24,6 +24,7 @@ struct Args {
     interval_ms: u64,
     tag: Option<String>,
     routes: Option<Vec<usize>>,
+    routines: Option<String>,
     max_nodes: Option<usize>,
     real: bool,
     consent: bool,
@@ -66,6 +67,7 @@ fn parse() -> Result<Args, String> {
                     .map_err(|_| "bad --interval-ms")?
             }
             "--tag" => a.tag = Some(value("--tag")?),
+            "--routines" => a.routines = Some(value("--routines")?),
             "--routes" => {
                 a.routes = Some(
                     value("--routes")?
@@ -132,7 +134,7 @@ fn main() -> ExitCode {
 const HELP: &str = "usage:
   reflex-trials validate
   reflex-trials observe [--apps fixture,notes,obsidian] [--snapshots N] [--idle-secs S] [--dump] [--interval-ms MS] [--tag NAME] [--budget-ms MS] [--max-nodes N] --i-understand-this-drives-real-apps
-  reflex-trials act [--apps fixture,notes,obsidian] [--runs N] [--routes 0,1] [--real] [--budget-ms MS] [--max-nodes N] [--tag NAME] --i-understand-this-drives-real-apps
+  reflex-trials act [--apps fixture,notes,obsidian] [--runs N] [--routes 0,1] [--routines ID_PART] [--real] [--budget-ms MS] [--max-nodes N] [--tag NAME] --i-understand-this-drives-real-apps
 
 observe is read-only. act is a dry run unless --real is given.";
 

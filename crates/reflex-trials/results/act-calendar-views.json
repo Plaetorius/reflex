@@ -1,0 +1,1316 @@
+{
+  "command": "cargo run -p reflex-trials -- act --apps calendar --routines view_ --runs 3 --real --tag calendar-views --i-understand-this-drives-real-apps",
+  "machine": "Apple M4 (this development machine)",
+  "measured_unix_ms": 1797385554533,
+  "results": {
+    "summary": [
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_day",
+        "route": "ui#0 ax_press(MenuItem#day-view-menu-item)",
+        "mode": "drive",
+        "runs": 3,
+        "ok": 0,
+        "time_to_done_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "time_to_first_action_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "skipped": 0,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "before_failed",
+            3
+          ]
+        ]
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_day",
+        "route": "ui#1 press(cmd+1)",
+        "mode": "drive",
+        "runs": 3,
+        "ok": 0,
+        "time_to_done_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "time_to_first_action_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "skipped": 0,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "before_failed",
+            3
+          ]
+        ]
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_week",
+        "route": "ui#0 ax_press(MenuItem#week-view-menu-item)",
+        "mode": "drive",
+        "runs": 3,
+        "ok": 0,
+        "time_to_done_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "time_to_first_action_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "skipped": 0,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "before_failed",
+            3
+          ]
+        ]
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_week",
+        "route": "ui#1 press(cmd+2)",
+        "mode": "drive",
+        "runs": 3,
+        "ok": 0,
+        "time_to_done_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "time_to_first_action_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "skipped": 0,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "before_failed",
+            3
+          ]
+        ]
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_month",
+        "route": "ui#0 ax_press(MenuItem#month-view-menu-item)",
+        "mode": "drive",
+        "runs": 3,
+        "ok": 0,
+        "time_to_done_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "time_to_first_action_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "skipped": 0,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "before_failed",
+            3
+          ]
+        ]
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_month",
+        "route": "ui#1 press(cmd+3)",
+        "mode": "drive",
+        "runs": 3,
+        "ok": 3,
+        "time_to_done_ms": {
+          "n": 3,
+          "p50": 232.0,
+          "p95": 245.0,
+          "min": 224.0,
+          "max": 245.0
+        },
+        "time_to_first_action_ms": {
+          "n": 3,
+          "p50": 67.0,
+          "p95": 79.0,
+          "min": 67.0,
+          "max": 79.0
+        },
+        "skipped": 3,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "done",
+            3
+          ]
+        ]
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_year",
+        "route": "ui#0 ax_press(MenuItem#year-view-menu-item)",
+        "mode": "drive",
+        "runs": 3,
+        "ok": 3,
+        "time_to_done_ms": {
+          "n": 3,
+          "p50": 1219.0,
+          "p95": 1221.0,
+          "min": 1215.0,
+          "max": 1221.0
+        },
+        "time_to_first_action_ms": {
+          "n": 3,
+          "p50": 68.0,
+          "p95": 72.0,
+          "min": 66.0,
+          "max": 72.0
+        },
+        "skipped": 3,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "done",
+            3
+          ]
+        ]
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_year",
+        "route": "ui#1 press(cmd+4)",
+        "mode": "drive",
+        "runs": 3,
+        "ok": 3,
+        "time_to_done_ms": {
+          "n": 3,
+          "p50": 277.0,
+          "p95": 385.0,
+          "min": 277.0,
+          "max": 385.0
+        },
+        "time_to_first_action_ms": {
+          "n": 3,
+          "p50": 68.0,
+          "p95": 70.0,
+          "min": 67.0,
+          "max": 70.0
+        },
+        "skipped": 3,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "done",
+            3
+          ]
+        ]
+      }
+    ],
+    "runs": [
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_day",
+        "route": "ui#0 ax_press(MenuItem#day-view-menu-item)",
+        "mode": "drive",
+        "run": 1,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#week-view-menu-item)",
+          "status": "check_failed",
+          "elapsed_ms": 10306
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_day",
+        "route": "ui#0 ax_press(MenuItem#day-view-menu-item)",
+        "mode": "drive",
+        "run": 2,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#week-view-menu-item)",
+          "status": "check_failed",
+          "elapsed_ms": 10304
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_day",
+        "route": "ui#0 ax_press(MenuItem#day-view-menu-item)",
+        "mode": "drive",
+        "run": 3,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#week-view-menu-item)",
+          "status": "check_failed",
+          "elapsed_ms": 10369
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_day",
+        "route": "ui#1 press(cmd+1)",
+        "mode": "drive",
+        "run": 1,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#week-view-menu-item)",
+          "status": "check_failed",
+          "elapsed_ms": 10333
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_day",
+        "route": "ui#1 press(cmd+1)",
+        "mode": "drive",
+        "run": 2,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#week-view-menu-item)",
+          "status": "check_failed",
+          "elapsed_ms": 10350
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_day",
+        "route": "ui#1 press(cmd+1)",
+        "mode": "drive",
+        "run": 3,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#week-view-menu-item)",
+          "status": "check_failed",
+          "elapsed_ms": 10301
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_week",
+        "route": "ui#0 ax_press(MenuItem#week-view-menu-item)",
+        "mode": "drive",
+        "run": 1,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "check_failed",
+          "elapsed_ms": 10316
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_week",
+        "route": "ui#0 ax_press(MenuItem#week-view-menu-item)",
+        "mode": "drive",
+        "run": 2,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "check_failed",
+          "elapsed_ms": 10595
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_week",
+        "route": "ui#0 ax_press(MenuItem#week-view-menu-item)",
+        "mode": "drive",
+        "run": 3,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "check_failed",
+          "elapsed_ms": 10358
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_week",
+        "route": "ui#1 press(cmd+2)",
+        "mode": "drive",
+        "run": 1,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "check_failed",
+          "elapsed_ms": 10346
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_week",
+        "route": "ui#1 press(cmd+2)",
+        "mode": "drive",
+        "run": 2,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "check_failed",
+          "elapsed_ms": 10347
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_week",
+        "route": "ui#1 press(cmd+2)",
+        "mode": "drive",
+        "run": 3,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "check_failed",
+          "elapsed_ms": 10333
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_month",
+        "route": "ui#0 ax_press(MenuItem#month-view-menu-item)",
+        "mode": "drive",
+        "run": 1,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "check_failed",
+          "elapsed_ms": 10385
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_month",
+        "route": "ui#0 ax_press(MenuItem#month-view-menu-item)",
+        "mode": "drive",
+        "run": 2,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "check_failed",
+          "elapsed_ms": 10301
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_month",
+        "route": "ui#0 ax_press(MenuItem#month-view-menu-item)",
+        "mode": "drive",
+        "run": 3,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "check_failed",
+          "elapsed_ms": 5139
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_month",
+        "route": "ui#1 press(cmd+3)",
+        "mode": "drive",
+        "run": 1,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 224,
+        "time_to_first_action_ms": 79,
+        "elapsed_ms": 223,
+        "steps_run": 1,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(cmd+3)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 26.833,
+            "app_response_ms": 0.0,
+            "feedback_ms": 59.992
+          }
+        ],
+        "line_found": "none",
+        "focused_after": "Group",
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "done",
+          "elapsed_ms": 1285
+        },
+        "first_true_ms": [
+          [
+            "value(role=MenuItem, id=month-view-menu-item) == \"1\"",
+            60
+          ],
+          [
+            "value(role=RadioButton, index=2) == \"1\"",
+            -56
+          ],
+          [
+            "value(role=CheckBox, index=2) == \"1\"",
+            null
+          ]
+        ],
+        "polls": 32,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_month",
+        "route": "ui#1 press(cmd+3)",
+        "mode": "drive",
+        "run": 2,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 232,
+        "time_to_first_action_ms": 67,
+        "elapsed_ms": 231,
+        "steps_run": 1,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(cmd+3)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 14.929,
+            "app_response_ms": 15.387,
+            "feedback_ms": 69.298
+          }
+        ],
+        "line_found": "none",
+        "focused_after": "Group",
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "done",
+          "elapsed_ms": 1189
+        },
+        "first_true_ms": [
+          [
+            "value(role=MenuItem, id=month-view-menu-item) == \"1\"",
+            76
+          ],
+          [
+            "value(role=RadioButton, index=2) == \"1\"",
+            -44
+          ],
+          [
+            "value(role=CheckBox, index=2) == \"1\"",
+            null
+          ]
+        ],
+        "polls": 32,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_month",
+        "route": "ui#1 press(cmd+3)",
+        "mode": "drive",
+        "run": 3,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 245,
+        "time_to_first_action_ms": 67,
+        "elapsed_ms": 244,
+        "steps_run": 1,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(cmd+3)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 14.963,
+            "app_response_ms": 14.649,
+            "feedback_ms": 85.257
+          }
+        ],
+        "line_found": "none",
+        "focused_after": "Group",
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "done",
+          "elapsed_ms": 1168
+        },
+        "first_true_ms": [
+          [
+            "value(role=MenuItem, id=month-view-menu-item) == \"1\"",
+            98
+          ],
+          [
+            "value(role=RadioButton, index=2) == \"1\"",
+            -44
+          ],
+          [
+            "value(role=CheckBox, index=2) == \"1\"",
+            null
+          ]
+        ],
+        "polls": 32,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_year",
+        "route": "ui#0 ax_press(MenuItem#year-view-menu-item)",
+        "mode": "drive",
+        "run": 1,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 1219,
+        "time_to_first_action_ms": 68,
+        "elapsed_ms": 1218,
+        "steps_run": 1,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "ax_press(MenuItem#year-view-menu-item)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 16.652,
+            "app_response_ms": 937.689,
+            "feedback_ms": 65.41
+          }
+        ],
+        "line_found": "none",
+        "focused_after": "Group",
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "done",
+          "elapsed_ms": 1183
+        },
+        "first_true_ms": [
+          [
+            "value(role=MenuItem, id=year-view-menu-item) == \"1\"",
+            953
+          ],
+          [
+            "value(role=RadioButton, index=3) == \"1\"",
+            null
+          ],
+          [
+            "value(role=CheckBox, index=3) == \"1\"",
+            null
+          ]
+        ],
+        "polls": 38,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_year",
+        "route": "ui#0 ax_press(MenuItem#year-view-menu-item)",
+        "mode": "drive",
+        "run": 2,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 1221,
+        "time_to_first_action_ms": 72,
+        "elapsed_ms": 1221,
+        "steps_run": 1,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "ax_press(MenuItem#year-view-menu-item)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 18.831,
+            "app_response_ms": 938.636,
+            "feedback_ms": 64.143
+          }
+        ],
+        "line_found": "none",
+        "focused_after": "Group",
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "done",
+          "elapsed_ms": 657
+        },
+        "first_true_ms": [
+          [
+            "value(role=MenuItem, id=year-view-menu-item) == \"1\"",
+            954
+          ],
+          [
+            "value(role=RadioButton, index=3) == \"1\"",
+            null
+          ],
+          [
+            "value(role=CheckBox, index=3) == \"1\"",
+            null
+          ]
+        ],
+        "polls": 38,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_year",
+        "route": "ui#0 ax_press(MenuItem#year-view-menu-item)",
+        "mode": "drive",
+        "run": 3,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 1215,
+        "time_to_first_action_ms": 66,
+        "elapsed_ms": 1214,
+        "steps_run": 1,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "ax_press(MenuItem#year-view-menu-item)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 16.435,
+            "app_response_ms": 936.365,
+            "feedback_ms": 65.349
+          }
+        ],
+        "line_found": "none",
+        "focused_after": "Group",
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "done",
+          "elapsed_ms": 1272
+        },
+        "first_true_ms": [
+          [
+            "value(role=MenuItem, id=year-view-menu-item) == \"1\"",
+            952
+          ],
+          [
+            "value(role=RadioButton, index=3) == \"1\"",
+            null
+          ],
+          [
+            "value(role=CheckBox, index=3) == \"1\"",
+            null
+          ]
+        ],
+        "polls": 38,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_year",
+        "route": "ui#1 press(cmd+4)",
+        "mode": "drive",
+        "run": 1,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 277,
+        "time_to_first_action_ms": 68,
+        "elapsed_ms": 276,
+        "steps_run": 1,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(cmd+4)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 15.005,
+            "app_response_ms": 0.0,
+            "feedback_ms": 52.118
+          }
+        ],
+        "line_found": "none",
+        "focused_after": "Group",
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "done",
+          "elapsed_ms": 1281
+        },
+        "first_true_ms": [
+          [
+            "value(role=MenuItem, id=year-view-menu-item) == \"1\"",
+            132
+          ],
+          [
+            "value(role=RadioButton, index=3) == \"1\"",
+            null
+          ],
+          [
+            "value(role=CheckBox, index=3) == \"1\"",
+            null
+          ]
+        ],
+        "polls": 30,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_year",
+        "route": "ui#1 press(cmd+4)",
+        "mode": "drive",
+        "run": 2,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 277,
+        "time_to_first_action_ms": 70,
+        "elapsed_ms": 277,
+        "steps_run": 1,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(cmd+4)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 14.672,
+            "app_response_ms": 0.0,
+            "feedback_ms": 51.999
+          }
+        ],
+        "line_found": "none",
+        "focused_after": "Group",
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "done",
+          "elapsed_ms": 671
+        },
+        "first_true_ms": [
+          [
+            "value(role=MenuItem, id=year-view-menu-item) == \"1\"",
+            133
+          ],
+          [
+            "value(role=RadioButton, index=3) == \"1\"",
+            null
+          ],
+          [
+            "value(role=CheckBox, index=3) == \"1\"",
+            null
+          ]
+        ],
+        "polls": 30,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_year",
+        "route": "ui#1 press(cmd+4)",
+        "mode": "drive",
+        "run": 3,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 385,
+        "time_to_first_action_ms": 67,
+        "elapsed_ms": 385,
+        "steps_run": 1,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(cmd+4)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 15.239,
+            "app_response_ms": 15.985,
+            "feedback_ms": 147.83
+          }
+        ],
+        "line_found": "none",
+        "focused_after": "Group",
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "done",
+          "elapsed_ms": 1284
+        },
+        "first_true_ms": [
+          [
+            "value(role=MenuItem, id=year-view-menu-item) == \"1\"",
+            162
+          ],
+          [
+            "value(role=RadioButton, index=3) == \"1\"",
+            null
+          ],
+          [
+            "value(role=CheckBox, index=3) == \"1\"",
+            null
+          ]
+        ],
+        "polls": 31,
+        "refused": null,
+        "unexpected": null
+      }
+    ],
+    "cleanup": [
+      "calendar: was running before (left running)",
+      "previous frontmost app brought back: yes"
+    ],
+    "stopped": null
+  }
+}

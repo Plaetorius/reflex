@@ -26,8 +26,12 @@
 //!   also refused when that content does not single the target out in the
 //!   snapshot (a snapshot look-alike has the same content), or is not
 //!   complete (the bound left nodes out, or a value in it was not read:
-//!   secure or failed); a live look-alike whose content is incomplete is
-//!   never taken. That
+//!   secure or failed). Incomplete content never excludes a look-alike
+//!   either: one whose content was not fully read, in the snapshot or live,
+//!   is a possible match and causes a refusal unless a part read on both
+//!   sides differs. A node the walk cut ([`AxTree::cuts`]) inside a row
+//!   ends that row's content at its place, so a missing node never makes
+//!   rows "differ"; rows no cut touched compare exactly. That
 //!   content is compared in memory and never printed or logged. It costs up
 //!   to 64 reads (plus value reads) per look-alike at that level.
 //!
@@ -36,7 +40,7 @@
 //! a path means the same thing here as in the snapshot.
 
 use crate::walk::{fill_value, node_of, Element, Read};
-use reflex_types::AxNode;
+use reflex_types::{AxNode, AxTree};
 use std::fmt;
 
 /// What tells an element apart from its siblings: role, identifier and
@@ -119,12 +123,43 @@ impl fmt::Display for Refusal {
     }
 }
 
+/// Where a snapshot is incomplete: the paths of its cuts
+/// ([`AxTree::cuts`]), or everywhere when a partial tree records none.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Cuts<'a> {
+    paths: &'a [Vec<usize>],
+    everywhere: bool,
+}
+
+impl<'a> Cuts<'a> {
+    /// The cuts of a tree.
+    pub(crate) fn of(tree: &'a AxTree) -> Cuts<'a> {
+        Cuts {
+            paths: &tree.cuts,
+            everywhere: tree.partial && tree.cuts.is_empty(),
+        }
+    }
+
+    /// No cut: a complete snapshot.
+    #[cfg(test)]
+    pub(crate) const NONE: Cuts<'static> = Cuts {
+        paths: &[],
+        everywhere: false,
+    };
+
+    /// True when the node at `path` itself lost children or attributes.
+    fn at(&self, path: &[usize]) -> bool {
+        self.everywhere || self.paths.iter().any(|c| c.as_slice() == path)
+    }
+}
+
 /// The live element at `path`, matched level by level against `snapshot`
-/// (the root node of the snapshot the path comes from). Reads at most
-/// `max_reads` elements.
+/// (the root node of the snapshot the path comes from, whose cuts are
+/// `cuts`). Reads at most `max_reads` elements.
 pub(crate) fn locate<E: Element>(
     root: E,
     snapshot: &AxNode,
+    cuts: Cuts<'_>,
     path: &[usize],
     max_reads: usize,
 ) -> Result<E, Refusal> {
@@ -187,22 +222,27 @@ pub(crate) fn locate<E: Element>(
                 ([i], 0) if !shared => *i,
                 (m, 0) => {
                     // Look-alikes: the index alone could name a sibling whose
-                    // content moved. The snapshot's content must single the
-                    // target out among its own look-alikes, be complete, and
-                    // match exactly one live child.
-                    let want_fp = snapshot_fingerprint(target);
-                    let alike_in_snapshot = parent
-                        .children
-                        .iter()
-                        .filter(|n| !std::ptr::eq(*n, target) && Identity::of(n) == want)
-                        .any(|n| snapshot_fingerprint(n).prints == want_fp.prints);
-                    if !want_fp.complete || alike_in_snapshot {
+                    // content moved. Content decides only when it singles
+                    // the target out among the snapshot's look-alikes and
+                    // matches exactly one live child, with no live child
+                    // left unknown. Incomplete content never excludes one.
+                    let mut at = path[..=depth].to_vec();
+                    let want_fp = snapshot_fingerprint(target, &mut at, cuts);
+                    let alike_in_snapshot = parent.children.iter().enumerate().any(|(j, n)| {
+                        if j == k || Identity::of(n) != want {
+                            return false;
+                        }
+                        at[depth] = j;
+                        compare(&want_fp, &snapshot_fingerprint(n, &mut at, cuts)) != Same::Differs
+                    });
+                    if !want_fp.is_complete() || alike_in_snapshot {
                         return Err(Refusal::Ambiguous {
                             depth,
                             candidates: m.len(),
                         });
                     }
                     let mut fitting = Vec::new();
+                    let mut unknown = 0;
                     for &i in m {
                         let Ok(read) = &live[i] else { continue };
                         let mut fp = Fingerprint::default();
@@ -210,12 +250,14 @@ pub(crate) fn locate<E: Element>(
                         if reads > max_reads {
                             return Err(Refusal::TooLarge);
                         }
-                        if fp.complete && fp.prints == want_fp.prints {
-                            fitting.push(i);
+                        match compare(&want_fp, &fp) {
+                            Same::Yes => fitting.push(i),
+                            Same::Unknown => unknown += 1,
+                            Same::Differs => {}
                         }
                     }
-                    match fitting.as_slice() {
-                        [i] => *i,
+                    match (fitting.as_slice(), unknown) {
+                        ([i], 0) => *i,
                         _ => {
                             return Err(Refusal::Ambiguous {
                                 depth,
@@ -250,94 +292,178 @@ const FP_DEPTH: usize = 4;
 /// Most nodes a content fingerprint covers.
 const FP_NODES: usize = 64;
 
-/// One node of a content fingerprint: depth, role, title, value. Compared in
-/// memory only; never printed, logged or saved.
-type Print = (usize, String, Option<String>, Option<String>);
+/// One part of a content fingerprint. Compared in memory only; never
+/// printed, logged or saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Part {
+    /// A node read: depth, role, title, and value (`None` when not read:
+    /// secure or failed).
+    Node(usize, String, Option<String>, Option<String>),
+    /// The node just before, at [`FP_DEPTH`], has children the bound
+    /// leaves out.
+    Deeper,
+    /// The rest was not read: the node bound was hit, or a list of children
+    /// or a child could not be read. Always last.
+    Rest,
+}
 
 /// The content of a subtree, in document order, bounded by [`FP_DEPTH`] and
 /// [`FP_NODES`].
+#[derive(Debug, Default)]
 struct Fingerprint {
-    prints: Vec<Print>,
-    /// False when the bound left nodes out, or a value in it was not read
-    /// (secure or failed), or (live) a child could not be read. An
-    /// incomplete fingerprint is not evidence of which element is which.
-    complete: bool,
-}
-
-impl Default for Fingerprint {
-    fn default() -> Self {
-        Fingerprint {
-            prints: Vec::new(),
-            complete: true,
-        }
-    }
+    parts: Vec<Part>,
+    /// Nodes in `parts`.
+    nodes: usize,
 }
 
 impl Fingerprint {
-    fn push(&mut self, depth: usize, role: String, title: Option<String>, value: Option<String>) {
-        self.complete &= value.is_some();
-        self.prints.push((depth, role, title, value));
+    fn node(&mut self, depth: usize, role: String, title: Option<String>, value: Option<String>) {
+        self.nodes += 1;
+        self.parts.push(Part::Node(depth, role, title, value));
+    }
+
+    /// Everything in the subtree was read, values included.
+    fn is_complete(&self) -> bool {
+        self.parts
+            .iter()
+            .all(|p| matches!(p, Part::Node(.., Some(_))))
     }
 }
 
-/// The fingerprint of a snapshot node. A secure node's value is never
-/// there (so its fingerprint is incomplete).
-fn snapshot_fingerprint(node: &AxNode) -> Fingerprint {
-    fn go(n: &AxNode, depth: usize, out: &mut Fingerprint) {
-        out.push(depth, n.role.clone(), n.title.clone(), n.value.clone());
-        if depth >= FP_DEPTH {
-            out.complete &= n.children.is_empty();
-            return;
-        }
-        for c in &n.children {
-            if out.prints.len() >= FP_NODES {
-                out.complete = false;
-                return;
+/// Whether two fingerprints show the same content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Same {
+    /// Both complete and equal.
+    Yes,
+    /// A part read on both sides differs: different content for certain.
+    Differs,
+    /// No read part differs, but something was not read on one side.
+    Unknown,
+}
+
+/// Compares two fingerprints part by part. Both follow the same bounds, so
+/// equal content gives the same sequence of parts; a value not read, a
+/// [`Part::Deeper`] on both sides or a [`Part::Rest`] on either side leaves
+/// the answer unknown unless a read part already differs.
+fn compare(a: &Fingerprint, b: &Fingerprint) -> Same {
+    let mut unknown = false;
+    let mut i = 0;
+    loop {
+        match (a.parts.get(i), b.parts.get(i)) {
+            (None, None) => break,
+            (Some(Part::Rest), _) | (_, Some(Part::Rest)) => {
+                unknown = true;
+                break;
             }
-            go(c, depth + 1, out);
+            (Some(Part::Node(da, ra, ta, va)), Some(Part::Node(db, rb, tb, vb))) => {
+                if (da, ra, ta) != (db, rb, tb) {
+                    return Same::Differs;
+                }
+                match (va, vb) {
+                    (Some(x), Some(y)) if x != y => return Same::Differs,
+                    (Some(_), Some(_)) => {}
+                    _ => unknown = true,
+                }
+            }
+            (Some(Part::Deeper), Some(Part::Deeper)) => unknown = true,
+            // One side has a node (or children past the bound) where the
+            // other has none: both were read there, so they differ.
+            _ => return Same::Differs,
         }
+        i += 1;
+    }
+    if unknown {
+        Same::Unknown
+    } else {
+        Same::Yes
+    }
+}
+
+/// The fingerprint of a snapshot node at `path`. A secure node's value is
+/// never there (so its fingerprint is incomplete). A node the walk cut
+/// (lost children or attributes) ends it with [`Part::Rest`] in its place:
+/// what was missed there is unknown, not absent.
+fn snapshot_fingerprint(node: &AxNode, path: &mut Vec<usize>, cuts: Cuts<'_>) -> Fingerprint {
+    fn go(
+        n: &AxNode,
+        depth: usize,
+        path: &mut Vec<usize>,
+        cuts: Cuts<'_>,
+        out: &mut Fingerprint,
+    ) -> bool {
+        if cuts.at(path) {
+            out.parts.push(Part::Rest);
+            return false;
+        }
+        out.node(depth, n.role.clone(), n.title.clone(), n.value.clone());
+        if depth >= FP_DEPTH {
+            if !n.children.is_empty() {
+                out.parts.push(Part::Deeper);
+            }
+            return true;
+        }
+        for (i, c) in n.children.iter().enumerate() {
+            if out.nodes >= FP_NODES {
+                out.parts.push(Part::Rest);
+                return false;
+            }
+            path.push(i);
+            let more = go(c, depth + 1, path, cuts, out);
+            path.pop();
+            if !more {
+                return false;
+            }
+        }
+        true
     }
     let mut out = Fingerprint::default();
-    go(node, 0, &mut out);
+    let len = path.len();
+    go(node, 0, path, cuts, &mut out);
+    path.truncate(len);
     out
 }
 
 /// The same fingerprint read live, with the walk's rules (a secure value is
-/// never requested). A read that fails makes it incomplete, so the child is
-/// not taken.
+/// never requested). A read that fails ends it with [`Part::Rest`].
 fn live_fingerprint<E: Element>(
     el: &E,
     read: &Read<E>,
     depth: usize,
     out: &mut Fingerprint,
     reads: &mut usize,
-) {
+) -> bool {
     let mut node = node_of(read);
     // A failed value read leaves `None`, as in a snapshot.
     let _ = fill_value(el, &mut node);
-    out.push(depth, node.role, node.title, node.value);
+    out.node(depth, node.role, node.title, node.value);
     let Ok(kids) = &read.children else {
-        out.complete = false;
-        return;
+        out.parts.push(Part::Rest);
+        return false;
     };
     if depth >= FP_DEPTH {
-        out.complete &= kids.is_empty();
-        return;
+        if !kids.is_empty() {
+            out.parts.push(Part::Deeper);
+        }
+        return true;
     }
     for k in kids {
-        if out.prints.len() >= FP_NODES {
-            out.complete = false;
-            return;
+        if out.nodes >= FP_NODES {
+            out.parts.push(Part::Rest);
+            return false;
         }
         *reads += 1;
-        match k.read() {
+        let more = match k.read() {
             Ok(r) => live_fingerprint(k, &r, depth + 1, out, reads),
             Err(_) => {
-                out.complete = false;
-                return;
+                out.parts.push(Part::Rest);
+                false
             }
+        };
+        if !more {
+            return false;
         }
     }
+    true
 }
 
 #[cfg(test)]
@@ -393,10 +519,10 @@ mod tests {
     fn an_unchanged_tree_gives_the_element_at_the_path() {
         let root = app();
         let tree = snap(&root, 50);
-        let found = locate(register(root), &tree, &[0, 1, 1], 1000).unwrap();
+        let found = locate(register(root), &tree, Cuts::NONE, &[0, 1, 1], 1000).unwrap();
         assert_eq!(found.id, 5);
         assert_eq!(
-            locate(app(), &tree, &[0, 9], 1000).unwrap_err(),
+            locate(app(), &tree, Cuts::NONE, &[0, 9], 1000).unwrap_err(),
             Refusal::BadPath
         );
     }
@@ -411,7 +537,7 @@ mod tests {
         live.children[0]
             .children
             .insert(0, el(20, "AXButton", vec![]));
-        let found = locate(register(live), &tree, &[0, 1, 1], 1000).unwrap();
+        let found = locate(register(live), &tree, Cuts::NONE, &[0, 1, 1], 1000).unwrap();
         assert_eq!(found.id, 5);
 
         // The same with rows alike in everything: refused, not guessed.
@@ -420,7 +546,7 @@ mod tests {
         let tree = snap(&before, 50);
         let after = list(vec![row(9, None), row(10, None), row(11, None)]);
         assert_eq!(
-            locate(register(after), &tree, &[0, 1], 1000).unwrap_err(),
+            locate(register(after), &tree, Cuts::NONE, &[0, 1], 1000).unwrap_err(),
             Refusal::Ambiguous {
                 depth: 1,
                 candidates: 3
@@ -442,7 +568,14 @@ mod tests {
         assert_eq!(tree.children[0].children.len(), 3);
         // Live, row 1 reads fine: index 2 would now be row 2. Rows alike
         // cannot be told apart, so it is refused.
-        let err = locate(register(rows(false, alike)), &tree, &[0, 2], 1000).unwrap_err();
+        let err = locate(
+            register(rows(false, alike)),
+            &tree,
+            Cuts::NONE,
+            &[0, 2],
+            1000,
+        )
+        .unwrap_err();
         assert!(
             matches!(err, Refusal::Ambiguous { depth: 1, .. }),
             "{err:?}"
@@ -457,11 +590,25 @@ mod tests {
             Some("f"),
         ];
         let tree = snap(&rows(true, named), 4);
-        let found = locate(register(rows(false, named)), &tree, &[0, 2], 1000).unwrap();
+        let found = locate(
+            register(rows(false, named)),
+            &tree,
+            Cuts::NONE,
+            &[0, 2],
+            1000,
+        )
+        .unwrap();
         assert_eq!(found.id, 13);
         // Live, the earlier row still fails: unknown, so refused even when
         // only one readable row matches.
-        let err = locate(register(rows(true, named)), &tree, &[0, 2], 1000).unwrap_err();
+        let err = locate(
+            register(rows(true, named)),
+            &tree,
+            Cuts::NONE,
+            &[0, 2],
+            1000,
+        )
+        .unwrap_err();
         assert_eq!(
             err,
             Refusal::Ambiguous {
@@ -502,6 +649,7 @@ mod tests {
         let found = locate(
             register(two_rows((11, "b"), (10, "a"))),
             &tree,
+            Cuts::NONE,
             &[0, 0],
             1000,
         )
@@ -511,6 +659,7 @@ mod tests {
         let found = locate(
             register(two_rows((10, "a"), (11, "b"))),
             &tree,
+            Cuts::NONE,
             &[0, 0],
             1000,
         )
@@ -521,6 +670,7 @@ mod tests {
             locate(
                 register(two_rows((10, "a"), (11, "a"))),
                 &tree,
+                Cuts::NONE,
                 &[0, 0],
                 1000
             )
@@ -535,6 +685,7 @@ mod tests {
             locate(
                 register(two_rows((10, "c"), (11, "b"))),
                 &tree,
+                Cuts::NONE,
                 &[0, 0],
                 1000
             )
@@ -550,6 +701,7 @@ mod tests {
             locate(
                 register(two_rows((10, "a"), (11, "a"))),
                 &tree,
+                Cuts::NONE,
                 &[0, 1],
                 1000
             )
@@ -572,6 +724,7 @@ mod tests {
                 locate(
                     register(two_rows((10, "a"), (11, "b"))),
                     &tree,
+                    Cuts::NONE,
                     &[0, k],
                     1000
                 )
@@ -633,7 +786,7 @@ mod tests {
             let tree = snap(&list(vec![make(10, "a"), shallow(11)]), 50);
             let after = list(vec![make(10, "c"), shallow(11)]);
             assert_eq!(
-                locate(register(after), &tree, &[0, 0], 100_000).unwrap_err(),
+                locate(register(after), &tree, Cuts::NONE, &[0, 0], 100_000).unwrap_err(),
                 Refusal::Ambiguous {
                     depth: 1,
                     candidates: 2
@@ -642,28 +795,239 @@ mod tests {
         }
     }
 
+    /// A list of two rows alike in identity, each holding one text field
+    /// given as (row id, title, value, value read fails).
+    fn valued_rows(rows: [(usize, Option<&'static str>, &'static str, bool); 2]) -> Fake {
+        let row =
+            |(id, title, value, fail_value): (usize, Option<&'static str>, &'static str, bool)| {
+                Fake {
+                    anon: true,
+                    ..el(
+                        id,
+                        "AXRow",
+                        vec![Fake {
+                            anon: true,
+                            title,
+                            value: Some(value),
+                            fail_value,
+                            ..el(id + 100, "AXTextField", vec![])
+                        }],
+                    )
+                }
+            };
+        el(
+            0,
+            "AXApplication",
+            vec![el(1, "AXList", rows.map(row).to_vec())],
+        )
+    }
+
+    const REFUSED: Refusal = Refusal::Ambiguous {
+        depth: 1,
+        candidates: 2,
+    };
+
     #[test]
-    fn an_unread_value_in_the_fingerprint_is_not_evidence() {
-        // The text in the target row has a value that cannot be read: the
-        // snapshot holds `None` there, which says nothing about the content.
-        let rows = || {
-            let mut r = two_rows((10, "a"), (11, "b"));
-            r.children[0].children[0].children[0].fail_value = true;
-            r
-        };
+    fn an_unread_value_in_the_target_is_not_evidence() {
+        let rows = || valued_rows([(10, None, "a", true), (11, None, "b", false)]);
         let tree = snap(&rows(), 50);
         assert_eq!(tree.children[0].children[0].children[0].value, None);
         assert_eq!(
-            locate(register(rows()), &tree, &[0, 0], 1000).unwrap_err(),
-            Refusal::Ambiguous {
-                depth: 1,
-                candidates: 2
-            }
+            locate(register(rows()), &tree, Cuts::NONE, &[0, 0], 1000).unwrap_err(),
+            REFUSED
         );
-        // The other row's content is complete and found as before.
+    }
+
+    #[test]
+    fn an_incomplete_snapshot_look_alike_excludes_nothing() {
+        // The target (row 11) is complete, but row 10's value was not read:
+        // it may hold the same content, so it is refused.
+        let rows = || valued_rows([(10, None, "a", true), (11, None, "b", false)]);
+        let tree = snap(&rows(), 50);
         assert_eq!(
-            locate(register(rows()), &tree, &[0, 1], 1000).unwrap().id,
+            locate(register(rows()), &tree, Cuts::NONE, &[0, 1], 1000).unwrap_err(),
+            REFUSED
+        );
+        // A part read on both rows differs (the title): row 10 is told apart
+        // all the same, and the target is chosen.
+        let rows = || valued_rows([(10, Some("x"), "a", true), (11, Some("y"), "b", false)]);
+        let tree = snap(&rows(), 50);
+        assert_eq!(
+            locate(register(rows()), &tree, Cuts::NONE, &[0, 1], 1000)
+                .unwrap()
+                .id,
             11
+        );
+    }
+
+    #[test]
+    fn an_incomplete_live_candidate_excludes_nothing() {
+        // Snapshot complete and distinct; live, row 10's value cannot be
+        // read. It may be the target's content, so row 11 is not taken.
+        let tree = snap(
+            &valued_rows([(10, None, "a", false), (11, None, "b", false)]),
+            50,
+        );
+        let live = valued_rows([(10, None, "a", true), (11, None, "b", false)]);
+        assert_eq!(
+            locate(register(live), &tree, Cuts::NONE, &[0, 1], 1000).unwrap_err(),
+            REFUSED
+        );
+        // All complete and distinct: chosen as before.
+        let live = valued_rows([(10, None, "a", false), (11, None, "b", false)]);
+        assert_eq!(
+            locate(register(live), &tree, Cuts::NONE, &[0, 1], 1000)
+                .unwrap()
+                .id,
+            11
+        );
+    }
+
+    #[test]
+    fn the_comparison_is_three_valued() {
+        let node = |v: Option<&str>| Part::Node(1, "Cell".into(), None, v.map(Into::into));
+        let fp = |parts: Vec<Part>| Fingerprint {
+            nodes: parts.iter().filter(|p| matches!(p, Part::Node(..))).count(),
+            parts,
+        };
+        let a = fp(vec![node(Some("a"))]);
+        type Case = (Vec<Part>, Same);
+        let cases: Vec<Case> = vec![
+            (vec![node(Some("a"))], Same::Yes),
+            (vec![node(Some("b"))], Same::Differs),
+            (vec![node(None)], Same::Unknown),
+            (vec![node(Some("a")), Part::Rest], Same::Unknown),
+            (vec![node(Some("a")), Part::Deeper], Same::Differs),
+            (vec![node(Some("a")), node(Some("a"))], Same::Differs),
+            (vec![node(None), node(Some("a"))], Same::Differs),
+            (vec![Part::Rest], Same::Unknown),
+        ];
+        for (parts, want) in cases {
+            let b = fp(parts);
+            assert_eq!(compare(&a, &b), want, "{b:?}");
+            assert_eq!(compare(&b, &a), want, "{b:?}");
+        }
+        let deeper = fp(vec![node(Some("a")), Part::Deeper]);
+        assert_eq!(compare(&deeper, &deeper), Same::Unknown);
+    }
+
+    /// A list of rows alike in identity, each holding static texts.
+    fn text_rows(rows: &[(usize, &[&'static str])]) -> Fake {
+        let row = |&(id, texts): &(usize, &[&'static str])| Fake {
+            anon: true,
+            ..el(
+                id,
+                "AXRow",
+                texts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| Fake {
+                        anon: true,
+                        title: Some(*t),
+                        ..el(id * 10 + i, "AXStaticText", vec![])
+                    })
+                    .collect(),
+            )
+        };
+        el(
+            0,
+            "AXApplication",
+            vec![el(1, "AXList", rows.iter().map(row).collect())],
+        )
+    }
+
+    fn partial(root: AxNode, cuts: Vec<Vec<usize>>) -> AxTree {
+        AxTree {
+            app: "t".into(),
+            captured_unix_ms: 0,
+            partial: true,
+            pid: None,
+            frontmost: false,
+            window_title: None,
+            root,
+            cuts,
+        }
+    }
+
+    #[test]
+    fn a_row_that_lost_a_child_to_a_cut_is_unknown_not_different() {
+        // The walk kept only the first text of row 10 (path [0, 0]); row 11
+        // is gone live and a new row 12 holds just "a".
+        let mut root = snap(&text_rows(&[(10, &["a", "b"]), (11, &["c"])]), 50);
+        root.children[0].children[0].children.truncate(1);
+        let live = || text_rows(&[(12, &["a"]), (10, &["a", "b"])]);
+        // Without the cut, row 12 looks like the target and row 10 differs.
+        assert_eq!(
+            locate(register(live()), &root, Cuts::NONE, &[0, 0], 1000)
+                .unwrap()
+                .id,
+            12
+        );
+        // With it, row 10's missing text is unknown: refused, not guessed.
+        let tree = partial(root, vec![vec![0, 0]]);
+        assert_eq!(
+            locate(register(live()), &tree.root, Cuts::of(&tree), &[0, 0], 1000).unwrap_err(),
+            REFUSED
+        );
+        // The fingerprint itself: unknown against the full row.
+        let full = snap(&text_rows(&[(10, &["a", "b"])]), 50);
+        let cut = snapshot_fingerprint(
+            &tree.root.children[0].children[0],
+            &mut vec![0, 0],
+            Cuts::of(&tree),
+        );
+        let whole =
+            snapshot_fingerprint(&full.children[0].children[0], &mut vec![0, 0], Cuts::NONE);
+        assert_eq!(compare(&cut, &whole), Same::Unknown);
+        let uncut = snapshot_fingerprint(
+            &tree.root.children[0].children[0],
+            &mut vec![0, 0],
+            Cuts::NONE,
+        );
+        assert_eq!(compare(&uncut, &whole), Same::Differs);
+    }
+
+    #[test]
+    fn rows_no_cut_touched_compare_exactly_in_a_partial_tree() {
+        let before = text_rows(&[(10, &["a"]), (11, &["b"])]);
+        let after = || text_rows(&[(11, &["b"]), (10, &["a"])]);
+        // Cuts at the root and at the list (rows past a cap): the rows
+        // themselves were read whole.
+        let tree = partial(snap(&before, 50), vec![vec![], vec![0]]);
+        let found = locate(
+            register(after()),
+            &tree.root,
+            Cuts::of(&tree),
+            &[0, 0],
+            1000,
+        )
+        .unwrap();
+        assert_eq!(found.id, 10);
+        // A cut inside the other row leaves it unknown: refused.
+        let tree = partial(snap(&before, 50), vec![vec![0, 1, 0]]);
+        assert_eq!(
+            locate(
+                register(after()),
+                &tree.root,
+                Cuts::of(&tree),
+                &[0, 0],
+                1000
+            )
+            .unwrap_err(),
+            REFUSED
+        );
+        // A partial tree with no cut paths recorded: every row unknown.
+        let tree = partial(snap(&before, 50), vec![]);
+        assert_eq!(
+            locate(
+                register(after()),
+                &tree.root,
+                Cuts::of(&tree),
+                &[0, 0],
+                1000
+            )
+            .unwrap_err(),
+            REFUSED
         );
     }
 
@@ -675,19 +1039,19 @@ mod tests {
         let mut live = app();
         live.children[0].children[1].role = "AXToolbar";
         assert_eq!(
-            locate(register(live), &tree, &[0, 1, 1], 1000).unwrap_err(),
+            locate(register(live), &tree, Cuts::NONE, &[0, 1, 1], 1000).unwrap_err(),
             Refusal::Changed { depth: 1 }
         );
         // The target itself was retitled.
         let mut live = app();
         live.children[0].children[1].children[1].title = Some("Other");
         assert_eq!(
-            locate(register(live), &tree, &[0, 1, 1], 1000).unwrap_err(),
+            locate(register(live), &tree, Cuts::NONE, &[0, 1, 1], 1000).unwrap_err(),
             Refusal::Changed { depth: 2 }
         );
         // Too many elements to read.
         assert_eq!(
-            locate(register(app()), &tree, &[0, 1, 1], 3).unwrap_err(),
+            locate(register(app()), &tree, Cuts::NONE, &[0, 1, 1], 3).unwrap_err(),
             Refusal::TooLarge
         );
     }

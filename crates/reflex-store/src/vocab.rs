@@ -906,10 +906,12 @@ const PUBLIC_GO_PREFIXES: [&str; 5] = [
     "go.uber.org/",
 ];
 
-/// The one rule deciding whether a dependency name may be treated as a
-/// public registry package ([`TermSource::Project`], which may get cloud
-/// spoken forms). The default is private: only positive evidence makes a
-/// name public.
+/// The one rule deciding whether a dependency name is labelled a public
+/// registry package ([`TermSource::Project`]) rather than
+/// [`TermSource::ProjectName`]. The label is local only: since D37 neither
+/// source leaves the machine, and "public" means only that no redirect was
+/// found, not that the name is proven public. The default is private: only
+/// positive evidence makes a name public.
 ///
 /// `registry_clean` is false when the project declares anything that could
 /// redirect where this ecosystem's packages come from (a private index or

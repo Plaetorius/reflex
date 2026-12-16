@@ -24,6 +24,7 @@ impl Observer for Trees {
             frontmost: true,
             window_title: None,
             root,
+            cuts: Vec::new(),
         })
     }
     fn changed_frame(&self) -> Option<reflex_types::Frame> {

@@ -17,10 +17,10 @@ forced to `shadow` and loses its links and calls (D13, D21).
 | `mail.yaml` | `mail` | `com.apple.mail` | 6 | 1 |
 | `system-settings.yaml` | `system_settings` | `com.apple.systempreferences` | 16 | 1 |
 | `obsidian.yaml` | `obsidian` | `md.obsidian` | 1 | 1 |
-| `notes.yaml` | `notes` | `com.apple.Notes` | 1 | 0 |
+| `notes.yaml` | `notes` | `com.apple.Notes` | 1 | 1 |
 | `calendar.yaml` | `calendar` | `com.apple.iCal` | 6 | 1 |
 
-59 routines, 48 of them outside the fixture; 19 active. Obsidian, Notes and Calendar
+59 routines, 48 of them outside the fixture; 24 active. Obsidian, Notes and Calendar
 are the MVP apps; their maps are written from the real-app trial of
 2026-12-15 (`crates/reflex-trials`).
 
@@ -124,8 +124,10 @@ percent-encoded.
    in its block as
    `# trial-evidence: <date> route=<route key> runs=<n> ok=<n> results=<files>`
    with at least 3 runs, all passing, and result files under
-   `crates/reflex-trials/results/`. Today that is only
-   `obsidian.new_note_with_text`. An evidence line is written only for the
+   `crates/reflex-trials/results/`. Today those are
+   `obsidian.new_note_with_text` and `notes.new_note_with_text`. Lines name
+   the map's route key; `trial-route=` gives the trial's key when the order
+   differs. An evidence line is written only for the
    checks the trial actually evaluated: a run that delivered a command
    without the map's check does not count as evidence for that check. A step that creates something (a new
    note) carries `always: true` so it is never skipped because its check
@@ -180,10 +182,10 @@ routine built only from documented launches or URLs, `no` for shadow.
 | system_settings | `system_settings.open` | 3 | link (launch) | active | yes | - | docs |
 | system_settings | `system_settings.quit` | 2 | link (quit) | shadow | yes | - | no |
 | obsidian | `obsidian.new_note_with_text` | 3 | keyboard (both routes end by typing) | active | yes | - | real trial (3/3 per route, act-recheck2.json) |
-| notes | `notes.new_note_with_text` | 3 | keyboard (both routes end by typing) | shadow | yes | - | partly (both routes 3/3 with the trial's check, not the map's; 25 s time-to-done) |
+| notes | `notes.new_note_with_text` | 3 | keyboard (both routes end by typing) | active | yes | - | real trial (3/3 per route with the map's check, act-recheck3-notes.json; 3 to 5 s time-to-done) |
 | calendar | `calendar.open` | 3 | link (launch) | active | yes | - | real trial (3/3) |
 | calendar | `calendar.today` | 2 | ax, keyboard | shadow | yes | - | command 3/3 per route; no state check exists |
-| calendar | `calendar.view_day`, `view_week`, `view_month`, `view_year` | 2 each | ax, keyboard | shadow | yes | - | command 3/3 per route; the check-mark check is not yet run live |
+| calendar | `calendar.view_day`, `view_week`, `view_month`, `view_year` | 2 each | keyboard, ax | active | yes | - | real trial (3/3 per route, each run started from another view; act-calendar-views-tab.json) |
 | system_settings | 14 pane routines (`wifi`, `bluetooth`, `network`, `sound`, `displays`, `notifications`, `focus`, `battery`, `keyboard`, `trackpad`, `appearance`, `desktop_dock`, `privacy_security`, `software_update`) | 2 or 3 each | link | shadow | yes | - | no |
 
 ## What a human must check live before promoting a shadow routine
@@ -219,14 +221,13 @@ before the run, true after it, and every step's check passed.
    Wi-Fi and Focus come from fewer sources), and that the window title is
    the pane name. Check whether "Wi-Fi" is written with a non-breaking
    hyphen (U+2011).
-8. **Notes** (`notes.new_note_with_text`): both routes passed 3 of 3, but
-   with the trial's "lacks the trial mark" check, not this map's
-   `focused.value == ""`. Re-run with the map's check once the reflex-ax
-   read speed fix lands (time-to-done was about 25 s).
-9. **Calendar views** (`view_day`, `view_week`, `view_month`, `view_year`):
-   re-run with the check `value(role=MenuItem, id=<view>-view-menu-item) ==
-   "1"`. The trial delivered the commands but did not evaluate it.
-   `calendar.today` needs a readable "showing today" state first.
+8. **Notes** (already active): time-to-done is 3 to 5 s, because each read
+   of its tree takes about 250 to 340 ms. Re-measure after any reflex-ax
+   read change.
+9. **Calendar** (views already active): the view check is the toolbar
+   button `value(role=RadioButton, id=<view>-button) == "1"`, which needs a
+   Calendar window; with no window the routine fails instead of opening
+   one. `calendar.today` needs a readable "showing today" state first.
 10. **Obsidian** (already active): the checks need the English default
    note name "Untitled"; the map spells `frontmost(obsidian)` where the
    trial wrote `frontmost(md.obsidian)`.

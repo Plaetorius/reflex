@@ -465,13 +465,17 @@ fn the_spoken_forms_job_sends_only_public_names() {
     ];
     std::thread::sleep(Duration::from_millis(400));
     let asked = forms.0.lock().unwrap().clone();
-    assert!(asked.contains(&"Obsidian".to_string()) && asked.contains(&"NextJS".to_string()));
+    assert!(asked.contains(&"Obsidian".to_string()));
+    assert!(
+        !asked.contains(&"NextJS".to_string()),
+        "a dependency name never leaves"
+    );
     assert!(
         !asked.contains(&"Maria Garcia".to_string()),
         "a person's name never leaves"
     );
     assert!(!asked.contains(&"Secret Plan".to_string()));
-    assert_eq!(h.terms.forms_added.lock().unwrap().len(), 2);
+    assert_eq!(h.terms.forms_added.lock().unwrap().len(), 1);
 }
 
 // ----- The correction guard on every path (security round 2) -----

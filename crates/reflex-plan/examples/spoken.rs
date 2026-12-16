@@ -8,8 +8,9 @@
 //! cargo run -p reflex-plan --features anthropic --example spoken
 //! ```
 //!
-//! The sample includes a person's name, an on-screen term and a user term
-//! to show they are withheld: only app and dependency names are sent.
+//! The sample includes dependency names, the project's own name, a
+//! person's name, an on-screen term and a user term to show they are
+//! withheld: only installed app names are sent (D37).
 
 use reflex_plan::anthropic::{
     default_key_source, generate_spoken_forms, AnthropicConfig, AnthropicProvider,
@@ -27,12 +28,13 @@ fn main() {
         }
     };
     let terms = vec![
-        Term::new("NextJS", TermSource::Project),
-        Term::new("serde_json", TermSource::Project),
-        Term::new("PyTorch", TermSource::Project),
         Term::new("iTerm2", TermSource::InstalledApp),
         Term::new("Xcode", TermSource::InstalledApp),
         Term::new("TablePlus", TermSource::InstalledApp),
+        Term::new("NextJS", TermSource::Project),
+        Term::new("serde_json", TermSource::Project),
+        Term::new("PyTorch", TermSource::Project),
+        Term::new("my-project", TermSource::ProjectName),
         Term::new("Maria Lopez", TermSource::Entity),
         Term::new("Quarterly Plan Draft", TermSource::OnScreen),
         Term::new("myword", TermSource::User),

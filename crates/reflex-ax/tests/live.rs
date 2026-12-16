@@ -295,6 +295,7 @@ fn snapshot_follows_the_fixture_contract() {
         "the tree names the process it was read from"
     );
     assert!(!tree.partial, "nothing was cut from the fixture's tree");
+    assert!(tree.cuts.is_empty(), "a complete tree has no cut paths");
     assert_eq!(fx.ax.resolve_pid(&app_id()).unwrap(), fx.pid);
     let (_, cuts) = fx.ax.snapshot_with_cuts(&app_id()).unwrap();
     assert!(cuts.is_empty(), "unexpected cuts: {cuts:?}");
@@ -626,6 +627,15 @@ fn every_limit_marks_the_tree_partial_and_says_where() {
                 "{name}: cut path {:?} does not address a node",
                 cut.path
             );
+        }
+        // The tree carries the same paths, each once, and they resolve.
+        let mut paths: Vec<Vec<usize>> = cuts.iter().map(|c| c.path.clone()).collect();
+        paths.sort();
+        paths.dedup();
+        assert_eq!(tree.cuts, paths, "{name}");
+        assert!(tree.cut_inside(&tree.cuts[0]), "{name}");
+        for p in &tree.cuts {
+            assert!(tree.root.at_path(p).is_some(), "{name}: {p:?}");
         }
         // The plain snapshot carries the same flag.
         assert!(ax.snapshot(&app_id()).unwrap().partial, "{name}");

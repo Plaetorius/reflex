@@ -7,9 +7,11 @@
 # opening a sheet that can be cancelled.
 #
 # Menu items are addressed by their developer identifiers (the visible
-# titles are localized). The view steps carry no check yet: the trial
-# prints the window's shape after a run so a check can be chosen from the
-# real tree.
+# titles are localized). A view step is checked by the toolbar's view
+# switcher: the selected view's button has value "1" (seen 40 to 90 ms after
+# a press; the menu item's mark only after about 900 ms). Each view routine has a runner-only `before` (switch to
+# another view first, so the goal does not already hold) and `poll` (the
+# predicates whose first-true time is measured).
 
 - id: trial.calendar.open
   verb: open
@@ -44,7 +46,18 @@
         - { press: cmd+t }
 
 - id: trial.calendar.view_day
-  goal: 'value(role=MenuItem, id=day-view-menu-item) == "1"'
+  # Runner only (reflex-store ignores these keys): start each run from
+  # another view, so the goal is false before the routine acts.
+  before:
+    ax_press: { role: MenuItem, identifier: week-view-menu-item }
+    expect: 'value(role=RadioButton, id=week-button) == "1"'
+    timeout_ms: 5000
+  # Runner only: predicates polled every 50 ms from the start of the run,
+  # to time when each first reads true after the view press.
+  poll:
+    - 'value(role=MenuItem, id=day-view-menu-item) == "1"'
+    - 'value(role=RadioButton, id=day-button) == "1"'
+  goal: 'value(role=RadioButton, id=day-button) == "1"'
   verb: show
   triggers: ["show the day view in calendar", "calendar day view"]
   negatives: ["add an event this day"]
@@ -57,15 +70,26 @@
       steps:
         - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
         - ax_press: { role: MenuItem, identifier: day-view-menu-item }
-          expect: 'value(role=MenuItem, id=day-view-menu-item) == "1"'
+          expect: 'value(role=RadioButton, id=day-button) == "1"'
           timeout_ms: 5000
     - via: ui # keyboard
       steps:
         - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
-        - { press: cmd+1, expect: 'value(role=MenuItem, id=day-view-menu-item) == "1"', timeout_ms: 5000 }
+        - { press: cmd+1, expect: 'value(role=RadioButton, id=day-button) == "1"', timeout_ms: 5000 }
 
 - id: trial.calendar.view_week
-  goal: 'value(role=MenuItem, id=week-view-menu-item) == "1"'
+  # Runner only (reflex-store ignores these keys): start each run from
+  # another view, so the goal is false before the routine acts.
+  before:
+    ax_press: { role: MenuItem, identifier: day-view-menu-item }
+    expect: 'value(role=RadioButton, id=day-button) == "1"'
+    timeout_ms: 5000
+  # Runner only: predicates polled every 50 ms from the start of the run,
+  # to time when each first reads true after the view press.
+  poll:
+    - 'value(role=MenuItem, id=week-view-menu-item) == "1"'
+    - 'value(role=RadioButton, id=week-button) == "1"'
+  goal: 'value(role=RadioButton, id=week-button) == "1"'
   verb: show
   triggers: ["show the week view in calendar", "calendar week view"]
   negatives: ["add an event this week"]
@@ -78,15 +102,26 @@
       steps:
         - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
         - ax_press: { role: MenuItem, identifier: week-view-menu-item }
-          expect: 'value(role=MenuItem, id=week-view-menu-item) == "1"'
+          expect: 'value(role=RadioButton, id=week-button) == "1"'
           timeout_ms: 5000
     - via: ui # keyboard
       steps:
         - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
-        - { press: cmd+2, expect: 'value(role=MenuItem, id=week-view-menu-item) == "1"', timeout_ms: 5000 }
+        - { press: cmd+2, expect: 'value(role=RadioButton, id=week-button) == "1"', timeout_ms: 5000 }
 
 - id: trial.calendar.view_month
-  goal: 'value(role=MenuItem, id=month-view-menu-item) == "1"'
+  # Runner only (reflex-store ignores these keys): start each run from
+  # another view, so the goal is false before the routine acts.
+  before:
+    ax_press: { role: MenuItem, identifier: day-view-menu-item }
+    expect: 'value(role=RadioButton, id=day-button) == "1"'
+    timeout_ms: 5000
+  # Runner only: predicates polled every 50 ms from the start of the run,
+  # to time when each first reads true after the view press.
+  poll:
+    - 'value(role=MenuItem, id=month-view-menu-item) == "1"'
+    - 'value(role=RadioButton, id=month-button) == "1"'
+  goal: 'value(role=RadioButton, id=month-button) == "1"'
   verb: show
   triggers: ["show the month view in calendar", "calendar month view"]
   negatives: ["add an event this month"]
@@ -99,15 +134,26 @@
       steps:
         - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
         - ax_press: { role: MenuItem, identifier: month-view-menu-item }
-          expect: 'value(role=MenuItem, id=month-view-menu-item) == "1"'
+          expect: 'value(role=RadioButton, id=month-button) == "1"'
           timeout_ms: 5000
     - via: ui # keyboard
       steps:
         - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
-        - { press: cmd+3, expect: 'value(role=MenuItem, id=month-view-menu-item) == "1"', timeout_ms: 5000 }
+        - { press: cmd+3, expect: 'value(role=RadioButton, id=month-button) == "1"', timeout_ms: 5000 }
 
 - id: trial.calendar.view_year
-  goal: 'value(role=MenuItem, id=year-view-menu-item) == "1"'
+  # Runner only (reflex-store ignores these keys): start each run from
+  # another view, so the goal is false before the routine acts.
+  before:
+    ax_press: { role: MenuItem, identifier: day-view-menu-item }
+    expect: 'value(role=RadioButton, id=day-button) == "1"'
+    timeout_ms: 5000
+  # Runner only: predicates polled every 50 ms from the start of the run,
+  # to time when each first reads true after the view press.
+  poll:
+    - 'value(role=MenuItem, id=year-view-menu-item) == "1"'
+    - 'value(role=RadioButton, id=year-button) == "1"'
+  goal: 'value(role=RadioButton, id=year-button) == "1"'
   verb: show
   triggers: ["show the year view in calendar", "calendar year view"]
   negatives: ["add an event this year"]
@@ -120,9 +166,9 @@
       steps:
         - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
         - ax_press: { role: MenuItem, identifier: year-view-menu-item }
-          expect: 'value(role=MenuItem, id=year-view-menu-item) == "1"'
+          expect: 'value(role=RadioButton, id=year-button) == "1"'
           timeout_ms: 5000
     - via: ui # keyboard
       steps:
         - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
-        - { press: cmd+4, expect: 'value(role=MenuItem, id=year-view-menu-item) == "1"', timeout_ms: 5000 }
+        - { press: cmd+4, expect: 'value(role=RadioButton, id=year-button) == "1"', timeout_ms: 5000 }

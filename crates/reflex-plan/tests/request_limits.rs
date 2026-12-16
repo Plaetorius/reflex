@@ -26,6 +26,7 @@ impl Observer for Tree {
             frontmost: true,
             window_title: None,
             root,
+            cuts: Vec::new(),
         })
     }
 

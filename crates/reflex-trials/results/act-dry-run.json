@@ -1,233 +1,9 @@
 {
-  "command": "cargo run -p reflex-trials -- act --apps notes,obsidian,calendar --runs 1 --i-understand-this-drives-real-apps",
+  "command": "cargo run -p reflex-trials -- act --apps calendar --routines view_ --runs 1 --i-understand-this-drives-real-apps",
   "machine": "Apple M4 (this development machine)",
-  "measured_unix_ms": 1797379770488,
+  "measured_unix_ms": 1797385349893,
   "results": {
     "summary": [
-      {
-        "app": "notes",
-        "routine": "trial.notes.new_note",
-        "route": "ui#0 press(cmd+n) > type",
-        "mode": "dryrun",
-        "runs": 1,
-        "ok": 0,
-        "time_to_done_ms": {
-          "n": 0,
-          "p50": null,
-          "p95": null,
-          "min": null,
-          "max": null
-        },
-        "time_to_first_action_ms": {
-          "n": 0,
-          "p50": null,
-          "p95": null,
-          "min": null,
-          "max": null
-        },
-        "skipped": 0,
-        "confirmations": 0,
-        "retries": 0,
-        "passed_late": 0,
-        "statuses": [
-          [
-            "dry_run",
-            1
-          ]
-        ]
-      },
-      {
-        "app": "notes",
-        "routine": "trial.notes.new_note",
-        "route": "ui#1 ax_press(MenuItem) > type",
-        "mode": "dryrun",
-        "runs": 1,
-        "ok": 0,
-        "time_to_done_ms": {
-          "n": 0,
-          "p50": null,
-          "p95": null,
-          "min": null,
-          "max": null
-        },
-        "time_to_first_action_ms": {
-          "n": 0,
-          "p50": null,
-          "p95": null,
-          "min": null,
-          "max": null
-        },
-        "skipped": 0,
-        "confirmations": 0,
-        "retries": 0,
-        "passed_late": 0,
-        "statuses": [
-          [
-            "dry_run",
-            1
-          ]
-        ]
-      },
-      {
-        "app": "obsidian",
-        "routine": "trial.obsidian.new_note",
-        "route": "ui#0 press(cmd+n) > type",
-        "mode": "dryrun",
-        "runs": 1,
-        "ok": 0,
-        "time_to_done_ms": {
-          "n": 0,
-          "p50": null,
-          "p95": null,
-          "min": null,
-          "max": null
-        },
-        "time_to_first_action_ms": {
-          "n": 0,
-          "p50": null,
-          "p95": null,
-          "min": null,
-          "max": null
-        },
-        "skipped": 0,
-        "confirmations": 0,
-        "retries": 0,
-        "passed_late": 0,
-        "statuses": [
-          [
-            "dry_run",
-            1
-          ]
-        ]
-      },
-      {
-        "app": "obsidian",
-        "routine": "trial.obsidian.new_note",
-        "route": "ui#1 ax_press(MenuItem) > type",
-        "mode": "dryrun",
-        "runs": 1,
-        "ok": 0,
-        "time_to_done_ms": {
-          "n": 0,
-          "p50": null,
-          "p95": null,
-          "min": null,
-          "max": null
-        },
-        "time_to_first_action_ms": {
-          "n": 0,
-          "p50": null,
-          "p95": null,
-          "min": null,
-          "max": null
-        },
-        "skipped": 0,
-        "confirmations": 0,
-        "retries": 0,
-        "passed_late": 0,
-        "statuses": [
-          [
-            "dry_run",
-            1
-          ]
-        ]
-      },
-      {
-        "app": "calendar",
-        "routine": "trial.calendar.open",
-        "route": "ui#0 launch",
-        "mode": "dryrun",
-        "runs": 1,
-        "ok": 0,
-        "time_to_done_ms": {
-          "n": 0,
-          "p50": null,
-          "p95": null,
-          "min": null,
-          "max": null
-        },
-        "time_to_first_action_ms": {
-          "n": 0,
-          "p50": null,
-          "p95": null,
-          "min": null,
-          "max": null
-        },
-        "skipped": 0,
-        "confirmations": 0,
-        "retries": 0,
-        "passed_late": 0,
-        "statuses": [
-          [
-            "dry_run",
-            1
-          ]
-        ]
-      },
-      {
-        "app": "calendar",
-        "routine": "trial.calendar.today",
-        "route": "ui#0 ax_press(MenuItem#go-to-today-menu-item)",
-        "mode": "dryrun",
-        "runs": 1,
-        "ok": 0,
-        "time_to_done_ms": {
-          "n": 0,
-          "p50": null,
-          "p95": null,
-          "min": null,
-          "max": null
-        },
-        "time_to_first_action_ms": {
-          "n": 0,
-          "p50": null,
-          "p95": null,
-          "min": null,
-          "max": null
-        },
-        "skipped": 0,
-        "confirmations": 0,
-        "retries": 0,
-        "passed_late": 0,
-        "statuses": [
-          [
-            "dry_run",
-            1
-          ]
-        ]
-      },
-      {
-        "app": "calendar",
-        "routine": "trial.calendar.today",
-        "route": "ui#1 press(cmd+t)",
-        "mode": "dryrun",
-        "runs": 1,
-        "ok": 0,
-        "time_to_done_ms": {
-          "n": 0,
-          "p50": null,
-          "p95": null,
-          "min": null,
-          "max": null
-        },
-        "time_to_first_action_ms": {
-          "n": 0,
-          "p50": null,
-          "p95": null,
-          "min": null,
-          "max": null
-        },
-        "skipped": 0,
-        "confirmations": 0,
-        "retries": 0,
-        "passed_late": 0,
-        "statuses": [
-          [
-            "dry_run",
-            1
-          ]
-        ]
-      },
       {
         "app": "calendar",
         "routine": "trial.calendar.view_day",
@@ -426,13 +202,13 @@
         "route": "ui#0 ax_press(MenuItem#year-view-menu-item)",
         "mode": "dryrun",
         "runs": 1,
-        "ok": 0,
+        "ok": 1,
         "time_to_done_ms": {
-          "n": 0,
-          "p50": null,
-          "p95": null,
-          "min": null,
-          "max": null
+          "n": 1,
+          "p50": 10.0,
+          "p95": 10.0,
+          "min": 10.0,
+          "max": 10.0
         },
         "time_to_first_action_ms": {
           "n": 0,
@@ -441,13 +217,13 @@
           "min": null,
           "max": null
         },
-        "skipped": 0,
+        "skipped": 2,
         "confirmations": 0,
         "retries": 0,
         "passed_late": 0,
         "statuses": [
           [
-            "dry_run",
+            "done",
             1
           ]
         ]
@@ -458,13 +234,13 @@
         "route": "ui#1 press(cmd+4)",
         "mode": "dryrun",
         "runs": 1,
-        "ok": 0,
+        "ok": 1,
         "time_to_done_ms": {
-          "n": 0,
-          "p50": null,
-          "p95": null,
-          "min": null,
-          "max": null
+          "n": 1,
+          "p50": 10.0,
+          "p95": 10.0,
+          "min": 10.0,
+          "max": 10.0
         },
         "time_to_first_action_ms": {
           "n": 0,
@@ -473,431 +249,19 @@
           "min": null,
           "max": null
         },
-        "skipped": 0,
+        "skipped": 2,
         "confirmations": 0,
         "retries": 0,
         "passed_late": 0,
         "statuses": [
           [
-            "dry_run",
+            "done",
             1
           ]
         ]
       }
     ],
     "runs": [
-      {
-        "app": "notes",
-        "routine": "trial.notes.new_note",
-        "route": "ui#0 press(cmd+n) > type",
-        "mode": "dryrun",
-        "run": 1,
-        "status": "dry_run",
-        "ok": false,
-        "time_to_done_ms": null,
-        "time_to_first_action_ms": null,
-        "elapsed_ms": 0,
-        "steps_run": 3,
-        "steps_skipped": 0,
-        "confirmations": [],
-        "steps": [
-          {
-            "index": 0,
-            "action": "launch",
-            "status": "dry_run",
-            "deliveries": 0,
-            "retries": 0,
-            "passed_late": false,
-            "regates": 0,
-            "gate": "allow",
-            "gate_reasons": [],
-            "confirmation": null,
-            "dispatch_ms": null,
-            "app_response_ms": null,
-            "feedback_ms": null
-          },
-          {
-            "index": 1,
-            "action": "press(cmd+n)",
-            "status": "dry_run",
-            "deliveries": 0,
-            "retries": 0,
-            "passed_late": false,
-            "regates": 0,
-            "gate": "allow",
-            "gate_reasons": [],
-            "confirmation": null,
-            "dispatch_ms": null,
-            "app_response_ms": null,
-            "feedback_ms": null
-          },
-          {
-            "index": 2,
-            "action": "type",
-            "status": "dry_run",
-            "deliveries": 0,
-            "retries": 0,
-            "passed_late": false,
-            "regates": 0,
-            "gate": "confirm",
-            "gate_reasons": [
-              "secure-unknown"
-            ],
-            "confirmation": null,
-            "dispatch_ms": null,
-            "app_response_ms": null,
-            "feedback_ms": null
-          }
-        ],
-        "line_found": "-",
-        "focused_after": null,
-        "refused": null,
-        "unexpected": null
-      },
-      {
-        "app": "notes",
-        "routine": "trial.notes.new_note",
-        "route": "ui#1 ax_press(MenuItem) > type",
-        "mode": "dryrun",
-        "run": 1,
-        "status": "dry_run",
-        "ok": false,
-        "time_to_done_ms": null,
-        "time_to_first_action_ms": null,
-        "elapsed_ms": 0,
-        "steps_run": 3,
-        "steps_skipped": 0,
-        "confirmations": [],
-        "steps": [
-          {
-            "index": 0,
-            "action": "launch",
-            "status": "dry_run",
-            "deliveries": 0,
-            "retries": 0,
-            "passed_late": false,
-            "regates": 0,
-            "gate": "allow",
-            "gate_reasons": [],
-            "confirmation": null,
-            "dispatch_ms": null,
-            "app_response_ms": null,
-            "feedback_ms": null
-          },
-          {
-            "index": 1,
-            "action": "ax_press(MenuItem)",
-            "status": "dry_run",
-            "deliveries": 0,
-            "retries": 0,
-            "passed_late": false,
-            "regates": 0,
-            "gate": "allow",
-            "gate_reasons": [],
-            "confirmation": null,
-            "dispatch_ms": null,
-            "app_response_ms": null,
-            "feedback_ms": null
-          },
-          {
-            "index": 2,
-            "action": "type",
-            "status": "dry_run",
-            "deliveries": 0,
-            "retries": 0,
-            "passed_late": false,
-            "regates": 0,
-            "gate": "confirm",
-            "gate_reasons": [
-              "secure-unknown"
-            ],
-            "confirmation": null,
-            "dispatch_ms": null,
-            "app_response_ms": null,
-            "feedback_ms": null
-          }
-        ],
-        "line_found": "-",
-        "focused_after": null,
-        "refused": null,
-        "unexpected": null
-      },
-      {
-        "app": "obsidian",
-        "routine": "trial.obsidian.new_note",
-        "route": "ui#0 press(cmd+n) > type",
-        "mode": "dryrun",
-        "run": 1,
-        "status": "dry_run",
-        "ok": false,
-        "time_to_done_ms": null,
-        "time_to_first_action_ms": null,
-        "elapsed_ms": 0,
-        "steps_run": 3,
-        "steps_skipped": 0,
-        "confirmations": [],
-        "steps": [
-          {
-            "index": 0,
-            "action": "launch",
-            "status": "dry_run",
-            "deliveries": 0,
-            "retries": 0,
-            "passed_late": false,
-            "regates": 0,
-            "gate": "allow",
-            "gate_reasons": [],
-            "confirmation": null,
-            "dispatch_ms": null,
-            "app_response_ms": null,
-            "feedback_ms": null
-          },
-          {
-            "index": 1,
-            "action": "press(cmd+n)",
-            "status": "dry_run",
-            "deliveries": 0,
-            "retries": 0,
-            "passed_late": false,
-            "regates": 0,
-            "gate": "allow",
-            "gate_reasons": [],
-            "confirmation": null,
-            "dispatch_ms": null,
-            "app_response_ms": null,
-            "feedback_ms": null
-          },
-          {
-            "index": 2,
-            "action": "type",
-            "status": "dry_run",
-            "deliveries": 0,
-            "retries": 0,
-            "passed_late": false,
-            "regates": 0,
-            "gate": "confirm",
-            "gate_reasons": [
-              "secure-unknown"
-            ],
-            "confirmation": null,
-            "dispatch_ms": null,
-            "app_response_ms": null,
-            "feedback_ms": null
-          }
-        ],
-        "line_found": "-",
-        "focused_after": null,
-        "refused": null,
-        "unexpected": null
-      },
-      {
-        "app": "obsidian",
-        "routine": "trial.obsidian.new_note",
-        "route": "ui#1 ax_press(MenuItem) > type",
-        "mode": "dryrun",
-        "run": 1,
-        "status": "dry_run",
-        "ok": false,
-        "time_to_done_ms": null,
-        "time_to_first_action_ms": null,
-        "elapsed_ms": 0,
-        "steps_run": 3,
-        "steps_skipped": 0,
-        "confirmations": [],
-        "steps": [
-          {
-            "index": 0,
-            "action": "launch",
-            "status": "dry_run",
-            "deliveries": 0,
-            "retries": 0,
-            "passed_late": false,
-            "regates": 0,
-            "gate": "allow",
-            "gate_reasons": [],
-            "confirmation": null,
-            "dispatch_ms": null,
-            "app_response_ms": null,
-            "feedback_ms": null
-          },
-          {
-            "index": 1,
-            "action": "ax_press(MenuItem)",
-            "status": "dry_run",
-            "deliveries": 0,
-            "retries": 0,
-            "passed_late": false,
-            "regates": 0,
-            "gate": "allow",
-            "gate_reasons": [],
-            "confirmation": null,
-            "dispatch_ms": null,
-            "app_response_ms": null,
-            "feedback_ms": null
-          },
-          {
-            "index": 2,
-            "action": "type",
-            "status": "dry_run",
-            "deliveries": 0,
-            "retries": 0,
-            "passed_late": false,
-            "regates": 0,
-            "gate": "confirm",
-            "gate_reasons": [
-              "secure-unknown"
-            ],
-            "confirmation": null,
-            "dispatch_ms": null,
-            "app_response_ms": null,
-            "feedback_ms": null
-          }
-        ],
-        "line_found": "-",
-        "focused_after": null,
-        "refused": null,
-        "unexpected": null
-      },
-      {
-        "app": "calendar",
-        "routine": "trial.calendar.open",
-        "route": "ui#0 launch",
-        "mode": "dryrun",
-        "run": 1,
-        "status": "dry_run",
-        "ok": false,
-        "time_to_done_ms": null,
-        "time_to_first_action_ms": null,
-        "elapsed_ms": 0,
-        "steps_run": 1,
-        "steps_skipped": 0,
-        "confirmations": [],
-        "steps": [
-          {
-            "index": 0,
-            "action": "launch",
-            "status": "dry_run",
-            "deliveries": 0,
-            "retries": 0,
-            "passed_late": false,
-            "regates": 0,
-            "gate": "allow",
-            "gate_reasons": [],
-            "confirmation": null,
-            "dispatch_ms": null,
-            "app_response_ms": null,
-            "feedback_ms": null
-          }
-        ],
-        "line_found": "-",
-        "focused_after": null,
-        "refused": null,
-        "unexpected": null
-      },
-      {
-        "app": "calendar",
-        "routine": "trial.calendar.today",
-        "route": "ui#0 ax_press(MenuItem#go-to-today-menu-item)",
-        "mode": "dryrun",
-        "run": 1,
-        "status": "dry_run",
-        "ok": false,
-        "time_to_done_ms": null,
-        "time_to_first_action_ms": null,
-        "elapsed_ms": 0,
-        "steps_run": 2,
-        "steps_skipped": 0,
-        "confirmations": [],
-        "steps": [
-          {
-            "index": 0,
-            "action": "launch",
-            "status": "dry_run",
-            "deliveries": 0,
-            "retries": 0,
-            "passed_late": false,
-            "regates": 0,
-            "gate": "allow",
-            "gate_reasons": [],
-            "confirmation": null,
-            "dispatch_ms": null,
-            "app_response_ms": null,
-            "feedback_ms": null
-          },
-          {
-            "index": 1,
-            "action": "ax_press(MenuItem#go-to-today-menu-item)",
-            "status": "dry_run",
-            "deliveries": 0,
-            "retries": 0,
-            "passed_late": false,
-            "regates": 0,
-            "gate": "confirm",
-            "gate_reasons": [
-              "unknown-target"
-            ],
-            "confirmation": null,
-            "dispatch_ms": null,
-            "app_response_ms": null,
-            "feedback_ms": null
-          }
-        ],
-        "line_found": "-",
-        "focused_after": null,
-        "refused": null,
-        "unexpected": null
-      },
-      {
-        "app": "calendar",
-        "routine": "trial.calendar.today",
-        "route": "ui#1 press(cmd+t)",
-        "mode": "dryrun",
-        "run": 1,
-        "status": "dry_run",
-        "ok": false,
-        "time_to_done_ms": null,
-        "time_to_first_action_ms": null,
-        "elapsed_ms": 0,
-        "steps_run": 2,
-        "steps_skipped": 0,
-        "confirmations": [],
-        "steps": [
-          {
-            "index": 0,
-            "action": "launch",
-            "status": "dry_run",
-            "deliveries": 0,
-            "retries": 0,
-            "passed_late": false,
-            "regates": 0,
-            "gate": "allow",
-            "gate_reasons": [],
-            "confirmation": null,
-            "dispatch_ms": null,
-            "app_response_ms": null,
-            "feedback_ms": null
-          },
-          {
-            "index": 1,
-            "action": "press(cmd+t)",
-            "status": "dry_run",
-            "deliveries": 0,
-            "retries": 0,
-            "passed_late": false,
-            "regates": 0,
-            "gate": "allow",
-            "gate_reasons": [],
-            "confirmation": null,
-            "dispatch_ms": null,
-            "app_response_ms": null,
-            "feedback_ms": null
-          }
-        ],
-        "line_found": "-",
-        "focused_after": null,
-        "refused": null,
-        "unexpected": null
-      },
       {
         "app": "calendar",
         "routine": "trial.calendar.view_day",
@@ -908,7 +272,7 @@
         "ok": false,
         "time_to_done_ms": null,
         "time_to_first_action_ms": null,
-        "elapsed_ms": 0,
+        "elapsed_ms": 29,
         "steps_run": 2,
         "steps_skipped": 0,
         "confirmations": [],
@@ -936,10 +300,8 @@
             "retries": 0,
             "passed_late": false,
             "regates": 0,
-            "gate": "confirm",
-            "gate_reasons": [
-              "unknown-target"
-            ],
+            "gate": "allow",
+            "gate_reasons": [],
             "confirmation": null,
             "dispatch_ms": null,
             "app_response_ms": null,
@@ -948,6 +310,13 @@
         ],
         "line_found": "-",
         "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#week-view-menu-item)",
+          "status": "dry_run",
+          "elapsed_ms": 20
+        },
+        "first_true_ms": [],
+        "polls": 0,
         "refused": null,
         "unexpected": null
       },
@@ -961,7 +330,7 @@
         "ok": false,
         "time_to_done_ms": null,
         "time_to_first_action_ms": null,
-        "elapsed_ms": 0,
+        "elapsed_ms": 30,
         "steps_run": 2,
         "steps_skipped": 0,
         "confirmations": [],
@@ -999,6 +368,13 @@
         ],
         "line_found": "-",
         "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#week-view-menu-item)",
+          "status": "dry_run",
+          "elapsed_ms": 18
+        },
+        "first_true_ms": [],
+        "polls": 0,
         "refused": null,
         "unexpected": null
       },
@@ -1012,7 +388,7 @@
         "ok": false,
         "time_to_done_ms": null,
         "time_to_first_action_ms": null,
-        "elapsed_ms": 0,
+        "elapsed_ms": 30,
         "steps_run": 2,
         "steps_skipped": 0,
         "confirmations": [],
@@ -1040,10 +416,8 @@
             "retries": 0,
             "passed_late": false,
             "regates": 0,
-            "gate": "confirm",
-            "gate_reasons": [
-              "unknown-target"
-            ],
+            "gate": "allow",
+            "gate_reasons": [],
             "confirmation": null,
             "dispatch_ms": null,
             "app_response_ms": null,
@@ -1052,6 +426,13 @@
         ],
         "line_found": "-",
         "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "dry_run",
+          "elapsed_ms": 21
+        },
+        "first_true_ms": [],
+        "polls": 0,
         "refused": null,
         "unexpected": null
       },
@@ -1065,7 +446,7 @@
         "ok": false,
         "time_to_done_ms": null,
         "time_to_first_action_ms": null,
-        "elapsed_ms": 0,
+        "elapsed_ms": 29,
         "steps_run": 2,
         "steps_skipped": 0,
         "confirmations": [],
@@ -1103,6 +484,13 @@
         ],
         "line_found": "-",
         "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "dry_run",
+          "elapsed_ms": 25
+        },
+        "first_true_ms": [],
+        "polls": 0,
         "refused": null,
         "unexpected": null
       },
@@ -1116,7 +504,7 @@
         "ok": false,
         "time_to_done_ms": null,
         "time_to_first_action_ms": null,
-        "elapsed_ms": 0,
+        "elapsed_ms": 29,
         "steps_run": 2,
         "steps_skipped": 0,
         "confirmations": [],
@@ -1144,10 +532,8 @@
             "retries": 0,
             "passed_late": false,
             "regates": 0,
-            "gate": "confirm",
-            "gate_reasons": [
-              "unknown-target"
-            ],
+            "gate": "allow",
+            "gate_reasons": [],
             "confirmation": null,
             "dispatch_ms": null,
             "app_response_ms": null,
@@ -1156,6 +542,13 @@
         ],
         "line_found": "-",
         "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "dry_run",
+          "elapsed_ms": 19
+        },
+        "first_true_ms": [],
+        "polls": 0,
         "refused": null,
         "unexpected": null
       },
@@ -1169,7 +562,7 @@
         "ok": false,
         "time_to_done_ms": null,
         "time_to_first_action_ms": null,
-        "elapsed_ms": 0,
+        "elapsed_ms": 29,
         "steps_run": 2,
         "steps_skipped": 0,
         "confirmations": [],
@@ -1207,6 +600,13 @@
         ],
         "line_found": "-",
         "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "dry_run",
+          "elapsed_ms": 20
+        },
+        "first_true_ms": [],
+        "polls": 0,
         "refused": null,
         "unexpected": null
       },
@@ -1216,24 +616,24 @@
         "route": "ui#0 ax_press(MenuItem#year-view-menu-item)",
         "mode": "dryrun",
         "run": 1,
-        "status": "dry_run",
-        "ok": false,
-        "time_to_done_ms": null,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 10,
         "time_to_first_action_ms": null,
-        "elapsed_ms": 0,
-        "steps_run": 2,
-        "steps_skipped": 0,
+        "elapsed_ms": 10,
+        "steps_run": 0,
+        "steps_skipped": 2,
         "confirmations": [],
         "steps": [
           {
             "index": 0,
             "action": "launch",
-            "status": "dry_run",
+            "status": "skipped",
             "deliveries": 0,
             "retries": 0,
             "passed_late": false,
             "regates": 0,
-            "gate": "allow",
+            "gate": null,
             "gate_reasons": [],
             "confirmation": null,
             "dispatch_ms": null,
@@ -1243,15 +643,13 @@
           {
             "index": 1,
             "action": "ax_press(MenuItem#year-view-menu-item)",
-            "status": "dry_run",
+            "status": "skipped",
             "deliveries": 0,
             "retries": 0,
             "passed_late": false,
             "regates": 0,
-            "gate": "confirm",
-            "gate_reasons": [
-              "unknown-target"
-            ],
+            "gate": null,
+            "gate_reasons": [],
             "confirmation": null,
             "dispatch_ms": null,
             "app_response_ms": null,
@@ -1260,6 +658,13 @@
         ],
         "line_found": "-",
         "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "dry_run",
+          "elapsed_ms": 20
+        },
+        "first_true_ms": [],
+        "polls": 0,
         "refused": null,
         "unexpected": null
       },
@@ -1269,24 +674,24 @@
         "route": "ui#1 press(cmd+4)",
         "mode": "dryrun",
         "run": 1,
-        "status": "dry_run",
-        "ok": false,
-        "time_to_done_ms": null,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 10,
         "time_to_first_action_ms": null,
-        "elapsed_ms": 0,
-        "steps_run": 2,
-        "steps_skipped": 0,
+        "elapsed_ms": 10,
+        "steps_run": 0,
+        "steps_skipped": 2,
         "confirmations": [],
         "steps": [
           {
             "index": 0,
             "action": "launch",
-            "status": "dry_run",
+            "status": "skipped",
             "deliveries": 0,
             "retries": 0,
             "passed_late": false,
             "regates": 0,
-            "gate": "allow",
+            "gate": null,
             "gate_reasons": [],
             "confirmation": null,
             "dispatch_ms": null,
@@ -1296,12 +701,12 @@
           {
             "index": 1,
             "action": "press(cmd+4)",
-            "status": "dry_run",
+            "status": "skipped",
             "deliveries": 0,
             "retries": 0,
             "passed_late": false,
             "regates": 0,
-            "gate": "allow",
+            "gate": null,
             "gate_reasons": [],
             "confirmation": null,
             "dispatch_ms": null,
@@ -1311,14 +716,19 @@
         ],
         "line_found": "-",
         "focused_after": null,
+        "before": {
+          "action": "ax_press(MenuItem#day-view-menu-item)",
+          "status": "dry_run",
+          "elapsed_ms": 20
+        },
+        "first_true_ms": [],
+        "polls": 0,
         "refused": null,
         "unexpected": null
       }
     ],
     "cleanup": [
-      "notes: not launched (left running)",
-      "obsidian: not launched (left running)",
-      "calendar: not launched (left running)"
+      "calendar: was running before (left running)"
     ],
     "stopped": null
   }

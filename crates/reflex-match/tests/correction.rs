@@ -376,6 +376,7 @@ fn tree(partial: bool, frontmost: bool) -> AxTree {
         frontmost,
         window_title: Some("design-review – Slack".into()),
         root,
+        cuts: Vec::new(),
     }
 }
 

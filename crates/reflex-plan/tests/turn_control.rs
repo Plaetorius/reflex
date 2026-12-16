@@ -33,6 +33,7 @@ impl Observer for Screen {
             frontmost: true,
             window_title: None,
             root: AxNode::new("Application"),
+            cuts: Vec::new(),
         })
     }
 

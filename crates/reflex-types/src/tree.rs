@@ -185,6 +185,13 @@ pub struct AxTree {
     /// there": a risk word may sit in the part that was not read.
     #[serde(default)]
     pub partial: bool,
+    /// Where the walk left something out, as paths from the root (see
+    /// [`AxNode::at_path`]): below each of these nodes, children or values
+    /// are missing. Empty for a complete tree. A source that knows a tree
+    /// is partial but not where may leave this empty; then every node
+    /// counts as possibly incomplete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cuts: Vec<Vec<usize>>,
     /// The process the tree was read from, when the source knows it. The
     /// sink must act on this process and refuse when it would use another:
     /// two instances of one app are different targets.
@@ -201,6 +208,22 @@ pub struct AxTree {
 }
 
 impl AxTree {
+    /// True when the subtree at `path` may be incomplete: the tree is
+    /// partial and either no cut is recorded, or a cut lies at or below
+    /// `path`, or at one of its ancestors (a cut at an ancestor may have
+    /// dropped this node's siblings or parts of it).
+    pub fn cut_inside(&self, path: &[usize]) -> bool {
+        if !self.partial {
+            return false;
+        }
+        if self.cuts.is_empty() {
+            return true;
+        }
+        self.cuts
+            .iter()
+            .any(|cut| cut.starts_with(path) || path.starts_with(cut))
+    }
+
     /// Renders the tree as indented text for a model prompt.
     ///
     /// At most `max_nodes` nodes are written, then a line says how many were
@@ -349,6 +372,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_cut_marks_its_own_subtree_its_ancestors_and_what_lies_below_it() {
+        let mut tree: AxTree = serde_json::from_str(
+            r#"{"app":"a","root":{"role":"Application"},"captured_unix_ms":0}"#,
+        )
+        .unwrap();
+        assert!(!tree.cut_inside(&[0]), "a complete tree has no cut");
+        tree.partial = true;
+        assert!(
+            tree.cut_inside(&[0]),
+            "partial with no cut recorded: anywhere"
+        );
+        tree.cuts = vec![vec![1, 2]];
+        assert!(tree.cut_inside(&[1, 2]));
+        assert!(tree.cut_inside(&[1]), "the cut lies below this node");
+        assert!(tree.cut_inside(&[1, 2, 0]), "this node lies below the cut");
+        assert!(!tree.cut_inside(&[0]));
+        assert!(!tree.cut_inside(&[1, 3]));
+    }
+
+    #[test]
     fn find_path_addresses_the_node_find_returns() {
         let mut a = AxNode::new("Button");
         a.title = Some("Delete".into());
@@ -395,6 +438,7 @@ mod tests {
             frontmost: true,
             window_title: Some("Main".into()),
             root,
+            cuts: Vec::new(),
         }
     }
 

@@ -317,13 +317,18 @@ Terms the speech model may mishear, kept locally for the corrector in
 - **Projects.** `project_terms(dir)` reads only names from Cargo.toml,
   package.json, pyproject.toml, requirements.txt, go.mod and Package.swift,
   the directory name and the remotes' repository names from `.git/config`.
-  A dependency is `ProjectName` (local only) unless there is positive
-  evidence it is a public registry package; only then is it `Project`
-  (may get cloud spoken forms). "Public" here means **no redirect was
-  found**, not "proven public": there are many ways to point a package
-  manager at another registry, and this checks the ones listed below. The
-  deterministic spoken forms are made on the machine for every term and
-  need none of this. One function decides (`is_public_dependency`):
+  **Dependency names are never sent** (D37): only installed app names may
+  go to the cloud model for extra spoken forms
+  (`TermSource::may_leave_the_machine_for_spoken_forms`), and
+  `terms_without_extra_forms` returns nothing else. The deterministic
+  spoken forms are made on the machine for every term.
+
+  A dependency is still labelled `Project` or `ProjectName`, locally only.
+  `Project` means **no redirect was found**, not "proven public": there are
+  many ways to point a package manager at another registry, and this scan
+  checks only those listed below. The label must not be used to re-enable
+  sending dependency names (see the known limits below). One function
+  decides (`is_public_dependency`):
 
   | Ecosystem | Public only when |
   |---|---|
@@ -358,6 +363,17 @@ Terms the speech model may mishear, kept locally for the corrector in
   never for names; no path or content is kept. `project_terms(dir)` uses
   this process's home and environment; `project_terms_in(dir, &env)` takes
   them explicitly (tests use an empty one).
+
+  Known limits, not scanned (left as they are since D37 made the label
+  local only):
+
+  - manifests in ancestor directories with `[patch]`, `[source]` or
+    registry tables (only the project's own manifests are read);
+  - Cargo configuration above the repository root (Cargo reads every
+    ancestor's `.cargo/config.toml`; the scan stops at the root);
+  - npm and yarn variables that move the configuration file itself:
+    `npm_config_userconfig`, `npm_config_globalconfig`, `npm_config_prefix`,
+    `YARN_RC_FILENAME`.
   A manifest line the scanner cannot read makes that ecosystem's names
   private. The project's own names (directory, remotes, package names,
   workspace members) are always `ProjectName`. A name found both ways is

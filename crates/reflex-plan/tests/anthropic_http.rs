@@ -409,21 +409,20 @@ const SPOKEN: &str = "{\"term\": \"NextJS\", \"spoken\": [\"next j s\", \"next j
     {\"term\": \"serde_json\", \"spoken\": [\"serde json\", \"Serde!\"]}\n";
 
 #[test]
-fn spoken_forms_send_only_app_and_dependency_names_and_are_recorded() {
+fn spoken_forms_send_only_app_names_and_are_recorded() {
     let (base, log) = fake_api(SPOKEN);
     let p = provider(&base, SpendGuard::new(BudgetLimits::default(), None));
     let out = generate_spoken_forms(&spoken_terms(), &p, &SpokenLimits::default());
     assert_eq!(out.error, None);
-    assert_eq!((out.sent, out.withheld, out.calls), (2, 3, 1));
+    // The fake API also answers for a person and for a dependency: neither
+    // was asked about, so neither answer is kept.
+    assert_eq!((out.sent, out.withheld, out.calls), (1, 4, 1));
     assert_eq!(
         out.forms,
-        vec![
-            (
-                "NextJS".to_owned(),
-                vec!["next j s".to_owned(), "next js".to_owned()]
-            ),
-            ("serde_json".to_owned(), vec!["serde json".to_owned()]),
-        ]
+        vec![(
+            "NextJS".to_owned(),
+            vec!["next j s".to_owned(), "next js".to_owned()]
+        )]
     );
     let seen = log.lock().unwrap().requests.clone();
     assert_eq!(seen.len(), 1, "one call, no probe");
@@ -432,7 +431,12 @@ fn spoken_forms_send_only_app_and_dependency_names_and_are_recorded() {
         ("POST", "/v1/messages")
     );
     assert_eq!(seen[0].key.as_deref(), Some(FAKE_KEY));
-    for private in ["Maria Lopez", "Quarterly Plan Draft", "myprivateword"] {
+    for private in [
+        "Maria Lopez",
+        "Quarterly Plan Draft",
+        "myprivateword",
+        "serde_json",
+    ] {
         assert!(!seen[0].body.contains(private), "{private} was sent");
     }
     let r = p.guard().report().unwrap();

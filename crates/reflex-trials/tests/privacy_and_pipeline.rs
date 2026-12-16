@@ -175,6 +175,7 @@ fn a_trial_runs_through_the_real_executor_in_dry_run() {
                 run: 1,
                 app: "fixture".into(),
                 front_before: None,
+                extras: Default::default(),
             },
         ));
     }

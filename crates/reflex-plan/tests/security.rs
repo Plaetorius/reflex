@@ -197,6 +197,7 @@ impl Observer for Screen {
             frontmost: true,
             window_title: Some(self.title.clone()),
             root,
+            cuts: Vec::new(),
         })
     }
 

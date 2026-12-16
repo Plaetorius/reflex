@@ -19,11 +19,14 @@ use reflex_act::{ExecError, Executor, RunContext, RunStatus, StepOutcome, StepSt
 use reflex_ax::eval;
 use reflex_store::{parse_yaml_file_with_trust, Trust, YamlDoc};
 use reflex_types::{
-    now_unix_ms, ActError, AppId, AxSource, AxTree, CancelToken, Predicate, Routine, SlotValue,
-    SlotValues, StepAction, Tier, Verdict,
+    now_unix_ms, ActError, AppId, AxSource, AxTree, CancelToken, Predicate, Route, Routine,
+    SlotValue, SlotValues, Step, StepAction, Tier, Verdict,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// The prefix of every line a trial writes. Trial artifacts are found by it.
 pub const MARK: &str = "Reflex trial";
@@ -98,6 +101,55 @@ pub fn load(t: &TrialFile) -> Result<(Vec<Routine>, usize), String> {
         YamlDoc::Map(m) => m.routines,
     };
     Ok((routines, parsed.warnings.len()))
+}
+
+/// Runner-only keys of a trial routine, which reflex-store's typed parser
+/// ignores: `before` (a step that puts the app in a state where the goal
+/// does not hold, run through the same executor before every run) and
+/// `poll` (predicates whose first-true time is measured during a run).
+#[derive(Debug, Clone, Default)]
+pub struct RunnerExtras {
+    /// The step run before each run, with its own check.
+    pub before: Option<Step>,
+    /// Predicate texts polled every 50 ms.
+    pub poll: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ExtraDoc {
+    id: String,
+    #[serde(default)]
+    before: Option<Step>,
+    #[serde(default)]
+    poll: Vec<String>,
+}
+
+/// Reads the runner-only keys of every routine in a trial file, by
+/// routine id.
+pub fn load_extras(t: &TrialFile) -> Result<BTreeMap<String, RunnerExtras>, String> {
+    let path = trials_dir().join(t.file);
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", t.file))?;
+    let docs: Vec<ExtraDoc> =
+        serde_yaml_ng::from_str(&text).map_err(|e| format!("{}: {e}", t.file))?;
+    let mut out = BTreeMap::new();
+    for d in docs {
+        for p in &d.poll {
+            p.parse::<Predicate>()
+                .map_err(|e| format!("{}: {}: poll: {e}", t.file, d.id))?;
+        }
+        if let Some(b) = &d.before {
+            b.predicate()
+                .map_err(|e| format!("{}: {}: before: {e}", t.file, d.id))?;
+        }
+        out.insert(
+            d.id,
+            RunnerExtras {
+                before: d.before,
+                poll: d.poll,
+            },
+        );
+    }
+    Ok(out)
 }
 
 /// The routine with only route `index`.
@@ -237,6 +289,17 @@ pub struct StepResult {
     pub feedback_ms: Option<f64>,
 }
 
+/// What the `before` step did.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BeforeResult {
+    /// Our action kind.
+    pub action: String,
+    /// How it ended, as a kind.
+    pub status: String,
+    /// Its wall time, ms.
+    pub elapsed_ms: u64,
+}
+
 /// One run of one route.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RunResult {
@@ -273,6 +336,15 @@ pub struct RunResult {
     pub line_found: String,
     /// Role and subrole of the focused node afterwards (shape only).
     pub focused_after: Option<String>,
+    /// The `before` step, when the routine has one. Never part of the
+    /// run's time-to-done.
+    pub before: Option<BeforeResult>,
+    /// For each polled predicate: milliseconds from the delivery of the
+    /// run's last step to the first poll that read it true; `None` when it
+    /// never did within the poll window.
+    pub first_true_ms: Vec<(String, Option<i64>)>,
+    /// Polls taken during the run.
+    pub polls: usize,
     /// The run was refused before acting, and why (a kind).
     pub refused: Option<String>,
     /// Something unexpected appeared afterwards: the runner stops.
@@ -359,6 +431,8 @@ pub struct RunSpec<'a> {
     pub app: AppId,
     /// The app that was frontmost before the trial started.
     pub front_before: Option<AppId>,
+    /// Runner-only keys of the routine.
+    pub extras: RunnerExtras,
 }
 
 /// Runs one route once: guard, executor, then a look for the unexpected.
@@ -388,6 +462,9 @@ pub fn run_once(
         steps: Vec::new(),
         line_found: "-".into(),
         focused_after: None,
+        before: None,
+        first_true_ms: Vec::new(),
+        polls: 0,
         refused: None,
         unexpected: None,
     };
@@ -398,8 +475,41 @@ pub fn run_once(
             return result;
         }
     }
+    let mut before = before;
+    if let Some(step) = &spec.extras.before {
+        let lead = spec.routine.routes[spec.route]
+            .steps()
+            .first()
+            .filter(|s| matches!(s.action, StepAction::Launch(_)))
+            .cloned();
+        let b = run_before(exec, lead, step, &spec.app);
+        let failed = b.status != "done" && b.status != "dry_run";
+        result.before = Some(b);
+        if failed {
+            result.refused = Some("before_failed".into());
+            return result;
+        }
+        before = source.snapshot(&spec.app).ok();
+        let goal_holds = live
+            && spec
+                .routine
+                .goal_predicate()
+                .and_then(Result::ok)
+                .zip(before.as_ref())
+                .is_some_and(|(g, t)| eval(&g, t));
+        if goal_holds {
+            result.refused = Some("not_exercised_goal_holds_after_before".into());
+            return result;
+        }
+    }
     let modal_before = before.as_ref().map(modal_count).unwrap_or(0);
     let windows_before = before.as_ref().map(window_count);
+    let polled: Vec<(String, Predicate)> = spec
+        .extras
+        .poll
+        .iter()
+        .filter_map(|t| t.parse().ok().map(|p| (t.clone(), p)))
+        .collect();
 
     let slots: SlotValues = [("line".to_owned(), SlotValue::Text(line.clone()))].into();
     let ctx = RunContext::new(
@@ -410,7 +520,32 @@ pub fn run_once(
     .with_app(spec.app.clone())
     .with_routine(routine.id.clone())
     .with_request_end(now_unix_ms());
-    let outcome = exec.run_routine(&routine, &slots, &ctx, &CancelToken::new());
+    let done = AtomicBool::new(false);
+    let (outcome, polls) = std::thread::scope(|scope| {
+        let poller = (live && !polled.is_empty())
+            .then(|| scope.spawn(|| poll_until(source, &spec.app, &polled, &done)));
+        let outcome = exec.run_routine(&routine, &slots, &ctx, &CancelToken::new());
+        done.store(true, Ordering::SeqCst);
+        let polls = poller.and_then(|h| h.join().ok());
+        (outcome, polls)
+    });
+    if let Some((firsts, n)) = polls {
+        let delivered = outcome
+            .steps
+            .iter()
+            .rev()
+            .find_map(|s| s.delivered_unix_ms)
+            .map(|t| t as i64);
+        result.polls = n;
+        result.first_true_ms = polled
+            .iter()
+            .zip(firsts)
+            .map(|((text, _), first)| {
+                let at = first.zip(delivered).map(|(f, d)| f as i64 - d);
+                (text.clone(), at)
+            })
+            .collect();
+    }
 
     let templates = routine.routes[0].steps();
     result.status = run_status_kind(&outcome.status);
@@ -465,6 +600,80 @@ pub fn run_once(
         }
     }
     result
+}
+
+/// Runs the `before` step as a routine through the same executor, after
+/// the route's own launch step when it has one (a press into an app with
+/// no window in front changes nothing the check can read); its goal is the
+/// step's check.
+fn run_before(exec: &Executor, lead: Option<Step>, step: &Step, app: &AppId) -> BeforeResult {
+    let routine = Routine {
+        id: "trials.before".into(),
+        triggers: vec!["trials before".into()],
+        negatives: Vec::new(),
+        opposites: Vec::new(),
+        slots: Default::default(),
+        goal: step.expect.clone(),
+        verb: None,
+        reversible: true,
+        routes: vec![Route::Ui {
+            steps: lead.into_iter().chain([step.clone()]).collect(),
+        }],
+        stats: Default::default(),
+        valid_for: None,
+        source: Default::default(),
+        status: Default::default(),
+        thresholds: Default::default(),
+        promotion: Default::default(),
+    };
+    let ctx = RunContext::new("trials-before", "trials before", Tier::Reflex)
+        .with_app(app.clone())
+        .with_request_end(now_unix_ms());
+    let t0 = Instant::now();
+    let out = exec.run_routine(&routine, &SlotValues::new(), &ctx, &CancelToken::new());
+    BeforeResult {
+        action: action_kind(&step.action),
+        status: run_status_kind(&out.status),
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+    }
+}
+
+/// Polls `preds` through the reader every 50 ms from now until each has
+/// read true once, or until 3 s after `done` is set (20 s at most).
+/// Returns the Unix ms of each predicate's first true read, and the number
+/// of polls.
+fn poll_until(
+    source: &dyn AxSource,
+    app: &AppId,
+    preds: &[(String, Predicate)],
+    done: &AtomicBool,
+) -> (Vec<Option<u64>>, usize) {
+    let start = Instant::now();
+    let mut first: Vec<Option<u64>> = vec![None; preds.len()];
+    let mut done_at: Option<Instant> = None;
+    let mut n = 0;
+    loop {
+        if let Ok(t) = source.snapshot(app) {
+            n += 1;
+            let at = t.captured_unix_ms;
+            for (slot, (_, p)) in first.iter_mut().zip(preds) {
+                if slot.is_none() && eval(p, &t) {
+                    *slot = Some(at);
+                }
+            }
+        }
+        if done.load(Ordering::SeqCst) && done_at.is_none() {
+            done_at = Some(Instant::now());
+        }
+        let window_over = done_at.is_some_and(|d| d.elapsed() >= Duration::from_secs(3));
+        if first.iter().all(Option::is_some) && done_at.is_some()
+            || window_over
+            || start.elapsed() >= Duration::from_secs(20)
+        {
+            return (first, n);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn window_count(t: &AxTree) -> usize {
@@ -623,6 +832,18 @@ pub fn step_lines(r: &RunResult) -> String {
             .map(|u| format!(" UNEXPECTED: {u}"))
             .unwrap_or_default()
     );
+    if let Some(b) = &r.before {
+        out.push_str(&format!(
+            "    before: {} {} in {} ms (not in time-to-done)\n",
+            b.action, b.status, b.elapsed_ms
+        ));
+    }
+    for (p, ms) in &r.first_true_ms {
+        out.push_str(&format!(
+            "    first true {:>6} ms after delivery: {p}\n",
+            ms.map(|m| m.to_string()).unwrap_or_else(|| "never".into())
+        ));
+    }
     for s in &r.steps {
         out.push_str(&format!(
             "    #{} {:<22} {:<28} gate={}{} deliv={} retry={} late={} regate={} dispatch={} app={} feedback={}\n",
@@ -664,4 +885,41 @@ pub fn describe(t: &TrialFile) -> Result<String, String> {
         }
     }
     Ok(out)
+}
+
+/// Per routine, route and polled predicate: how long after the view press
+/// each first read true, over the runs that were exercised.
+pub fn latency_table(runs: &[RunResult]) -> String {
+    let mut rows: Vec<(String, String, String)> = Vec::new();
+    for r in runs {
+        for (p, _) in &r.first_true_ms {
+            let k = (r.routine.clone(), r.route.clone(), p.clone());
+            if !rows.contains(&k) {
+                rows.push(k);
+            }
+        }
+    }
+    let mut out = String::from(
+        "| routine | route | predicate polled every 50 ms | runs | first true after delivery, ms (each run) | never |\n|---|---|---|---|---|---|\n",
+    );
+    for (routine, route, pred) in rows {
+        let vals: Vec<Option<i64>> = runs
+            .iter()
+            .filter(|r| r.routine == routine && r.route == route)
+            .filter_map(|r| {
+                r.first_true_ms
+                    .iter()
+                    .find(|(p, _)| *p == pred)
+                    .map(|x| x.1)
+            })
+            .collect();
+        let seen: Vec<String> = vals.iter().flatten().map(i64::to_string).collect();
+        out.push_str(&format!(
+            "| {routine} | {route} | `{pred}` | {} | {} | {} |\n",
+            vals.len(),
+            seen.join(", "),
+            vals.iter().filter(|v| v.is_none()).count()
+        ));
+    }
+    out
 }

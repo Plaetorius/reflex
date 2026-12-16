@@ -96,6 +96,16 @@ pub struct Cut {
     pub reason: CutReason,
 }
 
+/// The distinct paths of `cuts`, sorted: what [`AxTree::cuts`] holds.
+///
+/// [`AxTree::cuts`]: reflex_types::AxTree::cuts
+pub(crate) fn cut_paths(cuts: &[Cut]) -> Vec<Vec<usize>> {
+    let mut paths: Vec<Vec<usize>> = cuts.iter().map(|c| c.path.clone()).collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
 /// Bounds of one walk.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
@@ -759,6 +769,23 @@ mod tests {
         let mut root = app();
         root.fail_read = true;
         assert!(walk(root, NO_FOCUS, limits(40, 1000)).is_err());
+    }
+
+    #[test]
+    fn cut_paths_resolve_in_the_tree_they_cut() {
+        // A failed child, a depth limit and a node limit in one walk.
+        let mut root = app();
+        root.children[0].children[1].children[0].fail_read = true;
+        for (depth, nodes) in [(40, 1000), (2, 1000), (40, 5), (2, 5)] {
+            let (tree, cuts) =
+                walk(register(root.clone()), NO_FOCUS, limits(depth, nodes)).unwrap();
+            let paths = cut_paths(&cuts);
+            assert!(!paths.is_empty());
+            assert!(paths.windows(2).all(|w| w[0] < w[1]), "{paths:?}");
+            for p in &paths {
+                assert!(tree.at_path(p).is_some(), "{p:?} in walk {depth}/{nodes}");
+            }
+        }
     }
 
     #[test]

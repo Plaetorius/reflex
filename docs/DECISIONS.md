@@ -264,3 +264,10 @@ The human's second amendment (2026-12-15). It wins over the specification and am
 - **Speech:** `reflex-voice` (the local two-model setup) continues behind the same `Transcriber` trait and plugs in when ready. Benchmark options are unchanged: the two-model setup, Parakeet Unified 0.6B, Moonshine v2 Medium.
 - **No cloud speech service.** No Wispr Flow work; none exists in the repository.
 - **Orchestrator's reading:** a typed line is not run through the vocabulary corrector, which fixes mishearings; the user typed what they meant. Everything after that point (matching, gate, executor, log) is the same path.
+
+## D37. Dependency names no longer leave the machine for spoken forms (orchestrator, 2026-12-16)
+
+- **Change to D35:** the background LLM call for spoken forms now receives installed app names only. Dependency names of the active project are kept on the machine, like the project's own name.
+- **Why:** three security reviews in a row found ways a private package name could be classed as public (patch tables, registry redirects in parent folders, user configuration, environment variables). Whether a name is public depends on settings in too many places to scan soundly, and a miss sends a private name to the cloud.
+- **Cost:** dependency names get spoken forms from the rules on the machine only. Those already give the forms the feature was specified with ("NextJS" to "next j s", "next js").
+- **The human can reverse this** if LLM-made forms for dependencies turn out to matter in practice.

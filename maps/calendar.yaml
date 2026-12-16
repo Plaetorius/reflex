@@ -14,20 +14,23 @@
 # year-view-menu-item, go-to-today-menu-item), which the trial found stable;
 # their titles are localized.
 #
-# Trial on the current executor (results act-recheck2-calendar.json): open,
-# today and the four views passed 3 of 3 on every route (11 route keys, 33
-# runs). Those runs prove the commands deliver. They do not prove the
-# checks below:
-# - The view routines now check the selected view: reflex-ax reads a menu
-#   item's check mark as its value ("1" or "0"), so
-#   value(id=<view>-view-menu-item) == "1" is both the step check and the
-#   goal. The trial ran these steps WITHOUT that check, so the predicate is
-#   unverified live and no trial-evidence line is recorded for it. Shadow
-#   until a re-run evaluates it.
-# - Today has no state check: no predicate tells that the calendar shows
-#   today (no menu item is marked for it). Its goal is only "Calendar is
-#   frontmost", which already holds once Calendar is in front, so under
-#   amendment 2 it would do nothing. Shadow.
+# Trials on the current executor:
+# - act-recheck2-calendar.json: open, today and the four views passed 3 of
+#   3 on every route, without a view check. It proves the commands deliver.
+# - act-calendar-views-tab.json: the four views with the check below,
+#   each run started from another view so the routine really acted: 3 of 3
+#   on all 8 routes, 142 to 338 ms, no retries and no late passes. Active.
+#   The check is the toolbar's view switcher: the selected view's button
+#   (day-button, week-button, month-button, year-button) has value "1",
+#   seen 40 to 130 ms after a press. The menu item's check mark is not
+#   used: it was read up to 900 ms late and sometimes stale. The button
+#   exists only while a Calendar window is showing; with no window the
+#   check fails, which is right (a view press does nothing then).
+# - Today: the command acted and passed 3 of 3 on both routes in both
+#   files, but no predicate tells that the calendar shows today (no menu
+#   item is marked for it). Its goal is only "Calendar is frontmost", which
+#   already holds once Calendar is in front, so under amendment 2 it would
+#   do nothing. Shadow.
 #
 # The hand-written `calendar.open` is kept: it adds negatives and the
 # phrasing "launch apple calendar" to what the store generates for an
@@ -101,23 +104,24 @@ routines:
     negatives:
       - "add an event this day"
       - "delete my events this day"
-    # The view menu item carries the check mark of the selected view.
-    goal: 'value(role=MenuItem, id=day-view-menu-item) == "1"'
+    # The toolbar's view switcher marks the selected view's button.
+    goal: 'value(role=RadioButton, id=day-button) == "1"'
     reversible: true
-    # unverified: needs a live check (the check-mark predicate is new; the
-    # trial ran this command 3 of 3 per route without it)
-    status: shadow
+    status: active
     valid_for: { app: calendar }
+    # trial-evidence: 2026-12-15 route=ui#0 trial-route=ui#1 runs=3 ok=3 results=crates/reflex-trials/results/act-calendar-views-tab.json
+    # trial-evidence: 2026-12-15 route=ui#1 trial-route=ui#0 runs=3 ok=3 results=crates/reflex-trials/results/act-calendar-views-tab.json
     routes:
+      - via: ui # keyboard
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - { press: cmd+1, timeout_ms: 3000, expect: 'value(role=RadioButton, id=day-button) == "1"' }
       - via: ui # menu command by accessibility identifier
         steps:
           - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
           - ax_press: { role: MenuItem, identifier: day-view-menu-item }
-            expect: 'value(role=MenuItem, id=day-view-menu-item) == "1"'
-      - via: ui # keyboard
-        steps:
-          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
-          - { press: cmd+1, expect: 'value(role=MenuItem, id=day-view-menu-item) == "1"' }
+            timeout_ms: 3000
+            expect: 'value(role=RadioButton, id=day-button) == "1"'
 
   - id: calendar.view_week
     verb: show
@@ -127,23 +131,24 @@ routines:
     negatives:
       - "add an event this week"
       - "delete my events this week"
-    # The view menu item carries the check mark of the selected view.
-    goal: 'value(role=MenuItem, id=week-view-menu-item) == "1"'
+    # The toolbar's view switcher marks the selected view's button.
+    goal: 'value(role=RadioButton, id=week-button) == "1"'
     reversible: true
-    # unverified: needs a live check (the check-mark predicate is new; the
-    # trial ran this command 3 of 3 per route without it)
-    status: shadow
+    status: active
     valid_for: { app: calendar }
+    # trial-evidence: 2026-12-15 route=ui#0 trial-route=ui#1 runs=3 ok=3 results=crates/reflex-trials/results/act-calendar-views-tab.json
+    # trial-evidence: 2026-12-15 route=ui#1 trial-route=ui#0 runs=3 ok=3 results=crates/reflex-trials/results/act-calendar-views-tab.json
     routes:
+      - via: ui # keyboard
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - { press: cmd+2, timeout_ms: 3000, expect: 'value(role=RadioButton, id=week-button) == "1"' }
       - via: ui # menu command by accessibility identifier
         steps:
           - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
           - ax_press: { role: MenuItem, identifier: week-view-menu-item }
-            expect: 'value(role=MenuItem, id=week-view-menu-item) == "1"'
-      - via: ui # keyboard
-        steps:
-          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
-          - { press: cmd+2, expect: 'value(role=MenuItem, id=week-view-menu-item) == "1"' }
+            timeout_ms: 3000
+            expect: 'value(role=RadioButton, id=week-button) == "1"'
 
   - id: calendar.view_month
     verb: show
@@ -153,23 +158,24 @@ routines:
     negatives:
       - "add an event this month"
       - "delete my events this month"
-    # The view menu item carries the check mark of the selected view.
-    goal: 'value(role=MenuItem, id=month-view-menu-item) == "1"'
+    # The toolbar's view switcher marks the selected view's button.
+    goal: 'value(role=RadioButton, id=month-button) == "1"'
     reversible: true
-    # unverified: needs a live check (the check-mark predicate is new; the
-    # trial ran this command 3 of 3 per route without it)
-    status: shadow
+    status: active
     valid_for: { app: calendar }
+    # trial-evidence: 2026-12-15 route=ui#0 trial-route=ui#1 runs=3 ok=3 results=crates/reflex-trials/results/act-calendar-views-tab.json
+    # trial-evidence: 2026-12-15 route=ui#1 trial-route=ui#0 runs=3 ok=3 results=crates/reflex-trials/results/act-calendar-views-tab.json
     routes:
+      - via: ui # keyboard
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - { press: cmd+3, timeout_ms: 3000, expect: 'value(role=RadioButton, id=month-button) == "1"' }
       - via: ui # menu command by accessibility identifier
         steps:
           - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
           - ax_press: { role: MenuItem, identifier: month-view-menu-item }
-            expect: 'value(role=MenuItem, id=month-view-menu-item) == "1"'
-      - via: ui # keyboard
-        steps:
-          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
-          - { press: cmd+3, expect: 'value(role=MenuItem, id=month-view-menu-item) == "1"' }
+            timeout_ms: 3000
+            expect: 'value(role=RadioButton, id=month-button) == "1"'
 
   - id: calendar.view_year
     verb: show
@@ -179,20 +185,21 @@ routines:
     negatives:
       - "add an event this year"
       - "delete my events this year"
-    # The view menu item carries the check mark of the selected view.
-    goal: 'value(role=MenuItem, id=year-view-menu-item) == "1"'
+    # The toolbar's view switcher marks the selected view's button.
+    goal: 'value(role=RadioButton, id=year-button) == "1"'
     reversible: true
-    # unverified: needs a live check (the check-mark predicate is new; the
-    # trial ran this command 3 of 3 per route without it)
-    status: shadow
+    status: active
     valid_for: { app: calendar }
+    # trial-evidence: 2026-12-15 route=ui#0 trial-route=ui#1 runs=3 ok=3 results=crates/reflex-trials/results/act-calendar-views-tab.json
+    # trial-evidence: 2026-12-15 route=ui#1 trial-route=ui#0 runs=3 ok=3 results=crates/reflex-trials/results/act-calendar-views-tab.json
     routes:
+      - via: ui # keyboard
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - { press: cmd+4, timeout_ms: 3000, expect: 'value(role=RadioButton, id=year-button) == "1"' }
       - via: ui # menu command by accessibility identifier
         steps:
           - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
           - ax_press: { role: MenuItem, identifier: year-view-menu-item }
-            expect: 'value(role=MenuItem, id=year-view-menu-item) == "1"'
-      - via: ui # keyboard
-        steps:
-          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
-          - { press: cmd+4, expect: 'value(role=MenuItem, id=year-view-menu-item) == "1"' }
+            timeout_ms: 3000
+            expect: 'value(role=RadioButton, id=year-button) == "1"'

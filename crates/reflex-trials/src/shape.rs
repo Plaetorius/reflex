@@ -66,6 +66,7 @@ pub fn safe_role(role: &str) -> String {
 pub struct TreeTexts {
     lower: BTreeSet<String>,
     raw: Vec<String>,
+    shown: reflex_ax::ShownTexts,
 }
 
 impl TreeTexts {
@@ -83,6 +84,7 @@ impl TreeTexts {
         TreeTexts {
             lower: raw.iter().map(|t| t.to_lowercase()).collect(),
             raw: raw.into_iter().filter(|t| t.chars().count() >= 4).collect(),
+            shown: reflex_ax::ShownTexts::of(tree),
         }
     }
 
@@ -122,7 +124,12 @@ fn mixed_segments(id: &str) -> bool {
 /// segment appended.
 pub fn reportable_id(node: &AxNode, texts: &TreeTexts) -> Option<String> {
     let id = node.identifier.as_deref()?;
-    safe_token(id).filter(|id| !texts.is_shown(id) && !mixed_segments(id) && !texts.is_embedded(id))
+    safe_token(id).filter(|id| {
+        reflex_ax::identifier_is_safe_to_record(id, &texts.shown)
+            && !texts.is_shown(id)
+            && !mixed_segments(id)
+            && !texts.is_embedded(id)
+    })
 }
 
 /// One node reduced to its shape.
@@ -140,6 +147,10 @@ pub struct NodeShape {
     /// Whether it has a non-empty value. The value itself is never read
     /// out of the tree.
     pub has_value: bool,
+    /// The value only when it is exactly `0` or `1`: the selected state of
+    /// a radio button, check box or menu item mark, never user text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value01: Option<&'static str>,
     /// Identifier, only when [`reportable_id`] keeps it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -163,6 +174,11 @@ impl NodeShape {
             has_title: nonempty(&node.title),
             title_len: len_bucket(node.title.as_deref()),
             has_value: !node.secure && nonempty(&node.value),
+            value01: match node.value.as_deref().map(str::trim) {
+                Some("0") if !node.secure => Some("0"),
+                Some("1") if !node.secure => Some("1"),
+                _ => None,
+            },
             id: reportable_id(node, texts),
             enabled: node.enabled,
             focused: node.focused,
@@ -182,8 +198,10 @@ impl NodeShape {
             if self.has_title { "yes" } else { "no" },
             self.title_len
         ));
-        if self.has_value {
-            s.push_str(" value=yes");
+        match (self.value01, self.has_value) {
+            (Some(v), _) => s.push_str(&format!(" value={v}")),
+            (None, true) => s.push_str(" value=yes"),
+            _ => {}
         }
         if let Some(id) = &self.id {
             s.push_str(&format!(" id={id}"));
@@ -250,6 +268,70 @@ pub fn shape_dump(tree: &AxTree, max_lines: usize, max_children: usize) -> Strin
     };
     go(&tree.root, 0, &mut cx, &mut out);
     if cx.left == 0 {
+        out.push_str("... line limit reached\n");
+    }
+    out
+}
+
+/// The window outline (`depth` levels below each window, `max_children`
+/// per node) and every subtree whose role is in `roles` in full (up to
+/// `max_lines` lines in all): for finding a control that changes when the
+/// view changes. Shape only, as [`shape_dump`]; values only when `0`/`1`.
+pub fn structure_dump(
+    tree: &AxTree,
+    roles: &[&str],
+    depth: usize,
+    max_children: usize,
+    max_lines: usize,
+) -> String {
+    let texts = TreeTexts::of(tree);
+    let mut out = String::from("outline:\n");
+    let mut left = max_lines;
+    fn outline(
+        n: &AxNode,
+        d: usize,
+        depth: usize,
+        mc: usize,
+        texts: &TreeTexts,
+        left: &mut usize,
+        out: &mut String,
+    ) {
+        if *left == 0 || d > depth {
+            return;
+        }
+        *left -= 1;
+        out.push_str(&"  ".repeat(d));
+        out.push_str(&NodeShape::of(n, texts).line());
+        out.push('\n');
+        for c in n.children.iter().take(mc) {
+            outline(c, d + 1, depth, mc, texts, left, out);
+        }
+    }
+    outline(
+        &tree.root,
+        0,
+        depth,
+        max_children,
+        &texts,
+        &mut left,
+        &mut out,
+    );
+    let mut found: Vec<&AxNode> = Vec::new();
+    fn find<'a>(n: &'a AxNode, roles: &[&str], found: &mut Vec<&'a AxNode>) {
+        if roles.contains(&n.role.as_str()) {
+            found.push(n);
+            return;
+        }
+        for c in &n.children {
+            find(c, roles, found);
+        }
+    }
+    find(&tree.root, roles, &mut found);
+    for (i, n) in found.iter().enumerate() {
+        out.push_str(&format!("subtree {i}:\n"));
+        outline(n, 0, usize::MAX, usize::MAX, &texts, &mut left, &mut out);
+    }
+    if left == 0 {
         out.push_str("... line limit reached\n");
     }
     out

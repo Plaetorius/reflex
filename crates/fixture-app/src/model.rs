@@ -530,6 +530,7 @@ impl FixtureModel {
             frontmost: self.frontmost,
             window_title: Some(self.window_title()),
             root,
+            cuts: Vec::new(),
         }
     }
 

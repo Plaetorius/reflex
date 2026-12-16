@@ -20,6 +20,7 @@ fn tree(app: &str) -> AxTree {
         frontmost: true,
         window_title: None,
         root: AxNode::new("Application"),
+        cuts: Vec::new(),
     }
 }
 

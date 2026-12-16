@@ -1,0 +1,248 @@
+{
+  "command": "cargo run -p reflex-trials -- act --apps calendar --routes 1 --routines view_day --runs 3 --real --tag calendar-views-day-keys --i-understand-this-drives-real-apps",
+  "machine": "Apple M4 (this development machine)",
+  "measured_unix_ms": 1797385646249,
+  "results": {
+    "summary": [
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_day",
+        "route": "ui#1 press(cmd+1)",
+        "mode": "drive",
+        "runs": 3,
+        "ok": 3,
+        "time_to_done_ms": {
+          "n": 3,
+          "p50": 184.0,
+          "p95": 194.0,
+          "min": 164.0,
+          "max": 194.0
+        },
+        "time_to_first_action_ms": {
+          "n": 3,
+          "p50": 67.0,
+          "p95": 79.0,
+          "min": 65.0,
+          "max": 79.0
+        },
+        "skipped": 3,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "done",
+            3
+          ]
+        ]
+      }
+    ],
+    "runs": [
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_day",
+        "route": "ui#1 press(cmd+1)",
+        "mode": "drive",
+        "run": 1,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 184,
+        "time_to_first_action_ms": 79,
+        "elapsed_ms": 183,
+        "steps_run": 1,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(cmd+1)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 26.794,
+            "app_response_ms": 0.0,
+            "feedback_ms": 73.187
+          }
+        ],
+        "line_found": "none",
+        "focused_after": "List",
+        "before": {
+          "action": "ax_press(MenuItem#week-view-menu-item)",
+          "status": "done",
+          "elapsed_ms": 28
+        },
+        "first_true_ms": [
+          [
+            "value(role=MenuItem, id=day-view-menu-item) == \"1\"",
+            73
+          ],
+          [
+            "value(role=RadioButton, id=day-button) == \"1\"",
+            73
+          ]
+        ],
+        "polls": 3,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_day",
+        "route": "ui#1 press(cmd+1)",
+        "mode": "drive",
+        "run": 2,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 164,
+        "time_to_first_action_ms": 65,
+        "elapsed_ms": 163,
+        "steps_run": 1,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(cmd+1)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 13.905,
+            "app_response_ms": 0.0,
+            "feedback_ms": 63.067
+          }
+        ],
+        "line_found": "none",
+        "focused_after": "List",
+        "before": {
+          "action": "ax_press(MenuItem#week-view-menu-item)",
+          "status": "done",
+          "elapsed_ms": 1151
+        },
+        "first_true_ms": [
+          [
+            "value(role=MenuItem, id=day-view-menu-item) == \"1\"",
+            74
+          ],
+          [
+            "value(role=RadioButton, id=day-button) == \"1\"",
+            74
+          ]
+        ],
+        "polls": 3,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.view_day",
+        "route": "ui#1 press(cmd+1)",
+        "mode": "drive",
+        "run": 3,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 194,
+        "time_to_first_action_ms": 67,
+        "elapsed_ms": 194,
+        "steps_run": 1,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(cmd+1)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 14.679,
+            "app_response_ms": 13.842,
+            "feedback_ms": 81.728
+          }
+        ],
+        "line_found": "none",
+        "focused_after": "List",
+        "before": {
+          "action": "ax_press(MenuItem#week-view-menu-item)",
+          "status": "done",
+          "elapsed_ms": 1152
+        },
+        "first_true_ms": [
+          [
+            "value(role=MenuItem, id=day-view-menu-item) == \"1\"",
+            92
+          ],
+          [
+            "value(role=RadioButton, id=day-button) == \"1\"",
+            92
+          ]
+        ],
+        "polls": 3,
+        "refused": null,
+        "unexpected": null
+      }
+    ],
+    "cleanup": [
+      "calendar: was running before (left running)"
+    ],
+    "stopped": null
+  }
+}

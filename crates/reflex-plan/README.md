@@ -211,9 +211,13 @@ So 100 terms add **541 input tokens**, about $0.00005 at the input price or $0.0
 
 ### Spoken forms, off the request path
 
-`anthropic::generate_spoken_forms(terms, &provider, &SpokenLimits)` asks Claude how written names are said aloud ("NextJS" is "next j s" or "next js"), up to 50 names in one call. It is for when a term is added (D35), never for a request. The deterministic forms from `reflex-match` exist anyway; this only adds to them.
+`anthropic::generate_spoken_forms(terms, &provider, &SpokenLimits)` asks Claude how installed app names are said aloud ("iTerm2" is "i term two"), up to 50 names in one call. It is for when a term is added (D35), never for a request. The deterministic forms from `reflex-match` exist anyway; this only adds to them.
 
-- **What may be sent:** only terms whose source returns true from `TermSource::may_leave_the_machine_for_spoken_forms()`: installed app names and project dependency names. People, on-screen text and the user's own terms are dropped by `spoken::eligible_terms` before any body is built. Tests check the body built in memory and the body the fake API received.
+- **What may be sent:** only terms whose source returns true from `TermSource::may_leave_the_machine_for_spoken_forms()`. Since D37 that means installed app names only.
+  - Everything else is dropped by `spoken::eligible_terms` before any body is built: people, on-screen text, the user's own terms, the project's own name and its dependencies.
+  - Dependency names get spoken forms from the rules on the machine only.
+  - Eligibility is decided only by that method; this crate keeps no list of sources.
+  - Tests check the body built in memory and the body the fake API received.
 - **Not reachable from planning:**
   - It takes the concrete `AnthropicProvider`. The planner engine holds only a `dyn LlmProvider`, and a test checks the engine and planner sources never name it.
   - It does not start while planning is in flight on a session sharing the provider's spend guard: a turn is streaming, or planning was active less than 15 s ago (`SpendGuard::planning_busy`).
@@ -225,7 +229,7 @@ So 100 terms add **541 input tokens**, about $0.00005 at the input price or $0.0
 - **Output check:** every form must be lower-case words with single spaces: letters only, at most 10 words and 48 bytes, at most 4 forms per name. Anything else is dropped, and so is a name that was not asked for.
 - **On failure:** the call adds nothing and `SpokenForms::error` says why.
 
-Measured with `examples/spoken.rs`: one call sent 6 names and withheld 3. It used 282 input and 176 output tokens, an estimated $0.000116, in 1.45 s:
+Measured with `examples/spoken.rs` before D37, when dependency names were still sent: one call sent 6 names and withheld 3. It used 282 input and 176 output tokens, an estimated $0.000116, in 1.45 s. Today only the three app names would be sent. The example now sends 3 names and withholds 7; it has not been re-run.
 
 | Name | Forms |
 |---|---|
@@ -242,7 +246,7 @@ Measured with `examples/spoken.rs`: one call sent 6 names and withheld 3. It use
 
     CARGO_TARGET_DIR=target/reflex-plan cargo run -p reflex-plan --features anthropic --example spoken
 
-The first plans against the headless fixture world's tree with the real provider and prints the validated steps, the timing, the token usage and the guard's totals. The executor is not a dependency of this crate, so the steps are not run: each one is answered `not_run`. `--vocab N` adds a vocabulary block of N public software names. The second runs spoken-form generation on nine sample names.
+The first plans against the headless fixture world's tree with the real provider and prints the validated steps, the timing, the token usage and the guard's totals. The executor is not a dependency of this crate, so the steps are not run: each one is answered `not_run`. `--vocab N` adds a vocabulary block of N public software names. The second runs spoken-form generation on ten sample names, of which only the three app names are sent.
 
 ## Running the tests
 

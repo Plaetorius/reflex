@@ -80,12 +80,32 @@ CARGO_TARGET_DIR=target/reflex-trials cargo run -p reflex-trials -- observe \
 
 # phase 2: a dry run unless --real
 CARGO_TARGET_DIR=target/reflex-trials cargo run -p reflex-trials -- act \
-  [--apps ...] [--routes 0,1] [--runs 3] [--budget-ms MS] [--max-nodes N] \
+  [--apps ...] [--routines ID_PART] [--routes 0,1] [--runs 3] [--budget-ms MS] [--max-nodes N] \
   [--dump] [--real] [--tag NAME] --i-understand-this-drives-real-apps
 ```
 
 `observe` and `act` refuse to start without
-`--i-understand-this-drives-real-apps`. `--dump` prints a shape-only tree to
+`--i-understand-this-drives-real-apps`. `act --real` also refuses when the
+login window is in front (`lsappinfo front`), that is, when the screen is
+locked.
+
+A trial routine may carry two keys that only this runner reads (the store's
+parser ignores them):
+
+- `before`: one step run through the same executor before each run, after
+  the route's own launch step, so the goal does not already hold when the
+  routine starts (a Calendar view routine first switches to another view and
+  waits for that view's mark). It is reported apart and never counted in
+  time-to-done. A run whose goal still holds after it is reported as
+  `not_exercised_goal_holds_after_before`; one whose `before` fails as
+  `before_failed`. Neither counts as passed.
+- `poll`: predicates read every 50 ms through the reader during the run and
+  for 3 s after it. Each run records how long after the last delivery each
+  first read true (negative: it already held before the press).
+
+With `--dump`, a Calendar run 1 prints the window outline and the toolbar,
+radio group and tab group subtrees, shape only; a value is shown only when it
+is exactly `0` or `1`. `--dump` prints a shape-only tree to
 stdout. Results go to `results/*.json`; each file records the command that
 produced it.
 
@@ -122,6 +142,43 @@ time-to-done figures are in milliseconds.
 
 Each Notes and Calendar stop came from limit 7: after the run, the app that
 had been frontmost before the trial was in front again.
+
+Calendar views with `before` (2026-12-15, three runs per route, Calendar was
+already running and was left running). Time-to-done excludes `before`.
+
+| routine | route | ok/runs | time-to-done (ms) | menu mark first `1` (ms after delivery) | tab button first `1` (ms) |
+|---|---|---|---|---|---|
+| view_day | menu (AX press) | 2/3 (run 1: `before_failed`) | 1031, 1041 | 932, 936 | 58, 57 |
+| view_day | `cmd+1` | 3/3 | 164, 184, 194 | 73, 74, 92 | 73, 74, 92 |
+| view_week | menu (AX press) | 3/3 | 545, 984, 1044 | 431, 882, 926 | 48, 45, 41 |
+| view_week | `cmd+2` | 3/3 | 156, 165, 167 | 123, 60, 62 | 53, 60, 62 |
+| view_month | menu (AX press) | 3/3 | 1065, 1067, 1069 | 900, 902, 903 | 81, 80, 80 |
+| view_month | `cmd+3` | 3/3 | 224, 232, 245 | 60, 76, 98 | not polled |
+| view_year | menu (AX press) | 3/3 | 1215, 1219, 1221 | 952, 953, 954 | not polled |
+| view_year | `cmd+4` | 3/3 | 277, 277, 385 | 132, 133, 162 | not polled |
+
+The AX press on a View menu item blocks for about 900 ms (the app's reply
+time) while Calendar redraws; the toolbar's view switcher
+(`TabGroup#views-switcher`, `RadioButton#<view>-button`, value `1` when
+selected) reads `1` within about 40 to 90 ms of the press, while the menu
+mark only reads `1` once the press returns. The menu mark also never reached
+`1` while Calendar had no window (17 runs of the first attempt, before the
+`before` step ran after the launch step).
+
+Re-run with the view switcher button as the goal and step check
+(`results/act-calendar-views-tab.json`, same day, same conditions): every
+run acted, no retries, no late passes.
+
+| routine | menu (AX press): ok/runs, time-to-done median (ms) | keyboard: ok/runs, time-to-done median (ms) |
+|---|---|---|
+| view_day | 3/3, 158 | 3/3, 173 |
+| view_week | 3/3, 149 | 3/3, 154 |
+| view_month | 3/3, 221 | 3/3, 197 |
+| view_year | 3/3, 337 | 3/3, 275 |
+
+In this run the AX press did not block for 900 ms (dispatch about 17 ms),
+so that delay is not explained. The menu mark often read `1` before the
+press was delivered (about -45 ms), so it is not a reliable check.
 
 ## Trial artifacts left on the machine
 

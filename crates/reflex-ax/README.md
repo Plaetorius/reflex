@@ -55,7 +55,9 @@ The accessibility layer of Reflex and its model-free checker.
     with no event (`with_rereads` changes or disables this). Some apps, such
     as Notes, post almost no notifications, and a check whose state is
     already true must not wait for its timeout. That is three reads at most,
-    not a poll.
+    not a poll. A re-read is skipped only when another read started less
+    than 50 ms before it was due (counted from the start of the read, so a
+    long first snapshot does not stand in for a later re-read).
   - A read passes only on `judge(..) == Truth::True`. False and unknown
     both keep it waiting. A timeout is `TimedOut`, with no last evaluation,
     so an unknown verdict never passes.
@@ -110,8 +112,15 @@ The accessibility layer of Reflex and its model-free checker.
       It refuses with `Ambiguous` when another snapshot look-alike has the
       same content, when the 4-level / 64-node bound left part of the
       target's subtree out, or when a value in it was not read (secure or
-      failed). A live look-alike whose content is incomplete is never
-      taken.
+      failed). Incomplete content never excludes a row either: a look-alike,
+      in the snapshot or live, whose content was not fully read counts as
+      a possible match and causes a refusal, unless a part read on both
+      sides already differs. The comparison has three answers (same,
+      differs, unknown), like `judge`. A node inside a row that the walk
+      cut (`AxTree::cuts`) ends that row's content at its place: what the
+      cut hid is unknown, so the row is never "different" because of it.
+      Rows no cut touched compare exactly, even in a partial tree. A
+      partial tree with no cut paths recorded leaves every row unknown.
     - Cost per level of the path: one read per live child; with
       look-alikes, up to 64 more reads, plus value reads, per look-alike.
       All of it counts against `max_nodes`.
@@ -139,7 +148,10 @@ The accessibility layer of Reflex and its model-free checker.
     cap, time budget, row cap, a `WebArea` with no children (not built yet),
     or an accessibility error on any read other than "no value" or
     "attribute unsupported". `snapshot_with_cuts` returns where,
-    as `Cut { path, reason }` with paths for `AxNode::at_path`.
+    as `Cut { path, reason }` with paths for `AxNode::at_path`. The tree
+    itself carries the same paths in `AxTree::cuts` (no reasons), so
+    `partial == !cuts.is_empty()` for every tree this crate builds; the
+    small tree behind `quick_eval` has one cut at the root.
   - `quick_eval(app, predicate)` answers `window.title`, `frontmost`,
     `focused(..)` without an index, `focused.value` and `&&`/`||`/`!` over
     them from the focused element and window, without a walk. Other

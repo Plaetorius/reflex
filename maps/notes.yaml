@@ -4,18 +4,20 @@
 # README "Results", trial file trials/notes.yaml). Bundle id com.apple.Notes
 # as used by that trial's launch steps.
 #
-# What is verified: on the current executor both routes passed 3 of 3
-# (results act-recheck2-notes.json): keyboard cmd+n and File > New Note by
-# accessibility, each followed by typing.
+# Verified live on the current code (results act-recheck3-notes.json, with
+# this map's own new-note check, focused(role=TextArea) &&
+# focused.value == ""): both routes passed 3 of 3, every new-note step
+# acted, no late check passes. Time-to-done median 3.3 s by the menu and
+# 4.8 s by the keyboard, so the menu route is listed first: both routes sit
+# on the keyboard rung, and until per-route times are recorded the list
+# order decides.
 #
-# What holds it back (status stays shadow):
-# - Time-to-done was about 25 s per run. Reading Notes' tree is slow (a note
-#   table of about 4000 nodes comes before the editor); the fix is pending
-#   in reflex-ax. Promote after it lands and a re-run is fast.
-# - The new-note check here reads "the focused text area is empty"
-#   (focused.value == ""). The trial ran with "the focused text area lacks
-#   the trial mark", so this exact check has not been evaluated live, and no
-#   trial-evidence line is recorded for it.
+# The trial wrote the launch check as frontmost(com.apple.Notes); this map
+# spells the same predicate frontmost(notes).
+#
+# Remaining caveat: time-to-done is 3 to 5 s because each read of Notes'
+# accessibility tree takes about 250 to 340 ms (a note table of about 4000
+# nodes comes before the editor).
 #
 # No "open Notes" routine here: the store generates "open / launch / switch
 # to Notes" from the installed app (a direct launch by bundle id), and the
@@ -47,26 +49,27 @@ routines:
     # already holding the text satisfies it.
     goal: 'value(role=TextArea) contains "{text}"'
     reversible: true # an added note; deleting it undoes it
-    # unverified: needs a live check (the empty-field check has not run live;
-    # 25 s time-to-done until the reflex-ax fix lands)
-    status: shadow
+    status: active
+    # Map route keys; the trial listed the keyboard route first.
+    # trial-evidence: 2026-12-15 route=ui#0 trial-route=ui#1 runs=3 ok=3 results=crates/reflex-trials/results/act-recheck3-notes.json
+    # trial-evidence: 2026-12-15 route=ui#1 trial-route=ui#0 runs=3 ok=3 results=crates/reflex-trials/results/act-recheck3-notes.json
     valid_for: { app: notes }
     routes:
-      - via: ui # ui#0, keyboard
+      - via: ui # ui#0, File > New Note pressed by accessibility
         steps:
           - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
-          # always: never skipped, or the typing would land in an existing note
-          - press: cmd+n
+          - ax_press: { role: MenuItem, title: "New Note" }
             always: true
             expect: 'focused(role=TextArea) && focused.value == ""'
             timeout_ms: 20000
           - type: "{text}"
             expect: 'value(role=TextArea) contains "{text}"'
             timeout_ms: 20000
-      - via: ui # ui#1, File > New Note pressed by accessibility
+      - via: ui # ui#1, keyboard
         steps:
           - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
-          - ax_press: { role: MenuItem, title: "New Note" }
+          # always: never skipped, or the typing would land in an existing note
+          - press: cmd+n
             always: true
             expect: 'focused(role=TextArea) && focused.value == ""'
             timeout_ms: 20000

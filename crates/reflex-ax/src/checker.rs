@@ -25,7 +25,7 @@ pub const DEFAULT_REREADS: [Duration; 3] = [
     Duration::from_millis(1000),
 ];
 
-/// A re-read is skipped when the state was read this recently.
+/// A re-read is skipped when a read started this recently before it was due.
 const RECENT: Duration = Duration::from_millis(50);
 
 /// A [`Checker`] driven by an [`AxSource`]'s change notifications.
@@ -167,7 +167,9 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
             };
             return (outcome, Some(tree));
         }
-        let mut last_read = Instant::now();
+        // Every read counts from when it started: a long first snapshot
+        // must not stand in for a re-read due after its start.
+        let mut last_read = eval_start;
         let mut rereads = self
             .rereads
             .iter()

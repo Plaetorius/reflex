@@ -94,11 +94,17 @@ impl TermSource {
     }
 
     /// True when a term of this source may be sent to a cloud model to
-    /// generate its spoken forms. Only public names qualify: app names and
-    /// dependency names. Names of people, on-screen text, the user's own
-    /// terms and the project's own name never do.
+    /// generate its spoken forms. Only the names of installed apps qualify:
+    /// they are product names. Names of people, on-screen text, the user's
+    /// own terms, the project's own name and its dependencies never do.
+    ///
+    /// Dependencies were allowed at first. They are not any more: whether a
+    /// dependency name is public depends on registry settings spread over
+    /// manifests, parent folders, user configuration and the environment,
+    /// and a scan that misses one sends a private package name to the
+    /// cloud. Every term still gets spoken forms from rules on the machine.
     pub fn may_leave_the_machine_for_spoken_forms(self) -> bool {
-        matches!(self, TermSource::InstalledApp | TermSource::Project)
+        matches!(self, TermSource::InstalledApp)
     }
 }
 
@@ -163,7 +169,7 @@ mod tests {
         assert!(!TermSource::ProjectName.may_leave_the_machine_for_spoken_forms());
         assert!(TermSource::ProjectName.may_be_stored());
         assert!(TermSource::InstalledApp.may_leave_the_machine_for_spoken_forms());
-        assert!(TermSource::Project.may_leave_the_machine_for_spoken_forms());
+        assert!(!TermSource::Project.may_leave_the_machine_for_spoken_forms());
         assert!(TermSource::Entity.may_be_stored());
     }
 

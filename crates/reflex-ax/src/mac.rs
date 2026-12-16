@@ -78,8 +78,10 @@
 //! [`AxNode::scrub_secure`] before it is returned.
 
 use crate::eval::{judge_with, Facts, Truth};
-use crate::locate::{locate, Identity, Refusal};
-use crate::walk::{fill_value, node_of, walk, Cut, CutReason, Element, Focus, Limits, Read};
+use crate::locate::{locate, Cuts, Identity, Refusal};
+use crate::walk::{
+    cut_paths, fill_value, node_of, walk, Cut, CutReason, Element, Focus, Limits, Read,
+};
 use objc2_app_kit::NSRunningApplication;
 use objc2_application_services::{
     AXCopyMultipleAttributeOptions, AXError, AXIsProcessTrusted, AXObserver, AXUIElement, AXValue,
@@ -335,7 +337,8 @@ impl MacAx {
 
     /// A snapshot and the places where it is incomplete.
     ///
-    /// [`AxTree::partial`] is true exactly when the list is not empty. Each
+    /// [`AxTree::partial`] is true exactly when the list is not empty, and
+    /// [`AxTree::cuts`] holds the same paths (without reasons, each once). Each
     /// [`Cut`] gives the path of the affected node in the returned tree
     /// ([`AxNode::at_path`]) and why. A tree is cut when:
     ///
@@ -431,6 +434,7 @@ impl MacAx {
             frontmost,
             window_title,
             root: root_node,
+            cuts: cut_paths(&root_cuts),
         };
         Ok((tree, root_cuts))
     }
@@ -511,8 +515,14 @@ impl MacAx {
         let names = Names::new();
         let timeout = self.timeout_secs();
         let root = MacEl::application(now, &names, timeout);
-        let found =
-            locate(root, &tree.root, path, self.config.max_nodes).map_err(LocateError::Refused)?;
+        let found = locate(
+            root,
+            &tree.root,
+            Cuts::of(tree),
+            path,
+            self.config.max_nodes,
+        )
+        .map_err(LocateError::Refused)?;
         Ok(MacElement {
             el: found.el,
             app: tree.app.clone(),
@@ -1267,6 +1277,8 @@ impl Quick<'_> {
             frontmost,
             window_title,
             root,
+            // Everything but the focused element is left out.
+            cuts: vec![Vec::new()],
         };
         let facts = Facts {
             frontmost_read: needs.front,

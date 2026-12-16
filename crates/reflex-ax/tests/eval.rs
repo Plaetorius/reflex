@@ -23,6 +23,7 @@ fn tree() -> AxTree {
             children: vec![first, second, list],
             ..Default::default()
         },
+        cuts: Vec::new(),
     }
 }
 fn parsed(s: &str) -> Predicate {
@@ -162,6 +163,7 @@ fn secure_values_never_match_or_appear_in_explanations() {
             children: vec![n],
             ..Default::default()
         },
+        cuts: Vec::new(),
     };
     let focused = parsed("focused.value contains hunter2");
     let value = parsed("value(id=password) == hunter2");

@@ -38,9 +38,10 @@ mod mac {
     use reflex_trials::host::{permissions, Host};
     use reflex_trials::observe::{observe as observe_app, Caps, Observation, ObserveConfig};
     use reflex_trials::report::{self, Saved, MACHINE};
-    use reflex_trials::shape::{modal_count, shape_dump};
+    use reflex_trials::shape::{modal_count, shape_dump, structure_dump};
     use reflex_trials::trials::{
-        act_table, load, run_once, step_lines, summarize, trial_for, RunResult, RunSpec, MARK,
+        act_table, latency_table, load, load_extras, run_once, step_lines, summarize, trial_for,
+        RunResult, RunSpec, MARK,
     };
     use reflex_types::{
         now_unix_ms, AppId, AxSource, CancelToken, ExecMode, Route, Routine, SlotValues, Step,
@@ -242,6 +243,32 @@ mod mac {
         matches!(out.status, RunStatus::Done)
     }
 
+    /// Refuses when the login window is in front (the screen is locked):
+    /// real input would go nowhere, or to the lock screen.
+    fn screen_unlocked() -> Result<(), String> {
+        let front = std::process::Command::new("lsappinfo")
+            .arg("front")
+            .output()
+            .map_err(|e| format!("lsappinfo front: {}", e.kind()))?;
+        let asn = String::from_utf8_lossy(&front.stdout).trim().to_owned();
+        let info = std::process::Command::new("lsappinfo")
+            .args(["info", "-only", "bundleid", &asn])
+            .output()
+            .map_err(|e| format!("lsappinfo info: {}", e.kind()))?;
+        let text = String::from_utf8_lossy(&info.stdout);
+        if text.contains("com.apple.loginwindow") {
+            return Err(
+                "the screen is locked (loginwindow is in front); stopped before any input".into(),
+            );
+        }
+        if asn.is_empty() || !info.status.success() {
+            return Err(
+                "could not tell whether the screen is locked; stopped before any input".into(),
+            );
+        }
+        Ok(())
+    }
+
     /// `act`: phase 2. Dry run unless `--real`.
     pub fn act(args: &Args) -> Result<(), String> {
         let perms = permissions();
@@ -250,6 +277,9 @@ mod mac {
         }
         if args.real && !perms.input_monitoring {
             return Err("--real needs Input Monitoring (the stop key)".into());
+        }
+        if args.real {
+            screen_unlocked()?;
         }
         let mode = if args.real {
             ExecMode::Drive
@@ -300,7 +330,15 @@ mod mac {
                 }
             }
             let (routines, _) = load(&trial)?;
+            let extras = load_extras(&trial)?;
             'routes: for routine in &routines {
+                if args
+                    .routines
+                    .as_ref()
+                    .is_some_and(|f| !routine.id.as_str().contains(f.as_str()))
+                {
+                    continue;
+                }
                 for route in 0..routine.routes.len() {
                     if args.routes.as_ref().is_some_and(|r| !r.contains(&route)) {
                         continue;
@@ -320,6 +358,10 @@ mod mac {
                                 run,
                                 app: app.clone(),
                                 front_before: front_before.clone(),
+                                extras: extras
+                                    .get(routine.id.as_str())
+                                    .cloned()
+                                    .unwrap_or_default(),
                             },
                         );
                         if spec.key == "fixture" && args.real {
@@ -328,7 +370,20 @@ mod mac {
                         print!("{}", step_lines(&r));
                         if args.dump && run == 1 && args.real {
                             if let Ok(t) = host.ax.snapshot(&app) {
-                                println!("{}", shape_dump(&t, 120, 3));
+                                if spec.key == "calendar" {
+                                    println!(
+                                        "{}",
+                                        structure_dump(
+                                            &t,
+                                            &["Toolbar", "RadioGroup", "TabGroup"],
+                                            4,
+                                            8,
+                                            250
+                                        )
+                                    );
+                                } else {
+                                    println!("{}", shape_dump(&t, 120, 3));
+                                }
                             }
                         }
                         let bad = !r.ok && r.refused.is_none();
@@ -401,6 +456,9 @@ mod mac {
         }
         let rows = summarize(&runs);
         println!("\n{}", act_table(&rows));
+        if runs.iter().any(|r| !r.first_true_ms.is_empty()) {
+            println!("{}", latency_table(&runs));
+        }
         for c in &cleanup {
             println!("cleanup: {c}");
         }
@@ -425,6 +483,9 @@ mod mac {
         if let Some(r) = &args.routes {
             let r: Vec<String> = r.iter().map(usize::to_string).collect();
             command.push_str(&format!(" --routes {}", r.join(",")));
+        }
+        if let Some(f) = &args.routines {
+            command.push_str(&format!(" --routines {f}"));
         }
         command.push_str(&format!(" --runs {}", args.runs));
         if let Some(b) = args.budget_ms {

@@ -500,9 +500,13 @@ fn private_names_are_never_offered_for_cloud_spoken_forms() {
 
     let offered: Vec<Term> = store.terms_without_extra_forms(None).unwrap();
     let names: Vec<&str> = offered.iter().map(|t| t.canonical.as_str()).collect();
-    assert!(names.contains(&"Obsidian"));
-    assert!(names.contains(&"tokio"));
+    assert_eq!(
+        names,
+        ["Obsidian"],
+        "only installed app names may leave (D37)"
+    );
     for never in [
+        "tokio", // a public dependency: still never sent (D37)
         "Notes",
         "serde",
         "my-project",

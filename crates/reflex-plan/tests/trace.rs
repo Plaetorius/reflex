@@ -36,6 +36,7 @@ fn tree() -> AxTree {
         frontmost: true,
         window_title: None,
         root,
+        cuts: Vec::new(),
     }
 }
 

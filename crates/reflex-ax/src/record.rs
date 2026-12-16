@@ -179,6 +179,7 @@ mod tests {
             frontmost: false,
             window_title: None,
             root,
+            cuts: Vec::new(),
         }
     }
 

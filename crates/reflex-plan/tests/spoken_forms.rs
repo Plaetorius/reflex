@@ -8,42 +8,48 @@ use reflex_types::{Term, TermSource};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// Names that must never be sent, one per source that may not leave.
+/// Names that must never be sent, one per source that may not leave
+/// (D37: dependencies and the project's own name included).
 const PRIVATE: &[(&str, TermSource)] = &[
     ("Maria Lopez", TermSource::Entity),
     ("Quarterly Plan Draft", TermSource::OnScreen),
     ("myprivateword", TermSource::User),
+    ("serde_json", TermSource::Project),
+    ("acme-internal-tool", TermSource::ProjectName),
 ];
 
 fn mixed() -> Vec<Term> {
-    let mut v = vec![
-        Term::new("NextJS", TermSource::InstalledApp),
-        Term::new("serde_json", TermSource::Project),
-    ];
+    let mut v = vec![Term::new("Xcode", TermSource::InstalledApp)];
     v.extend(PRIVATE.iter().map(|(n, s)| Term::new(n, *s)));
-    v.push(Term::new("NextJS", TermSource::Project));
+    v.push(Term::new("Xcode", TermSource::InstalledApp));
     v.push(Term::new(&"a".repeat(65), TermSource::InstalledApp));
     v.push(Term::new("bad\nname", TermSource::InstalledApp));
     v
 }
 
 #[test]
-fn only_app_and_dependency_names_are_eligible() {
+fn only_installed_app_names_are_eligible() {
     assert_eq!(
         eligible_terms(&mixed(), &SpokenLimits::default()),
-        ["NextJS", "serde_json"]
+        ["Xcode"]
     );
+    for (name, source) in PRIVATE {
+        assert!(
+            eligible_terms(&[Term::new(name, *source)], &SpokenLimits::default()).is_empty(),
+            "{source:?} term {name} is eligible"
+        );
+    }
 }
 
 #[test]
-fn the_request_body_holds_no_entity_on_screen_or_user_term() {
+fn the_request_body_holds_no_entity_on_screen_user_or_project_term() {
     let limits = SpokenLimits::default();
     let names = eligible_terms(&mixed(), &limits);
     let body = request_body(&AnthropicConfig::default(), &names, &limits).to_string();
     for (name, _) in PRIVATE {
         assert!(!body.contains(name), "{name} leaked into {body}");
     }
-    assert!(body.contains("NextJS") && body.contains("serde_json"));
+    assert!(body.contains("Xcode"));
     assert!(body.contains(r#""max_tokens":2048"#), "{body}");
     assert!(!body.contains("cache_control"));
 }
