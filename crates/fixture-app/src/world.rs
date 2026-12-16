@@ -413,6 +413,17 @@ impl AxSource for FixtureWorld {
         }
     }
 
+    /// `Ok(true)` while the fixture runs (from the start, after a launch or a
+    /// deep link), `Ok(false)` after a quit. Any other app is unknown to this
+    /// world: [`AxError::AppNotFound`], which callers read as "not known".
+    /// Like the process list it stands for, this ignores [`set_trusted`].
+    ///
+    /// [`set_trusted`]: FixtureWorld::set_trusted
+    fn running(&self, app: &AppId) -> Result<bool, AxError> {
+        check_app(app)?;
+        Ok(self.lock().actual.running())
+    }
+
     fn snapshot(&self, app: &AppId) -> Result<AxTree, AxError> {
         let st = self.lock();
         if !st.trusted {

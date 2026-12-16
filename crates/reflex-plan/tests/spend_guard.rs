@@ -3,8 +3,8 @@
 //! holds no request text.
 
 use reflex_plan::anthropic::{
-    ledger_line, worst_case_cost, year_month, BudgetLimits, BudgetWarning, Period, PriceCard,
-    SpendGuard, SpendRecord, TurnUsage,
+    ledger_line, worst_case_cost, year_month, BudgetLimits, BudgetRefusal, BudgetWarning, Period,
+    PriceCard, SpendGuard, SpendRecord, TurnUsage,
 };
 use reflex_types::LlmError;
 use std::path::PathBuf;
@@ -76,7 +76,15 @@ fn dates_are_utc_calendar_months() {
 fn a_call_above_the_per_request_limit_is_refused_before_sending() {
     let now = Arc::new(AtomicU64::new(DEC_15));
     let g = guard(None, &now);
-    let msg = message(g.check(0.03).unwrap_err());
+    let refusal = g.check(0.03).unwrap_err();
+    assert_eq!(
+        refusal,
+        BudgetRefusal::PerRequest {
+            estimate_usd: 0.03,
+            limit_usd: 0.02
+        }
+    );
+    let msg = message(refusal.into());
     assert!(msg.contains("per-request limit $0.0200"), "{msg}");
     assert!(g.check(0.01).is_ok());
     // A typical text turn's worst case is far below the default limit.
@@ -94,7 +102,13 @@ fn day_and_month_limits_refuse_with_a_message_the_app_can_show() {
     }
     assert!(g.check(0.019).is_ok());
     g.record(call(DEC_15 + 24, 0.02)).unwrap();
-    let msg = message(g.check(0.001).unwrap_err());
+    let refusal = g.check(0.001).unwrap_err();
+    assert!(
+        matches!(refusal, BudgetRefusal::Daily { spent_usd, limit_usd }
+            if (spent_usd - 0.50).abs() < 1e-9 && limit_usd == 0.50),
+        "{refusal:?}"
+    );
+    let msg = message(refusal.into());
     assert_eq!(msg, "daily fallback budget reached: $0.50 of $0.50");
 
     // Next days: each day is fresh, the month is not. A call already sent
@@ -104,8 +118,15 @@ fn day_and_month_limits_refuse_with_a_message_the_app_can_show() {
     }
     now.store(DEC_15 + 2 * DAY, Ordering::SeqCst);
     g.record(call(DEC_15 + 2 * DAY, 0.03)).unwrap();
-    let msg = message(g.check(0.001).unwrap_err());
-    assert_eq!(msg, "monthly fallback budget reached: $1.01 of $1.00");
+    let refusal = g.check(0.001).unwrap_err();
+    assert!(
+        matches!(refusal, BudgetRefusal::Monthly { limit_usd, .. } if limit_usd == 1.00),
+        "{refusal:?}"
+    );
+    assert_eq!(
+        refusal.to_string(),
+        "monthly fallback budget reached: $1.01 of $1.00"
+    );
 }
 
 #[test]
@@ -219,7 +240,8 @@ fn a_ledger_deleted_while_running_or_damaged_never_resets_spend() {
         "garbage\n".to_owned() + &ledger_line(&call(DEC_15, 0.01)),
     )
     .unwrap();
-    let msg = message(g.check(0.001).unwrap_err());
-    assert!(msg.contains("damaged at line 1"), "{msg}");
+    let refusal = g.check(0.001).unwrap_err();
+    assert_eq!(refusal, BudgetRefusal::LedgerDamaged { line: 1 });
+    assert!(refusal.to_string().contains("damaged at line 1"));
     std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).ok();
 }

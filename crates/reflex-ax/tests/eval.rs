@@ -1,6 +1,6 @@
 //! Tests predicate evaluation and explanations over accessibility trees.
 
-use reflex_ax::{eval, explain, judge, proven, Truth};
+use reflex_ax::{eval, explain, judge, judge_knowing, proven, RunningFacts, Truth};
 
 use reflex_types::{AppId, AxNode, AxTree, CmpOp, Predicate, Selector, TextOp};
 
@@ -441,4 +441,40 @@ fn a_secure_value_gives_no_verdict_known_or_possibly_secure() {
     // Value predicates never pass on a secure node, so `||` still decides
     // through another part.
     assert_eq!(judge(&parsed("focused.value == x || exists(id=pw)"), &t), T);
+}
+
+#[test]
+fn running_is_read_from_the_process_list_not_the_tree() {
+    use Truth::{False as F, True as T, Unknown as U};
+    let t = tree();
+    // A tree alone: its own app runs (case ignored); any other is unknown,
+    // and a negation of unknown is unknown.
+    for (text, want) in [
+        (r#"running("fixture")"#, T),
+        (r#"running("FIXTURE")"#, T),
+        (r#"!running("fixture")"#, F),
+        (r#"running("other")"#, U),
+        (r#"!running("other")"#, U),
+        (r#"!running("other") || exists(role=List)"#, T),
+    ] {
+        assert_eq!(judge(&parsed(text), &t), want, "{text}");
+    }
+    // Plain `eval` stays two-valued: false for another app.
+    assert!(!eval(&parsed(r#"running("other")"#), &t));
+    assert!(eval(&parsed(r#"running("fixture")"#), &t));
+    // With the source's answers.
+    let mut running = RunningFacts::default();
+    running.insert("other".into(), false);
+    running.insert("fixture".into(), false);
+    for (text, want) in [
+        (r#"running("other")"#, F),
+        (r#"!running("other")"#, T),
+        // The answer is fresher than the tree: the app has quit since.
+        (r#"running("fixture")"#, F),
+        (r#"running("third")"#, U),
+    ] {
+        assert_eq!(judge_knowing(&parsed(text), &t, &running), want, "{text}");
+    }
+    assert_eq!(running.get(&"OTHER".into()), Some(false));
+    assert!(explain(&parsed(r#"running("other")"#), &t).contains("process list"));
 }

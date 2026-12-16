@@ -305,6 +305,16 @@ false` or `unknown (read only in part)`), the record keeping the kind
 only. Also on a partial tree: no dialog context, and a missing target is
 `TargetUnknown`; the step notes say `partial`.
 
+**Processes.** `running(app)` is read from the process list
+(`AxSource::running`), asked fresh at every read of a check, a goal, a
+skip or a late pass (`reflex_ax::RunningFacts::ask` with `judge_knowing` /
+`proven_knowing`), never from a tree. A check or goal made only of
+`running` and `frontmost` parts reads no tree at all and is polled until
+its timeout, so `!running(app)` holds once a quit app is gone although it
+has no tree left, and an app not running before a quit routine is a goal
+already true. A process list that does not answer is unknown, which
+never passes, negated or not: the check or goal fails at its timeout.
+
 **Unanswered reads.** A source error while a step or goal is checked (the
 app "did not answer", is not registered yet, has no window yet: a cold
 start) is unknown, not a failed check: the check is tried again until the

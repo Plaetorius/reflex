@@ -32,8 +32,8 @@ mod budget;
 mod http;
 
 pub use budget::{
-    ledger_line, worst_case_cost, year_month, BudgetLimits, BudgetWarning, Period, PlanningTurn,
-    SpendGuard, SpendRecord, SpendReport, LEDGER_FILE, PLANNING_QUIET_MS,
+    ledger_line, worst_case_cost, year_month, BudgetLimits, BudgetRefusal, BudgetWarning, Period,
+    PlanningTurn, SpendGuard, SpendRecord, SpendReport, LEDGER_FILE, PLANNING_QUIET_MS,
 };
 
 #[cfg(feature = "anthropic")]

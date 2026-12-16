@@ -28,7 +28,10 @@ mod walk;
 mod mac;
 
 pub use checker::{EventChecker, QuickCheck, DEFAULT_SLICE};
-pub use eval::{eval, explain, explain_redacting, judge, proven, Truth};
+pub use eval::{
+    eval, explain, explain_redacting, judge, judge_knowing, proven, proven_knowing, RunningFacts,
+    Truth,
+};
 pub use locate::{Identity, Refusal};
 pub use record::{
     hide_unsafe_identifier, hide_unsafe_identifiers, identifier_is_safe_to_record, ShownTexts,

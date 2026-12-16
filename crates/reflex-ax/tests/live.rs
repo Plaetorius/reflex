@@ -28,7 +28,7 @@
 use fixture_app::{app_id, ids, titles, REACTION_CELLS};
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFArray, CFRetained, CFString, CFType};
-use reflex_ax::{eval, CutReason, EventChecker, MacAx, MacAxConfig};
+use reflex_ax::{eval, CutReason, EventChecker, MacAx, MacAxConfig, Truth};
 use reflex_types::{
     now_unix_ms, AxError as RxError, AxEventKind, AxNode, AxSource, AxTree, CancelToken,
     CheckOutcome, Checker, Predicate, Selector,
@@ -830,6 +830,9 @@ impl AxSource for Muted {
     fn snapshot(&self, app: &reflex_types::AppId) -> Result<AxTree, RxError> {
         self.ax.snapshot(app)
     }
+    fn running(&self, app: &reflex_types::AppId) -> Result<bool, RxError> {
+        self.ax.running(app)
+    }
     fn subscribe(
         &self,
         _app: &reflex_types::AppId,
@@ -1010,4 +1013,76 @@ fn front_pid_follows_a_second_fixture_copy_at_once() {
         median(delays.clone()),
         delays.iter().max().unwrap()
     );
+}
+
+#[test]
+#[ignore]
+fn a_verified_location_admits_only_that_copy() {
+    let _serial = serial();
+    let fx = Fixture::start();
+    let app = app_id();
+    // Registered at this package's own copy (through a non-canonical
+    // spelling): reads go on, and it runs.
+    let spelled = fx.app.join("Contents").join("..");
+    fx.ax
+        .register_at(app.clone(), "dev.reflex.fixture", &spelled);
+    assert_eq!(
+        fx.ax.verified_path(&app),
+        Some(fx.app.canonicalize().unwrap())
+    );
+    assert_eq!(fx.ax.resolve_pid(&app).unwrap(), fx.pid);
+    assert!(fx.ax.snapshot(&app).is_ok());
+    assert_eq!(fx.ax.is_running(&app), Truth::True);
+    // Registered elsewhere: the pinned process is another copy, so it is
+    // not the app. No tree, no subscription, and the app is not running.
+    let elsewhere = fx.app.with_file_name("Elsewhere.app");
+    fx.ax
+        .register_at(app.clone(), "dev.reflex.fixture", &elsewhere);
+    for result in [
+        fx.ax.resolve_pid(&app).map(|_| ()),
+        fx.ax.snapshot(&app).map(|_| ()),
+    ] {
+        assert!(matches!(result, Err(RxError::AppNotFound(_))), "{result:?}");
+    }
+    assert!(matches!(
+        fx.ax.subscribe(&app),
+        Err(RxError::AppNotFound(_))
+    ));
+    assert_eq!(fx.ax.is_running(&app), Truth::False);
+    // Held by bundle id too: the bundle id as app id is not a way around.
+    let by_bundle = reflex_types::AppId::from("dev.reflex.fixture");
+    fx.ax.pin_process(by_bundle.clone(), fx.pid);
+    assert!(matches!(
+        fx.ax.snapshot(&by_bundle),
+        Err(RxError::AppNotFound(_))
+    ));
+    fx.ax.unpin_process(by_bundle);
+    // Nothing of a bundle runs: false. An id that names no bundle: unknown.
+    let ax = MacAx::new();
+    assert_eq!(
+        ax.is_running(&reflex_types::AppId::from("dev.reflex.no-such-app")),
+        Truth::False
+    );
+    assert_eq!(
+        ax.is_running(&reflex_types::AppId::from("nosuchname")),
+        Truth::Unknown
+    );
+    // The same through `AxSource::running` and the quick path, which reads
+    // no tree (and needs no process of the app checked for `running` alone).
+    let no_such = reflex_types::AppId::from("dev.reflex.no-such-app");
+    assert_eq!(ax.running(&no_such).ok(), Some(false));
+    assert!(ax
+        .running(&reflex_types::AppId::from("nosuchname"))
+        .is_err());
+    let quick = |p: &str| ax.quick_eval(&no_such, &p.parse::<Predicate>().unwrap());
+    assert_eq!(
+        quick(r#"!running("dev.reflex.no-such-app")"#).map(|r| r.ok()),
+        Some(Some(true))
+    );
+    assert!(matches!(quick(r#"!running("nosuchname")"#), Some(Err(_))));
+    // The pinned fixture, through the source: running.
+    let fresh = MacAx::new();
+    fresh.pin_process(app.clone(), fx.pid);
+    assert_eq!(fresh.running(&app).ok(), Some(true));
+    fx.check_alive();
 }

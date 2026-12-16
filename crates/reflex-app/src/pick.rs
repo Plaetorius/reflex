@@ -131,21 +131,21 @@ pub enum Picked {
 
 /// Sorts a picker's answer.
 pub fn classify(r: Result<RoutinePick, PickError>) -> Picked {
+    use reflex_plan::anthropic::BudgetRefusal;
     match r {
         Ok(p) if p.routine.is_some() && p.rejected.is_none() => Picked::Routine(p),
         Ok(_) => Picked::Nothing,
         Err(PickError::Llm(LlmError::Cancelled)) => Picked::Cancelled,
-        // The guard's refusals are provider errors with a fixed wording.
-        Err(PickError::Llm(LlmError::Provider(m))) if m.contains("daily fallback budget") => {
-            Picked::Budget("Daily budget reached")
-        }
-        Err(PickError::Llm(LlmError::Provider(m))) if m.contains("monthly fallback budget") => {
-            Picked::Budget("Monthly budget reached")
-        }
-        Err(PickError::Llm(LlmError::Provider(m))) if m.contains("per-request limit") => {
-            Picked::Budget("Request over the per-request budget")
-        }
-        Err(e) => Picked::Failed(e.to_string()),
+        // Refused by the spend guard before anything was sent.
+        Err(PickError::Budget(b)) => Picked::Budget(match b {
+            BudgetRefusal::Daily { .. } => "Daily budget reached",
+            BudgetRefusal::Monthly { .. } => "Monthly budget reached",
+            BudgetRefusal::PerRequest { .. } => "Request over the per-request budget",
+            BudgetRefusal::LedgerUnreadable | BudgetRefusal::LedgerDamaged { .. } => {
+                "Spend ledger cannot be read"
+            }
+        }),
+        Err(e @ (PickError::Input(_) | PickError::Llm(_))) => Picked::Failed(e.to_string()),
     }
 }
 
@@ -196,12 +196,39 @@ mod tests {
 
     #[test]
     fn guard_refusals_become_one_fixed_line() {
-        let e = |m: &str| Err(PickError::Llm(LlmError::Provider(m.into())));
+        use reflex_plan::anthropic::BudgetRefusal;
+        let b = |r| classify(Err(PickError::Budget(r)));
         assert_eq!(
-            classify(e("daily fallback budget reached: $1.00 of $1.00")),
+            b(BudgetRefusal::Daily {
+                spent_usd: 1.0,
+                limit_usd: 1.0
+            }),
             Picked::Budget("Daily budget reached")
         );
-        assert!(matches!(classify(e("network down")), Picked::Failed(_)));
+        assert_eq!(
+            b(BudgetRefusal::Monthly {
+                spent_usd: 9.0,
+                limit_usd: 9.0
+            }),
+            Picked::Budget("Monthly budget reached")
+        );
+        assert_eq!(
+            b(BudgetRefusal::PerRequest {
+                estimate_usd: 1.0,
+                limit_usd: 0.1
+            }),
+            Picked::Budget("Request over the per-request budget")
+        );
+        assert_eq!(
+            b(BudgetRefusal::LedgerUnreadable),
+            Picked::Budget("Spend ledger cannot be read")
+        );
+        // The old wording as a provider error is not a budget refusal.
+        let e = |m: &str| Err(PickError::Llm(LlmError::Provider(m.into())));
+        assert!(matches!(
+            classify(e("daily fallback budget reached: $1.00 of $1.00")),
+            Picked::Failed(_)
+        ));
         assert_eq!(
             classify(Err(PickError::Llm(LlmError::Cancelled))),
             Picked::Cancelled

@@ -36,6 +36,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var engine: Engine?
     private let overlay = Overlay()
     private let confirm = ConfirmPanel()
+    private let micTest = MicTestWindow()
+    /// A click on the menu's note line does this (the microphone line).
+    private var noteAction: LineAction?
     private let typePanel = TypePanel()
     private var talkKey: TalkKeyMonitor?
     private let commandKey = GlobalHotKey()
@@ -78,6 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         confirm.onAnswer = { [weak self] id, yes in self?.engine?.send(.confirm(id: id, yes: yes)) }
         typePanel.onConfirmSend = { [weak self] m in self?.engine?.send(m) }
         typePanel.onLineHidden = { [weak self] l in self?.display.hidden(l) }
+        typePanel.onLineAction = { [weak self] a in self?.run(a) }
         // The panel calls this only after it is closed and no longer key.
         typePanel.send = { [weak self] m in self?.engine?.send(m) }
         typePanel.onRestart = { [weak self] in self?.startEngine() }
@@ -190,6 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item("Open log", #selector(openLog)),
             spendItem, .separator(),
             item("Permissions…", #selector(openPermissions)),
+            item("Test microphone…", #selector(testMicrophone)),
             item("Show onboarding again", #selector(showOnboarding)), .separator(),
             item("Quit Reflex", #selector(quit), "q"),
         ] {
@@ -237,9 +242,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stateItem.title = line
     }
 
-    private func setNote(_ text: String) {
+    private func setNote(_ text: String, action: LineAction? = nil) {
         noteItem.title = text
         noteItem.isHidden = text.isEmpty
+        noteAction = action
+        noteItem.isEnabled = action != nil
+        noteItem.target = action == nil ? nil : self
+        noteItem.action = action == nil ? nil : #selector(noteClicked)
     }
 
     @objc private func chooseDry() { engine?.send(.setMode(.dryRun)) }
@@ -260,6 +269,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc private func togglePill() { setPillShown(!typePanel.pinned) }
     @objc private func openPermissions() { onboarding.showPermissions() }
+    /// Records 3 s with the bundled speech helper, only on this click.
+    @objc private func testMicrophone() { micTest.run() }
+    @objc private func noteClicked() {
+        if let a = noteAction { run(a) }
+    }
+    private func run(_ a: LineAction) {
+        if let url = URL(string: a.url) { NSWorkspace.shared.open(url) }
+    }
     @objc private func showOnboarding() { onboarding.showFromStart() }
 
     private func setPillShown(_ on: Bool) {
@@ -298,6 +315,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             overlay.show(line, attributed: parts.map { Overlay.corrected($0, base: .white, mark: .systemYellow) })
         }
+        // The overlay lets clicks through: the action is also on the menu's
+        // note line.
+        if let a = line.action { setNote(line.text + " (click to open Settings)", action: a) }
         if line.style == .progress && line.text != RequestDisplay.stillWorking {
             DispatchQueue.main.asyncAfter(deadline: .now() + RequestDisplay.progressTimeout) { [weak self] in
                 guard let self, self.lineGeneration == mine else { return }
@@ -468,9 +488,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .confirm(let id, let description, let reasons, let ms):
             // Attached to the pill when it is shown; the separate panel
             // otherwise.
-            if typePanel.pinned {
-                typePanel.showConfirm(id: id, question: description, reasons: reasons, countdownMs: ms)
-            } else {
+            // Too long to read in full above the pill: the separate panel.
+            let attached = typePanel.pinned
+                && typePanel.showConfirm(id: id, question: description, reasons: reasons, countdownMs: ms)
+            if !attached {
                 confirm.show(id: id, description: description, reasons: reasons, countdownMs: ms)
             }
         case .confirmClosed(let id, _, _):

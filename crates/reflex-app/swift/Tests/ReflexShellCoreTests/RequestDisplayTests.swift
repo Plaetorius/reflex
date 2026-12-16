@@ -104,6 +104,7 @@ final class RequestSequenceTests: XCTestCase {
         s.submit("opn obsidan")
         s.replay([.status(.working, "Working")])
         _ = prompt.open(id: 4, question: "Did you mean: open Obsidian?", reasons: [], countdownMs: 8000, now: 100)
+        prompt.shown(fully: true)
         XCTAssertEqual(prompt.answer(true, now: 101),
                        [.hide, .resignKey, .send(.confirm(id: 4, yes: true)), .showPill])
         XCTAssertEqual(prompt.closed(id: 4), [])
@@ -241,9 +242,38 @@ final class ConfirmPromptTests: XCTestCase {
         XCTAssertEqual(p.answer(true, now: 1), [], "answered once")
     }
 
+    func testYesIsRefusedWhileAnyTextIsCut() {
+        var p = ConfirmPrompt()
+        _ = p.open(id: 6, question: "q", reasons: ["a"], countdownMs: 5000, now: 0)
+        XCTAssertEqual(p.answer(true, now: 2), [], "not yet laid out")
+        p.shown(fully: false)
+        XCTAssertEqual(p.answer(true, now: 2), [], "text cut")
+        XCTAssertTrue(p.isOpen)
+        // No is always possible.
+        XCTAssertEqual(p.answer(false, now: 2), [.hide, .resignKey, .send(.confirm(id: 6, yes: false)), .showPill])
+    }
+
+    func testANewPromptStartsNotShown() {
+        var p = ConfirmPrompt()
+        _ = p.open(id: 7, question: "q", reasons: [], countdownMs: 5000, now: 0)
+        p.shown(fully: true)
+        _ = p.closed(id: 7)
+        _ = p.open(id: 8, question: "longer", reasons: [], countdownMs: 5000, now: 10)
+        XCTAssertFalse(p.fullyShown)
+        XCTAssertEqual(p.answer(true, now: 11), [])
+    }
+
+    func testEveryReasonIsInTheDetail() {
+        let reasons = ["declared:send", "irreversible", "contacts a person"]
+        let d = ConfirmPrompt.detail(reasons)
+        for r in reasons { XCTAssertTrue(d.contains(r)) }
+        XCTAssertEqual(ConfirmPrompt.detail([]), "")
+    }
+
     func testReturnInTheFirstHalfSecondDoesNotSayYes() {
         var p = ConfirmPrompt()
         _ = p.open(id: 3, question: "q", reasons: [], countdownMs: 5000, now: 10)
+        p.shown(fully: true)
         XCTAssertEqual(p.answer(true, now: 10.2), [])
         XCTAssertTrue(p.isOpen)
         XCTAssertEqual(p.answer(true, now: 10.6), [.hide, .resignKey, .send(.confirm(id: 3, yes: true)), .showPill])
@@ -272,5 +302,95 @@ final class ConfirmPromptTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(f.width, PillGeometry.confirmSize.width)
         XCTAssertEqual(f.midX, anchor.x, accuracy: 1)
         XCTAssertGreaterThanOrEqual(f.height, PillGeometry.collapsed.height + PillGeometry.confirmSize.height)
+    }
+}
+
+final class ConfirmFitTests: XCTestCase {
+    /// A fake measure: 6 pt a character, 15 pt a line (bold 16).
+    private func measure(_ t: String, _ bold: Bool, _ w: CGFloat) -> CGFloat {
+        let perLine = max(1, Int(w / 6))
+        let lines = t.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { max(1, ($0.count + perLine - 1) / perLine) }.reduce(0, +)
+        return CGFloat(lines) * (bold ? 16 : 15)
+    }
+
+    private func place(_ q: String, _ reasons: [String]) -> ConfirmFit.Placement {
+        ConfirmFit.place(question: q, detail: ConfirmPrompt.detail(reasons), measure: measure)
+    }
+
+    private func attachedHeights(_ p: ConfirmFit.Placement, file: StaticString = #filePath, line: UInt = #line)
+        -> (size: CGSize, q: CGFloat, d: CGFloat)? {
+        guard case .attached(let size, let q, let d) = p else {
+            XCTFail("expected attached, got \(p)", file: file, line: line)
+            return nil
+        }
+        return (size, q, d)
+    }
+
+    func testShortPromptKeepsTheCompactSize() {
+        guard let a = attachedHeights(place("Did you mean: open Notes?", [])) else { return }
+        // One line for the question, the button row, the pads: no more.
+        XCTAssertEqual(a.size, CGSize(width: ConfirmFit.width,
+                                      height: ConfirmFit.topPad + 16 + ConfirmFit.buttonsGap
+                                        + ConfirmFit.buttonsHeight + ConfirmFit.bottomPad))
+    }
+
+    func testLongQuestionGrowsAndIsNotCut() {
+        let q = String(repeating: "Send the message to Alex now ", count: 6)
+        let needed = measure(q, true, ConfirmFit.textWidth)
+        guard let a = attachedHeights(place(q, [])) else { return }
+        XCTAssertGreaterThan(needed, 16, "wraps to several lines")
+        XCTAssertGreaterThanOrEqual(a.q, needed)
+        XCTAssertGreaterThan(a.size.height, ConfirmFit.minHeight)
+        XCTAssertLessThanOrEqual(a.size.height, ConfirmFit.maxHeight)
+    }
+
+    func testManyReasonsGrowAndAreNotCut() {
+        let reasons = (1...8).map { "reason number \($0)" }
+        let needed = measure(ConfirmPrompt.detail(reasons), false, ConfirmFit.textWidth)
+        guard let a = attachedHeights(place("Quit Safari?", reasons)) else { return }
+        XCTAssertGreaterThanOrEqual(a.d, needed)
+        // Everything fits in the height: pads, question, reasons, buttons.
+        XCTAssertGreaterThanOrEqual(a.size.height, ConfirmFit.topPad + a.q + ConfirmFit.textGap + a.d
+                                    + ConfirmFit.buttonsGap + ConfirmFit.buttonsHeight + ConfirmFit.bottomPad)
+    }
+
+    func testTooLongQuestionAndReasonsGoToThePanel() {
+        let q = String(repeating: "Delete every file in the folder Documents ", count: 12)
+        let reasons = (1...30).map { "reason \($0) that is fairly long" }
+        XCTAssertEqual(place(q, reasons), .panel)
+        XCTAssertEqual(place(q + q + q, []), .panel)
+        XCTAssertEqual(place("Quit?", (1...80).map { "reason \($0)" }), .panel)
+    }
+
+    func testNothingCut() {
+        XCTAssertTrue(ConfirmFit.nothingCut(question: (32, 32), detail: (0, 0)))
+        XCTAssertFalse(ConfirmFit.nothingCut(question: (16, 32), detail: (15, 15)))
+        XCTAssertFalse(ConfirmFit.nothingCut(question: (32, 32), detail: (15, 30)))
+    }
+}
+
+final class MicrophoneLineTests: XCTestCase {
+    func testDetection() {
+        XCTAssertTrue(MicrophoneLine.saysPermissionMissing("Failed: no microphone permission for Reflex"))
+        XCTAssertTrue(MicrophoneLine.saysPermissionMissing("Microphone permission is missing"))
+        XCTAssertFalse(MicrophoneLine.saysPermissionMissing("No match for “open microphone”"))
+    }
+
+    func testFailedMicrophoneLineIsRedWithTheSettingsAction() {
+        var d = RequestDisplay()
+        _ = d.status(.listening, line: "Listening", dryRun: true)
+        let l = d.status(.failed, line: "Failed: no microphone permission for Reflex", dryRun: true)
+        XCTAssertEqual(l?.style, .failure)
+        XCTAssertEqual(l?.action, .openMicrophoneSettings)
+        XCTAssertNotNil(l?.hideAfter)
+        XCTAssertFalse(d.busy)
+        XCTAssertEqual(LineAction.openMicrophoneSettings.url,
+                       "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
+    }
+
+    func testOtherFailuresHaveNoAction() {
+        var d = RequestDisplay()
+        XCTAssertNil(d.status(.failed, line: "No match", dryRun: true)?.action)
     }
 }

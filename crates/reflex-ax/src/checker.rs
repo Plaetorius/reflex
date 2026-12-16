@@ -2,7 +2,7 @@
 //! app reports a change, plus a few re-reads at fixed times. No polling, no
 //! screenshot, no model.
 
-use crate::eval::proven;
+use crate::eval::{proven_knowing, RunningFacts};
 use reflex_types::{
     AppId, AxError, AxEvent, AxSource, AxTree, CancelToken, CheckOutcome, Checker, Predicate,
 };
@@ -160,7 +160,7 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
             Ok(t) => t,
             Err(e) => return (CheckOutcome::Error(e), None),
         };
-        if proven(predicate, &tree) {
+        if self.proves(predicate, &tree) {
             let outcome = CheckOutcome::Passed {
                 app_response: Duration::ZERO,
                 feedback: eval_start.elapsed(),
@@ -261,11 +261,18 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
             Some(Err(_)) | None => {}
         }
         *tree = self.source.snapshot(app)?;
-        Ok(if proven(predicate, tree) {
+        Ok(if self.proves(predicate, tree) {
             Judged::TreePass
         } else {
             Judged::Fail
         })
+    }
+
+    /// [`crate::proven`], with any `running(..)` answered by the source
+    /// at this moment ([`RunningFacts::ask`]).
+    fn proves(&self, predicate: &Predicate, tree: &AxTree) -> bool {
+        let running = RunningFacts::ask(predicate, self.source.as_ref());
+        proven_knowing(predicate, tree, &running)
     }
 
     /// After a quick pass, one snapshot for the record, taken once the

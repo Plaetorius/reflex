@@ -131,6 +131,15 @@ pub trait AxSource: Send + Sync {
     /// Subscribes to the app's change notifications. Events arrive on the
     /// receiver until it is dropped. There is no polling behind this.
     fn subscribe(&self, app: &AppId) -> Result<Receiver<AxEvent>, AxError>;
+
+    /// Whether a process of the app is running, read from the process list
+    /// and never from a tree. An error means "not known": a caller must not
+    /// treat it as either answer. Sources that cannot tell keep this default.
+    fn running(&self, _app: &AppId) -> Result<bool, AxError> {
+        Err(AxError::Platform(
+            "this source cannot tell whether an app is running".into(),
+        ))
+    }
 }
 
 /// The executor could not perform an action.

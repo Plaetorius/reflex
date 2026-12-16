@@ -192,7 +192,7 @@ pub fn summarize(store: &dyn Store, sources: Vec<String>) -> LoadSummary {
 pub type OnLoad = Arc<dyn Fn(&dyn Store, &[reflex_store::InstalledApp]) + Send + Sync>;
 
 /// Reads, and clears, the cause of a failed press of the talk key.
-pub type SpeechError = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+pub type SpeechError = Arc<dyn Fn() -> Option<reflex_types::VoiceError> + Send + Sync>;
 
 /// Waits up to a timeout for the vectors of the last utterance.
 pub type SoundWait = Arc<dyn Fn(Duration) -> Option<reflex_types::UtteranceSound> + Send + Sync>;
@@ -359,6 +359,9 @@ pub struct Session {
     /// a lookup. Names only; emptied on reload, which also drops the apps
     /// found on demand from the store.
     found: HashMap<String, RoutineId>,
+    /// Display names and bundle ids of the apps found on demand since the
+    /// last reload, given to every matcher built until then.
+    found_names: Vec<(String, String)>,
     /// Learned phrases (normalized, slot values as `{name}`) and their
     /// routines, as last loaded: a tier 1 run through one is counted.
     learned: HashMap<String, RoutineId>,
@@ -496,6 +499,9 @@ fn build_executor(parts: &Parts, mode: ExecMode, capture: &Arc<Capture>) -> Arc<
     Arc::new(b.build())
 }
 
+/// What a request says when the microphone may not be used.
+const MIC_LINE: &str = "Microphone permission needed";
+
 /// A lookup still running after this long says so ("Looking for X…").
 const LOOKING_NOTICE_AFTER: Duration = Duration::from_millis(100);
 
@@ -533,6 +539,7 @@ impl Session {
             connecting: None,
             vocab: VocabState::default(),
             found: HashMap::new(),
+            found_names: Vec::new(),
             learned: HashMap::new(),
             declined: HashSet::new(),
             last_phrase: None,
@@ -624,6 +631,8 @@ impl Session {
                 return;
             }
         };
+        // Apps found on demand are gone from a fresh load.
+        self.found_names.clear();
         match self.install(loaded.store) {
             Ok(()) => {
                 self.found.clear();
@@ -653,6 +662,9 @@ impl Session {
         let m = build_matcher(&store, self.parts.candidates.as_ref(), correction)
             .map_err(|e| e.to_string())?;
         self.matcher = m;
+        for (name, bundle) in &self.found_names {
+            self.matcher.add_app_name(name, &[bundle]);
+        }
         self.vocab.version = None;
         self.enable_correction();
         self.store = store;
@@ -780,7 +792,16 @@ impl Session {
                 };
                 // Known already under a longer name: its sentence says
                 // enough ("Open Zorblax Beta").
-                if self.matcher.tier1().routine(&id).is_none() {
+                let known = self.matcher.tier1().routine(&id).is_some();
+                // Its exact display name in every sentence, from now until
+                // the next reload ("Open Zorblax (Beta)").
+                self.found_names
+                    .retain(|(_, b)| !b.eq_ignore_ascii_case(&app.bundle_id));
+                self.found_names
+                    .push((app.name.clone(), app.bundle_id.clone()));
+                if known {
+                    self.matcher.add_app_name(&app.name, &[&app.bundle_id]);
+                } else {
                     if self.install(self.store.clone()).is_err() {
                         req.fail(crate::outcome::NO_MATCH, "no match");
                         return true;
@@ -796,9 +817,10 @@ impl Session {
 
     /// Remembers what a lookup resolved. In real mode, after a run that
     /// reached its goal, the wording becomes a learned phrase of the routine
-    /// (origin `app_lookup`), so it matches at tier 1 from now on, across
-    /// restarts. In dry run, or when the store refuses it, the session keeps
-    /// it in memory until the next reload. A failed run teaches nothing.
+    /// (origin `app_lookup`, through [`Session::learn_durably`]), so it
+    /// matches at tier 1 from now on, across restarts. In dry run, or when
+    /// nothing may be stored, the session keeps it in memory until the next
+    /// reload. A failed run teaches nothing.
     fn remember_found(&mut self, req: &mut Request, query: String, id: &RoutineId) {
         if self.mode == ExecMode::DryRun {
             self.found.insert(query, id.clone());
@@ -807,11 +829,32 @@ impl Session {
         if req.failure.is_some() || req.stopped || req.runs == 0 {
             return;
         }
-        let phrase = phrase_of(&req.text);
+        let learned = self.learn_durably(req, id, reflex_types::PhraseOrigin::AppLookup, |text| {
+            Some(phrase_of(text))
+        });
+        if learned.is_none() {
+            self.found.insert(query, id.clone());
+        }
+    }
+
+    /// The one path to the durable learned-phrase table, for every way a
+    /// phrase is learned (app lookup, model pick). The phrase is shaped by
+    /// `shape` from the request as it may be recorded ([`storable_text`]):
+    /// never from a word read on the screen. Nothing is stored when a
+    /// correction of the request may not be stored. Returns the phrase the
+    /// store took, after putting it in use; `None` when nothing was stored.
+    fn learn_durably(
+        &mut self,
+        req: &mut Request,
+        routine: &RoutineId,
+        origin: reflex_types::PhraseOrigin,
+        shape: impl FnOnce(&str) -> Option<String>,
+    ) -> Option<String> {
+        let phrase = shape(&storable_text(req)?)?;
         let lp = reflex_types::LearnedPhrase {
             phrase: phrase.clone(),
-            routine: id.clone(),
-            origin: reflex_types::PhraseOrigin::AppLookup,
+            routine: routine.clone(),
+            origin,
             template: true,
             successes: 1,
             failures: 0,
@@ -819,14 +862,11 @@ impl Session {
         };
         match self.parts.loader.learn_phrase(&lp) {
             Ok(reflex_store::Learned::Added | reflex_store::Learned::Updated) => {
-                req.phrase = Some(phrase);
-                if self.install(self.store.clone()).is_err() {
-                    self.found.insert(query, id.clone());
-                }
+                req.phrase = Some(phrase.clone());
+                self.install(self.store.clone()).ok()?;
+                Some(phrase)
             }
-            Ok(reflex_store::Learned::Refused(_)) | Err(_) => {
-                self.found.insert(query, id.clone());
-            }
+            Ok(reflex_store::Learned::Refused(_)) | Err(_) => None,
         }
     }
 
@@ -912,7 +952,7 @@ impl Session {
             Picked::Routine(p) if !options.iter().any(|o| Some(&o.id) == p.routine.as_ref()) => {
                 false
             }
-            Picked::Routine(p) => self.offer_pick(req, d, &sent, &wording, p),
+            Picked::Routine(p) => self.offer_pick(req, d, &wording, p),
         }
     }
 
@@ -924,7 +964,6 @@ impl Session {
         &mut self,
         req: &mut Request,
         d: &Decision,
-        sent: &str,
         wording: &str,
         p: reflex_plan::pick::RoutinePick,
     ) -> bool {
@@ -969,7 +1008,7 @@ impl Session {
         self.fire(req, &picked, &id, &slots);
         let reached = !failed_before && req.failure.is_none() && !req.stopped && req.runs > 0;
         if reached && self.mode != ExecMode::DryRun {
-            self.learn_pick(req, sent, &slots, &routine);
+            self.learn_pick(req, &slots, &routine);
         }
         true
     }
@@ -1001,29 +1040,20 @@ impl Session {
 
     /// Learns the wording of an accepted pick that reached its goal: slot
     /// values replaced by `{name}` (`reflex_store::templated`); nothing
-    /// when a value cannot be replaced. The store may refuse it (a trigger
+    /// when a value cannot be replaced or the request may not be stored
+    /// ([`Session::learn_durably`]). The store may refuse it (a trigger
     /// already, an irreversible routine): then nothing is said.
-    fn learn_pick(&mut self, req: &mut Request, sent: &str, slots: &SlotValues, routine: &Routine) {
-        let Some(phrase) = reflex_store::templated(sent, slots, routine) else {
-            return;
-        };
-        let lp = reflex_types::LearnedPhrase {
-            phrase: phrase.clone(),
-            routine: routine.id.clone(),
-            origin: reflex_types::PhraseOrigin::ModelChoice,
-            template: true,
-            successes: 1,
-            failures: 0,
-            last_used_unix_ms: now_unix_ms(),
-        };
-        if let Ok(reflex_store::Learned::Added | reflex_store::Learned::Updated) =
-            self.parts.loader.learn_phrase(&lp)
-        {
+    fn learn_pick(&mut self, req: &mut Request, slots: &SlotValues, routine: &Routine) {
+        let learned = self.learn_durably(
+            req,
+            &routine.id,
+            reflex_types::PhraseOrigin::ModelChoice,
+            |text| reflex_store::templated(text, slots, routine),
+        );
+        if let Some(phrase) = learned {
             self.emit(UiEvent::Notice(format!(
                 "Learned: \u{201c}{phrase}\u{201d}"
             )));
-            req.phrase = Some(phrase);
-            let _ = self.install(self.store.clone());
         }
     }
 
@@ -1171,6 +1201,11 @@ impl Session {
                 self.current = Some(req);
                 self.emit(UiEvent::Status(Status::Listening));
             }
+            Err(reflex_types::VoiceError::NotPermitted) => {
+                // Asked for and refused: a request that ends with why.
+                req.fail(crate::outcome::MIC_NOT_PERMITTED, MIC_LINE);
+                self.finish(req);
+            }
             Err(e) => {
                 self.abandon(req);
                 self.emit(UiEvent::Status(Status::Failed(format!("speech: {e}"))));
@@ -1302,10 +1337,13 @@ impl Session {
         if let Some(mut req) = self.current.take() {
             let cause = self.parts.speech_error.as_ref().and_then(|f| f());
             if req.runs == 0 && req.failure.is_none() && !req.dropped {
-                req.fail(
-                    crate::outcome::NO_SPEECH,
-                    cause.map_or_else(|| "no speech heard".into(), |c| format!("speech: {c}")),
-                );
+                match cause {
+                    Some(reflex_types::VoiceError::NotPermitted) => {
+                        req.fail(crate::outcome::MIC_NOT_PERMITTED, MIC_LINE);
+                    }
+                    Some(c) => req.fail(crate::outcome::NO_SPEECH, format!("speech: {c}")),
+                    None => req.fail(crate::outcome::NO_SPEECH, "no speech heard"),
+                }
             }
             self.finish(req);
         }
@@ -2349,6 +2387,26 @@ enum Guard {
 /// of the request this one continues. Only the request's own corrections
 /// ever change `text`: an inherited correction belongs to an earlier
 /// transcript, so it can refuse or ask, never rewrite.
+/// The request as it may be stored: its own corrections scrubbed (a name
+/// read on the screen put back as heard), inherited hidden names redacted.
+/// `None` when any correction of the request, its own or inherited, comes
+/// from a source that may not be stored: then nothing about it is.
+fn storable_text(req: &Request) -> Option<String> {
+    let corrections = req.corrected.iter().chain(req.inherited.iter());
+    if corrections
+        .flat_map(|c| c.corrections.iter())
+        .any(|x| !x.source.may_be_stored())
+    {
+        return None;
+    }
+    let text = req
+        .corrected
+        .as_ref()
+        .filter(|c| !c.corrections.is_empty())
+        .map_or_else(|| req.text.clone(), |c| crate::vocab::scrub(c).record.text);
+    Some(crate::vocab::redact(&text, &hidden_of(&req.inherited)))
+}
+
 /// A wording as phrases are stored: lower case, single spaces, without
 /// the punctuation that ends a typed line.
 fn phrase_of(text: &str) -> String {

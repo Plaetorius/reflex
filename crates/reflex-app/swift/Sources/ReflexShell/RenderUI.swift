@@ -75,6 +75,12 @@ enum RenderUI {
                  ("Did you mean: open Obsidian?", "Return says yes · Esc says no", 0.7)),
                 ("confirm-reasons", false, "", nil, false, .real, false,
                  ("Quit Safari?", "Asks because: closes windows", 0.35)),
+                ("confirm-long", false, "", nil, false, .real, false,
+                 ("Send the message \u{201C}Running ten minutes late, start without me and I will catch up\u{201D} to Alex in Messages?",
+                  ConfirmPrompt.detail(["declared:send", "irreversible", "contacts a person", "first time for this app"]), 0.9)),
+                ("mic-permission", false, "", DisplayLine(text: "Failed: no microphone permission for Reflex", style: .failure,
+                                                          hideAfter: nil, action: .openMicrophoneSettings),
+                 false, .dryRun, false, nil),
             ]
             for (label, expanded, text, result, hover, mode, badgeHover, confirmRow) in pills {
                 let panel = TypePanel(renderMode: true)

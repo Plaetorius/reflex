@@ -386,8 +386,11 @@ fn same_state(before: Option<&AxTree>, fresh: Option<&AxTree>) -> bool {
 ///
 /// A predicate built only from `frontmost` is judged first from facts that
 /// need no tree ([`tree_free`]): the launch step passes as soon as the app
-/// is proven in front, without waiting for its tree. Every other predicate
-/// passes only through the checker, on a tree: unknown is never a pass.
+/// is proven in front, without waiting for its tree. One built only from
+/// `frontmost` and `running`, with a `running`, never reads a tree
+/// ([`wait_free`]). Every other predicate passes only through the checker,
+/// on a tree, with `running` asked fresh at each read: unknown is never a
+/// pass.
 fn wait_check(
     exec: &Executor,
     app: &AppId,
@@ -395,6 +398,11 @@ fn wait_check(
     timeout: Duration,
     cancel: &CancelToken,
 ) -> CheckOutcome {
+    // Only the process list (and the front) decide: no tree is read, so
+    // an app that has quit (no tree to read) cannot fail the check.
+    if free_only(predicate) && mentions_running(predicate) {
+        return wait_free(exec, app, predicate, timeout, cancel);
+    }
     let start = Instant::now();
     let deadline = start + timeout;
     let stopped = || exec.kill.stop_requested() || cancel.is_cancelled();
@@ -451,69 +459,158 @@ pub(crate) fn heals_by_waiting(e: &AxError) -> bool {
 }
 
 /// Judges `predicate` for `app` from facts that need no tree, when it is
-/// built only from `frontmost` (with all/any/not); anything else is
-/// [`Truth::Unknown`] here and is left to the checker.
+/// built only from `frontmost` and `running` (with all/any/not); anything
+/// else is [`Truth::Unknown`] here and is left to the checker.
 ///
-/// With a [`reflex_ax::QuickCheck`] the answer is the system's front
-/// process compared with the app's pinned process. Without one, the
-/// source's front app name is compared with the app: equal is true, a
-/// different name is unknown (the same app may go by its short name or its
-/// bundle identifier), never false. As on a tree, `frontmost(x)` is false
-/// when `x` is not the app being checked.
+/// `running(x)` is read from the process list, asked fresh at this call
+/// ([`reflex_ax::RunningFacts::ask`]); no answer is unknown. `frontmost`:
+/// with a [`reflex_ax::QuickCheck`] the system's front process compared
+/// with the app's pinned process; without one, the source's front app name
+/// is compared with the app: equal is true, a different name is unknown
+/// (the same app may go by its short name or its bundle identifier), never
+/// false. As on a tree, `frontmost(x)` is false when `x` is not the app
+/// being checked. Unknown stays unknown under negation.
 pub(crate) fn tree_free(exec: &Executor, app: &AppId, predicate: &Predicate) -> Truth {
-    if !front_only(predicate) {
-        return Truth::Unknown;
-    }
-    if let Some(quick) = &exec.quick {
-        return match quick.quick_check(app, predicate) {
-            Some(Ok(true)) => Truth::True,
-            Some(Ok(false)) => Truth::False,
-            _ => Truth::Unknown,
-        };
-    }
-    let front = exec.source.frontmost().ok();
-    front_truth(predicate, app, front.as_ref())
+    free_truth_for(exec, Some(app), predicate)
 }
 
-/// True when `predicate` needs nothing but which app is in front.
-fn front_only(predicate: &Predicate) -> bool {
+/// [`tree_free`] when the app may not be known (then `frontmost` is
+/// unknown; `running` still answers).
+fn free_truth_for(exec: &Executor, app: Option<&AppId>, predicate: &Predicate) -> Truth {
+    if !free_only(predicate) {
+        return Truth::Unknown;
+    }
+    let running = reflex_ax::RunningFacts::ask(predicate, exec.source.as_ref());
+    let front = std::cell::OnceCell::new();
+    free_truth(exec, predicate, app, &running, &front)
+}
+
+/// True when `predicate` needs nothing but which app is in front and which
+/// apps run: no tree.
+pub(crate) fn free_only(predicate: &Predicate) -> bool {
     match predicate {
-        Predicate::Frontmost(_) => true,
-        Predicate::Not(p) => front_only(p),
-        Predicate::All(ps) | Predicate::Any(ps) => !ps.is_empty() && ps.iter().all(front_only),
+        Predicate::Frontmost(_) | Predicate::Running(_) => true,
+        Predicate::Not(p) => free_only(p),
+        Predicate::All(ps) | Predicate::Any(ps) => !ps.is_empty() && ps.iter().all(free_only),
         _ => false,
     }
 }
 
-/// Three-valued `frontmost` logic from the front app's name alone.
-fn front_truth(predicate: &Predicate, app: &AppId, front: Option<&AppId>) -> Truth {
+/// True when `predicate` names a `running(..)` anywhere.
+fn mentions_running(predicate: &Predicate) -> bool {
+    match predicate {
+        Predicate::Running(_) => true,
+        Predicate::Not(p) => mentions_running(p),
+        Predicate::All(ps) | Predicate::Any(ps) => ps.iter().any(mentions_running),
+        _ => false,
+    }
+}
+
+fn truth_of(b: bool) -> Truth {
+    if b {
+        Truth::True
+    } else {
+        Truth::False
+    }
+}
+
+/// Three-valued logic over the tree-free leaves.
+fn free_truth(
+    exec: &Executor,
+    predicate: &Predicate,
+    app: Option<&AppId>,
+    running: &reflex_ax::RunningFacts,
+    front: &std::cell::OnceCell<Option<AppId>>,
+) -> Truth {
     let same = |a: &AppId, b: &AppId| a.as_str().eq_ignore_ascii_case(b.as_str());
     match predicate {
-        Predicate::Frontmost(x) if !same(x, app) => Truth::False,
-        Predicate::Frontmost(_) => match front {
-            Some(f) if same(f, app) => Truth::True,
-            _ => Truth::Unknown,
-        },
-        Predicate::Not(p) => match front_truth(p, app, front) {
-            Truth::True => Truth::False,
-            Truth::False => Truth::True,
-            Truth::Unknown => Truth::Unknown,
-        },
+        Predicate::Running(x) => running.get(x).map_or(Truth::Unknown, truth_of),
+        Predicate::Frontmost(x) => {
+            let Some(app) = app else {
+                return Truth::Unknown;
+            };
+            if !same(x, app) {
+                return Truth::False;
+            }
+            if let Some(quick) = &exec.quick {
+                return match quick.quick_check(app, predicate) {
+                    Some(Ok(b)) => truth_of(b),
+                    _ => Truth::Unknown,
+                };
+            }
+            match front.get_or_init(|| exec.source.frontmost().ok()) {
+                Some(f) if same(f, app) => Truth::True,
+                _ => Truth::Unknown,
+            }
+        }
+        Predicate::Not(p) => !free_truth(exec, p, app, running, front),
         Predicate::All(ps) => ps.iter().fold(Truth::True, |acc, p| {
-            match (acc, front_truth(p, app, front)) {
+            match (acc, free_truth(exec, p, app, running, front)) {
                 (Truth::False, _) | (_, Truth::False) => Truth::False,
                 (Truth::Unknown, _) | (_, Truth::Unknown) => Truth::Unknown,
                 _ => Truth::True,
             }
         }),
         Predicate::Any(ps) => ps.iter().fold(Truth::False, |acc, p| {
-            match (acc, front_truth(p, app, front)) {
+            match (acc, free_truth(exec, p, app, running, front)) {
                 (Truth::True, _) | (_, Truth::True) => Truth::True,
                 (Truth::Unknown, _) | (_, Truth::Unknown) => Truth::Unknown,
                 _ => Truth::False,
             }
         }),
         _ => Truth::Unknown,
+    }
+}
+
+/// Whether `predicate` is proven on the state as it is now: on `tree` with
+/// `running(..)` asked fresh from the process list, or, with no tree, from
+/// tree-free facts alone when the predicate needs no tree (an app that has
+/// quit has no tree to read).
+fn proven_now(
+    exec: &Executor,
+    app: Option<&AppId>,
+    predicate: &Predicate,
+    tree: Option<&AxTree>,
+) -> bool {
+    match tree {
+        Some(t) => reflex_ax::proven_knowing(
+            predicate,
+            t,
+            &reflex_ax::RunningFacts::ask(predicate, exec.source.as_ref()),
+        ),
+        None => free_truth_for(exec, app, predicate) == Truth::True,
+    }
+}
+
+/// Polls a predicate that needs no tree and names a process (`running`):
+/// the process list is asked fresh at every read until it is proven, the
+/// timeout passes ([`CheckOutcome::TimedOut`], also when the source never
+/// answered: unknown is never a pass) or a stop.
+fn wait_free(
+    exec: &Executor,
+    app: &AppId,
+    predicate: &Predicate,
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> CheckOutcome {
+    let start = Instant::now();
+    let deadline = start + timeout;
+    loop {
+        if exec.kill.stop_requested() || cancel.is_cancelled() {
+            return CheckOutcome::Cancelled;
+        }
+        let read = Instant::now();
+        if tree_free(exec, app, predicate) == Truth::True {
+            return CheckOutcome::Passed {
+                app_response: read.duration_since(start),
+                feedback: read.elapsed(),
+            };
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return CheckOutcome::TimedOut;
+        }
+        thread::sleep(exec.config.poll.min(deadline - now));
     }
 }
 
@@ -1072,11 +1169,10 @@ fn execute(
     // with a risk label always runs, gated: its effect may not be visible
     // in the predicate (a second message with the same text).
     let mut state = observe(exec, sc.app);
-    if let (true, CheckKind::Predicate, Some(predicate), Some(tree), None) = (
+    if let (true, CheckKind::Predicate, Some(predicate), None) = (
         sc.may_skip,
         step.check_kind(),
         &prepared.predicate,
-        &state,
         &step.risk,
     ) {
         // Only a proven postcondition skips (`reflex_ax::proven`): on a
@@ -1085,7 +1181,9 @@ fn execute(
         // never skips. A step marked `always` runs even when its check
         // already holds (a "new note" step: "an empty note has focus" may
         // hold before).
-        if !step.always && reflex_ax::proven(predicate, tree) {
+        // `running(..)` is asked fresh; a check that needs no tree is judged
+        // without one.
+        if !step.always && proven_now(exec, sc.app, predicate, state.as_ref()) {
             d.before = state;
             d.check = Some(CheckRecord {
                 predicate: d.predicate_text(predicate),
@@ -1351,7 +1449,13 @@ fn check_and_recover(
         // a partial tree a value that was never read must not look empty.
         let fresh = exec.source.snapshot(app);
         let fresh_tree = fresh.as_ref().ok();
-        let truth = fresh_tree.map(|t| reflex_ax::judge(predicate, t));
+        let truth = fresh_tree.map(|t| {
+            reflex_ax::judge_knowing(
+                predicate,
+                t,
+                &reflex_ax::RunningFacts::ask(predicate, exec.source.as_ref()),
+            )
+        });
         // Unread, a front-only check is still judged without the tree.
         let free = fresh_tree.is_none() && tree_free(exec, app, predicate) == Truth::True;
         if truth == Some(Truth::True) || free {
@@ -1636,7 +1740,7 @@ fn skip_all(
     steps: &[Step],
     slots: &SlotValues,
     sc: &StepCtx<'_>,
-    state: &AxTree,
+    state: Option<&AxTree>,
 ) -> Vec<StepOutcome> {
     steps
         .iter()
@@ -1659,7 +1763,7 @@ fn skip_all(
             }
             d.notes
                 .push("the routine's goal already holds: skipped, nothing delivered".to_owned());
-            d.before = Some(state.clone());
+            d.before = state.cloned();
             d.finish(StepStatus::Skipped)
         })
         .collect()
@@ -1759,9 +1863,12 @@ fn run_routine_inner(
         .routes
         .iter()
         .any(|r| r.steps().iter().any(|s| s.always));
-    if let (Some(goal), Some(tree), false) = (&goal, observe(exec, app.as_ref()), has_always) {
-        // Only a proven goal skips the routine; unknown runs it.
-        if reflex_ax::proven(goal, &tree) {
+    if let (Some(goal), false) = (&goal, has_always) {
+        let tree = observe(exec, app.as_ref());
+        // Only a proven goal skips the routine; unknown runs it. A goal
+        // that needs no tree (`!running(x)`, the app not running) is judged
+        // without one.
+        if proven_now(exec, app.as_ref(), goal, tree.as_ref()) {
             let first = route_order(routine, ctx)
                 .into_iter()
                 .find(|&i| missing_slot(&routine.routes[i].steps(), slots).is_none());
@@ -1780,7 +1887,7 @@ fn run_routine_inner(
                     target_slots: &target_slots,
                     named_app,
                 };
-                out.steps = skip_all(exec, &route.steps(), slots, &sc, &tree);
+                out.steps = skip_all(exec, &route.steps(), slots, &sc, tree.as_ref());
                 for o in &out.steps {
                     send(exec, &o.record);
                 }
@@ -1898,7 +2005,13 @@ fn run_routine_inner(
                             CheckOutcome::Error(e) if heals_by_waiting(e)
                         );
                         let fresh = exec.source.snapshot(app);
-                        let truth = fresh.as_ref().ok().map(|t| reflex_ax::judge(goal, t));
+                        let truth = fresh.as_ref().ok().map(|t| {
+                            reflex_ax::judge_knowing(
+                                goal,
+                                t,
+                                &reflex_ax::RunningFacts::ask(goal, exec.source.as_ref()),
+                            )
+                        });
                         // Unread, a front-only goal is still judged
                         // without the tree.
                         if fresh.is_err() && tree_free(exec, app, goal) == Truth::True {

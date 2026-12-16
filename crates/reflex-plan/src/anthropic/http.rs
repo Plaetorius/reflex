@@ -14,8 +14,8 @@
 //! was cancelled costs one new connection on the next turn.
 
 use super::{
-    http_error, worst_case_cost, AnthropicConfig, Conversation, PlanningTurn, PriceCard,
-    SpendGuard, SpendRecord, SseDecoder, StreamFold, StreamItem, TurnUsage, API_VERSION,
+    http_error, worst_case_cost, AnthropicConfig, BudgetRefusal, Conversation, PlanningTurn,
+    PriceCard, SpendGuard, SpendRecord, SseDecoder, StreamFold, StreamItem, TurnUsage, API_VERSION,
     KEY_ENV_VAR, PROVIDER_NAME,
 };
 use crate::keys::{ApiKey, ChainKeySource, EnvKeySource, KeySource};
@@ -74,6 +74,9 @@ pub struct AnthropicProvider {
     timings: Arc<Mutex<Vec<TurnTiming>>>,
     /// Agent for calls outside a session (spoken forms, routine picks).
     shared: std::sync::OnceLock<ureq::Agent>,
+    /// The spend guard's answer to the latest planning turn of any
+    /// session of this provider: `Some` when it refused.
+    last_refusal: Arc<Mutex<Option<BudgetRefusal>>>,
 }
 
 impl std::fmt::Debug for AnthropicProvider {
@@ -97,6 +100,7 @@ impl AnthropicProvider {
             guard: Arc::new(SpendGuard::with_defaults()),
             timings: Arc::default(),
             shared: std::sync::OnceLock::new(),
+            last_refusal: Arc::default(),
         })
     }
 
@@ -104,6 +108,20 @@ impl AnthropicProvider {
     pub fn with_guard(mut self, guard: Arc<SpendGuard>) -> Self {
         self.guard = guard;
         self
+    }
+
+    /// Why the spend guard refused the latest planning turn on a session
+    /// of this provider, or `None` when that turn passed the guard (or
+    /// none was tried yet).
+    ///
+    /// A planner call returns `LlmError`, which reflex-plan cannot extend:
+    /// a refusal there is `LlmError::Provider` with the refusal's text, and
+    /// this is the typed value of the same refusal, without parsing text.
+    /// It is set and cleared at every turn's guard check, before anything
+    /// is sent. Spoken forms and routine picks do not touch it; a pick
+    /// returns `PickError::Budget` instead.
+    pub fn last_budget_refusal(&self) -> Option<BudgetRefusal> {
+        self.last_refusal.lock().ok().and_then(|r| r.clone())
     }
 
     /// The spend guard, for the app's doctor and menu.
@@ -230,6 +248,7 @@ impl LlmProvider for AnthropicProvider {
             usage: LlmUsage::default(),
             closed: false,
             guard: Arc::clone(&self.guard),
+            last_refusal: Arc::clone(&self.last_refusal),
             request: now_unix_ms(),
             last_probe: Some((Instant::now(), rtt)),
             timings: Arc::clone(&self.timings),
@@ -280,6 +299,7 @@ pub struct AnthropicSession {
     usage: LlmUsage,
     closed: bool,
     guard: Arc<SpendGuard>,
+    last_refusal: Arc<Mutex<Option<BudgetRefusal>>>,
     /// Start time of the current planner request, in Unix ms.
     request: u64,
     last_probe: Option<(Instant, Duration)>,
@@ -505,9 +525,13 @@ impl LlmSession for AnthropicSession {
         let est_input_tokens = (body.len() as u64).div_ceil(3);
         if let Some(prices) = &self.cfg.prices {
             let estimate = worst_case_cost(prices, body.len(), max_tokens);
-            if let Err(e) = self.guard.check(estimate) {
+            let checked = self.guard.check(estimate);
+            if let Ok(mut last) = self.last_refusal.lock() {
+                *last = checked.as_ref().err().cloned();
+            }
+            if let Err(r) = checked {
                 self.conv.drop_last_user();
-                return Err(e);
+                return Err(r.into());
             }
         }
         let (tx, rx) = mpsc::channel();
@@ -887,7 +911,7 @@ impl AnthropicProvider {
         };
         self.guard
             .check(worst_case_cost(&prices, body.len(), PICK_MAX_TOKENS))
-            .map_err(PickError::Llm)?;
+            .map_err(PickError::Budget)?;
         let key = Arc::new(self.keys.key(PROVIDER_NAME).map_err(PickError::Llm)?);
         let _planning = self.guard.planning_turn();
         let shot = self.one_shot(

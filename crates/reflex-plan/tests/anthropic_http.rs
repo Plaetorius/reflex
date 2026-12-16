@@ -8,7 +8,7 @@
 
 use reflex_plan::anthropic::{
     default_key_source, generate_spoken_forms, AnthropicConfig, AnthropicProvider, BudgetLimits,
-    SpendGuard, SpendRecord, TurnUsage, PROVIDER_NAME,
+    BudgetRefusal, SpendGuard, SpendRecord, TurnUsage, PROVIDER_NAME,
 };
 use reflex_plan::pick::{PickError, PickRejection, RoutineOption};
 use reflex_plan::spoken::SpokenLimits;
@@ -273,8 +273,10 @@ fn an_exhausted_budget_refuses_before_anything_is_sent() {
             cost_usd: 10.0,
         })
         .unwrap();
-    let planner = TextPlanner::new(Arc::new(provider(&base, guard)), PlannerConfig::default());
+    let p = Arc::new(provider(&base, guard));
+    let planner = TextPlanner::new(p.clone(), PlannerConfig::default());
     planner.connect(&CancelToken::new()).unwrap();
+    assert_eq!(p.last_budget_refusal(), None);
     let err = planner
         .plan(&request(), &Fixture, &CancelToken::new(), &mut |_| {
             Feedback::Ok
@@ -285,6 +287,16 @@ fn an_exhausted_budget_refuses_before_anything_is_sent() {
         PlanError::Llm(LlmError::Provider(
             "monthly fallback budget reached: $10.00 of $10.00".into()
         ))
+    );
+    // The same refusal, typed, without reading the text.
+    assert!(
+        matches!(
+            p.last_budget_refusal(),
+            Some(BudgetRefusal::Monthly { spent_usd, limit_usd })
+                if spent_usd == 10.0 && limit_usd == 10.0
+        ),
+        "{:?}",
+        p.last_budget_refusal()
     );
     let log = log.lock().unwrap();
     assert!(
@@ -663,9 +675,11 @@ fn a_refused_budget_or_bad_input_sends_nothing() {
         .pick_routine(REQ, &options(), &CancelToken::new())
         .unwrap_err();
     assert!(
-        matches!(err, PickError::Llm(LlmError::Provider(_))),
+        matches!(err, PickError::Budget(BudgetRefusal::PerRequest { limit_usd, .. }) if limit_usd == 0.000_001),
         "{err:?}"
     );
+    assert!(err.to_string().contains("above the per-request limit"));
+    assert_eq!(broke.last_budget_refusal(), None, "picks do not touch it");
 
     let p = picker(&base);
     let many: Vec<RoutineOption> = (0..41)

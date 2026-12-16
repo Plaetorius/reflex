@@ -21,7 +21,7 @@
 //! `anthropic`). Whether a routine is reversible is not known here: the
 //! caller filters the options.
 
-use crate::anthropic::{AnthropicConfig, Conversation, Thinking};
+use crate::anthropic::{AnthropicConfig, BudgetRefusal, Conversation, Thinking};
 use crate::prompt::untrusted_block;
 use reflex_types::{LlmUsage, RoutineId, SessionConfig};
 use serde_json::{json, Map, Value};
@@ -110,11 +110,13 @@ pub enum PickInputError {
 }
 
 /// Why `AnthropicProvider::pick_routine` returned no pick at all.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PickError {
     /// The inputs were refused before anything was sent.
     Input(PickInputError),
-    /// The call was refused (budget, key), cancelled or failed.
+    /// The spend guard refused the call before anything was sent.
+    Budget(BudgetRefusal),
+    /// The call was refused (no key, no price), cancelled or failed.
     Llm(reflex_types::LlmError),
 }
 
@@ -122,6 +124,7 @@ impl std::fmt::Display for PickError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PickError::Input(e) => e.fmt(f),
+            PickError::Budget(r) => r.fmt(f),
             PickError::Llm(e) => e.fmt(f),
         }
     }

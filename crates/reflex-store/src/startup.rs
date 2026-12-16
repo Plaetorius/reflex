@@ -1201,6 +1201,11 @@ pub const OPEN_PHRASINGS: &[&str] = &[
     "focus",
 ];
 
+/// How long a generated quit step waits for the app to exit, in
+/// milliseconds. The executor's launch timeout lives in reflex-act, which
+/// this crate does not depend on.
+pub const QUIT_TIMEOUT_MS: u64 = 5_000;
+
 /// Which generated routine: open or quit an installed app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppVerb {
@@ -1261,12 +1266,11 @@ impl AppVerb {
             AppVerb::Quit => StepAction::Quit(bundle.to_owned()),
         }
     }
-    /// The goal and check. For quit, the closest true statement the
-    /// grammar has: it cannot say "not running".
+    /// The goal and check: in front for open, not running for quit.
     fn goal(self, bundle: &str) -> String {
         match self {
             AppVerb::Open => format!("frontmost({bundle:?})"),
-            AppVerb::Quit => format!("!frontmost({bundle:?})"),
+            AppVerb::Quit => format!("!running({bundle:?})"),
         }
     }
     /// The bundle id a hand-written step opens or quits, lowercased.
@@ -1340,8 +1344,8 @@ pub fn open_routines(apps: &[InstalledApp], handwritten: &[Routine]) -> Vec<Rout
 ///   first can drop unsaved work. The hand-written quits are not changed;
 /// - triggers `quit x`, `close x`, `exit x`; negatives `open x`, `launch x`;
 ///   opposite `open x`;
-/// - one `quit: <bundle id>` step; goal and check
-///   `!frontmost("<bundle id>")`, as in the bundled maps.
+/// - one `quit: <bundle id>` step with a [`QUIT_TIMEOUT_MS`] timeout;
+///   goal and check `!running("<bundle id>")`.
 pub fn quit_routines(apps: &[InstalledApp], handwritten: &[Routine]) -> Vec<Routine> {
     app_routines(AppVerb::Quit, apps, handwritten, &[])
 }
@@ -1466,17 +1470,12 @@ fn app_routines(
             step = step.with_risk(risk);
         }
         step.expect = Some(goal.clone());
-        // "Not in front" already holds for an app in the background, so as a
-        // routine goal it would stop the quit before it starts. A quit has
-        // no goal and its step always runs; the check is only what the step
-        // verifies afterwards.
-        let goal = match kind {
-            AppVerb::Open => Some(goal),
-            AppVerb::Quit => {
-                step = step.always();
-                None
-            }
-        };
+        // "Not running" is false for an app in the background too, so the
+        // goal never skips a quit that is needed; the app gets time to exit.
+        if kind == AppVerb::Quit {
+            step.timeout_ms = Some(QUIT_TIMEOUT_MS);
+        }
+        let goal = Some(goal);
         out.push(Routine {
             id,
             triggers: fresh,

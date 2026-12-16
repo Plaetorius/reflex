@@ -886,8 +886,9 @@ fn a_found_app_opens_even_when_the_query_is_not_one_of_its_names() {
     // Its full name is a tier 1 trigger now: no lookup either.
     h.session.handle(Input::Typed("open zorblax beta".into()));
     assert_eq!(finder.calls.load(Ordering::SeqCst), 1, "{:?}", h.events());
-    assert_eq!(launched.lock().unwrap().len(), 3);
-    assert_eq!(outcomes(&h), vec![Some("done".into()); 3]);
+    // The app is already in front after the first run, so the later runs
+    // have nothing left to launch.
+    assert_eq!(launched.lock().unwrap().len(), 1);
     // A reload forgets what was found.
     h.session.handle(Input::Reload);
     h.session.handle(Input::Typed("open zorb".into()));
@@ -1121,4 +1122,99 @@ fn an_app_found_on_demand_reaches_the_platform_with_its_location() {
     // A reload starts again from the scan.
     h.session.handle(Input::Reload);
     assert!(seen.lock().unwrap().last().unwrap().is_empty());
+}
+
+#[test]
+fn a_found_app_is_shown_by_its_exact_display_name() {
+    let apps = Apps2::new();
+    let app = apps.bundle("Zorblax (Beta)", ZORB_ID);
+    let (mut h, _finder, _l) =
+        with_finder(ExecMode::DryRun, &apps, reflex_store::AppLookup::One(app));
+    h.session.handle(Input::Typed("open zorb".into()));
+    assert!(
+        h.events()
+            .iter()
+            .any(|e| matches!(e, UiEvent::Intended(s) if s == "Open Zorblax (Beta)")),
+        "{:?}",
+        h.events()
+    );
+    // Still after the next rebuild of the matcher (a learned phrase or
+    // another found app rebuilds it).
+    h.session.handle(Input::Typed("open zorb".into()));
+    let intended: Vec<String> = h
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            UiEvent::Intended(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        intended.last().map(String::as_str),
+        Some("Open Zorblax (Beta)")
+    );
+}
+
+/// A microphone the system will not let the engine use.
+struct Refused;
+
+impl Transcriber for Refused {
+    fn start(&self) -> Result<Receiver<TranscriptEvent>, VoiceError> {
+        Err(VoiceError::NotPermitted)
+    }
+    fn stop(&self) {}
+    fn last_utterance_audio(&self) -> Option<AudioClip> {
+        None
+    }
+}
+
+#[test]
+fn a_refused_microphone_ends_the_request_with_its_own_kind() {
+    // Refused when the key goes down.
+    let mut h = harness(ExecMode::DryRun, Answer::new(true), |p| {
+        p.transcriber = Some(Arc::new(Refused));
+    });
+    h.session.handle(Input::TalkDown);
+    assert_eq!(
+        h.last_status(),
+        Some(Status::Failed("Microphone permission needed".into())),
+        "{:?}",
+        h.events()
+    );
+    let r = h.recorder.requests();
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].outcome.as_deref(), Some("mic_not_permitted"));
+    // Refused while listening: the channel closes with that cause.
+    let mic = Arc::new(Mic::default());
+    let m = mic.clone();
+    let mut h = harness(ExecMode::DryRun, Answer::new(true), move |p| {
+        p.transcriber = Some(m);
+        p.speech_error = Some(Arc::new(|| Some(VoiceError::NotPermitted)));
+    });
+    h.session.handle(Input::TalkDown);
+    mic.open.lock().unwrap().take();
+    h.session.handle(Input::TranscriptClosed(1));
+    assert_eq!(
+        h.last_status(),
+        Some(Status::Failed("Microphone permission needed".into())),
+        "{:?}",
+        h.events()
+    );
+    assert_eq!(
+        h.recorder.requests()[0].outcome.as_deref(),
+        Some("mic_not_permitted")
+    );
+    // Any other cause is still no speech.
+    let mic = Arc::new(Mic::default());
+    let m = mic.clone();
+    let mut h = harness(ExecMode::DryRun, Answer::new(true), move |p| {
+        p.transcriber = Some(m);
+        p.speech_error = Some(Arc::new(|| Some(VoiceError::Runtime("helper gone".into()))));
+    });
+    h.session.handle(Input::TalkDown);
+    h.session.handle(Input::TranscriptClosed(1));
+    assert_eq!(
+        h.recorder.requests()[0].outcome.as_deref(),
+        Some("no_speech")
+    );
 }

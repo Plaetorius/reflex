@@ -18,64 +18,16 @@
 use reflex_act::{ExecError, RunOutcome, RunStatus, StepOutcome};
 use reflex_types::{ActError, AxError};
 
-pub use reflex_act::outcome::{
-    APP_UNREACHABLE, CHECK_FAILED, DONE, DRY_RUN, ENGINE_ERROR, GOAL_ALREADY_TRUE, NOT_CONFIRMED,
-    NO_WINDOW, PERMISSION, REFUSED_BY_GATE, STOPPED, UNLOCATED, UNVERIFIED_APP, WRONG_APP_IN_FRONT,
+pub use reflex_types::outcome::{
+    APP_UNREACHABLE, CHECK_FAILED, CORRECTION_NOT_CONFIRMED, CORRECTION_REFUSED, DONE, DRY_RUN,
+    ENGINE_ERROR, GOAL_ALREADY_TRUE, HEARD_DIFFERENTLY, MIC_NOT_PERMITTED, NEEDS_SLOT,
+    NOT_CONFIRMED, NO_MATCH, NO_SPEECH, NO_WINDOW, PERMISSION, PERMISSION_ACCESSIBILITY,
+    PERMISSION_INPUT_MONITORING, PICK_DECLINED, PLANNER_FAILED, REFUSED_BY_GATE, STOPPED,
+    UNLOCATED, UNVERIFIED_APP, WRONG_APP_IN_FRONT,
 };
 
-/// No routine matched, no app was found and no fallback took it.
-pub const NO_MATCH: &str = "no_match";
-/// The matcher asked for a slot (who, which one), or several apps matched
-/// a name; nothing ran.
-pub const NEEDS_SLOT: &str = "needs_slot";
-/// A corrected misheard word was not confirmed (D35).
-pub const CORRECTION_NOT_CONFIRMED: &str = "correction_not_confirmed";
-/// A word read from the screen would have become what an irreversible
-/// action acts on: refused.
-pub const CORRECTION_REFUSED: &str = "correction_refused";
-/// The engine process has no Accessibility permission.
-pub const PERMISSION_ACCESSIBILITY: &str = "permission_accessibility";
-/// The engine process has no Input Monitoring permission (Esc twice cannot
-/// be watched, so real input is refused).
-pub const PERMISSION_INPUT_MONITORING: &str = "permission_input_monitoring";
-/// The fallback planner failed, proposed nothing or did not finish.
-pub const PLANNER_FAILED: &str = "planner_failed";
-/// The final transcript differed from what was acted on at the end of the
-/// utterance: undone, or could not be undone.
-pub const HEARD_DIFFERENTLY: &str = "heard_differently";
-/// Speech produced no transcript.
-pub const NO_SPEECH: &str = "no_speech";
-/// The model suggested a routine and the user declined "Did you mean …?"
-/// (or let it time out): nothing ran, nothing was learned (D38).
-pub const PICK_DECLINED: &str = "pick_declined";
-
 /// Every kind: the executor's and the session's.
-pub const ALL: &[&str] = &[
-    DONE,
-    DRY_RUN,
-    GOAL_ALREADY_TRUE,
-    NOT_CONFIRMED,
-    STOPPED,
-    PERMISSION,
-    CHECK_FAILED,
-    APP_UNREACHABLE,
-    UNLOCATED,
-    REFUSED_BY_GATE,
-    WRONG_APP_IN_FRONT,
-    NO_WINDOW,
-    UNVERIFIED_APP,
-    ENGINE_ERROR,
-    NO_MATCH,
-    NEEDS_SLOT,
-    CORRECTION_NOT_CONFIRMED,
-    CORRECTION_REFUSED,
-    PERMISSION_ACCESSIBILITY,
-    PERMISSION_INPUT_MONITORING,
-    PLANNER_FAILED,
-    HEARD_DIFFERENTLY,
-    NO_SPEECH,
-    PICK_DECLINED,
-];
+pub const ALL: &[&str] = reflex_types::outcome::ALL;
 
 /// True for the kinds that mean the request did what was asked (or showed
 /// it, in dry run).

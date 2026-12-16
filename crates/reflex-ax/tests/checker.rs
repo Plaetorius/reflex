@@ -164,6 +164,9 @@ fn unrelated_change_does_not_finish_wait_and_idle_wait_does_not_poll() {
         fn subscribe(&self, app: &AppId) -> Result<Receiver<AxEvent>, AxError> {
             self.0.subscribe(app)
         }
+        fn running(&self, app: &AppId) -> Result<bool, AxError> {
+            self.0.running(app)
+        }
     }
     let source = Arc::new(Counting(Arc::new(FixtureWorld::new()), AtomicUsize::new(0)));
     // Re-reads off: with no event the tree is read once.
@@ -228,6 +231,9 @@ impl AxSource for Wrapped {
     }
     fn subscribe(&self, app: &AppId) -> Result<Receiver<AxEvent>, AxError> {
         self.world.subscribe(app)
+    }
+    fn running(&self, app: &AppId) -> Result<bool, AxError> {
+        self.world.running(app)
     }
 }
 
@@ -340,6 +346,9 @@ impl AxSource for Silent {
         self.senders.lock().unwrap().push(tx);
         Ok(rx)
     }
+    fn running(&self, app: &AppId) -> Result<bool, AxError> {
+        self.world.running(app)
+    }
 }
 
 #[test]
@@ -426,4 +435,67 @@ fn the_quick_path_answers_events_and_a_snapshot_records_the_pass() {
     // and the passing one were judged by the quick path.
     assert_eq!(source.snapshots.load(Ordering::SeqCst), 2);
     assert!(quick.1.load(Ordering::SeqCst) >= 2);
+}
+
+/// The fixture plus a process list: `running` answers for the apps in
+/// `procs` (true or false), and is unknown for any other app.
+struct Procs {
+    world: Arc<FixtureWorld>,
+    procs: std::sync::Mutex<Vec<(String, bool)>>,
+}
+impl AxSource for Procs {
+    fn trusted(&self) -> bool {
+        true
+    }
+    fn frontmost(&self) -> Result<AppId, AxError> {
+        self.world.frontmost()
+    }
+    fn snapshot(&self, app: &AppId) -> Result<AxTree, AxError> {
+        self.world.snapshot(app)
+    }
+    fn subscribe(&self, app: &AppId) -> Result<Receiver<AxEvent>, AxError> {
+        self.world.subscribe(app)
+    }
+    fn running(&self, app: &AppId) -> Result<bool, AxError> {
+        self.procs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(a, _)| a == app.as_str())
+            .map(|(_, b)| *b)
+            .ok_or_else(|| AxError::Platform("process list not read".into()))
+    }
+}
+
+#[test]
+fn running_is_answered_by_the_source_and_unknown_never_passes() {
+    let source = Arc::new(Procs {
+        world: Arc::new(FixtureWorld::new()),
+        procs: std::sync::Mutex::new(vec![("other".into(), false)]),
+    });
+    let checker = EventChecker::new(source.clone()).with_rereads(vec![Duration::from_millis(60)]);
+    let wait = |p: &str, ms: u64| {
+        checker.wait_for(
+            &app_id(),
+            &pred(p),
+            Duration::from_millis(ms),
+            &CancelToken::new(),
+        )
+    };
+    // Answered false: the negation passes, the plain form does not.
+    assert!(wait(r#"!running("other")"#, 500).passed());
+    assert_eq!(wait(r#"running("other")"#, 120), CheckOutcome::TimedOut);
+    // The source cannot tell about this one: unknown, plain or negated.
+    for p in [r#"running("unlisted")"#, r#"!running("unlisted")"#] {
+        assert_eq!(wait(p, 120), CheckOutcome::TimedOut, "{p}");
+    }
+    // The checked app itself: its tree was just read, so it runs.
+    assert!(wait(r#"running("fixture")"#, 500).passed());
+    // The app starts while the check waits: seen at a re-read.
+    let s = source.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        s.procs.lock().unwrap()[0].1 = true;
+    });
+    assert!(wait(r#"running("other")"#, 2000).passed());
 }

@@ -175,7 +175,9 @@ Measured on this machine, on three fixture requests: one call each, 2,366 to 2,3
   - Nothing is recorded only when the request provably never left (name lookup or connection setup failed) or the API answered with a non-200 status.
   - A failed request is never re-sent automatically: once bytes may have reached the API, a second send could be billed twice.
   - An idle connection is dropped after 30 s, so a request rarely lands on a connection the server has closed. That is unverified against the API's own keep-alive time.
-- **Refusals:** a refused call returns `LlmError::Provider` with a message the app can show, such as "monthly fallback budget reached: $X of $Y". Nothing is sent, and the request is simply not handled by tier 3.
+- **Refusals:** `SpendGuard::check` returns a typed `BudgetRefusal`: `PerRequest { estimate_usd, limit_usd }`, `Daily { spent_usd, limit_usd }`, `Monthly { spent_usd, limit_usd }`, `LedgerUnreadable` or `LedgerDamaged { line }`. Its `Display` is one line the app can show, such as "monthly fallback budget reached: $X of $Y", with no key and no request text. Nothing is sent, and the request is simply not handled by tier 3.
+  - `pick_routine` returns it as `PickError::Budget`.
+  - A planner call must return `LlmError`, which this crate cannot extend. There the refusal is `LlmError::Provider` with the same text, and `AnthropicProvider::last_budget_refusal()` gives the typed value of the latest planning turn's guard check, `None` when it passed. Spoken forms and picks do not change it.
 - **Changing the limits:** build `SpendGuard::new(BudgetLimits { .. }, Some(path))` and pass it with `AnthropicProvider::with_guard`.
 - **The doctor and the menu:** call `provider.guard().report()`. It returns spend today and this month, calls, requests, the average per call and per request, and the limits.
 - **Clock changes and a missing ledger:**

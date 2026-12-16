@@ -37,6 +37,9 @@ $R routes --all                        # also the generated "open <app>" routine
 $R apps                                # installed apps and their bundle ids
 $R doctor                              # permissions, fallback key present (never printed), routine
                                        # pick on or off, spend, speech helper and models, the files
+$R log failures -n 20                  # the last failed real requests (no request text)
+$R log failures --text                 # with the request texts (local only)
+$R log report                          # outcomes: real/dry, typed/spoken, routines that fail most
 $R phrases list                        # learned phrases: routine, successes, failures, origin
 $R phrases forget "pull up my week"    # forget one
 $R phrases export                      # what may ship (D39) and what is held back, and why
@@ -166,7 +169,12 @@ top of the screen.
 When the pill is shown, the engine's confirm prompt (for example "Did you
 mean: open Obsidian?") is attached above it in the same glass: the
 question, the gate's reasons, **No esc** and **Yes ⏎**, and a ring that
-counts down. Return says yes and Esc says no, without a click. The prompt
+counts down. The question and every reason wrap and are never cut: the
+prompt grows upward to fit them, up to 240 pt. A prompt that would not fit
+goes to the separate panel instead, which also sizes itself to the whole
+text. If even that does not fit on the screen, Confirm is turned off there
+and only Cancel remains. Yes is refused while any text is cut.
+Return says yes and Esc says no, without a click. The prompt
 takes the keyboard while it is open; on an answer it hides and gives the
 keyboard back before the answer is sent, then the pill comes back, as on
 submit. Return in the first half second does not say yes. A timeout sends
@@ -205,7 +213,7 @@ one, the shell uses Option+Space.
   input, Type a request… with its shortcut, Show request pill, Stop, Undo
   last correction, Edit last transcript…, Reload routes, Open routes
   folder, Open log, the fallback's spend figures (when a fallback is
-  configured), Permissions…, Show onboarding again, Quit. Restart engine
+  configured), Permissions…, Test microphone…, Show onboarding again, Quit. Restart engine
   appears when the engine has exited.
 - **Talk key** (speech, optional): hold it to talk (default Right Option).
   The engine opens the microphone on key down and ends the utterance on key
@@ -232,9 +240,20 @@ one, the shell uses Option+Space.
 - If the engine exits, the shell says so on the overlay and in the menu,
   offers Restart engine, and does nothing on its own.
 
+When a spoken request fails because Reflex has no microphone permission,
+the line is red and ends in **Open Settings ›**. A click opens System
+Settings at Privacy & Security, Microphone. With the pill hidden, the same
+line is in the menu and clicking it does the same. **Test microphone…** in
+the menu runs the bundled speech helper's self-test
+(`reflex-voice-coreml --self-test --seconds 3`), recording 3 s only when
+you choose it, and shows what it prints in a small window. Nothing is
+saved.
+
 Speech is optional. Reflex starts and is fully usable for typed requests
 with no microphone permission, no speech helper and no models. Missing
-speech shows as the speech line in the menu, never as an alert.
+speech shows as the speech line in the menu, never as an alert. Holding
+the talk key without microphone permission ends that request with
+"Microphone permission needed" (outcome `mic_not_permitted`).
 
 ### Dry run and real input
 
@@ -305,7 +324,8 @@ This writes PNG files of every onboarding step, in dark and light, with no
 permission granted and with all granted. It also writes the pill
 collapsed, collapsed in real mode, expanded with text, with a result line,
 on hover, "Thinking…" / "Looking for …" / "Still working…" with the dots,
-"Learned: …", a failure, and the attached confirm prompt. It starts no engine, shows no window, registers no shortcut,
+"Learned: …", a failure, the microphone-permission line, and the attached
+confirm prompt (short, with reasons, and a long one that wraps). It starts no engine, shows no window, registers no shortcut,
 and asks for no permission; the permission states are fakes. Glass and
 vibrancy do not render offscreen, so the files show a solid stand-in
 background.
@@ -361,8 +381,10 @@ when `plan_steps: true`, else "no match".
 - **Sent:** that list and the request text, as typed or as heard (a
   transcript the vocabulary corrected goes uncorrected). Nothing from the
   screen, the vocabulary or the entity cache. "Thinking…" shows at once.
-  Esc twice and cancel stop it. A refusal of the spend guard says "Daily
-  budget reached" (or monthly) and ends as `no_match`.
+  Esc twice and cancel stop it. A refusal of the spend guard (typed, from
+  `reflex-plan`) says "Daily budget reached", "Monthly budget reached",
+  "Request over the per-request budget" or "Spend ledger cannot be read",
+  and ends as `no_match` with nothing sent.
 - **Asked first, always:** "Did you mean: <sentence>?" on the confirm
   prompt, with the configured countdown; running out is a no. This is
   besides anything the gate asks later. Declined: outcome `pick_declined`,
@@ -379,6 +401,11 @@ when `plan_steps: true`, else "no match".
   success or a failure; the store drops a phrase with more failures than
   successes. "Undo that" right after a learning or a run through a learned
   phrase forgets it.
+
+Every durable learning goes through one function: the phrase is made from
+the request as it may be recorded (own corrections scrubbed, inherited
+hidden names redacted), and nothing is stored at all when any correction of
+the request came from the screen.
 
 An app found by the lookup and opened for real is stored the same way
 (origin `app_lookup`), so the same wording matches at tier 1 after a

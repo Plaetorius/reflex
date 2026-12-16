@@ -14,41 +14,15 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-/// The closed set of outcome kinds, kept in step with
-/// `reflex_act::outcome::ALL` and `reflex_app::outcome::ALL` (this crate
-/// depends only on `reflex-types`, so it cannot import them).
-pub const KNOWN_OUTCOMES: &[&str] = &[
-    "done",
-    "dry_run",
-    "goal_already_true",
-    "not_confirmed",
-    "stopped",
-    "permission",
-    "check_failed",
-    "app_unreachable",
-    "unlocated",
-    "refused_by_gate",
-    "wrong_app_in_front",
-    "no_window",
-    "engine_error",
-    "no_match",
-    "needs_slot",
-    "correction_not_confirmed",
-    "correction_refused",
-    "permission_accessibility",
-    "permission_input_monitoring",
-    "planner_failed",
-    "heard_differently",
-    "no_speech",
-    "pick_declined",
-];
+/// The closed set of outcome kinds: the one list in `reflex_types::outcome`.
+pub const KNOWN_OUTCOMES: &[&str] = reflex_types::outcome::ALL;
 
 /// Shown for a record without an outcome.
 pub const UNKNOWN: &str = "unknown";
 /// Shown for an outcome that is not one of [`KNOWN_OUTCOMES`].
 pub const OTHER: &str = "other";
 /// The outcome of a request nothing matched.
-pub const NO_MATCH: &str = "no_match";
+pub const NO_MATCH: &str = reflex_types::outcome::NO_MATCH;
 /// Default length of [`recent_failures`].
 pub const RECENT_FAILURES: usize = 20;
 /// How many routines "top failing routines" lists.

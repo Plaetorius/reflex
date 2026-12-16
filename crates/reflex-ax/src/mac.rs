@@ -77,7 +77,7 @@
 //! never requested. The tree is still passed through
 //! [`AxNode::scrub_secure`] before it is returned.
 
-use crate::eval::{judge_with, Facts, Truth};
+use crate::eval::{judge_with, Facts, RunningFacts, Truth};
 use crate::locate::{locate, Cuts, Identity, Refusal};
 use crate::walk::{
     cut_paths, fill_value, node_of, walk, Cut, CutReason, Element, Focus, Limits, Read,
@@ -99,6 +99,7 @@ use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -151,6 +152,9 @@ pub struct MacAx {
     config: MacAxConfig,
     registry: Mutex<HashMap<String, String>>,
     pinned: Mutex<HashMap<String, libc::pid_t>>,
+    /// Verified bundle locations, canonical, by bundle identifier in lower
+    /// case (see [`MacAx::register_at`]).
+    verified: Mutex<HashMap<String, PathBuf>>,
     hubs: Arc<Mutex<HashMap<libc::pid_t, Arc<Hub>>>>,
     threads: Arc<AtomicUsize>,
     /// Processes already asked to build their full tree (see
@@ -178,6 +182,7 @@ impl MacAx {
             config,
             registry: Mutex::new(registry),
             pinned: Mutex::new(HashMap::new()),
+            verified: Mutex::new(HashMap::new()),
             hubs: Arc::new(Mutex::new(HashMap::new())),
             threads: Arc::new(AtomicUsize::new(0)),
             contacted: Mutex::new(HashSet::new()),
@@ -194,6 +199,68 @@ impl MacAx {
     pub fn register(&self, app_id: impl Into<AppId>, bundle_id: &str) {
         self.registry()
             .insert(key(&app_id.into()), bundle_id.to_owned());
+    }
+
+    /// Maps a short app name to a bundle identifier, as [`MacAx::register`],
+    /// and ties the bundle to one verified copy: the `.app` folder at
+    /// `path`. From then on a running process of that bundle counts as the
+    /// app only when the bundle it was started from, with symlinks resolved,
+    /// is that folder. The rule is the executor's (`MacInput::register_at`
+    /// in reflex-act):
+    ///
+    /// - if any process of the bundle runs from another copy (a second copy
+    ///   in Downloads or a build folder, a translocated copy), or from a
+    ///   location that cannot be read, the app is not identified: every
+    ///   read ([`MacAx::resolve_pid`], snapshots, subscriptions,
+    ///   [`MacAx::quick_eval`], [`MacAx::element_at`]) gives
+    ///   [`RxError::AppNotFound`], as for an app that cannot be identified,
+    ///   and never a tree from the other copy;
+    /// - a pinned process ([`MacAx::pin_process`]) must itself come from
+    ///   the verified copy; other copies are then ignored, as the pin
+    ///   already narrows to one process;
+    /// - [`AxSource::frontmost`] does not name the app for a process from
+    ///   another copy.
+    ///
+    /// The location is kept by bundle identifier, so an app id that is the
+    /// bundle identifier itself is held to it too. `path` is canonicalised
+    /// here; when that fails it is kept as given. A later call replaces the
+    /// location. Without one, nothing changes.
+    pub fn register_at(&self, app_id: impl Into<AppId>, bundle_id: &str, path: &Path) {
+        self.register(app_id, bundle_id);
+        lock(&self.verified).insert(bundle_id.trim().to_lowercase(), canonical(path));
+    }
+
+    /// The verified location registered for `app`'s bundle, if any.
+    pub fn verified_path(&self, app: &AppId) -> Option<PathBuf> {
+        self.bundle_id(app).and_then(|b| self.verified_for(&b))
+    }
+
+    fn verified_for(&self, bundle_id: &str) -> Option<PathBuf> {
+        lock(&self.verified)
+            .get(&bundle_id.trim().to_lowercase())
+            .cloned()
+    }
+
+    /// Whether `app` is running: [`Truth::True`] when a process of it runs
+    /// (from its verified copy, when one is registered; the pinned process,
+    /// when one is pinned), [`Truth::False`] when none does, and
+    /// [`Truth::Unknown`] when that cannot be told: the app id names no
+    /// bundle, or, with a verified copy, a process runs whose location
+    /// cannot be read. Reads only the process list, never a tree.
+    ///
+    /// The evaluation of a `running(app)` predicate.
+    pub fn is_running(&self, app: &AppId) -> Truth {
+        let Some(bid) = self.bundle_id(app) else {
+            return Truth::Unknown;
+        };
+        let verified = self.verified_for(&bid);
+        let pinned = self.pins().get(&key(app)).copied();
+        let procs: Vec<Proc> = match pinned {
+            Some(pid) if alive(pid) => vec![(pid, bundle_path_of(pid))],
+            Some(_) => Vec::new(),
+            None => running_of(&bid, verified.is_some()),
+        };
+        running_truth(Some(&procs), verified.as_deref())
     }
 
     /// Number of subscriptions whose receivers were alive at the last
@@ -243,25 +310,24 @@ impl MacAx {
     /// ([`AxTree::pid`]) and refuse when its own resolution differs.
     pub fn resolve_pid(&self, app: &AppId) -> Result<i32, RxError> {
         let not_found = || RxError::AppNotFound(app.clone());
+        let verified = self.bundle_id(app).and_then(|b| self.verified_for(&b));
         if let Some(pid) = self.pins().get(&key(app)).copied() {
-            return if alive(pid) {
-                Ok(pid)
-            } else {
-                Err(not_found())
+            if !alive(pid) {
+                return Err(not_found());
+            }
+            // A pinned process from another copy is not the app.
+            return match verified {
+                Some(v) if bundle_path_of(pid).as_deref() != Some(v.as_path()) => Err(not_found()),
+                _ => Ok(pid),
             };
         }
         let bid = self.bundle_id(app).ok_or_else(not_found)?;
-        let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(
-            &NSString::from_str(&bid),
-        );
+        let procs = running_of(&bid, verified.is_some());
+        let pids = verified_pids(&procs, verified.as_deref()).ok_or_else(not_found)?;
         let front = front_pid();
-        let candidates: Vec<(i32, bool)> = running
-            .iter()
-            .filter(|a| !a.isTerminated() && a.processIdentifier() > 0)
-            .map(|a| {
-                let pid = a.processIdentifier();
-                (pid, front == Some(pid))
-            })
+        let candidates: Vec<(i32, bool)> = pids
+            .into_iter()
+            .map(|pid| (pid, front == Some(pid)))
             .collect();
         match choose(&candidates) {
             Choice::One(pid) => Ok(pid),
@@ -455,6 +521,36 @@ impl MacAx {
         if !self.trusted() {
             return Some(Err(RxError::NotTrusted));
         }
+        // `running(..)` is read from the process list, here and below.
+        let running = RunningFacts::ask(predicate, self);
+        let mut needs = Needs::default();
+        needs.scan(predicate);
+        if !(needs.focus || needs.title || needs.front) {
+            // Only `running(..)`: no process of `app` is needed, and no
+            // tree is read. The stand-in tree names no app, so it never
+            // answers for one; an unknown answer is no verdict.
+            let tree = AxTree {
+                app: AppId::from(""),
+                captured_unix_ms: now_unix_ms(),
+                partial: true,
+                pid: None,
+                frontmost: false,
+                window_title: None,
+                root: AxNode::new("Application"),
+                cuts: vec![Vec::new()],
+            };
+            let facts = Facts {
+                frontmost_read: false,
+                title_read: false,
+                focus_read: false,
+                running: &running,
+            };
+            return Some(match judge_with(predicate, &tree, facts) {
+                Truth::True => Ok(true),
+                Truth::False => Ok(false),
+                Truth::Unknown => Err(platform(app, AXError::CannotComplete)),
+            });
+        }
         let pid = match self.pid(app) {
             Ok(pid) => pid,
             Err(e) => return Some(Err(e)),
@@ -469,6 +565,7 @@ impl MacAx {
             names: &names,
             timeout: self.timeout_secs(),
             focused: None,
+            running: &running,
         };
         Some(q.verdict(predicate).map_err(|e| platform(app, e)))
     }
@@ -551,16 +648,36 @@ impl AxSource for MacAx {
 
     fn frontmost(&self) -> Result<AppId, RxError> {
         // Only the app's identity is read, never its tree.
-        let bid = front_pid()
+        let front = front_pid();
+        let bid = front
             .and_then(NSRunningApplication::runningApplicationWithProcessIdentifier)
             .and_then(|a| a.bundleIdentifier())
             .map(|s| s.to_string())
             .ok_or_else(|| RxError::Platform("no frontmost app with a bundle identifier".into()))?;
+        if let (Some(v), Some(pid)) = (self.verified_for(&bid), front) {
+            if bundle_path_of(pid).as_deref() != Some(v.as_path()) {
+                // Not the app: a copy other than the verified one.
+                return Err(RxError::Platform(
+                    "the frontmost app runs from an unverified copy".into(),
+                ));
+            }
+        }
         Ok(self.app_for_bundle(&bid))
     }
 
     fn snapshot(&self, app: &AppId) -> Result<AxTree, RxError> {
         self.snapshot_with_cuts(app).map(|(tree, _)| tree)
+    }
+
+    /// [`MacAx::is_running`]: unknown is an error, never an answer.
+    fn running(&self, app: &AppId) -> Result<bool, RxError> {
+        match self.is_running(app) {
+            Truth::True => Ok(true),
+            Truth::False => Ok(false),
+            Truth::Unknown => Err(RxError::Platform(
+                "whether the app is running is not known".into(),
+            )),
+        }
     }
 
     fn subscribe(&self, app: &AppId) -> Result<Receiver<AxEvent>, RxError> {
@@ -1206,6 +1323,7 @@ fn quick_supported(p: &Predicate) -> bool {
     match p {
         Predicate::WindowTitle { .. }
         | Predicate::Frontmost(_)
+        | Predicate::Running(_)
         | Predicate::FocusedValue { .. } => true,
         Predicate::Focused(sel) => sel.index.is_none(),
         Predicate::All(ps) | Predicate::Any(ps) => ps.iter().all(quick_supported),
@@ -1223,6 +1341,8 @@ struct Quick<'a> {
     timeout: f32,
     /// The focused element as a node (value filled unless secure), once read.
     focused: Option<Option<AxNode>>,
+    /// Answers to `running(..)`, from the process list.
+    running: &'a RunningFacts,
 }
 
 impl Quick<'_> {
@@ -1278,6 +1398,7 @@ impl Quick<'_> {
             frontmost_read: needs.front,
             title_read: needs.title,
             focus_read: needs.focus,
+            running: self.running,
         };
         match judge_with(p, &tree, facts) {
             Truth::True => Ok(true),
@@ -1305,6 +1426,70 @@ fn quick_node<E: Element>(el: &E, read: &Read<E>) -> Option<AxNode> {
     Some(node)
 }
 
+/// A running process of a bundle, with the canonical location of the copy
+/// it was started from (`None` when that cannot be read or was not asked).
+type Proc = (i32, Option<PathBuf>);
+
+/// `path` with symlinks resolved, or as given when that fails.
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// The canonical bundle location of process `pid`, if it can be read.
+fn bundle_path_of(pid: i32) -> Option<PathBuf> {
+    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+    let path = app.bundleURL()?.path()?.to_string();
+    Some(canonical(Path::new(&path)))
+}
+
+/// The live processes of bundle `bid`, with their locations when `paths`.
+fn running_of(bid: &str, paths: bool) -> Vec<Proc> {
+    NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(bid))
+        .iter()
+        .filter(|a| !a.isTerminated() && a.processIdentifier() > 0)
+        .map(|a| {
+            let pid = a.processIdentifier();
+            let path = paths
+                .then(|| {
+                    a.bundleURL()?
+                        .path()
+                        .map(|p| canonical(Path::new(&p.to_string())))
+                })
+                .flatten();
+            (pid, path)
+        })
+        .collect()
+}
+
+/// The processes that count as the app, or `None` when the app is not
+/// identified: with a verified location, every process of the bundle must
+/// run from it (an unreadable location does not), else none counts. The
+/// executor's rule (`counted` in reflex-act).
+fn verified_pids(procs: &[Proc], verified: Option<&Path>) -> Option<Vec<i32>> {
+    if let Some(v) = verified {
+        if procs.iter().any(|(_, p)| p.as_deref() != Some(v)) {
+            return None;
+        }
+    }
+    Some(procs.iter().map(|(pid, _)| *pid).collect())
+}
+
+/// `running(app)` over a process list (`None` when it could not be read):
+/// true when a process runs from the verified location (any process, with
+/// none), unknown when one runs from a location that cannot be read, false
+/// otherwise. A process from another copy is not the app.
+fn running_truth(procs: Option<&[Proc]>, verified: Option<&Path>) -> Truth {
+    let Some(procs) = procs else {
+        return Truth::Unknown;
+    };
+    match verified {
+        None => Truth::of(!procs.is_empty()),
+        Some(v) if procs.iter().any(|(_, p)| p.as_deref() == Some(v)) => Truth::True,
+        Some(_) if procs.iter().any(|(_, p)| p.is_none()) => Truth::Unknown,
+        Some(_) => Truth::False,
+    }
+}
+
 /// Which facts a quick predicate needs.
 #[derive(Debug, Default)]
 struct Needs {
@@ -1319,6 +1504,8 @@ impl Needs {
             Predicate::Focused(_) | Predicate::FocusedValue { .. } => self.focus = true,
             Predicate::WindowTitle { .. } => self.title = true,
             Predicate::Frontmost(_) => self.front = true,
+            // From the process list, not the app's elements.
+            Predicate::Running(_) => {}
             Predicate::All(ps) | Predicate::Any(ps) => ps.iter().for_each(|p| self.scan(p)),
             Predicate::Not(inner) => self.scan(inner),
             // Not supported by the quick path (see `quick_supported`).
@@ -1624,6 +1811,64 @@ impl Observe {
 mod tests {
     use super::*;
     use crate::walk::normalize;
+
+    #[test]
+    fn a_verified_location_admits_only_its_own_copy() {
+        let v = Path::new("/Applications/Obsidian.app");
+        let ours = (10, Some(v.to_path_buf()));
+        let other = (11, Some(PathBuf::from("/Users/x/Downloads/Obsidian.app")));
+        let unread = (12, None);
+        // No location: every process counts, as before.
+        assert_eq!(
+            verified_pids(&[ours.clone(), other.clone()], None),
+            Some(vec![10, 11])
+        );
+        assert_eq!(
+            verified_pids(std::slice::from_ref(&unread), None),
+            Some(vec![12])
+        );
+        // With one: only processes from it; any other copy, or an unread
+        // location, and the app is not identified.
+        assert_eq!(
+            verified_pids(std::slice::from_ref(&ours), Some(v)),
+            Some(vec![10])
+        );
+        assert_eq!(verified_pids(&[ours.clone(), other.clone()], Some(v)), None);
+        assert_eq!(
+            verified_pids(&[ours.clone(), unread.clone()], Some(v)),
+            None
+        );
+        assert_eq!(verified_pids(std::slice::from_ref(&other), Some(v)), None);
+        assert_eq!(verified_pids(&[], Some(v)), Some(vec![]));
+    }
+
+    #[test]
+    fn running_is_three_valued() {
+        use Truth::{False as F, True as T, Unknown as U};
+        let v = Path::new("/Applications/Obsidian.app");
+        let ours = (10, Some(v.to_path_buf()));
+        let other = (11, Some(PathBuf::from("/tmp/Obsidian.app")));
+        let unread = (12, None);
+        type Case<'a> = (Option<Vec<Proc>>, Option<&'a Path>, Truth);
+        let cases: Vec<Case> = vec![
+            (None, None, U),
+            (None, Some(v), U),
+            (Some(vec![]), None, F),
+            (Some(vec![other.clone()]), None, T),
+            (Some(vec![]), Some(v), F),
+            (Some(vec![ours.clone()]), Some(v), T),
+            (Some(vec![other.clone(), ours.clone()]), Some(v), T),
+            (Some(vec![other.clone()]), Some(v), F),
+            (Some(vec![other.clone(), unread.clone()]), Some(v), U),
+        ];
+        for (procs, verified, want) in cases {
+            assert_eq!(
+                running_truth(procs.as_deref(), verified),
+                want,
+                "{procs:?} {verified:?}"
+            );
+        }
+    }
 
     #[test]
     fn the_quick_path_draws_nothing_from_a_partly_read_focus() {

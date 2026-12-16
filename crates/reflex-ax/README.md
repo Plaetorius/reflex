@@ -15,6 +15,15 @@ The accessibility layer of Reflex and its model-free checker.
     every tree, plain or negated: the value is withheld, so no check
     passes or fails on it. Predicates that do not read the value
     (`exists`, `focused(role=..)`) are unaffected.
+  - `running("<app>")` is read from the process list, never from a tree.
+    On a tree alone it is true for the tree's own app and unknown for any
+    other (`eval`: false), plain or negated. `RunningFacts::ask(predicate,
+    source)` asks `AxSource::running` once per app the predicate names, and
+    `judge_knowing` / `proven_knowing` use those answers; an error is
+    unknown. `EventChecker` does this at every read, and `quick_eval`
+    answers `running(..)` from `is_running` without a tree (with no other
+    part, without resolving the checked app at all). `MacAx` implements
+    `AxSource::running` from `is_running` (unknown is an error).
   - Otherwise, on a complete tree, `judge` equals `eval`.
   - On a partial tree, only what was read decides:
     - `exists` is true when a match is present and unknown otherwise;
@@ -94,6 +103,23 @@ The accessibility layer of Reflex and its model-free checker.
     - one running instance is that instance;
     - several instances: the one frontmost, when exactly one is; otherwise
       the error `AxError::Ambiguous { app, instances }`. Pin one.
+  - `register_at(app, bundle_id, path)` ties the bundle to one verified
+    copy (the `.app` folder at `path`, symlinks resolved), with the
+    executor's rule (`MacInput::register_at` in reflex-act):
+    - a process counts as the app only when its bundle, canonicalised, is
+      that folder. If any process of the bundle runs from another copy, or
+      from a location that cannot be read, the app is not identified:
+      every read (`resolve_pid`, snapshots, subscriptions, `quick_eval`,
+      `element_at`) is `AppNotFound`, never a tree from the other copy;
+    - a pinned process must itself come from the verified copy;
+    - `AxSource::frontmost` does not name the app for another copy;
+    - the location is kept by bundle id, so using the bundle id as the app
+      id does not get around it. Without `register_at`, nothing changes.
+  - `is_running(app) -> Truth`: true when a process of the app runs (the
+    verified copy when one is registered, the pinned process when one is
+    pinned), false when none does, unknown when the app id names no bundle
+    or a process's location cannot be read. It reads the process list
+    only. This is the evaluation of a `running(app)` predicate.
   - `front_pid()` is the one front-process read. It asks LaunchServices
     (`GetFrontProcess`, as `lsappinfo front` does), messages no app, and
     gives `None` when it cannot read, which counts as "not frontmost".

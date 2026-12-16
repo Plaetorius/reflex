@@ -2,7 +2,7 @@
 //! [`AxTree`] to a verdict, with no I/O and no model.
 
 use crate::record::{hide_unsafe_identifiers, identifier_is_safe_to_record, ShownTexts};
-use reflex_types::{AxNode, AxTree, Predicate, Selector};
+use reflex_types::{AppId, AxNode, AxSource, AxTree, Predicate, Selector};
 
 /// Longest piece of on-screen text quoted in an [`explain`] message, in
 /// characters. Longer text is cut and ends with `...`.
@@ -63,11 +63,77 @@ pub fn eval(predicate: &Predicate, tree: &AxTree) -> bool {
             Some(node) => op.test(node.children.len(), *n),
             None => false,
         },
+        // A tree says only that its own app runs.
+        Predicate::Running(app) => same_app(tree, app),
         Predicate::All(parts) => parts.iter().all(|p| eval(p, tree)),
         Predicate::Any(parts) => parts.iter().any(|p| eval(p, tree)),
         Predicate::Not(inner) => !eval(inner, tree),
     }
 }
+
+/// True when `app` names the app `tree` was read from (case ignored).
+fn same_app(tree: &AxTree, app: &AppId) -> bool {
+    tree.app.as_str().eq_ignore_ascii_case(app.as_str())
+}
+
+/// Whether the apps a predicate's `running(..)` parts name are running, as
+/// a source answered ([`AxSource::running`]). An app with no answer, or
+/// whose answer was an error, is unknown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunningFacts {
+    answers: Vec<(AppId, bool)>,
+}
+
+impl RunningFacts {
+    /// Asks `source` once for every app a `running(..)` in `predicate`
+    /// names (each app once, case ignored). Reads the process list only;
+    /// no tree. Empty when the predicate has no `running(..)`.
+    pub fn ask<S: AxSource + ?Sized>(predicate: &Predicate, source: &S) -> RunningFacts {
+        fn apps<'p>(p: &'p Predicate, out: &mut Vec<&'p AppId>) {
+            match p {
+                Predicate::Running(app) => {
+                    if !out
+                        .iter()
+                        .any(|a| a.as_str().eq_ignore_ascii_case(app.as_str()))
+                    {
+                        out.push(app);
+                    }
+                }
+                Predicate::All(ps) | Predicate::Any(ps) => ps.iter().for_each(|p| apps(p, out)),
+                Predicate::Not(inner) => apps(inner, out),
+                _ => {}
+            }
+        }
+        let mut names = Vec::new();
+        apps(predicate, &mut names);
+        RunningFacts {
+            answers: names
+                .into_iter()
+                .filter_map(|app| source.running(app).ok().map(|b| (app.clone(), b)))
+                .collect(),
+        }
+    }
+
+    /// Records an answer for `app`, replacing an earlier one.
+    pub fn insert(&mut self, app: AppId, running: bool) {
+        self.answers
+            .retain(|(a, _)| !a.as_str().eq_ignore_ascii_case(app.as_str()));
+        self.answers.push((app, running));
+    }
+
+    /// The answer for `app`, `None` when unknown.
+    pub fn get(&self, app: &AppId) -> Option<bool> {
+        self.answers
+            .iter()
+            .find(|(a, _)| a.as_str().eq_ignore_ascii_case(app.as_str()))
+            .map(|(_, b)| *b)
+    }
+}
+
+/// No answers: every `running(..)` but the tree's own app is unknown.
+static NO_RUNNING: RunningFacts = RunningFacts {
+    answers: Vec::new(),
+};
 
 /// The verdict of a predicate on a tree that may be partial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -81,7 +147,7 @@ pub enum Truth {
 }
 
 impl Truth {
-    fn of(b: bool) -> Truth {
+    pub(crate) fn of(b: bool) -> Truth {
         if b {
             Truth::True
         } else {
@@ -108,7 +174,7 @@ impl std::ops::Not for Truth {
 /// so it knows none of them; a complete snapshot, and the targeted reads of
 /// [`crate::MacAx::quick_eval`] (which fail instead of guessing), know all.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Facts {
+pub(crate) struct Facts<'a> {
     /// The frontmost process was read: `frontmost == false` is a fact.
     pub frontmost_read: bool,
     /// The window title was read: `window_title == None` means no window.
@@ -116,17 +182,20 @@ pub(crate) struct Facts {
     /// The focused element was read and, when there is one, is in the tree:
     /// no focused node means nothing has focus.
     pub focus_read: bool,
+    /// Answers to `running(..)`, read from the process list.
+    pub running: &'a RunningFacts,
 }
 
-impl Facts {
+impl Facts<'static> {
     /// What a tree alone says: everything when it is complete, nothing when
-    /// it is partial.
-    pub fn of(tree: &AxTree) -> Facts {
+    /// it is partial; no answer about running apps.
+    pub fn of(tree: &AxTree) -> Facts<'static> {
         let all = !tree.partial;
         Facts {
             frontmost_read: all,
             title_read: all,
             focus_read: all,
+            running: &NO_RUNNING,
         }
     }
 }
@@ -173,6 +242,26 @@ pub fn proven(predicate: &Predicate, tree: &AxTree) -> bool {
     judge(predicate, tree) == Truth::True
 }
 
+/// [`judge`], with `running(..)` answered from `running` (see
+/// [`RunningFacts::ask`]): true or false as the source answered, and for an
+/// app with no answer, true when it is the tree's own app and unknown
+/// otherwise.
+pub fn judge_knowing(predicate: &Predicate, tree: &AxTree, running: &RunningFacts) -> Truth {
+    judge_with(
+        predicate,
+        tree,
+        Facts {
+            running,
+            ..Facts::of(tree)
+        },
+    )
+}
+
+/// True when [`judge_knowing`] gives [`Truth::True`].
+pub fn proven_knowing(predicate: &Predicate, tree: &AxTree, running: &RunningFacts) -> bool {
+    judge_knowing(predicate, tree, running) == Truth::True
+}
+
 /// [`judge`] with what is known outside the node tree given explicitly.
 pub(crate) fn judge_with(predicate: &Predicate, tree: &AxTree, facts: Facts) -> Truth {
     use Truth::Unknown;
@@ -212,6 +301,15 @@ pub(crate) fn judge_with(predicate: &Predicate, tree: &AxTree, facts: Facts) -> 
     };
     if valued.is_some_and(|n| n.secure) {
         return Unknown;
+    }
+    // Read from the process list, never from a tree: a tree says only
+    // that its own app ran when it was read.
+    if let Predicate::Running(app) = predicate {
+        return match facts.running.get(app) {
+            Some(b) => Truth::of(b),
+            None if same_app(tree, app) => Truth::True,
+            None => Unknown,
+        };
     }
     if !tree.partial {
         return Truth::of(eval(predicate, tree));
@@ -270,7 +368,9 @@ pub(crate) fn judge_with(predicate: &Predicate, tree: &AxTree, facts: Facts) -> 
             None => Unknown,
         },
         // Handled above.
-        Predicate::Not(_) | Predicate::All(_) | Predicate::Any(_) => Unknown,
+        Predicate::Not(_) | Predicate::All(_) | Predicate::Any(_) | Predicate::Running(_) => {
+            Unknown
+        }
     }
 }
 
@@ -454,6 +554,11 @@ impl Explainer<'_> {
                     format!("expected {app} to be frontmost, but it is not")
                 }
             }
+            (Predicate::Running(app), _) => format!(
+                "expected {app} to be running, but a tree of {} cannot tell (only the process \
+                 list can)",
+                tree.app
+            ),
             (Predicate::WindowTitle { .. }, Predicate::WindowTitle { op, text }) => {
                 let expected = format!(
                     "expected window title {} {}",

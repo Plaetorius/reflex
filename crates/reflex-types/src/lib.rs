@@ -26,6 +26,7 @@ mod ids;
 mod keys;
 mod learn;
 mod llm;
+pub mod outcome;
 mod predicate;
 mod risk;
 mod routine;

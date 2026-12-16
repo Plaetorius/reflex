@@ -886,3 +886,182 @@ fn the_picker_gets_the_raw_transcript_never_the_corrected_form() {
         h.events()
     );
 }
+
+// ----- Nothing read on the screen is ever learned durably -----
+
+/// The fixture loader, keeping every phrase it was asked to learn.
+struct SpyLoader {
+    inner: reflex_app::setup::FixtureLoader,
+    learned: Mutex<Vec<reflex_types::LearnedPhrase>>,
+}
+
+impl reflex_app::StoreLoader for SpyLoader {
+    fn load(&self) -> Result<reflex_app::session::Loaded, String> {
+        self.inner.load()
+    }
+    fn add_found_app(
+        &self,
+        app: &reflex_store::InstalledApp,
+    ) -> Result<reflex_store::FoundAppAdded, String> {
+        self.inner.add_found_app(app)
+    }
+    fn learn_phrase(
+        &self,
+        p: &reflex_types::LearnedPhrase,
+    ) -> Result<reflex_store::Learned, String> {
+        self.learned.lock().unwrap().push(p.clone());
+        self.inner.learn_phrase(p)
+    }
+    fn learned_phrases(&self) -> Result<Vec<reflex_types::LearnedPhrase>, String> {
+        self.inner.learned_phrases()
+    }
+    fn installed_apps(&self) -> Vec<reflex_store::InstalledApp> {
+        self.inner.installed_apps()
+    }
+}
+
+struct OneApp(reflex_store::InstalledApp);
+
+impl reflex_app::lookup::AppFinder for OneApp {
+    fn find(&self, _query: &str) -> reflex_store::AppLookup {
+        reflex_store::AppLookup::One(self.0.clone())
+    }
+}
+
+/// Accepts the launch of any bundle; the rest goes to the fixture world.
+struct AnyLaunch(Arc<FixtureWorld>);
+
+impl reflex_types::InputSink for AnyLaunch {
+    fn perform(
+        &self,
+        app: Option<&reflex_types::AppId>,
+        action: &reflex_types::StepAction,
+        background: bool,
+    ) -> Result<(), reflex_types::ActError> {
+        if matches!(action, reflex_types::StepAction::Launch(_)) {
+            return Ok(());
+        }
+        reflex_types::InputSink::perform(self.0.as_ref(), app, action, background)
+    }
+}
+
+struct AlwaysFront;
+
+impl reflex_ax::QuickCheck for AlwaysFront {
+    fn quick_check(
+        &self,
+        _app: &reflex_types::AppId,
+        _p: &reflex_types::Predicate,
+    ) -> Option<Result<bool, reflex_types::AxError>> {
+        Some(Ok(true))
+    }
+}
+
+/// An app bundle "Zorblax Beta" in a temporary folder the loader trusts.
+fn zorblax(dir: &Path) -> reflex_store::InstalledApp {
+    let path = dir.join("Zorblax Beta.app");
+    std::fs::create_dir_all(path.join("Contents")).unwrap();
+    std::fs::write(
+        path.join("Contents").join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.example.zorblax</string>
+<key>CFBundleName</key><string>Zorblax Beta</string>
+</dict></plist>"#,
+    )
+    .unwrap();
+    reflex_store::InstalledApp {
+        name: "Zorblax Beta".into(),
+        bundle_id: "com.example.zorblax".into(),
+        path,
+    }
+}
+
+fn found_app_harness(screen: Vec<Term>, dir: &Path) -> (H, Arc<SpyLoader>) {
+    let spy = Arc::new(SpyLoader {
+        inner: reflex_app::setup::FixtureLoader::new()
+            .unwrap()
+            .with_app_places(reflex_store::AppPlaces {
+                trusted: vec![dir.to_owned()],
+                never: Vec::new(),
+            }),
+        learned: Mutex::new(Vec::new()),
+    });
+    let (s, app) = (spy.clone(), zorblax(dir));
+    let h = harness(ExecMode::Drive, true, vec![], screen, move |p| {
+        p.loader = s;
+        p.app_finder = Some(Arc::new(OneApp(app)));
+        p.quick = Some(Arc::new(AlwaysFront));
+        p.sink = Arc::new(AnyLaunch(Arc::new(FixtureWorld::new())));
+    });
+    (h, spy)
+}
+
+#[test]
+fn an_open_request_corrected_from_the_screen_is_never_learned() {
+    // Control: the same request as heard, with no correction, is learned.
+    let dir = tempfile::tempdir().unwrap();
+    let (mut h, spy) = found_app_harness(vec![], dir.path());
+    h.say("open zorblax beta");
+    assert_eq!(spy.learned.lock().unwrap().len(), 1, "{:?}", h.events());
+    // Corrected from a term on the screen: it runs, nothing is stored.
+    let dir = tempfile::tempdir().unwrap();
+    let screen = vec![alias_term(
+        "Zorblax Beta",
+        "zorb lacks beta",
+        TermSource::OnScreen,
+    )];
+    let (mut h, spy) = found_app_harness(screen, dir.path());
+    h.say("open zorb lacks beta");
+    assert!(h.corrected(), "{:?}", h.events());
+    assert!(
+        h.events()
+            .iter()
+            .any(|e| matches!(e, UiEvent::Status(Status::Done { .. }))),
+        "{:?}",
+        h.events()
+    );
+    assert!(spy.learned.lock().unwrap().is_empty(), "{:?}", h.events());
+}
+
+#[test]
+fn a_pick_on_a_request_corrected_from_the_screen_is_never_learned() {
+    struct Picks;
+    impl reflex_app::pick::RoutinePicker for Picks {
+        fn pick(
+            &self,
+            _r: &str,
+            _o: &[reflex_plan::pick::RoutineOption],
+            _c: &CancelToken,
+        ) -> Result<reflex_plan::pick::RoutinePick, reflex_plan::pick::PickError> {
+            Ok(reflex_plan::pick::RoutinePick {
+                routine: Some("fixture.mute".into()),
+                ..Default::default()
+            })
+        }
+    }
+    let run = |screen: Vec<Term>, said: &str| {
+        let spy = Arc::new(SpyLoader {
+            inner: reflex_app::setup::FixtureLoader::new().unwrap(),
+            learned: Mutex::new(Vec::new()),
+        });
+        let s = spy.clone();
+        let mut h = harness(ExecMode::Drive, true, vec![], screen, move |p| {
+            p.loader = s;
+            p.picker = Some(Arc::new(Picks));
+        });
+        h.say(said);
+        (h, spy)
+    };
+    let (h, spy) = run(vec![], "make zorblax beta quiet in fixture");
+    assert_eq!(spy.learned.lock().unwrap().len(), 1, "{:?}", h.events());
+    let screen = vec![alias_term(
+        "Zorblax Beta",
+        "zorb lacks beta",
+        TermSource::OnScreen,
+    )];
+    let (h, spy) = run(screen, "make zorb lacks beta quiet in fixture");
+    assert!(h.corrected(), "{:?}", h.events());
+    assert!(spy.learned.lock().unwrap().is_empty(), "{:?}", h.events());
+}

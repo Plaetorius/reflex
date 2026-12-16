@@ -13,6 +13,91 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Why the spend guard refused a call. Raised before anything is sent.
+///
+/// `Display` gives one line that names the limit and the amounts, and
+/// never a key or request text. Planner calls must return
+/// `reflex_types::LlmError`; there it becomes `LlmError::Provider` with
+/// this text (see `From<BudgetRefusal> for LlmError`), and the typed value
+/// is kept by `AnthropicProvider::last_budget_refusal`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BudgetRefusal {
+    /// The call's worst-case cost is above the per-request limit.
+    PerRequest {
+        /// Worst-case cost of the call.
+        estimate_usd: f64,
+        /// The per-request limit.
+        limit_usd: f64,
+    },
+    /// Today's spend (UTC) plus the call would pass the daily limit.
+    Daily {
+        /// Spent today.
+        spent_usd: f64,
+        /// The daily limit.
+        limit_usd: f64,
+    },
+    /// This month's spend (UTC) plus the call would pass the monthly limit.
+    Monthly {
+        /// Spent this month.
+        spent_usd: f64,
+        /// The monthly limit.
+        limit_usd: f64,
+    },
+    /// The ledger exists but cannot be read: every call is refused until
+    /// it can.
+    LedgerUnreadable,
+    /// The ledger has a damaged line (other than a cut-off last line):
+    /// every call is refused until it is fixed.
+    LedgerDamaged {
+        /// The damaged line, from 1.
+        line: usize,
+    },
+}
+
+impl std::fmt::Display for BudgetRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BudgetRefusal::PerRequest {
+                estimate_usd,
+                limit_usd,
+            } => write!(
+                f,
+                "fallback call could cost up to ${estimate_usd:.4}, above the per-request limit ${limit_usd:.4}"
+            ),
+            BudgetRefusal::Daily {
+                spent_usd,
+                limit_usd,
+            } => write!(
+                f,
+                "daily fallback budget reached: ${spent_usd:.2} of ${limit_usd:.2}"
+            ),
+            BudgetRefusal::Monthly {
+                spent_usd,
+                limit_usd,
+            } => write!(
+                f,
+                "monthly fallback budget reached: ${spent_usd:.2} of ${limit_usd:.2}"
+            ),
+            BudgetRefusal::LedgerUnreadable => write!(
+                f,
+                "fallback spend ledger cannot be read; calls are refused until it can"
+            ),
+            BudgetRefusal::LedgerDamaged { line } => write!(
+                f,
+                "fallback spend ledger is damaged at line {line}; calls are refused until it is fixed"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BudgetRefusal {}
+
+impl From<BudgetRefusal> for LlmError {
+    fn from(r: BudgetRefusal) -> Self {
+        LlmError::Provider(r.to_string())
+    }
+}
+
 /// Spend limits, in US dollars of estimated cost.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BudgetLimits {
@@ -252,26 +337,26 @@ impl SpendGuard {
 
     /// Refuses a call whose worst-case cost `estimate_usd` would break a
     /// limit. Called before anything is sent.
-    pub fn check(&self, estimate_usd: f64) -> Result<(), LlmError> {
+    pub fn check(&self, estimate_usd: f64) -> Result<(), BudgetRefusal> {
         let l = self.limits;
         if estimate_usd > l.per_request_usd {
-            return Err(LlmError::Provider(format!(
-                "fallback call could cost up to ${estimate_usd:.4}, above the per-request limit ${:.4}",
-                l.per_request_usd
-            )));
+            return Err(BudgetRefusal::PerRequest {
+                estimate_usd,
+                limit_usd: l.per_request_usd,
+            });
         }
         let t = self.totals()?;
         if t.month + estimate_usd > l.per_month_usd {
-            return Err(LlmError::Provider(format!(
-                "monthly fallback budget reached: ${:.2} of ${:.2}",
-                t.month, l.per_month_usd
-            )));
+            return Err(BudgetRefusal::Monthly {
+                spent_usd: t.month,
+                limit_usd: l.per_month_usd,
+            });
         }
         if t.day + estimate_usd > l.per_day_usd {
-            return Err(LlmError::Provider(format!(
-                "daily fallback budget reached: ${:.2} of ${:.2}",
-                t.day, l.per_day_usd
-            )));
+            return Err(BudgetRefusal::Daily {
+                spent_usd: t.day,
+                limit_usd: l.per_day_usd,
+            });
         }
         Ok(())
     }
@@ -341,7 +426,7 @@ impl SpendGuard {
         Ok(())
     }
 
-    fn totals(&self) -> Result<Totals, LlmError> {
+    fn totals(&self) -> Result<Totals, BudgetRefusal> {
         let from_file = match &self.ledger {
             Some(path) => read_ledger(path)?,
             None => Vec::new(),
@@ -471,15 +556,11 @@ fn parse_line(line: &str) -> Option<SpendRecord> {
     })
 }
 
-fn read_ledger(path: &Path) -> Result<Vec<SpendRecord>, LlmError> {
+fn read_ledger(path: &Path) -> Result<Vec<SpendRecord>, BudgetRefusal> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(_) => {
-            return Err(LlmError::Provider(
-                "fallback spend ledger cannot be read; calls are refused until it can".into(),
-            ))
-        }
+        Err(_) => return Err(BudgetRefusal::LedgerUnreadable),
     };
     let complete = text.ends_with('\n');
     let lines: Vec<&str> = text.lines().collect();
@@ -492,12 +573,7 @@ fn read_ledger(path: &Path) -> Result<Vec<SpendRecord>, LlmError> {
             Some(r) => out.push(r),
             // A crash can leave the last line cut off.
             None if i + 1 == lines.len() && !complete => {}
-            None => {
-                return Err(LlmError::Provider(format!(
-                "fallback spend ledger is damaged at line {}; calls are refused until it is fixed",
-                i + 1
-            )))
-            }
+            None => return Err(BudgetRefusal::LedgerDamaged { line: i + 1 }),
         }
     }
     Ok(out)

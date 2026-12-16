@@ -123,6 +123,9 @@ pub enum Predicate {
     Exists(Selector),
     /// The app is frontmost.
     Frontmost(AppId),
+    /// A process of the app is running. A tree cannot answer this for
+    /// another app: the checker asks the source ([`crate::AxSource::running`]).
+    Running(AppId),
     /// The focused window's title compares true against the text.
     WindowTitle {
         /// Comparison.
@@ -392,6 +395,12 @@ impl<'a> Parser<'a> {
                 self.expect(")")?;
                 Predicate::Frontmost(AppId(app))
             }
+            "running" => {
+                self.expect("(")?;
+                let app = self.text()?;
+                self.expect(")")?;
+                Predicate::Running(AppId(app))
+            }
             "window.title" => Predicate::WindowTitle {
                 op: self.text_op()?,
                 text: self.text()?,
@@ -544,6 +553,7 @@ impl fmt::Display for Predicate {
             Predicate::Focused(s) => write!(f, "focused({s})"),
             Predicate::Exists(s) => write!(f, "exists({s})"),
             Predicate::Frontmost(a) => write!(f, "frontmost({:?})", a.as_str()),
+            Predicate::Running(a) => write!(f, "running({:?})", a.as_str()),
             Predicate::WindowTitle { op, text } => write!(f, "window.title {} {text:?}", op.word()),
             Predicate::FocusedValue { op, text } => {
                 write!(f, "focused.value {} {text:?}", op.word())
@@ -681,7 +691,9 @@ impl Predicate {
                 Predicate::Any(ps.iter().map(|p| p.redacted_of(secrets)).collect())
             }
             Predicate::Not(p) => Predicate::Not(Box::new(p.redacted_of(secrets))),
-            other @ (Predicate::Frontmost(_) | Predicate::FocusedValue { .. }) => other,
+            other @ (Predicate::Frontmost(_)
+            | Predicate::Running(_)
+            | Predicate::FocusedValue { .. }) => other,
         }
     }
 
@@ -698,6 +710,7 @@ impl Predicate {
             Predicate::Focused(s) => Predicate::Focused(s.render(slots)?),
             Predicate::Exists(s) => Predicate::Exists(s.render(slots)?),
             Predicate::Frontmost(a) => Predicate::Frontmost(AppId(operand(a.as_str(), slots)?)),
+            Predicate::Running(a) => Predicate::Running(AppId(operand(a.as_str(), slots)?)),
             Predicate::WindowTitle { op, text } => Predicate::WindowTitle {
                 op: *op,
                 text: compared(*op, text, slots)?,

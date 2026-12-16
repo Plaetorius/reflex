@@ -17,6 +17,7 @@
 // - A question for a missing slot ("Several apps match: …") stays readable:
 //   the failed status that follows it does not replace it.
 
+import CoreGraphics
 import ReflexProtocol
 
 public enum LineStyle: Equatable, Sendable {
@@ -29,16 +30,40 @@ public enum LineStyle: Equatable, Sendable {
     case failure
 }
 
+/// What a click on the line does.
+public enum LineAction: Equatable, Sendable {
+    /// System Settings, Privacy & Security, Microphone.
+    case openMicrophoneSettings
+
+    public var url: String {
+        switch self {
+        case .openMicrophoneSettings: return "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+        }
+    }
+}
+
 public struct DisplayLine: Equatable, Sendable {
     public let text: String
     public let style: LineStyle
     /// Seconds until it hides; nil while it stays (only while busy).
     public let hideAfter: Double?
+    /// A click on the line does this (nil: nothing).
+    public let action: LineAction?
 
-    public init(text: String, style: LineStyle, hideAfter: Double?) {
+    public init(text: String, style: LineStyle, hideAfter: Double?, action: LineAction? = nil) {
         self.text = text
         self.style = style
         self.hideAfter = hideAfter
+        self.action = action
+    }
+}
+
+/// The engine's final line says the microphone permission is missing.
+/// Today only the text says so; a typed event is planned, and then only
+/// this function changes.
+public enum MicrophoneLine {
+    public static func saysPermissionMissing(_ line: String) -> Bool {
+        line.range(of: "microphone permission", options: .caseInsensitive) != nil
     }
 }
 
@@ -74,8 +99,9 @@ public struct RequestDisplay: Equatable, Sendable {
         self.linger = linger
     }
 
-    private mutating func show(_ text: String, _ style: LineStyle, _ hideAfter: Double?) -> DisplayLine {
-        let l = DisplayLine(text: text, style: style, hideAfter: hideAfter)
+    private mutating func show(_ text: String, _ style: LineStyle, _ hideAfter: Double?,
+                               action: LineAction? = nil) -> DisplayLine {
+        let l = DisplayLine(text: text, style: style, hideAfter: hideAfter, action: action)
         line = l
         return l
     }
@@ -102,6 +128,9 @@ public struct RequestDisplay: Equatable, Sendable {
             return nil
         case .done, .failed, .stopped:
             busy = false
+            if state != .done, MicrophoneLine.saysPermissionMissing(text) {
+                return show(text, .failure, max(linger * 3, 8), action: .openMicrophoneSettings)
+            }
             if state == .failed, guidance == nil, let asked {
                 return show(asked, .normal, linger * 2.5)
             }
@@ -186,6 +215,9 @@ public enum ConfirmEffect: Equatable, Sendable {
 
 public struct ConfirmPrompt: Equatable, Sendable {
     public private(set) var id: UInt64?
+    /// The whole question and every reason are on screen, nothing cut.
+    /// Until the view says so, yes is refused (no is always accepted).
+    public private(set) var fullyShown = false
     public private(set) var shownAt: Double = 0
     public private(set) var deadline: Double = 0
     public static let guardTime: Double = 0.5
@@ -197,16 +229,28 @@ public struct ConfirmPrompt: Equatable, Sendable {
     public mutating func open(id: UInt64, question: String, reasons: [String], countdownMs: UInt64,
                               now: Double) -> [ConfirmEffect] {
         self.id = id
+        fullyShown = false
         shownAt = now
         deadline = now + Double(countdownMs) / 1000
-        let detail = reasons.isEmpty ? "" : "Asks because: " + reasons.joined(separator: ", ")
-        return [.show(id: id, question: question, detail: detail)]
+        return [.show(id: id, question: question, detail: ConfirmPrompt.detail(reasons))]
+    }
+
+    /// The reasons line: every reason, none dropped.
+    public static func detail(_ reasons: [String]) -> String {
+        reasons.isEmpty ? "" : "Asks because: " + reasons.joined(separator: ", ")
+    }
+
+    /// The view laid the prompt out: `fully` only when no text is cut and
+    /// the prompt is on screen.
+    public mutating func shown(fully: Bool) {
+        guard isOpen else { return }
+        fullyShown = fully
     }
 
     /// Return (yes) or Esc (no).
     public mutating func answer(_ yes: Bool, now: Double) -> [ConfirmEffect] {
         guard let id else { return [] }
-        if yes && now - shownAt < ConfirmPrompt.guardTime { return [] }
+        if yes && (!fullyShown || now - shownAt < ConfirmPrompt.guardTime) { return [] }
         self.id = nil
         return [.hide, .resignKey, .send(.confirm(id: id, yes: yes)), .showPill]
     }
@@ -236,5 +280,47 @@ public struct ConfirmPrompt: Equatable, Sendable {
         guard isOpen else { return [] }
         id = nil
         return [.hide, .resignKey, .showPill]
+    }
+}
+
+/// Whether the confirm prompt fits attached above the pill with the whole
+/// question and every reason readable, and how big it is then. The text
+/// wraps in a column of `textWidth`; the prompt grows upward up to
+/// `maxHeight`. Past that it does not fit and the separate panel is used:
+/// a prompt never shows cut text.
+public enum ConfirmFit {
+    public static let width: CGFloat = 340
+    /// Ring on the left (42 pt), margin on the right.
+    public static let textX: CGFloat = 42
+    public static let textWidth: CGFloat = width - textX - 12
+    public static let minHeight: CGFloat = 62
+    public static let maxHeight: CGFloat = 240
+    public static let topPad: CGFloat = 10
+    public static let textGap: CGFloat = 4
+    public static let buttonsGap: CGFloat = 8
+    public static let buttonsHeight: CGFloat = 20
+    public static let bottomPad: CGFloat = 9
+
+    public enum Placement: Equatable, Sendable {
+        case attached(size: CGSize, questionHeight: CGFloat, detailHeight: CGFloat)
+        /// Too long to show in full above the pill.
+        case panel
+    }
+
+    /// `measure(text, bold, width)` is the full wrapped height of the text
+    /// (the view measures with its real labels; tests use a fake).
+    public static func place(question: String, detail: String,
+                             measure: (String, Bool, CGFloat) -> CGFloat) -> Placement {
+        let q = measure(question, true, textWidth).rounded(.up)
+        let d = detail.isEmpty ? 0 : measure(detail, false, textWidth).rounded(.up)
+        let h = topPad + q + (d > 0 ? textGap + d : 0) + buttonsGap + buttonsHeight + bottomPad
+        guard h <= maxHeight else { return .panel }
+        return .attached(size: CGSize(width: width, height: max(minHeight, h)), questionHeight: q, detailHeight: d)
+    }
+
+    /// Nothing cut: each label is at least as tall as its full text needs.
+    public static func nothingCut(question: (shown: CGFloat, needed: CGFloat),
+                                  detail: (shown: CGFloat, needed: CGFloat)) -> Bool {
+        question.shown + 0.5 >= question.needed && detail.shown + 0.5 >= detail.needed
     }
 }

@@ -16,7 +16,10 @@
 //   it stays; nothing stays after a request ended). While the engine works
 //   on a "Looking for …" / "Thinking…" notice, the line shows a spinner.
 //   The engine's confirm prompt ("Did you mean: …?") is attached above the
-//   pill too: Return says yes, Esc says no, a ring shows the countdown. It
+//   pill too: Return says yes, Esc says no, a ring shows the countdown. Its
+//   text wraps and is never cut; it grows to fit (ConfirmFit) or, if too
+//   long, showConfirm returns false and the separate panel is used. Yes is
+//   refused until every word is on screen. It
 //   takes key while open and, like submit, gives the keyboard back before
 //   the answer is sent (ConfirmPrompt decides the order).
 //   Drag it anywhere on its background; the spot is remembered and kept on
@@ -385,6 +388,10 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private let resultRow: NSView
     private let confirmRow: NSView
     private var confirmModel = ConfirmPrompt()
+    /// The attached prompt's size and text heights (ConfirmFit).
+    private var confirmLayout: (size: CGSize, question: CGFloat, detail: CGFloat) =
+        (PillGeometry.confirmSize, 16, 14)
+    private static let confirmHint = "Return says yes · Esc says no"
     private var confirmTimer: Timer?
     /// Offscreen renders set the countdown without a clock.
     private var renderRing: CGFloat?
@@ -413,6 +420,8 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// A click on the badge: switch the mode (the shell runs the menu's
     /// Dry run or Real input path for the mode shown).
     var onToggleMode: (Mode) -> Void = { _ in }
+    /// The line was clicked and has an action (open Microphone settings).
+    var onLineAction: (LineAction) -> Void = { _ in }
     /// A line hid after its time (RequestDisplay forgets it).
     var onLineHidden: (DisplayLine) -> Void = { _ in }
     /// Sends the confirm prompt's answer. Called only after the prompt is
@@ -483,13 +492,19 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         spinner.isHidden = true
 
         // The confirm prompt, attached above the pill.
+        // Both wrap and are never cut: the prompt grows to fit them, or
+        // the separate panel is used (ConfirmFit).
+        for l in [confirmQuestion, confirmDetail] {
+            l.lineBreakMode = .byWordWrapping
+            l.maximumNumberOfLines = 0
+            l.usesSingleLineMode = false
+            l.cell?.wraps = true
+            l.cell?.truncatesLastVisibleLine = false
+            l.preferredMaxLayoutWidth = ConfirmFit.textWidth
+        }
         confirmQuestion.font = .systemFont(ofSize: 12, weight: .semibold)
-        confirmQuestion.lineBreakMode = .byTruncatingTail
-        confirmQuestion.maximumNumberOfLines = 1
         confirmDetail.font = .systemFont(ofSize: 10.5)
         confirmDetail.textColor = .secondaryLabelColor
-        confirmDetail.lineBreakMode = .byTruncatingTail
-        confirmDetail.maximumNumberOfLines = 1
         for v in [ring, confirmQuestion, confirmDetail, yesButton, noButton] as [NSView] {
             confirmContent.addSubview(v)
         }
@@ -603,9 +618,16 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         case .failure: colour = NSColor.systemRed.blended(withFraction: 0.15, of: .labelColor) ?? .systemRed
         default: colour = .labelColor
         }
-        resultLabel.attributedStringValue = TypePanel.small(
-            attributed ?? NSAttributedString(string: line.text, attributes: [.foregroundColor: colour]))
-        resultLabel.toolTip = line.text
+        let text = NSMutableAttributedString(
+            attributedString: attributed ?? NSAttributedString(string: line.text, attributes: [.foregroundColor: colour]))
+        if line.action != nil {
+            // Says the line can be clicked (it opens Microphone settings).
+            text.append(NSAttributedString(string: "   "))
+            text.append(NSAttributedString(string: "Open Settings ›", attributes: [
+                .foregroundColor: NSColor.controlAccentColor, .underlineStyle: NSUnderlineStyle.single.rawValue]))
+        }
+        resultLabel.attributedStringValue = TypePanel.small(text)
+        resultLabel.toolTip = line.action == nil ? line.text : line.text + "\nClick to open Microphone settings."
         resultShown = !line.text.isEmpty
         setSpinner(line.style == .progress)
         place(animated: false)
@@ -634,10 +656,49 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     private var now: Double { Date().timeIntervalSinceReferenceDate }
 
-    /// The engine's confirm prompt, attached above the pill.
-    func showConfirm(id: UInt64, question: String, reasons: [String], countdownMs: UInt64) {
+    /// The engine's confirm prompt, attached above the pill. False when
+    /// the whole question and every reason do not fit above the pill: then
+    /// nothing is shown here and the caller uses the separate panel.
+    @discardableResult
+    func showConfirm(id: UInt64, question: String, reasons: [String], countdownMs: UInt64) -> Bool {
+        let detail = ConfirmPrompt.detail(reasons)
+        guard fitConfirm(question: question, detail: detail) else { return false }
         applyConfirm(confirmModel.open(id: id, question: question, reasons: reasons,
                                        countdownMs: countdownMs, now: now))
+        return true
+    }
+
+    /// The full wrapped height of a text in the prompt's labels.
+    private func measure(_ text: String, bold: Bool, width: CGFloat) -> CGFloat {
+        let l = bold ? confirmQuestion : confirmDetail
+        let saved = l.stringValue
+        l.stringValue = text
+        defer { l.stringValue = saved }
+        guard let cell = l.cell else { return .greatestFiniteMagnitude }
+        return cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: .greatestFiniteMagnitude)).height
+    }
+
+    /// Sizes the attached prompt to its text. False: it does not fit.
+    private func fitConfirm(question: String, detail: String) -> Bool {
+        let shown = detail.isEmpty ? TypePanel.confirmHint : detail
+        switch ConfirmFit.place(question: question, detail: shown,
+                                measure: { [unowned self] t, b, w in self.measure(t, bold: b, width: w) }) {
+        case .panel: return false
+        case .attached(let size, let q, let d):
+            confirmLayout = (size, q, d)
+            return true
+        }
+    }
+
+    /// After layout: is every word on screen? Only then can yes be accepted.
+    private func confirmFullyShown() -> Bool {
+        let w = confirmQuestion.frame.width
+        let cut = !ConfirmFit.nothingCut(
+            question: (confirmQuestion.frame.height, measure(confirmQuestion.stringValue, bold: true, width: w)),
+            detail: (confirmDetail.frame.height, measure(confirmDetail.stringValue, bold: false, width: w)))
+        let rowOnScreen = panel.convertToScreen(confirmRow.convert(confirmRow.bounds, to: nil))
+        let onScreen = NSScreen.screens.contains { $0.frame.contains(rowOnScreen) }
+        return !cut && onScreen && !confirmRow.isHidden
     }
 
     /// The engine closed a prompt.
@@ -656,11 +717,14 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             case .show(_, let question, let detail):
                 confirmQuestion.stringValue = question
                 confirmQuestion.toolTip = question
-                confirmDetail.stringValue = detail.isEmpty ? "Return says yes · Esc says no" : detail
+                confirmDetail.stringValue = detail.isEmpty ? TypePanel.confirmHint : detail
+                confirmDetail.toolTip = nil
                 confirmRow.isHidden = false
                 place(animated: false)
                 // Key while open, so Return and Esc answer without a click.
                 panel.makeKeyAndOrderFront(nil)
+                // Yes only once every word is on screen.
+                confirmModel.shown(fully: confirmFullyShown())
                 panel.makeFirstResponder(confirmContent)
                 confirmTimer?.invalidate()
                 confirmTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
@@ -709,6 +773,10 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     @objc private func restartPressed() { onRestart() }
 
     private func clicked(at p: NSPoint, in view: NSView) {
+        if view === resultSurface, resultShown, let action = currentLine?.action {
+            onLineAction(action)
+            return
+        }
         let badgeFrame = view === surface ? badge.frame : .null
         switch PillClick.at(p, badge: badgeFrame, expanded: expanded) {
         case .toggleMode: onToggleMode(badge.mode)
@@ -838,7 +906,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// What sits above the pill: the confirm prompt, the result line, or
     /// nothing.
     private var above: CGSize? {
-        if confirmShown { return PillGeometry.confirmSize }
+        if confirmShown { return confirmLayout.size }
         return resultWidth.map { CGSize(width: $0, height: PillGeometry.resultHeight) }
     }
 
@@ -901,17 +969,22 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         resultLabel.frame = NSRect(x: 11 + spinW, y: (rh - 15) / 2, width: rowW - 22 - buttonW - spinW, height: 15)
 
         // The confirm prompt: ring, question, detail, No and Yes.
-        let cs = PillGeometry.confirmSize
+        let cs = confirmLayout.size
         confirmRow.frame = NSRect(x: ((b.width - cs.width) / 2).rounded(), y: m + h + PillGeometry.resultGap,
                                   width: cs.width, height: cs.height)
-        ring.frame = NSRect(x: 12, y: (cs.height - 20) / 2, width: 20, height: 20)
         if let renderRing { ring.fraction = renderRing }
         let bh: CGFloat = 20
         let yesW = yesButton.fittingWidth, noW = noButton.fittingWidth
-        yesButton.frame = NSRect(x: cs.width - 12 - yesW, y: 9, width: yesW, height: bh)
-        noButton.frame = NSRect(x: yesButton.frame.minX - 6 - noW, y: 9, width: noW, height: bh)
-        confirmQuestion.frame = NSRect(x: 42, y: cs.height - 26, width: cs.width - 54, height: 16)
-        confirmDetail.frame = NSRect(x: 42, y: 11, width: max(10, noButton.frame.minX - 8 - 42), height: 14)
+        let by = ConfirmFit.bottomPad
+        yesButton.frame = NSRect(x: cs.width - 12 - yesW, y: by, width: yesW, height: bh)
+        noButton.frame = NSRect(x: yesButton.frame.minX - 6 - noW, y: by, width: noW, height: bh)
+        // Question at the top, the reasons under it, both wrapped in the
+        // full text column; the buttons have their own row.
+        let tx = ConfirmFit.textX, tw = ConfirmFit.textWidth
+        let qh = confirmLayout.question, dh = confirmLayout.detail
+        confirmQuestion.frame = NSRect(x: tx, y: cs.height - ConfirmFit.topPad - qh, width: tw, height: qh)
+        confirmDetail.frame = NSRect(x: tx, y: confirmQuestion.frame.minY - ConfirmFit.textGap - dh, width: tw, height: dh)
+        ring.frame = NSRect(x: 12, y: cs.height - ConfirmFit.topPad - 20, width: 20, height: 20)
         restartButton.setFrameOrigin(NSPoint(x: rowW - 8 - restartButton.frame.width,
                                              y: (rh - restartButton.frame.height) / 2))
         closeDot.frame = NSRect(x: pill.frame.minX - 7, y: pill.frame.maxY - 9, width: 16, height: 16)
@@ -972,10 +1045,13 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         setMode(mode)
         engineDown = false
         resultShown = false
-        if let result { showLine(DisplayLine(text: result.text, style: result.style, hideAfter: nil)) }
+        if let result {
+            showLine(DisplayLine(text: result.text, style: result.style, hideAfter: nil, action: result.action))
+        }
         if let confirm {
+            _ = fitConfirm(question: confirm.question, detail: confirm.detail)
             confirmQuestion.stringValue = confirm.question
-            confirmDetail.stringValue = confirm.detail
+            confirmDetail.stringValue = confirm.detail.isEmpty ? TypePanel.confirmHint : confirm.detail
             renderRing = confirm.ring
             confirmRow.isHidden = false
         }

@@ -355,9 +355,12 @@ fn dry_run_asks_shows_and_learns_nothing() {
 #[test]
 fn a_budget_refusal_says_so_and_is_no_match() {
     let picker = FakePicker::new(Box::new(|_| {
-        Err(PickError::Llm(LlmError::Provider(
-            "daily fallback budget reached: $1.00 of $1.00".into(),
-        )))
+        Err(PickError::Budget(
+            reflex_plan::anthropic::BudgetRefusal::Daily {
+                spent_usd: 1.0,
+                limit_usd: 1.0,
+            },
+        ))
     }));
     let mut h = harness(ExecMode::Drive, true, picker, |_| {});
     h.typed(QUIET);

@@ -52,7 +52,7 @@ pub use sqlite::{default_path, AppRouteTimes, SqliteStore, KEPT_DURATIONS, KEPT_
 pub use startup::{
     bundled_map_files, default_app_dirs, open_routine_for, open_routines, parse_entities,
     quit_routines, InstalledApp, Startup, StartupReport, UserFiles, ENTITIES_TEMPLATE,
-    MAX_NAME_VARIANTS, NO_GENERATED_QUIT, OPEN_PHRASINGS,
+    MAX_NAME_VARIANTS, NO_GENERATED_QUIT, OPEN_PHRASINGS, QUIT_TIMEOUT_MS,
 };
 pub use vocab::{
     project_key, project_terms, project_terms_in, ProjectEnv, SpokenForms, HAND_WRITTEN_CONFIDENCE,

@@ -6,57 +6,13 @@
 use crate::{ExecError, RunOutcome, RunStatus, StepOutcome, StepStatus};
 use reflex_types::{ActError, AxError};
 
-/// Every step ran and its check (and the goal, when declared) held.
-pub const DONE: &str = "done";
-/// Dry run: shown, nothing delivered.
-pub const DRY_RUN: &str = "dry_run";
-/// The routine's goal already held: nothing was sent.
-pub const GOAL_ALREADY_TRUE: &str = "goal_already_true";
-/// A confirmation was declined or timed out.
-pub const NOT_CONFIRMED: &str = "not_confirmed";
-/// The stop key, the cancel token or the user stopped it.
-pub const STOPPED: &str = "stopped";
-/// No accessibility permission, or the stop key cannot be monitored.
-pub const PERMISSION: &str = "permission";
-/// A step's check, or the goal, did not hold after recovery.
-pub const CHECK_FAILED: &str = "check_failed";
-/// The app's state could not be read until the timeout (it did not
-/// answer, was not registered, had no window), or the app is not running.
-pub const APP_UNREACHABLE: &str = "app_unreachable";
-/// The element a step acts on could not be found or reached.
-pub const UNLOCATED: &str = "unlocated";
-/// A policy refused the step before anything was sent (pixel clicks
-/// switched off, a refused preparation).
-pub const REFUSED_BY_GATE: &str = "refused_by_gate";
-/// Keys were due and the target was not the app in front (or the front
-/// could not be read), even after one activation: nothing was sent.
-pub const WRONG_APP_IN_FRONT: &str = "wrong_app_in_front";
-/// Typed text, or a key without `cmd`/`ctrl`, was due and the target
-/// showed no window to receive it (or could not be read): nothing sent.
-pub const NO_WINDOW: &str = "no_window";
-/// A copy of the app other than the verified one runs or was launched:
-/// not activated, nothing sent.
-pub const UNVERIFIED_APP: &str = "unverified_app";
-/// Anything else: a bug, a bad routine or an unexpected platform error.
-pub const ENGINE_ERROR: &str = "engine_error";
+pub use reflex_types::outcome::{
+    APP_UNREACHABLE, CHECK_FAILED, DONE, DRY_RUN, ENGINE_ERROR, GOAL_ALREADY_TRUE, NOT_CONFIRMED,
+    NO_WINDOW, PERMISSION, REFUSED_BY_GATE, STOPPED, UNLOCATED, UNVERIFIED_APP, WRONG_APP_IN_FRONT,
+};
 
-/// Every kind.
-pub const ALL: &[&str] = &[
-    DONE,
-    DRY_RUN,
-    GOAL_ALREADY_TRUE,
-    NOT_CONFIRMED,
-    STOPPED,
-    PERMISSION,
-    CHECK_FAILED,
-    APP_UNREACHABLE,
-    UNLOCATED,
-    REFUSED_BY_GATE,
-    WRONG_APP_IN_FRONT,
-    NO_WINDOW,
-    UNVERIFIED_APP,
-    ENGINE_ERROR,
-];
+/// Every kind the executor can end with.
+pub const ALL: &[&str] = reflex_types::outcome::EXECUTOR;
 
 /// The kind of an executor error.
 pub fn of_error(e: &ExecError) -> &'static str {

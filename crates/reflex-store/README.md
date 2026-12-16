@@ -224,8 +224,8 @@ runs in this order, in one transaction:
    come last in `all_routines`, and are rebuilt by every load.
    The same generator makes one `quit.<bundle id>` routine per app
    (triggers `quit x`, `close x`, `exit x`; one `quit: <bundle id>` step;
-   goal and check `!frontmost("<bundle id>")`, as in the bundled maps,
-   since the grammar cannot say "not running"; not reversible, and the step
+   goal and check `!running("<bundle id>")`, with a 5 s step timeout
+   (`QUIT_TIMEOUT_MS`) for the app to exit; not reversible, and the step
    declares risk `quit`, so the gate asks for confirmation (`declared:quit`):
    an app that does not ask first can drop unsaved work; `active`). The
    hand-written quits in the bundled maps keep their own marking. Each

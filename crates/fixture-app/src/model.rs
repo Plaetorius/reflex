@@ -240,6 +240,7 @@ pub struct FixtureModel {
     frontmost: bool,
     status: String,
     reaction: Reaction,
+    running: bool,
 }
 
 /// Number of cells in the reaction grid.
@@ -306,6 +307,7 @@ impl FixtureModel {
             frontmost: true,
             status: READY.to_owned(),
             reaction: Reaction::from_seed(0),
+            running: true,
         }
     }
 
@@ -340,6 +342,12 @@ impl FixtureModel {
     /// The focused element, if any.
     pub fn focus(&self) -> Option<Focus> {
         self.focus
+    }
+
+    /// True when the app is running: from the start, after a launch or a
+    /// deep link (which launches a real app), false after a quit.
+    pub fn running(&self) -> bool {
+        self.running
     }
 
     /// True when the app is frontmost.
@@ -885,6 +893,8 @@ impl FixtureModel {
                 ("reaction", _) => m.do_reaction_seed(seed),
                 _ => {}
             }
+            // Opening a URL launches the app if it was not running.
+            m.running = true;
             if !background {
                 m.do_activate();
             }
@@ -1005,6 +1015,7 @@ impl FixtureModel {
             StepAction::Open(url) => self.open_url(url, background),
             StepAction::Launch(name) => {
                 check_app_name(name)?;
+                self.running = true;
                 self.do_activate();
                 Ok(())
             }
@@ -1013,6 +1024,7 @@ impl FixtureModel {
                 // Quitting twice changes nothing but the status line, which
                 // `edit` then restores, so the second quit is silent.
                 self.reset();
+                self.running = false;
                 self.frontmost = false;
                 self.focus = None;
                 self.status = "Quit".into();

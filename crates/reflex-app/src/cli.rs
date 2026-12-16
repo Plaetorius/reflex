@@ -26,6 +26,12 @@ Commands:
   apps              installed apps and their bundle ids
   doctor            permissions, fallback key (never shown), routine pick, spend,
                     speech, files
+  log failures [-n N] [--text]
+                    the last N failed real requests (default 20); the
+                    request text only with --text
+  log report [--text]
+                    outcomes: real vs dry run, typed vs spoken, the
+                    routines that fail most; unmatched texts only with --text
   phrases list      learned phrases: routine, successes, failures, origin
   phrases forget \"<phrase>\"
                     forget one learned phrase
@@ -45,6 +51,7 @@ Options:
   --pin-bundle APP=PATH  launches and links for APP use this .app copy
   --all                  with `routes`: also list generated \"open\" routines
   --out PATH             with `phrases export`: write the phrase file there
+  --text                 with `log`: also show the request texts (local only)
 ";
 
 /// Where requests act.
@@ -71,6 +78,8 @@ pub struct Options {
     pub all: bool,
     /// `--out`.
     pub out: Option<PathBuf>,
+    /// `--text`.
+    pub text: bool,
     /// The command and its arguments.
     pub command: Vec<String>,
 }
@@ -88,6 +97,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         pins: Vec::new(),
         all: false,
         out: None,
+        text: false,
         command: Vec::new(),
     };
     let mut it = args.iter();
@@ -100,6 +110,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--real" => o.real = true,
             "--dry" => o.dry = true,
             "--all" => o.all = true,
+            "--text" => o.text = true,
             "--out" => {
                 o.out = Some(PathBuf::from(it.next().ok_or("--out needs a path")?));
             }
@@ -427,6 +438,20 @@ pub fn main(args: &[String]) -> i32 {
         }
         "serve" => serve_command(&o),
         "phrases" => phrases(&o),
+        "log" => {
+            let Some(path) = paths::log_file() else {
+                eprintln!("reflex log: no request log (HOME is not set)");
+                return 1;
+            };
+            let mut out = std::io::stdout().lock();
+            match log_command(&path, &o.command[1..], o.text, &mut out) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("reflex log: {e}");
+                    1
+                }
+            }
+        }
         other => {
             eprintln!("reflex: unknown command {other:?}\n\n{USAGE}");
             2
@@ -463,7 +488,7 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
             let (errors, ready, sounds) = (t.clone(), t.clone(), t.clone());
             Speech {
                 transcriber: Some(t),
-                error: Some(Arc::new(move || errors.take_error().map(|e| e.to_string()))),
+                error: Some(Arc::new(move || errors.take_error())),
                 sound_wait: Some(Arc::new(move |d| sounds.wait_utterance_sound(d))),
                 ready: Some(Box::new(move || {
                     ready
@@ -610,6 +635,45 @@ fn serve_command(o: &Options) -> i32 {
             eprintln!("reflex serve: {e}");
             1
         }
+    }
+}
+
+/// `reflex log failures [-n N]` and `reflex log report` on the request log
+/// at `path`, through `reflex_log::outcomes`. Request texts are shown only
+/// when `text` is true. Reads only.
+pub fn log_command(
+    path: &std::path::Path,
+    args: &[String],
+    text: bool,
+    w: &mut dyn Write,
+) -> Result<(), String> {
+    use reflex_log::outcomes::{recent_failures, render_failures, OutcomeReport, RECENT_FAILURES};
+    let log = reflex_log::Store::new(path)
+        .load()
+        .map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let io = |e: std::io::Error| e.to_string();
+    match args.first().map(String::as_str) {
+        Some("failures") => {
+            let n = match args.get(1).map(String::as_str) {
+                None => RECENT_FAILURES,
+                Some("-n") => args
+                    .get(2)
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("-n takes a number")?,
+                Some(other) => return Err(format!("unexpected {other:?}: log failures [-n N]")),
+            };
+            write!(w, "{}", render_failures(&recent_failures(&log, n), text)).map_err(io)
+        }
+        Some("report") => {
+            let mut report = OutcomeReport::build(&log);
+            if !text {
+                report.unmatched_texts.clear();
+            }
+            let mut s = String::new();
+            report.render(&mut s);
+            write!(w, "{s}").map_err(io)
+        }
+        other => Err(format!("unknown log command {other:?}: failures or report")),
     }
 }
 
