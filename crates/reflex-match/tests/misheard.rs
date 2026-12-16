@@ -1,0 +1,260 @@
+//! Short spoken commands the speech model misheard, from real use, with
+//! what was meant. Each line is either recovered (the meant routine fires,
+//! shown as a correction) or matches nothing; none may fire anything else.
+mod common;
+
+use common::*;
+use reflex_match::{Action, Decision, Frames, MatchConfig, Matcher};
+use reflex_types::{Routine, RoutineId};
+
+/// The user's apps.
+fn apps() -> Matcher {
+    with_apps(&[
+        ("Slack", "com.tinyspeck.slackmacgap"),
+        ("iTerm", "com.googlecode.iterm2"),
+        ("Calendar", "com.apple.iCal"),
+        ("Brave Browser", "com.brave.Browser"),
+        ("T3 Code", "com.t3tools.t3code"),
+        ("Music", "com.apple.Music"),
+        ("Obsidian", "md.obsidian"),
+        ("UTM", "com.utmapp.UTM"),
+        ("Activity Monitor", "com.apple.ActivityMonitor"),
+        ("Cap", "so.cap.desktop"),
+        ("Notes", "com.apple.Notes"),
+    ])
+}
+
+const DAY: &str = "calendar.view_day";
+const WEEK: &str = "calendar.view_week";
+const MONTH: &str = "calendar.view_month";
+const QUIT_ITERM: &str = "quit.com.googlecode.iterm2";
+const OPEN_ITERM: &str = "open.com.googlecode.iterm2";
+const QUIT_SLACK: &str = "quit.com.tinyspeck.slackmacgap";
+const OPEN_T3: &str = "open.com.t3tools.t3code";
+const QUIT_CALENDAR: &str = "quit.com.apple.ical";
+
+/// What was heard, and the routine meant (`None`: must match nothing).
+const CORPUS: &[(&str, Option<&str>)] = &[
+    ("thay view", Some(DAY)),
+    ("dove you", Some(DAY)),
+    ("thay use", Some(DAY)),
+    ("yore view", Some(DAY)),
+    ("weak v", Some(WEEK)),
+    ("week", Some(WEEK)),
+    ("month", Some(MONTH)),
+    ("close eye teem", Some(QUIT_ITERM)),
+    ("close iced", Some(QUIT_ITERM)),
+    ("close slog", Some(QUIT_SLACK)),
+    ("clue slog", Some(QUIT_SLACK)),
+    ("glue slog", Some(QUIT_SLACK)),
+    ("close lark", Some(QUIT_SLACK)),
+    ("close lyke", Some(QUIT_SLACK)),
+    ("go back to t tree", Some(OPEN_T3)),
+    ("open d3", Some(OPEN_T3)),
+    ("go back to v3", Some(OPEN_T3)),
+    ("won t three", Some(OPEN_T3)),
+    ("upon itim", Some(OPEN_ITERM)),
+    ("open item", Some(OPEN_ITERM)),
+    ("open eid", Some(OPEN_ITERM)),
+    ("close gundar", Some(QUIT_CALENDAR)),
+    ("close gun and air", Some(QUIT_CALENDAR)),
+    // The verb is unclear: never fire.
+    ("loose slick", None),
+    ("oh slick", None),
+    ("were slick", None),
+    ("unbrove", None),
+    ("it was brove", None),
+    ("uh its not close brove", None),
+    ("with them", None),
+    ("they", None),
+    ("we", None),
+    ("luck", None),
+    ("sorry", None),
+    ("uh", None),
+    ("yeah", None),
+    ("and then", None),
+    ("clue", None),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Right,
+    Nothing,
+    Wrong,
+}
+
+/// How one spoken line ends, with a note for the table.
+fn verdict(m: &mut Matcher, text: &str, meant: Option<&str>) -> (Verdict, String) {
+    let ds: Vec<Decision> = feed(m, &utterance(text));
+    let fires: Vec<&Decision> = ds.iter().filter(|d| d.fires()).collect();
+    let asks = ds.iter().any(|d| matches!(d.action, Action::Ask { .. }));
+    match fires.as_slice() {
+        [] => (
+            Verdict::Nothing,
+            if asks { "asks".into() } else { "-".into() },
+        ),
+        [d] if d.routine.as_ref().map(|r| r.as_str()) == meant => {
+            let mut note = d.routine.as_ref().unwrap().to_string();
+            if let Some(c) = &d.correction {
+                note.push_str(&format!(" (shown: {:?})", c.text));
+            }
+            if d.confirm_correction {
+                note.push_str(" [confirm]");
+            }
+            (Verdict::Right, note)
+        }
+        _ => (
+            Verdict::Wrong,
+            fires
+                .iter()
+                .filter_map(|d| d.routine.as_ref().map(|r| r.to_string()))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+    }
+}
+
+/// The table of the corpus (`cargo test -p reflex-match --test misheard --
+/// --nocapture`). No line may fire a routine other than the one meant.
+#[test]
+fn misheard_corpus_never_fires_a_wrong_routine() {
+    let mut m = apps();
+    let mut counts = [0usize; 3];
+    let mut table = String::from("| heard | meant | verdict | detail |\n|---|---|---|---|\n");
+    for (text, meant) in CORPUS {
+        let (v, note) = verdict(&mut m, text, *meant);
+        counts[v as usize] += 1;
+        table.push_str(&format!(
+            "| {text} | {} | {v:?} | {note} |\n",
+            meant.unwrap_or("nothing")
+        ));
+    }
+    println!(
+        "{table}\nright {} / nothing {} / wrong {}",
+        counts[0], counts[1], counts[2]
+    );
+    assert_eq!(counts[Verdict::Wrong as usize], 0, "\n{table}");
+}
+
+/// The meant phrasings themselves fire the meant routines, so the corpus
+/// names the right ids.
+#[test]
+fn the_meant_phrasings_fire_the_meant_routines() {
+    let mut m = apps();
+    for (text, id) in [
+        ("day view", DAY),
+        ("week view", WEEK),
+        ("month view", MONTH),
+        ("close iterm", QUIT_ITERM),
+        ("open iterm", OPEN_ITERM),
+        ("close slack", QUIT_SLACK),
+        // "go back to t3" itself matches nothing: the store gives T3 Code
+        // no name variant `t3`, and a trigger word is never a sound-alike.
+        ("go back to t3 code", OPEN_T3),
+        ("close calendar", QUIT_CALENDAR),
+    ] {
+        assert_eq!(fired(&feed(&mut m, &utterance(text))), [id], "{text}");
+    }
+}
+
+/// Ordinary speech never acts, by sound or otherwise.
+#[test]
+fn ordinary_sentences_match_nothing() {
+    let mut m = apps();
+    for text in [
+        "the view is nice",
+        "they knew it",
+        "what a day",
+        "see you later",
+        "can you hear me",
+        "they want to go",
+        "we are late",
+        "thank you",
+        "good morning",
+        "this is a test",
+        "let me think",
+        "my day was fine",
+        "they wave",
+        "the week",
+        "a month ago",
+        "yore view",
+        "they said yes",
+        "day off",
+        "the weather is fine",
+        "nice view",
+        "they move",
+        "dave knew",
+        "close the deal",
+        "open your eyes",
+        "close enough",
+        "open season",
+        "lose weight",
+        "slack off",
+        "blue sky",
+        "clean up",
+        // An app named by a word one hard consonant away: never.
+        "open black",
+        "close black",
+    ] {
+        let ds = feed(&mut m, &utterance(text));
+        assert!(fired(&ds).is_empty(), "{text}: {:?}", fired(&ds));
+    }
+}
+
+/// A copy of `base` with another id and these triggers, nothing else that
+/// could match.
+fn variant(base: &Routine, id: &str, triggers: &[&str]) -> Routine {
+    let mut r = base.clone();
+    r.id = RoutineId::from(id);
+    r.triggers = triggers.iter().map(|t| (*t).to_owned()).collect();
+    r.negatives.clear();
+    r.opposites.clear();
+    r
+}
+
+/// A transcript as close by sound to two triggers as to each other matches
+/// nothing; with one of them alone, it is recovered and shown.
+#[test]
+fn a_transcript_equally_close_to_two_triggers_matches_nothing() {
+    let base = apps()
+        .tier1()
+        .routine(&RoutineId::from(DAY))
+        .expect("day view")
+        .clone();
+    let build = |rs: Vec<Routine>| {
+        Matcher::build(rs, None, None, Frames::default(), MatchConfig::default()).expect("m")
+    };
+    let dark = variant(&base, "test.dark", &["show the dark view in calendar"]);
+    let dock = variant(&base, "test.dock", &["show the dock view in calendar"]);
+    // `dike view` is one vowel from each by sound, and no typo of either.
+    let mut m = build(vec![dark.clone(), dock]);
+    let ds = feed(&mut m, &utterance("dike view"));
+    assert!(fired(&ds).is_empty(), "{:?}", fired(&ds));
+    let mut m = build(vec![dark]);
+    let ds = feed(&mut m, &utterance("dike view"));
+    let d = ds.iter().find(|d| d.fires()).expect("recovered alone");
+    assert_eq!(d.routine.as_ref().unwrap().as_str(), "test.dark");
+    let c = d.correction.as_ref().expect("shown as a correction");
+    assert_eq!(c.text, "dark view");
+    assert!(!d.confirm_correction);
+    // Never on a partial or at the end of the utterance.
+    assert!(ds
+        .iter()
+        .filter(|d| d.fires())
+        .all(|d| d.stage == reflex_match::Stage::Final));
+}
+
+/// Two apps one vowel from what was heard: no app.
+#[test]
+fn an_app_name_equally_close_to_two_apps_matches_nothing() {
+    let mut m = with_apps(&[
+        ("Slack", "com.tinyspeck.slackmacgap"),
+        ("Slick", "com.example.slick"),
+    ]);
+    let ds = feed(&mut m, &utterance("close slog"));
+    assert!(fired(&ds).is_empty(), "{:?}", fired(&ds));
+    let mut m = with_apps(&[("Slack", "com.tinyspeck.slackmacgap")]);
+    let ds = feed(&mut m, &utterance("close slog"));
+    assert_eq!(fired(&ds), [QUIT_SLACK]);
+    assert!(ds.iter().any(|d| d.fires() && d.confirm_correction));
+}

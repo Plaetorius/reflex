@@ -1079,14 +1079,25 @@ impl Matcher {
     /// One clause through the tiers.
     fn route(&self, req: &Req<'_>, r: Tier1Result) -> Result<Decision, MatchError> {
         // The last resort, on the final or a typed request only: an app
-        // named by a word that only sounds like it.
+        // named by a word that only sounds like it; then, on a whole final
+        // transcript only, a whole trigger that only sounds like it.
+        let mut whole_trigger = false;
         let r = match (&r.outcome, req.stage) {
             (Tier1Outcome::NoMatch, Stage::Final | Stage::Typed) => {
-                match self.tier1.sound_alike(&req.words) {
-                    Some(m) if m.confidence >= m.accept => Tier1Result {
-                        outcome: Tier1Outcome::Match(m),
-                        ..r
-                    },
+                let by_app = self.tier1.sound_alike(&req.words);
+                let by_trigger = || {
+                    (by_app.is_none() && req.stage == Stage::Final && req.clauses == 1)
+                        .then(|| self.tier1.sound_alike_trigger(&req.words))
+                        .flatten()
+                };
+                match by_app.clone().or_else(by_trigger) {
+                    Some(m) if m.confidence >= m.accept => {
+                        whole_trigger = by_app.is_none();
+                        Tier1Result {
+                            outcome: Tier1Outcome::Match(m),
+                            ..r
+                        }
+                    }
                     _ => r,
                 }
             }
@@ -1098,8 +1109,13 @@ impl Matcher {
                 let mut why = format!("tier 1: {}", m.describe());
                 let sound = m.sound_alike.clone();
                 if let Some(h) = &sound {
+                    let what = if whole_trigger {
+                        "the request"
+                    } else {
+                        "the app"
+                    };
                     why.push_str(&format!(
-                        "; the app was recognized by sound: {:?} heard as {}",
+                        "; {what} was recognized by sound: {:?} heard as {}",
                         h.heard, h.name
                     ));
                 }
@@ -1116,8 +1132,19 @@ impl Matcher {
                 if let Some(h) = sound {
                     let irreversible = self.tier1.irreversible(&routine);
                     let verb = frame.as_ref().map(|f| f.verb.clone());
-                    d.correction =
-                        sound_correction(req.text, &h, if irreversible { verb } else { None });
+                    // A whole trigger is no app name; the shared types
+                    // have no source for it, and `User` is the nearest.
+                    let source = if whole_trigger {
+                        reflex_types::TermSource::User
+                    } else {
+                        reflex_types::TermSource::InstalledApp
+                    };
+                    d.correction = sound_correction(
+                        req.text,
+                        &h,
+                        if irreversible { verb } else { None },
+                        source,
+                    );
                     d.confirm_correction = irreversible;
                 }
                 Ok(d)
@@ -1844,12 +1871,15 @@ pub fn words(text: &str) -> Vec<String> {
 
 /// The correction shown for an app recognized by sound: the words of the
 /// raw transcript that were heard, replaced by the app's display name.
+/// For a whole trigger recognized by sound, the heard words are the whole
+/// request and the replacement is the trigger.
 /// `None` when those words cannot be found in it. With `irreversible_verb`
 /// (a quit), the replacement is listed for the confirmation prompt.
 fn sound_correction(
     raw: &str,
     hit: &crate::template::FuzzyHit,
     irreversible_verb: Option<String>,
+    source: reflex_types::TermSource,
 ) -> Option<Corrected> {
     let heard: Vec<String> = normalize(&hit.heard);
     // Each normalized word with the index of its whitespace token.
@@ -1899,7 +1929,7 @@ fn sound_correction(
             canonical: hit.name.clone(),
             rule: reflex_types::CorrectionRule::Phonetic,
             confidence: hit.score,
-            source: reflex_types::TermSource::InstalledApp,
+            source,
             first_word,
             last_word,
         }],

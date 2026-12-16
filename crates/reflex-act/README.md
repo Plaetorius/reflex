@@ -337,6 +337,18 @@ never at the cost of the gate, the target binding or redaction:
   secure state and role (`cmd+v` into a password field confirms), and no
   cheaper read gives them yet. An element to resolve, typed text, a
   scroll or a click read it too.
+- A live routine step that presses a menu item (`ax_press` with role
+  `MenuItem`, no index) is gated on `QuickCheck::target_tree` instead: the
+  menu bar alone (`reflex_ax::MacAx::menu_tree`), used for the gate, the
+  wait until the item is enabled and the read again before delivery. It is
+  kept only when the gate sees in it what a full read gives: the item
+  itself, the process, and the same dialog context (the item's ancestors
+  hold no window or dialog, so both give "unknown"). A targeted read that
+  does not answer or finds no item falls back to the full tree; so does a
+  skip check that neither the targeted tree nor the quick path decides.
+  The record treats that partial tree as no tree (literal identifiers
+  only), and the "state unchanged" retry needs a full read before, so it
+  is not taken. Dry runs and plan steps keep the full read.
 - In a dry run one read of the app is shared by the goal check and all
   steps. A live run reads fresh state every time (the user may act during
   an idle wait, a confirmation or an activation).

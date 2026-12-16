@@ -225,9 +225,93 @@ pub fn sound_key(words: &[String]) -> String {
     out.into_iter().collect()
 }
 
+/// The cost of turning one sound-key letter into another, for
+/// [`sound_distance`]: 0.5 between two vowels and between the two sounds
+/// of a voiced and voiceless pair (`b`/`p`, `d`/`t`, `g`/`k`, `v`/`f`,
+/// `z`/`s`), and between `f` and `d` (a key's `f` may be a `th`, and `they`
+/// is heard for `day`); infinite otherwise.
+fn sound_sub(a: char, b: char) -> f32 {
+    let vowel = |c: char| "aeiou".contains(c);
+    let pair = |x: char, y: char| (a == x && b == y) || (a == y && b == x);
+    if a == b {
+        0.0
+    } else if (vowel(a) && vowel(b))
+        || pair('b', 'p')
+        || pair('d', 't')
+        || pair('g', 'k')
+        || pair('v', 'f')
+        || pair('z', 's')
+        || pair('f', 'd')
+    {
+        0.5
+    } else {
+        f32::INFINITY
+    }
+}
+
+/// How far apart two [`sound_key`]s are, counting only near edits: 0.5 for
+/// a vowel added, dropped or changed and for a substitution [`sound_sub`]
+/// calls close. Any other difference (a consonant added, dropped or
+/// changed) makes it infinite. `slug` and `slack` are 0.5 apart, `they
+/// view` and `day view` 1; `black` and `slack` are never near.
+pub fn sound_distance(a: &str, b: &str) -> f32 {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let indel = |c: char| {
+        if "aeiou".contains(c) {
+            0.5
+        } else {
+            f32::INFINITY
+        }
+    };
+    let mut d = vec![vec![0f32; b.len() + 1]; a.len() + 1];
+    for i in 1..=a.len() {
+        d[i][0] = d[i - 1][0] + indel(a[i - 1]);
+    }
+    for j in 1..=b.len() {
+        d[0][j] = d[0][j - 1] + indel(b[j - 1]);
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            d[i][j] = (d[i - 1][j] + indel(a[i - 1]))
+                .min(d[i][j - 1] + indel(b[j - 1]))
+                .min(d[i - 1][j - 1] + sound_sub(a[i - 1], b[j - 1]));
+        }
+    }
+    d[a.len()][b.len()]
+}
+
+/// The largest [`sound_distance`] accepted for a heard sound key of this
+/// many letters: none below 2, 0.5 up to 3 (`d3` for `t3`), 1 from 4 on.
+pub fn sound_tolerance(len: usize) -> f32 {
+    match len {
+        0..=1 => 0.0,
+        2..=3 => 0.5,
+        _ => 1.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sound_distances() {
+        let k = |t: &str| sound_key(&t.split(' ').map(str::to_owned).collect::<Vec<_>>());
+        let d = |a: &str, b: &str| sound_distance(&k(a), &k(b));
+        assert_eq!(d("slack", "slack"), 0.0);
+        assert_eq!(d("slug", "slack"), 0.5);
+        assert_eq!(d("d3", "t3"), 0.5);
+        assert_eq!(d("thay view", "day view"), 1.0);
+        assert_eq!(d("eye turn", "iterm"), 1.0);
+        assert!(d("z3", "t3") > sound_tolerance(2));
+        assert!(d("week", "week view") > 1.0);
+        assert!(d("loose slick", "close slack") >= 1.0);
+        assert!(d("the view", "day view") > 1.0);
+        assert!(d("yore view", "day view") > 1.0);
+        assert_eq!(d("open black", "open slack"), f32::INFINITY);
+        assert_eq!(d("black", "slack"), f32::INFINITY);
+    }
 
     #[test]
     fn sound_keys_of_misheard_app_names() {

@@ -11,8 +11,9 @@
 //! selector pinned to the exact node the gate judged.
 
 use crate::resolve::{
-    action_for_record, control_char_problem, dialog_context, landing_path, map_predicate_selectors,
-    map_selectors, pinned_action, press_label, selector_of, target_kind, TargetKind,
+    action_for_record, bare_role, control_char_problem, dialog_context, landing_path,
+    map_predicate_selectors, map_selectors, pinned_action, press_label, selector_of, target_kind,
+    TargetKind,
 };
 use crate::results::{secrets_of, REDACTED};
 use crate::{
@@ -699,6 +700,53 @@ fn pid_now(exec: &Executor, app: &AppId) -> Option<Option<i32>> {
     exec.apps.as_ref()?.pid(app)?.ok()
 }
 
+/// The menu item a step presses through accessibility, when the step may
+/// gate it on a targeted read of the menu bar instead of a full read: a
+/// live run (a dry run keeps its shared full read), a routine step (a plan
+/// step keeps its full trees for the trace), an executor with a
+/// [`reflex_ax::QuickCheck`], and an `ax_press` whose selector has role
+/// `MenuItem` and no index. Key presses, typing and every other action
+/// keep the full read.
+fn menu_press_target<'s>(
+    exec: &Executor,
+    sc: &StepCtx<'_>,
+    action: &'s StepAction,
+) -> Option<&'s Selector> {
+    if !is_live(exec) || sc.route.is_none() || exec.quick.is_none() {
+        return None;
+    }
+    let StepAction::AxPress(sel) = action else {
+        return None;
+    };
+    let role = sel.role.as_deref()?;
+    (bare_role(role).eq_ignore_ascii_case("MenuItem") && sel.index.is_none() && !sel.is_empty())
+        .then_some(sel)
+}
+
+/// A targeted read of the menu item `action` presses
+/// ([`reflex_ax::QuickCheck::target_tree`]: the menu bar only, ~28 ms on
+/// Calendar instead of a full walk), kept only when the gate sees in it
+/// everything a full read would give it for this step: the item itself
+/// (role, title, identifier, secure and enabled state: the node a snapshot
+/// holds), the process, and the same dialog context. The context is the
+/// same only when the item's chain of ancestors (present in full in the
+/// targeted tree) holds no window and no dialog: a full read then also
+/// gives "unknown" ([`dialog_context`]). `None` otherwise, and the caller
+/// reads the full tree.
+fn read_menu_target(exec: &Executor, app: &AppId, action: &StepAction) -> Option<AxTree> {
+    let StepAction::AxPress(sel) = action else {
+        return None;
+    };
+    let tree = exec.quick.as_ref()?.target_tree(app, sel)?.ok()?;
+    if &tree.app != app {
+        return None;
+    }
+    let path = landing_path(&tree.root, action)?;
+    let top = tree.root.children.get(*path.first()?)?;
+    let in_menu_bar = bare_role(&top.role) == "MenuBar";
+    (in_menu_bar && dialog_context(&tree.root, Some(&path)).is_none()).then_some(tree)
+}
+
 /// The tree kept as a step's "after" state: none for a routine step (it
 /// is for records only, and a full read costs ~0.75 s on a large app),
 /// a fresh read for a plan step (its trace keeps it).
@@ -805,6 +853,11 @@ struct Draft<'a> {
     /// The step reads no tree: its action and its gate need none (see
     /// [`needs_tree`]); the front is judged without one.
     light: bool,
+    /// The step is a menu item press gated on a targeted read of the menu
+    /// bar ([`read_menu_target`]), not on a full read: `before` may be
+    /// that partial tree. Its texts vouch for no identifier, so records
+    /// and confirmations fail closed as for a step that read no tree.
+    targeted: bool,
     /// This step's key delivery is the first since the engine brought the
     /// app forward in this run.
     first_after_activation: bool,
@@ -863,6 +916,7 @@ impl<'a> Draft<'a> {
             passed_late: false,
             unreadable: false,
             light: false,
+            targeted: false,
             first_after_activation: false,
             check_timeout: None,
             user_pause: Duration::ZERO,
@@ -926,9 +980,12 @@ impl<'a> Draft<'a> {
     /// as written (no slot in it), and safe by its form; any other is
     /// hidden, as it may be slot or screen text.
     fn record_hider(&self) -> Box<dyn Fn(&Selector) -> Selector + '_> {
+        // A targeted read holds the menu bar only: its texts vouch for no
+        // identifier, so it counts as no tree here.
         let tree = self
             .before
             .clone()
+            .filter(|_| !self.targeted)
             .or_else(|| self.after.clone())
             .or_else(|| self.sc.run.read_before_input(self.sc.app));
         if let Some(tree) = tree {
@@ -1029,9 +1086,16 @@ impl<'a> Draft<'a> {
             shown
         };
         let action = map_selectors(&action, &self.record_hider());
-        let partial = [&self.before, &self.after]
-            .iter()
-            .any(|t| t.as_ref().is_some_and(|t| t.partial));
+        // A targeted read is partial by design; it is noted as such below.
+        let partial = (!self.targeted && self.before.as_ref().is_some_and(|t| t.partial))
+            || self.after.as_ref().is_some_and(|t| t.partial);
+        if self.targeted {
+            self.notes.push(
+                "the menu item was read from the menu bar alone (targeted read): no full \
+                 window read for the gate"
+                    .to_owned(),
+            );
+        }
         if partial {
             self.notes.push(
                 "partial: a tree read for this step was incomplete (a node, depth or time \
@@ -1175,7 +1239,7 @@ fn ask(
     }
     // Against the tree the gate judged; with none, fail closed as records do.
     let action = d.masked.as_ref().unwrap_or(&d.action);
-    let shown = match tree {
+    let shown = match tree.filter(|_| !d.targeted) {
         Some(t) => action_for_record(action, &reflex_ax::ShownTexts::of(t)),
         None => map_selectors(action, &d.record_hider()),
     };
@@ -1370,10 +1434,18 @@ fn wait_ready(exec: &Executor, app: &AppId, cancel: &CancelToken, d: &mut Draft<
 /// Polls a fresh tree until the element the press lands on is enabled,
 /// every [`READY_POLL`] up to [`READY_CAP`], then goes on (the press is
 /// then judged and sent as before). Time goes to the observation clock.
+/// A menu item gated on a targeted read is polled with targeted reads.
 fn wait_enabled(exec: &Executor, app: &AppId, cancel: &CancelToken, d: &mut Draft<'_>) -> bool {
     let start = Instant::now();
     let seen = loop {
-        let enabled = exec.source.snapshot(app).ok().and_then(|t| {
+        // A menu item gated on a targeted read is read the same way; a
+        // targeted read that does not answer falls back to a full one.
+        let read = d
+            .targeted
+            .then(|| read_menu_target(exec, app, &d.action))
+            .flatten()
+            .or_else(|| exec.source.snapshot(app).ok());
+        let enabled = read.and_then(|t| {
             landing_path(&t.root, &d.action).and_then(|p| t.root.at_path(&p).map(|n| n.enabled))
         });
         if enabled == Some(true) {
@@ -1440,7 +1512,13 @@ fn reobserve(
             assess(exec, step, &d.action, None, Some(app), hint, pid),
         );
     }
-    let fresh = exec.source.snapshot(app).ok();
+    // A menu item gated on a targeted read is read again the same way (the
+    // same facts for the gate); one that does not answer is read in full.
+    let fresh = d
+        .targeted
+        .then(|| read_menu_target(exec, app, &d.action))
+        .flatten()
+        .or_else(|| exec.source.snapshot(app).ok());
     d.extra_observation += t.elapsed();
     let gated = assess(exec, step, &d.action, fresh.as_ref(), Some(app), None, None);
     (fresh, gated)
@@ -1497,10 +1575,18 @@ fn execute(
         front = sc.app.and_then(|a| front_hint(exec, a));
         d.light = front.is_some();
     }
+    // A menu item press in a live routine run is gated on a targeted read
+    // of the menu bar (~28 ms on Calendar) when that read gives the gate
+    // everything a full read would; otherwise the full tree is read.
     let mut state = if d.light {
         None
     } else {
-        observe_in(exec, sc.app, sc.run)
+        let menu = match (menu_press_target(exec, sc, &d.action), sc.app) {
+            (Some(_), Some(app)) => read_menu_target(exec, app, &d.action),
+            _ => None,
+        };
+        d.targeted = menu.is_some();
+        menu.or_else(|| observe_in(exec, sc.app, sc.run))
     };
     if let (true, CheckKind::Predicate, Some(predicate), None) = (
         sc.may_skip,
@@ -1531,13 +1617,36 @@ fn execute(
             front = None;
             state = observe_in(exec, sc.app, sc.run);
         }
+        // A targeted read is fresh but holds only the menu bar: the check
+        // is decided on it when it can be, else by the quick path; when
+        // neither decides, the full tree is read now and decides as for any
+        // step (unknown never skips, and a check a full read would prove
+        // must still skip).
+        let mut targeted_truth = None;
+        if d.targeted && !step.always {
+            let on_menu = state.as_ref().map(|t| {
+                reflex_ax::judge_knowing(
+                    predicate,
+                    t,
+                    &reflex_ax::RunningFacts::ask(predicate, exec.source.as_ref()),
+                )
+            });
+            targeted_truth = on_menu
+                .filter(|t| *t != Truth::Unknown)
+                .or_else(|| quick_truth(exec, sc.app, predicate).filter(|t| *t != Truth::Unknown));
+            if targeted_truth.is_none() {
+                d.targeted = false;
+                state = observe_in(exec, sc.app, sc.run);
+            }
+        }
         let proven = !step.always
-            && match quick {
-                Some(Truth::Unknown) => sc
+            && match (targeted_truth, quick) {
+                (Some(t), _) => t == Truth::True,
+                (None, Some(Truth::Unknown)) => sc
                     .run
                     .read_before_input(sc.app)
                     .is_some_and(|t| proven_now(exec, sc.app, predicate, Some(&t))),
-                Some(t) if d.light => t == Truth::True,
+                (None, Some(t)) if d.light => t == Truth::True,
                 _ => proven_now(exec, sc.app, predicate, state.as_ref()),
             };
         if proven {
@@ -1555,6 +1664,13 @@ fn execute(
 
     // Resolve the target, refuse what must not reach the gate.
     let mut first = assess(exec, step, &d.action, state.as_ref(), sc.app, front, pid);
+    // A targeted read the gate could not use (no node, a refusal) is not
+    // trusted to decide: the full tree is read and decides as for any step.
+    if d.targeted && !first.as_ref().is_ok_and(|g| g.node.is_some()) {
+        d.targeted = false;
+        state = observe_in(exec, sc.app, sc.run);
+        first = assess(exec, step, &d.action, state.as_ref(), sc.app, front, pid);
+    }
     // In drive mode a target that lost the front (another app took it back
     // after an earlier step brought it forward) is activated once more and
     // read again; only then is the step refused as not frontmost.
@@ -1571,6 +1687,7 @@ fn execute(
                     if d.light {
                         front = front_hint(exec, app);
                     } else {
+                        d.targeted = false;
                         state = observe(exec, sc.app);
                     }
                     d.extra_observation += t.elapsed();

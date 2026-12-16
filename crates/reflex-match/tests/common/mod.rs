@@ -8,11 +8,13 @@ use reflex_match::{
     Action, Decision, EscalateError, Escalation, EscalationRequest, Escalator, Frames, MatchConfig,
     Matcher,
 };
-use reflex_store::SqliteStore;
+use reflex_match::{CandidateItem, StaticCandidates};
+use reflex_store::{InstalledApp, SqliteStore, Startup};
 use reflex_types::{
     CancelToken, DecideAnswer, DecideError, DecideKind, DecideQuestion, DecisionModel, Store,
     TranscriptEvent, TranscriptUpdate,
 };
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -221,4 +223,41 @@ impl Escalator for FakeEscalator {
 /// True when `ds` contains an action matching `f`.
 pub fn any(ds: &[Decision], f: impl Fn(&Action) -> bool) -> bool {
     ds.iter().any(|d| f(&d.action))
+}
+
+/// An installed app at `/Applications/<name>.app`.
+pub fn app(name: &str, bundle: &str) -> InstalledApp {
+    InstalledApp {
+        name: name.to_owned(),
+        bundle_id: bundle.to_owned(),
+        path: PathBuf::from(format!("/Applications/{name}.app")),
+    }
+}
+
+/// A store and matcher over the bundled maps with these installed apps.
+pub fn with_apps(apps: &[(&str, &str)]) -> Matcher {
+    let list: Vec<InstalledApp> = apps.iter().map(|(n, b)| app(n, b)).collect();
+    let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    store
+        .load_at_start(&Startup {
+            user: None,
+            installed_apps: list.clone(),
+            verbose: false,
+        })
+        .expect("load");
+    let routines = store.all_routines(None).expect("routines");
+    let cands = StaticCandidates(
+        list.iter()
+            .map(|a| CandidateItem::app(&a.name, &a.bundle_id))
+            .collect(),
+    );
+    let store: Arc<dyn Store> = store;
+    Matcher::build(
+        routines,
+        Some(store),
+        Some(&cands),
+        Frames::default(),
+        MatchConfig::default(),
+    )
+    .expect("matcher")
 }

@@ -85,6 +85,25 @@ preparation, an `Escalate` to tier 3.
   - a hit always scores below an exact match;
   - two candidates within `MatchConfig::ambiguity_margin` are ambiguous and
     produce `Ask`.
+- Sound-alike, the last resort, on a final transcript only (and a typed
+  request for app names), never on a partial or the end of the utterance:
+  - an app name after an open, switch-to, show, close or quit verb
+    (`Tier1::sound_alike`): `close slog`, `go back to b3`;
+  - then the whole transcript against whole triggers of active, reversible,
+    hand-written routines, as written or as their loose core
+    (`Tier1::sound_alike_trigger`): `thay view` is `day view`. Two words or
+    more; the verb, the first word of a trigger, function words and words
+    without a vowel must be said as written; no negation, correction or
+    app name.
+  - Keys are compared with `phonetic::sound_distance` (0.5 per vowel or
+    voiced/voiceless swap; any other consonant change never matches, so
+    `black` is never `slack`) within `phonetic::sound_tolerance`; exactly one
+    candidate, every other at least `SOUND_MARGIN` further. The decision
+    carries the correction ("heard X, doing Y"); a quit asks for
+    confirmation.
+  - Corpus of real misheard commands: `tests/misheard.rs`
+    (`cargo test -p reflex-match --test misheard -- --nocapture` prints the
+    table).
 - Negation words, negative examples and opposites veto a match. The veto is
   explained in `Decision::explanation`.
 - Entity slots resolve through the Store's entity cache, by the slot spec's

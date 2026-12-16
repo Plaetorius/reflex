@@ -34,9 +34,10 @@ use crate::candidates::CandidateItem;
 use crate::decision::ShadowHit;
 use crate::entities::{EntityLookup, EntityResolver};
 use crate::frames::{frame_allows, Frames};
+use crate::normalize::is_correction;
 use crate::normalize::{fold_numbers, raw_words};
 use crate::normalize::{is_function_word, is_negation, normalize, without_negations};
-use crate::phonetic::{similarity, sound_key};
+use crate::phonetic::{similarity, sound_distance, sound_key, sound_tolerance};
 use crate::plan::AppNames;
 use crate::template::{
     align, align_relaxed, align_with, Alignment, FuzzyHit, Part, Relax, Template, Typos,
@@ -261,6 +262,10 @@ pub(crate) struct Compiled {
     /// The verb of the routine's frame: its `verb`, else the verb its
     /// first trigger starts with.
     pub frame_verb: Option<String>,
+    /// Each trigger without a slot, as written and as the words a loose
+    /// request must keep, with its index and [`sound_key`], for
+    /// [`Tier1::sound_alike_trigger`].
+    pub sound_forms: Vec<(usize, Vec<String>, String)>,
 }
 
 /// Marks the parts of a trigger a loose request may leave out: the
@@ -335,6 +340,10 @@ fn strip_app_tail(heard: &mut Vec<String>, names: &[Vec<String>]) {
 /// the default `accept` (0.85), under every other kind of match.
 const SOUND_SCORE: f32 = 0.86;
 
+/// How much further by [`sound_distance`] than the closest candidate every
+/// other candidate of a sound-alike match must be.
+pub const SOUND_MARGIN: f32 = 0.5;
+
 /// True when a part not marked optional is a literal word.
 fn has_required(parts: &[Part], optional: &[bool]) -> bool {
     parts
@@ -402,6 +411,7 @@ impl Compiled {
             relaxed: Vec::new(),
             relax: Relax::default(),
             frame_verb: None,
+            sound_forms: Vec::new(),
             generated_app: is_generated_app_routine(&routine),
             menu: is_menu_routine(&routine),
             own_names: Vec::new(),
@@ -521,6 +531,43 @@ impl Compiled {
                 )
             })
             .collect();
+        self.sound_forms = self.sound_forms();
+    }
+
+    /// The forms [`Tier1::sound_alike_trigger`] compares with: each trigger
+    /// without a slot as written, and its words a loose request must keep
+    /// (`day view` of `show the day view in calendar`), of two words or
+    /// more, with their sound keys.
+    fn sound_forms(&self) -> Vec<(usize, Vec<String>, String)> {
+        let lit = |p: &Part| match p {
+            Part::Lit(w) => Some(w.clone()),
+            Part::Slot(_) => None,
+        };
+        let no_slot = |t: &Template| !t.parts.iter().any(|p| matches!(p, Part::Slot(_)));
+        let mut forms: Vec<(usize, Vec<String>)> = Vec::new();
+        for (ti, t) in self.triggers.iter().enumerate().filter(|(_, t)| no_slot(t)) {
+            forms.push((ti, t.parts.iter().filter_map(lit).collect()));
+        }
+        for (ti, t) in self.relaxed.iter().filter(|(_, t)| no_slot(t)) {
+            let core: Vec<String> = t
+                .parts
+                .iter()
+                .zip(&t.optional)
+                .filter(|(_, o)| !**o)
+                .filter_map(|(p, _)| lit(p))
+                .collect();
+            if !forms.iter().any(|(_, f)| *f == core) {
+                forms.push((*ti, core));
+            }
+        }
+        forms
+            .into_iter()
+            .filter(|(_, f)| f.len() >= 2)
+            .map(|(ti, f)| {
+                let key = sound_key(&f);
+                (ti, f, key)
+            })
+            .collect()
     }
 
     fn active(&self) -> bool {
@@ -1046,12 +1093,17 @@ impl Tier1 {
     /// ([`sound_key`]) with the app names of the routines that only open or
     /// quit their app, under a verb of the same frame group (never across
     /// verbs). A name may also be heard with its first consonant clipped
-    /// (`lag`), or as the start of its words (`t3` of `t3 code`).
+    /// (`lag`), or as the start of its words (`t3` of `t3 code`). Keys may
+    /// differ within [`sound_tolerance`] by [`sound_distance`] (a vowel,
+    /// `slug`; a voiced for a voiceless consonant, `d3`) for the store's
+    /// generated open and quit routines, whose triggers are only a verb and
+    /// a name; other triggers need an equal key.
     ///
     /// Never when a heard word is itself a known name or a trigger word, or
     /// a function word; never for an irreversible routine other than a
-    /// quit; only when exactly one app sounds alike; the routine's
-    /// negatives and opposites still veto.
+    /// quit; only when one app is closest and every other app is at least
+    /// [`SOUND_MARGIN`] further; the routine's negatives and opposites
+    /// still veto.
     pub fn sound_alike(&self, words: &[String]) -> Option<Tier1Match> {
         let hit = self.frames.leading(words)?;
         let said = hit.frame.verb.as_str();
@@ -1077,16 +1129,19 @@ impl Tier1 {
             return None;
         }
         let h = sound_key(heard);
-        if h.chars().count() < 2 {
+        let hl = h.chars().count();
+        if hl < 2 {
             return None;
         }
-        let alike = |n: &str| {
-            let (hl, nl) = (h.chars().count(), n.chars().count());
-            n == h
-                || (hl >= 3
-                    && nl == hl + 1
-                    && n.ends_with(h.as_str())
-                    && n.chars().next().is_some_and(|c| !"aeiou".contains(c)))
+        // How far the heard key is from a name's key, the name's first
+        // consonant clipped or not; `None` past the tolerance.
+        let cost = |n: &str| {
+            let mut d = sound_distance(&h, n);
+            let mut rest = n.chars();
+            if hl >= 3 && rest.next().is_some_and(|c| !"aeiou".contains(c)) {
+                d = d.min(sound_distance(&h, rest.as_str()));
+            }
+            (d <= sound_tolerance(hl)).then_some(d)
         };
         let quits = |r: &Routine| {
             r.routes
@@ -1094,7 +1149,7 @@ impl Tier1 {
                 .flat_map(Route::steps)
                 .any(|s| matches!(s.action, reflex_types::StepAction::Quit(_)))
         };
-        let mut hits: Vec<(String, usize, usize)> = Vec::new();
+        let mut hits: Vec<(String, usize, usize, f32)> = Vec::new();
         for (ci, c) in self.routines.iter().enumerate() {
             let Some(v) = c.routine.valid_for.as_ref() else {
                 continue;
@@ -1125,17 +1180,31 @@ impl Tier1 {
                 let lead: Vec<String> = t.literals().map(str::to_owned).collect();
                 let skip = self.frames.leading(&lead).map_or(0, |x| x.words);
                 let name = &lead[skip..];
-                if (1..=name.len()).any(|k| alike(&sound_key(&name[..k]))) {
-                    hits.push((self.apps.display(v.app.as_str()), ci, ti));
+                // Only a generated routine's trigger is surely verb and app
+                // name (`show or hide the obsidian file list` is not); the
+                // others are matched by an equal key only.
+                let best = (1..=name.len())
+                    .filter_map(|k| cost(&sound_key(&name[..k])))
+                    .filter(|&d| d == 0.0 || c.generated_app)
+                    .min_by(f32::total_cmp);
+                if let Some(d) = best {
+                    hits.push((self.apps.display(v.app.as_str()), ci, ti, d));
                 }
             }
         }
-        let first = hits.first()?.0.clone();
-        if hits.iter().any(|x| !x.0.eq_ignore_ascii_case(&first)) {
+        // One app only: the closest, and every other app at least
+        // `SOUND_MARGIN` further.
+        let low = hits.iter().map(|x| x.3).min_by(f32::total_cmp)?;
+        let first = hits.iter().find(|x| x.3 == low)?.0.clone();
+        if hits
+            .iter()
+            .any(|x| !x.0.eq_ignore_ascii_case(&first) && x.3 < low + SOUND_MARGIN)
+        {
             return None;
         }
+        hits.retain(|x| x.0.eq_ignore_ascii_case(&first));
         // The routine of the very frame said, a hand-written one first.
-        hits.sort_by_key(|(_, ci, _)| {
+        hits.sort_by_key(|(_, ci, _, _)| {
             let c = &self.routines[*ci];
             let id = c.routine.id.as_str();
             (
@@ -1143,7 +1212,7 @@ impl Tier1 {
                 id.starts_with("open.") || id.starts_with("quit."),
             )
         });
-        let (app, ci, ti) = hits.swap_remove(0);
+        let (app, ci, ti, _) = hits.swap_remove(0);
         let c = &self.routines[ci];
         let vetoed = c
             .negatives
@@ -1176,6 +1245,142 @@ impl Tier1 {
             fuzzy: vec![hit_name.clone()],
             free_text: false,
             sound_alike: Some(hit_name),
+        })
+    }
+
+    /// The last resort for a whole final transcript the speech model wrote
+    /// wrong, after [`Tier1::sound_alike`] (`thay view` for `day view`):
+    /// the whole transcript is compared by sound ([`sound_key`],
+    /// [`sound_distance`]: vowels and voiced/voiceless swaps only)
+    /// with each whole trigger, without slots, of the
+    /// active, reversible, hand-written routines (no generated open, quit or
+    /// menu routine). The caller applies it to a whole final transcript
+    /// only.
+    ///
+    /// Only for two words or more, a sound key of four letters or more,
+    /// within [`sound_tolerance`]; never when a word is a negation or a
+    /// correction, names an app, or is `un`/`dis` plus a word of the
+    /// trigger, or is a function word (`yore view` is not `year view`) or a
+    /// word without a vowel (`wk`) the trigger does not hold, nor for a
+    /// trigger holding an app name not said as written, nor when
+    /// every word is a function word; never across verbs:
+    /// a trigger that starts with a frame's verb needs that verb said as
+    /// written, and a request that starts with one needs a trigger that
+    /// starts with it; the first word of a trigger as written (a verb's
+    /// place, `pull up my week`) must be said as written; triggers of one
+    /// word never. Only when one routine is
+    /// closest and every other at least [`SOUND_MARGIN`] further; its
+    /// negatives and opposites still veto. Each trigger is compared as
+    /// written and as the words a loose request must keep (`day view` of
+    /// `show the day view in calendar`). The match carries those words as a
+    /// [`FuzzyHit`] in `sound_alike`, which the app shows as a correction.
+    pub fn sound_alike_trigger(&self, words: &[String]) -> Option<Tier1Match> {
+        if words.len() < 2
+            || words.iter().all(|w| is_function_word(w))
+            || words.iter().any(|w| {
+                is_negation(w) || is_correction(w) || (self.vocab.is_app(w) && !is_function_word(w))
+            })
+        {
+            return None;
+        }
+        let h = sound_key(words);
+        let hl = h.chars().count();
+        if hl < 4 {
+            return None;
+        }
+        let said = self.frames.leading(words).map(|x| x.words);
+        let mut hits: Vec<(usize, usize, f32, Vec<String>)> = Vec::new();
+        for (ci, c) in self.routines.iter().enumerate() {
+            if !c.active() || c.generated_app || c.menu || c.irreversible {
+                continue;
+            }
+            for (ti, lits, key) in &c.sound_forms {
+                let (ti, lits) = (*ti, lits);
+                if lits == words {
+                    continue;
+                }
+                let verb = self.frames.leading(lits).map(|x| x.words);
+                let same_verb = match (said, verb) {
+                    (None, None) => true,
+                    (Some(n), Some(m)) => n == m && words[..n] == lits[..n],
+                    _ => false,
+                };
+                let negated = words.iter().any(|w| {
+                    w.strip_prefix("un")
+                        .or_else(|| w.strip_prefix("dis"))
+                        .is_some_and(|rest| lits.iter().any(|l| l == rest))
+                });
+                // A function word is taken as heard; a word with no vowel
+                // (`wk`) is a typing, not a hearing.
+                let kept = words.iter().all(|w| {
+                    lits.contains(w)
+                        || (!is_function_word(w) && w.chars().any(|c| "aeiouy".contains(c)))
+                });
+                // The first word of a trigger as written is its verb's
+                // place (`pull up my week`) and is never heard by sound; a
+                // loose form that left the verb or the app out is.
+                let first = c.triggers[ti].literals().next();
+                let verb_place = first == lits.first().map(String::as_str);
+                // An app name is left to `sound_alike`, which has its own
+                // rules (`open black` is not `open slack`).
+                let names_app = lits
+                    .iter()
+                    .any(|l| self.vocab.is_app(l) && !is_function_word(l) && !words.contains(l));
+                if !same_verb
+                    || negated
+                    || !kept
+                    || names_app
+                    || (verb_place && words[0] != lits[0])
+                {
+                    continue;
+                }
+                let d = sound_distance(&h, key);
+                if d <= sound_tolerance(hl) {
+                    hits.push((ci, ti, d, lits.clone()));
+                }
+            }
+        }
+        let low = hits.iter().map(|x| x.2).min_by(f32::total_cmp)?;
+        let (ci, ti, _, form) = hits.iter().find(|x| x.2 == low)?.clone();
+        let id = &self.routines[ci].routine.id;
+        if hits
+            .iter()
+            .any(|x| &self.routines[x.0].routine.id != id && x.2 < low + SOUND_MARGIN)
+        {
+            return None;
+        }
+        let c = &self.routines[ci];
+        let vetoed = c
+            .negatives
+            .iter()
+            .any(|t| align(t, words, &self.vocab, true, None).is_some())
+            || c.opposites
+                .iter()
+                .any(|t| align(t, words, &self.vocab, false, None).is_some());
+        if vetoed {
+            return None;
+        }
+        let hit = FuzzyHit {
+            heard: words.join(" "),
+            name: form.join(" "),
+            score: SOUND_SCORE,
+        };
+        Some(Tier1Match {
+            routine: c.routine.id.clone(),
+            status: c.routine.status,
+            irreversible: c.irreversible,
+            app: c.routine.valid_for.as_ref().map(|v| v.app.clone()),
+            frame: None,
+            trigger: c.triggers[ti].text.clone(),
+            trigger_index: ti,
+            confidence: SOUND_SCORE,
+            accept: c.routine.thresholds.accept,
+            literals: 0,
+            slots: SlotValues::new(),
+            pending: Vec::new(),
+            fuzzy: vec![hit.clone()],
+            free_text: false,
+            sound_alike: Some(hit),
         })
     }
 
