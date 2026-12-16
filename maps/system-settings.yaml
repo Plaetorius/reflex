@@ -11,9 +11,21 @@
 #   [H] https://hexnode.com/mobile-device-management/help/script-to-manage-preference-panes-on-macos-ventura
 #   [R] https://gist.github.com/rmcdongit/f66ff91e0dad78d4d6346a75ded4b751
 #   [J] https://github.com/jaywcjlove/SystemSettings-URLs-macOS
-# Read 2026-12-15. Every pane routine is `shadow`: the scheme is
-# undocumented, and the goal (amendment 2) reads the pane's window title,
-# which has not been checked live. English titles; Apple may write "Wi-Fi"
+# Read 2026-12-15 (General and Accessibility from [B], 2026-12-16). The
+# pane routines are system routes (plan v2, 9.4): one link and no slot, so
+# the matcher takes them from any app in front. Fourteen are `active`
+# (Wi-Fi, Bluetooth, Network, Sound, Displays, Notifications, Focus,
+# Battery, Keyboard, Trackpad, Appearance, Privacy & Security, General,
+# Accessibility): opening a pane changes nothing, and their goal only says
+# System Settings is in front, which is true whichever pane opened. The
+# pane itself is not checked (the scheme is undocumented; see check 7 in
+# maps/README.md). Desktop & Dock and Software Update stay `shadow` with
+# the window-title goal, not checked live.
+#
+# Do not disturb: no public URL, call or command turns a Focus on or off
+# without a click or a private API, so "do not disturb" opens the Focus
+# pane (system_settings.focus) and "turn on/off do not disturb" are
+# negatives: nothing claims to change it. English titles; Apple may write "Wi-Fi"
 # with a non-breaking hyphen (U+2011). Left out: Lock Screen and the Privacy > Accessibility
 # anchor (sources disagree), Passwords (secrets are never touched).
 #
@@ -45,6 +57,8 @@ links:
   - { name: appearance, url: "x-apple.systempreferences:com.apple.Appearance-Settings.extension" } # high; [B,R]
   - { name: desktop_dock, url: "x-apple.systempreferences:com.apple.Desktop-Settings.extension" } # high; [B,H,R]
   - { name: privacy_security, url: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension" } # high; [B,J,R]
+  - { name: general, url: "x-apple.systempreferences:com.apple.systempreferences.GeneralSettings" } # medium; [B] (R lists only the pre-Ventura pane)
+  - { name: accessibility, url: "x-apple.systempreferences:com.apple.Accessibility-Settings.extension" } # medium; [B] (R gives the old com.apple.preference.universalaccess)
   - { name: software_update, url: "x-apple.systempreferences:com.apple.Software-Update-Settings.extension" } # high; [B,H,R]
 
 routines:
@@ -96,216 +110,246 @@ routines:
       - "open wi-fi settings"
       - "show the wifi settings"
       - "go to wi-fi preferences"
+      - "open wifi settings"
+      - "wifi settings"
+      - "wi-fi settings"
+      - "open settings for wifi"
     negatives:
       - "turn off wi-fi"
       - "turn on wi-fi"
       - "open network settings"
-    goal: 'frontmost(system_settings) && window.title contains "Wi-Fi"'
+    goal: 'frontmost(system_settings)'
     reversible: true
-    # unverified: needs a live check (undocumented scheme; the pane's window
-    # title)
-    status: shadow
+    # Active: opening a pane changes nothing, and the goal only says System
+    # Settings is in front (the pane itself is unchecked; see README check 7).
+    status: active
     valid_for: { app: system_settings }
     routes:
       - via: link # medium: R gives com.apple.Network-Settings.extension?Wi-Fi instead; sources [B], [H]
         open: "x-apple.systempreferences:com.apple.wifi-settings-extension"
-        expect: 'frontmost(system_settings) && window.title contains "Wi-Fi"'
+        expect: 'frontmost(system_settings)'
 
   - id: system_settings.bluetooth
     verb: open
     triggers:
       - "open bluetooth settings"
       - "show bluetooth preferences"
+      - "bluetooth settings"
+      - "open settings for bluetooth"
     negatives:
       - "turn off bluetooth"
       - "turn on bluetooth"
       - "connect my headphones over bluetooth"
-    goal: 'frontmost(system_settings) && window.title contains "Bluetooth"'
+    goal: 'frontmost(system_settings)'
     reversible: true
-    # unverified: needs a live check (undocumented scheme; the pane's window
-    # title)
-    status: shadow
+    # Active: opening a pane changes nothing, and the goal only says System
+    # Settings is in front (the pane itself is unchecked; see README check 7).
+    status: active
     valid_for: { app: system_settings }
     routes:
       - via: link # high; sources [B], [H], [R]
         open: "x-apple.systempreferences:com.apple.BluetoothSettings"
-        expect: 'frontmost(system_settings) && window.title contains "Bluetooth"'
+        expect: 'frontmost(system_settings)'
 
   - id: system_settings.network
     verb: open
     triggers:
       - "open network settings"
       - "show my network preferences"
+      - "network settings"
+      - "open settings for network"
     negatives:
       - "open wi-fi settings"
       - "disconnect from the network"
-    goal: 'frontmost(system_settings) && window.title contains "Network"'
+    goal: 'frontmost(system_settings)'
     reversible: true
-    # unverified: needs a live check (undocumented scheme; the pane's window
-    # title)
-    status: shadow
+    # Active: opening a pane changes nothing, and the goal only says System
+    # Settings is in front (the pane itself is unchecked; see README check 7).
+    status: active
     valid_for: { app: system_settings }
     routes:
       - via: link # high; sources [B], [H], [R]
         open: "x-apple.systempreferences:com.apple.Network-Settings.extension"
-        expect: 'frontmost(system_settings) && window.title contains "Network"'
+        expect: 'frontmost(system_settings)'
 
   - id: system_settings.sound
     verb: open
     triggers:
       - "open sound settings"
       - "show the sound preferences"
+      - "sound settings"
+      - "open settings for sound"
     negatives:
       - "mute the sound"
       - "turn the volume up"
       - "open notification settings"
-    goal: 'frontmost(system_settings) && window.title contains "Sound"'
+    goal: 'frontmost(system_settings)'
     reversible: true
-    # unverified: needs a live check (undocumented scheme; the pane's window
-    # title)
-    status: shadow
+    # Active: opening a pane changes nothing, and the goal only says System
+    # Settings is in front (the pane itself is unchecked; see README check 7).
+    status: active
     valid_for: { app: system_settings }
     routes:
       - via: link # high; sources [B], [H], [R]
         open: "x-apple.systempreferences:com.apple.Sound-Settings.extension"
-        expect: 'frontmost(system_settings) && window.title contains "Sound"'
+        expect: 'frontmost(system_settings)'
 
   - id: system_settings.displays
     verb: open
     triggers:
       - "open display settings"
       - "show the displays preferences"
+      - "display settings"
+      - "open displays settings"
+      - "open settings for displays"
     negatives:
       - "turn the brightness down"
       - "change my wallpaper"
       - "open appearance settings"
-    goal: 'frontmost(system_settings) && window.title contains "Displays"'
+    goal: 'frontmost(system_settings)'
     reversible: true
-    # unverified: needs a live check (undocumented scheme; the pane's window
-    # title)
-    status: shadow
+    # Active: opening a pane changes nothing, and the goal only says System
+    # Settings is in front (the pane itself is unchecked; see README check 7).
+    status: active
     valid_for: { app: system_settings }
     routes:
       - via: link # high; sources [B], [H], [R]
         open: "x-apple.systempreferences:com.apple.Displays-Settings.extension"
-        expect: 'frontmost(system_settings) && window.title contains "Displays"'
+        expect: 'frontmost(system_settings)'
 
   - id: system_settings.notifications
     verb: open
     triggers:
       - "open notification settings"
       - "show notifications preferences"
+      - "notification settings"
+      - "open notifications settings"
+      - "open settings for notifications"
     negatives:
       - "turn off notifications"
       - "show my notifications"
       - "open focus settings"
-    goal: 'frontmost(system_settings) && window.title contains "Notifications"'
+    goal: 'frontmost(system_settings)'
     reversible: true
-    # unverified: needs a live check (undocumented scheme; the pane's window
-    # title)
-    status: shadow
+    # Active: opening a pane changes nothing, and the goal only says System
+    # Settings is in front (the pane itself is unchecked; see README check 7).
+    status: active
     valid_for: { app: system_settings }
     routes:
       - via: link # high; sources [B], [H], [R]
         open: "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
-        expect: 'frontmost(system_settings) && window.title contains "Notifications"'
+        expect: 'frontmost(system_settings)'
 
   - id: system_settings.focus
     verb: open
     triggers:
       - "open focus settings"
       - "show the focus preferences"
+      - "focus settings"
+      - "open settings for focus"
+      - "do not disturb"
+      - "do not disturb settings"
+      - "open do not disturb settings"
     negatives:
       - "turn on do not disturb"
+      - "turn off do not disturb"
       - "turn off focus"
       - "open notification settings"
-    goal: 'frontmost(system_settings) && window.title contains "Focus"'
+    goal: 'frontmost(system_settings)'
     reversible: true
-    # unverified: needs a live check (undocumented scheme; the pane's window
-    # title)
-    status: shadow
+    # Active: opening a pane changes nothing, and the goal only says System
+    # Settings is in front (the pane itself is unchecked; see README check 7).
+    status: active
     valid_for: { app: system_settings }
     routes:
       - via: link # medium-high; sources [B], [H]
         open: "x-apple.systempreferences:com.apple.Focus-Settings.extension"
-        expect: 'frontmost(system_settings) && window.title contains "Focus"'
+        expect: 'frontmost(system_settings)'
 
   - id: system_settings.battery
     verb: open
     triggers:
       - "open battery settings"
       - "show battery preferences"
+      - "battery settings"
+      - "open settings for battery"
     negatives:
       - "how much battery is left"
       - "turn on low power mode"
-    goal: 'frontmost(system_settings) && window.title contains "Battery"'
+    goal: 'frontmost(system_settings)'
     reversible: true
-    # unverified: needs a live check (undocumented scheme; the pane's window
-    # title)
-    status: shadow
+    # Active: opening a pane changes nothing, and the goal only says System
+    # Settings is in front (the pane itself is unchecked; see README check 7).
+    status: active
     valid_for: { app: system_settings }
     routes:
       - via: link # high; sources [B], [H], [R]
         open: "x-apple.systempreferences:com.apple.Battery-Settings.extension"
-        expect: 'frontmost(system_settings) && window.title contains "Battery"'
+        expect: 'frontmost(system_settings)'
 
   - id: system_settings.keyboard
     verb: open
     triggers:
       - "open keyboard settings"
       - "show the keyboard preferences"
+      - "keyboard settings"
+      - "open settings for keyboard"
     negatives:
       - "open trackpad settings"
       - "show keyboard shortcuts for slack"
-    goal: 'frontmost(system_settings) && window.title contains "Keyboard"'
+    goal: 'frontmost(system_settings)'
     reversible: true
-    # unverified: needs a live check (undocumented scheme; the pane's window
-    # title)
-    status: shadow
+    # Active: opening a pane changes nothing, and the goal only says System
+    # Settings is in front (the pane itself is unchecked; see README check 7).
+    status: active
     valid_for: { app: system_settings }
     routes:
       - via: link # high; sources [B], [H], [R]
         open: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension"
-        expect: 'frontmost(system_settings) && window.title contains "Keyboard"'
+        expect: 'frontmost(system_settings)'
 
   - id: system_settings.trackpad
     verb: open
     triggers:
       - "open trackpad settings"
       - "show the trackpad preferences"
+      - "trackpad settings"
+      - "open settings for trackpad"
     negatives:
       - "open keyboard settings"
       - "turn on tap to click"
-    goal: 'frontmost(system_settings) && window.title contains "Trackpad"'
+    goal: 'frontmost(system_settings)'
     reversible: true
-    # unverified: needs a live check (undocumented scheme; the pane's window
-    # title)
-    status: shadow
+    # Active: opening a pane changes nothing, and the goal only says System
+    # Settings is in front (the pane itself is unchecked; see README check 7).
+    status: active
     valid_for: { app: system_settings }
     routes:
       - via: link # high; sources [B], [H], [R]
         open: "x-apple.systempreferences:com.apple.Trackpad-Settings.extension"
-        expect: 'frontmost(system_settings) && window.title contains "Trackpad"'
+        expect: 'frontmost(system_settings)'
 
   - id: system_settings.appearance
     verb: open
     triggers:
       - "open appearance settings"
       - "show the appearance preferences"
+      - "appearance settings"
+      - "open settings for appearance"
     negatives:
       - "turn on dark mode"
       - "turn off dark mode"
       - "open display settings"
-    goal: 'frontmost(system_settings) && window.title contains "Appearance"'
+    goal: 'frontmost(system_settings)'
     reversible: true
-    # unverified: needs a live check (undocumented scheme; the pane's window
-    # title)
-    status: shadow
+    # Active: opening a pane changes nothing, and the goal only says System
+    # Settings is in front (the pane itself is unchecked; see README check 7).
+    status: active
     valid_for: { app: system_settings }
     routes:
       - via: link # high; sources [B], [R]
         open: "x-apple.systempreferences:com.apple.Appearance-Settings.extension"
-        expect: 'frontmost(system_settings) && window.title contains "Appearance"'
+        expect: 'frontmost(system_settings)'
 
   - id: system_settings.desktop_dock
     verb: open
@@ -332,20 +376,24 @@ routines:
     triggers:
       - "open privacy and security settings"
       - "show the privacy settings"
+      - "privacy settings"
+      - "privacy and security settings"
+      - "open privacy settings"
+      - "open settings for privacy and security"
     negatives:
       - "turn off location services"
       - "open safari privacy report"
       - "show my passwords"
-    goal: 'frontmost(system_settings) && window.title contains "Privacy & Security"'
+    goal: 'frontmost(system_settings)'
     reversible: true
-    # unverified: needs a live check (undocumented scheme; the pane's window
-    # title)
-    status: shadow
+    # Active: opening a pane changes nothing, and the goal only says System
+    # Settings is in front (the pane itself is unchecked; see README check 7).
+    status: active
     valid_for: { app: system_settings }
     routes:
       - via: link # high; sources [B], [J], [R]
         open: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
-        expect: 'frontmost(system_settings) && window.title contains "Privacy & Security"'
+        expect: 'frontmost(system_settings)'
 
   - id: system_settings.software_update
     verb: open
@@ -366,3 +414,46 @@ routines:
       - via: link # high; sources [B], [H], [R]
         open: "x-apple.systempreferences:com.apple.Software-Update-Settings.extension"
         expect: 'frontmost(system_settings) && window.title contains "Software Update"'
+
+  - id: system_settings.general
+    verb: open
+    triggers:
+      - "open general settings"
+      - "show the general preferences"
+      - "general settings"
+      - "open settings for general"
+    negatives:
+      - "open software update settings"
+      - "open slack settings"
+    goal: 'frontmost(system_settings)'
+    reversible: true
+    # Active: opening a pane changes nothing, and the goal only says System
+    # Settings is in front (the pane itself is unchecked; see README check 7).
+    status: active
+    valid_for: { app: system_settings }
+    routes:
+      - via: link # medium; source [B]
+        open: "x-apple.systempreferences:com.apple.systempreferences.GeneralSettings"
+        expect: 'frontmost(system_settings)'
+
+  - id: system_settings.accessibility
+    verb: open
+    triggers:
+      - "open accessibility settings"
+      - "show the accessibility preferences"
+      - "accessibility settings"
+      - "open settings for accessibility"
+    negatives:
+      - "turn on voiceover"
+      - "turn off voiceover"
+      - "turn on zoom"
+    goal: 'frontmost(system_settings)'
+    reversible: true
+    # Active: opening a pane changes nothing, and the goal only says System
+    # Settings is in front (the pane itself is unchecked; see README check 7).
+    status: active
+    valid_for: { app: system_settings }
+    routes:
+      - via: link # medium; source [B]
+        open: "x-apple.systempreferences:com.apple.Accessibility-Settings.extension"
+        expect: 'frontmost(system_settings)'

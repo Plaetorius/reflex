@@ -370,12 +370,8 @@ fn a_settings_pane_opens_from_any_app_but_a_link_with_a_slot_stays_scoped() {
             verbose: false,
         })
         .expect("load");
-    let mut all = store.all_routines(None).expect("routines");
-    for r in &mut all {
-        if r.id.as_str() == "system_settings.sound" {
-            r.status = Status::Active;
-        }
-    }
+    // The pane routines ship active (plan v2, 9.4).
+    let all = store.all_routines(None).expect("routines");
     let cands = StaticCandidates(
         apps.iter()
             .map(|a| reflex_match::CandidateItem::app(&a.name, &a.bundle_id))
@@ -410,4 +406,160 @@ fn a_settings_pane_opens_from_any_app_but_a_link_with_a_slot_stays_scoped() {
             w.push("slack".into());
             w
         }));
+}
+
+/// The System Settings panes shipped as system routes, with the triggers
+/// each must answer (plan v2, 9.4).
+const PANES: &[(&str, &[&str])] = &[
+    (
+        "wifi",
+        &[
+            "open wifi settings",
+            "wifi settings",
+            "open wi-fi settings",
+            "open settings for wifi",
+        ],
+    ),
+    (
+        "bluetooth",
+        &[
+            "open bluetooth settings",
+            "bluetooth settings",
+            "open settings for bluetooth",
+        ],
+    ),
+    (
+        "network",
+        &[
+            "open network settings",
+            "network settings",
+            "open settings for network",
+        ],
+    ),
+    (
+        "sound",
+        &[
+            "open sound settings",
+            "sound settings",
+            "open settings for sound",
+        ],
+    ),
+    (
+        "displays",
+        &[
+            "open display settings",
+            "display settings",
+            "open settings for displays",
+        ],
+    ),
+    (
+        "notifications",
+        &[
+            "open notification settings",
+            "notification settings",
+            "open settings for notifications",
+        ],
+    ),
+    (
+        "focus",
+        &[
+            "open focus settings",
+            "focus settings",
+            "do not disturb",
+            "open do not disturb settings",
+        ],
+    ),
+    (
+        "battery",
+        &[
+            "open battery settings",
+            "battery settings",
+            "open settings for battery",
+        ],
+    ),
+    (
+        "keyboard",
+        &[
+            "open keyboard settings",
+            "keyboard settings",
+            "open settings for keyboard",
+        ],
+    ),
+    (
+        "trackpad",
+        &[
+            "open trackpad settings",
+            "trackpad settings",
+            "open settings for trackpad",
+        ],
+    ),
+    (
+        "appearance",
+        &[
+            "open appearance settings",
+            "appearance settings",
+            "open settings for appearance",
+        ],
+    ),
+    (
+        "privacy_security",
+        &[
+            "open privacy and security settings",
+            "privacy settings",
+            "open settings for privacy and security",
+        ],
+    ),
+    (
+        "general",
+        &[
+            "open general settings",
+            "general settings",
+            "open settings for general",
+        ],
+    ),
+    (
+        "accessibility",
+        &[
+            "open accessibility settings",
+            "accessibility settings",
+            "open settings for accessibility",
+        ],
+    ),
+];
+
+#[test]
+fn every_settings_pane_opens_by_its_triggers_from_any_app_and_nothing_else_does() {
+    let mut m = with_apps(&[
+        ("System Settings", "com.apple.systempreferences"),
+        ("Brave Browser", BRAVE),
+        ("Notes", NOTES),
+    ]);
+    for (pane, triggers) in PANES {
+        let id = format!("system_settings.{pane}");
+        let r = m.tier1().routine(&id.as_str().into()).expect("loaded");
+        assert_eq!(r.status, Status::Active, "{id}");
+        for text in *triggers {
+            for front in [Some(BRAVE), Some(NOTES), None] {
+                assert_eq!(
+                    fired(&say(&mut m, front, text)),
+                    [id.as_str()],
+                    "{text:?} with {front:?} in front"
+                );
+            }
+        }
+    }
+    // Asking to change a setting opens nothing: a pane is not the switch.
+    for text in [
+        "turn on do not disturb",
+        "turn off do not disturb",
+        "turn off wi-fi",
+        "turn on bluetooth",
+    ] {
+        let ds = say(&mut m, Some(BRAVE), text);
+        assert!(
+            !fired(&ds).iter().any(|f| f.starts_with("system_settings.")),
+            "{text}: {:?}",
+            fired(&ds)
+        );
+    }
 }

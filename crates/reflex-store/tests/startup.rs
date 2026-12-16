@@ -1105,3 +1105,90 @@ fn agent_and_background_only_apps_get_no_open_or_quit() {
         ]
     );
 }
+
+/// A phrase lowered, punctuation a word break, spaces single.
+fn fold(s: &str) -> String {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn settings_panes_load_as_active_system_routes_without_risk_or_collision() {
+    let panes = [
+        "wifi",
+        "bluetooth",
+        "network",
+        "sound",
+        "displays",
+        "notifications",
+        "focus",
+        "battery",
+        "keyboard",
+        "trackpad",
+        "appearance",
+        "privacy_security",
+        "general",
+        "accessibility",
+    ];
+    let store = SqliteStore::open_in_memory().unwrap();
+    let report = store
+        .load_at_start(&Startup {
+            installed_apps: vec![app("System Settings", "com.apple.systempreferences")],
+            ..Startup::default()
+        })
+        .unwrap();
+    assert!(report.is_ok(), "{report}");
+    let all = store.all_routines(None).unwrap();
+    let front = Predicate::Frontmost(AppId::from("system_settings"));
+    for pane in panes {
+        let id = format!("system_settings.{pane}");
+        let r = by_id(&all, &id).unwrap_or_else(|| panic!("{id} not loaded"));
+        assert_eq!(r.status, Status::Active, "{id}");
+        assert!(r.reversible, "{id}");
+        assert!(r.slots.is_empty(), "{id}");
+        assert_eq!(r.goal_predicate().unwrap().unwrap(), front, "{id}");
+        assert!(
+            r.validate().iter().all(|i| !i.fatal),
+            "{id}: {:?}",
+            r.validate()
+        );
+        // One link to a System Settings pane, no other step, no risk.
+        assert_eq!(r.routes.len(), 1, "{id}");
+        match &r.routes[0] {
+            reflex_types::Route::Link { open, then, .. } => {
+                assert!(
+                    open.starts_with("x-apple.systempreferences:com.apple."),
+                    "{id}: {open}"
+                );
+                assert!(then.is_empty(), "{id}");
+            }
+            other => panic!("{id}: {other:?}"),
+        }
+        assert!(r.routes[0].steps().iter().all(|s| s.risk.is_none()), "{id}");
+        // No other routine has one of its triggers.
+        for t in &r.triggers {
+            let n = fold(t);
+            let others: Vec<&str> = all
+                .iter()
+                .filter(|o| o.id != r.id)
+                .filter(|o| o.triggers.iter().any(|ot| fold(ot) == n))
+                .map(|o| o.id.as_str())
+                .collect();
+            assert!(others.is_empty(), "{id}: {t:?} also in {others:?}");
+        }
+    }
+    // "do not disturb" opens the Focus pane; turning it on or off is a
+    // negative, never a trigger.
+    let focus = by_id(&all, "system_settings.focus").unwrap();
+    assert!(focus.triggers.iter().any(|t| t == "do not disturb"));
+    for n in ["turn on do not disturb", "turn off do not disturb"] {
+        assert!(focus.negatives.iter().any(|x| x == n), "{n}");
+        assert!(
+            all.iter().all(|r| !r.triggers.iter().any(|t| t == n)),
+            "{n}"
+        );
+    }
+}

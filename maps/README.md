@@ -15,13 +15,18 @@ forced to `shadow` and loses its links and calls (D13, D21).
 | `safari.yaml` | `safari` | `com.apple.Safari` | 2 | 1 |
 | `chrome.yaml` | `chrome` | `com.google.Chrome` | 3 | 1 |
 | `mail.yaml` | `mail` | `com.apple.mail` | 6 | 1 |
-| `system-settings.yaml` | `system_settings` | `com.apple.systempreferences` | 16 | 1 |
+| `system-settings.yaml` | `system_settings` | `com.apple.systempreferences` | 18 | 15 |
 | `obsidian.yaml` | `obsidian` | `md.obsidian` | 11 | 1 |
 | `notes.yaml` | `notes` | `com.apple.Notes` | 8 | 1 |
 | `calendar.yaml` | `calendar` | `com.apple.iCal` | 16 | 5 |
 | `discord.yaml` | `discord` | `com.hnc.Discord` | 2 | 0 |
 
-88 routines, 77 of them outside the fixture; 24 active. Discord's two
+90 routines, 79 of them outside the fixture; 38 active. The System Settings
+pane routines are system routes (plan v2, 9.4): one link and no slot, so
+they answer from any app in front ("open sound settings", "wifi settings",
+"open settings for displays"); their goal only says System Settings is in
+front. "Do not disturb" opens the Focus pane: nothing public turns a Focus
+on or off without a click or a private API, so no routine claims to. Discord's two
 routines (D47) take the recipient only from the user's `entities.yaml`
 (app `discord`, kind `contact`, `id.title` the exact conversation title;
 a group chat is listed like a contact): see the header of `discord.yaml`. Obsidian, Notes and Calendar
@@ -236,9 +241,10 @@ before the run, true after it, and every step's check passed.
 6. **Mail window titles** (`new_message`, `reply`, `reply_all`,
    `forward`): "New Message", "Re: ..." and "Fwd: ..." on the system
    language in use.
-7. **System Settings panes**: that each `x-apple.systempreferences:` id
-   opens the right pane on the installed macOS (the scheme is undocumented;
-   Wi-Fi and Focus come from fewer sources), and that the window title is
+7. **System Settings panes** (fourteen active, goal "System Settings in
+   front" only): that each `x-apple.systempreferences:` id opens the right
+   pane on the installed macOS (the scheme is undocumented; Wi-Fi, Focus,
+   General and Accessibility come from fewer sources), and that the window title is
    the pane name. Check whether "Wi-Fi" is written with a non-breaking
    hyphen (U+2011).
 8. **Notes** (already active): time-to-done is 3 to 5 s, because each read
