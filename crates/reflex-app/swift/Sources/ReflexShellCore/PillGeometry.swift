@@ -16,9 +16,13 @@ public enum PillGeometry {
     /// Room around the pill for the close button and the shadow.
     public static let margin: CGFloat = 8
 
-    /// The pill's own size.
-    public static func pillSize(expanded: Bool) -> CGSize {
-        CGSize(width: expanded ? expandedWidth : collapsed.width, height: collapsed.height)
+    /// Room the face (Buddy) adds to the collapsed pill, so the
+    /// placeholder still fits beside it.
+    public static let faceExtra: CGFloat = 20
+
+    /// The pill's own size; collapsed, a little wider with the face.
+    public static func pillSize(expanded: Bool, face: Bool = false) -> CGSize {
+        CGSize(width: expanded ? expandedWidth : collapsed.width + (face ? faceExtra : 0), height: collapsed.height)
     }
 
     /// The widest the pill gets while it shows a line; longer text is cut
@@ -33,9 +37,10 @@ public enum PillGeometry {
     /// or without a glyph before it and `trailing` points after it (the
     /// Restart button): never narrower than the collapsed pill, so the
     /// compact listening form is the collapsed pill; at most maxLineWidth.
-    public static func lineWidth(forText textWidth: CGFloat, glyph: Bool, trailing: CGFloat = 0) -> CGFloat {
+    public static func lineWidth(forText textWidth: CGFloat, glyph: Bool, trailing: CGFloat = 0,
+                                 face: Bool = false) -> CGFloat {
         let w = lineInset + (glyph ? lineGlyph : 0) + textWidth + trailing + lineInset
-        return min(max(w.rounded(.up), collapsed.width), maxLineWidth)
+        return min(max(w.rounded(.up), pillSize(expanded: false, face: face).width), maxLineWidth)
     }
 
     /// The confirm prompt attached above the pill.

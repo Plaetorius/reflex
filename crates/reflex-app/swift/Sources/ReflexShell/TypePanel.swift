@@ -493,6 +493,19 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private let surface = DragSurface()
     /// The line's glyphs and text, inside the pill.
     private let lineView = PassThroughView()
+    /// The microphone, dots and check before a line (when the face is off).
+    private let glyphBox = PassThroughView()
+    /// Reflex's face at the pill's leading edge (Buddy decides its look).
+    private let buddy = BuddyView()
+    private var buddyExpression: BuddyExpression = .idle
+    private var buddyStart: Double = 0
+    private var wordsAt: Double?
+    private var nextBlink: Double = 0
+    private var blinkStart: Double?
+    private var buddyTimer: Timer?
+    /// Offscreen renders set the face's expression and whether it shows.
+    private var renderBuddy: BuddyExpression?
+    private var renderFace: Bool?
     private let resultLabel = PassThroughLabel(labelWithString: "")
     private let restartButton = NSButton(title: "Restart engine", target: nil, action: nil)
     private let closeDot = CloseDot()
@@ -543,6 +556,9 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private var hoverTimer: Timer?
     /// The presence last acted on (syncPresence).
     private var shownPresence: PillPresence = .hidden
+    /// Effect lists are applied as one unit; the presence is synced once
+    /// after the outermost (EffectBatch).
+    private var batch = EffectBatch()
     /// Offscreen renders set the expanded look without focusing anything.
     private var renderExpanded: Bool?
 
@@ -615,13 +631,15 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         lineView.wantsLayer = true
         lineView.isHidden = true
         lineView.addSubview(resultLabel)
+        lineView.addSubview(glyphBox)
         closeDot.isHidden = true
-        lineView.addSubview(spinner)
+        glyphBox.addSubview(spinner)
         spinner.isHidden = true
-        lineView.addSubview(mic)
+        glyphBox.addSubview(mic)
         mic.isHidden = true
-        lineView.addSubview(check)
+        glyphBox.addSubview(check)
         check.isHidden = true
+        surface.addSubview(buddy)
 
         // The confirm prompt, attached above the pill.
         // Both wrap and are never cut: the prompt grows to fit them, or
@@ -705,6 +723,12 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.place(animated: false) }
+        // Show Reflex's face, switched in Settings.
+        NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil,
+                                               queue: .main) { [weak self] _ in
+            guard let self, self.faceShown != !self.buddy.isHidden else { return }
+            self.place(animated: false)
+        }
         // Reflex itself rarely becomes active (the panel never activates
         // it), but when it does change, decide the x again.
         for name in [NSApplication.didResignActiveNotification, NSApplication.didBecomeActiveNotification] {
@@ -799,6 +823,9 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let small = TypePanel.lineText(text)
         resultLabel.attributedStringValue = small
         resultLabel.toolTip = line.action == nil ? line.text : line.text + "\nClick to open Microphone settings."
+        if line.style == .listening, line.text != RequestDisplay.listeningText, line.text != lastPartial {
+            wordsAt = CACurrentMediaTime()
+        }
         resultShown = !line.text.isEmpty
         if !resultShown { refreshLineText() }
         flowIn(line, small, partial: attributed == nil && line.style == .listening
@@ -1006,6 +1033,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         root.layer?.removeAnimation(forKey: "reflex.outFade")
         springIn(root, origin: origin ?? Motion.scaleOrigin(cursor: NSEvent.mouseLocation, frame: panel.frame))
         refreshHover()
+        refreshBuddy()
     }
 
     /// The fade only, for the line's views as the pill widens for them.
@@ -1117,6 +1145,8 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private func answerConfirm(_ yes: Bool) { applyConfirm(confirmModel.answer(yes, now: now)) }
 
     private func applyConfirm(_ effects: [ConfirmEffect]) {
+        batch.begin()
+        defer { if batch.end() { syncPresence() } }
         for e in effects {
             switch e {
             case .show(let id, let question, let detail):
@@ -1152,7 +1182,8 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                 panel.orderOut(nil)
                 if panel.isKeyWindow { panel.resignKey() }
             case .send(let m):
-                guard !panel.isVisible, !panel.isKeyWindow else {
+                // A No always goes out; a Yes only from a closed prompt.
+                guard SendRule.mayDeliver(m, panelVisible: panel.isVisible, panelKey: panel.isKeyWindow) else {
                     NSSound.beep()
                     continue
                 }
@@ -1162,7 +1193,6 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                 if presence != .hidden { panel.orderFrontRegardless() }
             }
         }
-        syncPresence()
     }
 
     /// Read back by the self-check; nothing else depends on these.
@@ -1261,6 +1291,8 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     // MARK: Effects
 
     private func apply(_ effects: [CommandEffect]) {
+        batch.begin()
+        defer { if batch.end() { syncPresence() } }
         for effect in effects {
             switch effect {
             case .open(let prefill, _):
@@ -1270,6 +1302,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                 // Key, so the field gets the typing; Reflex is not activated.
                 panel.makeKeyAndOrderFront(nil)
                 if comingIn { appear() }
+                refreshBuddy()
                 panel.makeFirstResponder(field)
                 field.currentEditor()?.selectedRange = NSRange(location: (prefill as NSString).length, length: 0)
             case .setText(let text):
@@ -1307,7 +1340,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                 // certain before anything is sent.
                 if panel.isKeyWindow { panel.resignKey() }
             case .send(let message):
-                guard !panel.isVisible, !panel.isKeyWindow else {
+                guard SendRule.mayDeliver(message, panelVisible: panel.isVisible, panelKey: panel.isKeyWindow) else {
                     // Cannot happen after close and resignKey; if it ever
                     // does, sending nothing is the safe side.
                     NSSound.beep()
@@ -1319,9 +1352,9 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                 // Front, never key: the pill does not take focus by existing.
                 panel.orderFrontRegardless()
                 if appearPending { appear() } else { visibilityGeneration += 1; leaving = false }
+                refreshBuddy()
             }
         }
-        syncPresence()
     }
 
     // MARK: Presence and the close button
@@ -1336,7 +1369,9 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// something to show, and leaves when nothing is left. The pinned pill
     /// and the pop-up are shown and hidden by their own effects.
     private func syncPresence() {
-        guard !renderMode else { return }
+        // Never in the middle of an effect list: nothing may order the
+        // panel front between resignKey and send. It runs once after.
+        guard !renderMode, batch.requestSync() else { return }
         let now = presence
         let was = shownPresence
         shownPresence = now
@@ -1393,10 +1428,10 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     /// The pill's width: the field's, or as wide as its line needs.
     private var pillWidth: CGFloat {
-        guard face == .line else { return PillGeometry.pillSize(expanded: expanded).width }
+        guard face == .line else { return PillGeometry.pillSize(expanded: expanded, face: faceShown).width }
         return PillGeometry.lineWidth(forText: resultLabel.attributedStringValue.size().width,
-                                      glyph: lineGlyphShown,
-                                      trailing: engineDown ? restartButton.frame.width + 6 : 0)
+                                      glyph: lineGlyphShown || faceShown,
+                                      trailing: engineDown ? restartButton.frame.width + 6 : 0, face: faceShown)
     }
 
     /// What sits above the pill: the confirm prompt, or nothing.
@@ -1453,7 +1488,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         field.isHidden = lineFace
         glyph.isHidden = lineFace || engineDown
         glyph.frame = NSRect(x: pb.width - 17 - 9, y: (h - 17) / 2, width: 17, height: 17)
-        let fieldX: CGFloat = 14
+        let fieldX: CGFloat = faceShown ? Buddy.textX : 14
         let fieldEnd = engineDown ? restartButton.frame.minX : glyph.frame.minX
         field.frame = NSRect(x: fieldX, y: (h - 17) / 2, width: max(10, fieldEnd - 6 - fieldX), height: 17)
         field.font = .systemFont(ofSize: expanded ? 13 : 12.5)
@@ -1463,7 +1498,10 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         lineView.isHidden = !lineFace
         lineView.frame = pb
         let inset = PillGeometry.lineInset
-        let glyphW: CGFloat = lineGlyphShown ? PillGeometry.lineGlyph : 0
+        // The face takes the glyphs' place (it shows the same states).
+        glyphBox.isHidden = faceShown
+        glyphBox.frame = pb
+        let glyphW: CGFloat = faceShown || lineGlyphShown ? PillGeometry.lineGlyph : 0
         spinner.frame = NSRect(x: inset - 3, y: (h - 10) / 2, width: 18, height: 10)
         mic.frame = NSRect(x: inset - 3, y: (h - 16) / 2, width: 18, height: 16)
         check.frame = NSRect(x: inset - 3, y: (h - 16) / 2, width: 18, height: 16)
@@ -1494,8 +1532,81 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         ring.frame = NSRect(x: 12, y: cs.height - ConfirmFit.topPad - 20, width: 20, height: 20)
         // The x sits on the pill's top-left corner.
         closeDot.frame = NSRect(x: pill.frame.minX - 5, y: pill.frame.maxY - 11, width: 16, height: 16)
+        // The face: a fixed slot at the leading edge, so the text never
+        // moves when its expression changes.
+        buddy.isHidden = !faceShown
+        buddy.dry = mode == .dryRun
+        buddy.frame = NSRect(x: Buddy.leading - 4, y: 0, width: Buddy.diameter + 8, height: h)
+        refreshBuddy()
         // The pill may have grown or shrunk under a still pointer.
         refreshHover()
+    }
+
+    // MARK: Face
+
+    /// Show Reflex's face (Settings; on by default).
+    private var faceShown: Bool { renderFace ?? MotionPrefs(defaults: .standard).showFace }
+
+    /// The face's expression for the pill's state now (Buddy).
+    private var targetExpression: BuddyExpression {
+        if let renderBuddy { return renderBuddy }
+        let line = face == .line && resultShown ? currentLine : nil
+        return Buddy.expression(
+            lineStyle: line?.style,
+            words: line.map { $0.style == .listening && $0.text != RequestDisplay.listeningText } ?? false,
+            question: line.map { Buddy.isQuestion($0.text) } ?? false,
+            confirm: confirmModel.isOpen || confirmShown, engineDown: engineDown)
+    }
+
+    /// Picks up a new expression (its clock restarts) and runs the face's
+    /// clock only while it is shown, on screen and motion is not reduced.
+    private func refreshBuddy() {
+        guard faceShown else {
+            buddyTimer?.invalidate()
+            buddyTimer = nil
+            return
+        }
+        let now = CACurrentMediaTime()
+        let target = targetExpression
+        if target != buddyExpression {
+            buddyExpression = target
+            buddyStart = now
+        }
+        let still = renderMode || reduced
+        if still || !panel.isVisible {
+            buddyTimer?.invalidate()
+            buddyTimer = nil
+            buddy.pose = Buddy.pose(Buddy.current(buddyExpression, since: still ? 0 : now - buddyStart),
+                                    t: 0, reduced: true)
+            return
+        }
+        tickBuddy()
+        guard buddyTimer == nil else { return }
+        nextBlink = now + Buddy.blinkInterval(random: Double.random(in: 0..<1))
+        buddyTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+            self?.tickBuddy()
+        }
+    }
+
+    /// One frame of the face: blink, glance, nod, the expression's motion.
+    private func tickBuddy() {
+        guard panel.isVisible, !reduced else { return refreshBuddy() }
+        let now = CACurrentMediaTime()
+        if blinkStart == nil, now >= nextBlink { blinkStart = now }
+        var blink: CGFloat = 1
+        if let b = blinkStart {
+            blink = Buddy.blinkOpen(at: now - b)
+            if now - b >= Buddy.blinkDuration {
+                blinkStart = nil
+                nextBlink = now + Buddy.blinkInterval(random: Double.random(in: 0..<1))
+            }
+        }
+        let centre = panel.convertPoint(toScreen: buddy.convert(NSPoint(x: buddy.bounds.midX, y: buddy.bounds.midY),
+                                                                to: nil))
+        let since = now - buddyStart
+        buddy.pose = Buddy.pose(Buddy.current(buddyExpression, since: since), t: since, reduced: false, blink: blink,
+                                glance: Buddy.glance(pointer: NSEvent.mouseLocation, face: centre),
+                                sinceWords: wordsAt.map { now - $0 })
     }
 
     /// Sizes and places the panel. The pill keeps its anchor (bottom
@@ -1544,8 +1655,11 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// Sets a look for an offscreen render: nothing is shown or focused.
     func prepareRender(expanded: Bool, text: String, result: DisplayLine?, hover: Bool, mode: Mode,
                        confirm: (question: String, detail: String, ring: CGFloat)? = nil,
-                       corrected: [(text: String, corrected: Bool)]? = nil, engineDown down: Bool = false) {
+                       corrected: [(text: String, corrected: Bool)]? = nil, engineDown down: Bool = false,
+                       face: Bool = false, buddy expression: BuddyExpression? = nil) {
         renderExpanded = expanded
+        renderFace = face
+        renderBuddy = expression
         model = CommandFieldModel()
         field.stringValue = text
         setMode(mode)

@@ -136,30 +136,36 @@ public enum WordFlow {
     }
 }
 
-/// The two Swift-side preferences (UserDefaults; the engine does not know
+/// The Swift-side preferences (UserDefaults; the engine does not know
 /// them).
 public struct MotionPrefs: Equatable, Sendable {
     public static let showCursorKey = "showGhostCursor"
     public static let reduceAnimationsKey = "reduceAnimations"
+    public static let showFaceKey = "showReflexFace"
 
     /// Show Reflex's cursor where it acts (on unless turned off).
     public var showCursor: Bool
     /// Reduce animations (off unless turned on).
     public var reduceAnimations: Bool
+    /// Show Reflex's face in the pill (on unless turned off).
+    public var showFace: Bool
 
-    public init(showCursor: Bool = true, reduceAnimations: Bool = false) {
+    public init(showCursor: Bool = true, reduceAnimations: Bool = false, showFace: Bool = true) {
         self.showCursor = showCursor
         self.reduceAnimations = reduceAnimations
+        self.showFace = showFace
     }
 
     public init(defaults: UserDefaults) {
         showCursor = defaults.object(forKey: MotionPrefs.showCursorKey) as? Bool ?? true
         reduceAnimations = defaults.object(forKey: MotionPrefs.reduceAnimationsKey) as? Bool ?? false
+        showFace = defaults.object(forKey: MotionPrefs.showFaceKey) as? Bool ?? true
     }
 
     public func save(to defaults: UserDefaults) {
         defaults.set(showCursor, forKey: MotionPrefs.showCursorKey)
         defaults.set(reduceAnimations, forKey: MotionPrefs.reduceAnimationsKey)
+        defaults.set(showFace, forKey: MotionPrefs.showFaceKey)
     }
 
     /// Motion is reduced by this setting or by the system's Reduce Motion.

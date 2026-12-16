@@ -132,6 +132,29 @@ enum RenderUI {
                 if write(view: v, appearance: appearance, dark: scheme == .dark,
                          to: dir.appendingPathComponent("ghost-\(label)-\(schemeName).png")) { written += 1 }
             }
+            // Reflex's face: every expression, at real size and at 4x.
+            let faces: [(String, BuddyExpression, DisplayLine?, Mode, Bool)] = [
+                ("idle", .idle, nil, .real, false),
+                ("listening", .listening, line(RequestDisplay.listeningText, .listening), .real, false),
+                ("hearing", .hearing, line("open my notes in", .listening), .real, false),
+                ("thinking", .thinking, line("Thinking…", .progress), .real, false),
+                ("asking", .asking, line("Several apps match: which one?"), .real, false),
+                ("happy", .happy, line("Done in 12 ms", .success), .real, false),
+                ("sorry", .sorry, line("No match for \u{201C}open flurb\u{201D}", .failure), .real, false),
+                ("asleep", .asleep, nil, .real, true),
+                ("dry-run", .idle, nil, .dryRun, false),
+                ("dry-run-happy", .happy, line("Dry run: would open Calendar.", .success), .dryRun, false),
+            ]
+            for (label, expr, result, mode, down) in faces {
+                for scale: CGFloat in [2, 8] {
+                    let panel = TypePanel(renderMode: true)
+                    panel.prepareRender(expanded: false, text: "", result: result, hover: false, mode: mode,
+                                        engineDown: down, face: true, buddy: expr)
+                    let name = "face-\(label)-\(schemeName)\(scale == 2 ? "" : "-4x").png"
+                    if write(view: panel.renderView, appearance: appearance, dark: scheme == .dark,
+                             to: dir.appendingPathComponent(name), scale: scale) { written += 1 }
+                }
+            }
             // Voice practice: waiting, heard right, heard wrong, finished.
             let practiceStates: [(String, PracticeState?)] = [
                 ("idle", PracticeState(active: true, phrase: "Open my notes in Obsidian", index: 11, total: 60,
@@ -169,18 +192,20 @@ enum RenderUI {
     }
 
     /// Draws an AppKit view onto a desktop-like backdrop.
-    private static func write(view: NSView, appearance: NSAppearance, dark: Bool, to url: URL) -> Bool {
+    /// `scale` is pixels per point (2: real size on a Retina screen).
+    private static func write(view: NSView, appearance: NSAppearance, dark: Bool, to url: URL,
+                              scale: CGFloat = 2) -> Bool {
         view.appearance = appearance
         let pad: CGFloat = 20
         let size = NSSize(width: view.bounds.width + 2 * pad, height: view.bounds.height + 2 * pad)
         guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
+            bitmapDataPlanes: nil, pixelsWide: Int(size.width * scale), pixelsHigh: Int(size.height * scale),
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
             colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return false }
         rep.size = size
         // A transparent bitmap (the cached-display one comes back opaque).
         guard let inner = NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * 2), pixelsHigh: Int(view.bounds.height * 2),
+            bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * scale), pixelsHigh: Int(view.bounds.height * scale),
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
             colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return false }
         inner.size = view.bounds.size

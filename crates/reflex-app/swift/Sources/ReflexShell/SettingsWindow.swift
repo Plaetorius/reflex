@@ -270,6 +270,10 @@ struct SettingsView: View {
                         detail: "A glowing pointer shows where Reflex acts. It never moves your own pointer.") {
                 Toggle("", isOn: $model.motion.showCursor).toggleStyle(.switch).labelsHidden()
             }
+            SettingsRow(symbol: "face.smiling", tint: Color(red: 0.62, green: 0.52, blue: 0.98), title: "Show Reflex's face",
+                        detail: "A small face in the pill that shows what Reflex is doing.") {
+                Toggle("", isOn: $model.motion.showFace).toggleStyle(.switch).labelsHidden()
+            }
             SettingsRow(symbol: "sparkles", tint: Color(red: 0.85, green: 0.45, blue: 0.85), title: "Reduce animations",
                         detail: "Fades instead of motion. Also follows the system's Reduce Motion.") {
                 Toggle("", isOn: $model.motion.reduceAnimations).toggleStyle(.switch).labelsHidden()
