@@ -384,9 +384,25 @@ impl Matcher {
                     .routine
                     .as_ref()
                     .is_some_and(|r| self.tier1.irreversible(r));
-                d.confirm_correction = !c.confirm.is_empty() || irreversible;
+                d.confirm_correction =
+                    d.confirm_correction || !c.confirm.is_empty() || irreversible;
                 d.explanation = format!("corrected {:?} to {:?}; {}", c.raw, c.text, d.explanation);
-                d.correction = Some(c.clone());
+                // A restart of the corrected text covers all of it: shown
+                // against the words heard. Anything else, as before.
+                let tokens = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+                match &mut d.correction {
+                    Some(own)
+                        if own.raw == c.text
+                            && matches!(own.corrections.as_slice(),
+                                [x] if x.first_word == 0 && x.heard == tokens(&c.text)) =>
+                    {
+                        own.raw = c.raw.clone();
+                        own.corrections[0].heard = tokens(&c.raw);
+                        own.corrections[0].last_word =
+                            c.raw.split_whitespace().count().saturating_sub(1);
+                    }
+                    _ => d.correction = Some(c.clone()),
+                }
             }
         }
         Ok(out)
@@ -1100,7 +1116,184 @@ impl Matcher {
     ) -> Result<Vec<Decision>, MatchError> {
         let words = normalize(text);
         let clauses = self.clauses(&words, false)?;
+        // A false start or a self-correction, on the final only, when the
+        // words as said resolve nothing.
+        if stage == Stage::Final && clauses.iter().all(|c| c.result.confident().is_none()) {
+            // A hyphen joins its parts in matching (`un-mute`); a false
+            // start written with one (`quick-quit`) is tried split too.
+            let split = normalize(&text.replace(['-', '\u{2010}', '\u{2011}'], " "));
+            // `no` followed by a pause in the text (`no, open brave`).
+            let paused_no = text.split_whitespace().any(|t| {
+                let w = t.trim_end_matches(|c: char| !c.is_alphanumeric());
+                w.len() < t.len()
+                    && (w.eq_ignore_ascii_case("no") || w.eq_ignore_ascii_case("nope"))
+            });
+            let restarted = match self.restart(&words, paused_no)? {
+                None if split != words => self.restart(&split, paused_no)?,
+                r => r,
+            };
+            if let Some((rest, why)) = restarted {
+                let said = rest.join(" ");
+                let clauses = self.clauses(&rest, false)?;
+                let mut out = self.commit_clauses(&said, &clauses, at, start, Some(end), stage)?;
+                let n = text.split_whitespace().count();
+                let shown = Corrected {
+                    raw: text.to_owned(),
+                    text: said.clone(),
+                    corrections: vec![reflex_types::Correction {
+                        heard: text.split_whitespace().collect::<Vec<_>>().join(" "),
+                        canonical: said.clone(),
+                        // The shared types have no rule for a restart; the
+                        // nearest is a spelling-level rewrite.
+                        rule: reflex_types::CorrectionRule::Fuzzy,
+                        confidence: 1.0,
+                        source: reflex_types::TermSource::User,
+                        first_word: 0,
+                        last_word: n.saturating_sub(1),
+                    }],
+                    confirm: Vec::new(),
+                    irreversible_verb: None,
+                };
+                for d in &mut out {
+                    let risky = d.routine.as_ref().is_some_and(|r| self.risky(r));
+                    d.confirm_correction = d.confirm_correction || risky;
+                    d.explanation =
+                        format!("{why}: {:?} taken as {said:?}; {}", text, d.explanation);
+                    d.correction = Some(shown.clone());
+                }
+                return Ok(out);
+            }
+        }
         self.commit_clauses(text, &clauses, at, start, Some(end), stage)
+    }
+
+    /// True for a routine that must ask on a rewritten request: it is
+    /// irreversible, its frame closes, quits or hides, or a step declares
+    /// a risk.
+    fn risky(&self, id: &RoutineId) -> bool {
+        let Some(r) = self.tier1.routine(id) else {
+            return true;
+        };
+        self.tier1.irreversible(id)
+            || self
+                .tier1
+                .frames()
+                .of_routine(r)
+                .is_some_and(|f| matches!(f.verb.as_str(), "close" | "quit"))
+            || matches!(r.verb.as_deref(), Some("close" | "quit" | "hide"))
+            || r.routes
+                .iter()
+                .flat_map(Route::steps)
+                .any(|s| s.risk.is_some())
+    }
+
+    /// A complete command said as written: the strict triggers, every word
+    /// exact (no typo, prefix, fuzzy or sound-alike name), every slot
+    /// filled, no negation or correction word, and not a bare app name.
+    fn exact_command(&self, words: &[String]) -> Result<bool, MatchError> {
+        if words.is_empty() || words.iter().any(|w| is_negation(w) || is_correction(w)) {
+            return Ok(false);
+        }
+        let r = self
+            .tier1
+            .match_words_strict_as(words.to_vec(), Hearing::Whole)?;
+        Ok(match r.outcome {
+            Tier1Outcome::Match(m) => {
+                m.complete()
+                    && m.fuzzy.is_empty()
+                    && m.sound_alike.is_none()
+                    && m.confidence >= 1.0
+                    && self.tier1.frames().leading(words).is_some()
+            }
+            _ => false,
+        })
+    }
+
+    /// The request a final transcript restarts on, with the reason, when
+    /// the words as said resolve nothing:
+    ///
+    /// 1. a stutter: words said twice in a row count once (`quit quit
+    ///    chrome`);
+    /// 2. an explicit correction: the words after the last `i mean`,
+    ///    `sorry`, `actually`, `rather`, `no`, `no no` or `nope`, when they
+    ///    are a complete command said as written ([`Matcher::exact_command`]);
+    ///    what came before is dropped, a command included (`open slack no
+    ///    open brave`). `no` and `nope` count only when the text has a
+    ///    pause after them (`no, open brave`: `paused_no`) or a complete
+    ///    command before them; `no open slack` stays a negation;
+    /// 3. a false start: at most three words before a complete command
+    ///    said as written that ends the transcript, none of them a
+    ///    negation, a question word or a subject pronoun (`okay quick quit
+    ///    chrome`; never `should i quit chrome`, `i told him to quit
+    ///    chrome`, `it's not close brave`).
+    ///
+    /// The command must end the transcript (`open brave no` and `quit
+    /// chrome no wait` match nothing), and a command starts with a verb
+    /// (a bare app name is never one). Negations stay in [`NEGATIONS`];
+    /// the markers are an exception here only.
+    ///
+    /// [`NEGATIONS`]: crate::normalize::NEGATIONS
+    fn restart(
+        &self,
+        words: &[String],
+        paused_no: bool,
+    ) -> Result<Option<(Vec<String>, &'static str)>, MatchError> {
+        const MARKERS: &[&[&str]] = &[
+            &["i", "mean"],
+            &["sorry"],
+            &["actually"],
+            &["rather"],
+            &["no"],
+            &["nope"],
+        ];
+        const QUESTION: &[&str] = &[
+            "should", "can", "could", "would", "did", "do", "does", "is", "are", "why", "what",
+            "when", "how",
+        ];
+        const SUBJECTS: &[&str] = &["i", "he", "she", "they", "we", "you"];
+        let mut flat: Vec<String> = words.to_vec();
+        flat.dedup();
+        let stutter = flat.len() < words.len();
+        if stutter && self.exact_command(&flat)? {
+            return Ok(Some((flat, "a repeated word counted once")));
+        }
+        // The last marker followed by a complete command.
+        for i in (0..flat.len()).rev() {
+            for m in MARKERS {
+                let end = i + m.len();
+                if end >= flat.len() || flat[i..end].iter().zip(m.iter()).any(|(w, m)| w != m) {
+                    continue;
+                }
+                let rest = &flat[end..];
+                // `no` reads as a negation of what follows (`no open
+                // slack`) unless a pause follows it in the text or it
+                // takes back a command said before it.
+                let no = matches!(m, [w] if *w == "no" || *w == "nope");
+                if no && !paused_no && !(i > 0 && self.exact_command(&flat[..i])?) {
+                    continue;
+                }
+                if self.exact_command(rest)? {
+                    return Ok(Some((rest.to_vec(), "a correction")));
+                }
+            }
+        }
+        for k in 1..=3.min(flat.len().saturating_sub(1)) {
+            let (head, rest) = flat.split_at(k);
+            let blocked = head.iter().any(|w| {
+                is_negation(w)
+                    || is_correction(w)
+                    || QUESTION.contains(&w.as_str())
+                    || SUBJECTS.contains(&w.as_str())
+            });
+            if blocked {
+                // A longer head holds the same word.
+                break;
+            }
+            if self.exact_command(rest)? {
+                return Ok(Some((rest.to_vec(), "a false start")));
+            }
+        }
+        Ok(None)
     }
 
     /// One clause through the tiers.

@@ -98,6 +98,19 @@ negations still veto: they make nothing run. The search for an undo
 (`Correct`) ignores the scope. "month view" now needs Calendar in front or
 named; "turn wifi off" of the catalog needs its `settings` app.
 
+**Self-corrections** (final transcript only, when the words as said
+resolve nothing; `Matcher::restart`): a stutter counts once (`quit quit
+chrome`); the words after the last `i mean`, `sorry`, `actually`,
+`rather`, `no`, `nope` run when they are a complete command said as
+written (`open, I mean quit chrome`; `no` only with a pause after it in
+the text, `no, open brave`, or a command before it, `open slack no open
+brave`: `no open slack` stays a negation); at most three words before
+such a command that ends the transcript are dropped when none is a
+negation, a question word or a subject pronoun (`okay quick-quit
+chrome`). Exact triggers and names only, never a bare app name. The
+rewrite is shown as a correction, and a quit, close, hide or risky
+routine asks. `NEGATIONS` is unchanged.
+
 **Verb frames.**
 
 - `frames::default_frames()` ships:

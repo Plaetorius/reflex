@@ -336,3 +336,66 @@ fn another_apps_exact_name_beats_the_front_app() {
         ["open.com.google.drivefs"]
     );
 }
+
+/// The user correcting himself, from real presses: a stutter, a false
+/// start, an explicit correction. The final only; the rewrite is shown,
+/// and a quit asks.
+#[test]
+fn a_self_correction_runs_the_corrected_command_and_shows_it() {
+    let mut m = with_apps(&[
+        ("Google Chrome", "com.google.Chrome"),
+        ("Brave Browser", "com.brave.Browser"),
+        ("Slack", "com.tinyspeck.slackmacgap"),
+    ]);
+    const QUIT_CHROME: &str = "quit.com.google.chrome";
+    const OPEN_BRAVE: &str = "open.com.brave.browser";
+    for (text, want, shown) in [
+        ("okay quick-quit Chrome", QUIT_CHROME, "quit chrome"),
+        ("okay quick quit chrome", QUIT_CHROME, "quit chrome"),
+        ("quit quit chrome", QUIT_CHROME, "quit chrome"),
+        ("okay quit quit chrome", QUIT_CHROME, "quit chrome"),
+        ("open, I mean quit chrome", QUIT_CHROME, "quit chrome"),
+        ("no, open brave", OPEN_BRAVE, "open brave"),
+        ("open slack no open brave", OPEN_BRAVE, "open brave"),
+        ("sorry open brave", OPEN_BRAVE, "open brave"),
+    ] {
+        let ds = feed(&mut m, &utterance(text));
+        assert_eq!(fired(&ds), [want], "{text}: {ds:#?}");
+        let d = ds.iter().find(|d| d.fires()).unwrap();
+        assert_eq!(d.stage, reflex_match::Stage::Final, "{text}");
+        let c = d.correction.as_ref().expect("shown");
+        assert_eq!(c.text, shown, "{text}");
+        assert_eq!(c.raw, text, "{text}");
+        if want == QUIT_CHROME {
+            assert!(d.confirm_correction, "{text}: a quit asks");
+        }
+        // Nothing before the final.
+        assert!(
+            ds.iter()
+                .filter(|d| d.stage != reflex_match::Stage::Final)
+                .all(|d| !d.fires()),
+            "{text}"
+        );
+    }
+    for text in [
+        "don't quit chrome",
+        "it's not close brave",
+        "uh its not close brove",
+        "never quit chrome",
+        "not quit chrome",
+        "should i quit chrome",
+        "i told him to quit chrome",
+        "no",
+        "no thanks",
+        "open brave no",
+        "quit chrome no wait",
+        "yesterday at the meeting we decided to quit chrome",
+        "nope",
+        "no no",
+        "no open brave",
+        "nope quit chrome",
+    ] {
+        let ds = feed(&mut m, &utterance(text));
+        assert!(fired(&ds).is_empty(), "{text}: {:?}", fired(&ds));
+    }
+}
