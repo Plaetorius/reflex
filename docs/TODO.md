@@ -38,7 +38,7 @@ Legend: `[x]` done, `[ ]` open, `[~]` in work.
 ## C. Measure (M3)
 
 - [~] `reflex-bench`: one command for measured numbers
-- [~] `docs/HYPOTHESES.md`
+- [x] `docs/HYPOTHESES.md`
 - [ ] A labeled week of real use; H1 — needs the human
 
 ## D. Tier 2 (M4)
@@ -54,7 +54,7 @@ Legend: `[x]` done, `[ ]` open, `[~]` in work.
 
 ## F. Learn (M6)
 
-- [~] Learner hooks: recorded gate decision, dialog context
+- [x] Learner hooks: recorded gate decision, dialog context
 - [ ] Learner wired into the app (record, lift, check, promote by runs)
 
 ## G. Product (M7)

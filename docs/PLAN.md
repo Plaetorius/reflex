@@ -22,7 +22,7 @@ Decisions the human made explicitly after the text v2 consolidates still stand. 
 | Investigate, do not build, decode-time hotword biasing (6.4) | Phrase preference in the recognizer is built, under fixed rules | D44 |
 | Route registry deferred (13, 14) | The menu-bar scanner is built and switchable (`menus.enabled`, off by default) | D41 |
 | Hand-written routes only for the apps and people the human names, each confirmed by him (13) | A Discord message routine by keyboard, `shadow` until one supervised run | D47 |
-| Deferred order: tier 2, learner, realtime, overlay, pixels, registry, bench, polish (13) | Built ahead of order at the human's request: learner (crate done, not wired), Settings and History windows, launch at login, a Reflex-drawn cursor and animations (in work) | D48 |
+| Deferred order: tier 2, learner, realtime, overlay, pixels, registry, bench, polish (13) | Built ahead of order at the human's request: learner (crate done, not wired), Settings and History windows, launch at login, a Reflex-drawn pointer (built, D50) | D48 |
 | Ask the human for 5 apps, 10 people or channels, system actions (13, 19) | He chose Notes, Obsidian and Apple Calendar and said Reflex must find apps itself (D32). **Open question to the human:** the people and channels list, and the system actions he uses most | open |
 
 ## 3. Status by MVP package (v2 section 13)
@@ -32,31 +32,33 @@ Decisions the human made explicitly after the text v2 consolidates still stand. 
 | Package | MVP content | Built | Real use |
 |---|---|---|---|
 | `reflex-types` | Shared types and traits, deferred parts included | built | not applicable |
-| `reflex-app` | Menu-bar app, text field, talk key, overlay line, confirm prompt | built (Swift shell plus `reflex serve`) | yes: real talk-key presses (D43) |
-| `reflex-match` | Verb frames, request resolution, prepare and commit, tier 1, vocabulary correction | built; matching scope (7.4) partly | tier 1: yes, through the app. Vocabulary correction on real speech: unknown |
+| `reflex-app` | Menu-bar app, text field, talk key, overlay line, confirm prompt | built (Swift shell plus `reflex serve`). Since: follow-up answers to an asked slot, practice mode, the drawn pointer (D50), cat menu-bar icon and app icon, Dock menu with Settings. **Open:** a menu-bar click was reported dead on the human's machine, cause unknown | yes: real talk-key presses (D43) |
+| `reflex-match` | Verb frames, request resolution, prepare and commit, tier 1, vocabulary correction | built; matching scope (7.4) built and measured (`docs/HYPOTHESES.md`, H2). Since: front-app phrases, restart rule (stutters, false starts and corrections run the command meant; negations still block), a trigger naming an app in the singular counts as naming it | tier 1: yes, through the app. Vocabulary correction on real speech: unknown |
 | `reflex-plan` | One tier 3 backend as the fallback | built: Claude text backend (D28, D30), spend cap (D31), model pick among routines (D38) | unknown; measured only on fixture requests |
-| `reflex-act` | Launch by bundle id, URL open, menu command via accessibility, keyboard, dry-run and live, kill switch | built | launch, switch, quit: yes. Keyboard: trials. Menu command on a real app: not yet (D48) |
+| `reflex-act` | Launch by bundle id, URL open, menu command via accessibility, keyboard, dry-run and live, kill switch | built. Since: system calls, chords through the active layout, target hints with the element's frame read on demand and never stored | launch, switch, quit: yes. Keyboard: trials. Menu command on a real app: not yet (D48) |
 | `reflex-ax` | Tree reader, events, predicate checks, installed-app list | built | trials on Notes, Obsidian, Calendar; in the app: yes |
 | `reflex-gate` | Word rules, normalization, confirmation | built; v2 8.5 list audit in work (D49) | runs on every real request of the app; false-confirmation rate on real use: not measured |
 | `reflex-store` | Hand-edited routes, routines, entities, system routes, vocabulary | built; system routes partly (section 4) | yes: start-up loading in the app. Entities: none written (people deferred, D32) |
-| `reflex-log` | Section 12 logging | built; field audit in work | the app logs its requests; the labeled week is not done (D28) |
-| `reflex-voice` | Benchmark first, then the local setup | local two-model setup built (provisional, D28); benchmark run on synthetic speech only | yes: real presses (D43). Phrase preference on real speech: not yet (D48) |
+| `reflex-log` | Section 12 logging | built; field audit in work. Since: confirmations per task in the report; hashed log mode drops action text | the app logs its requests; the labeled week is not done (D28) |
+| `reflex-voice` | Benchmark first, then the local setup | local two-model setup built (provisional, D28). Measured on 10 labeled real presses only (`docs/HYPOTHESES.md`); the 100-command benchmark not done. Since: keep audio decided per press, practice takes kept with their label, a dropped press discarded | yes: real presses (D43). Phrase preference on real speech: not yet (D48) |
 | `fixture-app` | Native test app with known elements | built | not applicable |
 
 Owed from the MVP before it counts as used for real (D48): the phrase preference on real speech, the spoken yes, a menu command on a real app, the Discord message. Each waits for the human at the Mac.
 
-Other crates: `reflex-decide` (tier 2, paused, D30), `reflex-learn` (learner, not wired), `reflex-bench` (paused, D30), `reflex-trials` (real-app trial runner).
+Other crates: `reflex-decide` (tier 2, paused, D30), `reflex-learn` (learner, built, not wired), `reflex-bench` (in work), `reflex-trials` (real-app trial runner).
+
+Open, in no order: the dead menu-bar click (cause unknown), learner not wired, tier 2, realtime tier 3, pixel clicking, the route registry beyond the menu scanner, the benchmark suite (in work).
 
 ## 4. Gaps against v2
 
-- [ ] **7.4 Matching scope.** Candidates are global system routes plus the frontmost app's routes, narrowed by the verb frame; other apps only when named. In work. A menu command without its app's name already matches only when that app is in front.
-- [ ] **9.4 System routes.** v2 asks for about 40 intents (v2's count). Exist: switch back, hide, minimize, full screen, web search. In work: volume up and down, mute, media keys, lock, screenshot. Missing: the rest of v2's list (new window, close window, sleep, brightness, dark mode, do not disturb, Spotlight, Mission Control, show desktop, settings panes as system routes, empty trash, log out, restart, shut down, selection screenshot).
-- [ ] **9.4 "Previous app"** from app activation notifications with a short history. In work.
-- [ ] **8.3 Keyboard layout and shortcut bindings.** State unknown. A first look found key codes from a fixed ANSI table in `reflex-act` and no code that reads the user's shortcut bindings. Needs a proper check.
+- [x] **7.4 Matching scope.** Candidates are global system routes plus the frontmost app's routes, narrowed by the verb frame; other apps only when named. Built and measured on the hand-written set (`docs/HYPOTHESES.md`, H2). Real use: not measured.
+- [ ] **9.4 System routes.** v2 asks for about 40 intents (v2's count). Exist, active: switch back, hide, minimize, restore, full screen and exit, web search, volume up and down, mute and unmute, play/pause, next and previous track, dark mode, Spotlight, Mission Control, show desktop, brightness up and down. Exist, shadow until a live run: close window, new window, new tab, lock, screenshot, selection screenshot, sleep, empty trash. Direct calls first, keyboard as fallback where the app is known. Missing: do not disturb, System Settings panes as system routes (the panes exist in the System Settings map, shadow), log out, restart, shut down as routes (the gate already asks for them). None of the system calls has run on a real machine yet (`reflex-act` README).
+- [x] **9.4 "Previous app"** from app activation notifications: the shell forwards activations and the engine keeps a history. Real use: unknown.
+- [ ] **8.3 Keyboard layout and shortcut bindings.** Layout: built; chords go through the active layout (`UCKeyTranslate`), the ANSI table only when no layout can be read. An app's own menu shortcuts are read by the menu scanner. The user's system shortcut bindings: no code found that reads them.
 - [ ] **6.1 Input trait for sources without text.** Not found in `reflex-types`: `Transcriber` carries text events only (partials, end of utterance, heard, final). No source can emit intent candidates with confidence. Confirm before building.
-- [ ] **Section 12 logging fields.** Audit in work: raw and corrected text, rule fired, resolved intents with slots, tier, route, time-to-done, retries, confirmations, outcome, tier 3 fall-through flag, pooled speech vectors.
-- [ ] **8.5 Gate word list** against v2's list. In work (D49). D26 measured 4 blind misses on its set; re-run the evaluation after the dialog-text rule.
-- [ ] **6.3 The 100-command benchmark on the human's own recordings.** Not done on real recordings. Only synthetic speech is measured (D28, D44). `keep_audio` (D43) can supply real presses.
+- [ ] **Section 12 logging fields.** Audit in work; confirmations per task and action clocks landed: raw and corrected text, rule fired, resolved intents with slots, tier, route, time-to-done, retries, confirmations, outcome, tier 3 fall-through flag, pooled speech vectors.
+- [ ] **8.5 Gate word list** against v2's list. Log out, restart, shut down and lock now ask. D26 measured 4 blind misses on its set; re-run the evaluation after the dialog-text rule.
+- [ ] **6.3 The 100-command benchmark on the human's own recordings.** Not done. 10 labeled real presses are measured (`docs/HYPOTHESES.md`); that sample cannot rank the speech options. Practice mode and `keep_audio` (D43) can supply the recordings.
 
 ## 5. Order of work
 
@@ -67,23 +69,23 @@ Other crates: `reflex-decide` (tier 2, paused, D30), `reflex-learn` (learner, no
 | 1 | Tier 2 local decision model | paused (D30); crate compiles; needs approval to download weights (D48); waits for the logged week at M3 (D49) |
 | 2 | Learner | done out of order: `reflex-learn` built, not wired into the app. Phrases for existing routines live since D38 |
 | 3 | Realtime tier 3 | `RealtimePlanner` against the trait and a scripted provider; no provider chosen (D28); frames off by default |
-| 4 | Overlay replies, pointing, show-me, spoken replies | not built; a Reflex-drawn cursor and animations in work out of order (D48) |
+| 4 | Overlay replies, pointing, show-me, spoken replies | out of order: a drawn pointer (yarn ball tied to the pill) shows only for a press or click of an on-screen control (D50), with a Preview in Settings. Replies, annotations, show-me and spoken replies not built |
 | 5 | Pixel clicking and vision | switched off (D30) |
 | 6 | Route registry | menu-bar scanner only, out of order, switchable (D41); mining, verifier, re-verification not built |
-| 7 | Benchmark suite | paused (D30); fixture task suite, reaction test and H10 injection exist in `reflex-bench`; no real-app target |
-| 8 | Polish: background mode, speed modes, settings, signed build | Settings and History windows and launch at login built out of order (D48). Executor has background and drive modes and speed modes. Signed release build: unknown |
+| 7 | Benchmark suite | in work; fixture task suite, reaction test and H10 injection exist in `reflex-bench`; no real-app target |
+| 8 | Polish: background mode, speed modes, settings, signed build | Settings and History windows, launch at login, cat menu-bar icon and app icon, Dock menu built out of order (D48). Executor has background and drive modes and speed modes. Signed release build: unknown |
 
 ### Milestones (v2 section 15) and what each needs from the human (section 19)
 
 | Milestone | State | Needs from the human |
 |---|---|---|
-| M1 MVP | typed requests work end to end; gaps in section 4 open | people and system actions list (open); a go-ahead before each real-input run outside `fixture-app`; confirm each hand-written routine works |
-| M2 Voice | local voice and vocabulary correction built; benchmark on his own recordings not done | real recordings (opt-in `keep_audio`, D43) or 100 recorded commands |
+| M1 MVP | typed requests work end to end; gaps in section 4 open; the dead menu-bar click is open | people and system actions list (open); a go-ahead before each real-input run outside `fixture-app`; confirm each hand-written routine works |
+| M2 Voice | local voice and vocabulary correction built; 10 real presses measured; the 100-command benchmark not done | 100 recorded commands, through practice mode or `keep_audio` (D43) |
 | M3 Measure | not started; one-week study dropped as a gate (D28), still needed for H1 and the tier 2 choice (D49) | a week of real use, labeled; stop and report if H1 is under 30% |
 | M4 Decide | not started (paused crate) | approval to download model weights |
 | M5 Plan complete | text backend only | realtime provider and keys; go-ahead before streaming real screen frames; spend above normal use |
 | M6 Learn | crate built, not wired | API spend within D31 caps |
-| M7 Product | Settings, History, launch at login built; cursor in work; replies, pointing, show-me, spoken replies not built | signing identity; product name before anything public (default Reflex, D2) |
+| M7 Product | Settings, History, launch at login, icons, Dock menu, drawn pointer (D50) built; replies, annotations, show-me, spoken replies not built | signing identity; product name before anything public (default Reflex, D2) |
 | M8 Registry | scanner only | test accounts before verifying apps that need sign-in; go-ahead for verifier runs on real apps |
 | M9 Compare | not started | real apps, keys, go-ahead to send real input |
 
@@ -174,34 +176,10 @@ Not built. Revisit only on the trigger.
 
 ## 9. Hypotheses
 
-Claims and kill thresholds are v2's targets. Results go to `docs/HYPOTHESES.md` with raw data. None is measured on real use.
+H1 to H13, how each is measured, the measured values and the targets of v2 section 17 are in `docs/HYPOTHESES.md`. Claims and kill thresholds are v2's targets.
 
-| # | Claim (target) | Kill | State |
-|---|---|---|---|
-| H1 | 60% or more of requests resolve at tier 1 or 2 after two weeks | under 30% | not measured; needs the labeled week (D28) |
-| H2 | Wrong routine under 1% | over 3% | not measured on real use; a hand-written set run exists in the `reflex-match` README, not recorded as a decision |
-| H3 | Accessibility tree covers 80% of steps in the top 10 apps | under 50% | not measured; trials on three apps only |
-| H4 | Routines survive an app update | under 70% pass | not measured |
-| H5 | One verified trace compiles into a routine that works with new slot values | under 60% | not measured; learner not wired |
-| H6 | An open 2B to 4B model within 3 points of the hosted baseline, p50 under 150 ms | over 3 points worse | not measured; no model run (D19) |
-| H7 | Prepare on partial input saves a second of perceived wait | under 300 ms | not measured |
-| H8 | A hand-written map beats cold exploration | no gain | not measured |
-| H9 | Realtime tier 3 reaches first action in under 1 s | slower than text | not measured; no realtime provider |
-| H10 | One retry on fresh state recovers half of failed checks | under 20% | not recorded in DECISIONS; a fixture run in the `reflex-bench` README has an open finding |
-| H11 | False confirmations under 5%, zero missed irreversible actions | any missed | measured on a hand-written set only (D26): 0 of 128 in-scope missed, 20.9% false confirmations, 4 blind misses; fails as of D26 |
-| H12 | 3x lower median time-to-done than Freefall on 15 repeated compound tasks | under 1.5x | not measured |
-| H13 | Prepare-then-commit beats act-on-first-match and wait-then-start | no gain over wait-then-start | not measured; only a simulation with assumed costs exists |
-
-### Targets (v2 section 17, all targets)
-
-| Path | Model calls | Target |
-|---|---|---|
-| Tier 1 hit, link or OS route | 0 | under 20 ms |
-| Tier 2 hit | 1 local | under 200 ms |
-| Tier 3 | 1 cloud | under 2 s to first action |
-| Check per step | 0 | under 10 ms after the app event |
-| Frame captured to sent | 0 | under 30 ms |
-| Action received to input posted | 0 | under 15 ms |
-| Tier 3 connection ready | 0 | under 1 s, once per session |
-
-Measured numbers so far, with their decisions: gate evaluation (D26), recognizer phrase preference on synthetic voices, 61% to 87% exact command, key up to final p50 89 ms (D44), and about half of real short commands misheard before that change (D43).
+| State | Hypotheses |
+|---|---|
+| Measured on a hand-written set or the fixture only | H2 (0 wrong of 272), H10 (40 of 50 on the fixture, open finding), H11 (fails as of D26; re-run owed) |
+| Not measured yet | H1, H3, H4, H5, H6, H7, H8, H9, H12, H13 |
+| Measured on real use | none |

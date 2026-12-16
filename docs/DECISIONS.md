@@ -363,3 +363,11 @@ The human's second amendment (2026-12-15). It wins over the specification and am
 
 - **Gaps against v2 now in work:** matching scope (7.4: only the frontmost app's routes and system routes unless the request names an app), system routes (9.4: about 40, direct routes before keys, previous app from activation notifications), the logging fields of section 12, the gate list of 8.5.
 - **Not checked yet:** keyboard layout translation and the user's own shortcut bindings (8.3), the input trait for sources without text (6.1).
+
+## D50. The drawn pointer shows only for a press or click of a control on screen (the human, 2026-12-16)
+
+- **What:** the Reflex-drawn pointer (the yarn ball, tied to the pill) appears only when a step presses or clicks a control that is on screen.
+- **No pointer for:** typing, focusing a field, keyboard shortcuts, app launches and system calls.
+- **Position:** taken from the target element's frame, read on demand and never stored. When no frame can be read, no pointer is drawn. A position is never invented. No pointer in a dry run, and no pointer position in a log or record.
+- **Preview:** Settings has a Preview button that rolls the pointer without touching any app.
+- **Why:** the pointer should show where Reflex acts. For an action with no on-screen target it would point at nothing true.
