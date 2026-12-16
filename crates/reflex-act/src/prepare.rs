@@ -39,6 +39,15 @@ pub trait AppControl: Send + Sync {
         let _ = app;
         Ok(None)
     }
+    /// The one process `app` names now, read without its tree (the process
+    /// a delivery would act on): `Some(Ok(None))` when it is not running,
+    /// `Some(Err(..))` when it cannot be told (several instances, an
+    /// unverified copy). `None` when this control cannot tell, the default:
+    /// the engine then reads the tree.
+    fn pid(&self, app: &AppId) -> Option<Result<Option<i32>, ActError>> {
+        let _ = app;
+        None
+    }
 }
 
 /// What one utterance prepared. Create one per utterance; hand it to

@@ -1278,6 +1278,14 @@ impl AppControl for MacInput {
     fn quit(&self, app: &AppId) -> Result<(), ActError> {
         MacInput::quit(self, app.as_str())
     }
+
+    fn pid(&self, app: &AppId) -> Option<Result<Option<i32>, ActError>> {
+        Some(match self.resolve(app.as_str()) {
+            Ok(pid) => Ok(Some(pid)),
+            Err(ActError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        })
+    }
 }
 
 /// An accessibility failure of the sink: reported precisely to the engine

@@ -11,8 +11,8 @@
 //! selector pinned to the exact node the gate judged.
 
 use crate::resolve::{
-    action_for_record, control_char_problem, dialog_context, landing_path, pinned_action,
-    press_label, selector_of, target_kind, TargetKind,
+    action_for_record, control_char_problem, dialog_context, landing_path, map_predicate_selectors,
+    map_selectors, pinned_action, press_label, selector_of, target_kind, TargetKind,
 };
 use crate::results::{secrets_of, REDACTED};
 use crate::{
@@ -20,6 +20,7 @@ use crate::{
     StepOutcome, StepStatus,
 };
 use reflex_ax::Truth;
+use reflex_types::Selector;
 use reflex_types::{
     ActError, ActionRecord, AppId, AxError, AxNode, AxTree, CancelToken, CheckKind, CheckOutcome,
     CheckRecord, Clocks, ConfirmAt, ConfirmationRecord, ExecMode, GateDecision, GateInput,
@@ -88,7 +89,8 @@ impl RunState {
         self.tree_before_input.borrow_mut().take();
     }
 
-    /// The tree read before any input, when one was read for `app`.
+    /// The tree read before any input, when one was read for `app` (dry
+    /// runs only: see [`observe_in`]).
     fn read_before_input(&self, app: Option<&AppId>) -> Option<AxTree> {
         match &*self.tree_before_input.borrow() {
             Some((a, tree)) if a.as_ref() == app => tree.clone(),
@@ -97,11 +99,12 @@ impl RunState {
     }
 }
 
-/// [`observe`] for a step or a goal check of a run: until the run
-/// delivers anything (in a dry run, always), the last read of the same app
-/// is reused.
+/// [`observe`] for a step or a goal check of a run: in a dry run the last
+/// read of the same app is reused (nothing is delivered and nobody is
+/// waited for). A live run reads fresh state every time: the user may act
+/// during an idle wait, a confirmation or an activation.
 fn observe_in(exec: &Executor, app: Option<&AppId>, run: &RunState) -> Option<AxTree> {
-    if is_live(exec) && run.delivered.get() {
+    if is_live(exec) {
         return observe(exec, app);
     }
     let mut cached = run.tree_before_input.borrow_mut();
@@ -298,6 +301,7 @@ fn assess(
     tree: Option<&AxTree>,
     app: Option<&AppId>,
     front_hint: Option<bool>,
+    pid_hint: Option<i32>,
 ) -> Result<Gated, ExecError> {
     if matches!(action, StepAction::Click(_)) && !exec.config.allow_click {
         return Err(ExecError::ClickDisabled);
@@ -349,7 +353,11 @@ fn assess(
             )
         }),
         context: input.context.clone(),
-        pid: tree.and_then(|t| t.pid),
+        // From the tree, else the process read without it (a light step).
+        pid: match tree {
+            Some(t) => t.pid,
+            None => pid_hint,
+        },
     };
     Ok(Gated {
         path,
@@ -671,25 +679,24 @@ fn front_hint(exec: &Executor, app: &AppId) -> Option<bool> {
     }
 }
 
-/// True when the step needs the target's tree to be carried out or gated:
-/// an element to resolve, text to type (secure state, window), or a key
-/// the gate judges by what has focus or by the enclosing dialog (`return`,
-/// `enter`, `space`, a key with no `cmd`/`ctrl`). A `cmd`/`ctrl` shortcut,
-/// a launch, an open, a quit or a call needs none.
+/// True when the step needs the target's tree to be carried out or gated.
+/// Every key press does: the gate must know whether what has focus is a
+/// secure field (`cmd+v` into a password field confirms), its role and the
+/// enclosing dialog, and no read short of the tree gives the focused
+/// element's role and secure state yet. A launch, an open, a quit or a call
+/// lands on no element and needs none.
 fn needs_tree(action: &StepAction) -> bool {
-    match action {
-        StepAction::Launch(_)
-        | StepAction::Open(_)
-        | StepAction::Quit(_)
-        | StepAction::Call { .. } => false,
-        StepAction::Press(chord) => !chord.parse::<reflex_types::KeyChord>().is_ok_and(|c| {
-            let key = c.key.to_ascii_lowercase();
-            let return_like = matches!(key.as_str(), "return" | "enter")
-                || (c.mods.ctrl && matches!(key.as_str(), "m" | "j"));
-            (c.mods.cmd || c.mods.ctrl) && !return_like && key != "space"
-        }),
-        _ => true,
-    }
+    !matches!(
+        action,
+        StepAction::Launch(_) | StepAction::Open(_) | StepAction::Quit(_) | StepAction::Call { .. }
+    )
+}
+
+/// The process `app` names now, without its tree (`AppControl::pid`):
+/// `Some(pid)` (inner `None`: not running), or `None` when it cannot be
+/// told, and the tree must be read instead.
+fn pid_now(exec: &Executor, app: &AppId) -> Option<Option<i32>> {
+    exec.apps.as_ref()?.pid(app)?.ok()
 }
 
 /// The tree kept as a step's "after" state: none for a routine step (it
@@ -782,6 +789,8 @@ struct Draft<'a> {
     action: StepAction,
     /// The action as written in the routine, before slots are filled.
     written: StepAction,
+    /// The postcondition as written, before slots are filled.
+    written_expect: Option<String>,
     redact: bool,
     gate: Option<GateDecision>,
     confirmation: Option<ConfirmationRecord>,
@@ -833,6 +842,7 @@ impl<'a> Draft<'a> {
             started: Instant::now(),
             ts_unix_ms: reflex_types::now_unix_ms(),
             action: step.action.clone(),
+            written_expect: step.expect.clone(),
             written: step.action.clone(),
             // Until the target is known its secure state is unknown.
             redact: step.action.reveals_text(),
@@ -905,17 +915,54 @@ impl<'a> Draft<'a> {
         } else {
             p.clone()
         };
-        reflex_ax::hide_unsafe_identifiers(&p, &self.shown_texts()).to_string()
+        map_predicate_selectors(&p, &self.record_hider()).to_string()
     }
 
-    /// The texts of the tree observed before delivery, else after; none
-    /// when the step observed nothing (only the form of an identifier then
-    /// decides).
-    fn shown_texts(&self) -> reflex_ax::ShownTexts {
-        self.before
-            .as_ref()
-            .or(self.after.as_ref())
-            .map_or_else(reflex_ax::ShownTexts::none, reflex_ax::ShownTexts::of)
+    /// How a selector is recorded. With a tree read for this step (before
+    /// delivery, else after; else, in a dry run, the run's), an identifier
+    /// is hidden when [`reflex_ax::hide_unsafe_identifier`] says so against
+    /// that tree's texts. With none (a step that read no tree), it fails
+    /// closed: an identifier is kept only when it is a literal of the step
+    /// as written (no slot in it), and safe by its form; any other is
+    /// hidden, as it may be slot or screen text.
+    fn record_hider(&self) -> Box<dyn Fn(&Selector) -> Selector + '_> {
+        let tree = self
+            .before
+            .clone()
+            .or_else(|| self.after.clone())
+            .or_else(|| self.sc.run.read_before_input(self.sc.app));
+        if let Some(tree) = tree {
+            let shown = reflex_ax::ShownTexts::of(&tree);
+            return Box::new(move |sel| reflex_ax::hide_unsafe_identifier(sel, &shown));
+        }
+        let found = std::cell::RefCell::new(Vec::<String>::new());
+        let keep = |sel: &Selector| {
+            if let Some(id) = sel.identifier.as_ref().filter(|i| !i.contains('{')) {
+                found.borrow_mut().push(id.clone());
+            }
+            sel.clone()
+        };
+        let _ = map_selectors(&self.written, &keep);
+        if let Some(p) = self
+            .written_expect
+            .as_deref()
+            .and_then(|e| e.parse::<Predicate>().ok())
+        {
+            let _ = map_predicate_selectors(&p, &keep);
+        }
+        let literals = found.into_inner();
+        let none = reflex_ax::ShownTexts::none();
+        Box::new(move |sel| {
+            let mut out = reflex_ax::hide_unsafe_identifier(sel, &none);
+            if out
+                .identifier
+                .as_ref()
+                .is_some_and(|id| !literals.contains(id))
+            {
+                out.identifier = Some(reflex_ax::HIDDEN_IDENTIFIER.to_owned());
+            }
+            out
+        })
     }
 
     /// Why the postcondition does not hold in `tree`. When the step may have
@@ -981,7 +1028,7 @@ impl<'a> Draft<'a> {
         } else {
             shown
         };
-        let action = action_for_record(&action, &self.shown_texts());
+        let action = map_selectors(&action, &self.record_hider());
         let partial = [&self.before, &self.after]
             .iter()
             .any(|t| t.as_ref().is_some_and(|t| t.partial));
@@ -1126,8 +1173,12 @@ fn ask(
         });
         return true;
     }
-    let texts = tree.map_or_else(reflex_ax::ShownTexts::none, reflex_ax::ShownTexts::of);
-    let shown = action_for_record(d.masked.as_ref().unwrap_or(&d.action), &texts);
+    // Against the tree the gate judged; with none, fail closed as records do.
+    let action = d.masked.as_ref().unwrap_or(&d.action);
+    let shown = match tree {
+        Some(t) => action_for_record(action, &reflex_ax::ShownTexts::of(t)),
+        None => map_selectors(action, &d.record_hider()),
+    };
     let mut text = describe(&shown, gated.node.as_ref(), d.redact, app);
     if let Some(note) = &d.slot_note {
         text.push_str(&format!(" ({note})"));
@@ -1380,12 +1431,18 @@ fn reobserve(
     let t = Instant::now();
     if d.light {
         let hint = front_hint(exec, app);
+        // A process that can no longer be told is no process: the identity
+        // then differs from the one gated, and nothing is sent.
+        let pid = pid_now(exec, app).flatten();
         d.extra_observation += t.elapsed();
-        return (None, assess(exec, step, &d.action, None, Some(app), hint));
+        return (
+            None,
+            assess(exec, step, &d.action, None, Some(app), hint, pid),
+        );
     }
     let fresh = exec.source.snapshot(app).ok();
     d.extra_observation += t.elapsed();
-    let gated = assess(exec, step, &d.action, fresh.as_ref(), Some(app), None);
+    let gated = assess(exec, step, &d.action, fresh.as_ref(), Some(app), None, None);
     (fresh, gated)
 }
 
@@ -1426,6 +1483,15 @@ fn execute(
     // (Calendar's full tree costs ~0.75 s). Unknown there, the tree is
     // read as for any step. Plan steps keep their trees for the trace.
     d.light = sc.route.is_some() && !needs_tree(&d.action);
+    // A light step is bound to the process read without the tree; one that
+    // cannot be told is read in full.
+    let mut pid = None;
+    if d.light {
+        match sc.app.and_then(|a| pid_now(exec, a)) {
+            Some(p) => pid = p,
+            None => d.light = false,
+        }
+    }
     let mut front = None;
     if d.light && posts_to_frontmost(exec, &d.action) {
         front = sc.app.and_then(|a| front_hint(exec, a));
@@ -1488,7 +1554,7 @@ fn execute(
     }
 
     // Resolve the target, refuse what must not reach the gate.
-    let mut first = assess(exec, step, &d.action, state.as_ref(), sc.app, front);
+    let mut first = assess(exec, step, &d.action, state.as_ref(), sc.app, front, pid);
     // In drive mode a target that lost the front (another app took it back
     // after an earlier step brought it forward) is activated once more and
     // read again; only then is the step refused as not frontmost.
@@ -1508,7 +1574,7 @@ fn execute(
                         state = observe(exec, sc.app);
                     }
                     d.extra_observation += t.elapsed();
-                    first = assess(exec, step, &d.action, state.as_ref(), sc.app, front);
+                    first = assess(exec, step, &d.action, state.as_ref(), sc.app, front, pid);
                 }
                 Err(e) => d.notes.push(format!(
                     "the target had lost the front and could not be activated again: {}",
@@ -1609,7 +1675,27 @@ fn execute(
         }
         // A light step's gate depends on nothing on screen, and the front
         // was proven just above: nothing to read again.
-        if !depends_on_state(exec, &d.action) || d.light {
+        if d.light {
+            // The process gated is the one that receives it, read again now.
+            if let Some(gated_pid) = gated.identity.pid {
+                let now = pid_now(exec, app).flatten();
+                if now != Some(gated_pid) {
+                    d.notes.push(
+                        "the target process changed between the gate and delivery: not sent"
+                            .to_owned(),
+                    );
+                    d.before = state;
+                    return d.finish(StepStatus::Failed(ExecError::Unlocated(
+                        crate::error::Unlocated::ProcessChanged {
+                            tree: Some(gated_pid),
+                            now: now.unwrap_or(0),
+                        },
+                    )));
+                }
+            }
+            break;
+        }
+        if !depends_on_state(exec, &d.action) {
             break;
         }
         let (fresh, next) = reobserve(exec, step, app, &mut d);

@@ -450,7 +450,55 @@ pub(crate) fn dialog_context(root: &AxNode, path: Option<&[usize]>) -> Option<St
 /// identifier passed through [`reflex_ax::hide_unsafe_identifier`] against
 /// `shown`, the texts of the tree it was judged on. Act with the original.
 pub(crate) fn action_for_record(action: &StepAction, shown: &reflex_ax::ShownTexts) -> StepAction {
-    let hide = |sel: &Selector| reflex_ax::hide_unsafe_identifier(sel, shown);
+    map_selectors(action, &|sel: &Selector| {
+        reflex_ax::hide_unsafe_identifier(sel, shown)
+    })
+}
+
+/// `predicate` with every selector passed through `hide`.
+pub(crate) fn map_predicate_selectors(
+    predicate: &reflex_types::Predicate,
+    hide: &dyn Fn(&Selector) -> Selector,
+) -> reflex_types::Predicate {
+    use reflex_types::Predicate as P;
+    match predicate {
+        P::Focused(sel) => P::Focused(hide(sel)),
+        P::Exists(sel) => P::Exists(hide(sel)),
+        P::Value { target, op, text } => P::Value {
+            target: hide(target),
+            op: *op,
+            text: text.clone(),
+        },
+        P::Count { target, op, n } => P::Count {
+            target: hide(target),
+            op: *op,
+            n: *n,
+        },
+        P::ChildCount { target, op, n } => P::ChildCount {
+            target: hide(target),
+            op: *op,
+            n: *n,
+        },
+        P::All(ps) => P::All(
+            ps.iter()
+                .map(|p| map_predicate_selectors(p, hide))
+                .collect(),
+        ),
+        P::Any(ps) => P::Any(
+            ps.iter()
+                .map(|p| map_predicate_selectors(p, hide))
+                .collect(),
+        ),
+        P::Not(p) => P::Not(Box::new(map_predicate_selectors(p, hide))),
+        other => other.clone(),
+    }
+}
+
+/// `action` with every selector passed through `hide`.
+pub(crate) fn map_selectors(
+    action: &StepAction,
+    hide: &dyn Fn(&Selector) -> Selector,
+) -> StepAction {
     match action {
         StepAction::AxPress(sel) => StepAction::AxPress(hide(sel)),
         StepAction::AxFocus(sel) => StepAction::AxFocus(hide(sel)),

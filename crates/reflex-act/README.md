@@ -317,7 +317,8 @@ never passes, negated or not: the check or goal fails at its timeout.
 
 **Full reads.** A full snapshot of a large app is slow (Calendar's tree
 reaches the 3000-node limit, 2601 nodes of them its menu bar: ~0.75 s), so
-the engine reads one only when nothing cheaper settles the question:
+the engine reads one only when nothing cheaper settles the question, and
+never at the cost of the gate, the target binding or redaction:
 
 - The goal before acting, and a step's "already holds" check, are judged
   first without a tree: `frontmost` and `running` from tree-free facts,
@@ -326,19 +327,24 @@ the engine reads one only when nothing cheaper settles the question:
   settle is read in full (a routine that toggles must not run when its
   goal holds). A step's check that it tried and could not settle is not
   read for: unknown never skips, so the step runs.
-- A routine step whose action and gate need no tree reads none: `launch`,
-  `open`, `quit`, `call`, and a `cmd`/`ctrl` shortcut other than
-  `return`/`enter`/`space` (the gate judges those keys by the chord only).
-  In drive mode its front is judged without the tree, and before delivery
-  it is proven again (`keys_go_to_target`); only after an activation of
-  its own is the state read and compared in full. An element to resolve,
-  typed text, or a key judged by focus or by the enclosing dialog still
-  reads the tree.
-- A tree read before the run delivers anything is shared by the goal
-  check and the steps (in a dry run, for the whole run).
-- A routine step keeps no "after" tree (records fall back to the "before"
-  tree, or to the form of an identifier); plan steps keep theirs for the
-  trace.
+- A routine step that lands on no element reads no tree: `launch`,
+  `open`, `quit`, `call`. It is bound to the process `AppControl::pid`
+  names (read without the tree, the pid kept as the gated identity's), and
+  that is read again right before delivery and before a retry: another
+  process, and nothing is sent (`element_process_changed`). A control that
+  cannot tell the process makes the step read the tree.
+- Every key press reads the tree: the gate needs the focused element's
+  secure state and role (`cmd+v` into a password field confirms), and no
+  cheaper read gives them yet. An element to resolve, typed text, a
+  scroll or a click read it too.
+- In a dry run one read of the app is shared by the goal check and all
+  steps. A live run reads fresh state every time (the user may act during
+  an idle wait, a confirmation or an activation).
+- A routine step keeps no "after" tree. Its record hides identifiers
+  against the texts of a tree read for the step; a step that read none
+  fails closed: an identifier is kept only when it is a literal of the
+  step as written (no slot in it) and safe by its form. Plan steps keep
+  their trees for the trace.
 
 **Unanswered reads.** A source error while a step or goal is checked (the
 app "did not answer", is not registered yet, has no window yet: a cold
