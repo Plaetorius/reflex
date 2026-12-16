@@ -36,7 +36,7 @@ use crate::entities::{EntityLookup, EntityResolver};
 use crate::frames::{frame_allows, Frames};
 use crate::normalize::{fold_numbers, raw_words};
 use crate::normalize::{is_function_word, is_negation, normalize, without_negations};
-use crate::phonetic::similarity;
+use crate::phonetic::{similarity, sound_key};
 use crate::plan::AppNames;
 use crate::template::{
     align, align_relaxed, align_with, Alignment, FuzzyHit, Part, Relax, Template, Typos,
@@ -141,6 +141,10 @@ pub struct Tier1Match {
     /// True when a free-text slot (resolved literally or by the model) took
     /// words of the request. Such a match loses to one without.
     pub free_text: bool,
+    /// Set when the app was recognized only by how its name sounds (the
+    /// last resort, [`Tier1::match_words`]): the words heard and the app's
+    /// display name. The app shows it as a correction.
+    pub sound_alike: Option<FuzzyHit>,
 }
 
 impl Tier1Match {
@@ -318,6 +322,10 @@ fn strip_app_tail(heard: &mut Vec<String>, names: &[Vec<String>]) {
         }
     }
 }
+
+/// Confidence of an app recognized only by how its name sounds: just over
+/// the default `accept` (0.85), under every other kind of match.
+const SOUND_SCORE: f32 = 0.86;
 
 /// True when a part not marked optional is a literal word.
 fn has_required(parts: &[Part], optional: &[bool]) -> bool {
@@ -539,7 +547,7 @@ pub struct Tier1 {
 }
 
 enum Candidate {
-    Ok(Tier1Match),
+    Ok(Box<Tier1Match>),
     Vetoed(String),
 }
 
@@ -790,8 +798,8 @@ impl Tier1 {
                 continue;
             };
             match self.finish(c, ti, a, t_words, words, verb)? {
-                Some(Candidate::Ok(m)) if c.active() => active.push(m),
-                Some(Candidate::Ok(m)) => inactive.push(m),
+                Some(Candidate::Ok(m)) if c.active() => active.push(*m),
+                Some(Candidate::Ok(m)) => inactive.push(*m),
                 Some(Candidate::Vetoed(rule)) if c.active() => {
                     vetoes.push((c.routine.id.clone(), rule))
                 }
@@ -912,6 +920,148 @@ impl Tier1 {
         }
     }
 
+    /// The last resort for an app command whose app name the speech model
+    /// wrote wrong, for a final transcript or a typed request that matched
+    /// nothing ([`Tier1::match_words`] never applies it: partials and the
+    /// end of the utterance do not act on a sound-alike, and vocabulary
+    /// correction of the final goes first) (`open item` for iTerm, `go back to t tree` for T3 Code,
+    /// `close lark` for Slack): when nothing else matched, the words after
+    /// an open, switch-to, show, close or quit verb are compared by sound
+    /// ([`sound_key`]) with the app names of the routines that only open or
+    /// quit their app, under a verb of the same frame group (never across
+    /// verbs). A name may also be heard with its first consonant clipped
+    /// (`lag`), or as the start of its words (`t3` of `t3 code`).
+    ///
+    /// Never when a heard word is itself a known name or a trigger word, or
+    /// a function word; never for an irreversible routine other than a
+    /// quit; only when exactly one app sounds alike; the routine's
+    /// negatives and opposites still veto.
+    pub fn sound_alike(&self, words: &[String]) -> Option<Tier1Match> {
+        let hit = self.frames.leading(words)?;
+        let said = hit.frame.verb.as_str();
+        if !matches!(said, "open" | "switch to" | "show" | "close" | "quit") {
+            return None;
+        }
+        let mut heard: &[String] = &words[hit.words..];
+        while heard
+            .first()
+            .is_some_and(|w| OPTIONAL_ARTICLES.contains(&w.as_str()))
+        {
+            heard = &heard[1..];
+        }
+        if heard.is_empty()
+            || heard.len() > 3
+            || heard.iter().any(|w| {
+                self.vocab.contains(w)
+                    || self.vocab.is_known(w)
+                    || is_function_word(w)
+                    || is_negation(w)
+            })
+        {
+            return None;
+        }
+        let h = sound_key(heard);
+        if h.chars().count() < 2 {
+            return None;
+        }
+        let alike = |n: &str| {
+            let (hl, nl) = (h.chars().count(), n.chars().count());
+            n == h
+                || (hl >= 3
+                    && nl == hl + 1
+                    && n.ends_with(h.as_str())
+                    && n.chars().next().is_some_and(|c| !"aeiou".contains(c)))
+        };
+        let quits = |r: &Routine| {
+            r.routes
+                .iter()
+                .flat_map(Route::steps)
+                .any(|s| matches!(s.action, reflex_types::StepAction::Quit(_)))
+        };
+        let mut hits: Vec<(String, usize, usize)> = Vec::new();
+        for (ci, c) in self.routines.iter().enumerate() {
+            let Some(v) = c.routine.valid_for.as_ref() else {
+                continue;
+            };
+            let Some(verb) = c.frame_verb.as_deref() else {
+                continue;
+            };
+            let closing = matches!(verb, "close" | "quit");
+            let kind_ok = if closing {
+                quits(&c.routine)
+            } else {
+                crate::plan::route_opens_app(&c.routine)
+            };
+            if !c.active()
+                || !c.routine.slots.is_empty()
+                || v.app.as_str() == "system"
+                || !self.frames.shares(said, verb)
+                || (c.irreversible && !closing)
+                || !kind_ok
+            {
+                continue;
+            }
+            for (ti, t) in c.triggers.iter().enumerate() {
+                if t.parts.iter().any(|p| matches!(p, Part::Slot(_))) {
+                    continue;
+                }
+                let lead: Vec<String> = t.literals().map(str::to_owned).collect();
+                let skip = self.frames.leading(&lead).map_or(0, |x| x.words);
+                let name = &lead[skip..];
+                if (1..=name.len()).any(|k| alike(&sound_key(&name[..k]))) {
+                    hits.push((self.apps.display(v.app.as_str()), ci, ti));
+                }
+            }
+        }
+        let first = hits.first()?.0.clone();
+        if hits.iter().any(|x| !x.0.eq_ignore_ascii_case(&first)) {
+            return None;
+        }
+        // The routine of the very frame said, a hand-written one first.
+        hits.sort_by_key(|(_, ci, _)| {
+            let c = &self.routines[*ci];
+            let id = c.routine.id.as_str();
+            (
+                c.frame_verb.as_deref() != Some(said),
+                id.starts_with("open.") || id.starts_with("quit."),
+            )
+        });
+        let (app, ci, ti) = hits.swap_remove(0);
+        let c = &self.routines[ci];
+        let vetoed = c
+            .negatives
+            .iter()
+            .any(|t| align(t, words, &self.vocab, true, None).is_some())
+            || c.opposites
+                .iter()
+                .any(|t| align(t, words, &self.vocab, false, None).is_some());
+        if vetoed {
+            return None;
+        }
+        let hit_name = FuzzyHit {
+            heard: heard.join(" "),
+            name: app,
+            score: SOUND_SCORE,
+        };
+        Some(Tier1Match {
+            routine: c.routine.id.clone(),
+            status: c.routine.status,
+            irreversible: c.irreversible,
+            app: c.routine.valid_for.as_ref().map(|v| v.app.clone()),
+            frame: Some(hit.frame.verb.clone()),
+            trigger: c.triggers[ti].text.clone(),
+            trigger_index: ti,
+            confidence: SOUND_SCORE,
+            accept: c.routine.thresholds.accept,
+            literals: hit.words,
+            slots: SlotValues::new(),
+            pending: Vec::new(),
+            fuzzy: vec![hit_name.clone()],
+            free_text: false,
+            sound_alike: Some(hit_name),
+        })
+    }
+
     /// Among tied matches, the only one for the frontmost app wins; with
     /// none or several for it, the tie stands.
     fn prefer_frontmost(&self, outcome: Tier1Outcome) -> Tier1Outcome {
@@ -978,8 +1128,8 @@ impl Tier1 {
         let mut vetoes: Vec<(RoutineId, String)> = Vec::new();
         for c in &self.routines {
             match self.candidate(c, &words, verb)? {
-                Some(Candidate::Ok(m)) if c.active() => active.push(m),
-                Some(Candidate::Ok(m)) => inactive.push(m),
+                Some(Candidate::Ok(m)) if c.active() => active.push(*m),
+                Some(Candidate::Ok(m)) => inactive.push(*m),
                 Some(Candidate::Vetoed(rule)) if c.active() => {
                     vetoes.push((c.routine.id.clone(), rule))
                 }
@@ -1259,7 +1409,7 @@ impl Tier1 {
                 }
             }
         }
-        Ok(Some(Candidate::Ok(Tier1Match {
+        Ok(Some(Candidate::Ok(Box::new(Tier1Match {
             routine: c.routine.id.clone(),
             status: c.routine.status,
             irreversible,
@@ -1274,7 +1424,8 @@ impl Tier1 {
             pending,
             fuzzy: a.fuzzy,
             free_text,
-        })))
+            sound_alike: None,
+        }))))
     }
 
     /// The active routine that undoes `fired`: the first of its opposites,

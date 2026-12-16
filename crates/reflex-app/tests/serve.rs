@@ -671,3 +671,299 @@ fn a_lookup_that_finds_nothing_ends_with_a_final_status() {
     ));
     p.quit();
 }
+
+/// A microphone that hears one phrase per press: the next of its list,
+/// given as the final transcript at key up. Never opens a real microphone.
+struct Say {
+    phrases: std::sync::Mutex<Vec<String>>,
+    open: std::sync::Mutex<Option<mpsc::Sender<reflex_types::TranscriptEvent>>>,
+    starts: std::sync::atomic::AtomicUsize,
+}
+
+impl Say {
+    fn new(phrases: &[&str]) -> Arc<Say> {
+        Arc::new(Say {
+            phrases: std::sync::Mutex::new(phrases.iter().rev().map(|p| p.to_string()).collect()),
+            open: std::sync::Mutex::new(None),
+            starts: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+}
+
+impl reflex_types::Transcriber for Say {
+    fn start(
+        &self,
+    ) -> Result<mpsc::Receiver<reflex_types::TranscriptEvent>, reflex_types::VoiceError> {
+        self.starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        *self.open.lock().unwrap() = Some(tx);
+        Ok(rx)
+    }
+    fn stop(&self) {
+        let Some(tx) = self.open.lock().unwrap().take() else {
+            return;
+        };
+        let text = self.phrases.lock().unwrap().pop().unwrap_or_default();
+        for update in [
+            reflex_types::TranscriptUpdate::EndOfUtterance,
+            reflex_types::TranscriptUpdate::Final(text),
+        ] {
+            let _ = tx.send(reflex_types::TranscriptEvent {
+                at_unix_ms: 0,
+                update,
+            });
+        }
+    }
+    fn last_utterance_audio(&self) -> Option<reflex_types::AudioClip> {
+        None
+    }
+}
+
+/// Serve with the [`Say`] microphone and a countdown long enough to speak.
+fn start_speaking(mode: ExecMode, say: Arc<Say>) -> Peer {
+    let mut i = info();
+    i.confirm_countdown = Duration::from_secs(20);
+    start_parts(mode, i, move |parts| parts.transcriber = Some(say))
+}
+
+/// A prompt opened by a typed request that sends a message.
+fn open_prompt(p: &mut Peer) -> u64 {
+    p.until("hello", |_| true);
+    p.send(&In::Typed {
+        text: "send hello to maria garcia in fixture".into(),
+    });
+    let seen = p.until("confirm", |m| matches!(m, Out::Confirm { .. }));
+    match seen.last() {
+        Some(Out::Confirm { id, .. }) => *id,
+        _ => unreachable!(),
+    }
+}
+
+fn press(p: &mut Peer) {
+    p.send(&In::TalkDown);
+    p.send(&In::TalkUp);
+}
+
+#[test]
+fn only_an_exact_yes_or_no_word_answers_a_prompt() {
+    use reflex_app::serve::voice_answer;
+    for yes in [
+        "yes",
+        "Yes.",
+        "YEAH!",
+        "yep",
+        "Confirm.",
+        "do it",
+        "Go ahead.",
+        "OK.",
+        "okay",
+        " ok ",
+    ] {
+        assert_eq!(voice_answer(yes), Some(true), "{yes}");
+    }
+    for no in [
+        "no", "No.", "nope", "Cancel!", "stop", "Don't.", "don’t", "dont",
+    ] {
+        assert_eq!(voice_answer(no), Some(false), "{no}");
+    }
+    for nothing in [
+        "",
+        "yes please delete everything",
+        "yes please",
+        "no way",
+        "do",
+        "okay close calendar",
+        "yes no",
+        "close brave",
+    ] {
+        assert_eq!(voice_answer(nothing), None, "{nothing}");
+    }
+}
+
+#[test]
+fn a_spoken_yes_answers_the_open_prompt() {
+    let say = Say::new(&["Yes."]);
+    let mut p = start_speaking(ExecMode::Drive, say.clone());
+    let id = open_prompt(&mut p);
+    press(&mut p);
+    let seen = p.finished();
+    assert!(
+        seen.contains(&Out::ConfirmClosed {
+            id,
+            confirmed: true,
+            reason: "answered".into()
+        }),
+        "{seen:?}"
+    );
+    assert_eq!(p.world.sent_messages().len(), 1);
+    assert_eq!(say.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    p.quit();
+}
+
+#[test]
+fn a_spoken_no_declines_the_open_prompt() {
+    let mut p = start_speaking(ExecMode::Drive, Say::new(&["no"]));
+    let id = open_prompt(&mut p);
+    press(&mut p);
+    let seen = p.finished();
+    assert!(
+        seen.contains(&Out::ConfirmClosed {
+            id,
+            confirmed: false,
+            reason: "answered".into()
+        }),
+        "{seen:?}"
+    );
+    assert!(p.world.sent_messages().is_empty());
+    p.quit();
+}
+
+#[test]
+fn anything_else_said_answers_nothing_runs_nothing_and_keeps_the_prompt() {
+    let say = Say::new(&[
+        "yes please delete everything",
+        "send hello to maria garcia in fixture",
+    ]);
+    let mut p = start_speaking(ExecMode::Drive, say.clone());
+    let id = open_prompt(&mut p);
+    press(&mut p);
+    let seen = p.until(
+        "say yes or no",
+        |m| matches!(m, Out::Notice { text } if text == "say yes or no"),
+    );
+    assert!(
+        !seen.iter().any(|m| matches!(m, Out::ConfirmClosed { .. })),
+        "{seen:?}"
+    );
+    // A request said while the prompt is open is not run either.
+    press(&mut p);
+    p.until(
+        "say yes or no",
+        |m| matches!(m, Out::Notice { text } if text == "say yes or no"),
+    );
+    // The prompt is still open, and the keys still answer it.
+    p.send(&In::Confirm { id, yes: false });
+    let seen = p.finished();
+    assert!(
+        seen.contains(&Out::ConfirmClosed {
+            id,
+            confirmed: false,
+            reason: "answered".into()
+        }),
+        "{seen:?}"
+    );
+    assert!(p.world.sent_messages().is_empty());
+    assert_eq!(say.starts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // No request was queued behind the prompt.
+    p.send(&In::Spend);
+    let seen = p.until("spend", |m| matches!(m, Out::Spend { .. }));
+    assert!(
+        !seen.iter().any(|m| matches!(
+            m,
+            Out::Status {
+                state: State::Listening,
+                ..
+            } | Out::Intended { .. }
+        )),
+        "{seen:?}"
+    );
+    assert!(p.world.sent_messages().is_empty());
+    p.quit();
+}
+
+#[test]
+fn the_first_request_of_a_real_engine_is_real_typed_or_spoken() {
+    for spoken in [false, true] {
+        let mut p = start_speaking(
+            ExecMode::Drive,
+            Say::new(&["open the fixture conversation with maria garcia"]),
+        );
+        let hello = p.until("hello", |_| true);
+        assert!(
+            matches!(
+                &hello[0],
+                Out::Hello {
+                    mode: Mode::Real,
+                    ..
+                }
+            ),
+            "{hello:?}"
+        );
+        if spoken {
+            press(&mut p);
+        } else {
+            p.send(&In::Typed {
+                text: "open the fixture conversation with maria garcia".into(),
+            });
+        }
+        let seen = p.finished();
+        assert!(
+            seen.iter().any(|m| matches!(
+                m,
+                Out::Status {
+                    state: State::Done,
+                    dry_run: false,
+                    ..
+                }
+            )),
+            "spoken {spoken}: {seen:?}"
+        );
+        assert!(!p.world.action_log().is_empty(), "spoken {spoken}");
+        p.quit();
+    }
+}
+
+#[test]
+fn a_spoken_yes_answers_only_the_prompt_open_at_key_down() {
+    let say = Say::new(&["yes"]);
+    let mut i = info();
+    i.confirm_countdown = Duration::from_millis(1500);
+    let s = say.clone();
+    let mut p = start_parts(ExecMode::Drive, i, move |parts| parts.transcriber = Some(s));
+    let a = open_prompt(&mut p);
+    // Key down while prompt A is open; A times out while the key is held.
+    p.send(&In::TalkDown);
+    let seen = p.finished();
+    assert!(
+        seen.contains(&Out::ConfirmClosed {
+            id: a,
+            confirmed: false,
+            reason: "timed_out".into()
+        }),
+        "{seen:?}"
+    );
+    // Prompt B opens before the transcript arrives.
+    p.send(&In::Typed {
+        text: "send hello to maria garcia in fixture".into(),
+    });
+    let seen = p.until("confirm", |m| matches!(m, Out::Confirm { .. }));
+    let Some(Out::Confirm { id: b, .. }) = seen.last().cloned() else {
+        unreachable!()
+    };
+    assert_ne!(a, b);
+    // Key up: "yes", meant for A. B is not answered by it.
+    p.send(&In::TalkUp);
+    let seen = p.finished();
+    assert!(
+        seen.contains(&Out::ConfirmClosed {
+            id: b,
+            confirmed: false,
+            reason: "timed_out".into()
+        }),
+        "{seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|m| matches!(
+            m,
+            Out::ConfirmClosed {
+                confirmed: true,
+                ..
+            }
+        )),
+        "{seen:?}"
+    );
+    assert!(p.world.sent_messages().is_empty());
+    assert_eq!(say.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    p.quit();
+}

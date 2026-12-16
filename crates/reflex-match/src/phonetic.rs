@@ -151,9 +151,95 @@ pub fn similarity(heard: &str, name: &str) -> Option<f32> {
     Some(score)
 }
 
+/// A coarse key of how a spoken app name sounds, for the last-resort
+/// sound-alike match of app names ([`crate::Tier1`]): number words and
+/// their homophones become digits (`three`, `free` and `tree` are `3`), the
+/// words are joined, `ph` and `th` sound as `f`, `ck`, `q` and a hard `c`
+/// as `k`, a soft `c` and `z` as `s`, `y` as `i`; an `r` after a vowel and
+/// before a consonant or the end is dropped (`iterm` is `item`), so is a
+/// final silent `e` and an `h` after a vowel; a final `g`, `d`, `b`, `v`
+/// loses its voice (`lag` is `lak`); doubled letters count once.
+pub fn sound_key(words: &[String]) -> String {
+    let mut joined = String::new();
+    for w in words {
+        let w = match w.as_str() {
+            "one" | "won" => "1",
+            "two" | "too" => "2",
+            "three" | "free" | "tree" => "3",
+            "four" | "for" | "fore" => "4",
+            "five" => "5",
+            "six" => "6",
+            "seven" => "7",
+            "eight" | "ate" => "8",
+            "nine" => "9",
+            "ten" => "10",
+            w => w,
+        };
+        joined.extend(
+            w.chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|c| c.to_ascii_lowercase()),
+        );
+    }
+    let c: Vec<char> = joined.chars().collect();
+    let vowel = |c: char| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y');
+    let mut out: Vec<char> = Vec::with_capacity(c.len());
+    let mut i = 0;
+    while i < c.len() {
+        let next = c.get(i + 1).copied();
+        match (c[i], next) {
+            ('p', Some('h')) | ('t', Some('h')) => {
+                out.push('f');
+                i += 2;
+                continue;
+            }
+            ('c', Some('k')) => {
+                out.push('k');
+                i += 2;
+                continue;
+            }
+            ('c', Some('e' | 'i' | 'y')) => out.push('s'),
+            ('c' | 'q', _) => out.push('k'),
+            ('x', _) => out.extend(['k', 's']),
+            ('z', _) => out.push('s'),
+            ('y', _) => out.push('i'),
+            ('h', _) if out.last().is_some_and(|p| vowel(*p)) => {}
+            ('r', n) if out.last().is_some_and(|p| vowel(*p)) && n.is_none_or(|n| !vowel(n)) => {}
+            (ch, _) => out.push(ch),
+        }
+        i += 1;
+    }
+    if out.len() > 3 && out.last() == Some(&'e') && !vowel(out[out.len() - 2]) {
+        out.pop();
+    }
+    if let Some(last) = out.last_mut() {
+        *last = match *last {
+            'g' => 'k',
+            'd' => 't',
+            'b' => 'p',
+            'v' => 'f',
+            other => other,
+        };
+    }
+    out.dedup();
+    out.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sound_keys_of_misheard_app_names() {
+        let k = |t: &str| sound_key(&t.split(' ').map(str::to_owned).collect::<Vec<_>>());
+        assert_eq!(k("item"), k("iterm"));
+        assert_eq!(k("t tree"), k("t3"));
+        assert_eq!(k("t three"), "t3");
+        assert_eq!(k("lag"), "lak");
+        assert_eq!(k("slack"), "slak");
+        assert_ne!(k("cal"), k("cap"));
+        assert_ne!(k("item"), k("terminal"));
+    }
 
     #[test]
     fn distance() {

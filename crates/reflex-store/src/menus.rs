@@ -15,16 +15,21 @@
 
 use crate::sqlite::{engine, SqliteStore};
 use crate::startup::{fold_name, norm, InstalledApp};
+use reflex_gate::{normalize, WordGate, RISK_WORDS};
 use reflex_types::{
     AppId, KeyChord, MenuItem, Route, Routine, RoutineId, Selector, Source, Status, Step,
     StepAction, StoreError, Thresholds, ValidFor,
 };
 use rusqlite::{params, OptionalExtension};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
 
-/// Words and phrases (whole words, case ignored) whose items are never
-/// generated, by category: in any element of the item's path, except the
-/// [`MENU_TITLE_ONLY_WORDS`], which block only the item's own title.
+/// Words and phrases whose items are never generated, by category: in any
+/// element of the item's path, except the [`MENU_TITLE_ONLY_WORDS`], which
+/// block only the item's own title. They are matched by the safety gate's
+/// own matcher ([`WordGate::risk_words_in`], these words added as extra
+/// words), so the gate's built-in risk words in every language it knows
+/// also block an item (category `gate`).
 pub const MENU_UNSAFE_WORDS: &[(&str, &[&str])] = &[
     (
         "destroy",
@@ -114,6 +119,147 @@ const SYSTEM_MENUS: &[&str] = &["apple"];
 /// selection; recent-item lists hold file and document names.
 const PRIVATE_SUBMENUS: &[&str] = &["services", "open recent", "recent items", "recent"];
 
+/// Words (normalized as the gate normalizes, so accents and case do not
+/// count) naming a menu that lists the user's content rather than fixed
+/// commands: windows, history, bookmarks, favorites, tabs, profiles,
+/// people and recent items, in English, French, Spanish, German,
+/// Portuguese, Italian and Dutch. No item under a menu or submenu with
+/// one of these words in its title becomes a routine.
+pub const DYNAMIC_MENU_WORDS: &[&str] = &[
+    // windows
+    "window",
+    "windows",
+    "fenêtre",
+    "fenêtres",
+    "ventana",
+    "ventanas",
+    "fenster",
+    "janela",
+    "janelas",
+    "finestra",
+    "finestre",
+    "venster",
+    "vensters",
+    // history
+    "history",
+    "historique",
+    "historial",
+    "verlauf",
+    "histórico",
+    "cronologia",
+    "geschiedenis",
+    // bookmarks
+    "bookmark",
+    "bookmarks",
+    "signet",
+    "signets",
+    "marque pages",
+    "marcador",
+    "marcadores",
+    "lesezeichen",
+    "segnalibri",
+    "segnalibro",
+    "bladwijzer",
+    "bladwijzers",
+    // favorites
+    "favorites",
+    "favourites",
+    "favoris",
+    "favoritos",
+    "favoriten",
+    "preferiti",
+    "favorieten",
+    // tabs
+    "tabs",
+    "onglets",
+    "pestañas",
+    "abas",
+    "schede",
+    "tabbladen",
+    // profiles and people
+    "profile",
+    "profiles",
+    "profil",
+    "profils",
+    "perfil",
+    "perfiles",
+    "perfis",
+    "profilo",
+    "profili",
+    "profielen",
+    "people",
+    "personnes",
+    "personas",
+    "personen",
+    "pessoas",
+    "persone",
+    // recent items
+    "recent",
+    "recents",
+    "récent",
+    "récents",
+    "récentes",
+    "reciente",
+    "recientes",
+    "recente",
+    "recentes",
+    "recenti",
+    "zuletzt",
+    "benutzte",
+];
+
+/// More items without a shortcut than this under one menu or submenu
+/// reads as a list of content (bookmarks, history, a folder of files) in a
+/// language [`DYNAMIC_MENU_WORDS`] does not know: none of them becomes a
+/// routine.
+pub const MAX_PLAIN_SIBLINGS: usize = 15;
+
+/// True when an element of the path above the item names a menu of user
+/// content ([`DYNAMIC_MENU_WORDS`]).
+fn in_dynamic_menu(path: &[String]) -> bool {
+    let parents = &path[..path.len().saturating_sub(1)];
+    parents.iter().any(|e| {
+        let w: Vec<String> = normalize(e).split(' ').map(str::to_owned).collect();
+        DYNAMIC_MENU_WORDS
+            .iter()
+            .any(|d| has_run(&w, &normalize(d)))
+    })
+}
+
+/// True for a positional shortcut: command with a digit 1 to 9 ("the
+/// third tab", "the second window"), whatever the other modifiers.
+fn positional_chord(chord: &str) -> bool {
+    let parts: Vec<String> = chord.split('+').map(|p| p.trim().to_lowercase()).collect();
+    let Some((key, mods)) = parts.split_last() else {
+        return false;
+    };
+    mods.iter().any(|m| m == "cmd" || m == "command")
+        && key.len() == 1
+        && key.chars().all(|c| ('1'..='9').contains(&c))
+}
+
+/// True when a title reads as content rather than a command: a path
+/// (`/`, `~`, `\`), a URL (`://`), an email address, or a file or domain
+/// name (`report.pdf`, `example.com`).
+fn content_title(title: &str) -> bool {
+    let t = title.trim().replace('…', " ").replace("...", " ");
+    t.split_whitespace().any(|tok| {
+        let tok = tok.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '"' | '\''));
+        let file_like = tok.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty()
+                && (1..=5).contains(&ext.len())
+                && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                && ext.chars().any(|c| c.is_ascii_alphabetic())
+        });
+        tok.starts_with('/')
+            || tok.starts_with('~')
+            || tok.contains("://")
+            || tok.contains('\\')
+            || (tok.contains('@') && tok.contains('.'))
+            || file_like
+    })
+}
+
 /// Why a menu item got no routine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuSkip {
@@ -129,7 +275,10 @@ pub enum MenuSkip {
     ReservedShortcut,
     /// In the Apple menu.
     SystemMenu,
-    /// In Services or a recent-items list.
+    /// In Services, or in a menu of user content (see
+    /// [`menu_routines_with_skipped`]): by name, a positional shortcut, a
+    /// title that is a path, URL, address or file name, or too many
+    /// siblings without a shortcut.
     PrivateSubmenu,
     /// A top-level menu, or a title with nothing to say.
     NoTitle,
@@ -206,20 +355,40 @@ fn has_run(hay: &[String], needle: &str) -> bool {
 /// names of menus and submenus whose children are harmless (Format > Bold).
 pub const MENU_TITLE_ONLY_WORDS: &[&str] = &["format"];
 
-/// The unsafe word in `path`, if any: in the item's own title (the last
-/// element), any word of [`MENU_UNSAFE_WORDS`]; in a parent menu, any but
-/// the [`MENU_TITLE_ONLY_WORDS`].
+/// The gate's word matcher with [`MENU_UNSAFE_WORDS`] added.
+fn menu_gate() -> &'static WordGate {
+    static GATE: OnceLock<WordGate> = OnceLock::new();
+    GATE.get_or_init(|| {
+        WordGate::new().with_extra_words(MENU_UNSAFE_WORDS.iter().flat_map(|(_, ws)| ws.iter()))
+    })
+}
+
+/// The category and listed word of a normalized hit of [`menu_gate`]:
+/// from [`MENU_UNSAFE_WORDS`] first, else a built-in word of the gate.
+fn listed_word(hit: &str) -> (&'static str, &'static str) {
+    for (category, list) in MENU_UNSAFE_WORDS {
+        if let Some(w) = list.iter().find(|w| normalize(w) == hit) {
+            return (category, w);
+        }
+    }
+    for (_, _, list) in RISK_WORDS {
+        if let Some(w) = list.iter().find(|w| normalize(w) == hit) {
+            return ("gate", w);
+        }
+    }
+    ("gate", "risk word")
+}
+
+/// The unsafe word in `path`, if any, found by the gate's matcher: in the
+/// item's own title (the last element), any word of [`MENU_UNSAFE_WORDS`]
+/// or of the gate; in a parent menu, any but the [`MENU_TITLE_ONLY_WORDS`].
 pub(crate) fn unsafe_word(path: &[String]) -> Option<(&'static str, &'static str)> {
     let last = path.len().saturating_sub(1);
     for (i, element) in path.iter().enumerate() {
-        let w = words(element);
-        for (category, list) in MENU_UNSAFE_WORDS {
-            if let Some(word) = list
-                .iter()
-                .filter(|word| i == last || !MENU_TITLE_ONLY_WORDS.contains(word))
-                .find(|word| has_run(&w, word))
-            {
-                return Some((category, word));
+        for hit in menu_gate().risk_words_in(element) {
+            let title_only = MENU_TITLE_ONLY_WORDS.iter().any(|t| normalize(t) == hit);
+            if i == last || !title_only {
+                return Some(listed_word(&hit));
             }
         }
     }
@@ -292,9 +461,27 @@ pub fn menu_routines(app: &InstalledApp, items: &[MenuItem]) -> Vec<Routine> {
 ///   bundle id.
 ///
 /// Left out: an item with a word of [`MENU_UNSAFE_WORDS`] in any element of
-/// its path, a reserved shortcut, the Apple menu, Services and recent-item
-/// lists, a top-level menu or an empty title. Disabled items are kept:
-/// enabled is the state when read, not a property.
+/// its path, a reserved shortcut, the Apple menu, Services, a top-level
+/// menu or an empty title. Disabled items are kept: enabled is the state
+/// when read, not a property.
+///
+/// Items of dynamic menus never become routines (D41): a shortcut is not
+/// proof that a title is a fixed command, and titles are localized, so the
+/// rule is by name and by structure ([`MenuSkip::PrivateSubmenu`]):
+///
+/// - by name: any item under a menu or submenu whose title has a word of
+///   [`DYNAMIC_MENU_WORDS`] (Window, History, Bookmarks, Favorites, Tabs,
+///   Profiles, People, Open Recent, Go > Recent Folders, in seven
+///   languages), and the recent-item submenus;
+/// - a positional shortcut: command and a digit 1 to 9;
+/// - a title that is a path, URL, email address or file name;
+/// - an item without a shortcut under a menu or submenu holding more than
+///   [`MAX_PLAIN_SIBLINGS`] items without one.
+///
+/// The menu routines get more triggers when the store admits them: each
+/// trigger followed by "in <name>" for every spoken name of the app (the
+/// names its open and quit routines use), and "open a <title> in <name>"
+/// for a title that starts with "new".
 pub fn menu_routines_with_skipped(app: &InstalledApp, items: &[MenuItem]) -> MenuRoutines {
     let bundle = app.bundle_id.trim();
     let key = bundle.to_lowercase();
@@ -311,9 +498,17 @@ pub fn menu_routines_with_skipped(app: &InstalledApp, items: &[MenuItem]) -> Men
             .entry(i.title().trim().to_lowercase())
             .or_default() += 1;
     }
+    // Items without a shortcut under each menu or submenu.
+    let mut plain: HashMap<&[String], usize> = HashMap::new();
+    for i in items.iter().filter(|i| i.path.len() >= 2) {
+        if i.shortcut.as_deref().is_none_or(|c| c.trim().is_empty()) {
+            *plain.entry(&i.path[..i.path.len() - 1]).or_default() += 1;
+        }
+    }
     let mut usable: Vec<&MenuItem> = Vec::new();
     for item in items {
         let path = &item.path;
+        let shortcut = item.shortcut.as_deref().filter(|c| !c.trim().is_empty());
         let reason = if path.len() < 2 || title_trigger(item.title()).is_empty() {
             Some(MenuSkip::NoTitle)
         } else if SYSTEM_MENUS.contains(&fold_name(&path[0]).as_str()) {
@@ -321,6 +516,10 @@ pub fn menu_routines_with_skipped(app: &InstalledApp, items: &[MenuItem]) -> Men
         } else if path[..path.len() - 1]
             .iter()
             .any(|e| PRIVATE_SUBMENUS.contains(&title_trigger(e).as_str()))
+            || in_dynamic_menu(path)
+            || shortcut.is_some_and(positional_chord)
+            || content_title(item.title())
+            || (shortcut.is_none() && plain[&path[..path.len() - 1]] > MAX_PLAIN_SIBLINGS)
         {
             Some(MenuSkip::PrivateSubmenu)
         } else if let Some((category, word)) = unsafe_word(path) {
@@ -468,20 +667,50 @@ fn well_formed(r: &Routine, key: &str) -> bool {
             .all(|t| unsafe_word(std::slice::from_ref(t)).is_none())
 }
 
-/// The menu routines left after precedence: a trigger that `taken` holds
-/// (hand-written, open and quit triggers) or that is a negative of `taken`
-/// is dropped, and a routine left with none, or whose id is taken, is
-/// left out.
+/// The triggers of a menu routine that name its app: each of `triggers`
+/// followed by "in <name>", and "open a <trigger> in <name>" for a
+/// trigger that starts with "new", for every name in `names`.
+pub(crate) fn app_triggers(triggers: &[String], names: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in names {
+        for t in triggers {
+            out.push(format!("{t} in {name}"));
+            if t == "new" || t.starts_with("new ") {
+                out.push(format!("open a {t} in {name}"));
+            }
+        }
+    }
+    out
+}
+
+/// The menu routines left after precedence, each with its app-named
+/// triggers ([`app_triggers`], the app's spoken names from `names` by
+/// lowercased bundle id: the names left after collisions, as open and
+/// quit use them): a trigger that `taken` holds (hand-written, open and
+/// quit triggers) or that is a negative of `taken` is dropped, and a
+/// routine left with none, or whose id is taken, is left out.
 pub(crate) fn admit_menu_routines(
     menus: Vec<Routine>,
     taken: &HashSet<String>,
     ids: &HashSet<RoutineId>,
+    names: &BTreeMap<String, Vec<String>>,
 ) -> Vec<Routine> {
     menus
         .into_iter()
         .filter(|r| !ids.contains(&r.id))
         .filter_map(|mut r| {
-            r.triggers.retain(|t| !taken.contains(&norm(t)));
+            let key = r
+                .valid_for
+                .as_ref()
+                .map(|v| v.app.as_str().to_lowercase())
+                .unwrap_or_default();
+            if let Some(app_names) = names.get(&key) {
+                let more = app_triggers(&r.triggers, app_names);
+                r.triggers.extend(more);
+            }
+            let mut seen: HashSet<String> = HashSet::new();
+            r.triggers
+                .retain(|t| !taken.contains(&norm(t)) && seen.insert(norm(t)));
             (!r.triggers.is_empty()).then_some(r)
         })
         .collect()

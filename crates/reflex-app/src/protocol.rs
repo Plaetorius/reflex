@@ -269,9 +269,11 @@ pub enum Out {
     ConfirmClosed {
         /// The prompt.
         id: u64,
-        /// The answer the engine used. Never true unless the shell sent yes.
+        /// The answer the engine used. Never true unless the shell sent yes
+        /// or the user said a yes word with the talk key.
         confirmed: bool,
-        /// `answered`, `timed_out` or `cancelled`.
+        /// `answered` (by the shell or by voice), `timed_out` or
+        /// `cancelled`.
         reason: String,
     },
     /// Fallback spend figures (answer to [`In::Spend`]).
@@ -318,7 +320,9 @@ pub enum In {
         /// The request.
         text: String,
     },
-    /// The talk key went down.
+    /// The talk key went down. While a prompt is open the press answers
+    /// it by voice (a yes or no word) or answers nothing; it never starts a
+    /// request.
     TalkDown,
     /// The talk key came up: end of utterance.
     TalkUp,

@@ -18,7 +18,7 @@
 //   While the talk key is held it shows a pulsing microphone and
 //   "Listening…", then the live partial transcript, then "Heard: …".
 //   The engine's confirm prompt ("Did you mean: …?") is attached above the
-//   pill too: Return says yes, Esc says no, a ring shows the countdown. Its
+//   pill too: Return or a spoken yes says yes, Esc or no says no, a ring shows the countdown. Its
 //   text wraps and is never cut; it grows to fit (ConfirmFit) or, if too
 //   long, showConfirm returns false and the separate panel is used. Yes is
 //   refused until every word is on screen. It
@@ -411,7 +411,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// The attached prompt's size and text heights (ConfirmFit).
     private var confirmLayout: (size: CGSize, question: CGFloat, detail: CGFloat) =
         (PillGeometry.confirmSize, 16, 14)
-    private static let confirmHint = "Return says yes · Esc says no"
+    private static let confirmHint = "Return or say yes · Esc or say no"
     private var confirmTimer: Timer?
     /// Offscreen renders set the countdown without a clock.
     private var renderRing: CGFloat?

@@ -72,7 +72,7 @@ enum RenderUI {
                 ("learned", false, "", line("Learned: \u{201C}open my notes\u{201D}", .subtle), false, .dryRun, false, nil),
                 ("no-match", false, "", line("No match for \u{201C}open flurb\u{201D}", .failure), false, .dryRun, false, nil),
                 ("confirm-attached", false, "", nil, false, .real, false,
-                 ("Did you mean: open Obsidian?", "Return says yes · Esc says no", 0.7)),
+                 ("Did you mean: open Obsidian?", "Return or say yes · Esc or say no", 0.7)),
                 ("confirm-reasons", false, "", nil, false, .real, false,
                  ("Quit Safari?", "Asks because: closes windows", 0.35)),
                 ("listening", false, "", line(RequestDisplay.listeningText, .listening), false, .dryRun, false, nil),

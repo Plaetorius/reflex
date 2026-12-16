@@ -1057,19 +1057,49 @@ impl Matcher {
 
     /// One clause through the tiers.
     fn route(&self, req: &Req<'_>, r: Tier1Result) -> Result<Decision, MatchError> {
+        // The last resort, on the final or a typed request only: an app
+        // named by a word that only sounds like it.
+        let r = match (&r.outcome, req.stage) {
+            (Tier1Outcome::NoMatch, Stage::Final | Stage::Typed) => {
+                match self.tier1.sound_alike(&req.words) {
+                    Some(m) if m.confidence >= m.accept => Tier1Result {
+                        outcome: Tier1Outcome::Match(m),
+                        ..r
+                    },
+                    _ => r,
+                }
+            }
+            _ => r,
+        };
         let frame = r.frame.clone();
         match r.outcome {
             Tier1Outcome::Match(m) => {
-                let why = format!("tier 1: {}", m.describe());
-                self.settle(
+                let mut why = format!("tier 1: {}", m.describe());
+                let sound = m.sound_alike.clone();
+                if let Some(h) = &sound {
+                    why.push_str(&format!(
+                        "; the app was recognized by sound: {:?} heard as {}",
+                        h.heard, h.name
+                    ));
+                }
+                let routine = m.routine.clone();
+                let mut d = self.settle(
                     req,
                     Tier::Reflex,
-                    m.routine.clone(),
+                    m.routine,
                     m.slots,
                     m.pending,
                     m.confidence,
                     why,
-                )
+                )?;
+                if let Some(h) = sound {
+                    let irreversible = self.tier1.irreversible(&routine);
+                    let verb = frame.as_ref().map(|f| f.verb.clone());
+                    d.correction =
+                        sound_correction(req.text, &h, if irreversible { verb } else { None });
+                    d.confirm_correction = irreversible;
+                }
+                Ok(d)
             }
             Tier1Outcome::Vetoed { routine, rule } => Ok(self.decision(
                 req,
@@ -1789,4 +1819,70 @@ fn first_link(routine: &Routine, slots: &SlotValues) -> Option<String> {
 /// Normalized words of a text, as the matcher sees them.
 pub fn words(text: &str) -> Vec<String> {
     normalize(text)
+}
+
+/// The correction shown for an app recognized by sound: the words of the
+/// raw transcript that were heard, replaced by the app's display name.
+/// `None` when those words cannot be found in it. With `irreversible_verb`
+/// (a quit), the replacement is listed for the confirmation prompt.
+fn sound_correction(
+    raw: &str,
+    hit: &crate::template::FuzzyHit,
+    irreversible_verb: Option<String>,
+) -> Option<Corrected> {
+    let heard: Vec<String> = normalize(&hit.heard);
+    // Each normalized word with the index of its whitespace token.
+    let mut flat: Vec<(usize, String)> = Vec::new();
+    for (i, tok) in raw.split_whitespace().enumerate() {
+        for w in crate::normalize::fold_numbers(crate::normalize::raw_words(tok)) {
+            flat.push((i, w));
+        }
+    }
+    if heard.is_empty() || flat.len() < heard.len() {
+        return None;
+    }
+    let at = (0..=flat.len() - heard.len()).rev().find(|&s| {
+        flat[s..s + heard.len()]
+            .iter()
+            .map(|(_, w)| w)
+            .eq(heard.iter())
+    })?;
+    let first_word = flat[at].0;
+    let last_word = flat[at + heard.len() - 1].0;
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    let mut text: Vec<String> = tokens[..first_word]
+        .iter()
+        .map(|t| (*t).to_owned())
+        .collect();
+    // Keep the punctuation that ended the last heard token.
+    let tail: String = tokens[last_word]
+        .chars()
+        .rev()
+        .take_while(|c| !c.is_alphanumeric())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    text.push(format!("{}{tail}", hit.name));
+    text.extend(tokens[last_word + 1..].iter().map(|t| (*t).to_owned()));
+    let confirm = if irreversible_verb.is_some() {
+        vec![0]
+    } else {
+        Vec::new()
+    };
+    Some(Corrected {
+        raw: raw.to_owned(),
+        text: text.join(" "),
+        corrections: vec![reflex_types::Correction {
+            heard: tokens[first_word..=last_word].join(" "),
+            canonical: hit.name.clone(),
+            rule: reflex_types::CorrectionRule::Phonetic,
+            confidence: hit.score,
+            source: reflex_types::TermSource::InstalledApp,
+            first_word,
+            last_word,
+        }],
+        confirm,
+        irreversible_verb,
+    })
 }

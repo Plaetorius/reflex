@@ -725,3 +725,92 @@ fn shut_down_is_never_close_or_quit() {
         assert!(!named(&ds).iter().any(|r| r.starts_with("quit.")), "{text}");
     }
 }
+
+fn voice_apps() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("iTerm", "com.googlecode.iterm2"),
+        ("T3 Code (Beta)", "com.t3tools.t3code.beta"),
+        ("Slack", "com.tinyspeck.slackmacgap"),
+        ("Brave Browser", "com.brave.Browser"),
+        ("Cap", "so.cap.desktop"),
+        ("Calendar", "com.apple.iCal"),
+        ("Notes", "com.apple.Notes"),
+        ("Obsidian", "md.obsidian"),
+        ("Terminal", "com.apple.Terminal"),
+        ("Finder", "com.apple.finder"),
+        ("Music", "com.apple.Music"),
+        ("Safari", "com.apple.Safari"),
+    ]
+}
+
+/// The fired decision for `text`, which must be exactly one.
+fn the_fire(m: &mut Matcher, text: &str) -> Decision {
+    let ds = say(m, text);
+    let f: Vec<Decision> = ds.iter().filter(|d| d.fires()).cloned().collect();
+    assert_eq!(f.len(), 1, "{text}:\n{}", dump(&ds));
+    f.into_iter().next().unwrap()
+}
+
+#[test]
+fn misheard_app_names_are_recovered_by_sound_and_shown() {
+    let mut m = with_apps(&voice_apps());
+    // Spelled close enough: the typo rule, before any sound-alike.
+    let d = the_fire(&mut m, "Open itim.");
+    assert_eq!(d.routine.unwrap().as_str(), "open.com.googlecode.iterm2");
+    let d = the_fire(&mut m, "Okay, close brice.");
+    assert_eq!(d.routine.unwrap().as_str(), "quit.com.brave.browser");
+    // By sound only, marked as a correction the app shows.
+    let d = the_fire(&mut m, "Go back to T tree");
+    assert_eq!(
+        d.routine.as_ref().unwrap().as_str(),
+        "open.com.t3tools.t3code.beta"
+    );
+    let c = d.correction.as_ref().expect("shown as a correction");
+    assert_eq!(c.corrections[0].heard, "T tree");
+    assert_eq!(c.corrections[0].canonical, "T3 Code (Beta)");
+    assert_eq!(
+        c.corrections[0].rule,
+        reflex_types::CorrectionRule::Phonetic
+    );
+    assert!(!d.confirm_correction);
+    let d = the_fire(&mut m, "Close lark.");
+    assert_eq!(
+        d.routine.as_ref().unwrap().as_str(),
+        "quit.com.tinyspeck.slackmacgap"
+    );
+    assert_eq!(d.stage, Stage::Final, "a quit waits for the final");
+    let c = d.correction.as_ref().expect("shown as a correction");
+    assert_eq!(
+        (c.corrections[0].heard.as_str(), c.text.as_str()),
+        ("lark.", "Close Slack.")
+    );
+    assert!(
+        d.confirm_correction,
+        "a quit by sound is confirmed with the name"
+    );
+    // The verb is never guessed.
+    assert!(fired(&say(&mut m, "Then brave.")).is_empty());
+    // "cal" is the start of Calendar, never Cap.
+    let d = the_fire(&mut m, "open cal");
+    assert_eq!(d.routine.unwrap().as_str(), "calendar.open");
+}
+
+#[test]
+fn a_sound_alike_never_opens_a_wrong_app() {
+    // An app really named Item: "open item" is that app.
+    let mut apps = voice_apps();
+    apps.push(("Item", "com.example.item"));
+    let mut m = with_apps(&apps);
+    let d = the_fire(&mut m, "open item");
+    assert_eq!(d.routine.unwrap().as_str(), "open.com.example.item");
+    // Two apps that sound equally close: no match.
+    let mut m = with_apps(&[
+        ("Slack", "com.tinyspeck.slackmacgap"),
+        ("Black", "com.example.black"),
+    ]);
+    let ds = say(&mut m, "close lark");
+    assert!(fired(&ds).is_empty(), "{}", dump(&ds));
+    // A word some trigger uses is never taken for an app by sound.
+    let mut m = with_apps(&voice_apps());
+    assert!(fired(&say(&mut m, "open the week")).is_empty());
+}

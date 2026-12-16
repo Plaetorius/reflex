@@ -180,7 +180,13 @@ prompt grows upward to fit them, up to 240 pt. A prompt that would not fit
 goes to the separate panel instead, which also sizes itself to the whole
 text. If even that does not fit on the screen, Confirm is turned off there
 and only Cancel remains. Yes is refused while any text is cut.
-Return says yes and Esc says no, without a click. The prompt
+Return says yes and Esc says no, without a click. So does the talk key:
+a press whose transcript is exactly a yes word (yes, yeah, yep, confirm,
+do it, go ahead, ok, okay) answers yes, a no word (no, nope, cancel, stop,
+don't) answers no. Case and punctuation do not count; anything else, or any
+extra word ("yes please …"), answers nothing, runs nothing, and the line
+says "say yes or no" while the prompt stays open. The press answers only
+the prompt open when the key went down. The prompt
 takes the keyboard while it is open; on an answer it hides and gives the
 keyboard back before the answer is sent, then the pill comes back, as on
 submit. Return in the first half second does not say yes. A timeout sends
@@ -637,7 +643,7 @@ Engine to shell:
 | `reply`, `step`, `notice` | `text` | fallback text; a step ("would …" in dry run); anything else |
 | `mode` | `mode` | the mode changed |
 | `confirm` | `id`, `description`, `reasons`, `countdown_ms` | ask the user |
-| `confirm_closed` | `id`, `confirmed`, `reason` (`answered`/`timed_out`/`cancelled`) | hide the prompt; always sent before any step the answer allows and before the final status |
+| `confirm_closed` | `id`, `confirmed`, `reason` (`answered` by the shell or by voice/`timed_out`/`cancelled`) | hide the prompt; always sent before any step the answer allows and before the final status |
 | `spend` | `line` | fallback spend figures |
 | `error` | `message` | a line from the shell could not be used |
 | `bye` | | last line |
@@ -737,9 +743,9 @@ again."
 
 ## Known gaps
 
-- About 0.3 s of audio after the talk key goes down is lost while the
-  microphone opens (speech crate). The engine says so in its hello, and the
-  menu shows it.
+- Speech start: the microphone starts at key down. The reflex-voice capture
+  line gives the time to the first sample; the hello and `doctor` point to
+  it.
 - Generated "open X" routines get no hidden-launch PREPARE on partials. The
   matcher only knows bundle ids for apps that have a map.
 - Sound records align entities by looking up their canonical name in the

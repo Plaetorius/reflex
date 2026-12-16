@@ -52,7 +52,7 @@ pub fn default_frames() -> Vec<VerbFrame> {
         ),
         frame(
             "switch to",
-            &["go to", "change to", "jump to"],
+            &["go to", "go back to", "change to", "jump to"],
             &[App, Window, Tab, Conversation],
             &["object"],
             Reversible,

@@ -247,6 +247,12 @@ impl Vocabulary {
         ok.then_some(TYPO_SCORE)
     }
 
+    /// True when `word` is a literal word of some trigger, negative or
+    /// opposite.
+    pub fn is_known(&self, word: &str) -> bool {
+        self.known.contains(word)
+    }
+
     /// True when `word` is a known app name.
     pub fn is_app(&self, word: &str) -> bool {
         self.names

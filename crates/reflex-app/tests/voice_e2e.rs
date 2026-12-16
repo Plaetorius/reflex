@@ -3,7 +3,9 @@
 //! made at test time by `say` (synthetic voice, never committed). For each
 //! file the test holds the talk key over the JSON-lines protocol for the
 //! file's length, releases it, and checks the transcript, the routine, the
-//! outcome and the time from key up to the decision.
+//! outcome and the time from key up to the decision. Then it answers a
+//! confirm prompt by voice ("yes" confirms, "no" declines, "yes please
+//! delete everything" answers nothing) when the engine opens one.
 //!
 //! Skipped, with a line saying why, when this is not macOS, when the speech
 //! models are not in `~/Library/Caches/Reflex/models` (or
@@ -69,6 +71,17 @@ const CASES: &[Case] = &[
     },
 ];
 
+/// Spoken answers to a confirm prompt: "close brave" opens one, then the
+/// answer is said with the talk key. `Some(yes)`: the prompt closes with
+/// that answer. `None`: no answer, the prompt stays open and the line says
+/// "say yes or no". A dry run asks no gate prompt (it shows it as a step),
+/// so in dry run this part reports itself skipped.
+const ANSWERS: &[(&str, Option<bool>)] = &[
+    ("yes", Some(true)),
+    ("no", Some(false)),
+    ("yes please delete everything", None),
+];
+
 /// The longest a decision may take after key up.
 const DECISION_BUDGET: Duration = Duration::from_secs(5);
 
@@ -120,6 +133,15 @@ impl Engine {
     fn send(&mut self, line: &str) {
         writeln!(self.stdin, "{line}").unwrap();
         self.stdin.flush().unwrap();
+    }
+
+    /// Holds the talk key for `len` and a little more (the next test file
+    /// plays), then releases it. Returns the time of key up.
+    fn press(&mut self, len: Duration) -> Instant {
+        self.send(r#"{"type":"talk_down"}"#);
+        std::thread::sleep(len + Duration::from_millis(400));
+        self.send(r#"{"type":"talk_up"}"#);
+        Instant::now()
     }
 
     fn next(&self, until: Instant) -> Option<(Instant, Out)> {
@@ -245,6 +267,26 @@ fn spoken_requests_reach_a_decision_in_dry_run() {
         lengths.push(wav_length(&file));
     }
 
+    // Then, in the order they are pressed: "close brave" and its answer.
+    let mut answer_lengths = Vec::new();
+    for (i, said) in ANSWERS
+        .iter()
+        .flat_map(|(a, _)| ["close brave", a])
+        .enumerate()
+    {
+        let file = wavs.path().join(format!("{:02}.wav", CASES.len() + i + 1));
+        let ok = Command::new("say")
+            .arg("-o")
+            .arg(&file)
+            .arg("--data-format=LEI16@16000")
+            .arg(said)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "say could not write {}", file.display());
+        answer_lengths.push(wav_length(&file));
+    }
+
     let mut engine = start(home.path(), wavs.path());
     // Hello first: it must say dry run, or nothing is pressed.
     let until = Instant::now() + Duration::from_secs(60);
@@ -274,10 +316,7 @@ fn spoken_requests_reach_a_decision_in_dry_run() {
     let mut wrong = Vec::new();
     for (c, len) in CASES.iter().zip(&lengths) {
         let before = last_record(home.path());
-        engine.send(r#"{"type":"talk_down"}"#);
-        std::thread::sleep(*len + Duration::from_millis(400));
-        engine.send(r#"{"type":"talk_up"}"#);
-        let up = Instant::now();
+        let up = engine.press(*len);
         // The intended outcome may already be shown before key up (it is
         // prepared on partials): the decision is the final status, the
         // first event that only comes after the end of the utterance.
@@ -351,6 +390,118 @@ fn spoken_requests_reach_a_decision_in_dry_run() {
                 "{} ms from key up to decision",
                 decided.as_millis()
             ));
+        }
+    }
+
+    // Answering a prompt by voice.
+    for ((said, expect), lens) in ANSWERS.iter().zip(answer_lengths.chunks(2)) {
+        let mut fail = |why: String| wrong.push(format!("answer {said:?}: {why}"));
+        let before = last_record(home.path());
+        engine.press(lens[0]);
+        let until = Instant::now() + Duration::from_secs(30);
+        let mut step = None;
+        let id = loop {
+            let next = engine.next(until);
+            if let Some((_, Out::Step { text })) = &next {
+                step = Some(text.clone());
+            }
+            match next {
+                Some((_, Out::Confirm { id, .. })) => break Some(id),
+                Some((
+                    _,
+                    Out::Status {
+                        state: State::Done | State::Failed | State::Stopped,
+                        ..
+                    },
+                ))
+                | None => break None,
+                Some(_) => {}
+            }
+        };
+        let Some(id) = id else {
+            // A dry run shows a gate's prompt as a step ("would quit …
+            // (asks to confirm: …)") and asks nothing: there is no prompt
+            // to answer. The answers are then not pressed (each file plays
+            // at the next press, in order).
+            if step
+                .as_deref()
+                .is_some_and(|s| s.contains("asks to confirm"))
+            {
+                report.push(format!(
+                    "answer {said:?}: skipped, a dry run asks no prompt ({})",
+                    step.unwrap_or_default()
+                ));
+                break;
+            }
+            fail(format!(
+                "\"close brave\" gave neither a prompt nor a step: {step:?}"
+            ));
+            break;
+        };
+        let up = engine.press(lens[1]);
+        let until = up + Duration::from_secs(30);
+        let mut answered: Option<(bool, Duration)> = None;
+        let mut told = false;
+        let mut status = None;
+        while status.is_none() {
+            let Some((at, o)) = engine.next(until) else {
+                fail("no final status".into());
+                break;
+            };
+            match o {
+                Out::ConfirmClosed {
+                    id: closed,
+                    confirmed,
+                    ..
+                } if closed == id => {
+                    answered.get_or_insert((confirmed, at.saturating_duration_since(up)));
+                }
+                Out::Notice { text } if text == "say yes or no" => {
+                    told = true;
+                    // Not an answer: the prompt is still open; Esc closes it.
+                    engine.send(&format!(r#"{{"type":"confirm","id":{id},"yes":false}}"#));
+                }
+                Out::Status { state, .. }
+                    if matches!(state, State::Done | State::Failed | State::Stopped) =>
+                {
+                    status = Some(state);
+                }
+                _ => {}
+            }
+        }
+        let outcome = last_record(home.path())
+            .filter(|r| Some(r) != before.as_ref())
+            .and_then(|r| r["outcome"].as_str().map(str::to_owned));
+        report.push(format!(
+            "answer {:<30} closed {:<20} outcome {:<14} key-up to answer {}",
+            format!("{said:?}"),
+            format!("{:?}", answered.map(|a| a.0)),
+            outcome.clone().unwrap_or_else(|| "-".into()),
+            answered.map_or("-".into(), |a| format!("{} ms", a.1.as_millis())),
+        ));
+        match expect {
+            Some(yes) => {
+                if answered.map(|a| a.0) != Some(*yes) {
+                    fail(format!("closed {answered:?}"));
+                }
+                if answered.is_some_and(|a| a.1 > DECISION_BUDGET) {
+                    fail(format!("answered after {:?}", answered.map(|a| a.1)));
+                }
+                if *yes != (outcome.as_deref() == Some("dry_run")) {
+                    fail(format!("outcome {outcome:?}"));
+                }
+            }
+            None => {
+                if !told {
+                    fail("no \"say yes or no\"".into());
+                }
+                if answered.map(|a| a.0) != Some(false) {
+                    fail(format!("closed {answered:?}"));
+                }
+                if outcome.as_deref() == Some("dry_run") {
+                    fail(format!("ran: outcome {outcome:?}"));
+                }
+            }
         }
     }
     eprintln!("voice_e2e:\n{}", report.join("\n"));

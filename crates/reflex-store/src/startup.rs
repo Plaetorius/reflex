@@ -522,7 +522,9 @@ impl SqliteStore {
             .chain(&fresh)
             .map(|r| r.id.clone())
             .collect();
-        let menus = crate::menus::admit_menu_routines(self.stored_menu_routines()?, &taken, &ids);
+        let names = app_name_variants(&apps).variants;
+        let menus =
+            crate::menus::admit_menu_routines(self.stored_menu_routines()?, &taken, &ids, &names);
         let menu_n = menus.len();
         fresh.extend(menus);
         *self.generated.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -697,10 +699,10 @@ const GENERIC_WORDS: [&str; 16] = [
 /// The spoken names of every installed app, and the names two apps would
 /// share.
 #[derive(Debug, Default)]
-struct AppNameTable {
+pub(crate) struct AppNameTable {
     /// By lowercased bundle id: the names left after collisions, full
     /// name first. An app whose names all collide has an empty list.
-    variants: BTreeMap<String, Vec<String>>,
+    pub(crate) variants: BTreeMap<String, Vec<String>>,
     /// Names more than one app would have, sorted.
     collisions: Vec<String>,
 }
@@ -839,7 +841,7 @@ pub(crate) fn name_variants(app: &InstalledApp) -> (Vec<String>, Vec<String>) {
 /// is dropped for both unless it is the full name of exactly one of them,
 /// which keeps it: "Code" stays VS Code's, and "T3 Code (Beta)" and "T3
 /// Code (Nightly)" both lose "t3 code".
-fn app_name_variants(apps: &[InstalledApp]) -> AppNameTable {
+pub(crate) fn app_name_variants(apps: &[InstalledApp]) -> AppNameTable {
     let mut per_app: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
     for app in apps {
         let bundle = app.bundle_id.trim();

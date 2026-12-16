@@ -31,15 +31,15 @@ fn menu() -> Vec<MenuItem> {
         item(&["File", "New Note"], Some("cmd+n")),
         item(&["View", "Show Sidebar"], Some("cmd+ctrl+s")),
         item(&["Edit", "Find…"], Some("cmd+f")),
-        item(&["Window", "Find…"], None),
+        item(&["View", "Find…"], None),
         item(&["View", "Enter Full Screen..."], None),
         undo,
         item(&["File", "Delete Note"], Some("cmd+delete")),
         item(&["File", "Share", "Mail"], None),
         item(&["File", "Print…"], Some("cmd+p")),
         item(&["Example Notes", "Quit Example Notes"], Some("cmd+q")),
-        item(&["Window", "Close Window"], Some("cmd+shift+w")),
-        item(&["Window", "Minimize"], Some("cmd+q")),
+        item(&["View", "Close Window"], Some("cmd+shift+w")),
+        item(&["View", "Minimize"], Some("cmd+q")),
         item(&["Apple", "Sleep"], None),
         item(&["File", "Open Recent", "Diary.txt"], None),
     ]
@@ -373,12 +373,24 @@ fn hand_written_open_and_quit_routines_keep_their_triggers() {
     s.add_menu_routines("com.example.Notes", "1", &rs).unwrap();
     let all = s.all_routines(None).unwrap();
     let has = |id: &str| all.iter().any(|r| r.id.as_str() == id);
+    let says = |id: &str, t: &str| {
+        all.iter()
+            .any(|r| r.id.as_str() == id && r.triggers.iter().any(|x| x == t))
+    };
+    // The menu routines keep only the triggers no one else has.
     assert!(
-        !has("menu.com.example.notes.view.show_sidebar"),
+        !says("menu.com.example.notes.view.show_sidebar", "show sidebar"),
         "hand-written wins"
     );
+    assert!(says(
+        "menu.com.example.notes.view.show_sidebar",
+        "show sidebar in example notes"
+    ));
     assert!(
-        !has("menu.com.example.notes.file.open_example_notes"),
+        !says(
+            "menu.com.example.notes.file.open_example_notes",
+            "open example notes"
+        ),
         "open wins"
     );
     assert!(has("menu.com.example.notes.view.show_toolbar"));
@@ -509,4 +521,157 @@ fn a_menu_step_with_another_risk_or_none_is_not_stored() {
             .unwrap(),
         1
     );
+}
+
+fn brave() -> InstalledApp {
+    InstalledApp {
+        name: "Brave Browser".into(),
+        bundle_id: "com.brave.Browser".into(),
+        path: PathBuf::from("Brave Browser.app"),
+    }
+}
+
+fn plain(path: &[&str]) -> MenuItem {
+    item(path, None)
+}
+
+#[test]
+fn items_of_dynamic_menus_never_become_routines() {
+    let mut items = vec![
+        item(&["File", "New Tab"], Some("cmd+t")),
+        // By name, in several languages, at any depth.
+        item(&["Window", "Minimize"], Some("cmd+m")),
+        plain(&["Window", "Project Plan — Edited"]),
+        item(&["History", "Show Full History"], Some("cmd+y")),
+        plain(&["History", "Weekly Report"]),
+        plain(&["Bookmarks", "Bookmarks Bar", "Bank"]),
+        plain(&["Signets", "Banque"]),
+        plain(&["Lesezeichen", "Bank"]),
+        plain(&["Marque-pages", "Banque"]),
+        plain(&["Fenêtre", "Rapport"]),
+        plain(&["Verlauf", "Bericht"]),
+        plain(&["Favorites", "Team Site"]),
+        plain(&["Tab", "Tabs", "Inbox"]),
+        plain(&["Profiles", "Work"]),
+        plain(&["People", "Guest"]),
+        plain(&["Go", "Recent Folders", "Projects"]),
+        plain(&["File", "Open Recent", "Notes"]),
+        plain(&["Archivo", "Abrir recientes", "Notas"]),
+        // Positional shortcuts, in any menu.
+        item(&["Tab", "Select Tab 3"], Some("cmd+3")),
+        item(&["View", "Third Thing"], Some("cmd+shift+3")),
+        // Titles that are content.
+        plain(&["Go", "/Users/someone/Projects"]),
+        plain(&["Go", "~/Documents"]),
+        plain(&["Go", "https://example.com/page"]),
+        plain(&["Go", "someone@example.com"]),
+        plain(&["Go", "Quarterly report.pdf"]),
+        plain(&["Go", "example.org"]),
+        // A fixed command of the Go menu stays.
+        item(&["Go", "Home"], Some("cmd+shift+h")),
+        item(&["View", "Actual Size"], Some("cmd+0")),
+    ];
+    // A big submenu of plain items in a language the list does not know.
+    for i in 0..16 {
+        items.push(plain(&["Fichier", "Zakładki", &format!("Strona {i}")]));
+    }
+    // A submenu of a few plain items stays.
+    items.push(plain(&["View", "Sort By", "Name"]));
+    items.push(plain(&["View", "Sort By", "Date"]));
+    let m = menu_routines_with_skipped(&brave(), &items);
+    let kept: Vec<String> = m.routines.iter().map(|r| r.triggers[0].clone()).collect();
+    assert_eq!(kept, ["new tab", "home", "actual size", "name", "date"]);
+    for (path, why) in &m.skipped {
+        assert_eq!(*why, MenuSkip::PrivateSubmenu, "{path:?}");
+    }
+    assert_eq!(m.skipped.len(), items.len() - 5);
+}
+
+#[test]
+fn the_word_filter_is_the_gates_matcher() {
+    // The gate's own words block an item, in its other languages too, and
+    // a word inside another word does not.
+    let items = [
+        item(&["Edit", "Supprimer la note"], Some("cmd+k")),
+        item(&["Edit", "Senden"], Some("cmd+j")),
+        item(&["Account", "Passwords…"], Some("cmd+u")),
+        // The gate's joined reading: "S-e-n-d" is "send".
+        item(&["Edit", "S-e-n-d Now"], Some("cmd+i")),
+        // "Sender" and "Undelete" hold a word, but not as a whole word.
+        item(&["View", "Sender"], Some("cmd+1+shift")),
+        item(&["View", "Undeleted"], Some("cmd+option+u")),
+    ];
+    let m = menu_routines_with_skipped(&notes(), &items);
+    for title in ["Supprimer la note", "Senden", "Passwords…", "S-e-n-d Now"] {
+        assert!(
+            matches!(skip_of(&m, title), MenuSkip::Unsafe { .. }),
+            "{title}: {:?}",
+            m.skipped
+        );
+    }
+    let kept: Vec<&str> = m.routines.iter().map(|r| r.triggers[0].as_str()).collect();
+    assert!(kept.contains(&"undeleted"), "{kept:?}");
+}
+
+#[test]
+fn a_menu_item_is_also_said_with_the_apps_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = SqliteStore::open(dir.path().join("db.sqlite")).unwrap();
+    let startup = Startup {
+        installed_apps: vec![
+            brave(),
+            InstalledApp {
+                name: "Google Chrome".into(),
+                bundle_id: "com.google.Chrome".into(),
+                path: PathBuf::from("Google Chrome.app"),
+            },
+            InstalledApp {
+                name: "Google Drive".into(),
+                bundle_id: "com.google.drivefs".into(),
+                path: PathBuf::from("Google Drive.app"),
+            },
+        ],
+        ..Startup::default()
+    };
+    s.load_at_start(&startup).unwrap();
+    let items = [item(&["File", "New Tab"], Some("cmd+t"))];
+    let rs = menu_routines(&brave(), &items);
+    s.add_menu_routines("com.brave.Browser", "1", &rs).unwrap();
+    let chrome = menu_routines(&startup.installed_apps[1], &items);
+    s.add_menu_routines("com.google.Chrome", "1", &chrome)
+        .unwrap();
+    let all = s.all_routines(Some(Status::Active)).unwrap();
+    let triggers = |id: &str| {
+        all.iter()
+            .find(|r| r.id.as_str() == id)
+            .map(|r| r.triggers.clone())
+            .unwrap_or_default()
+    };
+    let b = triggers("menu.com.brave.browser.file.new_tab");
+    for t in [
+        "new tab",
+        "new tab in brave",
+        "open a new tab in brave",
+        "new tab in brave browser",
+        "open a new tab in brave browser",
+    ] {
+        assert!(b.contains(&t.to_owned()), "{t} missing from {b:?}");
+    }
+    // Valid for Brave: the matcher prefers the frontmost app's "new tab".
+    let r = all
+        .iter()
+        .find(|r| r.id.as_str() == "menu.com.brave.browser.file.new_tab")
+        .unwrap();
+    assert_eq!(
+        r.valid_for.as_ref().unwrap().app.as_str(),
+        "com.brave.Browser"
+    );
+    let c = triggers("menu.com.google.chrome.file.new_tab");
+    assert!(c.contains(&"new tab".to_owned()), "{c:?}");
+    assert!(c.contains(&"open a new tab in chrome".to_owned()), "{c:?}");
+    // "google" is two apps' word: never a name.
+    assert!(!all
+        .iter()
+        .flat_map(|r| &r.triggers)
+        .any(|t| t.ends_with(" in google")));
 }

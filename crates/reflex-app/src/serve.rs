@@ -7,16 +7,24 @@
 //! [`Out::Confirm`] messages and closes each one when it times out.
 //!
 //! A prompt is confirmed only by an explicit `{"type":"confirm","yes":true}`
-//! with its id, sent before its countdown ends. A timeout, a cancel, a closed
-//! pipe or the engine stopping are all a no.
+//! with its id, or by a talk-key press whose transcript is exactly a yes
+//! word ([`voice_answer`]), before its countdown ends. A timeout, a cancel,
+//! a closed pipe or the engine stopping are all a no.
+//!
+//! While a prompt is open the session thread is waiting for its answer, so
+//! a talk-key press is handled here, not by the session: the transcriber
+//! listens, and only the local speech model's final transcript is read. A
+//! yes word answers yes, a no word answers no; anything else answers
+//! nothing, starts no request and leaves the prompt open.
 
 use crate::confirm::{ChannelConfirmer, ConfirmRequest};
-use crate::events::{Input, UiEvent};
+use crate::events::{Input, Status, UiEvent};
 use crate::protocol::{decode, encode, In, Out, OverlayInfo, TalkKeyInfo, PROTOCOL_VERSION};
 use crate::session::{Parts, Session};
-use reflex_types::Confirmer;
+use reflex_types::{Confirmer, Transcriber, TranscriptUpdate};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -51,6 +59,113 @@ pub struct ServeInfo {
 
 type Pending = Arc<Mutex<HashMap<u64, Sender<bool>>>>;
 
+/// Spoken words that answer an open prompt with yes.
+pub const YES_WORDS: &[&str] = &[
+    "yes", "yeah", "yep", "confirm", "do it", "go ahead", "ok", "okay",
+];
+
+/// Spoken words that answer an open prompt with no.
+pub const NO_WORDS: &[&str] = &["no", "nope", "cancel", "stop", "dont"];
+
+/// What the line shows when a press while a prompt is open was not an
+/// answer.
+pub const SAY_YES_OR_NO: &str = "say yes or no";
+
+/// The answer a transcript gives to an open prompt: `Some(true)` for
+/// exactly one of [`YES_WORDS`], `Some(false)` for exactly one of
+/// [`NO_WORDS`], `None` for anything else. Case and punctuation do not
+/// count ("Yes." and "Don't!" answer); any other word does ("yes please"
+/// answers nothing). A plain match: no model decides.
+pub fn voice_answer(transcript: &str) -> Option<bool> {
+    let mut plain = String::with_capacity(transcript.len());
+    for c in transcript.chars() {
+        if c.is_alphanumeric() {
+            plain.extend(c.to_lowercase());
+        } else if c == '\'' || c == '\u{2019}' {
+            // "don't" and "don’t" are one word.
+        } else {
+            plain.push(' ');
+        }
+    }
+    let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    if YES_WORDS.contains(&plain.as_str()) {
+        Some(true)
+    } else if NO_WORDS.contains(&plain.as_str()) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// A talk-key press taken while a prompt was open: what its key up or
+/// cancel must reach.
+struct AnswerPress {
+    /// Set by a talk-key cancel: the press answers nothing.
+    dropped: Arc<AtomicBool>,
+}
+
+/// Starts listening for a spoken answer. The transcript is read on its own
+/// thread; when the transcriber closes the channel (after key up), the
+/// prompt that was open at key down is answered if it still is, or the
+/// line says [`SAY_YES_OR_NO`]. `None` when no prompt is open.
+fn listen_for_answer(
+    transcriber: &Arc<dyn Transcriber>,
+    pending: &Pending,
+    out: &Sender<Out>,
+) -> Option<AnswerPress> {
+    // The press answers the prompt open at key down, and only that one: a
+    // prompt that opens later needs its own answer.
+    let id = pending.lock().ok().and_then(|p| p.keys().max().copied())?;
+    let rx = match transcriber.start() {
+        Ok(rx) => rx,
+        Err(e) => {
+            let _ = out.send(Out::Notice {
+                text: format!("speech: {e}; answer with Return or Esc"),
+            });
+            return None;
+        }
+    };
+    let _ = out.send(Out::from(UiEvent::Status(Status::Listening)));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (pending, out, gone) = (pending.clone(), out.clone(), dropped.clone());
+    std::thread::spawn(move || {
+        let mut heard = Vec::new();
+        for ev in rx {
+            if let TranscriptUpdate::Final(t) = ev.update {
+                heard.push(t);
+            }
+        }
+        let answer = match gone.load(Ordering::SeqCst) {
+            true => None,
+            false => voice_answer(&heard.join(" ")),
+        };
+        let open = pending.lock().ok().and_then(|mut p| match answer {
+            Some(_) => p.remove(&id).map(Some),
+            None => p.contains_key(&id).then_some(None),
+        });
+        // The prompt closed while the key was held (and the request may
+        // have ended, or a newer prompt be open): nothing is answered.
+        let Some(reply) = open else {
+            let busy = pending.lock().is_ok_and(|p| !p.is_empty());
+            let state = if busy { Status::Working } else { Status::Idle };
+            let _ = out.send(Out::from(UiEvent::Status(state)));
+            return;
+        };
+        // Back to the request that waits for the answer.
+        let _ = out.send(Out::from(UiEvent::Status(Status::Working)));
+        match (reply, answer) {
+            (Some(reply), Some(yes)) => close(&out, id, reply, yes, "answered"),
+            _ if gone.load(Ordering::SeqCst) => {}
+            _ => {
+                let _ = out.send(Out::Notice {
+                    text: SAY_YES_OR_NO.into(),
+                });
+            }
+        }
+    });
+    Some(AnswerPress { dropped })
+}
+
 /// Closes one prompt: `confirm_closed` goes on the wire FIRST, and only
 /// then is the waiting confirmer answered. The session thread is blocked on
 /// that answer, so everything it sends afterwards (steps, the final status)
@@ -76,6 +191,24 @@ fn close_all(pending: &Pending, out: &Sender<Out>, reason: &str) {
     };
     for (id, reply) in open {
         close(out, id, reply, false, reason);
+    }
+}
+
+/// Key up (or, `dropped`, a cancel) of a press taken for an answer: the
+/// microphone closes, and the transcript thread answers when its channel
+/// closes.
+fn end_answer(
+    press: Option<AnswerPress>,
+    transcriber: &Option<Arc<dyn Transcriber>>,
+    dropped: bool,
+) {
+    if let Some(press) = press {
+        if dropped {
+            press.dropped.store(true, Ordering::SeqCst);
+        }
+        if let Some(t) = transcriber {
+            t.stop();
+        }
     }
 }
 
@@ -167,6 +300,7 @@ where
         speech: info.speech,
         permissions: info.permissions.as_ref().map(|p| p.read()),
     });
+    let transcriber = parts.transcriber.clone();
     let sink = {
         let out = out_tx.clone();
         Arc::new(move |e: UiEvent| {
@@ -213,6 +347,9 @@ where
         });
     }
 
+    // A talk-key press that began while a prompt was open: its key up and
+    // cancel are this loop's too, even if the prompt closed meanwhile.
+    let mut answering: Option<AnswerPress> = None;
     for line in reader.lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -277,7 +414,29 @@ where
             }
             In::Quit => break,
             In::Typed { text } => Input::Typed(text),
+            In::TalkDown if answering.is_some() => continue,
+            In::TalkDown if pending.lock().is_ok_and(|p| !p.is_empty()) => {
+                // The session waits for this prompt's answer: the press is
+                // an answer or nothing, never a new request.
+                match &transcriber {
+                    Some(t) => answering = listen_for_answer(t, &pending, &out_tx),
+                    None => {
+                        let _ = out_tx.send(Out::Notice {
+                            text: "speech is not wired yet: answer with Return or Esc".into(),
+                        });
+                    }
+                }
+                continue;
+            }
             In::TalkDown => Input::TalkDown,
+            In::TalkUp if answering.is_some() => {
+                end_answer(answering.take(), &transcriber, false);
+                continue;
+            }
+            In::TalkCancel if answering.is_some() => {
+                end_answer(answering.take(), &transcriber, true);
+                continue;
+            }
             In::TalkUp => Input::TalkUp,
             In::TalkCancel => Input::TalkCancel,
             In::SetMode { mode } => Input::SetMode(mode.into()),

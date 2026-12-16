@@ -562,9 +562,8 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
     }
 }
 
-/// The known gap of the speech crate, shown in the hello and by `doctor`.
-pub const SPEECH_GAP: &str =
-    "known gap: about 0.3 s of audio after the talk key goes down is lost while the microphone opens";
+/// When speech starts, shown in the hello and by `doctor`.
+pub const SPEECH_GAP: &str = "speech start: the microphone starts at key down; see the reflex-voice capture line for the time to the first sample";
 
 fn serve_command(o: &Options) -> i32 {
     let config = load_config();
