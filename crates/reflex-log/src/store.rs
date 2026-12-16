@@ -176,7 +176,7 @@ impl Store {
     fn ensure_parent(&self) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(Error::io("create directory", parent))?;
+                create_private_dir(parent)?;
             }
         }
         Ok(())
@@ -205,6 +205,7 @@ impl Store {
         let file = opts
             .open(&lock_path)
             .map_err(Error::io("open", &lock_path))?;
+        make_private(&file, &lock_path)?;
         #[cfg(unix)]
         {
             use rustix::fs::{flock, FlockOperation};
@@ -233,6 +234,10 @@ impl Store {
         let mut file = opts
             .open(&self.path)
             .map_err(Error::io("open", &self.path))?;
+        // `mode` applies only when the file is created: a file that exists
+        // with looser bits (moved from an older location, or made by hand)
+        // is brought back to 0600 before anything is appended to it.
+        make_private(&file, &self.path)?;
         let len = file
             .metadata()
             .map_err(Error::io("inspect", &self.path))?
@@ -460,6 +465,46 @@ impl Store {
         self.path
             .with_file_name(format!(".{name}.tmp-{}-{n}", std::process::id()))
     }
+}
+
+/// Creates `dir` and any missing parents with mode 0700, so the folders
+/// Reflex makes for its logs are not listable by other users. A directory
+/// that already exists is left as it is: `--file` may point into a shared
+/// folder whose mode is not ours to change.
+pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .map_err(Error::io("create directory", dir))
+}
+
+/// Removes group and other permission bits from an open log file.
+pub(crate) fn make_private(file: &File, path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file
+            .metadata()
+            .map_err(Error::io("inspect", path))?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            file.set_permissions(fs::Permissions::from_mode(mode & 0o700))
+                .map_err(Error::io("restrict", path))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (file, path);
+    Ok(())
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {

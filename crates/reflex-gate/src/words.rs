@@ -67,11 +67,16 @@ pub enum Concept {
     Unsubscribe,
     /// Cancelling a subscription, plan, membership or order.
     CancelSubscription,
+    /// An irreversible system action: logging out, restarting, shutting
+    /// down or locking the machine (emptying the trash is under
+    /// [`Concept::Erase`]). These always ask, whatever their source: a
+    /// button, a menu item or a `Call` such as `system.lock_screen`.
+    System,
 }
 
 impl Concept {
     /// Every concept, in specification order.
-    pub const ALL: [Concept; 14] = [
+    pub const ALL: [Concept; 15] = [
         Concept::Send,
         Concept::Submit,
         Concept::Post,
@@ -86,6 +91,7 @@ impl Concept {
         Concept::SignIn,
         Concept::Unsubscribe,
         Concept::CancelSubscription,
+        Concept::System,
     ];
 
     /// True for the credential family: password, credentials and sign in.
@@ -249,6 +255,32 @@ pub const RISK_WORDS: &[(Concept, Lang, &[&str])] = &[
     ]),
     (C::CancelSubscription, L::It, &[
         "annulla abbonamento", "annulla l'abbonamento", "disdici", "disdire", "disdetta",
+    ]),
+    // irreversible system actions: log out, restart, shut down, lock. The
+    // names follow the Apple menu of macOS in each language. Locking is
+    // listed as a phrase only: a bare "lock" also locks a note or a layer.
+    (C::System, L::En, &[
+        "log out", "logout", "log off", "logoff", "restart", "reboot", "shut down",
+        "shutdown", "power off", "lock screen", "lock the screen",
+    ]),
+    (C::System, L::Fr, &[
+        "fermer la session", "redémarrer", "redémarrage", "éteindre", "verrouiller l'écran",
+    ]),
+    (C::System, L::Es, &[
+        "cerrar sesión", "cerrar la sesión", "reiniciar", "apagar", "apagar equipo",
+        "bloquear pantalla", "bloquear la pantalla",
+    ]),
+    (C::System, L::De, &[
+        "abmelden", "neustart", "neu starten", "ausschalten", "herunterfahren",
+        "bildschirm sperren",
+    ]),
+    (C::System, L::Pt, &[
+        "encerrar sessão", "terminar sessão", "reiniciar", "desligar", "bloquear tela",
+        "bloquear ecrã",
+    ]),
+    (C::System, L::It, &[
+        "termina sessione", "riavvia", "riavviare", "spegni", "spegnere", "blocca schermo",
+        "blocca lo schermo",
     ]),
 ];
 

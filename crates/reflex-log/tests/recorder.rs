@@ -268,7 +268,11 @@ fn actions_go_to_a_second_file_when_enabled() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(lines, [a]);
+    // Everything but the typed text is kept as is.
+    let mut expected = a.clone();
+    expected.action = StepAction::Type("<redacted>".into());
+    assert_eq!(lines, [expected]);
+    assert!(!fs::read_to_string(&path).unwrap().contains("hi there"));
     // The request log holds only the request.
     assert_eq!(Store::new(dir.log()).load().unwrap().records().count(), 1);
 }

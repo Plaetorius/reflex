@@ -41,8 +41,8 @@ pub mod time;
 pub use error::{Error, Result};
 pub use label::{label_selected, label_session, LabelSummary, Selection};
 pub use record::{tier_from_number, tier_number, Label, Record, Source};
-pub use recorder::{forget, LogOptions, RequestLog};
-pub use report::{render_text, Report, Verdict};
+pub use recorder::{forget, redact_typed, LogOptions, RequestLog, REDACTED};
+pub use report::{render_text, Confirmations, Report, Verdict};
 pub use store::{
     CorruptLine, EntryRef, Log, Store, ACTIONS_FILE, CORRECTIONS_FILE, REQUESTS_FILE, SOUNDS_FILE,
 };

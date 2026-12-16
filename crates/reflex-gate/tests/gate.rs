@@ -152,8 +152,14 @@ fn every_concept_language_group_has_handwritten_positive() {
         (Concept::CancelSubscription, Lang::De, "Abo kündigen"),
         (Concept::CancelSubscription, Lang::Pt, "Cancelar assinatura"),
         (Concept::CancelSubscription, Lang::It, "Annulla abbonamento"),
+        (Concept::System, Lang::En, "Shut Down"),
+        (Concept::System, Lang::Fr, "Redémarrer"),
+        (Concept::System, Lang::Es, "Cerrar sesión"),
+        (Concept::System, Lang::De, "Bildschirm sperren"),
+        (Concept::System, Lang::Pt, "Desligar"),
+        (Concept::System, Lang::It, "Riavvia"),
     ];
-    assert_eq!(Concept::ALL.len(), 14);
+    assert_eq!(Concept::ALL.len(), 15);
     assert_eq!(Lang::ALL.len(), 6);
     for c in Concept::ALL {
         for l in Lang::ALL {

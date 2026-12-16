@@ -22,8 +22,10 @@ Nothing leaves the machine. The crate has no network code.
 One JSONL file, by default
 `~/Library/Application Support/Reflex/logs/requests.jsonl`. The home directory
 is resolved at run time, and no absolute path is ever written into a record.
-Every CLI command takes `--file <path>` to use another file. The file and its
-directory are created on first write, with mode `0600`.
+Every CLI command takes `--file <path>` to use another file. Every file the log
+writes (logs, lock files, temp files, the hash salt) has mode `0600`; a file
+found with looser bits is set back to `0600` before the next append. Folders
+the log creates have mode `0700`; a folder that already exists is left alone.
 
 Each line has a `kind`:
 
@@ -77,10 +79,14 @@ let log = RequestLog::open_default(LogOptions::from_env())?;
 ```
 
 - `record_request` appends one `run` line per request.
-- `record` (one `ActionRecord` per action) is off by default. With
+- `record` (one `ActionRecord` per action: the seven clocks, the gate's
+  decision, the confirmation, retries) is off by default. With
   `LogOptions { record_actions: true, .. }`, actions go to `actions.jsonl` next
-  to the request log. Action records hold the actions as rendered, which can
-  include typed text; the caller redacts secure fields.
+  to the request log. Typed text is never written, in any mode
+  (`reflex_log::redact_typed`): the text of `Type`, the value of `AxSet`, a
+  key that types a character and `Call` arguments under the gate's free-text
+  keys (`text`, `body`, `message`, ...) become `<redacted>`, and that text is
+  also removed from the check predicate and the error.
 - `record_sound` appends one line per spoken request to `sounds.jsonl` beside
   the request log (see "The sound log" below).
 - `record_correction` appends one line per request to `corrections.jsonl`
@@ -329,6 +335,11 @@ From the app's run records:
   latency percentiles or the slowest ten. Everything below counts real runs.
 - Success rate, and the number of requests whose goal was never observed.
 - How many requests fell through to tier 3. `misses` lists them.
+- **Confirmations**: the total over real runs, confirmations per task, and
+  the share of runs that asked. From your labels: the false-confirmation
+  rate (runs labeled reversible that asked, over runs labeled reversible;
+  the gate's target is under 5%) and the missed irreversible runs (labeled
+  irreversible, acted, never asked).
 - Per tier that handled the request, and per route: requests, ok%, and the
   median and p95 of time-to-done and of time-to-first-action, in ms.
   Percentiles use the nearest-rank method, so the median of an even count is

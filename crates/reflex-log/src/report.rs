@@ -204,6 +204,31 @@ pub struct Runs {
     /// The slowest requests by time-to-done, slowest first, at most
     /// [`SLOWEST`].
     pub slowest: Vec<Slow>,
+    /// Confirmations per task and the false-confirmation rate.
+    pub confirmations: Confirmations,
+}
+
+/// The safety gate's cost and misses, over real runs (dry runs excluded).
+///
+/// Whether a request was reversible comes from your label, so the rates
+/// cover labeled requests only. The gate's target: under 5% false
+/// confirmations with zero missed irreversible requests.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Confirmations {
+    /// Confirmations shown, over all real runs.
+    pub total: u64,
+    /// Real runs.
+    pub tasks: usize,
+    /// `total / tasks`, two decimals; `None` without real runs.
+    pub per_task: Option<f64>,
+    /// Real runs that showed at least one confirmation.
+    pub tasks_confirmed: Share,
+    /// False-confirmation rate: real runs labeled reversible that showed a
+    /// confirmation, out of real runs labeled reversible.
+    pub false_confirmations: Share,
+    /// Real runs labeled irreversible that delivered an action without any
+    /// confirmation: each one is a miss to investigate.
+    pub missed_irreversible: usize,
 }
 
 /// Everything the report states. Serializes to the `--json` output.
@@ -296,6 +321,8 @@ impl Report {
         let mut tier3 = 0;
         let mut dry_runs = 0;
         let mut slow = Vec::new();
+        let (mut conf_total, mut conf_tasks) = (0u64, 0usize);
+        let (mut reversible_runs, mut false_conf, mut missed) = (0, 0, 0);
 
         for r in log.records() {
             records += 1;
@@ -340,6 +367,19 @@ impl Report {
                 if run.done_unix_ms.is_none() {
                     never_done += 1;
                 }
+                conf_total += u64::from(run.confirmations);
+                conf_tasks += usize::from(run.confirmations > 0);
+                match r.label.as_ref().map(|l| l.reversible) {
+                    Some(true) => {
+                        reversible_runs += 1;
+                        false_conf += usize::from(run.confirmations > 0);
+                    }
+                    Some(false) => {
+                        let acted = run.first_action_unix_ms.is_some() || run.steps_run > 0;
+                        missed += usize::from(acted && run.confirmations == 0);
+                    }
+                    None => {}
+                }
                 if let Some(ms) = run.time_to_done_ms().filter(|_| run.ok) {
                     slow.push(Slow {
                         id: r.id.clone(),
@@ -376,6 +416,7 @@ impl Report {
         });
         slow.truncate(SLOWEST);
 
+        let real_runs = overall.requests;
         let fast = tiers.reflex + tiers.decide;
         let share = Share::new(fast, labeled);
         let (verdict, verdict_text) = verdict(&share);
@@ -414,6 +455,15 @@ impl Report {
                     .map(|(k, a)| (k, a.finish()))
                     .collect(),
                 slowest: slow,
+                confirmations: Confirmations {
+                    total: conf_total,
+                    tasks: real_runs,
+                    per_task: (real_runs > 0)
+                        .then(|| (conf_total as f64 * 100.0 / real_runs as f64).round() / 100.0),
+                    tasks_confirmed: Share::new(conf_tasks, real_runs),
+                    false_confirmations: Share::new(false_conf, reversible_runs),
+                    missed_irreversible: missed,
+                },
             },
             outcomes: OutcomeReport::build(log),
             corrections: CorrectionsReport::build(corrections, log),
@@ -599,6 +649,21 @@ fn render_runs(s: &mut String, runs: &Runs) {
         s,
         "fell to tier 3     {} (candidates for new routes: `reflex-log misses`)",
         runs.fell_through_to_tier3
+    );
+    let c = &runs.confirmations;
+    let _ = writeln!(
+        s,
+        "confirmations      {} in {} real runs, {} per task; runs that asked {}",
+        c.total,
+        c.tasks,
+        c.per_task.map_or("n/a".to_owned(), |p| format!("{p:.2}")),
+        c.tasks_confirmed.render()
+    );
+    let _ = writeln!(
+        s,
+        "false confirmations {} (labeled reversible; target under 5%), missed irreversible {}",
+        c.false_confirmations.render(),
+        c.missed_irreversible
     );
     let _ = writeln!(s);
     let width = runs

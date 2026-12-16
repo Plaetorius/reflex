@@ -226,7 +226,8 @@ that actually loses work is gated.
 
 `src/words.rs` holds the list as a const table grouped by concept (send,
 submit, post, delete, remove, erase, buy, pay, transfer, password,
-credentials, sign in, unsubscribe, cancel subscription) and language (English,
+credentials, sign in, unsubscribe, cancel subscription, and system: log out,
+restart, shut down, lock screen) and language (English,
 French, Spanish, German, Portuguese, Italian), with common inflections spelled
 out. Entries are normalized when the gate is built and matched as whole words
 or whole phrases: `post` does not match `postpone`, `password` does not match
@@ -296,7 +297,7 @@ cargo fmt -p reflex-gate -- --check
 Unit tests for the normalization pipeline live in `src/normalize.rs`.
 Integration tests:
 
-- `tests/gate.rs`, `tests/coverage.rs`: each word rule, evasions, all 14
+- `tests/gate.rs`, `tests/coverage.rs`: each word rule, evasions, all 15
   concepts in all 6 languages, false positives, back-out.
 - `tests/role_and_eval.rs`: role context and where it never applies, the two
   exceptions against a declared risk, the evaluation set (zero missed
@@ -308,6 +309,13 @@ Integration tests:
   chord table (every entry confirms whatever the label and role), control
   chords, plain keys outside a text input, and activations with an unknown
   target.
+- `tests/system_and_adversarial.rs`: irreversible system actions (empty
+  trash, log out, restart, shut down, lock) ask as buttons, menu items and
+  calls (`system.lock_screen`) in the six languages with no declared risk;
+  the first word of every concept and language survives zero-width joiners
+  inside it, full-width letters, a combining mark and Cyrillic or Greek
+  lookalikes; evasions in dialog text and call names; a declared risk label
+  only raises.
 - `tests/context.rs`: dialog text, back-out in a risky dialog, neutral
   affirmatives with unknown dialog text, the "Save changes?" sheet, and verb
   frame risk classes arriving as declared risks (amendment 2).

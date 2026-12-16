@@ -41,10 +41,12 @@ impl Hasher {
         let path: PathBuf = dir.join(SALT_FILE);
         if let Ok(bytes) = fs::read(&path) {
             if let Ok(salt) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                let file = fs::File::open(&path).map_err(Error::io("open", &path))?;
+                crate::store::make_private(&file, &path)?;
                 return Ok(Hasher { salt });
             }
         }
-        fs::create_dir_all(dir).map_err(Error::io("create directory", dir))?;
+        crate::store::create_private_dir(dir)?;
         let mut salt = [0u8; 32];
         fs::File::open("/dev/urandom")
             .and_then(|mut f| f.read_exact(&mut salt))
@@ -56,9 +58,9 @@ impl Hasher {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        opts.open(&path)
-            .and_then(|mut f| f.write_all(&salt))
-            .map_err(Error::io("write", &path))?;
+        let mut file = opts.open(&path).map_err(Error::io("write", &path))?;
+        crate::store::make_private(&file, &path)?;
+        file.write_all(&salt).map_err(Error::io("write", &path))?;
         Ok(Hasher { salt })
     }
 

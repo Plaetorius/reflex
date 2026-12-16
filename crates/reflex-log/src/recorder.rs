@@ -23,8 +23,9 @@ pub struct LogOptions {
     /// identical requests still group together.
     pub hash_requests: bool,
     /// Also append every [`ActionRecord`] to `actions.jsonl` beside the
-    /// request log. Action records hold the actions as rendered, which can
-    /// include typed text (secure fields are redacted by the caller).
+    /// request log: the seven clocks, the gate's decision, the confirmation
+    /// and retries of each action. Typed text is never written: see
+    /// [`RequestLog::write_action`].
     pub record_actions: bool,
 }
 
@@ -171,22 +172,23 @@ impl RequestLog {
         store.append_raw_line(line.as_bytes())
     }
 
-    /// Appends one action record, when actions are recorded. In hashed mode
-    /// the request is hashed and the action passes through
-    /// [`reflex_types::StepAction::redacted`], so no typed text is kept.
+    /// Appends one action record, when actions are recorded.
+    ///
+    /// Typed text values are never written, whatever the mode: the action
+    /// passes through [`redact_typed`], which hides the text of `Type`, the
+    /// value of `AxSet`, a key press that types a character and every
+    /// `Call` argument under a free-text key, and removes that text from the
+    /// check predicate and the error. In hashed mode the request is hashed
+    /// too.
     pub fn write_action(&self, action: &ActionRecord) -> Result<()> {
         let Some(store) = &self.actions else {
             return Ok(());
         };
-        match &self.hasher {
-            None => store.append_json(action),
-            Some(h) => {
-                let mut a = action.clone();
-                a.request = h.hash(&action.request);
-                a.action = action.action.redacted();
-                store.append_json(&a)
-            }
+        let mut a = redact_typed(action);
+        if let Some(h) = &self.hasher {
+            a.request = h.hash(&action.request);
         }
+        store.append_json(&a)
     }
 
     /// Appends that failed since this log was opened.
@@ -217,6 +219,62 @@ impl Recorder for RequestLog {
     fn record_correction(&self, record: &CorrectionRecord) {
         self.count(self.write_correction(record));
     }
+}
+
+/// What replaces typed text in an action record.
+pub const REDACTED: &str = "<redacted>";
+
+/// `record` with every typed text value removed.
+///
+/// - The action becomes [`reflex_types::StepAction::redacted`]: the text of
+///   `Type`, the value of `AxSet` and a key press that types a character are
+///   replaced by [`REDACTED`].
+/// - A `Call` keeps its name and its arguments, except the values under the
+///   gate's free-text keys ([`reflex_gate::FREE_TEXT_KEYS`]: `text`,
+///   `body`, `message` and similar), which are message content.
+/// - Each hidden value is also replaced wherever it appears in the check
+///   predicate and the error, which render slot values.
+pub fn redact_typed(record: &ActionRecord) -> ActionRecord {
+    use reflex_types::StepAction;
+    let mut out = record.clone();
+    let mut hidden: Vec<String> = Vec::new();
+    match &record.action {
+        StepAction::Type(text) => hidden.push(text.clone()),
+        StepAction::AxSet { value, .. } => hidden.push(value.clone()),
+        StepAction::Call { name, args } => {
+            let mut kept = args.clone();
+            for (key, value) in kept.iter_mut() {
+                if reflex_gate::FREE_TEXT_KEYS.contains(&key.to_lowercase().as_str()) {
+                    hidden.push(std::mem::replace(value, REDACTED.to_owned()));
+                }
+            }
+            out.action = StepAction::Call {
+                name: name.clone(),
+                args: kept,
+            };
+        }
+        _ => {}
+    }
+    if !matches!(record.action, StepAction::Call { .. }) {
+        out.action = record.action.redacted();
+    }
+    // A single character is too short to search for without destroying the
+    // rest of the text; it is hidden in the action only.
+    hidden.retain(|h| h.trim().chars().count() > 1);
+    let scrub = |s: &mut String| {
+        for h in &hidden {
+            if s.contains(h.as_str()) {
+                *s = s.replace(h.as_str(), REDACTED);
+            }
+        }
+    };
+    if let Some(check) = out.check.as_mut() {
+        scrub(&mut check.predicate);
+    }
+    if let Some(error) = out.error.as_mut() {
+        scrub(error);
+    }
+    out
 }
 
 /// Deletes the request log at `requests_path` and everything kept beside

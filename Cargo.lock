@@ -1928,8 +1928,10 @@ dependencies = [
 name = "reflex-ax"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "fixture-app",
  "libc",
+ "objc2",
  "objc2-app-kit",
  "objc2-application-services",
  "objc2-core-foundation",
@@ -1995,6 +1997,7 @@ dependencies = [
 name = "reflex-log"
 version = "0.1.0"
 dependencies = [
+ "reflex-gate",
  "reflex-types",
  "rustix",
  "serde",
@@ -2019,6 +2022,8 @@ name = "reflex-plan"
 version = "0.1.0"
 dependencies = [
  "fixture-app",
+ "reflex-ax",
+ "reflex-gate",
  "reflex-types",
  "serde",
  "serde_json",
