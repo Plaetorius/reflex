@@ -88,23 +88,24 @@ private final class PassThroughLabel: NSTextField {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
-/// The small glyph at the pill's left: an indigo dot with an R, like the
-/// app icon.
+/// The return-key mark at the pill's right: Return sends the request.
 private final class GlyphView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override func draw(_ dirtyRect: NSRect) {
-        let r = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let path = NSBezierPath(ovalIn: r)
-        NSGradient(starting: NSColor(calibratedRed: 0.42, green: 0.34, blue: 0.95, alpha: 1),
-                   ending: NSColor(calibratedRed: 0.20, green: 0.13, blue: 0.55, alpha: 1))?
-            .draw(in: path, angle: -90)
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: bounds.height * 0.58, weight: .heavy),
-            .foregroundColor: NSColor.white,
-        ]
-        let s = NSAttributedString(string: "R", attributes: attrs)
-        let size = s.size()
-        s.draw(at: NSPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2))
+        let config = NSImage.SymbolConfiguration(pointSize: bounds.height * 0.72, weight: .semibold)
+        guard let symbol = NSImage(systemSymbolName: "return", accessibilityDescription: "Return sends")?
+            .withSymbolConfiguration(config) else { return }
+        let size = symbol.size
+        let rect = NSRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2,
+                          width: size.width, height: size.height)
+        // Tint the template symbol with the secondary label colour.
+        let tinted = NSImage(size: size, flipped: false) { r in
+            symbol.draw(in: r)
+            NSColor.secondaryLabelColor.set()
+            r.fill(using: .sourceAtop)
+            return true
+        }
+        tinted.draw(in: rect)
     }
 }
 
@@ -260,7 +261,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered, defer: true)
 
-        // The pill: glyph, field, badge, all on the drag surface.
+        // The pill: badge, field, return mark, all on the drag surface.
         field.placeholderString = "Ask Reflex"
         field.font = .systemFont(ofSize: 12.5)
         field.isBordered = false
@@ -571,10 +572,12 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         }
         pill.frame = NSRect(x: ((b.width - pillW) / 2).rounded(), y: m, width: pillW, height: h)
         let pb = pill.bounds
-        glyph.frame = NSRect(x: 7, y: (h - 17) / 2, width: 17, height: 17)
+        // DRY / REAL on the left, the field, the return mark on the right.
         let badgeW: CGFloat = badge.mode == .real ? 32 : 28
-        badge.frame = NSRect(x: pb.width - badgeW - 8, y: (h - 14) / 2, width: badgeW, height: 14)
-        field.frame = NSRect(x: 30, y: (h - 17) / 2, width: max(10, badge.frame.minX - 6 - 30), height: 17)
+        badge.frame = NSRect(x: 8, y: (h - 14) / 2, width: badgeW, height: 14)
+        glyph.frame = NSRect(x: pb.width - 17 - 9, y: (h - 17) / 2, width: 17, height: 17)
+        let fieldX = badge.frame.maxX + 7
+        field.frame = NSRect(x: fieldX, y: (h - 17) / 2, width: max(10, glyph.frame.minX - 6 - fieldX), height: 17)
         field.font = .systemFont(ofSize: expanded ? 13 : 12.5)
         field.takesMouse = expanded
 
