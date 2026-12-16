@@ -494,6 +494,8 @@ pub struct Session {
     utterances: u64,
     connected: Arc<AtomicBool>,
     connecting: Option<JoinHandle<()>>,
+    /// Cancels the background connection when the fallback is switched.
+    connect_cancel: CancelToken,
     vocab: VocabState,
     /// App queries resolved by an on-demand lookup ("zorb" → the routine
     /// that opens Zorblax Beta), so the same request runs again without
@@ -733,6 +735,7 @@ impl Session {
             utterances: 0,
             connected: Arc::new(AtomicBool::new(false)),
             connecting: None,
+            connect_cancel: CancelToken::new(),
             vocab: VocabState::default(),
             found: HashMap::new(),
             found_names: Vec::new(),
@@ -860,15 +863,25 @@ impl Session {
                 }
             }
             SessionSetting::Fallback(f) => {
+                // Every holder of the old fallback stops: the spoken-forms
+                // job, and a warm connection being opened. A pick or a plan
+                // runs only inside a request, and this applies between
+                // requests, so none is in flight.
+                self.vocab.stop_job.store(true, Ordering::SeqCst);
+                self.vocab.stop_job = Arc::new(AtomicBool::new(false));
+                self.connect_cancel.cancel();
+                self.connect_cancel = CancelToken::new();
+                self.connected = Arc::new(AtomicBool::new(false));
+                self.connecting = None;
                 self.parts.planner = f.planner;
                 self.parts.picker = f.picker;
                 if let Some(v) = self.parts.vocab.as_mut() {
                     v.planner = f.vocab_planner;
                     v.forms = f.forms;
                 }
-                // A new planner opens its own connection when needed.
-                self.connected = Arc::new(AtomicBool::new(false));
-                self.connecting = None;
+                if self.vocab.on {
+                    self.start_forms_job();
+                }
             }
         }
     }
@@ -2430,8 +2443,9 @@ impl Session {
             return;
         }
         let connected = self.connected.clone();
+        let cancel = self.connect_cancel.clone();
         self.connecting = Some(std::thread::spawn(move || {
-            if planner.connect(&CancelToken::new()).is_ok() {
+            if planner.connect(&cancel).is_ok() && !cancel.is_cancelled() {
                 connected.store(true, Ordering::SeqCst);
             }
         }));
@@ -2713,6 +2727,12 @@ impl Session {
         }
         self.vocab.on = true;
         self.enable_correction();
+        self.start_forms_job();
+    }
+
+    /// Starts the spoken-forms job when a source of extra forms is wired,
+    /// with the current stop flag.
+    fn start_forms_job(&mut self) {
         let Some(vp) = &self.parts.vocab else { return };
         if let (Some(forms), Some(terms)) = (vp.forms.clone(), vp.terms.clone()) {
             let busy = self.vocab.busy.clone();
@@ -3387,10 +3407,14 @@ fn spoken_forms_job(
             .into_iter()
             .filter(|t| t.source.may_leave_the_machine_for_spoken_forms())
             .collect();
-        if eligible.is_empty() {
+        // The fallback may have been turned off meanwhile: nothing leaves.
+        if eligible.is_empty() || stop.load(Ordering::SeqCst) {
             continue;
         }
         let (found, _error) = forms.extra_forms(&eligible);
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
         for (canonical, f) in found {
             if eligible.iter().any(|t| t.canonical == canonical) {
                 terms.add_spoken_forms(&canonical, &f);

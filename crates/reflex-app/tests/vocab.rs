@@ -1243,3 +1243,63 @@ fn an_on_screen_correction_never_reaches_the_search_url() {
     .unwrap();
     assert!(log.contains("q=Zorblax%20Quantum"), "{log}");
 }
+
+// ----- Turning the fallback off stops every caller of the provider -----
+
+/// Counts its calls and finds nothing, so the job keeps asking.
+#[derive(Default)]
+struct CountForms(AtomicUsize);
+
+impl SpokenFormsSource for CountForms {
+    fn extra_forms(&self, _terms: &[Term]) -> (Vec<(String, Vec<String>)>, Option<String>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        (Vec::new(), None)
+    }
+}
+
+#[test]
+fn after_the_fallback_is_turned_off_nothing_calls_the_provider() {
+    use reflex_app::settings::{FallbackSwap, SessionSetting};
+    let forms = Arc::new(CountForms::default());
+    let plans = Arc::new(PlanSpy::default());
+    let picks = Arc::new(PickSpy::default());
+    let (f, pl, pk) = (forms.clone(), plans.clone(), picks.clone());
+    let mut h = harness(ExecMode::DryRun, true, vec![], vec![], move |p| {
+        with_fallback(pl)(p);
+        p.picker = Some(pk);
+        if let Some(vocab) = p.vocab.as_mut() {
+            vocab.forms = Some(f);
+            vocab.forms_every = Duration::from_millis(20);
+        }
+    });
+    *h.terms.lacking.lock().unwrap() = vec![Term::new("Obsidian", TermSource::InstalledApp)];
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while forms.0.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(forms.0.load(Ordering::SeqCst) > 0, "the job ran while on");
+
+    h.session.handle(Input::Setting(SessionSetting::Fallback(
+        FallbackSwap::default(),
+    )));
+    // A call already under way when the switch came may end; none starts.
+    std::thread::sleep(Duration::from_millis(100));
+    let after = forms.0.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(forms.0.load(Ordering::SeqCst), after, "no extra_forms call");
+
+    h.say("rearrange the zebra sock drawer");
+    assert!(plans.0.lock().unwrap().is_empty(), "no plan");
+    assert!(picks.0.lock().unwrap().is_empty(), "no pick");
+    assert!(
+        matches!(
+            h.events().iter().rev().find_map(|e| match e {
+                UiEvent::Status(s) if s.is_final() => Some(s.clone()),
+                _ => None,
+            }),
+            Some(Status::Failed(_))
+        ),
+        "{:?}",
+        h.events()
+    );
+}
