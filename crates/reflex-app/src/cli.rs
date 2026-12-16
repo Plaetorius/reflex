@@ -299,7 +299,13 @@ pub fn event_line(e: &UiEvent) -> Option<String> {
         UiEvent::Pointer(_)
         | UiEvent::PointerHide
         | UiEvent::Annotate { .. }
-        | UiEvent::AnnotateClear => return None,
+        | UiEvent::AnnotateClear
+        | UiEvent::CircleMove(_)
+        | UiEvent::CircleClear => return None,
+        UiEvent::Circle { label, .. } => match label {
+            Some(l) => format!("circle: {l}"),
+            None => "circle".into(),
+        },
         UiEvent::AnnotateMenu { path, .. } => format!("menu: {}", path.join(" \u{203a} ")),
         UiEvent::Corrected(pieces) => format!(
             "corrected: {}",

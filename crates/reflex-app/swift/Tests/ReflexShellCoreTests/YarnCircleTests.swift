@@ -62,6 +62,32 @@ final class YarnLoopTests: XCTestCase {
         for (p, q) in zip(a.points, b.points) { XCTAssertLessThan(dist(p, q), 2 * YarnLoop.wobble + 0.01) }
     }
 
+    func testAFollowedLoopMovesWithItsElementAndKeepsItsShape() {
+        let frame = CGRect(x: 400, y: 500, width: 220, height: 44)
+        let loop = YarnLoop(frame: frame, within: screen, from: CGPoint(x: 100, y: 40))
+        // Moved 30 right and 12 down (y up): every point moves the same.
+        let moved = loop.following(frame: frame.offsetBy(dx: 30, dy: -12), within: screen)
+        XCTAssertEqual(moved.seed, loop.seed)
+        XCTAssertEqual(moved.box, loop.box.offsetBy(dx: 30, dy: -12))
+        XCTAssertEqual(moved.points.count, loop.points.count)
+        for (p, q) in zip(loop.points, moved.points) {
+            XCTAssertEqual(q.x - p.x, 30, accuracy: 0.01)
+            XCTAssertEqual(q.y - p.y, -12, accuracy: 0.01)
+        }
+        // Not the loop a new circle would get there (its own wobble).
+        let fresh = YarnLoop(frame: frame.offsetBy(dx: 30, dy: -12), within: screen, from: CGPoint(x: 100, y: 40))
+        XCTAssertNotEqual(fresh.points, moved.points)
+        // Grown: it still starts on the same side, just outside the element.
+        let wider = CGRect(x: 380, y: 500, width: 300, height: 60)
+        let grown = loop.following(frame: wider, within: screen)
+        XCTAssertLessThan(grown.start.y, wider.minY)
+        XCTAssertLessThan(dist(grown.start, grown.end), 40)
+        for p in grown.points { XCTAssertFalse(wider.contains(p)) }
+        // Moved off the display's edge: kept inside it, as a new loop is.
+        let edge = loop.following(frame: CGRect(x: 1430, y: 500, width: 220, height: 44), within: screen)
+        XCTAssertLessThanOrEqual(edge.box.maxX, screen.maxX - YarnLoop.screenInset + 0.001)
+    }
+
     func testATinyElementGetsTheSmallestLoop() {
         for frame in [CGRect(x: 300, y: 300, width: 4, height: 4), CGRect(x: 300, y: 300, width: 0, height: 0),
                       CGRect(x: 300, y: 300, width: 11, height: 200)] {
@@ -290,6 +316,27 @@ final class CircleShowTests: XCTestCase {
         XCTAssertEqual(s.deadline, 2 + 1 + 4)
         XCTAssertEqual(s.clear(), [.clear])
         XCTAssertNil(s.deadline)
+    }
+
+    func testAMoveFollowsTheElementKeepingLabelAndHold() {
+        var s = CircleShow()
+        // Nothing shows: a late move is ignored.
+        XCTAssertEqual(s.move(CircleFrame(x: 1, y: 2, w: 3, h: 4)), [])
+        XCTAssertFalse(s.active)
+        _ = s.circle(target, now: 100, lead: 1)
+        let moved = CircleTarget(x: 30, y: 25, w: 200, h: 40, label: target.label, holdMs: 4000)
+        XCTAssertEqual(s.move(CircleFrame(x: 30, y: 25, w: 200, h: 40)), [.move(moved)])
+        XCTAssertEqual(s.current, moved)
+        // The hold is not started again.
+        XCTAssertEqual(s.deadline, 105)
+        // The same frame again: nothing to do.
+        XCTAssertEqual(s.move(CircleFrame(x: 30, y: 25, w: 200, h: 40)), [])
+        // Cleared, then a move: ignored.
+        _ = s.clear()
+        XCTAssertEqual(s.move(CircleFrame(x: 0, y: 0, w: 10, h: 10)), [])
+        XCTAssertFalse(s.active)
+        // A move never ends the loop.
+        XCTAssertFalse(CircleShow.endsCircle(EngineMessage.circleMove(CircleFrame(x: 0, y: 0, w: 1, h: 1))))
     }
 
     func testThePointerTakesOverWithoutAReel() {

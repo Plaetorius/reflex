@@ -394,12 +394,8 @@ final class GhostCursorWindow {
 
     /// The same for a frame in AppKit space (the Settings preview's).
     func circle(frame: CGRect, caption: String?, reduced: Bool, pace: Double = 1) {
-        let screens = NSScreen.screens
-        guard let main = screens.first else { return }
-        let centre = ScreenSpace.clamp(CGPoint(x: frame.midX, y: frame.midY), to: screens.map(\.frame))
-        let display = screens.first { $0.frame.contains(centre) } ?? main
-        // Clear of the menu bar and the Dock unless the element is there.
-        let area = display.visibleFrame.contains(centre) ? display.visibleFrame : display.frame
+        guard let (display, area) = loopArea(for: frame) else { return }
+        let centre = ScreenSpace.clamp(CGPoint(x: frame.midX, y: frame.midY), to: NSScreen.screens.map(\.frame))
         // The loop starts where the ball comes from: where it is, else the
         // cat (when on that display), else the pointer.
         var from = ballLocation ?? NSEvent.mouseLocation
@@ -407,6 +403,40 @@ final class GhostCursorWindow {
         let l = YarnLoop(frame: frame, within: area, from: from)
         point(to: reduced ? l.end : l.start, action: .focus, label: caption, reduced: reduced, hold: true,
               pace: pace, loop: l)
+    }
+
+    /// `circle_move`: the loop shown moves with its element, keeping its
+    /// shape and how far it is drawn; the ball, once round, rests at its
+    /// new end. Not drawn again. Still rolling to the loop: it rolls on to
+    /// the new one. Nothing when no loop shows.
+    func moveCircle(_ c: CircleTarget) {
+        guard let old = loop, loopClearedAt == nil, panel.isVisible,
+              let main = NSScreen.screens.first else { return }
+        let frame = ScreenSpace.appKit(CGRect(x: c.x, y: c.y, width: c.w, height: c.h), mainHeight: main.frame.height)
+        guard let (_, area) = loopArea(for: frame) else { return }
+        let next = old.following(frame: frame, within: area)
+        guard loopArrivedAt != nil else {
+            point(to: run.reduced ? next.end : next.start, action: .focus, label: view.label, reduced: run.reduced,
+                  hold: true, loop: next)
+            return
+        }
+        loop = next
+        if run.reduced { run.drag(to: next.end) }
+        let b = next.box
+        targets += [CGPoint(x: b.minX, y: b.minY), CGPoint(x: b.maxX, y: b.maxY)]
+        fit([CGPoint(x: b.minX - 10, y: b.minY - 10), CGPoint(x: b.maxX + 10, y: b.maxY + 10)], reset: false)
+        startTimer()
+    }
+
+    /// The display a loop round `frame` (AppKit space) is drawn on, and
+    /// the area it keeps inside: clear of the menu bar and the Dock unless
+    /// the element is there.
+    private func loopArea(for frame: CGRect) -> (NSScreen, CGRect)? {
+        let screens = NSScreen.screens
+        guard let main = screens.first else { return nil }
+        let centre = ScreenSpace.clamp(CGPoint(x: frame.midX, y: frame.midY), to: screens.map(\.frame))
+        let display = screens.first { $0.frame.contains(centre) } ?? main
+        return (display, display.visibleFrame.contains(centre) ? display.visibleFrame : display.frame)
     }
 
     /// Rolls to `to` (AppKit space): for the engine's targets and for the

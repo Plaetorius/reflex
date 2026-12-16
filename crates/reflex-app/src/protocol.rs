@@ -448,6 +448,38 @@ pub enum Out {
     },
     /// Show-me is over for this request.
     AnnotateClear,
+    /// "Draw around …": loop yarn round this frame (what can be seen of the
+    /// element), in the same space as `pointer`, for `hold_ms`. `label` is
+    /// the element's label, never a secure value.
+    Circle {
+        /// Left edge.
+        x: f64,
+        /// Top edge.
+        y: f64,
+        /// Width.
+        w: f64,
+        /// Height.
+        h: f64,
+        /// The element's label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        /// How long the loop stays, in milliseconds.
+        hold_ms: u64,
+    },
+    /// The held loop's element moved: move the loop to this frame without
+    /// drawing it again. Ignored when no loop is shown.
+    CircleMove {
+        /// Left edge.
+        x: f64,
+        /// Top edge.
+        y: f64,
+        /// Width.
+        w: f64,
+        /// Height.
+        h: f64,
+    },
+    /// Take the loop away.
+    CircleClear,
     /// The Automation consent of each app Reflex sends Apple Events to,
     /// read without a prompt: after `check_automation` and after
     /// `request_automation`. For setup's row "Automation: System Events,
@@ -713,6 +745,25 @@ impl From<UiEvent> for Out {
                 total: Some(total),
             },
             UiEvent::AnnotateClear => Out::AnnotateClear,
+            UiEvent::Circle {
+                frame,
+                label,
+                hold_ms,
+            } => Out::Circle {
+                x: frame.x,
+                y: frame.y,
+                w: frame.w,
+                h: frame.h,
+                label,
+                hold_ms,
+            },
+            UiEvent::CircleMove(f) => Out::CircleMove {
+                x: f.x,
+                y: f.y,
+                w: f.w,
+                h: f.h,
+            },
+            UiEvent::CircleClear => Out::CircleClear,
         }
     }
 }

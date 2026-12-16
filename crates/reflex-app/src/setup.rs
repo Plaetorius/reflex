@@ -569,6 +569,7 @@ pub fn fixture_parts(
         pointer: Default::default(),
         practice_misheard: None,
         learn: Default::default(),
+        draw: Default::default(),
     })
 }
 
@@ -783,6 +784,11 @@ pub fn mac_parts(
         practice_misheard: None,
         // Off until the configuration says so (`learn.enabled`).
         learn: Default::default(),
+        // "Draw around": the real clock and this Mac's displays.
+        draw: crate::draw::DrawParts {
+            displays: crate::draw::system_displays(),
+            ..Default::default()
+        },
     }
 }
 

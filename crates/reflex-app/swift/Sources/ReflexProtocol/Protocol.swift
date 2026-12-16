@@ -353,6 +353,21 @@ public struct CircleTarget: Equatable, Sendable {
     }
 }
 
+/// `circle_move`: the held loop's element moved; where it is now (the
+/// same space as `circle`).
+public struct CircleFrame: Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let w: Double
+    public let h: Double
+    public init(x: Double, y: Double, w: Double, h: Double) {
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+    }
+}
+
 /// What the engine is doing at a pointer target, for the shell's own
 /// drawn cursor (it never moves the real one).
 public enum PointerAction: String, Codable, Equatable, Sendable {
@@ -471,6 +486,9 @@ public enum EngineMessage: Equatable, Sendable {
     /// "Draw around …": the yarn ball rolls to this element and loops yarn
     /// round it, which stays `holdMs`. Drawing only.
     case circle(CircleTarget)
+    /// The element the loop is held round moved: the loop moves with it,
+    /// not drawn again. Ignored when no loop shows.
+    case circleMove(CircleFrame)
     /// The loop goes now (it fades and the ball goes back).
     case circleClear
     /// A type this shell does not know (a newer engine). Ignored.
@@ -717,6 +735,15 @@ extension EngineMessage {
             let label = raw.label?.trimmingCharacters(in: .whitespacesAndNewlines)
             return .circle(CircleTarget(x: try finite(raw.x, "x"), y: try finite(raw.y, "y"), w: w, h: h,
                                         label: label?.isEmpty == false ? label : nil, holdMs: hold))
+        case "circle_move":
+            func finite(_ v: Double?, _ field: String) throws -> Double {
+                guard let v, v.isFinite else { throw DecodeError.missing(type: raw.type, field: field) }
+                return v
+            }
+            let w = try finite(raw.w, "w"), h = try finite(raw.h, "h")
+            guard w >= 0 else { throw DecodeError.missing(type: raw.type, field: "w") }
+            guard h >= 0 else { throw DecodeError.missing(type: raw.type, field: "h") }
+            return .circleMove(CircleFrame(x: try finite(raw.x, "x"), y: try finite(raw.y, "y"), w: w, h: h))
         case "circle_clear": return .circleClear
         case "automation":
             // A malformed target is left out; the rest still show.

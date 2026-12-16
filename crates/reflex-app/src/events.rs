@@ -296,6 +296,51 @@ pub enum UiEvent {
     },
     /// Show-me is over for this request.
     AnnotateClear,
+    /// "Draw around …": loop yarn round this part of the screen (what can
+    /// be seen of the element), for `hold_ms`. Never stored or logged.
+    Circle {
+        /// What can be seen of the element.
+        frame: CircleFrame,
+        /// The element's label (never a secure value).
+        label: Option<String>,
+        /// How long the loop stays, in milliseconds.
+        hold_ms: u64,
+    },
+    /// The element a loop is held round moved or changed size: move the
+    /// loop there without drawing it again.
+    CircleMove(CircleFrame),
+    /// Take the loop away: its element went away or left the screen, or
+    /// the request was stopped.
+    CircleClear,
+}
+
+/// A frame for a loop, in global screen points (origin top left of the
+/// main display), as [`PointerTarget`]'s.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CircleFrame {
+    /// Left edge.
+    pub x: f64,
+    /// Top edge.
+    pub y: f64,
+    /// Width.
+    pub w: f64,
+    /// Height.
+    pub h: f64,
+}
+
+// Frames read from the screen are never NaN; equality is for tests.
+impl Eq for CircleFrame {}
+
+impl CircleFrame {
+    /// The frame of `f`.
+    pub fn of(f: reflex_ax::Frame) -> CircleFrame {
+        CircleFrame {
+            x: f.x,
+            y: f.y,
+            w: f.w,
+            h: f.h,
+        }
+    }
 }
 
 /// Where a live step is about to act, for the shell's drawn cursor: the

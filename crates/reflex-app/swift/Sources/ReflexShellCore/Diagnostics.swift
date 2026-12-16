@@ -104,6 +104,7 @@ public struct DiagnosticsLog: Equatable, Sendable {
         case .annotateClear: return "annotate_clear"
         // The hold only: a label can be on-screen text.
         case .circle(let c): return "circle \(c.holdMs)ms"
+        case .circleMove: return "circle_move"
         case .circleClear: return "circle_clear"
         // Never the phrase or what was heard.
         case .practice(let p):

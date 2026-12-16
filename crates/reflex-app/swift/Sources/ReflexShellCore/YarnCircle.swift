@@ -42,6 +42,8 @@ public struct YarnLoop: Equatable, Sendable {
 
     /// The loop's rounded rectangle, before the wobble.
     public let box: CGRect
+    /// The wobble's seed: a loop that follows its element keeps its shape.
+    public let seed: UInt64
     public let corner: CGFloat
     /// The loop from its start to its end, `samples` per turn.
     public let points: [CGPoint]
@@ -93,6 +95,7 @@ public struct YarnLoop: Equatable, Sendable {
     public init(frame: CGRect, within area: CGRect, from: CGPoint, seed: UInt64? = nil) {
         let box = YarnLoop.box(for: frame, within: area)
         self.box = box
+        self.seed = seed ?? YarnLoop.seed(for: frame)
         let r = min(YarnLoop.maxCorner, box.width / 2, box.height / 2)
         corner = r
         let perimeter = YarnLoop.perimeter(box, r)
@@ -109,7 +112,7 @@ public struct YarnLoop: Equatable, Sendable {
             }
         }
         // The wobble: two slow waves, whole turns each, so it meets itself.
-        var rng = YarnLoop.mix(seed ?? YarnLoop.seed(for: frame))
+        var rng = YarnLoop.mix(self.seed)
         func unit() -> CGFloat { rng = YarnLoop.mix(rng); return CGFloat(rng % 10_000) / 10_000 }
         let p1 = unit() * 2 * .pi, p2 = unit() * 2 * .pi
         let amp = min(YarnLoop.wobble, 0.05 * min(box.width, box.height))
@@ -134,6 +137,18 @@ public struct YarnLoop: Equatable, Sendable {
             ls[i] = ls[i - 1] + hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)
         }
         lengths = ls
+    }
+
+    /// The same loop round the element where it is now (`circle_move`):
+    /// the same wobble, starting at the same place on it, so a loop that
+    /// follows its element moves with it rather than being drawn again.
+    public func following(frame: CGRect, within area: CGRect) -> YarnLoop {
+        let next = YarnLoop.box(for: frame, within: area)
+        // The old start, carried with the box and scaled with it.
+        let fx = box.width > 0 ? (start.x - box.minX) / box.width : 0.5
+        let fy = box.height > 0 ? (start.y - box.minY) / box.height : 0.5
+        let from = CGPoint(x: next.minX + fx * next.width, y: next.minY + fy * next.height)
+        return YarnLoop(frame: frame, within: area, from: from, seed: seed)
     }
 
     /// The point `u` of the way along the loop (by length; clamped to 0...1).
@@ -299,6 +314,8 @@ public enum YarnCircleTiming {
 public enum CircleEffect: Equatable, Sendable {
     /// Roll to this element and loop yarn round it, with this caption.
     case draw(CircleTarget, caption: String?)
+    /// The loop's element moved here: move the loop, do not draw it again.
+    case move(CircleTarget)
     /// Over: the loop fades and the ball goes back.
     case clear
 }
@@ -321,6 +338,17 @@ public struct CircleShow: Equatable, Sendable {
         current = c
         deadline = now + max(lead, 0) + Double(c.holdMs) / 1000
         return [.draw(c, caption: CircleShow.caption(c))]
+    }
+
+    /// `circle_move`: the loop shown moves with its element; its label and
+    /// hold stay. Nothing when no loop shows (it was cleared, or Esc took
+    /// it away before the engine knew) or when it has not moved.
+    public mutating func move(_ f: CircleFrame) -> [CircleEffect] {
+        guard let c = current else { return [] }
+        let moved = CircleTarget(x: f.x, y: f.y, w: f.w, h: f.h, label: c.label, holdMs: c.holdMs)
+        guard moved != c else { return [] }
+        current = moved
+        return [.move(moved)]
     }
 
     public mutating func clear() -> [CircleEffect] {

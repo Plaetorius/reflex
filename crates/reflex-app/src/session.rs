@@ -514,6 +514,9 @@ pub struct Parts {
     /// Learning routines from step-planned requests (see [`crate::learn`]).
     /// Off by default.
     pub learn: crate::learn::LearnParts,
+    /// "Draw around …": waits, the clock, the displays and the hold (see
+    /// [`crate::draw`]).
+    pub draw: crate::draw::DrawParts,
 }
 
 /// The shell's drawn cursor: just before a live step acts on an element,
@@ -726,6 +729,41 @@ struct Request {
     /// The press ended with no words ([`is_silent`]): nothing was matched
     /// or run, and the user sees a neutral line, not a failure.
     nothing_heard: bool,
+    /// A locate request ("draw around …"): how it ended (see
+    /// [`Session::try_locate`]).
+    locate: Option<Located>,
+}
+
+/// How a locate request ended, for its record and its line.
+#[derive(Debug, Clone)]
+struct Located {
+    /// The app searched, when one was picked.
+    app: Option<AppId>,
+    /// `None`: drawn (or, in a dry run, would have been). Else the
+    /// outcome kind.
+    outcome: Option<&'static str>,
+    /// What was done, for the dry-run line and "what did you just do".
+    what: Option<String>,
+}
+
+/// "Which one?" after a locate request found several elements.
+#[derive(Debug, Clone)]
+struct LocateAsk {
+    request: crate::locate::LocateRequest,
+    app: AppId,
+    named: bool,
+    /// The labels asked about.
+    candidates: Vec<String>,
+    /// Each candidate's path and own label in the snapshot asked about: an
+    /// answer draws round that element when it is still there.
+    pins: Vec<(Vec<usize>, String)>,
+    asked_at: Instant,
+}
+
+impl LocateAsk {
+    fn live(&self) -> bool {
+        self.asked_at.elapsed() <= crate::ask::ASK_WINDOW
+    }
 }
 
 /// True when a routine needs its app running: not one that quits,
@@ -812,6 +850,10 @@ pub struct Session {
     /// Display names and bundle ids of the apps found on demand since the
     /// last reload, given to every matcher built until then.
     found_names: Vec<(String, String)>,
+    /// "Which one?" asked by the last locate request.
+    locate_ask: Option<LocateAsk>,
+    /// The loop being held round an element, followed.
+    follow: Option<crate::draw::Follow>,
     /// The routine running, for the confirmer that remembers (D40).
     scope: crate::confirms::Scope,
     /// Learned phrases (normalized, slot values as `{name}`) and their
@@ -1177,6 +1219,8 @@ impl Session {
             vocab: VocabState::default(),
             found: HashMap::new(),
             found_names: Vec::new(),
+            locate_ask: None,
+            follow: None,
             scope,
             learned: HashMap::new(),
             declined: HashSet::new(),
@@ -2744,6 +2788,354 @@ impl Session {
         true
     }
 
+    // ----- "Draw around …" (D55) -----
+
+    /// True when these words are decided at the final by
+    /// [`Session::try_locate`]: a locate command, or any words while its
+    /// "Which one?" waits.
+    fn is_locate_words(&self, text: &str) -> bool {
+        crate::locate::parse_locate(text).is_some()
+            || self.locate_ask.as_ref().is_some_and(LocateAsk::live)
+    }
+
+    /// Takes the loop held round an element away, if one is.
+    fn clear_circle(&mut self) {
+        if let Some(f) = self.follow.take() {
+            if f.stop() {
+                self.emit(UiEvent::CircleClear);
+            }
+        }
+    }
+
+    /// A locate request ("draw around the send button", "where is the
+    /// search field", "draw around my next meeting in my calendar"), or
+    /// the answer to its "Which one?": handled here, before the matcher,
+    /// and never sent to the fallback. True when it was.
+    fn try_locate(&mut self, req: &mut Request) -> bool {
+        use crate::locate::{parse_locate, pick_answer};
+        let parsed = parse_locate(&req.text);
+        if let Some(ask) = self.locate_ask.take().filter(LocateAsk::live) {
+            if parsed.is_none() {
+                if crate::ask::is_never_mind(&req.text) {
+                    self.emit(UiEvent::Notice("OK, never mind.".into()));
+                    req.dropped = true;
+                    return true;
+                }
+                if let Some(i) = pick_answer(&req.text, &ask.candidates) {
+                    let request = ask.request.for_label(&ask.candidates[i]);
+                    let pin = ask.pins.get(i).cloned();
+                    self.locate_in(req, request, ask.app, ask.named, pin);
+                    return true;
+                }
+                // Not an answer: a request of its own.
+                return false;
+            }
+        }
+        let Some(request) = parsed else {
+            return false;
+        };
+        let named = request.app.as_deref().and_then(|a| self.app_named_by(a));
+        let (request, app, named) = match named {
+            Some(app) => (request, Some(app), true),
+            // Not an app this Mac knows: words of the description ("the
+            // photo in the email").
+            None if request.app.is_some() => (request.app_as_place(), self.front.clone(), false),
+            None => (request, self.front.clone(), false),
+        };
+        let Some(app) = app else {
+            self.locate_reply(
+                req,
+                None,
+                "No app is in front.".into(),
+                crate::outcome::APP_UNREACHABLE,
+            );
+            return true;
+        };
+        self.locate_in(req, request, app, named, None);
+        true
+    }
+
+    /// The app `said` names (normalized words, `calendar`): the app in
+    /// front, an installed or found app, or the app of a routine, by any
+    /// of its names.
+    fn app_named_by(&self, said: &str) -> Option<AppId> {
+        use crate::locate::names_app;
+        let names = self.matcher.app_names();
+        let fits = |id: &str| {
+            names_app(said, id)
+                || names_app(said, &names.display(id))
+                || names.names(id).iter().any(|n| names_app(said, n))
+        };
+        if let Some(front) = self.front.as_ref().filter(|f| fits(f.as_str())) {
+            return Some(front.clone());
+        }
+        let installed = self.parts.loader.installed_apps();
+        if let Some(a) = installed
+            .iter()
+            .find(|a| names_app(said, &a.name) || names_app(said, &a.bundle_id))
+        {
+            return Some(AppId::from(a.bundle_id.clone()));
+        }
+        if let Some((_, bundle)) = self
+            .found_names
+            .iter()
+            .find(|(name, bundle)| names_app(said, name) || names_app(said, bundle))
+        {
+            return Some(AppId::from(bundle.clone()));
+        }
+        self.matcher
+            .tier1()
+            .routines()
+            .filter_map(|r| r.valid_for.as_ref().map(|v| v.app.clone()))
+            .find(|app| fits(app.as_str()))
+    }
+
+    /// Finds the element `request` describes in `app` and draws round it.
+    /// `named`: the user named the app, so it may be brought forward.
+    /// `pin`: the element an answer to "Which one?" chose (its path and
+    /// label), used while it is still there.
+    fn locate_in(
+        &mut self,
+        req: &mut Request,
+        request: crate::locate::LocateRequest,
+        app: AppId,
+        named: bool,
+        pin: Option<(Vec<usize>, String)>,
+    ) {
+        use crate::locate::{find_choices, label_at, LocateOutcome};
+        let name = self.matcher.app_display_name(&app);
+        req.intents.push(reflex_types::IntentRecord {
+            routine: Some(RoutineId::from(crate::draw::LOCATE_ROUTINE)),
+            verb: Some(request.verb().to_owned()),
+            app: Some(app.clone()),
+            ..Default::default()
+        });
+        let dry = self.mode == ExecMode::DryRun;
+        let front = self.front.as_ref() == Some(&app);
+        // Named and not in front: it must be open; it is never launched.
+        if named && !front {
+            let running = match self.parts.source.running(&app) {
+                Ok(r) => Some(r),
+                Err(_) => self
+                    .parts
+                    .apps
+                    .as_ref()
+                    .and_then(|a| a.is_running(&app).ok()),
+            };
+            if running == Some(false) {
+                let line = format!("{name} is not open.");
+                self.locate_reply(req, Some(app), line, crate::outcome::APP_UNREACHABLE);
+                return;
+            }
+        }
+        // Brought forward only when named, only live.
+        if named && !front && !dry {
+            if let Some(apps) = self.parts.apps.clone() {
+                if apps.activate(&app).is_err() {
+                    let line = format!("{name} did not come to the front.");
+                    self.locate_reply(req, Some(app), line, crate::outcome::APP_UNREACHABLE);
+                    return;
+                }
+            }
+        }
+        let now = self.parts.draw.now();
+        // Frames rank the matches live; a dry run reads none.
+        let frames = if dry {
+            None
+        } else {
+            self.parts.pointer.frames.clone()
+        };
+        let mut attempt = 0;
+        let (tree, outcome, paths) = loop {
+            let tree = match self.parts.source.snapshot(&app) {
+                Ok(t) => t,
+                Err(reflex_types::AxError::NotTrusted) => {
+                    let line = "Reflex needs the Accessibility permission to find it.".to_owned();
+                    self.locate_reply(
+                        req,
+                        Some(app),
+                        line,
+                        crate::outcome::PERMISSION_ACCESSIBILITY,
+                    );
+                    return;
+                }
+                Err(_) if attempt == 0 => {
+                    let line = format!("{name} is not open.");
+                    self.locate_reply(req, Some(app), line, crate::outcome::APP_UNREACHABLE);
+                    return;
+                }
+                // Gone between two reads: nothing found.
+                Err(_) => break (None, LocateOutcome::NotFound, Vec::new()),
+            };
+            if attempt == 0 && !has_window(&tree) {
+                let line = if named {
+                    format!("{name} is not open.")
+                } else {
+                    format!("{name} has no window open.")
+                };
+                self.locate_reply(req, Some(app), line, crate::outcome::NO_WINDOW);
+                return;
+            }
+            let (outcome, paths) = match &pin {
+                Some((path, label)) if label_at(&tree, path).as_ref() == Some(label) => (
+                    LocateOutcome::Found {
+                        path: path.clone(),
+                        label: label.clone(),
+                    },
+                    Vec::new(),
+                ),
+                _ => match &frames {
+                    Some(f) => find_choices(&tree, &request, now, f.as_ref()),
+                    None => find_choices(&tree, &request, now, &crate::draw::NoFrames),
+                },
+            };
+            // Not there yet: a sheet or a list may still be opening.
+            if outcome != LocateOutcome::NotFound
+                || attempt >= crate::draw::RETRIES
+                || self.stop_requested(req)
+            {
+                break (Some(tree), outcome, paths);
+            }
+            attempt += 1;
+            (self.parts.draw.sleep)(crate::draw::RETRY_EVERY);
+        };
+        if self.stop_requested(req) {
+            req.stopped = true;
+            req.locate = Some(Located {
+                app: Some(app),
+                outcome: Some(crate::outcome::STOPPED),
+                what: None,
+            });
+            return;
+        }
+        match (tree, outcome) {
+            (Some(tree), LocateOutcome::Found { path, label }) => {
+                self.draw_round(req, &request, app, tree, path, label, dry)
+            }
+            (tree, LocateOutcome::Ambiguous { candidates }) => {
+                let q = which_one(&candidates);
+                let pins = match &tree {
+                    Some(t) => paths
+                        .into_iter()
+                        .filter_map(|p| label_at(t, &p).map(|l| (p, l)))
+                        .collect(),
+                    None => Vec::new(),
+                };
+                self.locate_ask = Some(LocateAsk {
+                    request,
+                    app: app.clone(),
+                    named,
+                    candidates,
+                    pins,
+                    asked_at: Instant::now(),
+                });
+                req.fail(crate::outcome::NEEDS_SLOT, "needs which one");
+                req.locate = Some(Located {
+                    app: Some(app),
+                    outcome: Some(crate::outcome::NEEDS_SLOT),
+                    what: None,
+                });
+                self.emit(UiEvent::Ask(q));
+            }
+            _ => {
+                let line = format!("I can't find {} in {name}.", request.spoken.join(" "));
+                self.locate_reply(req, Some(app), line, crate::outcome::UNLOCATED);
+            }
+        }
+    }
+
+    /// Draws round the element found at `path` (live), or says what
+    /// would be drawn round (dry run: no frame is read, nothing drawn).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_round(
+        &mut self,
+        req: &mut Request,
+        request: &crate::locate::LocateRequest,
+        app: AppId,
+        tree: AxTree,
+        path: Vec<usize>,
+        label: String,
+        dry: bool,
+    ) {
+        use crate::draw::{Seen, Target};
+        let what = format!("{} {label}", gesture_words(request.gesture));
+        if dry {
+            self.emit(UiEvent::Intended(label));
+            req.locate = Some(Located {
+                app: Some(app),
+                outcome: None,
+                what: Some(what),
+            });
+            return;
+        }
+        let name = self.matcher.app_display_name(&app);
+        let Some(frames) = self.parts.pointer.frames.clone() else {
+            let line = format!("I found {label} but can't see where it is.");
+            self.locate_reply(req, Some(app), line, crate::outcome::UNLOCATED);
+            return;
+        };
+        let target = Target::new(tree, path);
+        let frame = match target.read(frames.as_ref(), &self.parts.draw.displays()) {
+            Seen::Visible(f) => f,
+            Seen::Hidden => {
+                let line = format!("It is in {name} but scrolled out of view.");
+                self.locate_reply(req, Some(app), line, crate::outcome::UNLOCATED);
+                return;
+            }
+            Seen::Gone => {
+                let line = format!("I found {label} but can't see where it is.");
+                self.locate_reply(req, Some(app), line, crate::outcome::UNLOCATED);
+                return;
+            }
+        };
+        self.emit(UiEvent::Intended(label.clone()));
+        let hold_ms = self.parts.draw.hold_ms;
+        self.emit(UiEvent::Circle {
+            frame: crate::events::CircleFrame::of(frame),
+            label: Some(label),
+            hold_ms,
+        });
+        self.follow = Some(crate::draw::follow(
+            target,
+            frame,
+            crate::draw::FollowParts {
+                frames,
+                draw: self.parts.draw.clone(),
+                events: self.events.clone(),
+                cancel: req.cancel.clone(),
+                kill: self.parts.kill.clone(),
+            },
+        ));
+        req.locate = Some(Located {
+            app: Some(app),
+            outcome: None,
+            what: Some(what),
+        });
+    }
+
+    /// Ends a locate request with a spoken line (not found, not open):
+    /// recorded with `outcome`.
+    fn locate_reply(
+        &mut self,
+        req: &mut Request,
+        app: Option<AppId>,
+        text: String,
+        outcome: &'static str,
+    ) {
+        self.replies += 1;
+        self.emit(UiEvent::Reply {
+            id: self.replies,
+            text,
+            speak: true,
+        });
+        req.replied = true;
+        req.locate = Some(Located {
+            app,
+            outcome: Some(outcome),
+            what: None,
+        });
+    }
+
     /// Switches tier 2 on or off between requests: the model is loaded
     /// the first time it is switched on, then the matcher is rebuilt with
     /// or without it. A load or rebuild that fails is said, and nothing
@@ -2888,6 +3280,8 @@ impl Session {
 
     fn begin(&mut self, text: &str, voice: bool, inherit: Vec<MCorrected>) -> Request {
         self.next_id += 1;
+        // The next request takes a held loop away.
+        self.clear_circle();
         // What is in front now decides which apps' menu commands match
         // without the app's name.
         self.front = self.frontmost();
@@ -2966,6 +3360,7 @@ impl Session {
             started: Instant::now(),
             held_ms: None,
             nothing_heard: false,
+            locate: None,
         }
     }
 
@@ -2993,7 +3388,7 @@ impl Session {
             text: text.to_owned(),
             parts: Vec::new(),
         });
-        if self.try_reply(&mut req) {
+        if self.try_reply(&mut req) || self.try_locate(&mut req) {
             self.finish(req);
             return;
         }
@@ -3112,7 +3507,10 @@ impl Session {
             // A short press may be asked about at its final (its verdict
             // comes with it): its fires wait for the final.
             let short = self.parts.press.verdict.is_some() && held < crate::press::SHORT_HOLD_MS;
+            let locating = self.is_locate_words(&req.text);
             match self.matcher.on_key_release(now_unix_ms()) {
+                // Decided at the final (see `transcript`).
+                Ok(_) if locating => {}
                 // The answer to an open question commits nothing early: it
                 // is weighed at the final.
                 Ok(d) if answering => req.held.extend(d),
@@ -3280,11 +3678,19 @@ impl Session {
                 text: req.text.clone(),
                 parts,
             });
-            if self.try_reply(&mut req) {
+            if self.try_reply(&mut req) || self.try_locate(&mut req) {
                 req.held.clear();
                 self.finish(req);
                 return;
             }
+        }
+        // A locate request ("draw around …"), or the answer to its "Which
+        // one?", is decided at the final only: nothing is prepared or run
+        // for its words before (an app it names is never launched).
+        if !is_final && self.is_locate_words(&req.text) {
+            req.held.clear();
+            self.current = Some(req);
+            return;
         }
         if !req.dropped {
             match decisions {
@@ -4656,12 +5062,16 @@ impl Session {
         if req.stopped || self.parts.kill.stop_requested() || req.cancel.is_cancelled() {
             req.stopped = true;
         }
+        let located = req.locate.clone();
         let facts = RequestFacts {
             id: req.id.clone(),
             text: record_text,
             tier: req.tier,
             end_unix_ms: req.end_ms.unwrap_or_else(now_unix_ms),
-            failed: req.failure.is_some() || req.stopped || (req.runs == 0 && !req.replied),
+            failed: match &located {
+                Some(l) => l.outcome.is_some() || req.stopped,
+                None => req.failure.is_some() || req.stopped || (req.runs == 0 && !req.replied),
+            },
             source: if req.voice {
                 reflex_types::RequestSource::Spoken
             } else {
@@ -4670,6 +5080,8 @@ impl Session {
             dry_run: self.mode == ExecMode::DryRun,
             outcome: if req.stopped {
                 Some(crate::outcome::STOPPED)
+            } else if let Some(l) = &located {
+                l.outcome
             } else if req.failure.is_some() {
                 Some(req.failure_kind.unwrap_or(crate::outcome::ENGINE_ERROR))
             } else if req.runs == 0 && !req.replied {
@@ -4680,7 +5092,13 @@ impl Session {
                 None
             },
         };
-        let record = merge(&facts, &runs);
+        let mut record = merge(&facts, &runs);
+        if let Some(l) = &located {
+            // A locate request ran no routine: its records say `locate`
+            // and the app, never a position or what was found.
+            record.routine = Some(RoutineId::from(crate::draw::LOCATE_ROUTINE));
+            record.app = l.app.clone();
+        }
         self.capture.write(&record);
         self.capture
             .write_resolution(&resolution_of(&req, self.capture.take_retries()));
@@ -4702,6 +5120,12 @@ impl Session {
                 dry_run: false,
                 what: None,
             }
+        } else if let Some(l) = located.as_ref().filter(|l| l.outcome.is_none()) {
+            Status::Done {
+                ms: None,
+                dry_run: self.mode == ExecMode::DryRun,
+                what: l.what.clone(),
+            }
         } else if req.runs == 0 {
             Status::Failed("no match".into())
         } else {
@@ -4722,6 +5146,13 @@ impl Session {
                 self.last_done = Some(s);
             }
         }
+        if let Some(what) = located
+            .as_ref()
+            .filter(|l| l.outcome.is_none())
+            .and_then(|l| l.what.clone())
+        {
+            self.last_done = Some(what);
+        }
         self.emit(UiEvent::Status(status));
         // Learning, after the outcome is shown and the record written: a
         // request that ended well, with a verified trace.
@@ -4736,7 +5167,7 @@ impl Session {
             self.record_sound(&req, &record);
             // A short command that ran and was not refused: its sound
             // becomes an exemplar (sound matching on only).
-            if ended_well && req.press_sure != Some(false) {
+            if ended_well && req.press_sure != Some(false) && located.is_none() {
                 let outcome = reflex_voice::exemplars::PressOutcome {
                     succeeded: true,
                     ..Default::default()
@@ -5219,6 +5650,34 @@ fn intent_of(
 /// at all when a correction of the request came from a source that may
 /// not be stored (the screen), else each name read on the screen put back
 /// as heard. The log's own text setting applies after this.
+/// "Which one? A, B or C?"
+fn which_one(candidates: &[String]) -> String {
+    match candidates {
+        [] => "Which one?".into(),
+        [one] => format!("Which one? {one}?"),
+        [rest @ .., last] => format!("Which one? {} or {last}?", rest.join(", ")),
+    }
+}
+
+/// What a gesture does, for the line: "draw around", "highlight", ...
+fn gesture_words(g: crate::locate::Gesture) -> &'static str {
+    use crate::locate::Gesture;
+    match g {
+        Gesture::Circle | Gesture::Show => "draw around",
+        Gesture::Highlight => "highlight",
+        Gesture::Point => "point at",
+    }
+}
+
+/// True when the snapshot holds a window.
+fn has_window(tree: &AxTree) -> bool {
+    tree.root.children.iter().any(|c| {
+        c.role
+            .trim_start_matches("AX")
+            .eq_ignore_ascii_case("Window")
+    })
+}
+
 fn resolution_of(req: &Request, retries: u32) -> reflex_types::ResolutionRecord {
     let rec = reflex_types::ResolutionRecord {
         request_id: req.id.clone(),

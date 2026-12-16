@@ -922,6 +922,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             stopYarnPreview()
             stopShowMe()
             startCircle(c)
+        case .circleMove(let f): applyCircle(circleShow.move(f))
         case .circleClear: applyCircle(circleShow.clear())
         case .practice(let p): practice.received(p)
         case .bye, .unknown: break
@@ -984,6 +985,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             switch e {
             case .draw(let c, let caption):
                 ghost.circle(c, caption: caption, reduced: reduced, pace: SpeedMode.stored(in: .standard).rollScale)
+            case .move(let c): ghost.moveCircle(c)
             case .clear: ghost.hide()
             }
         }

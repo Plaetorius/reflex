@@ -5,8 +5,9 @@
 //! or a real screen; frames come from `FakeFrames`.
 
 use reflex_app::locate::{
-    find, find_with_frames, next_event, parse_event_time, parse_locate, CivilTime, Gesture,
-    LocateOutcome, LocateRequest, Ordinal, MAX_CANDIDATES,
+    clip_paths, find, find_with_frames, names_app, next_event, parse_event_time, parse_locate,
+    pick_answer, visible_part, CivilTime, Gesture, LocateOutcome, LocateRequest, Ordinal,
+    MAX_CANDIDATES,
 };
 use reflex_ax::{FakeFrames, Frame};
 use reflex_types::{AppId, AxNode, AxTree};
@@ -979,4 +980,192 @@ fn a_sidebar_known_only_by_its_identifier_is_found() {
     assert_eq!(locate(&t, "point at sign in"), LocateOutcome::NotFound);
     let t = app(vec![n("Window").kids(vec![n("Button").title("Sign-In")])]);
     assert_eq!(locate(&t, "point at sign in"), found(&[0, 0], "Sign-In"));
+}
+
+// ---------------------------------------------------------------------------
+// Ties: what is in front wins (Freefall's tie rules)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_match_in_an_open_sheet_wins_over_one_behind_it() {
+    let t = app(vec![n("Window").title("Draft").kids(vec![
+        n("Button").title("Save"),
+        n("Sheet").kids(vec![n("Button").title("Save"), n("Button").title("Cancel")]),
+    ])]);
+    assert_eq!(
+        locate(&t, "draw around the save button"),
+        found(&[0, 1, 0], "Save")
+    );
+    // Without the sheet, two of them stay a question.
+    let t = app(vec![n("Window").kids(vec![
+        n("Button").title("Save"),
+        n("Group").kids(vec![n("Button").title("Save")]),
+    ])]);
+    assert!(matches!(
+        locate(&t, "draw around the save button"),
+        LocateOutcome::Ambiguous { .. }
+    ));
+}
+
+#[test]
+fn a_dialog_or_popover_wins_too_and_menus_stay_out() {
+    let t = app(vec![
+        n("Window").kids(vec![
+            n("Button").title("Done"),
+            n("Popover").kids(vec![n("Button").title("Done")]),
+        ]),
+        n("MenuBar").kids(vec![n("MenuBarItem")
+            .title("Edit")
+            .kids(vec![n("Menu").kids(vec![n("MenuItem").title("Done")])])]),
+    ]);
+    assert_eq!(locate(&t, "circle done"), found(&[0, 1, 0], "Done"));
+    let t = app(vec![n("Window").kids(vec![
+        n("Button").title("Allow"),
+        n("Group")
+            .sub("AXDialog")
+            .kids(vec![n("Button").title("Allow")]),
+    ])]);
+    assert_eq!(locate(&t, "point at allow"), found(&[0, 1, 0], "Allow"));
+    // Only a menu has it: nothing.
+    let t = app(vec![
+        n("Window").kids(vec![n("Button").title("Open")]),
+        menu_bar(),
+    ]);
+    assert_eq!(locate(&t, "point at export"), LocateOutcome::NotFound);
+}
+
+#[test]
+fn a_control_wins_a_tie_with_text_that_says_the_same() {
+    let t = app(vec![n("Window").kids(vec![
+        n("Group").kids(vec![text("Search")]),
+        n("Button").title("Search"),
+    ])]);
+    assert_eq!(locate(&t, "draw around search"), found(&[0, 1], "Search"));
+    // A text asked for by its role is still found.
+    assert_eq!(
+        locate(&t, "draw around the search label"),
+        found(&[0, 0, 0], "Search")
+    );
+}
+
+#[test]
+fn the_tie_rules_never_beat_a_better_match() {
+    // The label is exactly the words behind the sheet; in the sheet only a
+    // part of it: the exact one wins.
+    let t = app(vec![n("Window").kids(vec![
+        n("Button").title("Save draft"),
+        n("Sheet").kids(vec![n("Button").title("Save draft as template")]),
+    ])]);
+    assert_eq!(
+        locate(&t, "circle save draft"),
+        found(&[0, 0], "Save draft")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The app named, the answer to "Which one?", what is on screen
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_app_is_named_by_its_name_or_bundle_id() {
+    assert!(names_app("calendar", "Calendar"));
+    assert!(names_app("calendar", "com.example.calendar"));
+    assert!(names_app("calendrier", "Calendrier"));
+    assert!(names_app("system settings", "System Settings"));
+    assert!(names_app("notes", "Notes app"));
+    assert!(!names_app("calendar", "Calendar Helper"));
+    assert!(!names_app("", "Calendar"));
+    assert!(!names_app("notes", "com.example.calendar"));
+    // From a parsed request.
+    let r = req("draw around my next meeting in my calendar");
+    assert!(names_app(r.app.as_deref().unwrap(), "Calendar"));
+}
+
+#[test]
+fn an_answer_picks_by_ordinal_number_or_words() {
+    let c: Vec<String> = ["Send", "Send (Drafts)", "Cancel"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(pick_answer("the second one", &c), Some(1));
+    assert_eq!(pick_answer("2", &c), Some(1));
+    assert_eq!(pick_answer("last", &c), Some(2));
+    assert_eq!(pick_answer("le premier", &c), Some(0));
+    assert_eq!(pick_answer("the one in drafts", &c), Some(1));
+    assert_eq!(pick_answer("cancel", &c), Some(2));
+    // "send" is in two labels; one of them is exactly it.
+    assert_eq!(pick_answer("send", &c), Some(0));
+    assert_eq!(pick_answer("the fourth", &c), None);
+    assert_eq!(pick_answer("open notes", &c), None);
+    assert_eq!(pick_answer("", &c), None);
+}
+
+#[test]
+fn a_label_answer_keeps_the_role_words_and_the_app() {
+    let r = req("draw around the send button in mail").for_label("Send (Drafts)");
+    assert_eq!(r.words, vec!["send", "drafts", "button"]);
+    assert_eq!(r.app.as_deref(), Some("mail"));
+    assert_eq!(r.ordinal, None);
+    // It finds the one in Drafts and not the other.
+    let t = app(vec![n("Window").kids(vec![
+        n("Group")
+            .desc("Inbox")
+            .kids(vec![n("Button").title("Send")]),
+        n("Group")
+            .desc("Drafts")
+            .kids(vec![n("Button").title("Send")]),
+    ])]);
+    let asked = req("draw around the send button");
+    assert_eq!(
+        find(&t, &asked, now()),
+        LocateOutcome::Ambiguous {
+            candidates: vec!["Send (Inbox)".into(), "Send (Drafts)".into()]
+        }
+    );
+    assert_eq!(
+        find(&t, &asked.for_label("Send (Drafts)"), now()),
+        found(&[0, 1, 0], "Send")
+    );
+}
+
+#[test]
+fn what_is_seen_is_cut_by_scroll_areas_window_and_display() {
+    let el = frame(100.0, 380.0, 200.0, 40.0);
+    // Half below the scroll area: the top half is drawn round.
+    let scroll = frame(0.0, 0.0, 800.0, 400.0);
+    assert_eq!(
+        visible_part(el, &[scroll], &[]),
+        Some(frame(100.0, 380.0, 200.0, 20.0))
+    );
+    // Scrolled out of view.
+    let below = frame(100.0, 420.0, 200.0, 40.0);
+    assert_eq!(visible_part(below, &[scroll], &[]), None);
+    // A sliver is not worth a loop.
+    let sliver = frame(100.0, 398.0, 200.0, 40.0);
+    assert_eq!(visible_part(sliver, &[scroll], &[]), None);
+    // Off every display.
+    let display = frame(0.0, 0.0, 1440.0, 900.0);
+    assert_eq!(
+        visible_part(frame(2000.0, 10.0, 50.0, 20.0), &[], &[display]),
+        None
+    );
+    // A second display to the left (negative x).
+    let left = frame(-1920.0, 0.0, 1920.0, 1080.0);
+    let there = frame(-500.0, 10.0, 50.0, 20.0);
+    assert_eq!(visible_part(there, &[], &[display, left]), Some(there));
+    // Displays unknown: not checked.
+    assert_eq!(visible_part(there, &[], &[]), Some(there));
+}
+
+#[test]
+fn the_clips_are_the_scroll_areas_and_window_above_it() {
+    let t = app(vec![n("Window")
+        .kids(vec![n("SplitGroup").kids(vec![
+            n("ScrollArea").kids(vec![n("Table").kids(vec![row(&["One"])])])
+        ])])]);
+    assert_eq!(
+        clip_paths(&t, &[0, 0, 0, 0, 0]),
+        vec![vec![0, 0, 0], vec![0]]
+    );
+    assert!(clip_paths(&t, &[]).is_empty());
 }

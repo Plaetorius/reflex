@@ -29,7 +29,7 @@
 //! only and labelled by its title, never its value; nothing in the menu bar
 //! or in a menu is ever returned.
 
-use reflex_ax::{FrameReader, FrameTarget};
+use reflex_ax::{Frame, FrameReader, FrameTarget};
 use reflex_match::normalize::{fold_numbers, normalize, raw_words};
 use reflex_match::phonetic::edit_distance;
 use reflex_types::{AxNode, AxTree};
@@ -99,6 +99,45 @@ impl LocateRequest {
     /// [`next_event`].
     pub fn is_next_event(&self) -> bool {
         self.ordinal == Some(Ordinal::Next) && is_event_description(&self.words)
+    }
+
+    /// The same request for one of the labels it was ambiguous between
+    /// (the answer to "Which one?"): the label's words, with this
+    /// request's role words, no ordinal, the same app.
+    pub fn for_label(&self, label: &str) -> LocateRequest {
+        let mut words = text_words(label);
+        let mut i = 0;
+        while i < self.words.len() {
+            match role_at(&self.words, i) {
+                Some((_, len)) => {
+                    for w in &self.words[i..i + len] {
+                        if !words.contains(w) {
+                            words.push(w.clone());
+                        }
+                    }
+                    i += len;
+                }
+                None => i += 1,
+            }
+        }
+        LocateRequest {
+            gesture: self.gesture,
+            spoken: words.clone(),
+            words,
+            app: self.app.clone(),
+            ordinal: None,
+        }
+    }
+
+    /// The gesture as one lowercase word, for a record: `circle`,
+    /// `highlight`, `point` or `show`.
+    pub fn verb(&self) -> &'static str {
+        match self.gesture {
+            Gesture::Circle => "circle",
+            Gesture::Highlight => "highlight",
+            Gesture::Point => "point",
+            Gesture::Show => "show",
+        }
     }
 
     /// The same request with the named app part read as part of the
@@ -622,6 +661,11 @@ fn is_menu(node: &AxNode) -> bool {
         || subrole_is(node, &["MenuExtra", "MenuBar"])
 }
 
+/// A sheet, dialog or popover: drawn in front of the window it belongs to.
+fn is_modal(node: &AxNode) -> bool {
+    role_is(node, &["Sheet", "Dialog", "Popover"]) || subrole_is(node, &["Dialog", "SystemDialog"])
+}
+
 /// Roles that only decorate an element around them.
 fn is_decoration(node: &AxNode) -> bool {
     role_is(node, &["StaticText", "Image", "Unknown"])
@@ -923,6 +967,8 @@ struct Cand<'a> {
     context: Vec<String>,
     /// True for the window (or root) the search runs in.
     is_scope: bool,
+    /// True inside an open sheet, dialog or popover (or for one).
+    modal: bool,
 }
 
 /// No frames: [`find`] ranks without positions.
@@ -965,6 +1011,8 @@ pub fn find(tree: &AxTree, request: &LocateRequest, now: CivilTime) -> LocateOut
 ///   position (top to bottom, then left to right) when every frame is
 ///   known, else document order; within one parent's children when they
 ///   share one, or when one parent holds most of them.
+/// - A tie goes to the element in an open sheet, dialog or popover over
+///   one behind it, then to a control over plain text or an image.
 /// - Without a single best, [`LocateOutcome::Ambiguous`] lists up to
 ///   [`MAX_CANDIDATES`] labels.
 ///
@@ -975,8 +1023,45 @@ pub fn find_with_frames(
     now: CivilTime,
     frames: &dyn FrameReader,
 ) -> LocateOutcome {
+    find_choices(tree, request, now, frames).0
+}
+
+/// [`find_with_frames`], with the paths of the candidates of
+/// [`LocateOutcome::Ambiguous`], in the order of its labels (empty for the
+/// other outcomes): so an answer to "Which one?" names one exactly.
+pub fn find_choices(
+    tree: &AxTree,
+    request: &LocateRequest,
+    now: CivilTime,
+    frames: &dyn FrameReader,
+) -> (LocateOutcome, Vec<Vec<usize>>) {
+    find_inner(tree, request, now, frames)
+}
+
+/// The label [`find`] gives the element at `path`, or `None` when there is
+/// none there (or it is in a menu).
+pub fn label_at(tree: &AxTree, path: &[usize]) -> Option<String> {
+    let mut node = &tree.root;
+    if is_menu(node) {
+        return None;
+    }
+    for &i in path {
+        node = node.children.get(i)?;
+        if is_menu(node) {
+            return None;
+        }
+    }
+    Some(display_label(node))
+}
+
+fn find_inner(
+    tree: &AxTree,
+    request: &LocateRequest,
+    now: CivilTime,
+    frames: &dyn FrameReader,
+) -> (LocateOutcome, Vec<Vec<usize>>) {
     if request.is_next_event() {
-        return match next_event(tree, now) {
+        let outcome = match next_event(tree, now) {
             Some(path) => {
                 let label = tree
                     .root
@@ -987,6 +1072,7 @@ pub fn find_with_frames(
             }
             None => LocateOutcome::NotFound,
         };
+        return (outcome, Vec::new());
     }
     let cands = candidates(tree);
     let mut reads = 0usize;
@@ -1016,7 +1102,7 @@ pub fn find_with_frames(
             })
             .collect();
         if exact.len() == 1 {
-            return found(exact[0]);
+            return (found(exact[0]), Vec::new());
         }
     }
 
@@ -1047,7 +1133,10 @@ pub fn find_with_frames(
                     .map(|(i, _)| *i)
                     .collect();
                 let set = prune_nested(&cands, set);
-                pick_ordinal(&cands, set, request.ordinal, &mut frame_of)
+                (
+                    pick_ordinal(&cands, set, request.ordinal, &mut frame_of),
+                    Vec::new(),
+                )
             }
             _ => {
                 let best = scored.iter().map(|(_, s)| *s).max().unwrap_or((0, 0));
@@ -1056,16 +1145,21 @@ pub fn find_with_frames(
                     .filter(|(_, s)| *s == best)
                     .map(|(i, _)| *i)
                     .collect();
-                let set = prune_nested(&cands, set);
+                let set = prefer_in_front(&cands, prune_nested(&cands, set));
                 if set.len() == 1 {
-                    found(&cands[set[0]])
+                    (found(&cands[set[0]]), Vec::new())
                 } else {
-                    ambiguous(&cands, &set)
+                    let paths = set
+                        .iter()
+                        .take(MAX_CANDIDATES)
+                        .map(|&i| cands[i].path.clone())
+                        .collect();
+                    (ambiguous(&cands, &set), paths)
                 }
             }
         };
     }
-    LocateOutcome::NotFound
+    (LocateOutcome::NotFound, Vec::new())
 }
 
 /// The role and content words to try, in order: every role word, then
@@ -1181,6 +1275,26 @@ fn similar(said: &str, shown: &str) -> bool {
     edit_distance(said, shown) <= limit
 }
 
+/// Breaks a tie the way the eye does: an element in an open sheet, dialog
+/// or popover wins over one behind it, then a control wins over plain text
+/// or an image that says the same. A tie that is still a tie stays one
+/// (the caller asks which).
+fn prefer_in_front(cands: &[Cand], set: Vec<usize>) -> Vec<usize> {
+    let keep_if = |set: Vec<usize>, pred: &dyn Fn(&Cand) -> bool| {
+        let kept: Vec<usize> = set.iter().copied().filter(|&i| pred(&cands[i])).collect();
+        if kept.is_empty() {
+            set
+        } else {
+            kept
+        }
+    };
+    if set.len() < 2 {
+        return set;
+    }
+    let set = keep_if(set, &|c| c.modal);
+    keep_if(set, &|c| !is_decoration(c.node))
+}
+
 /// Drops an element when a smaller one inside it also matches, unless the
 /// smaller ones are only the text or image of a control.
 fn prune_nested(cands: &[Cand], set: Vec<usize>) -> Vec<usize> {
@@ -1279,11 +1393,13 @@ fn candidates(tree: &AxTree) -> Vec<Cand<'_>> {
         parent_role: &str,
         context: &mut Vec<String>,
         is_scope: bool,
+        modal: bool,
         out: &mut Vec<Cand<'a>>,
     ) {
         if is_menu(node) {
             return;
         }
+        let modal = modal || (!is_scope && is_modal(node));
         let own = own_words(node);
         out.push(Cand {
             path: path.clone(),
@@ -1293,6 +1409,7 @@ fn candidates(tree: &AxTree) -> Vec<Cand<'_>> {
             own: own.clone(),
             context: context.clone(),
             is_scope,
+            modal,
         });
         let added = if is_secure(node) { 0 } else { own.len() };
         if !is_secure(node) {
@@ -1300,7 +1417,7 @@ fn candidates(tree: &AxTree) -> Vec<Cand<'_>> {
         }
         for (i, child) in node.children.iter().enumerate() {
             path.push(i);
-            go(child, path, &node.role, context, false, out);
+            go(child, path, &node.role, context, false, modal, out);
             path.pop();
         }
         context.truncate(context.len() - added);
@@ -1314,7 +1431,15 @@ fn candidates(tree: &AxTree) -> Vec<Cand<'_>> {
             &tree.root.role
         };
         let mut path = scope.clone();
-        go(root, &mut path, parent, &mut Vec::new(), true, &mut out);
+        go(
+            root,
+            &mut path,
+            parent,
+            &mut Vec::new(),
+            true,
+            false,
+            &mut out,
+        );
     }
     out
 }
@@ -1414,6 +1539,148 @@ fn clip(text: &str) -> String {
     let mut out: String = text.chars().take(MAX_LABEL_CHARS - 1).collect();
     out.push('…');
     out
+}
+
+// ---------------------------------------------------------------------------
+// Drawing: the app named, the answer to "which one?", what is on screen
+// ---------------------------------------------------------------------------
+
+/// The smallest visible side worth drawing round, in points.
+pub const MIN_VISIBLE: f64 = 4.0;
+
+/// True when `said` (the normalized words of [`LocateRequest::app`]) names
+/// the app called `name` (a display name, other name or bundle id):
+/// the same words, accents and case folded, with or without a trailing
+/// `app`; or the last part of a bundle id.
+pub fn names_app(said: &str, name: &str) -> bool {
+    let said: Vec<String> = text_words(said);
+    if said.is_empty() {
+        return false;
+    }
+    let mut words = text_words(name);
+    if words == said {
+        return true;
+    }
+    while words
+        .last()
+        .is_some_and(|w| APP_TRAILING.contains(&w.as_str()))
+    {
+        words.pop();
+    }
+    if !words.is_empty() && words == said {
+        return true;
+    }
+    let name = name.trim();
+    name.contains('.')
+        && !name.contains(char::is_whitespace)
+        && said.len() == 1
+        && name
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| fold(last) == said[0])
+}
+
+/// The candidate an answer to "Which one?" picks, by index into
+/// `candidates` (the labels [`LocateOutcome::Ambiguous`] gave): an ordinal
+/// or a number (`the second one`, `2`, `last`), or words found in exactly
+/// one label (`the one in drafts`). `None` when it picks none, or more than
+/// one.
+pub fn pick_answer(answer: &str, candidates: &[String]) -> Option<usize> {
+    let mut words: Vec<String> = command_words(answer)
+        .into_iter()
+        .filter(|w| !is_stop(w) && !matches!(w.as_str(), "one" | "celui" | "celle"))
+        .collect();
+    // "the one in drafts": `one` is read as the number 1.
+    if words.len() > 1 {
+        words.retain(|w| w != "1");
+    }
+    if words.is_empty() || candidates.is_empty() {
+        return None;
+    }
+    // "the second one" (normalized `second 1`), "last", "2".
+    let n = words
+        .iter()
+        .find_map(|w| match ordinal_of(w) {
+            Some(Ordinal::Nth(n)) => Some(n),
+            Some(Ordinal::Last) => Some(candidates.len()),
+            _ => None,
+        })
+        .or_else(|| match words.as_slice() {
+            [w] => w.parse::<usize>().ok(),
+            _ => None,
+        });
+    if let Some(n) = n {
+        return (1..=candidates.len()).contains(&n).then(|| n - 1);
+    }
+    let fits: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, label)| {
+            let shown = text_words(label);
+            words
+                .iter()
+                .all(|w| shown.iter().any(|s| s == w || similar(w, s)))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    match fits.as_slice() {
+        [one] => Some(*one),
+        _ => {
+            // Several fit: the one whose label is exactly the words.
+            let exact: Vec<usize> = fits
+                .into_iter()
+                .filter(|&i| same_set(&text_words(&candidates[i]), &words))
+                .collect();
+            (exact.len() == 1).then(|| exact[0])
+        }
+    }
+}
+
+/// The ancestors of the element at `path` that cut off what is shown of
+/// it: its scroll areas and its window, nearest first, as paths from the
+/// root.
+pub fn clip_paths(tree: &AxTree, path: &[usize]) -> Vec<Vec<usize>> {
+    (0..path.len())
+        .rev()
+        .filter(|&n| {
+            tree.root
+                .at_path(&path[..n])
+                .is_some_and(|a| role_is(a, &["ScrollArea", "Window"]))
+        })
+        .map(|n| path[..n].to_vec())
+        .collect()
+}
+
+/// The part of `frame` that can be seen: inside every one of `clips` (the
+/// frames of its scroll areas and window) and inside the display it
+/// overlaps most. `displays` empty: displays unknown, not checked. `None`
+/// when no part, or a part thinner than [`MIN_VISIBLE`], is on screen:
+/// the element is scrolled out of view or off every display.
+pub fn visible_part(frame: Frame, clips: &[Frame], displays: &[Frame]) -> Option<Frame> {
+    let mut part = frame;
+    for c in clips {
+        part = intersect(part, *c)?;
+    }
+    if !displays.is_empty() {
+        part = displays
+            .iter()
+            .filter_map(|d| intersect(part, *d))
+            .max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))?;
+    }
+    (part.w >= MIN_VISIBLE && part.h >= MIN_VISIBLE).then_some(part)
+}
+
+fn intersect(a: Frame, b: Frame) -> Option<Frame> {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let r = (a.x + a.w).min(b.x + b.w);
+    let bottom = (a.y + a.h).min(b.y + b.h);
+    (r > x && bottom > y).then_some(Frame {
+        x,
+        y,
+        w: r - x,
+        h: bottom - y,
+    })
 }
 
 // ---------------------------------------------------------------------------

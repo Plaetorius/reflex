@@ -881,7 +881,8 @@ The engine speaks first, and its hello carries the protocol version (now
 messages marked as added in version 1 (`command_key`, `permissions`,
 `speech`, `check_permissions`, `get_settings`, `set_setting`, `settings`,
 and since then `pointer`, `pointer_hide`, `automation`,
-`check_automation`, `request_automation`, `show_cursor`) are backward
+`check_automation`, `request_automation`, `show_cursor`, `circle`,
+`circle_move`, `circle_clear`) are backward
 compatible: optional in the
 hello, and an older shell ignores unknown fields and message types, so the
 version stays `1`.
@@ -902,6 +903,9 @@ Engine to shell:
 | `annotate` | `x`, `y`, `w`, `h`, `label`?, `step`?, `total`? | show-me: a live step is about to press or click this on-screen control (see "Show-me mode") |
 | `annotate_menu` | `path` [string], `step`?, `total`? | show-me: a live step runs this menu command; text only, never a position |
 | `annotate_clear` | | the request that sent an annotation ended |
+| `circle` | `x`, `y`, `w`, `h` (what can be seen of the element, global screen points, origin top left of the main display), `label`? (the element's label, never a secure value), `hold_ms` (6000) | "draw around …": the yarn ball loops yarn round this, for `hold_ms` (see "Draw around") |
+| `circle_move` | `x`, `y`, `w`, `h` | the held loop's element moved or changed size: the loop moves with it without being drawn again; ignored when no loop shows |
+| `circle_clear` | | take the loop away now: its element went away or left the screen, the request was stopped, or a new request began |
 | `mode` | `mode` | the mode changed |
 | `confirm` | `id`, `description`, `reasons`, `countdown_ms` | ask the user |
 | `confirm_closed` | `id`, `confirmed`, `reason` (`answered` by the shell or by voice/`timed_out`/`cancelled`) | hide the prompt; always sent before any step the answer allows and before the final status |
@@ -1023,6 +1027,61 @@ the pill; a menu routine read from the app's menus is named by the path
 stored with its scan, `SqliteStore::menu_item_path`, also when its
 shortcut runs, or by its item's title for a scan stored without paths). `annotate_clear` ends the request when
 anything was annotated. Dry runs send nothing and read no frame.
+
+### Draw around
+
+"Draw around the send button", "circle the search field", "highlight the
+sidebar", "point at the third row", "show me where the save button is",
+"where is the search field", "draw around my next meeting in my
+calendar"; in French "entoure le bouton envoyer", "montre-moi où est le
+champ de recherche", "où est la barre latérale", "pointe sur la troisième
+ligne", "entoure ma prochaine réunion dans calendrier". A typed or spoken
+request that `locate::parse_locate` accepts is handled by the session
+before the matcher (`Session::try_locate`), all on this machine, with no
+model: it never reaches the fallback, and a spoken one is decided at its
+final only (nothing is prepared on its partials, so an app it names is
+never launched).
+
+1. The app: the one named ("in my calendar", by any of its names, from
+   the installed apps, the apps found on demand and the apps of the
+   routines), else the app in front. A named app that is not running or
+   has no window: "Calendar is not open." (never launched). A named app
+   behind another is brought to the front (live only, never in a dry
+   run); an app not named never is.
+2. Its accessibility tree is read and `locate::find_choices` ranks the
+   front window's elements (frames rank ordinals by position). Nothing
+   found: the app is read again every 250 ms for up to a second (a sheet
+   or a list still opening), then "I can't find save button in Mail."
+3. Several elements fit equally well: "Which one? Archive (Inbox) or
+   Archive (Drafts)?" The answer ("the second one", "2", "last", "the one
+   in drafts", "never mind") draws round the element chosen, read again
+   from the app; another request drops the question.
+4. Found: its frame is read now, cut by its scroll areas and window, and
+   by the display it is on (`CGDisplayBounds`). No part of it can be seen:
+   "It is in Mail but scrolled out of view." (nothing scrolls). Else
+   `intended` (the pill shows the user's words → the element's label) and
+   `circle`.
+5. While the loop is held (6 s), the frame is read again eight times a
+   second: a move sends `circle_move`, and `circle_clear` goes when the
+   element goes away or leaves the screen, on Esc (`cancel`), on Esc twice,
+   or when the next request begins.
+
+A dry run reads no frame and draws nothing: the line says "Dry run: draw
+around Send (not done)". The request record has routine `locate` and the
+app, with outcome `done`, `needs_slot` (asked which one), `unlocated`
+(not found, out of view), `app_unreachable` (not open) or `no_window`;
+never a position, never the element's label (only the request's own
+words, as for any request). The label sent in `circle` follows
+`locate.rs`: a password field by its title only, never its value; nothing
+in the menu bar or a menu is ever found.
+
+Ties are broken as Freefall does where it helps: an element in an open
+sheet, dialog or popover wins over one behind it, then a control over
+plain text or an image saying the same. Freefall's partial-word score
+(share of words hit, threshold 0.5, ×0.8 for static text, ×0.6 for
+non-interactive) is not used: every description word must be found, so a
+half-matching element is never circled, and a real tie is asked about
+instead of taking the one higher on screen.
 
 ### Short spoken commands
 
@@ -1171,6 +1230,17 @@ swift test --package-path crates/reflex-app/swift --scratch-path target/reflex-a
   switched between requests, nothing ever points into a menu, the
   `annotate_menu` wire shape; `tests/menus.rs` checks a menu command is
   named as text with no position.
+- `tests/draw.rs`: "draw around" in the session with a fake world, fake
+  frames, a fake app control and a test-driven clock: typed and spoken
+  (decided at the final, nothing launched), a named app brought forward
+  live only, "not open" with no launch, the front app otherwise, a second
+  of re-reads before "I can't find …" and an element that appears during
+  them, scrolled out of view and off the display, "Which one?" and its
+  answers, the record (`locate`, no position, no label), dry run (no frame
+  read), the loop followed (`circle_move`, `circle_clear` when gone or
+  off screen), cleared by the next request, Esc and the kill switch, and
+  followed for its hold only. `tests/locate.rs` has the ranking, the tie
+  rules, the answer to "Which one?" and the visibility geometry.
 - `tests/press.rs`: a short press heard with low confidence asks and runs
   only on a yes, a sure press asks nothing, the pill stays on listening
   while the tail is captured, exemplars learned only while
@@ -1196,6 +1266,13 @@ swift test --package-path crates/reflex-app/swift --scratch-path target/reflex-a
 No test opens a window, registers a hotkey, or touches a real app.
 
 ## Not built (deferred)
+
+"Draw around" for an element the local search cannot find is not built,
+in two ways that would each send something off this machine and so need
+the human's go-ahead first: a text-only model choosing among the front
+window's element labels (the labels would leave the machine), and a vision
+grounder for elements with no accessibility node (a screenshot would leave
+the machine). Today such a request says "I can't find …".
 
 The pixel route is wired but off (`pixel_route: false`): when on, the
 executor clicks through a `MacPointer` that leaves out the windows of the
