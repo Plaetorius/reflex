@@ -589,8 +589,30 @@ impl Tier1 {
             c.relax(&frames, &apps);
         }
         for c in &routines {
-            for t in c.triggers.iter().chain(&c.negatives).chain(&c.opposites) {
+            for t in &c.triggers {
+                vocab.add_trigger(t);
+            }
+            for t in c.negatives.iter().chain(&c.opposites) {
                 vocab.add_known(t);
+            }
+            // The app names of the generated open and quit routines (the
+            // store's name variants, such as `iterm` for iTerm2) are app
+            // names too: a typo of them is matched like one of the display
+            // name.
+            let id = c.routine.id.as_str();
+            let generated = c.routine.source == reflex_types::Source::AppMap
+                && (id.starts_with("open.") || id.starts_with("quit."))
+                && c.routine.slots.is_empty()
+                && matches!(c.routine.verb.as_deref(), Some("open" | "quit"))
+                && c.routine.valid_for.is_some();
+            if generated {
+                for t in &c.triggers {
+                    let lead: Vec<String> = t.literals().map(str::to_owned).collect();
+                    let skip = frames.leading(&lead).map_or(0, |h| h.words);
+                    if skip < lead.len() {
+                        vocab.add(&lead[skip..].join(" "), ObjectType::App);
+                    }
+                }
             }
         }
         Tier1 {
@@ -953,7 +975,7 @@ impl Tier1 {
             || heard.len() > 3
             || heard.iter().any(|w| {
                 self.vocab.contains(w)
-                    || self.vocab.is_known(w)
+                    || self.vocab.is_trigger_word(w)
                     || is_function_word(w)
                     || is_negation(w)
             })

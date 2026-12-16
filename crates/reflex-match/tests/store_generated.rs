@@ -814,3 +814,30 @@ fn a_sound_alike_never_opens_a_wrong_app() {
     let mut m = with_apps(&voice_apps());
     assert!(fired(&say(&mut m, "open the week")).is_empty());
 }
+
+#[test]
+fn the_store_name_variant_counts_for_typos_and_sound() {
+    // The real app is "iTerm2"; the store also names it "iterm". "item" is
+    // a word of a Finder negative, never of a trigger.
+    let mut apps = voice_apps();
+    apps[0] = ("iTerm2", "com.googlecode.iterm2");
+    let mut m = with_apps(&apps);
+    for text in ["Open itim.", "open iterm", "switch to item"] {
+        let d = the_fire(&mut m, text);
+        assert_eq!(
+            d.routine.unwrap().as_str(),
+            "open.com.googlecode.iterm2",
+            "{text}"
+        );
+    }
+    let d = the_fire(&mut m, "close item");
+    assert_eq!(d.routine.unwrap().as_str(), "quit.com.googlecode.iterm2");
+    assert!(sentences(&say(&mut m, "Open itim."))
+        .iter()
+        .all(|s| s == "Open iTerm2"));
+    // An app really named Item still wins.
+    apps.push(("Item", "com.example.item"));
+    let mut m = with_apps(&apps);
+    let d = the_fire(&mut m, "open item");
+    assert_eq!(d.routine.unwrap().as_str(), "open.com.example.item");
+}

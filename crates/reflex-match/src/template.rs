@@ -147,6 +147,9 @@ pub(crate) struct Vocabulary {
     /// word in this set is a word the catalog uses, never a typo of
     /// another.
     known: HashSet<String>,
+    /// The literal words of triggers only (negatives and opposites left
+    /// out): the words a request may use on purpose.
+    trigger_words: HashSet<String>,
 }
 
 /// Whether an alignment lets one literal word be heard with a one-letter
@@ -247,10 +250,17 @@ impl Vocabulary {
         ok.then_some(TYPO_SCORE)
     }
 
-    /// True when `word` is a literal word of some trigger, negative or
-    /// opposite.
-    pub fn is_known(&self, word: &str) -> bool {
-        self.known.contains(word)
+    /// Records the literal words of a trigger (also as known words).
+    pub fn add_trigger(&mut self, template: &Template) {
+        self.add_known(template);
+        for w in template.literals() {
+            self.trigger_words.insert(w.to_owned());
+        }
+    }
+
+    /// True when `word` is a literal word of some trigger.
+    pub fn is_trigger_word(&self, word: &str) -> bool {
+        self.trigger_words.contains(word)
     }
 
     /// True when `word` is a known app name.
