@@ -452,10 +452,12 @@ public struct ConfirmPrompt: Equatable, Sendable {
     }
 
     /// The reasons line, in plain words: each reason the gate gives is a
-    /// code ("declared:send"), shown as a short phrase ("sends a message");
-    /// a code with no phrase is left out, never shown as it is. Reasons
-    /// already in words (the engine's own: "picked by the local model")
-    /// are kept. Empty when nothing is left.
+    /// code ("declared:send"), shown as a short phrase ("sends a message").
+    /// A code with no phrase still shows, never silently dropped: an
+    /// unknown `declared:<label>` is "marked as risky: <label>", any other
+    /// unknown code "may be risky". Reasons already in words (the engine's
+    /// own: "picked by the local model") are kept. Empty only when the gate
+    /// gave no reason.
     public static func detail(_ reasons: [String]) -> String {
         var phrases: [String] = []
         for r in reasons {
@@ -465,7 +467,7 @@ public struct ConfirmPrompt: Equatable, Sendable {
         return phrases.isEmpty ? "" : "Asks because: " + phrases.joined(separator: ", ")
     }
 
-    /// A gate reason in plain words, or nil for a code with no phrase.
+    /// A gate reason in plain words; nil only for an empty reason.
     public static func reasonPhrase(_ reason: String) -> String? {
         let r = reason.trimmingCharacters(in: .whitespaces)
         guard !r.isEmpty else { return nil }
@@ -486,7 +488,8 @@ public struct ConfirmPrompt: Equatable, Sendable {
         // Words with spaces are the engine's own reasons, already plain;
         // anything else is a code.
         if r.contains(" ") { return r }
-        guard let colon = r.firstIndex(of: ":") else { return nil }
+        let unknown = "may be risky"
+        guard let colon = r.firstIndex(of: ":") else { return unknown }
         let kind = String(r[..<colon]), value = String(r[r.index(after: colon)...])
         switch kind {
         case "declared":
@@ -502,14 +505,17 @@ public struct ConfirmPrompt: Equatable, Sendable {
             case "menu": return "runs a menu command"
             case "pay": return "pays"
             case "post", "publish": return "posts publicly"
-            default: return nil
+            default:
+                let label = value.replacingOccurrences(of: "_", with: " ")
+                    .replacingOccurrences(of: "-", with: " ")
+                return label.isEmpty ? unknown : "marked as risky: " + label
             }
         case "chord": return "a risky shortcut"
         case "ctrl-chord": return "a Control-key shortcut"
         case "advisory": return "may be risky"
-        case "word", "extra": return value.isEmpty ? nil : "says " + quoted(value)
-        case "context": return value.isEmpty ? nil : "the dialog says " + quoted(value)
-        default: return nil
+        case "word", "extra": return value.isEmpty ? unknown : "says " + quoted(value)
+        case "context": return value.isEmpty ? unknown : "the dialog says " + quoted(value)
+        default: return unknown
         }
     }
 

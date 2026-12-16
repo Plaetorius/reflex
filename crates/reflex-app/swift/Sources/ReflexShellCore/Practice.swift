@@ -50,6 +50,21 @@ public struct PracticeModel: Equatable, Sendable {
         return [.practiceStart]
     }
 
+    /// "Short commands": practice the short spoken commands instead, five
+    /// times each. Nothing when the engine is down or refuses practice.
+    public mutating func startShortCommands(engineUp: Bool) -> [ShellMessage] {
+        guard engineUp, canStartShortCommands else { return [] }
+        state = nil
+        phase = .starting
+        return [.practiceShortCommands]
+    }
+
+    /// The "Short commands" button is offered: practice is known to the
+    /// engine and not being started.
+    public var canStartShortCommands: Bool {
+        phase == .active || phase == .finished || phase == .stopped
+    }
+
     /// Skip the current phrase.
     public mutating func skip() -> [ShellMessage] {
         phase == .active ? [.practiceSkip] : []

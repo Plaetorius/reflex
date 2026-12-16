@@ -265,6 +265,11 @@ fn sound_exemplars_are_learned_only_while_the_setting_is_on() {
     // Vectors only: no audio, and no words but the command's.
     let bytes = std::fs::read(&file).unwrap();
     assert!(bytes.len() < 256, "{}", bytes.len());
+    // A second press, then undo: that press's exemplar is taken back.
+    press(&mut session);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Some(2));
+    session.handle(Input::Undo);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Some(1));
     // Off again: the recognizer gets none; the file stays.
     session.handle(Input::Setting(SessionSetting::SoundMatch(false)));
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), None);

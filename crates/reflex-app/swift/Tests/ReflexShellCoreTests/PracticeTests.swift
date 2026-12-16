@@ -24,7 +24,24 @@ final class PracticeTests: XCTestCase {
         XCTAssertEqual(m.phase, .closed)
     }
 
-    func testEngineDownSendsNothing() {
+    func testShortCommandsStartsTheShortSet() {
+        var m = PracticeModel()
+        _ = m.open(engineUp: true)
+        // Not while the first list is being asked for.
+        XCTAssertFalse(m.canStartShortCommands)
+        XCTAssertEqual(m.startShortCommands(engineUp: true), [])
+        m.received(state())
+        XCTAssertTrue(m.canStartShortCommands)
+        XCTAssertEqual(m.startShortCommands(engineUp: false), [])
+        XCTAssertEqual(m.startShortCommands(engineUp: true), [.practiceShortCommands])
+        XCTAssertEqual(m.phase, .starting)
+        XCTAssertNil(m.state)
+        m.received(state(phrase: "back", index: 0, total: 40))
+        XCTAssertEqual(m.headline, "back")
+        XCTAssertEqual(m.close(), [.practiceStop])
+    }
+
+        func testEngineDownSendsNothing() {
         var m = PracticeModel()
         XCTAssertEqual(m.open(engineUp: false), [])
         XCTAssertEqual(m.phase, .stopped)

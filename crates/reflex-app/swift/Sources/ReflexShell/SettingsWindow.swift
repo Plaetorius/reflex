@@ -320,6 +320,14 @@ struct SettingsView: View {
         return SettingsSection(title: "Requests", note: model.session.note(now: model.now)) {
             SpeedRow(mode: s?.speedMode, choose: { model.onChange(.speedMode($0)) })
             BackgroundRow(on: s?.backgroundMode, set: { model.onChange(.backgroundMode($0)) })
+            SettingsRow(symbol: "hand.point.up.left", tint: Color(red: 0.95, green: 0.55, blue: 0.25),
+                        title: "Show me before acting", detail: SettingsText.showMeDetail) {
+                toggle(s?.showMe) { .showMe($0) }
+            }
+            SettingsRow(symbol: "ear", tint: Color(red: 0.40, green: 0.70, blue: 0.45),
+                        title: "Learn the sound of my short commands", detail: SettingsText.soundMatchDetail) {
+                toggle(s?.soundMatchEnabled) { .soundMatchEnabled($0) }
+            }
             SettingsRow(symbol: "waveform", tint: Color(red: 0.96, green: 0.45, blue: 0.30),
                         title: "Keep my voice recordings on this Mac",
                         detail: SettingsText.recordings(s?.recordings)) {

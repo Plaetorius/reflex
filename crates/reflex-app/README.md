@@ -190,13 +190,19 @@ top of the screen.
 When the pill is shown, the engine's confirm prompt (for example "Did you
 mean: open Obsidian?") is attached above it in the same glass: the
 question, the gate's reasons, **No esc** and **Yes ⏎**, and a ring that
-counts down. The question names apps by their display names, never a
-bundle id, and names the app once when the target is the app ("Quit
-Slack?", `confirms::plain_question`). The reasons line is plain words: the
-shell turns each gate code into a short phrase (`declared:send` "sends a
-message", `submit:unknown-effect` "may submit something", `secure-field`
-"password field"), leaves out a code it has no phrase for, and keeps the
-engine's own reasons, which are already words (`ConfirmPrompt.detail`). The question and every reason wrap and are never cut: the
+counts down. The question names the routine's apps by their display names
+and names the app once when the target is the app ("Quit Slack?",
+`confirms::plain_question`). Only two places are rewritten, and only when
+the identifier there is exactly one of the routine's bundle ids: the
+target of a leading Quit, Launch or Hide, and a trailing "in <app>".
+Quoted text, typed values, file names and URLs are never changed. The
+reasons line is plain words: the shell turns each gate code into a short
+phrase (`declared:send` "sends a message", `submit:unknown-effect` "may
+submit something", `secure-field` "password field"). A code it has no
+phrase for still shows: an unknown `declared:<label>` as "marked as risky:
+<label>", anything else as "may be risky", so the line is never empty when
+the gate gave reasons. The engine's own reasons, already words, are kept
+(`ConfirmPrompt.detail`). The question and every reason wrap and are never cut: the
 prompt grows upward to fit them, up to 240 pt. A prompt that would not fit
 goes to the separate panel instead, which also sizes itself to the whole
 text. If even that does not fit on the screen, Confirm is turned off there
@@ -1030,7 +1036,11 @@ and was not refused, and a practice take heard right, add the press's
 pooled encoder vector as an exemplar of the command (vectors only, never
 audio), kept in `exemplars.bin` in the support folder and handed to the
 recognizer, which may then use the sound match in its verdict. Off, the
-recognizer gets none and the file is kept.
+recognizer gets none and the file is kept. Undoing a request (`undo`, or
+"undo that") takes back the exemplar that request added, and one whose
+vectors had not arrived yet is never added. The Settings window's switches
+are "Show me before acting" and "Learn the sound of my short commands";
+the Practice window's "Short commands" button starts the short set.
 
 While the recognizer still captures the release tail after the talk key
 comes up (`is_capturing`), the pill stays on listening; the end of the
@@ -1180,9 +1190,9 @@ No test opens a window, registers a hotkey, or touches a real app.
 
 ## Not built (deferred)
 
-The Settings window's switches for `show_me` and `sound_match_enabled`,
-and a button for the short-commands practice set (the engine takes both
-already), anything specific to people,
+The full menu path for menu routines read from an app's menus (show-me
+names the item alone: the store keeps no parent menu title), anything
+specific to people,
 channels or messaging beyond what the matcher passes through.
 
 ## Which copy of an app is used

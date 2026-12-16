@@ -17,6 +17,7 @@ final class PracticeViewModel: ObservableObject {
     @Published var engineUp = false
     var onSkip: () -> Void = {}
     var onDone: () -> Void = {}
+    var onShortCommands: () -> Void = {}
 }
 
 final class PracticeWindow: NSObject, NSWindowDelegate {
@@ -29,6 +30,7 @@ final class PracticeWindow: NSObject, NSWindowDelegate {
         super.init()
         model.onSkip = { [weak self] in self?.skip() }
         model.onDone = { [weak self] in self?.window?.close() }
+        model.onShortCommands = { [weak self] in self?.shortCommands() }
     }
 
     /// The talk key's display name, from the hello.
@@ -63,6 +65,10 @@ final class PracticeWindow: NSObject, NSWindowDelegate {
     }
 
     private func skip() { for m in model.practice.skip() { send(m) } }
+
+    private func shortCommands() {
+        for m in model.practice.startShortCommands(engineUp: model.engineUp) { send(m) }
+    }
 
     func windowWillClose(_ notification: Notification) {
         for m in model.practice.close() { send(m) }
@@ -178,6 +184,11 @@ struct PracticeView: View {
 
     private var buttons: some View {
         HStack(spacing: 8) {
+            if p.canStartShortCommands && model.engineUp {
+                Button("Short commands") { model.onShortCommands() }
+                    .buttonStyle(SmallCapsule(prominent: false))
+                    .help("Say short commands like \u{201C}back\u{201D} five times each, so Reflex hears them better.")
+            }
             Spacer()
             if p.phase == .active {
                 Button("Skip") { model.onSkip() }.buttonStyle(SmallCapsule(prominent: false))

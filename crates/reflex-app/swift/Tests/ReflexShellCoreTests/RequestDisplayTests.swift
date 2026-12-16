@@ -270,8 +270,15 @@ final class ConfirmPromptTests: XCTestCase {
         XCTAssertEqual(ConfirmPrompt.detail(["word:delete"]), "Asks because: says \u{201C}delete\u{201D}")
         // The engine's own reasons are already words.
         XCTAssertEqual(ConfirmPrompt.detail(["picked by the local model"]), "Asks because: picked by the local model")
-        // Unknown codes: no reason line at all, never the code.
-        XCTAssertEqual(ConfirmPrompt.detail(["declared:frobnicate", "role-context:x", "mined"]), "")
+        // Unknown codes still show, in words: never dropped, never empty.
+        XCTAssertEqual(ConfirmPrompt.detail(["declared:frobnicate"]), "Asks because: marked as risky: frobnicate")
+        XCTAssertEqual(ConfirmPrompt.detail(["role-context:x"]), "Asks because: may be risky")
+        XCTAssertEqual(ConfirmPrompt.detail(["mined"]), "Asks because: may be risky")
+        XCTAssertEqual(ConfirmPrompt.detail(["declared:frobnicate", "role-context:x", "mined"]),
+                       "Asks because: marked as risky: frobnicate, may be risky")
+        for codes in [["declared:x"], ["zzz"], ["a:b"], ["declared:"]] {
+            XCTAssertFalse(ConfirmPrompt.detail(codes).isEmpty, "\(codes)")
+        }
         XCTAssertEqual(ConfirmPrompt.detail([]), "")
         // The same phrase once.
         XCTAssertEqual(ConfirmPrompt.detail(["chord:cmd+q", "declared:quit"]), "Asks because: quits the app")

@@ -1283,7 +1283,7 @@ impl Session {
             Input::TranscriptClosed(n) => self.transcript_closed(n),
             Input::SetMode(mode) => self.set_mode(mode),
             Input::Reload => self.reload(),
-            Input::Undo => self.undo_correction(),
+            Input::Undo => self.undo_correction(false),
             Input::Edit(text) => self.edit(&text),
             Input::MenusScanned => {
                 if self.current.is_none() {
@@ -1739,10 +1739,11 @@ impl Session {
         }
         let bank = self.bank.clone();
         let command = command.to_owned();
+        let press = self.next_id;
         if let Some(wait) = self.parts.sound_wait.clone() {
             std::thread::spawn(move || {
                 if let Some(sound) = wait(Duration::from_millis(500)) {
-                    bank.learn(&command, &sound, outcome);
+                    bank.learn(&command, &sound, outcome, press);
                 }
             });
         } else if let Some(sound) = self
@@ -1751,7 +1752,7 @@ impl Session {
             .as_ref()
             .and_then(|t| t.last_utterance_sound())
         {
-            bank.learn(&command, &sound, outcome);
+            bank.learn(&command, &sound, outcome, press);
         }
     }
 
@@ -2982,7 +2983,7 @@ impl Session {
         if req.undo {
             req.dropped = true;
             self.finish(req);
-            self.undo_correction();
+            self.undo_correction(true);
             return;
         }
         self.vocab.last = None;
@@ -3293,7 +3294,7 @@ impl Session {
             // record.
             req.dropped = true;
             self.finish(req);
-            self.undo_correction();
+            self.undo_correction(true);
         } else if is_final {
             self.finish(req);
         } else {
@@ -4919,21 +4920,31 @@ impl Session {
     /// "Undo that": reverts the last correction. Before the request ran,
     /// runs it again with the words as heard; after, reverses nothing and
     /// only lowers the alias.
-    fn undo_correction(&mut self) {
+    /// `asked`: the undo was itself a request ("undo that", said or
+    /// typed), so the request undone is the one before it.
+    fn undo_correction(&mut self, asked: bool) {
+        // The request undone gives back the sound exemplar it added.
+        let press = if asked {
+            self.next_id.saturating_sub(1)
+        } else {
+            self.next_id
+        };
+        let sound = self.bank.undo(&[press]);
         // Right after a request that learned a phrase or ran through one:
         // the phrase is forgotten too.
-        let forgot = match self.last_phrase.take() {
-            Some(p) => {
-                if let Ok(true) = self.parts.loader.forget_phrase(&p) {
-                    let _ = self.install(self.store.clone());
-                    self.emit(UiEvent::Notice(format!("Forgot \u{201c}{p}\u{201d}")));
-                    true
-                } else {
-                    false
+        let forgot = sound
+            | match self.last_phrase.take() {
+                Some(p) => {
+                    if let Ok(true) = self.parts.loader.forget_phrase(&p) {
+                        let _ = self.install(self.store.clone());
+                        self.emit(UiEvent::Notice(format!("Forgot \u{201c}{p}\u{201d}")));
+                        true
+                    } else {
+                        false
+                    }
                 }
-            }
-            None => false,
-        };
+                None => false,
+            };
         let Some(last) = self.vocab.last.as_mut() else {
             if !forgot {
                 self.emit(UiEvent::Notice("nothing to undo".into()));

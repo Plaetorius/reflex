@@ -48,6 +48,7 @@ public struct DiagnosticsLog: Equatable, Sendable {
         case .getSettings: return "get_settings"
         case .setSetting(let c): return "set_setting \(c.key)"
         case .practiceStart: return "practice_start"
+        case .practiceShortCommands: return "practice_start short_commands"
         case .practiceSkip: return "practice_skip"
         case .practiceStop: return "practice_stop"
         case .checkAutomation: return "check_automation"

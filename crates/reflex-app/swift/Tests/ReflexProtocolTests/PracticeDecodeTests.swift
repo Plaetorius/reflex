@@ -21,6 +21,8 @@ final class PracticeDecodeTests: XCTestCase {
 
     func testPracticeMessagesEncode() {
         XCTAssertEqual(ShellMessage.practiceStart.encoded(), #"{"type":"practice_start"}"#)
+        XCTAssertEqual(ShellMessage.practiceShortCommands.encoded(),
+                       #"{"set":"short_commands","type":"practice_start"}"#)
         XCTAssertEqual(ShellMessage.practiceSkip.encoded(), #"{"type":"practice_skip"}"#)
         XCTAssertEqual(ShellMessage.practiceStop.encoded(), #"{"type":"practice_stop"}"#)
     }

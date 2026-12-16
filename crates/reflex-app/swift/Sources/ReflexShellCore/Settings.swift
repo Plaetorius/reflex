@@ -133,6 +133,14 @@ public enum SettingsText {
         "When Reflex does not know a request, the cloud model works out the steps and Reflex keeps them "
         + "as a command. Needs the cloud fallback on. Off by default."
 
+    /// Under "Show me before acting".
+    public static let showMeDetail =
+        "Before each step, Reflex points at what it will press. Menu commands are named, never pointed at."
+
+    /// Under "Learn the sound of my short commands".
+    public static let soundMatchDetail =
+        "Helps Reflex hear short commands like \u{201C}back\u{201D}. Sound summaries only, on this Mac."
+
     /// Under "Local decision model". The sizes are the model files'
     /// download sizes (reflex-decide MODELS.md); its memory use while
     /// running was not measured.

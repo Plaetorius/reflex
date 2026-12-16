@@ -219,53 +219,51 @@ pub struct RunScope {
     pub apps: Vec<(String, String)>,
 }
 
-/// True when `word` looks like a bundle identifier (`com.example.app`):
-/// three or more dot-separated parts of letters, digits, `-` and `_`.
-fn is_bundle_id(word: &str) -> bool {
-    let parts: Vec<&str> = word.split('.').collect();
-    parts.len() >= 3
-        && parts.iter().all(|p| {
-            !p.is_empty()
-                && p.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        })
-}
-
-/// The executor's sentence as a question for the user: every bundle id
-/// becomes the app's display name (from `apps`, else a name made from the
-/// id, never the id itself), "X in X" is said once ("Quit Slack in Slack"
-/// is "Quit Slack?"), and it ends with a question mark.
+/// The executor's sentence as a question for the user. Only two known
+/// positions are rewritten, and only where the identifier there equals a
+/// bundle id of the routine's own `apps` exactly: the target of a leading
+/// `Quit`, `Launch` or `Hide`, and a trailing ` in <app>`. Each becomes
+/// the app's display name, and the app is said once when it is also the
+/// target ("Quit Slack in Slack" is "Quit Slack?"). Nothing else changes:
+/// quoted text, typed values, file names, URLs and any dotted word that is
+/// not one of those identifiers in those places stay as they are. It ends
+/// with a question mark.
 pub fn plain_question(description: &str, apps: &[(String, String)]) -> String {
     let name_of = |id: &str| {
         apps.iter()
-            .find(|(b, _)| b.eq_ignore_ascii_case(id))
+            .find(|(b, _)| !b.is_empty() && b.eq_ignore_ascii_case(id))
             .map(|(_, n)| n.clone())
-            .unwrap_or_else(|| reflex_match::plan::AppNames::fallback(id))
     };
-    let words: Vec<String> = description
-        .split(' ')
-        .map(|w| {
-            // Punctuation around the id stays ("[com.a.b]" is "[A]").
-            let core = w.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            if !core.is_empty() && is_bundle_id(core) {
-                w.replacen(core, &name_of(core), 1)
-            } else {
-                w.to_owned()
-            }
-        })
-        .collect();
-    let mut s = words.join(" ");
-    // "Quit Slack in Slack": the target is the app.
+    let mut s = description.trim_end().to_owned();
+    // The app the step acts in: the whole tail after the last " in ".
+    let mut app = None;
     if let Some(i) = s.rfind(" in ") {
-        let (head, app) = (&s[..i], &s[i + 4..]);
-        let app = app.trim_end_matches('?');
-        let target = head.split_once(' ').map(|(_, t)| t.trim_matches('"'));
-        if !app.is_empty() && target.is_some_and(|t| t.eq_ignore_ascii_case(app)) {
+        if let Some(n) = name_of(&s[i + 4..]) {
+            app = Some(n);
             s.truncate(i);
         }
     }
-    let s = s.trim_end().trim_end_matches(['.', '?']).to_owned();
-    format!("{s}?")
+    // The app a quit, launch or hide targets: the whole rest.
+    let mut target = None;
+    for verb in ["Quit ", "Launch ", "Hide "] {
+        if let Some(rest) = s.strip_prefix(verb) {
+            if let Some(n) = name_of(rest) {
+                s = format!("{verb}{n}");
+                target = Some(n);
+            }
+            break;
+        }
+    }
+    if let Some(a) = app {
+        if target.as_deref() != Some(a.as_str()) {
+            s = format!("{s} in {a}");
+        }
+    }
+    if s.ends_with('?') {
+        s
+    } else {
+        format!("{s}?")
+    }
 }
 
 /// What the first-use prompt of a menu routine names.
@@ -380,19 +378,46 @@ mod tests {
             "Quit Slack?"
         );
         assert_eq!(
+            plain_question("Quit com.tinyspeck.slackmacgap", &slack),
+            "Quit Slack?"
+        );
+        assert_eq!(
             plain_question("Press \"Send\" in com.tinyspeck.slackmacgap", &slack),
             "Press \"Send\" in Slack?"
         );
-        // An app the routine does not list: a name made from the id.
-        let q = plain_question("Launch com.example.notes in com.example.notes", &[]);
-        assert_eq!(q, "Launch Notes?");
-        assert!(!q.contains("com."));
-        // Not a bundle id: left alone; a question mark is not doubled.
+        assert_eq!(plain_question("Did you say it?", &[]), "Did you say it?");
+    }
+
+    #[test]
+    fn user_content_in_a_question_is_never_rewritten() {
+        let slack = vec![("com.tinyspeck.slackmacgap".to_string(), "Slack".to_string())];
+        // A typed value holding a dotted token, and the bundle id itself
+        // inside quotes: shown as they are.
         assert_eq!(
-            plain_question("Open https://example.com/a.b.c", &[]),
+            plain_question(
+                "Type \"notes.final.txt and com.tinyspeck.slackmacgap\" into the focused field in com.tinyspeck.slackmacgap",
+                &slack
+            ),
+            "Type \"notes.final.txt and com.tinyspeck.slackmacgap\" into the focused field in Slack?"
+        );
+        assert_eq!(
+            plain_question("Press \"in com.tinyspeck.slackmacgap\"", &slack),
+            "Press \"in com.tinyspeck.slackmacgap\"?"
+        );
+        // A URL and an id the routine does not list: unchanged.
+        assert_eq!(
+            plain_question("Open https://example.com/a.b.c", &slack),
             "Open https://example.com/a.b.c?"
         );
-        assert_eq!(plain_question("Did you say it?", &[]), "Did you say it?");
+        assert_eq!(
+            plain_question("Quit com.example.other in com.example.other", &slack),
+            "Quit com.example.other in com.example.other?"
+        );
+        // Not the whole target: left alone.
+        assert_eq!(
+            plain_question("Launch com.tinyspeck.slackmacgap.helper", &slack),
+            "Launch com.tinyspeck.slackmacgap.helper?"
+        );
     }
 
     fn at(route: usize, step: usize, action: &str) -> ConfirmAt {

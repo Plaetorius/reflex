@@ -126,6 +126,11 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
     /// The local decision model (`tier2_enabled`); nil from an engine that
     /// does not say.
     public var tier2Enabled: Bool?
+    /// Show-me mode (`show_me`); nil from an engine that does not say.
+    public var showMe: Bool?
+    /// Learn the sound of short commands (`sound_match_enabled`); nil
+    /// from an engine that does not say.
+    public var soundMatchEnabled: Bool?
     /// How many voice recordings are kept on this Mac.
     public var recordings: UInt64?
     public var spendTodayUsd: Double?
@@ -142,6 +147,8 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         case backgroundMode = "background_mode"
         case learnEnabled = "learn_enabled"
         case tier2Enabled = "tier2_enabled"
+        case showMe = "show_me"
+        case soundMatchEnabled = "sound_match_enabled"
         case recordings
         case spendTodayUsd = "spend_today_usd"
         case spendMonthUsd = "spend_month_usd"
@@ -150,6 +157,7 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
     public init(keepAudio: Bool, logText: Bool, menusEnabled: Bool, fallbackEnabled: Bool,
                 confirmCountdownMs: UInt64, showCursor: Bool? = nil, speedMode: SpeedMode? = nil,
                 backgroundMode: Bool? = nil, learnEnabled: Bool? = nil, tier2Enabled: Bool? = nil,
+                showMe: Bool? = nil, soundMatchEnabled: Bool? = nil,
                 recordings: UInt64? = nil,
                 spendTodayUsd: Double? = nil, spendMonthUsd: Double? = nil) {
         self.showCursor = showCursor
@@ -157,6 +165,8 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         self.backgroundMode = backgroundMode
         self.learnEnabled = learnEnabled
         self.tier2Enabled = tier2Enabled
+        self.showMe = showMe
+        self.soundMatchEnabled = soundMatchEnabled
         self.keepAudio = keepAudio
         self.logText = logText
         self.menusEnabled = menusEnabled
@@ -187,6 +197,8 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         backgroundMode = try? c.decodeIfPresent(Bool.self, forKey: .backgroundMode)
         learnEnabled = try? c.decodeIfPresent(Bool.self, forKey: .learnEnabled)
         tier2Enabled = try? c.decodeIfPresent(Bool.self, forKey: .tier2Enabled)
+        showMe = try? c.decodeIfPresent(Bool.self, forKey: .showMe)
+        soundMatchEnabled = try? c.decodeIfPresent(Bool.self, forKey: .soundMatchEnabled)
         recordings = try? count(.recordings)
         spendTodayUsd = try? c.decodeIfPresent(Double.self, forKey: .spendTodayUsd)
         spendMonthUsd = try? c.decodeIfPresent(Double.self, forKey: .spendMonthUsd)
@@ -207,6 +219,8 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         case .backgroundMode(let v): s.backgroundMode = v
         case .learnEnabled(let v): s.learnEnabled = v
         case .tier2Enabled(let v): s.tier2Enabled = v
+        case .showMe(let v): s.showMe = v
+        case .soundMatchEnabled(let v): s.soundMatchEnabled = v
         }
         return s
     }
@@ -230,6 +244,10 @@ public enum SettingChange: Equatable, Sendable {
     case learnEnabled(Bool)
     /// Settings, "Local decision model".
     case tier2Enabled(Bool)
+    /// Settings, "Show me before acting".
+    case showMe(Bool)
+    /// Settings, "Learn the sound of my short commands".
+    case soundMatchEnabled(Bool)
 
     /// The `key` on the wire.
     public var key: String {
@@ -244,6 +262,8 @@ public enum SettingChange: Equatable, Sendable {
         case .backgroundMode: return "background_mode"
         case .learnEnabled: return "learn_enabled"
         case .tier2Enabled: return "tier2_enabled"
+        case .showMe: return "show_me"
+        case .soundMatchEnabled: return "sound_match_enabled"
         }
     }
 }
@@ -696,6 +716,9 @@ public enum ShellMessage: Equatable, Sendable {
     case appActivated(bundleId: String, pid: Int32)
     /// Voice practice: start it, skip the current phrase, stop it.
     case practiceStart
+    /// Voice practice over the short spoken commands ("back", "undo"),
+    /// five times each (`practice_start` with `set: short_commands`).
+    case practiceShortCommands
     case practiceSkip
     case practiceStop
     /// Read every Automation target's consent; answered with `automation`.
@@ -766,8 +789,9 @@ public enum ShellMessage: Equatable, Sendable {
         var bundleId: String? = nil
         var pid: Int32? = nil
         var on: Bool? = nil
+        var set: String? = nil
         enum CodingKeys: String, CodingKey {
-            case type, text, id, yes, fully, mode, key, value, pid, on
+            case type, text, id, yes, fully, mode, key, value, pid, on, set
             case protocolVersion = "protocol"
             case bundleId = "bundle_id"
         }
@@ -796,7 +820,8 @@ public enum ShellMessage: Equatable, Sendable {
             let v: Value
             switch c {
             case .keepAudio(let b), .logText(let b), .menusEnabled(let b), .fallbackEnabled(let b), .showCursor(let b),
-                 .backgroundMode(let b), .learnEnabled(let b), .tier2Enabled(let b):
+                 .backgroundMode(let b), .learnEnabled(let b), .tier2Enabled(let b), .showMe(let b),
+                 .soundMatchEnabled(let b):
                 v = .bool(b)
             case .confirmCountdownMs(let n): v = .number(n)
             case .speedMode(let m): v = .string(m.rawValue)
@@ -804,6 +829,7 @@ public enum ShellMessage: Equatable, Sendable {
             w = Wire(type: "set_setting", key: c.key, value: v)
         case .appActivated(let b, let pid): w = Wire(type: "app_activated", bundleId: b, pid: pid)
         case .practiceStart: w = Wire(type: "practice_start")
+        case .practiceShortCommands: w = Wire(type: "practice_start", set: "short_commands")
         case .practiceSkip: w = Wire(type: "practice_skip")
         case .practiceStop: w = Wire(type: "practice_stop")
         case .checkAutomation: w = Wire(type: "check_automation")

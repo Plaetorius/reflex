@@ -219,6 +219,14 @@ enum RenderUI {
                             detail: SettingsText.tier2Detail) {
                 Toggle("", isOn: .constant(false)).toggleStyle(.switch).labelsHidden().disabled(true)
             }, "tier2-unknown")
+            row(SettingsRow(symbol: "hand.point.up.left", tint: Color(red: 0.95, green: 0.55, blue: 0.25),
+                            title: "Show me before acting", detail: SettingsText.showMeDetail) {
+                Toggle("", isOn: .constant(true)).toggleStyle(.switch).labelsHidden()
+            }, "show-me-on")
+            row(SettingsRow(symbol: "ear", tint: Color(red: 0.40, green: 0.70, blue: 0.45),
+                            title: "Learn the sound of my short commands", detail: SettingsText.soundMatchDetail) {
+                Toggle("", isOn: .constant(false)).toggleStyle(.switch).labelsHidden()
+            }, "sound-match-off")
             do {
                 var d = RequestDisplay()
                 let panel = TypePanel(renderMode: true)
@@ -298,6 +306,8 @@ enum RenderUI {
                 ("wrong", PracticeState(active: true, phrase: "Switch to the previous tab", index: 12, total: 60,
                                         lastHeard: "switch to the previous tap", lastOk: false)),
                 ("finished", PracticeState(active: false, phrase: nil, index: 60, total: 60, lastHeard: nil, lastOk: nil)),
+                ("short", PracticeState(active: true, phrase: "back", index: 3, total: 40,
+                                        lastHeard: nil, lastOk: true)),
                 ("starting", nil),
             ]
             for (label, st) in practiceStates {

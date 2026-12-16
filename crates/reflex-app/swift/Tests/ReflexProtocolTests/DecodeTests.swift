@@ -316,4 +316,21 @@ final class LearnAndTier2SettingTests: XCTestCase {
         XCTAssertNil(o.tier2Enabled)
         XCTAssertEqual(o.applying(.tier2Enabled(true)).tier2Enabled, true)
     }
+
+    func testShowMeAndSoundMatchSettings() throws {
+        XCTAssertEqual(ShellMessage.setSetting(.showMe(true)).encoded(),
+                       #"{"key":"show_me","type":"set_setting","value":true}"#)
+        XCTAssertEqual(ShellMessage.setSetting(.soundMatchEnabled(false)).encoded(),
+                       #"{"key":"sound_match_enabled","type":"set_setting","value":false}"#)
+        let base = #""keep_audio":true,"log_text":true,"menus_enabled":true,"fallback_enabled":true,"confirm_countdown_ms":3000"#
+        guard case .settings(let s) = try EngineMessage.decode(#"{"type":"settings","settings":{"# + base
+            + #","show_me":true,"sound_match_enabled":false}}"#) else { return XCTFail() }
+        XCTAssertEqual(s.showMe, true)
+        XCTAssertEqual(s.soundMatchEnabled, false)
+        guard case .settings(let o) = try EngineMessage.decode(#"{"type":"settings","settings":{"# + base + "}}")
+        else { return XCTFail() }
+        XCTAssertNil(o.showMe)
+        XCTAssertNil(o.soundMatchEnabled)
+        XCTAssertEqual(o.applying(.soundMatchEnabled(true)).soundMatchEnabled, true)
+    }
 }

@@ -89,7 +89,15 @@ struct BankState {
     on: bool,
     store: Option<Exemplars>,
     loaded: bool,
+    /// The press the last exemplar came from, and the store before it,
+    /// so an undo of that press takes its exemplar back.
+    last: Option<(u64, Option<Exemplars>)>,
+    /// Presses undone before their vectors arrived: never learned.
+    undone: Vec<u64>,
 }
+
+/// Presses remembered as undone before their vectors arrived.
+const UNDONE_KEPT: usize = 8;
 
 impl ExemplarBank {
     /// A bank over `parts`, switched on when `parts.sound_match` is.
@@ -125,14 +133,16 @@ impl ExemplarBank {
         sink(if on { st.store.clone() } else { None });
     }
 
-    /// Adds the vectors of a press of `command` with `outcome` (refused
-    /// unless the outcome accepts it), saves the file and gives the
-    /// recognizer the new set. Nothing while sound matching is off.
+    /// Adds the vectors of press `press` (the session's request number) of
+    /// `command` with `outcome` (refused unless the outcome accepts it),
+    /// saves the file and gives the recognizer the new set. Nothing while
+    /// sound matching is off, or when that press was already undone.
     pub fn learn(
         &self,
         command: &str,
         sound: &reflex_types::UtteranceSound,
         outcome: PressOutcome,
+        press: u64,
     ) {
         let Some(sink) = &self.parts.exemplars else {
             return;
@@ -140,9 +150,10 @@ impl ExemplarBank {
         let Ok(mut st) = self.state.lock() else {
             return;
         };
-        if !st.on || sound.utterance.is_empty() {
+        if !st.on || sound.utterance.is_empty() || st.undone.contains(&press) {
             return;
         }
+        let before = st.store.clone();
         // A store of another encoder is replaced: its vectors cannot be
         // compared with this one's.
         let fresh = || {
@@ -169,8 +180,46 @@ impl ExemplarBank {
         if added {
             self.write(&store);
             sink(Some(store.clone()));
+            st.last = Some((press, before));
         }
         st.store = Some(store);
+    }
+
+    /// The user undid one of `presses`: the exemplar the most recent of
+    /// them added is taken back (the store as it was before it, saved and
+    /// handed over), and one whose vectors are still on their way is never
+    /// added. True when an exemplar was taken back.
+    pub fn undo(&self, presses: &[u64]) -> bool {
+        let Ok(mut st) = self.state.lock() else {
+            return false;
+        };
+        for p in presses {
+            if !st.undone.contains(p) {
+                st.undone.push(*p);
+            }
+        }
+        let over = st.undone.len().saturating_sub(UNDONE_KEPT);
+        st.undone.drain(..over);
+        let Some((press, before)) = st.last.take() else {
+            return false;
+        };
+        if !presses.contains(&press) {
+            st.last = Some((press, before));
+            return false;
+        }
+        match &before {
+            Some(b) => self.write(b),
+            None => {
+                if let Some(f) = &self.parts.exemplar_file {
+                    let _ = std::fs::remove_file(f);
+                }
+            }
+        }
+        st.store = before;
+        if let (Some(sink), true) = (&self.parts.exemplars, st.on) {
+            sink(st.store.clone());
+        }
+        true
     }
 
     /// How many exemplars `command` has.
@@ -253,13 +302,13 @@ mod tests {
             ..PressOutcome::default()
         };
         let bank = ExemplarBank::new(parts.clone());
-        bank.learn("back", &sound, ok);
+        bank.learn("back", &sound, ok, 1);
         assert_eq!(bank.count("back"), 0, "off: nothing learned");
         assert!(!file.exists());
         bank.set_enabled(true);
-        bank.learn("back", &sound, ok);
+        bank.learn("back", &sound, ok, 2);
         let undone = PressOutcome { undone: true, ..ok };
-        bank.learn("back", &sound, undone);
+        bank.learn("back", &sound, undone, 3);
         assert_eq!(bank.count("back"), 1);
         assert!(file.exists());
         bank.set_enabled(false);
@@ -269,5 +318,42 @@ mod tests {
             ..parts
         });
         assert_eq!(again.count("back"), 1, "read back from the file");
+    }
+
+    #[test]
+    fn an_undone_press_takes_its_exemplar_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(EXEMPLAR_FILE);
+        let bank = ExemplarBank::new(PressParts {
+            exemplars: Some(Arc::new(|_| {})),
+            exemplar_file: Some(file.clone()),
+            sound_match: true,
+            ..PressParts::default()
+        });
+        let sound = reflex_types::UtteranceSound {
+            encoder: "enc".into(),
+            utterance: vec![0.5, 0.25, 0.1],
+            words: Vec::new(),
+        };
+        let ok = PressOutcome {
+            succeeded: true,
+            ..PressOutcome::default()
+        };
+        bank.learn("back", &sound, ok, 1);
+        bank.learn("back", &sound, ok, 2);
+        assert_eq!(bank.count("back"), 2);
+        // Another press undone: nothing taken back.
+        assert!(!bank.undo(&[5]));
+        assert_eq!(bank.count("back"), 2);
+        assert!(bank.undo(&[2]));
+        assert_eq!(bank.count("back"), 1, "only that press's exemplar");
+        // Undone before its vectors arrived: never added.
+        assert!(!bank.undo(&[3]));
+        bank.learn("back", &sound, ok, 3);
+        assert_eq!(bank.count("back"), 1);
+        bank.learn("undo", &sound, ok, 4);
+        assert!(bank.undo(&[4]));
+        assert_eq!(bank.count("undo"), 0);
+        assert!(file.exists());
     }
 }
