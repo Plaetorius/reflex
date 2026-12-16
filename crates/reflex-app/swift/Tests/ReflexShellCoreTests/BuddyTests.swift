@@ -48,30 +48,49 @@ final class BuddyTests: XCTestCase {
     func testReducedMotionIsStillNoBlinkNoGlanceNoBounce() {
         for e: BuddyExpression in [.idle, .listening, .hearing, .thinking, .asking, .happy, .sorry, .asleep] {
             let a = Buddy.pose(e, t: 0.37, reduced: true, blink: 0, glance: CGVector(dx: 1, dy: 1), sinceWords: 0.1)
-            let b = Buddy.pose(e, t: 2.9, reduced: true, blink: 0.5, glance: .zero, sinceWords: nil)
+            let b = Buddy.pose(e, t: 6.4, reduced: true, blink: 0.5, glance: .zero, sinceWords: nil)
             XCTAssertEqual(a, b, "\(e) moves with motion reduced")
             XCTAssertEqual(a.bounce, 0)
-            if a.eyes == .dots { XCTAssertGreaterThan(a.open, 0.8) }
+            if a.eyes == .open { XCTAssertEqual(a.open, 1) }
         }
     }
 
-    func testExpressionsReadDifferently() {
+    func testExpressionsComeFromEyesAndEars() {
         let idle = Buddy.pose(.idle, t: 0, reduced: true)
-        XCTAssertGreaterThan(idle.smile, 0)
-        XCTAssertGreaterThan(Buddy.pose(.listening, t: 0, reduced: true).eyeScale, idle.eyeScale)
+        XCTAssertEqual(idle.eyes, .open)
+        XCTAssertEqual(idle.earLeft, 0)
+        let listening = Buddy.pose(.listening, t: 0, reduced: true)
+        XCTAssertGreaterThan(listening.eyeScale, idle.eyeScale)
+        XCTAssertGreaterThan(listening.earPerk, 1)
+        XCTAssertLessThan(listening.earLeft, 0)
+        let thinking = Buddy.pose(.thinking, t: 0, reduced: true)
+        XCTAssertGreaterThan(thinking.look.dy, 0)
+        XCTAssertNotEqual(thinking.earLeft, thinking.earRight)
+        let asking = Buddy.pose(.asking, t: 0, reduced: true)
+        XCTAssertNotEqual(asking.tilt, 0)
+        XCTAssertGreaterThan(asking.earLeft, asking.earRight)
         XCTAssertEqual(Buddy.pose(.happy, t: 0, reduced: true).eyes, .happy)
-        XCTAssertLessThan(Buddy.pose(.sorry, t: 0, reduced: true).smile, 0)
-        XCTAssertEqual(Buddy.pose(.asking, t: 0, reduced: true).brows, .question)
-        XCTAssertNotEqual(Buddy.pose(.asking, t: 0, reduced: true).tilt, 0)
-        XCTAssertEqual(Buddy.pose(.asleep, t: 0, reduced: true).eyes, .closed)
-        XCTAssertGreaterThan(Buddy.pose(.thinking, t: 0, reduced: true).look.dy, 0)
+        let sorry = Buddy.pose(.sorry, t: 0, reduced: true)
+        XCTAssertLessThan(sorry.eyeScale, 1)
+        XCTAssertLessThan(sorry.look.dy, 0)
+        XCTAssertGreaterThan(sorry.earLeft, 30)
+        XCTAssertGreaterThan(sorry.earRight, 30)
+        let asleep = Buddy.pose(.asleep, t: 0, reduced: true)
+        XCTAssertEqual(asleep.eyes, .closed)
+        XCTAssertTrue(asleep.sleepZ)
     }
 
-    func testBlinkAndNodWithMotion() {
+    func testBlinkNodAndEarTwitchWithMotion() {
         XCTAssertEqual(Buddy.pose(.idle, t: 1, reduced: false, blink: 0).open, 0)
         let nod = Buddy.pose(.hearing, t: 0, reduced: false, sinceWords: Buddy.nodDuration / 2)
         let still = Buddy.pose(.hearing, t: 0, reduced: false, sinceWords: nil)
         XCTAssertLessThan(nod.bounce, still.bounce)
+        // The twitch is rare and brief: none most of the time.
+        XCTAssertEqual(Buddy.earTwitch(at: 1), 0)
+        let mid = Buddy.twitchPeriod - Buddy.twitchDuration / 2
+        XCTAssertGreaterThan(Buddy.earTwitch(at: mid), 10)
+        XCTAssertGreaterThan(Buddy.pose(.idle, t: mid, reduced: false).earRight, 10)
+        XCTAssertEqual(Buddy.pose(.idle, t: mid, reduced: true).earRight, 0)
     }
 
     func testTheFaceSlotKeepsTextStill() {

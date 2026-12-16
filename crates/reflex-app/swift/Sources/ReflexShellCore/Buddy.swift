@@ -1,4 +1,6 @@
-// Reflex's face: a small round buddy at the pill's leading edge. Pure logic,
+// Reflex's face: a small flat cat head at the pill's leading edge, one
+// solid colour with two big eyes and nothing else. Every expression comes
+// from the eyes (size, shape, where they look) and the ears. Pure logic,
 // without AppKit: which expression a state shows, when it blinks, where
 // its eyes glance, and the pose (eyes, brows, mouth, tilt, bounce) at a
 // moment. The view (ReflexShell's BuddyView) only draws a pose.
@@ -12,59 +14,57 @@ import Foundation
 
 /// What the face shows.
 public enum BuddyExpression: Equatable, Sendable {
-    /// Calm; blinks; eyes glance toward a pointer nearby.
+    /// Calm; slow blinks; eyes glance toward a pointer nearby; an ear
+    /// twitches now and then.
     case idle
-    /// The talk key is held: eyes wide, a small bounce with the glow.
+    /// The talk key is held: eyes bigger, ears perked, a small bounce.
     case listening
     /// Words are arriving while listening: tiny nods.
     case hearing
-    /// The engine works: eyes look up and from side to side.
+    /// The engine works: eyes look up and to the side, one ear tilted.
     case thinking
-    /// A question or a confirmation: head tilt, a raised brow.
+    /// A question or a confirmation: head tilt, one ear down.
     case asking
-    /// Done: a happy squint and a smile, for a moment.
+    /// Done: happy closed "^ ^" eyes and blush, for a moment.
     case happy
-    /// Failed: a brief, soft apologetic look.
+    /// Failed: ears flattened sideways, soft eyes, briefly.
     case sorry
-    /// The engine is not running: asleep until restarted.
+    /// The engine is not running: asleep (closed eyes, relaxed ears, "z").
     case asleep
 }
 
 /// How the eyes are drawn.
 public enum BuddyEyes: Equatable, Sendable {
-    /// Open dots; `open` 1 is fully open, 0 shut (a blink).
-    case dots
-    /// Upward arcs (^ ^): a happy squint.
+    /// Tall rounded capsules; `open` 1 is fully open, toward 0 a thin
+    /// line (a blink).
+    case open
+    /// Upward arcs: happy.
     case happy
-    /// Downward arcs: closed, asleep.
+    /// Thin flat lines: asleep.
     case closed
 }
 
 /// One moment of the face.
 public struct BuddyPose: Equatable, Sendable {
-    public var eyes: BuddyEyes = .dots
-    /// Eye openness, 0 (shut) to 1.
+    public var eyes: BuddyEyes = .open
+    /// Eye openness, 0 (a thin line) to 1.
     public var open: CGFloat = 1
-    /// Eye size multiplier (wide while listening).
+    /// Eye size multiplier (bigger while listening, smaller when sorry).
     public var eyeScale: CGFloat = 1
     /// Where the eyes look, in points (small).
     public var look: CGVector = .zero
-    /// Mouth curve: positive smiles, negative frowns, 0 flat.
-    public var smile: CGFloat = 0.5
-    /// An open mouth ("o"), 0 to 1, instead of a curve when above 0.
-    public var mouthOpen: CGFloat = 0
-    /// Brows: 0 none; asking raises one; sorry slants both.
-    public var brows: Brows = .none
     /// Head tilt in degrees (positive: to the left).
     public var tilt: CGFloat = 0
     /// Vertical offset of the whole face, in points.
     public var bounce: CGFloat = 0
-    /// Little blush under the eyes (happy).
-    public var blush: CGFloat = 0
     /// "z" beside a sleeping face.
     public var sleepZ: Bool = false
-
-    public enum Brows: Equatable, Sendable { case none, question, apologetic }
+    /// Ear angles in degrees: 0 upright, positive out and down (relaxed,
+    /// flattened), negative forward (perked).
+    public var earLeft: CGFloat = 0
+    public var earRight: CGFloat = 0
+    /// Ear height multiplier (perked ears stand a little taller).
+    public var earPerk: CGFloat = 1
 
     public init() {}
 }
@@ -119,6 +119,19 @@ public enum Buddy {
         return CGFloat(abs(1 - 2 * p))
     }
 
+    // MARK: Ear twitch
+
+    /// An idle ear twitch: once every `twitchPeriod`, a quick flick.
+    public static let twitchPeriod: Double = 6.5
+    public static let twitchDuration: Double = 0.22
+    /// The twitching ear's angle at `t` seconds (0 most of the time).
+    public static func earTwitch(at t: Double) -> CGFloat {
+        guard t >= 0 else { return 0 }
+        let p = t.truncatingRemainder(dividingBy: twitchPeriod) - (twitchPeriod - twitchDuration)
+        guard p >= 0 else { return 0 }
+        return CGFloat(16 * sin(p / twitchDuration * .pi))
+    }
+
     // MARK: Glance
 
     /// How far the eyes may move, in points.
@@ -150,13 +163,13 @@ public enum Buddy {
         case .idle:
             p.open = open
             p.look = reduced ? .zero : glance
-            p.smile = 0.5
-            p.blush = 0.4
+            p.earRight = reduced ? 0 : earTwitch(at: time)
         case .listening, .hearing:
-            p.eyeScale = 1.25
+            p.eyeScale = 1.15
             p.open = open
-            p.smile = 0
-            p.mouthOpen = 0.45
+            p.earLeft = -8
+            p.earRight = -8
+            p.earPerk = 1.15
             // A small bounce with the glow's breath (same period).
             p.bounce = reduced ? 0 : CGFloat(0.6 * sin(time * 2 * .pi / 1.2))
             if e == .hearing, !reduced, let w = sinceWords, w >= 0, w < nodDuration {
@@ -166,33 +179,31 @@ public enum Buddy {
             }
         case .thinking:
             p.open = open
-            p.smile = 0.1
-            // Up, and from side to side, slowly.
+            // Up, and from side to side, slowly; one ear tilted.
             let side = reduced ? 0.6 : CGFloat(sin(time * 2 * .pi / 1.8))
-            p.look = CGVector(dx: maxLook * side, dy: 1.0)
+            p.look = CGVector(dx: maxLook * side, dy: 1.2)
+            p.earRight = 22
         case .asking:
             p.open = open
             p.tilt = 12
-            p.brows = .question
-            p.smile = 0
-            p.mouthOpen = 0.3
-            p.look = CGVector(dx: 0.4, dy: 0.5)
+            p.look = CGVector(dx: 0.5, dy: 0.6)
+            p.earLeft = 40
         case .happy:
             p.eyes = .happy
-            p.smile = 1
-            p.blush = 1
             // A little hop as it arrives.
             p.bounce = reduced ? 0 : CGFloat(1.2 * max(0, sin(min(time, 0.3) / 0.3 * .pi)))
         case .sorry:
-            p.open = 0.85
-            p.brows = .apologetic
-            p.smile = -0.35
-            p.look = CGVector(dx: 0, dy: -0.6)
-            p.tilt = reduced ? 0 : -6
+            p.open = open
+            p.eyeScale = 0.8
+            p.look = CGVector(dx: 0, dy: -1.2)
+            p.tilt = reduced ? 0 : -5
+            p.earLeft = 42
+            p.earRight = 42
         case .asleep:
             p.eyes = .closed
-            p.smile = 0.15
             p.sleepZ = true
+            p.earLeft = 20
+            p.earRight = 20
             p.bounce = reduced ? 0 : CGFloat(0.4 * sin(time * 2 * .pi / 3.5))
         }
         return p
