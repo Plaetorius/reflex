@@ -1,6 +1,6 @@
 //! What goes into a [`crate::Session`] and what comes out of it.
 
-use reflex_types::{ExecMode, TranscriptEvent};
+use reflex_types::{ExecMode, TranscriptEvent, TranscriptUpdate};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
@@ -18,10 +18,6 @@ pub enum Input {
     TalkCancel,
     /// One event from the transcriber.
     Transcript(TranscriptEvent),
-    /// A final from a transcriber that may replace what it heard with a
-    /// known phrase, with what it really heard for that final, read when
-    /// the final arrived.
-    Heard(TranscriptEvent, Raw),
     /// The transcriber's channel of the utterance with this number closed.
     TranscriptClosed(u64),
     /// Switch between dry run and real input.
@@ -49,6 +45,106 @@ pub enum Raw {
     /// Not known (the recognizer did not say). The final may have been
     /// replaced: it never counts as a yes, and the matcher is not given it.
     Unknown,
+}
+
+/// Pairs each final with the recognizer's own text for it: the
+/// `Heard` sent just before that final. A `Heard` serves one final only; a
+/// new partial (a new utterance) drops one no final took.
+#[derive(Debug, Clone, Default)]
+pub struct RawPairing {
+    phrases_active: bool,
+    heard: Option<String>,
+}
+
+impl RawPairing {
+    /// `phrases_active`: a phrase list is set for this transcriber, so a
+    /// final with no `Heard` before it may have been replaced and its raw
+    /// text is [`Raw::Unknown`]. Without one a final is its own raw text.
+    pub fn new(phrases_active: bool) -> Self {
+        Self {
+            phrases_active,
+            heard: None,
+        }
+    }
+
+    /// Takes one update. For a final, its raw text; `None` otherwise.
+    pub fn feed(&mut self, update: &TranscriptUpdate) -> Option<Raw> {
+        match update {
+            TranscriptUpdate::Heard(h) => {
+                self.heard = Some(h.clone());
+                None
+            }
+            TranscriptUpdate::Partial(_) => {
+                self.heard = None;
+                None
+            }
+            TranscriptUpdate::EndOfUtterance => None,
+            TranscriptUpdate::Final(t) => Some(match self.heard.take() {
+                Some(h) => Raw::Known(h),
+                None if self.phrases_active => Raw::Unknown,
+                None => Raw::Known(t.clone()),
+            }),
+        }
+    }
+
+    /// Forgets a `Heard` no final took (a new press).
+    pub fn reset(&mut self) {
+        self.heard = None;
+    }
+}
+
+#[cfg(test)]
+mod raw_tests {
+    use super::*;
+
+    fn fin(t: &str) -> TranscriptUpdate {
+        TranscriptUpdate::Final(t.into())
+    }
+    fn heard(t: &str) -> TranscriptUpdate {
+        TranscriptUpdate::Heard(t.into())
+    }
+
+    #[test]
+    fn a_heard_pairs_with_the_final_after_it_and_only_that_one() {
+        let mut p = RawPairing::new(true);
+        assert_eq!(p.feed(&TranscriptUpdate::EndOfUtterance), None);
+        assert_eq!(p.feed(&heard("don't confirm")), None);
+        assert_eq!(
+            p.feed(&fin("confirm")),
+            Some(Raw::Known("don't confirm".into()))
+        );
+        // Stale: not reused for a later final.
+        assert_eq!(p.feed(&fin("yes")), Some(Raw::Unknown));
+    }
+
+    #[test]
+    fn two_finals_each_take_their_own_heard() {
+        let mut p = RawPairing::new(true);
+        p.feed(&heard("a"));
+        assert_eq!(p.feed(&fin("x")), Some(Raw::Known("a".into())));
+        p.feed(&heard("b"));
+        assert_eq!(p.feed(&fin("y")), Some(Raw::Known("b".into())));
+    }
+
+    #[test]
+    fn a_final_with_no_heard_is_unknown_only_while_phrases_are_active() {
+        assert_eq!(RawPairing::new(true).feed(&fin("yes")), Some(Raw::Unknown));
+        assert_eq!(
+            RawPairing::new(false).feed(&fin("yes")),
+            Some(Raw::Known("yes".into()))
+        );
+    }
+
+    #[test]
+    fn a_heard_no_final_took_is_dropped_by_a_new_utterance_or_press() {
+        let mut p = RawPairing::new(true);
+        p.feed(&heard("yes"));
+        p.feed(&TranscriptUpdate::Partial("no".into()));
+        assert_eq!(p.feed(&fin("no")), Some(Raw::Unknown));
+        p.feed(&heard("yes"));
+        p.reset();
+        assert_eq!(p.feed(&fin("yes")), Some(Raw::Unknown));
+    }
 }
 
 /// What the session is doing, for the status item and the overlay.

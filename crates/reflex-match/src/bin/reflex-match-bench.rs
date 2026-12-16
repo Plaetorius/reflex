@@ -155,7 +155,7 @@ fn run() -> Result<(), String> {
             match ev.update {
                 TranscriptUpdate::Partial(_) => partial_us.push(us),
                 TranscriptUpdate::Final(_) => final_us.push(us),
-                TranscriptUpdate::EndOfUtterance => {}
+                TranscriptUpdate::EndOfUtterance | TranscriptUpdate::Heard(_) => {}
             }
             decisions.extend(out);
         }

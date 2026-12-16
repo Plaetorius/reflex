@@ -37,11 +37,11 @@ use std::time::{Duration, Instant};
 /// What the shell is told in the hello, and what the engine can do besides
 /// the session.
 pub struct ServeInfo {
-    /// What the recognizer heard before a phrase replaced it, read as each
-    /// final arrives (see [`crate::session::RawHeard`]). A spoken yes
-    /// counts only from that raw text. `None`: finals are never replaced,
-    /// each is its own raw text.
-    pub raw_heard: Option<crate::session::RawHeard>,
+    /// A phrase list is set for the transcriber: each final is paired with
+    /// the `Heard` sent before it (see [`crate::events::RawPairing`]), and a
+    /// spoken yes counts only from that raw text; a final with no `Heard`
+    /// is never a yes. `false`: each final is its own raw text.
+    pub phrases_active: bool,
     /// Gives the recognizer phrases that make sense only now: the yes and
     /// no words ([`ANSWER_PHRASES`]) while a prompt is open, an empty list
     /// once none is. `None`: no recognizer.
@@ -228,7 +228,7 @@ fn listen_for_answer(
     pending: &Pending,
     out: &Sender<Out>,
     context: &Option<ContextSink>,
-    raw_heard: &Option<crate::session::RawHeard>,
+    phrases_active: bool,
 ) -> Option<AnswerPress> {
     // The press answers the prompt open at key down, and only that one: a
     // prompt that opens later needs its own answer. Whether a yes may count
@@ -250,16 +250,13 @@ fn listen_for_answer(
     let _ = out.send(Out::from(UiEvent::Status(Status::Listening)));
     let dropped = Arc::new(AtomicBool::new(false));
     let (pending, out, gone) = (pending.clone(), out.clone(), dropped.clone());
-    let (context, raw_heard) = (context.clone(), raw_heard.clone());
+    let context = context.clone();
     std::thread::spawn(move || {
         let mut finals = Vec::new();
+        let mut pairing = crate::events::RawPairing::new(phrases_active);
         for ev in rx {
-            if let TranscriptUpdate::Final(t) = ev.update {
-                // Read as the final arrives: it belongs to this final.
-                let raw = match &raw_heard {
-                    Some(r) => crate::session::raw_now(r),
-                    None => crate::events::Raw::Known(t.clone()),
-                };
+            let raw = pairing.feed(&ev.update);
+            if let (TranscriptUpdate::Final(t), Some(raw)) = (ev.update, raw) {
                 finals.push((t, raw));
             }
         }
@@ -384,7 +381,7 @@ where
     // question, sends it out and closes it when its countdown ends.
     let pending: Pending = Arc::default();
     let context = info.context_phrases.clone();
-    let raw_heard = info.raw_heard.clone();
+    let phrases_active = info.phrases_active;
     let (ask_tx, ask_rx) = mpsc::channel::<ConfirmRequest>();
     let confirmer: Arc<dyn Confirmer> =
         Arc::new(ChannelConfirmer::new(ask_tx, info.confirm_countdown));
@@ -581,7 +578,8 @@ where
                 // an answer or nothing, never a new request.
                 match &transcriber {
                     Some(t) => {
-                        answering = listen_for_answer(t, &pending, &out_tx, &context, &raw_heard)
+                        answering =
+                            listen_for_answer(t, &pending, &out_tx, &context, phrases_active)
                     }
                     None => {
                         let _ = out_tx.send(Out::Notice {

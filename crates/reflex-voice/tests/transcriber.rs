@@ -47,19 +47,29 @@ fn collect(rx: &Receiver<TranscriptEvent>) -> Vec<TranscriptUpdate> {
 }
 
 /// Checks the order TranscriptEvent promises: per utterance, partials, one
-/// end of utterance, one final.
+/// end of utterance, an optional heard, one final.
 fn assert_well_formed(events: &[TranscriptUpdate]) {
     let mut in_eou = false;
+    let mut heard = false;
     for e in events {
+        assert!(
+            !heard || matches!(e, Final(_)),
+            "heard not followed by a final: {events:?}"
+        );
         match e {
             Partial(_) => assert!(!in_eou, "partial after end of utterance: {events:?}"),
             EndOfUtterance => {
                 assert!(!in_eou, "two ends of utterance: {events:?}");
                 in_eou = true;
             }
+            Heard(_) => {
+                assert!(in_eou, "heard without end of utterance: {events:?}");
+                heard = true;
+            }
             Final(_) => {
                 assert!(in_eou, "final without end of utterance: {events:?}");
                 in_eou = false;
+                heard = false;
             }
         }
     }
@@ -625,4 +635,143 @@ fn a_phrase_never_drops_a_negation_or_extra_words() {
     let (f, heard) = chosen_final("close brave", &list, "close Brave");
     assert_eq!(f, vec!["close Brave".to_string()]);
     assert_eq!(heard.as_deref(), Some("close brave"));
+}
+
+/// Everything until the channel closes, with timestamps.
+fn collect_events(rx: &Receiver<TranscriptEvent>) -> Vec<TranscriptEvent> {
+    let deadline = Instant::now() + WAIT;
+    let mut out = Vec::new();
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(e) => out.push(e),
+            Err(RecvTimeoutError::Disconnected) => return out,
+            Err(RecvTimeoutError::Timeout) => panic!("channel did not close; got {out:?}"),
+        }
+    }
+}
+
+/// One press of "close brave"; the events.
+fn heard_press(args: &[&str], phrases: Option<Vec<String>>) -> Vec<TranscriptEvent> {
+    let mut a = vec!["--script", "close brave"];
+    a.extend_from_slice(args);
+    let t = fake(&a, speech(250));
+    t.wait_ready(WAIT).unwrap();
+    if let Some(p) = phrases {
+        t.set_phrases(p);
+    }
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    t.stop();
+    collect_events(&rx)
+}
+
+/// The heard and final of the events, and whether the heard came just
+/// before the final with the same timestamp.
+fn heard_and_final(ev: &[TranscriptEvent]) -> (Option<String>, String) {
+    let updates: Vec<TranscriptUpdate> = ev.iter().map(|e| e.update.clone()).collect();
+    assert_well_formed(&updates);
+    let fi = ev
+        .iter()
+        .position(|e| matches!(e.update, Final(_)))
+        .expect("a final");
+    let Final(text) = &ev[fi].update else {
+        unreachable!()
+    };
+    let heard = ev
+        .iter()
+        .position(|e| matches!(e.update, Heard(_)))
+        .map(|hi| {
+            assert_eq!(hi + 1, fi, "heard just before the final: {ev:?}");
+            assert_eq!(ev[hi].at_unix_ms, ev[fi].at_unix_ms);
+            let Heard(h) = &ev[hi].update else {
+                unreachable!()
+            };
+            h.clone()
+        });
+    (heard, text.clone())
+}
+
+#[test]
+fn no_heard_without_a_phrase_list() {
+    let (heard, text) = heard_and_final(&heard_press(&[], None));
+    assert_eq!((heard, text.as_str()), (None, "close brave"));
+}
+
+#[test]
+fn heard_before_every_final_with_a_phrase_list() {
+    // Not replaced: heard equals the final.
+    let (heard, text) = heard_and_final(&heard_press(&[], Some(vec!["open Slack".into()])));
+    assert_eq!(heard.as_deref(), Some("close brave"));
+    assert_eq!(text, "close brave");
+    // Replaced: heard is the raw transcript.
+    let (heard, text) = heard_and_final(&heard_press(
+        &["--choose", "close Brave"],
+        Some(vec!["close Brave".into()]),
+    ));
+    assert_eq!(heard.as_deref(), Some("close brave"));
+    assert_eq!(text, "close Brave");
+}
+
+#[test]
+fn no_heard_when_the_helper_does_not_report_it() {
+    let (heard, text) = heard_and_final(&heard_press(
+        &["--no-heard"],
+        Some(vec!["open Slack".into()]),
+    ));
+    assert_eq!((heard, text.as_str()), (None, "close brave"));
+}
+
+/// One press where the streaming partials follow `script` and the final
+/// model's text is `final_text`: the events, `last_heard` and the refusal.
+fn disagreeing_press(
+    script: &str,
+    final_text: &str,
+    phrases: Option<Vec<String>>,
+) -> (Vec<TranscriptEvent>, Option<String>, Option<String>) {
+    let t = fake(
+        &["--script", script, "--final-text", final_text],
+        speech(500),
+    );
+    t.wait_ready(WAIT).unwrap();
+    if let Some(p) = phrases {
+        t.set_phrases(p);
+    }
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(650));
+    t.stop();
+    let ev = collect_events(&rx);
+    let refused = t.last_hypotheses().and_then(|h| h.refused);
+    (ev, t.last_heard(), refused)
+}
+
+#[test]
+fn a_negation_only_the_partial_heard_wins() {
+    for (script, final_text, phrase) in [
+        ("don't confirm", "Confirm.", "confirm"),
+        ("do not close brave", "Close brave.", "close Brave"),
+    ] {
+        for phrases in [None, Some(vec![phrase.to_string()])] {
+            let with = phrases.is_some();
+            let (ev, last, refused) = disagreeing_press(script, final_text, phrases);
+            let (heard, text) = heard_and_final(&ev);
+            assert_eq!(text, script, "final, phrases {with}");
+            assert_eq!(last.as_deref(), Some(script), "last_heard, phrases {with}");
+            assert_eq!(heard.as_deref(), with.then_some(script), "heard event");
+            assert!(refused.is_some(), "refusal recorded, phrases {with}");
+        }
+    }
+}
+
+#[test]
+fn agreeing_models_keep_the_final_text() {
+    let (ev, last, refused) = disagreeing_press(
+        "close brave",
+        "Close brave.",
+        Some(vec!["open Slack".into()]),
+    );
+    let (heard, text) = heard_and_final(&ev);
+    assert_eq!(text, "Close brave.");
+    assert_eq!(heard.as_deref(), Some("Close brave."));
+    assert_eq!(last.as_deref(), Some("Close brave."));
+    assert_eq!(refused, None);
 }

@@ -108,6 +108,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     TranscriptUpdate::EndOfUtterance => {
                         println!("  -- end of utterance {since_down:>6} ms{since_up}")
                     }
+                    TranscriptUpdate::Heard(s) => {
+                        println!("  heard    {since_down:>6} ms{since_up}  {s:?}")
+                    }
                     TranscriptUpdate::Final(s) => {
                         println!("  FINAL    {since_down:>6} ms{since_up}  {s:?}")
                     }

@@ -152,6 +152,8 @@ struct State {
     last_hypotheses: Option<Hypotheses>,
     /// What the models heard for the latest final, before any phrase.
     last_heard: Option<String>,
+    /// The streaming model's last partial of the current utterance.
+    last_partial: Option<String>,
     /// The helper's last "phrases ready" report: count and build time.
     phrases_ready: Option<(usize, f64)>,
     /// Key presses started on the current helper, and sound lines received
@@ -291,6 +293,7 @@ impl LocalTranscriber {
                 context: Vec::new(),
                 last_hypotheses: None,
                 last_heard: None,
+                last_partial: None,
                 phrases_ready: None,
                 presses: 0,
                 sounds: 0,
@@ -387,7 +390,9 @@ impl LocalTranscriber {
     /// caller's replaced it: the raw transcript. Equal to the final's text
     /// when no phrase replaced it. Use it where only exact words may count,
     /// such as answering a confirmation prompt. `None` before the current
-    /// press's first final.
+    /// press's first final, or when the helper did not report it. With a
+    /// phrase list set, the same text also arrives on the channel as
+    /// `TranscriptUpdate::Heard` just before each `Final`.
     pub fn last_heard(&self) -> Option<String> {
         lock(&self.inner.st).last_heard.clone()
     }
@@ -575,6 +580,7 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
             st.last_capture = Some(c);
         }
         HelperLine::Partial { text, at_unix_ms } => {
+            st.last_partial = Some(text.clone());
             if let Some(live) = st.sessions.front_mut() {
                 let evs = live.session.partial(text, at_unix_ms.unwrap_or(now));
                 send_all(live, evs);
@@ -592,14 +598,36 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
             heard,
             partial,
         } => {
-            let heard = heard.unwrap_or_else(|| text.clone());
+            let mut reported = heard;
+            let mut heard = reported.clone().unwrap_or_else(|| text.clone());
+            let partial = partial
+                .or_else(|| st.last_partial.take())
+                .unwrap_or_default();
+            st.last_partial = None;
+            let mut text = text;
+            // The two models can disagree: a negation or correction the
+            // streaming partial heard and the final model dropped wins,
+            // phrase list or not ("don't confirm" never becomes "Confirm.").
+            if let Some(why) = crate::phrase_guard::partial_wins(&heard, &partial) {
+                let h = st.last_hypotheses.get_or_insert_with(|| Hypotheses {
+                    heard: heard.clone(),
+                    chosen: None,
+                    candidates: Vec::new(),
+                    compute_ms: 0.0,
+                    encode_ms: 0.0,
+                    search_ms: 0.0,
+                    refused: None,
+                });
+                h.chosen = None;
+                h.refused = Some(why);
+                text = partial.clone();
+                heard = partial.clone();
+                reported = Some(partial.clone());
+            }
             // The last word on a phrase replacing what was heard: never
             // when it could change the meaning (crate::phrase_guard).
-            let mut text = text;
             if text != heard {
-                if let Some(why) =
-                    crate::phrase_guard::refuse(&text, &heard, partial.as_deref().unwrap_or(""))
-                {
+                if let Some(why) = crate::phrase_guard::refuse(&text, &heard, &partial) {
                     if let Some(h) = st.last_hypotheses.as_mut() {
                         h.chosen = None;
                         h.refused = Some(why);
@@ -607,12 +635,18 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
                     text = heard.clone();
                 }
             }
-            st.last_heard = Some(heard);
+            st.last_heard = reported.clone();
             if st.keep_dir.is_some() && !text.is_empty() {
                 st.press_finals.push(text.clone());
             }
+            // With a phrase list set, what was heard goes just before the
+            // final; unreported, nothing (the consumer treats it as unknown).
+            let lists = !st.phrases.is_empty() || !st.context.is_empty();
+            let heard_event = if lists { reported } else { None };
             if let Some(live) = st.sessions.front_mut() {
-                let evs = live.session.final_text(text, at_unix_ms.unwrap_or(now));
+                let evs = live
+                    .session
+                    .final_heard(text, heard_event, at_unix_ms.unwrap_or(now));
                 send_all(live, evs);
             }
         }
@@ -856,6 +890,7 @@ impl Transcriber for LocalTranscriber {
         st.last_capture = None;
         st.last_hypotheses = None;
         st.last_heard = None;
+        st.last_partial = None;
         Ok(rx)
     }
 

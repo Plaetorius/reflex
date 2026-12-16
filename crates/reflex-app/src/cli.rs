@@ -584,8 +584,9 @@ struct Speech {
     phrases: Option<crate::session::PhraseSink>,
     /// Gives the recognizer the phrases of the moment (a prompt's answers).
     context: Option<crate::serve::ContextSink>,
-    /// What the recognizer heard before a phrase replaced it.
-    raw_heard: Option<crate::session::RawHeard>,
+    /// A phrase list is set for the transcriber: a final with no `Heard`
+    /// before it has an unknown raw text.
+    phrases_active: bool,
     /// The status line for the menu. Speech is optional: a missing helper,
     /// missing models or no microphone permission is a status, never an
     /// error at start.
@@ -661,12 +662,10 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
             let c = t.clone();
             let context: crate::serve::ContextSink =
                 Arc::new(move |list: Vec<String>| c.set_context_phrases(list));
-            let h = t.clone();
-            let raw_heard: crate::session::RawHeard = Arc::new(move || h.last_heard());
             Speech {
                 phrases,
                 context: phrase_model.then_some(context),
-                raw_heard: phrase_model.then_some(raw_heard),
+                phrases_active: phrase_model,
                 transcriber: Some(t),
                 error: Some(Arc::new(move || errors.take_error())),
                 sound_wait: Some(Arc::new(move |d| sounds.wait_utterance_sound(d))),
@@ -727,7 +726,7 @@ fn serve_command(o: &Options) -> i32 {
         notes: speech_notes,
         phrases,
         context: context_phrases,
-        raw_heard,
+        phrases_active,
         status: speech_status,
     } = sp;
     notes.extend(speech_notes);
@@ -740,7 +739,7 @@ fn serve_command(o: &Options) -> i32 {
         notes.push(fb.note.clone());
     }
     let info = crate::serve::ServeInfo {
-        raw_heard: raw_heard.clone(),
+        phrases_active,
         context_phrases,
         talk_key: crate::protocol::TalkKeyInfo {
             name: config.talk_key.name().into(),
@@ -813,7 +812,7 @@ fn serve_command(o: &Options) -> i32 {
         };
         parts.transcriber = transcriber;
         parts.phrases = phrases;
-        parts.raw_heard = raw_heard;
+        parts.phrases_active = phrases_active;
         parts.speech_error = speech_error;
         parts.sound_wait = sound_wait;
         parts.planner = planner;

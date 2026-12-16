@@ -1226,3 +1226,61 @@ fn a_refused_microphone_ends_the_request_with_its_own_kind() {
         Some("no_speech")
     );
 }
+
+/// A spoken [`SEND`] (asks, and the answer is yes) with phrases active,
+/// as the given updates after key up.
+fn spoken_with_phrases(updates: &[TranscriptUpdate]) -> H {
+    let mic = Arc::new(Mic::default());
+    let mut h = harness(ExecMode::Drive, Answer::new(true), move |p| {
+        p.transcriber = Some(mic);
+        p.phrases_active = true;
+    });
+    h.session.handle(Input::TalkDown);
+    h.session.handle(Input::TalkUp);
+    h.heard(TranscriptUpdate::EndOfUtterance);
+    for u in updates {
+        h.heard(u.clone());
+    }
+    h
+}
+
+#[test]
+fn a_final_with_its_heard_runs() {
+    let h = spoken_with_phrases(&[
+        TranscriptUpdate::Heard(SEND.into()),
+        TranscriptUpdate::Final(SEND.into()),
+    ]);
+    assert_eq!(h.world.sent_messages().len(), 1, "{:?}", h.events());
+}
+
+#[test]
+fn a_final_whose_heard_dropped_a_negation_is_matched_as_heard() {
+    let h = spoken_with_phrases(&[
+        TranscriptUpdate::Heard(format!("don't {SEND}")),
+        TranscriptUpdate::Final(SEND.into()),
+    ]);
+    assert!(h.world.sent_messages().is_empty(), "{:?}", h.events());
+}
+
+#[test]
+fn a_final_with_no_heard_while_phrases_are_active_runs_nothing() {
+    let h = spoken_with_phrases(&[TranscriptUpdate::Final(SEND.into())]);
+    assert!(h.world.sent_messages().is_empty());
+    assert!(notices(&h)
+        .iter()
+        .any(|n| n == reflex_app::session::SAY_AGAIN));
+}
+
+#[test]
+fn a_heard_is_not_reused_by_the_next_press() {
+    let mut h = spoken_with_phrases(&[TranscriptUpdate::Heard(SEND.into())]);
+    h.session.handle(Input::TranscriptClosed(1));
+    h.session.handle(Input::TalkDown);
+    h.session.handle(Input::TalkUp);
+    h.heard(TranscriptUpdate::EndOfUtterance);
+    h.heard(TranscriptUpdate::Final(SEND.into()));
+    assert!(h.world.sent_messages().is_empty(), "{:?}", h.events());
+    assert!(notices(&h)
+        .iter()
+        .any(|n| n == reflex_app::session::SAY_AGAIN));
+}

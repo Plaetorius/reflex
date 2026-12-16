@@ -513,7 +513,7 @@ pub fn fixture_parts(
         confirm_memory: None,
         menus: crate::menus::MenuParts::default(),
         phrases: None,
-        raw_heard: None,
+        phrases_active: false,
     })
 }
 
@@ -701,7 +701,7 @@ pub fn mac_parts(
             version: None,
         },
         phrases: None,
-        raw_heard: None,
+        phrases_active: false,
     }
 }
 

@@ -29,6 +29,10 @@
 //! ignoring case becomes that phrase, after a `hypotheses` line.
 //! `--choose PHRASE`: that phrase, if listed, replaces any final (as the
 //! real helper may when the audio fits it), to test the library's guard.
+//! `--no-heard`: final lines without the raw transcript (an older helper).
+//! `--final-text TEXT`: the final model's transcript at key up, in place of
+//! the script (the two models disagreeing); partials still follow the
+//! script, and the final line reports the last one.
 //!
 //! In live mode each key press ends with a sound line after `done`, with
 //! deterministic vectors of `reflex_voice::fake::DIM` values: a word's vector
@@ -230,6 +234,8 @@ fn main() {
     let mut phrases: Vec<String> = Vec::new();
     let mut context: Vec<String> = Vec::new();
     let force = arg("--choose");
+    let no_heard = std::env::args().any(|a| a == "--no-heard");
+    let final_text = arg("--final-text");
     let at = |start: f64, n: usize| (start + n as f64 / 16.0) as u64;
     for cmd in rx {
         match cmd {
@@ -284,7 +290,9 @@ fn main() {
                     let end = at(start, samples.len());
                     send(json!({"ev": "eou", "at_unix_ms": end}));
                     std::thread::sleep(final_delay);
-                    let mut text = script[seg_from..shown].join(" ");
+                    let partial = script[seg_from..shown].join(" ");
+                    let mut text = final_text.clone().unwrap_or_else(|| partial.clone());
+                    let heard = text.clone();
                     if !phrases.is_empty() || !context.is_empty() {
                         // A phrase equal to what was heard, ignoring case,
                         // replaces it (the real helper scores the audio).
@@ -303,8 +311,13 @@ fn main() {
                             text = c;
                         }
                     }
-                    let heard = script[seg_from..shown].join(" ");
-                    send(json!({"ev": "final", "text": text, "heard": heard, "at_unix_ms": end}));
+                    if no_heard {
+                        send(json!({"ev": "final", "text": text, "at_unix_ms": end}));
+                    } else {
+                        send(
+                            json!({"ev": "final", "text": text, "heard": heard, "partial": partial, "at_unix_ms": end}),
+                        );
+                    }
                 }
                 send(json!({"ev": "done"}));
                 if live {

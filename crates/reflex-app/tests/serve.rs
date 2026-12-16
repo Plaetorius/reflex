@@ -73,7 +73,7 @@ struct Peer {
 fn info() -> ServeInfo {
     ServeInfo {
         context_phrases: None,
-        raw_heard: None,
+        phrases_active: false,
         talk_key: TalkKeyInfo {
             name: "right_option".into(),
             keycode: 61,
@@ -675,7 +675,9 @@ fn a_lookup_that_finds_nothing_ends_with_a_final_status() {
 }
 
 /// A microphone that hears one phrase per press: the next of its list,
-/// given as the final transcript at key up. Never opens a real microphone.
+/// given as the final transcript at key up. A phrase is one or more finals
+/// split by `" || "`; a final written `"heard=>final"` is sent after a
+/// `Heard` with the first part. Never opens a real microphone.
 struct Say {
     phrases: std::sync::Mutex<Vec<String>>,
     open: std::sync::Mutex<Option<mpsc::Sender<reflex_types::TranscriptEvent>>>,
@@ -707,10 +709,16 @@ impl reflex_types::Transcriber for Say {
             return;
         };
         let text = self.phrases.lock().unwrap().pop().unwrap_or_default();
-        for update in [
-            reflex_types::TranscriptUpdate::EndOfUtterance,
-            reflex_types::TranscriptUpdate::Final(text),
-        ] {
+        let mut updates = vec![reflex_types::TranscriptUpdate::EndOfUtterance];
+        for part in text.split(" || ") {
+            if let Some((heard, said)) = part.split_once("=>") {
+                updates.push(reflex_types::TranscriptUpdate::Heard(heard.trim().into()));
+                updates.push(reflex_types::TranscriptUpdate::Final(said.trim().into()));
+            } else {
+                updates.push(reflex_types::TranscriptUpdate::Final(part.into()));
+            }
+        }
+        for update in updates {
             let _ = tx.send(reflex_types::TranscriptEvent {
                 at_unix_ms: 0,
                 update,
@@ -1151,15 +1159,21 @@ fn a_spoken_yes_counts_only_from_what_was_really_heard() {
     assert_eq!(spoken_answer(&[k("yes", "no"), k("", "")]), Some(false));
 }
 
-#[test]
-fn a_replaced_yes_does_not_answer_the_prompt() {
+/// Serve with phrases active: each final's raw text is the `Heard` before
+/// it, unknown without one.
+fn start_with_phrases(say: Arc<Say>) -> Peer {
     let mut i = info();
     i.confirm_countdown = Duration::from_secs(20);
-    i.raw_heard = Some(Arc::new(|| Some("don't confirm".to_owned())));
-    let say = Say::new(&["confirm"]);
-    let mut p = start_parts(ExecMode::Drive, i, move |parts| {
+    i.phrases_active = true;
+    start_parts(ExecMode::Drive, i, move |parts| {
         parts.transcriber = Some(say)
-    });
+    })
+}
+
+/// The press answered nothing: the line says "say yes or no", the prompt
+/// stays open until declined, nothing is sent.
+fn answers_nothing(say: Arc<Say>) {
+    let mut p = start_with_phrases(say);
     let id = open_prompt(&mut p);
     shown(&mut p, id, true);
     press(&mut p);
@@ -1177,28 +1191,41 @@ fn a_replaced_yes_does_not_answer_the_prompt() {
     p.quit();
 }
 
-#[test]
-fn a_yes_with_its_raw_text_unknown_does_not_answer_the_prompt() {
-    let mut i = info();
-    i.confirm_countdown = Duration::from_secs(20);
-    i.raw_heard = Some(Arc::new(|| None));
-    let say = Say::new(&["yes"]);
-    let mut p = start_parts(ExecMode::Drive, i, move |parts| {
-        parts.transcriber = Some(say)
-    });
+/// The press answered yes.
+fn answers_yes(say: Arc<Say>) {
+    let mut p = start_with_phrases(say);
     let id = open_prompt(&mut p);
     shown(&mut p, id, true);
     press(&mut p);
-    let seen = p.until(
-        "say yes or no",
-        |m| matches!(m, Out::Notice { text } if text == "say yes or no"),
-    );
-    assert!(
-        !seen.iter().any(|m| matches!(m, Out::ConfirmClosed { .. })),
-        "{seen:?}"
-    );
-    p.send(&In::Confirm { id, yes: false });
-    p.finished();
-    assert!(p.world.sent_messages().is_empty());
+    let seen = p.finished();
+    let yes = Out::ConfirmClosed {
+        id,
+        confirmed: true,
+        reason: "answered".into(),
+    };
+    assert!(seen.contains(&yes), "{seen:?}");
+    assert_eq!(p.world.sent_messages().len(), 1);
     p.quit();
+}
+
+#[test]
+fn a_replaced_yes_does_not_answer_the_prompt() {
+    answers_nothing(Say::new(&["don't confirm=>confirm"]));
+}
+
+#[test]
+fn a_yes_with_no_heard_while_phrases_are_active_does_not_answer_the_prompt() {
+    answers_nothing(Say::new(&["yes"]));
+}
+
+#[test]
+fn a_yes_heard_as_said_answers_the_prompt_with_phrases_active() {
+    answers_yes(Say::new(&["yes=>yes"]));
+}
+
+#[test]
+fn two_finals_in_one_press_each_use_their_own_heard() {
+    answers_yes(Say::new(&["=> || yes=>yes"]));
+    // The first final's heard is not reused for the second.
+    answers_nothing(Say::new(&["yes=> || yes"]));
 }

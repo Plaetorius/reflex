@@ -78,6 +78,18 @@ pub fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Why the streaming model's last partial must win over the final model's
+/// text, or `None` if it need not: the partial has a negation or
+/// correction marker that the final text lacks. The two models can
+/// disagree, and then the cautious reading is kept.
+pub fn partial_wins(final_text: &str, partial: &str) -> Option<String> {
+    let f = words(final_text);
+    words(partial)
+        .into_iter()
+        .find(|w| MARKERS.contains(&w.as_str()) && !f.contains(w))
+        .map(|w| format!("{w:?} is in the streaming partial and not in the final model's text"))
+}
+
 /// Why a phrase may not replace what was heard, or `None` if it may.
 pub fn refuse(phrase: &str, heard: &str, partial: &str) -> Option<String> {
     let p = words(phrase);
@@ -127,6 +139,16 @@ mod tests {
         // A marker the phrase itself contains is fine.
         assert_eq!(refuse("no", "No.", ""), None);
         assert_eq!(refuse("don't save", "Don't save.", ""), None);
+    }
+
+    #[test]
+    fn a_partial_marker_the_final_lacks_wins() {
+        assert!(partial_wins("Confirm.", "don't confirm").is_some());
+        assert!(partial_wins("Close brave.", "do not close brave").is_some());
+        assert!(partial_wins("Open Slack.", "wait open slack").is_some());
+        assert_eq!(partial_wins("Don't confirm.", "don't confirm"), None);
+        assert_eq!(partial_wins("Close brave.", "close brave"), None);
+        assert_eq!(partial_wins("Close brave.", ""), None);
     }
 
     #[test]

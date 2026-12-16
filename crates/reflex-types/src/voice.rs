@@ -12,6 +12,13 @@ pub enum TranscriptUpdate {
     /// The speaker finished an utterance, or released the key. The final
     /// transcript follows.
     EndOfUtterance,
+    /// What the recognizer itself heard for the `Final` that follows, sent
+    /// just before it and only by a recognizer that may replace a final
+    /// with a known phrase. A consumer that must not act on a rewritten
+    /// text (a spoken yes, a negated command) uses this text; a `Final`
+    /// with no `Heard` before it, from such a recognizer, has an unknown
+    /// raw text.
+    Heard(String),
     /// The transcript of the whole utterance. It will not change.
     Final(String),
 }
@@ -19,7 +26,7 @@ pub enum TranscriptUpdate {
 /// One update of the live transcript, with its time.
 ///
 /// For each utterance the order is: zero or more `Partial`, then one
-/// `EndOfUtterance`, then one `Final`. While the key stays held a new
+/// `EndOfUtterance`, then an optional `Heard`, then one `Final`. While the key stays held a new
 /// utterance may follow.
 ///
 /// A partial may only trigger a reversible action. An irreversible action

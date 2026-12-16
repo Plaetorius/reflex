@@ -74,10 +74,25 @@ impl Session {
 
     /// The helper sent a final.
     pub fn final_text(&mut self, text: String, at: u64) -> Vec<TranscriptEvent> {
+        self.final_heard(text, None, at)
+    }
+
+    /// The helper sent a final, and `heard`, what the recognizer itself
+    /// heard for it, is to be sent just before it (only when a phrase list
+    /// is set, see [`TranscriptUpdate::Heard`]).
+    pub fn final_heard(
+        &mut self,
+        text: String,
+        heard: Option<String>,
+        at: u64,
+    ) -> Vec<TranscriptEvent> {
         if self.failed {
             return vec![];
         }
         let mut out = self.end_of_utterance(at);
+        if let Some(h) = heard {
+            out.push(ev(at, TranscriptUpdate::Heard(h)));
+        }
         out.push(ev(at, TranscriptUpdate::Final(text)));
         self.eou_sent = false;
         self.said_since_final = false;
