@@ -148,14 +148,35 @@ public enum Buddy {
         return CGVector(dx: dx * k, dy: dy * k)
     }
 
+    /// The eyes follow Reflex's yarn ball at any distance (the cat watches
+    /// its toy): a small offset toward it, smaller when it is right on the
+    /// face.
+    public static func watch(ball: CGPoint, face: CGPoint) -> CGVector {
+        let dx = ball.x - face.x, dy = ball.y - face.y
+        let d = (dx * dx + dy * dy).squareRoot()
+        guard d.isFinite, d > 0.5 else { return .zero }
+        let k = maxLook * min(d / glanceRange * 4, 1) / d
+        return CGVector(dx: dx * k, dy: dy * k)
+    }
+
+    /// Where the eyes look: at the yarn ball while it is on screen, else a
+    /// glance at the real pointer when it is near.
+    public static func look(ball: CGPoint?, pointer: CGPoint, face: CGPoint) -> CGVector {
+        if let ball { return watch(ball: ball, face: face) }
+        return glance(pointer: pointer, face: face)
+    }
+
     // MARK: Pose
 
     /// The pose of `e` at `t` seconds into it. `blink` is the eye openness
     /// from the blink clock, `glance` the pointer offset, `sinceWords` the
-    /// seconds since words last arrived (for the nod). With `reduced`, a
-    /// still pose: no time, blink, glance, bounce or nod.
+    /// seconds since words last arrived (for the nod). `watch`, when set,
+    /// is where the yarn ball is: the eyes follow it in every awake
+    /// expression. With `reduced`, a still pose: no time, blink, glance,
+    /// watch, bounce or nod.
     public static func pose(_ e: BuddyExpression, t: Double, reduced: Bool, blink: CGFloat = 1,
-                            glance: CGVector = .zero, sinceWords: Double? = nil) -> BuddyPose {
+                            glance: CGVector = .zero, sinceWords: Double? = nil,
+                            watch: CGVector? = nil) -> BuddyPose {
         var p = BuddyPose()
         let time = reduced ? 0 : t
         let open = reduced ? 1 : blink
@@ -205,6 +226,14 @@ public enum Buddy {
             p.earLeft = 20
             p.earRight = 20
             p.bounce = reduced ? 0 : CGFloat(0.4 * sin(time * 2 * .pi / 3.5))
+        }
+        if let watch, !reduced, e != .asleep {
+            p.look = watch
+            // Ears forward at its toy when nothing else holds them.
+            if e == .idle {
+                p.earLeft = min(p.earLeft, -6)
+                p.earRight = min(p.earRight, -6)
+            }
         }
         return p
     }

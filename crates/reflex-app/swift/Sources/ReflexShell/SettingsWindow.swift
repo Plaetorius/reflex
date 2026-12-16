@@ -1,4 +1,4 @@
-// The Settings window: mode, launch at login, Reflex's cursor and
+// The Settings window: mode, launch at login, Reflex's yarn ball and
 // animations (Swift-side, UserDefaults: MotionPrefs), the engine's settings
 // (`get_settings` / `set_setting`, answered by `settings`) and the
 // permissions. The look follows the onboarding (glass, the indigo glow,
@@ -51,10 +51,18 @@ final class SettingsModel: ObservableObject {
     @Published var revision = 0
     /// The time the availability is judged at (a timer moves it).
     @Published var now = Date()
-    /// Reflex's cursor and the animations: this Mac only, never the engine.
+    /// Reflex's yarn ball and the animations, kept on this Mac; the yarn
+    /// ball's toggle is also told to the engine (it reads no target frames
+    /// when off).
     @Published var motion = MotionPrefs(defaults: .standard) {
-        didSet { if motion != oldValue { motion.save(to: .standard) } }
+        didSet {
+            guard motion != oldValue else { return }
+            motion.save(to: .standard)
+            if let c = motion.engineChange(from: oldValue) { onEngineMotion(c) }
+        }
     }
+    /// The yarn-ball toggle changed: tell the engine.
+    var onEngineMotion: (SettingChange) -> Void = { _ in }
 
     var onChooseMode: (Mode) -> Void = { _ in }
     var onChange: (SettingChange) -> Void = { _ in }
@@ -112,6 +120,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             window.backgroundColor = .clear
         }
         window.delegate = self
+        model.onEngineMotion = { [weak self] c in self?.onChange(c) }
         model.onChange = { [weak self] c in
             guard let self else { return }
             self.model.session.changed(c, at: Date())
@@ -266,8 +275,8 @@ struct SettingsView: View {
                         .disabled(model.loginItem == .notFound)
                 }
             }
-            SettingsRow(symbol: "cursorarrow.motionlines", tint: Brand.glow, title: "Show Reflex's cursor",
-                        detail: "A glowing pointer shows where Reflex acts. It never moves your own pointer.") {
+            SettingsRow(symbol: "cursorarrow.motionlines", tint: Brand.glow, title: "Show Reflex's yarn ball when it acts",
+                        detail: "A ball of yarn rolls to what Reflex acts on. It never moves your own pointer.") {
                 Toggle("", isOn: $model.motion.showCursor).toggleStyle(.switch).labelsHidden()
             }
             SettingsRow(symbol: "face.smiling", tint: Color(red: 0.62, green: 0.52, blue: 0.98), title: "Show Reflex's face",

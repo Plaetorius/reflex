@@ -95,16 +95,7 @@ final class GhostCursorTests: XCTestCase {
         XCTAssertTrue(g.done(at: 0))
     }
 
-    func testPulseAndFade() {
-        let start = GhostCursor.pulse(at: 0, reduced: false)!
-        XCTAssertEqual(start.ring, 1, accuracy: 0.001)
-        let mid = GhostCursor.pulse(at: GhostCursor.pulse / 2, reduced: false)!
-        XCTAssertGreaterThan(mid.ring, start.ring)
-        XCTAssertLessThan(mid.alpha, start.alpha)
-        XCTAssertLessThan(mid.squeeze, 1)
-        XCTAssertNil(GhostCursor.pulse(at: GhostCursor.pulse, reduced: false))
-        XCTAssertEqual(GhostCursor.pulse(at: 0.1, reduced: true)!.squeeze, 1)
-
+    func testFade() {
         // Fades in while gliding, holds, then fades out after the linger.
         XCTAssertEqual(GhostCursor.alpha(sinceShown: 0, sinceArrived: nil), 0)
         XCTAssertEqual(GhostCursor.alpha(sinceShown: 1, sinceArrived: nil), 1)

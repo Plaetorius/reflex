@@ -102,3 +102,35 @@ final class BuddyTests: XCTestCase {
                        PillGeometry.pillSize(expanded: false, face: true).width)
     }
 }
+
+final class BuddyWatchTests: XCTestCase {
+    func testEyesFollowTheYarnBallAtAnyDistance() {
+        let face = CGPoint(x: 100, y: 100)
+        // Far below and right: out of the pointer's glance range, still watched.
+        let far = Buddy.watch(ball: CGPoint(x: 900, y: -300), face: face)
+        XCTAssertGreaterThan(far.dx, 0)
+        XCTAssertLessThan(far.dy, 0)
+        XCTAssertEqual(hypot(far.dx, far.dy), Buddy.maxLook, accuracy: 0.001)
+        XCTAssertEqual(Buddy.glance(pointer: CGPoint(x: 900, y: -300), face: face), .zero)
+        // Small offset only, smaller right on the face, none at it.
+        let near = Buddy.watch(ball: CGPoint(x: 105, y: 100), face: face)
+        XCTAssertLessThan(near.dx, Buddy.maxLook)
+        XCTAssertEqual(Buddy.watch(ball: face, face: face), .zero)
+    }
+
+    func testTheBallTakesPriorityOverThePointer() {
+        let face = CGPoint.zero
+        let pointer = CGPoint(x: -50, y: 0)
+        XCTAssertLessThan(Buddy.look(ball: nil, pointer: pointer, face: face).dx, 0)
+        XCTAssertGreaterThan(Buddy.look(ball: CGPoint(x: 400, y: 0), pointer: pointer, face: face).dx, 0)
+    }
+
+    func testWatchOverridesTheLookWhileAwakeButNotAsleepOrReduced() {
+        let w = CGVector(dx: 1, dy: -1)
+        XCTAssertEqual(Buddy.pose(.thinking, t: 0.3, reduced: false, watch: w).look, w)
+        XCTAssertEqual(Buddy.pose(.idle, t: 0, reduced: false, glance: CGVector(dx: -1, dy: 0), watch: w).look, w)
+        XCTAssertEqual(Buddy.pose(.asleep, t: 0, reduced: false, watch: w).look, .zero)
+        XCTAssertEqual(Buddy.pose(.idle, t: 0, reduced: true, watch: w).look, .zero)
+        XCTAssertEqual(Buddy.pose(.idle, t: 0, reduced: false).look, .zero)
+    }
+}

@@ -505,6 +505,13 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private var buddyTimer: Timer?
     /// Offscreen renders set the face's expression and whether it shows.
     private var renderBuddy: BuddyExpression?
+    /// Offscreen renders: where the face's eyes look (toward the yarn ball).
+    private var renderWatch: CGVector?
+    /// Where Reflex's yarn ball is on screen while it shows (the face
+    /// watches it); nil when it is not shown.
+    var ballLocation: (() -> CGPoint?)?
+    /// The pill moved, resized, showed or hid (the yarn string follows).
+    var onYarnAnchorChanged: (() -> Void)?
     private var renderFace: Bool?
     private let resultLabel = PassThroughLabel(labelWithString: "")
     private let restartButton = NSButton(title: "Restart engine", target: nil, action: nil)
@@ -736,6 +743,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                 self?.refreshHover()
             }
         }
+        if !renderMode { watchYarnAnchor() }
     }
 
     // MARK: Inputs
@@ -1576,8 +1584,10 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         if still || !panel.isVisible {
             buddyTimer?.invalidate()
             buddyTimer = nil
-            buddy.pose = Buddy.pose(Buddy.current(buddyExpression, since: still ? 0 : now - buddyStart),
-                                    t: 0, reduced: true)
+            var pose = Buddy.pose(Buddy.current(buddyExpression, since: still ? 0 : now - buddyStart),
+                                  t: 0, reduced: true)
+            if renderMode, let renderWatch { pose.look = renderWatch }
+            buddy.pose = pose
             return
         }
         tickBuddy()
@@ -1604,9 +1614,12 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let centre = panel.convertPoint(toScreen: buddy.convert(NSPoint(x: buddy.bounds.midX, y: buddy.bounds.midY),
                                                                 to: nil))
         let since = now - buddyStart
+        // The yarn ball, while it shows, takes the eyes from the pointer.
+        let ball = ballLocation?()
         buddy.pose = Buddy.pose(Buddy.current(buddyExpression, since: since), t: since, reduced: false, blink: blink,
                                 glance: Buddy.glance(pointer: NSEvent.mouseLocation, face: centre),
-                                sinceWords: wordsAt.map { now - $0 })
+                                sinceWords: wordsAt.map { now - $0 },
+                                watch: ball.map { Buddy.watch(ball: $0, face: centre) })
     }
 
     /// Sizes and places the panel. The pill keeps its anchor (bottom
@@ -1650,13 +1663,44 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         return PillGeometry.defaultAnchor(visible: main)
     }
 
+    // MARK: Yarn
+
+    /// Where the cat holds the string, in the face's own space: by its
+    /// paw, just beside the bottom of its head on the target's side
+    /// (`side` -1 left, +1 right), so the string never crosses its face.
+    private func paw(side: CGFloat) -> CGPoint {
+        CGPoint(x: buddy.bounds.midX + (side < 0 ? -10 : side > 0 ? 10 : 0), y: buddy.bounds.midY - 8)
+    }
+
+    /// Where the cat holds the yarn ball's string, in screen space; nil
+    /// while the pill is not on screen.
+    func yarnAnchor(side: CGFloat) -> CGPoint? {
+        guard panel.isVisible, !renderMode, panel.occlusionState.contains(.visible) else { return nil }
+        return panel.convertPoint(toScreen: buddy.convert(paw(side: side), to: nil))
+    }
+
+    /// For renders: the same point in the root view's space.
+    func yarnAnchorInRoot(side: CGFloat) -> CGPoint { buddy.convert(paw(side: side), to: root) }
+
+    private func watchYarnAnchor() {
+        let names: [Notification.Name] = [NSWindow.didMoveNotification, NSWindow.didResizeNotification,
+                                          NSWindow.didChangeOcclusionStateNotification]
+        for name in names {
+            NotificationCenter.default.addObserver(forName: name, object: panel, queue: .main) { [weak self] _ in
+                self?.onYarnAnchorChanged?()
+            }
+        }
+    }
+
     // MARK: Offscreen render (--render-ui)
 
     /// Sets a look for an offscreen render: nothing is shown or focused.
     func prepareRender(expanded: Bool, text: String, result: DisplayLine?, hover: Bool, mode: Mode,
                        confirm: (question: String, detail: String, ring: CGFloat)? = nil,
                        corrected: [(text: String, corrected: Bool)]? = nil, engineDown down: Bool = false,
-                       face: Bool = false, buddy expression: BuddyExpression? = nil) {
+                       face: Bool = false, buddy expression: BuddyExpression? = nil,
+                       watch: CGVector? = nil) {
+        renderWatch = watch
         renderExpanded = expanded
         renderFace = face
         renderBuddy = expression

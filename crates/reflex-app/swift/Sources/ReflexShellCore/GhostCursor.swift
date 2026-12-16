@@ -1,7 +1,8 @@
-// Reflex's own cursor, without AppKit: where a `pointer` target is on
-// screen, where the cursor's tip goes on it, the glide's path and timing,
-// the press pulse, the label, and when it fades. The cursor is drawn by the
-// shell only: it never moves the real pointer and never posts an event.
+// Reflex's own pointer (a yarn ball), without AppKit: where a `pointer`
+// target is on screen, where the ball goes on it, the glide's path and
+// timing, the label, and when it fades. The strand, the roll and the moves
+// on a target are in Yarn. Drawn by the shell only: it never moves the real
+// pointer and never posts an event.
 
 import CoreGraphics
 import Foundation
@@ -33,8 +34,6 @@ public enum GhostCursor {
     public static let minGlide: Double = 0.16
     public static let maxGlide: Double = 0.28
     public static let fadeIn: Double = 0.12
-    /// The press pulse after arriving.
-    public static let pulse: Double = 0.28
     /// How long it stays after the last target, then fades.
     public static let linger: Double = 1.1
     public static let fadeOut: Double = 0.22
@@ -82,13 +81,20 @@ public enum GhostCursor {
         public let control: CGPoint
 
         public init(from: CGPoint, to: CGPoint, reduced: Bool) {
-            self.from = from
-            self.to = to
             let dx = to.x - from.x, dy = to.y - from.y
             let d = (dx * dx + dy * dy).squareRoot()
-            duration = GhostCursor.glideDuration(distance: d, reduced: reduced)
+            self.init(from: from, to: to, duration: GhostCursor.glideDuration(distance: d, reduced: reduced))
+        }
+
+        /// A glide of a set length in time (the yarn ball reeling back).
+        public init(from: CGPoint, to: CGPoint, duration: Double) {
+            self.from = from
+            self.to = to
+            self.duration = max(duration, 0)
+            let dx = to.x - from.x, dy = to.y - from.y
+            let d = (dx * dx + dy * dy).squareRoot()
             let mid = CGPoint(x: (from.x + to.x) / 2, y: (from.y + to.y) / 2)
-            guard d > 0 else {
+            guard d > 0, d.isFinite else {
                 control = mid
                 return
             }
@@ -109,19 +115,6 @@ public enum GhostCursor {
         }
 
         public func done(at t: Double) -> Bool { t >= duration }
-    }
-
-    /// The press pulse `t` seconds after arriving: a ring's scale (1 to
-    /// 2.4) and alpha (to 0), and the cursor's own squeeze (down to 0.86
-    /// and back). Nil when over. Reduced: a short steady ring, no squeeze.
-    public static func pulse(at t: Double, reduced: Bool) -> (ring: CGFloat, alpha: CGFloat, squeeze: CGFloat)? {
-        guard t >= 0, t < pulse else { return nil }
-        let u = t / pulse
-        if reduced { return (1.4, 0.5, 1) }
-        let ring = CGFloat(1 + 1.4 * Motion.easeOut(u))
-        let alpha = CGFloat(0.85 * (1 - u))
-        let squeeze = CGFloat(1 - 0.14 * sin(u * .pi))
-        return (ring, alpha, squeeze)
     }
 
     /// The cursor's alpha: fades in while it glides, stays, then fades out

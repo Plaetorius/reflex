@@ -6,6 +6,7 @@
 
 import CoreGraphics
 import Foundation
+import ReflexProtocol
 
 public enum Motion {
     /// A damped spring (CASpringAnimation's parameters).
@@ -143,7 +144,8 @@ public struct MotionPrefs: Equatable, Sendable {
     public static let reduceAnimationsKey = "reduceAnimations"
     public static let showFaceKey = "showReflexFace"
 
-    /// Show Reflex's cursor where it acts (on unless turned off).
+    /// Show Reflex's yarn ball where it acts (on unless turned off). The
+    /// stored key keeps its old name.
     public var showCursor: Bool
     /// Reduce animations (off unless turned on).
     public var reduceAnimations: Bool
@@ -166,6 +168,16 @@ public struct MotionPrefs: Equatable, Sendable {
         defaults.set(showCursor, forKey: MotionPrefs.showCursorKey)
         defaults.set(reduceAnimations, forKey: MotionPrefs.reduceAnimationsKey)
         defaults.set(showFace, forKey: MotionPrefs.showFaceKey)
+    }
+
+    /// What to tell the engine for the yarn-ball toggle: it reads no target
+    /// frames when it is off. Sent at startup and whenever it changes.
+    public var engineSetting: SettingChange { .showCursor(showCursor) }
+
+    /// The change to send when the preferences went from `old` to this;
+    /// nil when the yarn-ball toggle did not change.
+    public func engineChange(from old: MotionPrefs) -> SettingChange? {
+        old.showCursor == showCursor ? nil : engineSetting
     }
 
     /// Motion is reduced by this setting or by the system's Reduce Motion.

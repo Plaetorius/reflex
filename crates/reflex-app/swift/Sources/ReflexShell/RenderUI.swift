@@ -1,7 +1,8 @@
 // `ReflexShell --render-ui <dir> [--icon <icns>]`: renders the onboarding
 // (every step, dark and light, with no permission granted and with all
-// granted) and the request pill (collapsed, expanded with text, every
-// line a request shows in it, on hover; dark and light) to PNG files in <dir>, then
+// granted), the request pill (collapsed, expanded with text, every line a
+// request shows in it, on hover; dark and light) and Reflex's yarn ball
+// (its moments, on plain and busy backgrounds) to PNG files in <dir>, then
 // exits. For checking the look without a screen.
 //
 // It starts no engine, shows no window, registers no shortcut, and asks for
@@ -116,21 +117,30 @@ enum RenderUI {
                 if write(view: panel.renderView, appearance: appearance, dark: scheme == .dark,
                          to: dir.appendingPathComponent(name)) { written += 1 }
             }
-            // Reflex's cursor: arriving with a label, mid-press, and bare.
-            let ghosts: [(String, PointerAction, String?, CGFloat, CGFloat, CGFloat)] = [
-                ("label", .click, "Send", 0, 0, 1),
-                ("press", .press, "Add to Cart", 1.7, 0.5, 0.88),
-                ("bare", .focus, nil, 0, 0, 1),
-            ]
-            for (label, action, text, ring, alpha, squeeze) in ghosts {
-                let v = GhostCursorView(frame: NSRect(origin: .zero, size: GhostCursorView.size))
-                v.action = action
-                v.label = text
-                v.ring = ring
-                v.ringAlpha = alpha
-                v.squeeze = squeeze
-                if write(view: v, appearance: appearance, dark: scheme == .dark,
-                         to: dir.appendingPathComponent("ghost-\(label)-\(schemeName).png")) { written += 1 }
+            // Reflex's yarn ball: at rest with its strand, mid-roll, patted
+            // (squashed) and hopping, with a label, the still form for
+            // reduced motion; on a plain and a busy background, real size
+            // and 4x.
+            for (label, scene) in yarnScenes {
+                for busy in [false, true] {
+                    for scale: CGFloat in [2, 8] {
+                        let v = yarnView(scene)
+                        let name = "yarn-\(label)-\(schemeName)\(busy ? "-busy" : "")\(scale == 2 ? "" : "-4x").png"
+                        if write(view: v, appearance: appearance, dark: scheme == .dark, busy: busy,
+                                 to: dir.appendingPathComponent(name), scale: scale) { written += 1 }
+                    }
+                }
+            }
+            // The yarn ball tied to the cat in the pill: leaving the cat,
+            // mid-screen, at a far target with its label, reeling back, and
+            // the reduced-motion form.
+            for scene in TetherScene.allCases {
+                for scale: CGFloat in [2, 4] {
+                    let box = tetherView(scene)
+                    let name = "tether-\(scene)-\(schemeName)\(scale == 2 ? "" : "-2x").png"
+                    if write(view: box, appearance: appearance, dark: scheme == .dark,
+                             to: dir.appendingPathComponent(name), scale: scale) { written += 1 }
+                }
             }
             // Reflex's face: every expression, at real size and at 4x.
             let faces: [(String, BuddyExpression, DisplayLine?, Mode, Bool)] = [
@@ -193,7 +203,7 @@ enum RenderUI {
 
     /// Draws an AppKit view onto a desktop-like backdrop.
     /// `scale` is pixels per point (2: real size on a Retina screen).
-    private static func write(view: NSView, appearance: NSAppearance, dark: Bool, to url: URL,
+    private static func write(view: NSView, appearance: NSAppearance, dark: Bool, busy: Bool = false, to url: URL,
                               scale: CGFloat = 2) -> Bool {
         view.appearance = appearance
         let pad: CGFloat = 20
@@ -225,12 +235,164 @@ enum RenderUI {
             : NSGradient(starting: NSColor(calibratedRed: 0.80, green: 0.84, blue: 0.92, alpha: 1),
                          ending: NSColor(calibratedRed: 0.93, green: 0.90, blue: 0.96, alpha: 1))
         bg?.draw(in: NSRect(origin: .zero, size: size), angle: 90)
+        if busy { drawBusy(size: size, dark: dark) }
         // Source-over: the plain draw(in:) copies, which would punch the
         // backdrop out where the pill is transparent.
         inner.draw(in: NSRect(x: pad, y: pad, width: view.bounds.width, height: view.bounds.height),
                    from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
         NSGraphicsContext.restoreGraphicsState()
         return png(rep, to: url)
+    }
+
+    /// A busy desktop: coloured blocks, stripes and text, as a photo or a
+    /// cluttered window might be.
+    private static func drawBusy(size: NSSize, dark: Bool) {
+        let colours: [NSColor] = [.systemRed, .systemOrange, .systemYellow, .systemGreen, .systemTeal,
+                                  .systemBlue, .systemPurple, .systemPink, .white, .black, .brown, .gray]
+        var i = 0
+        var y: CGFloat = 0
+        while y < size.height {
+            var x: CGFloat = 0
+            while x < size.width {
+                colours[(i * 7 + Int(y / 9)) % colours.count].withAlphaComponent(0.85).setFill()
+                NSRect(x: x, y: y, width: 23, height: 17).fill()
+                x += 23
+                i += 1
+            }
+            y += 17
+        }
+        let text = NSAttributedString(string: String(repeating: "Send Archive Reply Forward Inbox ", count: 6),
+                                      attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .bold),
+                                                   .foregroundColor: dark ? NSColor.white : NSColor.black])
+        var ty: CGFloat = 6
+        while ty < size.height {
+            text.draw(at: NSPoint(x: -ty, y: ty))
+            ty += 34
+        }
+    }
+
+    enum YarnScene { case rest, rolling, patted, hop, label, wiggle, reduced }
+    static let yarnScenes: [(String, YarnScene)] = [
+        ("rest", .rest), ("rolling", .rolling), ("patted", .patted), ("hop", .hop), ("label", .label),
+        ("wiggle", .wiggle), ("reduced", .reduced),
+    ]
+
+    /// A yarn-ball view at a moment of a scene: the glide and the strand
+    /// simulated as the window does, at 120 steps a second.
+    static func yarnView(_ scene: YarnScene) -> GhostCursorView {
+        let v = GhostCursorView(frame: NSRect(origin: .zero, size: GhostCursorView.size))
+        let a = GhostCursorView.anchor
+        let target = CGPoint(x: 400, y: 300)
+        let from = CGPoint(x: 220, y: 360)
+        let g = GhostCursor.Glide(from: from, to: target, reduced: false)
+        var string = YarnString(head: from, side: -1, floorDepth: Yarn.radius)
+        var angle: CGFloat = 0
+        var p = from
+        let dt = 1.0 / 120
+        func run(until end: Double, action: PointerAction?, after arrival: Bool) -> YarnPose {
+            var t = 0.0
+            var pose = YarnPose()
+            while t < end {
+                t += dt
+                if !arrival {
+                    let q = g.position(at: t)
+                    angle = Yarn.roll(angle, from: p, to: q)
+                    p = q
+                } else if let action {
+                    pose = Yarn.pose(action, at: t, reduced: false) ?? YarnPose()
+                }
+                string.step(head: CGPoint(x: p.x + pose.shift, y: p.y + pose.lift), dt: dt)
+            }
+            return pose
+        }
+        switch scene {
+        case .reduced:
+            v.strand = YarnString.resting(head: a, floorDepth: Yarn.radius).points
+            return v
+        case .rolling:
+            _ = run(until: g.duration * 0.6, action: nil, after: false)
+        case .rest, .label:
+            _ = run(until: g.duration, action: nil, after: false)
+            _ = run(until: 1.0, action: nil, after: true)
+            v.label = scene == .label ? "Send" : nil
+        case .patted, .hop, .wiggle:
+            _ = run(until: g.duration, action: nil, after: false)
+            let action: PointerAction = scene == .wiggle ? .type : .click
+            let at = scene == .patted ? 0.045 : (scene == .hop ? 0.17 : 0.12)
+            v.pose = run(until: at, action: action, after: true)
+            v.label = scene == .wiggle ? "Message" : "Add to Cart"
+        }
+        v.angle = angle
+        v.strand = string.points.map { CGPoint(x: $0.x - p.x + a.x, y: $0.y - p.y + a.y) }
+        return v
+    }
+
+    enum TetherScene: String, CaseIterable, CustomStringConvertible {
+        case leaving, middle, arrived, reeling, reduced
+        var description: String { rawValue }
+    }
+
+    /// A screen-like canvas with the pill at the bottom centre and the yarn
+    /// ball tied to its cat, at a moment of a run simulated as the window
+    /// does it (YarnPointer and YarnLine at 120 steps a second).
+    static func tetherView(_ scene: TetherScene) -> NSView {
+        let canvas = CGSize(width: 760, height: 420)
+        let box = NSView(frame: NSRect(origin: .zero, size: canvas))
+        let panel = TypePanel(renderMode: true)
+        panel.prepareRender(expanded: false, text: "", result: DisplayLine(text: "Working…", style: .progress, hideAfter: nil),
+                            hover: false, mode: .real, face: true, buddy: .thinking)
+        let pill = panel.renderView
+        pill.frame.origin = CGPoint(x: ((canvas.width - pill.bounds.width) / 2).rounded(), y: 16)
+        let paw = panel.yarnAnchorInRoot(side: 1)
+        let anchor = CGPoint(x: pill.frame.minX + paw.x, y: pill.frame.minY + paw.y)
+        let target = CGPoint(x: canvas.width - 150, y: canvas.height - 70)
+        let reduced = scene == .reduced
+        var run = YarnPointer()
+        let dt = 1.0 / 120
+        var t = 0.0
+        run.point(to: target, action: .click, anchor: anchor, pointer: .zero, screens: [], reduced: reduced, now: t)
+        var line = YarnLine(anchor: anchor, ball: anchor,
+                            count: YarnLine.pointCount(distance: hypot(target.x - anchor.x, target.y - anchor.y)))
+        var frame = YarnPointer.Frame()
+        func advance(_ seconds: Double) {
+            let end = t + seconds
+            while t < end - 1e-9 {
+                t += dt
+                frame = run.tick(now: t, anchor: anchor)
+                let b = CGPoint(x: frame.position.x + frame.pose.shift, y: frame.position.y + frame.pose.lift)
+                line.step(anchor: anchor, ball: b, dt: dt)
+            }
+        }
+        let glide = GhostCursor.Glide(from: anchor, to: target, reduced: false).duration
+        switch scene {
+        case .leaving: advance(glide * 0.03)
+        case .middle: advance(glide * 0.5)
+        case .arrived, .reduced: advance(1.0)
+        case .reeling:
+            advance(1.0)
+            run.hide(anchor: anchor, now: t)
+            advance(YarnPointer.reel * 0.5)
+        }
+        let v = GhostCursorView(frame: NSRect(origin: .zero, size: canvas))
+        v.ballAt = frame.position
+        v.ballScale = frame.scale
+        v.pose = frame.pose
+        v.angle = run.angle
+        v.label = scene == .arrived || scene == .reduced ? "Send" : nil
+        if reduced {
+            v.thin = true
+            v.strand = [anchor, frame.position]
+        } else {
+            v.strand = line.points
+        }
+        // The cat watches its ball.
+        panel.prepareRender(expanded: false, text: "", result: DisplayLine(text: "Working…", style: .progress, hideAfter: nil),
+                            hover: false, mode: .real, face: true, buddy: .thinking,
+                            watch: reduced ? nil : Buddy.watch(ball: frame.position, face: anchor))
+        pill.frame.origin = CGPoint(x: ((canvas.width - pill.bounds.width) / 2).rounded(), y: 16)
+        box.addSubview(pill)
+        box.addSubview(v)
+        return box
     }
 
     private static func png(_ rep: NSBitmapImageRep, to url: URL) -> Bool {

@@ -111,6 +111,9 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
     public var menusEnabled: Bool
     public var fallbackEnabled: Bool
     public var confirmCountdownMs: UInt64
+    /// Whether the engine reads where it acts, for Reflex's drawn yarn ball
+    /// (`show_cursor`); nil from an engine that does not say.
+    public var showCursor: Bool?
     /// How many voice recordings are kept on this Mac.
     public var recordings: UInt64?
     public var spendTodayUsd: Double?
@@ -122,14 +125,16 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         case menusEnabled = "menus_enabled"
         case fallbackEnabled = "fallback_enabled"
         case confirmCountdownMs = "confirm_countdown_ms"
+        case showCursor = "show_cursor"
         case recordings
         case spendTodayUsd = "spend_today_usd"
         case spendMonthUsd = "spend_month_usd"
     }
 
     public init(keepAudio: Bool, logText: Bool, menusEnabled: Bool, fallbackEnabled: Bool,
-                confirmCountdownMs: UInt64, recordings: UInt64? = nil,
+                confirmCountdownMs: UInt64, showCursor: Bool? = nil, recordings: UInt64? = nil,
                 spendTodayUsd: Double? = nil, spendMonthUsd: Double? = nil) {
+        self.showCursor = showCursor
         self.keepAudio = keepAudio
         self.logText = logText
         self.menusEnabled = menusEnabled
@@ -155,6 +160,7 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
                 forKey: .confirmCountdownMs, in: c, debugDescription: "not a count")
         }
         confirmCountdownMs = ms
+        showCursor = try? c.decodeIfPresent(Bool.self, forKey: .showCursor)
         recordings = try? count(.recordings)
         spendTodayUsd = try? c.decodeIfPresent(Double.self, forKey: .spendTodayUsd)
         spendMonthUsd = try? c.decodeIfPresent(Double.self, forKey: .spendMonthUsd)
@@ -170,6 +176,7 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         case .menusEnabled(let v): s.menusEnabled = v
         case .fallbackEnabled(let v): s.fallbackEnabled = v
         case .confirmCountdownMs(let v): s.confirmCountdownMs = v
+        case .showCursor(let v): s.showCursor = v
         }
         return s
     }
@@ -182,6 +189,9 @@ public enum SettingChange: Equatable, Sendable {
     case menusEnabled(Bool)
     case fallbackEnabled(Bool)
     case confirmCountdownMs(UInt64)
+    /// Reflex's yarn ball (Settings, "Show Reflex's yarn ball when it
+    /// acts"): off, the engine reads no target frames at all.
+    case showCursor(Bool)
 
     /// The `key` on the wire.
     public var key: String {
@@ -191,6 +201,7 @@ public enum SettingChange: Equatable, Sendable {
         case .menusEnabled: return "menus_enabled"
         case .fallbackEnabled: return "fallback_enabled"
         case .confirmCountdownMs: return "confirm_countdown_ms"
+        case .showCursor: return "show_cursor"
         }
     }
 }
@@ -568,7 +579,8 @@ public enum ShellMessage: Equatable, Sendable {
         case .setSetting(let c):
             let v: Value
             switch c {
-            case .keepAudio(let b), .logText(let b), .menusEnabled(let b), .fallbackEnabled(let b): v = .bool(b)
+            case .keepAudio(let b), .logText(let b), .menusEnabled(let b), .fallbackEnabled(let b), .showCursor(let b):
+                v = .bool(b)
             case .confirmCountdownMs(let n): v = .number(n)
             }
             w = Wire(type: "set_setting", key: c.key, value: v)

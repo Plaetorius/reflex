@@ -157,3 +157,22 @@ final class DecodeTests: XCTestCase {
         XCTAssertFalse(ShellMessage.isAppActivatedError("no confirm is open"))
     }
 }
+
+final class ShowCursorSettingTests: XCTestCase {
+    func testShowCursorIsSentAsABoolSetting() {
+        XCTAssertEqual(ShellMessage.setSetting(.showCursor(false)).encoded(),
+                       #"{"key":"show_cursor","type":"set_setting","value":false}"#)
+        XCTAssertEqual(SettingChange.showCursor(true).key, "show_cursor")
+    }
+
+    func testShowCursorIsReadWhenTheEngineSaysIt() throws {
+        let line = #"{"type":"settings","settings":{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":true,"confirm_countdown_ms":15000,"show_cursor":false}}"#
+        guard case .settings(let s) = try EngineMessage.decode(line) else { return XCTFail() }
+        XCTAssertEqual(s.showCursor, false)
+        XCTAssertEqual(s.applying(.showCursor(true)).showCursor, true)
+        // An older engine that does not say: nil, still a settings message.
+        let old = #"{"type":"settings","settings":{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":true,"confirm_countdown_ms":15000}}"#
+        guard case .settings(let o) = try EngineMessage.decode(old) else { return XCTFail() }
+        XCTAssertNil(o.showCursor)
+    }
+}

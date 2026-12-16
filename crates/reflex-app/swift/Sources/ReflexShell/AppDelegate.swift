@@ -38,7 +38,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let micTest = MicTestWindow()
     /// Voice practice: labeled samples read with the talk key.
     private let practice = PracticeWindow()
-    /// Reflex's own cursor: shows where the engine acts. Drawn only.
+    /// Reflex's own pointer, a yarn ball: shows where the engine acts.
+    /// Drawn only.
     private let ghost = GhostCursorWindow()
     /// A click on the menu's note line does this (the microphone line).
     private var noteAction: LineAction?
@@ -111,6 +112,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // The panel calls this only after it is closed and no longer key.
         typePanel.send = { [weak self] m in self?.engine?.send(m) }
         typePanel.onRestart = { [weak self] in self?.startEngine() }
+        typePanel.ballLocation = { [weak self] in self?.ghost.ballLocation }
+        // The yarn ball's string is tied to the cat in the pill.
+        ghost.anchor = { [weak self] side in self?.typePanel.yarnAnchor(side: side) }
+        typePanel.onYarnAnchorChanged = { [weak self] in self?.ghost.anchorChanged() }
         // The shortcut brings a hidden pill back, then focuses it.
         commandKey.onPress = { [weak self] in
             guard let self else { return }
@@ -584,6 +589,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             engineUp = true
             typePanel.setEngineUp(true)
+            // The yarn-ball toggle lives on this Mac; the engine reads no
+            // target frames while it is off.
+            send(.setSetting(MotionPrefs(defaults: .standard).engineSetting))
             if let key = h.commandKey {
                 if let spec = HotKeySpec(key) {
                     setCommandKey(spec)

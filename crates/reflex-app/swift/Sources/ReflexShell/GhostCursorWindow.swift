@@ -1,12 +1,23 @@
-// Reflex's own cursor: a glowing pointer on a small transparent window
-// that lets every click through, is on every Space and never takes focus.
-// On a `pointer` message it glides (ease-out, a slight arc) from where it
-// is, or from the real pointer, to the element the engine acts on, pulses
-// there, shows a short label, and fades out a moment later.
+// Reflex's own pointer: a small ball of yarn, the toy of the cat in the
+// pill. While the pill is shown the string stays tied to the cat: the first
+// `pointer` of a run rolls the ball out from under the cat to the element
+// the engine acts on, the string unspooling behind it; later ones roll it
+// on; there it is patted (press, click), wiggles (type) or is nudged
+// (focus) and shows a short label; `pointer_hide` reels it back into the
+// cat. With the pill hidden, or the target on another display than the pill
+// (one window cannot span displays), it is the free ball with a short
+// trailing tail that fades out where it is. With motion reduced it only
+// fades in at the target, with a straight thin line to the cat (or a still
+// tail), and fades out.
 //
-// It is the visible trace of what the engine does through accessibility:
-// it never moves the real pointer and never posts an event. Paths, timing
-// and the coordinate conversion are in ReflexShellCore (GhostCursor).
+// One transparent window that lets every click through, is on every Space
+// and never takes focus, sized to the run (the cat, the ball, the target
+// and room for the sag and the label) on one display. It ticks only while
+// something moves or settles. It is the visible trace of what the engine
+// does through accessibility: it never moves the real pointer and never
+// posts an event. The run, the paths, the strings' physics, the roll and
+// the moves are in ReflexShellCore (YarnPointer, YarnLine, YarnString,
+// Yarn, GhostCursor); this file draws them.
 
 import AppKit
 import ReflexProtocol
@@ -18,71 +29,154 @@ private final class GhostPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-/// The drawn cursor, its pulse ring and its label. Drawn in draw(_:), so it
+/// The ball's colours: one flat coral fill, darker strand lines across
+/// it. Coral reads on light, dark and busy backgrounds (with its white
+/// edge) and stands apart from the violet of Reflex's own UI; lavender was
+/// tried and was lost on purple and dark backgrounds.
+enum YarnTint {
+    static let fill = NSColor(calibratedRed: 1.0, green: 0.47, blue: 0.40, alpha: 1)
+    static let lines = NSColor(calibratedRed: 0.74, green: 0.24, blue: 0.22, alpha: 1)
+}
+
+/// The drawn ball, its string and its label. Drawn in draw(_:), so it
 /// renders offscreen too.
 final class GhostCursorView: NSView {
-    /// Where the tip is in this view.
-    static let tip = CGPoint(x: 30, y: 56)
-    static let size = CGSize(width: 260, height: 86)
+    /// The free ball's view for renders: its centre and size.
+    static let anchor = CGPoint(x: 64, y: 64)
+    static let size = CGSize(width: 300, height: 132)
 
-    var action: PointerAction = .click { didSet { needsDisplay = true } }
-    var label: String? { didSet { needsDisplay = true } }
-    /// The press pulse: ring scale and alpha, and the cursor's squeeze.
-    var ring: CGFloat = 0 { didSet { needsDisplay = true } }
-    var ringAlpha: CGFloat = 0 { didSet { needsDisplay = true } }
-    var squeeze: CGFloat = 1 { didSet { needsDisplay = true } }
+    var label: String?
+    /// The ball's resting centre in this view.
+    var ballAt = GhostCursorView.anchor
+    /// The ball's size (small as it leaves the cat).
+    var ballScale: CGFloat = 1
+    /// The roll, in radians.
+    var angle: CGFloat = 0
+    /// The ball's move on a target.
+    var pose = YarnPose()
+    /// The string in this view's space (two points or more; empty: none).
+    /// Written in place by the window.
+    var strand: [CGPoint] = []
+    /// A thin straight line (reduced motion, tied to the cat).
+    var thin = false
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    private static let top = NSColor(calibratedRed: 0.55, green: 0.45, blue: 1.0, alpha: 1)
-    private static let bottom = NSColor(calibratedRed: 0.32, green: 0.22, blue: 0.86, alpha: 1)
+    /// The ball's centre as drawn (the move's shift and lift).
+    var centre: CGPoint { CGPoint(x: ballAt.x + pose.shift, y: ballAt.y + pose.lift) }
+
+    private static let labelFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
+
+    /// The label's capsule: beside the ball on the right, or on the left
+    /// when there is no room.
+    private func labelBox() -> (NSRect, NSAttributedString)? {
+        guard let label, !label.isEmpty else { return nil }
+        let text = NSAttributedString(string: label, attributes: [
+            .font: GhostCursorView.labelFont, .foregroundColor: NSColor.white,
+        ])
+        let w = text.size().width + 18
+        let r = Yarn.radius * ballScale
+        var x = ballAt.x + r + 7
+        if x + w > bounds.maxX - 4 { x = max(ballAt.x - r - 7 - w, bounds.minX + 4) }
+        return (NSRect(x: x, y: ballAt.y - 10, width: min(w, bounds.width - 8), height: 20), text)
+    }
+
+    /// Everything drawn, for invalidating only that.
+    func drawnBounds() -> CGRect {
+        let m = Yarn.radius + 8
+        var r = CGRect(x: centre.x - m, y: centre.y - m, width: 2 * m, height: 2 * m)
+        for p in strand { r = r.union(CGRect(x: p.x - 5, y: p.y - 6, width: 10, height: 10)) }
+        if let (box, _) = labelBox() { r = r.union(box.insetBy(dx: -8, dy: -9)) }
+        return r
+    }
 
     override func draw(_ dirtyRect: NSRect) {
-        let tip = GhostCursorView.tip
-        // The pulse ring round the tip.
-        if ringAlpha > 0.01 {
-            let r = 9 * ring
-            let ringPath = NSBezierPath(ovalIn: NSRect(x: tip.x - r, y: tip.y - r, width: 2 * r, height: 2 * r))
-            ringPath.lineWidth = 2
-            GhostCursorView.top.withAlphaComponent(ringAlpha).setStroke()
-            ringPath.stroke()
-            GhostCursorView.top.withAlphaComponent(ringAlpha * 0.18).setFill()
-            ringPath.fill()
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let r = Yarn.radius
+        let c = centre
+
+        // A soft shadow under the string and the ball, so both read on any
+        // background, light or dark or busy.
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -1), blur: 3,
+                      color: NSColor.black.withAlphaComponent(0.35).cgColor)
+        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+
+        // The string: one smooth stroke through the chain (midpoint
+        // quadratics), round caps. A thin white edge round the string and
+        // the ball keeps them readable on a busy background.
+        let edge = NSColor(calibratedWhite: 1, alpha: 0.95).cgColor
+        let width: CGFloat = thin ? 1.1 : 1.7
+        var strandPath: CGPath?
+        if strand.count >= 2 {
+            let path = CGMutablePath()
+            path.move(to: strand[0])
+            if strand.count > 2 {
+                for i in 1..<(strand.count - 1) {
+                    let a = strand[i], b = strand[i + 1]
+                    path.addQuadCurve(to: CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2), control: a)
+                }
+            }
+            path.addLine(to: strand[strand.count - 1])
+            strandPath = path
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            ctx.addPath(path)
+            ctx.setLineWidth(width + 2.4)
+            ctx.setStrokeColor(edge)
+            ctx.strokePath()
+        }
+        func ballSpace() {
+            ctx.translateBy(x: c.x, y: c.y - r * ballScale)
+            ctx.scaleBy(x: pose.scaleX * ballScale, y: pose.scaleY * ballScale)
+            ctx.translateBy(x: 0, y: r)
+            ctx.rotate(by: pose.tilt + angle)
+        }
+        ctx.saveGState()
+        ballSpace()
+        ctx.setFillColor(edge)
+        ctx.fillEllipse(in: CGRect(x: -r - 1.2, y: -r - 1.2, width: 2 * r + 2.4, height: 2 * r + 2.4))
+        ctx.restoreGState()
+        if let strandPath {
+            ctx.addPath(strandPath)
+            ctx.setLineWidth(width)
+            ctx.setStrokeColor(YarnTint.fill.cgColor)
+            ctx.strokePath()
         }
 
-        // The arrow, tip at the origin, pointing up-left; squeezed toward
-        // the tip on a press.
-        let s = 1.4 * squeeze
-        let pts: [CGPoint] = [(0, 0), (0, -17.5), (4.4, -13.6), (7.4, -20.2), (10.2, -19.0), (7.3, -12.6), (12.6, -12.6)]
-            .map { CGPoint(x: tip.x + $0.0 * s, y: tip.y + $0.1 * s) }
-        let arrow = NSBezierPath()
-        arrow.move(to: pts[0])
-        for p in pts.dropFirst() { arrow.line(to: p) }
-        arrow.close()
-        arrow.lineJoinStyle = .round
+        // The ball: squashed about its bottom, tilted, rolled.
+        ctx.saveGState()
+        ballSpace()
+        let ball = CGRect(x: -r, y: -r, width: 2 * r, height: 2 * r)
+        ctx.setFillColor(YarnTint.fill.cgColor)
+        ctx.fillEllipse(in: ball)
+        // Wound strands across it, clipped to the ball: three parallel
+        // curves one way, two short ones crossing them at the side.
+        ctx.addEllipse(in: ball.insetBy(dx: 0.4, dy: 0.4))
+        ctx.clip()
+        let lines = CGMutablePath()
+        func arc(_ a: CGPoint, _ b: CGPoint, _ k: CGPoint) {
+            lines.move(to: CGPoint(x: a.x * r, y: a.y * r))
+            lines.addQuadCurve(to: CGPoint(x: b.x * r, y: b.y * r), control: CGPoint(x: k.x * r, y: k.y * r))
+        }
+        for o in [-0.62, -0.18, 0.26] as [CGFloat] {
+            arc(CGPoint(x: o - 0.5, y: 1.1), CGPoint(x: o - 0.5, y: -1.1), CGPoint(x: o + 0.45, y: 0))
+        }
+        for o in [0.0, 0.42] as [CGFloat] {
+            arc(CGPoint(x: 0.35 + o * 0.3, y: 1.1 - o), CGPoint(x: 1.1, y: 0.2 - o), CGPoint(x: 0.6 + o * 0.3, y: 0.5 - o))
+        }
+        ctx.addPath(lines)
+        ctx.setLineWidth(1.25)
+        ctx.setLineCap(.round)
+        ctx.setStrokeColor(YarnTint.lines.cgColor)
+        ctx.strokePath()
+        ctx.restoreGState()
 
-        NSGraphicsContext.saveGraphicsState()
-        let glow = NSShadow()
-        glow.shadowColor = GhostCursorView.top.withAlphaComponent(0.85)
-        glow.shadowBlurRadius = 9
-        glow.shadowOffset = .zero
-        glow.set()
-        GhostCursorView.bottom.setFill()
-        arrow.fill()
-        NSGraphicsContext.restoreGraphicsState()
-        NSGradient(starting: GhostCursorView.top, ending: GhostCursorView.bottom)?.draw(in: arrow, angle: -90)
-        arrow.lineWidth = 1.6
-        NSColor.white.setStroke()
-        arrow.stroke()
+        ctx.endTransparencyLayer()
+        ctx.restoreGState()
 
-        // The label, a small dark capsule below and right of the arrow.
-        guard let label, !label.isEmpty else { return }
-        let text = NSAttributedString(string: label, attributes: [
-            .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
-            .foregroundColor: NSColor.white,
-        ])
-        let ts = text.size()
-        let box = NSRect(x: tip.x + 20, y: tip.y - 28 - 20, width: min(ts.width + 18, bounds.width - tip.x - 18), height: 20)
+        // The label, a small dark capsule beside the ball.
+        guard let (box, text) = labelBox() else { return }
         let capsule = NSBezierPath(roundedRect: box, xRadius: 10, yRadius: 10)
         NSGraphicsContext.saveGraphicsState()
         let shadow = NSShadow()
@@ -90,14 +184,15 @@ final class GhostCursorView: NSView {
         shadow.shadowBlurRadius = 6
         shadow.shadowOffset = NSSize(width: 0, height: -1)
         shadow.set()
-        NSGradient(starting: GhostCursorView.top, ending: GhostCursorView.bottom)?.draw(in: capsule, angle: -90)
+        NSColor(calibratedWhite: 0.11, alpha: 0.92).setFill()
+        capsule.fill()
         NSGraphicsContext.restoreGraphicsState()
-        NSColor.white.withAlphaComponent(0.35).setStroke()
+        NSColor.white.withAlphaComponent(0.28).setStroke()
         capsule.lineWidth = 0.75
         capsule.stroke()
         NSGraphicsContext.saveGraphicsState()
         capsule.addClip()
-        text.draw(at: NSPoint(x: box.minX + 9, y: box.midY - ts.height / 2))
+        text.draw(at: NSPoint(x: box.minX + 9, y: box.midY - text.size().height / 2))
         NSGraphicsContext.restoreGraphicsState()
     }
 }
@@ -106,13 +201,31 @@ final class GhostCursorWindow {
     private let panel: GhostPanel
     private let view = GhostCursorView(frame: NSRect(origin: .zero, size: GhostCursorView.size))
     private var timer: Timer?
-    private var position: CGPoint?
-    private var glide: GhostCursor.Glide?
-    private var glideStart: Double = 0
-    private var shownAt: Double = 0
-    private var arrivedAt: Double?
-    private var hidingAt: Double?
-    private var reduced = false
+    private var wakeTimer: Timer?
+    private var run = YarnPointer()
+    /// The string tied to the cat (screen space); nil when free or reduced.
+    private var line: YarnLine?
+    /// The free ball's tail (screen space); nil when tied or reduced.
+    private var tail: YarnString?
+    private var lastTick: Double = 0
+    private var lastAnchor: CGPoint?
+    /// The run's display.
+    private var screen: CGRect = .zero
+    private var lastDirty: CGRect = .null
+    /// The strand in screen space, reused every tick.
+    private var buffer: [CGPoint] = []
+
+    /// Where the cat holds the string (screen space), by the paw on `side`
+    /// (-1 left, +1 right); nil while the pill is not on screen.
+    var anchor: ((CGFloat) -> CGPoint?)?
+    /// The paw for this run's target: the side it is on, from the cat.
+    private var side: CGFloat = 1
+
+    /// The free tail at rest with motion reduced, as offsets from the ball.
+    private static let stillTail: [CGPoint] = {
+        let a = GhostCursorView.anchor
+        return YarnString.resting(head: a, floorDepth: Yarn.radius).points.map { CGPoint(x: $0.x - a.x, y: $0.y - a.y) }
+    }()
 
     init() {
         panel = GhostPanel(contentRect: NSRect(origin: .zero, size: GhostCursorView.size),
@@ -128,31 +241,57 @@ final class GhostCursorWindow {
         panel.becomesKeyOnlyIfNeeded = true
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         panel.contentView = view
+        buffer.reserveCapacity(YarnLine.maxPoints)
+        view.strand.reserveCapacity(YarnLine.maxPoints)
     }
 
     private var now: Double { CACurrentMediaTime() }
 
-    /// Glides to the engine's target (from where it is, or from the real
-    /// pointer when it was not shown), then pulses and lingers.
+    /// Where the ball is while it shows (the face in the pill watches it).
+    var ballLocation: CGPoint? { run.showing ? run.position : nil }
+
+    /// Rolls to the engine's target: out from the cat on the first of a run
+    /// (from the real pointer when free), else on from where it is.
     func point(at target: PointerTarget, reduced: Bool) {
         let screens = NSScreen.screens
         guard let main = screens.first else { return }
-        self.reduced = reduced
-        let to = GhostCursor.tip(of: target, mainHeight: main.frame.height, screens: screens.map(\.frame))
+        let frames = screens.map(\.frame)
+        let to = GhostCursor.tip(of: target, mainHeight: main.frame.height, screens: frames)
         let t = now
-        let visible = panel.isVisible && hidingAt == nil && position != nil
-        let from = visible ? position! : (reduced ? to : NSEvent.mouseLocation)
-        if !visible { shownAt = t }
-        hidingAt = nil
-        glide = GhostCursor.Glide(from: from, to: to, reduced: reduced)
-        glideStart = t
-        arrivedAt = nil
-        view.action = target.action
+        let onScreen = frames.first { $0.contains(to) } ?? main.frame
+        if run.showing && onScreen != screen {
+            // Another display: one window cannot span them; start over there.
+            line = nil
+            tail = nil
+            run = YarnPointer()
+        }
+        let was = run.showing
+        if let chin = anchor?(0) { side = to.x >= chin.x ? 1 : -1 }
+        let a = anchor?(side)
+        run.point(to: to, action: target.action, anchor: a, pointer: NSEvent.mouseLocation, screens: frames,
+                  reduced: reduced, now: t)
+        guard let from = run.position else { return }
+        if !was {
+            line = nil
+            tail = nil
+            lastTick = t
+            screen = onScreen
+        }
+        if run.mode == .tethered, let a, !reduced {
+            // Enough points for the longest the string will be.
+            let n = YarnLine.pointCount(distance: max(hypot(to.x - a.x, to.y - a.y), hypot(from.x - a.x, from.y - a.y)))
+            if line == nil {
+                line = YarnLine(anchor: a, ball: from, count: n)
+            } else if n > line!.points.count {
+                line!.resample(count: n)
+            }
+        } else if run.mode == .free, !reduced, tail == nil {
+            tail = YarnString(head: from, side: to.x >= from.x ? -1 : 1, floorDepth: Yarn.radius)
+        }
         view.label = GhostCursor.label(target)
-        view.ring = 0
-        view.ringAlpha = 0
-        view.squeeze = 1
-        move(to: from)
+        var pts = [from, to]
+        if run.mode == .tethered, let a { pts.append(a) }
+        fit(pts, reset: !was)
         if !panel.isVisible {
             panel.alphaValue = 0
             panel.orderFrontRegardless()
@@ -161,63 +300,127 @@ final class GhostCursorWindow {
         startTimer()
     }
 
-    /// Fades out now.
+    /// `pointer_hide`: reels back into the cat, or fades out.
     func hide() {
-        guard panel.isVisible, hidingAt == nil else { return }
-        hidingAt = now
+        guard panel.isVisible else { return }
+        run.hide(anchor: anchor?(side), now: now)
+        startTimer()
+    }
+
+    /// The pill moved, resized, showed or hid: follow it.
+    func anchorChanged() {
+        guard panel.isVisible, run.mode == .tethered else { return }
         startTimer()
     }
 
     private func startTimer() {
+        wakeTimer?.invalidate()
+        wakeTimer = nil
         guard timer == nil else { return }
+        lastTick = now
         timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 120, repeats: true) { [weak self] _ in self?.tick() }
     }
 
     private func stop() {
         timer?.invalidate()
         timer = nil
+        wakeTimer?.invalidate()
+        wakeTimer = nil
         panel.orderOut(nil)
-        position = nil
-        glide = nil
-        arrivedAt = nil
-        hidingAt = nil
+        line = nil
+        tail = nil
+        lastDirty = .null
+        run = YarnPointer()
+    }
+
+    /// Sizes the window to cover `points` with room for the sag, the ball
+    /// and the label, on the run's display; grown, never shrunk, mid-run.
+    private func fit(_ points: [CGPoint], reset: Bool) {
+        guard var box = points.first.map({ CGRect(origin: $0, size: .zero) }) else { return }
+        for p in points.dropFirst() { box = box.union(CGRect(origin: p, size: .zero)) }
+        let sag = YarnLine.sag(distance: hypot(box.width, box.height)) + 50
+        box = CGRect(x: box.minX - 220, y: box.minY - sag - 30, width: box.width + 440, height: box.height + sag + 70)
+        if !reset { box = box.union(panel.frame) }
+        if !screen.isEmpty { box = box.intersection(screen) }
+        guard !box.isNull, box.width >= 1, box.height >= 1 else { return }
+        box = box.integral
+        guard box != panel.frame else { return }
+        panel.setFrame(box, display: false)
+        view.frame = NSRect(origin: .zero, size: box.size)
+        lastDirty = .null
+        view.needsDisplay = true
     }
 
     private func tick() {
         let t = now
-        if let hidingAt {
-            let a = 1 - (t - hidingAt) / GhostCursor.fadeOut
-            if a <= 0 { return stop() }
-            panel.alphaValue = min(panel.alphaValue, CGFloat(a))
-            return
-        }
-        if let g = glide {
-            let e = t - glideStart
-            move(to: g.position(at: e))
-            if g.done(at: e) {
-                glide = nil
-                arrivedAt = t
+        let dt = t - lastTick
+        lastTick = t
+        let a = anchor?(side)
+        let wasTethered = run.mode == .tethered
+        let f = run.tick(now: t, anchor: a)
+        if f.gone { return stop() }
+        if a != nil { lastAnchor = a }
+        let ball = CGPoint(x: f.position.x + f.pose.shift, y: f.position.y + f.pose.lift)
+        var settling = false
+        buffer.removeAll(keepingCapacity: true)
+        view.thin = false
+        if run.mode == .tethered, let a {
+            if run.reduced {
+                view.thin = true
+                buffer.append(a)
+                buffer.append(ball)
+            } else {
+                if line == nil {
+                    line = YarnLine(anchor: a, ball: ball, count: YarnLine.pointCount(distance: hypot(ball.x - a.x, ball.y - a.y)))
+                }
+                line!.step(anchor: a, ball: ball, dt: dt)
+                settling = !line!.atRest
+                buffer.append(contentsOf: line!.points)
+            }
+        } else {
+            line = nil
+            if run.reduced {
+                for p in GhostCursorWindow.stillTail { buffer.append(CGPoint(x: ball.x + p.x, y: ball.y + p.y)) }
+            } else {
+                if tail == nil {
+                    // Gone free mid-run (the pill hid): the tail lies on the
+                    // side the cat was.
+                    let side: CGFloat = wasTethered && (lastAnchor?.x ?? ball.x) > ball.x ? 1 : -1
+                    tail = YarnString(head: ball, side: side, floorDepth: Yarn.radius)
+                }
+                tail!.step(head: ball, dt: dt)
+                settling = !tail!.atRest
+                buffer.append(contentsOf: tail!.points)
             }
         }
-        if let arrived = arrivedAt {
-            let since = t - arrived
-            if let p = GhostCursor.pulse(at: since, reduced: reduced) {
-                view.ring = p.ring
-                view.ringAlpha = p.alpha
-                view.squeeze = p.squeeze
-            } else if view.ringAlpha != 0 || view.squeeze != 1 {
-                view.ringAlpha = 0
-                view.squeeze = 1
-            }
-            if GhostCursor.gone(sinceArrived: since) { return stop() }
-        }
-        panel.alphaValue = GhostCursor.alpha(sinceShown: t - shownAt, sinceArrived: arrivedAt.map { t - $0 })
-    }
 
-    /// Puts the window so the drawn tip is at `p` (AppKit global space).
-    private func move(to p: CGPoint) {
-        position = p
-        let tip = GhostCursorView.tip
-        panel.setFrameOrigin(NSPoint(x: (p.x - tip.x).rounded(), y: (p.y - tip.y).rounded()))
+        // Keep it all inside the window (the pill may have been dragged).
+        var need = CGRect(origin: f.position, size: .zero).insetBy(dx: -24, dy: -24)
+        for p in buffer { need = need.union(CGRect(origin: p, size: .zero)) }
+        if !panel.frame.contains(need) { fit(buffer + [f.position], reset: false) }
+
+        let o = panel.frame.origin
+        view.ballAt = CGPoint(x: f.position.x - o.x, y: f.position.y - o.y)
+        view.ballScale = f.scale
+        view.pose = f.pose
+        view.angle = run.angle
+        view.strand.removeAll(keepingCapacity: true)
+        for p in buffer { view.strand.append(CGPoint(x: p.x - o.x, y: p.y - o.y)) }
+        let dirty = view.drawnBounds()
+        view.setNeedsDisplay(lastDirty.isNull ? dirty : dirty.union(lastDirty))
+        lastDirty = dirty
+        panel.alphaValue = f.alpha
+
+        // Nothing moves: sleep until the next deadline (or a new message).
+        if !f.animating && !settling {
+            timer?.invalidate()
+            timer = nil
+            if let wake = f.wake {
+                wakeTimer?.invalidate()
+                wakeTimer = Timer.scheduledTimer(withTimeInterval: max(wake - t, 0) + 0.01, repeats: false) { [weak self] _ in
+                    self?.startTimer()
+                }
+            }
+        }
     }
 }

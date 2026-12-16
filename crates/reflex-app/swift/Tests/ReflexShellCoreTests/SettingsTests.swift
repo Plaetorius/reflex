@@ -104,3 +104,21 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(DiagnosticsLog.kind(of: EngineMessage.settings(sample)), "settings")
     }
 }
+
+final class YarnBallSettingTests: XCTestCase {
+    func testTheToggleIsToldToTheEngineAtStartAndWhenItChanges() {
+        // At startup: the stored value, whatever it is.
+        XCTAssertEqual(MotionPrefs(showCursor: false).engineSetting, .showCursor(false))
+        XCTAssertEqual(MotionPrefs().engineSetting, .showCursor(true))
+        // On a change of the toggle only.
+        let on = MotionPrefs(showCursor: true)
+        var off = on
+        off.showCursor = false
+        XCTAssertEqual(off.engineChange(from: on), .showCursor(false))
+        XCTAssertEqual(on.engineChange(from: off), .showCursor(true))
+        var reduced = on
+        reduced.reduceAnimations = true
+        XCTAssertNil(reduced.engineChange(from: on))
+        XCTAssertNil(on.engineChange(from: on))
+    }
+}
