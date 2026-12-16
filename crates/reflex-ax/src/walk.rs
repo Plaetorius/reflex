@@ -28,6 +28,16 @@ pub(crate) struct Read<E> {
     pub failed: Vec<String>,
 }
 
+impl<E> Read<E> {
+    /// True when the read of `attr` (for example `AXTitle`) failed: its
+    /// field then says nothing, not "absent".
+    pub(crate) fn unread(&self, attr: &str) -> bool {
+        self.failed
+            .iter()
+            .any(|f| f.split(':').next() == Some(attr))
+    }
+}
+
 /// One element of a platform's accessibility tree.
 pub(crate) trait Element: Sized {
     /// Why a whole element could not be read.
@@ -145,15 +155,20 @@ pub(crate) fn normalize(role: &str) -> String {
 /// The node for one read, without children, value or focus.
 pub(crate) fn node_of<E>(read: &Read<E>) -> AxNode {
     let raw_role = read.role.clone().unwrap_or_else(|| "AXUnknown".into());
-    let secure =
+    let marked =
         raw_role == "AXSecureTextField" || read.subrole.as_deref() == Some("AXSecureTextField");
+    // A secure field is a role, or a text field's subrole. When the read
+    // that would tell failed, the element may be one: it is treated as
+    // secure, so its value is never requested.
+    let secure =
+        marked || read.unread("AXRole") || (raw_role == "AXTextField" && read.unread("AXSubrole"));
     let role = if raw_role == "AXSecureTextField" {
         "TextField".to_owned()
     } else {
         normalize(&raw_role)
     };
     let mut node = AxNode::new(&role);
-    node.subrole = match (secure, &read.subrole) {
+    node.subrole = match (marked, &read.subrole) {
         (true, None) => Some("SecureTextField".to_owned()),
         (_, s) => s.as_deref().map(normalize),
     };
@@ -824,6 +839,40 @@ mod tests {
         assert!(w.children[1].secure && w.children[1].value.is_none());
         assert_eq!(w.children[1].role, "TextField");
         assert_eq!(w.children[2].value.as_deref(), Some("jack"));
+    }
+
+    #[test]
+    fn a_field_whose_subrole_read_failed_may_be_secure() {
+        let reads = Rc::new(Cell::new(0));
+        // A password field whose subrole read fails: never asked its value
+        // (the fake panics if it is).
+        let hidden = Fake {
+            subrole: Some("AXSecureTextField"),
+            fail_subrole: true,
+            value: Some("hunter2"),
+            value_reads: reads.clone(),
+            ..el(2, "AXTextField", vec![])
+        };
+        // Not a text field: a failed subrole read says nothing about secrecy.
+        let area = Fake {
+            fail_subrole: true,
+            value: Some("notes"),
+            value_reads: reads.clone(),
+            ..el(3, "AXTextArea", vec![])
+        };
+        let root = register(el(
+            0,
+            "AXApplication",
+            vec![el(1, "AXWindow", vec![hidden, area])],
+        ));
+        let (tree, cuts) = walk(root, NO_FOCUS, limits(40, 1000)).unwrap();
+        assert_eq!(reads.get(), 1);
+        let w = &tree.children[0];
+        assert!(w.children[0].secure && w.children[0].value.is_none());
+        assert!(!w.children[1].secure);
+        assert_eq!(w.children[1].value.as_deref(), Some("notes"));
+        // Both failures are cuts at the nodes themselves.
+        assert_eq!(cut_paths(&cuts), [vec![0, 0], vec![0, 1]]);
     }
 
     #[test]

@@ -31,7 +31,14 @@
 //!   is a possible match and causes a refusal unless a part read on both
 //!   sides differs. A node the walk cut ([`AxTree::cuts`]) inside a row
 //!   ends that row's content at its place, so a missing node never makes
-//!   rows "differ"; rows no cut touched compare exactly. That
+//!   rows "differ"; rows no cut touched compare exactly.
+//! - attributes whose live read failed are unknown, never "absent": a live
+//!   child whose role, identifier or title could not be read counts as a
+//!   possible match unless a part that was read tells it apart, and a live
+//!   node whose role or title could not be read (or a web area with no
+//!   children yet) ends its content as a cut does. A snapshot target the
+//!   walk cut may have lost attributes, so its recorded identity alone
+//!   never picks it; only an unchanged list of siblings does. That
 //!   content is compared in memory and never printed or logged. It costs up
 //!   to 64 reads (plus value reads) per look-alike at that level.
 //!
@@ -64,6 +71,48 @@ impl Identity {
             identifier: node.identifier.clone(),
             title: node.title.clone(),
         }
+    }
+}
+
+/// A live child's identity as far as it was read: a field is `None` when
+/// the read that gives it failed.
+struct Seen {
+    role: Option<String>,
+    identifier: Option<Option<String>>,
+    title: Option<Option<String>>,
+}
+
+impl Seen {
+    fn of<E>(read: &Read<E>) -> Seen {
+        let node = node_of(read);
+        // The title falls back to the description: known when the title
+        // was read and present, or both were read.
+        let title_known =
+            !read.unread("AXTitle") && (read.title.is_some() || !read.unread("AXDescription"));
+        Seen {
+            role: (!read.unread("AXRole")).then_some(node.role),
+            identifier: (!read.unread("AXIdentifier")).then_some(node.identifier),
+            title: title_known.then_some(node.title),
+        }
+    }
+
+    /// The identity, when every part of it was read.
+    fn known(&self) -> Option<Identity> {
+        Some(Identity {
+            role: self.role.clone()?,
+            identifier: self.identifier.clone()?,
+            title: self.title.clone()?,
+        })
+    }
+
+    /// False only when a part that was read differs from `want`.
+    fn could_be(&self, want: &Identity) -> bool {
+        self.role.as_ref().is_none_or(|r| *r == want.role)
+            && self
+                .identifier
+                .as_ref()
+                .is_none_or(|i| *i == want.identifier)
+            && self.title.as_ref().is_none_or(|t| *t == want.title)
     }
 }
 
@@ -192,9 +241,12 @@ pub(crate) fn locate<E: Element>(
             return Err(Refusal::TooLarge);
         }
         let live: Vec<Result<Read<E>, E::Error>> = children.iter().map(Element::read).collect();
-        let ids: Vec<Option<Identity>> = live
+        // What each live child's identity is, as far as it was read.
+        let seen: Vec<Option<Seen>> = live.iter().map(|r| r.as_ref().ok().map(Seen::of)).collect();
+        // Fully known identities; `None` when any part is unknown.
+        let ids: Vec<Option<Identity>> = seen
             .iter()
-            .map(|r| r.as_ref().ok().map(|r| Identity::of(&node_of(r))))
+            .map(|s| s.as_ref().and_then(Seen::known))
             .collect();
         let same_list = ids.len() == parent.children.len()
             && ids
@@ -216,10 +268,24 @@ pub(crate) fn locate<E: Element>(
         let chosen = if same_list && !shared {
             k
         } else {
-            let unknown = ids.iter().filter(|id| id.is_none()).count();
+            // Live children that could be the target: unread, or read in
+            // part with nothing read that tells them apart from it.
+            let unknown = (0..ids.len())
+                .filter(|&i| ids[i].is_none())
+                .filter(|&i| seen[i].as_ref().is_none_or(|s| s.could_be(&want)))
+                .count();
+            // A snapshot target the walk cut may have lost attributes, so
+            // its recorded identity is not evidence.
+            let target_cut = cuts.at(&path[..=depth]);
             match (matches.as_slice(), unknown) {
                 ([], 0) => return Err(Refusal::Changed { depth }),
-                ([i], 0) if !shared => *i,
+                ([i], 0) if !shared && !target_cut => *i,
+                ([_], 0) if !shared => {
+                    return Err(Refusal::Ambiguous {
+                        depth,
+                        candidates: 1,
+                    })
+                }
                 (m, 0) => {
                     // Look-alikes: the index alone could name a sibling whose
                     // content moved. Content decides only when it singles
@@ -424,7 +490,8 @@ fn snapshot_fingerprint(node: &AxNode, path: &mut Vec<usize>, cuts: Cuts<'_>) ->
 }
 
 /// The same fingerprint read live, with the walk's rules (a secure value is
-/// never requested). A read that fails ends it with [`Part::Rest`].
+/// never requested). A read that fails, a role or title that could not be
+/// read, or a web area with no children yet ends it with [`Part::Rest`].
 fn live_fingerprint<E: Element>(
     el: &E,
     read: &Read<E>,
@@ -432,6 +499,15 @@ fn live_fingerprint<E: Element>(
     out: &mut Fingerprint,
     reads: &mut usize,
 ) -> bool {
+    let seen = Seen::of(read);
+    let empty_web_area =
+        seen.role.as_deref() == Some("WebArea") && read.children.as_ref().is_ok_and(Vec::is_empty);
+    if seen.role.is_none() || seen.title.is_none() || empty_web_area {
+        // What was not read (or not built yet, as the walk's
+        // `EmptyWebArea` cut) is unknown, as at a snapshot cut.
+        out.parts.push(Part::Rest);
+        return false;
+    }
     let mut node = node_of(read);
     // A failed value read leaves `None`, as in a snapshot.
     let _ = fill_value(el, &mut node);
@@ -470,7 +546,7 @@ fn live_fingerprint<E: Element>(
 mod tests {
     use super::*;
     use crate::fake::{el, register, Fake};
-    use crate::walk::{walk, Focus, Limits};
+    use crate::walk::{cut_paths, walk, Focus, Limits};
     use std::time::{Duration, Instant};
 
     fn limits(max_rows: usize) -> Limits {
@@ -1028,6 +1104,114 @@ mod tests {
             )
             .unwrap_err(),
             REFUSED
+        );
+    }
+
+    #[test]
+    fn a_live_look_alike_whose_title_read_fails_is_unknown() {
+        // Snapshot: row 10 holds "a", row 11 "b"; the target is row 10.
+        let tree = snap(&text_rows(&[(10, &["a"]), (11, &["b"])]), 50);
+        // Live, row 11 is gone, a new row 12 holds "a", and the text of
+        // row 10 cannot be read. Row 10 may still hold "a": neither row 12
+        // is picked nor row 10 excluded.
+        let mut live = text_rows(&[(10, &["a"]), (12, &["a"])]);
+        live.children[0].children[0].children[0].fail_attr = true;
+        assert_eq!(
+            locate(register(live), &tree, Cuts::NONE, &[0, 0], 1000).unwrap_err(),
+            REFUSED
+        );
+        // Unchanged except the unreadable text: refused too.
+        let mut live = text_rows(&[(10, &["a"]), (11, &["b"])]);
+        live.children[0].children[0].children[0].fail_attr = true;
+        for k in [0, 1] {
+            assert_eq!(
+                locate(register(live.clone()), &tree, Cuts::NONE, &[0, k], 1000).unwrap_err(),
+                REFUSED
+            );
+        }
+        // Readable again: found as before.
+        let live = text_rows(&[(11, &["b"]), (10, &["a"])]);
+        assert_eq!(
+            locate(register(live), &tree, Cuts::NONE, &[0, 0], 1000)
+                .unwrap()
+                .id,
+            10
+        );
+    }
+
+    #[test]
+    fn a_live_sibling_whose_identity_read_fails_could_be_the_target() {
+        let list = |rows: Vec<Fake>| el(0, "AXApplication", vec![el(1, "AXList", rows)]);
+        let tree = snap(&list(vec![row(10, Some("a")), row(11, Some("b"))]), 50);
+        // Row 11's title cannot be read: it could be "a".
+        let unread = Fake {
+            fail_attr: true,
+            ..row(11, Some("b"))
+        };
+        assert_eq!(
+            locate(
+                register(list(vec![row(10, Some("a")), unread])),
+                &tree,
+                Cuts::NONE,
+                &[0, 0],
+                1000
+            )
+            .unwrap_err(),
+            REFUSED
+        );
+        // A sibling whose role was read and differs cannot be the target,
+        // whatever its title.
+        let cell = Fake {
+            fail_attr: true,
+            ..el(12, "AXCell", vec![])
+        };
+        assert_eq!(
+            locate(
+                register(list(vec![row(10, Some("a")), cell])),
+                &tree,
+                Cuts::NONE,
+                &[0, 0],
+                1000
+            )
+            .unwrap()
+            .id,
+            10
+        );
+    }
+
+    #[test]
+    fn a_snapshot_target_whose_title_read_failed_is_not_identified_by_it() {
+        let list = |rows: Vec<Fake>| el(0, "AXApplication", vec![el(1, "AXList", rows)]);
+        // The walk could not read row 10's title: it records no title and
+        // a cut at the row.
+        let before = list(vec![
+            Fake {
+                fail_attr: true,
+                ..row(10, Some("a"))
+            },
+            row(11, Some("b")),
+        ]);
+        let (root, cuts) = walk(register(before), NO_FOCUS, limits(50)).unwrap();
+        let tree = partial(root, cut_paths(&cuts));
+        assert_eq!(tree.cuts, [vec![0, 0]]);
+        assert_eq!(tree.root.children[0].children[0].title, None);
+        // Live, a new untitled row comes first: its identity equals what
+        // the snapshot recorded, but that record is not evidence.
+        let live = list(vec![row(12, None), row(10, Some("a")), row(11, Some("b"))]);
+        assert_eq!(
+            locate(register(live), &tree.root, Cuts::NONE, &[0, 0], 1000)
+                .unwrap()
+                .id,
+            12,
+            "without the cut, the wrong row"
+        );
+        let live = list(vec![row(12, None), row(10, Some("a")), row(11, Some("b"))]);
+        assert_eq!(
+            locate(register(live), &tree.root, Cuts::of(&tree), &[0, 0], 1000).unwrap_err(),
+            Refusal::Ambiguous {
+                depth: 1,
+                candidates: 1
+            }
         );
     }
 

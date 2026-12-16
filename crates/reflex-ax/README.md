@@ -121,6 +121,13 @@ The accessibility layer of Reflex and its model-free checker.
       cut hid is unknown, so the row is never "different" because of it.
       Rows no cut touched compare exactly, even in a partial tree. A
       partial tree with no cut paths recorded leaves every row unknown.
+    - A failed attribute read is unknown, never "absent". A live sibling
+      whose role, identifier or title could not be read is a possible match
+      (refusal) unless a part that was read differs; a live row whose role
+      or title could not be read, or a web area with no children yet, ends
+      its content like a cut. A snapshot target with a cut at its own path
+      (it may have lost attributes) is only taken through an unchanged list
+      of siblings, never by its recorded identity alone.
     - Cost per level of the path: one read per live child; with
       look-alikes, up to 64 more reads, plus value reads, per look-alike.
       All of it counts against `max_nodes`.
@@ -157,7 +164,9 @@ The accessibility layer of Reflex and its model-free checker.
     them from the focused element and window, without a walk. Other
     predicates give `None`.
   - Roles lose their `AX` prefix. A secure text field is a `TextField` with
-    `secure: true`, and its `AXValue` is never requested.
+    `secure: true`, and its `AXValue` is never requested. When the read
+    that would tell failed (the role, or a text field's subrole), the
+    element is treated as secure.
   - The title falls back to `AXDescription` when `AXTitle` is empty. Values
     are rendered as text: check boxes give `0`/`1`.
   - Every window is kept: sheets, dialogs and alerts with their text included.

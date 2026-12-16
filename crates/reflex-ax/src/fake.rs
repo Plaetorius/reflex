@@ -18,7 +18,10 @@ pub(crate) struct Fake {
     pub(crate) windows: Vec<Fake>,
     pub(crate) fail_read: bool,
     pub(crate) fail_children: bool,
+    /// The title read fails.
     pub(crate) fail_attr: bool,
+    /// The subrole read fails.
+    pub(crate) fail_subrole: bool,
     pub(crate) fail_value: bool,
     pub(crate) fail_windows: bool,
     pub(crate) value_reads: Rc<Cell<usize>>,
@@ -53,8 +56,12 @@ impl Element for Fake {
         }
         Ok(Read {
             role: Some(self.role.to_owned()),
-            subrole: self.subrole.map(str::to_owned),
-            title: self.title.map(str::to_owned),
+            subrole: self
+                .subrole
+                .filter(|_| !self.fail_subrole)
+                .map(str::to_owned),
+            // A failed title read leaves the title unknown.
+            title: self.title.filter(|_| !self.fail_attr).map(str::to_owned),
             description: None,
             identifier: (!self.anon).then(|| format!("e{}", self.id)),
             enabled: None,
@@ -64,11 +71,14 @@ impl Element for Fake {
             } else {
                 Ok(self.children.clone())
             },
-            failed: if self.fail_attr {
-                vec!["AXTitle: timed out".into()]
-            } else {
-                Vec::new()
-            },
+            failed: [
+                (self.fail_attr, "AXTitle: timed out"),
+                (self.fail_subrole, "AXSubrole: timed out"),
+            ]
+            .into_iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, f)| f.to_owned())
+            .collect(),
         })
     }
 
