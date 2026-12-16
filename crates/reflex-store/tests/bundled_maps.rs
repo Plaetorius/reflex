@@ -740,8 +740,9 @@ fn discord_send_checks_the_recipient_before_any_text_and_asks_before_sending() {
             .expect("a step types the text");
         let before = steps[text - 1].expect.as_deref().unwrap_or_default();
         assert!(
-            before.contains("window.title contains \"{person}\""),
-            "the recipient is not checked before the text: {before}"
+            before.contains("window.title == \"{person} - Discord\"")
+                && before.contains("focused.value == \"\""),
+            "the recipient is not checked exactly, or a leftover draft is not refused, before the text: {before}"
         );
         let last = steps.last().expect("steps");
         assert_eq!(

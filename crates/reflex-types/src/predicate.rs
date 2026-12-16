@@ -16,11 +16,26 @@ pub enum TextOp {
 }
 
 impl TextOp {
-    /// Applies the comparison, ignoring case and surrounding whitespace.
+    /// Applies the comparison, ignoring case, surrounding whitespace and
+    /// invisible characters (zero-width marks and the byte order mark):
+    /// web-based apps report an empty text box as a lone U+FEFF, which must
+    /// read as empty.
     ///
     /// `Contains` and `StartsWith` are false when the right side is empty.
     pub fn test(self, left: &str, right: &str) -> bool {
-        let (l, r) = (left.trim().to_lowercase(), right.trim().to_lowercase());
+        let clean = |t: &str| {
+            t.chars()
+                .filter(|c| {
+                    !matches!(
+                        c,
+                        '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'
+                    )
+                })
+                .collect::<String>()
+                .trim()
+                .to_lowercase()
+        };
+        let (l, r) = (clean(left), clean(right));
         // An empty right side would make contains and starts_with true for
         // any text, so a slot that rendered to nothing would pass every check.
         if r.is_empty() && self != TextOp::Equals {
@@ -1004,6 +1019,14 @@ mod tests {
         assert!(!TextOp::StartsWith.test("anything", "  "));
         assert!(TextOp::Equals.test("", ""));
         assert!(!TextOp::Equals.test("x", ""));
+    }
+
+    #[test]
+    fn an_empty_web_text_box_reads_as_empty() {
+        assert!(TextOp::Equals.test("\u{feff}\n", ""));
+        assert!(TextOp::Equals.test("hello\u{feff}\n", "Hello"));
+        assert!(!TextOp::Equals.test("draft\u{feff}\n", ""));
+        assert!(!TextOp::Contains.test("anything", "\u{feff}"));
     }
 
     #[test]

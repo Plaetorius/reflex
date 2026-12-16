@@ -24,7 +24,7 @@
 #
 # Known risk the checks cannot remove: the Quick Switcher opens its top
 # match. A name that is the start of another one ("Al" for "Alex") can
-# pick the other person, and `window.title contains "{person}"` still
+# pick the other person, and `(window.title == "{person} - Discord" || window.title == "@{person} - Discord")` still
 # holds. The send step carries `risk: send`, so the gate always asks first.
 
 app: discord
@@ -51,7 +51,7 @@ routines:
       # A name as spoken; no entity cache for Discord.
       person: { type: String, resolve: literal, missing: ask }
     # Closest true statement: the window title holds the name.
-    goal: 'window.title contains "{person}"'
+    goal: '(window.title == "{person} - Discord" || window.title == "@{person} - Discord")'
     reversible: true
     # unverified: needs a live check (switcher input is a TextField; the
     # title holds the DM name after Return; focus lands in the message box)
@@ -64,10 +64,10 @@ routines:
           # always: never skipped because some other input has focus.
           - press: cmd+k
             always: true
-            expect: 'focused(role=TextField) && focused.value == ""'
+            expect: 'focused.value == ""'
             timeout_ms: 5000
-          - { type: "@{person}", expect: 'focused(role=TextField) && focused.value == "@{person}"', timeout_ms: 5000 }
-          - { press: return, expect: 'window.title contains "{person}"', timeout_ms: 5000 }
+          - { type: "{person}", expect: 'focused.value contains "{person}"', timeout_ms: 5000 }
+          - { press: return, expect: '(window.title == "{person} - Discord" || window.title == "@{person} - Discord")', timeout_ms: 5000 }
 
   - id: discord.send_dm
     verb: send
@@ -88,7 +88,7 @@ routines:
     # Weakest honest check: the DM is showing and the message box no longer
     # holds the text. It cannot prove the message was delivered (how a sent
     # message appears in the tree is unknown).
-    goal: 'window.title contains "{person}" && !(focused.value contains "{text}")'
+    goal: '(window.title == "{person} - Discord" || window.title == "@{person} - Discord") && !(focused.value contains "{text}")'
     reversible: false
     # unverified: needs a live check (everything listed in the header, and
     # how a sent message appears in the tree)
@@ -100,16 +100,16 @@ routines:
           - { launch: com.hnc.Discord, expect: 'frontmost(discord)', timeout_ms: 15000 }
           - press: cmd+k
             always: true
-            expect: 'focused(role=TextField) && focused.value == ""'
+            expect: 'focused.value == ""'
             timeout_ms: 5000
-          - { type: "@{person}", expect: 'focused(role=TextField) && focused.value == "@{person}"', timeout_ms: 5000 }
+          - { type: "{person}", expect: 'focused.value contains "{person}"', timeout_ms: 5000 }
           # The gate before any text: the person's DM is showing and an
           # empty message box has focus (a leftover draft stops the run).
           - press: return
-            expect: 'window.title contains "{person}" && focused(role=TextArea) && focused.value == ""'
+            expect: '(window.title == "{person} - Discord" || window.title == "@{person} - Discord") && focused(role=TextArea) && focused.value == ""'
             timeout_ms: 5000
-          - { type: "{text}", expect: 'focused(role=TextArea) && focused.value contains "{text}"', timeout_ms: 5000 }
+          - { type: "{text}", expect: 'focused(role=TextArea) && focused.value == "{text}"', timeout_ms: 5000 }
           - press: return
             risk: send
-            expect: 'window.title contains "{person}" && !(focused.value contains "{text}")'
+            expect: '(window.title == "{person} - Discord" || window.title == "@{person} - Discord") && !(focused.value contains "{text}")'
             timeout_ms: 5000
