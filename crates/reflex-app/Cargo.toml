@@ -26,6 +26,9 @@ reflex-log.workspace = true
 reflex-voice.workspace = true
 # The learner (WP10): wired behind `learn.enabled`, off by default.
 reflex-learn.workspace = true
+# Tier 2 (the local decision model): the matcher's decider, behind
+# `tier2.enabled`. Its runtime is the `tier2` feature below.
+reflex-decide.workspace = true
 # The headless fixture world is a run target (`--target fixture`), not only a
 # test double, so it is a normal dependency. Only its library is used.
 fixture-app.workspace = true
@@ -33,6 +36,8 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 serde_yaml_ng = "0.10"
+# The local time of a spoken "what time is it" (localtime_r).
+libc = "0.2"
 
 
 [features]
@@ -40,6 +45,9 @@ default = []
 # The Anthropic transport of the fallback planner (network code lives in
 # reflex-plan, not here). Off by default; scripts/bundle.sh turns it on.
 anthropic = ["reflex-plan/anthropic"]
+# The local tier 2 runtime (llama.cpp, needs cmake to build). Off by default:
+# without it `tier2_enabled` is not offered and tier 2 never loads.
+tier2 = ["reflex-decide/llama"]
 
 [dev-dependencies]
 tempfile = "3"

@@ -95,7 +95,10 @@ pub use delivery::report as report_delivery_failure;
 pub use doubles::{AutoConfirmer, ManualKillSwitch, MemoryRecorder};
 pub use error::{ExecError, Unlocated};
 pub use executor::{Executor, ExecutorBuilder};
-pub use prepare::{AppControl, Preparation, PrepareFor, Prepared};
+pub use prepare::{
+    no_launch_reason, AppControl, AppProcess, Preparation, PrepareFor, Prepared, RECENT_QUIT,
+    UNDO_WINDOW,
+};
 pub use resolve::MENU_SEPARATOR;
 pub use results::{
     RouteResult, RouteSkip, RouteUsed, RunOutcome, RunStatus, RunSummary, SkipReason, StepOutcome,

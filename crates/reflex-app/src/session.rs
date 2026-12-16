@@ -29,7 +29,7 @@
 //!   the executor checks both, the planner's token is cancelled, and no
 //!   further decision of the request runs.
 
-use crate::events::{EventSink, Input, Status, UiEvent};
+use crate::events::{EventSink, Input, Status, UiEvent, NOTHING_HEARD};
 use crate::record::{merge, Capture, RequestFacts};
 use reflex_act::{AppControl, ExecConfig, Executor, Preparation, PrepareFor, RunContext};
 use reflex_act::{RunOutcome, RunStatus, StepOutcome, StepStatus};
@@ -78,6 +78,12 @@ pub struct Loaded {
     /// What was loaded.
     pub summary: LoadSummary,
 }
+
+/// Reads the fallback's spend: today and this month, in US dollars.
+pub type SpendFigures = Arc<dyn Fn() -> Option<(f64, f64)> + Send + Sync>;
+
+/// Reads the local time: hours and minutes.
+pub type LocalTime = Arc<dyn Fn() -> Option<(u32, u32)> + Send + Sync>;
 
 /// Loads the routes, at start and on "Reload routes".
 pub trait StoreLoader: Send + Sync {
@@ -422,6 +428,13 @@ pub struct Parts {
     /// driving the pointer and keyboard (`ExecMode::Drive`): config
     /// `background_mode`. Dry run is never changed.
     pub background_mode: bool,
+    /// Tier 2, the local decision model (see [`crate::tier2`]).
+    pub tier2: crate::tier2::Tier2Parts,
+    /// The fallback's spend today and this month in US dollars, for "what's
+    /// my spend" (see [`crate::reply`]). `None`: no fallback.
+    pub spend: Option<SpendFigures>,
+    /// The local time, hours and minutes. `None`: this Mac's clock.
+    pub local_time: Option<LocalTime>,
     /// Executor durations.
     pub exec_config: ExecConfig,
     /// Called after each load.
@@ -607,6 +620,62 @@ struct Request {
     ask_learned: Option<RoutineId>,
     /// What the request resolved into, for its resolution record.
     intents: Vec<reflex_types::IntentRecord>,
+    /// The intended outcome last shown, for the dry-run line.
+    last_intended: Option<String>,
+    /// The bundle id each prepared launch used, by the matcher's app name.
+    prep_ids: HashMap<AppId, AppId>,
+    /// The request was a question, answered with a reply: nothing ran,
+    /// and that is a success.
+    replied: bool,
+    /// Time of the matcher call tier 2 decided, in microseconds: the run's
+    /// inference clock.
+    decide_us: Option<u64>,
+    /// The sentence the next run shows instead of its routine's own (the
+    /// open routine "switch back" runs reads "Back to <App>").
+    say_as: Option<String>,
+    /// When the request began (the talk key went down for speech).
+    started: Instant,
+    /// How long the talk key was held, once released.
+    held_ms: Option<u64>,
+    /// The press ended with no words ([`is_silent`]): nothing was matched
+    /// or run, and the user sees a neutral line, not a failure.
+    nothing_heard: bool,
+}
+
+/// The routine id the action records of a preparation carry: a hidden
+/// launch while the user speaks, and its undo when unused.
+pub const PREPARE_LABEL: &str = "prepare";
+
+/// True when a routine needs its app running: not one that quits,
+/// closes, hides or minimizes it, by the executor's own rule
+/// ([`reflex_act::no_launch_reason`]).
+pub fn needs_app_running(routine: &Routine) -> bool {
+    reflex_act::no_launch_reason(Some(routine), None).is_none()
+}
+
+/// Notes the time of a matcher call that tier 2 decided.
+fn note_decide(req: &mut Request, decisions: &[Decision], asked_at: Instant) {
+    if decisions.iter().any(|d| d.tier == Tier::Decide) {
+        req.decide_us = Some(u64::try_from(asked_at.elapsed().as_micros()).unwrap_or(u64::MAX));
+    }
+}
+
+/// A press held for less than this, with no words, was an accidental tap:
+/// nothing at all is shown for it.
+pub const TAP_MS: u64 = 150;
+
+/// Fillers that alone are not a request.
+const FILLERS: &[&str] = &[
+    "uh", "um", "uhm", "erm", "er", "ah", "hmm", "hm", "mm", "mhm",
+];
+
+/// True for a final transcript with no words: empty, whitespace or
+/// punctuation only, or fillers only ("uh", "um"). Such a press never
+/// reaches the matcher's decisions or the fallback.
+pub fn is_silent(text: &str) -> bool {
+    reflex_match::normalize::normalize(text)
+        .iter()
+        .all(|w| FILLERS.contains(&w.as_str()))
 }
 
 /// The UI-free core. See the module documentation.
@@ -685,6 +754,20 @@ pub struct Session {
     /// were checked, with their app: a request they would have run says
     /// so.
     updated: HashMap<RoutineId, AppId>,
+    /// Apps (bundle id, lowercase) whose new version could not be handled:
+    /// the store refused to note it, or the matcher could not be rebuilt
+    /// after it did. Their routines are refused until a later request
+    /// handles the version (it is tried again at each).
+    unchecked: HashMap<String, AppId>,
+    /// The decision model, once loaded (kept when tier 2 is switched off,
+    /// so switching it on again does not load it again).
+    decider: Option<Arc<dyn reflex_types::DecisionModel>>,
+    /// Tier 2 is in use: the matcher has the decider.
+    tier2_on: bool,
+    /// Replies sent, numbering the next.
+    replies: u64,
+    /// The sentence of the last request that ran, for "what did you do".
+    last_done: Option<String>,
 }
 
 /// The line of a request whose command is held back because its app was
@@ -780,6 +863,7 @@ fn build_matcher(
     candidates: Option<&Arc<dyn CandidateSource>>,
     correction: Option<Arc<Vocabulary>>,
     menus: bool,
+    decider: Option<&Arc<dyn reflex_types::DecisionModel>>,
 ) -> Result<Matcher, SessionError> {
     let mut routines = store
         .all_routines(None)
@@ -799,6 +883,13 @@ fn build_matcher(
     .map(|m| match correction {
         Some(index) => m.with_correction(CorrectConfig::default(), index),
         None => m,
+    })
+    .and_then(|m| match decider {
+        Some(model) => m.with_decider(
+            model.clone(),
+            Arc::new(reflex_decide::HashEmbedder::default()),
+        ),
+        None => Ok(m),
     })
     .map_err(|e| SessionError::Matcher(e.to_string()))
 }
@@ -900,11 +991,25 @@ impl Session {
             .vocab
             .as_ref()
             .map(|_| Arc::new(Vocabulary::build(Vec::new())));
+        // Tier 2 loads once, at start when it is on. A failure is said and
+        // the session runs without it.
+        let mut tier2_note = None;
+        let decider = match (&parts.tier2.load, parts.tier2.enabled) {
+            (Some(load), true) => match load() {
+                Ok(model) => Some(model),
+                Err(e) => {
+                    tier2_note = Some(e);
+                    None
+                }
+            },
+            _ => None,
+        };
         let matcher = build_matcher(
             &loaded.store,
             parts.candidates.as_ref(),
             correction,
             parts.menus.enabled,
+            decider.as_ref(),
         )?;
         let capture = Arc::new(Capture::new(parts.recorder.clone()));
         let mode = live_mode(parts.mode, parts.background_mode);
@@ -956,11 +1061,20 @@ impl Session {
             speaking: false,
             versions_noted: HashMap::new(),
             updated: HashMap::new(),
+            unchecked: HashMap::new(),
+            tier2_on: decider.is_some(),
+            decider,
+            replies: 0,
+            last_done: None,
         };
+        if let Some(note) = tier2_note {
+            session.emit(UiEvent::Notice(note));
+        }
         session.refresh_learned();
         // The version of the app in front at start (see `note_version`).
+        // A failure holds the app's routines back (see `unchecked`).
         if let Some(app) = session.frontmost() {
-            session.note_version(&app);
+            let _ = session.note_version(&app);
         }
         session.start_vocabulary();
         session.scan_in_background();
@@ -1503,6 +1617,7 @@ impl Session {
                 );
             }
             SessionSetting::Learn(on) => self.parts.learn.enabled = on,
+            SessionSetting::Tier2(on) => self.set_tier2(on),
             SessionSetting::Speed(speed) => {
                 if self.parts.speed == speed {
                     return;
@@ -1630,6 +1745,7 @@ impl Session {
             self.parts.candidates.as_ref(),
             correction,
             self.parts.menus.enabled,
+            self.decider.as_ref().filter(|_| self.tier2_on),
         )
         .map_err(|e| e.to_string())?;
         self.matcher = m;
@@ -2001,7 +2117,8 @@ impl Session {
         let Some(slots) = self.picked_slots(&routine, &p.slots) else {
             return false;
         };
-        let sentence = reflex_match::plan::sentence(&routine, &slots, self.matcher.app_names());
+        let sentence =
+            crate::everyday::sentence(&routine, &slots, self.matcher.app_names(), &req.text);
         let question = format!("Did you mean: {sentence}?");
         let decision = reflex_types::GateDecision {
             verdict: reflex_types::Verdict::Confirm,
@@ -2217,23 +2334,33 @@ impl Session {
         }
     }
 
-    /// Notes the version of the app in front with the store when it
-    /// differs from the one noted last (one read of its `Info.plist`).
-    /// When the routines it holds back change, the matcher is rebuilt at
-    /// once, before anything is matched: a routine checked on an older
-    /// version never fires.
-    fn note_version(&mut self, app: &AppId) {
+    /// Notes the version of `app` with the store when it differs from the
+    /// one handled last (one read of its `Info.plist`). When the routines
+    /// it holds back change, the matcher is rebuilt at once, before
+    /// anything is matched or run: a routine checked on an older version
+    /// never fires.
+    ///
+    /// The version counts as handled only once the store noted it and the
+    /// rebuild (when one is needed) succeeded. Until then the app is
+    /// [`Session::unchecked`]: `Err` with the line for the user, its
+    /// routines are refused, and the next call tries again.
+    fn note_version(&mut self, app: &AppId) -> Result<(), String> {
         let Some((bundle, version)) = self.menu_scanner.current_version(app) else {
-            return;
+            return Ok(());
         };
         let key = bundle.trim().to_lowercase();
-        if self.versions_noted.get(&key) == Some(&version) {
-            return;
+        if self.versions_noted.get(&key) == Some(&version) && !self.unchecked.contains_key(&key) {
+            return Ok(());
         }
-        let Some(change) = self.menu_scanner.note_version(&bundle, &version) else {
-            return;
+        let change = match self.menu_scanner.note_version(&bundle, &version) {
+            Ok(Some(change)) => change,
+            // This loader keeps no versions: nothing to hold back.
+            Ok(None) => return Ok(()),
+            Err(_) => {
+                self.unchecked.insert(key, app.clone());
+                return Err(self.unchecked_line(app));
+            }
         };
-        self.versions_noted.insert(key, version);
         let before: HashSet<RoutineId> = self
             .updated
             .iter()
@@ -2241,14 +2368,143 @@ impl Session {
             .map(|(id, _)| id.clone())
             .collect();
         let now: HashSet<RoutineId> = change.unverified.iter().map(|(id, _)| id.clone()).collect();
-        if before == now {
+        // A failed rebuild left the matcher as it was: rebuild again even
+        // when the held-back set looks the same.
+        if before != now || self.unchecked.contains_key(&key) {
+            if self.install(self.store.clone()).is_err() {
+                self.unchecked.insert(key, app.clone());
+                return Err(self.unchecked_line(app));
+            }
+            self.updated.retain(|_, a| a != app);
+            for id in now {
+                self.updated.insert(id, app.clone());
+            }
+        }
+        self.unchecked.remove(&key);
+        self.versions_noted.insert(key, version);
+        Ok(())
+    }
+
+    /// The line of a request refused because its app's new version could
+    /// not be handled.
+    fn unchecked_line(&self, app: &AppId) -> String {
+        format!(
+            "{} was updated and its commands could not be checked again; nothing sent, try again",
+            self.matcher.app_display_name(app)
+        )
+    }
+
+    /// Before a routine runs: the version of the app it is for, in front
+    /// or not (a background app is never noted at `begin`). `Err` with the
+    /// line when the routine must not run: the version could not be
+    /// handled, or the routine is held back since its app was updated.
+    fn check_version_before_run(&mut self, id: &RoutineId) -> Result<(), String> {
+        let Some(app) = self
+            .matcher
+            .tier1()
+            .routine(id)
+            .and_then(|r| r.valid_for.as_ref().map(|v| v.app.clone()))
+        else {
+            return Ok(());
+        };
+        self.note_version(&app)?;
+        // Held back now: the matcher was rebuilt with it as shadow, so
+        // the decision came from before the rebuild.
+        let held = self.updated.contains_key(id)
+            && self
+                .matcher
+                .tier1()
+                .routine(id)
+                .is_none_or(|r| r.status != reflex_types::Status::Active);
+        if held {
+            return Err(updated_line(&self.matcher.app_display_name(&app)));
+        }
+        Ok(())
+    }
+
+    /// Answers a request that asks rather than acts, from what the
+    /// session knows (see [`crate::reply`]): a spoken `reply`, nothing
+    /// matched or run. False for any other request.
+    fn try_reply(&mut self, req: &mut Request) -> bool {
+        use crate::reply::{self, Ask};
+        let Some(ask) = reply::ask_of(&req.text) else {
+            return false;
+        };
+        let front = self.front.clone();
+        let front_name = front.as_ref().map(|a| self.matcher.app_display_name(a));
+        let text = match ask {
+            Ask::Abilities => {
+                let sentences: Vec<String> = front
+                    .as_ref()
+                    .map(|app| {
+                        self.matcher
+                            .tier1()
+                            .routines()
+                            .filter(|r| r.status == reflex_types::Status::Active)
+                            .filter(|r| r.valid_for.as_ref().is_some_and(|v| &v.app == app))
+                            .filter(|r| !crate::menus::is_menu_routine(r))
+                            .map(|r| {
+                                crate::everyday::sentence(
+                                    r,
+                                    &SlotValues::default(),
+                                    self.matcher.app_names(),
+                                    "",
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                reply::abilities(front_name.as_deref(), &sentences)
+            }
+            Ask::LastAction => reply::last_action(self.last_done.as_deref()),
+            Ask::Time => reply::time(match &self.parts.local_time {
+                Some(f) => f(),
+                None => reply::local_time(),
+            }),
+            Ask::FrontApp => reply::front_app(front_name.as_deref()),
+            Ask::Spend => reply::spend(self.parts.spend.as_ref().and_then(|f| f())),
+        };
+        self.replies += 1;
+        self.emit(UiEvent::Reply {
+            id: self.replies,
+            text,
+            speak: true,
+        });
+        req.replied = true;
+        true
+    }
+
+    /// Switches tier 2 on or off between requests: the model is loaded
+    /// the first time it is switched on, then the matcher is rebuilt with
+    /// or without it. A load or rebuild that fails is said, and nothing
+    /// changes.
+    fn set_tier2(&mut self, on: bool) {
+        if on == self.tier2_on {
             return;
         }
-        self.updated.retain(|_, a| a != app);
-        for id in now {
-            self.updated.insert(id, app.clone());
+        if on && self.decider.is_none() {
+            let Some(load) = self.parts.tier2.load.clone() else {
+                self.emit(UiEvent::Notice("tier 2 is not in this build".into()));
+                return;
+            };
+            match load() {
+                Ok(model) => self.decider = Some(model),
+                Err(e) => {
+                    self.emit(UiEvent::Notice(e));
+                    return;
+                }
+            }
         }
-        let _ = self.install(self.store.clone());
+        self.tier2_on = on;
+        if let Err(e) = self.install(self.store.clone()) {
+            self.tier2_on = !on;
+            self.emit(UiEvent::Notice(format!("tier 2 not switched: {e}")));
+            return;
+        }
+        self.parts.tier2.enabled = on;
+        if !on {
+            self.matcher.set_screen_tree(None);
+        }
     }
 
     /// Ends the request with [`updated_line`] when the command it names is
@@ -2258,6 +2514,11 @@ impl Session {
         let Some(line) = self.updated_line_for(d) else {
             return false;
         };
+        // Checked again now when its menus can be read: the command runs
+        // on the new version's scan, or stays held back.
+        if self.try_menus(req, d) {
+            return true;
+        }
         req.fail_once(crate::outcome::NO_MATCH, || line);
         true
     }
@@ -2360,12 +2621,21 @@ impl Session {
         // What is in front now decides which apps' menu commands match
         // without the app's name.
         self.front = self.frontmost();
+        // A failure holds the app's routines back; `fire` says so.
         if let Some(app) = self.front.clone() {
-            self.note_version(&app);
+            let _ = self.note_version(&app);
         }
         self.fronts.note(self.front.as_ref());
         self.note_front(self.front.as_ref());
         self.matcher.set_frontmost_app(self.front.clone());
+        // The front window, for tier 2's questions only: read only while
+        // a decider is set, given to the matcher (which redacts it and
+        // drops it when the request ends), never kept or logged here.
+        let tree = match (&self.front, self.tier2_on) {
+            (Some(app), true) => self.parts.source.snapshot(app).ok(),
+            _ => None,
+        };
+        self.matcher.set_screen_tree(tree.as_ref());
         if let Ok(mut st) = self.pointer.lock() {
             *st = PointerState {
                 live: true,
@@ -2416,6 +2686,14 @@ impl Session {
             learn: None,
             ask_learned: None,
             intents: Vec::new(),
+            last_intended: None,
+            prep_ids: HashMap::new(),
+            replied: false,
+            decide_us: None,
+            say_as: None,
+            started: Instant::now(),
+            held_ms: None,
+            nothing_heard: false,
         }
     }
 
@@ -2438,9 +2716,20 @@ impl Session {
         req.end_ms = Some(end);
         self.emit(UiEvent::Status(Status::Working));
         req.reached = true;
+        // The words as typed, before anything decided on them.
+        self.emit(UiEvent::Heard {
+            text: text.to_owned(),
+            parts: Vec::new(),
+        });
+        if self.try_reply(&mut req) {
+            self.finish(req);
+            return;
+        }
         let pending = self.live_question();
+        let asked_at = Instant::now();
         match self.matcher.on_typed(text, end) {
             Ok(decisions) => {
+                note_decide(&mut req, &decisions, asked_at);
                 let taken = pending.is_some_and(|p| self.answer(&mut req, p, &decisions));
                 if !taken {
                     self.process(&mut req, decisions);
@@ -2476,7 +2765,10 @@ impl Session {
         self.raw.reset();
         self.utterances += 1;
         req.utterance = self.utterances;
-        let ctx = RunContext::new(req.id.clone(), "", Tier::Reflex);
+        // Its launches and their undo are logged under `prepare`, so the
+        // log explains every launch (`launch` the app, `quit` it unused).
+        let ctx = RunContext::new(req.id.clone(), "", Tier::Reflex)
+            .with_routine(RoutineId::from(PREPARE_LABEL));
         req.prep = Some(Preparation::new(ctx));
         match transcriber.start() {
             Ok(rx) => {
@@ -2531,13 +2823,21 @@ impl Session {
         if let Some(t) = &self.parts.transcriber {
             t.stop();
         }
+        let held = u64::try_from(req.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        req.held_ms = Some(held);
         if !req.dropped {
-            self.emit(UiEvent::Status(Status::Working));
+            // Nothing heard yet: the release decides nothing (the final
+            // does), and an accidental tap shows nothing at all.
+            let silent = is_silent(&req.text);
+            if !(silent && held < TAP_MS) {
+                self.emit(UiEvent::Status(Status::Working));
+            }
             let answering = self.pending_ask.as_ref().is_some_and(|p| p.live());
             match self.matcher.on_key_release(now_unix_ms()) {
                 // The answer to an open question commits nothing early: it
                 // is weighed at the final.
                 Ok(d) if answering => req.held.extend(d),
+                Ok(_) if silent => {}
                 Ok(d) => self.process(&mut req, d),
                 Err(e) => req.fail(crate::outcome::ENGINE_ERROR, format!("matcher: {e}")),
             }
@@ -2632,7 +2932,11 @@ impl Session {
         if matches!(ev.update, TranscriptUpdate::Final(_)) {
             self.apply_pending_vocabulary();
         }
+        let asked_at = Instant::now();
         let decisions = self.matcher.on_event(&ev);
+        if let Ok(ds) = &decisions {
+            note_decide(&mut req, ds, asked_at);
+        }
         let is_final = matches!(ev.update, TranscriptUpdate::Final(_));
         match &ev.update {
             TranscriptUpdate::Partial(t) => {
@@ -2655,13 +2959,45 @@ impl Session {
                 }
             }
             TranscriptUpdate::EndOfUtterance => {
-                if !req.dropped {
+                let tap = is_silent(&req.text) && req.held_ms.is_some_and(|ms| ms < TAP_MS);
+                if !req.dropped && !tap {
                     self.emit(UiEvent::Status(Status::Working));
                 }
             }
             TranscriptUpdate::Heard(_) => {}
         }
         let answering = self.pending_ask.as_ref().is_some_and(|p| p.live());
+        // A final with no words: the matcher saw it (its utterance state
+        // is clean) but nothing is decided, asked, answered or planned.
+        if is_final && !req.dropped && is_silent(&req.text) {
+            req.held.clear();
+            if req.runs == 0 && req.failure.is_none() {
+                req.nothing_heard = true;
+                req.fail(crate::outcome::NO_SPEECH, NOTHING_HEARD);
+            }
+            self.finish(req);
+            return;
+        }
+        // The final words, every time, before the corrected line and the
+        // intended outcome (one may have gone out early on a partial).
+        if is_final && !req.dropped {
+            let parts = decisions
+                .as_ref()
+                .ok()
+                .and_then(|ds| ds.iter().find_map(|d| d.correction.clone()))
+                .filter(|c| !c.corrections.is_empty())
+                .map(|c| crate::vocab::pieces(&c.raw, &c.corrections))
+                .unwrap_or_default();
+            self.emit(UiEvent::Heard {
+                text: req.text.clone(),
+                parts,
+            });
+            if self.try_reply(&mut req) {
+                req.held.clear();
+                self.finish(req);
+                return;
+            }
+        }
         if !req.dropped {
             match decisions {
                 // While a question waits, partials prepare nothing and show
@@ -2718,7 +3054,10 @@ impl Session {
                         req.fail(crate::outcome::MIC_NOT_PERMITTED, MIC_LINE);
                     }
                     Some(c) => req.fail(crate::outcome::NO_SPEECH, format!("speech: {c}")),
-                    None => req.fail(crate::outcome::NO_SPEECH, "no speech heard"),
+                    None => {
+                        req.nothing_heard = true;
+                        req.fail(crate::outcome::NO_SPEECH, NOTHING_HEARD);
+                    }
                 }
             }
             self.finish(req);
@@ -2905,6 +3244,7 @@ impl Session {
     }
 
     fn intended(&self, req: &mut Request, sentence: &str) {
+        req.last_intended = Some(sentence.to_owned());
         if req.shown.insert(sentence.to_owned()) {
             self.emit(UiEvent::Intended(sentence.to_owned()));
         }
@@ -2912,7 +3252,7 @@ impl Session {
 
     fn prepare(&mut self, req: &mut Request, d: &Decision, p: &Prepare) {
         match p {
-            Prepare::LaunchHidden { app, .. } => {
+            Prepare::LaunchHidden { app, bundle_id } => {
                 let routine = d
                     .routine
                     .as_ref()
@@ -2925,12 +3265,21 @@ impl Session {
                 let Some(prep) = req.prep.as_mut() else {
                     return;
                 };
-                // A refusal (irreversible, stopped, no app control) only
-                // means nothing is prepared.
+                // By bundle id, as the log and the executor name apps; the
+                // matcher's name is kept to mark the launch used.
+                let target = if bundle_id.trim().is_empty() {
+                    app.clone()
+                } else {
+                    AppId::from(bundle_id.clone())
+                };
+                req.prep_ids.insert(app.clone(), target.clone());
+                // A refusal (irreversible, stopped, no app control, an
+                // effect that does not need the app running) only means
+                // nothing is prepared.
                 let _ = self.exec.prepare(
                     prep,
                     PrepareFor {
-                        app,
+                        app: &target,
                         routine: routine.as_ref(),
                         frame: frame.as_ref(),
                     },
@@ -3076,7 +3425,17 @@ impl Session {
             req.stopped = true;
             return;
         }
-        let sentence = reflex_match::plan::sentence(&routine, slots, self.matcher.app_names());
+        // The routine's own app, in front or not: updated since it was
+        // checked, or a version that could not be handled, runs nothing.
+        if let Err(line) = self.check_version_before_run(id) {
+            self.emit(UiEvent::Notice(line.clone()));
+            req.fail_once(crate::outcome::NO_MATCH, || line);
+            return;
+        }
+        let sentence = match req.say_as.take() {
+            Some(s) => s,
+            None => crate::everyday::sentence(&routine, slots, self.matcher.app_names(), &req.text),
+        };
         self.intended(req, &sentence);
         if let Admission::Refused = self.admit(
             req,
@@ -3102,10 +3461,32 @@ impl Session {
                 req.fail(crate::outcome::NOT_CONFIRMED, "not confirmed, nothing sent");
                 return;
             }
+        } else if d.tier == Tier::Decide
+            && crate::tier2::asks_first(&routine, self.matcher.tier1().irreversible(id))
+        {
+            // Tier 2 picked it, and it is risky or not active: asked here,
+            // whatever the gate thinks of each step (the gate still runs).
+            let question = crate::tier2::question(&sentence);
+            let decision = reflex_types::GateDecision {
+                verdict: reflex_types::Verdict::Confirm,
+                reasons: vec!["picked by the local model".into()],
+                countdown_ms: self.own_countdown_ms(),
+            };
+            if !self.parts.confirmer.confirm(&question, &decision) {
+                self.emit(UiEvent::Step(format!("{question} not confirmed")));
+                req.fail(crate::outcome::NOT_CONFIRMED, "not confirmed, nothing sent");
+                return;
+            }
         }
         let app = routine.valid_for.as_ref().map(|v| v.app.clone());
-        if let (Some(p), Some(a)) = (req.prep.as_mut(), &app) {
+        // A launch prepared for the app is kept only when the routine needs
+        // the app running: one that quits, closes or hides it does not, so
+        // the launch is undone.
+        if let (Some(p), Some(a), true) = (req.prep.as_mut(), &app, needs_app_running(&routine)) {
             p.mark_used(a);
+            if let Some(id) = req.prep_ids.get(a) {
+                p.mark_used(id);
+            }
         }
         let end = d
             .request_end_unix_ms
@@ -3115,6 +3496,12 @@ impl Session {
         let mut ctx = RunContext::new(req.id.clone(), req.text.clone(), d.tier)
             .with_routine(id.clone())
             .with_request_end(end);
+        if let (Tier::Decide, Some(us)) = (d.tier, req.decide_us) {
+            ctx = ctx.with_upstream(Clocks {
+                inference_us: Some(us),
+                ..Clocks::default()
+            });
+        }
         // A menu routine: the shortcut before the menu item, unless a route
         // proved faster (the matcher's ladder would put the item first).
         if let Some(order) = crate::menus::shortcut_first(&routine)
@@ -3214,6 +3601,7 @@ impl Session {
         };
         via.routine = Some(open.clone());
         via.explanation = format!("switch back to {name}");
+        req.say_as = Some(crate::everyday::back_to(&name));
         self.fire(req, &via, &open, &SlotValues::default());
     }
 
@@ -3549,7 +3937,11 @@ impl Session {
                 fb
             }
             PlanEvent::Reply(text) => {
-                events(UiEvent::Reply(text));
+                events(UiEvent::Reply {
+                    id: 0,
+                    text,
+                    speak: true,
+                });
                 Feedback::Ok
             }
             // Pointing is deferred (MVP): nothing is drawn.
@@ -3835,7 +4227,11 @@ impl Session {
         self.end_pointer();
         // The question this request asked stays open for the next one; any
         // other request ends an earlier question.
-        self.pending_ask = req.ask.take().filter(|_| !req.dropped || req.asked);
+        // A press with no words leaves an open question open: it was not
+        // an answer.
+        if !(req.nothing_heard && req.runs == 0) {
+            self.pending_ask = req.ask.take().filter(|_| !req.dropped || req.asked);
+        }
         if !req.undo {
             self.last_phrase = req.phrase.take();
         }
@@ -3889,7 +4285,7 @@ impl Session {
             text: record_text,
             tier: req.tier,
             end_unix_ms: req.end_ms.unwrap_or_else(now_unix_ms),
-            failed: req.failure.is_some() || req.stopped || req.runs == 0,
+            failed: req.failure.is_some() || req.stopped || (req.runs == 0 && !req.replied),
             source: if req.voice {
                 reflex_types::RequestSource::Spoken
             } else {
@@ -3900,7 +4296,7 @@ impl Session {
                 Some(crate::outcome::STOPPED)
             } else if req.failure.is_some() {
                 Some(req.failure_kind.unwrap_or(crate::outcome::ENGINE_ERROR))
-            } else if req.runs == 0 {
+            } else if req.runs == 0 && !req.replied {
                 Some(crate::outcome::NO_MATCH)
             } else if req.already {
                 Some(crate::outcome::GOAL_ALREADY_TRUE)
@@ -3914,8 +4310,22 @@ impl Session {
             .write_resolution(&resolution_of(&req, self.capture.take_retries()));
         let status = if req.stopped {
             Status::Stopped
+        } else if req.nothing_heard && req.runs == 0 {
+            req.failure = None;
+            // An accidental tap shows nothing: back to ready.
+            match req.held_ms {
+                Some(ms) if ms < TAP_MS => Status::Idle,
+                _ => Status::NothingHeard,
+            }
         } else if let Some(f) = req.failure.take() {
             Status::Failed(f)
+        } else if req.replied && req.runs == 0 {
+            // An answer is a success, never a dry run: nothing would act.
+            Status::Done {
+                ms: None,
+                dry_run: false,
+                what: None,
+            }
         } else if req.runs == 0 {
             Status::Failed("no match".into())
         } else {
@@ -3926,10 +4336,16 @@ impl Session {
                     record.time_to_done_ms()
                 },
                 dry_run: self.mode == ExecMode::DryRun,
+                what: req.last_intended.clone(),
             }
         };
         let _ = req.asked;
         let ended_well = matches!(status, Status::Done { dry_run: false, .. }) && !facts.failed;
+        if req.runs > 0 && !facts.failed {
+            if let Some(s) = req.last_intended.clone() {
+                self.last_done = Some(s);
+            }
+        }
         self.emit(UiEvent::Status(status));
         // Learning, after the outcome is shown and the record written: a
         // request that ended well, with a verified trace.

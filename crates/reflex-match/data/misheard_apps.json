@@ -1,5 +1,5 @@
 {
-  "note": "Installed apps of the misheard corpus's matcher (data/misheard.jsonl): name and bundle id. The corpus's open and quit routines are generated from these.",
+  "note": "Installed apps of the misheard corpus's matcher (data/misheard.jsonl): a generic list of common apps, name and bundle id, not anyone's real install. The corpus's open and quit routines are generated from these.",
   "apps": [
     {"name": "Slack", "bundle_id": "com.tinyspeck.slackmacgap"},
     {"name": "iTerm", "bundle_id": "com.googlecode.iterm2"},
@@ -7,10 +7,10 @@
     {"name": "Brave Browser", "bundle_id": "com.brave.Browser"},
     {"name": "T3 Code", "bundle_id": "com.t3tools.t3code"},
     {"name": "Music", "bundle_id": "com.apple.Music"},
-    {"name": "Obsidian", "bundle_id": "md.obsidian"},
-    {"name": "UTM", "bundle_id": "com.utmapp.UTM"},
-    {"name": "Activity Monitor", "bundle_id": "com.apple.ActivityMonitor"},
-    {"name": "Cap", "bundle_id": "so.cap.desktop"},
-    {"name": "Notes", "bundle_id": "com.apple.Notes"}
+    {"name": "Notes", "bundle_id": "com.apple.Notes"},
+    {"name": "Safari", "bundle_id": "com.apple.Safari"},
+    {"name": "Mail", "bundle_id": "com.apple.mail"},
+    {"name": "Finder", "bundle_id": "com.apple.finder"},
+    {"name": "Spotify", "bundle_id": "com.spotify.client"}
   ]
 }

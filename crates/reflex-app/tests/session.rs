@@ -302,7 +302,12 @@ fn an_unused_hidden_launch_is_released() {
     h.session.handle(Input::TalkDown);
     h.heard(TranscriptUpdate::Partial("open the fixture app".into()));
     let launched = h.apps.launched.lock().unwrap().clone();
-    assert_eq!(launched, vec![AppId::from("fixture")], "{:?}", h.events());
+    assert_eq!(
+        launched,
+        vec![AppId::from(fixture_app::BUNDLE_ID)],
+        "{:?}",
+        h.events()
+    );
     assert!(h.world.action_log().is_empty());
     // The user dropped it (the talk key was part of a shortcut).
     h.session.handle(Input::TalkCancel);

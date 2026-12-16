@@ -150,8 +150,10 @@ is the app that launched the helper, not the helper itself:
 - **Key down** only starts the engine. The utterance's start time is taken
   when `start()` returns.
 - **Key up** does not cut the tail. The press ends when the buffer that holds
-  the key-up instant arrives (300 ms at most), and the audio after key up is
-  trimmed. This can add up to one buffer to the time before the final.
+  the end instant arrives (300 ms at most after it), and the audio after
+  that instant is trimmed. The end instant is key up plus the release tail
+  (below), or key up itself when speech had already ended. This can add up
+  to one buffer to the time before the final.
 - **Timing per press.** The helper sends a `capture` line with:
   - the time from key down to the first captured sample;
   - the engine start time;
@@ -163,6 +165,69 @@ is the app that launched the helper, not the helper itself:
   `ptt` example and `--self-test` print it too.
 - With file input (`Input::Samples`, the test WAVs), the helper gets
   `--no-mic` and prepares no engine.
+
+### Release tail
+
+Users often let go of the key while the last word is still being said
+(cause (e) under "Short presses"). The release tail keeps capturing a
+little after key up so that word is heard whole.
+
+- **Setting.** `TranscriberConfig::release_tail_ms`, default 250, 0 to 500
+  (`MAX_RELEASE_TAIL_MS`); change it with
+  `LocalTranscriber::set_release_tail_ms`. 0 turns it off.
+- **Only when speech is still going.** At key up the helper decides, from
+  the press's own audio, whether speech had ended. If it had, there is no
+  tail, so the final comes as soon as before. Speech has ended when:
+  - the streaming model ended the utterance and heard nothing new since; or
+  - the press is quiet (no 20 ms frame above -55 dBFS); or
+  - the last 200 ms are all 30 dB or more below the loudest 20 ms of the
+    press (`--tail-quiet-ms`, `--tail-quiet-db`).
+
+  Anything else (a word still going, or a noisy room) gets the whole tail.
+  A cut word costs more than a short wait.
+- **Same press.** The tail's audio belongs to the press: the same clip,
+  the same keep decision (a kept WAV includes the tail), and the same
+  final. The 500 ms of silence appended before the final model is
+  unchanged and comes after the tail.
+- **The microphone indicator stays truthful.** The microphone is still
+  recording during the tail. `LocalTranscriber::is_capturing()` stays true
+  until capture really ends, and `wait_capture_ended(timeout)` waits for
+  that. Keep the listening state until then. After key up, the press's
+  final always comes after capture ended.
+- **What the tail was.** `last_release_tail_ms()` gives the tail used at
+  the latest key up (0: none). The `capture` line, `last_capture()` and a
+  kept press's `capture` record carry it as `release_tail_ms`.
+- **Cancel and key down.** A cancel (`cancel()`, Esc, practice cancel) never
+  has a tail, and a cancel during a tail stops it at once. A key down during
+  a tail ends the tail, and the earlier press with it, before the new press
+  starts. The new press gets none of the old audio.
+- **Protocol.** `MIC_STOP` carries the tail as a `u32` LE payload. The helper
+  answers with a `tail` line giving the ms granted. With fed audio, the
+  library sends a `T` frame with the tail and keeps feeding until the
+  granted amount, then `E`. A `MIC_STOP` of 0 during a tail ends it.
+
+**Measured** with `replay --tail-ms 0 --release-tail-ms 250` against
+`--release-tail-ms 0`, on 55 kept presses. A kept file ends at its key up,
+so its tail is silence: this measures the decision and the delay, not
+words recovered.
+
+| | Presses | Tail given | Key up to final, extra (median / max) |
+|---|---|---|---|
+| Speech still going at key up (speech energy within 40 ms of the end) | 10 | 10 | 213 / 268 ms |
+| Speech had ended | 45 | 3 | 5 / 199 ms (no tail: 2.5 / 35 ms) |
+
+- The 3 tails on ended speech come from the replay itself: it feeds 80 ms
+  chunks, so up to 80 ms of a file is still unsent at key up. Live, the
+  decision waits for the buffer that holds key up.
+- Labelled presses right: 5 of 10 with the tail and without.
+- A first rule (the last 200 ms all 30 dB under the press's peak) gave a
+  tail to 38 of the 45, which added about 360 ms to them. The rule above
+  replaced it.
+- On kept presses, every press with speech at the end was quiet for at most
+  20 ms at key up, and every other press for at least 60 ms (`replay
+  --diag-only` prints it).
+- Not measured: whether the tail brings back the cut words live. The kept
+  files hold no audio after key up, so only new real presses can show it.
 
 ### Self-test (records the microphone)
 
@@ -275,7 +340,7 @@ started the helper with `--no-mic` and sent one P frame.
 1. **Exact match.** A phrase equal to the heard text (letters and digits)
    replaces it. If another phrase of the global or front list differs from
    it by one word only, both words of 3 letters or more and at least 0.5
-   alike ("open drive" and "open brave"), up to 8 such rivals are scored
+   alike ("open grave" and "open brave"), up to 8 such rivals are scored
    with the joint (step 3); one replaces the exact phrase only when it
    scores 3 higher. Context phrases (yes/no) have no rivals.
 2. **Shortlist,** from three sources:
@@ -286,7 +351,7 @@ started the helper with `--no-mic` and sent one P frame.
      "yes"). At most 16;
    - **by verb:** when two or more words were heard, every phrase whose
      first word is the heard first word, or starts with the same letter and
-     is at least 0.35 alike ("clues" and "close"), with at most one word
+     is at least 0.35 alike ("clothes" and "close"), with at most one word
      more than was heard and a whole-text similarity of 0.3, up to 256. At
      2000 phrases about 180 begin with "close"; for a misheard "close slack" the text
      shortlist alone kept 16 of them ("close time", "close slides", ...)
@@ -347,7 +412,7 @@ case. Each press was held 300 ms past the file. Measured with
 |---|---|---|
 | Exact command (180) | 109 (60.6%) | 162 (90.0%) |
 | Onset-cut copies (60) | | 47 |
-| A wrong phrase chosen | n/a | 1 ("Open itims." became "open UTM", meant "open iTerm") |
+| A wrong phrase chosen | n/a | 1 (another app's phrase replaced the meant one) |
 | Off-list utterances replaced (34) | n/a | 0 |
 | Near commands that are in the list, replaced by the meant phrase | n/a | 16 of 16 |
 | Key up to final, p50 / p95 / max | 81 / 90 / 95 ms | 91 / 121 / 183 ms |
@@ -372,9 +437,10 @@ presses of which 10 labelled, the app's own 2000-phrase list, `replay
 |---|---|---|---|
 | Right, of the 10 labelled | 4 | 5 | 8 |
 
-- The two still wrong: "open brave" heard as "open grave", where the audio
-  itself favours "open drive" (the joint scores "open brave" 1.1 lower), and
-  a press cut short after "close", which stays as heard.
+- The two still wrong: one "open brave" heard as another one-word-apart
+  app phrase, where the audio itself favours what was heard (the joint
+  scores "open brave" 1.1 lower), and a press cut short after "close",
+  which stays as heard.
 - None of the 20 unlabelled presses changed for the worse. One misheard
   single word became "chrome".
 - With "close Slack" and 9 other Slack phrases as front phrases on all 30
@@ -403,8 +469,9 @@ Labelled short presses right: live 2 of 6, now 4 of 6. The capture starts
 40 to 60 ms after key down and speech began 180 ms or more after the first
 sample in every short press, so leading padding or a faster start would
 change nothing here; the microphone stays closed until the key goes down.
-A press released early (e) loses audio that was never captured; only a
-longer capture after key up could keep it, which was not measured.
+A press released early (e) loses audio that was never captured. The
+release tail (see "Release tail") now keeps capturing after key up for such
+presses.
 
 **Short-utterance mode** (`TranscriberConfig::short_mode_ms`, helper
 `--short-mode-ms`, default 0, off): a segment with less audio than this
@@ -454,7 +521,7 @@ is compared with them, and a verdict combines that with the recognizer.
   labelled press: 11 Agree (10 right, 1 unlabelled), 0 Disagree, 5
   suggestions by sound alone (all unlabelled: "quit chrome" twice, "close
   chrome" twice, "go back"), 1 High wrong from the recognizer alone (the
-  "open brave" heard as "open grave", where the sound match was thin).
+  misheard "open brave" above, where the sound match was thin).
 - Not known yet: how many exemplars a command needs (the data has 1 to 5
   per command), and whether sound alone is right: none of the 5
   suggestions is labelled. The weak labels come from the recognizer, so
@@ -540,7 +607,10 @@ Replay a kept directory in either of two ways:
   less; `--diag` prints each press's capture timing, where speech starts
   and ends in the clip and its encoder frames; `--short-mode-ms N` turns
   short-utterance mode on; `--loo` adds the leave-one-out comparison of
-  the sound vectors and the press verdicts above.
+  the sound vectors and the press verdicts above; `--release-tail-ms N`
+  (default 0) turns the release tail on and prints the tail each press got.
+  A kept file ends at key up, so `--tail-ms 0` shows the helper what it had
+  at key up live.
 
 ### Input probe (does not record)
 

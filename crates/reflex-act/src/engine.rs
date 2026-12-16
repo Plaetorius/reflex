@@ -1653,45 +1653,86 @@ fn execute(
         }
     }
     let mut outcome = execute_step(exec, step, slots, sc, cancel);
-    // Also when skipped because the app was not running: a launch of it
-    // may be in flight.
-    if let (StepAction::Quit(app), StepStatus::Done | StepStatus::Skipped, true) =
-        (&outcome.record.action, &outcome.status, is_live(exec))
-    {
-        let app = AppId::from(app.as_str());
-        after_quit(exec, &app, sc, cancel, &mut outcome);
-    }
+    settle_quit(exec, step, slots, sc, cancel, &mut outcome);
     outcome
+}
+
+/// After a quit step that passed or was skipped ([`after_quit`]). When the
+/// app is back and this run sent no gated quit, the step runs again
+/// through the whole engine (gate, confirmation, check), once.
+fn settle_quit(
+    exec: &Executor,
+    step: &Step,
+    slots: &SlotValues,
+    sc: &StepCtx<'_>,
+    cancel: &CancelToken,
+    outcome: &mut StepOutcome,
+) {
+    let StepAction::Quit(app) = outcome.record.action.clone() else {
+        return;
+    };
+    if !is_live(exec) || !matches!(outcome.status, StepStatus::Done | StepStatus::Skipped) {
+        return;
+    }
+    let app = AppId::from(app.as_str());
+    if after_quit(exec, &app, sc, cancel, outcome) == Settled::Back {
+        outcome.notes.push(format!(
+            "{app} is running although the quit was skipped: the quit runs, gated"
+        ));
+        let notes = std::mem::take(&mut outcome.notes);
+        let mut again = execute_step(exec, step, slots, sc, cancel);
+        again.notes.splice(0..0, notes);
+        if again.deliveries > 0 && again.status == StepStatus::Done {
+            after_quit(exec, &app, sc, cancel, &mut again);
+        }
+        *outcome = again;
+    }
 }
 
 /// The longest wait after a quit to see the app stay gone.
 pub(crate) const QUIT_SETTLE_CAP: Duration = Duration::from_millis(1000);
 
-/// After a quit step passed: every launch of the app Reflex still has in
-/// flight is undone when it lands (a watcher, [`crate::prepare::UNDO_WINDOW`]),
-/// and the app must stay gone for a settle (the check timeout, at most
-/// [`QUIT_SETTLE_CAP`]). One that comes back is quit once more; one still
-/// running at the end of the settle fails the step: never "done" while the
-/// app is there.
+/// How a quit settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    /// Gone, or handled here (the outcome says how).
+    Done,
+    /// Running, and this run sent no gated quit: the caller runs the quit
+    /// step through the engine.
+    Back,
+}
+
+/// After a quit step passed or was skipped: every launch of the app Reflex
+/// itself has in flight is neutralized (quit when it lands, by the
+/// watcher, [`crate::prepare::UNDO_WINDOW`]), and the app must stay gone
+/// for a settle (the check timeout, at most [`QUIT_SETTLE_CAP`]).
+///
+/// The app is quit here directly only when this run delivered a gated quit
+/// of it (`deliveries > 0`): once more, logged. A skipped quit never quits
+/// anything directly: an app running then is handed back
+/// ([`Settled::Back`]) to go through the gate. A stop (kill switch or
+/// cancel) ends the settle at once: `Stopped`, nothing quit. An app still
+/// running at the end of the settle after a delivered quit fails the step.
 fn after_quit(
     exec: &Executor,
     app: &AppId,
     sc: &StepCtx<'_>,
     cancel: &CancelToken,
     outcome: &mut StepOutcome,
-) {
+) -> Settled {
     let key = exec.app_key(app);
+    let generation = exec.life.quit(&key);
     let Some(apps) = exec.apps.as_ref() else {
-        exec.life.quit(&key);
-        return;
+        return Settled::Done;
     };
-    if let Some(generation) = exec.life.quit(&key) {
+    if let Some(generation) = generation {
         outcome.notes.push(format!(
-            "a launch of {app} was in flight: it is quit if it lands"
+            "a launch of {app} by Reflex was in flight: it is quit if it lands"
         ));
         crate::prepare::watch_and_undo(
             apps.clone(),
             exec.life.clone(),
+            exec.kill.clone(),
             exec.recorder.clone(),
             sc.ctx.clone(),
             app.clone(),
@@ -1699,31 +1740,59 @@ fn after_quit(
             generation,
         );
     }
+    let delivered = outcome.deliveries > 0;
     let settle = exec.config.check_timeout.min(QUIT_SETTLE_CAP);
     let started = Instant::now();
     let mut requit = false;
-    let mut running = false;
-    while started.elapsed() < settle && !cancel.is_cancelled() {
-        running = apps.is_running(app).unwrap_or(false);
-        if running && !requit {
+    loop {
+        if stop_requested(exec, cancel) {
+            outcome
+                .notes
+                .push("stopped during the quit's settle".to_owned());
+            outcome.status = StepStatus::Stopped;
+            return Settled::Done;
+        }
+        let running = apps.is_running(app).unwrap_or(false);
+        let over = started.elapsed() >= settle;
+        if running && delivered && !requit {
             requit = true;
             outcome.notes.push(format!(
                 "{app} came back after the quit: quitting it once more"
             ));
-            let _ = apps.quit(app);
+            // Checked once more right before the quit.
+            if stop_requested(exec, cancel) {
+                outcome.status = StepStatus::Stopped;
+                return Settled::Done;
+            }
+            let at = Instant::now();
+            let result = apps.quit(app);
+            crate::prepare::log_record(
+                exec.recorder.as_deref(),
+                sc.ctx,
+                StepAction::Quit(app.to_string()),
+                at,
+                &result,
+            );
+        } else if over {
+            if !running {
+                return Settled::Done;
+            }
+            if !delivered {
+                return Settled::Back;
+            }
+            outcome.status = StepStatus::CheckFailed {
+                explanation: format!(
+                    "{app} was quit but is running again after {} ms",
+                    settle.as_millis()
+                ),
+            };
+            return Settled::Done;
         }
-        std::thread::sleep(exec.config.poll.min(Duration::from_millis(50)));
-    }
-    if started.elapsed() >= settle {
-        running = apps.is_running(app).unwrap_or(false);
-    }
-    if running {
-        outcome.status = StepStatus::CheckFailed {
-            explanation: format!(
-                "{app} was quit but is running again after {} ms",
-                settle.as_millis()
-            ),
-        };
+        std::thread::sleep(
+            exec.config
+                .poll
+                .clamp(Duration::from_millis(5), Duration::from_millis(50)),
+        );
     }
 }
 
@@ -2795,28 +2864,36 @@ fn run_routine_inner(
                 // may still have a launch of the app in flight: neutralized,
                 // and the app must stay gone for the settle.
                 let mut came_back = None;
-                if is_live(exec) {
-                    for o in &mut out.steps {
-                        if let StepAction::Quit(a) = o.record.action.clone() {
-                            after_quit(exec, &AppId::from(a.as_str()), &sc, cancel, o);
-                            if let StepStatus::CheckFailed { explanation } = &o.status {
-                                came_back.get_or_insert_with(|| explanation.clone());
-                            }
+                let steps = with_call_risk(route.steps());
+                for (o, step) in out.steps.iter_mut().zip(&steps) {
+                    settle_quit(exec, step, slots, &sc, cancel, o);
+                    match &o.status {
+                        StepStatus::CheckFailed { explanation } => {
+                            came_back.get_or_insert_with(|| RunStatus::CheckFailed {
+                                explanation: explanation.clone(),
+                            });
                         }
+                        StepStatus::Stopped => {
+                            came_back.get_or_insert(RunStatus::Stopped);
+                        }
+                        StepStatus::NotConfirmed => {
+                            came_back.get_or_insert(RunStatus::NotConfirmed);
+                        }
+                        StepStatus::Failed(e) => {
+                            came_back.get_or_insert_with(|| RunStatus::Failed(e.clone()));
+                        }
+                        _ => {}
                     }
                 }
                 for o in &out.steps {
                     send(exec, &o.record);
                 }
-                if let Some(explanation) = came_back {
+                if let Some(status) = came_back {
                     out.route = Some(RouteUsed {
                         index,
                         rung: route.rung(),
                     });
-                    return (
-                        finish_run(out, RunStatus::CheckFailed { explanation }, start),
-                        facts,
-                    );
+                    return (finish_run(out, status, start), facts);
                 }
                 out.route = Some(RouteUsed {
                     index,

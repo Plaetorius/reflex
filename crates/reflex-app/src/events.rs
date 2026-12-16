@@ -175,12 +175,20 @@ pub enum Status {
         ms: Option<u64>,
         /// True in dry run: nothing was delivered.
         dry_run: bool,
+        /// The intended outcome last shown, for the dry-run line.
+        what: Option<String>,
     },
     /// The request did not reach its goal, with a short reason.
     Failed(String),
     /// The user stopped it (Esc twice, or the stop menu item).
     Stopped,
+    /// A press ended with no words (silence, or only punctuation or a
+    /// filler): nothing was matched or run. Not a failure: shown neutral.
+    NothingHeard,
 }
+
+/// The line of [`Status::NothingHeard`].
+pub const NOTHING_HEARD: &str = "Didn't hear anything";
 
 impl Status {
     /// One short line for the overlay and the CLI.
@@ -189,15 +197,22 @@ impl Status {
             Status::Idle => "Ready".into(),
             Status::Listening => "Listening".into(),
             Status::Working => "Working".into(),
-            Status::Done { ms, dry_run } => {
-                let what = if *dry_run { "Dry run done" } else { "Done" };
-                match ms {
-                    Some(ms) => format!("{what} in {ms} ms"),
-                    None => what.into(),
-                }
-            }
+            // A success shows no text: it is one step of a continuing
+            // loop, not a result. Never the time it took (that stays in the
+            // records). A dry run says what was not done, in any sentence's
+            // own words.
+            Status::Done { dry_run: false, .. } => String::new(),
+            Status::Done {
+                dry_run: true,
+                what,
+                ..
+            } => match what {
+                Some(w) => format!("Dry run: {w} (not done)"),
+                None => "Dry run: nothing done".into(),
+            },
             Status::Failed(why) => format!("Failed: {why}"),
             Status::Stopped => "Stopped".into(),
+            Status::NothingHeard => NOTHING_HEARD.into(),
         }
     }
 
@@ -205,7 +220,7 @@ impl Status {
     pub fn is_final(&self) -> bool {
         matches!(
             self,
-            Status::Done { .. } | Status::Failed(_) | Status::Stopped
+            Status::Done { .. } | Status::Failed(_) | Status::Stopped | Status::NothingHeard
         )
     }
 }
@@ -220,13 +235,30 @@ pub enum UiEvent {
     /// The final transcript after vocabulary correction, in pieces; the
     /// corrected ones carry what was heard.
     Corrected(Vec<crate::vocab::Piece>),
+    /// The user's own final words, as heard (a typed request as typed),
+    /// on every final before the intended outcome: `parts` are the
+    /// corrected pieces when a correction changed something, else empty.
+    Heard {
+        /// The words as heard.
+        text: String,
+        /// The corrected pieces, or empty.
+        parts: Vec<crate::vocab::Piece>,
+    },
     /// The intended outcome, as soon as the request is recognized and
     /// before any action.
     Intended(String),
     /// A question for one missing slot. Nothing ran.
     Ask(String),
-    /// Text from the fallback model.
-    Reply(String),
+    /// An answer, not an action: a question answered locally (see
+    /// [`crate::reply`]) or the fallback model's text.
+    Reply {
+        /// Numbers the replies of this session, for the shell's speech.
+        id: u64,
+        /// The text.
+        text: String,
+        /// The shell may speak it.
+        speak: bool,
+    },
     /// A step, shown in dry run ("would ...") or as it runs.
     Step(String),
     /// Anything else the user should know.

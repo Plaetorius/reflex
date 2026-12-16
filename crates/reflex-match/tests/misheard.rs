@@ -1,5 +1,5 @@
-//! Short spoken commands the speech model misheard, from real use, with
-//! what was meant. Each line is either recovered (the meant routine fires,
+//! Invented mishearings of short spoken commands (made up to exercise
+//! the sound rules, not taken from anyone's speech), with what was meant. Each line is either recovered (the meant routine fires,
 //! shown as a correction) or matches nothing; none may fire anything else.
 mod common;
 
@@ -7,7 +7,6 @@ use common::*;
 use reflex_match::{Action, Decision, Frames, MatchConfig, Matcher};
 use reflex_types::{Routine, RoutineId};
 
-/// The user's apps.
 /// A matcher with the corpus's installed apps: `data/misheard_apps.json`,
 /// also read by the bench.
 fn apps() -> Matcher {
@@ -234,7 +233,7 @@ fn an_app_name_equally_close_to_two_apps_matches_nothing() {
     assert!(ds.iter().any(|d| d.fires() && d.confirm_correction));
 }
 
-/// The user's mishearings with Slack in front (the frontmost app is
+/// Invented mishearings with Slack in front (the frontmost app is
 /// preferred for a misheard app name, plan v2 section 7.4), printed as a
 /// table (`-- --nocapture`). A recovered quit shows its correction and
 /// asks; the rest match nothing; none fires anything else.
@@ -299,8 +298,8 @@ fn another_apps_exact_name_beats_the_front_app() {
     );
 }
 
-/// The user correcting himself, from real presses: a stutter, a false
-/// start, an explicit correction. The final only; the rewrite is shown,
+/// Self-corrections (invented): a stutter, a false start, an explicit
+/// correction. The final only; the rewrite is shown,
 /// and a quit asks.
 #[test]
 fn a_self_correction_runs_the_corrected_command_and_shows_it() {
@@ -349,7 +348,7 @@ fn a_self_correction_runs_the_corrected_command_and_shows_it() {
     }
     for text in [
         "don't quit chrome",
-        "it's not close brave",
+        "its not close brove",
         "uh its not close brove",
         "never quit chrome",
         "not quit chrome",

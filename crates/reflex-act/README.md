@@ -267,24 +267,41 @@ one record of app lifecycles across requests (`prepare::AppLife`):
   `window.close`, `window.minimize`, `app.hide` call in any route; a goal
   that holds only with the app not running or hidden), whatever the caller
   asks, and for an app Reflex quit in the last `RECENT_QUIT` (10 s).
-- A launch whose call returned an error still counts as launched. `release`
-  quits every unused launch at once and keeps watching it for
-  `UNDO_WINDOW` (20 s): if it lands later, it is quit then. A launch step of
-  the app in the same request counts as use (an open routine whose app is a
-  slot is not marked used by the caller).
+- A launch whose call returned an error still counts as launched.
+  `release` undoes every unused launch: with `AppControl::processes`, it
+  quits now only the one process that can be nothing but Reflex's hidden
+  launch (launched since it started, hidden, not active), via
+  `AppControl::quit_process`; without, the app (it was not running when
+  this utterance launched it). A watcher then waits for the launch to land,
+  at most `UNDO_WINDOW` (20 s), quits that one process and ends. It never
+  quits a process the user activated or showed, one launched before
+  Reflex's launch, or anything when it cannot tell whose launch it is (no
+  process list, several candidates). It stops at once on the kill switch
+  (read again right before the quit) and when a launch step of the app
+  wants it (under one lock with the quit). A launch step of the app in the
+  same request counts as use (an open routine whose app is a slot is not
+  marked used by the caller).
 - A quit step (done, or skipped because the app is not running, also when
-  the whole routine is skipped as "goal already true") neutralizes every
-  launch of the app Reflex has in flight (quit when it lands) and waits a
-  settle (the check timeout, at most `QUIT_SETTLE_CAP`, 1 s) for the app to
-  stay gone: one that comes back is quit once more; one still running then
-  fails the step. A later launch step of the app cancels the undo.
+  the whole routine is skipped as "goal already true") neutralizes the
+  launch of the app Reflex itself has in flight (the watcher above) and
+  waits a settle (the check timeout, at most `QUIT_SETTLE_CAP`, 1 s) for
+  the app to stay gone. Only after a delivered (gated) quit is an app that
+  comes back quit once more directly, logged as an `ActionRecord`; still
+  running at the end, the step fails. After a skipped quit nothing is quit
+  directly: an app running at the end of the settle runs the quit step
+  again through the whole engine (gate, confirmation, check). The kill
+  switch or cancel ends the settle at once (`Stopped`), and is checked
+  again right before the second quit. A later launch step of the app
+  cancels the undo.
 - Apps are compared by bundle identifier (`AppControl::bundle_id`, default
   none: by name), so `chrome` and `com.google.Chrome` are one app.
-- On macOS a quit that the app refuses while it finishes launching
-  (`terminate` returns NO) is asked again until accepted, at most
-  `QUIT_ACCEPT_WAIT` (5 s).
+- On macOS a quit the app refuses while it finishes launching
+  (`terminate` returns NO) is reported at once as not accepted, never
+  retried in the sink: the engine's gated path decides.
 - The retry rule re-sends a `launch` only when no later step of the route
   quits an app.
+- `no_launch_reason(routine, frame)` is public: the one rule for "this
+  effect does not need the app running".
 
 Tests: tests/app_lifecycle.rs. On macOS the hidden launch uses an
 `NSWorkspaceOpenConfiguration` with `activates = NO`, `hides = YES`,

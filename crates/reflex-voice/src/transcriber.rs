@@ -18,9 +18,9 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Where the audio comes from.
@@ -68,7 +68,17 @@ pub struct TranscriberConfig {
     /// only with a clear lead; otherwise the final is marked low confidence
     /// in [`LocalTranscriber::last_hypotheses`]. 0: off.
     pub short_mode_ms: u32,
+    /// Release tail (README, "Release tail"): after key up, keep capturing
+    /// this long so a word still being said when the key goes up is heard
+    /// whole, unless speech had already ended at key up (then no tail, and
+    /// the final comes as soon as without one). Same press: same clip, same
+    /// keep decision. 0 to 500; more is taken as 500. A cancel never has a
+    /// tail. Change it later with [`LocalTranscriber::set_release_tail_ms`].
+    pub release_tail_ms: u32,
 }
+
+/// Longest release tail, in ms.
+pub const MAX_RELEASE_TAIL_MS: u32 = 500;
 
 impl Default for TranscriberConfig {
     fn default() -> Self {
@@ -81,6 +91,7 @@ impl Default for TranscriberConfig {
             keep_audio_dir: None,
             phrases: Vec::new(),
             short_mode_ms: 0,
+            release_tail_ms: 250,
         }
     }
 }
@@ -123,6 +134,8 @@ struct Inner {
     st: Mutex<State>,
     ready_cv: Condvar,
     sound_cv: Condvar,
+    /// Notified when a capture ends (see [`LocalTranscriber::is_capturing`]).
+    capture_cv: Condvar,
 }
 
 /// Names the encoder behind the sound vectors: the final model's Core ML
@@ -185,13 +198,82 @@ struct State {
     sounds: u64,
     last_error: Option<VoiceError>,
     shutting_down: bool,
+    /// Release tail asked for at each key up, in ms (0: none).
+    release_tail_ms: u32,
+    /// The tail the helper granted at the latest key up.
+    last_release_tail_ms: Option<u32>,
+    /// Microphone presses started and whose capture ended, on this helper:
+    /// capture is running while `mic_started > mic_ended`.
+    mic_started: u64,
+    mic_ended: u64,
+    /// Release tails asked of the helper for fed audio, and answers read.
+    tails_asked: u64,
+    tails_answered: u64,
 }
 
 struct Proc {
     child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
     log_tail: Arc<Mutex<VecDeque<String>>>,
-    feeder_stop: Option<Arc<AtomicBool>>,
+    /// The press being fed ([`Input::Samples`], [`Input::Wavs`]), until its
+    /// end frame is sent.
+    feed: Option<Arc<Feed>>,
+}
+
+/// One fed press: the feeder thread plays its audio until `end_at`
+/// samples, then sends the end frame. Its fields change under the stdin
+/// lock, so no audio ever follows the end frame.
+struct Feed {
+    stdin: Arc<Mutex<ChildStdin>>,
+    /// The end frame was sent, or the press was abandoned.
+    ended: AtomicBool,
+    /// Samples sent so far.
+    fed: AtomicU64,
+    /// Samples sent at key up; `u64::MAX` while held.
+    up_at: AtomicU64,
+    /// End after this many samples; `u64::MAX` while held.
+    end_at: AtomicU64,
+    /// Which release tail answer belongs to this press (0: none asked).
+    tail_no: AtomicU64,
+}
+
+impl Feed {
+    fn new(stdin: Arc<Mutex<ChildStdin>>) -> Self {
+        Self {
+            stdin,
+            ended: AtomicBool::new(false),
+            fed: AtomicU64::new(0),
+            up_at: AtomicU64::new(u64::MAX),
+            end_at: AtomicU64::new(u64::MAX),
+            tail_no: AtomicU64::new(0),
+        }
+    }
+
+    fn capturing(&self) -> bool {
+        !self.ended.load(Ordering::SeqCst)
+    }
+
+    /// Ends the press: the end frame unless already sent. With `w`, the
+    /// stdin lock already held.
+    fn end_locked(&self, w: &mut ChildStdin) -> Result<(), VoiceError> {
+        if self.ended.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        w.write_all(&protocol::frame(protocol::END, &[]))
+            .and_then(|_| w.flush())
+            .map_err(|e| VoiceError::Runtime(format!("speech helper pipe closed: {e}")))
+    }
+
+    fn end(&self) -> Result<(), VoiceError> {
+        let mut w = lock(&self.stdin);
+        self.end_locked(&mut w)
+    }
+
+    /// Stops feeding without an end frame (the helper is gone or quitting).
+    fn abandon(&self) {
+        let _w = lock(&self.stdin);
+        self.ended.store(true, Ordering::SeqCst);
+    }
 }
 
 struct Live {
@@ -284,6 +366,7 @@ impl LocalTranscriber {
             config.chunk_ms,
         )?;
         t.set_keep_audio_dir(config.keep_audio_dir);
+        t.set_release_tail_ms(config.release_tail_ms);
         if !config.phrases.is_empty() {
             t.set_phrases(config.phrases);
         }
@@ -346,9 +429,16 @@ impl LocalTranscriber {
                 sounds: 0,
                 last_error: None,
                 shutting_down: false,
+                release_tail_ms: 0,
+                last_release_tail_ms: None,
+                mic_started: 0,
+                mic_ended: 0,
+                tails_asked: 0,
+                tails_answered: 0,
             }),
             ready_cv: Condvar::new(),
             sound_cv: Condvar::new(),
+            capture_cv: Condvar::new(),
         });
         {
             let mut st = lock(&inner.st);
@@ -428,8 +518,57 @@ impl LocalTranscriber {
     /// closes as after `stop`.
     pub fn cancel(&self) {
         let mut st = lock(&self.inner.st);
-        self.inner.key_up(&mut st);
+        let held = st.holding;
+        self.inner.key_up(&mut st, false);
+        if !held {
+            // Released already: a release tail still running stops now.
+            self.inner.cut_tail(&mut st);
+        }
         discard_live(&mut st);
+    }
+
+    /// Sets the release tail ([`TranscriberConfig::release_tail_ms`]), from
+    /// the next key up. 0 to [`MAX_RELEASE_TAIL_MS`]; more is taken as that.
+    pub fn set_release_tail_ms(&self, ms: u32) {
+        lock(&self.inner.st).release_tail_ms = ms.min(MAX_RELEASE_TAIL_MS);
+    }
+
+    /// Whether the latest press is still capturing audio: from key down
+    /// until capture really ends, which after key up includes the release
+    /// tail. The microphone is in use while this is true, so keep showing
+    /// the listening state until it turns false (or the press's channel
+    /// closes); after key up the press's final always comes after it.
+    pub fn is_capturing(&self) -> bool {
+        capturing(&self.inner, &lock(&self.inner.st))
+    }
+
+    /// Waits until [`is_capturing`](Self::is_capturing) is false, at most
+    /// `timeout`. Returns whether capture ended.
+    pub fn wait_capture_ended(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut st = lock(&self.inner.st);
+        loop {
+            if !capturing(&self.inner, &st) {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            st = self
+                .inner
+                .capture_cv
+                .wait_timeout(st, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    /// The release tail given at the latest key up, in ms: 0 when speech
+    /// had already ended (or for a cancel, or with the tail off), else the
+    /// tail set. `None` before the helper said (or while the key is held).
+    pub fn last_release_tail_ms(&self) -> Option<u32> {
+        lock(&self.inner.st).last_release_tail_ms
     }
 
     /// Replaces the phrases the recognizer should prefer: app names and
@@ -656,7 +795,7 @@ fn spawn(inner: &Arc<Inner>, st: &mut State) -> Result<(), VoiceError> {
         child,
         stdin: Arc::new(Mutex::new(stdin)),
         log_tail,
-        feeder_stop: None,
+        feed: None,
     });
     if let Some(p) = &st.proc {
         for (tag, list) in [
@@ -673,6 +812,10 @@ fn spawn(inner: &Arc<Inner>, st: &mut State) -> Result<(), VoiceError> {
     st.readiness = Readiness::Loading;
     st.presses = 0;
     st.sounds = 0;
+    st.mic_started = 0;
+    st.mic_ended = 0;
+    st.tails_asked = 0;
+    st.tails_answered = 0;
     Ok(())
 }
 
@@ -756,6 +899,28 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
             // first audio went. No transcript in it.
             eprintln!("reflex-voice: capture: {c}");
             st.last_capture = Some(c);
+            st.mic_ended = (st.mic_ended + 1).min(st.mic_started);
+            inner.capture_cv.notify_all();
+        }
+        HelperLine::Tail { ms } => {
+            st.last_release_tail_ms = Some(ms);
+            if !matches!(inner.input, Input::Microphone) {
+                st.tails_answered += 1;
+                let no = st.tails_answered;
+                if let Some(f) = st.proc.as_ref().and_then(|p| p.feed.clone()) {
+                    let mut w = lock(&f.stdin);
+                    if f.capturing() && f.tail_no.load(Ordering::SeqCst) == no {
+                        let end_at = f.up_at.load(Ordering::SeqCst) + samples_of(ms);
+                        f.end_at.fetch_min(end_at, Ordering::SeqCst);
+                        if f.fed.load(Ordering::SeqCst) >= end_at {
+                            if let Err(e) = f.end_locked(&mut w) {
+                                st.last_error = Some(e);
+                            }
+                        }
+                    }
+                }
+                inner.capture_cv.notify_all();
+            }
         }
         HelperLine::Partial { text, at_unix_ms } => {
             st.last_partial = Some(text.clone());
@@ -846,6 +1011,11 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
             });
         }
         HelperLine::Done => {
+            if st.sessions.len() <= 1 {
+                // Nothing is open after this press: no capture either.
+                st.mic_ended = st.mic_started;
+                inner.capture_cv.notify_all();
+            }
             if let Some(mut live) = st.sessions.pop_front() {
                 // Written before the channel closes, so a caller that saw it
                 // close finds the file; a discard after that removes it.
@@ -901,6 +1071,8 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
                 if let Some(live) = st.sessions.front_mut() {
                     live.session.fail();
                 }
+                st.mic_ended = (st.mic_ended + 1).min(st.mic_started);
+                inner.capture_cv.notify_all();
             }
         }
         HelperLine::Sound { sound, error, .. } => {
@@ -924,8 +1096,8 @@ fn helper_exited(inner: &Arc<Inner>, generation: u64) {
         return;
     }
     let Some(mut p) = st.proc.take() else { return };
-    if let Some(stop) = &p.feeder_stop {
-        stop.store(true, Ordering::SeqCst);
+    if let Some(f) = p.feed.take() {
+        f.abandon();
     }
     // Give the exit status a moment to be collected for the message.
     let status = (0..50)
@@ -945,6 +1117,7 @@ fn helper_exited(inner: &Arc<Inner>, generation: u64) {
     // their channels.
     st.sessions.clear();
     st.holding = false;
+    st.mic_ended = st.mic_started;
     let why = format!("speech helper exited ({status}){}", tail_text(&p));
     if matches!(st.readiness, Readiness::Failed(_)) {
         return;
@@ -963,40 +1136,62 @@ fn helper_exited(inner: &Arc<Inner>, generation: u64) {
     }
     inner.ready_cv.notify_all();
     inner.sound_cv.notify_all();
+    inner.capture_cv.notify_all();
 }
 
 /// Plays `samples` then silence in real time, one chunk per period, until
-/// `stop` is set. The stop flag is checked under the stdin lock, so no audio
-/// follows the end frame.
-fn feed(
-    samples: Arc<[f32]>,
-    chunk: Duration,
-    stdin: Arc<Mutex<ChildStdin>>,
-    stop: Arc<AtomicBool>,
-) {
-    let n = (chunk.as_secs_f64() * f64::from(crate::audio::SAMPLE_RATE)).round() as usize;
-    let silence = vec![0.0f32; n];
+/// `feed.end_at` samples (set at key up), then sends the end frame at once;
+/// stops at once when the press ends otherwise. Each chunk goes out when
+/// its last sample would have been said, and the last one stops exactly at
+/// `end_at`. The checks run under the stdin lock, so no audio follows the
+/// end frame.
+fn feed(samples: Arc<[f32]>, chunk: Duration, feed: Arc<Feed>, inner: Weak<Inner>) {
+    let rate = f64::from(crate::audio::SAMPLE_RATE);
+    let n = (chunk.as_secs_f64() * rate).round().max(1.0) as u64;
     let t0 = Instant::now();
-    let mut k: usize = 0;
     loop {
-        let due = t0 + chunk * (k as u32 + 1);
+        let fed = feed.fed.load(Ordering::SeqCst);
+        let len = n.min(feed.end_at.load(Ordering::SeqCst).saturating_sub(fed));
+        let due = t0 + Duration::from_secs_f64((fed + len) as f64 / rate);
         if let Some(wait) = due.checked_duration_since(Instant::now()) {
             std::thread::sleep(wait);
         }
-        let start = k * n;
-        let part: &[f32] = if start < samples.len() {
-            &samples[start..(start + n).min(samples.len())]
-        } else {
-            &silence
-        };
-        let mut w = lock(&stdin);
-        if stop.load(Ordering::SeqCst) {
-            return;
+        let mut w = lock(&feed.stdin);
+        if !feed.capturing() {
+            break;
         }
-        if w.write_all(&protocol::audio_frame(part)).is_err() || w.flush().is_err() {
-            return;
+        // The tail may have been shortened meanwhile.
+        let end_at = feed.end_at.load(Ordering::SeqCst);
+        let len = len.min(end_at.saturating_sub(fed)) as usize;
+        if len > 0 {
+            let from = (fed as usize).min(samples.len());
+            let mut part = samples[from..(from + len).min(samples.len())].to_vec();
+            part.resize(len, 0.0);
+            if w.write_all(&protocol::audio_frame(&part)).is_err() || w.flush().is_err() {
+                feed.ended.store(true, Ordering::SeqCst);
+                break;
+            }
+            feed.fed.fetch_add(len as u64, Ordering::SeqCst);
         }
-        k += 1;
+        if fed + len as u64 >= end_at {
+            let _ = feed.end_locked(&mut w);
+            break;
+        }
+    }
+    if let Some(inner) = inner.upgrade() {
+        let _st = lock(&inner.st);
+        inner.capture_cv.notify_all();
+    }
+}
+
+fn capturing(inner: &Inner, st: &State) -> bool {
+    match &inner.input {
+        Input::Microphone => st.mic_started > st.mic_ended,
+        Input::Samples(_) | Input::Wavs(_) => st
+            .proc
+            .as_ref()
+            .and_then(|p| p.feed.as_ref())
+            .is_some_and(|f| f.capturing()),
     }
 }
 
@@ -1018,7 +1213,9 @@ fn discard_live(st: &mut State) {
 }
 
 impl Inner {
-    fn key_up(&self, st: &mut State) {
+    /// Key up. With `tail`, capture may go on for the release tail (the
+    /// helper decides); without it (a cancel), capture stops at once.
+    fn key_up(&self, st: &mut State, tail: bool) {
         if !st.holding {
             return;
         }
@@ -1028,23 +1225,68 @@ impl Inner {
             let evs = live.session.key_up(now);
             send_all(live, evs);
         }
+        let tail_ms = if tail { st.release_tail_ms } else { 0 };
+        if tail_ms == 0 {
+            st.last_release_tail_ms = Some(0);
+        }
         let Some(p) = st.proc.as_mut() else { return };
         let result = match &self.input {
-            Input::Microphone => write_frame(&p.stdin, &protocol::frame(protocol::MIC_STOP, &[])),
-            Input::Samples(_) | Input::Wavs(_) => {
-                let mut w = lock(&p.stdin);
-                if let Some(stop) = p.feeder_stop.take() {
-                    stop.store(true, Ordering::SeqCst);
+            Input::Microphone => write_frame(
+                &p.stdin,
+                &protocol::frame(protocol::MIC_STOP, &tail_ms.to_le_bytes()),
+            ),
+            Input::Samples(_) | Input::Wavs(_) => match p.feed.clone() {
+                None => write_frame(&p.stdin, &protocol::frame(protocol::END, &[])),
+                Some(f) if tail_ms == 0 => f.end(),
+                Some(f) => {
+                    // Feed on for at most the tail asked; the helper's
+                    // answer may shorten it (speech had ended: none).
+                    let mut w = lock(&p.stdin);
+                    if f.capturing() {
+                        st.tails_asked += 1;
+                        let fed = f.fed.load(Ordering::SeqCst);
+                        f.up_at.store(fed, Ordering::SeqCst);
+                        f.end_at.store(fed + samples_of(tail_ms), Ordering::SeqCst);
+                        f.tail_no.store(st.tails_asked, Ordering::SeqCst);
+                        w.write_all(&protocol::frame(protocol::TAIL, &tail_ms.to_le_bytes()))
+                            .and_then(|_| w.flush())
+                            .map_err(|e| {
+                                VoiceError::Runtime(format!("speech helper pipe closed: {e}"))
+                            })
+                    } else {
+                        Ok(())
+                    }
                 }
-                w.write_all(&protocol::frame(protocol::END, &[]))
-                    .and_then(|_| w.flush())
-                    .map_err(|e| VoiceError::Runtime(format!("speech helper pipe closed: {e}")))
-            }
+            },
         };
         if let Err(e) = result {
             st.last_error = Some(e);
         }
     }
+
+    /// Ends a release tail in progress at once (cancel, or a new key down).
+    fn cut_tail(&self, st: &mut State) {
+        let Some(p) = st.proc.as_mut() else { return };
+        let result = match &self.input {
+            Input::Microphone if st.mic_started > st.mic_ended => write_frame(
+                &p.stdin,
+                &protocol::frame(protocol::MIC_STOP, &0u32.to_le_bytes()),
+            ),
+            Input::Microphone => Ok(()),
+            Input::Samples(_) | Input::Wavs(_) => match p.feed.take() {
+                Some(f) => f.end(),
+                None => Ok(()),
+            },
+        };
+        if let Err(e) = result {
+            st.last_error = Some(e);
+        }
+    }
+}
+
+/// Samples in `ms` milliseconds of 16 kHz audio.
+fn samples_of(ms: u32) -> u64 {
+    u64::from(ms) * u64::from(crate::audio::SAMPLE_RATE) / 1000
 }
 
 impl Transcriber for LocalTranscriber {
@@ -1074,8 +1316,11 @@ impl Transcriber for LocalTranscriber {
         // before: the user may have granted it since. The helper reads the
         // permission again at each press; a refused press closes its channel
         // without a final and `take_error` says `NotPermitted`.
-        // A second key down without a key up ends the first press.
-        inner.key_up(&mut st);
+        // A second key down without a key up ends the first press, and a
+        // key down during a release tail ends the tail: the new press
+        // starts clean.
+        inner.key_up(&mut st, false);
+        inner.cut_tail(&mut st);
         let Some(p) = st.proc.as_mut() else {
             return Err(VoiceError::Runtime("speech helper is not running".into()));
         };
@@ -1089,16 +1334,17 @@ impl Transcriber for LocalTranscriber {
         match played {
             None => {
                 write_frame(&p.stdin, &protocol::frame(protocol::MIC_START, &[]))?;
+                st.mic_started += 1;
             }
             Some(samples) => {
                 write_frame(
                     &p.stdin,
                     &protocol::frame(protocol::BEGIN, &now_ms().to_le_bytes()),
                 )?;
-                let stop = Arc::new(AtomicBool::new(false));
-                p.feeder_stop = Some(Arc::clone(&stop));
-                let (chunk, stdin) = (inner.chunk, Arc::clone(&p.stdin));
-                std::thread::spawn(move || feed(samples, chunk, stdin, stop));
+                let f = Arc::new(Feed::new(Arc::clone(&p.stdin)));
+                p.feed = Some(Arc::clone(&f));
+                let (chunk, weak) = (inner.chunk, Arc::downgrade(inner));
+                std::thread::spawn(move || feed(samples, chunk, f, weak));
             }
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1119,12 +1365,13 @@ impl Transcriber for LocalTranscriber {
         st.last_heard = None;
         st.last_final = None;
         st.last_partial = None;
+        st.last_release_tail_ms = None;
         Ok(rx)
     }
 
     fn stop(&self) {
         let mut st = lock(&self.inner.st);
-        self.inner.key_up(&mut st);
+        self.inner.key_up(&mut st, true);
     }
 
     fn last_utterance_audio(&self) -> Option<AudioClip> {
@@ -1145,13 +1392,13 @@ impl Drop for LocalTranscriber {
         let proc = {
             let mut st = lock(&self.inner.st);
             st.shutting_down = true;
-            self.inner.key_up(&mut st);
+            self.inner.key_up(&mut st, false);
             st.sessions.clear();
             st.proc.take()
         };
         let Some(mut p) = proc else { return };
-        if let Some(stop) = &p.feeder_stop {
-            stop.store(true, Ordering::SeqCst);
+        if let Some(f) = p.feed.take() {
+            f.abandon();
         }
         let _ = write_frame(&p.stdin, &protocol::frame(protocol::QUIT, &[]));
         let deadline = Instant::now() + Duration::from_secs(2);

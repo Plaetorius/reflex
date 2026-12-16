@@ -23,12 +23,19 @@
 //!   (`set_front_phrases`), for the presses of `--front-presses 7,8,9`
 //!   (1-based; default every press).
 //!
+//! - `--release-tail-ms N` (default 0): the release tail at each key up
+//!   (`TranscriberConfig::release_tail_ms`); each press prints the tail the
+//!   helper gave (0: speech had ended). A kept file ends at its key up, so
+//!   with `--tail-ms 0` the helper sees what it saw live at key up;
 //! - `--short-ms N`: only the presses of N ms or less;
 //! - `--diag`: per press, the capture timing of the index (`first_sample_ms`,
 //!   `start_ms`), where speech energy starts and ends in the clip, the level
 //!   of its first 20 ms against the speech threshold (speech already at the
 //!   first sample suggests a clipped first sound), and the final model's
-//!   encoder frames (80 ms each) for the clip and for its speech.
+//!   encoder frames (80 ms each) for the clip and for its speech;
+//!   `SPEECH AT END` when speech energy reaches the end of the clip (the key
+//!   went up while speaking), and how long the clip is quiet at its end;
+//! - `--diag-only`: the `--diag` lines, without replaying.
 //!
 //! Labels: a press whose index line has `said` (practice mode), or whose
 //! file is in `DIR/labels.jsonl`, is scored right or wrong against it for
@@ -89,9 +96,14 @@ fn diag(path: &std::path::Path, e: &IndexEntry) -> String {
     let threshold = (floor + det.above_floor_db).max(det.min_level_dbfs);
     let first = levels.first().copied().unwrap_or(-100.0);
     let bounds = det.bounds(&samples);
+    // How long the clip has been quiet at its end (key up), as the helper's
+    // release tail rule sees it: frames below the speech threshold, and
+    // below it and 20 dB under the loudest frame.
+    let peak = levels.iter().copied().fold(-200.0, f64::max);
+    let quiet = |limit: f64| levels.iter().rev().take_while(|&&l| l < limit).count() * 20;
     let frames = |n: usize| n.div_ceil(1280);
     format!(
-        "dur {} ms, first sample {:?} ms, engine {:?} ms, speech {}, first 20 ms {:.0} dB (threshold {:.0}){}, frames {} (speech {})",
+        "dur {} ms, first sample {:?} ms, engine {:?} ms, speech {}, first 20 ms {:.0} dB (threshold {:.0}){}, frames {} (speech {}), quiet at end {} ms ({} ms 20 dB under peak){}",
         e.duration_ms,
         e.first_sample_ms.map(|x| x.round()),
         e.start_ms.map(|x| x.round()),
@@ -105,6 +117,14 @@ fn diag(path: &std::path::Path, e: &IndexEntry) -> String {
         if first >= threshold { " SPEECH AT START" } else { "" },
         frames(samples.len()),
         bounds.map_or(0, |b| frames(((b.end_s - b.start_s) * 16_000.0) as usize)),
+        quiet(threshold),
+        quiet(threshold.min(peak - 20.0)),
+        // Speech still going when the key went up (the clip ends at key up).
+        if bounds.is_some_and(|b| b.end_s * 1000.0 + 40.0 >= e.duration_ms as f64) {
+            " SPEECH AT END"
+        } else {
+            ""
+        },
     )
 }
 
@@ -370,6 +390,7 @@ fn pass(
     let mut out = Vec::new();
     sounds.clear();
     let mut lat = Vec::new();
+    let mut tails = 0usize;
     for (i, e) in entries.iter().enumerate() {
         let n = i + 1;
         let in_front = front_presses.as_ref().is_none_or(|l| l.contains(&n));
@@ -401,6 +422,10 @@ fn pass(
         if let Some(ms) = after_up {
             lat.push(ms);
         }
+        let tail_ms = t.last_release_tail_ms().unwrap_or(0);
+        if tail_ms > 0 {
+            tails += 1;
+        }
         if verbose {
             if text.is_empty() && !partial.is_empty() {
                 println!("     empty final after the partial {partial:?}");
@@ -410,7 +435,7 @@ fn pass(
                 println!("     {} finals in one press: {all:?}", all.len());
             }
             println!(
-                "{:>3} {} {:>5} ms  {}  kept {:?}  now {:?}",
+                "{:>3} {} {:>5} ms  tail {:>3}  {}  kept {:?}  now {:?}",
                 n,
                 if norm(&text) == norm(&e.transcript) {
                     "same"
@@ -418,6 +443,7 @@ fn pass(
                     "DIFF"
                 },
                 after_up.map_or("-".into(), |m| m.to_string()),
+                tail_ms,
                 e.file,
                 e.transcript,
                 text
@@ -462,7 +488,7 @@ fn pass(
         ));
     }
     println!(
-        "{} presses; key up to final p50 {} ms, p95 {} ms, max {} ms",
+        "{} presses, {tails} with a release tail; key up to final p50 {} ms, p95 {} ms, max {} ms",
         entries.len(),
         pct(&mut lat, 0.5),
         pct(&mut lat, 0.95),
@@ -488,9 +514,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let n: u64 = n.parse()?;
         entries.retain(|e| e.duration_ms <= n);
     }
-    if std::env::args().any(|a| a == "--diag") {
+    if std::env::args().any(|a| a == "--diag" || a == "--diag-only") {
         for (i, e) in entries.iter().enumerate() {
             println!("{:>3} {}  {}", i + 1, e.file, diag(&dir.join(&e.file), e));
+        }
+        if std::env::args().any(|a| a == "--diag-only") {
+            return Ok(());
         }
     }
     let front = arg("--front")
@@ -508,6 +537,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         input: Input::Wavs(TestWavs::new(TestSource::Files(played))),
         models_dir: arg("--models").map(PathBuf::from),
         helper: arg("--helper").map(PathBuf::from),
+        release_tail_ms: arg("--release-tail-ms")
+            .map(|s| s.parse())
+            .transpose()?
+            .unwrap_or(0),
         short_mode_ms: arg("--short-mode-ms")
             .map(|s| s.parse())
             .transpose()?

@@ -55,6 +55,9 @@ pub enum Change {
     SpeedMode(reflex_types::SpeedMode),
     /// `background_mode`.
     BackgroundMode(bool),
+    /// `tier2.enabled`. Only in a build with the tier 2 runtime
+    /// ([`crate::tier2::AVAILABLE`]).
+    Tier2Enabled(bool),
 }
 
 /// The words of a speed mode, as in `config.yaml` and `settings`.
@@ -96,6 +99,10 @@ impl Change {
             "show_cursor" => Change::ShowCursor(flag()?),
             "learn_enabled" => Change::LearnEnabled(flag()?),
             "background_mode" => Change::BackgroundMode(flag()?),
+            "tier2_enabled" if crate::tier2::AVAILABLE => Change::Tier2Enabled(flag()?),
+            "tier2_enabled" => {
+                return Err("set_setting: tier2_enabled: this build has no tier 2 runtime".into())
+            }
             "speed_mode" => Change::SpeedMode(match value.as_str() {
                 Some("deliberate") => reflex_types::SpeedMode::Deliberate,
                 Some("balanced") => reflex_types::SpeedMode::Balanced,
@@ -138,6 +145,7 @@ impl Change {
             Change::LearnEnabled(v) => (&["learn", "enabled"], v.to_string()),
             Change::SpeedMode(v) => (&["speed_mode"], speed_name(v).to_owned()),
             Change::BackgroundMode(v) => (&["background_mode"], v.to_string()),
+            Change::Tier2Enabled(v) => (&["tier2", "enabled"], v.to_string()),
         }
     }
 
@@ -158,6 +166,7 @@ impl Change {
             Change::LearnEnabled(v) => c.learn.enabled = v,
             Change::SpeedMode(v) => c.speed_mode = v,
             Change::BackgroundMode(v) => c.background_mode = v,
+            Change::Tier2Enabled(v) => c.tier2.enabled = v,
         }
     }
 }
@@ -183,6 +192,8 @@ pub struct Values {
     pub speed_mode: reflex_types::SpeedMode,
     /// `background_mode`.
     pub background_mode: bool,
+    /// `tier2.enabled`.
+    pub tier2_enabled: bool,
 }
 
 impl From<&Config> for Values {
@@ -197,6 +208,7 @@ impl From<&Config> for Values {
             learn_enabled: c.learn.enabled,
             speed_mode: c.speed_mode,
             background_mode: c.background_mode,
+            tier2_enabled: c.tier2.enabled,
         }
     }
 }
@@ -529,6 +541,8 @@ pub enum SessionSetting {
     Speed(reflex_types::SpeedMode),
     /// Real input inside the app (pointer left alone) or driving.
     Background(bool),
+    /// Use tier 2, the local decision model, or not (see [`crate::tier2`]).
+    Tier2(bool),
 }
 
 /// Builds the fallback when it is turned on, and its note.
@@ -584,6 +598,9 @@ impl SettingsHost {
             learn_enabled: v.learn_enabled,
             speed_mode: Some(speed_name(v.speed_mode).to_owned()),
             background_mode: Some(v.background_mode),
+            // Offered only when this build can run it: the shell's switch
+            // stays disabled otherwise.
+            tier2_enabled: crate::tier2::AVAILABLE.then_some(v.tier2_enabled),
             recordings: (self.recordings)(),
             spend_today_usd: spend.map(|s| s.0),
             spend_month_usd: spend.map(|s| s.1),
@@ -637,6 +654,10 @@ impl SettingsHost {
             Change::BackgroundMode(on) => {
                 self.values.background_mode = on;
                 applied.session = Some(Input::Setting(SessionSetting::Background(on)));
+            }
+            Change::Tier2Enabled(on) => {
+                self.values.tier2_enabled = on;
+                applied.session = Some(Input::Setting(SessionSetting::Tier2(on)));
             }
             Change::LearnEnabled(on) => {
                 self.values.learn_enabled = on;

@@ -368,7 +368,7 @@ pub struct Learn {
 }
 
 /// Everything in `config.yaml`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// The key held to talk.
@@ -392,6 +392,9 @@ pub struct Config {
     pub menus: Menus,
     /// Learning routines from step-planned requests.
     pub learn: Learn,
+    /// Tier 2, the local decision model. Off by default; it loads only in
+    /// a build with the `tier2` feature (see [`crate::tier2`]).
+    pub tier2: reflex_decide::Tier2Config,
     /// Keep the request text in the logs (`logs/requests.jsonl` and the
     /// files beside it). When false every record is written with its
     /// request text empty (routine, outcome and timings kept), typed text
@@ -442,6 +445,7 @@ impl Default for Config {
             project_dirs: Vec::new(),
             menus: Menus::default(),
             learn: Learn::default(),
+            tier2: reflex_decide::Tier2Config::default(),
             log_text: true,
             keep_audio: false,
             show_cursor: true,
@@ -543,6 +547,14 @@ menus:
 # it has worked with another value and twice more; a failed check puts it
 # back to asking.
 learn:
+  enabled: false
+
+# Tier 2: a small model on this Mac that picks among your routines when no
+# phrase matched exactly. Nothing leaves the Mac. Only in a build with the
+# tier2 feature, with the model fetched first (`reflex-decide fetch`). A
+# routine it picks that is risky or not yet active asks \"I think you mean:
+# ... Run it?\" first.
+tier2:
   enabled: false
 ";
 

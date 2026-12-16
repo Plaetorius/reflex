@@ -11,9 +11,9 @@
 //!   ([`reflex_match::bench::simulate`]) and scored by
 //!   [`reflex_match::bench::report`]. Scored twice: no app in front (a typed
 //!   request) and the expected routine's app in front.
-//! - **Misheard corpus**: `reflex_match::bench::MISHEARD` (short commands
-//!   the speech model misheard, with what was meant), with its installed
-//!   apps, `reflex_match::bench::MISHEARD_APPS` ([`misheard_apps`]). Scored as
+//! - **Misheard corpus**: `reflex_match::bench::MISHEARD` (invented
+//!   mishearings of short commands, with what was meant), with its app
+//!   list, `reflex_match::bench::MISHEARD_APPS` ([`misheard_apps`]). Scored as
 //!   the test does: with Calendar in front, then with no app in front.
 //!
 //! Time to decision is the wall time of one `Matcher::on_event` call, on

@@ -368,10 +368,6 @@ pub const DEFAULT_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(2);
 /// Default wait for LaunchServices to report a launch.
 pub const DEFAULT_LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How long a quit keeps asking an app that refuses it because it is still
-/// finishing its launch.
-pub const QUIT_ACCEPT_WAIT: Duration = Duration::from_secs(5);
-
 impl Default for MacInput {
     fn default() -> Self {
         Self::new()
@@ -1007,17 +1003,12 @@ impl MacInput {
         for app in self.instances(name)? {
             // Normal termination: the app may ask to save. Never forced.
             // An app still finishing its launch refuses (`terminate`
-            // returns false) and would stay: asked again until it accepts,
-            // at most `QUIT_ACCEPT_WAIT`.
-            let started = Instant::now();
-            while !app.terminate() && !app.isTerminated() {
-                if started.elapsed() >= QUIT_ACCEPT_WAIT {
-                    return Err(ActError::Platform(format!(
-                        "{name} did not accept the quit within {} ms (still launching?)",
-                        QUIT_ACCEPT_WAIT.as_millis()
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(100));
+            // returns NO): reported at once, never retried here; the
+            // engine decides, through its gated path.
+            if !app.terminate() && !app.isTerminated() {
+                return Err(ActError::Platform(format!(
+                    "{name} did not accept the quit (still launching?)"
+                )));
             }
         }
         Ok(())
@@ -1405,6 +1396,38 @@ impl AppControl for MacInput {
 
     fn bundle_id(&self, app: &AppId) -> Option<String> {
         MacInput::bundle_id(self, app.as_str())
+    }
+
+    fn processes(&self, app: &AppId) -> Option<Vec<crate::AppProcess>> {
+        let instances = self.instances(app.as_str()).ok()?;
+        Some(
+            instances
+                .iter()
+                .map(|a| crate::AppProcess {
+                    pid: a.processIdentifier(),
+                    launched_unix_ms: a.launchDate().and_then(|d| {
+                        let secs = d.timeIntervalSince1970();
+                        (secs.is_finite() && secs > 0.0).then_some((secs * 1000.0) as u64)
+                    }),
+                    active: a.isActive(),
+                    hidden: Some(a.isHidden()),
+                })
+                .collect(),
+        )
+    }
+
+    fn quit_process(&self, app: &AppId, pid: i32) -> Result<(), ActError> {
+        let instance = self
+            .instances(app.as_str())?
+            .into_iter()
+            .find(|a| a.processIdentifier() == pid)
+            .ok_or_else(|| ActError::NotFound(format!("{app} process {pid} is not running")))?;
+        if !instance.terminate() && !instance.isTerminated() {
+            return Err(ActError::Platform(format!(
+                "{app} did not accept the quit (still launching?)"
+            )));
+        }
+        Ok(())
     }
 
     fn pid(&self, app: &AppId) -> Option<Result<Option<i32>, ActError>> {

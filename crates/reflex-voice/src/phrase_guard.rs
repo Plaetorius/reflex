@@ -155,7 +155,7 @@ mod tests {
     fn extra_heard_words_keep_what_was_heard() {
         assert!(refuse("switch to Safari", "Switch back to Safari.", "").is_some());
         assert!(refuse("open Slack", "Open Slack now.", "").is_some());
-        assert!(refuse("open iTerm", "Open it on", "").is_some());
+        assert!(refuse("open iTerm", "Open it up", "").is_some());
         // Fillers may go; misheard words may change.
         assert_eq!(refuse("close Slack", "Close the slick.", ""), None);
         assert_eq!(refuse("close Slack", "Um, close lark.", ""), None);

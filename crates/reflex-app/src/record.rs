@@ -332,7 +332,8 @@ fn merged_outcome(facts: &RequestFacts, runs: &[RequestRecord], ok: bool) -> Str
 
 /// Merges the records of the runs of one request into one.
 ///
-/// - No run: a record with nothing done and `ok = false`.
+/// - No run: a record with nothing done, `ok = false` unless the request
+///   was answered with a reply (not failed).
 /// - One run: that record, under the request's id and text.
 /// - Several: the earliest request end and first action, the steps and
 ///   confirmations summed, routine, app, route and tier of the last run,
@@ -340,6 +341,9 @@ fn merged_outcome(facts: &RequestFacts, runs: &[RequestRecord], ok: bool) -> Str
 ///   only then.
 pub fn merge(facts: &RequestFacts, runs: &[RequestRecord]) -> RequestRecord {
     let Some(last) = runs.last() else {
+        // Nothing ran: a failure, unless the request was answered (a
+        // reply), which is a success with nothing done.
+        let ok = !facts.failed;
         return RequestRecord {
             request_id: facts.id.clone(),
             request: facts.text.clone(),
@@ -353,10 +357,10 @@ pub fn merge(facts: &RequestFacts, runs: &[RequestRecord]) -> RequestRecord {
             steps_run: 0,
             steps_skipped: 0,
             confirmations: 0,
-            ok: false,
+            ok,
             source: Some(facts.source),
             dry_run: facts.dry_run,
-            outcome: Some(merged_outcome(facts, runs, false)),
+            outcome: Some(merged_outcome(facts, runs, ok)),
         };
     };
     let ok = !facts.failed && runs.iter().all(|r| r.ok);
@@ -872,9 +876,11 @@ mod tests {
 
     #[test]
     fn nothing_ran() {
-        let r = merge(&facts(false), &[]);
+        let r = merge(&facts(true), &[]);
         assert!(!r.ok);
         assert_eq!(r.routine, None);
         assert_eq!(r.request_end_unix_ms, 100);
+        // Answered with a reply: nothing ran, and that is a success.
+        assert!(merge(&facts(false), &[]).ok);
     }
 }

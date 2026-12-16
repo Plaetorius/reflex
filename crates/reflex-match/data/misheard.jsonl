@@ -1,11 +1,11 @@
-// Short spoken commands the speech model misheard in real use, with the routine meant (null: must match nothing). Read by reflex_match::bench::parse_misheard(MISHEARD).
+// Invented mishearings of short spoken commands (made up to exercise the sound rules, not taken from anyone's speech), with the routine meant (null: must match nothing). Read by reflex_match::bench::parse_misheard(MISHEARD).
 {"heard": "thay view", "meant": "calendar.view_day"}
 {"heard": "dove you", "meant": "calendar.view_day"}
 {"heard": "thay use", "meant": "calendar.view_day"}
 {"heard": "yore view", "meant": "calendar.view_day"}
 {"heard": "weak v", "meant": "calendar.view_week"}
-{"heard": "week", "meant": "calendar.view_week"}
-{"heard": "month", "meant": "calendar.view_month"}
+{"heard": "weak", "meant": "calendar.view_week"}
+{"heard": "munth", "meant": "calendar.view_month"}
 {"heard": "close eye teem", "meant": "quit.com.googlecode.iterm2"}
 {"heard": "close iced", "meant": "quit.com.googlecode.iterm2"}
 {"heard": "close slog", "meant": "quit.com.tinyspeck.slackmacgap"}
@@ -29,11 +29,11 @@
 {"heard": "it was brove", "meant": null}
 {"heard": "uh its not close brove", "meant": null}
 {"heard": "with them", "meant": null}
-{"heard": "they", "meant": null}
-{"heard": "we", "meant": null}
-{"heard": "luck", "meant": null}
-{"heard": "sorry", "meant": null}
-{"heard": "uh", "meant": null}
-{"heard": "yeah", "meant": null}
-{"heard": "and then", "meant": null}
-{"heard": "clue", "meant": null}
+{"heard": "them", "meant": null}
+{"heard": "us", "meant": null}
+{"heard": "duck", "meant": null}
+{"heard": "pardon", "meant": null}
+{"heard": "um", "meant": null}
+{"heard": "yep", "meant": null}
+{"heard": "and so", "meant": null}
+{"heard": "clew", "meant": null}

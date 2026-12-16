@@ -33,10 +33,12 @@ pub mod pick;
 pub mod practice;
 pub mod protocol;
 pub mod record;
+pub mod reply;
 pub mod serve;
 pub mod session;
 pub mod settings;
 pub mod setup;
+pub mod tier2;
 pub mod vocab;
 
 pub use config::Config;

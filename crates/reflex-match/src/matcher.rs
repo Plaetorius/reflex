@@ -1415,7 +1415,7 @@ impl Matcher {
     ///    said as written that ends the transcript, none of them a
     ///    negation, a question word or a subject pronoun (`okay quick quit
     ///    chrome`; never `should i quit chrome`, `i told him to quit
-    ///    chrome`, `it's not close brave`).
+    ///    chrome`, `its not close brove`).
     ///
     /// The command must end the transcript (`open brave no` and `quit
     /// chrome no wait` match nothing), and a command starts with a verb
@@ -1615,7 +1615,7 @@ impl Matcher {
                     ));
                 }
                 // A negation or correction that matches no command (`no not
-                // that`, `it's not close brave`) is not a command: it goes
+                // that`, `its not close brove`) is not a command: it goes
                 // to no model and no plan.
                 if let Some(w) = req.words.iter().find(|w| is_correction(w)) {
                     return Ok(self.decision(

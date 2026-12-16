@@ -18,8 +18,15 @@ pub const AUDIO: u8 = b'A';
 pub const END: u8 = b'E';
 /// Open the default microphone and begin an utterance (key down).
 pub const MIC_START: u8 = b'M';
-/// Close the microphone and end the utterance (key up).
+/// Key up: end the utterance and close the microphone. Payload: empty, or
+/// a `u32` little-endian release tail in ms: keep capturing that long after
+/// key up unless speech has already ended (the helper decides, and reports
+/// it in a `tail` line). A tail of 0 during an earlier tail cuts it now.
 pub const MIC_STOP: u8 = b'S';
+/// Fed audio only: the caller released the key and offers to keep feeding a
+/// release tail. Payload: `u32` little-endian ms. The helper answers with a
+/// `tail` line: how much to feed before [`END`] (0: end now).
+pub const TAIL: u8 = b'T';
 /// The caller's phrases (app names, routine triggers): a UTF-8 JSON array of
 /// strings. Replaces the previous list. Each final is scored against them.
 pub const PHRASES: u8 = b'P';
@@ -98,6 +105,9 @@ pub struct CaptureTiming {
     pub tail_ms: Option<f64>,
     /// Whether the buffer holding key up arrived before the helper gave up.
     pub tail_complete: bool,
+    /// The release tail granted at key up, in ms (see [`MIC_STOP`]); `None`
+    /// from a helper without release tails.
+    pub release_tail_ms: Option<u32>,
 }
 
 impl std::fmt::Display for CaptureTiming {
@@ -105,7 +115,7 @@ impl std::fmt::Display for CaptureTiming {
         let ms = |x: Option<f64>| x.map_or("none".to_string(), |v| format!("{v:.0} ms"));
         write!(
             f,
-            "key down to first captured sample {} (engine start {:.0} ms, {}); audio after key up {}{}",
+            "key down to first captured sample {} (engine start {:.0} ms, {}); audio after key up {}{}{}",
             ms(self.first_sample_ms),
             self.start_ms,
             if self.prepared {
@@ -114,6 +124,10 @@ impl std::fmt::Display for CaptureTiming {
                 "engine made at key down"
             },
             ms(self.tail_ms),
+            match self.release_tail_ms {
+                Some(t) => format!(" (release tail {t} ms)"),
+                None => String::new(),
+            },
             if self.tail_complete {
                 ""
             } else {
@@ -222,6 +236,12 @@ pub enum HelperLine {
     /// Capture timing of the microphone press that just ended, before its
     /// clip.
     Capture(CaptureTiming),
+    /// The release tail granted at key up: capture goes on this long after
+    /// key up (0: speech had ended, none).
+    Tail {
+        /// Milliseconds.
+        ms: u32,
+    },
     /// Something failed.
     Error {
         /// `not_permitted`, `no_input`, `load`, `runtime`, or empty.
@@ -275,6 +295,13 @@ pub fn parse_line(line: &str) -> Result<HelperLine, String> {
             }
         }
         Some("done") => HelperLine::Done,
+        Some("tail") => HelperLine::Tail {
+            ms: v
+                .get("ms")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0)
+                .min(10_000) as u32,
+        },
         Some("sound") => parse_sound(&v)?,
         Some("hypotheses") => HelperLine::Hypotheses(Hypotheses {
             heard: s("heard"),
@@ -318,6 +345,10 @@ pub fn parse_line(line: &str) -> Result<HelperLine, String> {
                 held_ms: f("held_ms"),
                 tail_ms: f("tail_ms"),
                 tail_complete: b("tail_complete"),
+                release_tail_ms: v
+                    .get("release_tail_ms")
+                    .and_then(|x| x.as_u64())
+                    .map(|x| x.min(10_000) as u32),
             })
         }
         Some("error") => HelperLine::Error {
@@ -537,5 +568,17 @@ mod tests {
             panic!("{l:?}")
         };
         assert_eq!((h.lead, h.short, h.low_confidence), (Some(1.5), true, true));
+    }
+
+    #[test]
+    fn tail_line() {
+        assert_eq!(
+            parse_line(r#"{"ev":"tail","ms":250}"#),
+            Ok(HelperLine::Tail { ms: 250 })
+        );
+        assert_eq!(
+            parse_line(r#"{"ev":"tail","ms":0}"#),
+            Ok(HelperLine::Tail { ms: 0 })
+        );
     }
 }

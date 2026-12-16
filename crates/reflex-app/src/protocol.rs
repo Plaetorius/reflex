@@ -181,6 +181,10 @@ pub struct SettingsInfo {
     /// Real input acts inside the app, the pointer left alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_mode: Option<bool>,
+    /// `tier2.enabled`: tier 2, the local decision model. Only in a build
+    /// with its runtime; absent otherwise (the switch stays disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier2_enabled: Option<bool>,
     /// How many presses are kept. Absent when the folder cannot be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recordings: Option<u64>,
@@ -244,7 +248,9 @@ pub enum Out {
     Status {
         /// The state.
         state: State,
-        /// One line for the overlay: "Done in 412 ms", "Failed: why".
+        /// One line for the overlay: empty on `done` (a success shows no
+        /// text), "Dry run: <intended> (not done)", "Failed: why". Never
+        /// a time: that is in `ms` (data) and the records only.
         line: String,
         /// Time-to-done in milliseconds, on `done` when measured.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -270,6 +276,17 @@ pub enum Out {
         /// Its pieces.
         parts: Vec<CorrectedPart>,
     },
+    /// The user's own final words (a typed request as typed), sent on
+    /// every final before `corrected` and `intended`, so the shell can
+    /// show them beside the intended outcome. `parts` has the `corrected`
+    /// shape, and is left out when nothing was corrected.
+    Heard {
+        /// The words as heard.
+        text: String,
+        /// The corrected pieces, when a correction changed something.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        parts: Vec<CorrectedPart>,
+    },
     /// The intended outcome, before any action.
     Intended {
         /// The sentence.
@@ -280,10 +297,18 @@ pub enum Out {
         /// The question.
         text: String,
     },
-    /// Text from the fallback model.
+    /// An answer, not an action: a question answered locally ("what time
+    /// is it") or the fallback model's text. `speak`: the shell may say
+    /// it aloud. `id` numbers the replies of this engine.
     Reply {
+        /// Numbers the replies.
+        #[serde(default)]
+        id: u64,
         /// The text.
         text: String,
+        /// The shell may speak it.
+        #[serde(default)]
+        speak: bool,
     },
     /// A step, "would ..." in dry run.
     Step {
@@ -540,9 +565,17 @@ impl From<&Status> for Out {
             Status::Idle => (State::Idle, None, false, None),
             Status::Listening => (State::Listening, None, false, None),
             Status::Working => (State::Working, None, false, None),
-            Status::Done { ms, dry_run } => (State::Done, *ms, *dry_run, None),
+            Status::Done { ms, dry_run, .. } => (State::Done, *ms, *dry_run, None),
             Status::Failed(why) => (State::Failed, None, false, Some(why.clone())),
             Status::Stopped => (State::Stopped, None, false, None),
+            // A press with no words: `reason` `no_speech`, which the shell
+            // shows neutral (not as a failure), with its line.
+            Status::NothingHeard => (
+                State::Failed,
+                None,
+                false,
+                Some(crate::outcome::NO_SPEECH.to_owned()),
+            ),
         };
         Out::Status {
             state,
@@ -569,9 +602,19 @@ impl From<UiEvent> for Out {
                     })
                     .collect(),
             },
+            UiEvent::Heard { text, parts } => Out::Heard {
+                text,
+                parts: parts
+                    .into_iter()
+                    .map(|p| CorrectedPart {
+                        text: p.text,
+                        heard: p.heard,
+                    })
+                    .collect(),
+            },
             UiEvent::Intended(text) => Out::Intended { text },
             UiEvent::Ask(text) => Out::Ask { text },
-            UiEvent::Reply(text) => Out::Reply { text },
+            UiEvent::Reply { id, text, speak } => Out::Reply { id, text, speak },
             UiEvent::Step(text) => Out::Step { text },
             UiEvent::Notice(text) => Out::Notice { text },
             UiEvent::Mode(m) => Out::Mode { mode: m.into() },
@@ -711,9 +754,10 @@ mod tests {
         assert_eq!(
             encode(&Out::from(&Status::Done {
                 ms: Some(12),
-                dry_run: false
+                dry_run: false,
+                what: Some("Open Notes".into()),
             })),
-            r#"{"type":"status","state":"done","line":"Done in 12 ms","ms":12,"dry_run":false}"#
+            r#"{"type":"status","state":"done","line":"","ms":12,"dry_run":false}"#
         );
         assert_eq!(decode(r#"{"type":"talk_down"}"#), Ok(In::TalkDown));
         assert_eq!(
@@ -757,6 +801,7 @@ mod tests {
             learn_enabled: false,
             speed_mode: Some("balanced".into()),
             background_mode: Some(false),
+            tier2_enabled: None,
             recordings: Some(12),
             spend_today_usd: Some(0.04),
             spend_month_usd: Some(1.2),
@@ -859,6 +904,7 @@ mod tests {
                     learn_enabled: true,
                     speed_mode: Some("fast".into()),
                     background_mode: None,
+                    tier2_enabled: Some(false),
                     recordings: None,
                     spend_today_usd: Some(0.02),
                     spend_month_usd: None,

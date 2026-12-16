@@ -18,6 +18,7 @@ use reflex_act::{
 use reflex_ax::EventChecker;
 use reflex_gate::WordGate;
 use reflex_types::*;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,11 +31,6 @@ struct Hold {
     pick: fn(&StepAction) -> bool,
     held: Mutex<Option<StepAction>>,
     used: Mutex<bool>,
-    /// When set, the held input is applied on a thread after this delay.
-    release_after: Option<Duration>,
-    /// When set, the held input is applied a second time after this delay,
-    /// as an app that duplicated it.
-    echo_after: Option<Duration>,
 }
 
 impl Hold {
@@ -50,25 +46,7 @@ impl InputSink for Hold {
         let mut used = self.used.lock().unwrap();
         if !*used && (self.pick)(action) {
             *used = true;
-            if let Some(delay) = self.echo_after {
-                let world = self.world.clone();
-                let action = action.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(delay);
-                    world.perform(Some(&APP_ID.into()), &action, true).unwrap();
-                });
-            }
-            match self.release_after {
-                Some(delay) => {
-                    let world = self.world.clone();
-                    let action = action.clone();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(delay);
-                        world.perform(Some(&APP_ID.into()), &action, true).unwrap();
-                    });
-                }
-                None => *self.held.lock().unwrap() = Some(action.clone()),
-            }
+            *self.held.lock().unwrap() = Some(action.clone());
             return Ok(());
         }
         drop(used);
@@ -77,24 +55,17 @@ impl InputSink for Hold {
 }
 
 /// Runs `steps` once with the first input `pick` selects held, then
-/// releases it (when not released by a timer). Returns the last step's
-/// outcome and the world after the release.
-fn run(
-    steps: Vec<Step>,
-    pick: fn(&StepAction) -> bool,
-    release_after: Option<Duration>,
-) -> (StepOutcome, Arc<FixtureWorld>) {
-    let (out, world) = run_full(steps, pick, release_after, None, None);
+/// releases it after the run. Returns the last step's outcome and the
+/// world after the release.
+fn run(steps: Vec<Step>, pick: fn(&StepAction) -> bool) -> (StepOutcome, Arc<FixtureWorld>) {
+    let (out, world) = run_full(steps, pick, None);
     (out.steps.last().unwrap().clone(), world)
 }
 
-/// [`run`] with an echo of the held input and a routine goal; returns the
-/// whole outcome.
+/// [`run`] with a routine goal; returns the whole outcome.
 fn run_full(
     steps: Vec<Step>,
     pick: fn(&StepAction) -> bool,
-    release_after: Option<Duration>,
-    echo_after: Option<Duration>,
     goal: Option<&str>,
 ) -> (RunOutcome, Arc<FixtureWorld>) {
     let world = Arc::new(FixtureWorld::new());
@@ -103,8 +74,6 @@ fn run_full(
         pick,
         held: Mutex::new(None),
         used: Mutex::new(false),
-        release_after,
-        echo_after,
     });
     let source: Arc<dyn AxSource> = world.clone();
     let exec = Executor::builder(
@@ -144,9 +113,6 @@ fn run_full(
     };
     let ctx = RunContext::new("l1", "late", Tier::Reflex).with_app(APP_ID);
     let out = exec.run_routine(&routine, &SlotValues::new(), &ctx, &CancelToken::new());
-    if let Some(d) = release_after.max(echo_after) {
-        std::thread::sleep(d);
-    }
     hold.release();
     (out, world)
 }
@@ -179,7 +145,7 @@ fn set_search(v: &str) -> Step {
 fn late_typed_text_is_not_typed_again() {
     let typing =
         Step::new(StepAction::Type("Maria".into())).expecting(r#"value(id=search) == "Maria""#);
-    let (out, world) = run(vec![typing], |a| matches!(a, StepAction::Type(_)), None);
+    let (out, world) = run(vec![typing], |a| matches!(a, StepAction::Type(_)));
     not_sent_twice(&out);
     assert_eq!(world.model().search(), "Maria", "applied once");
 }
@@ -188,7 +154,7 @@ fn late_typed_text_is_not_typed_again() {
 fn a_late_toggle_is_not_pressed_again() {
     let press =
         Step::new(StepAction::AxPress(Selector::id("mute"))).expecting(r#"value(id=mute) == "1""#);
-    let (out, world) = run(vec![press], |a| matches!(a, StepAction::AxPress(_)), None);
+    let (out, world) = run(vec![press], |a| matches!(a, StepAction::AxPress(_)));
     not_sent_twice(&out);
     assert!(world.model().muted(), "toggled once");
 }
@@ -197,22 +163,18 @@ fn a_late_toggle_is_not_pressed_again() {
 fn a_late_relative_key_is_not_pressed_again() {
     let delete =
         Step::new(StepAction::Press("delete".into())).expecting(r#"value(id=search) == "Mari""#);
-    let (out, world) = run(
-        vec![set_search("Maria"), delete],
-        |a| matches!(a, StepAction::Press(_)),
-        None,
-    );
+    let (out, world) = run(vec![set_search("Maria"), delete], |a| {
+        matches!(a, StepAction::Press(_))
+    });
     not_sent_twice(&out);
     assert_eq!(world.model().search(), "Mari", "one character deleted");
 }
 
 #[test]
 fn a_late_set_is_sent_again_and_a_late_landing_changes_nothing() {
-    let (out, world) = run(
-        vec![set_search("Maria")],
-        |a| matches!(a, StepAction::AxSet { .. }),
-        None,
-    );
+    let (out, world) = run(vec![set_search("Maria")], |a| {
+        matches!(a, StepAction::AxSet { .. })
+    });
     assert_eq!(out.status, StepStatus::Done, "{:?}", out.notes);
     assert_eq!(out.deliveries, 2);
     assert_eq!(out.record.retries, 1);
@@ -222,25 +184,9 @@ fn a_late_set_is_sent_again_and_a_late_landing_changes_nothing() {
 #[test]
 fn a_late_focus_is_sent_again() {
     let focus = Step::new(StepAction::AxFocus(Selector::id("mute"))).expecting("focused(id=mute)");
-    let (out, _) = run(vec![focus], |a| matches!(a, StepAction::AxFocus(_)), None);
+    let (out, _) = run(vec![focus], |a| matches!(a, StepAction::AxFocus(_)));
     assert_eq!(out.status, StepStatus::Done, "{:?}", out.notes);
     assert_eq!(out.deliveries, 2);
-}
-
-#[test]
-fn a_late_input_that_lands_during_the_second_wait_passes_once() {
-    let typing =
-        Step::new(StepAction::Type("Maria".into())).expecting(r#"value(id=search) == "Maria""#);
-    // Lands after the first wait ran out, within the second.
-    let (out, world) = run(
-        vec![typing],
-        |a| matches!(a, StepAction::Type(_)),
-        Some(TIMEOUT + TIMEOUT / 2),
-    );
-    assert_eq!(out.status, StepStatus::Done, "{:?}", out.notes);
-    assert_eq!(out.deliveries, 1);
-    assert!(out.notes.iter().any(|n| n.contains("waiting once more")));
-    assert_eq!(world.model().search(), "Maria");
 }
 
 fn open(url: &str, expect: &str) -> Step {
@@ -269,8 +215,6 @@ fn a_late_open_is_not_sent_again_before_a_later_step() {
         steps,
         |a| matches!(a, StepAction::Open(u) if u.ends_with("reset")),
         None,
-        None,
-        None,
     );
     assert!(
         matches!(out.status, RunStatus::CheckFailed { .. }),
@@ -295,8 +239,6 @@ fn a_late_set_before_another_step_is_not_sent_again() {
         vec![set_search("Maria"), press],
         |a| matches!(a, StepAction::AxSet { .. }),
         None,
-        None,
-        None,
     );
     assert_eq!(out.steps.len(), 1, "{:?}", out.status);
     not_sent_twice(&out.steps[0]);
@@ -320,8 +262,6 @@ fn a_late_focus_before_typing_is_sent_again_and_before_a_key_is_not() {
         ],
         pick,
         None,
-        None,
-        None,
     );
     assert_eq!(out.status, RunStatus::Done, "{:?}", out.status);
     assert_eq!(out.steps[1].deliveries, 2);
@@ -332,34 +272,9 @@ fn a_late_focus_before_typing_is_sent_again_and_before_a_key_is_not() {
         vec![mute, focus().expecting("focused(id=search)"), tab],
         pick,
         None,
-        None,
-        None,
     );
     assert_eq!(out.steps.len(), 2, "{:?}", out.status);
     not_sent_twice(&out.steps[1]);
-}
-
-/// A check timed out, the input landed during the second wait and the goal
-/// passed; then the app applied the input once more. The settle read of
-/// the goal catches it: the run does not report success.
-#[test]
-fn a_goal_undone_after_a_timed_out_check_is_not_reported_done() {
-    let typing =
-        Step::new(StepAction::Type("Maria".into())).expecting(r#"value(id=search) == "Maria""#);
-    let (out, world) = run_full(
-        vec![typing],
-        |a| matches!(a, StepAction::Type(_)),
-        Some(TIMEOUT + TIMEOUT / 2),
-        Some(TIMEOUT * 2 + TIMEOUT / 2),
-        Some(r#"value(id=search) == "Maria""#),
-    );
-    assert_eq!(world.model().search(), "MariaMaria");
-    assert!(
-        matches!(&out.status, RunStatus::GoalNotReached { explanation } if explanation.contains("settle")),
-        "{:?} {:?}",
-        out.status,
-        out.notes
-    );
 }
 
 #[test]
@@ -367,10 +282,175 @@ fn a_run_with_no_timed_out_check_is_not_settled() {
     let (out, _) = run_full(
         vec![set_search("Maria")],
         |_| false,
-        None,
-        None,
         Some(r#"value(id=search) == "Maria""#),
     );
     assert_eq!(out.status, RunStatus::Done);
     assert!(!out.notes.iter().any(|n| n.contains("read again after")));
+}
+
+// ----- Event-driven: no wall clock decides the order -----
+
+/// The checker decides when the held input lands: its first wait times out
+/// (the input is held), the next one applies the held input first. When
+/// the routine's goal has been waited for, the next read of the app (the
+/// settle's) applies the echo first, as an app that applied the input once
+/// more.
+struct Script {
+    world: Arc<FixtureWorld>,
+    held: Mutex<Option<StepAction>>,
+    echo: Mutex<Option<StepAction>>,
+    with_echo: bool,
+    goal: Option<Predicate>,
+    calls: AtomicUsize,
+    armed: AtomicBool,
+}
+
+impl InputSink for Script {
+    fn perform(&self, app: Option<&AppId>, action: &StepAction, bg: bool) -> Result<(), ActError> {
+        if matches!(action, StepAction::Type(_)) && self.calls.load(Ordering::SeqCst) == 0 {
+            let mut held = self.held.lock().unwrap();
+            if held.is_none() {
+                *held = Some(action.clone());
+                if self.with_echo {
+                    *self.echo.lock().unwrap() = Some(action.clone());
+                }
+                return Ok(());
+            }
+        }
+        self.world.perform(app, action, bg)
+    }
+}
+
+impl Checker for Script {
+    fn wait_for(
+        &self,
+        app: &AppId,
+        predicate: &Predicate,
+        _: Duration,
+        _: &CancelToken,
+    ) -> CheckOutcome {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return CheckOutcome::TimedOut;
+        }
+        if let Some(a) = self.held.lock().unwrap().take() {
+            self.world.perform(Some(app), &a, true).unwrap();
+        }
+        if self.goal.as_ref() == Some(predicate) {
+            self.armed.store(true, Ordering::SeqCst);
+        }
+        let tree = self.world.snapshot(app).unwrap();
+        if reflex_ax::judge(predicate, &tree) == reflex_ax::Truth::True {
+            CheckOutcome::Passed {
+                app_response: Duration::ZERO,
+                feedback: Duration::ZERO,
+            }
+        } else {
+            CheckOutcome::TimedOut
+        }
+    }
+}
+
+struct ScriptSource(Arc<Script>);
+
+impl AxSource for ScriptSource {
+    fn trusted(&self) -> bool {
+        true
+    }
+    fn frontmost(&self) -> Result<AppId, AxError> {
+        self.0.world.frontmost()
+    }
+    fn snapshot(&self, app: &AppId) -> Result<AxTree, AxError> {
+        if self.0.armed.load(Ordering::SeqCst) {
+            if let Some(a) = self.0.echo.lock().unwrap().take() {
+                self.0.world.perform(Some(app), &a, true).unwrap();
+            }
+        }
+        self.0.world.snapshot(app)
+    }
+    fn subscribe(&self, app: &AppId) -> Result<std::sync::mpsc::Receiver<AxEvent>, AxError> {
+        self.0.world.subscribe(app)
+    }
+}
+
+/// Types "Maria" with the goal `value(id=search) == "Maria"`, the input
+/// held through the first wait; with `echo`, applied once more right after
+/// the goal was seen to hold.
+fn run_scripted(echo: bool) -> (RunOutcome, Arc<FixtureWorld>) {
+    const GOAL: &str = r#"value(id=search) == "Maria""#;
+    let world = Arc::new(FixtureWorld::new());
+    let script = Arc::new(Script {
+        world: world.clone(),
+        held: Mutex::new(None),
+        echo: Mutex::new(None),
+        with_echo: echo,
+        goal: Some(GOAL.parse().unwrap()),
+        calls: AtomicUsize::new(0),
+        armed: AtomicBool::new(false),
+    });
+    let exec = Executor::builder(
+        script.clone(),
+        Arc::new(ScriptSource(script.clone())),
+        script.clone(),
+        Arc::new(WordGate::new()),
+        Arc::new(AutoConfirmer::yes()),
+        Arc::new(ManualKillSwitch::new()),
+    )
+    .mode(ExecMode::Background)
+    .speed(SpeedMode::Fast)
+    .config(ExecConfig {
+        check_timeout: TIMEOUT,
+        ..ExecConfig::default()
+    })
+    .build();
+    let routine = Routine {
+        id: "test.scripted".into(),
+        triggers: vec!["late".into()],
+        negatives: vec![],
+        opposites: vec![],
+        slots: Default::default(),
+        goal: Some(GOAL.into()),
+        verb: None,
+        reversible: true,
+        routes: vec![Route::Ui {
+            steps: vec![Step::new(StepAction::Type("Maria".into())).expecting(GOAL)],
+        }],
+        stats: Stats::default(),
+        valid_for: Some(ValidFor {
+            app: APP_ID.into(),
+            versions: None,
+        }),
+        source: Source::AppMap,
+        status: Status::Active,
+        thresholds: Thresholds::default(),
+        promotion: Promotion::default(),
+    };
+    let ctx = RunContext::new("s1", "late", Tier::Reflex).with_app(APP_ID);
+    let out = exec.run_routine(&routine, &SlotValues::new(), &ctx, &CancelToken::new());
+    (out, world)
+}
+
+#[test]
+fn a_late_input_that_lands_during_the_second_wait_passes_once() {
+    let (out, world) = run_scripted(false);
+    assert_eq!(out.status, RunStatus::Done, "{:?}", out.notes);
+    let step = &out.steps[0];
+    assert_eq!(step.status, StepStatus::Done, "{:?}", step.notes);
+    assert_eq!(step.deliveries, 1);
+    assert!(step.notes.iter().any(|n| n.contains("waiting once more")));
+    assert_eq!(world.model().search(), "Maria");
+}
+
+/// A check timed out, the input landed during the second wait and the goal
+/// passed; then the app applied the input once more, before the settle's
+/// read. The run does not report success.
+#[test]
+fn a_goal_undone_after_a_timed_out_check_is_not_reported_done() {
+    let (out, world) = run_scripted(true);
+    assert_eq!(world.model().search(), "MariaMaria");
+    assert!(
+        matches!(&out.status, RunStatus::GoalNotReached { explanation } if explanation.contains("settle")),
+        "{:?} {:?}",
+        out.status,
+        out.notes
+    );
 }

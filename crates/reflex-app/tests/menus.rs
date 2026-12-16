@@ -646,3 +646,240 @@ fn an_updated_app_holds_its_commands_back_until_checked_again() {
         Some("Fixture was updated; checking this command again")
     );
 }
+
+/// The fixture store, whose routine list fails while `fail` is set: the
+/// matcher cannot be rebuilt.
+struct FlakyStore {
+    inner: Arc<dyn reflex_types::Store>,
+    fail: Arc<std::sync::atomic::AtomicBool>,
+}
+
+type SR<T> = Result<T, reflex_types::StoreError>;
+
+impl reflex_types::Store for FlakyStore {
+    fn put_routine(&self, r: &reflex_types::Routine) -> SR<()> {
+        self.inner.put_routine(r)
+    }
+    fn routine(&self, id: &reflex_types::RoutineId) -> SR<Option<reflex_types::Routine>> {
+        self.inner.routine(id)
+    }
+    fn routines(&self, s: Option<reflex_types::Status>) -> SR<Vec<reflex_types::Routine>> {
+        self.inner.routines(s)
+    }
+    fn delete_routine(&self, id: &reflex_types::RoutineId) -> SR<bool> {
+        self.inner.delete_routine(id)
+    }
+    fn all_routines(&self, s: Option<reflex_types::Status>) -> SR<Vec<reflex_types::Routine>> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(reflex_types::StoreError::Invalid(
+                "broken for the test".into(),
+            ));
+        }
+        self.inner.all_routines(s)
+    }
+    fn set_status(&self, id: &reflex_types::RoutineId, s: reflex_types::Status) -> SR<()> {
+        self.inner.set_status(id, s)
+    }
+    fn set_promotion(&self, id: &reflex_types::RoutineId, p: reflex_types::Promotion) -> SR<()> {
+        self.inner.set_promotion(id, p)
+    }
+    fn record_run(&self, id: &reflex_types::RoutineId, ok: bool, ms: u64) -> SR<()> {
+        self.inner.record_run(id, ok, ms)
+    }
+    fn put_entity(&self, e: &reflex_types::Entity) -> SR<()> {
+        self.inner.put_entity(e)
+    }
+    fn find_entities(
+        &self,
+        name: &str,
+        app: Option<&AppId>,
+        kind: Option<reflex_types::SlotType>,
+    ) -> SR<Vec<reflex_types::Entity>> {
+        self.inner.find_entities(name, app, kind)
+    }
+    fn entities(&self) -> SR<Vec<reflex_types::Entity>> {
+        self.inner.entities()
+    }
+    fn touch_entity(&self, e: &reflex_types::Entity, when: &str) -> SR<()> {
+        self.inner.touch_entity(e, when)
+    }
+    fn put_app_map(&self, m: &reflex_types::AppMap) -> SR<()> {
+        self.inner.put_app_map(m)
+    }
+    fn app_map(&self, app: &AppId) -> SR<Option<reflex_types::AppMap>> {
+        self.inner.app_map(app)
+    }
+    fn app_maps(&self) -> SR<Vec<reflex_types::AppMap>> {
+        self.inner.app_maps()
+    }
+    fn plan_backend(&self, app: &AppId) -> SR<Option<reflex_types::PlanBackend>> {
+        self.inner.plan_backend(app)
+    }
+    fn set_plan_backend(&self, app: &AppId, b: reflex_types::PlanBackend) -> SR<()> {
+        self.inner.set_plan_backend(app, b)
+    }
+    fn put_url_schemes(&self, bundle_id: &str, schemes: &[String]) -> SR<()> {
+        self.inner.put_url_schemes(bundle_id, schemes)
+    }
+    fn apps_for_scheme(&self, scheme: &str) -> SR<Vec<String>> {
+        self.inner.apps_for_scheme(scheme)
+    }
+}
+
+/// The fixture loader, whose version notes fail while `fail_note` is set,
+/// and whose store's routine list fails while `fail_rebuild` is set.
+struct Flaky {
+    inner: FixtureLoader,
+    fail_note: std::sync::atomic::AtomicBool,
+    fail_rebuild: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl StoreLoader for Flaky {
+    fn load(&self) -> Result<reflex_app::session::Loaded, String> {
+        let mut loaded = self.inner.load()?;
+        loaded.store = Arc::new(FlakyStore {
+            inner: loaded.store,
+            fail: self.fail_rebuild.clone(),
+        });
+        Ok(loaded)
+    }
+    fn store(&self) -> Option<Arc<dyn reflex_types::Store>> {
+        self.inner.store()
+    }
+    fn menu_scan_state(&self, b: &str) -> Result<Option<(String, u64)>, String> {
+        self.inner.menu_scan_state(b)
+    }
+    fn add_menu_scan(
+        &self,
+        b: &str,
+        v: &str,
+        scan: &reflex_store::MenuRoutines,
+    ) -> Result<usize, String> {
+        self.inner.add_menu_scan(b, v, scan)
+    }
+    fn forget_menu_routines(&self, b: &str) -> Result<bool, String> {
+        self.inner.forget_menu_routines(b)
+    }
+    fn note_app_version(
+        &self,
+        b: &str,
+        v: &str,
+    ) -> Result<Option<reflex_store::VersionChange>, String> {
+        if self.fail_note.load(Ordering::SeqCst) {
+            return Err("the store refused".into());
+        }
+        self.inner.note_app_version(b, v)
+    }
+    fn installed_apps(&self) -> Vec<reflex_store::InstalledApp> {
+        self.inner.installed_apps()
+    }
+}
+
+fn flaky() -> Arc<Flaky> {
+    Arc::new(Flaky {
+        inner: FixtureLoader::new().unwrap(),
+        fail_note: std::sync::atomic::AtomicBool::new(false),
+        fail_rebuild: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    })
+}
+
+impl H {
+    fn failed(&self) -> Option<String> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                UiEvent::Status(reflex_app::Status::Failed(f)) => Some(f.clone()),
+                _ => None,
+            })
+    }
+}
+
+impl H {
+    fn ran_on_the_new_scan(&self, loader: &Flaky) {
+        assert_eq!(h_pressed(self), 2, "{:?}", self.events.lock().unwrap());
+        assert!(self.last_request().ok);
+        assert_eq!(loader.menu_scan_state("fixture").unwrap().unwrap().0, "2.0");
+    }
+}
+
+fn h_pressed(h: &H) -> usize {
+    h.pressed().len()
+}
+
+const UNCHECKED: &str =
+    "Fixture was updated and its commands could not be checked again; nothing sent, try again";
+
+#[test]
+fn a_version_the_store_refuses_to_note_holds_the_app_back_and_is_tried_again() {
+    let f = flaky();
+    let l = f.clone();
+    let mut h = harness(move |p| p.loader = l);
+    h.typed(FOCUS);
+    assert_eq!(h.pressed().len(), 1);
+    // Updated, and the store refuses the new version: the command checked
+    // on the old one is not run.
+    *h.version.lock().unwrap() = "2.0".into();
+    f.fail_note.store(true, Ordering::SeqCst);
+    h.typed(FOCUS);
+    assert_eq!(h.pressed().len(), 1, "not run");
+    assert_eq!(h.failed().as_deref(), Some(UNCHECKED));
+    // Refused again while the store refuses: the version is never taken
+    // as handled.
+    h.typed(FOCUS);
+    assert_eq!(h.pressed().len(), 1, "still not run");
+    // The store works again: the next request notes it, holds the
+    // command back, reads the menus of the new version and runs it.
+    f.fail_note.store(false, Ordering::SeqCst);
+    h.typed(FOCUS);
+    h.ran_on_the_new_scan(&f);
+}
+
+#[test]
+fn a_rebuild_that_fails_after_the_note_holds_the_app_back_and_is_tried_again() {
+    let f = flaky();
+    let l = f.clone();
+    let mut h = harness(move |p| p.loader = l);
+    h.typed(FOCUS);
+    assert_eq!(h.pressed().len(), 1);
+    *h.version.lock().unwrap() = "2.0".into();
+    f.fail_rebuild.store(true, Ordering::SeqCst);
+    h.typed(FOCUS);
+    assert_eq!(h.pressed().len(), 1, "not run on the old matcher");
+    assert_eq!(h.failed().as_deref(), Some(UNCHECKED));
+    // The store already holds the version: the rebuild is still tried at
+    // the next request, which then checks the command again and runs it.
+    f.fail_rebuild.store(false, Ordering::SeqCst);
+    h.typed(FOCUS);
+    h.ran_on_the_new_scan(&f);
+}
+
+#[test]
+fn a_routine_for_an_updated_app_in_the_background_is_held_back() {
+    let loader =
+        Arc::new(
+            FixtureLoader::new()
+                .unwrap()
+                .with_installed(vec![reflex_store::InstalledApp {
+                    name: "Fixture".into(),
+                    bundle_id: "fixture".into(),
+                    path: "/Applications/Fixture.app".into(),
+                }]),
+        );
+    let mut h = harness(move |p| p.loader = loader);
+    h.typed(FOCUS);
+    assert_eq!(h.pressed().len(), 1);
+    // Another app in front, so the fixture is never noted at the start of
+    // a request; the fixture was updated meanwhile.
+    *h.source.front.lock().unwrap() = Some(AppId::from("com.example.other"));
+    *h.version.lock().unwrap() = "2.0".into();
+    h.source.unreadable.store(true, Ordering::SeqCst);
+    h.typed(&format!("{FOCUS} in fixture"));
+    assert_eq!(h.pressed().len(), 1, "not run");
+    assert_eq!(
+        h.failed().as_deref(),
+        Some("Fixture was updated; checking this command again")
+    );
+}

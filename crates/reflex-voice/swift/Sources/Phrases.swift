@@ -5,7 +5,7 @@
 // Per final, in order (`ShortlistRules` holds the numbers):
 // 1. Exact match: a phrase equal to the heard text (letters and digits)
 //    replaces it. If another phrase differs from it by one similar word
-//    only ("open drive" and "open brave"), both are scored with the joint
+//    only ("open grave" and "open brave"), both are scored with the joint
 //    (step 3) and the other replaces it only if it wins by
 //    `confusableGap`; otherwise no model runs.
 // 2. Shortlist, three sources, no model, a few microseconds per phrase:
@@ -251,8 +251,8 @@ struct ShortlistRules {
     var minSimilarityShort: Float = 0.75
     var shortLetters = 5
     /// Phrases kept by their first word, at most; how close the first words
-    /// must be (they must also start with the same letter; "clues" and
-    /// "close" are 0.4); the whole-text similarity they still need. A phrase
+    /// must be (they must also start with the same letter; "clothes" and
+    /// "close" pass); the whole-text similarity they still need. A phrase
     /// with more than one word beyond what was heard is not kept this way.
     var verbGroup = 256
     var verbSimilarity: Float = 0.35

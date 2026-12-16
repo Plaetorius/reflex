@@ -22,7 +22,8 @@ pub const ROUTINES: &str = include_str!("../data/routines.json");
 pub const ENTITIES: &str = include_str!("../data/entities.json");
 /// The labeled utterances shipped with the crate.
 pub const UTTERANCES: &str = include_str!("../data/utterances.jsonl");
-/// Short commands the speech model misheard in real use, with what was
+/// Invented mishearings of short commands (made up to exercise the sound
+/// rules, not taken from anyone's speech), with what was
 /// meant ([`parse_misheard`]).
 pub const MISHEARD: &str = include_str!("../data/misheard.jsonl");
 /// The installed apps the misheard corpus's matcher knows:

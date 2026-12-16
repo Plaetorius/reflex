@@ -29,8 +29,8 @@
 
 use crate::{ExecError, Executor, RunContext};
 use reflex_types::{
-    ActError, ActionRecord, AppId, Clocks, ExecMode, Predicate, Recorder, RiskClass, Routine,
-    StepAction, VerbFrame,
+    ActError, ActionRecord, AppId, Clocks, ExecMode, KillSwitch, Predicate, Recorder, RiskClass,
+    Routine, StepAction, VerbFrame,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -90,6 +90,50 @@ pub trait AppControl: Send + Sync {
         let _ = app;
         None
     }
+    /// The app's running processes with what tells whose launch each is.
+    /// `None` when this control cannot tell, the default: then a launch
+    /// that lands after the request is never quit by the undo watcher.
+    fn processes(&self, app: &AppId) -> Option<Vec<AppProcess>> {
+        let _ = app;
+        None
+    }
+    /// Asks one process of `app` to quit normally. Never forced. The
+    /// default cannot.
+    fn quit_process(&self, app: &AppId, pid: i32) -> Result<(), ActError> {
+        Err(ActError::Unsupported(format!(
+            "cannot quit process {pid} of {app}"
+        )))
+    }
+}
+
+/// One running process of an app, as [`AppControl::processes`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppProcess {
+    /// The process id.
+    pub pid: i32,
+    /// When it was launched, Unix milliseconds; `None` when unknown.
+    pub launched_unix_ms: Option<u64>,
+    /// It is the active (frontmost) app.
+    pub active: bool,
+    /// It is hidden; `None` when unknown. A hidden launch by Reflex stays
+    /// hidden until someone shows it.
+    pub hidden: Option<bool>,
+}
+
+/// The processes that can only be Reflex's own hidden launch started at
+/// `since_ms` (with a second of slack for clocks): launched since then,
+/// hidden, not active, and not one the user took over (`theirs`).
+fn ours(procs: &[AppProcess], since_ms: u64, theirs: &[i32]) -> Vec<i32> {
+    procs
+        .iter()
+        .filter(|p| {
+            !theirs.contains(&p.pid)
+                && !p.active
+                && p.hidden == Some(true)
+                && p.launched_unix_ms.is_some_and(|t| t + 1000 >= since_ms)
+        })
+        .map(|p| p.pid)
+        .collect()
 }
 
 /// What the executor knows about apps across requests: launches it started
@@ -111,6 +155,8 @@ struct Life {
     in_flight_until: Option<Instant>,
     /// Any launch that lands before then is quit.
     undo_until: Option<Instant>,
+    /// When Reflex's last hidden launch of the app started, Unix ms.
+    launched_ms: Option<u64>,
     /// Bumped by every change of intent: a watcher stops when it changes.
     generation: u64,
 }
@@ -124,8 +170,13 @@ impl AppLife {
     /// A hidden launch was started; it may land until the undo window ends.
     fn launching(&self, key: &str) {
         self.with(key, |l| {
-            l.in_flight_until = Some(Instant::now() + UNDO_WINDOW)
+            l.in_flight_until = Some(Instant::now() + UNDO_WINDOW);
+            l.launched_ms = Some(reflex_types::now_unix_ms());
         });
+    }
+
+    fn launched_ms(&self, key: &str) -> Option<u64> {
+        self.with(key, |l| l.launched_ms)
     }
 
     /// The app was quit by a step. Every launch of it in flight is undone
@@ -175,42 +226,84 @@ impl AppLife {
 
     /// Whether a watcher started at `generation` should still undo.
     fn undoing(&self, key: &str, generation: u64) -> bool {
-        self.with(key, |l| {
-            l.generation == generation && l.undo_until.is_some_and(|t| t > Instant::now())
-        })
+        self.with(key, |l| l.undoes(generation))
+    }
+
+    /// Runs `quit` only while a watcher started at `generation` should
+    /// still undo, holding the lock throughout. `None` when it should not.
+    fn while_undoing<T>(&self, key: &str, generation: u64, quit: impl FnOnce() -> T) -> Option<T> {
+        self.with(key, |l| l.undoes(generation).then(quit))
     }
 }
 
-/// Quits `app` whenever it appears until the watch is cancelled
-/// ([`AppLife::undoing`] turns false) or its window ends. On its own
-/// thread: the request is not held up.
+impl Life {
+    fn undoes(&self, generation: u64) -> bool {
+        self.generation == generation && self.undo_until.is_some_and(|t| t > Instant::now())
+    }
+}
+
+/// Waits for Reflex's own hidden launch of `app` to land and quits that
+/// one process, then ends. On its own thread: the request is not held up.
+///
+/// It ends without quitting anything when the watch is cancelled (a
+/// launch step wants the app: [`AppLife::undoing`] turns false), when its
+/// window ends, when the kill switch is pressed (checked again right
+/// before the quit), or when it cannot tell which process is Reflex's
+/// launch: the control cannot list processes ([`AppControl::processes`]),
+/// or more than one could be. A process the user activated or showed is
+/// theirs from then on and is never quit, nor one launched before
+/// Reflex's launch started. Only the one process is quit
+/// ([`AppControl::quit_process`]), never the app's other instances.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn watch_and_undo(
     apps: Arc<dyn AppControl>,
     life: Arc<AppLife>,
+    kill: Arc<dyn KillSwitch>,
     recorder: Option<Arc<dyn Recorder>>,
     ctx: RunContext,
     app: AppId,
     key: String,
     generation: u64,
 ) {
+    let Some(since) = life.launched_ms(&key) else {
+        return;
+    };
     let _ = std::thread::Builder::new()
         .name("reflex-undo-launch".into())
         .spawn(move || {
-            let mut last_quit: Option<Instant> = None;
-            while life.undoing(&key, generation) {
-                if apps.is_running(&app).unwrap_or(false)
-                    && last_quit.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
-                {
-                    let started = Instant::now();
-                    let result = apps.quit(&app);
-                    log_record(
-                        recorder.as_deref(),
-                        &ctx,
-                        StepAction::Quit(app.to_string()),
-                        started,
-                        &result,
-                    );
-                    last_quit = Some(Instant::now());
+            let mut theirs: Vec<i32> = Vec::new();
+            while life.undoing(&key, generation) && !kill.stop_requested() {
+                let Some(procs) = apps.processes(&app) else {
+                    return;
+                };
+                for p in &procs {
+                    if (p.active || p.hidden == Some(false)) && !theirs.contains(&p.pid) {
+                        theirs.push(p.pid);
+                    }
+                }
+                match ours(&procs, since, &theirs)[..] {
+                    [] => {}
+                    [pid] => {
+                        let started = Instant::now();
+                        // Under the lifecycle lock: a launch step that wants
+                        // the app cannot slip between the check and the
+                        // quit. The kill switch is read once more.
+                        let quit = life.while_undoing(&key, generation, || {
+                            (!kill.stop_requested()).then(|| apps.quit_process(&app, pid))
+                        });
+                        if let Some(Some(result)) = quit {
+                            log_record(
+                                recorder.as_deref(),
+                                &ctx,
+                                StepAction::Quit(app.to_string()),
+                                started,
+                                &result,
+                            );
+                        }
+                        return;
+                    }
+                    // Whose is which cannot be told: nothing is quit.
+                    _ => return,
                 }
                 std::thread::sleep(WATCH_POLL);
             }
@@ -473,14 +566,32 @@ impl Executor {
             }
             seen.push(key.clone());
             let generation = self.life.undo(&key);
-            // Quit now (nothing happens to an app that is not there yet).
-            let started = Instant::now();
-            let result = apps.quit(app);
-            self.log(&prep, StepAction::Quit(app.to_string()), started, &result);
-            // Still in flight, or a second copy queued: quit when it lands.
+            // Quit now what is Reflex's own launch. With processes listed,
+            // only the process that can be nothing but that launch; without,
+            // the app (it was not running when this utterance launched it).
+            match (apps.processes(app), self.life.launched_ms(&key)) {
+                (Some(procs), Some(since)) => {
+                    if let [pid] = ours(&procs, since, &[])[..] {
+                        if !self.kill.stop_requested() {
+                            let started = Instant::now();
+                            let result = apps.quit_process(app, pid);
+                            self.log(&prep, StepAction::Quit(app.to_string()), started, &result);
+                        }
+                    }
+                }
+                _ => {
+                    if !self.kill.stop_requested() {
+                        let started = Instant::now();
+                        let result = apps.quit(app);
+                        self.log(&prep, StepAction::Quit(app.to_string()), started, &result);
+                    }
+                }
+            }
+            // Still in flight: quit when it lands.
             watch_and_undo(
                 apps.clone(),
                 self.life.clone(),
+                self.kill.clone(),
                 self.recorder.clone(),
                 prep.ctx.clone(),
                 app.clone(),
@@ -503,7 +614,7 @@ impl Executor {
     }
 }
 
-fn log_record(
+pub(crate) fn log_record(
     recorder: Option<&dyn Recorder>,
     ctx: &RunContext,
     action: StepAction,

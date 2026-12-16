@@ -88,6 +88,7 @@ fn capture_json(c: &CaptureTiming) -> serde_json::Value {
         "held_ms": c.held_ms,
         "tail_ms": c.tail_ms,
         "tail_complete": c.tail_complete,
+        "release_tail_ms": c.release_tail_ms,
     })
 }
 
@@ -308,6 +309,7 @@ mod tests {
             held_ms: Some(500.0),
             tail_ms: Some(0.0),
             tail_complete: true,
+            release_tail_ms: None,
         };
         let a = write_press(&dir, &clip, "Open calendar.", Some(&cap), None).unwrap();
         let b = write_press(&dir, &clip, "", None, Some("open calendar")).unwrap();

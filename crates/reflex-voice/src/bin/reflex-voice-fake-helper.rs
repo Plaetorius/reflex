@@ -6,6 +6,10 @@
 //! `--ms-per-word` of non-silent audio received. `M` (microphone) produces
 //! fake non-silent audio every 100 ms until `S`, which sends a `capture` line
 //! (first sample 100 ms after key down) before the end of the utterance.
+//! `S` with a release tail (`u32` ms) first sends a `tail` line and keeps
+//! the fake audio coming that long; `S` with 0 during a tail, or `M`, ends
+//! it at once. `T` (fed audio) answers with a `tail` line: 0 when the last
+//! 100 ms fed were silent (speech had ended), else the tail asked.
 //!
 //! Options (all optional):
 //! - `--script TEXT` (default "open slack")
@@ -102,6 +106,13 @@ fn num(name: &str, default: u64) -> u64 {
     arg(name).and_then(|s| s.parse().ok()).unwrap_or(default)
 }
 
+/// A frame's `u32` little-endian payload; 0 when empty.
+fn u32_body(body: &[u8]) -> u32 {
+    body.get(..4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .unwrap_or(0)
+}
+
 fn read_frame(r: &mut impl Read) -> Option<(u8, Vec<u8>)> {
     let mut head = [0u8; 5];
     r.read_exact(&mut head).ok()?;
@@ -133,15 +144,31 @@ fn main() {
 
     // Reader: frames are accepted from the start, as in the real helper.
     let mic_on = Arc::new(AtomicBool::new(false));
-    let mic_lock = Arc::new(Mutex::new(()));
+    // The microphone press number, so a tail timer of an earlier press
+    // never ends a later one.
+    let mic_lock = Arc::new(Mutex::new(0u64));
     {
         let tx = tx.clone();
         let mic_on = Arc::clone(&mic_on);
         let mic_lock = Arc::clone(&mic_lock);
         let mut mic_status = mic_status.clone();
         let after_prompt = arg("--after-prompt").unwrap_or_else(|| "denied".into());
+        // Ends the microphone press in progress: capture line, then the end.
+        let end_mic = |tx: &mpsc::Sender<Cmd>, mic_on: &AtomicBool, tail_ms: u32| {
+            if mic_on.swap(false, Ordering::SeqCst) {
+                // Fake audio starts 100 ms after key down.
+                send(json!({"ev": "capture", "first_sample_ms": 100.0,
+                    "start_ms": 0.0, "prepared": true, "tail_ms": f64::from(tail_ms),
+                    "tail_complete": true, "release_tail_ms": tail_ms}));
+                let _ = tx.send(Cmd::End);
+            }
+        };
         std::thread::spawn(move || {
             let mut r = BufReader::new(std::io::stdin());
+            // Whether the last 100 ms of fed audio held sound.
+            let mut recent: std::collections::VecDeque<f32> = std::collections::VecDeque::new();
+            let mut tail_on = false;
+            let mut tail_granted = 0u32;
             while let Some((tag, body)) = read_frame(&mut r) {
                 match tag {
                     protocol::BEGIN => {
@@ -152,14 +179,24 @@ fn main() {
                         } else {
                             now_ms()
                         };
+                        recent.clear();
                         let _ = tx.send(Cmd::Begin(start));
                     }
                     protocol::AUDIO => {
-                        let s = body
+                        let s: Vec<f32> = body
                             .chunks_exact(4)
                             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                             .collect();
+                        recent.extend(&s);
+                        while recent.len() > 1600 {
+                            recent.pop_front();
+                        }
                         let _ = tx.send(Cmd::Audio(s));
+                    }
+                    protocol::TAIL => {
+                        let asked = u32_body(&body);
+                        let loud = recent.iter().any(|x| x.abs() > 0.01);
+                        send(json!({"ev": "tail", "ms": if loud { asked } else { 0 }}));
                     }
                     protocol::END => {
                         let _ = tx.send(Cmd::End);
@@ -194,29 +231,48 @@ fn main() {
                             ));
                             continue;
                         }
-                        let _g = mic_lock.lock();
+                        let mut press = mic_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        // A press still in its release tail ends first.
+                        end_mic(&tx, &mic_on, tail_granted);
+                        tail_on = false;
+                        *press += 1;
+                        let n = *press;
                         mic_on.store(true, Ordering::SeqCst);
                         let _ = tx.send(Cmd::Begin(now_ms()));
                         let (tx, mic_on, mic_lock) =
                             (tx.clone(), Arc::clone(&mic_on), Arc::clone(&mic_lock));
                         std::thread::spawn(move || loop {
                             std::thread::sleep(Duration::from_millis(100));
-                            let _g = mic_lock.lock();
-                            if !mic_on.load(Ordering::SeqCst) {
+                            let press = mic_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if *press != n || !mic_on.load(Ordering::SeqCst) {
                                 return;
                             }
                             let _ = tx.send(Cmd::Audio(vec![0.5; 1600]));
                         });
                     }
                     protocol::MIC_STOP if live => {
-                        let _g = mic_lock.lock();
-                        if mic_on.swap(false, Ordering::SeqCst) {
-                            // Fake audio starts 100 ms after key down.
-                            send(json!({"ev": "capture", "first_sample_ms": 100.0,
-                                "start_ms": 0.0, "prepared": true, "tail_ms": 0.0,
-                                "tail_complete": true}));
-                            let _ = tx.send(Cmd::End);
+                        let asked = u32_body(&body);
+                        let press = mic_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if asked == 0 || tail_on || !mic_on.load(Ordering::SeqCst) {
+                            // Key up without a tail, or a cancel during one.
+                            end_mic(&tx, &mic_on, if tail_on { tail_granted } else { 0 });
+                            tail_on = false;
+                            continue;
                         }
+                        // The fake audio is always sound: the whole tail.
+                        tail_on = true;
+                        tail_granted = asked;
+                        send(json!({"ev": "tail", "ms": asked}));
+                        let n = *press;
+                        let (tx, mic_on, mic_lock) =
+                            (tx.clone(), Arc::clone(&mic_on), Arc::clone(&mic_lock));
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(u64::from(asked)));
+                            let press = mic_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if *press == n {
+                                end_mic(&tx, &mic_on, asked);
+                            }
+                        });
                     }
                     protocol::QUIT => std::process::exit(0),
                     _ => {}

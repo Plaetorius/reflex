@@ -229,6 +229,57 @@ pub fn front_menu_routine<'a>(
         .map(|r| r.id.clone())
 }
 
+/// The intended-outcome sentence of a routine, in the terms of what is
+/// done, so it never reads as another command than the one matched:
+///
+/// - a routine that only brings an app forward reads "Open <App>", or
+///   "Switch to <App>" when the request said "switch" or "go to";
+/// - any other routine reads as its own first trigger, never "Open
+///   <App>" because its first step happens to launch the app ("open my
+///   downloads folder", "write a new email", "open sound settings");
+/// - "switch back" reads "Back to <App>" (see [`back_to`]).
+pub fn sentence(
+    routine: &Routine,
+    slots: &reflex_types::SlotValues,
+    apps: &reflex_match::plan::AppNames,
+    request: &str,
+) -> String {
+    let base = reflex_match::plan::sentence(routine, slots, apps);
+    let Some(app) = base.strip_prefix("Open ") else {
+        return base;
+    };
+    let id = routine.id.as_str();
+    let opens_app = id.starts_with("open.") || id.ends_with(".open");
+    if !opens_app {
+        return match routine.triggers.first() {
+            Some(t) if routine.slots.is_empty() => capitalize(&as_trigger(t)),
+            _ => base,
+        };
+    }
+    let said = as_trigger(request);
+    let switching = ["switch ", "go to ", "bring "]
+        .iter()
+        .any(|p| said.starts_with(p));
+    if switching {
+        format!("Switch to {app}")
+    } else {
+        base
+    }
+}
+
+/// The sentence of "switch back" to the app named `app`.
+pub fn back_to(app: &str) -> String {
+    format!("Back to {app}")
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

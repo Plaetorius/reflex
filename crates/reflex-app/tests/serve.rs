@@ -1287,9 +1287,17 @@ fn settings_are_read_changed_kept_and_applied_to_the_next_prompt() {
     p.raw(r#"{"type":"get_settings"}"#);
     let seen = p.until("settings", |m| matches!(m, Out::Settings { .. }));
     let line = encode(seen.last().unwrap());
+    // `tier2_enabled` only in a build with the tier 2 runtime.
+    let tier2 = if reflex_app::tier2::AVAILABLE {
+        r#""tier2_enabled":false,"#
+    } else {
+        ""
+    };
     assert_eq!(
         line,
-        r#"{"type":"settings","settings":{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":false,"confirm_countdown_ms":15000,"show_cursor":true,"learn_enabled":false,"speed_mode":"balanced","background_mode":false,"recordings":2,"spend_today_usd":0.0,"spend_month_usd":0.5}}"#
+        format!(
+            r#"{{"type":"settings","settings":{{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":false,"confirm_countdown_ms":15000,"show_cursor":true,"learn_enabled":false,"speed_mode":"balanced","background_mode":false,{tier2}"recordings":2,"spend_today_usd":0.0,"spend_month_usd":0.5}}}}"#
+        )
     );
     let t0 = std::time::Instant::now();
     p.raw(r#"{"key":"confirm_countdown_ms","type":"set_setting","value":3000}"#);

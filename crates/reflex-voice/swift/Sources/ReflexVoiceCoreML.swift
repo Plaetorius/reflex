@@ -104,6 +104,10 @@
 //       it needs (default 3).
 //   Optional: --final-tail-ms N (two-model): silence appended after each segment
 //       before the final model reads it (default 500).
+//   Optional: --tail-quiet-ms N: at key up, speech has ended (no release tail)
+//       when the model ended the utterance, or the last N ms (default 60) are all
+//       below the speech threshold (12 dB over the press's noise floor, at least
+//       -50 dBFS).
 //   Optional: --no-mic (with --live): audio comes in A frames only; the audio engine
 //       is not prepared ahead.
 //   Optional: --encoder-id ID: echoed in sound lines, so vectors of different encoders
@@ -172,6 +176,69 @@ final class Out: @unchecked Sendable {
 
 let out = Out()
 
+/// Whether speech had ended in the press so far, for the release tail: at
+/// key up, a press whose speech has ended gets no tail, so normal presses
+/// pay nothing. Fed the press's audio as it arrives (microphone or `A`
+/// frames) and told by the streaming model when it ends an utterance.
+///
+/// Speech has ended when the streaming model said so (end of utterance,
+/// no new partial since), or when the last `quietMs` of the press are all
+/// below the speech threshold: `aboveFloorDb` over the press's noise floor
+/// (its 10th percentile 20 ms level), and at least `minLevelDb` (the
+/// library's `SpeechDetector` rule). Anything else (a word still going, a
+/// noisy room) gets the tail: a cut word costs more than a short wait.
+final class SpeechState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var levels: [Float] = []
+    private var partial: [Float] = []
+    private var modelEnded = false
+    var quietMs = 60
+    var aboveFloorDb: Float = 12
+    var minLevelDb: Float = -50
+
+    func reset() {
+        lock.withLock {
+            levels.removeAll()
+            partial.removeAll()
+            modelEnded = false
+        }
+    }
+
+    func add(_ samples: [Float]) {
+        lock.withLock {
+            partial += samples
+            var k = 0
+            while partial.count - k >= 320 {
+                var sum: Float = 0
+                for x in partial[k..<(k + 320)] { sum += x * x }
+                levels.append(10 * log10(max(sum / 320, 1e-12)))
+                k += 320
+            }
+            partial.removeFirst(k)
+            if levels.count > 4096 { levels.removeFirst(levels.count - 4096) }
+        }
+    }
+
+    func modelSaysEnded() { lock.withLock { modelEnded = true } }
+    func modelHeardMore() { lock.withLock { modelEnded = false } }
+
+    /// Whether speech had ended, and why (for the trace line).
+    func ended() -> (Bool, String) {
+        lock.withLock {
+            if modelEnded { return (true, "model") }
+            let n = max(1, quietMs / 20)
+            guard levels.count >= n else { return (false, "short") }
+            let sorted = levels.sorted()
+            let rank = Int((0.1 * Double(sorted.count)).rounded(.up))
+            let threshold = max(sorted[max(rank, 1) - 1] + aboveFloorDb, minLevelDb)
+            if levels.suffix(n).allSatisfy({ $0 < threshold }) { return (true, "quiet end") }
+            return (false, "sound at key up")
+        }
+    }
+}
+
+let speech = SpeechState()
+
 func log(_ s: String) {
     FileHandle.standardError.write(Data("reflex-voice-coreml: \(s)\n".utf8))
 }
@@ -222,6 +289,12 @@ func readFrame() -> (UInt8, Data)? {
     if len == 0 { return (tag, Data()) }
     guard let body = readExactly(Int(len)) else { return nil }
     return (tag, body)
+}
+
+/// A frame's `u32` little-endian payload; 0 when shorter.
+func u32(_ d: Data) -> UInt32 {
+    guard d.count >= 4 else { return 0 }
+    return d.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian }
 }
 
 func floats(_ d: Data) -> [Float] {
@@ -365,11 +438,15 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
                 if c { self.lastPartial = text }
                 return c
             }
-            if changed { out.send(["ev": "partial", "text": text]) }
+            if changed {
+                speech.modelHeardMore()
+                out.send(["ev": "partial", "text": text])
+            }
         }
         await eou.setEouCallback { [weak self] _ in
             guard let self else { return }
             self.state.withLock { self.eouFired = true }
+            speech.modelSaysEnded()
         }
     }
 
@@ -756,8 +833,11 @@ private struct Prepared {
 ///
 /// Between presses the engine is kept prepared but stopped (`warmUp`), so a key
 /// down only starts it. The microphone runs only from `start` until the
-/// buffer that holds the key-up instant has arrived (at most `tailWaitMs`
-/// after `stop`); the audio after the key-up instant is cut. The engine is
+/// buffer that holds the end instant has arrived (at most `tailWaitMs`
+/// after it); the audio after that instant is cut. The end instant is key
+/// up plus the release tail (`stop(tailMs:)`), or key up when speech had
+/// already ended (`speech`). A cancel or a key down during the tail ends
+/// the press at once. The engine is
 /// made again when the default input device or the engine's configuration
 /// changes. After each press a `capture` line reports the time from key down
 /// to the first captured sample.
@@ -776,6 +856,12 @@ final class Mic: @unchecked Sendable {
     private var pending: [Float] = []
     private var keyDownHost: UInt64 = 0
     private var keyUpHost: UInt64?
+    /// Key up plus the release tail granted: where the audio is cut.
+    private var endHost: UInt64?
+    private var tailGranted = 0
+    /// The tail asked at key up, and whether it was decided (see `decide`).
+    private var tailAsked = 0
+    private var decided = true
     private var firstHost: UInt64?
     private var lastEndHost: UInt64?
     private var startMs = 0.0
@@ -872,6 +958,7 @@ final class Mic: @unchecked Sendable {
                 return
             }
             p.conv.reset()
+            speech.reset()
             lock.withLock {
                 press += 1
                 active = true
@@ -879,6 +966,10 @@ final class Mic: @unchecked Sendable {
                 pending = []
                 keyDownHost = down
                 keyUpHost = nil
+                endHost = nil
+                tailGranted = 0
+                tailAsked = 0
+                decided = true
                 firstHost = nil
                 lastEndHost = nil
                 wasPrepared = ready
@@ -908,18 +999,71 @@ final class Mic: @unchecked Sendable {
         }
     }
 
-    /// Key up: the press ends when the buffer holding this instant has
-    /// arrived, or after `tailWaitMs`.
-    func stop() {
-        let n: Int? = lock.withLock {
-            guard active, keyUpHost == nil else { return nil }
-            keyUpHost = mach_absolute_time()
-            return press
+    /// Key up, with a release tail of up to `tailMs`. Whether speech had
+    /// ended is decided on the audio up to key up, when the buffer holding
+    /// key up arrives (or `tailWaitMs` after key up at the latest): if it
+    /// had, the press ends at key up as without a tail; otherwise it ends
+    /// when the buffer holding key up plus the tail has arrived, or
+    /// `tailWaitMs` after that instant. A second call with 0 during the
+    /// tail (a cancel) ends the press now.
+    func stop(tailMs: Int = 0) {
+        let up = mach_absolute_time()
+        let tail = max(0, tailMs)
+        let (n, cut): (Int?, Bool) = lock.withLock {
+            guard active else { return (nil, false) }
+            if keyUpHost != nil { return (tail == 0 && (tailGranted > 0 || !decided) ? press : nil, true) }
+            keyUpHost = up
+            if tail > 0 {
+                tailAsked = tail
+                decided = false
+            } else {
+                endHost = up
+            }
+            return (press, false)
         }
         guard let n else { return }
-        queue.asyncAfter(deadline: .now() + .milliseconds(Mic.tailWaitMs)) { [weak self] in
-            self?.finish(press: n, complete: false)
+        if cut {
+            finish(press: n, complete: false)
+            return
         }
+        if tail == 0 {
+            queue.asyncAfter(deadline: .now() + .milliseconds(Mic.tailWaitMs)) { [weak self] in
+                self?.finish(press: n, complete: false)
+            }
+            return
+        }
+        // The key-up buffer is late: decide on what arrived.
+        queue.asyncAfter(deadline: .now() + .milliseconds(Mic.tailWaitMs)) { [weak self] in
+            guard let self, let granted = self.decide(press: n) else { return }
+            if granted == 0 {
+                self.finish(press: n, complete: false)
+            } else {
+                self.queue.asyncAfter(deadline: .now() + .milliseconds(granted)) { [weak self] in
+                    self?.finish(press: n, complete: false)
+                }
+            }
+        }
+    }
+
+    /// Decides the release tail of press `n` from the audio so far, once:
+    /// the tail granted, or nil when already decided (or another press).
+    /// Sets where the audio is cut and reports the tail.
+    private func decide(press n: Int) -> Int? {
+        let claimed: (up: UInt64, asked: Int)? = lock.withLock {
+            guard active, press == n, !decided, let up = keyUpHost else { return nil }
+            decided = true
+            return (up, tailAsked)
+        }
+        guard let claimed else { return nil }
+        let (done, why) = speech.ended()
+        let tail = done ? 0 : claimed.asked
+        lock.withLock {
+            tailGranted = tail
+            endHost = claimed.up + AVAudioTime.hostTime(forSeconds: Double(tail) / 1000)
+        }
+        out.send(["ev": "trace", "release_tail_ms": tail, "why": why])
+        out.send(["ev": "tail", "ms": tail])
+        return tail
     }
 
     /// Audio thread.
@@ -930,17 +1074,21 @@ final class Mic: @unchecked Sendable {
         let bufHost = when.isHostTimeValid
             ? when.hostTime
             : mach_absolute_time() - min(mach_absolute_time(), AVAudioTime.hostTime(forSeconds: frames / rate))
-        let (n, upHost): (Int?, UInt64?) = lock.withLock { (active ? press : nil, keyUpHost) }
+        let (n, cutHost, upHost, undecided): (Int?, UInt64?, UInt64?, Bool) = lock.withLock {
+            (active ? press : nil, endHost, keyUpHost, !decided)
+        }
         guard let n else { return }
-        // The buffer that holds the key-up instant is the last one; what
-        // follows key up is cut.
+        // Frames of this buffer before `host`, if it falls in this buffer.
+        func framesBefore(_ host: UInt64) -> Double? {
+            let k = hostMs(bufHost, host) / 1000 * rate
+            return k < frames ? max(0, k) : nil
+        }
+        // The buffer that holds the end instant (key up plus the release
+        // tail) is the last one; what follows is cut.
         var last = false
-        if let upHost {
-            let keep = hostMs(bufHost, upHost) / 1000 * rate
-            if keep < frames {
-                buf.frameLength = AVAudioFrameCount(max(0, keep))
-                last = true
-            }
+        if let cutHost, let keep = framesBefore(cutHost) {
+            buf.frameLength = AVAudioFrameCount(keep)
+            last = true
         }
         var samples: [Float] = []
         if buf.frameLength > 0 {
@@ -962,16 +1110,41 @@ final class Mic: @unchecked Sendable {
                 }
             }
         }
+        var keptFrames = Double(buf.frameLength)
+        var granted: Int?
+        if undecided, let upHost, let atUp = framesBefore(upHost) {
+            // The key-up buffer: decide the tail on the audio up to key up.
+            let k = min(samples.count, Int(atUp * 16000 / rate))
+            speech.add(Array(samples[..<k]))
+            granted = decide(press: n)
+            let end: UInt64? = lock.withLock { endHost }
+            if let end, let keep = framesBefore(end) {
+                // No tail (or one ending in this buffer): cut here.
+                let m = min(samples.count, Int(keep * 16000 / rate))
+                speech.add(Array(samples[k..<max(k, m)]))
+                samples = Array(samples[..<m])
+                keptFrames = keep
+                last = true
+            } else {
+                speech.add(Array(samples[k...]))
+            }
+        } else {
+            speech.add(samples)
+        }
         // Under the lock so no audio is queued after the end of the utterance.
         lock.withLock {
             guard active, press == n else { return }
             if firstHost == nil { firstHost = bufHost }
-            lastEndHost = bufHost + AVAudioTime.hostTime(forSeconds: Double(buf.frameLength) / rate)
+            lastEndHost = bufHost + AVAudioTime.hostTime(forSeconds: keptFrames / rate)
             guard !samples.isEmpty else { return }
             if begun { sink.yield(.audio(samples)) } else { pending += samples }
         }
         if last {
             queue.async { [weak self] in self?.finish(press: n, complete: true) }
+        } else if let granted, granted > 0 {
+            queue.asyncAfter(deadline: .now() + .milliseconds(granted + Mic.tailWaitMs)) { [weak self] in
+                self?.finish(press: n, complete: false)
+            }
         }
     }
 
@@ -991,6 +1164,7 @@ final class Mic: @unchecked Sendable {
             if let firstHost { obj["first_sample_ms"] = hostMs(keyDownHost, firstHost) }
             if let keyUpHost {
                 obj["held_ms"] = hostMs(keyDownHost, keyUpHost)
+                obj["release_tail_ms"] = tailGranted
                 if let lastEndHost { obj["tail_ms"] = hostMs(keyUpHost, lastEndHost) }
             }
             out.send(obj)
@@ -1385,8 +1559,18 @@ struct Main {
                     if body.count == 8 {
                         start = Double(body.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self).littleEndian })
                     }
+                    speech.reset()
                     sink.yield(.begin(start))
-                case UInt8(ascii: "A"): sink.yield(.audio(floats(body)))
+                case UInt8(ascii: "A"):
+                    let f = floats(body)
+                    speech.add(f)
+                    sink.yield(.audio(f))
+                case UInt8(ascii: "T"):
+                    // Fed audio, key up: how much of the release tail to feed.
+                    let (done, why) = speech.ended()
+                    let ms = done ? 0 : Int(u32(body))
+                    out.send(["ev": "trace", "release_tail_ms": ms, "why": why])
+                    out.send(["ev": "tail", "ms": ms])
                 case UInt8(ascii: "E"): sink.yield(.end)
                 case UInt8(ascii: "U"): sink.yield(.usage)
                 case UInt8(ascii: "P"):
@@ -1399,7 +1583,7 @@ struct Main {
                     let list = (try? JSONSerialization.jsonObject(with: body)) as? [String] ?? []
                     sink.yield(.front(list))
                 case UInt8(ascii: "M") where live: mic.start()
-                case UInt8(ascii: "S") where live: mic.stop()
+                case UInt8(ascii: "S") where live: mic.stop(tailMs: Int(min(u32(body), 500)))
                 case UInt8(ascii: "Q"):
                     mic.stop()
                     exit(0)
@@ -1426,6 +1610,7 @@ struct Main {
                 if let m = Float(arg("--phrase-margin") ?? "") { two.phraseMargin = m }
                 if let g = Float(arg("--phrase-gap") ?? "") { two.phraseGap = g }
                 if let ms = Int(arg("--final-tail-ms") ?? "") { two.finalTailSamples = max(0, ms) * 16 }
+                if let ms = Int(arg("--tail-quiet-ms") ?? "") { speech.quietMs = max(20, ms) }
                 if let ms = Double(arg("--short-mode-ms") ?? "") { two.scorer?.rules.shortModeMs = ms }
                 if let g = Float(arg("--short-gap") ?? "") { two.scorer?.rules.shortGap = g }
                 engine = two

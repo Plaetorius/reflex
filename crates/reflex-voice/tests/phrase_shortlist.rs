@@ -53,7 +53,7 @@ fn texts(v: &Value, key: &str) -> Vec<String> {
 /// or "lag" than "slack" does.
 fn app_list() -> Vec<String> {
     let mut names: Vec<String> = [
-        "Slack", "Slides", "Time", "Tips", "Linear", "Drive", "Disk", "Lunar", "Cap", "Tab",
+        "Slack", "Slides", "Time", "Tips", "Linear", "Grave", "Disk", "Lunar", "Cap", "Tab",
         "Pages", "Mail", "Screen", "Clock", "Stocks", "Stickies", "Store", "Brave", "Calendar",
         "Chrome", "Lyft", "Bike", "Lake", "Kite", "Lime", "Loom", "Lobe", "Logic", "Lock", "Look",
         "Lite", "Light", "Line", "Lens", "Lift", "Link", "Lisk", "Slick", "Slate", "Sling",
@@ -144,7 +144,7 @@ fn an_exact_phrase_has_its_one_word_rivals_scored() {
     let rivals = texts(&r, "confusable");
     assert!(rivals.contains(&"open brave".to_string()), "{rivals:?}");
     // Rivals differ in one similar word only.
-    assert!(!rivals.contains(&"close drive".to_string()));
+    assert!(!rivals.contains(&"close grave".to_string()));
     assert!(!rivals.contains(&"open slides".to_string()));
     // Context words (yes/no) are never second-guessed.
     let r = check(json!({"phrases": ["yet again", "yes sir"], "context": ["yes", "yes sir"], "heard": "Yes sir."}))
@@ -158,15 +158,15 @@ fn a_rival_replaces_an_exact_phrase_only_by_a_clear_margin() {
     let list = app_list();
     let choose = |brave: f64| {
         check(json!({"phrases": list, "heard": "Open grave.",
-            "scores": {"open drive": 0.0, "open brave": brave}}))
+            "scores": {"open grave": 0.0, "open brave": brave}}))
         .map(|r| r["chosen"].as_str().unwrap().to_string())
     };
     let Some(c) = choose(-1.11) else {
         return;
     };
-    // Measured on real speech: "open brave" scored 1.11 below "open drive".
-    assert_eq!(c, "open drive");
-    assert_eq!(choose(2.0).unwrap(), "open drive");
+    // Measured on real speech: "open brave" scored 1.11 below "open grave".
+    assert_eq!(c, "open grave");
+    assert_eq!(choose(2.0).unwrap(), "open grave");
     assert_eq!(choose(3.5).unwrap(), "open brave");
 }
 
@@ -199,8 +199,10 @@ fn front_phrases_win_with_a_smaller_lead_but_never_over_an_exact_phrase() {
     .unwrap();
     assert_eq!(other["chosen"], "close calendar");
     // One heard word: no bonus.
-    let one = check(json!({"phrases": list, "front": ["slack"], "heard": "Lark.",
-        "scores": {"slack": -9.5}}))
+    let one = check(
+        json!({"phrases": list, "front": ["slack"], "heard": "Lark.",
+        "scores": {"slack": -9.5}}),
+    )
     .unwrap();
     assert!(one["chosen"].is_null(), "{one}");
 }

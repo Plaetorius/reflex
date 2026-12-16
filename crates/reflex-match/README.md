@@ -169,7 +169,7 @@ routine asks. `NEGATIONS` is unchanged.
 - Sound-alike, the last resort, on a final transcript only (and a typed
   request for app names), never on a partial or the end of the utterance:
   - an app name after an open, switch-to, show, close or quit verb
-    (`Tier1::sound_alike`): `close slog`, `go back to b3`;
+    (`Tier1::sound_alike`): `close slog`, `open d3`;
   - then the whole transcript against whole triggers of active, reversible,
     hand-written routines, as written or as their loose core
     (`Tier1::sound_alike_trigger`): `thay view` is `day view`. Two words or
@@ -182,10 +182,12 @@ routine asks. `NEGATIONS` is unchanged.
     candidate, every other at least `SOUND_MARGIN` further. The decision
     carries the correction ("heard X, doing Y"); a quit asks for
     confirmation.
-  - Corpus of real misheard commands: `data/misheard.jsonl`, one
+  - Corpus of invented mishearings (made up to exercise the sound rules,
+    not taken from anyone's speech): `data/misheard.jsonl`, one
     `{"heard", "meant"}` per line (`meant` null: nothing may fire), exposed
     as `bench::MISHEARD` and read with `bench::parse_misheard`. Its
-    matcher's installed apps: `data/misheard_apps.json`, as
+    matcher's installed apps (a generic list of common apps):
+    `data/misheard_apps.json`, as
     `bench::MISHEARD_APPS`, read with `bench::parse_misheard_apps`. The test
     `tests/misheard.rs` runs it
     (`cargo test -p reflex-match --test misheard -- --nocapture` prints the
@@ -341,8 +343,8 @@ predates the scope and matches today's run with `--front-expected`: 92.6%
 routine, so no app is put in front for them). With no app in front (the
 default run): accuracy 71.3% (194/272), wrong-routine 0/272, tier 1 hit
 52.5% (94/179), H13 prepare-then-commit 24/30 correct plans (six requests
-use app routines without naming the app). The misheard corpus: 7 right,
-0 wrong with Calendar in front; 6 right, 0 wrong with nothing in front.
+use app routines without naming the app). The misheard corpus (then real
+mishearings, since replaced by invented ones): 0 wrong in both runs.
 
 Measured again 2026-12-16 after the front-app rule and the app qualifier:
 `--front-expected` 92.6% (252/272), wrong-routine 0/272, tier 1 hit 79.9%
@@ -351,8 +353,13 @@ per final p50 60.0 us, p95 169.8 us (was p50 33.1 us: the qualifier pass
 runs on finals that match nothing). Of the 58 utterances that fail only
 without their app in front, 38 fire their routine at tier 1 with the app
 named (`<text> in <app>` or `<app> <text>`); the other 20 are irreversible
-(DM, email: no app qualifier), paraphrases or ambiguous names. Misheard
-corpus unchanged (7 and 6 right, 0 wrong).
+(DM, email: no app qualifier), paraphrases or ambiguous names.
+
+**Misheard corpus, invented, measured 2026-12-16.** 38 lines: 23 mean a
+routine, 15 must match nothing. With Calendar in front: 8 right, 30
+nothing, 0 wrong. With nothing in front: 7 right, 31 nothing, 0 wrong.
+The lines were written to exercise the rules, so these counts say the
+rules hold on them, not how often real speech is recovered.
 
 **H2 results.** The tier 2 model is `FakeDecider` (keyword heuristic) with a
 `HashEmbedder` shortlist. The second column is the same run with

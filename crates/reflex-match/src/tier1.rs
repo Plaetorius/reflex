@@ -1475,7 +1475,7 @@ impl Tier1 {
     /// wrote wrong, for a final transcript or a typed request that matched
     /// nothing ([`Tier1::match_words`] never applies it: partials and the
     /// end of the utterance do not act on a sound-alike, and vocabulary
-    /// correction of the final goes first) (`open item` for iTerm, `go back to t tree` for T3 Code,
+    /// correction of the final goes first) (`open itim` for iTerm, `go back to t tree` for T3 Code,
     /// `close lark` for Slack): when nothing else matched, the words after
     /// an open, switch-to, show, close or quit verb are compared by sound
     /// ([`sound_key`]) with the app names of the routines that only open or
@@ -1483,7 +1483,7 @@ impl Tier1 {
     /// verbs). A name may also be heard with its first consonant clipped
     /// (`lag`), or as the start of its words (`t3` of `t3 code`). Keys may
     /// differ within [`sound_tolerance`] by [`sound_distance`] (a vowel,
-    /// `slug`; a voiced for a voiceless consonant, `d3`) for the store's
+    /// `slog`; a voiced for a voiceless consonant, `d3`) for the store's
     /// generated open and quit routines, whose triggers are only a verb and
     /// a name; other triggers need an equal key.
     ///
@@ -2139,7 +2139,7 @@ impl Tier1 {
             return Ok(None);
         }
         // The words without the negation, and the words after each
-        // negation: `it's not close brave` negates `close brave`.
+        // negation: `its not close brove` negates `close brove`.
         let mut tries: Vec<Vec<String>> = vec![stripped];
         for (i, w) in words.iter().enumerate() {
             if is_negation(w) && i + 1 < words.len() {

@@ -144,7 +144,7 @@ fn scored(request: &str, routines: &[Routine], apps: &AppNames) -> Vec<(usize, R
     routines
         .iter()
         .map(|r| {
-            let sentence = reflex_match::plan::sentence(r, &SlotValues::new(), apps);
+            let sentence = crate::everyday::sentence(r, &SlotValues::new(), apps, "");
             let mut known: Vec<String> = words(&sentence);
             for t in &r.triggers {
                 known.extend(words(t));

@@ -339,17 +339,15 @@ impl MenuScanner {
         Some((installed.bundle_id, version))
     }
 
-    /// Notes `version` for `bundle_id` with the store. `None` when the
-    /// loader keeps no versions or the store refused.
+    /// Notes `version` for `bundle_id` with the store. `Ok(None)` when the
+    /// loader keeps no versions; `Err` when the store refused, so the
+    /// caller can hold the app's routines back rather than trust them.
     pub fn note_version(
         &self,
         bundle_id: &str,
         version: &str,
-    ) -> Option<reflex_store::VersionChange> {
-        self.loader
-            .note_app_version(bundle_id, version)
-            .ok()
-            .flatten()
+    ) -> Result<Option<reflex_store::VersionChange>, String> {
+        self.loader.note_app_version(bundle_id, version)
     }
 
     fn failed_lately(&self, app: &AppId) -> bool {

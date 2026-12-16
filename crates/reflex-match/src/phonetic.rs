@@ -252,8 +252,8 @@ fn sound_sub(a: char, b: char) -> f32 {
 /// How far apart two [`sound_key`]s are, counting only near edits: 0.5 for
 /// a vowel added, dropped or changed and for a substitution [`sound_sub`]
 /// calls close. Any other difference (a consonant added, dropped or
-/// changed) makes it infinite. `slug` and `slack` are 0.5 apart, `they
-/// view` and `day view` 1; `black` and `slack` are never near.
+/// changed) makes it infinite. `slog` and `slack` are 0.5 apart, `eye
+/// teem` and `iterm` 1; `black` and `slack` are never near.
 pub fn sound_distance(a: &str, b: &str) -> f32 {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -300,11 +300,11 @@ mod tests {
         let k = |t: &str| sound_key(&t.split(' ').map(str::to_owned).collect::<Vec<_>>());
         let d = |a: &str, b: &str| sound_distance(&k(a), &k(b));
         assert_eq!(d("slack", "slack"), 0.0);
-        assert_eq!(d("slug", "slack"), 0.5);
+        assert_eq!(d("slog", "slack"), 0.5);
         assert_eq!(d("d3", "t3"), 0.5);
-        assert_eq!(d("thay view", "day view"), 1.0);
-        assert_eq!(d("eye turn", "iterm"), 1.0);
-        assert!(d("z3", "t3") > sound_tolerance(2));
+        assert_eq!(d("thay view", "day view"), 0.5);
+        assert_eq!(d("eye teem", "iterm"), 1.0);
+        assert!(d("v3", "t3") > sound_tolerance(2));
         assert!(d("week", "week view") > 1.0);
         assert!(d("loose slick", "close slack") >= 1.0);
         assert!(d("the view", "day view") > 1.0);

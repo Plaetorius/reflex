@@ -714,10 +714,10 @@ fn voice_apps() -> Vec<(&'static str, &'static str)> {
         ("T3 Code (Beta)", "com.t3tools.t3code.beta"),
         ("Slack", "com.tinyspeck.slackmacgap"),
         ("Brave Browser", "com.brave.Browser"),
-        ("Cap", "so.cap.desktop"),
+        ("Canva", "com.canva.CanvaDesktop"),
         ("Calendar", "com.apple.iCal"),
         ("Notes", "com.apple.Notes"),
-        ("Obsidian", "md.obsidian"),
+        ("Zoom", "us.zoom.xos"),
         ("Terminal", "com.apple.Terminal"),
         ("Finder", "com.apple.finder"),
         ("Music", "com.apple.Music"),
@@ -739,7 +739,7 @@ fn misheard_app_names_are_recovered_by_sound_and_shown() {
     // Spelled close enough: the typo rule, before any sound-alike.
     let d = the_fire(&mut m, "Open itim.");
     assert_eq!(d.routine.unwrap().as_str(), "open.com.googlecode.iterm2");
-    let d = the_fire(&mut m, "Okay, close brice.");
+    let d = the_fire(&mut m, "Okay, close brake.");
     assert_eq!(d.routine.unwrap().as_str(), "quit.com.brave.browser");
     // By sound only, marked as a correction the app shows.
     let d = the_fire(&mut m, "Go back to T tree");
@@ -772,7 +772,7 @@ fn misheard_app_names_are_recovered_by_sound_and_shown() {
     );
     // The verb is never guessed.
     assert!(fired(&say(&mut m, "Then brave.")).is_empty());
-    // "cal" is the start of Calendar, never Cap.
+    // "cal" is the start of Calendar, never Canva.
     let d = the_fire(&mut m, "open cal");
     assert_eq!(d.routine.unwrap().as_str(), "calendar.open");
 }
@@ -857,7 +857,7 @@ fn the_final_never_corrects_what_the_same_words_committed() {
     let cases = [
         ("Close iTunes", "quit.com.apple.music"),
         ("close slack", "quit.com.tinyspeck.slackmacgap"),
-        ("open item", "open.com.googlecode.iterm2"),
+        ("open itim", "open.com.googlecode.iterm2"),
         ("go back to t tree", "open.com.t3tools.t3code.beta"),
     ];
     for (text, id) in cases {

@@ -437,3 +437,120 @@ fn search_opens_the_default_browser_on_an_encoded_query() {
     );
     assert!(h.world.action_log().is_empty());
 }
+
+/// What the shell is sent, in order, as protocol lines (`type` and the
+/// one field that matters), statuses other than final ones left out.
+fn wire(h: &H) -> Vec<String> {
+    h.events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| {
+            let v = serde_json::to_value(reflex_app::protocol::Out::from(e.clone())).ok()?;
+            let ty = v["type"].as_str()?.to_owned();
+            match ty.as_str() {
+                "status" if matches!(e, UiEvent::Status(s) if !s.is_final()) => None,
+                "status" => Some(format!("status:{}", v["line"].as_str()?)),
+                "heard" | "intended" | "corrected" => Some(format!("{ty}:{}", v["text"].as_str()?)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn switch_back_reads_back_to_the_app_after_the_words_heard() {
+    let acts = Arc::new(Activations::in_memory());
+    let mut h = harness_with(Some(acts.clone()));
+    h.runs(OTHER);
+    acts.record(OTHER, 100);
+    acts.record(BRAVE, 101);
+    h.front(Some(BRAVE));
+    h.events.lock().unwrap().clear();
+    h.typed("switch back");
+    assert_eq!(
+        wire(&h),
+        vec![
+            "heard:switch back",
+            "intended:Back to Other",
+            "status:Dry run: Back to Other (not done)",
+        ]
+    );
+}
+
+#[test]
+fn an_open_routine_reads_as_the_request_said_it() {
+    let mut h = harness();
+    h.events.lock().unwrap().clear();
+    h.typed("switch to other");
+    h.typed("open other");
+    let intended: Vec<String> = wire(&h)
+        .into_iter()
+        .filter(|l| l.starts_with("intended:"))
+        .collect();
+    assert_eq!(
+        intended,
+        vec!["intended:Switch to Other", "intended:Open Other"]
+    );
+}
+
+#[test]
+fn every_sentence_reads_as_its_own_command() {
+    let loader = FixtureLoader::new().unwrap().with_installed(installed());
+    let store = loader.load().unwrap().store;
+    let names = reflex_match::plan::AppNames::default();
+    let none = reflex_types::SlotValues::default();
+    let all = store.all_routines(None).unwrap();
+    let said = |id: &str, request: &str| {
+        let r = all.iter().find(|r| r.id.as_str() == id).expect(id);
+        reflex_app::everyday::sentence(r, &none, &names, request)
+    };
+    // Routines whose first step opens their app say what they do.
+    assert_eq!(said("finder.go_downloads", ""), "Open my downloads folder");
+    assert_eq!(said("mail.new_message", ""), "Write a new email");
+    assert_eq!(said("system_settings.sound", ""), "Open sound settings");
+    assert_eq!(said("system.mute", "mute"), "Mute");
+    assert_eq!(said("window.minimize", "minimize"), "Minimize");
+    assert_eq!(said("system.volume_up", "louder"), "Volume up");
+    assert!(said("chrome.quit", "").starts_with("Quit "));
+    assert!(said("app.hide", "").starts_with("Hide "));
+    // No routine but an app's own open routine reads "Open <App>", and
+    // every other sentence starts as one of its triggers does.
+    for r in &all {
+        let s = said(r.id.as_str(), "");
+        let id = r.id.as_str();
+        if id.starts_with("open.") || id.ends_with(".open") {
+            continue;
+        }
+        let first = s.split_whitespace().next().unwrap_or("").to_lowercase();
+        assert!(
+            r.triggers
+                .iter()
+                .any(|t| t.split_whitespace().next() == Some(first.as_str())),
+            "{id}: {s:?} does not read as {:?}",
+            r.triggers
+        );
+    }
+}
+
+#[test]
+fn requests_back_to_back_each_start_at_once() {
+    let mut h = harness();
+    h.runs(OTHER);
+    let start = std::time::Instant::now();
+    for text in ["open other", "mute", "switch back"] {
+        h.front(Some(OTHER));
+        h.typed(text);
+    }
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    let lines = wire(&h);
+    let heard: Vec<&String> = lines.iter().filter(|l| l.starts_with("heard:")).collect();
+    assert_eq!(heard.len(), 3, "{lines:?}");
+    let finals = lines.iter().filter(|l| l.starts_with("status:")).count();
+    assert_eq!(finals, 3, "each ended before the next began: {lines:?}");
+    assert!(
+        !h.notices().iter().any(|n| n.contains("in progress")),
+        "{:?}",
+        h.notices()
+    );
+}

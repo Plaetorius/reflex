@@ -290,8 +290,11 @@ pub fn record_line(r: &RequestRecord) -> String {
 /// terminal does not show.
 pub fn event_line(e: &UiEvent) -> Option<String> {
     Some(match e {
+        // A success has no line: nothing is printed for it.
+        UiEvent::Status(s) if s.is_final() && s.line().is_empty() => return None,
         UiEvent::Status(s) if s.is_final() => s.line(),
-        UiEvent::Status(_) | UiEvent::Partial(_) => return None,
+        // The terminal shows what was typed or corrected already.
+        UiEvent::Status(_) | UiEvent::Partial(_) | UiEvent::Heard { .. } => return None,
         // The drawn cursor is the shell's; no frame is ever printed.
         UiEvent::Pointer(_) | UiEvent::PointerHide => return None,
         UiEvent::Corrected(pieces) => format!(
@@ -306,7 +309,7 @@ pub fn event_line(e: &UiEvent) -> Option<String> {
         ),
         UiEvent::Intended(s) => format!("intended: {s}"),
         UiEvent::Ask(q) => format!("question: {q}"),
-        UiEvent::Reply(t) => format!("reply: {t}"),
+        UiEvent::Reply { text, .. } => format!("reply: {text}"),
         UiEvent::Step(s) => format!("  {s}"),
         UiEvent::Notice(n) => format!("note: {n}"),
         UiEvent::Mode(m) => format!("mode: {m:?}"),
@@ -389,6 +392,10 @@ fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Bui
     parts.learn.source = fb.learn.clone();
     parts.speed = config.speed_mode;
     parts.background_mode = config.background_mode;
+    parts.tier2 = crate::tier2::Tier2Parts {
+        enabled: config.tier2.enabled && crate::tier2::AVAILABLE,
+        load: crate::tier2::AVAILABLE.then(|| crate::tier2::loader(&config.tier2)),
+    };
     let session = Session::new(parts, sink).map_err(|e| e.to_string())?;
     Ok(Built {
         session,
@@ -889,6 +896,10 @@ fn serve_command(o: &Options) -> i32 {
     let menus_enabled = config.menus.enabled;
     let countdown_ms = config.confirm_countdown_ms;
     let (speed_mode, background_mode) = (config.speed_mode, config.background_mode);
+    let tier2 = crate::tier2::Tier2Parts {
+        enabled: config.tier2.enabled && crate::tier2::AVAILABLE,
+        load: crate::tier2::AVAILABLE.then(|| crate::tier2::loader(&config.tier2)),
+    };
     // Phrases misheard before, for practice: read from this Mac's request
     // log only while it holds request text. Nothing is sent anywhere.
     let practice_misheard: crate::practice::MisheardSource = {
@@ -971,6 +982,8 @@ fn serve_command(o: &Options) -> i32 {
         parts.learn = learn;
         parts.speed = speed_mode;
         parts.background_mode = background_mode;
+        parts.tier2 = tier2;
+        parts.spend = Some(Arc::new(fallback::spend_figures));
         Ok(parts)
     });
     match result {
