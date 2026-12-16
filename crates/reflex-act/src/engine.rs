@@ -19,6 +19,7 @@ use crate::{
     ExecError, Executor, RouteSkip, RouteUsed, RunContext, RunOutcome, RunStatus, SkipReason,
     StepOutcome, StepStatus,
 };
+use reflex_ax::Truth;
 use reflex_types::{
     ActError, ActionRecord, AppId, AxError, AxNode, AxTree, CancelToken, CheckKind, CheckOutcome,
     CheckRecord, Clocks, ConfirmationRecord, ExecMode, GateDecision, GateInput, Predicate,
@@ -845,11 +846,13 @@ fn execute(
         &state,
         &step.risk,
     ) {
-        // On a partial tree nothing is "already" true: a negation or a
-        // count may hold only because a node was not read.
-        // A step marked `always` runs even when its check already holds
-        // (a "new note" step: "an empty note has focus" may hold before).
-        if !step.always && !tree.partial && reflex_ax::eval(predicate, tree) {
+        // Only a proven postcondition skips (`reflex_ax::proven`): on a
+        // partial tree a fact that was read can be proven, but a negation,
+        // a count or a value that was not read is unknown, and unknown
+        // never skips. A step marked `always` runs even when its check
+        // already holds (a "new note" step: "an empty note has focus" may
+        // hold before).
+        if !step.always && reflex_ax::proven(predicate, tree) {
             d.before = state;
             d.check = Some(CheckRecord {
                 predicate: d.predicate_text(predicate),
@@ -1084,10 +1087,12 @@ fn check_and_recover(
             CheckOutcome::Error(e) => format!("the check failed: {e}"),
         };
 
-        // Re-read fresh state.
+        // Re-read fresh state. Only a proven postcondition passes late: on
+        // a partial tree a value that was never read must not look empty.
         let fresh = exec.source.snapshot(app);
         let fresh_tree = fresh.as_ref().ok();
-        if fresh_tree.is_some_and(|t| reflex_ax::eval(predicate, t)) {
+        let truth = fresh_tree.map(|t| reflex_ax::judge(predicate, t));
+        if truth == Some(Truth::True) {
             d.passed_late = true;
             d.notes.push(format!(
                 "{failure}, but fresh state satisfies it: passed late"
@@ -1144,10 +1149,25 @@ fn check_and_recover(
             );
         }
         let seen = d.explain(predicate, fresh.as_ref().map_err(|e| format!(": {e}")));
-        let explanation = d.scrub(format!("{failure}: {seen}"));
+        let explanation = d.scrub(format!(
+            "{failure}; fresh state: {}: {seen}",
+            truth_word(truth)
+        ));
         d.check = Some(record(d, false));
         d.after = fresh.ok();
         return StepStatus::CheckFailed { explanation };
+    }
+}
+
+/// The last [`Truth`] of a check or goal on fresh state, for an
+/// explanation: `false`, `unknown` (the tree was read only in part and does
+/// not decide it) or `unread` (no fresh tree).
+fn truth_word(truth: Option<Truth>) -> &'static str {
+    match truth {
+        Some(Truth::True) => "true",
+        Some(Truth::False) => "false",
+        Some(Truth::Unknown) => "unknown (read only in part)",
+        None => "unread",
     }
 }
 
@@ -1417,7 +1437,8 @@ fn run_routine_inner(
         .iter()
         .any(|r| r.steps().iter().any(|s| s.always));
     if let (Some(goal), Some(tree), false) = (&goal, observe(exec, app.as_ref()), has_always) {
-        if !tree.partial && reflex_ax::eval(goal, &tree) {
+        // Only a proven goal skips the routine; unknown runs it.
+        if reflex_ax::proven(goal, &tree) {
             let first = route_order(routine, ctx)
                 .into_iter()
                 .find(|&i| missing_slot(&routine.routes[i].steps(), slots).is_none());
@@ -1549,9 +1570,11 @@ fn run_routine_inner(
                     CheckOutcome::Cancelled => RunStatus::Stopped,
                     other => 'goal: {
                         let fresh = exec.source.snapshot(app);
+                        let truth = fresh.as_ref().ok().map(|t| reflex_ax::judge(goal, t));
                         if let Ok(tree) = &fresh {
-                            // One fresh read before the failure is final.
-                            if reflex_ax::eval(goal, tree) {
+                            // One fresh read before the failure is final;
+                            // only a proven goal holds.
+                            if truth == Some(Truth::True) {
                                 facts.done_unix_ms = Some(reflex_types::now_unix_ms());
                                 break 'goal RunStatus::Done;
                             }
@@ -1567,7 +1590,11 @@ fn run_routine_inner(
                             Ok(tree) => goal_explanation(&out, &secrets, goal, tree),
                             Err(e) => format!("the tree could not be read: {e}"),
                         };
-                        let explanation = format!("goal {}: {seen}", describe_check(&other));
+                        let explanation = format!(
+                            "goal {}; fresh state: {}: {seen}",
+                            describe_check(&other),
+                            truth_word(truth)
+                        );
                         if facts.risky_delivered {
                             // The risky action may have happened: the run
                             // is never handed to a fallback that could

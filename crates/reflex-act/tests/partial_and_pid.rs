@@ -194,28 +194,63 @@ fn a_target_missing_from_a_partial_tree_is_unknown_not_absent() {
 }
 
 #[test]
-fn nothing_is_skipped_on_a_partial_tree() {
-    // The search field starts focused: on a full tree the step is skipped.
-    let full = rig(false, 0, false);
-    let out = run(&full, &routine(vec![cmd_k()], None));
-    assert_eq!(out.steps[0].status, StepStatus::Skipped);
-
+fn on_a_partial_tree_only_a_proven_check_skips() {
+    // The search field starts focused. Which element has focus was read,
+    // so it is proven even on a partial tree: the step is skipped.
     let partial = rig(true, 0, false);
     let out = run(&partial, &routine(vec![cmd_k()], None));
-    assert_eq!(out.steps[0].status, StepStatus::Done, "{:?}", out.status);
-    assert_eq!(partial.world.action_log().len(), 1);
+    assert_eq!(out.steps[0].status, StepStatus::Skipped, "{:?}", out.status);
+    assert!(partial.world.action_log().is_empty());
+
+    // An absence holds on a full tree, but a partial tree cannot prove it:
+    // the element may sit in the part that was not read. The step runs.
+    let absent = || cmd_k().expecting("!(exists(id=nothing-here))");
+    let full = rig(false, 0, false);
+    let out = run(&full, &routine(vec![absent()], None));
+    assert_eq!(out.steps[0].status, StepStatus::Skipped);
+    let partial = rig(true, 0, false);
+    let out = run(&partial, &routine(vec![absent()], None));
+    assert_ne!(out.steps[0].status, StepStatus::Skipped, "{:?}", out.status);
+    // It ran; its check stays unknown after delivery, so it is retried
+    // once and never passes.
+    assert!(!partial.world.action_log().is_empty(), "the step ran");
+    assert!(
+        matches!(out.steps[0].status, StepStatus::CheckFailed { .. }),
+        "{:?}",
+        out.steps[0].status
+    );
 }
 
 #[test]
-fn a_goal_is_never_already_true_on_a_partial_tree() {
+fn a_goal_already_holds_on_a_partial_tree_only_when_proven() {
+    // A read fact: the goal is proven, every step is skipped.
     let partial = rig(true, 0, false);
     let out = run(
         &partial,
         &routine(vec![cmd_k()], Some("focused(id=search)")),
     );
     assert_eq!(out.status, RunStatus::Done, "{:?}", out.status);
-    assert!(!out.notes.iter().any(|n| n.contains("goal already true")));
-    assert_eq!(partial.world.action_log().len(), 1, "the step ran");
+    assert!(partial.world.action_log().is_empty());
+
+    // An absence the partial read cannot prove: not "already true", the
+    // step runs, and the goal is never reached.
+    let partial = rig(true, 0, false);
+    let out = run(
+        &partial,
+        &routine(vec![cmd_k()], Some("!(exists(id=nothing-here))")),
+    );
+    assert!(
+        !out.steps
+            .iter()
+            .any(|s| s.notes.iter().any(|n| n.contains("goal already holds"))),
+        "{:?}",
+        out.steps
+    );
+    assert!(
+        matches!(out.status, RunStatus::GoalNotReached { .. }),
+        "{:?}",
+        out.status
+    );
 }
 
 #[test]

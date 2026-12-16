@@ -41,9 +41,11 @@ const RECENT: Duration = Duration::from_millis(50);
 /// read within the last 50 ms. With no events the tree is read at most
 /// `1 + rereads` times, however long the timeout.
 ///
-/// A tree passes only when it proves the predicate ([`crate::proven`]): on a
-/// partial tree ([`AxTree::partial`]) what present nodes show passes, while
-/// absence and counts stay unknown and the checker keeps waiting.
+/// A read passes only when [`crate::judge`] gives [`crate::Truth::True`]. On
+/// a partial tree ([`AxTree::partial`]) a verdict may be unknown (a node
+/// absent, a value not read); the checker then keeps waiting exactly as for
+/// false. At the deadline it returns [`CheckOutcome::TimedOut`] with the last
+/// tree, with no further evaluation, so an unknown verdict never passes.
 ///
 /// Generic over the source: `EventChecker::new(Arc<FixtureWorld>)` and
 /// `EventChecker::new(Arc<dyn AxSource>)` both work.

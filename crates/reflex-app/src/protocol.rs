@@ -99,6 +99,27 @@ pub struct TalkKeyInfo {
     pub keycode: u16,
 }
 
+/// The shortcut that brings up the command field, from `config.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandKeyInfo {
+    /// Its canonical name (`option+space`).
+    pub name: String,
+    /// The macOS virtual key code of the key.
+    pub keycode: u16,
+    /// The modifiers: `command`, `option`, `control`, `shift`.
+    pub modifiers: Vec<String>,
+}
+
+impl From<&crate::config::CommandKey> for CommandKeyInfo {
+    fn from(k: &crate::config::CommandKey) -> Self {
+        CommandKeyInfo {
+            name: k.name(),
+            keycode: k.keycode,
+            modifiers: k.modifiers.iter().map(|m| m.name().to_owned()).collect(),
+        }
+    }
+}
+
 /// Where and how long the overlay line shows, from `config.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverlayInfo {
@@ -134,6 +155,9 @@ pub enum Out {
         mode: Mode,
         /// The talk key.
         talk_key: TalkKeyInfo,
+        /// The command field's shortcut (added in version 1, optional).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_key: Option<Box<CommandKeyInfo>>,
         /// The overlay settings.
         overlay: OverlayInfo,
         /// Fallback spend figures, when a fallback is configured.

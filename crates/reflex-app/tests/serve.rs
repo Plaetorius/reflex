@@ -4,8 +4,8 @@
 use fixture_app::FixtureWorld;
 use reflex_act::MemoryRecorder;
 use reflex_app::protocol::{
-    encode, In, Mode, Out, OverlayInfo, SpeechInfo, SpeechState, State, TalkKeyInfo,
-    PROTOCOL_VERSION,
+    encode, CommandKeyInfo, In, Mode, Out, OverlayInfo, SpeechInfo, SpeechState, State,
+    TalkKeyInfo, PROTOCOL_VERSION,
 };
 use reflex_app::serve::{serve, ServeInfo};
 use reflex_app::setup::fixture_parts;
@@ -76,6 +76,11 @@ fn info() -> ServeInfo {
             name: "right_option".into(),
             keycode: 61,
         },
+        command_key: Some(CommandKeyInfo {
+            name: "option+space".into(),
+            keycode: 49,
+            modifiers: vec!["option".into()],
+        }),
         overlay: OverlayInfo {
             position: "top".into(),
             linger_ms: 2500,
@@ -176,8 +181,17 @@ fn hello_comes_first_then_a_typed_request_runs_and_quit_says_bye() {
             mode,
             talk_key,
             spend,
+            command_key,
             ..
         } => {
+            let line = serde_json::to_string(&hello[0]).unwrap();
+            assert!(
+                line.contains(
+                    r#""command_key":{"name":"option+space","keycode":49,"modifiers":["option"]}"#
+                ),
+                "{line}"
+            );
+            assert!(command_key.is_some());
             assert_eq!(*protocol, PROTOCOL_VERSION);
             assert_eq!(*mode, Mode::DryRun, "dry run is the default");
             assert_eq!(talk_key.keycode, 61);

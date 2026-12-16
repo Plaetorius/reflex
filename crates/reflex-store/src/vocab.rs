@@ -787,36 +787,237 @@ fn good_name(name: &str) -> bool {
             .all(|ch| ch.is_alphanumeric() || "._-@/+".contains(ch))
 }
 
-/// A name found in a project, and whether it is a public registry package.
-/// Everything else (the project's own names, path, git and workspace
-/// dependencies, scoped npm packages, anything from a private registry) is
-/// [`TermSource::ProjectName`]: kept for correction, never sent out.
-#[derive(Default)]
-struct Found(Vec<(String, bool)>);
+/// The package ecosystems [`project_terms`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ecosystem {
+    /// `Cargo.toml`.
+    Cargo,
+    /// `[tool.poetry.*dependencies]` of `pyproject.toml`.
+    Poetry,
+    /// `package.json`.
+    Npm,
+    /// PEP 508 requirements: `pyproject.toml` arrays, `requirements.txt`.
+    Python,
+    /// `go.mod`.
+    Go,
+    /// `Package.swift`.
+    Swift,
+}
 
-impl Found {
-    fn private(&mut self, name: &str) {
-        self.0.push((name.trim().to_owned(), false));
-    }
-    fn extend_private<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
-        for n in names {
-            self.private(n);
+/// Version requirement text only: no `:`, `/`, `@`, `#` or quotes, so no
+/// path, URL, git, alias or tag-with-host can pass.
+fn plain_version(spec: &str) -> bool {
+    let spec = spec.trim();
+    !spec.is_empty()
+        && spec
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || " .*^~=<>!,-+|".contains(c))
+}
+
+/// Splits an inline TOML table body on the commas that are outside
+/// brackets and quotes.
+fn split_inline(body: &str) -> Vec<&str> {
+    let (mut parts, mut depth, mut quote, mut start) = (Vec::new(), 0i32, false, 0);
+    for (i, c) in body.char_indices() {
+        match c {
+            '"' => quote = !quote,
+            '[' | '{' if !quote => depth += 1,
+            ']' | '}' if !quote => depth -= 1,
+            ',' if !quote && depth == 0 => {
+                parts.push(&body[start..i]);
+                start = i + 1;
+            }
+            _ => {}
         }
     }
-    fn add(&mut self, name: &str, public: bool) {
-        self.0.push((name.trim().to_owned(), public));
+    parts.push(&body[start..]);
+    parts.into_iter().filter(|p| !p.trim().is_empty()).collect()
+}
+
+/// The inside of a double-quoted TOML string.
+fn unquote(v: &str) -> Option<&str> {
+    let v = v.trim();
+    (v.len() >= 2 && v.starts_with('"') && v.ends_with('"')).then(|| &v[1..v.len() - 1])
+}
+
+/// A TOML dependency value that is only a version requirement: a quoted
+/// plain version, or an inline table whose keys are all in `allowed` and
+/// whose `version` is a quoted plain version.
+fn toml_plain(spec: &str, allowed: &[&str]) -> bool {
+    let spec = spec.trim();
+    if let Some(v) = unquote(spec) {
+        return plain_version(v);
     }
-    /// From here on, nothing is public (the manifest names a private
-    /// registry).
-    fn all_private(&mut self, from: usize) {
-        for e in &mut self.0[from..] {
-            e.1 = false;
+    let Some(body) = spec.strip_prefix('{').and_then(|b| b.strip_suffix('}')) else {
+        return false;
+    };
+    let mut has_version = false;
+    for part in split_inline(body) {
+        let Some((k, v)) = part.split_once('=') else {
+            return false;
+        };
+        let k = k.trim().trim_matches('"');
+        if !allowed.contains(&k) {
+            return false;
         }
+        if k == "version" {
+            match unquote(v) {
+                Some(v) if plain_version(v) => has_version = true,
+                _ => return false,
+            }
+        }
+    }
+    has_version
+}
+
+/// A PEP 508 requirement that is a name, optional extras, an optional
+/// version specifier and an optional environment marker: nothing that
+/// points at a URL, a path or a VCS.
+fn pep508_plain(name: &str, requirement: &str) -> bool {
+    let req = requirement.split(';').next().unwrap_or("").trim();
+    let Some(rest) = req.strip_prefix(name) else {
+        return false;
+    };
+    let mut rest = rest.trim_start();
+    if let Some(after) = rest.strip_prefix('[') {
+        let Some((extras, tail)) = after.split_once(']') else {
+            return false;
+        };
+        if !extras
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || " ,-_.".contains(c))
+        {
+            return false;
+        }
+        rest = tail;
+    }
+    rest.trim().is_empty() || plain_version(rest)
+}
+
+/// Go modules from vanity domains that each belong to one organisation
+/// publishing only open-source modules there. A module on a general host
+/// (github.com, gitlab.com, ...) is not on the list: anyone may keep a
+/// private repository there, and `GOPRIVATE` cannot be read reliably.
+const PUBLIC_GO_PREFIXES: [&str; 5] = [
+    "golang.org/x/",
+    "google.golang.org/",
+    "k8s.io/",
+    "sigs.k8s.io/",
+    "go.uber.org/",
+];
+
+/// The one rule deciding whether a dependency name may be treated as a
+/// public registry package ([`TermSource::Project`], which may get cloud
+/// spoken forms). The default is private: only positive evidence makes a
+/// name public.
+///
+/// `registry_clean` is false when the project declares anything that could
+/// redirect where this ecosystem's packages come from (a private index or
+/// registry, source replacement, workspaces), or a manifest line could not
+/// be read: then nothing of that ecosystem is public.
+///
+/// - Cargo: a quoted plain version, or `{ version, features, optional,
+///   default-features }` only.
+/// - Poetry: the same, with `extras`, `python`, `markers`,
+///   `allow-prereleases`.
+/// - npm: an unscoped name with a plain semver range.
+/// - Python (PEP 508): name, extras, version specifier and marker only.
+/// - Go: a module under [`PUBLIC_GO_PREFIXES`].
+/// - Swift: never. A `url:` package may be on any git host, public or not,
+///   and no host/owner pair is assumed public.
+fn is_public_dependency(eco: Ecosystem, name: &str, spec: &str, registry_clean: bool) -> bool {
+    if !registry_clean || !good_name(name) {
+        return false;
+    }
+    match eco {
+        Ecosystem::Cargo => toml_plain(
+            spec,
+            &[
+                "version",
+                "features",
+                "optional",
+                "default-features",
+                "default_features",
+            ],
+        ),
+        Ecosystem::Poetry => toml_plain(
+            spec,
+            &[
+                "version",
+                "extras",
+                "optional",
+                "python",
+                "markers",
+                "allow-prereleases",
+            ],
+        ),
+        Ecosystem::Npm => !name.starts_with('@') && plain_version(spec),
+        Ecosystem::Python => pep508_plain(name, spec),
+        Ecosystem::Go => PUBLIC_GO_PREFIXES
+            .iter()
+            .any(|p| spec.trim().starts_with(p)),
+        Ecosystem::Swift => false,
+    }
+}
+
+/// What the manifests of a project declare: its own names (always
+/// private), its dependencies, and per ecosystem whether nothing redirects
+/// where packages come from.
+struct Scan {
+    own: Vec<String>,
+    deps: Vec<(Ecosystem, String, String)>,
+    cargo_clean: bool,
+    npm_clean: bool,
+    python_clean: bool,
+    go_clean: bool,
+}
+
+impl Scan {
+    fn new() -> Self {
+        Scan {
+            own: Vec::new(),
+            deps: Vec::new(),
+            cargo_clean: true,
+            npm_clean: true,
+            python_clean: true,
+            go_clean: true,
+        }
+    }
+
+    fn clean(&self, eco: Ecosystem) -> bool {
+        match eco {
+            Ecosystem::Cargo => self.cargo_clean,
+            Ecosystem::Poetry | Ecosystem::Python => self.python_clean,
+            Ecosystem::Npm => self.npm_clean,
+            Ecosystem::Go => self.go_clean,
+            Ecosystem::Swift => false,
+        }
+    }
+
+    /// Nothing of `eco` is public from here on.
+    fn distrust(&mut self, eco: Ecosystem) {
+        match eco {
+            Ecosystem::Cargo => self.cargo_clean = false,
+            Ecosystem::Poetry | Ecosystem::Python => self.python_clean = false,
+            Ecosystem::Npm => self.npm_clean = false,
+            Ecosystem::Go => self.go_clean = false,
+            Ecosystem::Swift => {}
+        }
+    }
+
+    fn dep(&mut self, eco: Ecosystem, name: &str, spec: &str) {
+        self.deps
+            .push((eco, name.trim().to_owned(), spec.trim().to_owned()));
+    }
+
+    fn own<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
+        self.own
+            .extend(names.into_iter().map(|n| n.trim().to_owned()));
     }
 }
 
 /// Reads names from a manifest's text.
-type NameParser = fn(&str, &mut Found);
+type NameParser = fn(&str, &mut Scan);
 
 /// The leading package name of a requirement, for example `requests` in
 /// `requests>=2.0 ; python_version > "3"`.
@@ -826,18 +1027,6 @@ fn requirement_name(text: &str) -> &str {
         .find(|ch: char| !(ch.is_alphanumeric() || "._-".contains(ch)))
         .unwrap_or(text.len());
     &text[..end]
-}
-
-/// A PEP 508 requirement that does not come from a registry: a direct URL
-/// (`name @ url`), a VCS or file reference.
-fn requirement_is_direct(text: &str) -> bool {
-    let t = text.trim();
-    t.contains('@')
-        || [
-            "git+", "hg+", "svn+", "bzr+", "file:", "http:", "https:", ".", "/", "~",
-        ]
-        .iter()
-        .any(|p| t.starts_with(p))
 }
 
 /// Quoted strings in a text.
@@ -855,12 +1044,14 @@ struct TomlEntry {
 
 /// A line-based reading of TOML, enough for dependency tables: comments
 /// dropped, `[table]` and `[[table]]` headers, `key = value` pairs, values
-/// spanning lines until their brackets balance. Returns the entries and
-/// every table header seen.
-fn toml_entries(text: &str) -> (Vec<TomlEntry>, Vec<String>) {
+/// spanning lines until their brackets balance. Returns the entries, every
+/// table header seen, and false when a line was none of those (or a value
+/// never closed): the caller then trusts nothing in the file.
+fn toml_entries(text: &str) -> (Vec<TomlEntry>, Vec<String>, bool) {
     let mut entries = Vec::new();
     let mut tables = Vec::new();
     let mut table = String::new();
+    let mut clean = true;
     let mut open: Option<(String, String, i32)> = None;
     let depth = |v: &str| -> i32 {
         v.chars()
@@ -872,7 +1063,8 @@ fn toml_entries(text: &str) -> (Vec<TomlEntry>, Vec<String>) {
             .sum()
     };
     for raw in text.lines() {
-        // A '#' inside a quoted string is rare in dependency tables.
+        // A '#' inside a quoted string cuts the line; the value is then
+        // unbalanced or not a plain version, which only makes it private.
         let line = raw.split('#').next().unwrap_or("").trim();
         if let Some((key, mut value, d)) = open.take() {
             value.push(' ');
@@ -889,7 +1081,13 @@ fn toml_entries(text: &str) -> (Vec<TomlEntry>, Vec<String>) {
             }
             continue;
         }
+        if line.is_empty() {
+            continue;
+        }
         if line.starts_with('[') {
+            if !line.ends_with(']') {
+                clean = false;
+            }
             table = line
                 .trim_matches(['[', ']'])
                 .split('.')
@@ -900,6 +1098,7 @@ fn toml_entries(text: &str) -> (Vec<TomlEntry>, Vec<String>) {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
+            clean = false;
             continue;
         };
         let key = key
@@ -919,141 +1118,219 @@ fn toml_entries(text: &str) -> (Vec<TomlEntry>, Vec<String>) {
             });
         }
     }
-    (entries, tables)
+    if open.is_some() {
+        clean = false;
+    }
+    (entries, tables, clean)
 }
 
-/// True when an inline table such as `{ path = "../x", version = "1" }`
-/// has one of `keys`.
-fn inline_has(value: &str, keys: &[&str]) -> bool {
-    value
-        .split(['{', ',', '}'])
-        .filter_map(|part| part.split_once('='))
-        .any(|(k, _)| keys.contains(&k.trim().trim_matches('"')))
+/// Groups dependency entries by name: `name = value` keeps the value,
+/// `name.key = value` lines and `[... .name]` tables become one inline
+/// table `{ key = value, ... }`. In order of first appearance.
+#[derive(Default)]
+struct DepSpecs {
+    order: Vec<String>,
+    plain: HashMap<String, String>,
+    parts: HashMap<String, Vec<String>>,
 }
 
-/// Cargo.toml: dependency names; path, git, workspace-local and
-/// private-registry dependencies, `[patch]` entries, workspace members and
-/// the package's own name are private.
-fn cargo_names(text: &str, out: &mut Found) {
-    const LOCAL: [&str; 4] = ["path", "git", "registry", "registry-index"];
-    let (entries, _) = toml_entries(text);
-    // Workspace dependencies first, so `x.workspace = true` can be resolved.
-    let mut workspace: HashMap<String, bool> = HashMap::new();
-    for e in &entries {
-        if e.table == "workspace.dependencies" {
-            let name = e.key.split('.').next().unwrap_or(&e.key).to_owned();
-            let rest = e.key.split_once('.').map(|(_, r)| r).unwrap_or("");
-            let private = LOCAL.contains(&rest) || inline_has(&e.value, &LOCAL);
-            *workspace.entry(name).or_insert(true) &= !private;
-        } else if let Some(name) = e.table.strip_prefix("workspace.dependencies.") {
-            let private = LOCAL.contains(&e.key.as_str());
-            *workspace.entry(name.to_owned()).or_insert(true) &= !private;
+impl DepSpecs {
+    fn value(&mut self, name: &str, value: &str) {
+        self.note(name);
+        self.plain.insert(name.to_owned(), value.to_owned());
+    }
+    fn part(&mut self, name: &str, key: &str, value: &str) {
+        self.note(name);
+        self.parts
+            .entry(name.to_owned())
+            .or_default()
+            .push(format!("{key} = {value}"));
+    }
+    fn note(&mut self, name: &str) {
+        if !self.order.iter().any(|n| n == name) {
+            self.order.push(name.to_owned());
         }
     }
+    /// Every dependency with its spec. A name given both ways gets an
+    /// empty spec, which no rule accepts.
+    fn specs(&self) -> Vec<(String, String)> {
+        self.order
+            .iter()
+            .map(|n| {
+                let spec = match (self.plain.get(n), self.parts.get(n)) {
+                    (Some(v), None) => v.clone(),
+                    (None, Some(p)) => format!("{{ {} }}", p.join(", ")),
+                    _ => String::new(),
+                };
+                (n.clone(), spec)
+            })
+            .collect()
+    }
+}
+
+/// Feeds a dependency table entry into `specs`: in a table named `deps`
+/// the key is the name; in a table `deps.NAME` the key is a field of NAME.
+fn group_dep(specs: &mut DepSpecs, table: &str, deps: &str, e: &TomlEntry) {
+    if table == deps {
+        match e.key.split_once('.') {
+            Some((name, field)) => specs.part(name, field, &e.value),
+            None => specs.value(&e.key, &e.value),
+        }
+    } else if let Some(name) = table.strip_prefix(deps).and_then(|t| t.strip_prefix('.')) {
+        specs.part(name, &e.key, &e.value);
+    }
+}
+
+/// An inline spec that only says `workspace = true` (plus fields that do
+/// not change the source).
+fn uses_workspace(spec: &str) -> bool {
+    spec.trim()
+        .strip_prefix('{')
+        .and_then(|b| b.strip_suffix('}'))
+        .is_some_and(|body| {
+            split_inline(body).iter().any(|p| {
+                p.split_once('=')
+                    .is_some_and(|(k, _)| k.trim() == "workspace")
+            })
+        })
+}
+
+/// Cargo.toml.
+fn cargo_names(text: &str, out: &mut Scan) {
+    let (entries, tables, clean) = toml_entries(text);
+    if !clean
+        || tables
+            .iter()
+            .any(|t| t == "registries" || t.starts_with("registries.") || t.starts_with("source"))
+    {
+        out.cargo_clean = false;
+    }
+    let mut workspace = DepSpecs::default();
+    let mut deps: Vec<DepSpecs> = Vec::new();
+    let mut by_table: HashMap<String, usize> = HashMap::new();
     for e in &entries {
-        let table = e.table.as_str();
-        if table == "package" && e.key == "name" {
-            out.extend_private(quoted(&e.value));
-        } else if table == "workspace" && e.key == "members" {
+        let t = e.table.as_str();
+        if t == "package" && e.key == "name" {
+            out.own(quoted(&e.value));
+        } else if t == "workspace" && e.key == "members" {
             for m in quoted(&e.value) {
-                out.0.extend(last_segment(m).map(|n| (n, false)));
+                out.own.extend(last_segment(m));
             }
-        } else if table.starts_with("patch.") || table == "replace" {
-            out.private(e.key.split('.').next().unwrap_or(&e.key));
-        } else if table.ends_with("dependencies") {
-            let (name, rest) = e.key.split_once('.').unwrap_or((&e.key, ""));
-            let uses_workspace = rest == "workspace" || inline_has(&e.value, &["workspace"]);
-            let public = if uses_workspace {
-                workspace.get(name).copied().unwrap_or(false)
-            } else {
-                !(LOCAL.contains(&rest) || inline_has(&e.value, &LOCAL))
-            };
-            out.add(name, public);
-        } else if let Some((_, name)) = table.rsplit_once("dependencies.") {
-            let public = if e.key == "workspace" {
-                workspace.get(name).copied().unwrap_or(false)
-            } else {
-                !LOCAL.contains(&e.key.as_str())
-            };
-            out.add(name, public);
+        } else if t.starts_with("patch.") || t == "replace" {
+            out.own([e.key.split('.').next().unwrap_or(&e.key)]);
+        } else if t == "workspace.dependencies" || t.starts_with("workspace.dependencies.") {
+            group_dep(&mut workspace, t, "workspace.dependencies", e);
+        } else if let Some(base) = dep_table(t) {
+            let i = *by_table.entry(base.to_owned()).or_insert_with(|| {
+                deps.push(DepSpecs::default());
+                deps.len() - 1
+            });
+            group_dep(&mut deps[i], t, base, e);
         }
+    }
+    let ws: HashMap<String, String> = workspace.specs().into_iter().collect();
+    for (name, spec) in workspace.specs() {
+        out.dep(Ecosystem::Cargo, &name, &spec);
+    }
+    for (name, spec) in deps.iter().flat_map(DepSpecs::specs) {
+        let spec = if uses_workspace(&spec) {
+            ws.get(&name).cloned().unwrap_or_default()
+        } else {
+            spec
+        };
+        out.dep(Ecosystem::Cargo, &name, &spec);
     }
 }
 
-/// pyproject.toml: PEP 621 and PEP 735 requirement arrays and Poetry
-/// dependency tables. Direct URL, VCS and path requirements, Poetry path,
-/// git, url and source dependencies, uv sources, and the project's own
-/// name are private; a declared package index (Poetry source, uv or PDM
-/// index) makes every dependency private.
-fn pyproject_names(text: &str, out: &mut Found) {
-    let start = out.0.len();
-    let (entries, tables) = toml_entries(text);
-    let requirement = |out: &mut Found, value: &str| {
-        for q in quoted(value) {
-            let name = requirement_name(q);
-            out.add(
-                name,
-                !requirement_is_direct(&q[name.len()..]) && !requirement_is_direct(q),
-            );
-        }
-    };
+/// The dependency table a table name belongs to: `dependencies`,
+/// `dev-dependencies`, `target.'cfg(..)'.build-dependencies`, ... and
+/// their `.NAME` sub-tables.
+fn dep_table(table: &str) -> Option<&str> {
+    if table.ends_with("dependencies") {
+        return Some(table);
+    }
+    let (base, _) = table.rsplit_once('.')?;
+    base.ends_with("dependencies").then_some(base)
+}
+
+/// pyproject.toml.
+fn pyproject_names(text: &str, out: &mut Scan) {
+    let (entries, tables, clean) = toml_entries(text);
+    let redirects = tables.iter().any(|t| {
+        t.starts_with("tool.uv.index")
+            || t.starts_with("tool.uv.sources")
+            || t.starts_with("tool.poetry.source")
+            || t.starts_with("tool.pdm.source")
+            || t.starts_with("tool.pip")
+    }) || entries.iter().any(|e| {
+        e.table.starts_with("tool.uv")
+            && [
+                "index",
+                "index-url",
+                "extra-index-url",
+                "find-links",
+                "sources",
+            ]
+            .contains(&e.key.split('.').next().unwrap_or(""))
+    });
+    if !clean || redirects {
+        out.python_clean = false;
+    }
+    let mut poetry: Vec<DepSpecs> = Vec::new();
+    let mut by_table: HashMap<String, usize> = HashMap::new();
     for e in &entries {
-        let table = e.table.as_str();
-        if (table == "project" || table == "tool.poetry") && e.key == "name" {
-            out.extend_private(quoted(&e.value));
-        } else if table == "project" && e.key == "dependencies"
-            || table == "project.optional-dependencies"
-            || table == "dependency-groups"
+        let t = e.table.as_str();
+        if (t == "project" || t == "tool.poetry") && e.key == "name" {
+            out.own(quoted(&e.value));
+        } else if t == "project" && e.key == "dependencies"
+            || t == "project.optional-dependencies"
+            || t == "dependency-groups"
         {
-            requirement(out, &e.value);
-        } else if table == "tool.uv.sources" {
-            out.private(e.key.split('.').next().unwrap_or(&e.key));
-        } else if table.starts_with("tool.poetry") && table.ends_with("dependencies") {
-            let (name, rest) = e.key.split_once('.').unwrap_or((&e.key, ""));
-            if name == "python" {
-                continue;
+            if e.value.contains('{') {
+                // An include-group table or anything else not a string.
+                out.python_clean = false;
             }
-            const LOCAL: [&str; 5] = ["path", "git", "url", "source", "develop"];
-            let public = !(LOCAL.contains(&rest) || inline_has(&e.value, &LOCAL));
-            out.add(name, public);
+            for q in quoted(&e.value) {
+                let name = requirement_name(q);
+                if !name.is_empty() {
+                    out.dep(Ecosystem::Python, name, q);
+                }
+            }
+        } else if t.starts_with("tool.poetry") {
+            if let Some(base) = dep_table(t) {
+                let i = *by_table.entry(base.to_owned()).or_insert_with(|| {
+                    poetry.push(DepSpecs::default());
+                    poetry.len() - 1
+                });
+                group_dep(&mut poetry[i], t, base, e);
+            }
         }
     }
-    let private_index = tables
-        .iter()
-        .any(|t| ["tool.poetry.source", "tool.uv.index", "tool.pdm.source"].contains(&t.as_str()));
-    if private_index {
-        out.all_private(start);
+    for (name, spec) in poetry.iter().flat_map(DepSpecs::specs) {
+        if name != "python" {
+            out.dep(Ecosystem::Poetry, &name, &spec);
+        }
     }
 }
 
-/// package.json: dependency names. Scoped packages (`@scope/name`), local,
-/// workspace, git, URL and alias specifiers, and the package's own name are
-/// private; a `publishConfig.registry` makes every dependency private.
-fn package_json_names(text: &str, out: &mut Found) {
+/// package.json.
+fn package_json_names(text: &str, out: &mut Scan) {
     let Ok(serde_json::Value::Object(root)) = serde_json::from_str::<serde_json::Value>(text)
     else {
+        out.npm_clean = false;
         return;
     };
-    let start = out.0.len();
     if let Some(name) = root.get("name").and_then(|v| v.as_str()) {
-        out.private(name);
+        out.own([name]);
     }
-    const LOCAL: [&str; 14] = [
-        "file:",
-        "link:",
-        "workspace:",
-        "portal:",
-        "patch:",
-        "npm:",
-        "git",
-        "github:",
-        "gitlab:",
-        "bitbucket:",
-        "http:",
-        "https:",
-        ".",
-        "/",
-    ];
+    if root.get("workspaces").is_some()
+        || root
+            .get("publishConfig")
+            .and_then(|p| p.get("registry"))
+            .is_some()
+    {
+        out.npm_clean = false;
+    }
     for table in [
         "dependencies",
         "devDependencies",
@@ -1062,53 +1339,30 @@ fn package_json_names(text: &str, out: &mut Found) {
     ] {
         if let Some(serde_json::Value::Object(deps)) = root.get(table) {
             for (name, spec) in deps {
-                let spec = spec.as_str().unwrap_or("").trim();
-                let local = LOCAL.iter().any(|p| spec.starts_with(p))
-                    || spec.starts_with('~') && spec.contains('/')
-                    || spec.contains('/');
-                out.add(name, !name.starts_with('@') && !local);
+                out.dep(Ecosystem::Npm, name, spec.as_str().unwrap_or(""));
             }
         }
     }
-    let private_registry = root
-        .get("publishConfig")
-        .and_then(|p| p.get("registry"))
-        .is_some();
-    if private_registry {
-        out.all_private(start);
-    }
 }
 
-/// requirements.txt: requirement names. Direct URL, VCS and path lines are
-/// private, and an index option (`-i`, `--index-url`, `--extra-index-url`,
-/// `-f`, `--find-links`) makes every requirement private.
-fn requirements_names(text: &str, out: &mut Found) {
-    let start = out.0.len();
-    let mut private_index = false;
+/// requirements.txt. Any option line (`-r`, `-i`, `-e`, `--index-url`,
+/// ...) or line continuation makes every Python name private.
+fn requirements_names(text: &str, out: &mut Scan) {
     for line in text.lines() {
         let line = line.split(" #").next().unwrap_or("").trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if line.starts_with('-') {
-            private_index |= [
-                "-i",
-                "--index-url",
-                "--extra-index-url",
-                "-f",
-                "--find-links",
-            ]
-            .iter()
-            .any(|o| line.starts_with(o));
+        if line.starts_with('-') || line.ends_with('\\') {
+            out.python_clean = false;
             continue;
         }
         let name = requirement_name(line);
-        if !name.is_empty() {
-            out.add(name, !requirement_is_direct(&line[name.len()..]));
+        if name.is_empty() {
+            out.python_clean = false;
+        } else {
+            out.dep(Ecosystem::Python, name, line);
         }
-    }
-    if private_index {
-        out.all_private(start);
     }
 }
 
@@ -1134,63 +1388,68 @@ fn last_segment(path: &str) -> Option<String> {
         .filter(|p| !p.is_empty())
 }
 
-/// go.mod: required modules by last segment. The module's own name and a
-/// module replaced by a local path are private.
-fn go_mod_names(text: &str, out: &mut Found) {
+/// go.mod: required modules, named by their last segment. The module's
+/// own name and modules replaced by a local path are the project's own.
+fn go_mod_names(text: &str, out: &mut Scan) {
     let mut required: Vec<String> = Vec::new();
     let mut local: HashSet<String> = HashSet::new();
-    let mut block: Option<&str> = None;
+    let mut block: Option<String> = None;
     for line in text.lines() {
         let line = line.split("//").next().unwrap_or("").trim();
-        let (directive, rest) = match block {
+        if line.is_empty() {
+            continue;
+        }
+        let (directive, rest) = match &block {
             Some(_) if line.starts_with(')') => {
                 block = None;
                 continue;
             }
-            Some(d) => (d, line),
+            Some(d) => (d.clone(), line.to_owned()),
             None => {
                 let (d, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
                 let rest = rest.trim();
                 if rest.starts_with('(') {
-                    block = Some(match d {
-                        "require" => "require",
-                        "replace" => "replace",
-                        _ => "other",
-                    });
+                    block = Some(d.to_owned());
                     continue;
                 }
-                (d, rest)
+                (d.to_owned(), rest.to_owned())
             }
         };
-        match directive {
-            "module" => out.0.extend(last_segment(rest).map(|n| (n, false))),
+        match directive.as_str() {
+            "module" => out.own.extend(last_segment(&rest)),
             "require" => required.extend(rest.split_whitespace().next().map(str::to_owned)),
-            "replace" => {
-                if let Some((from, to)) = rest.split_once("=>") {
+            "replace" => match rest.split_once("=>") {
+                Some((from, to)) => {
                     let to = to.trim();
                     if to.starts_with('.') || to.starts_with('/') {
                         local.extend(from.split_whitespace().next().map(str::to_owned));
                     }
                 }
-            }
-            _ => {}
+                None => out.go_clean = false,
+            },
+            "go" | "toolchain" | "exclude" | "retract" | "godebug" | "tool" | "ignore" => {}
+            _ => out.go_clean = false,
         }
     }
     for m in required {
         if let Some(n) = last_segment(&m) {
-            out.add(&n, !local.contains(&m));
+            if local.contains(&m) {
+                out.own.push(n);
+            } else {
+                out.dep(Ecosystem::Go, &n, &m);
+            }
         }
     }
 }
 
-/// Package.swift: package dependencies. A `url:` dependency is public (its
-/// repository name, or its `name:`); a `path:` dependency and the
-/// package's own name are private.
-fn package_swift_names(text: &str, out: &mut Found) {
+/// Package.swift: every package dependency, by its `name:` or the last
+/// segment of its `url:` or `path:`, and the package's own name. The rule
+/// keeps every Swift name private.
+fn package_swift_names(text: &str, out: &mut Scan) {
     for line in text.lines() {
         if let Some(i) = line.find("Package(") {
             if let Some(j) = line[i..].find("name:") {
-                out.extend_private(quoted(&line[i + j..]).into_iter().take(1));
+                out.own(quoted(&line[i + j..]).into_iter().take(1));
             }
             continue;
         }
@@ -1201,19 +1460,17 @@ fn package_swift_names(text: &str, out: &mut Found) {
             line.find(f)
                 .and_then(|i| quoted(&line[i..]).first().copied())
         };
-        let public = field("url:").is_some() && field("path:").is_none();
+        let spec = field("url:").or_else(|| field("path:")).unwrap_or("");
         if let Some(name) = field("name:") {
-            out.add(name, public);
-        } else if let Some(p) = field("url:").or_else(|| field("path:")) {
-            if let Some(n) = last_segment(p) {
-                out.add(&n, public);
-            }
+            out.dep(Ecosystem::Swift, name, spec);
+        } else if let Some(n) = last_segment(spec) {
+            out.dep(Ecosystem::Swift, &n, spec);
         }
     }
 }
 
-/// The repository name of every remote url in a git config. Private.
-fn git_remote_names(text: &str, out: &mut Found) {
+/// The repository name of every remote url in a git config.
+fn git_remote_names(text: &str, out: &mut Scan) {
     let mut in_remote = false;
     for line in text.lines() {
         let line = line.trim();
@@ -1224,24 +1481,44 @@ fn git_remote_names(text: &str, out: &mut Found) {
         if in_remote {
             if let Some((k, v)) = line.split_once('=') {
                 if k.trim() == "url" {
-                    out.0.extend(last_segment(v).map(|n| (n, false)));
+                    out.own.extend(last_segment(v));
                 }
             }
         }
     }
 }
 
-/// The terms of a project directory: names of dependencies from public
-/// registries as [`TermSource::Project`], and as
-/// [`TermSource::ProjectName`] the project's own names (the directory, the
-/// remotes' repositories in `.git/config`, the package names its manifests
-/// declare, workspace members) and every dependency that does not come
-/// from a public registry (path, git, workspace, URL, scoped npm packages,
-/// private registries). A name found both ways is private.
+/// Reads a small file directly inside `dir` when it exists. `Err` when it
+/// exists but cannot be read safely (a symbolic link, too large, ...).
+fn side_file(dir: &Path, rel: &[&str]) -> Result<Option<String>, ()> {
+    let mut path = dir.to_owned();
+    for (i, part) in rel.iter().enumerate() {
+        path.push(part);
+        match std::fs::symlink_metadata(&path) {
+            Err(_) => return Ok(None),
+            Ok(m) if m.file_type().is_symlink() => return Err(()),
+            Ok(m) if i + 1 < rel.len() && !m.is_dir() => return Ok(None),
+            Ok(_) => {}
+        }
+    }
+    read_limited(&path).map(Some).map_err(drop)
+}
+
+/// The terms of a project directory: names of dependencies that are
+/// public registry packages (see [`is_public_dependency`]: private unless
+/// proven public) as [`TermSource::Project`], and everything else as
+/// [`TermSource::ProjectName`], local only: the project's own names (the
+/// directory, the remotes' repositories in `.git/config`, the package names
+/// its manifests declare, workspace members) and every dependency without
+/// positive evidence of a public registry. A name found both ways is
+/// private.
 ///
 /// The manifests read are `Cargo.toml`, `package.json`, `pyproject.toml`,
 /// `requirements.txt`, `go.mod` and `Package.swift`, those present at the
-/// top of `dir`. Which directory is active is the caller's business.
+/// top of `dir`; these files only decide privacy and give no names:
+/// `.cargo/config.toml` (or `.cargo/config`), `.npmrc`,
+/// `pnpm-workspace.yaml`, `uv.toml`, `poetry.toml`, `pip.conf` and
+/// `go.env`. Which directory is active is the caller's business.
 ///
 /// Reads only those files and `.git/config`, directly inside `dir`, each a
 /// regular file of at most [`crate::MAX_FILE_BYTES`] and never through a
@@ -1264,45 +1541,71 @@ pub fn project_terms(dir: &Path) -> Result<Vec<Term>, String> {
             return Err("the home directory is not a project".into());
         }
     }
-    let mut found = Found::default();
+    let mut scan = Scan::new();
     if let Some(n) = real.file_name() {
-        found.private(&n.to_string_lossy());
+        scan.own([n.to_string_lossy().as_ref()]);
     }
-    let parsers: [(&str, NameParser); 6] = [
-        ("Cargo.toml", cargo_names),
-        ("pyproject.toml", pyproject_names),
-        ("package.json", package_json_names),
-        ("requirements.txt", requirements_names),
-        ("go.mod", go_mod_names),
-        ("Package.swift", package_swift_names),
+    use Ecosystem::{Cargo, Go, Npm, Python, Swift};
+    let parsers: [(&str, NameParser, Ecosystem); 6] = [
+        ("Cargo.toml", cargo_names, Cargo),
+        ("pyproject.toml", pyproject_names, Python),
+        ("package.json", package_json_names, Npm),
+        ("requirements.txt", requirements_names, Python),
+        ("go.mod", go_mod_names, Go),
+        ("Package.swift", package_swift_names, Swift),
     ];
-    for (file, parse) in parsers {
-        let path = real.join(file);
-        if std::fs::symlink_metadata(&path).is_ok() {
-            if let Ok(text) = read_limited(&path) {
-                parse(&text, &mut found);
-            }
+    for (file, parse, eco) in parsers {
+        match side_file(&real, &[file]) {
+            Ok(Some(text)) => parse(&text, &mut scan),
+            Ok(None) => {}
+            Err(()) => scan.distrust(eco),
         }
     }
-    let git = real.join(".git");
-    if std::fs::symlink_metadata(&git).is_ok_and(|m| m.is_dir()) {
-        if let Ok(text) = read_limited(&git.join("config")) {
-            git_remote_names(&text, &mut found);
+    // Files that may redirect where packages come from: present (or
+    // unreadable) and naming a registry or source (an empty word: present
+    // at all), that ecosystem is not trusted. They give no names.
+    const CARGO_WORDS: &[&str] = &["registr", "source", "replace-with"];
+    let side: [(&[&str], &[&str], Ecosystem); 8] = [
+        (&[".cargo", "config.toml"], CARGO_WORDS, Cargo),
+        (&[".cargo", "config"], CARGO_WORDS, Cargo),
+        (&[".npmrc"], &["registry"], Npm),
+        (&["pnpm-workspace.yaml"], &[""], Npm),
+        (&["uv.toml"], &[""], Python),
+        (&["poetry.toml"], &[""], Python),
+        (&["pip.conf"], &[""], Python),
+        (&["go.env"], &[""], Go),
+    ];
+    for (rel, words, eco) in side {
+        match side_file(&real, rel) {
+            Ok(Some(text)) if words.iter().any(|w| text.contains(w)) => scan.distrust(eco),
+            Ok(_) => {}
+            Err(()) => scan.distrust(eco),
         }
     }
+    if let Ok(Some(text)) = side_file(&real, &[".git", "config"]) {
+        git_remote_names(&text, &mut scan);
+    }
+
     let mut private: HashSet<String> = HashSet::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut order: Vec<String> = Vec::new();
-    for (name, is_public) in found.0 {
+    let mut note = |name: String, public: bool| {
         if !good_name(&name) {
-            continue;
+            return;
         }
         if seen.insert(name.clone()) {
             order.push(name.clone());
         }
-        if !is_public {
+        if !public {
             private.insert(name);
         }
+    };
+    for name in std::mem::take(&mut scan.own) {
+        note(name, false);
+    }
+    for (eco, name, spec) in std::mem::take(&mut scan.deps) {
+        let public = is_public_dependency(eco, &name, &spec, scan.clean(eco));
+        note(name, public);
     }
     Ok(order
         .into_iter()
@@ -1316,4 +1619,68 @@ pub fn project_terms(dir: &Path) -> Result<Vec<Term>, String> {
             Term::new(&n, source)
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dependency_is_public_only_on_positive_evidence() {
+        use Ecosystem::*;
+        #[rustfmt::skip]
+        let cases: &[(Ecosystem, &str, &str, bool, bool)] = &[
+            // Cargo
+            (Cargo, "serde", r#""1.0""#, true, true),
+            (Cargo, "serde", r#"{ version = "1", features = ["derive", "rc"] }"#, true, true),
+            (Cargo, "serde", r#""1.0""#, false, false), // [registries] or source replacement
+            (Cargo, "local", r#"{ path = "../local" }"#, true, false),
+            (Cargo, "fork", r#"{ git = "https://example.com/fork" }"#, true, false),
+            (Cargo, "inhouse", r#"{ version = "1", registry = "corp" }"#, true, false),
+            (Cargo, "alias", r#"{ version = "1", package = "real" }"#, true, false),
+            (Cargo, "nover", r#"{ features = ["x"] }"#, true, false),
+            (Cargo, "unknown", "", true, false), // workspace entry not found
+            // Poetry
+            (Poetry, "pandas", r#""^2.1""#, true, true),
+            (Poetry, "pandas", r#"{ version = "^2", extras = ["excel"] }"#, true, true),
+            (Poetry, "mine", r#"{ path = "../mine", develop = true }"#, true, false),
+            (Poetry, "corp", r#"{ version = "1", source = "corp" }"#, true, false),
+            (Poetry, "pandas", r#""^2.1""#, false, false), // a Poetry source / uv index
+            // npm
+            (Npm, "next", "14", true, true),
+            (Npm, "react", "^18.2.0 || ^19", true, true),
+            (Npm, "@types/node", "20", true, false),
+            (Npm, "mylib", "file:../mylib", true, false),
+            (Npm, "otherlib", "workspace:*", true, false),
+            (Npm, "fork", "github:someone/fork", true, false),
+            (Npm, "fork", "someone/fork", true, false),
+            (Npm, "alias", "npm:real@1", true, false),
+            (Npm, "next", "14", false, false), // .npmrc registry, publishConfig, workspaces
+            // Python (PEP 508)
+            (Python, "requests", "requests>=2", true, true),
+            (Python, "requests", "requests[socks] >=2,<3 ; python_version > '3.8'", true, true),
+            (Python, "numpy", "numpy", true, true),
+            (Python, "mypkg", "mypkg @ git+https://example.com/mypkg", true, false),
+            (Python, "pinned", "pinned==1 --hash=sha256:00", true, false),
+            (Python, "numpy", "numpy", false, false), // tool.uv index or sources, -i, ...
+            // Go
+            (Go, "text", "golang.org/x/text", true, true),
+            (Go, "grpc", "google.golang.org/grpc", true, true),
+            (Go, "yaml", "sigs.k8s.io/yaml", true, true),
+            (Go, "cobra", "github.com/spf13/cobra", true, false),
+            (Go, "tool", "git.internal.example/team/tool", true, false),
+            (Go, "xx", "golang.org/xx/thing", true, false),
+            (Go, "text", "golang.org/x/text", false, false), // go.env, unreadable go.mod
+            // Swift
+            (Swift, "swift-argument-parser", "https://github.com/apple/swift-argument-parser", true, false),
+            (Swift, "corpkit", "https://git.internal.example/team/corpkit.git", true, false),
+        ];
+        for &(eco, name, spec, clean, want) in cases {
+            assert_eq!(
+                is_public_dependency(eco, name, spec, clean),
+                want,
+                "{eco:?} {name} {spec:?} clean={clean}"
+            );
+        }
+    }
 }

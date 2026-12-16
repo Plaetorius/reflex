@@ -518,6 +518,7 @@ fn serve_command(o: &Options) -> i32 {
             name: config.talk_key.name().into(),
             keycode: config.talk_key.keycode(),
         },
+        command_key: Some((&config.command_key).into()),
         overlay: crate::protocol::OverlayInfo {
             position: config.overlay.position.name().into(),
             linger_ms: config.overlay.linger_ms,

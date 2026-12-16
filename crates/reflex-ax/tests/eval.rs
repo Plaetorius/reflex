@@ -1,6 +1,6 @@
 //! Tests predicate evaluation and explanations over accessibility trees.
 
-use reflex_ax::{eval, explain, proven};
+use reflex_ax::{eval, explain, judge, proven, Truth};
 
 use reflex_types::{AppId, AxNode, AxTree, CmpOp, Predicate, Selector, TextOp};
 
@@ -209,10 +209,12 @@ fn a_partial_tree_proves_only_what_present_nodes_show() {
         ("value(id=toggle) == on", true, true),
         ("value(id=toggle) contains o", true, true),
         ("count(role=Row) == 2", true, false),
-        ("count(role=Row) >= 1", true, false),
+        // Two rows present: the real count is at least 2.
+        ("count(role=Row) >= 1", true, true),
         ("list.count == 2", true, false),
         ("!exists(role=Slider)", true, false),
-        ("!focused(role=Row)", true, false),
+        // The focused button is present, and focus is unique.
+        ("!focused(role=Row)", true, true),
         ("exists(role=Row) && window.title contains Fix", true, true),
         ("exists(role=Row) && !exists(role=Slider)", true, false),
         ("!exists(role=Slider) || exists(role=Row)", true, true),
@@ -271,4 +273,88 @@ fn an_empty_value_proves_only_when_it_was_read() {
     // On a complete tree nothing changes.
     t.partial = false;
     assert!(proven(&focused_empty, &t));
+}
+
+/// The Notes shape: a window title, a focused text area with a read value,
+/// a list. `condition` picks how complete the tree is.
+fn notes(condition: &str) -> AxTree {
+    let mut area = AxNode::new("TextArea");
+    area.identifier = Some("editor".into());
+    area.focused = true;
+    area.value = Some("hello".into());
+    let mut list = AxNode::new("List");
+    list.children = vec![AxNode::new("Row"), AxNode::new("Row")];
+    let mut t = tree();
+    t.root.children = vec![list, area];
+    t.window_title = Some("Notes".into());
+    match condition {
+        "complete" => {}
+        "present" => t.partial = true,
+        "absent" => {
+            t.partial = true;
+            t.root.children.pop();
+        }
+        "failed" => {
+            t.partial = true;
+            t.root.children[1].value = None;
+        }
+        other => panic!("{other}"),
+    }
+    t
+}
+
+#[test]
+fn three_valued_verdicts_over_complete_and_partial_trees() {
+    use Truth::{False as F, True as T, Unknown as U};
+    // complete, partial with the node present and read, partial with the
+    // node absent, partial with its value read failed.
+    let table: [(&str, [Truth; 4]); 14] = [
+        // The Notes new-note check: decided once the value was read.
+        (
+            "focused(role=TextArea) && !(focused.value contains \"Reflex trial\")",
+            [T, T, U, U],
+        ),
+        // The map's empty-note check: the value is "hello", so false.
+        (
+            "focused(role=TextArea) && focused.value == \"\"",
+            [F, F, U, U],
+        ),
+        ("exists(role=TextArea)", [T, T, U, T]),
+        ("!exists(role=Slider)", [T, U, U, U]),
+        ("exists(role=Slider)", [F, U, U, U]),
+        ("count(role=TextArea) == 1", [T, U, U, U]),
+        ("count(role=Row) >= 2", [T, T, T, T]),
+        ("count(role=Row) < 2", [F, F, F, F]),
+        ("children(role=List) != 1", [T, T, T, T]),
+        ("window.title contains Notes", [T, T, T, T]),
+        ("value(id=editor) contains hello", [T, T, U, U]),
+        ("!focused(role=Button)", [T, T, U, T]),
+        (
+            "focused.value == \"\" || exists(role=TextArea)",
+            [T, T, U, T],
+        ),
+        ("!frontmost(fixture)", [F, F, F, F]),
+    ];
+    for (text, expected) in table {
+        let p = parsed(text);
+        for (condition, want) in ["complete", "present", "absent", "failed"]
+            .iter()
+            .zip(expected)
+        {
+            let t = notes(condition);
+            assert_eq!(judge(&p, &t), want, "{text} on {condition}");
+            assert_eq!(proven(&p, &t), want == Truth::True, "{text} on {condition}");
+            if !t.partial {
+                assert_eq!(judge(&p, &t), if eval(&p, &t) { T } else { F });
+            }
+        }
+    }
+    // Read and empty decides `== ""`; the same tree with the read failed
+    // does not.
+    let mut t = notes("present");
+    t.root.children[1].value = Some(String::new());
+    let empty = parsed("focused(role=TextArea) && focused.value == \"\"");
+    assert_eq!(judge(&empty, &t), T);
+    t.root.children[1].value = None;
+    assert_eq!(judge(&empty, &t), U);
 }

@@ -63,6 +63,194 @@ impl TalkKey {
     }
 }
 
+/// The shortcut that brings up the command field: one or more modifiers
+/// and one key, written `option+space`, `control+shift+k`. A key with no
+/// modifier is rejected (it would steal that key from every app).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct CommandKey {
+    /// The modifiers, in the order control, option, shift, command.
+    pub modifiers: Vec<Modifier>,
+    /// The key's name (`space`, `k`, `f5`).
+    pub key: String,
+    /// The macOS virtual key code of the key.
+    pub keycode: u16,
+}
+
+/// A modifier of [`CommandKey`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Modifier {
+    /// Control.
+    Control,
+    /// Option.
+    Option,
+    /// Shift.
+    Shift,
+    /// Command.
+    Command,
+}
+
+impl Modifier {
+    /// Its name in `config.yaml` and in the protocol.
+    pub fn name(self) -> &'static str {
+        match self {
+            Modifier::Control => "control",
+            Modifier::Option => "option",
+            Modifier::Shift => "shift",
+            Modifier::Command => "command",
+        }
+    }
+}
+
+/// The macOS virtual key code of a key name (ANSI layout positions).
+fn keycode(key: &str) -> Option<u16> {
+    const LETTERS: [(char, u16); 26] = [
+        ('a', 0),
+        ('b', 11),
+        ('c', 8),
+        ('d', 2),
+        ('e', 14),
+        ('f', 3),
+        ('g', 5),
+        ('h', 4),
+        ('i', 34),
+        ('j', 38),
+        ('k', 40),
+        ('l', 37),
+        ('m', 46),
+        ('n', 45),
+        ('o', 31),
+        ('p', 35),
+        ('q', 12),
+        ('r', 15),
+        ('s', 1),
+        ('t', 17),
+        ('u', 32),
+        ('v', 9),
+        ('w', 13),
+        ('x', 7),
+        ('y', 16),
+        ('z', 6),
+    ];
+    const DIGITS: [u16; 10] = [29, 18, 19, 20, 21, 23, 22, 26, 28, 25];
+    const F: [u16; 12] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111];
+    let mut chars = key.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        if let Some((_, k)) = LETTERS.iter().find(|(l, _)| *l == c) {
+            return Some(*k);
+        }
+        if let Some(d) = c.to_digit(10) {
+            return Some(DIGITS[d as usize]);
+        }
+    }
+    if let Some(n) = key.strip_prefix('f').and_then(|n| n.parse::<usize>().ok()) {
+        return (1..=12).contains(&n).then(|| F[n - 1]);
+    }
+    Some(match key {
+        "space" => 49,
+        "return" | "enter" => 36,
+        "tab" => 48,
+        "escape" | "esc" => 53,
+        "comma" => 43,
+        "period" => 47,
+        "slash" => 44,
+        "semicolon" => 41,
+        "quote" => 39,
+        "grave" | "backtick" => 50,
+        "minus" => 27,
+        "equal" => 24,
+        _ => return None,
+    })
+}
+
+impl CommandKey {
+    /// `option+space`, the default.
+    pub fn option_space() -> Self {
+        CommandKey {
+            modifiers: vec![Modifier::Option],
+            key: "space".into(),
+            keycode: 49,
+        }
+    }
+
+    /// Its canonical name: modifiers in order, then the key.
+    pub fn name(&self) -> String {
+        let mut parts: Vec<&str> = self.modifiers.iter().map(|m| m.name()).collect();
+        parts.push(&self.key);
+        parts.join("+")
+    }
+}
+
+impl Default for CommandKey {
+    fn default() -> Self {
+        CommandKey::option_space()
+    }
+}
+
+impl TryFrom<String> for CommandKey {
+    type Error = String;
+    fn try_from(text: String) -> Result<Self, String> {
+        let mut modifiers = Vec::new();
+        let mut key: Option<String> = None;
+        for part in text.split('+').map(|p| p.trim().to_ascii_lowercase()) {
+            let m = match part.as_str() {
+                "control" | "ctrl" => Some(Modifier::Control),
+                "option" | "opt" | "alt" => Some(Modifier::Option),
+                "shift" => Some(Modifier::Shift),
+                "command" | "cmd" => Some(Modifier::Command),
+                _ => None,
+            };
+            match (m, &key) {
+                (Some(m), None) if !modifiers.contains(&m) => modifiers.push(m),
+                (Some(_), None) => return Err(format!("command_key {text:?}: a modifier twice")),
+                (Some(_), Some(_)) => {
+                    return Err(format!(
+                        "command_key {text:?}: modifiers come before the key"
+                    ))
+                }
+                (None, Some(_)) => return Err(format!("command_key {text:?}: more than one key")),
+                (None, None) if part.is_empty() => {
+                    return Err(format!("command_key {text:?}: an empty part"))
+                }
+                (None, None) => key = Some(part),
+            }
+        }
+        let Some(key) = key else {
+            return Err(format!("command_key {text:?}: no key after the modifiers"));
+        };
+        if modifiers.is_empty() {
+            return Err(format!(
+                "command_key {text:?}: needs at least one modifier (command, option, control, shift)"
+            ));
+        }
+        let Some(code) = keycode(&key) else {
+            return Err(format!(
+                "command_key {text:?}: unknown key {key:?} (a letter, a digit, f1-f12, space, return, tab, escape, or punctuation by name)"
+            ));
+        };
+        modifiers.sort();
+        Ok(CommandKey {
+            modifiers,
+            key: if key == "enter" {
+                "return".into()
+            } else if key == "esc" {
+                "escape".into()
+            } else if key == "backtick" {
+                "grave".into()
+            } else {
+                key
+            },
+            keycode: code,
+        })
+    }
+}
+
+impl From<CommandKey> for String {
+    fn from(k: CommandKey) -> String {
+        k.name()
+    }
+}
+
 /// Dry run or real input at start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -151,6 +339,8 @@ impl Default for Overlay {
 pub struct Config {
     /// The key held to talk.
     pub talk_key: TalkKey,
+    /// The shortcut that brings up the command field.
+    pub command_key: CommandKey,
     /// Dry run or real input at start.
     pub start_mode: StartMode,
     /// The fallback model for unmatched requests.
@@ -185,6 +375,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             talk_key: TalkKey::RightOption,
+            command_key: CommandKey::option_space(),
             start_mode: StartMode::Dry,
             fallback: Fallback::default(),
             overlay: Overlay::default(),
@@ -202,6 +393,13 @@ pub const DEFAULT_FILE: &str = "\
 # The key you hold to talk, released to run the request.
 # One of: right_option, right_command, right_control, right_shift, fn
 talk_key: right_option
+
+# The shortcut that brings up the command field, where you type a request.
+# One or more of command, option, control, shift, then one key: a letter,
+# a digit, f1-f12, space, return, tab, escape. A key with no modifier is
+# refused. option+space types a non-breaking space in most apps while
+# Reflex runs, and Alfred uses it by default; command+space is Spotlight.
+command_key: option+space
 
 # dry: show what would happen, deliver nothing (default).
 # real: deliver real input from the start (the menu bar shows REAL).
@@ -304,6 +502,24 @@ mod tests {
     #[test]
     fn default_file_parses_to_the_defaults() {
         assert_eq!(Config::parse(DEFAULT_FILE).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn the_command_key_parses_and_needs_a_modifier() {
+        let k = |t: &str| CommandKey::try_from(t.to_owned());
+        assert_eq!(k("option+space").unwrap(), CommandKey::option_space());
+        let c = k("Shift + CMD + k").unwrap();
+        assert_eq!(c.name(), "shift+command+k");
+        assert_eq!(c.keycode, 40);
+        assert_eq!(k("control+f5").unwrap().keycode, 96);
+        assert!(k("space").is_err(), "no modifier");
+        assert!(k("option").is_err(), "no key");
+        assert!(k("option+space+k").is_err());
+        assert!(k("option+option+space").is_err());
+        assert!(k("option+banana").is_err());
+        let c = Config::parse("command_key: control+option+j").unwrap();
+        assert_eq!(c.command_key.name(), "control+option+j");
+        assert!(Config::parse("command_key: j").is_err());
     }
 
     #[test]

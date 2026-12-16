@@ -6,8 +6,24 @@ The accessibility layer of Reflex and its model-free checker.
   `Predicate` variant. No I/O, no model. A secure node never satisfies a
   value predicate. A missing element satisfies nothing: `list.count == 0`
   is false when there is no list.
-- `proven(&Predicate, &AxTree) -> bool`: the pass rule. On a complete tree
-  it equals `eval`; on a partial tree see the checker below.
+- `judge(&Predicate, &AxTree) -> Truth`: the verdict, `True`, `False` or
+  `Unknown`, and the one rule for passing. `proven` is `judge == True`.
+  - On a complete tree, `judge` equals `eval`.
+  - On a partial tree, only what was read decides:
+    - `exists` is true when a match is present and unknown otherwise;
+    - `focused`, `focused.value` and `value(..)` are decided when the node
+      is present and its value was read (`Some`). They are unknown when
+      the node is absent or its read failed (`None`);
+    - `window.title` is decided when it was read;
+    - `frontmost` is true when the tree says so, and unknown otherwise;
+    - `count` and `children`: the present matches are a lower bound, so
+      `>`, `>=` and `!=` can become true, and `<`, `<=` and `==` can become
+      false;
+    - `!`, `&&` and `||` follow Kleene logic.
+
+    So `focused(role=TextArea) && !(focused.value contains "x")` is decided
+    on Notes' always-partial trees. `quick_eval` judges with the same
+    function, over the few facts it reads.
 - `identifier_is_safe_to_record(id, &ShownTexts::of(tree))`: the one rule for
   whether an identifier may be printed, logged or saved. Some apps build
   identifiers from user content; Calendar embeds calendar names in menu
@@ -40,16 +56,9 @@ The accessibility layer of Reflex and its model-free checker.
     as Notes, post almost no notifications, and a check whose state is
     already true must not wait for its timeout. That is three reads at most,
     not a poll.
-  - A tree passes only when it proves the predicate (`proven`). On a partial
-    tree, what present nodes show passes: `exists`, `focused` without an
-    index, `window.title`, `frontmost`, `focused.value` and `value(..)`.
-    Absence and counts stay unknown: `!..`, `count`, `children`, an indexed
-    `focused`. A value `== ""` counts only when the value was read
-    (`Some("")`), never after a failed read. `window.title == ""` stays
-    unknown.
-  - `with_quick(Arc<dyn QuickCheck>)` answers each event with targeted reads
-    before falling back to a snapshot. `MacAx` implements `QuickCheck`. On a
-    quick pass one snapshot is still taken, for the record.
+  - A read passes only on `judge(..) == Truth::True`. False and unknown
+    both keep it waiting. A timeout is `TimedOut`, with no last evaluation,
+    so an unknown verdict never passes.
 - `scan_url_schemes(dir) -> ScanReport`: reads `Contents/Info.plist` (XML or
   binary) of every `*.app` under `dir` and one level of subfolders. It
   returns the bundle id, name and lowercased, deduplicated
@@ -91,6 +100,15 @@ The accessibility layer of Reflex and its model-free checker.
     - It refuses with `Changed` when no child has that identity, and with
       `Ambiguous` when several do or one could not be read. It never
       guesses.
+    - When the target's identity is shared by a sibling, neither the index
+      nor the identity is trusted, since look-alike rows can swap content
+      (a re-sorted list). It compares the content of the snapshot's
+      subtree (roles, titles and values, at most 4 levels and 64 nodes)
+      with the same content read live from each look-alike, and takes only
+      a single match. The comparison happens in memory and is never logged.
+    - Cost per level of the path: one read per live child; with
+      look-alikes, up to 64 more reads, plus value reads, per look-alike.
+      All of it counts against `max_nodes`.
   - On the first read of a process, `AXManualAccessibility` is set to true.
     Electron and Chromium apps otherwise build their tree lazily. Apps that
     do not know the attribute refuse it, and the refusal is ignored.

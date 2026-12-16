@@ -307,11 +307,7 @@ fn fake_project(root: &Path) -> PathBuf {
         "[project]\nname = \"x\"\ndependencies = [\n  \"requests>=2\",\n  \"numpy\",\n  \"mypkg @ git+https://example.com/mypkg\",\n]\n\n[tool.poetry.dependencies]\npython = \"^3.11\"\npandas = \"*\"\n",
     )
     .unwrap();
-    fs::write(
-        dir.join("requirements.txt"),
-        "# pinned\nflask==3.0\n-r other.txt\n",
-    )
-    .unwrap();
+    fs::write(dir.join("requirements.txt"), "# pinned\nflask==3.0\n").unwrap();
     fs::write(
         dir.join("go.mod"),
         "module example.com/x\n\nrequire github.com/spf13/cobra v1.8.0\nrequire (\n\tgithub.com/example/thing/v2 v2.0.0 // indirect\n\texample.com/internal/gotool v0.1.0\n)\nreplace example.com/internal/gotool => ../gotool\n",
@@ -343,19 +339,8 @@ fn project_terms_reads_only_names_and_keeps_private_ones_private() {
             .source
     };
     for public in [
-        "serde",
-        "tokio",
-        "tempfile",
-        "rusqlite",
-        "next",
-        "vitest",
-        "requests",
-        "numpy",
-        "pandas",
+        "serde", "tokio", "tempfile", "rusqlite", "next", "vitest", "requests", "numpy", "pandas",
         "flask",
-        "cobra",
-        "thing",
-        "swift-argument-parser",
     ] {
         assert_eq!(source(public), TermSource::Project, "{public}");
     }
@@ -372,6 +357,9 @@ fn project_terms_reads_only_names_and_keeps_private_ones_private() {
         "mypkg",       // direct URL requirement
         "gotool",      // replaced by a local path
         "swiftlocal",  // path package
+        "cobra",       // Go module on a general host: private by default
+        "thing",
+        "swift-argument-parser", // Swift url: package: always private
     ] {
         assert_eq!(source(private), TermSource::ProjectName, "{private}");
     }
@@ -406,6 +394,79 @@ fn a_private_registry_makes_every_dependency_private() {
         terms.iter().all(|t| t.source == TermSource::ProjectName),
         "{terms:?}"
     );
+}
+
+/// One small project: its name, its files, then the names that must be
+/// private and those that must be public.
+type Case = (
+    &'static str,
+    &'static [(&'static str, &'static str)],
+    &'static [&'static str],
+    &'static [&'static str],
+);
+
+/// One small project per case.
+#[test]
+fn unrecognised_sources_stay_private() {
+    #[rustfmt::skip]
+    let cases: &[Case] = &[
+        // The four cases of the security review.
+        ("go-private-host", &[("go.mod",
+            "module example.com/me/app\nrequire (\n\tgit.internal.example/team/tool v1.0.0\n\tgithub.com/someone/lib v1.0.0\n\tgolang.org/x/text v0.14.0\n)\n")],
+            &["tool", "lib", "app"], &["text"]),
+        ("swift-private-url", &[("Package.swift",
+            "let package = Package(name: \"App\",\n  dependencies: [\n    .package(url: \"https://git.internal.example/team/corpkit.git\", from: \"1.0.0\"),\n  ])\n")],
+            &["corpkit", "App"], &[]),
+        ("uv-index", &[("pyproject.toml",
+            "[project]\nname = \"app\"\ndependencies = [\"numpy\", \"corp-lib\"]\n\n[[tool.uv.index]]\nname = \"corp\"\nurl = \"https://pypi.internal.example/simple\"\n")],
+            &["numpy", "corp-lib"], &[]),
+        ("uv-sources", &[("pyproject.toml",
+            "[project]\ndependencies = [\"numpy\", \"corp-lib\"]\n\n[tool.uv.sources.corp-lib]\nindex = \"corp\"\n")],
+            &["numpy", "corp-lib"], &[]),
+        // Side files that redirect a registry.
+        ("cargo-config", &[("Cargo.toml", "[dependencies]\nserde = \"1\"\n"),
+            (".cargo/config.toml", "[registries.corp]\nindex = \"sparse+https://crates.internal.example/\"\n")],
+            &["serde"], &[]),
+        ("npmrc", &[("package.json", r#"{"dependencies":{"left-pad":"1"}}"#),
+            (".npmrc", "registry=https://npm.internal.example/\n")],
+            &["left-pad"], &[]),
+        ("npm-workspaces", &[("package.json", r#"{"workspaces":["pkgs/*"],"dependencies":{"inner":"^1"}}"#)],
+            &["inner"], &[]),
+        ("requirements-include", &[("requirements.txt", "-r other.txt\nflask\n")],
+            &["flask"], &[]),
+        // A line the scanner cannot read makes the manifest's names private.
+        ("cargo-unreadable", &[("Cargo.toml", "[dependencies]\nserde = \"1\"\nthis is not toml\n")],
+            &["serde"], &[]),
+        // The clean forms stay public.
+        ("cargo-clean", &[("Cargo.toml", "[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\n")],
+            &[], &["serde"]),
+        ("npm-clean", &[("package.json", r#"{"dependencies":{"left-pad":"^1.3.0"}}"#)],
+            &[], &["left-pad"]),
+        ("python-clean", &[("requirements.txt", "numpy>=1.26\n")], &[], &["numpy"]),
+    ];
+    let root = tempfile::tempdir().unwrap();
+    for (name, files, private, public) in cases {
+        let dir = root.path().join(name);
+        for (rel, text) in *files {
+            let path = dir.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let terms = project_terms(&dir).unwrap();
+        let source = |n: &str| {
+            terms
+                .iter()
+                .find(|t| t.canonical == n)
+                .unwrap_or_else(|| panic!("{name}: {n} missing from {terms:?}"))
+                .source
+        };
+        for n in *private {
+            assert_eq!(source(n), TermSource::ProjectName, "{name}: {n}");
+        }
+        for n in *public {
+            assert_eq!(source(n), TermSource::Project, "{name}: {n}");
+        }
+    }
 }
 
 #[test]

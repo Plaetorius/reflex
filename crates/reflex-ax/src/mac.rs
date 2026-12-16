@@ -77,6 +77,7 @@
 //! never requested. The tree is still passed through
 //! [`AxNode::scrub_secure`] before it is returned.
 
+use crate::eval::{judge_with, Facts, Truth};
 use crate::locate::{locate, Identity, Refusal};
 use crate::walk::{fill_value, node_of, walk, Cut, CutReason, Element, Focus, Limits, Read};
 use objc2_app_kit::NSRunningApplication;
@@ -465,7 +466,7 @@ impl MacAx {
             timeout: self.timeout_secs(),
             focused: None,
         };
-        Some(q.eval(predicate).map_err(|e| platform(app, e)))
+        Some(q.verdict(predicate).map_err(|e| platform(app, e)))
     }
 
     /// Like [`AxSource::subscribe`], but the returned handle ends the
@@ -1238,44 +1239,70 @@ impl Quick<'_> {
         Ok(self.focused.as_ref().and_then(Option::as_ref))
     }
 
-    fn eval(&mut self, p: &Predicate) -> Result<bool, AXError> {
-        Ok(match p {
-            Predicate::WindowTitle { op, text } => {
-                let title = window_title(&self.root.el, self.names, self.timeout)?;
-                op.test(title.as_deref().unwrap_or(""), text)
+    /// The verdict, by the same rule as a snapshot's ([`judge`]): the
+    /// facts the predicate needs are read (each once), put in a small
+    /// partial tree holding only the focused element, and judged with
+    /// those facts marked as read. An unknown verdict is an error, so the
+    /// caller falls back to a snapshot.
+    fn verdict(&mut self, p: &Predicate) -> Result<bool, AXError> {
+        let mut needs = Needs::default();
+        needs.scan(p);
+        let mut root = AxNode::new("Application");
+        if needs.focus {
+            if let Some(node) = self.focused()? {
+                root.children.push(node.clone());
             }
-            Predicate::Frontmost(app) => {
-                if !app.as_str().eq_ignore_ascii_case(self.app.as_str()) {
-                    return Ok(false);
-                }
-                // The same rule as a snapshot's `frontmost`: the system's
-                // frontmost process, never the app's own claim.
-                front_pid().ok_or(AXError::CannotComplete)? == self.pid
-            }
-            Predicate::Focused(sel) => self.focused()?.is_some_and(|n| sel.matches(n)),
-            Predicate::FocusedValue { op, text } => self
-                .focused()?
-                .filter(|n| !n.secure)
-                .is_some_and(|n| op.test(n.value.as_deref().unwrap_or(""), text)),
-            Predicate::All(ps) => {
-                for p in ps {
-                    if !self.eval(p)? {
-                        return Ok(false);
-                    }
-                }
-                true
-            }
-            Predicate::Any(ps) => {
-                for p in ps {
-                    if self.eval(p)? {
-                        return Ok(true);
-                    }
-                }
-                false
-            }
-            Predicate::Not(inner) => !self.eval(inner)?,
-            _ => return Err(AXError::IllegalArgument),
-        })
+        }
+        let window_title = if needs.title {
+            window_title(&self.root.el, self.names, self.timeout)?
+        } else {
+            None
+        };
+        let frontmost = needs.front && front_pid().ok_or(AXError::CannotComplete)? == self.pid;
+        let tree = AxTree {
+            app: self.app.clone(),
+            captured_unix_ms: now_unix_ms(),
+            partial: true,
+            pid: Some(self.pid),
+            frontmost,
+            window_title,
+            root,
+        };
+        let facts = Facts {
+            frontmost_read: needs.front,
+            title_read: needs.title,
+            focus_read: needs.focus,
+        };
+        match judge_with(p, &tree, facts) {
+            Truth::True => Ok(true),
+            Truth::False => Ok(false),
+            Truth::Unknown => Err(AXError::CannotComplete),
+        }
+    }
+}
+
+/// Which facts a quick predicate needs.
+#[derive(Debug, Default)]
+struct Needs {
+    focus: bool,
+    title: bool,
+    front: bool,
+}
+
+impl Needs {
+    fn scan(&mut self, p: &Predicate) {
+        match p {
+            Predicate::Focused(_) | Predicate::FocusedValue { .. } => self.focus = true,
+            Predicate::WindowTitle { .. } => self.title = true,
+            Predicate::Frontmost(_) => self.front = true,
+            Predicate::All(ps) | Predicate::Any(ps) => ps.iter().for_each(|p| self.scan(p)),
+            Predicate::Not(inner) => self.scan(inner),
+            // Not supported by the quick path (see `quick_supported`).
+            Predicate::Exists(_)
+            | Predicate::Value { .. }
+            | Predicate::Count { .. }
+            | Predicate::ChildCount { .. } => {}
+        }
     }
 }
 

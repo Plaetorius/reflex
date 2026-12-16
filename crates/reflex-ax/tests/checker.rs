@@ -4,8 +4,8 @@ use fixture_app::{app_id, FixtureWorld};
 
 use reflex_ax::EventChecker;
 use reflex_types::{
-    AppId, AxError, AxEvent, AxSource, AxTree, CancelToken, CheckOutcome, Checker, InputSink,
-    Predicate, StepAction,
+    AppId, AxError, AxEvent, AxNode, AxSource, AxTree, CancelToken, CheckOutcome, Checker,
+    InputSink, Predicate, StepAction,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc::Receiver, Arc};
@@ -185,6 +185,8 @@ struct Wrapped {
     world: Arc<FixtureWorld>,
     snapshots: AtomicUsize,
     partial: bool,
+    /// Leave the focused node's value unread, as after a failed read.
+    unread_focus: bool,
 }
 impl Wrapped {
     fn new(partial: bool) -> Arc<Self> {
@@ -192,8 +194,17 @@ impl Wrapped {
             world: Arc::new(FixtureWorld::new()),
             snapshots: AtomicUsize::new(0),
             partial,
+            unread_focus: false,
         })
     }
+}
+
+/// Clears the value of the focused node.
+fn unread(node: &mut AxNode) {
+    if node.focused {
+        node.value = None;
+    }
+    node.children.iter_mut().for_each(unread);
 }
 impl AxSource for Wrapped {
     fn trusted(&self) -> bool {
@@ -206,6 +217,9 @@ impl AxSource for Wrapped {
         self.snapshots.fetch_add(1, Ordering::SeqCst);
         let mut tree = self.world.snapshot(app)?;
         tree.partial = self.partial;
+        if self.unread_focus {
+            unread(&mut tree.root);
+        }
         Ok(tree)
     }
     fn subscribe(&self, app: &AppId) -> Result<Receiver<AxEvent>, AxError> {
@@ -236,7 +250,7 @@ fn a_partial_tree_passes_what_it_proves_and_nothing_else() {
         assert!(outcome.passed(), "{p}: {outcome:?}");
     }
     // Absence and counts are unknown on a partial tree: the wait runs out.
-    for p in ["!exists(id=nothing-here)", "count(role=Button) >= 1"] {
+    for p in ["!exists(id=nothing-here)", "count(role=Button) > 99"] {
         let (outcome, tree) = checker.wait_for_with_tree(
             &app_id(),
             &pred(p),
@@ -246,6 +260,57 @@ fn a_partial_tree_passes_what_it_proves_and_nothing_else() {
         assert_eq!(outcome, CheckOutcome::TimedOut, "{p}");
         assert!(tree.unwrap().partial);
     }
+}
+
+#[test]
+fn a_negation_decided_by_a_read_value_passes_at_the_event_on_a_partial_tree() {
+    // The Notes shape: focus on a field whose value was read and does not
+    // hold the text. On a partial tree that is decided, not unknown.
+    let source = Wrapped::new(true);
+    let checker = EventChecker::new(source.clone()).with_rereads(Vec::new());
+    let w = source.world.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(40));
+        open_maria(&w);
+    });
+    let p = pred("focused(id=message) && !(focused.value contains \"Reflex trial\")");
+    let start = Instant::now();
+    let outcome = checker.wait_for(&app_id(), &p, Duration::from_secs(20), &CancelToken::new());
+    assert!(outcome.passed(), "{outcome:?}");
+    // At the event's read, not at the timeout.
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn unknown_at_the_timeout_is_a_timeout_not_a_pass() {
+    // The same check with the focused value unread: unknown throughout,
+    // though plain `eval` would call it true (an unread value looks empty).
+    let source = Arc::new(Wrapped {
+        world: Arc::new(FixtureWorld::new()),
+        snapshots: AtomicUsize::new(0),
+        partial: true,
+        unread_focus: true,
+    });
+    open_maria(&source.world);
+    let p = pred("focused(id=message) && !(focused.value contains \"Reflex trial\")");
+    let (outcome, tree) = checker_for(&source).wait_for_with_tree(
+        &app_id(),
+        &p,
+        Duration::from_millis(500),
+        &CancelToken::new(),
+    );
+    let tree = tree.unwrap();
+    assert!(reflex_ax::eval(&p, &tree), "plain eval says true here");
+    assert_eq!(reflex_ax::judge(&p, &tree), reflex_ax::Truth::Unknown);
+    assert_eq!(outcome, CheckOutcome::TimedOut);
+}
+
+fn checker_for(source: &Arc<Wrapped>) -> EventChecker<Wrapped> {
+    EventChecker::new(source.clone())
 }
 
 /// The fixture with a subscription that never delivers: an app that posts

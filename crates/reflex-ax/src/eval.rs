@@ -65,58 +65,201 @@ pub fn eval(predicate: &Predicate, tree: &AxTree) -> bool {
     }
 }
 
-/// True when `tree` proves `predicate` true: what a checker may pass on.
-///
-/// On a complete tree this is [`eval`]. On a partial tree
-/// ([`AxTree::partial`]) something cut away could change the answer, so only
-/// what the nodes present show counts:
-///
-/// - proven when true: `exists(..)` (a match present stays a match, and an
-///   indexed one only moves later), `focused(..)` without an index,
-///   `window.title`, `frontmost`, `focused.value` and `value(..)` of a node
-///   present;
-/// - a comparison `== ""` on a value counts only when the value was read:
-///   a node whose value is `Some("")` was read and is empty, while `None`
-///   means not read (secure, or the read failed), which proves nothing;
-///   `window.title == ""` proves nothing, since no title cannot be told
-///   apart from a failed read;
-/// - never proven: `count`, `child_count`, `focused(..)` with an index, and
-///   anything under `!`, since they need absence or a complete count;
-/// - `&&` when every part is proven, `||` when one part is.
-///
-/// `value(..)` reads the first match in the tree as read; when an earlier
-/// match was cut away the full tree's first match is a different node. A
-/// selector that names one element (an identifier) avoids that.
-pub fn proven(predicate: &Predicate, tree: &AxTree) -> bool {
-    if tree.partial {
-        proven_on_partial(predicate, tree)
-    } else {
-        eval(predicate, tree)
+/// The verdict of a predicate on a tree that may be partial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Truth {
+    /// Holds, whatever was cut away.
+    True,
+    /// Does not hold, whatever was cut away.
+    False,
+    /// Cannot be told from what was read.
+    Unknown,
+}
+
+impl Truth {
+    fn of(b: bool) -> Truth {
+        if b {
+            Truth::True
+        } else {
+            Truth::False
+        }
     }
 }
 
-fn proven_on_partial(predicate: &Predicate, tree: &AxTree) -> bool {
-    let empty_equals = |op: &reflex_types::TextOp, text: &str| {
-        matches!(op, reflex_types::TextOp::Equals) && text.is_empty()
+impl std::ops::Not for Truth {
+    type Output = Truth;
+
+    /// `True` and `False` swapped; `Unknown` kept.
+    fn not(self) -> Truth {
+        match self {
+            Truth::True => Truth::False,
+            Truth::False => Truth::True,
+            Truth::Unknown => Truth::Unknown,
+        }
+    }
+}
+
+/// What was read about the app outside its tree of nodes. A full snapshot
+/// that is partial cannot tell a failed read of these from an absent value,
+/// so it knows none of them; a complete snapshot, and the targeted reads of
+/// [`crate::MacAx::quick_eval`] (which fail instead of guessing), know all.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Facts {
+    /// The frontmost process was read: `frontmost == false` is a fact.
+    pub frontmost_read: bool,
+    /// The window title was read: `window_title == None` means no window.
+    pub title_read: bool,
+    /// The focused element was read and, when there is one, is in the tree:
+    /// no focused node means nothing has focus.
+    pub focus_read: bool,
+}
+
+impl Facts {
+    /// What a tree alone says: everything when it is complete, nothing when
+    /// it is partial.
+    pub fn of(tree: &AxTree) -> Facts {
+        let all = !tree.partial;
+        Facts {
+            frontmost_read: all,
+            title_read: all,
+            focus_read: all,
+        }
+    }
+}
+
+/// The three-valued verdict of `predicate` on `tree`, the one rule both
+/// directions come from: a checker passes on [`Truth::True`] only, and
+/// [`Truth::False`] means "certainly not yet".
+///
+/// On a complete tree it is [`eval`]. On a partial tree
+/// ([`AxTree::partial`]) only what was read decides:
+///
+/// - `exists(..)`: true when a match is present, unknown otherwise;
+/// - `focused(..)`: decided when the focused element is present (focus is
+///   unique), unknown when it is not; with an index, false when the
+///   focused element does not match at all, unknown otherwise (the index
+///   could shift);
+/// - `focused.value`, `value(..)`: decided when the node is present and its
+///   value was read (`Some`, `Some("")` meaning read and empty); a secure
+///   node is false; a node absent, or whose read failed (`None`), unknown;
+/// - `window.title`: decided when read, unknown when absent;
+/// - `frontmost`: true when the tree says so, unknown when it says no (a
+///   failed read also says no); false for another app;
+/// - `count(..)`, `children(..)`: the present matches (children) are a lower
+///   bound on the real count, so `> n`, `>= n` and `!= n` can become true
+///   and `< n`, `<= n` and `== n` can become false; otherwise unknown;
+/// - `!` swaps true and false and keeps unknown; `&&` is false when any part
+///   is false, true when all are true, else unknown; `||` dually (Kleene).
+///
+/// `value(..)` and `children(..)` look at the first match present; when an
+/// earlier match was cut away the full tree's first match is a different
+/// node. A selector that names one element (an identifier) avoids that.
+pub fn judge(predicate: &Predicate, tree: &AxTree) -> Truth {
+    judge_with(predicate, tree, Facts::of(tree))
+}
+
+/// True when `tree` proves `predicate`: [`judge`] gives [`Truth::True`].
+pub fn proven(predicate: &Predicate, tree: &AxTree) -> bool {
+    judge(predicate, tree) == Truth::True
+}
+
+/// [`judge`] with what is known outside the node tree given explicitly.
+pub(crate) fn judge_with(predicate: &Predicate, tree: &AxTree, facts: Facts) -> Truth {
+    use Truth::Unknown;
+    if !tree.partial {
+        return Truth::of(eval(predicate, tree));
+    }
+    // A read value, compared; secure is decided false, not read unknown.
+    let compare = |node: &AxNode, op: &reflex_types::TextOp, text: &str| {
+        if node.secure {
+            Truth::False
+        } else {
+            node.value
+                .as_deref()
+                .map_or(Unknown, |v| Truth::of(op.test(v, text)))
+        }
     };
     match predicate {
-        Predicate::Exists(_) | Predicate::Frontmost(_) => eval(predicate, tree),
-        Predicate::Focused(sel) => sel.index.is_none() && eval(predicate, tree),
-        Predicate::WindowTitle { op, text } => !empty_equals(op, text) && eval(predicate, tree),
-        // A value that was not read is unknown, never the empty text.
-        Predicate::FocusedValue { op, text } => {
-            eval(predicate, tree)
-                && (!empty_equals(op, text)
-                    || tree.root.focused_node().is_some_and(|n| n.value.is_some()))
+        Predicate::Exists(sel) => {
+            if tree.root.find(sel).is_some() {
+                Truth::True
+            } else {
+                Unknown
+            }
         }
-        Predicate::Value { target, op, text } => {
-            eval(predicate, tree)
-                && (!empty_equals(op, text)
-                    || tree.root.find(target).is_some_and(|n| n.value.is_some()))
+        Predicate::Focused(sel) => match tree.root.focused_node() {
+            Some(node) if sel.index.is_none() => Truth::of(sel.matches(node)),
+            Some(node) if !sel.matches(node) => Truth::False,
+            Some(_) => Unknown,
+            None if facts.focus_read => Truth::False,
+            None => Unknown,
+        },
+        Predicate::FocusedValue { op, text } => match tree.root.focused_node() {
+            Some(node) => compare(node, op, text),
+            None if facts.focus_read => Truth::False,
+            None => Unknown,
+        },
+        Predicate::Value { target, op, text } => match tree.root.find(target) {
+            Some(node) => compare(node, op, text),
+            None => Unknown,
+        },
+        Predicate::WindowTitle { op, text } => match &tree.window_title {
+            Some(title) => Truth::of(op.test(title, text)),
+            None if facts.title_read => Truth::of(op.test("", text)),
+            None => Unknown,
+        },
+        Predicate::Frontmost(app) => {
+            if !tree.app.as_str().eq_ignore_ascii_case(app.as_str()) {
+                Truth::False
+            } else if tree.frontmost {
+                Truth::True
+            } else if facts.frontmost_read {
+                Truth::False
+            } else {
+                Unknown
+            }
         }
-        Predicate::Count { .. } | Predicate::ChildCount { .. } | Predicate::Not(_) => false,
-        Predicate::All(parts) => parts.iter().all(|p| proven_on_partial(p, tree)),
-        Predicate::Any(parts) => parts.iter().any(|p| proven_on_partial(p, tree)),
+        Predicate::Count { target, op, n } => at_least(tree.root.find_all(target).len(), *op, *n),
+        Predicate::ChildCount { target, op, n } => match tree.root.find(target) {
+            Some(node) => at_least(node.children.len(), *op, *n),
+            None => Unknown,
+        },
+        Predicate::Not(inner) => !judge_with(inner, tree, facts),
+        Predicate::All(parts) => {
+            let mut all = Truth::True;
+            for p in parts {
+                match judge_with(p, tree, facts) {
+                    Truth::False => return Truth::False,
+                    Unknown => all = Unknown,
+                    Truth::True => {}
+                }
+            }
+            all
+        }
+        Predicate::Any(parts) => {
+            let mut any = Truth::False;
+            for p in parts {
+                match judge_with(p, tree, facts) {
+                    Truth::True => return Truth::True,
+                    Unknown => any = Unknown,
+                    Truth::False => {}
+                }
+            }
+            any
+        }
+    }
+}
+
+/// A comparison whose left side is only known to be at least `k`.
+fn at_least(k: usize, op: reflex_types::CmpOp, n: usize) -> Truth {
+    use reflex_types::CmpOp;
+    match op {
+        CmpOp::Gt if k > n => Truth::True,
+        CmpOp::Ge if k >= n => Truth::True,
+        CmpOp::Ne if k > n => Truth::True,
+        CmpOp::Lt if k >= n => Truth::False,
+        CmpOp::Le | CmpOp::Eq if k > n => Truth::False,
+        _ => Truth::Unknown,
     }
 }
 

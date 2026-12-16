@@ -26,6 +26,8 @@ use std::time::Duration;
 pub struct ServeInfo {
     /// The talk key.
     pub talk_key: TalkKeyInfo,
+    /// The command field's shortcut.
+    pub command_key: Option<crate::protocol::CommandKeyInfo>,
     /// The overlay settings.
     pub overlay: OverlayInfo,
     /// The countdown of a prompt when the gate gives none.
@@ -150,6 +152,7 @@ where
         version: env!("CARGO_PKG_VERSION").into(),
         mode: parts.mode.into(),
         talk_key: info.talk_key,
+        command_key: info.command_key.map(Box::new),
         overlay: info.overlay,
         spend: info.spend.as_ref().map(|f| f()),
         notes: info.notes,

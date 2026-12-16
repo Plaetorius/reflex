@@ -19,6 +19,10 @@ pub struct Capture {
     /// differs from what the executor was given (a corrected transcript with
     /// on-screen terms scrubbed, see `vocab::scrub`).
     text: Mutex<Option<String>>,
+    /// Names that may not be stored, with what was heard for them: replaced
+    /// in every string of an action record (request, action, check
+    /// predicate, anything else) before it is forwarded.
+    hidden: Mutex<Vec<(String, String)>>,
 }
 
 impl std::fmt::Debug for Capture {
@@ -34,6 +38,7 @@ impl Capture {
             inner,
             requests: Mutex::new(Vec::new()),
             text: Mutex::new(None),
+            hidden: Mutex::new(Vec::new()),
         }
     }
 
@@ -41,6 +46,25 @@ impl Capture {
     pub fn set_text(&self, text: Option<String>) {
         if let Ok(mut t) = self.text.lock() {
             *t = text;
+        }
+    }
+
+    /// Sets the names that may not be stored for the request in progress
+    /// (see `vocab::scrub`). An empty list clears them.
+    pub fn set_hidden(&self, hidden: Vec<(String, String)>) {
+        if let Ok(mut h) = self.hidden.lock() {
+            *h = hidden;
+        }
+    }
+
+    /// Adds names that may not be stored.
+    pub fn add_hidden(&self, more: Vec<(String, String)>) {
+        if let Ok(mut h) = self.hidden.lock() {
+            for x in more {
+                if !h.contains(&x) {
+                    h.push(x);
+                }
+            }
         }
     }
 
@@ -60,14 +84,15 @@ impl Capture {
 
 impl Recorder for Capture {
     fn record(&self, record: &ActionRecord) {
-        match self.text.lock().ok().and_then(|t| t.clone()) {
-            Some(text) => {
-                let mut r = record.clone();
-                r.request = text;
-                self.inner.record(&r);
-            }
-            None => self.inner.record(record),
+        let mut r = record.clone();
+        if let Some(text) = self.text.lock().ok().and_then(|t| t.clone()) {
+            r.request = text;
         }
+        let hidden = self.hidden.lock().map(|h| h.clone()).unwrap_or_default();
+        if !hidden.is_empty() {
+            r = redact_record(&r, &hidden);
+        }
+        self.inner.record(&r);
     }
 
     fn record_request(&self, record: &RequestRecord) {
@@ -75,6 +100,34 @@ impl Recorder for Capture {
             v.push(record.clone());
         }
     }
+}
+
+/// The record with every hidden name replaced in every string it holds.
+/// Goes through its JSON form so no field (a text slot of the action, the
+/// check predicate, a gate reason, an error) is missed. Should the record
+/// not round-trip, the strings that are known to carry text are redacted
+/// and the action is dropped to a redacted copy.
+fn redact_record(r: &ActionRecord, hidden: &[(String, String)]) -> ActionRecord {
+    fn walk(v: &mut serde_json::Value, hidden: &[(String, String)]) {
+        match v {
+            serde_json::Value::String(s) => *s = crate::vocab::redact(s, hidden),
+            serde_json::Value::Array(a) => a.iter_mut().for_each(|x| walk(x, hidden)),
+            serde_json::Value::Object(o) => o.values_mut().for_each(|x| walk(x, hidden)),
+            _ => {}
+        }
+    }
+    let back = serde_json::to_value(r).ok().and_then(|mut v| {
+        walk(&mut v, hidden);
+        serde_json::from_value::<ActionRecord>(v).ok()
+    });
+    back.unwrap_or_else(|| {
+        let mut c = r.clone();
+        c.request = crate::vocab::redact(&c.request, hidden);
+        c.action = c.action.redacted();
+        c.check = None;
+        c.error = c.error.map(|e| crate::vocab::redact(&e, hidden));
+        c
+    })
 }
 
 /// What the session knows about a request besides the executor's records.
@@ -149,6 +202,26 @@ pub fn merge(facts: &RequestFacts, runs: &[RequestRecord]) -> RequestRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An action record as the executor writes it for "open the fixture
+    /// conversation with Maria Garcia": the name is in the check predicate.
+    const OPEN: &str = r#"{"request_id":"r-1","ts_unix_ms":1,"request":"open the fixture conversation with Maria Garcia","tier":"reflex","routine":"fixture.open_conversation","step_index":0,"action":{"ax_set":{"target":{"identifier":"search"},"value":"Maria Garcia"}},"rung":"link","mode":"drive","clocks":{"connection_us":null,"observation_us":null,"transport_us":null,"inference_us":null,"dispatch_us":143,"app_response_us":0,"feedback_us":11},"check":{"predicate":"window.title == \"Fixture - Maria Garcia\"","kind":"predicate","passed":true},"gate":{"verdict":"allow","reasons":[],"countdown_ms":0},"confirmation":null,"retries":0,"usage":{"calls":0,"tokens_in":0,"tokens_out":0,"cost_usd":null},"local_model_calls":0,"skipped":false,"ok":true,"error":null}"#;
+
+    #[test]
+    fn hidden_names_leave_no_field_of_an_action_record() {
+        let inner = Arc::new(reflex_act::MemoryRecorder::new());
+        let capture = Capture::new(inner.clone());
+        let record: ActionRecord = serde_json::from_str(OPEN).unwrap();
+        capture.set_hidden(vec![("Maria Garcia".into(), "marie garcia".into())]);
+        capture.record(&record);
+        let line = serde_json::to_string(&inner.records()[0]).unwrap();
+        assert!(!line.contains("Maria Garcia"), "{line}");
+        assert!(line.contains("Fixture - marie garcia"), "{line}");
+        // Cleared: records pass unchanged.
+        capture.set_hidden(Vec::new());
+        capture.record(&record);
+        assert_eq!(inner.records()[1], record);
+    }
 
     fn run(end: u64, first: Option<u64>, done: Option<u64>, ok: bool) -> RequestRecord {
         RequestRecord {

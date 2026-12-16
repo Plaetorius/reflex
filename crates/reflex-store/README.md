@@ -317,12 +317,24 @@ Terms the speech model may mishear, kept locally for the corrector in
 - **Projects.** `project_terms(dir)` reads only names from Cargo.toml,
   package.json, pyproject.toml, requirements.txt, go.mod and Package.swift,
   the directory name and the remotes' repository names from `.git/config`.
-  Dependencies from a public registry are `Project` (may get cloud spoken
-  forms). Everything else is `ProjectName` (local only): the directory,
-  remote and package names, workspace members, path, git, URL and
-  workspace dependencies, `file:`/`link:`/`workspace:` specifiers, scoped
-  npm packages, and every dependency of a manifest that names a private
-  index or registry; a name found both ways is `ProjectName`. Each file read
+  A dependency is `ProjectName` (local only) unless there is positive
+  evidence it is a public registry package; only then is it `Project`
+  (may get cloud spoken forms). One function decides
+  (`is_public_dependency`):
+
+  | Ecosystem | Public only when |
+  |---|---|
+  | Cargo | a plain version, or `{ version, features, optional, default-features }`; no `[registries]`/`[source]` in the manifest and no registry or source in `.cargo/config(.toml)` |
+  | Poetry | the same, with `extras`, `python`, `markers`; no package index anywhere in the project's Python files |
+  | npm | an unscoped name with a plain semver range; no `publishConfig.registry`, no `workspaces`, no `.npmrc` naming a registry, no `pnpm-workspace.yaml` |
+  | Python (PEP 508) | name, extras, version and marker only; no `-r`/`-i`/`-e`/index option, no `tool.uv` index or sources, no Poetry/PDM source, no `uv.toml`, `poetry.toml` or `pip.conf` |
+  | Go | a module under `golang.org/x/`, `google.golang.org/`, `k8s.io/`, `sigs.k8s.io/` or `go.uber.org/` (vanity domains of one organisation each); github.com and other general hosts are private; no `go.env` |
+  | Swift | never: a `url:` package may be on any git host |
+
+  A manifest line the scanner cannot read makes that ecosystem's names
+  private. The project's own names (directory, remotes, package names,
+  workspace members) are always `ProjectName`. A name found both ways is
+  `ProjectName`. Each file read
   is a regular file directly in `dir`, never read through a symbolic link;
   at most 500 names are kept; it refuses the home directory, a filesystem root and a
   symbolic link, and runs no git. `set_project_terms(dir, terms, &gen)`

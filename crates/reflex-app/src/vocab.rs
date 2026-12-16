@@ -237,6 +237,28 @@ pub fn revert(raw: &str, corrections: &[Correction], undo: &[usize]) -> String {
     .collect::<String>()
 }
 
+/// `text` with every hidden canonical name (see [`Scrubbed::hidden`])
+/// replaced by what was heard for it, ignoring ASCII case.
+pub fn redact(text: &str, hidden: &[(String, String)]) -> String {
+    let mut out = text.to_owned();
+    for (canonical, heard) in hidden {
+        if canonical.is_empty() {
+            continue;
+        }
+        let needle = canonical.to_ascii_lowercase();
+        let mut result = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(at) = rest.to_ascii_lowercase().find(&needle) {
+            result.push_str(&rest[..at]);
+            result.push_str(heard);
+            rest = &rest[at + canonical.len()..];
+        }
+        result.push_str(rest);
+        out = result;
+    }
+    out
+}
+
 /// A correction made fit to leave the session (a record, the log, the
 /// store), by [`scrub`].
 #[derive(Debug, Clone, PartialEq)]
@@ -247,9 +269,10 @@ pub struct Scrubbed {
     pub record: reflex_match::vocab::Corrected,
     /// For learning: only the corrections whose term may be stored.
     pub learnable: reflex_match::vocab::Corrected,
-    /// Canonical names that may not be stored, for anything else that
-    /// would carry them (entity names of a sound record).
-    pub hidden: std::collections::HashSet<String>,
+    /// Canonical names that may not be stored, each with what was heard
+    /// for it, for anything else that would carry them (action records,
+    /// check predicates, entity names of a sound record). See [`redact`].
+    pub hidden: Vec<(String, String)>,
 }
 
 /// The one rule for what of a correction may be stored: a term whose source
@@ -265,9 +288,18 @@ pub fn scrub(c: &reflex_match::vocab::Corrected) -> Scrubbed {
         .map(|(i, _)| i)
         .collect();
     let text = revert(&c.raw, &c.corrections, &unstorable);
+    let words: Vec<&str> = c.raw.split_whitespace().collect();
     let hidden = unstorable
         .iter()
-        .map(|&i| c.corrections[i].canonical.clone())
+        .map(|&i| {
+            let x = &c.corrections[i];
+            let heard = words
+                .get(x.first_word..=x.last_word)
+                .map(|w| w.join(" "))
+                .unwrap_or_else(|| x.heard.clone());
+            (x.canonical.clone(), heard)
+        })
+        .filter(|(canonical, _)| !canonical.is_empty())
         .collect();
     let mut record = c.clone();
     record.text = text.clone();
@@ -385,7 +417,11 @@ mod tests {
         );
         assert_eq!(s.learnable.corrections.len(), 1);
         assert_eq!(s.learnable.corrections[0].canonical, "NextJS");
-        assert!(s.hidden.contains("Zed Corp"));
+        assert_eq!(s.hidden, vec![("Zed Corp".into(), "zed corp".into())]);
+        assert_eq!(
+            redact("title == \"Fixture - ZED CORP\"", &s.hidden),
+            "title == \"Fixture - zed corp\""
+        );
         // ProjectName is stored (never sent): kept.
         let mut p = fix(1, 3, "glider");
         p.source = TermSource::ProjectName;

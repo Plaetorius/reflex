@@ -726,3 +726,58 @@ fn scrub_no_alias_is_learned_and_no_term_touched_for_screen_text() {
     assert_eq!(last.corrected, OPEN_MISHEARD);
     assert_eq!(last.corrections[0].canonical, "");
 }
+
+// ----- Guard state (security round 3) -----
+
+const ASKING: &str = "message marie garcia hello in fixture";
+
+#[test]
+fn a_spoken_answer_with_no_correction_of_its_own_keeps_the_guard() {
+    let mut h = harness(ExecMode::Drive, false, maria(), vec![], |_| {});
+    h.say(ASKING);
+    let first = h.asked().len();
+    // Spoken: its own correction set is present and empty.
+    h.say(RIGHT);
+    assert_eq!(h.asked().len(), first + 1, "{:?}", h.events());
+    assert!(h.world.sent_messages().is_empty());
+}
+
+#[test]
+fn a_dropped_request_or_one_never_heard_keeps_the_guard_for_the_answer() {
+    let mut h = harness(ExecMode::Drive, false, maria(), vec![], |_| {});
+    h.say(ASKING);
+    let first = h.asked().len();
+    // Dropped: the talk key was part of a shortcut.
+    h.session.handle(Input::TalkDown);
+    h.session.handle(Input::TalkCancel);
+    h.session.handle(Input::TalkUp);
+    h.session.handle(Input::Transcript(TranscriptEvent {
+        at_unix_ms: now(),
+        update: TranscriptUpdate::Final("whatever".into()),
+    }));
+    // Never heard: an empty final.
+    h.session.handle(Input::TalkDown);
+    h.session.handle(Input::TalkUp);
+    h.session.handle(Input::Transcript(TranscriptEvent {
+        at_unix_ms: now(),
+        update: TranscriptUpdate::Final(String::new()),
+    }));
+    h.session.handle(Input::Typed(RIGHT.into()));
+    assert_eq!(h.asked().len(), first + 1, "{:?}", h.events());
+    assert!(h.world.sent_messages().is_empty());
+}
+
+#[test]
+fn only_the_next_request_inherits_a_slot_question() {
+    let mut h = harness(ExecMode::Drive, false, maria(), vec![], |_| {});
+    h.say(ASKING);
+    // The answer, typed and unrelated: it inherits (one prompt at most)...
+    h.session.handle(Input::Typed(
+        "open the fixture conversation with maria garcia".into(),
+    ));
+    let after_answer = h.asked().len();
+    // ...but the request after it inherits nothing: the gate alone decides.
+    h.session.handle(Input::Typed(RIGHT.into()));
+    assert_eq!(h.asked().len(), after_answer, "{:?}", h.events());
+    assert_eq!(h.world.sent_messages().len(), 1);
+}

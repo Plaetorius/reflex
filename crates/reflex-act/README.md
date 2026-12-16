@@ -292,10 +292,18 @@ action, or in a confirmation's text, goes through
 texts of the tree it was judged on: one built from user content (a
 calendar name) is shown as `<redacted>`.
 
-**Partial trees.** Everything that decides on safety treats a partial tree
-as unknown: no dialog context, a missing target is `TargetUnknown`, nothing
-is skipped, no goal is already true, a failed check or goal is read once
-more, and the step notes say `partial`.
+**Partial trees.** Every check, goal, skip ("already holds") and late
+pass is decided by `reflex_ax::judge` / `proven`, never by plain `eval`:
+true, false or unknown. On a complete tree that is `eval`; on a partial
+tree a fact that was read can be proven (which element has focus, a value
+that was read), while a value, a count, an absence or a negation the walk
+did not settle is unknown. Unknown is never a pass, never a reason to skip
+a step, never "the goal holds", and a guard that is unknown sends no input.
+A check that times out is re-read once; it passes late only when proven,
+and otherwise fails with the last truth in its explanation (`fresh state:
+false` or `unknown (read only in part)`), the record keeping the kind
+only. Also on a partial tree: no dialog context, and a missing target is
+`TargetUnknown`; the step notes say `partial`.
 
 ## MVP configuration (D30)
 

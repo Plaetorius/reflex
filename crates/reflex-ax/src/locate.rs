@@ -15,13 +15,22 @@
 //!   `P.children[k]` is taken. None is [`Refusal::Changed`]. Several, or one
 //!   plus a child whose identity could not be read, is
 //!   [`Refusal::Ambiguous`]: the target cannot be told apart from a sibling
-//!   the snapshot skipped.
+//!   the snapshot skipped;
+//! - when the target's identity is shared by a sibling (in the snapshot or
+//!   live), neither the index nor the identity is enough: rows that look
+//!   the same may have swapped content since the snapshot (a list
+//!   re-sorted, a new message). The content of the snapshot node's subtree
+//!   (roles, titles and values, at most 4 levels and 64 nodes) is then
+//!   compared with the same content read live from each look-alike, and
+//!   only a single match is taken; otherwise [`Refusal::Ambiguous`]. That
+//!   content is compared in memory and never printed or logged. It costs up
+//!   to 64 reads (plus value reads) per look-alike at that level.
 //!
 //! The live children of a level are listed as the walk lists them
 //! (`AXChildren`, plus at the top any window the app leaves out of them), so
 //! a path means the same thing here as in the snapshot.
 
-use crate::walk::{node_of, Element, Read};
+use crate::walk::{fill_value, node_of, Element, Read};
 use reflex_types::AxNode;
 use std::fmt;
 
@@ -152,17 +161,52 @@ pub(crate) fn locate<E: Element>(
                 .iter()
                 .zip(&parent.children)
                 .all(|(id, n)| id.as_ref() == Some(&Identity::of(n)));
-        let chosen = if same_list {
+        let want = Identity::of(target);
+        let matches: Vec<usize> = (0..ids.len())
+            .filter(|&i| ids[i].as_ref() == Some(&want))
+            .collect();
+        // Siblings that look the same as the target, in the snapshot or live.
+        let shared = matches.len() > 1
+            || parent
+                .children
+                .iter()
+                .filter(|n| Identity::of(n) == want)
+                .count()
+                > 1;
+        let chosen = if same_list && !shared {
             k
         } else {
-            let want = Identity::of(target);
-            let matches: Vec<usize> = (0..ids.len())
-                .filter(|&i| ids[i].as_ref() == Some(&want))
-                .collect();
             let unknown = ids.iter().filter(|id| id.is_none()).count();
             match (matches.as_slice(), unknown) {
-                ([i], 0) => *i,
                 ([], 0) => return Err(Refusal::Changed { depth }),
+                ([i], 0) if !shared => *i,
+                (m, 0) => {
+                    // Look-alikes: the index alone could name a sibling whose
+                    // content moved. Only the one live child whose content
+                    // matches the snapshot's is taken.
+                    let want_fp = snapshot_fingerprint(target);
+                    let mut fitting = Vec::new();
+                    for &i in m {
+                        let Ok(read) = &live[i] else { continue };
+                        let mut fp = Vec::new();
+                        live_fingerprint(&children[i], read, 0, &mut fp, &mut reads);
+                        if reads > max_reads {
+                            return Err(Refusal::TooLarge);
+                        }
+                        if fp == want_fp {
+                            fitting.push(i);
+                        }
+                    }
+                    match fitting.as_slice() {
+                        [i] => *i,
+                        _ => {
+                            return Err(Refusal::Ambiguous {
+                                depth,
+                                candidates: m.len(),
+                            })
+                        }
+                    }
+                }
                 (m, u) => {
                     return Err(Refusal::Ambiguous {
                         depth,
@@ -182,6 +226,78 @@ pub(crate) fn locate<E: Element>(
         parent = target;
     }
     Ok(current)
+}
+
+/// Deepest level, below the node itself, a content fingerprint covers.
+const FP_DEPTH: usize = 4;
+/// Most nodes a content fingerprint covers.
+const FP_NODES: usize = 64;
+
+/// One node of a content fingerprint: depth, role, title, value. Compared in
+/// memory only; never printed, logged or saved.
+type Print = (usize, String, Option<String>, Option<String>);
+
+/// The content of a snapshot node's subtree, in document order, bounded by
+/// [`FP_DEPTH`] and [`FP_NODES`]. A secure node's value is never there.
+fn snapshot_fingerprint(node: &AxNode) -> Vec<Print> {
+    fn go(n: &AxNode, depth: usize, out: &mut Vec<Print>) {
+        out.push((depth, n.role.clone(), n.title.clone(), n.value.clone()));
+        if depth >= FP_DEPTH {
+            return;
+        }
+        for c in &n.children {
+            if out.len() >= FP_NODES {
+                return;
+            }
+            go(c, depth + 1, out);
+        }
+    }
+    let mut out = Vec::new();
+    go(node, 0, &mut out);
+    out
+}
+
+/// The same fingerprint read live, with the walk's rules (a secure value is
+/// never requested). A read that fails leaves a mark that matches nothing a
+/// snapshot holds, so the child is not taken.
+fn live_fingerprint<E: Element>(
+    el: &E,
+    read: &Read<E>,
+    depth: usize,
+    out: &mut Vec<Print>,
+    reads: &mut usize,
+) {
+    let mut node = node_of(read);
+    // A failed value read leaves `None`, as in a snapshot.
+    let _ = fill_value(el, &mut node);
+    out.push((depth, node.role, node.title, node.value));
+    if depth >= FP_DEPTH {
+        return;
+    }
+    let Ok(kids) = &read.children else {
+        out.push((
+            depth + 1,
+            String::new(),
+            None,
+            Some("\u{0}unreadable".into()),
+        ));
+        return;
+    };
+    for k in kids {
+        if out.len() >= FP_NODES {
+            return;
+        }
+        *reads += 1;
+        match k.read() {
+            Ok(r) => live_fingerprint(k, &r, depth + 1, out, reads),
+            Err(_) => out.push((
+                depth + 1,
+                String::new(),
+                None,
+                Some("\u{0}unreadable".into()),
+            )),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -308,6 +424,96 @@ mod tests {
         let err = locate(register(rows(true, named)), &tree, &[0, 2], 1000).unwrap_err();
         assert_eq!(
             err,
+            Refusal::Ambiguous {
+                depth: 1,
+                candidates: 2
+            }
+        );
+    }
+
+    /// A list of two rows alike in identity, each holding one text.
+    fn two_rows(first: (usize, &'static str), second: (usize, &'static str)) -> Fake {
+        let row = |(id, text): (usize, &'static str)| Fake {
+            anon: true,
+            ..el(
+                id,
+                "AXRow",
+                vec![Fake {
+                    anon: true,
+                    title: Some(text),
+                    ..el(id + 100, "AXStaticText", vec![])
+                }],
+            )
+        };
+        el(
+            0,
+            "AXApplication",
+            vec![el(1, "AXList", vec![row(first), row(second)])],
+        )
+    }
+
+    #[test]
+    fn look_alike_rows_are_told_apart_by_their_content() {
+        // Snapshot: row 10 holds "a", row 11 holds "b"; the target is the
+        // first row, the one holding "a".
+        let tree = snap(&two_rows((10, "a"), (11, "b")), 50);
+        // Live, the list was re-sorted: the same identities in the same
+        // order, but the row holding "a" is now second.
+        let found = locate(
+            register(two_rows((11, "b"), (10, "a"))),
+            &tree,
+            &[0, 0],
+            1000,
+        )
+        .unwrap();
+        assert_eq!(found.id, 10);
+        // Unchanged, the first row is still the one.
+        let found = locate(
+            register(two_rows((10, "a"), (11, "b"))),
+            &tree,
+            &[0, 0],
+            1000,
+        )
+        .unwrap();
+        assert_eq!(found.id, 10);
+        // Both rows now hold "a": refused.
+        assert_eq!(
+            locate(
+                register(two_rows((10, "a"), (11, "a"))),
+                &tree,
+                &[0, 0],
+                1000
+            )
+            .unwrap_err(),
+            Refusal::Ambiguous {
+                depth: 1,
+                candidates: 2
+            }
+        );
+        // Neither holds "a" any more: refused too.
+        assert!(matches!(
+            locate(
+                register(two_rows((10, "c"), (11, "b"))),
+                &tree,
+                &[0, 0],
+                1000
+            )
+            .unwrap_err(),
+            Refusal::Ambiguous { depth: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn look_alike_rows_with_the_same_content_are_refused() {
+        let tree = snap(&two_rows((10, "a"), (11, "a")), 50);
+        assert_eq!(
+            locate(
+                register(two_rows((10, "a"), (11, "a"))),
+                &tree,
+                &[0, 1],
+                1000
+            )
+            .unwrap_err(),
             Refusal::Ambiguous {
                 depth: 1,
                 candidates: 2

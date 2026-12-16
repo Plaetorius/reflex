@@ -54,35 +54,79 @@ notes"` works as it comes.
 
 ## The menu-bar app
 
+### Build and launch
+
+From the workspace root:
+
 ```sh
-crates/reflex-app/scripts/bundle.sh            # release build of engine, shell and speech helper
-open target/reflex-app/Reflex.app
+crates/reflex-app/scripts/bundle.sh            # engine, shell and speech helper -> target/reflex-app/Reflex.app
+open target/reflex-app/Reflex.app              # runs from the build folder; nothing is installed
 ```
 
-`bundle.sh` installs nothing. To install, run
-`cp -R target/reflex-app/Reflex.app /Applications/`. To start Reflex at
-login, add it in System Settings > General > Login Items. `NO_SPEECH=1`
-skips the speech helper. `PROFILE=debug` builds a debug bundle.
+- `NO_SPEECH=1` skips the speech helper. Reflex still starts and typed
+  requests work; the menu shows speech as off.
+- `PROFILE=debug` builds a debug bundle. `bundle.sh` takes an output folder
+  as its argument (default `target/reflex-app`).
+- To quit, choose Quit Reflex in its menu. That also stops the engine.
+- Installing is optional and manual: `cp -R target/reflex-app/Reflex.app
+  /Applications/`. To start Reflex at login, add it in System Settings >
+  General > Login Items.
 
 For development without a bundle: run `swift run --package-path
 crates/reflex-app/swift` with `REFLEX_ENGINE` set to the path of a built
 `reflex`.
 
-What it shows:
+### The command field
+
+The command field is the main way to give Reflex a request.
+
+1. Press **Option+Space** anywhere (or choose Type a request… in the menu).
+   A field appears centred near the top of the active screen, ready for
+   typing.
+2. Type the request ("open notes") and press **Return**. The field closes
+   and the request goes to the engine. **Esc** closes the field without
+   sending anything, and so does Option+Space again or a click elsewhere.
+3. **Up** and **Down** recall recent lines. They are kept in memory only,
+   never written to disk, and gone when Reflex quits.
+
+The field is a non-activating panel. It takes your typing, but the app that
+was in front stays in front, and that app is what the request acts on.
+When you press Return, the panel closes and stops being the key window
+before the line is sent. Input the engine delivers can never land in the
+field.
+
+If the engine is not running, the field says so and offers Restart engine.
+It sends nothing and never acts on its own.
+
+**The shortcut.** Option+Space is the default because no system shortcut on
+a stock macOS uses it. Spotlight is Command+Space, the input-source
+switches are Control+Space and Control+Option+Space, and the Finder search
+window is Command+Option+Space. While Reflex runs, Option+Space no longer
+types a non-breaking space. Some third-party launchers use Option+Space by
+default. If another app already holds it, the menu says so, and Type a
+request… in the menu still works. The shortcut is registered with the
+Carbon hot-key API. That API needs no permission: the system hands Reflex
+this one key combination and no other keystroke. The engine can set
+another shortcut in its hello (`command_key`, see the protocol). Without
+one, the shell uses Option+Space.
+
+### What it shows
 
 - **Menu-bar item**: `Rx`. It reads `● Rx` while listening and turns red as
   `Rx REAL` while real input is on (the visible indicator). It shows
   `(off)` when the engine is not running.
-- **Menu**: the state line, the last note, Dry run / Real input, Type a
-  request…, Stop, Reload routes, Open routes folder, Open log, the
-  fallback's spend figures (when a fallback is configured), Quit. Restart
-  engine appears when the engine has exited.
-- **Talk key**: hold it to talk (default Right Option). The engine opens
-  the microphone on key down and ends the utterance on key up. If another
-  key is pressed while it is held, it was a shortcut (Option+e and so on),
-  so the utterance is dropped. Right Option is the default because on its
-  own it types nothing and no common shortcut uses the right-hand copy
-  alone. Set it with `talk_key` in config.yaml.
+- **Menu**: the state line, the speech status (for example "Speech: off (no
+  speech helper); typing works"), the last note, Dry run / Real input, Type
+  a request… with its shortcut, Stop, Undo last correction, Edit last
+  transcript…, Reload routes, Open routes folder, Open log, the fallback's
+  spend figures (when a fallback is configured), Quit. Restart engine
+  appears when the engine has exited.
+- **Talk key** (speech, optional): hold it to talk (default Right Option).
+  The engine opens the microphone on key down and ends the utterance on key
+  up. If another key is pressed while it is held, it was a shortcut
+  (Option+e and so on), so the utterance is dropped. Right Option is the
+  default because on its own it types nothing and no common shortcut uses
+  the right-hand copy alone. Set it with `talk_key` in config.yaml.
 - **Overlay**: one line near the top centre of the main screen. It is
   borderless, never takes focus, lets clicks through, and floats above
   other windows. It shows the live partial, then the intended outcome as
@@ -101,20 +145,52 @@ What it shows:
 - If the engine exits, the shell says so on the overlay and in the menu,
   offers Restart engine, and does nothing on its own.
 
+Speech is optional. Reflex starts and is fully usable for typed requests
+with no microphone permission, no speech helper and no models. Missing
+speech shows as the speech line in the menu, never as an alert.
+
+### Dry run and real input
+
+Dry run is the default. In dry run the engine shows what it would do (the
+overlay's intended outcome, "would …" steps) and sends no input to any app.
+To turn real input on, choose **Real input** in the menu, or set
+`start_mode: real` in config.yaml. While it is on, the menu-bar item reads
+`Rx REAL` in red and its tooltip says "Reflex: real input is ON". Choose
+**Dry run** to turn it off. Esc twice stops a running request.
+
 ### Permissions macOS will ask for
 
 Everything runs inside the one bundle, `dev.reflex.app`, so each permission
-is granted to Reflex.app once.
+is granted to Reflex.app once. Because the bundle is ad-hoc signed, macOS
+may ask again after a rebuild.
 
-| Permission | Why |
-|---|---|
-| Accessibility | The engine reads the windows of the app you are talking to and acts in it. The shell's talk-key monitor needs it to see keys while another app is in front. |
-| Input Monitoring | Esc twice, the kill switch. Without it, the engine refuses real input. |
-| Microphone | The speech helper, only while the talk key is held. Audio stays in memory and never leaves the Mac. |
+| Permission | When | Why |
+|---|---|---|
+| Accessibility | typed use | The engine reads the windows of the app in front and acts in it. The shell's talk-key monitor also needs it to see the talk key while another app is in front. |
+| Input Monitoring | real input | Esc twice, the kill switch. Without it, the engine refuses real input. Dry run does not need it. |
+| Microphone | speech only | The speech helper, only while the talk key is held. Audio stays in memory and never leaves the Mac. Typed use never asks. |
+
+For typed use in dry run, Accessibility is the only one. The command-field
+shortcut needs none.
 
 `reflex doctor` shows the state of each (run from a terminal, it reports
 on the terminal). It does not read the microphone state: reading it needs
 the speech helper running, so the first press of the talk key asks.
+
+### Checking the shell without seeing the screen
+
+`REFLEX_SHELL_SELF_CHECK=1` (debug) starts the shell without the engine.
+It opens the command field, reads back whether it is visible and key and
+whether the field has focus, and submits a line through the real close,
+resign key, send path into a recorder. Nothing is sent to the engine or to
+any app. It prints the front app (`lsappinfo front`, from a fresh process)
+before, during and after, one `selfcheck:` line per fact, then quits.
+`REFLEX_SHELL_SELF_CHECK=engine` also starts the engine, waits for its
+hello and prints the menu lines. Only the hello is exchanged.
+
+```sh
+REFLEX_SHELL_SELF_CHECK=1 target/reflex-app/Reflex.app/Contents/MacOS/ReflexShell
+```
 
 ## Vocabulary correction (D35)
 
@@ -172,6 +248,7 @@ is not silently ignored.
 
 ```yaml
 talk_key: right_option        # right_option | right_command | right_control | right_shift | fn
+command_key: option+space     # brings up the command field: modifiers (command, option, control, shift) + one key; a key with no modifier is refused
 start_mode: dry               # dry | real
 fallback:
   provider: none              # none | anthropic (key in the Keychain or ANTHROPIC_API_KEY, never here)
@@ -200,7 +277,7 @@ Engine to shell:
 
 | type | fields | meaning |
 |---|---|---|
-| `hello` | `protocol`, `version`, `mode` (`dry_run`/`real`), `talk_key` {`name`, `keycode`}, `overlay` {`position`, `linger_ms`}, `spend`?, `notes`, `routes_dir`?, `log_file`?, `speech`? {`state` (`off`/`loading`/`ready`/`unavailable`), `line`} | first line |
+| `hello` | `protocol`, `version`, `mode` (`dry_run`/`real`), `talk_key` {`name`, `keycode`}, `command_key`? {`name`, `keycode`, `modifiers` [`command`/`option`/`control`/`shift`]}, `overlay` {`position`, `linger_ms`}, `spend`?, `notes`, `routes_dir`?, `log_file`?, `speech`? {`state` (`off`/`loading`/`ready`/`unavailable`), `line`} | first line |
 | `status` | `state` (`idle`/`listening`/`working`/`done`/`failed`/`stopped`), `line`, `ms`?, `dry_run`, `reason`? | state changed; `line` is ready to show |
 | `partial` | `text` | live transcript |
 | `corrected` | `text`, `parts` [{`text`, `heard`?}] | the final transcript after vocabulary correction; a part with `heard` was corrected (the shell underlines it) |
@@ -249,7 +326,9 @@ swift test --package-path crates/reflex-app/swift --scratch-path target/reflex-a
   prompt.
 - `tests/serve.rs`: the protocol both ways with a fake shell on two pipes.
 - The Swift tests cover message decoding (and the encoding of the shell's
-  messages).
+  messages), and the command field's state: the close, resign key, send
+  order on submit, nothing sent while the engine is down, history recall,
+  the shortcut's key codes, and where the panel sits.
 
 No test opens a window, registers a hotkey, or touches a real app.
 
