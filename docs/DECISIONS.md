@@ -288,3 +288,17 @@ The human's second amendment (2026-12-15). It wins over the specification and am
 - **Review:** the export is a plain text file the human reads before it is committed. Nothing is uploaded; the file ships in the repository.
 - **Trial artifacts:** trial runs now move to the Trash the artifacts they themselves created (D29 exception, the human asked for the leftovers to be removed).
 - **Badge switch:** the pill's DRY/REAL badge toggles the mode on click (the human asked); the app still starts in dry run and REAL stays visibly marked.
+
+## D40. A harmless Return prompt is asked once per step and remembered (orchestrator, 2026-12-15)
+
+- **What:** a confirmation whose only reason is `submit:unknown-effect`, for a step of an active, reversible routine matched at tier 1, is remembered after one yes and not asked again.
+- **Key:** routine id, route, step and the action as written (`ConfirmAt`), plus the reasons. Any difference asks again.
+- **Never remembered:** a declared risk other than `menu` (D41), irreversible routines, planner steps, secure or chord reasons, dry runs.
+- **Why:** routines that press Return in a switcher, palette or date field asked every time, which made them unusable. The human asked for a usable product; this is the orchestrator's call and can be tightened.
+
+## D41. Routines generated from an app's menu bar; switched off until proven (the human approved the direction, 2026-12-15)
+
+- **What:** `AxSource::menus` reads an app's menu bar; the store generates one routine per item (shortcut first), behind a word filter; the app can scan on a miss.
+- **State:** `menus.enabled` is false by default. The code ships; nothing is scanned or matched until it is switched on.
+- **Before switching on:** (1) items from dynamic menus (Window, History, Bookmarks, Favorites, Tabs, Profiles, in any language) and positional shortcuts (cmd+1..9) must not reach the model pick or stored triggers: a shortcut is not proof that a title is a fixed command; (2) the word filter must use the gate's own matcher; (3) a run on real apps.
+- **Safety while on:** every menu routine carries the declared risk `menu`, asks on first use and is remembered per item (D40 exception).
