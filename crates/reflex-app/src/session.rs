@@ -223,13 +223,18 @@ pub type SpeechError = Arc<dyn Fn() -> Option<reflex_types::VoiceError> + Send +
 /// routines; must return quickly.
 pub type PhraseSink = Arc<dyn Fn(Vec<String>) + Send + Sync>;
 
-/// The most phrases the recognizer is given.
-pub const MAX_PHRASES: usize = 500;
+/// What the recognizer heard for the last final, and the known phrase
+/// that replaced it in the final, if one did: `(heard, chosen)`. `None`
+/// before a final, or without phrases.
+pub type RawHeard = Arc<dyn Fn() -> Option<(String, Option<String>)> + Send + Sync>;
 
-/// The phrasings of a generated open or quit routine given to the
-/// recognizer, in order: every app's "open X" before any app's "quit X",
-/// and so on. The bare name (`None`) last. Other phrasings ("launch X")
-/// are left out: the cap goes to the ones said most.
+/// The most phrases the recognizer is given.
+pub const MAX_PHRASES: usize = 2000;
+
+/// The phrasings of a generated open or quit routine said most, in order:
+/// every app's "open X" before any app's "quit X", and so on, the bare
+/// name (`None`) last; the other phrasings ("launch X") after them all. So
+/// the cap, when reached, drops the phrasings said least.
 const APP_PHRASINGS: &[Option<&str>] = &[
     Some("open "),
     Some("quit "),
@@ -240,12 +245,13 @@ const APP_PHRASINGS: &[Option<&str>] = &[
 ];
 
 /// The phrases the recognizer should prefer, best first, deduplicated
-/// (case ignored) and capped at [`MAX_PHRASES`]: the bare yes and no words
-/// that answer a prompt; every trigger of every active routine without a
-/// slot (hand-written first, then the generated open and quit routines,
-/// whose triggers already hold every phrasing and spoken name the matcher
-/// accepts; only [`APP_PHRASINGS`] are kept, every app's first phrasing
-/// before any app's second); then the learned phrases of such routines. A routine with a slot gives nothing, not even its
+/// (case ignored) and capped at [`MAX_PHRASES`]: every trigger of every
+/// active routine without a slot (hand-written first, then the generated
+/// open and quit routines, whose triggers already hold every phrasing and
+/// spoken name the matcher accepts, ordered by [`APP_PHRASINGS`]); then the
+/// learned phrases of such routines. The yes and no words are not here:
+/// they are context phrases, given only while a prompt is open
+/// ([`crate::serve::ANSWER_PHRASES`]). A routine with a slot gives nothing, not even its
 /// literal words.
 pub fn command_phrases<'a>(
     routines: impl Iterator<Item = &'a Routine>,
@@ -268,11 +274,7 @@ pub fn command_phrases<'a>(
             hand.extend(triggers.cloned());
             continue;
         }
-        for t in triggers {
-            if let Some(rank) = app_phrasing(t) {
-                auto.push((rank, t.clone()));
-            }
-        }
+        auto.extend(triggers.map(|t| (app_phrasing(t), t.clone())));
     }
     // Stable: within a phrasing, the routines' own order.
     auto.sort_by_key(|(rank, _)| *rank);
@@ -282,15 +284,8 @@ pub fn command_phrases<'a>(
         .map(|(p, _)| p.clone())
         .collect();
     learned.sort();
-    let answers = [
-        "yes", "yeah", "yep", "confirm", "do it", "go ahead", "ok", "okay",
-    ]
-    .into_iter()
-    .chain(["no", "nope", "cancel", "stop", "don't"])
-    .map(str::to_owned);
     let mut seen = HashSet::new();
-    answers
-        .chain(hand)
+    hand.into_iter()
         .chain(auto)
         .chain(learned)
         .map(|p| p.trim().to_owned())
@@ -299,20 +294,23 @@ pub fn command_phrases<'a>(
         .collect()
 }
 
-/// The rank in [`APP_PHRASINGS`] of a generated routine's trigger; `None`
-/// for a phrasing left out. The bare name is a trigger with none of the
-/// open or quit verbs.
-fn app_phrasing(trigger: &str) -> Option<usize> {
+/// The rank in [`APP_PHRASINGS`] of a generated routine's trigger, after
+/// them all for another phrasing. The bare name is a trigger with none of
+/// the open or quit verbs.
+fn app_phrasing(trigger: &str) -> usize {
     let lower = trigger.to_lowercase();
     let starts = |v: &str| lower.starts_with(&format!("{v} "));
     let verb = reflex_store::OPEN_PHRASINGS
         .iter()
         .chain(&["quit", "close", "exit"])
         .any(|v| starts(v));
-    APP_PHRASINGS.iter().position(|p| match p {
-        Some(p) => lower.starts_with(p),
-        None => !verb,
-    })
+    APP_PHRASINGS
+        .iter()
+        .position(|p| match p {
+            Some(p) => lower.starts_with(p),
+            None => !verb,
+        })
+        .unwrap_or(APP_PHRASINGS.len())
 }
 
 /// Waits up to a timeout for the vectors of the last utterance.
@@ -381,6 +379,10 @@ pub struct Parts {
     pub menus: crate::menus::MenuParts,
     /// Where the command phrases go (the recognizer). `None`: nowhere.
     pub phrases: Option<PhraseSink>,
+    /// What the recognizer heard before a phrase replaced it. A final whose
+    /// raw text holds a negation is matched as heard, so a replacement can
+    /// never drop a "don't". `None`: finals are taken as given.
+    pub raw_heard: Option<RawHeard>,
 }
 
 /// Stops the request in progress from any thread.
@@ -510,6 +512,11 @@ pub struct Session {
     last_phrase: Option<String>,
     /// Reads and stores menu routines.
     menu_scanner: Arc<crate::menus::MenuScanner>,
+    /// The frontmost app when the current request began, as the matcher
+    /// knows it (a menu routine matches without its app's name only when
+    /// its app is in front). Kept across a new matcher (a reload, a menu
+    /// scan's re-match).
+    front: Option<AppId>,
     /// A background scan stored routines the matcher does not have yet.
     menus_pending: Arc<AtomicBool>,
     /// A background scan is running.
@@ -723,6 +730,7 @@ impl Session {
             declined: HashSet::new(),
             last_phrase: None,
             menu_scanner,
+            front: None,
             menus_pending: Arc::new(AtomicBool::new(false)),
             menus_scanning: Arc::new(AtomicBool::new(false)),
         };
@@ -855,6 +863,7 @@ impl Session {
         )
         .map_err(|e| e.to_string())?;
         self.matcher = m;
+        self.matcher.set_frontmost_app(self.front.clone());
         for (name, bundle) in &self.found_names {
             self.matcher.add_app_name(name, &[bundle]);
         }
@@ -1488,6 +1497,10 @@ impl Session {
 
     fn begin(&mut self, text: &str, voice: bool, inherit: Vec<MCorrected>) -> Request {
         self.next_id += 1;
+        // What is in front now decides which apps' menu commands match
+        // without the app's name.
+        self.front = self.frontmost();
+        self.matcher.set_frontmost_app(self.front.clone());
         // A stop from an earlier request does not carry over.
         self.parts.kill.reset();
         let cancel = self.stop.fresh();
@@ -1657,7 +1670,30 @@ impl Session {
         ));
     }
 
+    /// The final as heard when a known phrase replaced it but what was
+    /// heard holds a negation the matcher would refuse ("don't quit
+    /// slack" must not become "quit slack"). Any other event as given.
+    fn as_heard(&self, ev: reflex_types::TranscriptEvent) -> reflex_types::TranscriptEvent {
+        let TranscriptUpdate::Final(t) = &ev.update else {
+            return ev;
+        };
+        let Some((heard, Some(chosen))) = self.parts.raw_heard.as_ref().and_then(|f| f()) else {
+            return ev;
+        };
+        let negated = reflex_match::normalize::normalize(&heard)
+            .iter()
+            .any(|w| reflex_match::normalize::is_negation(w));
+        if chosen.trim() != t.trim() || !negated {
+            return ev;
+        }
+        reflex_types::TranscriptEvent {
+            at_unix_ms: ev.at_unix_ms,
+            update: TranscriptUpdate::Final(heard),
+        }
+    }
+
     fn transcript(&mut self, ev: reflex_types::TranscriptEvent) {
+        let ev = self.as_heard(ev);
         let Some(mut req) = self.current.take() else {
             // A stray event after the request ended: let the matcher see a
             // final so its utterance state is clean, run nothing.
@@ -3887,9 +3923,8 @@ mod phrase_tests {
         let s = session(None);
         let tier1 = s.matcher.tier1();
         let list = command_phrases(tier1.routines(), std::iter::empty());
-        // The answers come first.
-        assert_eq!(&list[..2], &["yes".to_owned(), "yeah".to_owned()]);
-        assert!(list.iter().any(|p| p == "don't"));
+        // The answer words are context phrases, not here.
+        assert!(!list.iter().any(|p| p == "yes" || p == "don't"));
         for r in tier1.routines() {
             let ok = r.status == reflex_types::Status::Active && r.slots.is_empty();
             for t in &r.triggers {
@@ -3936,6 +3971,39 @@ mod phrase_tests {
         many.triggers = (0..3 * MAX_PHRASES).map(|i| format!("mute {i}")).collect();
         let list = command_phrases(std::iter::once(&many), std::iter::empty());
         assert_eq!(list.len(), MAX_PHRASES);
+    }
+
+    #[test]
+    fn a_final_a_phrase_replaced_is_matched_as_heard_when_heard_had_a_negation() {
+        let mut s = session(None);
+        let final_of = |t: &str| reflex_types::TranscriptEvent {
+            at_unix_ms: 0,
+            update: TranscriptUpdate::Final(t.into()),
+        };
+        let text = |e: reflex_types::TranscriptEvent| match e.update {
+            TranscriptUpdate::Final(t) => t,
+            _ => unreachable!(),
+        };
+        s.parts.raw_heard = Some(Arc::new(|| {
+            Some(("don't mute fixture".into(), Some("mute fixture".into())))
+        }));
+        assert_eq!(
+            text(s.as_heard(final_of("mute fixture"))),
+            "don't mute fixture"
+        );
+        // Not the replaced final: as given.
+        assert_eq!(
+            text(s.as_heard(final_of("unmute fixture"))),
+            "unmute fixture"
+        );
+        // No negation heard: the phrase stands.
+        s.parts.raw_heard = Some(Arc::new(|| {
+            Some(("mute fixtur".into(), Some("mute fixture".into())))
+        }));
+        assert_eq!(text(s.as_heard(final_of("mute fixture"))), "mute fixture");
+        // Nothing replaced.
+        s.parts.raw_heard = Some(Arc::new(|| Some(("mute fixture".into(), None))));
+        assert_eq!(text(s.as_heard(final_of("mute fixture"))), "mute fixture");
     }
 
     #[test]

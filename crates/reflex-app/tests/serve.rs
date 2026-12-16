@@ -72,6 +72,8 @@ struct Peer {
 
 fn info() -> ServeInfo {
     ServeInfo {
+        context_phrases: None,
+        raw_heard: None,
         talk_key: TalkKeyInfo {
             name: "right_option".into(),
             keycode: 61,
@@ -1066,6 +1068,104 @@ fn a_spoken_no_is_always_taken_even_on_a_cut_prompt_at_once() {
         }),
         "{seen:?}"
     );
+    assert!(p.world.sent_messages().is_empty());
+    p.quit();
+}
+
+/// The context phrases the recognizer got, in order.
+type Contexts = Arc<std::sync::Mutex<Vec<Vec<String>>>>;
+
+fn start_with_context(countdown: Duration) -> (Peer, Contexts) {
+    let got: Contexts = Arc::default();
+    let g = got.clone();
+    let mut i = info();
+    i.confirm_countdown = countdown;
+    i.context_phrases = Some(Arc::new(move |l: Vec<String>| g.lock().unwrap().push(l)));
+    (start_with(ExecMode::Drive, i), got)
+}
+
+fn last_context(got: &Contexts) -> Option<Vec<String>> {
+    // The sink is called from engine threads: give it a moment.
+    std::thread::sleep(Duration::from_millis(50));
+    got.lock().unwrap().last().cloned()
+}
+
+#[test]
+fn the_answer_words_are_context_only_while_a_prompt_is_open() {
+    use reflex_app::serve::ANSWER_PHRASES;
+    let words: Vec<String> = ANSWER_PHRASES.iter().map(|w| w.to_string()).collect();
+    assert!(words.contains(&"yes".into()) && words.contains(&"don't".into()));
+
+    // Answered.
+    let (mut p, got) = start_with_context(Duration::from_secs(20));
+    let id = open_prompt(&mut p);
+    assert_eq!(last_context(&got), Some(words.clone()));
+    p.send(&In::Confirm { id, yes: false });
+    p.finished();
+    assert_eq!(last_context(&got), Some(vec![]), "answered");
+    p.quit();
+
+    // Timed out.
+    let (mut p, got) = start_with_context(Duration::from_millis(300));
+    open_prompt(&mut p);
+    p.finished();
+    assert_eq!(last_context(&got), Some(vec![]), "timed out");
+    p.quit();
+
+    // Cancelled.
+    let (mut p, got) = start_with_context(Duration::from_secs(20));
+    open_prompt(&mut p);
+    p.send(&In::Cancel);
+    p.finished();
+    assert_eq!(last_context(&got), Some(vec![]), "cancelled");
+    p.quit();
+
+    // The engine stops with a prompt open.
+    let (mut p, got) = start_with_context(Duration::from_secs(20));
+    open_prompt(&mut p);
+    assert_eq!(last_context(&got), Some(words));
+    p.quit();
+    assert_eq!(last_context(&got), Some(vec![]), "engine stop");
+}
+
+#[test]
+fn a_spoken_yes_counts_only_from_what_was_really_heard() {
+    use reflex_app::serve::spoken_answer;
+    // A phrase turned "don't confirm" into "confirm": no yes.
+    assert_eq!(spoken_answer("confirm", Some("don't confirm")), None);
+    assert_eq!(spoken_answer("yes", Some("yes please")), None);
+    // Heard as said.
+    assert_eq!(spoken_answer("yes", None), Some(true));
+    assert_eq!(spoken_answer("Yes.", Some("yes")), Some(true));
+    // A no counts from either.
+    assert_eq!(spoken_answer("no", Some("nope")), Some(false));
+    assert_eq!(spoken_answer("no", Some("know")), Some(false));
+}
+
+#[test]
+fn a_replaced_yes_does_not_answer_the_prompt() {
+    let mut i = info();
+    i.confirm_countdown = Duration::from_secs(20);
+    i.raw_heard = Some(Arc::new(|| {
+        Some(("don't confirm".to_owned(), Some("confirm".to_owned())))
+    }));
+    let say = Say::new(&["confirm"]);
+    let mut p = start_parts(ExecMode::Drive, i, move |parts| {
+        parts.transcriber = Some(say)
+    });
+    let id = open_prompt(&mut p);
+    shown(&mut p, id, true);
+    press(&mut p);
+    let seen = p.until(
+        "say yes or no",
+        |m| matches!(m, Out::Notice { text } if text == "say yes or no"),
+    );
+    assert!(
+        !seen.iter().any(|m| matches!(m, Out::ConfirmClosed { .. })),
+        "{seen:?}"
+    );
+    p.send(&In::Confirm { id, yes: false });
+    p.finished();
     assert!(p.world.sent_messages().is_empty());
     p.quit();
 }

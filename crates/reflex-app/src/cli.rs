@@ -582,6 +582,10 @@ struct Speech {
     notes: Vec<String>,
     /// Gives the recognizer the command phrases.
     phrases: Option<crate::session::PhraseSink>,
+    /// Gives the recognizer the phrases of the moment (a prompt's answers).
+    context: Option<crate::serve::ContextSink>,
+    /// What the recognizer heard before a phrase replaced it.
+    raw_heard: Option<crate::session::RawHeard>,
     /// The status line for the menu. Speech is optional: a missing helper,
     /// missing models or no microphone permission is a status, never an
     /// error at start.
@@ -637,7 +641,7 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
                     let n = list.len();
                     p.set_phrases(list);
                     // Reports when the recognizer uses them (the count only).
-                    let until = std::time::Instant::now() + Duration::from_secs(180);
+                    let until = std::time::Instant::now() + Duration::from_secs(60);
                     while std::time::Instant::now() < until {
                         if let Some((count, ms)) = p.phrases_ready() {
                             eprintln!("phrases ready: {count} of {n} (prepared in {ms:.0} ms)");
@@ -654,8 +658,16 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
                 ));
                 None
             };
+            let c = t.clone();
+            let context: crate::serve::ContextSink =
+                Arc::new(move |list: Vec<String>| c.set_context_phrases(list));
+            let h = t.clone();
+            let raw_heard: crate::session::RawHeard =
+                Arc::new(move || h.last_hypotheses().map(|x| (x.heard, x.chosen)));
             Speech {
                 phrases,
+                context: phrase_model.then_some(context),
+                raw_heard: Some(raw_heard),
                 transcriber: Some(t),
                 error: Some(Arc::new(move || errors.take_error())),
                 sound_wait: Some(Arc::new(move |d| sounds.wait_utterance_sound(d))),
@@ -715,6 +727,8 @@ fn serve_command(o: &Options) -> i32 {
         ready: speech_ready,
         notes: speech_notes,
         phrases,
+        context: context_phrases,
+        raw_heard,
         status: speech_status,
     } = sp;
     notes.extend(speech_notes);
@@ -727,6 +741,8 @@ fn serve_command(o: &Options) -> i32 {
         notes.push(fb.note.clone());
     }
     let info = crate::serve::ServeInfo {
+        raw_heard: raw_heard.clone(),
+        context_phrases,
         talk_key: crate::protocol::TalkKeyInfo {
             name: config.talk_key.name().into(),
             keycode: config.talk_key.keycode(),
@@ -798,6 +814,7 @@ fn serve_command(o: &Options) -> i32 {
         };
         parts.transcriber = transcriber;
         parts.phrases = phrases;
+        parts.raw_heard = raw_heard;
         parts.speech_error = speech_error;
         parts.sound_wait = sound_wait;
         parts.planner = planner;

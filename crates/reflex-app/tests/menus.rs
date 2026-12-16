@@ -560,3 +560,54 @@ fn the_pick_never_sees_an_item_without_a_shortcut() {
         "{offered:?}"
     );
 }
+
+#[test]
+fn a_bare_menu_command_does_not_match_with_another_app_in_front() {
+    let mut h = harness(|_| {});
+    // Read with the fixture in front, and run.
+    h.typed(FOCUS);
+    assert_eq!(h.pressed(), vec!["cmd+k".to_string()]);
+    // Another app in front: the fixture's menu command, said bare, is not
+    // run (nor read again).
+    *h.source.front.lock().unwrap() = Some(AppId::from("com.example.other"));
+    h.typed(FOCUS);
+    assert_eq!(
+        h.pressed(),
+        vec!["cmd+k".to_string()],
+        "nothing more pressed"
+    );
+    let r = h.last_request();
+    assert_ne!(
+        r.routine.as_ref().map(|x| x.as_str()),
+        Some(FOCUS_ID),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn a_menu_command_naming_its_app_matches_from_anywhere() {
+    // The fixture as an installed app, so the matcher knows its spoken
+    // name ("fixture") as it knows every installed app's.
+    let loader =
+        Arc::new(
+            FixtureLoader::new()
+                .unwrap()
+                .with_installed(vec![reflex_store::InstalledApp {
+                    name: "Fixture".into(),
+                    bundle_id: "fixture".into(),
+                    path: "/Applications/Fixture.app".into(),
+                }]),
+        );
+    let mut h = harness(move |p| p.loader = loader);
+    h.typed(FOCUS);
+    assert_eq!(h.pressed().len(), 1);
+    *h.source.front.lock().unwrap() = Some(AppId::from("com.example.other"));
+    h.typed(&format!("{FOCUS} in fixture"));
+    let r = h.last_request();
+    assert_eq!(
+        r.routine.as_ref().map(|x| x.as_str()),
+        Some(FOCUS_ID),
+        "{r:?}"
+    );
+    assert_eq!(h.pressed().len(), 2);
+}

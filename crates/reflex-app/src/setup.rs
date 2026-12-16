@@ -347,6 +347,7 @@ pub struct FixtureLoader {
     store: Arc<SqliteStore>,
     places: Option<reflex_store::AppPlaces>,
     found: FoundApps,
+    installed: Vec<InstalledApp>,
 }
 
 impl FixtureLoader {
@@ -356,7 +357,16 @@ impl FixtureLoader {
             store: Arc::new(SqliteStore::open_in_memory().map_err(|e| e.to_string())?),
             places: None,
             found: FoundApps::default(),
+            installed: Vec::new(),
         })
+    }
+
+    /// Loads as if these apps were installed: their generated open and
+    /// quit routines, and their spoken names. In memory only; nothing is
+    /// read from the disk.
+    pub fn with_installed(mut self, apps: Vec<InstalledApp>) -> Self {
+        self.installed = apps;
+        self
     }
 
     /// Apps found on demand are verified against these folders instead of
@@ -371,7 +381,10 @@ impl StoreLoader for FixtureLoader {
     fn load(&self) -> Result<Loaded, String> {
         let report = self
             .store
-            .load_at_start(&Startup::default())
+            .load_at_start(&Startup {
+                installed_apps: self.installed.clone(),
+                ..Startup::default()
+            })
             .map_err(|e| e.to_string())?;
         self.found.clear();
         for e in fixture_entities() {
@@ -428,7 +441,7 @@ impl StoreLoader for FixtureLoader {
     }
 
     fn installed_apps(&self) -> Vec<InstalledApp> {
-        self.found.with(&[])
+        self.found.with(&self.installed)
     }
 
     fn learn_phrase(
@@ -500,7 +513,45 @@ pub fn fixture_parts(
         confirm_memory: None,
         menus: crate::menus::MenuParts::default(),
         phrases: None,
+        raw_heard: None,
     })
+}
+
+/// How often apps started after Reflex are looked for, to warm their copy
+/// checks.
+#[cfg(target_os = "macos")]
+const WARM_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Off the request path, for good: each app in `apps` (registered with a
+/// verified location) is warmed once
+/// ([`reflex_act::mac::MacInput::warm_copy_checks`]) when first seen
+/// running, at start or later, so the first action on a self-updating app
+/// does not pay its signature check inside a timed step. Reads only:
+/// nothing is launched, activated or sent.
+#[cfg(target_os = "macos")]
+fn warm_running_copies(
+    input: Arc<reflex_act::mac::MacInput>,
+    apps: Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use reflex_act::AppControl;
+    let _ = std::thread::Builder::new()
+        .name("reflex-warm-copies".into())
+        .spawn(move || {
+            let mut warmed = std::collections::HashSet::new();
+            loop {
+                let names = apps.lock().map(|a| a.clone()).unwrap_or_default();
+                for name in names {
+                    if warmed.contains(&name) {
+                        continue;
+                    }
+                    if matches!(input.is_running(&AppId::from(name.as_str())), Ok(true)) {
+                        input.warm_copy_checks(&name);
+                        warmed.insert(name);
+                    }
+                }
+                std::thread::sleep(WARM_EVERY);
+            }
+        });
 }
 
 /// One app name the input sink learns: its bundle id, and the verified
@@ -587,8 +638,11 @@ pub fn mac_parts(
             Pin::Bundle(app, path) => input.pin_bundle(app, path),
         }
     }
+    // Apps with a verified location; warmed once each when seen running.
+    let verified: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    warm_running_copies(input.clone(), verified.clone());
     let on_load = {
-        let (ax, input) = (ax.clone(), input.clone());
+        let (ax, input, verified) = (ax.clone(), input.clone(), verified.clone());
         Arc::new(move |store: &dyn Store, installed: &[InstalledApp]| {
             let maps: Vec<(String, String)> = store
                 .app_maps()
@@ -599,11 +653,18 @@ pub fn mac_parts(
                     (m.app.as_str().to_owned(), m.bundle_id)
                 })
                 .collect();
+            let mut with_path = Vec::new();
             for r in registrations(&maps, installed) {
                 match &r.path {
-                    Some(path) => input.register_at(&r.name, &r.bundle_id, path),
+                    Some(path) => {
+                        input.register_at(&r.name, &r.bundle_id, path);
+                        with_path.push(r.name.clone());
+                    }
                     None => input.register(&r.name, &r.bundle_id),
                 }
+            }
+            if let Ok(mut v) = verified.lock() {
+                *v = with_path;
             }
         })
     };
@@ -640,6 +701,7 @@ pub fn mac_parts(
             version: None,
         },
         phrases: None,
+        raw_heard: None,
     }
 }
 

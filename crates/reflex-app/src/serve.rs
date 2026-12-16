@@ -37,6 +37,14 @@ use std::time::{Duration, Instant};
 /// What the shell is told in the hello, and what the engine can do besides
 /// the session.
 pub struct ServeInfo {
+    /// What the recognizer heard before a phrase replaced it, for the last
+    /// final (see [`crate::session::RawHeard`]). A spoken yes counts only
+    /// from that raw text. `None`: finals are never replaced.
+    pub raw_heard: Option<crate::session::RawHeard>,
+    /// Gives the recognizer phrases that make sense only now: the yes and
+    /// no words ([`ANSWER_PHRASES`]) while a prompt is open, an empty list
+    /// once none is. `None`: no recognizer.
+    pub context_phrases: Option<ContextSink>,
     /// The talk key.
     pub talk_key: TalkKeyInfo,
     /// The command field's shortcut.
@@ -91,6 +99,29 @@ impl Shown {
 }
 
 type Pending = Arc<Mutex<HashMap<u64, Open>>>;
+
+/// Where the context phrases go (see [`ServeInfo::context_phrases`]).
+pub type ContextSink = Arc<dyn Fn(Vec<String>) + Send + Sync>;
+
+/// The words the recognizer should prefer while a prompt is open, as they
+/// are spelled: [`YES_WORDS`] and [`NO_WORDS`] ("don't" with its
+/// apostrophe).
+pub const ANSWER_PHRASES: &[&str] = &[
+    "yes", "yeah", "yep", "confirm", "do it", "go ahead", "ok", "okay", "no", "nope", "cancel",
+    "stop", "don't",
+];
+
+/// Tells the recognizer the context after a prompt opened or closed: the
+/// answer words while any prompt is open, none once all are closed. Every
+/// open and close path calls it.
+fn sync_context(pending: &Pending, context: &Option<ContextSink>) {
+    let Some(set) = context else { return };
+    let open = pending.lock().is_ok_and(|p| !p.is_empty());
+    set(match open {
+        true => ANSWER_PHRASES.iter().map(|w| (*w).to_owned()).collect(),
+        false => Vec::new(),
+    });
+}
 
 /// Whether a spoken yes may answer a prompt, judged at key down, by the
 /// same rule as Return in the shell: the shell reported it fully shown, and
@@ -152,6 +183,37 @@ pub fn voice_answer(transcript: &str) -> Option<bool> {
     }
 }
 
+/// The answer of a press, judged on what the recognizer really heard:
+/// `final_text` is the final as given (a known phrase may have replaced
+/// what was heard), `raw` what was heard before that, when it was replaced.
+/// A yes counts only when the raw text is exactly a yes word, never from a
+/// replaced text ("don't confirm" turned into "confirm" is no yes). A no
+/// counts from either.
+pub fn spoken_answer(final_text: &str, raw: Option<&str>) -> Option<bool> {
+    let heard = voice_answer(raw.unwrap_or(final_text));
+    if heard.is_some() {
+        return heard;
+    }
+    match voice_answer(final_text) {
+        Some(false) => Some(false),
+        _ => None,
+    }
+}
+
+/// The finals of a press as heard: the last one replaced by its raw text
+/// when a phrase replaced it (the recognizer reports the last final only).
+fn raw_of(finals: &[String], raw_heard: &Option<crate::session::RawHeard>) -> Option<String> {
+    let (heard, chosen) = raw_heard.as_ref().and_then(|f| f())?;
+    let chosen = chosen?;
+    let (last, rest) = finals.split_last()?;
+    if last.trim() != chosen.trim() {
+        return None;
+    }
+    let mut all = rest.to_vec();
+    all.push(heard);
+    Some(all.join(" "))
+}
+
 /// A talk-key press taken while a prompt was open: what its key up or
 /// cancel must reach.
 struct AnswerPress {
@@ -167,6 +229,8 @@ fn listen_for_answer(
     transcriber: &Arc<dyn Transcriber>,
     pending: &Pending,
     out: &Sender<Out>,
+    context: &Option<ContextSink>,
+    raw_heard: &Option<crate::session::RawHeard>,
 ) -> Option<AnswerPress> {
     // The press answers the prompt open at key down, and only that one: a
     // prompt that opens later needs its own answer. Whether a yes may count
@@ -188,6 +252,7 @@ fn listen_for_answer(
     let _ = out.send(Out::from(UiEvent::Status(Status::Listening)));
     let dropped = Arc::new(AtomicBool::new(false));
     let (pending, out, gone) = (pending.clone(), out.clone(), dropped.clone());
+    let (context, raw_heard) = (context.clone(), raw_heard.clone());
     std::thread::spawn(move || {
         let mut heard = Vec::new();
         for ev in rx {
@@ -197,7 +262,7 @@ fn listen_for_answer(
         }
         let said = match gone.load(Ordering::SeqCst) {
             true => None,
-            false => voice_answer(&heard.join(" ")),
+            false => spoken_answer(&heard.join(" "), raw_of(&heard, &raw_heard).as_deref()),
         };
         // A yes the prompt could not take yet answers nothing.
         let refused = match (said, yes_ok) {
@@ -220,7 +285,10 @@ fn listen_for_answer(
         // Back to the request that waits for the answer.
         let _ = out.send(Out::from(UiEvent::Status(Status::Working)));
         match (reply, answer) {
-            (Some(reply), Some(yes)) => close(&out, id, reply, yes, "answered"),
+            (Some(reply), Some(yes)) => {
+                close(&out, id, reply, yes, "answered");
+                sync_context(&pending, &context);
+            }
             _ if gone.load(Ordering::SeqCst) => {}
             _ => {
                 let _ = out.send(Out::Notice {
@@ -250,7 +318,7 @@ fn close(out: &Sender<Out>, id: u64, reply: Sender<bool>, yes: bool, reason: &st
     let _ = reply.send(yes);
 }
 
-fn close_all(pending: &Pending, out: &Sender<Out>, reason: &str) {
+fn close_all(pending: &Pending, out: &Sender<Out>, reason: &str, context: &Option<ContextSink>) {
     let open: Vec<(u64, Open)> = match pending.lock() {
         Ok(mut p) => p.drain().collect(),
         Err(_) => Vec::new(),
@@ -258,6 +326,7 @@ fn close_all(pending: &Pending, out: &Sender<Out>, reason: &str) {
     for (id, o) in open {
         close(out, id, o.reply, false, reason);
     }
+    sync_context(pending, context);
 }
 
 /// Key up (or, `dropped`, a cancel) of a press taken for an answer: the
@@ -311,11 +380,13 @@ where
     // The confirmer asks through a channel; this thread numbers each
     // question, sends it out and closes it when its countdown ends.
     let pending: Pending = Arc::default();
+    let context = info.context_phrases.clone();
+    let raw_heard = info.raw_heard.clone();
     let (ask_tx, ask_rx) = mpsc::channel::<ConfirmRequest>();
     let confirmer: Arc<dyn Confirmer> =
         Arc::new(ChannelConfirmer::new(ask_tx, info.confirm_countdown));
     {
-        let (pending, out) = (pending.clone(), out_tx.clone());
+        let (pending, out, context) = (pending.clone(), out_tx.clone(), context.clone());
         std::thread::spawn(move || {
             for (n, q) in ask_rx.into_iter().enumerate() {
                 let id = n as u64 + 1;
@@ -328,6 +399,7 @@ where
                         },
                     );
                 }
+                sync_context(&pending, &context);
                 let _ = out.send(Out::Confirm {
                     id,
                     description: q.description,
@@ -338,11 +410,13 @@ where
                 // countdown, so once this removes the prompt no late yes can
                 // reach it: the shell and the engine agree it was a no.
                 let (pending, out, countdown) = (pending.clone(), out.clone(), q.countdown);
+                let context = context.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(countdown);
                     let timed_out = pending.lock().map(|mut p| p.remove(&id)).ok().flatten();
                     if let Some(o) = timed_out {
                         close(&out, id, o.reply, false, "timed_out");
+                        sync_context(&pending, &context);
                     }
                 });
             }
@@ -448,7 +522,10 @@ where
             In::Confirm { id, yes } => {
                 let open = pending.lock().ok().and_then(|mut p| p.remove(&id));
                 match open {
-                    Some(o) => close(&out_tx, id, o.reply, yes, "answered"),
+                    Some(o) => {
+                        close(&out_tx, id, o.reply, yes, "answered");
+                        sync_context(&pending, &context);
+                    }
                     None => {
                         let _ = out_tx.send(Out::Error {
                             message: format!("prompt {id} is already closed"),
@@ -467,7 +544,7 @@ where
                 continue;
             }
             In::Cancel => {
-                close_all(&pending, &out_tx, "cancelled");
+                close_all(&pending, &out_tx, "cancelled", &context);
                 stop.stop();
                 continue;
             }
@@ -500,7 +577,9 @@ where
                 // The session waits for this prompt's answer: the press is
                 // an answer or nothing, never a new request.
                 match &transcriber {
-                    Some(t) => answering = listen_for_answer(t, &pending, &out_tx),
+                    Some(t) => {
+                        answering = listen_for_answer(t, &pending, &out_tx, &context, &raw_heard)
+                    }
                     None => {
                         let _ = out_tx.send(Out::Notice {
                             text: "speech is not wired yet: answer with Return or Esc".into(),
@@ -532,7 +611,7 @@ where
 
     // The shell is gone or asked to quit: decline what is open, stop what
     // runs, let the session end, then say goodbye.
-    close_all(&pending, &out_tx, "cancelled");
+    close_all(&pending, &out_tx, "cancelled", &context);
     stop.stop();
     let _ = in_tx.send(Input::Shutdown);
     let _ = session_thread.join();
