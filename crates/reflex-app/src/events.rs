@@ -95,7 +95,7 @@ impl RawPairing {
                 None
             }
             TranscriptUpdate::EndOfUtterance => None,
-            TranscriptUpdate::Final(t) => Some(match self.heard.take() {
+            TranscriptUpdate::Final { text: t, .. } => Some(match self.heard.take() {
                 Some(h) => Raw::Known(h),
                 None if self.phrases_active => Raw::Unknown,
                 None => Raw::Known(t.clone()),
@@ -114,7 +114,7 @@ mod raw_tests {
     use super::*;
 
     fn fin(t: &str) -> TranscriptUpdate {
-        TranscriptUpdate::Final(t.into())
+        TranscriptUpdate::final_text(t)
     }
     fn heard(t: &str) -> TranscriptUpdate {
         TranscriptUpdate::Heard(t.into())

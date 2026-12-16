@@ -203,6 +203,9 @@ pub enum HelperLine {
         heard: Option<String>,
         /// The streaming model's last partial of the segment, if sent.
         partial: Option<String>,
+        /// Audio of the press up to the end of this segment, in ms. `None`
+        /// from a helper that does not say.
+        audio_ms: Option<u32>,
     },
     /// The audio of the held utterance.
     Clip {
@@ -278,6 +281,10 @@ pub fn parse_line(line: &str) -> Result<HelperLine, String> {
                 .get("partial")
                 .and_then(|x| x.as_str())
                 .map(str::to_string),
+            audio_ms: v
+                .get("audio_ms")
+                .and_then(|x| x.as_f64())
+                .map(|x| x.clamp(0.0, f64::from(u32::MAX)) as u32),
         },
         Some("clip") => {
             let bytes = base64::engine::general_purpose::STANDARD
@@ -466,6 +473,19 @@ mod tests {
                 kind: "not_permitted".into(),
                 message: "no".into()
             })
+        );
+        let fin = |line: &str| match parse_line(line) {
+            Ok(HelperLine::Final { text, audio_ms, .. }) => (text, audio_ms),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            fin(r#"{"ev":"final","text":"back","audio_ms":640}"#),
+            ("back".into(), Some(640))
+        );
+        // A helper from before `audio_ms`: unknown.
+        assert_eq!(
+            fin(r#"{"ev":"final","text":"back"}"#),
+            ("back".into(), None)
         );
         assert!(matches!(
             parse_line(r#"{"ev":"trace","audio_ms":1}"#),

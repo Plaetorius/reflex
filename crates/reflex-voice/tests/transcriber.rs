@@ -53,7 +53,7 @@ fn assert_well_formed(events: &[TranscriptUpdate]) {
     let mut heard = false;
     for e in events {
         assert!(
-            !heard || matches!(e, Final(_)),
+            !heard || matches!(e, Final { .. }),
             "heard not followed by a final: {events:?}"
         );
         match e {
@@ -66,7 +66,7 @@ fn assert_well_formed(events: &[TranscriptUpdate]) {
                 assert!(in_eou, "heard without end of utterance: {events:?}");
                 heard = true;
             }
-            Final(_) => {
+            Final { .. } => {
                 assert!(in_eou, "final without end of utterance: {events:?}");
                 in_eou = false;
                 heard = false;
@@ -80,7 +80,7 @@ fn finals(events: &[TranscriptUpdate]) -> Vec<String> {
     events
         .iter()
         .filter_map(|e| match e {
-            Final(t) => Some(t.clone()),
+            Final { text: t, .. } => Some(t.clone()),
             _ => None,
         })
         .collect()
@@ -122,8 +122,40 @@ fn key_up_sends_end_of_utterance_at_once() {
     assert!(got_eou, "no end of utterance right after stop()");
     // The final comes after the helper's 500 ms of "work".
     let rest = collect(&rx);
-    assert_eq!(rest, vec![Final("open slack".into())]);
+    assert_eq!(finals(&rest), vec!["open slack".to_string()], "{rest:?}");
+    assert_eq!(rest.len(), 1, "{rest:?}");
     assert!(up.elapsed() >= Duration::from_millis(450));
+}
+
+/// The final's info: the helper's audio length against the short-press
+/// limit, the hypotheses' low confidence; all defaults from a helper that
+/// gives no length.
+#[test]
+fn a_final_says_how_long_the_press_was_and_whether_it_is_short() {
+    let info = |args: &[&str], hold: Duration| {
+        let t = fake(args, speech(300));
+        t.wait_ready(WAIT).unwrap();
+        let rx = t.start().unwrap();
+        until_partial(&rx, "open slack");
+        std::thread::sleep(hold);
+        t.stop();
+        let ev = collect(&rx);
+        let infos: Vec<_> = ev
+            .iter()
+            .filter_map(|e| match e {
+                Final { info, .. } => Some(*info),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(infos.len(), 1, "{ev:?}");
+        infos[0]
+    };
+    let short = info(&[], Duration::ZERO);
+    assert!(short.audio_ms >= 200 && short.audio_ms < 1200, "{short:?}");
+    assert!(short.short && !short.low_confidence, "{short:?}");
+    let long = info(&[], Duration::from_millis(1300));
+    assert!(long.audio_ms >= 1200, "{long:?}");
+    assert!(!long.short, "{long:?}");
 }
 
 #[test]
@@ -132,7 +164,10 @@ fn tap_with_no_speech_gives_empty_final() {
     t.wait_ready(WAIT).unwrap();
     let rx = t.start().unwrap();
     t.stop();
-    assert_eq!(collect(&rx), vec![EndOfUtterance, Final(String::new())]);
+    assert_eq!(
+        collect(&rx),
+        vec![EndOfUtterance, TranscriptUpdate::final_text(String::new())]
+    );
 }
 
 #[test]
@@ -930,9 +965,9 @@ fn heard_and_final(ev: &[TranscriptEvent]) -> (Option<String>, String) {
     assert_well_formed(&updates);
     let fi = ev
         .iter()
-        .position(|e| matches!(e.update, Final(_)))
+        .position(|e| matches!(e.update, Final { .. }))
         .expect("a final");
-    let Final(text) = &ev[fi].update else {
+    let Final { text, .. } = &ev[fi].update else {
         unreachable!()
     };
     let heard = ev

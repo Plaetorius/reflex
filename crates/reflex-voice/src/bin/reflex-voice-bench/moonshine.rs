@@ -235,9 +235,10 @@ impl MoonshineStreaming {
                 let _ = self
                     .tx
                     .send((now, Ev::Transcript(TranscriptUpdate::EndOfUtterance)));
-                let _ = self
-                    .tx
-                    .send((now, Ev::Transcript(TranscriptUpdate::Final(l.text.clone()))));
+                let _ = self.tx.send((
+                    now,
+                    Ev::Transcript(TranscriptUpdate::final_text(l.text.clone())),
+                ));
             }
         }
     }
@@ -319,9 +320,10 @@ impl SpeechOption for MoonshineStreaming {
             let _ = self
                 .tx
                 .send((now, Ev::Transcript(TranscriptUpdate::EndOfUtterance)));
-            let _ = self
-                .tx
-                .send((now, Ev::Transcript(TranscriptUpdate::Final(String::new()))));
+            let _ = self.tx.send((
+                now,
+                Ev::Transcript(TranscriptUpdate::final_text(String::new())),
+            ));
         }
         self.free_stream();
         let _ = self.tx.send((Instant::now(), Ev::Done));

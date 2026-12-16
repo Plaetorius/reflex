@@ -352,7 +352,7 @@ fn run_one(
                 });
             }
             Ev::Transcript(TranscriptUpdate::EndOfUtterance) => r.eou_ms.push(t_ms),
-            Ev::Transcript(TranscriptUpdate::Final(f)) => {
+            Ev::Transcript(TranscriptUpdate::Final { text: f, .. }) => {
                 last_final = Some(*t);
                 if !f.trim().is_empty() {
                     finals.push(f.trim().to_string());

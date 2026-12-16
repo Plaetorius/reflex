@@ -337,7 +337,7 @@ fn main() {
                         send(json!({"ev": "eou", "at_unix_ms": at(start, samples.len())}));
                         std::thread::sleep(final_delay);
                         send(
-                            json!({"ev": "final", "text": text, "at_unix_ms": at(start, samples.len())}),
+                            json!({"ev": "final", "text": text, "at_unix_ms": at(start, samples.len()), "audio_ms": samples.len() / 16}),
                         );
                         seg_from = shown;
                         finals += 1;
@@ -384,7 +384,7 @@ fn main() {
                         send(json!({"ev": "final", "text": text, "at_unix_ms": end}));
                     } else {
                         send(
-                            json!({"ev": "final", "text": text, "heard": heard, "partial": partial, "at_unix_ms": end}),
+                            json!({"ev": "final", "text": text, "heard": heard, "partial": partial, "at_unix_ms": end, "audio_ms": samples.len() / 16}),
                         );
                     }
                 }

@@ -102,6 +102,9 @@ public struct DiagnosticsLog: Equatable, Sendable {
         case .annotate(let a): return "annotate" + (a.step.map { s in a.total.map { " \(s)/\($0)" } ?? "" } ?? "")
         case .annotateMenu(let m): return "annotate_menu" + (m.step.map { s in m.total.map { " \(s)/\($0)" } ?? "" } ?? "")
         case .annotateClear: return "annotate_clear"
+        // The hold only: a label can be on-screen text.
+        case .circle(let c): return "circle \(c.holdMs)ms"
+        case .circleClear: return "circle_clear"
         // Never the phrase or what was heard.
         case .practice(let p):
             return "practice " + (p.active ? "active" : "inactive") + (p.lastOk.map { $0 ? " ok" : " miss" } ?? "")

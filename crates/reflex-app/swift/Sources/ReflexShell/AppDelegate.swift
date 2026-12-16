@@ -47,6 +47,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Show-me mode (`annotate`): the ball points and stays; nothing pressed.
     private var showMe = ShowMe()
     private var showMeTimer: Timer?
+    /// "Draw around" (`circle`): a loop of yarn round an element, for its
+    /// hold; nothing pressed. Esc clears it while it shows.
+    private var circleShow = CircleShow()
+    private var circleTimer: Timer?
+    private var circleEscMonitors: [Any] = []
     /// Replies read aloud (off unless turned on in Settings).
     private var replySpeech = ReplySpeech()
     private let voice = ReplyVoice()
@@ -126,7 +131,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         typePanel.onLineHidden = { [weak self] l in self?.display.hidden(l) }
         typePanel.onLineAction = { [weak self] a in self?.run(a) }
         // The panel calls this only after it is closed and no longer key.
-        typePanel.send = { [weak self] m in self?.engine?.send(m) }
+        typePanel.send = { [weak self] m in
+            self?.endCircle(on: m)
+            self?.engine?.send(m)
+        }
         typePanel.onRestart = { [weak self] in self?.startEngine() }
         typePanel.ballLocation = { [weak self] in self?.ghost.ballLocation }
         // The yarn ball's string is tied to the cat in the pill.
@@ -166,6 +174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsWindow.onAsk = { [weak self] in self?.send(.getSettings) }
         settingsWindow.onPractice = { [weak self] in self?.openPractice() }
         settingsWindow.onPreviewYarn = { [weak self] in self?.previewYarn() }
+        settingsWindow.onPreviewCircle = { [weak self] in self?.previewCircle() }
         // Automation (optional): read on window focus, never prompting; the
         // prompt only on an Allow click.
         settingsWindow.onFocus = { [weak self] in self?.checkAutomation() }
@@ -411,6 +420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Sends to the engine and keeps the kind for diagnostics.
     private func send(_ m: ShellMessage) {
+        endCircle(on: m)
         diagnostics.sent(m, at: Date())
         engine?.send(m)
     }
@@ -490,6 +500,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         yarnPreview.cancel()
         yarnPreviewTimer?.invalidate()
         yarnPreviewTimer = nil
+    }
+
+    /// Settings' "Preview circle": the ball loops yarn round a made-up
+    /// frame on the pill's display, as for "draw around", then goes back.
+    /// Shell only: no engine message, no app read, no input.
+    private func previewCircle() {
+        guard let screen = ghost.previewScreen, let main = NSScreen.screens.first else { return }
+        stopYarnPreview()
+        stopShowMe()
+        startCircle(CirclePreview.target(in: screen.visibleFrame, mainHeight: main.frame.height))
     }
 
     @objc private func copyDiagnostics() {
@@ -712,6 +732,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         speak(replySpeech.engineGone())
         typePanel.dismissReply(.engineGone)
         stopShowMe()
+        stopCircle()
         ghost.hide()
         display.engineGone()
         show(display.line)
@@ -731,6 +752,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard practice.routesToPill(m) else { return }
         // The engine listens again: the last answer goes.
         if ReplyCard.endsReply(m) { typePanel.dismissReply(.nextRequest) }
+        // A new request, or the request stopped (Esc Esc): the loop goes.
+        if CircleShow.endsCircle(m) { applyCircle(circleShow.clear()) }
         switch m {
         case .hello(let h):
             guard h.protocolVersion == supportedProtocol else {
@@ -870,6 +893,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // The engine's own pointer takes over from a preview or show-me.
             stopYarnPreview()
             stopShowMe()
+            stopCircle()
             // Visual only: the engine acts through accessibility.
             let prefs = MotionPrefs(defaults: .standard)
             if prefs.showCursor {
@@ -879,17 +903,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         case .pointerHide:
             stopShowMe()
+            stopCircle()
             ghost.hide()
         case .annotate(let a):
             // Show-me: point and stay; never sends input. Shown even with
             // the yarn ball off for acting: the user asked to be shown.
             stopYarnPreview()
+            stopCircle()
             applyShowMe(showMe.annotate(a, now: Date().timeIntervalSinceReferenceDate))
         case .annotateMenu(let m):
             // A menu command: its path in the pill, never a position (the
             // ball does not move toward the menu bar).
             show(display.menuStep(ShowMe.menuLine(m)))
         case .annotateClear: applyShowMe(showMe.clear())
+        case .circle(let c):
+            // "Draw around": loop yarn round it; never sends input. Shown
+            // even with the yarn ball off for acting: the user asked for it.
+            stopYarnPreview()
+            stopShowMe()
+            startCircle(c)
+        case .circleClear: applyCircle(circleShow.clear())
         case .practice(let p): practice.received(p)
         case .bye, .unknown: break
         }
@@ -931,6 +964,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             self.applyShowMe(self.showMe.tick(now: Date().timeIntervalSinceReferenceDate))
         }
+    }
+
+    /// Draws a loop round `c` (from the engine or the preview) for its hold.
+    private func startCircle(_ c: CircleTarget) {
+        let prefs = MotionPrefs(defaults: .standard)
+        let reduced = prefs.reduced(systemReduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        let pace = SpeedMode.stored(in: .standard).rollScale
+        applyCircle(circleShow.circle(c, now: Date().timeIntervalSinceReferenceDate,
+                                      lead: YarnCircleTiming.lead(pace: pace, reduced: reduced)))
+    }
+
+    /// Performs the circle's effects (drawing only), waits for its hold,
+    /// and watches Esc while a loop shows.
+    private func applyCircle(_ effects: [CircleEffect]) {
+        let prefs = MotionPrefs(defaults: .standard)
+        let reduced = prefs.reduced(systemReduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        for e in effects {
+            switch e {
+            case .draw(let c, let caption):
+                ghost.circle(c, caption: caption, reduced: reduced, pace: SpeedMode.stored(in: .standard).rollScale)
+            case .clear: ghost.hide()
+            }
+        }
+        circleTimer?.invalidate()
+        circleTimer = nil
+        watchCircleEscape(circleShow.active)
+        guard let deadline = circleShow.deadline else { return }
+        let wait = max(deadline - Date().timeIntervalSinceReferenceDate, 0) + 0.02
+        circleTimer = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.applyCircle(self.circleShow.tick(now: Date().timeIntervalSinceReferenceDate))
+        }
+    }
+
+    /// A request starts or stops: the loop goes (the ball goes back).
+    private func endCircle(on m: ShellMessage) {
+        if CircleShow.endsCircle(m) { applyCircle(circleShow.clear()) }
+    }
+
+    /// The engine's pointer or show-me took the ball over, or the engine
+    /// went: forget the loop, no reel here (the ball is moved by the caller).
+    private func stopCircle() {
+        circleShow.cancel()
+        circleTimer?.invalidate()
+        circleTimer = nil
+        watchCircleEscape(false)
+    }
+
+    /// Esc clears a loop while one shows, wherever the keyboard is. Only
+    /// Esc is looked at (the key goes on to the app in front), and only
+    /// while a loop is up.
+    private func watchCircleEscape(_ on: Bool) {
+        if on && !circleEscMonitors.isEmpty { return }
+        for m in circleEscMonitors { NSEvent.removeMonitor(m) }
+        circleEscMonitors = []
+        guard on else { return }
+        let esc: UInt16 = 53
+        if let g = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { [weak self] e in
+            guard e.keyCode == esc else { return }
+            DispatchQueue.main.async { self.map { $0.applyCircle($0.circleShow.clear()) } }
+        }) { circleEscMonitors.append(g) }
+        if let l = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] e in
+            if e.keyCode == esc, let self { self.applyCircle(self.circleShow.clear()) }
+            return e
+        }) { circleEscMonitors.append(l) }
     }
 
     /// The engine's pointer took over, or the engine went: no reel here.

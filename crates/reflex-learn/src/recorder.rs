@@ -275,6 +275,7 @@ mod tests {
     fn record(request_id: &str, tier: Tier, passed: bool, retries: u32) -> ActionRecord {
         ActionRecord {
             request_id: request_id.into(),
+            kind: reflex_types::ActionKind::Run,
             ts_unix_ms: 0,
             request: String::new(),
             tier,

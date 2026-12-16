@@ -2,7 +2,9 @@
 // (every step, dark and light, with no permission granted and with all
 // granted), the request pill (collapsed, expanded with text, every line a
 // request shows in it, on hover; dark and light) and Reflex's yarn ball
-// (its moments, on plain and busy backgrounds) to PNG files in <dir>, then
+// (its moments, on plain and busy backgrounds, and its "draw around" loop:
+// mid-draw, whole with its label, reduced motion, round a tiny element and
+// round the whole screen) to PNG files in <dir>, then
 // exits. For checking the look without a screen.
 //
 // It starts no engine, shows no window, registers no shortcut, and asks for
@@ -193,6 +195,15 @@ enum RenderUI {
                              to: dir.appendingPathComponent(name)) { written += 1 }
                 }
             }
+            // "Draw around": the loop mid-draw, whole with its label, the
+            // reduced-motion form, round a tiny element and round one that
+            // fills the screen.
+            for scene in CircleScene.allCases {
+                let v = circleView(scene)
+                let name = "circle-\(scene.rawValue)-\(schemeName).png"
+                if write(view: v, appearance: appearance, dark: scheme == .dark,
+                         to: dir.appendingPathComponent(name)) { written += 1 }
+            }
             // The new settings rows.
             func row<V: View>(_ v: V, _ name: String) {
                 let r = v.frame(width: 480).padding(12)
@@ -210,6 +221,8 @@ enum RenderUI {
             row(BackgroundRow(on: true, set: { _ in }), "background-on")
             row(BackgroundRow(on: nil, set: { _ in }), "background-unknown")
             row(ReadAloudRow(on: .constant(false)), "read-aloud-off")
+            row(YarnBallRow(on: .constant(true), preview: {}, previewCircle: {}), "yarn-ball-on")
+            row(YarnBallRow(on: .constant(false), preview: {}, previewCircle: {}), "yarn-ball-off")
             row(SettingsRow(symbol: "graduationcap", tint: Color(red: 0.55, green: 0.42, blue: 0.95),
                             title: "Learn new commands from what I ask (uses the cloud model)",
                             detail: SettingsText.learnDetail) {
@@ -690,6 +703,139 @@ enum RenderUI {
         if tied { box.addSubview(pill) }
         box.addSubview(v)
         return box
+    }
+
+    enum CircleScene: String, CaseIterable {
+        case midDraw = "mid-draw", complete, reduced, small, large
+    }
+
+    /// A screen-like canvas: a calendar window, the pill at the bottom with
+    /// its cat, and "draw around" looping yarn round the next meeting (a
+    /// tiny dot for `small`, the whole canvas for `large`), simulated as
+    /// the window does it (YarnPointer, YarnLine and YarnLoop at 120 steps
+    /// a second).
+    static func circleView(_ scene: CircleScene) -> NSView {
+        let canvas = CGSize(width: 640, height: 380)
+        let area = CGRect(origin: .zero, size: canvas)
+        let box = NSView(frame: NSRect(origin: .zero, size: canvas))
+        let cal = FakeCalendar(frame: NSRect(x: 150, y: 120, width: 450, height: 240))
+        box.addSubview(cal)
+        let target: CGRect
+        switch scene {
+        case .small: target = cal.dot.offsetBy(dx: cal.frame.minX, dy: cal.frame.minY)
+        case .large: target = area
+        default: target = cal.meeting.offsetBy(dx: cal.frame.minX, dy: cal.frame.minY)
+        }
+        let reduced = scene == .reduced
+        let result = DisplayLine(text: "Your next meeting: Design review", style: .normal, hideAfter: nil)
+        let panel = TypePanel(renderMode: true)
+        panel.prepareRender(expanded: false, text: "", result: result, hover: false, mode: .real, face: true, buddy: .idle)
+        let pill = panel.renderView
+        pill.frame.origin = CGPoint(x: 40, y: 16)
+        // As the window does it: the loop starts nearest the cat, and the
+        // string leaves the pill facing the loop's start.
+        let first = tie(panel, pill: pill, toward: CGPoint(x: target.midX, y: target.midY)).point
+        let loop = YarnLoop(frame: target, within: area, from: first)
+        let to = reduced ? loop.end : loop.start
+        let tie = tie(panel, pill: pill, toward: to)
+        let anchor = tie.point
+        var run = YarnPointer()
+        run.point(to: to, action: .focus, anchor: anchor, pointer: .zero, screens: [], reduced: reduced, now: 0, hold: true)
+        var line = YarnLine(anchor: anchor, ball: anchor,
+                            count: YarnLine.pointCount(distance: hypot(to.x - anchor.x, to.y - anchor.y)))
+        var frame = YarnPointer.Frame()
+        var t = 0.0, arrived: Double?, u = 0.0
+        let dt = 1.0 / 120
+        let stopAfter = scene == .midDraw ? YarnCircleTiming.draw * 0.5 : YarnCircleTiming.draw + 1.2
+        while t < 10 {
+            t += dt
+            frame = run.tick(now: t, anchor: anchor)
+            if arrived == nil, run.phase == .arrived { arrived = t }
+            if let a = arrived {
+                u = YarnCircleTiming.progress(sinceArrived: t - a, reduced: reduced)
+                if !reduced {
+                    run.drag(to: loop.point(at: u))
+                    frame.position = run.position ?? frame.position
+                }
+            }
+            // While the loop is laid the string ends at its start.
+            let end = arrived != nil && !reduced ? loop.start : frame.position
+            if !reduced { line.step(anchor: anchor, ball: end, dt: dt, avoid: tie.pill.insetBy(dx: -0.5, dy: -0.5)) }
+            if let a = arrived, t - a >= stopAfter { break }
+        }
+        let v = GhostCursorView(frame: NSRect(origin: .zero, size: canvas))
+        v.ballAt = frame.position
+        v.ballScale = frame.scale
+        v.angle = run.angle
+        var drawn: [CGPoint] = []
+        loop.drawn(upTo: u, into: &drawn)
+        v.loop = drawn
+        v.loopBox = loop.box
+        v.loopAlpha = YarnCircleTiming.alpha(sinceArrived: arrived.map { t - $0 }, sinceCleared: nil, reduced: reduced)
+        v.label = scene == .midDraw ? nil : CirclePreview.label
+        if reduced {
+            v.thin = true
+            v.strand = [anchor, frame.position]
+        } else {
+            v.strand = line.points
+        }
+        v.occluder = tie.pill
+        panel.prepareRender(expanded: false, text: "", result: result, hover: false, mode: .real, face: true, buddy: .idle,
+                            watch: reduced ? nil : Buddy.watch(ball: frame.position, face: anchor))
+        pill.frame.origin = CGPoint(x: 40, y: 16)
+        box.addSubview(pill)
+        box.addSubview(v)
+        return box
+    }
+
+    /// A calendar window for the circle render: a title bar with a status
+    /// dot, three day columns, a few events.
+    final class FakeCalendar: NSView {
+        /// The next meeting's frame, and the small status dot, in this view.
+        var meeting: CGRect { CGRect(x: 168, y: 92, width: 128, height: 40) }
+        var dot: CGRect { CGRect(x: bounds.width - 24, y: bounds.height - 18, width: 8, height: 8) }
+        override func draw(_ dirtyRect: NSRect) {
+            let b = bounds
+            let shape = NSBezierPath(roundedRect: b, xRadius: 10, yRadius: 10)
+            NSColor.windowBackgroundColor.setFill()
+            shape.fill()
+            NSColor.labelColor.withAlphaComponent(0.15).setStroke()
+            shape.stroke()
+            NSColor.labelColor.withAlphaComponent(0.06).setFill()
+            NSRect(x: 0, y: b.height - 28, width: b.width, height: 28).fill()
+            for (i, c) in [NSColor.systemRed, .systemYellow, .systemGreen].enumerated() {
+                c.setFill()
+                NSBezierPath(ovalIn: NSRect(x: 12 + CGFloat(i) * 18, y: b.height - 20, width: 11, height: 11)).fill()
+            }
+            NSColor.systemGreen.setFill()
+            NSBezierPath(ovalIn: dot).fill()
+            func text(_ s: String, _ p: NSPoint, size: CGFloat = 11, weight: NSFont.Weight = .regular,
+                      color: NSColor = .labelColor) {
+                NSAttributedString(string: s, attributes: [.font: NSFont.systemFont(ofSize: size, weight: weight),
+                                                           .foregroundColor: color]).draw(at: p)
+            }
+            let colW: CGFloat = (b.width - 32) / 3
+            for (i, day) in ["Mon 14", "Tue 15", "Wed 16"].enumerated() {
+                let x = 16 + CGFloat(i) * colW
+                text(day, NSPoint(x: x + 4, y: b.height - 50), weight: .semibold, color: .secondaryLabelColor)
+                if i > 0 {
+                    NSColor.labelColor.withAlphaComponent(0.08).setFill()
+                    NSRect(x: x - 1, y: 12, width: 1, height: b.height - 70).fill()
+                }
+            }
+            func event(_ r: CGRect, _ title: String, _ time: String, _ c: NSColor) {
+                c.withAlphaComponent(0.22).setFill()
+                NSBezierPath(roundedRect: r, xRadius: 5, yRadius: 5).fill()
+                c.setFill()
+                NSRect(x: r.minX, y: r.minY + 3, width: 3, height: r.height - 6).fill()
+                text(title, NSPoint(x: r.minX + 8, y: r.maxY - 17), weight: .semibold)
+                text(time, NSPoint(x: r.minX + 8, y: r.maxY - 31), size: 10, color: .secondaryLabelColor)
+            }
+            event(CGRect(x: 20, y: 120, width: 128, height: 40), "Standup", "09:30", .systemBlue)
+            event(CGRect(x: 20, y: 40, width: 128, height: 50), "Focus time", "13:00", .systemGray)
+            event(meeting, "Design review", "14:00", .systemPurple)
+            event(CGRect(x: 316, y: 132, width: 118, height: 40), "1:1", "10:00", .systemOrange)
+        }
     }
 
     /// A plain app window for the show-me render: a title bar, a text

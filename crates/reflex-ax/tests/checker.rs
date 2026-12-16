@@ -15,6 +15,16 @@ use std::time::{Duration, Instant};
 fn pred(s: &str) -> Predicate {
     s.parse().unwrap()
 }
+/// Waits until `cond` holds, checking every millisecond: a test's way to
+/// order its threads by state instead of by sleeping a guessed time.
+fn until(cond: impl Fn() -> bool) {
+    let give_up = Instant::now() + Duration::from_secs(60);
+    while !cond() {
+        assert!(Instant::now() < give_up, "the condition never held");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn open_maria(world: &FixtureWorld) {
     world
         .perform(
@@ -35,38 +45,72 @@ fn waits_for_events_and_returns_final_tree() {
     );
     let w = world.clone();
     thread::spawn(move || {
-        thread::sleep(Duration::from_millis(50));
+        until(|| w.subscriber_count() > 0);
         open_maria(&w);
     });
     let (outcome, tree) = checker.wait_for_with_tree(
         &app_id(),
         &pred("window.title contains Maria"),
-        Duration::from_secs(2),
+        Duration::from_secs(30),
         &cancel,
     );
     assert!(matches!(outcome, CheckOutcome::Passed { .. }));
     assert!(tree.unwrap().window_title.unwrap().contains("Maria"));
 }
 
+/// The fixture, acting (opening Maria) as soon as a wait subscribes: the
+/// action then always falls inside the wait, after its start.
+struct ActsOnSubscribe(Arc<FixtureWorld>);
+impl AxSource for ActsOnSubscribe {
+    fn trusted(&self) -> bool {
+        self.0.trusted()
+    }
+    fn frontmost(&self) -> Result<AppId, AxError> {
+        self.0.frontmost()
+    }
+    fn snapshot(&self, app: &AppId) -> Result<AxTree, AxError> {
+        self.0.snapshot(app)
+    }
+    fn subscribe(&self, app: &AppId) -> Result<Receiver<AxEvent>, AxError> {
+        let rx = self.0.subscribe(app);
+        open_maria(&self.0);
+        rx
+    }
+    fn running(&self, app: &AppId) -> Result<bool, AxError> {
+        self.0.running(app)
+    }
+}
+
 #[test]
 fn delayed_response_time_is_separate_from_feedback_time() {
     let world = Arc::new(FixtureWorld::new());
-    world.set_response_delay(Duration::from_millis(150));
-    let checker = EventChecker::new(world.clone());
-    let w = world.clone();
-    let action = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(10));
-        open_maria(&w);
-    });
+    let delay = Duration::from_millis(150);
+    world.set_response_delay(delay);
+    let checker = EventChecker::new(Arc::new(ActsOnSubscribe(world)));
+    let start = Instant::now();
     let outcome = checker.wait_for(
         &app_id(),
         &pred("window.title contains Maria"),
-        Duration::from_secs(2),
+        Duration::from_secs(30),
         &CancelToken::new(),
     );
-    action.join().unwrap();
+    let took = start.elapsed();
+    let CheckOutcome::Passed {
+        app_response,
+        feedback,
+    } = outcome
+    else {
+        panic!("expected a pass, got {outcome:?}");
+    };
+    // The change lands `delay` after the action, which the wait started
+    // before: the app's response holds the whole delay.
+    assert!(app_response >= delay, "{app_response:?}");
+    // The feedback counts from the change, not from the start: the two add
+    // up to no more than the whole wait. Counted from the start, the
+    // feedback alone would be about `took`, and the sum `delay` more.
     assert!(
-        matches!(outcome, CheckOutcome::Passed { app_response, feedback } if app_response >= Duration::from_millis(140) && feedback < Duration::from_millis(50))
+        app_response + feedback <= took,
+        "{app_response:?} + {feedback:?} > {took:?}"
     );
 }
 
@@ -83,24 +127,24 @@ fn timeout_cancel_and_source_errors() {
     );
     assert_eq!(out, CheckOutcome::TimedOut);
     assert!(start.elapsed() >= Duration::from_millis(200));
-    assert!(start.elapsed() < Duration::from_secs(1));
+    // Cancelled while it waits: once it has subscribed. A wait that missed
+    // the token would end at its deadline as `TimedOut`.
     let token = CancelToken::new();
     let cancel = token.clone();
+    let w = world.clone();
     thread::spawn(move || {
-        thread::sleep(Duration::from_millis(100));
+        until(|| w.subscriber_count() > 0);
         cancel.cancel();
     });
-    let start = Instant::now();
     assert_eq!(
         checker.wait_for(
             &app_id(),
             &pred("window.title contains absent"),
-            Duration::from_secs(5),
+            Duration::from_secs(60),
             &token
         ),
         CheckOutcome::Cancelled
     );
-    assert!(start.elapsed() < Duration::from_secs(1));
     world.set_trusted(false);
     assert_eq!(
         checker.wait_for(
@@ -130,21 +174,20 @@ fn unrelated_change_does_not_finish_wait_and_idle_wait_does_not_poll() {
     let checker = EventChecker::new(world.clone());
     let w = world.clone();
     thread::spawn(move || {
-        thread::sleep(Duration::from_millis(40));
+        until(|| w.subscriber_count() > 0);
         w.perform(
             Some(&app_id()),
             &StepAction::AxPress(reflex_types::Selector::id("mute")),
             false,
         )
         .unwrap();
-        thread::sleep(Duration::from_millis(50));
         open_maria(&w);
     });
     assert!(matches!(
         checker.wait_for(
             &app_id(),
             &pred("window.title contains Maria"),
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             &CancelToken::new()
         ),
         CheckOutcome::Passed { .. }
@@ -217,8 +260,11 @@ impl AxSource for Wrapped {
         self.world.frontmost()
     }
     fn snapshot(&self, app: &AppId) -> Result<AxTree, AxError> {
+        // Counted once read, so a change made after the count is seen
+        // only by a later read.
+        let tree = self.world.snapshot(app);
         self.snapshots.fetch_add(1, Ordering::SeqCst);
-        let mut tree = self.world.snapshot(app)?;
+        let mut tree = tree?;
         tree.partial = self.partial;
         if self.partial {
             // Cut at the root, as a walk records it.
@@ -241,10 +287,11 @@ impl AxSource for Wrapped {
 fn a_partial_tree_passes_what_it_proves_and_nothing_else() {
     let source = Wrapped::new(true);
     let checker = EventChecker::new(source.clone()).with_rereads(Vec::new());
-    let w = source.world.clone();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(40));
-        open_maria(&w);
+    let s = source.clone();
+    let opener = thread::spawn(move || {
+        // After the first wait's read, which passes, and the second's.
+        until(|| s.snapshots.load(Ordering::SeqCst) >= 2);
+        open_maria(&s.world);
     });
     // Shown by nodes present: passes, both at the start and after an event.
     for p in [
@@ -254,11 +301,12 @@ fn a_partial_tree_passes_what_it_proves_and_nothing_else() {
         let outcome = checker.wait_for(
             &app_id(),
             &pred(p),
-            Duration::from_secs(2),
+            Duration::from_secs(30),
             &CancelToken::new(),
         );
         assert!(outcome.passed(), "{p}: {outcome:?}");
     }
+    opener.join().unwrap();
     // Absence and counts are unknown on a partial tree: the wait runs out.
     for p in ["!exists(id=nothing-here)", "count(role=Button) > 99"] {
         let (outcome, tree) = checker.wait_for_with_tree(
@@ -278,21 +326,17 @@ fn a_negation_decided_by_a_read_value_passes_at_the_event_on_a_partial_tree() {
     // hold the text. On a partial tree that is decided, not unknown.
     let source = Wrapped::new(true);
     let checker = EventChecker::new(source.clone()).with_rereads(Vec::new());
-    let w = source.world.clone();
+    let s = source.clone();
     thread::spawn(move || {
-        thread::sleep(Duration::from_millis(40));
-        open_maria(&w);
+        until(|| s.snapshots.load(Ordering::SeqCst) >= 1);
+        open_maria(&s.world);
     });
     let p = pred("focused(id=message) && !(focused.value contains \"Reflex trial\")");
-    let start = Instant::now();
-    let outcome = checker.wait_for(&app_id(), &p, Duration::from_secs(20), &CancelToken::new());
+    // At the event's read: the deadline ends a wait as a timeout, never a
+    // pass, and there are no re-reads.
+    let outcome = checker.wait_for(&app_id(), &p, Duration::from_secs(60), &CancelToken::new());
     assert!(outcome.passed(), "{outcome:?}");
-    // At the event's read, not at the timeout.
-    assert!(
-        start.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        start.elapsed()
-    );
+    assert_eq!(source.snapshots.load(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -329,6 +373,8 @@ struct Silent {
     world: Arc<FixtureWorld>,
     snapshots: AtomicUsize,
     senders: std::sync::Mutex<Vec<std::sync::mpsc::Sender<AxEvent>>>,
+    /// Open Maria right after the next snapshot is read.
+    open_after_read: std::sync::atomic::AtomicBool,
 }
 impl AxSource for Silent {
     fn trusted(&self) -> bool {
@@ -339,7 +385,11 @@ impl AxSource for Silent {
     }
     fn snapshot(&self, app: &AppId) -> Result<AxTree, AxError> {
         self.snapshots.fetch_add(1, Ordering::SeqCst);
-        self.world.snapshot(app)
+        let tree = self.world.snapshot(app);
+        if self.open_after_read.swap(false, Ordering::SeqCst) {
+            open_maria(&self.world);
+        }
+        tree
     }
     fn subscribe(&self, _app: &AppId) -> Result<Receiver<AxEvent>, AxError> {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -357,33 +407,30 @@ fn without_notifications_a_true_state_passes_at_the_next_reread() {
         world: Arc::new(FixtureWorld::new()),
         snapshots: AtomicUsize::new(0),
         senders: std::sync::Mutex::new(Vec::new()),
+        open_after_read: true.into(),
     });
     let checker = EventChecker::new(source.clone());
-    let w = source.world.clone();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(50));
-        open_maria(&w);
-    });
-    let start = Instant::now();
+    // The change lands right after the first read, with no event.
     let outcome = checker.wait_for(
         &app_id(),
         &pred("window.title contains Maria"),
-        Duration::from_secs(20),
+        Duration::from_secs(60),
         &CancelToken::new(),
     );
-    let took = start.elapsed();
     let CheckOutcome::Passed { app_response, .. } = outcome else {
         panic!("expected a pass, got {outcome:?}");
     };
-    // The first re-read, at 150 ms, sees it: not the 20 s timeout.
+    // The first re-read made, at 150 ms or later, sees it: not the
+    // deadline, which ends a wait as a timeout.
     assert!(
         app_response >= Duration::from_millis(150),
         "{app_response:?}"
     );
-    assert!(took < Duration::from_millis(400), "{took:?}");
     assert_eq!(source.snapshots.load(Ordering::SeqCst), 2);
 
-    // Never true: the start, then exactly the three re-reads, however long.
+    // Never true: the start, then at most the three re-reads, however
+    // long. (A thread stalled past a mark wakes once for the marks passed,
+    // so fewer is possible.)
     source.snapshots.store(0, Ordering::SeqCst);
     let outcome = checker.wait_for(
         &app_id(),
@@ -392,15 +439,18 @@ fn without_notifications_a_true_state_passes_at_the_next_reread() {
         &CancelToken::new(),
     );
     assert_eq!(outcome, CheckOutcome::TimedOut);
-    assert_eq!(source.snapshots.load(Ordering::SeqCst), 4);
+    let reads = source.snapshots.load(Ordering::SeqCst);
+    assert!((1..=4).contains(&reads), "{reads}");
 }
 
 /// Answers from the fixture's own tree, counting its calls.
 struct Quick(Arc<FixtureWorld>, AtomicUsize);
 impl reflex_ax::QuickCheck for Quick {
     fn quick_check(&self, app: &AppId, p: &Predicate) -> Option<Result<bool, AxError>> {
+        // Counted once read, as `Wrapped` counts.
+        let answer = self.0.snapshot(app).map(|t| reflex_ax::eval(p, &t));
         self.1.fetch_add(1, Ordering::SeqCst);
-        Some(self.0.snapshot(app).map(|t| reflex_ax::eval(p, &t)))
+        Some(answer)
     }
 }
 
@@ -411,22 +461,25 @@ fn the_quick_path_answers_events_and_a_snapshot_records_the_pass() {
     let checker = EventChecker::new(source.clone())
         .with_quick(quick.clone())
         .with_rereads(Vec::new());
-    let w = source.world.clone();
+    let (s, q) = (source.clone(), quick.clone());
     thread::spawn(move || {
-        thread::sleep(Duration::from_millis(30));
-        w.perform(
-            Some(&app_id()),
-            &StepAction::AxPress(reflex_types::Selector::id("mute")),
-            false,
-        )
-        .unwrap();
-        thread::sleep(Duration::from_millis(50));
-        open_maria(&w);
+        // After the first read, an unrelated change; once that was judged,
+        // the passing one.
+        until(|| s.snapshots.load(Ordering::SeqCst) >= 1);
+        s.world
+            .perform(
+                Some(&app_id()),
+                &StepAction::AxPress(reflex_types::Selector::id("mute")),
+                false,
+            )
+            .unwrap();
+        until(|| q.1.load(Ordering::SeqCst) >= 1);
+        open_maria(&s.world);
     });
     let (outcome, tree) = checker.wait_for_with_tree(
         &app_id(),
         &pred("window.title contains Maria"),
-        Duration::from_secs(2),
+        Duration::from_secs(60),
         &CancelToken::new(),
     );
     assert!(outcome.passed());
@@ -444,15 +497,15 @@ fn wait_for_reads_no_snapshot_when_the_quick_path_answers() {
     let checker = EventChecker::new(source.clone())
         .with_quick(quick.clone())
         .with_rereads(Vec::new());
-    let w = source.world.clone();
+    let (w, q) = (source.world.clone(), quick.clone());
     thread::spawn(move || {
-        thread::sleep(Duration::from_millis(30));
+        until(|| q.1.load(Ordering::SeqCst) >= 1);
         open_maria(&w);
     });
     let outcome = checker.wait_for(
         &app_id(),
         &pred("window.title contains Maria"),
-        Duration::from_secs(2),
+        Duration::from_secs(60),
         &CancelToken::new(),
     );
     assert!(outcome.passed());

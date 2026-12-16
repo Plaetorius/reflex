@@ -410,7 +410,7 @@ fn pass(
             if let TranscriptUpdate::Partial(s) = &ev.update {
                 partial = s.clone();
             }
-            if let TranscriptUpdate::Final(s) = ev.update {
+            if let TranscriptUpdate::Final { text: s, .. } = ev.update {
                 after_up = Some(up.elapsed().as_millis());
                 all.push(s.clone());
                 if !s.is_empty() {

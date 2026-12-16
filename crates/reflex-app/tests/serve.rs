@@ -721,9 +721,9 @@ impl reflex_types::Transcriber for Say {
         for part in text.split(" || ") {
             if let Some((heard, said)) = part.split_once("=>") {
                 updates.push(reflex_types::TranscriptUpdate::Heard(heard.trim().into()));
-                updates.push(reflex_types::TranscriptUpdate::Final(said.trim().into()));
+                updates.push(reflex_types::TranscriptUpdate::final_text(said.trim()));
             } else {
-                updates.push(reflex_types::TranscriptUpdate::Final(part.into()));
+                updates.push(reflex_types::TranscriptUpdate::final_text(part));
             }
         }
         for update in updates {

@@ -175,7 +175,7 @@ fn run() -> Result<(), String> {
             let us = start.elapsed().as_secs_f64() * 1e6;
             match ev.update {
                 TranscriptUpdate::Partial(_) => partial_us.push(us),
-                TranscriptUpdate::Final(_) => final_us.push(us),
+                TranscriptUpdate::Final { .. } => final_us.push(us),
                 TranscriptUpdate::EndOfUtterance | TranscriptUpdate::Heard(_) => {}
             }
             decisions.extend(out);

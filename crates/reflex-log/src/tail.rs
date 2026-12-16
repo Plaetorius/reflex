@@ -86,17 +86,20 @@ pub fn tail<W: Write>(
     out: &mut W,
     keep_going: &dyn Fn() -> bool,
 ) -> Result<()> {
+    let stamp = |s: &Store| -> Option<(u64, SystemTime)> {
+        let m = std::fs::metadata(s.path()).ok()?;
+        Some((m.len(), m.modified().ok()?))
+    };
+    // Stamp before the read, as each turn below does: a write between the
+    // two then shows as a change and is read, instead of being stamped
+    // as seen without having been read.
+    let mut last = stamp(store);
     let log = store.load()?;
     let skip = log.len().saturating_sub(opts.lines);
     for e in log.entries().skip(skip) {
         print(out, e)?;
     }
     let mut seen = log.len();
-    let stamp = |s: &Store| -> Option<(u64, SystemTime)> {
-        let m = std::fs::metadata(s.path()).ok()?;
-        Some((m.len(), m.modified().ok()?))
-    };
-    let mut last = stamp(store);
     while opts.follow && keep_going() {
         std::thread::sleep(opts.poll);
         let now = stamp(store);

@@ -12,7 +12,9 @@
 use crate::locate::{self, ModelDirs};
 use crate::protocol::{self, CaptureTiming, HelperLine, Hypotheses, MicPermission};
 use crate::session::Session;
-use reflex_types::{AudioClip, Transcriber, TranscriptEvent, UtteranceSound, VoiceError};
+use reflex_types::{
+    AudioClip, FinalInfo, Transcriber, TranscriptEvent, UtteranceSound, VoiceError,
+};
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -769,7 +771,8 @@ impl LocalTranscriber {
     /// `command`). Waits for the press's sound vectors (about 35 ms after
     /// its final) up to `timeout`; without them, or without exemplars, the
     /// verdict rests on the recognizer alone. `None` before the press's
-    /// first final. A side channel: the `Final` event itself is unchanged.
+    /// first final. The `Final` event already carries the recognizer's part
+    /// ([`FinalInfo`]); this adds the sound match, which comes later.
     pub fn wait_press_verdict(&self, timeout: Duration) -> Option<crate::exemplars::PressVerdict> {
         let sound = self.wait_utterance_sound(timeout);
         let st = lock(&self.inner.st);
@@ -934,6 +937,19 @@ fn send_all(live: &Live, events: Vec<TranscriptEvent>) {
     }
 }
 
+/// What a final carries of the press verdict's recognizer side: short by
+/// the same limit as [`LocalTranscriber::wait_press_verdict`] (but from the
+/// helper's audio length, known at the final, where the verdict waits for
+/// the clip), and the hypotheses' low confidence.
+fn final_info(audio_ms: Option<u32>, short_press_ms: u32, h: Option<&Hypotheses>) -> FinalInfo {
+    let audio_ms = audio_ms.unwrap_or(0);
+    FinalInfo {
+        short: audio_ms > 0 && audio_ms < short_press_ms,
+        low_confidence: h.is_some_and(|h| h.low_confidence),
+        audio_ms,
+    }
+}
+
 fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
     let now = now_ms();
     match l {
@@ -990,6 +1006,7 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
             at_unix_ms,
             heard,
             partial,
+            audio_ms,
         } => {
             let mut reported = heard;
             let mut heard = reported.clone().unwrap_or_else(|| text.clone());
@@ -1037,13 +1054,14 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
             // final; unreported, nothing (the consumer treats it as unknown).
             let lists = !st.phrases.is_empty() || !st.context.is_empty() || !st.front.is_empty();
             let heard_event = if lists { reported } else { None };
+            let info = final_info(audio_ms, st.short_press_ms, st.last_hypotheses.as_ref());
             if let Some(live) = st.sessions.front_mut() {
                 if live.keep.is_some() && !text.is_empty() {
                     live.finals.push(text.clone());
                 }
-                let evs = live
-                    .session
-                    .final_heard(text, heard_event, at_unix_ms.unwrap_or(now));
+                let evs =
+                    live.session
+                        .final_heard(text, heard_event, info, at_unix_ms.unwrap_or(now));
                 send_all(live, evs);
             }
         }
@@ -1473,5 +1491,45 @@ impl Drop for LocalTranscriber {
         }
         let _ = p.child.kill();
         let _ = p.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod final_info_tests {
+    use super::*;
+
+    fn hypotheses(low_confidence: bool) -> Hypotheses {
+        Hypotheses {
+            heard: "back".into(),
+            chosen: None,
+            candidates: Vec::new(),
+            compute_ms: 0.0,
+            encode_ms: 0.0,
+            search_ms: 0.0,
+            refused: None,
+            lead: None,
+            short: true,
+            low_confidence,
+        }
+    }
+
+    #[test]
+    fn a_final_is_short_only_when_its_length_is_known_and_under_the_limit() {
+        let h = hypotheses(true);
+        let i = final_info(Some(640), 1200, Some(&h));
+        assert_eq!(
+            i,
+            FinalInfo {
+                short: true,
+                low_confidence: true,
+                audio_ms: 640
+            }
+        );
+        assert!(!final_info(Some(1200), 1200, None).short);
+        // A helper that gives no length: unknown, never short.
+        assert_eq!(
+            final_info(None, 1200, Some(&hypotheses(false))),
+            FinalInfo::default()
+        );
     }
 }

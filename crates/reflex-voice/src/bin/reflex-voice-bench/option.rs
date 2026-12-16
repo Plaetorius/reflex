@@ -168,7 +168,7 @@ impl SpeechOption for FakeOption {
     fn end(&mut self) -> Result<(), String> {
         std::thread::sleep(self.final_delay);
         self.send(Ev::Transcript(TranscriptUpdate::EndOfUtterance));
-        self.send(Ev::Transcript(TranscriptUpdate::Final(
+        self.send(Ev::Transcript(TranscriptUpdate::final_text(
             self.current.join(" "),
         )));
         self.send(Ev::Done);

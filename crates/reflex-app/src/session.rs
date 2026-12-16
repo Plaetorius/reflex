@@ -701,6 +701,9 @@ struct Request {
     /// [`crate::press`]): `Some(true)` yes or not asked, `Some(false)` no.
     /// `None`: not checked yet.
     press_sure: Option<bool>,
+    /// What the recognizer said of the press at its last final (short,
+    /// low confidence, audio length). Default until a final arrives.
+    final_info: reflex_types::FinalInfo,
     /// What the request resolved into, for its resolution record.
     intents: Vec<reflex_types::IntentRecord>,
     /// The intended outcome last shown, for the dry-run line.
@@ -724,10 +727,6 @@ struct Request {
     /// or run, and the user sees a neutral line, not a failure.
     nothing_heard: bool,
 }
-
-/// The routine id the action records of a preparation carry: a hidden
-/// launch while the user speaks, and its undo when unused.
-pub const PREPARE_LABEL: &str = "prepare";
 
 /// True when a routine needs its app running: not one that quits,
 /// closes, hides or minimizes it, by the executor's own rule
@@ -849,8 +848,6 @@ pub struct Session {
     settings_pending: Vec<crate::settings::SessionSetting>,
     /// The drawn cursor's state, shared with the executor's hint observer.
     pointer: Arc<PointerCell>,
-    /// The values each learned routine was learned with (fingerprints).
-    learned_from: crate::learn::Fingerprints,
     /// The learning job in progress, off the request path.
     learning: Option<JoinHandle<()>>,
     /// Reflex's own voice is playing: no press opens the microphone.
@@ -1193,7 +1190,6 @@ impl Session {
             menus_scanning: Arc::new(AtomicBool::new(false)),
             settings_pending: Vec::new(),
             pointer,
-            learned_from: Default::default(),
             learning: None,
             speaking: false,
             versions_noted: HashMap::new(),
@@ -1718,7 +1714,7 @@ impl Session {
     fn practice_event(&mut self, ev: reflex_types::TranscriptEvent) {
         match ev.update {
             TranscriptUpdate::Partial(t) => self.emit(UiEvent::Partial(t)),
-            TranscriptUpdate::Final(t) => self.practice_take(Some(t)),
+            TranscriptUpdate::Final { text: t, .. } => self.practice_take(Some(t)),
             TranscriptUpdate::EndOfUtterance | TranscriptUpdate::Heard(_) => {}
         }
     }
@@ -2960,6 +2956,7 @@ impl Session {
             learn: None,
             ask_learned: None,
             press_sure: None,
+            final_info: Default::default(),
             intents: Vec::new(),
             last_intended: None,
             prep_ids: HashMap::new(),
@@ -3040,10 +3037,10 @@ impl Session {
         self.raw.reset();
         self.utterances += 1;
         req.utterance = self.utterances;
-        // Its launches and their undo are logged under `prepare`, so the
-        // log explains every launch (`launch` the app, `quit` it unused).
-        let ctx = RunContext::new(req.id.clone(), "", Tier::Reflex)
-            .with_routine(RoutineId::from(PREPARE_LABEL));
+        // Its launches and their undo are logged with kind `prepare` and
+        // `undo` (the executor sets them), so the log explains every launch
+        // and none counts as a step of the request.
+        let ctx = RunContext::new(req.id.clone(), "", Tier::Reflex);
         req.prep = Some(Preparation::new(ctx));
         match transcriber.start() {
             Ok(rx) => {
@@ -3185,13 +3182,14 @@ impl Session {
         ev: reflex_types::TranscriptEvent,
         raw: crate::events::Raw,
     ) -> reflex_types::TranscriptEvent {
-        let TranscriptUpdate::Final(t) = &ev.update else {
+        let TranscriptUpdate::Final { text: t, info } = &ev.update else {
             return ev;
         };
-        let at = ev.at_unix_ms;
+        let (at, info) = (ev.at_unix_ms, *info);
+        // Another text, the same press: its info is kept.
         let final_of = |text: String| reflex_types::TranscriptEvent {
             at_unix_ms: at,
-            update: TranscriptUpdate::Final(text),
+            update: TranscriptUpdate::Final { text, info },
         };
         let heard = match raw {
             crate::events::Raw::Known(h) => h,
@@ -3213,12 +3211,12 @@ impl Session {
         let Some(mut req) = self.current.take() else {
             // A stray event after the request ended: let the matcher see a
             // final so its utterance state is clean, run nothing.
-            if matches!(ev.update, TranscriptUpdate::Final(_)) {
+            if matches!(ev.update, TranscriptUpdate::Final { .. }) {
                 let _ = self.matcher.on_event(&ev);
             }
             return;
         };
-        if matches!(ev.update, TranscriptUpdate::Final(_)) {
+        if matches!(ev.update, TranscriptUpdate::Final { .. }) {
             self.apply_pending_vocabulary();
         }
         let asked_at = Instant::now();
@@ -3226,7 +3224,7 @@ impl Session {
         if let Ok(ds) = &decisions {
             note_decide(&mut req, ds, asked_at);
         }
-        let is_final = matches!(ev.update, TranscriptUpdate::Final(_));
+        let is_final = matches!(ev.update, TranscriptUpdate::Final { .. });
         match &ev.update {
             TranscriptUpdate::Partial(t) => {
                 req.text = t.clone();
@@ -3234,9 +3232,10 @@ impl Session {
                     self.emit(UiEvent::Partial(t.clone()));
                 }
             }
-            TranscriptUpdate::Final(t) => {
+            TranscriptUpdate::Final { text: t, info } => {
                 req.text = t.clone();
                 req.reached = !t.trim().is_empty();
+                req.final_info = *info;
                 if self.vocab.on && req.corrected.is_none() {
                     req.corrected = Some(MCorrected {
                         raw: t.clone(),
@@ -3346,7 +3345,7 @@ impl Session {
         // with what was done.
         let _ = self.matcher.on_event(&reflex_types::TranscriptEvent {
             at_unix_ms: now_unix_ms(),
-            update: TranscriptUpdate::Final(String::new()),
+            update: TranscriptUpdate::final_text(String::new()),
         });
         if let Some(mut req) = self.current.take() {
             // A short press's fires held at release, and no final came:
@@ -3695,6 +3694,12 @@ impl Session {
         let Some(verdict) = self.parts.press.verdict.clone() else {
             return true;
         };
+        // The final already says the press was not short: nothing to ask,
+        // and no wait for the verdict (it adds the sound match, which only
+        // short presses use).
+        if crate::press::long_by_final(&req.final_info) {
+            return true;
+        }
         req.press_sure = Some(true);
         let Some(words) = verdict(crate::press::VERDICT_WAIT)
             .and_then(|v| crate::press::unsure_of(&v, &req.text))
@@ -4470,22 +4475,13 @@ impl Session {
         self.wait_learning();
         let lift = self.parts.learn.lift;
         let store = self.store.clone();
-        let fingerprints = self.learned_from.clone();
         let events = self.events.clone();
         let pending = self.menus_pending.clone();
         let tx = self.input_tx.clone();
         // Cancelled when the fallback is switched or turned off.
         let cancel = self.connect_cancel.clone();
         self.learning = Some(std::thread::spawn(move || {
-            let out = crate::learn::learn(
-                &trace,
-                secrets,
-                &source,
-                lift,
-                store,
-                &fingerprints,
-                &cancel,
-            );
+            let out = crate::learn::learn(&trace, secrets, &source, lift, store, &cancel);
             if matches!(out, crate::learn::Outcome::Learned(_)) {
                 pending.store(true, Ordering::SeqCst);
                 if let Some(tx) = tx {
@@ -4577,10 +4573,9 @@ impl Session {
         }
         let run = reflex_learn::Run {
             result: crate::learn::run_result(out),
-            slots: reflex_learn::SlotFingerprint::of_values(slots),
+            slots: <reflex_learn::SlotFingerprint as reflex_learn::FingerprintOf>::of_values(slots),
         };
-        let from = self.learned_from.get(&routine.id);
-        match reflex_learn::record_run(self.store.as_ref(), &routine.id, &from, &run) {
+        match reflex_learn::record_run(self.store.as_ref(), &routine.id, &run) {
             Ok(t) if t.changed(routine.status, &routine.promotion) => {
                 use reflex_learn::Reason;
                 let line = match t.reason {
@@ -6437,10 +6432,10 @@ mod phrase_tests {
         let s = session(None);
         let final_of = |t: &str| reflex_types::TranscriptEvent {
             at_unix_ms: 0,
-            update: TranscriptUpdate::Final(t.into()),
+            update: TranscriptUpdate::final_text(t),
         };
         let text = |e: reflex_types::TranscriptEvent| match e.update {
-            TranscriptUpdate::Final(t) => t,
+            TranscriptUpdate::Final { text: t, .. } => t,
             _ => unreachable!(),
         };
         let known = |h: &str| Raw::Known(h.into());

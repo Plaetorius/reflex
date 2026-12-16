@@ -12,8 +12,8 @@ use reflex_app::settings::SessionSetting;
 use reflex_app::setup::fixture_parts;
 use reflex_app::{Input, Session, Status, UiEvent};
 use reflex_types::{
-    AudioClip, Confirmer, ExecMode, GateDecision, Transcriber, TranscriptEvent, TranscriptUpdate,
-    UtteranceSound, VoiceError,
+    AudioClip, Confirmer, ExecMode, FinalInfo, GateDecision, Transcriber, TranscriptEvent,
+    TranscriptUpdate, UtteranceSound, VoiceError,
 };
 use reflex_voice::exemplars::{Confidence, Exemplars, PressVerdict, VerdictSource};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -103,6 +103,10 @@ impl H {
     /// A short press: the words arrive as a partial while the key is held,
     /// so the matcher may commit at the release; then the final.
     fn press(&mut self, text: &str) {
+        self.press_with(text, FinalInfo::default());
+    }
+    /// [`H::press`] with what the final says of the press.
+    fn press_with(&mut self, text: &str, info: FinalInfo) {
         let ev = |u| {
             Input::Transcript(TranscriptEvent {
                 at_unix_ms: 1,
@@ -114,8 +118,10 @@ impl H {
             .handle(ev(TranscriptUpdate::Partial(text.into())));
         self.session.handle(Input::TalkUp);
         self.session.handle(ev(TranscriptUpdate::EndOfUtterance));
-        self.session
-            .handle(ev(TranscriptUpdate::Final(text.into())));
+        self.session.handle(ev(TranscriptUpdate::Final {
+            text: text.into(),
+            info,
+        }));
     }
     fn delivered(&self) -> usize {
         self.world.action_log().len()
@@ -174,6 +180,48 @@ fn a_sure_press_or_no_verdict_asks_nothing() {
         h.press("mute fixture");
         assert!(h.asked().is_empty(), "{:?}", h.asked());
         assert!(h.delivered() > 0);
+    }
+}
+
+#[test]
+fn a_press_its_final_says_was_long_is_not_asked_and_waits_for_no_verdict() {
+    let waited = Arc::new(AtomicBool::new(false));
+    let w = waited.clone();
+    let press = PressParts {
+        verdict: Some(Arc::new(move |_| {
+            w.store(true, Ordering::SeqCst);
+            Some(verdict(Confidence::Low))
+        })),
+        ..PressParts::default()
+    };
+    let mut h = harness(press, false);
+    h.press_with(
+        "mute fixture",
+        FinalInfo {
+            short: false,
+            low_confidence: true,
+            audio_ms: 1500,
+        },
+    );
+    assert!(h.asked().is_empty(), "{:?}", h.asked());
+    assert!(
+        !waited.load(Ordering::SeqCst),
+        "the verdict was not waited for"
+    );
+    assert!(h.delivered() > 0);
+    // A short one, or one whose length the final does not know, still
+    // goes to the verdict.
+    for info in [
+        FinalInfo {
+            short: true,
+            low_confidence: true,
+            audio_ms: 600,
+        },
+        FinalInfo::default(),
+    ] {
+        let mut h = harness(with_verdict(Confidence::Low), false);
+        h.press_with("mute fixture", info);
+        assert_eq!(h.asked(), vec![QUESTION.to_string()]);
     }
 }
 
@@ -249,7 +297,7 @@ fn sound_exemplars_are_learned_only_while_the_setting_is_on() {
         };
         session.handle(Input::TalkDown);
         session.handle(Input::TalkUp);
-        session.handle(ev(TranscriptUpdate::Final("mute fixture".into())));
+        session.handle(ev(TranscriptUpdate::final_text("mute fixture")));
     };
     // Off (the default): the recognizer is told none, nothing is learned.
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), None);

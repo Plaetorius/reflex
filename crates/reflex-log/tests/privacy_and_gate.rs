@@ -37,6 +37,7 @@ impl Drop for TempDir {
 fn action(a: StepAction, predicate: &str, error: Option<&str>) -> ActionRecord {
     ActionRecord {
         request_id: "q1".into(),
+        kind: reflex_types::ActionKind::Run,
         ts_unix_ms: 1,
         request: "tell jack the launch code".into(),
         tier: Tier::Reflex,

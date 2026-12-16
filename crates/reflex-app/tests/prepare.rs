@@ -1,16 +1,16 @@
 //! Hidden launches prepared while the user speaks: a launch that lands
 //! late is undone when the request turns out to quit, close or hide the
 //! app; prepared launches go by bundle id; each launch and its undo are
-//! logged under `prepare`. A fake app control whose launches land after a
+//! logged with kind `prepare` (and their undo `undo`). A fake app control whose launches land after a
 //! delay, against the headless fixture world: no real app starts.
 
 use fixture_app::FixtureWorld;
 use reflex_act::{AppControl, AppProcess, ManualKillSwitch, MemoryRecorder};
-use reflex_app::session::{needs_app_running, PREPARE_LABEL};
+use reflex_app::session::needs_app_running;
 use reflex_app::setup::fixture_parts;
 use reflex_app::{Input, Session, StoreLoader, UiEvent};
 use reflex_types::{
-    ActError, AppId, Confirmer, ExecMode, GateDecision, StepAction, TranscriptEvent,
+    ActError, ActionKind, AppId, Confirmer, ExecMode, GateDecision, StepAction, TranscriptEvent,
     TranscriptUpdate, VoiceError,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -111,7 +111,7 @@ fn say(s: &mut Session, partial: &str, last: &str) {
     s.handle(ev(TranscriptUpdate::Partial(partial.into())));
     s.handle(Input::TalkUp);
     s.handle(ev(TranscriptUpdate::EndOfUtterance));
-    s.handle(ev(TranscriptUpdate::Final(last.into())));
+    s.handle(ev(TranscriptUpdate::final_text(last)));
 }
 
 /// Waits past the landing and the executor's watch of an unwanted launch
@@ -137,7 +137,7 @@ fn a_launch_prepared_for_open_is_undone_when_the_request_quits() {
         !apps.quit.lock().unwrap().is_empty(),
         "the launch was undone"
     );
-    // The launch is logged under `prepare` (its undo here is the quit
+    // The launch is logged as a preparation (its undo here is the quit
     // step's own: it neutralizes the launch in flight).
     assert!(
         prepared(&recorder)
@@ -153,16 +153,15 @@ fn prepared(recorder: &MemoryRecorder) -> Vec<StepAction> {
         .records()
         .into_iter()
         .filter(|r| {
-            r.routine
-                .as_ref()
-                .is_some_and(|x| x.as_str() == PREPARE_LABEL)
+            // Not under a routine id any more: the kind says it.
+            r.routine.is_none() && matches!(r.kind, ActionKind::Prepare | ActionKind::Undo)
         })
         .map(|r| r.action)
         .collect()
 }
 
 #[test]
-fn an_unused_launch_and_its_undo_are_both_logged_under_prepare() {
+fn an_unused_launch_and_its_undo_are_both_logged_as_prepare_and_undo() {
     let (mut s, apps, recorder) = harness();
     // Heard, then dropped (the talk key was part of a shortcut).
     s.handle(Input::TalkDown);
@@ -190,6 +189,23 @@ fn an_unused_launch_and_its_undo_are_both_logged_under_prepare() {
         "{p:?}"
     );
     assert!(p.iter().any(|a| matches!(a, StepAction::Quit(_))), "{p:?}");
+    let kinds: Vec<_> = recorder
+        .records()
+        .iter()
+        .map(|r| (r.kind, r.action.clone()))
+        .collect();
+    assert!(
+        kinds
+            .iter()
+            .any(|(k, a)| *k == ActionKind::Prepare && matches!(a, StepAction::Launch(_))),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds
+            .iter()
+            .any(|(k, a)| *k == ActionKind::Undo && matches!(a, StepAction::Quit(_))),
+        "{kinds:?}"
+    );
 }
 
 #[test]

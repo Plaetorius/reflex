@@ -14,21 +14,11 @@
 //! every run.
 
 use crate::check::normalize;
+pub use reflex_types::SlotFingerprint;
 use reflex_types::{
-    Entity, Promotion, RoutineId, SlotValue, SlotValues, Status, Store, StoreError,
+    Entity, Promotion, RoutineId, SlotKey, SlotValue, SlotValues, Status, Store, StoreError,
 };
 use std::collections::BTreeMap;
-
-/// The canonical key of one slot value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum SlotKey {
-    /// An entity, by its app and its identifiers (never its name).
-    Entity(u64),
-    /// Literal text, by its normalized words.
-    Words(u64),
-    /// Cannot be told apart from another value with certainty.
-    Unknown,
-}
 
 fn fnv(parts: &[&str]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -62,22 +52,27 @@ fn words_key(text: &str) -> SlotKey {
     }
 }
 
-/// A one-way fingerprint of a request's slot values, per slot: an entity
-/// by its app and identifiers, literal text by its normalized words (64-bit
-/// FNV-1a). It lets the promotion rule tell "a different slot value"
-/// without keeping the values. Both sides use the same canonical form, and
-/// any comparison that is not certain counts as the same value.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SlotFingerprint {
-    slots: BTreeMap<String, SlotKey>,
-}
-
-impl SlotFingerprint {
+/// Builds a [`SlotFingerprint`] (the type lives in `reflex-types`, so a
+/// routine's promotion can store it): a one-way fingerprint of a request's
+/// slot values, per slot: an entity by its app and identifiers, literal
+/// text by its normalized words (64-bit FNV-1a). It lets the promotion rule
+/// tell "a different slot value" without keeping the values. Both sides
+/// use the same canonical form, and any comparison that is not certain
+/// counts as the same value ([`SlotFingerprint::differs_from`]).
+pub trait FingerprintOf: Sized {
     /// The fingerprint of the values a lifted routine was learned with:
     /// each binding is an entity when it names exactly the entities of
     /// one key among those the run resolved, literal words when it names
     /// none, and unknown when it names entities with different keys.
-    pub fn of_bindings(bindings: &BTreeMap<String, String>, entities: &[Entity]) -> Self {
+    fn of_bindings(bindings: &BTreeMap<String, String>, entities: &[Entity]) -> Self;
+
+    /// The fingerprint of resolved slot values, as a run of the routine
+    /// has them.
+    fn of_values(values: &SlotValues) -> Self;
+}
+
+impl FingerprintOf for SlotFingerprint {
+    fn of_bindings(bindings: &BTreeMap<String, String>, entities: &[Entity]) -> Self {
         let slots = bindings
             .iter()
             .map(|(name, value)| {
@@ -98,9 +93,7 @@ impl SlotFingerprint {
         SlotFingerprint { slots }
     }
 
-    /// The fingerprint of resolved slot values, as a run of the routine
-    /// has them.
-    pub fn of_values(values: &SlotValues) -> Self {
+    fn of_values(values: &SlotValues) -> Self {
         let slots = values
             .iter()
             .map(|(name, v)| {
@@ -112,20 +105,6 @@ impl SlotFingerprint {
             })
             .collect();
         SlotFingerprint { slots }
-    }
-
-    /// True only when some slot certainly holds a different value: both
-    /// sides know it, in the same form (entity against entity, words
-    /// against words), and the keys differ. An entity against words, an
-    /// unknown key or a missing slot proves nothing.
-    pub fn differs_from(&self, other: &SlotFingerprint) -> bool {
-        self.slots
-            .iter()
-            .any(|(name, a)| match (a, other.slots.get(name)) {
-                (SlotKey::Entity(x), Some(SlotKey::Entity(y))) => x != y,
-                (SlotKey::Words(x), Some(SlotKey::Words(y))) => x != y,
-                _ => false,
-            })
     }
 }
 
@@ -189,14 +168,12 @@ impl Transition {
 }
 
 /// Decides the state after `run`, for a routine in `status` with progress
-/// `promotion`, learned from a trace whose slot values had fingerprint
-/// `learned_from`. Pure and deterministic.
-pub fn next_state(
-    status: Status,
-    promotion: &Promotion,
-    learned_from: &SlotFingerprint,
-    run: &Run,
-) -> Transition {
+/// `promotion`, learned from a trace whose slot values had the fingerprint
+/// `promotion.learned_from` (none: a replay earns no credit). Demotion
+/// clears the progress but keeps that fingerprint. Pure and deterministic.
+pub fn next_state(status: Status, promotion: &Promotion, run: &Run) -> Transition {
+    let unknown = SlotFingerprint::default();
+    let learned_from = promotion.learned_from.as_ref().unwrap_or(&unknown);
     let keep = |reason| Transition {
         status,
         promotion: promotion.clone(),
@@ -206,7 +183,10 @@ pub fn next_state(
         RunResult::NotRun => keep(Reason::NotRun),
         RunResult::CheckFailed => Transition {
             status: Status::Demoted,
-            promotion: Promotion::default(),
+            promotion: Promotion {
+                learned_from: promotion.learned_from.clone(),
+                ..Promotion::default()
+            },
             reason: Reason::Demoted,
         },
         RunResult::Clean if status == Status::Active => keep(Reason::StillActive),
@@ -241,18 +221,14 @@ pub fn next_state(
 }
 
 /// Applies one run to the routine stored under `id`: reads it, decides
-/// with [`next_state`], and writes status and progress back when they
+/// with [`next_state`] (the fingerprint it was learned with is in its
+/// stored promotion), and writes status and progress back when they
 /// changed. `NotFound` when the store has no such routine.
-pub fn record_run(
-    store: &dyn Store,
-    id: &RoutineId,
-    learned_from: &SlotFingerprint,
-    run: &Run,
-) -> Result<Transition, StoreError> {
+pub fn record_run(store: &dyn Store, id: &RoutineId, run: &Run) -> Result<Transition, StoreError> {
     let routine = store
         .routine(id)?
         .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
-    let t = next_state(routine.status, &routine.promotion, learned_from, run);
+    let t = next_state(routine.status, &routine.promotion, run);
     if t.promotion != routine.promotion {
         store.set_promotion(id, t.promotion.clone())?;
     }
@@ -286,10 +262,17 @@ mod tests {
         Run { result, slots }
     }
 
+    fn learned() -> Promotion {
+        Promotion {
+            learned_from: Some(original()),
+            ..Promotion::default()
+        }
+    }
+
     fn drive(runs: &[Run]) -> (Status, Promotion) {
-        let (mut s, mut p) = (Status::Shadow, Promotion::default());
+        let (mut s, mut p) = (Status::Shadow, learned());
         for r in runs {
-            let t = next_state(s, &p, &original(), r);
+            let t = next_state(s, &p, r);
             s = t.status;
             p = t.promotion;
         }
@@ -352,11 +335,12 @@ mod tests {
             let p = Promotion {
                 replay_ok: true,
                 clean_runs: 5,
-                learned_from: None,
+                learned_from: Some(original()),
             };
-            let t = next_state(start, &p, &original(), &run(CheckFailed, other()));
+            let t = next_state(start, &p, &run(CheckFailed, other()));
             assert_eq!(t.status, Status::Demoted);
-            assert_eq!(t.promotion, Promotion::default());
+            // Progress cleared; what it was learned from kept.
+            assert_eq!(t.promotion, learned());
             assert_eq!(t.reason, Reason::Demoted);
         }
         let promoted_then_failed = [
@@ -380,11 +364,11 @@ mod tests {
         let p = Promotion {
             replay_ok: true,
             clean_runs: 1,
-            learned_from: None,
+            learned_from: Some(original()),
         };
         let r = run(RunResult::Clean, other());
-        let a = next_state(Status::Shadow, &p, &original(), &r);
-        let b = next_state(Status::Shadow, &p, &original(), &r);
+        let a = next_state(Status::Shadow, &p, &r);
+        let b = next_state(Status::Shadow, &p, &r);
         assert_eq!(a, b);
         assert_eq!(a.reason, Reason::Promoted);
     }
@@ -422,9 +406,21 @@ mod tests {
         // A replay in the ambiguous form earns nothing.
         let t = next_state(
             Status::Shadow,
-            &Promotion::default(),
-            &learned,
+            &Promotion {
+                learned_from: Some(learned),
+                ..Promotion::default()
+            },
             &run(RunResult::Clean, words("someone else")),
+        );
+        assert_eq!(t.reason, Reason::SameSlotsBeforeReplay);
+    }
+
+    #[test]
+    fn a_routine_with_no_stored_fingerprint_earns_no_replay() {
+        let t = next_state(
+            Status::Shadow,
+            &Promotion::default(),
+            &run(RunResult::Clean, other()),
         );
         assert_eq!(t.reason, Reason::SameSlotsBeforeReplay);
     }

@@ -137,8 +137,10 @@ fn streaming_chunks_and_timing_are_observable() {
             matches!(&got[1].0,PlanEvent::Step{step,..} if step.action==reflex_types::StepAction::Press("enter".into()))
         );
         if index == 0 {
-            assert!(got[0].1.duration_since(start) < Duration::from_millis(300));
-            assert!(got[1].1.duration_since(got[0].1) >= Duration::from_millis(300));
+            // Streamed: the first step came before the 400 ms pause, not
+            // with the second after it.
+            assert!(got[0].1 >= start);
+            assert!(got[1].1.duration_since(got[0].1) >= Duration::from_millis(400));
         }
         for e in got {
             if let PlanEvent::Step { timing, .. } = e.0 {
@@ -325,26 +327,34 @@ fn validation_errors_cancellation_provider_failures_and_usage() {
         Err(PlanError::Malformed(_))
     ));
 
+    // Cancelled from another thread during a long pause in the stream:
+    // once the first step is out, so the plan is surely waiting.
+    let pause = Duration::from_secs(60);
     let p = ScriptedProvider::new();
     p.push_turn(
         Turn::new()
             .delta(&format!("{a}\n"))
-            .delay(Duration::from_secs(5))
+            .delay(pause)
             .delta(&format!("{b}\n")),
     );
     let x = planner(&p, PlannerConfig::default());
     x.connect(&CancelToken::new()).unwrap();
     let cancel = CancelToken::new();
     let c = cancel.clone();
+    let (stepped, on_step) = std::sync::mpsc::channel::<()>();
     let thread = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
+        let _ = on_step.recv();
         c.cancel();
     });
     let start = Instant::now();
-    let err = x.plan(&request(false), &observer(), &cancel, &mut |_| Feedback::Ok);
+    let err = x.plan(&request(false), &observer(), &cancel, &mut |_| {
+        let _ = stepped.send(());
+        Feedback::Ok
+    });
     thread.join().unwrap();
     assert_eq!(err, Err(PlanError::Llm(LlmError::Cancelled)));
-    assert!(start.elapsed() < Duration::from_secs(2));
+    // Not held to the end of the pause.
+    assert!(start.elapsed() < pause / 2, "{:?}", start.elapsed());
 
     let p = ScriptedProvider::new();
     p.push_turn(Turn::new().fail(LlmError::Provider("boom".into())));

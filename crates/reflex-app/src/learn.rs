@@ -27,19 +27,18 @@
 //!    demotes it.
 //!
 //! The fingerprint of the values a routine was learned with
-//! ([`reflex_learn::SlotFingerprint`]) is kept in memory only
-//! ([`Fingerprints`]): the stored promotion has no field for it. A learned
-//! routine whose fingerprint is unknown (learned before a restart) can be
-//! demoted but not promoted.
+//! ([`reflex_types::SlotFingerprint`], one-way, never the values) is
+//! stored with the routine (`Promotion::learned_from`), so promotion goes
+//! on across restarts. A learned routine stored before the fingerprint was
+//! kept has none: it can be demoted but not promoted.
 
 use reflex_act::{RunOutcome, RunStatus, StepStatus};
-use reflex_learn::{Learner, LiftConfig, Lifter, RunResult, SlotFingerprint, TraceSecrets};
+use reflex_learn::{Learner, LiftConfig, Lifter, RunResult, TraceSecrets};
 use reflex_types::{
     CancelToken, CheckKind, Correction, LlmProvider, Routine, RoutineId, Source, Store, TermSource,
     Trace,
 };
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Says whether a learning call may be made now: `Err` with a short line
 /// when a spend cap is already reached. The provider's own guard still
@@ -150,35 +149,6 @@ pub fn run_result(out: &RunOutcome) -> RunResult {
     }
 }
 
-/// The fingerprints of the values each routine was learned with, in
-/// memory, shared with the learning thread.
-#[derive(Clone, Debug, Default)]
-pub struct Fingerprints(Arc<Mutex<HashMap<RoutineId, SlotFingerprint>>>);
-
-impl Fingerprints {
-    /// Keeps `fp` for `id`.
-    pub fn insert(&self, id: RoutineId, fp: SlotFingerprint) {
-        if let Ok(mut m) = self.0.lock() {
-            m.insert(id, fp);
-        }
-    }
-
-    /// The fingerprint `id` was learned with; an empty one (it never
-    /// proves a different value) when unknown.
-    pub fn get(&self, id: &RoutineId) -> SlotFingerprint {
-        self.0
-            .lock()
-            .ok()
-            .and_then(|m| m.get(id).cloned())
-            .unwrap_or_default()
-    }
-
-    /// True when the fingerprint of `id` is known.
-    pub fn contains(&self, id: &RoutineId) -> bool {
-        self.0.lock().is_ok_and(|m| m.contains_key(id))
-    }
-}
-
 /// How one learning job ended.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
@@ -206,15 +176,14 @@ impl Outcome {
 }
 
 /// Learns from one finished, verified trace: checks the budget, lifts the
-/// trace with one call, stores the routine in shadow and keeps its
-/// fingerprint. `secrets` is dropped at the end, unread by anything else.
+/// trace with one call, stores the routine in shadow with the fingerprint
+/// of the values it was learned with. `secrets` is dropped at the end, unread by anything else.
 pub fn learn(
     trace: &Trace,
     secrets: TraceSecrets,
     source: &LearnSource,
     lift: LiftConfig,
     store: Arc<dyn Store>,
-    fingerprints: &Fingerprints,
     cancel: &CancelToken,
 ) -> Outcome {
     if let Some(budget) = &source.budget {
@@ -227,10 +196,7 @@ pub fn learn(
     let result = learner.learn(trace, &secrets, cancel);
     drop(secrets);
     match result {
-        Ok(l) => {
-            fingerprints.insert(l.routine.clone(), l.learned_from);
-            Outcome::Learned(l.routine)
-        }
+        Ok(l) => Outcome::Learned(l.routine),
         // The provider's guard refusing the call itself (per request, day
         // or month) comes back as a provider error.
         Err(e) => Outcome::Failed(e.to_string()),

@@ -17,7 +17,7 @@
 //!   channel closes without a final, so the caller reads the cause from
 //!   `LocalTranscriber::take_error` instead of seeing an empty transcript.
 
-use reflex_types::{TranscriptEvent, TranscriptUpdate};
+use reflex_types::{FinalInfo, TranscriptEvent, TranscriptUpdate};
 
 /// The event state of one held utterance (one key press).
 #[derive(Debug, Default)]
@@ -74,16 +74,17 @@ impl Session {
 
     /// The helper sent a final.
     pub fn final_text(&mut self, text: String, at: u64) -> Vec<TranscriptEvent> {
-        self.final_heard(text, None, at)
+        self.final_heard(text, None, FinalInfo::default(), at)
     }
 
     /// The helper sent a final, and `heard`, what the recognizer itself
     /// heard for it, is to be sent just before it (only when a phrase list
-    /// is set, see [`TranscriptUpdate::Heard`]).
+    /// is set, see [`TranscriptUpdate::Heard`]). `info` goes in the final.
     pub fn final_heard(
         &mut self,
         text: String,
         heard: Option<String>,
+        info: FinalInfo,
         at: u64,
     ) -> Vec<TranscriptEvent> {
         if self.failed {
@@ -93,7 +94,7 @@ impl Session {
         if let Some(h) = heard {
             out.push(ev(at, TranscriptUpdate::Heard(h)));
         }
-        out.push(ev(at, TranscriptUpdate::Final(text)));
+        out.push(ev(at, TranscriptUpdate::Final { text, info }));
         self.eou_sent = false;
         self.said_since_final = false;
         self.finals += 1;
@@ -150,7 +151,7 @@ mod tests {
         assert!(s.end_of_utterance(11).is_empty());
         assert_eq!(
             updates(s.final_text("open slack".into(), 12)),
-            vec![Final("open slack".into())]
+            vec![TranscriptUpdate::final_text("open slack")]
         );
         assert!(s.done(13).is_empty());
     }
@@ -162,7 +163,7 @@ mod tests {
         assert_eq!(updates(s.end_of_utterance(2)), vec![EndOfUtterance]);
         assert_eq!(
             updates(s.final_text("open slack".into(), 3)),
-            vec![Final("open slack".into())]
+            vec![TranscriptUpdate::final_text("open slack")]
         );
         // Only silence before key up: nothing more.
         assert!(s.key_up(4).is_empty());
@@ -181,7 +182,7 @@ mod tests {
         assert_eq!(updates(s.key_up(4)), vec![EndOfUtterance]);
         assert_eq!(
             updates(s.final_text("and mail".into(), 5)),
-            vec![Final("and mail".into())]
+            vec![TranscriptUpdate::final_text("and mail")]
         );
     }
 
@@ -191,13 +192,16 @@ mod tests {
         assert_eq!(updates(s.key_up(1)), vec![EndOfUtterance]);
         assert_eq!(
             updates(s.final_text(String::new(), 2)),
-            vec![Final(String::new())]
+            vec![TranscriptUpdate::final_text(String::new())]
         );
         assert!(s.done(3).is_empty());
         // Helper sent nothing at all (for example permission denied).
         let mut s = Session::new();
         s.key_up(1);
-        assert_eq!(updates(s.done(2)), vec![Final(String::new())]);
+        assert_eq!(
+            updates(s.done(2)),
+            vec![TranscriptUpdate::final_text(String::new())]
+        );
     }
 
     #[test]
@@ -220,7 +224,7 @@ mod tests {
         let mut s = Session::new();
         assert_eq!(
             updates(s.final_text("hi".into(), 1)),
-            vec![EndOfUtterance, Final("hi".into())]
+            vec![EndOfUtterance, TranscriptUpdate::final_text("hi")]
         );
     }
 
@@ -234,7 +238,7 @@ mod tests {
         assert_eq!(updates(s.partial("b".into(), 4)), vec![Partial("b".into())]);
         assert_eq!(
             updates(s.final_text("b".into(), 5)),
-            vec![EndOfUtterance, Final("b".into())]
+            vec![EndOfUtterance, TranscriptUpdate::final_text("b")]
         );
         assert!(s.done(6).is_empty());
     }

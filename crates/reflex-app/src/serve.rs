@@ -263,7 +263,7 @@ fn listen_for_answer(
         let mut pairing = crate::events::RawPairing::new(phrases_active);
         for ev in rx {
             let raw = pairing.feed(&ev.update);
-            if let (TranscriptUpdate::Final(t), Some(raw)) = (ev.update, raw) {
+            if let (TranscriptUpdate::Final { text: t, .. }, Some(raw)) = (ev.update, raw) {
                 finals.push((t, raw));
             }
         }

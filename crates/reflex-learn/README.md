@@ -14,7 +14,7 @@ into a routine tier 1 can run, so the second time is fast.
 | Lifting | `Lifter`, `system_prompt`, `lift_input`, `parse_output` | One model call through `LlmProvider`. Sends the request and the steps, never a tree. |
 | Checks | `check_lifted`, `LiftOutput`, `Checked` | Accepts the model's routine only if it is exactly the trace, generalized. Rules are listed in `src/check.rs`. |
 | Learner | `Learner`, `write_entities` | Writes the run's entities to the entity cache, lifts, stores the routine in `shadow` under a unique `learned.<app>.<trigger>` id. |
-| Promotion | `next_state`, `record_run`, `SlotFingerprint`, `Run` | Pure state machine: `active` after a passing replay with a different slot value and two clean runs; `demoted` on a failed check. |
+| Promotion | `next_state`, `record_run`, `SlotFingerprint` (`FingerprintOf`), `Run` | Pure state machine: `active` after a passing replay with a different slot value and two clean runs; `demoted` on a failed check. The learner stores the fingerprint of the values a routine was learned with in its `Promotion::learned_from`, where `record_run` reads it; demotion keeps it. |
 
 Safety rules enforced:
 

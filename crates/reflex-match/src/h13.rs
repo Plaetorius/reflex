@@ -210,7 +210,7 @@ fn events(req: &TwoClause, t0: u64, cost: &CostModel) -> Vec<TranscriptEvent> {
     });
     ev.push(TranscriptEvent {
         at_unix_ms: t0 + req.eou_ms + cost.final_delay_ms,
-        update: TranscriptUpdate::Final(req.text.clone()),
+        update: TranscriptUpdate::final_text(req.text.clone()),
     });
     ev
 }

@@ -80,7 +80,13 @@ let log = RequestLog::open_default(LogOptions::from_env())?;
 
 - `record_request` appends one `run` line per request.
 - `record` (one `ActionRecord` per action: the seven clocks, the gate's
-  decision, the confirmation, retries) is off by default. With
+  decision, the confirmation, retries) is off by default. Its `kind` is
+  `run` (not written), `prepare` (a hidden launch while the user speaks) or
+  `undo` (the quit of an unused one); older lines have none and carry the
+  interim routine id `prepare` instead, which
+  `ActionRecord::effective_kind` reads as `prepare` or, for a quit, `undo`.
+  The report counts requests from `requests.jsonl` only, so neither kind
+  is ever counted as a request. With
   `LogOptions { record_actions: true, .. }`, actions go to `actions.jsonl` next
   to the request log. Typed text is never written, in any mode
   (`reflex_log::redact_typed`): the text of `Type`, the value of `AxSet`, a

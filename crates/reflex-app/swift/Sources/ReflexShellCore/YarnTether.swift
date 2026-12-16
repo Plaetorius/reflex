@@ -340,6 +340,14 @@ public struct YarnPointer: Equatable, Sendable {
         phase = .rolling
     }
 
+    /// "Draw around": the loop pulls a held ball along to `p`, rolling it
+    /// (YarnLoop). Only a held ball that has arrived; else nothing changes.
+    public mutating func drag(to p: CGPoint) {
+        guard hold, phase == .arrived, p.x.isFinite, p.y.isFinite, let from = position else { return }
+        if !reduced { angle = Yarn.roll(angle, from: from, to: p) }
+        position = p
+    }
+
     /// `pointer_hide`: a tied ball reels back into the cat; a free one (or
     /// with motion reduced) fades out where it is.
     public mutating func hide(anchor: CGPoint?, now: Double) {

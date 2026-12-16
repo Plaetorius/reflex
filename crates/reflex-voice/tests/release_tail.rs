@@ -73,7 +73,7 @@ fn final_text(events: &[TranscriptUpdate]) -> String {
     let f: Vec<&str> = events
         .iter()
         .filter_map(|e| match e {
-            TranscriptUpdate::Final(s) if !s.is_empty() => Some(s.as_str()),
+            TranscriptUpdate::Final { text: s, .. } if !s.is_empty() => Some(s.as_str()),
             _ => None,
         })
         .collect();

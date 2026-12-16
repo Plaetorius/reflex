@@ -98,8 +98,7 @@ impl H {
         std::thread::sleep(held);
         self.session.handle(Input::TalkUp);
         self.session.handle(ev(TranscriptUpdate::EndOfUtterance));
-        self.session
-            .handle(ev(TranscriptUpdate::Final(text.into())));
+        self.session.handle(ev(TranscriptUpdate::final_text(text)));
     }
     fn statuses(&self) -> Vec<Status> {
         self.events

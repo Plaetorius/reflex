@@ -708,18 +708,25 @@ fn a_refused_budget_or_bad_input_sends_nothing() {
 
 #[test]
 fn a_cancel_mid_call_returns_at_once_and_counts_the_worst_case() {
-    let (base, _) = pick_api("HANG");
+    let (base, log) = pick_api("HANG");
     let p = picker(&base);
     let cancel = CancelToken::new();
     let c2 = cancel.clone();
+    // Cancelled mid-call: once the API has the request, whatever the
+    // machine's speed.
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(150));
+        let give_up = std::time::Instant::now() + Duration::from_secs(60);
+        while log.lock().unwrap().requests.is_empty() {
+            assert!(std::time::Instant::now() < give_up, "no request came");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         c2.cancel();
     });
     let t0 = std::time::Instant::now();
     let err = p.pick_routine(REQ, &options(), &cancel).unwrap_err();
     assert_eq!(err, PickError::Llm(LlmError::Cancelled));
-    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    // Not held until the API hangs up, 30 s after the request.
+    assert!(t0.elapsed() < Duration::from_secs(25), "{:?}", t0.elapsed());
     let r = p.guard().report().unwrap();
     assert_eq!(r.calls_month, 1);
     assert!(r.month_usd >= 256.0 * 0.50 / 1e6, "{r:?}");

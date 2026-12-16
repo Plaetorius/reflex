@@ -90,7 +90,7 @@ pub fn eou(t: u64) -> TranscriptEvent {
 pub fn fin(text: &str, t: u64) -> TranscriptEvent {
     TranscriptEvent {
         at_unix_ms: t,
-        update: TranscriptUpdate::Final(text.to_owned()),
+        update: TranscriptUpdate::final_text(text),
     }
 }
 

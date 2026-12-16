@@ -16,6 +16,7 @@ use std::sync::Arc;
 fn record(tier: Tier, rung: Rung, step: usize, clocks: Clocks) -> ActionRecord {
     ActionRecord {
         request_id: "r".into(),
+        kind: reflex_types::ActionKind::Run,
         ts_unix_ms: 1,
         request: "req".into(),
         tier,

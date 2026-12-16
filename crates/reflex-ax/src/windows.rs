@@ -277,14 +277,25 @@ pub fn perform_hide<C: WindowControl>(
 /// event, and at the [`DEFAULT_REREADS`] marks. Returns whether it held and
 /// the last value read.
 fn settle<T, E>(
-    mut read: impl FnMut() -> Result<T, E>,
+    read: impl FnMut() -> Result<T, E>,
     done: impl Fn(&T) -> bool,
     events: &Receiver<AxEvent>,
     timeout: Duration,
 ) -> (bool, Option<T>) {
+    settle_at(read, done, events, timeout, &DEFAULT_REREADS)
+}
+
+/// [`settle`] with the re-read marks given.
+fn settle_at<T, E>(
+    mut read: impl FnMut() -> Result<T, E>,
+    done: impl Fn(&T) -> bool,
+    events: &Receiver<AxEvent>,
+    timeout: Duration,
+    rereads: &[Duration],
+) -> (bool, Option<T>) {
     let start = Instant::now();
     let deadline = start + timeout;
-    let mut marks = DEFAULT_REREADS.iter().map(|d| start + *d).peekable();
+    let mut marks = rereads.iter().map(|d| start + *d).peekable();
     let mut last = None;
     let mut closed = false;
     loop {
@@ -786,51 +797,65 @@ mod tests {
     fn settle_reads_again_on_an_event_not_by_polling() {
         let (tx, rx) = quiet();
         let reads = Cell::new(0);
-        let sender = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(30));
-            for _ in 0..5 {
-                let _ = tx.send(AxEvent {
-                    app: AppId::from("a"),
-                    kind: AxEventKind::WindowChanged,
-                    at: Instant::now(),
-                    at_unix_ms: now_unix_ms(),
-                });
-            }
-        });
+        // No re-read marks, so the only ways to a second read are an event
+        // or the deadline, and the deadline is reached only once `timeout`
+        // has passed. The burst is queued during the first read, so it is
+        // there however slowly this thread runs.
+        let timeout = Duration::from_secs(60);
         let start = Instant::now();
-        let (ok, last) = settle(
+        let (ok, last) = settle_at(
             || {
                 reads.set(reads.get() + 1);
+                if reads.get() == 1 {
+                    for _ in 0..5 {
+                        tx.send(AxEvent {
+                            app: AppId::from("a"),
+                            kind: AxEventKind::WindowChanged,
+                            at: Instant::now(),
+                            at_unix_ms: now_unix_ms(),
+                        })
+                        .unwrap();
+                    }
+                }
                 Ok::<_, ()>(reads.get())
             },
             |n| *n >= 2,
             &rx,
-            Duration::from_secs(2),
+            timeout,
+            &[],
         );
-        sender.join().unwrap();
         assert!(ok);
         assert_eq!(last, Some(2), "one read at the start, one for the burst");
-        assert!(
-            start.elapsed() < Duration::from_millis(140),
-            "woken by the event"
-        );
+        assert!(rx.try_recv().is_err(), "the whole burst was drained");
+        // A read at the deadline would come at `timeout` or later.
+        assert!(start.elapsed() < timeout, "woken by the event");
     }
 
     #[test]
     fn settle_without_events_reads_at_the_marks_only() {
         let (_tx, rx) = quiet();
-        let reads = Cell::new(0);
+        let reads = std::cell::RefCell::new(Vec::new());
+        let start = Instant::now();
+        let timeout = Duration::from_millis(500);
         let (ok, _) = settle(
             || {
-                reads.set(reads.get() + 1);
+                reads.borrow_mut().push(start.elapsed());
                 Ok::<_, ()>(())
             },
             |_| false,
             &rx,
-            Duration::from_millis(500),
+            timeout,
         );
         assert!(!ok);
-        // Start, 150 ms, 400 ms, and the deadline.
-        assert_eq!(reads.get(), 4);
+        // At most the start, 150 ms, 400 ms and the deadline. A stalled
+        // thread may wake once for marks already passed, so fewer is
+        // possible; no read comes before its mark, and the last is at the
+        // deadline.
+        let reads = reads.into_inner();
+        assert!((2..=4).contains(&reads.len()), "{reads:?}");
+        assert!(*reads.last().unwrap() >= timeout, "{reads:?}");
+        for (at, mark) in reads[1..].iter().zip(DEFAULT_REREADS) {
+            assert!(*at >= mark.min(timeout), "{reads:?}");
+        }
     }
 }

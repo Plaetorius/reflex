@@ -659,7 +659,7 @@ impl Matcher {
             // The raw text of the final that follows: for the caller, which
             // decides which text to hand in as the final.
             TranscriptUpdate::Heard(_) => Ok(Vec::new()),
-            TranscriptUpdate::Final(text) => {
+            TranscriptUpdate::Final { text, .. } => {
                 let out = self.on_final_raw(text, at);
                 self.utt = Utterance::default();
                 // The screen text belongs to this request only.

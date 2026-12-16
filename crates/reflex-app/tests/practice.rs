@@ -137,7 +137,7 @@ impl H {
         self.heard(TranscriptUpdate::Partial(said.into()));
         self.session.handle(Input::TalkUp);
         self.heard(TranscriptUpdate::EndOfUtterance);
-        self.heard(TranscriptUpdate::Final(said.into()));
+        self.heard(TranscriptUpdate::final_text(said));
     }
 }
 
@@ -334,7 +334,7 @@ fn keeping(standing: bool) -> (Session, Arc<Keeper>) {
 fn final_of(s: &mut Session, said: &str) {
     for u in [
         TranscriptUpdate::EndOfUtterance,
-        TranscriptUpdate::Final(said.into()),
+        TranscriptUpdate::final_text(said),
     ] {
         s.handle(Input::Transcript(TranscriptEvent {
             at_unix_ms: 1,

@@ -481,10 +481,70 @@ pub struct Promotion {
     pub clean_runs: u32,
     /// Fingerprint of the slot values of the run the routine was learned
     /// from, so a replay can prove it used different values. `None` for a
-    /// routine that was not learned, and for one stored before this field:
-    /// a replay then earns no credit.
-    #[serde(default)]
-    pub learned_from: Option<u64>,
+    /// routine that was not learned, and for one stored before the
+    /// fingerprint was kept (older bodies hold `null` or a bare number,
+    /// both read as `None`): a replay then earns no credit.
+    #[serde(default, deserialize_with = "learned_from_compat")]
+    pub learned_from: Option<SlotFingerprint>,
+}
+
+/// Reads [`Promotion::learned_from`]: a fingerprint, or `None` for `null`
+/// and for the bare number older versions declared (never written).
+fn learned_from_compat<'de, D>(d: D) -> Result<Option<SlotFingerprint>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Print(SlotFingerprint),
+        Old(serde::de::IgnoredAny),
+    }
+    Ok(match Option::<Stored>::deserialize(d)? {
+        Some(Stored::Print(p)) => Some(p),
+        Some(Stored::Old(_)) | None => None,
+    })
+}
+
+/// The canonical key of one slot value in a [`SlotFingerprint`]: a 64-bit
+/// one-way hash, never the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotKey {
+    /// An entity, by its app and its identifiers (never its name).
+    Entity(u64),
+    /// Literal text, by its normalized words.
+    Words(u64),
+    /// Cannot be told apart from another value with certainty.
+    Unknown,
+}
+
+/// A one-way fingerprint of a request's slot values, per slot name. It
+/// lets the promotion rule tell "a different slot value" without keeping
+/// the values. Built by `reflex-learn` (`fingerprint_of_bindings`,
+/// `fingerprint_of_values`); stored in [`Promotion::learned_from`] as
+/// `{"slot": {"entity": n} | {"words": n} | "unknown"}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SlotFingerprint {
+    /// The key of each slot, by slot name.
+    pub slots: BTreeMap<String, SlotKey>,
+}
+
+impl SlotFingerprint {
+    /// True only when some slot certainly holds a different value: both
+    /// sides know it, in the same form (entity against entity, words
+    /// against words), and the keys differ. An entity against words, an
+    /// unknown key or a missing slot proves nothing.
+    pub fn differs_from(&self, other: &SlotFingerprint) -> bool {
+        self.slots
+            .iter()
+            .any(|(name, a)| match (a, other.slots.get(name)) {
+                (SlotKey::Entity(x), Some(SlotKey::Entity(y))) => x != y,
+                (SlotKey::Words(x), Some(SlotKey::Words(y))) => x != y,
+                _ => false,
+            })
+    }
 }
 
 impl Promotion {
@@ -1066,5 +1126,34 @@ status: shadow    # shadow | active | demoted
         assert!(!p.earned());
         p.clean_runs = 2;
         assert!(p.earned());
+    }
+
+    #[test]
+    fn learned_from_round_trips_and_old_bodies_still_load() {
+        let print = SlotFingerprint {
+            slots: BTreeMap::from([
+                ("contact".to_owned(), SlotKey::Entity(u64::MAX)),
+                ("text".to_owned(), SlotKey::Words(7)),
+                ("other".to_owned(), SlotKey::Unknown),
+            ]),
+        };
+        let p = Promotion {
+            replay_ok: true,
+            clean_runs: 1,
+            learned_from: Some(print.clone()),
+        };
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(json.contains(r#""contact":{"entity":18446744073709551615}"#));
+        assert_eq!(serde_json::from_str::<Promotion>(&json).unwrap(), p);
+        // Bodies written before the fingerprint was kept.
+        for old in [
+            r#"{"replay_ok":true,"clean_runs":1}"#,
+            r#"{"replay_ok":true,"clean_runs":1,"learned_from":null}"#,
+            r#"{"replay_ok":true,"clean_runs":1,"learned_from":12345}"#,
+        ] {
+            let p: Promotion = serde_json::from_str(old).unwrap();
+            assert_eq!((p.replay_ok, p.clean_runs, p.learned_from), (true, 1, None));
+        }
+        assert!(serde_json::from_str::<Promotion>("{}").unwrap() == Promotion::default());
     }
 }

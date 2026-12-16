@@ -74,6 +74,8 @@ final class SettingsModel: ObservableObject {
     var onPractice: () -> Void = {}
     /// Preview the yarn ball (shell only: no engine, no app, no input).
     var onPreviewYarn: () -> Void = {}
+    /// Preview "draw around": a loop round a made-up frame (shell only).
+    var onPreviewCircle: () -> Void = {}
 
     /// The optional Automation row's states.
     let automation: AutomationModel
@@ -107,6 +109,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     var onPreviewYarn: () -> Void {
         get { model.onPreviewYarn }
         set { model.onPreviewYarn = newValue }
+    }
+    var onPreviewCircle: () -> Void {
+        get { model.onPreviewCircle }
+        set { model.onPreviewCircle = newValue }
     }
     var onReadAloud: (Bool) -> Void {
         get { model.onReadAloud }
@@ -298,7 +304,8 @@ struct SettingsView: View {
                         .disabled(model.loginItem == .notFound)
                 }
             }
-            YarnBallRow(on: $model.motion.showCursor, preview: { model.onPreviewYarn() })
+            YarnBallRow(on: $model.motion.showCursor, preview: { model.onPreviewYarn() },
+                        previewCircle: { model.onPreviewCircle() })
             SettingsRow(symbol: "face.smiling", tint: Color(red: 0.62, green: 0.52, blue: 0.98), title: "Show Reflex's face",
                         detail: "A small face in the pill that shows what Reflex is doing.") {
                 Toggle("", isOn: $model.motion.showFace).toggleStyle(.switch).labelsHidden()
@@ -500,22 +507,32 @@ struct BackgroundRow: View {
 /// One setting: a tinted symbol, a title and a line, the control on the
 /// right. The same card as the onboarding's permission rows.
 /// "Show Reflex's yarn ball when it acts", with its Preview button
-/// (disabled while the toggle is off).
+/// (disabled while the toggle is off) and Preview circle ("draw around",
+/// shown even with the toggle off, as the real one is: it was asked for).
 struct YarnBallRow: View {
     @Binding var on: Bool
     let preview: () -> Void
+    var previewCircle: () -> Void = {}
 
     var body: some View {
         SettingsRow(symbol: "cursorarrow.motionlines", tint: Brand.glow, title: "Show Reflex's yarn ball when it acts",
                     detail: "A ball of yarn rolls to what Reflex acts on. It never moves your own pointer.") {
             HStack(spacing: 8) {
-                // Shell only: three made-up spots, no app touched.
-                Button("Preview") { preview() }
-                    .buttonStyle(SmallCapsule(prominent: false))
-                    .disabled(!on)
-                    // The capsule style does not dim itself when disabled.
-                    .opacity(on ? 1 : 0.4)
-                    .help("Rolls the yarn ball to three spots on the screen. Touches no app.")
+                // Stacked, so neither is cut in the narrow row.
+                VStack(alignment: .trailing, spacing: 6) {
+                    // Shell only: three made-up spots, no app touched.
+                    Button("Preview") { preview() }
+                        .buttonStyle(SmallCapsule(prominent: false))
+                        .disabled(!on)
+                        // The capsule style does not dim itself when disabled.
+                        .opacity(on ? 1 : 0.4)
+                        .help("Rolls the yarn ball to three spots on the screen. Touches no app.")
+                    // Shell only: a loop round a made-up frame, no app touched.
+                    Button("Preview circle") { previewCircle() }
+                        .buttonStyle(SmallCapsule(prominent: false))
+                        .help("Draws a loop of yarn round a made-up spot on the screen, as for \"draw around\". Touches no app.")
+                }
+                .fixedSize()
                 Toggle("", isOn: $on).toggleStyle(.switch).labelsHidden()
             }
         }

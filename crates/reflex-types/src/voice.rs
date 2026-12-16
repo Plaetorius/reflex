@@ -20,7 +20,39 @@ pub enum TranscriptUpdate {
     /// raw text.
     Heard(String),
     /// The transcript of the whole utterance. It will not change.
-    Final(String),
+    Final {
+        /// The text.
+        text: String,
+        /// What the recognizer knows of the press so far, for asking when
+        /// unsure. All defaults from a recognizer that does not say.
+        info: FinalInfo,
+    },
+}
+
+impl TranscriptUpdate {
+    /// A final with no [`FinalInfo`] (all defaults).
+    pub fn final_text(text: impl Into<String>) -> Self {
+        TranscriptUpdate::Final {
+            text: text.into(),
+            info: FinalInfo::default(),
+        }
+    }
+}
+
+/// How sure the recognizer is of a final, as it knows at the final: the
+/// recognizer's own part of a press verdict (`reflex-voice`'s
+/// `PressVerdict` adds the personal sound match, which comes later).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct FinalInfo {
+    /// The press held less audio than the recognizer's short-press limit.
+    /// False when the length is unknown (`audio_ms` 0).
+    pub short: bool,
+    /// The recognizer found no phrase clearly best: the text is the plain
+    /// transcript and deserves little trust.
+    pub low_confidence: bool,
+    /// Audio of the press up to the end of this final, in milliseconds. 0:
+    /// unknown (a recognizer that does not say).
+    pub audio_ms: u32,
 }
 
 /// One update of the live transcript, with its time.

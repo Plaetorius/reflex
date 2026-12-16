@@ -63,7 +63,7 @@ pub fn parse_line(line: &str) -> Ev {
     match v.get("ev").and_then(|e| e.as_str()) {
         Some("partial") => Ev::Transcript(TranscriptUpdate::Partial(text())),
         Some("eou") => Ev::Transcript(TranscriptUpdate::EndOfUtterance),
-        Some("final") => Ev::Transcript(TranscriptUpdate::Final(text())),
+        Some("final") => Ev::Transcript(TranscriptUpdate::final_text(text())),
         Some("done") => Ev::Done,
         Some("trace") => Ev::Trace(v.clone()),
         Some("usage") => {
@@ -322,7 +322,7 @@ mod tests {
         );
         assert_eq!(
             parse_line(r#"{"ev":"final","text":"open slack"}"#),
-            Ev::Transcript(TranscriptUpdate::Final("open slack".into()))
+            Ev::Transcript(TranscriptUpdate::final_text("open slack"))
         );
         assert_eq!(parse_line(r#"{"ev":"done"}"#), Ev::Done);
         assert!(matches!(

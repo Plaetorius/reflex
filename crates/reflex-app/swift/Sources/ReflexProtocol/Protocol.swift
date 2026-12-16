@@ -326,6 +326,33 @@ public struct Annotation: Equatable, Sendable {
     }
 }
 
+/// "Draw around …" (`circle`): the element to loop yarn round, in the same
+/// space as `pointer` (global screen points, origin at the top-left of the
+/// main display, y down), a short label, and how long the loop stays once
+/// drawn. Drawing only: nothing is pressed.
+public struct CircleTarget: Equatable, Sendable {
+    /// When the engine does not say how long.
+    public static let defaultHoldMs: UInt64 = 4000
+    /// Longer than this is taken as this (a loop never stays for good).
+    public static let maxHoldMs: UInt64 = 60_000
+
+    public let x: Double
+    public let y: Double
+    public let w: Double
+    public let h: Double
+    public let label: String?
+    public let holdMs: UInt64
+    public init(x: Double, y: Double, w: Double, h: Double, label: String? = nil,
+                holdMs: UInt64 = CircleTarget.defaultHoldMs) {
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+        self.label = label
+        self.holdMs = holdMs
+    }
+}
+
 /// What the engine is doing at a pointer target, for the shell's own
 /// drawn cursor (it never moves the real one).
 public enum PointerAction: String, Codable, Equatable, Sendable {
@@ -441,6 +468,11 @@ public enum EngineMessage: Equatable, Sendable {
     case annotateMenu(MenuAnnotation)
     /// Show-me mode is over: the yarn ball goes back.
     case annotateClear
+    /// "Draw around …": the yarn ball rolls to this element and loops yarn
+    /// round it, which stays `holdMs`. Drawing only.
+    case circle(CircleTarget)
+    /// The loop goes now (it fades and the ball goes back).
+    case circleClear
     /// A type this shell does not know (a newer engine). Ignored.
     case unknown(String)
 }
@@ -551,10 +583,13 @@ private struct Raw: Decodable {
     let step: Lenient<Int>?
     /// Lenient per target: a malformed one is left out.
     let targets: [Lenient<AutomationTarget>]?
+    /// Lenient: a hold that is not a whole number of ms reads as absent.
+    let holdMs: Lenient<Double>?
 
     enum CodingKeys: String, CodingKey {
         case type, version, mode, overlay, spend, notes, speech, permissions, settings, state, line, ms, reason, text, id
         case x, y, w, h, action, label
+        case holdMs = "hold_ms"
         case active, phrase, index, total, targets, speak, step
         case lastHeard = "last_heard"
         case lastOk = "last_ok"
@@ -665,6 +700,24 @@ extension EngineMessage {
             if step == nil { total = nil }
             return .annotateMenu(MenuAnnotation(path: path, step: step, total: total))
         case "annotate_clear": return .annotateClear
+        case "circle":
+            func finite(_ v: Double?, _ field: String) throws -> Double {
+                guard let v, v.isFinite else { throw DecodeError.missing(type: raw.type, field: field) }
+                return v
+            }
+            let w = try finite(raw.w, "w"), h = try finite(raw.h, "h")
+            guard w >= 0 else { throw DecodeError.missing(type: raw.type, field: "w") }
+            guard h >= 0 else { throw DecodeError.missing(type: raw.type, field: "h") }
+            // A missing, malformed or negative hold is the default; a huge
+            // one is capped.
+            var hold = CircleTarget.defaultHoldMs
+            if let v = raw.holdMs?.value, v.isFinite, v >= 0 {
+                hold = v >= Double(CircleTarget.maxHoldMs) ? CircleTarget.maxHoldMs : UInt64(v.rounded())
+            }
+            let label = raw.label?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .circle(CircleTarget(x: try finite(raw.x, "x"), y: try finite(raw.y, "y"), w: w, h: h,
+                                        label: label?.isEmpty == false ? label : nil, holdMs: hold))
+        case "circle_clear": return .circleClear
         case "automation":
             // A malformed target is left out; the rest still show.
             return .automation(try need(raw.targets, "targets").compactMap(\.value))

@@ -249,8 +249,10 @@ never goes through the step engine: no gate, no confirmation, no input, no
 focus change. A `Preparation` per utterance remembers what Reflex launched
 and what was running before; `mark_used` keeps an app, and `release` quits
 only launched apps that were not used. An app running before the utterance
-is never quit. Each launch and quit is logged as an `ActionRecord` (a
-process starts). PREPARE is refused (`ExecError::PrepareRefused`) for an
+is never quit. Each launch is logged as an `ActionRecord` of kind
+`prepare` and each quit of an unused launch as kind `undo` (a process
+starts or ends); a step's own actions are kind `run`. Neither is a step of
+the request. PREPARE is refused (`ExecError::PrepareRefused`) for an
 irreversible routine (`reversible: false`) or verb frame
 (`RiskClass::Irreversible`), and does nothing in dry run, after a stop, or
 without an `AppControl`.

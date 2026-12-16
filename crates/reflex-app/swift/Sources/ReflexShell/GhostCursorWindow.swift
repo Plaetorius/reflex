@@ -23,6 +23,14 @@
 // stays until the next element, `annotate_clear` or 20 s (ShowMe). The run, the paths, the strings' physics, the roll and
 // the moves are in ReflexShellCore (YarnPointer, YarnLine, YarnString,
 // Yarn, GhostCursor); this file draws them.
+//
+// "Draw around" (`circle`) uses it too: the ball rolls to the start of a
+// loop round the element, goes once round it (0.8 s) leaving a loop of yarn
+// behind, and rests at the loop's end with the label outside the loop. On
+// `circle_clear` (or its hold, a new request, Esc) the loop fades while the
+// ball goes back. With motion reduced the ball appears at the loop's end
+// and the whole loop fades in. The loop's shape and timing are YarnLoop and
+// YarnCircleTiming.
 
 import AppKit
 import ReflexProtocol
@@ -69,6 +77,11 @@ final class GhostCursorView: NSView {
     /// The pill in this view's space: the string is drawn under it (any
     /// part over the pill is left out), never over its text.
     var occluder: CGRect?
+    /// "Draw around": the loop drawn so far in this view's space (empty:
+    /// none), its alpha, and its box (the label goes outside it).
+    var loop: [CGPoint] = []
+    var loopAlpha: CGFloat = 1
+    var loopBox: CGRect?
 
     /// Clips the string's drawing to outside the pill.
     private func clipOutPill(_ ctx: CGContext) {
@@ -104,6 +117,10 @@ final class GhostCursorView: NSView {
             .font: GhostCursorView.labelFont, .foregroundColor: NSColor.white,
         ])
         let w = text.size().width + 18
+        if let loopBox {
+            let size = CGSize(width: min(w, bounds.width - 8), height: 20)
+            return (YarnLoop.labelRect(size: size, ball: centre, box: loopBox, bounds: bounds, avoid: occluder), text)
+        }
         let r = Yarn.radius * ballScale
         var x = ballAt.x + r + 7
         if x + w > bounds.maxX - 4 { x = max(ballAt.x - r - 7 - w, bounds.minX + 4) }
@@ -117,6 +134,7 @@ final class GhostCursorView: NSView {
         for p in strand { r = r.union(CGRect(x: p.x - 5, y: p.y - 6, width: 10, height: 10)) }
         if let (box, _) = labelBox() { r = r.union(box.insetBy(dx: -8, dy: -9)) }
         if let ring { r = r.union(ring.insetBy(dx: -12, dy: -12)) }
+        for p in loop { r = r.union(CGRect(x: p.x - 6, y: p.y - 7, width: 12, height: 12)) }
         return r
     }
 
@@ -151,6 +169,31 @@ final class GhostCursorView: NSView {
             ctx.setLineWidth(2.2)
             ctx.setStrokeColor(YarnTint.fill.cgColor)
             ctx.strokePath()
+        }
+        // "Draw around": the loop of yarn, under the string and the ball;
+        // a white edge, then the yarn, in a layer of its own so it fades as
+        // one.
+        if loop.count >= 2, loopAlpha > 0 {
+            let path = CGMutablePath()
+            path.move(to: loop[0])
+            for p in loop.dropFirst() { path.addLine(to: p) }
+            ctx.saveGState()
+            // Under the pill, as the string is.
+            clipOutPill(ctx)
+            ctx.setAlpha(loopAlpha)
+            ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            ctx.addPath(path)
+            ctx.setLineWidth(5.2)
+            ctx.setStrokeColor(edge)
+            ctx.strokePath()
+            ctx.addPath(path)
+            ctx.setLineWidth(2.6)
+            ctx.setStrokeColor(YarnTint.fill.cgColor)
+            ctx.strokePath()
+            ctx.endTransparencyLayer()
+            ctx.restoreGState()
         }
         let width: CGFloat = thin ? 1.1 : 1.7
         var strandPath: CGPath?
@@ -273,6 +316,13 @@ final class GhostCursorWindow {
     private var buffer: [CGPoint] = []
     /// Show-me's element frame (screen space), ringed; nil when acting.
     private var ringFrame: CGRect?
+    /// "Draw around": the loop (screen space), when the ball reached its
+    /// start, when it was cleared; nil when none.
+    private var loop: YarnLoop?
+    private var loopArrivedAt: Double?
+    private var loopClearedAt: Double?
+    /// The loop drawn so far, reused every tick.
+    private var loopBuffer: [CGPoint] = []
 
     /// Where the string leaves the pill for a target, and the pill's frame
     /// (screen space; YarnTie); nil while the pill is not on screen.
@@ -332,10 +382,37 @@ final class GhostCursorWindow {
         point(to: rest, action: .focus, label: caption, reduced: reduced, hold: true, pace: pace, ring: frame)
     }
 
+    /// "Draw around": rolls to the start of a loop round the element and
+    /// goes once round it (reduced: appears at the loop's end, the loop
+    /// fades in), then stays until hidden. Nothing is pressed.
+    func circle(_ c: CircleTarget, caption: String?, reduced: Bool, pace: Double = 1) {
+        let screens = NSScreen.screens
+        guard let main = screens.first else { return }
+        circle(frame: ScreenSpace.appKit(CGRect(x: c.x, y: c.y, width: c.w, height: c.h), mainHeight: main.frame.height),
+               caption: caption, reduced: reduced, pace: pace)
+    }
+
+    /// The same for a frame in AppKit space (the Settings preview's).
+    func circle(frame: CGRect, caption: String?, reduced: Bool, pace: Double = 1) {
+        let screens = NSScreen.screens
+        guard let main = screens.first else { return }
+        let centre = ScreenSpace.clamp(CGPoint(x: frame.midX, y: frame.midY), to: screens.map(\.frame))
+        let display = screens.first { $0.frame.contains(centre) } ?? main
+        // Clear of the menu bar and the Dock unless the element is there.
+        let area = display.visibleFrame.contains(centre) ? display.visibleFrame : display.frame
+        // The loop starts where the ball comes from: where it is, else the
+        // cat (when on that display), else the pointer.
+        var from = ballLocation ?? NSEvent.mouseLocation
+        if ballLocation == nil, let a = tie?(centre)?.point, display.frame.contains(a) { from = a }
+        let l = YarnLoop(frame: frame, within: area, from: from)
+        point(to: reduced ? l.end : l.start, action: .focus, label: caption, reduced: reduced, hold: true,
+              pace: pace, loop: l)
+    }
+
     /// Rolls to `to` (AppKit space): for the engine's targets and for the
     /// Settings preview's made-up spots.
     func point(to: CGPoint, action: PointerAction, label: String?, reduced: Bool, hold: Bool = false,
-               pace: Double = 1, ring: CGRect? = nil) {
+               pace: Double = 1, ring: CGRect? = nil, loop newLoop: YarnLoop? = nil) {
         let screens = NSScreen.screens
         guard let main = screens.first else { return }
         let frames = screens.map(\.frame)
@@ -354,6 +431,9 @@ final class GhostCursorWindow {
         run.point(to: to, action: action, anchor: a, pointer: NSEvent.mouseLocation, screens: frames,
                   reduced: reduced, now: t, hold: hold, pace: pace)
         ringFrame = ring
+        loop = newLoop
+        loopArrivedAt = nil
+        loopClearedAt = nil
         guard let from = run.position else { return }
         if !was {
             line = nil
@@ -365,6 +445,7 @@ final class GhostCursorWindow {
         }
         targets.append(to)
         if let ring { targets += [CGPoint(x: ring.minX, y: ring.minY), CGPoint(x: ring.maxX, y: ring.maxY)] }
+        if let b = newLoop?.box { targets += [CGPoint(x: b.minX, y: b.minY), CGPoint(x: b.maxX, y: b.maxY)] }
         if run.mode == .tethered, let a, !reduced {
             // Enough points for the longest the string will be.
             let n = YarnLine.pointCount(distance: max(hypot(to.x - a.x, to.y - a.y), hypot(from.x - a.x, from.y - a.y)))
@@ -380,6 +461,7 @@ final class GhostCursorWindow {
         var pts = [from, to]
         if run.mode == .tethered, let a { pts.append(a) }
         if let ring { pts += [CGPoint(x: ring.minX - 8, y: ring.minY - 8), CGPoint(x: ring.maxX + 8, y: ring.maxY + 8)] }
+        if let b = newLoop?.box { pts += [CGPoint(x: b.minX - 10, y: b.minY - 10), CGPoint(x: b.maxX + 10, y: b.maxY + 10)] }
         fit(pts, reset: !was)
         if !panel.isVisible {
             panel.alphaValue = 0
@@ -392,8 +474,9 @@ final class GhostCursorWindow {
     /// `pointer_hide`: reels back into the cat, or fades out.
     func hide() {
         guard panel.isVisible else { return }
-        // The ring goes at once; the ball reels back.
+        // The ring goes at once; the loop fades; the ball reels back.
         ringFrame = nil
+        if loop != nil, loopClearedAt == nil { loopClearedAt = now }
         run.hide(anchor: tie?(aim)?.point, now: now)
         startTimer()
     }
@@ -436,6 +519,11 @@ final class GhostCursorWindow {
         ringFrame = nil
         view.ring = nil
         view.occluder = nil
+        loop = nil
+        loopArrivedAt = nil
+        loopClearedAt = nil
+        view.loop = []
+        view.loopBox = nil
     }
 
     /// Sizes the window to cover `points` with room for the sag, the ball
@@ -466,9 +554,32 @@ final class GhostCursorWindow {
         // tie point itself is outside).
         let avoid = t0?.pill.insetBy(dx: -0.5, dy: -0.5)
         let wasTethered = run.mode == .tethered
-        let f = run.tick(now: t, anchor: a)
+        var f = run.tick(now: t, anchor: a)
         if f.gone { return stop() }
         if a != nil { lastAnchor = a }
+        // "Draw around": once at the loop's start the ball goes round it,
+        // the yarn drawn behind it.
+        var loopMoving = false
+        // While the loop is laid, the string from the cat ends at the loop's
+        // start (the loop is the rest of the yarn), not across the element.
+        var stringEnd: CGPoint?
+        loopBuffer.removeAll(keepingCapacity: true)
+        if let l = loop {
+            if loopArrivedAt == nil, run.phase == .arrived { loopArrivedAt = t }
+            let since = loopArrivedAt.map { t - $0 }
+            let cleared = loopClearedAt.map { t - $0 }
+            if let since {
+                let u = YarnCircleTiming.progress(sinceArrived: since, reduced: run.reduced)
+                if cleared == nil, !run.reduced {
+                    run.drag(to: l.point(at: u))
+                    if let p = run.position { f.position = p }
+                    stringEnd = l.start
+                }
+                l.drawn(upTo: u, into: &loopBuffer)
+            }
+            loopMoving = YarnCircleTiming.animating(sinceArrived: since, sinceCleared: cleared, reduced: run.reduced)
+            view.loopAlpha = YarnCircleTiming.alpha(sinceArrived: since, sinceCleared: cleared, reduced: run.reduced)
+        }
         let ball = CGPoint(x: f.position.x + f.pose.shift, y: f.position.y + f.pose.lift)
         var settling = false
         buffer.removeAll(keepingCapacity: true)
@@ -482,7 +593,7 @@ final class GhostCursorWindow {
                 if line == nil {
                     line = YarnLine(anchor: a, ball: ball, count: YarnLine.pointCount(distance: hypot(ball.x - a.x, ball.y - a.y)))
                 }
-                line!.step(anchor: a, ball: ball, dt: dt, avoid: avoid)
+                line!.step(anchor: a, ball: stringEnd ?? ball, dt: dt, avoid: avoid)
                 settling = !line!.atRest
                 buffer.append(contentsOf: line!.points)
             }
@@ -516,6 +627,9 @@ final class GhostCursorWindow {
         view.strand.removeAll(keepingCapacity: true)
         for p in buffer { view.strand.append(CGPoint(x: p.x - o.x, y: p.y - o.y)) }
         view.ring = ringFrame.map { $0.offsetBy(dx: -o.x, dy: -o.y) }
+        view.loop.removeAll(keepingCapacity: true)
+        for p in loopBuffer { view.loop.append(CGPoint(x: p.x - o.x, y: p.y - o.y)) }
+        view.loopBox = loop?.box.offsetBy(dx: -o.x, dy: -o.y)
         view.occluder = run.mode == .tethered ? t0?.pill.offsetBy(dx: -o.x, dy: -o.y) : nil
         let dirty = view.drawnBounds()
         view.setNeedsDisplay(lastDirty.isNull ? dirty : dirty.union(lastDirty))
@@ -523,7 +637,7 @@ final class GhostCursorWindow {
         panel.alphaValue = f.alpha
 
         // Nothing moves: sleep until the next deadline (or a new message).
-        if !f.animating && !settling {
+        if !f.animating && !settling && !loopMoving {
             timer?.invalidate()
             timer = nil
             if let wake = f.wake {

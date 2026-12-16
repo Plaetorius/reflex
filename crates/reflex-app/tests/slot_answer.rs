@@ -150,8 +150,7 @@ impl H {
             .handle(ev(TranscriptUpdate::Partial(text.into())));
         self.session.handle(Input::TalkUp);
         self.session.handle(ev(TranscriptUpdate::EndOfUtterance));
-        self.session
-            .handle(ev(TranscriptUpdate::Final(text.into())));
+        self.session.handle(ev(TranscriptUpdate::final_text(text)));
         let all = self.recorder.requests();
         (all.len() > before).then(|| all.last().cloned().unwrap())
     }

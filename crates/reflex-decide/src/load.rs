@@ -454,8 +454,15 @@ mod tests {
 
         // A swapped file of the same size no longer matches the stamp's
         // time, is hashed again and refused, and its stamp is gone.
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        let was = std::fs::metadata(&path).unwrap().modified().unwrap();
         std::fs::write(&path, b"pretend weighTS").unwrap();
+        // A later time, whatever the clock and the file system's grain.
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(was + std::time::Duration::from_secs(1))
+            .unwrap();
         let err = load_verified(spec, &path, &cfg, must_not_load).unwrap_err();
         assert!(matches!(err, ModelError::ChecksumMismatch { .. }), "{err}");
         assert!(!stamp_path(&path).exists());

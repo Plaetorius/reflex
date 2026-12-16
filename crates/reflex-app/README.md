@@ -784,9 +784,11 @@ With learning on and the fallback on (`src/learn.rs`, `reflex-learn`):
    nothing. Active after a replay with another value and two clean runs;
    the notices say when it is promoted or demoted.
 
-The fingerprint of the values a routine was learned with is kept in
-memory only (`Promotion` has no field for it): after a restart a learned
-routine can still be demoted, not promoted. `set_setting learn_enabled`
+The fingerprint of the values a routine was learned with (one-way hashes
+per slot, never the values) is stored with the routine
+(`Promotion::learned_from`), so promotion goes on after a restart; a
+demotion clears the progress and keeps it. A routine learned before it was
+stored has none: it can be demoted, not promoted. `set_setting learn_enabled`
 turns it on or off between requests (`tests/learn.rs`).
 
 ## Updated apps (route registry)
@@ -1025,10 +1027,13 @@ anything was annotated. Dry runs send nothing and read no frame.
 ### Short spoken commands
 
 On this Mac the recognizer gives each press a verdict
-(`wait_press_verdict`: short or not, confidence, the command). A short
-press (under 1.2 s) holds the fires the matcher commits at the key's
-release until the final, where its verdict is known; a short press heard
-with low confidence asks "Did you say “back”?" on the confirm prompt and
+(`wait_press_verdict`: short or not, confidence, the command). Each final
+also carries the recognizer's own part (`FinalInfo`: short, low
+confidence, audio length): a press the final says was long is never asked
+about and waits for no verdict; the verdict adds the personal sound match.
+A short press (under 1.2 s) holds the fires the matcher commits at the
+key's release until the final, where its verdict is known; a short press
+heard with low confidence asks "Did you say “back”?" on the confirm prompt and
 runs only on a yes (outcome `not_confirmed` on a no). A routine with a
 risky step keeps the gate's own confirmation instead. With no verdict (the
 fixture, typed requests) nothing changes.
@@ -1226,8 +1231,6 @@ again."
   so an entity said under another name gets no vector.
 - In real mode, the executor waits for 500 ms of user idle before driving,
   which adds latency right after the key is released.
-- A learned routine's slot fingerprint is in memory only; persisting it
-  needs a field on `reflex_types::Promotion` (see "Learning routines").
 - The shell's settings need a "Learn from planned requests" toggle
   (`set_setting learn_enabled`) and show the learned question in the
   confirm prompt as is.

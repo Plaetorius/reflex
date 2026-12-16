@@ -26,8 +26,9 @@ pub enum LearnError {
 pub struct Learned {
     /// The stored routine's id. Its status is `shadow`.
     pub routine: RoutineId,
-    /// Fingerprint of the trace's slot values, for [`crate::record_run`].
-    /// The caller keeps it with the id; the values are not kept.
+    /// Fingerprint of the trace's slot values, also stored in the
+    /// routine's [`reflex_types::Promotion::learned_from`], where
+    /// [`crate::record_run`] reads it. The values are not kept.
     pub learned_from: SlotFingerprint,
     /// Entities written to the entity cache.
     pub entities_written: usize,
@@ -103,6 +104,7 @@ impl Learner {
         let mut routine = lifted.checked.routine;
         routine.id = self.free_id(&routine.id)?;
         debug_assert_eq!(routine.status, Status::Shadow);
+        routine.promotion.learned_from = Some(lifted.checked.fingerprint.clone());
         self.store.put_routine(&routine)?;
         Ok(Learned {
             routine: routine.id,

@@ -211,8 +211,7 @@ impl H {
             .handle(ev(TranscriptUpdate::Partial(text.into())));
         self.session.handle(Input::TalkUp);
         self.session.handle(ev(TranscriptUpdate::EndOfUtterance));
-        self.session
-            .handle(ev(TranscriptUpdate::Final(text.into())));
+        self.session.handle(ev(TranscriptUpdate::final_text(text)));
     }
     fn events(&self) -> Vec<UiEvent> {
         self.events.lock().unwrap().clone()
@@ -767,14 +766,14 @@ fn a_dropped_request_or_one_never_heard_keeps_the_guard_for_the_answer() {
     h.session.handle(Input::TalkUp);
     h.session.handle(Input::Transcript(TranscriptEvent {
         at_unix_ms: now(),
-        update: TranscriptUpdate::Final("whatever".into()),
+        update: TranscriptUpdate::final_text("whatever"),
     }));
     // Never heard: an empty final.
     h.session.handle(Input::TalkDown);
     h.session.handle(Input::TalkUp);
     h.session.handle(Input::Transcript(TranscriptEvent {
         at_unix_ms: now(),
-        update: TranscriptUpdate::Final(String::new()),
+        update: TranscriptUpdate::final_text(String::new()),
     }));
     h.session.handle(Input::Typed(RIGHT.into()));
     assert_eq!(h.asked().len(), first + 1, "{:?}", h.events());

@@ -93,7 +93,7 @@ fn real_models_on_synthetic_speech() {
         for (at, update) in arrivals.join().unwrap() {
             match update {
                 TranscriptUpdate::Partial(_) if first.is_none() => first = Some(at - down),
-                TranscriptUpdate::Final(s) => {
+                TranscriptUpdate::Final { text: s, .. } => {
                     last_final = Some(at.saturating_duration_since(up));
                     finals.push(s);
                 }
@@ -202,7 +202,7 @@ fn press_with_sound(samples: Vec<f32>) -> (String, f64, reflex_voice::UtteranceS
         let finals = s.spawn(move || {
             rx.into_iter()
                 .filter_map(|e| match e.update {
-                    TranscriptUpdate::Final(f) => Some((Instant::now(), f)),
+                    TranscriptUpdate::Final { text: f, .. } => Some((Instant::now(), f)),
                     _ => None,
                 })
                 .collect::<Vec<_>>()

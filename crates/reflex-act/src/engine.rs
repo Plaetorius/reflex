@@ -22,10 +22,10 @@ use crate::{
 use reflex_ax::{dialog_context, Truth};
 use reflex_types::Selector;
 use reflex_types::{
-    ActError, ActionRecord, AppId, AxError, AxNode, AxTree, CancelToken, CheckKind, CheckOutcome,
-    CheckRecord, Clocks, ConfirmAt, ConfirmationRecord, ExecMode, GateContext, GateDecision,
-    GateInput, Predicate, RequestRecord, Routine, Rung, SlotType, SlotValue, SlotValues, Step,
-    StepAction, TemplateError, Verdict,
+    ActError, ActionKind, ActionRecord, AppId, AxError, AxNode, AxTree, CancelToken, CheckKind,
+    CheckOutcome, CheckRecord, Clocks, ConfirmAt, ConfirmationRecord, ExecMode, GateContext,
+    GateDecision, GateInput, Predicate, RequestRecord, Routine, Rung, SlotType, SlotValue,
+    SlotValues, Step, StepAction, TemplateError, Verdict,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -1203,6 +1203,7 @@ impl<'a> Draft<'a> {
         }
         let record = ActionRecord {
             request_id: self.sc.ctx.request_id.clone(),
+            kind: ActionKind::Run,
             ts_unix_ms: self.ts_unix_ms,
             request: self.sc.ctx.request.clone(),
             tier: self.sc.ctx.tier,
@@ -1772,6 +1773,7 @@ fn after_quit(
             crate::prepare::log_record(
                 exec.recorder.as_deref(),
                 sc.ctx,
+                ActionKind::Run,
                 StepAction::Quit(app.to_string()),
                 at,
                 &result,

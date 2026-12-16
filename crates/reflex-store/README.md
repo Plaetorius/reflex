@@ -42,7 +42,10 @@ can share one file.
   not enter the median. One transaction.
 - `set_status` and `set_promotion` are read-modify-write in one
   transaction; a routine that is not in the routine table is `NotFound`, so
-  a routine inside a map can never be set active.
+  a routine inside a map can never be set active. A promotion is stored in
+  the routine's JSON body with what the routine was learned from
+  (`learned_from`, a one-way fingerprint per slot); a body from before it
+  (absent, `null` or a bare number) reads as `None`.
 - `all_routines(status)`: the routine table plus every map's routines. The
   table wins on an id clash, **except** that nothing but an `app_map` routine
   overrides an `app_map` routine; a bundled map's routine wins over an

@@ -642,3 +642,67 @@ fn newer_schema_is_rejected() {
         Err(StoreError::Engine(_))
     ));
 }
+
+#[test]
+fn what_a_routine_was_learned_from_is_stored_and_old_bodies_still_load() {
+    use reflex_types::{SlotFingerprint, SlotKey};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("learned.sqlite");
+    let print = SlotFingerprint {
+        slots: BTreeMap::from([
+            ("person".to_owned(), SlotKey::Entity(u64::MAX - 1)),
+            ("text".to_owned(), SlotKey::Words(42)),
+        ]),
+    };
+    let mut r = spec();
+    r.promotion.learned_from = Some(print.clone());
+    {
+        let store = SqliteStore::open(&path).unwrap();
+        store.put_routine(&r).unwrap();
+        // Progress written later keeps it when the caller passes it on.
+        let mut p = r.promotion.clone();
+        p.replay_ok = true;
+        store.set_promotion(&r.id, p).unwrap();
+    }
+    let store = SqliteStore::open(&path).unwrap();
+    let back = store.routine(&r.id).unwrap().unwrap();
+    assert_eq!(back.promotion.learned_from, Some(print));
+    assert!(back.promotion.replay_ok);
+    drop(store);
+
+    // A body written before the fingerprint was kept: absent, null or the
+    // bare number the field once declared. All read as unknown.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let body: String = conn
+        .query_row(
+            "SELECT body FROM routines WHERE id = ?1",
+            [r.id.as_str()],
+            |x| x.get(0),
+        )
+        .unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    for old in [
+        None,
+        Some(serde_json::Value::Null),
+        Some(serde_json::json!(12345u64)),
+    ] {
+        let p = v["promotion"].as_object_mut().unwrap();
+        match old {
+            None => {
+                p.remove("learned_from");
+            }
+            Some(x) => {
+                p.insert("learned_from".into(), x);
+            }
+        }
+        conn.execute(
+            "UPDATE routines SET body = ?1 WHERE id = ?2",
+            [v.to_string(), r.id.to_string()],
+        )
+        .unwrap();
+        let store = SqliteStore::open(&path).unwrap();
+        let back = store.routine(&r.id).unwrap().unwrap();
+        assert_eq!(back.promotion.learned_from, None);
+        assert!(back.promotion.replay_ok);
+    }
+}

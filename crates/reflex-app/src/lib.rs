@@ -25,6 +25,7 @@ pub mod everyday;
 pub mod fallback;
 pub mod front;
 pub mod learn;
+pub mod locate;
 pub mod lookup;
 pub mod menus;
 pub mod outcome;

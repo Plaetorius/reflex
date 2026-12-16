@@ -355,7 +355,13 @@ fn a_learned_routine_is_promoted_by_runs_and_demoted_by_a_failed_check() {
         .learn(&t, &sec, &CancelToken::new())
         .unwrap();
     let id = &learned.routine;
-    let from = &learned.learned_from;
+    // What it was learned from is stored with the routine, not kept by
+    // the caller.
+    let stored = store.routine(id).unwrap().unwrap();
+    assert_eq!(
+        stored.promotion.learned_from.as_ref(),
+        Some(&learned.learned_from)
+    );
     let clean = |slots| Run {
         result: RunResult::Clean,
         slots,
@@ -364,13 +370,13 @@ fn a_learned_routine_is_promoted_by_runs_and_demoted_by_a_failed_check() {
     // The same person, at run time an entity under another display name,
     // or as plain words: not a different value, no credit.
     for same in [contact("Maria G.", "U3"), words("Maria Garcia")] {
-        let t = record_run(store.as_ref(), id, from, &clean(same)).unwrap();
+        let t = record_run(store.as_ref(), id, &clean(same)).unwrap();
         assert_eq!(t.reason, Reason::SameSlotsBeforeReplay);
     }
     let other = contact("Wei Chen", "U4");
-    record_run(store.as_ref(), id, from, &clean(other.clone())).unwrap();
-    record_run(store.as_ref(), id, from, &clean(other.clone())).unwrap();
-    let t = record_run(store.as_ref(), id, from, &clean(other.clone())).unwrap();
+    record_run(store.as_ref(), id, &clean(other.clone())).unwrap();
+    record_run(store.as_ref(), id, &clean(other.clone())).unwrap();
+    let t = record_run(store.as_ref(), id, &clean(other.clone())).unwrap();
     assert_eq!(t.status, Status::Active);
     let active = store.routine(id).unwrap().unwrap();
     assert_eq!(active.status, Status::Active);
@@ -384,11 +390,15 @@ fn a_learned_routine_is_promoted_by_runs_and_demoted_by_a_failed_check() {
         result: RunResult::CheckFailed,
         slots: other,
     };
-    let t = record_run(store.as_ref(), id, from, &failed).unwrap();
+    let t = record_run(store.as_ref(), id, &failed).unwrap();
     assert_eq!(t.status, Status::Demoted);
     let demoted = store.routine(id).unwrap().unwrap();
     assert_eq!(demoted.status, Status::Demoted);
     assert!(!demoted.promotion.replay_ok);
+    assert_eq!(
+        demoted.promotion.learned_from.as_ref(),
+        Some(&learned.learned_from)
+    );
 }
 
 #[test]

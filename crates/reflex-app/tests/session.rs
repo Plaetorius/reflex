@@ -286,7 +286,7 @@ fn partials_only_prepare_and_the_action_commits_at_end_of_utterance() {
         "{:?}",
         h.events()
     );
-    h.heard(TranscriptUpdate::Final(OPEN_MARIA.into()));
+    h.heard(TranscriptUpdate::final_text(OPEN_MARIA));
     assert_eq!(mic.stops.load(Ordering::SeqCst), 1);
     assert_eq!(h.recorder.requests().len(), 1, "one record per request");
     assert!(h.recorder.requests()[0].ok);
@@ -338,7 +338,7 @@ fn an_irreversible_request_waits_for_the_final_and_the_prompt() {
         "no prompt before the final"
     );
     assert!(h.world.sent_messages().is_empty());
-    h.heard(TranscriptUpdate::Final(SEND.into()));
+    h.heard(TranscriptUpdate::final_text(SEND));
     assert_eq!(answer.asked.load(Ordering::SeqCst), 1, "{:?}", h.events());
     assert_eq!(
         h.world.sent_messages().len(),
@@ -492,7 +492,7 @@ fn spoken(mic: &Arc<Mic>, sounds: &Arc<Sounds>, said: &str) -> H {
     h.heard(TranscriptUpdate::Partial(said.into()));
     h.session.handle(Input::TalkUp);
     h.heard(TranscriptUpdate::EndOfUtterance);
-    h.heard(TranscriptUpdate::Final(said.into()));
+    h.heard(TranscriptUpdate::final_text(said));
     h
 }
 
@@ -589,7 +589,7 @@ fn a_typed_line_and_the_same_final_give_the_same_decision_and_deliveries() {
         spoken.session.handle(Input::TalkDown);
         spoken.session.handle(Input::TalkUp);
         spoken.heard(TranscriptUpdate::EndOfUtterance);
-        spoken.heard(TranscriptUpdate::Final(text.into()));
+        spoken.heard(TranscriptUpdate::final_text(text));
 
         let (t, s) = (outcome(&typed), outcome(&spoken));
         assert!(
@@ -1254,7 +1254,7 @@ fn spoken_with_phrases(updates: &[TranscriptUpdate]) -> H {
 fn a_final_with_its_heard_runs() {
     let h = spoken_with_phrases(&[
         TranscriptUpdate::Heard(SEND.into()),
-        TranscriptUpdate::Final(SEND.into()),
+        TranscriptUpdate::final_text(SEND),
     ]);
     assert_eq!(h.world.sent_messages().len(), 1, "{:?}", h.events());
 }
@@ -1263,14 +1263,14 @@ fn a_final_with_its_heard_runs() {
 fn a_final_whose_heard_dropped_a_negation_is_matched_as_heard() {
     let h = spoken_with_phrases(&[
         TranscriptUpdate::Heard(format!("don't {SEND}")),
-        TranscriptUpdate::Final(SEND.into()),
+        TranscriptUpdate::final_text(SEND),
     ]);
     assert!(h.world.sent_messages().is_empty(), "{:?}", h.events());
 }
 
 #[test]
 fn a_final_with_no_heard_while_phrases_are_active_runs_nothing() {
-    let h = spoken_with_phrases(&[TranscriptUpdate::Final(SEND.into())]);
+    let h = spoken_with_phrases(&[TranscriptUpdate::final_text(SEND)]);
     assert!(h.world.sent_messages().is_empty());
     assert!(notices(&h)
         .iter()
@@ -1284,7 +1284,7 @@ fn a_heard_is_not_reused_by_the_next_press() {
     h.session.handle(Input::TalkDown);
     h.session.handle(Input::TalkUp);
     h.heard(TranscriptUpdate::EndOfUtterance);
-    h.heard(TranscriptUpdate::Final(SEND.into()));
+    h.heard(TranscriptUpdate::final_text(SEND));
     assert!(h.world.sent_messages().is_empty(), "{:?}", h.events());
     assert!(notices(&h)
         .iter()

@@ -501,8 +501,12 @@ is compared with them, and a verdict combines that with the recognizer.
   `wait_press_verdict(timeout) -> Option<PressVerdict>` (waits for the
   sound vectors, about 35 ms). `PressVerdict { short, confidence (High or
   Low), score_lead, sound_lead, source (Agree, Score, Exemplars, Disagree),
-  command, sound }`. The `Final` event is unchanged: carrying this in it
-  needs a field in `reflex_types::TranscriptUpdate::Final`.
+  command, sound }`. The `Final` event carries the recognizer's part at
+  once: `Final { text, info: FinalInfo { short, low_confidence, audio_ms }
+  }`, `audio_ms` from the helper's `final` line (the press's audio up to
+  that segment's end), `short` by the same limit, `low_confidence` from
+  the hypotheses. A helper that sends no `audio_ms` gives 0 and `short`
+  false (unknown).
 - Rules: a command counts from 1 exemplar, and only if one of the phrase
   lists holds it. A match is clear at cosine 0.80 or more with a lead of
   0.10. Recognizer phrase and clear match agree (or the recognizer's

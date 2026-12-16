@@ -42,7 +42,8 @@
 //     {"ev":"partial","text":"...","at_unix_ms":N}  the whole utterance so far, replaces
 //                                     the previous one
 //     {"ev":"eou","at_unix_ms":N}     end of utterance (model token or key up)
-//     {"ev":"final","text":"...","at_unix_ms":N}  transcript of the segment that just ended
+//     {"ev":"final","text":"...","at_unix_ms":N,"audio_ms":N}  transcript of the segment that
+//                                     just ended; audio_ms: audio of the press up to its end
 //     {"ev":"clip","started_unix_ms":N,"pcm16":"<base64 i16 LE>"}  (--live only) the
 //                                     audio of the whole held utterance, sent at key up
 //                                     before the last final
@@ -531,7 +532,10 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
                 out.send(["ev": "trace", "final_from_partial": true])
             }
         }
-        out.send(["ev": "final", "text": text, "heard": heard, "partial": partial])
+        // Audio of the press up to the end of this segment: the final's
+        // `audio_ms` (the library calls a press short by it).
+        let audioMs = (segmentStartSamples + samples.count) / 16
+        out.send(["ev": "final", "text": text, "heard": heard, "partial": partial, "audio_ms": audioMs])
         finalsThisUtterance += 1
         // After the final is out: the final model's per-token times, merged
         // into words and moved from segment time to utterance time.
@@ -719,7 +723,7 @@ final class UnifiedEngine: Engine, @unchecked Sendable {
     func end() async throws {
         let text = try await mgr.finish()
         out.send(["ev": "eou"])
-        out.send(["ev": "final", "text": text])
+        out.send(["ev": "final", "text": text, "audio_ms": utteranceSamples / 16])
         try await mgr.reset()
     }
 }

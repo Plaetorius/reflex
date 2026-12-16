@@ -137,7 +137,7 @@ fn feed_timed(m: &mut Matcher, text: &str, t0: u64) -> Result<Fed, String> {
         let us = start.elapsed().as_secs_f64() * 1e6;
         match ev.update {
             TranscriptUpdate::Partial(_) => fed.partial_us.push(us),
-            TranscriptUpdate::Final(_) => fed.final_us.push(us),
+            TranscriptUpdate::Final { .. } => fed.final_us.push(us),
             TranscriptUpdate::EndOfUtterance | TranscriptUpdate::Heard(_) => {}
         }
         fed.decisions.extend(out);

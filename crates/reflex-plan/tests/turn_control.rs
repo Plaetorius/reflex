@@ -96,10 +96,19 @@ fn plan_keys(
     (result, keys, start.elapsed())
 }
 
+/// The pause in [`stale_turn`] when the provider can cancel: long, so a
+/// wait that sat through it (at least this long) is told apart from one
+/// that skipped it (well under half) whatever the machine's speed.
+const LONG_PAUSE: Duration = Duration::from_secs(60);
+
 fn stale_turn() -> Turn {
+    stale_turn_pausing(Duration::from_millis(600))
+}
+
+fn stale_turn_pausing(pause: Duration) -> Turn {
     Turn::new()
         .delta(&line("a"))
-        .delay(Duration::from_millis(600))
+        .delay(pause)
         .delta(&(line("b") + DONE))
 }
 
@@ -107,7 +116,7 @@ fn stale_turn() -> Turn {
 fn check_failed_cancels_the_stale_turn_when_the_provider_can() {
     let p = ScriptedProvider::new();
     p.set_cancel_supported(true);
-    p.push_turn(stale_turn());
+    p.push_turn(stale_turn_pausing(LONG_PAUSE));
     p.push_turn(Turn::text(&(line("c") + DONE)));
     let planner = text_planner(&p);
     let (result, keys, took) = plan_keys(&planner, |k| {
@@ -122,7 +131,12 @@ fn check_failed_cancels_the_stale_turn_when_the_provider_can() {
     assert_eq!(p.cancels(), 1);
     assert_eq!(planner.last_stats().turns_cancelled, 1);
     assert_eq!(planner.last_stats().replans, 1);
-    assert!(took < Duration::from_millis(450), "{took:?}");
+    assert_eq!(
+        planner.last_stats().discarded_steps,
+        0,
+        "the rest was never read"
+    );
+    assert!(took < LONG_PAUSE / 2, "{took:?}");
 }
 
 #[test]
@@ -151,7 +165,11 @@ fn stop_cancels_the_turn_so_the_next_request_starts_at_once() {
     for supported in [true, false] {
         let p = ScriptedProvider::new();
         p.set_cancel_supported(supported);
-        p.push_turn(stale_turn());
+        p.push_turn(if supported {
+            stale_turn_pausing(LONG_PAUSE)
+        } else {
+            stale_turn()
+        });
         p.push_turn(Turn::text(&(line("c") + DONE)));
         let planner = text_planner(&p);
         let (result, keys, _) = plan_keys(&planner, |_| Feedback::Stop);
@@ -164,7 +182,7 @@ fn stop_cancels_the_turn_so_the_next_request_starts_at_once() {
         result.unwrap();
         assert_eq!(keys, vec!["c"]);
         if supported {
-            assert!(took < Duration::from_millis(450), "{took:?}");
+            assert!(took < LONG_PAUSE / 2, "{took:?}");
         } else {
             assert!(took >= Duration::from_millis(500), "{took:?}");
         }
@@ -178,7 +196,7 @@ fn a_cancelled_request_cancels_its_turn() {
     p.push_turn(
         Turn::new()
             .delta(&line("a"))
-            .delay(Duration::from_secs(5))
+            .delay(LONG_PAUSE)
             .delta(&(line("b") + DONE)),
     );
     p.push_turn(Turn::text(&(line("c") + DONE)));
@@ -190,12 +208,12 @@ fn a_cancelled_request_cancels_its_turn() {
         Feedback::Ok
     });
     assert_eq!(result, Err(PlanError::Llm(LlmError::Cancelled)));
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(start.elapsed() < LONG_PAUSE / 2, "{:?}", start.elapsed());
     assert_eq!(p.cancels(), 1);
     let (result, keys, took) = plan_keys(&planner, |_| Feedback::Ok);
     result.unwrap();
     assert_eq!(keys, vec!["c"]);
-    assert!(took < Duration::from_millis(450), "{took:?}");
+    assert!(took < LONG_PAUSE / 2, "{took:?}");
 }
 
 struct StaticScreen;

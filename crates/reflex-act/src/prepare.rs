@@ -29,8 +29,8 @@
 
 use crate::{ExecError, Executor, RunContext};
 use reflex_types::{
-    ActError, ActionRecord, AppId, Clocks, ExecMode, KillSwitch, Predicate, Recorder, RiskClass,
-    Routine, StepAction, VerbFrame,
+    ActError, ActionKind, ActionRecord, AppId, Clocks, ExecMode, KillSwitch, Predicate, Recorder,
+    RiskClass, Routine, StepAction, VerbFrame,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -295,6 +295,7 @@ pub(crate) fn watch_and_undo(
                             log_record(
                                 recorder.as_deref(),
                                 &ctx,
+                                ActionKind::Undo,
                                 StepAction::Quit(app.to_string()),
                                 started,
                                 &result,
@@ -463,8 +464,9 @@ impl Executor {
     /// and for an app Reflex quit in the last [`RECENT_QUIT`] (a launch of
     /// an app still terminating is queued and relaunches it). Refused after
     /// a stop request. Never asks the gate or the confirmer, never posts
-    /// input. Each launch is logged as one [`ActionRecord`] (a process
-    /// starts); dry run logs nothing and launches nothing. A launch that
+    /// input. Each launch is logged as one [`ActionRecord`] of kind
+    /// [`ActionKind::Prepare`] (a process starts), and the quit that undoes
+    /// it unused as [`ActionKind::Undo`]; dry run logs nothing and launches nothing. A launch that
     /// returned an error may still land later: it counts as launched, so
     /// [`Executor::release`] undoes it when unused.
     pub fn prepare(
@@ -520,6 +522,7 @@ impl Executor {
         let result = apps.launch_hidden(what.app);
         self.log(
             prep,
+            ActionKind::Prepare,
             StepAction::Launch(what.app.to_string()),
             started,
             &result,
@@ -575,7 +578,13 @@ impl Executor {
                         if !self.kill.stop_requested() {
                             let started = Instant::now();
                             let result = apps.quit_process(app, pid);
-                            self.log(&prep, StepAction::Quit(app.to_string()), started, &result);
+                            self.log(
+                                &prep,
+                                ActionKind::Undo,
+                                StepAction::Quit(app.to_string()),
+                                started,
+                                &result,
+                            );
                         }
                     }
                 }
@@ -583,7 +592,13 @@ impl Executor {
                     if !self.kill.stop_requested() {
                         let started = Instant::now();
                         let result = apps.quit(app);
-                        self.log(&prep, StepAction::Quit(app.to_string()), started, &result);
+                        self.log(
+                            &prep,
+                            ActionKind::Undo,
+                            StepAction::Quit(app.to_string()),
+                            started,
+                            &result,
+                        );
                     }
                 }
             }
@@ -606,17 +621,28 @@ impl Executor {
     fn log(
         &self,
         prep: &Preparation,
+        kind: ActionKind,
         action: StepAction,
         started: Instant,
         result: &Result<(), ActError>,
     ) {
-        log_record(self.recorder.as_deref(), &prep.ctx, action, started, result);
+        log_record(
+            self.recorder.as_deref(),
+            &prep.ctx,
+            kind,
+            action,
+            started,
+            result,
+        );
     }
 }
 
+/// Logs one action outside a step (a preparation's launch, its undo, a
+/// quit sent again) as an [`ActionRecord`] of `kind`.
 pub(crate) fn log_record(
     recorder: Option<&dyn Recorder>,
     ctx: &RunContext,
+    kind: ActionKind,
     action: StepAction,
     started: Instant,
     result: &Result<(), ActError>,
@@ -627,6 +653,7 @@ pub(crate) fn log_record(
     let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let record = ActionRecord {
         request_id: ctx.request_id.clone(),
+        kind,
         ts_unix_ms: reflex_types::now_unix_ms(),
         request: ctx.request.clone(),
         tier: ctx.tier,

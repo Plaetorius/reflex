@@ -39,6 +39,7 @@ fn ctx(task: &str) -> LineContext {
 fn action(step: usize) -> ActionRecord {
     ActionRecord {
         request_id: "r".into(),
+        kind: reflex_types::ActionKind::Run,
         ts_unix_ms: 1,
         request: "req".into(),
         tier: Tier::Reflex,

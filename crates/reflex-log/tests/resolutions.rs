@@ -123,6 +123,7 @@ fn record_everything(log: &RequestLog) {
     });
     log.record(&ActionRecord {
         request_id: id.into(),
+        kind: reflex_types::ActionKind::Run,
         ts_unix_ms: 1,
         request: format!("dm {CONTACT} {MESSAGE}"),
         tier: Tier::Reflex,
@@ -152,6 +153,7 @@ fn record_everything(log: &RequestLog) {
         error: None,
         ..ActionRecord {
             request_id: id.into(),
+            kind: reflex_types::ActionKind::Run,
             ts_unix_ms: 2,
             request: String::new(),
             tier: Tier::Reflex,

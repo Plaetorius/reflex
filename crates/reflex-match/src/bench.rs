@@ -210,7 +210,7 @@ pub fn simulate(text: &str, t0: u64, step_ms: u64) -> Vec<TranscriptEvent> {
         push(TranscriptUpdate::Partial(words.join(" ")));
     }
     push(TranscriptUpdate::EndOfUtterance);
-    push(TranscriptUpdate::Final(text.to_owned()));
+    push(TranscriptUpdate::final_text(text));
     events
 }
 

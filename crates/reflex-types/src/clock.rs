@@ -80,11 +80,42 @@ pub struct ConfirmationRecord {
     pub answered_after_ms: Option<u64>,
 }
 
+/// Why an action ran.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionKind {
+    /// A step of what the user asked for.
+    #[default]
+    Run,
+    /// Done ahead while the user still speaks (a hidden launch): not part
+    /// of what was asked, invisible unless used.
+    Prepare,
+    /// Takes back a preparation that went unused (quits the app it
+    /// launched).
+    Undo,
+}
+
+impl ActionKind {
+    /// True for [`ActionKind::Run`].
+    pub fn is_run(&self) -> bool {
+        *self == ActionKind::Run
+    }
+}
+
+/// The routine id older versions put on the records of a preparation
+/// (launches and their undo) before [`ActionRecord::kind`] existed.
+pub const LEGACY_PREPARE_ROUTINE: &str = "prepare";
+
 /// One line of the benchmark log: one action of one request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionRecord {
     /// Identifier shared by every action of the same request.
     pub request_id: String,
+    /// Why the action ran. A preparation and its undo share the request's
+    /// id but are not steps of it. Absent in older lines (read as `run`,
+    /// see [`ActionRecord::effective_kind`]) and not written for `run`.
+    #[serde(default, skip_serializing_if = "ActionKind::is_run")]
+    pub kind: ActionKind,
     /// Wall clock at the start of the action, Unix milliseconds.
     pub ts_unix_ms: u64,
     /// The request text. Stays on the machine.
@@ -136,6 +167,24 @@ pub struct ActionRecord {
     /// The error, when it failed.
     #[serde(default)]
     pub error: Option<String>,
+}
+
+impl ActionRecord {
+    /// The record's kind, reading older lines too: a record with no kind
+    /// that carries the routine id [`LEGACY_PREPARE_ROUTINE`] is a
+    /// preparation's launch ([`ActionKind::Prepare`]) or, for a quit, its
+    /// undo ([`ActionKind::Undo`]).
+    pub fn effective_kind(&self) -> ActionKind {
+        let legacy = self
+            .routine
+            .as_ref()
+            .is_some_and(|r| r.as_str() == LEGACY_PREPARE_ROUTINE);
+        match (self.kind, legacy, &self.action) {
+            (ActionKind::Run, true, StepAction::Quit(_)) => ActionKind::Undo,
+            (ActionKind::Run, true, _) => ActionKind::Prepare,
+            (k, _, _) => k,
+        }
+    }
 }
 
 /// Receives one record per action. Implemented by the benchmark logger.
@@ -399,5 +448,58 @@ mod tests {
         // Older lines without the new fields still read.
         let old: ResolutionRecord = serde_json::from_str(r#"{"request_id":"r"}"#).unwrap();
         assert_eq!(old.retries, 0);
+    }
+
+    fn action(kind: ActionKind, routine: Option<&str>, action: StepAction) -> ActionRecord {
+        ActionRecord {
+            request_id: "r1".into(),
+            kind,
+            ts_unix_ms: 1,
+            request: String::new(),
+            tier: Tier::Reflex,
+            routine: routine.map(RoutineId::from),
+            step_index: 0,
+            rung: action.rung(),
+            action,
+            mode: ExecMode::Background,
+            clocks: Clocks::default(),
+            check: None,
+            gate: None,
+            confirmation: None,
+            retries: 0,
+            usage: LlmUsage::default(),
+            local_model_calls: 0,
+            skipped: false,
+            ok: true,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn an_action_kind_is_written_only_when_not_run_and_old_lines_still_read() {
+        let launch = || StepAction::Launch("com.example.app".into());
+        let run = action(ActionKind::Run, Some("app.open"), launch());
+        let json = serde_json::to_string(&run).unwrap();
+        assert!(!json.contains("\"kind\""), "{json}");
+        assert_eq!(serde_json::from_str::<ActionRecord>(&json).unwrap(), run);
+        let prep = action(ActionKind::Prepare, None, launch());
+        let json = serde_json::to_string(&prep).unwrap();
+        assert!(json.contains(r#""kind":"prepare""#), "{json}");
+        assert_eq!(serde_json::from_str::<ActionRecord>(&json).unwrap(), prep);
+        // A line written before `kind`, under the interim routine id: its
+        // launch is a preparation, its quit the undo; other lines are runs.
+        let old = |a| {
+            let line = serde_json::to_string(&action(ActionKind::Run, Some("prepare"), a)).unwrap();
+            serde_json::from_str::<ActionRecord>(&line).unwrap()
+        };
+        let old_launch = old(launch());
+        assert_eq!(old_launch.kind, ActionKind::Run);
+        assert_eq!(old_launch.effective_kind(), ActionKind::Prepare);
+        assert_eq!(
+            old(StepAction::Quit("com.example.app".into())).effective_kind(),
+            ActionKind::Undo
+        );
+        assert_eq!(run.effective_kind(), ActionKind::Run);
+        assert_eq!(prep.effective_kind(), ActionKind::Prepare);
     }
 }

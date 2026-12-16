@@ -93,7 +93,7 @@ fn a_press_being_heard_when_reflex_starts_speaking_is_dropped() {
     // What the microphone delivers after that runs nothing.
     s.handle(Input::TalkUp);
     heard(&mut s, TranscriptUpdate::EndOfUtterance);
-    heard(&mut s, TranscriptUpdate::Final("mute fixture".into()));
+    heard(&mut s, TranscriptUpdate::final_text("mute fixture"));
     s.handle(Input::TranscriptClosed(1));
     assert!(
         recorder.records().is_empty(),

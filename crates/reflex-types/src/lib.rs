@@ -42,8 +42,8 @@ mod voice;
 
 pub use cancel::CancelToken;
 pub use clock::{
-    ActionRecord, CheckRecord, Clocks, ConfirmationRecord, IntentRecord, Recorder, RequestRecord,
-    RequestSource, ResolutionRecord, SlotRecord,
+    ActionKind, ActionRecord, CheckRecord, Clocks, ConfirmationRecord, IntentRecord, Recorder,
+    RequestRecord, RequestSource, ResolutionRecord, SlotRecord, LEGACY_PREPARE_ROUTINE,
 };
 pub use decide::{
     DecideAnswer, DecideContext, DecideError, DecideKind, DecideQuestion, DecisionModel, Embedder,
@@ -70,8 +70,9 @@ pub use menu::MenuItem;
 pub use predicate::{CmpOp, ParseError, Predicate, TextOp};
 pub use risk::{ConfirmAt, Confirmer, GateContext, GateDecision, GateInput, SafetyGate, Verdict};
 pub use routine::{
-    CheckKind, ChooseVia, Debt, Direction, Promotion, Route, RouteStats, Routine, Rung, Source,
-    Stats, Status, Step, StepAction, Thresholds, ValidFor, ValidationIssue,
+    CheckKind, ChooseVia, Debt, Direction, Promotion, Route, RouteStats, Routine, Rung,
+    SlotFingerprint, SlotKey, Source, Stats, Status, Step, StepAction, Thresholds, ValidFor,
+    ValidationIssue,
 };
 pub use slots::{Missing, Resolve, SlotSpec, SlotType, SlotValue, SlotValues};
 pub use store::{Store, StoreError};
@@ -82,6 +83,6 @@ pub use vocab::{
     Alias, AliasOrigin, Correction, CorrectionRecord, CorrectionRule, Term, TermSource,
 };
 pub use voice::{
-    AudioClip, EntitySound, SoundRecord, Transcriber, TranscriptEvent, TranscriptUpdate,
+    AudioClip, EntitySound, FinalInfo, SoundRecord, Transcriber, TranscriptEvent, TranscriptUpdate,
     UtteranceSound, VoiceError, WordSound,
 };

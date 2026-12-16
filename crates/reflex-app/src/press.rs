@@ -1,8 +1,12 @@
 //! Short spoken commands: asking when unsure, the personal sound
 //! exemplars, and the listening state while the release tail is captured.
 //!
-//! The recognizer's side channels (`LocalTranscriber::wait_press_verdict`,
-//! `set_exemplars`, `is_capturing`) are not on the `Transcriber` trait;
+//! A press's final carries the recognizer's own part of the verdict
+//! (`reflex_types::FinalInfo`: short, low confidence, audio length); a
+//! press the final says was long is never asked about and waits for
+//! nothing. The rest, the personal sound match, comes later through side
+//! channels (`LocalTranscriber::wait_press_verdict`, `set_exemplars`,
+//! `is_capturing`), which are not on the `Transcriber` trait;
 //! they reach the session as closures in [`PressParts`], so tests use
 //! fakes and the fixture world has none.
 //!
@@ -75,6 +79,14 @@ pub fn unsure_of(verdict: &PressVerdict, heard: &str) -> Option<String> {
         .filter(|c| !c.trim().is_empty())
         .unwrap_or_else(|| heard.trim().to_owned());
     (!words.is_empty()).then_some(words)
+}
+
+/// True when a press's final says it held at least the short-press limit
+/// of audio: such a press is never asked about ([`unsure_of`] needs a
+/// short press), so its verdict need not be waited for. False when the
+/// final does not know the length (`audio_ms` 0).
+pub fn long_by_final(info: &reflex_types::FinalInfo) -> bool {
+    info.audio_ms > 0 && !info.short
 }
 
 /// The exemplars of this Mac, shared between the session and the threads

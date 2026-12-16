@@ -82,6 +82,7 @@ fn run(
 fn action(request_id: &str, request: &str, typed: &str) -> ActionRecord {
     ActionRecord {
         request_id: request_id.into(),
+        kind: reflex_types::ActionKind::Run,
         ts_unix_ms: T0,
         request: request.into(),
         tier: Tier::Reflex,
@@ -749,26 +750,32 @@ fn tail_prints_the_last_lines_then_follows() {
 
     // Follow: a run arrives, a label rewrite happens, then a hand capture.
     // Each new line is printed once; the rewrite prints nothing.
+    // The writer starts once the tail follows (its first `keep_going`), so
+    // no write lands before the tail's starting point.
     let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let following = Arc::new(std::sync::Barrier::new(2));
     let writer = {
         let log = Arc::clone(&log);
         let path = dir.log();
+        let following = Arc::clone(&following);
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(60));
+            following.wait();
             log.write_request(&known_runs()[7]).unwrap();
-            std::thread::sleep(Duration::from_millis(60));
             let s = Store::new(&path);
             let mut l = s.load().unwrap();
             let id = l.unlabeled_ids()[0].clone();
             l.get_mut(&id).unwrap().label = label(Tier::Reflex);
             s.save(&mut l).unwrap();
-            std::thread::sleep(Duration::from_millis(60));
             s.add(Source::Voice, "spoken later").unwrap();
         })
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let seen = Arc::clone(&buf);
+    let first = std::sync::Once::new();
     let keep_going = move || {
+        first.call_once(|| {
+            following.wait();
+        });
         let s = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
         !s.contains("spoken later") && Instant::now() < deadline
     };

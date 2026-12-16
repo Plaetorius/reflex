@@ -30,7 +30,7 @@
 //! Rejection messages name steps and fields by position, never by the text
 //! they hold, so they are safe to log.
 
-use crate::promote::SlotFingerprint;
+use crate::promote::{FingerprintOf, SlotFingerprint};
 use crate::recorder::TraceSecrets;
 use reflex_plan::{slot_values, REDACTED};
 use reflex_types::{
