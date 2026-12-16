@@ -288,8 +288,10 @@ impl Matcher {
                     .or_insert_with(|| b.clone());
             }
         }
+        let mut tier1 = Tier1::new(routines, &names, resolver, frames, config.ambiguity_margin);
+        tier1.set_app_names(app_names.clone());
         Ok(Matcher {
-            tier1: Tier1::new(routines, &names, resolver, frames, config.ambiguity_margin),
+            tier1,
             config,
             bundles,
             app_names,
@@ -417,8 +419,10 @@ impl Matcher {
         self
     }
 
-    /// Sets the frontmost app, given to the decision model as context.
+    /// Sets the frontmost app, given to the decision model as context. It
+    /// also breaks a tie between loose tier 1 matches ([`Tier1`]).
     pub fn set_frontmost_app(&mut self, app: Option<AppId>) {
+        self.tier1.set_frontmost(app.clone());
         self.frontmost_app = app;
     }
 
@@ -438,6 +442,7 @@ impl Matcher {
     /// routine (`Open Zorblax Beta`), never from its bundle identifier.
     pub fn add_app_name(&mut self, display: &str, keys: &[&str]) {
         self.app_names.set(display, keys);
+        self.tier1.set_app_names(self.app_names.clone());
     }
 
     /// The display names of the apps this matcher knows, for
@@ -521,7 +526,11 @@ impl Matcher {
     /// tier 1 matches (a clause that names no app may borrow the app of the
     /// clause before it), otherwise the whole request.
     fn clauses(&self, words: &[String]) -> Result<Vec<Clause>, MatchError> {
-        let whole = self.tier1.match_words(words.to_vec())?;
+        // The whole request as written first, then its clauses, and only
+        // then the whole request loosely: a loose slot would otherwise
+        // swallow the second clause (`open {channel}` taking `slack and dm
+        // jack smith`).
+        let whole = self.tier1.match_words_strict(words.to_vec())?;
         if whole.confident().is_some() {
             return Ok(vec![Clause {
                 words: words.to_vec(),
@@ -565,7 +574,7 @@ impl Matcher {
         }
         Ok(vec![Clause {
             words: words.to_vec(),
-            result: whole,
+            result: self.tier1.match_words(words.to_vec())?,
         }])
     }
 

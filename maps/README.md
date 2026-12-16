@@ -16,11 +16,11 @@ forced to `shadow` and loses its links and calls (D13, D21).
 | `chrome.yaml` | `chrome` | `com.google.Chrome` | 3 | 1 |
 | `mail.yaml` | `mail` | `com.apple.mail` | 6 | 1 |
 | `system-settings.yaml` | `system_settings` | `com.apple.systempreferences` | 16 | 1 |
-| `obsidian.yaml` | `obsidian` | `md.obsidian` | 1 | 1 |
-| `notes.yaml` | `notes` | `com.apple.Notes` | 1 | 1 |
-| `calendar.yaml` | `calendar` | `com.apple.iCal` | 6 | 1 |
+| `obsidian.yaml` | `obsidian` | `md.obsidian` | 11 | 1 |
+| `notes.yaml` | `notes` | `com.apple.Notes` | 8 | 1 |
+| `calendar.yaml` | `calendar` | `com.apple.iCal` | 16 | 5 |
 
-59 routines, 48 of them outside the fixture; 24 active. Obsidian, Notes and Calendar
+86 routines, 75 of them outside the fixture; 24 active. Obsidian, Notes and Calendar
 are the MVP apps; their maps are written from the real-app trial of
 2026-12-15 (`crates/reflex-trials`).
 
@@ -132,6 +132,19 @@ percent-encoded.
    without the map's check does not count as evidence for that check. A step that creates something (a new
    note) carries `always: true` so it is never skipped because its check
    already holds.
+
+   **Candidates.** The everyday routines added on 2026-12-15 to the
+   Obsidian, Notes and Calendar maps were never run. The types have no
+   "candidate" status, so they are `shadow` with the usual comment, and
+   each file's block of candidates says so in a header.
+
+   **`always` and the goal.** When any step of a routine is `always`, the
+   executor skips the goal check before acting and checks the goal only
+   afterwards. The candidates use this for commands that act every time:
+   toggles, moving to the next period, and opening an input (quick
+   switcher, command palette, search). Then a step that opens an input is
+   never skipped because some other text field already has focus, and
+   typing only follows a check that the input has focus.
 8. **Sources.** Every URL scheme, pane id and shortcut has its source URL in
    a comment in its file. Anything that could not be verified was left out,
    and each file's header says what and why.
@@ -184,8 +197,11 @@ routine built only from documented launches or URLs, `no` for shadow.
 | obsidian | `obsidian.new_note_with_text` | 3 | keyboard (both routes end by typing) | active | yes | - | real trial (3/3 per route, act-recheck2.json) |
 | notes | `notes.new_note_with_text` | 3 | keyboard (both routes end by typing) | active | yes | - | real trial (3/3 per route with the map's check, act-recheck3-notes.json; 3 to 5 s time-to-done) |
 | calendar | `calendar.open` | 3 | link (launch) | active | yes | - | real trial (3/3) |
-| calendar | `calendar.today` | 2 | ax, keyboard | shadow | yes | - | command 3/3 per route; no state check exists |
+| calendar | `calendar.today` | 2 | ax, keyboard | shadow | yes | - | command 3/3 per route; no state check exists; presses now `always` |
 | calendar | `calendar.view_day`, `view_week`, `view_month`, `view_year` | 2 each | keyboard, ax | active | yes | - | real trial (3/3 per route, each run started from another view; act-calendar-views-tab.json) |
+| obsidian | `obsidian.open_note`, `search_vault`, `command_palette`, `daily_note`, `toggle_left_sidebar`, `toggle_right_sidebar`, `reading_view`, `editing_view`, `new_note`, `new_note_with_body` | 3 or 4 each | keyboard (`new_note` also ax) | shadow | yes | - | no (candidates) |
+| notes | `notes.search`, `open_note`, `new_note`, `show_folders`, `hide_folders`, `list_view`, `gallery_view` | 3 or 4 each | keyboard, ax | shadow | yes | - | no (candidates) |
+| calendar | `calendar.next`, `previous`, `this_week`, `next_week`, `this_month`, `next_month`, `tomorrow`, `go_to_date`, `search`, `show_calendar_list` | 3 or 4 each | keyboard, ax (`show_calendar_list` ax only) | shadow | yes | - | no (candidates) |
 | system_settings | 14 pane routines (`wifi`, `bluetooth`, `network`, `sound`, `displays`, `notifications`, `focus`, `battery`, `keyboard`, `trackpad`, `appearance`, `desktop_dock`, `privacy_security`, `software_update`) | 2 or 3 each | link | shadow | yes | - | no |
 
 ## What a human must check live before promoting a shadow routine
@@ -231,7 +247,15 @@ before the run, true after it, and every step's check passed.
 10. **Obsidian** (already active): the checks need the English default
    note name "Untitled"; the map spells `frontmost(obsidian)` where the
    trial wrote `frontmost(md.obsidian)`.
-11. **Bundle ids** not stated on an Apple page: `com.apple.finder`,
+11. **Obsidian, Notes and Calendar candidates** (added 2026-12-15): what
+   each must prove is in its block's `# unverified:` comment. In common:
+   the quick switcher, command palette and search inputs of Obsidian are
+   `TextField`s and its editor and inline title are not; Notes and
+   Calendar search fields are reached by their shortcuts and an older
+   query is replaced, not appended to; hidden sidebars (Notes folders,
+   Calendar list) leave the tree; Obsidian's palette runs the intended
+   command for the typed words.
+12. **Bundle ids** not stated on an Apple page: `com.apple.finder`,
    `com.apple.Safari`, `com.apple.systempreferences` (read
    `CFBundleIdentifier` from each app's `Info.plist`).
 
@@ -279,5 +303,12 @@ test.
 - The grammar cannot say "a new note", "a new row" or "not running", so
   several goals are the closest true statement and may already hold before
   acting. Each such goal has a comment saying so.
+- No "candidate" status: never-run routines are `shadow` like any other.
+- No "new"/"create" or "toggle" frames: new notes use `type` or `open`,
+  toggles use `show`.
+- No "today" value and no "changed since before" predicate, so "go to
+  today", "next week" or "today's daily note" cannot check which date
+  shows; their goals say only that the right view or window is in front.
+- No date slot type: `calendar.go_to_date` takes the date as typed text.
 - Trial evidence has no field in the types. It is a structured comment that
   the test reads.

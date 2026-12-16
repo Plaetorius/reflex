@@ -76,3 +76,256 @@ routines:
           - type: "{text}"
             expect: 'value(role=TextArea) contains "{text}"'
             timeout_ms: 20000
+
+  # ---------------------------------------------------------------------
+  # Everyday routines added 2026-12-15. Candidates, never run against the
+  # app: every one is `shadow` until a live trial proves each route (the
+  # types have no "candidate" status). None of them writes, edits, moves,
+  # pins or deletes a note. The only typing goes into the search field,
+  # after a check that the search field has focus.
+  #
+  # Sources (Apple, Notes User Guide):
+  # - shortcuts, current macOS:
+  #   https://support.apple.com/guide/notes/keyboard-shortcuts-and-gestures-apd46c25187e/mac
+  #   "Search all notes | Option-Command-F", "Create a new note | Command-N",
+  #   "Show notes in a list | Command-1", "Show notes in gallery view |
+  #   Command-2", "Show or hide Sidebar | Control-Command-S",
+  #   "Move between the sidebar, notes list, and search field | Tab".
+  # - macOS 15 differs for the sidebar: "Show or hide folders |
+  #   Option-Command-S"
+  #   https://support.apple.com/guide/notes/keyboard-shortcuts-and-gestures-apd46c25187e/4.12/mac/15.0
+  # - "Choose View > Show Folders."
+  #   https://support.apple.com/guide/notes/view-your-notes-apd8b73d28be/4.12/mac/15.0
+  # - "choose View > as List." / "choose View > as Gallery." (current macOS)
+  #   https://support.apple.com/guide/notes/customize-how-notes-appear-apd000074a4e/mac
+  #
+  # Roles used by the checks come from the recorded tree of Notes
+  # (crates/reflex-trials/results/observe.json): one TextField (the search
+  # field), one Outline (the folder list), one Table (the notes list); the
+  # editor is a TextArea (act-recheck3-notes.json). No identifier is used.
+  # ---------------------------------------------------------------------
+
+  - id: notes.search
+    verb: search
+    triggers:
+      - "search apple notes for {query}"
+      - "find {query} in my notes"
+      - "look up {query} in apple notes"
+      - "which of my notes mention {query}"
+    negatives:
+      - "search the web for {query}"
+      - "delete my notes about {query}"
+      - "replace {query} in my notes"
+    slots:
+      query: { type: String, resolve: literal, missing: ask }
+    # Proves the query is in the search field. Unproven: that the notes list
+    # was filtered (no readable result count).
+    goal: 'focused(role=TextField) && focused.value == "{query}"'
+    reversible: true
+    # unverified: needs a live check (search field reached by the shortcut;
+    # an older query is replaced, not appended to; list filters live)
+    status: shadow
+    valid_for: { app: notes }
+    routes:
+      - via: ui # ui#0, keyboard
+        steps:
+          - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
+          # The only TextField in Notes is the search field, so typing can
+          # never reach a note: the editor is a TextArea.
+          - { press: alt+cmd+f, expect: 'focused(role=TextField)', timeout_ms: 5000 }
+          # An older query left in the field makes this check fail: stop.
+          - { type: "{query}", expect: 'focused(role=TextField) && focused.value == "{query}"', timeout_ms: 5000 }
+      - via: ui # ui#1, focus the search field by accessibility
+        steps:
+          - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
+          - { ax_focus: { role: TextField }, expect: 'focused(role=TextField)', timeout_ms: 5000 }
+          - { type: "{query}", expect: 'focused(role=TextField) && focused.value == "{query}"', timeout_ms: 5000 }
+
+  - id: notes.open_note
+    verb: open
+    triggers:
+      - "open my apple note about {note}"
+      - "show the note called {note}"
+      - "pull up {note} in apple notes"
+      - "go to my {note} note"
+    negatives:
+      - "delete my note about {note}"
+      - "rename the note {note}"
+      - "share my note about {note}"
+    slots:
+      note: { type: String, resolve: literal, missing: ask }
+    # Closest true statement: the note in the editor holds the words. It
+    # cannot say "the first match" or "the note whose title is", so a note
+    # already open that holds them satisfies it.
+    goal: 'value(role=TextArea) contains "{note}"'
+    reversible: true
+    # unverified: needs a live check (Tab from the search field reaches the
+    # notes list and the first match shows in the editor)
+    status: shadow
+    valid_for: { app: notes }
+    routes:
+      - via: ui # ui#0, keyboard: search, then Tab to the results
+        steps:
+          - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
+          - { press: alt+cmd+f, expect: 'focused(role=TextField)', timeout_ms: 5000 }
+          - { type: "{note}", expect: 'focused(role=TextField) && focused.value == "{note}"', timeout_ms: 5000 }
+          # Tab is pressed only after the check above proved the search
+          # field has focus, so it never lands in a note's text.
+          - { press: tab, expect: 'value(role=TextArea) contains "{note}"', timeout_ms: 5000 }
+
+  - id: notes.new_note
+    verb: open # no "new" or "create" frame exists (see maps/README.md)
+    triggers:
+      - "new apple note"
+      - "start a blank note in notes"
+      - "give me an empty apple note"
+      - "create a new note in apple notes"
+    negatives:
+      - "delete this apple note"
+      - "new folder in apple notes"
+      - "pin this note"
+    # A new empty note has focus. The step is `always`, so the routine
+    # makes a note every time (the goal is only checked after it).
+    goal: 'focused(role=TextArea) && focused.value == ""'
+    reversible: true # an added empty note; deleting it undoes it
+    # unverified: needs a live check (same check as notes.new_note_with_text,
+    # which passed 3 of 3, but this routine was never run)
+    status: shadow
+    valid_for: { app: notes }
+    routes:
+      # Menu first, as in notes.new_note_with_text: it was the faster
+      # route there (3.3 s against 4.8 s, act-recheck3-notes.json).
+      - via: ui # ui#0, File > New Note pressed by accessibility
+        steps:
+          - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, title: "New Note" }
+            always: true
+            expect: 'focused(role=TextArea) && focused.value == ""'
+            timeout_ms: 20000
+      - via: ui # ui#1, keyboard
+        steps:
+          - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
+          - press: cmd+n
+            always: true
+            expect: 'focused(role=TextArea) && focused.value == ""'
+            timeout_ms: 20000
+
+  - id: notes.show_folders
+    verb: show
+    triggers:
+      - "show the folders in apple notes"
+      - "open the notes sidebar"
+      - "bring back my notes folder list"
+    negatives:
+      - "new folder in notes"
+      - "delete a folder in notes"
+      - "move this note to a folder"
+    opposites:
+      - "hide the folders in apple notes"
+    # The folder list is the only Outline in the window. Unproven: that a
+    # hidden sidebar leaves the tree (a collapsed view usually does).
+    goal: 'exists(role=Outline)'
+    reversible: true
+    # unverified: needs a live check (the shortcut toggles; the goal decides
+    # whether to press, so the Outline must leave the tree when hidden)
+    status: shadow
+    valid_for: { app: notes }
+    routes:
+      - via: ui # ui#0, keyboard (current macOS; Option-Command-S on macOS 15)
+        steps:
+          - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
+          - { press: ctrl+cmd+s, expect: 'exists(role=Outline)', timeout_ms: 3000 }
+      - via: ui # ui#1, View > Show Folders (title documented for macOS 15)
+        steps:
+          - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, title: "Show Folders" }
+            expect: 'exists(role=Outline)'
+            timeout_ms: 3000
+
+  - id: notes.hide_folders
+    verb: close
+    triggers:
+      - "hide the folders in apple notes"
+      - "close the notes sidebar"
+      - "give apple notes more room by hiding the folders"
+    negatives:
+      - "delete the folders in notes"
+      - "close this note"
+      - "hide this note"
+    opposites:
+      - "show the folders in apple notes"
+    goal: '!exists(role=Outline)'
+    reversible: true
+    # unverified: needs a live check (as notes.show_folders; the hide title
+    # of the View menu is not documented, so there is no menu route)
+    status: shadow
+    valid_for: { app: notes }
+    routes:
+      - via: ui # keyboard (current macOS; Option-Command-S on macOS 15)
+        steps:
+          - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
+          - { press: ctrl+cmd+s, expect: '!exists(role=Outline)', timeout_ms: 3000 }
+
+  - id: notes.list_view
+    verb: show
+    triggers:
+      - "show my notes as a list"
+      - "apple notes list view"
+      - "switch notes back to the list"
+    negatives:
+      - "make a checklist in notes"
+      - "list my reminders"
+      - "sort my notes by date"
+    opposites:
+      - "show my notes as a gallery"
+    # The notes list is the window's only Table.
+    goal: 'exists(role=Table)'
+    reversible: true
+    # unverified: needs a live check (the Table is the notes list in list
+    # view and is absent in gallery view)
+    status: shadow
+    valid_for: { app: notes }
+    routes:
+      - via: ui # ui#0, keyboard
+        steps:
+          - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
+          - { press: cmd+1, expect: 'exists(role=Table)', timeout_ms: 3000 }
+      - via: ui # ui#1, View > as List (title documented for current macOS)
+        steps:
+          - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, title: "as List" }
+            expect: 'exists(role=Table)'
+            timeout_ms: 3000
+
+  - id: notes.gallery_view
+    verb: show
+    triggers:
+      - "show my notes as a gallery"
+      - "apple notes gallery view"
+      - "show my notes as thumbnails"
+    negatives:
+      - "show my photos as a gallery"
+      - "add a photo to this note"
+      - "show the attachments in notes"
+    opposites:
+      - "show my notes as a list"
+    # Weakest honest check: Notes is in front and no notes Table shows. The
+    # attachments browser also has no Table, so it cannot tell gallery from
+    # attachments.
+    goal: 'frontmost(notes) && !exists(role=Table)'
+    reversible: true
+    # unverified: needs a live check (the gallery is not a Table; the goal
+    # cannot tell the gallery from the attachments browser)
+    status: shadow
+    valid_for: { app: notes }
+    routes:
+      - via: ui # ui#0, keyboard
+        steps:
+          - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
+          - { press: cmd+2, expect: '!exists(role=Table)', timeout_ms: 3000 }
+      - via: ui # ui#1, View > as Gallery (title documented for current macOS)
+        steps:
+          - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, title: "as Gallery" }
+            expect: '!exists(role=Table)'
+            timeout_ms: 3000

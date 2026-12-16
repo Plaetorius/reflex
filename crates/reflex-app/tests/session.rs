@@ -268,7 +268,15 @@ fn partials_only_prepare_and_the_action_commits_at_end_of_utterance() {
         h.world.action_log()
     );
     assert_eq!(h.world.open_conversation(), None);
-    assert_eq!(h.intended().len(), 1, "{:?}", h.events());
+    // The shorter partial already reads as a request ("open the fixture"),
+    // so its intended outcome shows first and the longer one replaces it.
+    assert!(
+        h.intended()
+            .last()
+            .is_some_and(|s| s.contains("Maria Garcia")),
+        "{:?}",
+        h.events()
+    );
     assert!(h.recorder.requests().is_empty());
     h.session.handle(Input::TalkUp);
     h.heard(TranscriptUpdate::EndOfUtterance);

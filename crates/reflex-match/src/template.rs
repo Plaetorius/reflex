@@ -25,6 +25,9 @@ pub(crate) struct Template {
     pub text: String,
     /// Its pieces.
     pub parts: Vec<Part>,
+    /// For a relaxed template ([`Relax`]): which parts may be left out of
+    /// the utterance. Empty: none.
+    pub optional: Vec<bool>,
 }
 
 impl Template {
@@ -50,6 +53,7 @@ impl Template {
         (!parts.is_empty()).then(|| Template {
             text: text.to_owned(),
             parts,
+            optional: Vec::new(),
         })
     }
 
@@ -72,6 +76,47 @@ pub struct FuzzyHit {
     pub name: String,
     /// Similarity, below 1.
     pub score: f32,
+}
+
+/// Words an utterance may hold or leave out when tier 1 matches loosely
+/// ([`align_relaxed`]): articles and politeness anywhere before a literal
+/// word or at the end, and a qualifier naming the routine's own app (`in
+/// calendar`, or `calendar` at either end).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Relax {
+    /// Single words that may be left out or added.
+    pub words: Vec<String>,
+    /// The routine's app names, as words.
+    pub app_names: Vec<Vec<String>>,
+}
+
+/// Prepositions that attach an app qualifier: `in calendar`.
+pub(crate) const APP_PREPOSITIONS: &[&str] = &["in", "on", "from", "with", "using"];
+
+impl Relax {
+    /// Lengths of the runs of words at `wi` the utterance may hold that the
+    /// template does not: an optional word, or the app qualifier.
+    fn skippable(&self, words: &[String], wi: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        let Some(w) = words.get(wi) else {
+            return out;
+        };
+        if self.words.iter().any(|o| o == w) {
+            out.push(1);
+        }
+        let rest = &words[wi..];
+        for name in &self.app_names {
+            let n = name.len();
+            if APP_PREPOSITIONS.contains(&w.as_str()) && rest.len() > n && rest[1..=n] == name[..] {
+                out.push(n + 1);
+            }
+            // A bare name only at either end: `calendar week view`.
+            if rest.len() >= n && rest[..n] == name[..] && (wi == 0 || rest.len() == n) {
+                out.push(n);
+            }
+        }
+        out
+    }
 }
 
 /// How a template lines up with an utterance.
@@ -254,6 +299,46 @@ pub(crate) fn align(
     align_with(template, words, vocab, prefix, allowed, Typos::Off)
 }
 
+/// [`align_with`] with a relaxed template: the parts it marks optional may
+/// be missing from the words, and the words `relax` allows may be present
+/// where the template has none. A word is never left out of a slot: an
+/// article right before a slot is part of the slot.
+pub(crate) fn align_relaxed(
+    template: &Template,
+    words: &[String],
+    vocab: &Vocabulary,
+    allowed: Option<&[ObjectType]>,
+    typos: Typos,
+    relax: &Relax,
+) -> Option<Alignment> {
+    let mut best: Option<Alignment> = None;
+    let mut state = Alignment {
+        conf: 1.0,
+        captures: Vec::new(),
+        literals: 0,
+        fuzzy: Vec::new(),
+        typos: 0,
+        consumed: 0,
+    };
+    search(
+        &template.parts,
+        words,
+        0,
+        0,
+        &Ctx {
+            vocab,
+            prefix: false,
+            allowed,
+            typos,
+            optional: &template.optional,
+            relax: Some(relax),
+        },
+        &mut state,
+        &mut best,
+    );
+    best
+}
+
 /// [`align`], and one literal word may be heard with a one-letter typo as
 /// `typos` allows ([`Vocabulary::typo_score`]). For a trigger the first
 /// part is the verb position: never a typo there.
@@ -284,6 +369,8 @@ pub(crate) fn align_with(
             prefix,
             allowed,
             typos,
+            optional: &template.optional,
+            relax: None,
         },
         &mut state,
         &mut best,
@@ -296,6 +383,8 @@ struct Ctx<'a> {
     prefix: bool,
     allowed: Option<&'a [ObjectType]>,
     typos: Typos,
+    optional: &'a [bool],
+    relax: Option<&'a Relax>,
 }
 
 fn search(
@@ -307,6 +396,15 @@ fn search(
     state: &mut Alignment,
     best: &mut Option<Alignment>,
 ) {
+    // Relaxed: words the template does not have, before a literal word or
+    // at the end (never before a slot, which takes them).
+    if let Some(relax) = ctx.relax {
+        if !matches!(parts.get(pi), Some(Part::Slot(_))) {
+            for n in relax.skippable(words, wi) {
+                search(parts, words, pi, wi + n, ctx, state, best);
+            }
+        }
+    }
     if pi == parts.len() {
         if (wi == words.len() || ctx.prefix) && best.as_ref().is_none_or(|b| state.conf > b.conf) {
             let mut done = state.clone();
@@ -315,10 +413,17 @@ fn search(
         }
         return;
     }
-    // Words still needed by the rest of the template.
-    let needed = parts.len() - pi - 1;
+    // Words still needed by the rest of the template (optional parts may
+    // take none).
+    let needed = (pi + 1..parts.len())
+        .filter(|&i| !ctx.optional.get(i).copied().unwrap_or(false))
+        .count();
     match &parts[pi] {
         Part::Lit(lit) => {
+            // Relaxed: an optional part may be missing.
+            if ctx.optional.get(pi).copied().unwrap_or(false) {
+                search(parts, words, pi + 1, wi, ctx, state, best);
+            }
             let Some(heard) = words.get(wi) else { return };
             let mut typo = false;
             let score = match ctx.vocab.word_score(heard, lit, ctx.allowed) {

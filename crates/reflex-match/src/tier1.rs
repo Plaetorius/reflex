@@ -34,9 +34,14 @@ use crate::candidates::CandidateItem;
 use crate::decision::ShadowHit;
 use crate::entities::{EntityLookup, EntityResolver};
 use crate::frames::{frame_allows, Frames};
+use crate::normalize::{fold_numbers, raw_words};
 use crate::normalize::{is_function_word, is_negation, normalize, without_negations};
 use crate::phonetic::similarity;
-use crate::template::{align, align_with, Alignment, FuzzyHit, Part, Template, Typos, Vocabulary};
+use crate::plan::AppNames;
+use crate::template::{
+    align, align_relaxed, align_with, Alignment, FuzzyHit, Part, Relax, Template, Typos,
+    Vocabulary, APP_PREPOSITIONS,
+};
 use reflex_types::{
     placeholders, render, AppId, Entity, Missing, ObjectType, Resolve, RiskClass, Route, Routine,
     RoutineId, SlotType, SlotValue, SlotValues, Status, StoreError, VerbFrame,
@@ -233,7 +238,30 @@ pub(crate) struct Compiled {
     pub needed: HashSet<String>,
     /// Treated as irreversible (routine or frame says so).
     pub irreversible: bool,
+    /// The triggers with the parts a loose request may leave out marked
+    /// optional ([`Tier1::relaxed`]), in trigger order.
+    pub relaxed: Vec<Template>,
+    /// What a loose request may add.
+    pub relax: Relax,
+    /// The verb of the routine's frame: its `verb`, else the verb its
+    /// first trigger starts with.
+    pub frame_verb: Option<String>,
 }
+
+/// True when a part not marked optional is a literal word.
+fn has_required(parts: &[Part], optional: &[bool]) -> bool {
+    parts
+        .iter()
+        .zip(optional)
+        .any(|(p, o)| matches!(p, Part::Lit(_)) && !o)
+}
+
+/// Words a loose request may hold or leave out for a reversible routine:
+/// articles, `my`, politeness, `to`.
+const OPTIONAL_WORDS: &[&str] = &["the", "a", "an", "my", "please", "to"];
+
+/// The same for an irreversible routine: articles only.
+const OPTIONAL_ARTICLES: &[&str] = &["the", "a", "an", "my"];
 
 /// Every template text of a routine's routes: API arguments, deep links,
 /// step actions and step postconditions.
@@ -275,6 +303,7 @@ impl Compiled {
                     Template::compile(t).unwrap_or(Template {
                         text: t.clone(),
                         parts: Vec::new(),
+                        optional: Vec::new(),
                     })
                 })
                 .collect(),
@@ -283,8 +312,110 @@ impl Compiled {
             route_slots,
             needed,
             irreversible: frames.irreversible(&routine),
+            relaxed: Vec::new(),
+            relax: Relax::default(),
+            frame_verb: None,
             routine,
         }
+    }
+
+    /// Marks what a loose request may leave out of each trigger, and what
+    /// it may add: articles for every routine; for a reversible routine
+    /// also politeness and `to`, the leading verb, and a qualifier naming
+    /// the routine's own app (`in calendar` anywhere, `calendar` at either
+    /// end) by any name `apps` knows for it.
+    fn relax(&mut self, frames: &Frames, apps: &AppNames) {
+        let reversible = !self.irreversible;
+        let optional_words = if reversible {
+            OPTIONAL_WORDS
+        } else {
+            OPTIONAL_ARTICLES
+        };
+        self.frame_verb = frames
+            .of_routine(&self.routine)
+            .map(|f| f.verb.clone())
+            .or_else(|| {
+                let lead: Vec<String> = self
+                    .triggers
+                    .first()
+                    .map(|t| t.literals().map(str::to_owned).collect())
+                    .unwrap_or_default();
+                frames.leading(&lead).map(|h| h.frame.verb)
+            });
+        let mut names: Vec<Vec<String>> = Vec::new();
+        if reversible {
+            if let Some(v) = self.routine.valid_for.as_ref() {
+                if v.app.as_str() != "system" {
+                    for n in apps.names(v.app.as_str()) {
+                        let w = fold_numbers(raw_words(&n));
+                        if !w.is_empty() && !names.contains(&w) {
+                            names.push(w);
+                        }
+                    }
+                }
+            }
+            // Longest first, so `apple calendar` goes whole.
+            names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+        }
+        self.relax = Relax {
+            words: optional_words.iter().map(|w| (*w).to_owned()).collect(),
+            app_names: names.clone(),
+        };
+        self.relaxed = self
+            .triggers
+            .iter()
+            .map(|t| {
+                let lit = |i: usize| match t.parts.get(i) {
+                    Some(Part::Lit(w)) => Some(w.as_str()),
+                    _ => None,
+                };
+                let mut optional = vec![false; t.parts.len()];
+                for (i, o) in optional.iter_mut().enumerate() {
+                    *o = lit(i).is_some_and(|w| optional_words.contains(&w));
+                }
+                if reversible {
+                    let lead: Vec<String> = (0..t.parts.len())
+                        .map_while(lit)
+                        .map(str::to_owned)
+                        .collect();
+                    let verb = frames.leading(&lead).map_or(0, |h| h.words);
+                    optional[..verb].iter_mut().for_each(|o| *o = true);
+                    let before_app = optional.clone();
+                    for name in &names {
+                        let n = name.len();
+                        for i in 0..t.parts.len().saturating_sub(n - 1) {
+                            if !(0..n).all(|k| lit(i + k) == Some(name[k].as_str())) {
+                                continue;
+                            }
+                            let prep =
+                                i > 0 && lit(i - 1).is_some_and(|w| APP_PREPOSITIONS.contains(&w));
+                            let edge = i <= verb || i + n == t.parts.len();
+                            if prep {
+                                optional[i - 1..i + n].iter_mut().for_each(|o| *o = true);
+                            } else if edge {
+                                optional[i..i + n].iter_mut().for_each(|o| *o = true);
+                            }
+                        }
+                    }
+                    // When the app is all that is left after the verb, it
+                    // is the object (`launch obsidian`), not a qualifier.
+                    if !has_required(&t.parts, &optional) {
+                        optional = before_app;
+                    }
+                }
+                // A word of the trigger's own must be said: a trigger left
+                // with no required literal (`go to {channel} on slack` is
+                // only `{channel}`) is not relaxed.
+                if !has_required(&t.parts, &optional) {
+                    optional = vec![false; t.parts.len()];
+                }
+                Template {
+                    text: t.text.clone(),
+                    parts: t.parts.clone(),
+                    optional,
+                }
+            })
+            .collect();
     }
 
     fn active(&self) -> bool {
@@ -313,6 +444,10 @@ pub struct Tier1 {
     resolver: EntityResolver,
     frames: Frames,
     margin: f32,
+    /// Display names of apps, for the app qualifier of a loose request.
+    apps: AppNames,
+    /// The frontmost app, which breaks a tie between loose matches.
+    frontmost: Option<AppId>,
 }
 
 enum Candidate {
@@ -349,10 +484,14 @@ impl Tier1 {
         for (name, kind) in resolver.names() {
             vocab.add(name, object_of(kind));
         }
-        let routines: Vec<Compiled> = routines
+        let apps = AppNames::new();
+        let mut routines: Vec<Compiled> = routines
             .into_iter()
             .map(|r| Compiled::new(r, &frames))
             .collect();
+        for c in &mut routines {
+            c.relax(&frames, &apps);
+        }
         for c in &routines {
             for t in c.triggers.iter().chain(&c.negatives).chain(&c.opposites) {
                 vocab.add_known(t);
@@ -364,7 +503,24 @@ impl Tier1 {
             resolver,
             frames,
             margin,
+            apps,
+            frontmost: None,
         }
+    }
+
+    /// Sets the display names of apps: a loose request may name a
+    /// routine's app by any of them, or leave it out.
+    pub fn set_app_names(&mut self, apps: AppNames) {
+        for c in &mut self.routines {
+            c.relax(&self.frames, &apps);
+        }
+        self.apps = apps;
+    }
+
+    /// Sets the frontmost app: among loose matches that tie, the one for
+    /// the frontmost app wins.
+    pub fn set_frontmost(&mut self, app: Option<AppId>) {
+        self.frontmost = app;
     }
 
     /// Number of routines loaded, of any status.
@@ -432,6 +588,154 @@ impl Tier1 {
     /// within one frame, so a verb never stands for another frame's verb
     /// (`close` is never `open`), and never for an irreversible frame.
     pub fn match_words(&self, words: Vec<String>) -> Result<Tier1Result, StoreError> {
+        let strict = self.match_words_strict(words)?;
+        if !matches!(strict.outcome, Tier1Outcome::NoMatch) {
+            return Ok(strict);
+        }
+        let loose = self.relaxed(&strict.words)?;
+        Ok(match loose.outcome {
+            Tier1Outcome::NoMatch => Tier1Result {
+                shadow: if strict.shadow.is_empty() {
+                    loose.shadow
+                } else {
+                    strict.shadow
+                },
+                ..strict
+            },
+            _ => loose,
+        })
+    }
+
+    /// Loose matching, when the triggers as written match nothing:
+    ///
+    /// - articles (`the`, `a`, `an`, `my`) may be present or missing on
+    ///   either side, for every routine;
+    /// - for a reversible routine only: politeness and `to` likewise; the
+    ///   leading verb may be missing, or be any verb of a frame that shares
+    ///   candidates with the routine's ([`Frames::shares`]: `switch to`
+    ///   or `open` for a `show` routine, never `close`); and a qualifier
+    ///   naming the routine's own app may be present or missing. A request
+    ///   that names another app does not match;
+    /// - negatives and opposites still veto, on the words as said;
+    /// - matches that tie are ambiguous, unless exactly one is for the
+    ///   frontmost app.
+    fn relaxed(&self, words: &[String]) -> Result<Tier1Result, StoreError> {
+        let hit = self.frames.leading(words);
+        let verb = hit.as_ref().map(|h| &h.frame);
+        let mut active = Vec::new();
+        let mut inactive = Vec::new();
+        let mut vetoes: Vec<(RoutineId, String)> = Vec::new();
+        for c in &self.routines {
+            if c.relaxed.is_empty() {
+                continue;
+            }
+            let mut tries: Vec<&[String]> = vec![words];
+            if !c.irreversible {
+                // Another app named: not this routine's request.
+                let own = |w: &String| c.relax.app_names.iter().any(|n| n.contains(w));
+                // Function words never count (`the` of `the fixture`).
+                let other = |w: &String| {
+                    self.vocab.is_app(w)
+                        && !own(w)
+                        && !is_function_word(w)
+                        && !c.relax.words.contains(w)
+                };
+                if words.iter().any(other) {
+                    continue;
+                }
+                if let Some(h) = hit.as_ref() {
+                    let shares = c
+                        .frame_verb
+                        .as_deref()
+                        .is_some_and(|v| self.frames.shares(&h.frame.verb, v));
+                    // A verb of another frame is never left to a slot or
+                    // dropped: `close slack forever` is not `go to {channel}`.
+                    if !shares {
+                        continue;
+                    }
+                    if h.words < words.len() {
+                        tries.push(&words[h.words..]);
+                    }
+                }
+            }
+            let allowed = verb.map(|f| f.objects.as_slice());
+            let typos = if c.irreversible {
+                Typos::Off
+            } else {
+                Typos::Trigger
+            };
+            let mut best: Option<(usize, Alignment, &[String])> = None;
+            for t_words in tries {
+                for (i, t) in c.relaxed.iter().enumerate() {
+                    let Some(a) = align_relaxed(t, t_words, &self.vocab, allowed, typos, &c.relax)
+                    else {
+                        continue;
+                    };
+                    let better = best.as_ref().is_none_or(|(_, b, _)| {
+                        a.conf > b.conf || (a.conf == b.conf && a.literals > b.literals)
+                    });
+                    if better {
+                        best = Some((i, a, t_words));
+                    }
+                }
+            }
+            let Some((ti, a, t_words)) = best else {
+                continue;
+            };
+            match self.finish(c, ti, a, t_words, words, verb)? {
+                Some(Candidate::Ok(m)) if c.active() => active.push(m),
+                Some(Candidate::Ok(m)) => inactive.push(m),
+                Some(Candidate::Vetoed(rule)) if c.active() => {
+                    vetoes.push((c.routine.id.clone(), rule))
+                }
+                _ => {}
+            }
+        }
+        let shadow = inactive
+            .into_iter()
+            .filter(|m| m.confidence >= m.accept)
+            .collect();
+        let outcome = if !active.is_empty() {
+            self.prefer_frontmost(self.rank(active))
+        } else if let Some((routine, rule)) = vetoes.into_iter().next() {
+            Tier1Outcome::Vetoed { routine, rule }
+        } else {
+            Tier1Outcome::NoMatch
+        };
+        Ok(Tier1Result {
+            words: words.to_vec(),
+            frame: hit.map(|h| h.frame),
+            outcome,
+            shadow,
+        })
+    }
+
+    /// Among tied matches, the only one for the frontmost app wins; with
+    /// none or several for it, the tie stands.
+    fn prefer_frontmost(&self, outcome: Tier1Outcome) -> Tier1Outcome {
+        let (Tier1Outcome::Ambiguous(all), Some(front)) = (&outcome, &self.frontmost) else {
+            return outcome;
+        };
+        let front = self.apps.display(front.as_str()).to_lowercase();
+        let mut mine: Vec<&Tier1Match> = all
+            .iter()
+            .filter(|m| {
+                m.app
+                    .as_ref()
+                    .is_some_and(|a| self.apps.display(a.as_str()).to_lowercase() == front)
+            })
+            .collect();
+        mine.dedup_by(|a, b| a.routine == b.routine);
+        match mine.as_slice() {
+            [one] if one.confidence >= one.accept => Tier1Outcome::Match((*one).clone()),
+            _ => outcome,
+        }
+    }
+
+    /// The strict passes only: the triggers as written, then with a frame
+    /// alias replaced by its verb ([`Tier1::match_words`] without the loose
+    /// pass).
+    pub fn match_words_strict(&self, words: Vec<String>) -> Result<Tier1Result, StoreError> {
         let first = self.match_words_once(words)?;
         if !matches!(first.outcome, Tier1Outcome::NoMatch) {
             return Ok(first);
@@ -594,6 +898,21 @@ impl Tier1 {
         let Some((ti, a)) = best else {
             return Ok(None);
         };
+        self.finish(c, ti, a, words, words, frame)
+    }
+
+    /// Vetoes and slots of the alignment `a` of trigger `ti` with `words`.
+    /// Negatives and opposites are checked on `said`, the words as said,
+    /// and on `words` (the same, unless a loose match left the verb out).
+    fn finish(
+        &self,
+        c: &Compiled,
+        ti: usize,
+        a: Alignment,
+        words: &[String],
+        said: &[String],
+        frame: Option<&VerbFrame>,
+    ) -> Result<Option<Candidate>, StoreError> {
         let template = &c.triggers[ti];
         let trigger = &template.text;
 
@@ -606,21 +925,21 @@ impl Tier1 {
             }
         }
         // Vetoes allow the same typo: a typo never escapes a negative.
-        if let Some(neg) = c
-            .negatives
-            .iter()
-            .find(|t| align_with(t, words, &self.vocab, true, None, Typos::Veto).is_some())
-        {
+        if let Some(neg) = c.negatives.iter().find(|t| {
+            [said, words]
+                .iter()
+                .any(|w| align_with(t, w, &self.vocab, true, None, Typos::Veto).is_some())
+        }) {
             return Ok(Some(Candidate::Vetoed(format!(
                 "negative example {:?} of {}",
                 neg.text, c.routine.id
             ))));
         }
-        if let Some(opp) = c
-            .opposites
-            .iter()
-            .find(|t| align_with(t, words, &self.vocab, false, None, Typos::Veto).is_some())
-        {
+        if let Some(opp) = c.opposites.iter().find(|t| {
+            [said, words]
+                .iter()
+                .any(|w| align_with(t, w, &self.vocab, false, None, Typos::Veto).is_some())
+        }) {
             return Ok(Some(Candidate::Vetoed(format!(
                 "opposite {:?} of {}",
                 opp.text, c.routine.id

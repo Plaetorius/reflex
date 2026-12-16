@@ -30,7 +30,8 @@
 #   files, but no predicate tells that the calendar shows today (no menu
 #   item is marked for it). Its goal is only "Calendar is frontmost", which
 #   already holds once Calendar is in front, so under amendment 2 it would
-#   do nothing. Shadow.
+#   do nothing; its press is now `always`, which makes it act every time
+#   and check the goal only afterwards. Shadow.
 #
 # The hand-written `calendar.open` is kept: it adds negatives and the
 # phrasing "launch apple calendar" to what the store generates for an
@@ -91,10 +92,14 @@ routines:
         steps:
           - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
           - ax_press: { role: MenuItem, identifier: go-to-today-menu-item }
+            always: true
       - via: ui # keyboard
         steps:
           - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
-          - { press: cmd+t }
+          # always (2026-12-15): the goal holds whenever Calendar is in
+          # front, so without it the routine did nothing. Now it always
+          # presses and only checks the goal afterwards.
+          - { press: cmd+t, always: true }
 
   - id: calendar.view_day
     verb: show
@@ -203,3 +208,397 @@ routines:
           - ax_press: { role: MenuItem, identifier: year-view-menu-item }
             timeout_ms: 3000
             expect: 'value(role=RadioButton, id=year-button) == "1"'
+
+  # ---------------------------------------------------------------------
+  # Everyday routines added 2026-12-15. Candidates, never run against the
+  # app: every one is `shadow` until a live trial proves each route (the
+  # types have no "candidate" status). They change only what Calendar
+  # shows. None of them creates, edits, moves or deletes an event, and none
+  # invites anyone.
+  #
+  # Sources (Apple, Calendar User Guide, keyboard shortcuts):
+  #   https://support.apple.com/guide/calendar/keyboard-shortcuts-ical002/mac
+  #   "Go to the next day, week, month, or year | Command-Right Arrow" (and
+  #   Command-Left Arrow for the previous one), "Go to a specific date |
+  #   Shift-Command-T", "Search for events | Command-F", "Go to today's
+  #   date | Command-T", "Switch to Day view | Command-1" ... "Year view |
+  #   Command-4".
+  # - "Choose View > Show Calendar List" (no shortcut):
+  #   https://support.apple.com/guide/calendar/show-or-hide-a-calendar-icl1006/mac
+  # Menu identifiers next-menu-item, previous-menu-item,
+  # go-to-date-menu-item and find-menu-item are read from the recorded tree
+  # of Calendar (crates/reflex-trials/results/observe-calendar.json), like
+  # the view identifiers above; none is invented.
+  #
+  # Left out: a new event, even through Quick Event. Command-N adds an
+  # event at once, and Apple does not document whether Quick Event's text
+  # ("lunch with ...") adds invitees, which would send invitations.
+  # "Hide Calendar List" is not a documented title, so only "show" is here.
+  #
+  # Moving by a period has no readable result: nothing in a predicate can
+  # compare the shown date with the one before, or with today. Those steps
+  # are `always` (they act every time) and the goal is the weakest honest
+  # one: a Calendar window with the view switcher is in front, and, where
+  # the routine sets a view, that view is selected.
+  # ---------------------------------------------------------------------
+
+  - id: calendar.next
+    verb: show
+    triggers:
+      - "go forward in calendar"
+      - "show the next page of my calendar"
+      - "move my calendar ahead one"
+      - "calendar next period"
+    negatives:
+      - "add the next event"
+      - "delete the next event"
+      - "what's my next meeting"
+    # Weakest honest check: a Calendar window is in front. Unproven: that
+    # it moved one period forward (the shown date is not readable).
+    goal: 'frontmost(calendar) && exists(role=RadioButton, id=day-button)'
+    reversible: true
+    # unverified: needs a live check (the press moves the shown period)
+    status: shadow
+    valid_for: { app: calendar }
+    routes:
+      - via: ui # keyboard
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - { press: cmd+right, always: true, expect: 'frontmost(calendar) && exists(role=RadioButton, id=day-button)', timeout_ms: 3000 }
+      - via: ui # menu command by accessibility identifier
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, identifier: next-menu-item }
+            always: true
+            expect: 'frontmost(calendar) && exists(role=RadioButton, id=day-button)'
+            timeout_ms: 3000
+
+  - id: calendar.previous
+    verb: show
+    triggers:
+      - "go back in calendar"
+      - "show the previous page of my calendar"
+      - "move my calendar back one"
+      - "calendar previous period"
+    negatives:
+      - "delete the previous event"
+      - "undo in calendar"
+      - "what was my last meeting"
+    # Weakest honest check: a Calendar window is in front. Unproven: that
+    # it moved one period back (the shown date is not readable).
+    goal: 'frontmost(calendar) && exists(role=RadioButton, id=day-button)'
+    reversible: true
+    # unverified: needs a live check (the press moves the shown period)
+    status: shadow
+    valid_for: { app: calendar }
+    routes:
+      - via: ui # keyboard
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - { press: cmd+left, always: true, expect: 'frontmost(calendar) && exists(role=RadioButton, id=day-button)', timeout_ms: 3000 }
+      - via: ui # menu command by accessibility identifier
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, identifier: previous-menu-item }
+            always: true
+            expect: 'frontmost(calendar) && exists(role=RadioButton, id=day-button)'
+            timeout_ms: 3000
+
+  - id: calendar.this_week
+    verb: show
+    triggers:
+      - "show this week in calendar"
+      - "go to the current week in calendar"
+      - "calendar this week"
+      - "what does this week look like in calendar"
+    negatives:
+      - "add an event next week"
+      - "delete this week's events"
+      - "invite people this week"
+    # The week view is selected (the check the view routines proved).
+    # Unproven: that it shows the current week (the shown date is not readable).
+    goal: 'frontmost(calendar) && value(role=RadioButton, id=week-button) == "1"'
+    reversible: true
+    # unverified: needs a live check (view, then today;
+    # the view step is the proven one, the others never ran here)
+    status: shadow
+    valid_for: { app: calendar }
+    routes:
+      - via: ui # keyboard
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - { press: cmd+2, timeout_ms: 3000, expect: 'value(role=RadioButton, id=week-button) == "1"' }
+          - { press: cmd+t, always: true, timeout_ms: 3000, expect: 'frontmost(calendar) && value(role=RadioButton, id=week-button) == "1"' }
+      - via: ui # menu commands by accessibility identifier
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, identifier: week-view-menu-item }
+            timeout_ms: 3000
+            expect: 'value(role=RadioButton, id=week-button) == "1"'
+          - ax_press: { role: MenuItem, identifier: go-to-today-menu-item }
+            always: true
+            timeout_ms: 3000
+            expect: 'frontmost(calendar) && value(role=RadioButton, id=week-button) == "1"'
+
+  - id: calendar.next_week
+    verb: show
+    triggers:
+      - "show next week in calendar"
+      - "go to next week in calendar"
+      - "calendar next week"
+      - "what does next week look like in calendar"
+    negatives:
+      - "move my meeting to next week"
+      - "delete next week's events"
+      - "add an event next week in calendar"
+    # The week view is selected (the check the view routines proved).
+    # Unproven: that it shows the week after the current one (the shown date is not readable).
+    goal: 'frontmost(calendar) && value(role=RadioButton, id=week-button) == "1"'
+    reversible: true
+    # unverified: needs a live check (view, then today, then one next;
+    # the view step is the proven one, the others never ran here)
+    status: shadow
+    valid_for: { app: calendar }
+    routes:
+      - via: ui # keyboard
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - { press: cmd+2, timeout_ms: 3000, expect: 'value(role=RadioButton, id=week-button) == "1"' }
+          - { press: cmd+t, always: true, timeout_ms: 3000, expect: 'frontmost(calendar) && value(role=RadioButton, id=week-button) == "1"' }
+          - { press: cmd+right, always: true, timeout_ms: 3000, expect: 'frontmost(calendar) && value(role=RadioButton, id=week-button) == "1"' }
+      - via: ui # menu commands by accessibility identifier
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, identifier: week-view-menu-item }
+            timeout_ms: 3000
+            expect: 'value(role=RadioButton, id=week-button) == "1"'
+          - ax_press: { role: MenuItem, identifier: go-to-today-menu-item }
+            always: true
+            timeout_ms: 3000
+            expect: 'frontmost(calendar) && value(role=RadioButton, id=week-button) == "1"'
+          - ax_press: { role: MenuItem, identifier: next-menu-item }
+            always: true
+            timeout_ms: 3000
+            expect: 'frontmost(calendar) && value(role=RadioButton, id=week-button) == "1"'
+
+  - id: calendar.this_month
+    verb: show
+    triggers:
+      - "show this month in calendar"
+      - "go to the current month in calendar"
+      - "calendar this month"
+    negatives:
+      - "add an event later this month"
+      - "delete this month's events"
+      - "print this month's calendar"
+    # The month view is selected (the check the view routines proved).
+    # Unproven: that it shows the current month (the shown date is not readable).
+    goal: 'frontmost(calendar) && value(role=RadioButton, id=month-button) == "1"'
+    reversible: true
+    # unverified: needs a live check (view, then today;
+    # the view step is the proven one, the others never ran here)
+    status: shadow
+    valid_for: { app: calendar }
+    routes:
+      - via: ui # keyboard
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - { press: cmd+3, timeout_ms: 3000, expect: 'value(role=RadioButton, id=month-button) == "1"' }
+          - { press: cmd+t, always: true, timeout_ms: 3000, expect: 'frontmost(calendar) && value(role=RadioButton, id=month-button) == "1"' }
+      - via: ui # menu commands by accessibility identifier
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, identifier: month-view-menu-item }
+            timeout_ms: 3000
+            expect: 'value(role=RadioButton, id=month-button) == "1"'
+          - ax_press: { role: MenuItem, identifier: go-to-today-menu-item }
+            always: true
+            timeout_ms: 3000
+            expect: 'frontmost(calendar) && value(role=RadioButton, id=month-button) == "1"'
+
+  - id: calendar.next_month
+    verb: show
+    triggers:
+      - "show next month in calendar"
+      - "go to next month in calendar"
+      - "calendar next month"
+      - "what does next month look like in calendar"
+    negatives:
+      - "move my meeting to next month"
+      - "delete next month's events"
+      - "add an event next month"
+    # The month view is selected (the check the view routines proved).
+    # Unproven: that it shows the month after the current one (the shown date is not readable).
+    goal: 'frontmost(calendar) && value(role=RadioButton, id=month-button) == "1"'
+    reversible: true
+    # unverified: needs a live check (view, then today, then one next;
+    # the view step is the proven one, the others never ran here)
+    status: shadow
+    valid_for: { app: calendar }
+    routes:
+      - via: ui # keyboard
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - { press: cmd+3, timeout_ms: 3000, expect: 'value(role=RadioButton, id=month-button) == "1"' }
+          - { press: cmd+t, always: true, timeout_ms: 3000, expect: 'frontmost(calendar) && value(role=RadioButton, id=month-button) == "1"' }
+          - { press: cmd+right, always: true, timeout_ms: 3000, expect: 'frontmost(calendar) && value(role=RadioButton, id=month-button) == "1"' }
+      - via: ui # menu commands by accessibility identifier
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, identifier: month-view-menu-item }
+            timeout_ms: 3000
+            expect: 'value(role=RadioButton, id=month-button) == "1"'
+          - ax_press: { role: MenuItem, identifier: go-to-today-menu-item }
+            always: true
+            timeout_ms: 3000
+            expect: 'frontmost(calendar) && value(role=RadioButton, id=month-button) == "1"'
+          - ax_press: { role: MenuItem, identifier: next-menu-item }
+            always: true
+            timeout_ms: 3000
+            expect: 'frontmost(calendar) && value(role=RadioButton, id=month-button) == "1"'
+
+  - id: calendar.tomorrow
+    verb: show
+    triggers:
+      - "show tomorrow in calendar"
+      - "what's on tomorrow in calendar"
+      - "calendar tomorrow"
+      - "go to tomorrow in my calendar"
+    negatives:
+      - "add an event tomorrow"
+      - "cancel tomorrow's meeting"
+      - "remind me tomorrow"
+    # The day view is selected (the check the view routines proved).
+    # Unproven: that it shows tomorrow (the shown date is not readable).
+    goal: 'frontmost(calendar) && value(role=RadioButton, id=day-button) == "1"'
+    reversible: true
+    # unverified: needs a live check (view, then today, then one next;
+    # the view step is the proven one, the others never ran here)
+    status: shadow
+    valid_for: { app: calendar }
+    routes:
+      - via: ui # keyboard
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - { press: cmd+1, timeout_ms: 3000, expect: 'value(role=RadioButton, id=day-button) == "1"' }
+          - { press: cmd+t, always: true, timeout_ms: 3000, expect: 'frontmost(calendar) && value(role=RadioButton, id=day-button) == "1"' }
+          - { press: cmd+right, always: true, timeout_ms: 3000, expect: 'frontmost(calendar) && value(role=RadioButton, id=day-button) == "1"' }
+      - via: ui # menu commands by accessibility identifier
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, identifier: day-view-menu-item }
+            timeout_ms: 3000
+            expect: 'value(role=RadioButton, id=day-button) == "1"'
+          - ax_press: { role: MenuItem, identifier: go-to-today-menu-item }
+            always: true
+            timeout_ms: 3000
+            expect: 'frontmost(calendar) && value(role=RadioButton, id=day-button) == "1"'
+          - ax_press: { role: MenuItem, identifier: next-menu-item }
+            always: true
+            timeout_ms: 3000
+            expect: 'frontmost(calendar) && value(role=RadioButton, id=day-button) == "1"'
+
+  - id: calendar.go_to_date
+    verb: show
+    triggers:
+      - "go to {date} in calendar"
+      - "show {date} in my calendar"
+      - "jump calendar to {date}"
+      - "open calendar on {date}"
+    negatives:
+      - "add an event on {date}"
+      - "move my meeting to {date}"
+      - "delete my events on {date}"
+    slots:
+      # Free text: the date sheet takes the system's numeric date format
+      # (such as 12/25/2026). No date slot type turns "next friday" into it.
+      date: { type: String, resolve: literal, missing: ask }
+    # Weakest honest check: the date sheet closed with Calendar in front.
+    # Unproven: that the calendar shows that date.
+    goal: 'frontmost(calendar) && !exists(role=DateField)'
+    reversible: true
+    # unverified: needs a live check (the sheet's date field is a focused
+    # DateField; typed digits fill it; Return goes to the date)
+    status: shadow
+    valid_for: { app: calendar }
+    routes:
+      - via: ui # keyboard
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          # Typing follows only a check that the date field has focus, so it
+          # can never reach an event.
+          - { press: shift+cmd+t, always: true, expect: 'focused(role=DateField)', timeout_ms: 3000 }
+          - { type: "{date}", expect: 'focused(role=DateField)', timeout_ms: 3000 }
+          - { press: return, expect: 'frontmost(calendar) && !exists(role=DateField)', timeout_ms: 3000 }
+      - via: ui # Go to Date by accessibility identifier, then the keyboard
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, identifier: go-to-date-menu-item }
+            always: true
+            expect: 'focused(role=DateField)'
+            timeout_ms: 3000
+          - { type: "{date}", expect: 'focused(role=DateField)', timeout_ms: 3000 }
+          - { press: return, expect: 'frontmost(calendar) && !exists(role=DateField)', timeout_ms: 3000 }
+
+  - id: calendar.search
+    verb: search
+    triggers:
+      - "search my calendar for {query}"
+      - "find {query} in calendar"
+      - "look up {query} in my calendar"
+      - "when is {query} in my calendar"
+    negatives:
+      - "delete {query} from my calendar"
+      - "add {query} to my calendar"
+      - "invite people to {query}"
+    slots:
+      query: { type: String, resolve: literal, missing: ask }
+    # Proves the query is in the focused search field. Unproven: that
+    # results show; Calendar may list them only after Return, which is left
+    # out (the gate would confirm it, and the field already shows matches).
+    goal: 'focused(role=TextField) && focused.value == "{query}"'
+    reversible: true
+    # unverified: needs a live check (Command-F focuses a TextField; an older
+    # query is replaced, not appended to)
+    status: shadow
+    valid_for: { app: calendar }
+    routes:
+      - via: ui # keyboard
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - { press: cmd+f, always: true, expect: 'focused(role=TextField)', timeout_ms: 3000 }
+          - { type: "{query}", expect: 'focused(role=TextField) && focused.value == "{query}"', timeout_ms: 3000 }
+      - via: ui # Find by accessibility identifier
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, identifier: find-menu-item }
+            always: true
+            expect: 'focused(role=TextField)'
+            timeout_ms: 3000
+          - { type: "{query}", expect: 'focused(role=TextField) && focused.value == "{query}"', timeout_ms: 3000 }
+
+  - id: calendar.show_calendar_list
+    verb: show
+    triggers:
+      - "show the calendar list"
+      - "show all my calendars in the sidebar"
+      - "open the calendars sidebar"
+    negatives:
+      - "add a new calendar"
+      - "delete a calendar"
+      - "share my calendar"
+    # The calendar list is assumed to be the window's only Outline
+    # (unverified: the recorded tree was taken on the splash screen).
+    goal: 'exists(role=Outline)'
+    reversible: true
+    # unverified: needs a live check (the list is an Outline and absent when
+    # hidden; no shortcut is documented, so there is no keyboard route)
+    status: shadow
+    valid_for: { app: calendar }
+    routes:
+      - via: ui # View > Show Calendar List (title documented by Apple)
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, title: "Show Calendar List" }
+            expect: 'exists(role=Outline)'
+            timeout_ms: 3000

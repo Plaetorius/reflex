@@ -8,7 +8,7 @@ use reflex_match::{
     Action, CandidateItem, Decision, Frames, MatchConfig, Matcher, Stage, StaticCandidates,
 };
 use reflex_store::{open_routine_for, InstalledApp, Learned, SqliteStore, Startup};
-use reflex_types::{LearnedPhrase, PhraseOrigin, RoutineId, SlotValue, Store};
+use reflex_types::{LearnedPhrase, PhraseOrigin, Routine, RoutineId, SlotValue, Store, Tier};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -315,4 +315,188 @@ fn an_app_found_after_the_build_is_named_by_its_name_never_its_bundle_id() {
         m.app_display_name(&"com.zorblax.beta".into()),
         "Zorblax (Beta)"
     );
+}
+
+/// The routine tier 1 fires for `text`, with no model behind it.
+fn tier1_fires(m: &mut Matcher, text: &str) -> Decision {
+    let d = fires_one(m, text);
+    assert_eq!(d.tier, Tier::Reflex, "{text}: {}", d.explanation);
+    d
+}
+
+#[test]
+fn calendar_views_match_loosely_at_tier_1() {
+    let store = loaded();
+    let mut m = matcher_over(&store);
+    for view in ["day", "week", "month", "year"] {
+        let id = format!("calendar.view_{view}");
+        for text in [
+            format!("show the {view} view"),
+            format!("{view} view"),
+            format!("show {view} view"),
+            format!("switch to {view} view in calendar"),
+            format!("go to the {view} view"),
+            format!("open {view} view in apple calendar"),
+            format!("can you show me the {view} view please"),
+            format!("{view} view in calendar"),
+            format!("calendar {view} view"),
+        ] {
+            // "show me": `me` is not optional, so that one is a miss.
+            if text.contains(" me ") {
+                assert!(fired(&say(&mut m, &text)).is_empty(), "{text}");
+                continue;
+            }
+            let d = tier1_fires(&mut m, &text);
+            assert_eq!(d.routine.unwrap().as_str(), id, "{text}");
+        }
+    }
+}
+
+#[test]
+fn loose_matching_keeps_vetoes_other_apps_and_opposite_verbs_out() {
+    let store = loaded();
+    let mut m = matcher_over(&store);
+    for text in [
+        // Negatives of the view routines.
+        "add an event this week",
+        "delete my events this week",
+        // Another app named.
+        "show the week view in obsidian",
+        "week view in notes",
+        // A verb of another frame never stands for "show".
+        "close the week view",
+        "delete the week view",
+        // Two letters off, or no content word.
+        "show the",
+        "view",
+    ] {
+        let ds = say(&mut m, text);
+        assert!(
+            !fired(&ds).iter().any(|r| r.starts_with("calendar.view_")),
+            "{text}:\n{}",
+            dump(&ds)
+        );
+    }
+}
+
+#[test]
+fn today_is_matched_loosely_but_stays_shadow() {
+    let store = loaded();
+    let mut m = matcher_over(&store);
+    for text in [
+        "today",
+        "show today",
+        "go to today",
+        "today in calendar",
+        "show me today",
+    ] {
+        let ds = say(&mut m, text);
+        assert!(fired(&ds).is_empty(), "{text}: calendar.today is shadow");
+        if text == "show me today" {
+            continue;
+        }
+        assert!(
+            ds.iter().any(|d| d
+                .would_have_fired
+                .iter()
+                .any(|h| h.routine.as_str() == "calendar.today")),
+            "{text}:\n{}",
+            dump(&ds)
+        );
+    }
+}
+
+#[test]
+fn note_routines_match_loosely_and_keep_their_text() {
+    let store = loaded();
+    let mut m = matcher_over(&store);
+    for (text, id, said) in [
+        (
+            "new note saying hello",
+            "obsidian.new_note_with_text",
+            "hello",
+        ),
+        (
+            "jot down buy the milk",
+            "obsidian.new_note_with_text",
+            "buy the milk",
+        ),
+        (
+            "new note in obsidian saying hello",
+            "obsidian.new_note_with_text",
+            "hello",
+        ),
+        (
+            "make a note that says hello",
+            "notes.new_note_with_text",
+            "hello",
+        ),
+        (
+            "make a note in apple notes that says hello",
+            "notes.new_note_with_text",
+            "hello",
+        ),
+        (
+            "create a note that says the plan",
+            "notes.new_note_with_text",
+            "the plan",
+        ),
+        (
+            "new apple note saying hello",
+            "notes.new_note_with_text",
+            "hello",
+        ),
+    ] {
+        let d = tier1_fires(&mut m, text);
+        assert_eq!(d.routine.as_ref().unwrap().as_str(), id, "{text}");
+        assert_eq!(
+            d.slots.get("text"),
+            Some(&SlotValue::Text(said.into())),
+            "{text}"
+        );
+    }
+    // The other app's name keeps each routine to its own requests.
+    let ds = say(&mut m, "new note in notes saying hello");
+    assert!(!fired(&ds).contains(&"obsidian.new_note_with_text".to_owned()));
+}
+
+#[test]
+fn irreversible_routines_only_lose_articles() {
+    let store = loaded();
+    let mut m = matcher_over(&store);
+    let d = fires_one(&mut m, "quit the obsidian");
+    assert_eq!(d.routine.unwrap().as_str(), "quit.md.obsidian");
+    // No verb dropped, no other verb of its frame group, no app qualifier.
+    for text in ["obsidian", "please quit obsidian in obsidian"] {
+        let ds = say(&mut m, text);
+        assert!(!fired(&ds).iter().any(|r| r.starts_with("quit.")), "{text}");
+    }
+}
+
+#[test]
+fn a_loose_tie_goes_to_the_frontmost_app_or_to_nobody() {
+    let store = loaded();
+    let mut routines = store.all_routines(None).expect("routines");
+    let other: Routine = serde_json::from_str(
+        r#"{"id":"fantastical.view_week","triggers":["show the week view in fantastical"],
+        "verb":"show","reversible":true,"status":"active","source":"app_map",
+        "valid_for":{"app":"fantastical"},
+        "routes":[{"via":"ui","steps":[{"press":"cmd+2"}]}]}"#,
+    )
+    .expect("routine");
+    routines.push(other);
+    let mut m = matcher_with(&store, routines);
+    // Each app's own wording still goes to it.
+    let d = tier1_fires(&mut m, "show the week view in fantastical");
+    assert_eq!(d.routine.unwrap().as_str(), "fantastical.view_week");
+    let d = tier1_fires(&mut m, "week view in calendar");
+    assert_eq!(d.routine.unwrap().as_str(), "calendar.view_week");
+    // Neither named: a tie, so no guess.
+    assert!(fired(&say(&mut m, "show the week view")).is_empty());
+    m.set_frontmost_app(Some("com.apple.iCal".into()));
+    let d = tier1_fires(&mut m, "show the week view");
+    assert_eq!(d.routine.unwrap().as_str(), "calendar.view_week");
+    m.set_frontmost_app(Some("fantastical".into()));
+    let d = tier1_fires(&mut m, "week view");
+    assert_eq!(d.routine.unwrap().as_str(), "fantastical.view_week");
 }

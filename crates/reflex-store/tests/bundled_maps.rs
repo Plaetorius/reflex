@@ -598,15 +598,22 @@ fn new_note_steps_are_never_skipped() {
         }
         for route in &r.routes {
             let steps = route.steps();
-            let typing = steps
+            match steps
                 .iter()
                 .position(|s| matches!(s.action, StepAction::Type(_)))
-                .unwrap_or_else(|| panic!("{}: a new-note route types nothing", r.id));
-            assert!(
-                typing > 0 && steps[typing - 1].always,
-                "{}: creating step lacks always",
-                r.id
-            );
+            {
+                Some(typing) => assert!(
+                    typing > 0 && steps[typing - 1].always,
+                    "{}: the step before the typing lacks always",
+                    r.id
+                ),
+                // An empty new note: its creating step is the last one.
+                None => assert!(
+                    steps.last().is_some_and(|s| s.always),
+                    "{}: creating step lacks always",
+                    r.id
+                ),
+            }
             seen += 1;
         }
     }

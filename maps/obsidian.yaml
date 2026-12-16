@@ -73,3 +73,359 @@ routines:
           - type: "{text}"
             expect: 'focused.value contains "{text}" || window.title contains "{text}"'
             timeout_ms: 10000
+
+  # ---------------------------------------------------------------------
+  # Everyday routines added 2026-12-15. Candidates, never run against the
+  # app: every one is `shadow` until a live trial proves each route (the
+  # types have no "candidate" status). None of them edits, moves, renames
+  # or deletes a note; two of them add a new note.
+  #
+  # Sources (Obsidian Help):
+  # - Quick switcher, Cmd+O; "If the text doesn't match any notes, you can
+  #   press Enter to create a note with that name."
+  #   https://obsidian.md/help/plugins/quick-switcher
+  # - Command palette, Cmd+P: https://obsidian.md/help/plugins/command-palette
+  # - Search, Command+Shift+F: https://obsidian.md/help/plugins/search
+  # - New note, Cmd+N: https://obsidian.md/help/manage-notes
+  # - "Toggle Reading view", Cmd+E: https://obsidian.md/help/edit-and-read
+  # - "Use the Toggle left or Toggle right Command palette options." (no
+  #   default hotkey): https://obsidian.md/help/sidebar
+  # - "Run Open today's daily note from the Command palette." (no default
+  #   hotkey): https://obsidian.md/help/plugins/daily-notes
+  # Left out, no documented default hotkey or command name: navigate back
+  # and forward, open settings, close the current tab.
+  #
+  # What the checks can see. Obsidian's tree (results/observe.json) is a
+  # web area without identifiers. The editor is a TextArea (trial
+  # act-recheck2.json); the quick switcher, command palette and search
+  # inputs are assumed to be TextFields (HTML inputs). Window titles start
+  # with the note name (trials: "Untitled ..."). Every step that opens an
+  # input is `always`, so it is never skipped because some TextField
+  # already has focus, and typing only follows a check that a TextField
+  # has focus. A trial must prove that the editor and the inline title are
+  # never TextFields, or typing could land in a note.
+  #
+  # The command palette routes press Return in a text field, which the gate
+  # confirms (submit:unknown-effect). The palette runs its top fuzzy match;
+  # nothing here can read which command that is before Return.
+  # ---------------------------------------------------------------------
+
+  - id: obsidian.open_note
+    verb: open
+    triggers:
+      - "open {note} in obsidian"
+      - "go to my obsidian note {note}"
+      - "jump to {note} in obsidian"
+      - "pull up the obsidian note called {note}"
+    negatives:
+      - "delete {note} in obsidian"
+      - "rename {note} in obsidian"
+      - "close {note} in obsidian"
+    slots:
+      # Required: without a note name this is not matched, so "open
+      # obsidian" stays with the generated open routine.
+      note: { type: String, resolve: literal, missing: fail }
+    # The window title starts with the note's name. Unproven: when no note
+    # matches, Return creates one with that name (documented), and this
+    # goal then passes on a note that was just made.
+    goal: 'window.title starts_with "{note} - "'
+    reversible: true # at worst an added empty note
+    # unverified: needs a live check (switcher input is a TextField; title
+    # format "<note> - <vault> - Obsidian"; behaviour with no match)
+    status: shadow
+    valid_for: { app: obsidian }
+    routes:
+      - via: ui # keyboard: quick switcher
+        steps:
+          - { launch: md.obsidian, expect: 'frontmost(obsidian)', timeout_ms: 15000 }
+          - press: cmd+o
+            always: true
+            expect: 'focused(role=TextField) && focused.value == ""'
+            timeout_ms: 5000
+          - { type: "{note}", expect: 'focused(role=TextField) && focused.value == "{note}"', timeout_ms: 5000 }
+          - { press: return, expect: 'window.title starts_with "{note} - "', timeout_ms: 5000 }
+
+  - id: obsidian.search_vault
+    verb: search
+    triggers:
+      - "search obsidian for {query}"
+      - "find {query} in my vault"
+      - "look for {query} across my obsidian notes"
+      - "which obsidian notes mention {query}"
+    negatives:
+      - "replace {query} in obsidian"
+      - "delete notes about {query} in obsidian"
+      - "search the web for {query}"
+    slots:
+      query: { type: String, resolve: literal, missing: ask }
+    # Proves the query is in a focused input. Unproven: that it is the
+    # search pane's input and that results show (no readable count).
+    goal: 'focused(role=TextField) && focused.value == "{query}"'
+    reversible: true
+    # unverified: needs a live check (the shortcut focuses the search input;
+    # an older query is selected so typing replaces it, or the check stops)
+    status: shadow
+    valid_for: { app: obsidian }
+    routes:
+      - via: ui # keyboard
+        steps:
+          - { launch: md.obsidian, expect: 'frontmost(obsidian)', timeout_ms: 15000 }
+          - { press: cmd+shift+f, always: true, expect: 'focused(role=TextField)', timeout_ms: 5000 }
+          - { type: "{query}", expect: 'focused(role=TextField) && focused.value == "{query}"', timeout_ms: 5000 }
+
+  - id: obsidian.command_palette
+    verb: open
+    triggers:
+      - "open the obsidian command palette"
+      - "show obsidian commands"
+      - "bring up the command palette in obsidian"
+    negatives:
+      - "run a terminal command"
+      - "open obsidian settings"
+      - "close the command palette"
+    # Weakest honest check: an empty input has focus. It cannot tell the
+    # palette from another empty input.
+    goal: 'focused(role=TextField) && focused.value == ""'
+    reversible: true # Escape closes it
+    # unverified: needs a live check (the palette input is a TextField)
+    status: shadow
+    valid_for: { app: obsidian }
+    routes:
+      - via: ui # keyboard
+        steps:
+          - { launch: md.obsidian, expect: 'frontmost(obsidian)', timeout_ms: 15000 }
+          - press: cmd+p
+            always: true
+            expect: 'focused(role=TextField) && focused.value == ""'
+            timeout_ms: 5000
+
+  - id: obsidian.daily_note
+    verb: open
+    triggers:
+      - "open today's daily note"
+      - "show my daily note in obsidian"
+      - "go to today's note in obsidian"
+      - "open my obsidian journal for today"
+    negatives:
+      - "delete today's daily note"
+      - "open yesterday's daily note"
+      - "go to today in calendar"
+    # Weakest honest check: the palette closed with Obsidian in front.
+    # Unproven: that today's note shows. The note is named by a date
+    # format (default YYYY-MM-DD), and predicates have no "today" value.
+    # The Daily notes core plugin must be on, or the palette's top match is
+    # another command.
+    goal: 'frontmost(obsidian) && !focused(role=TextField)'
+    reversible: true # at worst an added daily note
+    # unverified: needs a live check (command name in the palette; plugin
+    # enabled; window title is today's date afterwards)
+    status: shadow
+    valid_for: { app: obsidian }
+    routes:
+      - via: ui # keyboard: command palette
+        steps:
+          - { launch: md.obsidian, expect: 'frontmost(obsidian)', timeout_ms: 15000 }
+          - press: cmd+p
+            always: true
+            expect: 'focused(role=TextField) && focused.value == ""'
+            timeout_ms: 5000
+          - type: "open today's daily note"
+            expect: 'focused(role=TextField) && focused.value == "open today''s daily note"'
+            timeout_ms: 5000
+          - { press: return, expect: '!focused(role=TextField)', timeout_ms: 5000 }
+
+  - id: obsidian.toggle_left_sidebar
+    verb: show # no "toggle" frame exists
+    triggers:
+      - "toggle the left sidebar in obsidian"
+      - "show or hide the obsidian file list"
+      - "collapse or expand obsidian's left panel"
+    negatives:
+      - "toggle the right sidebar in obsidian"
+      - "delete a file in obsidian"
+      - "minimize the obsidian window"
+    # A toggle: the palette step is `always`, so the routine always acts
+    # and the goal is only checked after. Weakest honest check: the palette
+    # closed. Unproven: the sidebar changed (its state is not readable).
+    goal: 'frontmost(obsidian) && !focused(role=TextField)'
+    reversible: true # run it again
+    # unverified: needs a live check (the palette's top match for "toggle
+    # left" is the left sidebar toggle)
+    status: shadow
+    valid_for: { app: obsidian }
+    routes:
+      - via: ui # keyboard: command palette
+        steps:
+          - { launch: md.obsidian, expect: 'frontmost(obsidian)', timeout_ms: 15000 }
+          - press: cmd+p
+            always: true
+            expect: 'focused(role=TextField) && focused.value == ""'
+            timeout_ms: 5000
+          - { type: "toggle left", expect: 'focused(role=TextField) && focused.value == "toggle left"', timeout_ms: 5000 }
+          - { press: return, expect: '!focused(role=TextField)', timeout_ms: 5000 }
+
+  - id: obsidian.toggle_right_sidebar
+    verb: show # no "toggle" frame exists
+    triggers:
+      - "toggle the right sidebar in obsidian"
+      - "show or hide obsidian's right panel"
+      - "collapse or expand the obsidian outline sidebar"
+    negatives:
+      - "toggle the left sidebar in obsidian"
+      - "delete the outline in obsidian"
+      - "minimize the obsidian window"
+    # As obsidian.toggle_left_sidebar.
+    goal: 'frontmost(obsidian) && !focused(role=TextField)'
+    reversible: true # run it again
+    # unverified: needs a live check (the palette's top match for "toggle
+    # right" is the right sidebar toggle)
+    status: shadow
+    valid_for: { app: obsidian }
+    routes:
+      - via: ui # keyboard: command palette
+        steps:
+          - { launch: md.obsidian, expect: 'frontmost(obsidian)', timeout_ms: 15000 }
+          - press: cmd+p
+            always: true
+            expect: 'focused(role=TextField) && focused.value == ""'
+            timeout_ms: 5000
+          - { type: "toggle right", expect: 'focused(role=TextField) && focused.value == "toggle right"', timeout_ms: 5000 }
+          - { press: return, expect: '!focused(role=TextField)', timeout_ms: 5000 }
+
+  - id: obsidian.reading_view
+    verb: show
+    triggers:
+      - "switch obsidian to reading view"
+      - "read this note without editing in obsidian"
+      - "obsidian reading mode"
+    negatives:
+      - "read my obsidian note aloud"
+      - "delete this obsidian note"
+      - "switch obsidian to source mode"
+    opposites:
+      - "switch obsidian to editing view"
+    # In reading view no editor (TextArea) is in the tree. Unproven: the
+    # inline title is not a TextArea there; with two panes open, the other
+    # pane's editor keeps this goal false.
+    goal: '!exists(role=TextArea)'
+    reversible: true
+    # unverified: needs a live check (reading view leaves no TextArea)
+    status: shadow
+    valid_for: { app: obsidian }
+    routes:
+      - via: ui # keyboard (Cmd+E toggles; the goal decides whether to press)
+        steps:
+          - { launch: md.obsidian, expect: 'frontmost(obsidian)', timeout_ms: 15000 }
+          - { press: cmd+e, expect: '!exists(role=TextArea)', timeout_ms: 3000 }
+
+  - id: obsidian.editing_view
+    verb: show
+    triggers:
+      - "switch obsidian to editing view"
+      - "let me edit this obsidian note"
+      - "obsidian edit mode"
+    negatives:
+      - "edit my obsidian settings"
+      - "delete this obsidian note"
+      - "switch obsidian to source mode"
+    opposites:
+      - "switch obsidian to reading view"
+    # An editor (TextArea) is in the tree. Unproven: with two panes open,
+    # the other pane's editor makes this hold already.
+    goal: 'exists(role=TextArea)'
+    reversible: true
+    # unverified: needs a live check (editing view adds a TextArea)
+    status: shadow
+    valid_for: { app: obsidian }
+    routes:
+      - via: ui # keyboard (Cmd+E toggles; the goal decides whether to press)
+        steps:
+          - { launch: md.obsidian, expect: 'frontmost(obsidian)', timeout_ms: 15000 }
+          - { press: cmd+e, expect: 'exists(role=TextArea)', timeout_ms: 3000 }
+
+  - id: obsidian.new_note
+    verb: open # no "new" or "create" frame exists (see maps/README.md)
+    triggers:
+      - "new obsidian note"
+      - "start a blank note in obsidian"
+      - "create an empty note in obsidian"
+    negatives:
+      - "delete this obsidian note"
+      - "new obsidian vault"
+      - "rename this obsidian note"
+    # A note named "Untitled..." is showing. The step is `always`, so a
+    # note is made each time; the goal is only checked after it.
+    goal: 'window.title starts_with "Untitled"'
+    reversible: true # an added empty note; deleting it undoes it
+    # unverified: needs a live check (same check as the new-note step of
+    # obsidian.new_note_with_text, which passed 3 of 3; this routine was
+    # never run)
+    status: shadow
+    valid_for: { app: obsidian }
+    routes:
+      - via: ui # ui#0, keyboard
+        steps:
+          - { launch: md.obsidian, expect: 'frontmost(obsidian)', timeout_ms: 15000 }
+          - { press: cmd+n, always: true, expect: 'window.title starts_with "Untitled"', timeout_ms: 10000 }
+      - via: ui # ui#1, File > New note pressed by accessibility
+        steps:
+          - { launch: md.obsidian, expect: 'frontmost(obsidian)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, title: "New note" }
+            always: true
+            expect: 'window.title starts_with "Untitled"'
+            timeout_ms: 10000
+
+  # The known bug of obsidian.new_note_with_text: a new note focuses its
+  # inline title, so the text names the note. This candidate presses
+  # Return in the title first, which moves the caret to the body, as
+  # written in the trial file (trial.obsidian.new_note_body, never run).
+  # The checks cannot tell title from body by value alone; the title check
+  # is `focused.value starts_with "Untitled"`. The gate confirms the Return
+  # (it is pressed in a text field).
+  - id: obsidian.new_note_with_body
+    verb: type # no "new" or "create" frame exists (see maps/README.md)
+    triggers:
+      - "new obsidian note with the body {text}"
+      - "put {text} in the body of a new obsidian note"
+      - "start an untitled obsidian note containing {text}"
+    negatives:
+      - "rename this obsidian note to {text}"
+      - "add {text} to this obsidian note"
+      - "delete the obsidian note"
+    slots:
+      text: { type: String, resolve: literal, missing: ask }
+    goal: 'window.title starts_with "Untitled" && focused(role=TextArea) && focused.value contains "{text}"'
+    reversible: true # an added note; deleting it undoes it
+    # unverified: needs a live check (Return in the inline title moves focus
+    # to the body; the note keeps its "Untitled" name on disk)
+    status: shadow
+    valid_for: { app: obsidian }
+    routes:
+      - via: ui # ui#0, keyboard
+        steps:
+          - { launch: md.obsidian, expect: 'frontmost(obsidian)', timeout_ms: 15000 }
+          - press: cmd+n
+            always: true
+            expect: 'window.title starts_with "Untitled" && focused.value starts_with "Untitled"'
+            timeout_ms: 10000
+          - press: return
+            always: true
+            expect: 'window.title starts_with "Untitled" && focused(role=TextArea) && !(focused.value starts_with "Untitled")'
+            timeout_ms: 5000
+          - type: "{text}"
+            expect: 'window.title starts_with "Untitled" && focused(role=TextArea) && focused.value contains "{text}"'
+            timeout_ms: 10000
+      - via: ui # ui#1, File > New note pressed by accessibility
+        steps:
+          - { launch: md.obsidian, expect: 'frontmost(obsidian)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, title: "New note" }
+            always: true
+            expect: 'window.title starts_with "Untitled" && focused.value starts_with "Untitled"'
+            timeout_ms: 10000
+          - press: return
+            always: true
+            expect: 'window.title starts_with "Untitled" && focused(role=TextArea) && !(focused.value starts_with "Untitled")'
+            timeout_ms: 5000
+          - type: "{text}"
+            expect: 'window.title starts_with "Untitled" && focused(role=TextArea) && focused.value contains "{text}"'
+            timeout_ms: 10000
