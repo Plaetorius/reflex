@@ -32,6 +32,13 @@ pub(crate) struct Fake {
 thread_local! {
     /// Parent of each fake element by id, set by [`register`].
     static PARENTS: RefCell<HashMap<usize, Fake>> = RefCell::new(HashMap::new());
+    /// Element reads on this thread.
+    static READS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Element reads on this thread so far.
+pub(crate) fn reads() -> usize {
+    READS.with(Cell::get)
 }
 
 /// Records the parent of every element under `root` and returns it.
@@ -51,6 +58,7 @@ impl Element for Fake {
     type Error = &'static str;
 
     fn read(&self) -> Result<Read<Self>, Self::Error> {
+        READS.with(|r| r.set(r.get() + 1));
         if self.fail_read {
             return Err("timed out");
         }

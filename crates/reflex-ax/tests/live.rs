@@ -727,6 +727,8 @@ fn quick_answers_match_a_snapshot_and_feedback_is_measured() {
         "focused(role=TextField)",
         "focused.value == \"\"",
         "!focused(id=search) && window.title contains Garcia",
+        "exists(id=send)",
+        "frontmost(fixture) && exists(role=Button, id=send)",
     ]
     .iter()
     .map(|s| s.parse().unwrap_or_else(|e| panic!("{s}: {e:?}")))
@@ -749,8 +751,8 @@ fn quick_answers_match_a_snapshot_and_feedback_is_measured() {
         }
     }
     // A predicate that needs the tree is not answered quickly.
-    let exists: Predicate = "exists(id=send)".parse().unwrap();
-    assert!(fx.ax.quick_eval(&app_id(), &exists).is_none());
+    let count: Predicate = "count(role=Button) > 0".parse().unwrap();
+    assert!(fx.ax.quick_eval(&app_id(), &count).is_none());
 
     // Cost at rest, median of 30, per predicate.
     for p in &predicates {

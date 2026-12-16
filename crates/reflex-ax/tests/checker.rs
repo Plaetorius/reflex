@@ -437,6 +437,31 @@ fn the_quick_path_answers_events_and_a_snapshot_records_the_pass() {
     assert!(quick.1.load(Ordering::SeqCst) >= 2);
 }
 
+#[test]
+fn wait_for_reads_no_snapshot_when_the_quick_path_answers() {
+    let source = Wrapped::new(false);
+    let quick = Arc::new(Quick(source.world.clone(), AtomicUsize::new(0)));
+    let checker = EventChecker::new(source.clone())
+        .with_quick(quick.clone())
+        .with_rereads(Vec::new());
+    let w = source.world.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        open_maria(&w);
+    });
+    let outcome = checker.wait_for(
+        &app_id(),
+        &pred("window.title contains Maria"),
+        Duration::from_secs(2),
+        &CancelToken::new(),
+    );
+    assert!(outcome.passed());
+    // The first read and the passing one were both quick: no tree is kept,
+    // so none is read for the start or for the record.
+    assert_eq!(source.snapshots.load(Ordering::SeqCst), 0);
+    assert!(quick.1.load(Ordering::SeqCst) >= 2);
+}
+
 /// The fixture plus a process list: `running` answers for the apps in
 /// `procs` (true or false), and is unknown for any other app.
 struct Procs {

@@ -80,6 +80,7 @@
 use crate::eval::{judge_with, Facts, RunningFacts, Truth};
 use crate::locate::{locate, Cuts, Identity, Refusal};
 use crate::menus::{leaves, skips_contents, Keys, RawItem, RawMenu, MAX_DEPTH};
+use crate::search::{search, targets};
 use crate::signing::{process_meets, verified_requirement, ProcessIdentity};
 use crate::walk::{
     cut_paths, fill_value, node_of, walk, Cut, CutReason, Element, Focus, Limits, Read,
@@ -95,7 +96,7 @@ use objc2_core_foundation::{
 use objc2_foundation::NSString;
 use reflex_types::{
     now_unix_ms, AppId, AxError as RxError, AxEvent, AxEventKind, AxNode, AxSource, AxTree,
-    MenuItem, Predicate,
+    MenuItem, Predicate, Selector,
 };
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -604,12 +605,19 @@ impl MacAx {
     /// Answers a simple predicate from a few targeted reads instead of a
     /// walk, or `None` when the predicate needs the tree.
     ///
-    /// Supported: `window.title`, `frontmost(app)`, `focused(selector)`
-    /// without an index, `focused.value` (false for a secure element, whose
-    /// value is not requested), and `&&`, `||`, `!` over those. The answer is
-    /// the same rule [`crate::eval`] applies to a full snapshot. Any read
-    /// error other than "no value" is returned as an error, so a caller can
-    /// fall back to a snapshot.
+    /// Supported: `window.title`, `frontmost(app)`, `running(app)`,
+    /// `focused(selector)` without an index, `focused.value` (false for a
+    /// secure element, whose value is not requested), `exists(selector)`
+    /// without an index, `value(selector)` with an identifier and no index,
+    /// and `&&`, `||`, `!` over those. The answer is the same rule
+    /// [`crate::judge`] applies to a snapshot.
+    ///
+    /// `exists(..)` and `value(..)` are answered by a targeted search that
+    /// stops once every named element is found, reading the toolbars and
+    /// the focused window first and long tables last, and never the menu
+    /// bar. A named element not found leaves the answer unknown. Any read
+    /// error other than "no value", and any unknown answer, is returned as
+    /// an error, so a caller falls back to a snapshot.
     pub fn quick_eval(&self, app: &AppId, predicate: &Predicate) -> Option<Result<bool, RxError>> {
         if !quick_supported(predicate) {
             return None;
@@ -621,7 +629,7 @@ impl MacAx {
         let running = RunningFacts::ask(predicate, self);
         let mut needs = Needs::default();
         needs.scan(predicate);
-        if !(needs.focus || needs.title || needs.front) {
+        if !(needs.focus || needs.title || needs.front || !needs.targets.is_empty()) {
             // Only `running(..)`: no process of `app` is needed, and no
             // tree is read. The stand-in tree names no app, so it never
             // answers for one; an unknown answer is no verdict.
@@ -662,6 +670,12 @@ impl MacAx {
             timeout: self.timeout_secs(),
             focused: None,
             running: &running,
+            limits: Limits {
+                max_depth: self.config.max_depth,
+                max_nodes: self.config.max_nodes,
+                max_rows: self.config.max_rows,
+                deadline: Instant::now() + self.config.snapshot_budget,
+            },
         };
         Some(q.verdict(predicate).map_err(|e| platform(app, e)))
     }
@@ -1430,9 +1444,10 @@ fn quick_supported(p: &Predicate) -> bool {
         | Predicate::Running(_)
         | Predicate::FocusedValue { .. } => true,
         Predicate::Focused(sel) => sel.index.is_none(),
+        Predicate::Exists(_) | Predicate::Value { .. } => targets(p, &mut Vec::new()),
         Predicate::All(ps) | Predicate::Any(ps) => ps.iter().all(quick_supported),
         Predicate::Not(inner) => quick_supported(inner),
-        _ => false,
+        Predicate::Count { .. } | Predicate::ChildCount { .. } => false,
     }
 }
 
@@ -1447,6 +1462,8 @@ struct Quick<'a> {
     focused: Option<Option<AxNode>>,
     /// Answers to `running(..)`, from the process list.
     running: &'a RunningFacts,
+    /// Bounds of a targeted search.
+    limits: Limits,
 }
 
 impl Quick<'_> {
@@ -1470,8 +1487,10 @@ impl Quick<'_> {
     /// The verdict, by the same rule as a snapshot's ([`judge`]): the
     /// facts the predicate needs are read (each once), put in a small
     /// partial tree holding only the focused element, and judged with
-    /// those facts marked as read. An unknown verdict is an error, so the
-    /// caller falls back to a snapshot.
+    /// those facts marked as read. When that leaves the verdict unknown and
+    /// the predicate names elements (`exists(..)`, `value(..)`), they are
+    /// searched for ([`search`]) and the matches found join the tree. An
+    /// unknown verdict is an error, so the caller falls back to a snapshot.
     fn verdict(&mut self, p: &Predicate) -> Result<bool, AXError> {
         let mut needs = Needs::default();
         needs.scan(p);
@@ -1487,7 +1506,7 @@ impl Quick<'_> {
             None
         };
         let frontmost = needs.front && front_pid().ok_or(AXError::CannotComplete)? == self.pid;
-        let tree = AxTree {
+        let mut tree = AxTree {
             app: self.app.clone(),
             captured_unix_ms: now_unix_ms(),
             partial: true,
@@ -1504,11 +1523,34 @@ impl Quick<'_> {
             focus_read: needs.focus,
             running: self.running,
         };
-        match judge_with(p, &tree, facts) {
+        // Without the named elements first: `frontmost(..) && ..` is
+        // decided by a false `frontmost` alone. An element not present
+        // decides nothing, so a verdict reached here stands.
+        let mut truth = judge_with(p, &tree, facts);
+        if truth == Truth::Unknown && !needs.targets.is_empty() {
+            tree.root.children.extend(self.search(&needs.targets)?);
+            truth = judge_with(p, &tree, facts);
+        }
+        match truth {
             Truth::True => Ok(true),
             Truth::False => Ok(false),
             Truth::Unknown => Err(AXError::CannotComplete),
         }
+    }
+
+    /// The first match of each selector found by a targeted search (see
+    /// [`search`]), within the snapshot limits.
+    fn search(&self, wanted: &[Selector]) -> Result<Vec<AxNode>, AXError> {
+        let focused = copy_attr(&self.root.el, &self.names.focused_element)?
+            .and_then(|v| v.downcast::<AXUIElement>().ok())
+            .map(|el| MacEl::new(el, self.names, self.timeout));
+        let window = focused_window(&self.root.el, self.names)?
+            .map(|w| MacEl::new(w, self.names, self.timeout));
+        let focus = Focus {
+            element: focused.as_ref(),
+            window: window.as_ref(),
+        };
+        Ok(search(self.root, focus, wanted, self.limits))
     }
 }
 
@@ -1730,11 +1772,16 @@ struct Needs {
     focus: bool,
     title: bool,
     front: bool,
+    /// Elements named by `exists(..)` and `value(..)`, searched for.
+    targets: Vec<Selector>,
 }
 
 impl Needs {
     fn scan(&mut self, p: &Predicate) {
         match p {
+            Predicate::Exists(_) | Predicate::Value { .. } => {
+                targets(p, &mut self.targets);
+            }
             Predicate::Focused(_) | Predicate::FocusedValue { .. } => self.focus = true,
             Predicate::WindowTitle { .. } => self.title = true,
             Predicate::Frontmost(_) => self.front = true,
@@ -1743,10 +1790,7 @@ impl Needs {
             Predicate::All(ps) | Predicate::Any(ps) => ps.iter().for_each(|p| self.scan(p)),
             Predicate::Not(inner) => self.scan(inner),
             // Not supported by the quick path (see `quick_supported`).
-            Predicate::Exists(_)
-            | Predicate::Value { .. }
-            | Predicate::Count { .. }
-            | Predicate::ChildCount { .. } => {}
+            Predicate::Count { .. } | Predicate::ChildCount { .. } => {}
         }
     }
 }
@@ -2181,13 +2225,19 @@ mod tests {
     }
 
     #[test]
-    fn quick_eval_takes_only_simple_predicates() {
+    fn quick_eval_takes_only_predicates_it_can_answer() {
         for (text, ok) in [
             ("window.title contains Maria", true),
             ("frontmost(fixture) && focused(id=message)", true),
             ("!(focused.value == x) || window.title == Fixture", true),
             ("focused(role=Button, index=1)", false),
-            ("exists(id=send)", false),
+            ("exists(id=send)", true),
+            (
+                "frontmost(calendar) && value(role=RadioButton, id=week-button) == \"1\"",
+                true,
+            ),
+            ("value(role=RadioButton) == \"1\"", false),
+            ("exists(id=send, index=1)", false),
             ("window.title contains Maria && list.count > 0", false),
         ] {
             let p: Predicate = text.parse().unwrap();

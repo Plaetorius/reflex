@@ -143,7 +143,7 @@ fn is_title_only(parent_role: &str, index: usize) -> bool {
 }
 
 /// Roles whose children are rows: only the first `max_rows` are read.
-fn has_rows(role: &str) -> bool {
+pub(crate) fn has_rows(role: &str) -> bool {
     matches!(role, "Table" | "Outline" | "List" | "Grid")
 }
 

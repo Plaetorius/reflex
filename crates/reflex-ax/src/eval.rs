@@ -131,7 +131,7 @@ impl RunningFacts {
 }
 
 /// No answers: every `running(..)` but the tree's own app is unknown.
-static NO_RUNNING: RunningFacts = RunningFacts {
+pub(crate) static NO_RUNNING: RunningFacts = RunningFacts {
     answers: Vec::new(),
 };
 

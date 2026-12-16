@@ -24,6 +24,8 @@ mod menus;
 mod record;
 mod scan;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod search;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod walk;
 
 #[cfg(target_os = "macos")]

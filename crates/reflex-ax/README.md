@@ -74,7 +74,11 @@ The accessibility layer of Reflex and its model-free checker.
   - After that it snapshots again only when the app reports a change. A burst
     of queued events gets one snapshot.
   - It does not poll: with no events the tree is read once.
-  - `wait_for_with_tree` also returns the last tree read.
+  - `wait_for_with_tree` also returns the last tree read. For that tree its
+    first read is a snapshot, and a pass by the quick path (`with_quick`)
+    is followed by one snapshot for the record. `wait_for` keeps no tree.
+    It tries the quick path at every read, the first included, and takes a
+    snapshot only when the quick path does not decide.
   - It also reads the state at 150 ms, 400 ms and 1 s after the start, even
     with no event (`with_rereads` changes or disables this). Some apps, such
     as Notes, post almost no notifications, and a check whose state is
@@ -217,8 +221,18 @@ The accessibility layer of Reflex and its model-free checker.
     small tree behind `quick_eval` has one cut at the root.
   - `quick_eval(app, predicate)` answers `window.title`, `frontmost`,
     `focused(..)` without an index, `focused.value` and `&&`/`||`/`!` over
-    them from the focused element and window, without a walk. Other
-    predicates give `None`.
+    them from the focused element and window, without a walk. It also
+    answers `running(..)`, `exists(..)` without an index and `value(..)`
+    whose selector has an identifier and no index. Those last two use a
+    targeted search that stops once every element they name is found. It
+    reads the focused element first, then toolbars, the focused window
+    (breadth first), the other windows, and long tables last (at most
+    `max_rows` rows each). It never reads the menu bar, which is most of
+    the 3000-node limit in apps such as Calendar. Only a match's value is
+    read. A named element that is not found leaves the answer unknown, an
+    error, so the checker takes a snapshot. Other predicates give `None`.
+    `examples/check_timing.rs` compares the time and verdict of both
+    paths on a running app, read-only.
   - Roles lose their `AX` prefix. A secure text field is a `TextField` with
     `secure: true`, and its `AXValue` is never requested. When the read
     that would tell failed (the role, or a text field's subrole), the

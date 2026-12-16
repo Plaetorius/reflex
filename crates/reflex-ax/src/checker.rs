@@ -112,7 +112,8 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
 
     /// Tries `quick` after each event before taking a snapshot. When it
     /// answers true the check passes at once (`feedback` is then the quick
-    /// read's cost) and one snapshot is taken afterwards for the record;
+    /// read's cost) and [`EventChecker::wait_for_with_tree`] takes one
+    /// snapshot afterwards for the record;
     /// when it answers false the checker waits for the next event without a
     /// snapshot. `MacAx` implements [`QuickCheck`].
     pub fn with_quick(mut self, quick: Arc<dyn QuickCheck>) -> Self {
@@ -137,12 +138,30 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
     /// caller can record the state after a step. The tree is `None` only
     /// when no snapshot succeeded (subscribe or the first snapshot failed,
     /// or the token was already cancelled).
+    ///
+    /// For that tree, the first read is always a snapshot, and a pass by
+    /// the quick path is followed by one snapshot for the record.
+    /// [`Checker::wait_for`] keeps no tree and takes neither: every read,
+    /// the first included, tries the quick path first.
     pub fn wait_for_with_tree(
         &self,
         app: &AppId,
         predicate: &Predicate,
         timeout: Duration,
         cancel: &CancelToken,
+    ) -> (CheckOutcome, Option<AxTree>) {
+        self.run(app, predicate, timeout, cancel, true)
+    }
+
+    /// The wait; `keep` asks for the last tree (see
+    /// [`EventChecker::wait_for_with_tree`]).
+    fn run(
+        &self,
+        app: &AppId,
+        predicate: &Predicate,
+        timeout: Duration,
+        cancel: &CancelToken,
+        keep: bool,
     ) -> (CheckOutcome, Option<AxTree>) {
         let start = Instant::now();
         let deadline = start + timeout;
@@ -156,16 +175,27 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
             Err(e) => return (CheckOutcome::Error(e), None),
         };
         let eval_start = Instant::now();
-        let mut tree = match self.source.snapshot(app) {
-            Ok(t) => t,
+        let mut tree = None;
+        let first = if keep {
+            self.source.snapshot(app).map(|t| {
+                let pass = self.proves(predicate, &t);
+                tree = Some(t);
+                pass
+            })
+        } else {
+            self.judge(app, predicate, &mut tree)
+                .map(|j| j != Judged::Fail)
+        };
+        let passed = match first {
+            Ok(p) => p,
             Err(e) => return (CheckOutcome::Error(e), None),
         };
-        if self.proves(predicate, &tree) {
+        if passed {
             let outcome = CheckOutcome::Passed {
                 app_response: Duration::ZERO,
                 feedback: eval_start.elapsed(),
             };
-            return (outcome, Some(tree));
+            return (outcome, tree);
         }
         // Every read counts from when it started: a long first snapshot
         // must not stand in for a re-read due after its start.
@@ -178,11 +208,11 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
             .peekable();
         loop {
             if cancel.is_cancelled() {
-                return (CheckOutcome::Cancelled, Some(tree));
+                return (CheckOutcome::Cancelled, tree);
             }
             let now = Instant::now();
             if now >= deadline {
-                return (CheckOutcome::TimedOut, Some(tree));
+                return (CheckOutcome::TimedOut, tree);
             }
             if let Some(&due) = rereads.peek() {
                 if now >= due {
@@ -201,10 +231,12 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
                                 app_response: read_start.saturating_duration_since(start),
                                 feedback: read_start.elapsed(),
                             };
-                            self.record(pass, app, &mut tree);
-                            return (outcome, Some(tree));
+                            if keep {
+                                self.record(pass, app, &mut tree);
+                            }
+                            return (outcome, tree);
                         }
-                        Err(e) => return (CheckOutcome::Error(e), Some(tree)),
+                        Err(e) => return (CheckOutcome::Error(e), tree),
                     }
                 }
             }
@@ -217,7 +249,7 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
                     let e = AxError::Platform(format!("the event stream of {app} closed"));
-                    return (CheckOutcome::Error(e), Some(tree));
+                    return (CheckOutcome::Error(e), tree);
                 }
             };
             // One read covers the whole burst. If the channel closed behind
@@ -235,10 +267,12 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
                         app_response: first.at.saturating_duration_since(start),
                         feedback: first.at.elapsed(),
                     };
-                    self.record(pass, app, &mut tree);
-                    return (outcome, Some(tree));
+                    if keep {
+                        self.record(pass, app, &mut tree);
+                    }
+                    return (outcome, tree);
                 }
-                Err(e) => return (CheckOutcome::Error(e), Some(tree)),
+                Err(e) => return (CheckOutcome::Error(e), tree),
             }
         }
     }
@@ -249,7 +283,7 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
         &self,
         app: &AppId,
         predicate: &Predicate,
-        tree: &mut AxTree,
+        tree: &mut Option<AxTree>,
     ) -> Result<Judged, AxError> {
         match self
             .quick
@@ -260,12 +294,10 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
             Some(Ok(false)) => return Ok(Judged::Fail),
             Some(Err(_)) | None => {}
         }
-        *tree = self.source.snapshot(app)?;
-        Ok(if self.proves(predicate, tree) {
-            Judged::TreePass
-        } else {
-            Judged::Fail
-        })
+        let fresh = self.source.snapshot(app)?;
+        let pass = self.proves(predicate, &fresh);
+        *tree = Some(fresh);
+        Ok(if pass { Judged::TreePass } else { Judged::Fail })
     }
 
     /// [`crate::proven`], with any `running(..)` answered by the source
@@ -277,10 +309,10 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
 
     /// After a quick pass, one snapshot for the record, taken once the
     /// verdict and its timing are fixed. A failed read keeps the older tree.
-    fn record(&self, judged: Judged, app: &AppId, tree: &mut AxTree) {
+    fn record(&self, judged: Judged, app: &AppId, tree: &mut Option<AxTree>) {
         if judged == Judged::QuickPass {
             if let Ok(t) = self.source.snapshot(app) {
-                *tree = t;
+                *tree = Some(t);
             }
         }
     }
@@ -310,6 +342,7 @@ impl<S: AxSource + ?Sized> Checker for EventChecker<S> {
         timeout: Duration,
         cancel: &CancelToken,
     ) -> CheckOutcome {
-        self.wait_for_with_tree(app, predicate, timeout, cancel).0
+        // No tree is returned, so none is read only to be kept.
+        self.run(app, predicate, timeout, cancel, false).0
     }
 }
