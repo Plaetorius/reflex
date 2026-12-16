@@ -620,6 +620,14 @@ pub struct BenchReport {
     /// Model load time in milliseconds, when the caller measured it.
     #[serde(default)]
     pub load_ms: Option<f64>,
+    /// Time to check the model file's SHA-256 before loading, in
+    /// milliseconds, when the run loaded a pinned model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_ms: Option<f64>,
+    /// What a confidence floor does to the answers: how many questions
+    /// would be answered locally and how many go to tier 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abstention: Option<Abstention>,
     /// Untimed warm-up calls made before the run, and their total time in
     /// milliseconds (the first call pays one-off GPU setup).
     #[serde(default)]
@@ -644,6 +652,22 @@ pub struct BenchReport {
     /// The restricted run of the same model and set, when both were run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restricted: Option<Box<BenchReport>>,
+}
+
+/// Answers against a confidence floor, as tier 2 reads them in the app
+/// ([`crate::read_intent`] and friends): an answer counts only at or above
+/// the floor, and an intent answer of "none of these" is an abstention.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Abstention {
+    /// The floor.
+    pub floor: f32,
+    /// Questions answered locally, of all questions (errors included).
+    pub answered: Rate,
+    /// Correct answers among those answered locally.
+    pub answered_correct: Tally,
+    /// Intent questions labeled "none of these" that abstained, of all such
+    /// questions: tier 2 handing a request it must not take to tier 3.
+    pub abstained_on_none: Rate,
 }
 
 /// Which weights a run used, without saying where they are on disk.
@@ -855,11 +879,23 @@ fn ask(model: &dyn DecisionModel, pq: &PreparedQuestion, mode: RunMode) -> Outco
 
 /// Runs every question once through `model` in `mode` and scores the
 /// answers. Latency is that of the whole decision, fallback included.
+/// Abstention is measured at [`crate::DEFAULT_MIN_CONFIDENCE`].
 pub fn run_mode(
     model: &dyn DecisionModel,
     set: &[PreparedQuestion],
     note: &str,
     mode: RunMode,
+) -> BenchReport {
+    run_mode_at(model, set, note, mode, crate::DEFAULT_MIN_CONFIDENCE)
+}
+
+/// [`run_mode`] with abstention measured at `floor`.
+pub fn run_mode_at(
+    model: &dyn DecisionModel,
+    set: &[PreparedQuestion],
+    note: &str,
+    mode: RunMode,
+    floor: f32,
 ) -> BenchReport {
     let mut overall = Tally::default();
     let mut per_kind: BTreeMap<String, Tally> = BTreeMap::new();
@@ -870,6 +906,10 @@ pub fn run_mode(
     let mut kind_times: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut misses = Vec::new();
     let mut restriction: BTreeMap<String, RestrictionStats> = BTreeMap::new();
+    let mut abstention = Abstention {
+        floor,
+        ..Abstention::default()
+    };
 
     for pq in set {
         let kind = pq.question.kind;
@@ -893,6 +933,19 @@ pub fn run_mode(
         }
         let expected_text = pq.question.options[pq.expected].clone();
         let correct = matches!(outcome.chosen, Ok((c, _)) if c == pq.expected);
+
+        abstention.answered.n += 1;
+        let is_none = |c: usize| kind == DecideKind::Intent && pq.option_routines[c].is_none();
+        let answered = matches!(outcome.chosen, Ok((c, p)) if p >= floor && !is_none(c));
+        if answered {
+            abstention.answered.count += 1;
+            abstention.answered_correct.n += 1;
+            abstention.answered_correct.correct += usize::from(correct);
+        }
+        if is_none(pq.expected) {
+            abstention.abstained_on_none.n += 1;
+            abstention.abstained_on_none.count += usize::from(!answered);
+        }
 
         if let (RunMode::Restricted, Some(f)) = (mode, &pq.framed) {
             let st = restriction.entry(kind_key(kind).to_owned()).or_default();
@@ -959,6 +1012,15 @@ pub fn run_mode(
     }
     wrong_fire.rate = ratio(wrong_fire.count, wrong_fire.n);
     false_yes.rate = ratio(false_yes.count, false_yes.n);
+    abstention.answered.rate = ratio(abstention.answered.count, abstention.answered.n);
+    abstention.answered_correct.accuracy = ratio(
+        abstention.answered_correct.correct,
+        abstention.answered_correct.n,
+    );
+    abstention.abstained_on_none.rate = ratio(
+        abstention.abstained_on_none.count,
+        abstention.abstained_on_none.n,
+    );
     for st in restriction.values_mut() {
         let n = st.framed.max(1) as f64;
         st.mean_options_unrestricted /= n;
@@ -986,6 +1048,8 @@ pub fn run_mode(
             .collect(),
         restriction,
         load_ms: None,
+        verify_ms: None,
+        abstention: Some(abstention),
         warmup: None,
         set_size: set.len(),
         command: None,
@@ -1038,6 +1102,19 @@ impl BenchReport {
             self.false_yes.rate * 100.0
         ));
         s.push_str(&format!("errors         {}\n", self.errors));
+        if let Some(a) = &self.abstention {
+            s.push_str(&format!(
+                "floor {:.2}     answered locally {}/{} ({:.1}%), correct {:.1}% of those; \
+                 \"none\" questions sent on {}/{}\n",
+                a.floor,
+                a.answered.count,
+                a.answered.n,
+                a.answered.rate * 100.0,
+                a.answered_correct.accuracy * 100.0,
+                a.abstained_on_none.count,
+                a.abstained_on_none.n
+            ));
+        }
         s.push_str(&format!(
             "latency ms     p50 {:.3}  p95 {:.3}  max {:.3}\n",
             self.latency.p50_ms, self.latency.p95_ms, self.latency.max_ms

@@ -7,14 +7,23 @@
 //! candle`, needs the `candle` feature and `--tokenizer`). Nothing here
 //! downloads anything.
 //!
+//! With `--model-id <id>` it runs a pinned model from the manifest through
+//! the same path the app uses ([`reflex_decide::load_tier2`]): the file's
+//! size and SHA-256 are checked first (timed, as `verify_ms`), and the model
+//! is wrapped in the answer guard. Every model, the fake included, runs
+//! behind [`reflex_decide::GuardedDecider`].
+//!
 //! By default every question is asked twice, unrestricted and restricted to
 //! its verb frame, and both results are reported (`--restriction`).
 
 use reflex_decide::bench::{
-    display_path, load_set, redact_home, run_mode, seed_set, warm_up, PreparedQuestion, RunMode,
+    display_path, load_set, redact_home, run_mode_at, seed_set, warm_up, PreparedQuestion, RunMode,
     Weights,
 };
-use reflex_decide::{FakeDecider, PromptStyle, PromptTemplate};
+use reflex_decide::{
+    load_tier2, FakeDecider, GuardedDecider, PromptStyle, PromptTemplate, Tier2Config,
+    DEFAULT_MIN_CONFIDENCE,
+};
 use reflex_types::DecisionModel;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -31,6 +40,12 @@ usage: reflex-decide-bench [options]
   --restriction <mode>  off | on | both (default both): ask unrestricted,
                         restricted to the verb frame, or both
   --repeat <n>          run the whole set n times (default 1)
+  --model-id <id>       pinned model from the manifest (`reflex-decide models`),
+                        checked against its SHA-256 and loaded like the app
+                        does; needs the `llama` feature and the downloaded file
+  --models-dir <path>   models directory for --model-id (default:
+                        $REFLEX_MODEL_DIR, else ~/Library/Caches/Reflex/models/decide)
+  --min-confidence <p>  floor for the abstention figures (default 0.85, target)
   --model <path>        local GGUF model
   --model-repo <id>     Hugging Face repository of the model, for the report
   --model-revision <r>  its revision, for the report
@@ -55,6 +70,9 @@ struct Args {
     restriction: Vec<RunMode>,
     repeat: usize,
     model: Option<PathBuf>,
+    model_id: Option<String>,
+    models_dir: Option<PathBuf>,
+    min_confidence: f32,
     model_repo: Option<String>,
     model_revision: Option<String>,
     runtime: Option<String>,
@@ -71,6 +89,7 @@ fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         repeat: 1,
         temperature: 1.0,
+        min_confidence: DEFAULT_MIN_CONFIDENCE,
         restriction: vec![RunMode::Unrestricted, RunMode::Restricted],
         ..Default::default()
     };
@@ -91,6 +110,16 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--model" => a.model = Some(value("--model")?.into()),
+            "--model-id" => a.model_id = Some(value("--model-id")?),
+            "--models-dir" => a.models_dir = Some(value("--models-dir")?.into()),
+            "--min-confidence" => {
+                a.min_confidence = value("--min-confidence")?
+                    .parse()
+                    .map_err(|e| format!("--min-confidence: {e}"))?;
+                if !(0.0..=1.0).contains(&a.min_confidence) {
+                    return Err("--min-confidence must be in [0, 1]".into());
+                }
+            }
             "--model-repo" => a.model_repo = Some(value("--model-repo")?),
             "--model-revision" => a.model_revision = Some(value("--model-revision")?),
             "--runtime" => a.runtime = Some(value("--runtime")?),
@@ -135,6 +164,9 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
+    if a.model.is_some() && a.model_id.is_some() {
+        return Err("--model and --model-id exclude each other".into());
+    }
     if a.routines.is_some() != a.questions.is_some() {
         return Err("--routines and --questions go together".into());
     }
@@ -142,6 +174,23 @@ fn parse_args() -> Result<Args, String> {
 }
 
 type Loaded = Box<dyn DecisionModel>;
+
+/// The app holds tier 2 as an `Arc`; the runner takes a box.
+struct Shared(std::sync::Arc<dyn DecisionModel>);
+
+impl DecisionModel for Shared {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn decide(
+        &self,
+        question: &reflex_types::DecideQuestion,
+        cancel: &reflex_types::CancelToken,
+    ) -> Result<reflex_types::DecideAnswer, reflex_types::DecideError> {
+        self.0.decide(question, cancel)
+    }
+}
 
 #[cfg(feature = "llama")]
 fn load_llama(a: &Args, model: &std::path::Path) -> Result<Loaded, String> {
@@ -238,36 +287,76 @@ fn main() -> ExitCode {
     });
 
     let mut load_ms = None;
-    let (model, note): (Loaded, String) = match &args.model {
-        Some(path) => {
-            let start = Instant::now();
-            let loaded = match args.runtime.as_deref().unwrap_or("llama") {
-                "llama" => load_llama(&args, path),
-                "candle" => load_candle(&args, path),
-                other => Err(format!("unknown runtime {other:?}")),
-            };
-            match loaded {
-                Ok(m) => {
-                    load_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
-                    (m, "real local model, measured by this run".to_owned())
-                }
-                Err(e) => {
-                    fail(&e);
-                    return ExitCode::from(2);
-                }
+    let mut verify_ms = None;
+    let mut pinned = None;
+    let (model, note): (Loaded, String) = if let Some(id) = &args.model_id {
+        let config = Tier2Config {
+            enabled: true,
+            model: id.clone(),
+            models_dir: args.models_dir.clone(),
+            min_confidence: args.min_confidence,
+            prefix_cache: args.prefix_cache,
+            cpu: args.cpu,
+            temperature: args.temperature,
+            // A benchmark reports the full check's time.
+            full_verify_every_load: true,
+        };
+        match load_tier2(&config) {
+            Ok(Some(t2)) => {
+                load_ms = Some(t2.load_ms);
+                verify_ms = Some(t2.verified.ms);
+                pinned = Some(t2.spec);
+                (
+                    Box::new(Shared(t2.model)),
+                    "real local model, pinned and checksum-verified, measured by this run"
+                        .to_owned(),
+                )
+            }
+            Ok(None) => unreachable!("enabled is set"),
+            Err(e) => {
+                fail(&e);
+                return ExitCode::from(2);
             }
         }
-        None => (
-            Box::new(FakeDecider::new()),
-            "FAKE model (keyword heuristic): these numbers measure the harness, not a \
-             decision model"
-                .to_owned(),
-        ),
+    } else {
+        match &args.model {
+            Some(path) => {
+                let start = Instant::now();
+                let loaded = match args.runtime.as_deref().unwrap_or("llama") {
+                    "llama" => load_llama(&args, path),
+                    "candle" => load_candle(&args, path),
+                    other => Err(format!("unknown runtime {other:?}")),
+                };
+                match loaded {
+                    Ok(m) => {
+                        load_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+                        (
+                            Box::new(GuardedDecider::from_box(m)),
+                            "real local model, measured by this run".to_owned(),
+                        )
+                    }
+                    Err(e) => {
+                        fail(&e);
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            None => (
+                Box::new(GuardedDecider::new(FakeDecider::new())),
+                "FAKE model (keyword heuristic): these numbers measure the harness, not a \
+                 decision model"
+                    .to_owned(),
+            ),
+        }
     };
 
     let warmup_calls = args
         .warmup
-        .unwrap_or(if args.model.is_some() { 3 } else { 0 });
+        .unwrap_or(if args.model.is_some() || args.model_id.is_some() {
+            3
+        } else {
+            0
+        });
     let warmup = (warmup_calls > 0).then(|| warm_up(model.as_ref(), &set, warmup_calls));
 
     let repeated: Vec<PreparedQuestion> = (0..args.repeat).flat_map(|_| set.clone()).collect();
@@ -281,18 +370,26 @@ fn main() -> ExitCode {
         )
         .collect::<Vec<_>>()
         .join(" ");
-    let weights = args.model.as_ref().map(|m| Weights {
-        file: m
-            .file_name()
-            .map(|f| f.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        repo: args.model_repo.clone(),
-        revision: args.model_revision.clone(),
-    });
+    let weights = match pinned {
+        Some(spec) => Some(Weights {
+            file: spec.file.to_owned(),
+            repo: Some(spec.repo.to_owned()),
+            revision: Some(spec.revision.to_owned()),
+        }),
+        None => args.model.as_ref().map(|m| Weights {
+            file: m
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            repo: args.model_repo.clone(),
+            revision: args.model_revision.clone(),
+        }),
+    };
     let mut reports = args.restriction.iter().map(|&mode| {
-        let mut r = run_mode(model.as_ref(), &repeated, &note, mode);
+        let mut r = run_mode_at(model.as_ref(), &repeated, &note, mode, args.min_confidence);
         r.set_size = set.len();
         r.load_ms = load_ms;
+        r.verify_ms = verify_ms;
         r.warmup = warmup.clone();
         r.command = Some(command.clone());
         r.weights = weights.clone();

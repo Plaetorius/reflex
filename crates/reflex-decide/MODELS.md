@@ -107,3 +107,9 @@ Reading so far: the restriction cuts intent options by 40% but has not improved 
 4. If no LM-head model meets H6, port one custom head (Strands Decider 2B) as estimated above.
 
 Provisional model recommendation (not an H6 result): Qwen3.5-2B Q4_K_M on llama.cpp with the letter prompt, pending the 4B and SII runs.
+
+## Since the pause (2026-12-16)
+
+- The four GGUF files of `scripts/download-models.sh` are pinned in Rust (`src/manifest.rs`, same revisions, checksums and folders). `reflex-decide fetch` shows what it would download and needs `--yes-download`; `load_tier2` refuses a file whose size or SHA-256 differs.
+- The copies downloaded on 2026-12-15 still match their pinned size and SHA-256 (`reflex-decide verify --all`, release build, 2026-12-16): with the system SHA-256 (CommonCrypto), full hashing took 0.53 s for the 1.40 GB file and 1.17 s for the 3.07 GB file, about 2.6 GB/s (shared machine, load average about 4 to 6; the files had been read minutes before, so part may have come from the page cache). A first hand-written version took 4.2 s and 8.6 s (about 0.34 GB/s) and was replaced. The app's loader keeps a stamp after one full check so later starts skip it.
+- No model was run in this pass. H6 is still not decided.

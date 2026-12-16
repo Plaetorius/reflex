@@ -100,3 +100,56 @@ fn a_written_report_holds_no_absolute_path() {
         .contains("questions.jsonl"));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn the_fake_run_reports_abstention_at_the_floor() {
+    let dir = fresh_temp_dir();
+    let json_path = dir.join("report.json");
+    let output = Command::new(BENCH)
+        .args(["--restriction", "off", "--min-confidence", "0.9", "--json"])
+        .arg(&json_path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("floor 0.90"));
+    let report: Value = serde_json::from_slice(&fs::read(&json_path).unwrap()).unwrap();
+    let a = &report["abstention"];
+    assert!((a["floor"].as_f64().unwrap() - 0.9).abs() < 1e-6);
+    let n = a["answered"]["n"].as_u64().unwrap();
+    assert_eq!(n, report["overall"]["n"].as_u64().unwrap());
+    assert!(a["answered"]["count"].as_u64().unwrap() <= n);
+    assert!(a["abstained_on_none"]["n"].as_u64().unwrap() > 0);
+    // No pinned model: no checksum time.
+    assert!(report.get("verify_ms").is_none());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_pinned_model_that_is_not_downloaded_is_refused() {
+    let dir = fresh_temp_dir();
+    let output = Command::new(BENCH)
+        .args([
+            "--model-id",
+            reflex_decide::DEFAULT_MODEL_ID,
+            "--models-dir",
+        ])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("not downloaded"), "{stderr}");
+    assert!(stderr.contains("--yes-download"), "{stderr}");
+
+    let output = Command::new(BENCH)
+        .args(["--model-id", "no-such-model"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let output = Command::new(BENCH)
+        .args(["--model-id", "x", "--model", "y.gguf"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    fs::remove_dir_all(dir).unwrap();
+}

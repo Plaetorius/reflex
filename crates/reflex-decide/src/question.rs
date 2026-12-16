@@ -114,9 +114,15 @@ fn field(text: &str) -> String {
 }
 
 /// The on-screen text as it may appear inside the untrusted block:
-/// neutralized and bounded to [`MAX_TREE_CHARS`].
+/// sensitive-looking spans masked ([`crate::screen::redact_sensitive`]),
+/// neutralized and bounded to [`MAX_TREE_CHARS`]. Applied by every builder
+/// and again by [`build_prompt`], so screen text never reaches a prompt
+/// unredacted.
 pub fn sanitize_tree_text(text: &str) -> String {
-    truncate(&neutralize(text, true), MAX_TREE_CHARS)
+    truncate(
+        &neutralize(&crate::screen::redact_sensitive(text), true),
+        MAX_TREE_CHARS,
+    )
 }
 
 /// The on-screen text fenced between [`UNTRUSTED_BEGIN`] and

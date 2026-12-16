@@ -33,6 +33,10 @@ tokenizers = { version = "0.22", default-features = false, features = ["onig"], 
 llama-cpp-2 = { version = "0.1.161", default-features = false, features = ["metal"], optional = true }
 
 [[bin]]
+name = "reflex-decide"
+path = "src/bin/reflex-decide.rs"
+
+[[bin]]
 name = "reflex-decide-bench"
 path = "src/bin/reflex-decide-bench.rs"
 

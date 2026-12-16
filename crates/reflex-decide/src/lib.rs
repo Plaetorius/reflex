@@ -18,6 +18,16 @@
 //!   a measured fallback to the unrestricted question.
 //! - [`bench`]: the labeled question set and the runner that measures
 //!   accuracy, wrong fires and latency for any decision model.
+//! - [`GuardedDecider`] and the readers [`read_intent`], [`read_slot`],
+//!   [`read_confirm`]: strict validation of an answer. A decision picks one
+//!   of the options offered or abstains (tier 3); it can never name a
+//!   routine that was not offered, carries no risk and never skips the gate.
+//! - [`screen_text`] and [`redact_sensitive`]: on-screen text with secure
+//!   values dropped and secret-looking spans masked before any prompt.
+//! - [`manifest`], [`verify_model`] and [`load_tier2`]: the pinned model
+//!   files (repository, revision, SHA-256), the checksum check, and loading
+//!   tier 2 from one setting ([`Tier2Config`]).
+//! - [`decide_timed`]: the inference clock of a decision.
 //! - With the `llama` feature, `LlamaCppBackend`: llama.cpp on Metal, for a
 //!   GGUF model loaded from a path given by the caller.
 //! - With the `candle` feature, `CandleBackend`: candle (pure Rust) on Metal,
@@ -30,8 +40,13 @@ pub mod bench;
 mod embed;
 mod fake;
 pub mod frame;
+mod guard;
+mod load;
 mod logit;
+pub mod manifest;
 pub mod question;
+pub mod screen;
+pub mod sha256;
 mod shortlist;
 
 #[cfg(feature = "candle")]
@@ -48,14 +63,24 @@ pub use frame::{
     routine_in_frame, slot_question_in, Fallback, FramedAnswer, FramedIntent, FramedSlot,
     TypedCandidate,
 };
+pub use guard::{
+    decide_timed, read_confirm, read_intent, read_slot, validate_answer, Abstain, ConfirmChoice,
+    GuardedDecider, IntentChoice, SlotChoice, Timed, DEFAULT_MIN_CONFIDENCE,
+};
 #[cfg(feature = "llama")]
 pub use llama_backend::{LlamaCppBackend, LlamaOptions};
+pub use load::{
+    load_tier2, resolve_model_dir, stamp_path, verify_model, verify_model_stamped, ModelError,
+    Tier2, Tier2Config, Verified,
+};
 pub use logit::{
     softmax, tokenize_segments, FakeLogitBackend, LogitBackend, LogitDecider, PromptTemplate,
     Segment, LABELS, MAX_OPTIONS, MIN_OPTIONS,
 };
+pub use manifest::{find as find_model, ModelSpec, DEFAULT_MODEL_ID, MANIFEST};
 pub use question::{
     build_prompt, confirm_question, intent_question, render_prompt, slot_question, IntentQuestion,
     Prompt, PromptStyle, ANSWER_CUE, CONFIRM_NO, CONFIRM_YES, NONE_OF_THESE,
 };
+pub use screen::{redact_sensitive, screen_text};
 pub use shortlist::{Candidate, Shortlist, SLOT_TOKEN};
