@@ -235,6 +235,15 @@ final class AnnotateMessageTests: XCTestCase {
         XCTAssertEqual(try EngineMessage.decode(line),
                        .annotate(Annotation(x: 100, y: 200.5, w: 80, h: 24, label: "Send", step: 1, total: 3)))
         XCTAssertEqual(try EngineMessage.decode(#"{"type":"annotate_clear"}"#), .annotateClear)
+        // A menu command: its path only, never a position.
+        XCTAssertEqual(try EngineMessage.decode(#"{"type":"annotate_menu","path":["View","Week"],"step":1,"total":3}"#),
+                       .annotateMenu(MenuAnnotation(path: ["View", "Week"], step: 1, total: 3)))
+        XCTAssertEqual(try EngineMessage.decode(#"{"type":"annotate_menu","path":[" Zoom In "]}"#),
+                       .annotateMenu(MenuAnnotation(path: ["Zoom In"], step: nil, total: nil)))
+        XCTAssertEqual(try EngineMessage.decode(#"{"type":"annotate_menu","path":["View"],"step":4,"total":3}"#),
+                       .annotateMenu(MenuAnnotation(path: ["View"], step: nil, total: nil)))
+        XCTAssertThrowsError(try EngineMessage.decode(#"{"type":"annotate_menu","path":[]}"#))
+        XCTAssertThrowsError(try EngineMessage.decode(#"{"type":"annotate_menu"}"#))
     }
 
     func testAnnotateIsTolerant() throws {

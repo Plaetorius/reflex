@@ -135,6 +135,44 @@ impl Practice {
     }
 }
 
+/// Times each command of the short-commands set is asked.
+pub const SHORT_ROUNDS: usize = 5;
+
+/// The "Short commands" practice set: the first trigger of each command
+/// (`reflex_store::short_commands`: routine id and its triggers of one or
+/// two words), asked [`SHORT_ROUNDS`] times each, shuffled with `seed` so
+/// that no phrase follows itself when another order allows it. Each take
+/// heard right becomes a sound exemplar of its command while sound
+/// matching is on.
+pub fn short_list(commands: &[(String, Vec<String>)], seed: u64) -> Vec<String> {
+    let mut list: Vec<String> = commands
+        .iter()
+        .filter_map(|(_, t)| t.first().cloned())
+        .flat_map(|p| std::iter::repeat_n(p, SHORT_ROUNDS))
+        .collect();
+    // Fisher-Yates with a small xorshift: deterministic for one seed.
+    let mut x = seed | 1;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    for i in (1..list.len()).rev() {
+        let j = (next() % (i as u64 + 1)) as usize;
+        list.swap(i, j);
+    }
+    // No phrase twice in a row: swap a repeat with the next different one.
+    for i in 1..list.len() {
+        if list[i] == list[i - 1] {
+            if let Some(k) = (i + 1..list.len()).find(|&k| list[k] != list[i - 1]) {
+                list.swap(i, k);
+            }
+        }
+    }
+    list
+}
+
 /// True when `heard` and `phrase` are the same words after the matcher's
 /// normalisation (case, punctuation, numbers, fillers).
 pub fn same_words(heard: &str, phrase: &str) -> bool {

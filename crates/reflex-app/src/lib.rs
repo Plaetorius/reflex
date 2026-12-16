@@ -31,6 +31,7 @@ pub mod outcome;
 pub mod paths;
 pub mod pick;
 pub mod practice;
+pub mod press;
 pub mod protocol;
 pub mod record;
 pub mod reply;

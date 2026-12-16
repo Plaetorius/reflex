@@ -73,7 +73,26 @@ const CASES: &[Case] = &[
     },
 ];
 
-/// Spoken answers to a confirm prompt: "close brave" opens one, then the
+/// A phrase whose routine asks first: a routine written for this test in
+/// the temporary routes folder, with a step that declares `send` (a quit
+/// no longer asks: the app itself asks about unsaved work).
+const PROMPT_PHRASE: &str = "send the draft";
+
+/// The routine behind [`PROMPT_PHRASE`]. Never delivered: the engine runs
+/// in dry run.
+const PROMPT_ROUTINE: &str = r#"id: e2e.send_draft
+triggers:
+  - "send the draft"
+reversible: false
+routes:
+  - via: ui
+    steps:
+      - { press: cmd+return, risk: send }
+source: learned
+status: active
+"#;
+
+/// Spoken answers to a confirm prompt: [`PROMPT_PHRASE`] opens one, then the
 /// answer is said with the talk key. `Some(yes)`: the prompt closes with
 /// that answer. `None`: no answer, the prompt stays open and the line says
 /// "say yes or no". A dry run asks no gate prompt (it shows it as a step),
@@ -253,6 +272,8 @@ fn spoken_requests_reach_a_decision_in_dry_run() {
     }
 
     let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("routes")).unwrap();
+    std::fs::write(home.path().join("routes/e2e.yaml"), PROMPT_ROUTINE).unwrap();
     let wavs = tempfile::tempdir().unwrap();
     let mut lengths = Vec::new();
     for (i, c) in CASES.iter().enumerate() {
@@ -269,11 +290,11 @@ fn spoken_requests_reach_a_decision_in_dry_run() {
         lengths.push(wav_length(&file));
     }
 
-    // Then, in the order they are pressed: "close brave" and its answer.
+    // Then, in the order they are pressed: the prompt phrase and its answer.
     let mut answer_lengths = Vec::new();
     for (i, said) in ANSWERS
         .iter()
-        .flat_map(|(a, _)| ["close brave", a])
+        .flat_map(|(a, _)| [PROMPT_PHRASE, a])
         .enumerate()
     {
         let file = wavs.path().join(format!("{:02}.wav", CASES.len() + i + 1));
@@ -453,7 +474,7 @@ fn spoken_requests_reach_a_decision_in_dry_run() {
                 break;
             }
             fail(format!(
-                "\"close brave\" gave neither a prompt nor a step: {step:?}"
+                "{PROMPT_PHRASE:?} gave neither a prompt nor a step: {step:?}"
             ));
             break;
         };

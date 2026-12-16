@@ -1146,8 +1146,8 @@ impl Tier1 {
     /// An app-level verb said with no object, on a whole final transcript
     /// or typed request only, applies to the frontmost app: `quit`, `quit
     /// this`, `quit it`, `quit the app`, `close this app` run its quit
-    /// routine (the store's generated `quit.<bundle>`, which confirms as
-    /// `quit <app>` does); `hide`, `hide it`, `hide this app` its hide
+    /// routine (the store's generated `quit.<bundle>`, handled as `quit
+    /// <app>` is); `hide`, `hide it`, `hide this app` its hide
     /// routine (a routine of the app with the trigger `hide this app`).
     /// A bare `close` is a window or an app: nothing. With no app in
     /// front, nothing.

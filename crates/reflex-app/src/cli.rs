@@ -296,7 +296,11 @@ pub fn event_line(e: &UiEvent) -> Option<String> {
         // The terminal shows what was typed or corrected already.
         UiEvent::Status(_) | UiEvent::Partial(_) | UiEvent::Heard { .. } => return None,
         // The drawn cursor is the shell's; no frame is ever printed.
-        UiEvent::Pointer(_) | UiEvent::PointerHide => return None,
+        UiEvent::Pointer(_)
+        | UiEvent::PointerHide
+        | UiEvent::Annotate { .. }
+        | UiEvent::AnnotateClear => return None,
+        UiEvent::AnnotateMenu { path, .. } => format!("menu: {}", path.join(" \u{203a} ")),
         UiEvent::Corrected(pieces) => format!(
             "corrected: {}",
             pieces
@@ -635,6 +639,9 @@ struct Speech {
     keep_label: Option<crate::practice::KeepLabel>,
     /// Drops the kept copy of an aborted press.
     discard_press: Option<crate::practice::DiscardPress>,
+    /// The press verdict, capture state and exemplars (see
+    /// [`crate::press`]); the file and the switch are set by the caller.
+    press: crate::press::PressParts,
 }
 
 #[cfg(target_os = "macos")]
@@ -723,6 +730,13 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
             let c = t.clone();
             let context: crate::serve::ContextSink =
                 Arc::new(move |list: Vec<String>| c.set_context_phrases(list));
+            let (v, cap, ex) = (t.clone(), t.clone(), t.clone());
+            let press = crate::press::PressParts {
+                verdict: Some(Arc::new(move |d| v.wait_press_verdict(d))),
+                capturing: Some(Arc::new(move || cap.is_capturing())),
+                exemplars: Some(Arc::new(move |e| ex.set_exemplars(e))),
+                ..crate::press::PressParts::default()
+            };
             let f = t.clone();
             let front: crate::front::FrontSink =
                 Arc::new(move |list: Vec<String>| f.set_front_phrases(list));
@@ -743,6 +757,7 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
                 keep_audio: Some(keep_audio),
                 keep_label: Some(keep_label),
                 discard_press: Some(discard_press),
+                press,
                 status: Some(SpeechInfo {
                     state: SpeechState::Loading,
                     line: "Speech: loading models".into(),
@@ -768,6 +783,8 @@ fn serve_command(o: &Options) -> i32 {
     let mode = mode_for(o, &config);
     let target = o.target;
     let show_cursor = config.show_cursor;
+    let show_me = config.show_me;
+    let sound_match = config.sound_match_enabled;
     let pins = o.pins.clone();
     let mut notes = Vec::new();
     // The fixture target never opens the microphone.
@@ -801,6 +818,7 @@ fn serve_command(o: &Options) -> i32 {
         keep_audio: keep_audio_switch,
         keep_label,
         discard_press,
+        press,
     } = sp;
     notes.extend(speech_notes);
     if target == Target::Mac {
@@ -973,6 +991,12 @@ fn serve_command(o: &Options) -> i32 {
         parts.discard_press = discard_press;
         // The drawn cursor: only `serve` has a shell to draw it.
         parts.pointer.enabled = show_cursor;
+        parts.show_me = show_me;
+        parts.press = crate::press::PressParts {
+            exemplar_file: paths::support_dir().map(|d| d.join(crate::press::EXEMPLAR_FILE)),
+            sound_match,
+            ..press.clone()
+        };
         parts.practice_misheard = Some(practice_misheard);
         parts.planner = planner;
         parts.plan_stats = plan_stats;

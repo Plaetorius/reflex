@@ -99,6 +99,7 @@ public struct DiagnosticsLog: Equatable, Sendable {
         case .pointerHide: return "pointer_hide"
         // The step only: a label can be on-screen text.
         case .annotate(let a): return "annotate" + (a.step.map { s in a.total.map { " \(s)/\($0)" } ?? "" } ?? "")
+        case .annotateMenu(let m): return "annotate_menu" + (m.step.map { s in m.total.map { " \(s)/\($0)" } ?? "" } ?? "")
         case .annotateClear: return "annotate_clear"
         // Never the phrase or what was heard.
         case .practice(let p):

@@ -259,6 +259,15 @@ public struct ShowMe: Equatable, Sendable {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
+    /// A menu command as the pill shows it: "View › Week", with the step
+    /// when there are several ("View › Week · 2 of 3"). Text only: nothing
+    /// ever points at the menu bar.
+    public static func menuLine(_ m: MenuAnnotation) -> String {
+        let path = m.path.joined(separator: " \u{203A} ")
+        guard let step = stepText(step: m.step, total: m.total) else { return path }
+        return path + " · " + step
+    }
+
     /// Where the ball rests for an element (AppKit space): just below its
     /// frame, near its leading edge, so the element itself stays readable
     /// inside its ring; above it when there is no room below.

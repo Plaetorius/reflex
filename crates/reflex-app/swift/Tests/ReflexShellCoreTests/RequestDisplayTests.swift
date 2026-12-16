@@ -263,11 +263,21 @@ final class ConfirmPromptTests: XCTestCase {
         XCTAssertEqual(p.answer(true, now: 11), [])
     }
 
-    func testEveryReasonIsInTheDetail() {
-        let reasons = ["declared:send", "irreversible", "contacts a person"]
-        let d = ConfirmPrompt.detail(reasons)
-        for r in reasons { XCTAssertTrue(d.contains(r)) }
+    func testTheReasonLineIsPlainWordsNeverACode() {
+        XCTAssertEqual(ConfirmPrompt.detail(["declared:send", "submit:unknown-effect", "secure-field"]),
+                       "Asks because: sends a message, may submit something, password field")
+        XCTAssertEqual(ConfirmPrompt.detail(["declared:quit"]), "Asks because: quits the app")
+        XCTAssertEqual(ConfirmPrompt.detail(["word:delete"]), "Asks because: says \u{201C}delete\u{201D}")
+        // The engine's own reasons are already words.
+        XCTAssertEqual(ConfirmPrompt.detail(["picked by the local model"]), "Asks because: picked by the local model")
+        // Unknown codes: no reason line at all, never the code.
+        XCTAssertEqual(ConfirmPrompt.detail(["declared:frobnicate", "role-context:x", "mined"]), "")
         XCTAssertEqual(ConfirmPrompt.detail([]), "")
+        // The same phrase once.
+        XCTAssertEqual(ConfirmPrompt.detail(["chord:cmd+q", "declared:quit"]), "Asks because: quits the app")
+        for code in ["declared:send", "submit:unknown-effect", "secure-field", "chord:cmd+shift+d", "ctrl-chord:ctrl+x"] {
+            XCTAssertFalse(ConfirmPrompt.detail([code]).contains(":") && ConfirmPrompt.detail([code]).contains(code), code)
+        }
     }
 
     func testReturnInTheFirstHalfSecondDoesNotSayYes() {

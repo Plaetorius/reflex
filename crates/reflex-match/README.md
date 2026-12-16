@@ -97,7 +97,7 @@ and calendar` runs the week view).
 
 **Bare app verbs** (whole final or typed only, an app in front): `quit`,
 `quit this`, `quit it`, `quit the app`, `close this app` run the frontmost
-app's generated quit routine (the same confirmation as `quit <app>`);
+app's generated quit routine (handled as `quit <app>` is);
 `hide`, `hide it`, `hide this app` its routine with the trigger `hide this
 app`. A bare `close` stays a missing object (window or app). With no app
 in front, nothing. For a misheard app name after an open or quit verb

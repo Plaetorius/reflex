@@ -58,6 +58,10 @@ pub enum Change {
     /// `tier2.enabled`. Only in a build with the tier 2 runtime
     /// ([`crate::tier2::AVAILABLE`]).
     Tier2Enabled(bool),
+    /// `show_me`.
+    ShowMe(bool),
+    /// `sound_match_enabled`.
+    SoundMatch(bool),
 }
 
 /// The words of a speed mode, as in `config.yaml` and `settings`.
@@ -99,6 +103,8 @@ impl Change {
             "show_cursor" => Change::ShowCursor(flag()?),
             "learn_enabled" => Change::LearnEnabled(flag()?),
             "background_mode" => Change::BackgroundMode(flag()?),
+            "show_me" => Change::ShowMe(flag()?),
+            "sound_match_enabled" => Change::SoundMatch(flag()?),
             "tier2_enabled" if crate::tier2::AVAILABLE => Change::Tier2Enabled(flag()?),
             "tier2_enabled" => {
                 return Err("set_setting: tier2_enabled: this build has no tier 2 runtime".into())
@@ -146,6 +152,8 @@ impl Change {
             Change::SpeedMode(v) => (&["speed_mode"], speed_name(v).to_owned()),
             Change::BackgroundMode(v) => (&["background_mode"], v.to_string()),
             Change::Tier2Enabled(v) => (&["tier2", "enabled"], v.to_string()),
+            Change::ShowMe(v) => (&["show_me"], v.to_string()),
+            Change::SoundMatch(v) => (&["sound_match_enabled"], v.to_string()),
         }
     }
 
@@ -167,6 +175,8 @@ impl Change {
             Change::SpeedMode(v) => c.speed_mode = v,
             Change::BackgroundMode(v) => c.background_mode = v,
             Change::Tier2Enabled(v) => c.tier2.enabled = v,
+            Change::ShowMe(v) => c.show_me = v,
+            Change::SoundMatch(v) => c.sound_match_enabled = v,
         }
     }
 }
@@ -194,6 +204,10 @@ pub struct Values {
     pub background_mode: bool,
     /// `tier2.enabled`.
     pub tier2_enabled: bool,
+    /// `show_me`.
+    pub show_me: bool,
+    /// `sound_match_enabled`.
+    pub sound_match_enabled: bool,
 }
 
 impl From<&Config> for Values {
@@ -209,6 +223,8 @@ impl From<&Config> for Values {
             speed_mode: c.speed_mode,
             background_mode: c.background_mode,
             tier2_enabled: c.tier2.enabled,
+            show_me: c.show_me,
+            sound_match_enabled: c.sound_match_enabled,
         }
     }
 }
@@ -543,6 +559,10 @@ pub enum SessionSetting {
     Background(bool),
     /// Use tier 2, the local decision model, or not (see [`crate::tier2`]).
     Tier2(bool),
+    /// Show each step before it acts (see [`crate::session::Parts::show_me`]).
+    ShowMe(bool),
+    /// Compare short presses with the user's own sound exemplars.
+    SoundMatch(bool),
 }
 
 /// Builds the fallback when it is turned on, and its note.
@@ -601,6 +621,8 @@ impl SettingsHost {
             // Offered only when this build can run it: the shell's switch
             // stays disabled otherwise.
             tier2_enabled: crate::tier2::AVAILABLE.then_some(v.tier2_enabled),
+            show_me: Some(v.show_me),
+            sound_match_enabled: Some(v.sound_match_enabled),
             recordings: (self.recordings)(),
             spend_today_usd: spend.map(|s| s.0),
             spend_month_usd: spend.map(|s| s.1),
@@ -658,6 +680,14 @@ impl SettingsHost {
             Change::Tier2Enabled(on) => {
                 self.values.tier2_enabled = on;
                 applied.session = Some(Input::Setting(SessionSetting::Tier2(on)));
+            }
+            Change::ShowMe(on) => {
+                self.values.show_me = on;
+                applied.session = Some(Input::Setting(SessionSetting::ShowMe(on)));
+            }
+            Change::SoundMatch(on) => {
+                self.values.sound_match_enabled = on;
+                applied.session = Some(Input::Setting(SessionSetting::SoundMatch(on)));
             }
             Change::LearnEnabled(on) => {
                 self.values.learn_enabled = on;

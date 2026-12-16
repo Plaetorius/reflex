@@ -612,6 +612,7 @@ mod tests {
         *scope.lock().unwrap() = Some(crate::confirms::RunScope {
             routine: reflex_types::RoutineId::from("menu.x.y"),
             eligible: false,
+            apps: Vec::new(),
             menu: Some(crate::confirms::MenuPrompt {
                 app: "Fixture".into(),
                 item: "Zoom In".into(),
@@ -645,6 +646,7 @@ mod tests {
         *scope.lock().unwrap() = Some(crate::confirms::RunScope {
             routine: "menu.com.example.x.view.zoom_in".into(),
             eligible: true,
+            apps: Vec::new(),
             menu: Some(crate::confirms::MenuPrompt {
                 app: "Example".into(),
                 item: "Zoom In".into(),

@@ -1,0 +1,273 @@
+//! Short spoken commands: asking when unsure, the personal sound
+//! exemplars, and the listening state while the release tail is captured.
+//!
+//! The recognizer's side channels (`LocalTranscriber::wait_press_verdict`,
+//! `set_exemplars`, `is_capturing`) are not on the `Transcriber` trait;
+//! they reach the session as closures in [`PressParts`], so tests use
+//! fakes and the fixture world has none.
+//!
+//! Exemplars are vectors only (the encoder's pooled whole-clip vector of a
+//! press, quantised): never audio, never text beyond the command's
+//! normalised words. They are kept in one file in the support folder,
+//! learned only from presses that ran and were not undone, or practice
+//! takes heard right, and used only while `sound_match_enabled` is on.
+
+use reflex_voice::exemplars::{ExemplarConfig, Exemplars, PressOutcome, PressVerdict};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Waits up to a timeout for the verdict of the press just finished
+/// (`LocalTranscriber::wait_press_verdict`).
+pub type VerdictSource = Arc<dyn Fn(Duration) -> Option<PressVerdict> + Send + Sync>;
+
+/// Whether the recognizer is still capturing audio (the release tail after
+/// the talk key came up): `LocalTranscriber::is_capturing`.
+pub type Capturing = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Gives the recognizer its exemplars (`None`: none):
+/// `LocalTranscriber::set_exemplars`.
+pub type ExemplarSink = Arc<dyn Fn(Option<Exemplars>) + Send + Sync>;
+
+/// How long the session waits for a press's verdict at its final.
+pub const VERDICT_WAIT: Duration = Duration::from_millis(150);
+
+/// A press held less than this (milliseconds) is a short press: a fire the
+/// matcher commits at the key's release waits for the final, where its
+/// verdict is known. The recognizer's own short-press limit.
+pub const SHORT_HOLD_MS: u64 = 1200;
+
+/// The exemplar file in the support folder.
+pub const EXEMPLAR_FILE: &str = "exemplars.bin";
+
+/// The recognizer's side channels for short presses. Default: none.
+#[derive(Clone, Default)]
+pub struct PressParts {
+    /// The press verdict; `None`: every press fires as before.
+    pub verdict: Option<VerdictSource>,
+    /// The capture state; `None`: the pill turns to working at release.
+    pub capturing: Option<Capturing>,
+    /// Where exemplars go; `None`: sound matching is unavailable.
+    pub exemplars: Option<ExemplarSink>,
+    /// The exemplar file; `None`: exemplars live for this run only.
+    pub exemplar_file: Option<PathBuf>,
+    /// Config `sound_match_enabled` (off by default).
+    pub sound_match: bool,
+}
+
+/// The question asked before a short press heard with low confidence
+/// fires: `Did you say “back”?`.
+pub fn question(command: &str) -> String {
+    format!("Did you say \u{201c}{}\u{201d}?", command.trim())
+}
+
+/// The words to ask about for `verdict` when it is a short press heard
+/// with low confidence; `None`: fire as usual. `heard` is the final's text,
+/// used when the verdict names no command.
+pub fn unsure_of(verdict: &PressVerdict, heard: &str) -> Option<String> {
+    use reflex_voice::exemplars::Confidence;
+    if !verdict.short || verdict.confidence != Confidence::Low {
+        return None;
+    }
+    let words = verdict
+        .command
+        .clone()
+        .filter(|c| !c.trim().is_empty())
+        .unwrap_or_else(|| heard.trim().to_owned());
+    (!words.is_empty()).then_some(words)
+}
+
+/// The exemplars of this Mac, shared between the session and the threads
+/// that wait for a press's vectors.
+pub struct ExemplarBank {
+    parts: PressParts,
+    state: Mutex<BankState>,
+}
+
+#[derive(Default)]
+struct BankState {
+    on: bool,
+    store: Option<Exemplars>,
+    loaded: bool,
+}
+
+impl ExemplarBank {
+    /// A bank over `parts`, switched on when `parts.sound_match` is.
+    pub fn new(parts: PressParts) -> Arc<Self> {
+        let on = parts.sound_match;
+        let bank = Arc::new(ExemplarBank {
+            parts,
+            state: Mutex::new(BankState::default()),
+        });
+        bank.set_enabled(on);
+        bank
+    }
+
+    /// Whether sound matching is on and wired.
+    pub fn enabled(&self) -> bool {
+        self.parts.exemplars.is_some() && self.state.lock().map(|s| s.on).unwrap_or(false)
+    }
+
+    /// Switches sound matching on (the stored exemplars go to the
+    /// recognizer) or off (the recognizer gets none; the file is kept).
+    pub fn set_enabled(&self, on: bool) {
+        let Some(sink) = &self.parts.exemplars else {
+            return;
+        };
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        st.on = on;
+        if on && !st.loaded {
+            st.loaded = true;
+            st.store = self.read();
+        }
+        sink(if on { st.store.clone() } else { None });
+    }
+
+    /// Adds the vectors of a press of `command` with `outcome` (refused
+    /// unless the outcome accepts it), saves the file and gives the
+    /// recognizer the new set. Nothing while sound matching is off.
+    pub fn learn(
+        &self,
+        command: &str,
+        sound: &reflex_types::UtteranceSound,
+        outcome: PressOutcome,
+    ) {
+        let Some(sink) = &self.parts.exemplars else {
+            return;
+        };
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        if !st.on || sound.utterance.is_empty() {
+            return;
+        }
+        // A store of another encoder is replaced: its vectors cannot be
+        // compared with this one's.
+        let fresh = || {
+            Exemplars::new(
+                &sound.encoder,
+                sound.utterance.len(),
+                ExemplarConfig::default(),
+            )
+        };
+        let store = match st.store.take() {
+            Some(s) if s.encoder() == sound.encoder => s,
+            _ => fresh(),
+        };
+        let mut store = store;
+        let added = store
+            .add(
+                command,
+                &sound.encoder,
+                &sound.utterance,
+                outcome,
+                reflex_types::now_unix_ms(),
+            )
+            .is_ok();
+        if added {
+            self.write(&store);
+            sink(Some(store.clone()));
+        }
+        st.store = Some(store);
+    }
+
+    /// How many exemplars `command` has.
+    pub fn count(&self, command: &str) -> usize {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|s| s.store.as_ref().map(|e| e.count(command)))
+            .unwrap_or(0)
+    }
+
+    fn read(&self) -> Option<Exemplars> {
+        let file = self.parts.exemplar_file.as_ref()?;
+        let bytes = std::fs::read(file).ok()?;
+        Exemplars::from_bytes(&bytes, ExemplarConfig::default()).ok()
+    }
+
+    fn write(&self, store: &Exemplars) {
+        let Some(file) = &self.parts.exemplar_file else {
+            return;
+        };
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = file.with_extension("tmp");
+        if std::fs::write(&tmp, store.to_bytes()).is_ok() {
+            let _ = std::fs::rename(&tmp, file);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reflex_voice::exemplars::{Confidence, VerdictSource as Source};
+
+    fn verdict(short: bool, confidence: Confidence, command: Option<&str>) -> PressVerdict {
+        PressVerdict {
+            short,
+            confidence,
+            score_lead: None,
+            sound_lead: None,
+            source: Source::Score,
+            command: command.map(str::to_owned),
+            sound: None,
+        }
+    }
+
+    #[test]
+    fn only_a_short_press_heard_with_low_confidence_asks() {
+        let v = verdict(true, Confidence::Low, Some("back"));
+        assert_eq!(unsure_of(&v, "bach").as_deref(), Some("back"));
+        assert_eq!(question("back"), "Did you say \u{201c}back\u{201d}?");
+        assert!(unsure_of(&verdict(true, Confidence::High, Some("back")), "back").is_none());
+        assert!(unsure_of(&verdict(false, Confidence::Low, Some("back")), "back").is_none());
+        let none = verdict(true, Confidence::Low, None);
+        assert_eq!(unsure_of(&none, " bach ").as_deref(), Some("bach"));
+    }
+
+    #[test]
+    fn exemplars_are_learned_saved_and_reloaded_only_while_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(EXEMPLAR_FILE);
+        let given: Arc<Mutex<Vec<Option<usize>>>> = Arc::default();
+        let g = given.clone();
+        let parts = PressParts {
+            exemplars: Some(Arc::new(move |e: Option<Exemplars>| {
+                g.lock().unwrap().push(e.map(|e| e.len()))
+            })),
+            exemplar_file: Some(file.clone()),
+            ..PressParts::default()
+        };
+        let sound = reflex_types::UtteranceSound {
+            encoder: "enc".into(),
+            utterance: vec![0.5, 0.25, 0.1],
+            words: Vec::new(),
+        };
+        let ok = PressOutcome {
+            succeeded: true,
+            ..PressOutcome::default()
+        };
+        let bank = ExemplarBank::new(parts.clone());
+        bank.learn("back", &sound, ok);
+        assert_eq!(bank.count("back"), 0, "off: nothing learned");
+        assert!(!file.exists());
+        bank.set_enabled(true);
+        bank.learn("back", &sound, ok);
+        let undone = PressOutcome { undone: true, ..ok };
+        bank.learn("back", &sound, undone);
+        assert_eq!(bank.count("back"), 1);
+        assert!(file.exists());
+        bank.set_enabled(false);
+        assert_eq!(given.lock().unwrap().last(), Some(&None));
+        let again = ExemplarBank::new(PressParts {
+            sound_match: true,
+            ..parts
+        });
+        assert_eq!(again.count("back"), 1, "read back from the file");
+    }
+}

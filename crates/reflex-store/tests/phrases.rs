@@ -104,7 +104,8 @@ fn every_refusal() {
         refused(&s, &model("pull it up", "no.such")),
         PhraseRefusal::NoSuchRoutine
     );
-    // Irreversible: the generated quit (risk "quit") and a sending routine.
+    // Irreversible: the generated quit (no declared risk, still not
+    // reversible) and a sending routine.
     assert_eq!(
         refused(&s, &model("shut obsidian", "quit.md.obsidian")),
         PhraseRefusal::Irreversible

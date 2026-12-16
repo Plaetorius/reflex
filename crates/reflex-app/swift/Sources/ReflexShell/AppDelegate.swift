@@ -885,6 +885,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // the yarn ball off for acting: the user asked to be shown.
             stopYarnPreview()
             applyShowMe(showMe.annotate(a, now: Date().timeIntervalSinceReferenceDate))
+        case .annotateMenu(let m):
+            // A menu command: its path in the pill, never a position (the
+            // ball does not move toward the menu bar).
+            show(display.menuStep(ShowMe.menuLine(m)))
         case .annotateClear: applyShowMe(showMe.clear())
         case .practice(let p): practice.received(p)
         case .bye, .unknown: break

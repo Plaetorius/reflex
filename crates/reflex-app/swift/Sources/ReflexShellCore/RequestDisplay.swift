@@ -332,6 +332,12 @@ public struct RequestDisplay: Equatable, Sendable {
         return show(text, .normal, hold(linger), said: said)
     }
 
+    /// Show-me, a menu command: its path as text ("View › Week"), shown
+    /// like the intended outcome; the request's words stay.
+    public mutating func menuStep(_ text: String) -> DisplayLine {
+        show(text, .normal, hold(linger), said: said)
+    }
+
     public mutating func ask(_ text: String) -> DisplayLine {
         asked = text
         return show(text, .normal, hold(linger * 2.5), said: said)
@@ -445,9 +451,66 @@ public struct ConfirmPrompt: Equatable, Sendable {
         return [.show(id: id, question: question, detail: ConfirmPrompt.detail(reasons))]
     }
 
-    /// The reasons line: every reason, none dropped.
+    /// The reasons line, in plain words: each reason the gate gives is a
+    /// code ("declared:send"), shown as a short phrase ("sends a message");
+    /// a code with no phrase is left out, never shown as it is. Reasons
+    /// already in words (the engine's own: "picked by the local model")
+    /// are kept. Empty when nothing is left.
     public static func detail(_ reasons: [String]) -> String {
-        reasons.isEmpty ? "" : "Asks because: " + reasons.joined(separator: ", ")
+        var phrases: [String] = []
+        for r in reasons {
+            guard let p = reasonPhrase(r), !phrases.contains(p) else { continue }
+            phrases.append(p)
+        }
+        return phrases.isEmpty ? "" : "Asks because: " + phrases.joined(separator: ", ")
+    }
+
+    /// A gate reason in plain words, or nil for a code with no phrase.
+    public static func reasonPhrase(_ reason: String) -> String? {
+        let r = reason.trimmingCharacters(in: .whitespaces)
+        guard !r.isEmpty else { return nil }
+        let quoted = { (w: String) in "\u{201C}" + w + "\u{201D}" }
+        switch r {
+        case "secure-field": return "password field"
+        case "secure-unknown": return "may type into a password field"
+        case "submit:unknown-effect": return "may submit something"
+        case "unknown-target": return "its target has no name"
+        case "key:outside-text-input": return "a key press outside a text field"
+        case "context:unknown": return "a dialog it could not read"
+        case "chord:unparsed": return "a shortcut it could not read"
+        case "chord:cmd+q": return "quits the app"
+        case "chord:cmd+w": return "closes a window"
+        case "advisory:nan": return "may be risky"
+        default: break
+        }
+        // Words with spaces are the engine's own reasons, already plain;
+        // anything else is a code.
+        if r.contains(" ") { return r }
+        guard let colon = r.firstIndex(of: ":") else { return nil }
+        let kind = String(r[..<colon]), value = String(r[r.index(after: colon)...])
+        switch kind {
+        case "declared":
+            switch value {
+            case "send": return "sends a message"
+            case "delete": return "deletes something"
+            case "quit": return "quits the app"
+            case "close": return "closes windows"
+            case "lock": return "locks the screen"
+            case "sleep": return "puts the Mac to sleep"
+            case "erase": return "erases for good"
+            case "system": return "ends your session"
+            case "menu": return "runs a menu command"
+            case "pay": return "pays"
+            case "post", "publish": return "posts publicly"
+            default: return nil
+            }
+        case "chord": return "a risky shortcut"
+        case "ctrl-chord": return "a Control-key shortcut"
+        case "advisory": return "may be risky"
+        case "word", "extra": return value.isEmpty ? nil : "says " + quoted(value)
+        case "context": return value.isEmpty ? nil : "the dialog says " + quoted(value)
+        default: return nil
+        }
     }
 
     /// The view laid the prompt out: `fully` only when no text is cut and

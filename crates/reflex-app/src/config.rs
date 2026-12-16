@@ -416,6 +416,14 @@ pub struct Config {
     /// the app in front where they are, where the app allows it. Off by
     /// default: real input drives the pointer and the keyboard.
     pub background_mode: bool,
+    /// Show each step before it acts: the element it presses is pointed
+    /// at, and a menu command is shown as its path in the pill (nothing
+    /// ever points at the menu bar). Off by default.
+    pub show_me: bool,
+    /// Compare each short press with sound exemplars of the user's own
+    /// earlier presses (vectors only, never audio; on this Mac only), and
+    /// ask "Did you say ...?" when unsure. Off by default.
+    pub sound_match_enabled: bool,
 }
 
 impl Config {
@@ -451,6 +459,8 @@ impl Default for Config {
             show_cursor: true,
             speed_mode: reflex_types::SpeedMode::Balanced,
             background_mode: false,
+            show_me: false,
+            sound_match_enabled: false,
         }
     }
 }
@@ -531,6 +541,15 @@ speed_mode: balanced
 # true: real input acts inside the app without moving the pointer or
 # bringing the app forward, where the app allows it.
 background_mode: false
+
+# Show each step before it acts: Reflex points at the element it presses,
+# and shows a menu command as its path (View › Week) in its line.
+show_me: false
+
+# Compare each short command you say with your own earlier presses of it
+# (numbers computed from the sound, never the audio; kept on this Mac), and
+# ask \"Did you say ...?\" when the match is unsure.
+sound_match_enabled: false
 
 # Routines read from each app's menu bar, so a request works in an app with
 # no hand-written map. Off until it has run on real apps: when false, no

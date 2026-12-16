@@ -46,9 +46,9 @@ use reflex_types::{
     SlotValues, SpeedMode, StepAction, Store, Term, Tier, Transcriber, TranscriptUpdate, Verdict,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -482,6 +482,14 @@ pub struct Parts {
     pub keep_label: Option<crate::practice::KeepLabel>,
     /// The shell's drawn cursor (see [`PointerParts`]).
     pub pointer: PointerParts,
+    /// Show-me (config `show_me`): before each live step the element it
+    /// presses is annotated (`annotate`), and a menu command is shown as
+    /// its path with no position (`annotate_menu`). Reads frames as the
+    /// cursor does; never in a dry run.
+    pub show_me: bool,
+    /// Short presses: ask when unsure, sound exemplars, the release tail
+    /// (see [`crate::press`]).
+    pub press: crate::press::PressParts,
     /// Reads the Automation consent, for the line of a call refused for
     /// lack of it (see [`crate::automation`]). `None`: the line names the
     /// target with no state.
@@ -518,6 +526,57 @@ pub struct PointerParts {
 struct PointerState {
     live: bool,
     shown: bool,
+    /// Show-me: the last step annotated, the route's step count, and
+    /// whether anything was annotated (cleared at the end).
+    step: usize,
+    total: usize,
+    annotated: bool,
+}
+
+/// The pointer state, and the count that lets the end of a request wait
+/// for the hints still on their way: the executor hands hints to its own
+/// dispatcher thread, so a run can return before its last hint reached the
+/// session. Every frame read that found a frame is counted before its hint
+/// is sent; the session counts the hints with a frame it received; the end
+/// waits (bounded) until they agree.
+#[derive(Debug, Default)]
+struct PointerCell {
+    state: Mutex<PointerState>,
+    arrived: Condvar,
+    /// Frame reads that found a frame.
+    framed: AtomicUsize,
+    /// Hints with a frame the session received.
+    seen: AtomicUsize,
+}
+
+/// Longest the end of a request waits for hints still on their way. Only
+/// a frame read that finished after its hint went without it (slower than
+/// `reflex_act::TARGET_FRAME_BOUND`) leaves the counts apart.
+const HINT_SETTLE: Duration = Duration::from_millis(100);
+
+impl PointerCell {
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, PointerState>> {
+        self.state.lock()
+    }
+}
+
+/// A frame reader that counts the frames it found (see [`PointerCell`]).
+struct CountingFrames {
+    inner: Arc<dyn reflex_ax::FrameReader>,
+    cell: Arc<PointerCell>,
+}
+
+impl reflex_ax::FrameReader for CountingFrames {
+    fn frame(
+        &self,
+        target: &reflex_ax::FrameTarget<'_>,
+    ) -> Result<Option<reflex_ax::Frame>, reflex_ax::FrameError> {
+        let found = self.inner.frame(target);
+        if matches!(found, Ok(Some(_))) {
+            self.cell.framed.fetch_add(1, Ordering::SeqCst);
+        }
+        found
+    }
 }
 
 /// Stops the request in progress from any thread.
@@ -618,6 +677,10 @@ struct Request {
     learn: Option<(reflex_types::Trace, reflex_learn::TraceSecrets)>,
     /// A learned routine run through `try_learned`: it asks first, always.
     ask_learned: Option<RoutineId>,
+    /// A short press heard with low confidence was asked about (see
+    /// [`crate::press`]): `Some(true)` yes or not asked, `Some(false)` no.
+    /// `None`: not checked yet.
+    press_sure: Option<bool>,
     /// What the request resolved into, for its resolution record.
     intents: Vec<reflex_types::IntentRecord>,
     /// The intended outcome last shown, for the dry-run line.
@@ -651,6 +714,28 @@ pub const PREPARE_LABEL: &str = "prepare";
 /// ([`reflex_act::no_launch_reason`]).
 pub fn needs_app_running(routine: &Routine) -> bool {
     reflex_act::no_launch_reason(Some(routine), None).is_none()
+}
+
+/// The menu path a step picks, when it is a menu command: a `choose` or a
+/// press whose label holds the menu separator ("View > Week" is
+/// `["View", "Week"]`), or the item a menu routine presses by title.
+fn menu_path_of(action: &StepAction, menu_routine: bool) -> Option<Vec<String>> {
+    let label = match action {
+        StepAction::Choose(label) => label.clone(),
+        StepAction::AxPress(sel) => sel.title.clone()?,
+        _ => return None,
+    };
+    // A menu routine's item is pressed by its own title: shown alone.
+    if !label.contains(reflex_act::MENU_SEPARATOR) && !menu_routine {
+        return None;
+    }
+    Some(
+        label
+            .split(reflex_act::MENU_SEPARATOR)
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty())
+            .collect(),
+    )
 }
 
 /// Notes the time of a matcher call that tier 2 decided.
@@ -732,6 +817,8 @@ pub struct Session {
     /// Practice mode, while it is on: presses are labeled samples, nothing
     /// is matched or run.
     practice: Option<crate::practice::Practice>,
+    /// The sound exemplars of this Mac (see [`crate::press`]).
+    bank: Arc<crate::press::ExemplarBank>,
     /// The question the last request left open (see [`crate::ask`]).
     pending_ask: Option<crate::ask::PendingAsk>,
     /// A background scan stored routines the matcher does not have yet.
@@ -741,7 +828,7 @@ pub struct Session {
     /// Settings changed during a request, applied once it ends.
     settings_pending: Vec<crate::settings::SessionSetting>,
     /// The drawn cursor's state, shared with the executor's hint observer.
-    pointer: Arc<Mutex<PointerState>>,
+    pointer: Arc<PointerCell>,
     /// The values each learned routine was learned with (fingerprints).
     learned_from: crate::learn::Fingerprints,
     /// The learning job in progress, off the request path.
@@ -899,7 +986,7 @@ fn build_executor(
     mode: ExecMode,
     capture: &Arc<Capture>,
     scope: &crate::confirms::Scope,
-    pointer: (&EventSink, &Arc<Mutex<PointerState>>),
+    pointer: (&EventSink, &Arc<PointerCell>),
 ) -> Arc<Executor> {
     // Always wrapped: a menu routine's prompt names its app and item even
     // when nothing is remembered.
@@ -932,24 +1019,47 @@ fn build_executor(
     if let Some(q) = &parts.quick {
         b = b.quick(q.clone());
     }
-    if parts.pointer.enabled {
+    if parts.pointer.enabled || parts.show_me {
         let (events, state) = (pointer.0.clone(), pointer.1.clone());
+        let (cursor, show_me) = (parts.pointer.enabled, parts.show_me);
         // On the executor's own hint thread, never on the delivery path;
         // the event sink only queues.
+        let cell = state.clone();
         b = b.on_target(Arc::new(move |hint: &reflex_act::TargetHint| {
-            let Some(target) = crate::events::PointerTarget::of(hint) else {
-                return;
-            };
             let Ok(mut st) = state.lock() else {
                 return;
             };
-            if st.live {
+            if hint.frame.is_some() {
+                state.seen.fetch_add(1, Ordering::SeqCst);
+                state.arrived.notify_all();
+            }
+            // A press or click with a frame of its own: never a position
+            // made up, never a menu item (closed menus have no size).
+            let Some(target) = crate::events::PointerTarget::of(hint) else {
+                return;
+            };
+            if !st.live {
+                return;
+            }
+            if show_me && st.total > 0 {
+                st.step = (st.step + 1).min(st.total);
+                st.annotated = true;
+                events(UiEvent::Annotate {
+                    target: target.clone(),
+                    step: st.step,
+                    total: st.total,
+                });
+            }
+            if cursor {
                 st.shown = true;
                 events(UiEvent::Pointer(target));
             }
         }));
         if let Some(f) = &parts.pointer.frames {
-            b = b.frames(f.clone());
+            b = b.frames(Arc::new(CountingFrames {
+                inner: f.clone(),
+                cell,
+            }));
         }
     }
     Arc::new(b.build())
@@ -1014,7 +1124,7 @@ impl Session {
         let capture = Arc::new(Capture::new(parts.recorder.clone()));
         let mode = live_mode(parts.mode, parts.background_mode);
         let scope = crate::confirms::Scope::default();
-        let pointer = Arc::new(Mutex::new(PointerState::default()));
+        let pointer = Arc::new(PointerCell::default());
         let exec = build_executor(&parts, mode, &capture, &scope, (&events, &pointer));
         let menu_scanner = Arc::new(crate::menus::MenuScanner::new(
             parts.loader.clone(),
@@ -1022,7 +1132,9 @@ impl Session {
             parts.menus.version.clone(),
         ));
         let raw = crate::events::RawPairing::new(parts.phrases_active);
+        let bank = crate::press::ExemplarBank::new(parts.press.clone());
         let mut session = Session {
+            bank,
             raw,
             parts,
             events,
@@ -1137,6 +1249,7 @@ impl Session {
         match input {
             Input::Typed(text) => self.typed(&text, Vec::new()),
             Input::PracticeStart => self.practice_start(),
+            Input::PracticeShortCommands => self.practice_short(),
             Input::PracticeSkip => self.practice_skip(),
             Input::PracticeStop => self.practice_stop(),
             Input::Speaking(on) => self.set_speaking(on),
@@ -1446,6 +1559,17 @@ impl Session {
             .unwrap_or_default();
         let list =
             crate::practice::phrase_list(self.matcher.tier1().routines(), &misheard, &recent);
+        self.practice_begin(list);
+    }
+
+    /// Practice over the short spoken commands, five times each, shuffled.
+    fn practice_short(&mut self) {
+        self.pending_ask = None;
+        let list = crate::practice::short_list(&reflex_store::short_commands(), now_unix_ms());
+        self.practice_begin(list);
+    }
+
+    fn practice_begin(&mut self, list: Vec<String>) {
         let practice = crate::practice::Practice::new(list);
         let state = practice.state();
         if practice.finished() {
@@ -1579,13 +1703,56 @@ impl Session {
         let Some(p) = self.practice.as_mut() else {
             return;
         };
+        let right = match (&heard, p.phrase()) {
+            (Some(h), Some(phrase)) => {
+                crate::practice::same_words(h, phrase).then(|| phrase.to_owned())
+            }
+            _ => None,
+        };
         p.take(heard);
         let state = p.state();
-        if p.finished() {
+        let finished = p.finished();
+        // A take heard right is an exemplar of its phrase.
+        if let Some(phrase) = right {
+            let outcome = reflex_voice::exemplars::PressOutcome {
+                practice_heard_right: true,
+                ..Default::default()
+            };
+            self.learn_sound(&phrase, outcome);
+        }
+        if finished {
             self.end_practice();
         }
         self.emit(UiEvent::Practice(state));
         self.emit(UiEvent::Status(Status::Idle));
+    }
+
+    /// Adds the sound of the press just finished as an exemplar of
+    /// `command`, when sound matching is on and `command` is a short
+    /// command (at most `reflex_store::SHORT_COMMAND_WORDS` words). The
+    /// vectors come a little after the final: waited for off the session's
+    /// thread. Vectors only, never audio.
+    fn learn_sound(&self, command: &str, outcome: reflex_voice::exemplars::PressOutcome) {
+        let words = command.split_whitespace().count();
+        if !self.bank.enabled() || words == 0 || words > reflex_store::SHORT_COMMAND_WORDS {
+            return;
+        }
+        let bank = self.bank.clone();
+        let command = command.to_owned();
+        if let Some(wait) = self.parts.sound_wait.clone() {
+            std::thread::spawn(move || {
+                if let Some(sound) = wait(Duration::from_millis(500)) {
+                    bank.learn(&command, &sound, outcome);
+                }
+            });
+        } else if let Some(sound) = self
+            .parts
+            .transcriber
+            .as_ref()
+            .and_then(|t| t.last_utterance_sound())
+        {
+            bank.learn(&command, &sound, outcome);
+        }
     }
 
     /// Applies a setting from the Settings window, between requests.
@@ -1617,6 +1784,23 @@ impl Session {
                 );
             }
             SessionSetting::Learn(on) => self.parts.learn.enabled = on,
+            SessionSetting::ShowMe(on) => {
+                if self.parts.show_me == on {
+                    return;
+                }
+                self.parts.show_me = on;
+                self.exec = build_executor(
+                    &self.parts,
+                    self.mode,
+                    &self.capture,
+                    &self.scope,
+                    (&self.events, &self.pointer),
+                );
+            }
+            SessionSetting::SoundMatch(on) => {
+                self.parts.press.sound_match = on;
+                self.bank.set_enabled(on);
+            }
             SessionSetting::Tier2(on) => self.set_tier2(on),
             SessionSetting::Speed(speed) => {
                 if self.parts.speed == speed {
@@ -2316,13 +2500,70 @@ impl Session {
     /// one shown is hidden. Under the observer's lock, so a late hint never
     /// follows the hide.
     fn end_pointer(&self) {
+        let cell = &self.pointer;
+        let Ok(st) = cell.lock() else {
+            return;
+        };
+        // The hints of this run still on the dispatcher thread arrive
+        // first, so none is dropped as late.
+        let behind = |_: &mut PointerState| {
+            cell.seen.load(Ordering::SeqCst) < cell.framed.load(Ordering::SeqCst)
+        };
+        let Ok((mut st, _)) = cell.arrived.wait_timeout_while(st, HINT_SETTLE, behind) else {
+            return;
+        };
+        // A frame found too late for its hint is not waited for again.
+        cell.seen
+            .store(cell.framed.load(Ordering::SeqCst), Ordering::SeqCst);
+        let (shown, annotated) = (st.shown, st.annotated);
+        *st = PointerState::default();
+        if annotated {
+            self.emit(UiEvent::AnnotateClear);
+        }
+        if shown {
+            self.emit(UiEvent::PointerHide);
+        }
+    }
+
+    /// Show-me, before a live run of `routine`: the route's step count for
+    /// the annotations, and its first menu command as a path (no position:
+    /// nothing points at the menu bar).
+    fn show_me_before(&self, routine: &Routine, order: Option<&[usize]>) {
+        if !self.parts.show_me || self.mode == ExecMode::DryRun {
+            return;
+        }
+        let first = order.and_then(|o| o.first().copied()).unwrap_or(0);
+        let Some(route) = routine.routes.get(first).or(routine.routes.first()) else {
+            return;
+        };
+        let steps = route.steps();
+        let is_menu = crate::menus::is_menu_routine(routine);
+        let menu = steps
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| menu_path_of(&s.action, is_menu).map(|p| (i, p)))
+            .or_else(|| {
+                // A menu routine run by its shortcut: the item it stands
+                // for, at the shortcut's step.
+                let path = routine
+                    .routes
+                    .iter()
+                    .flat_map(|r| r.steps())
+                    .find_map(|s| menu_path_of(&s.action, is_menu))?;
+                is_menu.then(|| (steps.len().saturating_sub(1), path))
+            });
         let Ok(mut st) = self.pointer.lock() else {
             return;
         };
-        let shown = st.shown;
-        *st = PointerState::default();
-        if shown {
-            self.emit(UiEvent::PointerHide);
+        st.total = steps.len();
+        st.step = 0;
+        if let Some((i, path)) = menu {
+            st.annotated = true;
+            self.emit(UiEvent::AnnotateMenu {
+                path,
+                step: i + 1,
+                total: steps.len(),
+            });
         }
     }
 
@@ -2639,7 +2880,7 @@ impl Session {
         if let Ok(mut st) = self.pointer.lock() {
             *st = PointerState {
                 live: true,
-                shown: false,
+                ..PointerState::default()
             };
         }
         // A stop from an earlier request does not carry over.
@@ -2685,6 +2926,7 @@ impl Session {
             delivered: HashMap::new(),
             learn: None,
             ask_learned: None,
+            press_sure: None,
             intents: Vec::new(),
             last_intended: None,
             prep_ids: HashMap::new(),
@@ -2829,15 +3071,29 @@ impl Session {
             // Nothing heard yet: the release decides nothing (the final
             // does), and an accidental tap shows nothing at all.
             let silent = is_silent(&req.text);
-            if !(silent && held < TAP_MS) {
+            // The release tail is still being captured: the pill stays on
+            // listening until the capture really ends (the end of the
+            // utterance turns it to working).
+            let capturing = self.parts.press.capturing.as_ref().is_some_and(|c| c());
+            if !(silent && held < TAP_MS) && !capturing {
                 self.emit(UiEvent::Status(Status::Working));
             }
             let answering = self.pending_ask.as_ref().is_some_and(|p| p.live());
+            // A short press may be asked about at its final (its verdict
+            // comes with it): its fires wait for the final.
+            let short = self.parts.press.verdict.is_some() && held < crate::press::SHORT_HOLD_MS;
             match self.matcher.on_key_release(now_unix_ms()) {
                 // The answer to an open question commits nothing early: it
                 // is weighed at the final.
                 Ok(d) if answering => req.held.extend(d),
                 Ok(_) if silent => {}
+                Ok(d) if short => {
+                    let (fires, rest): (Vec<_>, Vec<_>) = d
+                        .into_iter()
+                        .partition(|x| matches!(x.action, Action::Fire));
+                    req.held.extend(fires);
+                    self.process(&mut req, rest);
+                }
                 Ok(d) => self.process(&mut req, d),
                 Err(e) => req.fail(crate::outcome::ENGINE_ERROR, format!("matcher: {e}")),
             }
@@ -3015,7 +3271,20 @@ impl Session {
                         self.process(&mut req, all);
                     }
                 }
-                Ok(d) => self.process(&mut req, d),
+                Ok(mut d) => {
+                    // A short press's fires held at release: run at the
+                    // final unless the final decided a fire of its own.
+                    if is_final && !req.held.is_empty() {
+                        let held = std::mem::take(&mut req.held);
+                        let own = d
+                            .iter()
+                            .any(|x| x.is_primary() && matches!(x.action, Action::Fire));
+                        if !own {
+                            d.splice(0..0, held);
+                        }
+                    }
+                    self.process(&mut req, d)
+                }
                 Err(e) => req.fail(crate::outcome::ENGINE_ERROR, format!("matcher: {e}")),
             }
         }
@@ -3047,6 +3316,13 @@ impl Session {
             update: TranscriptUpdate::Final(String::new()),
         });
         if let Some(mut req) = self.current.take() {
+            // A short press's fires held at release, and no final came:
+            // they run as they would have at release.
+            let answering = self.pending_ask.as_ref().is_some_and(|p| p.live());
+            if !req.held.is_empty() && !answering && !req.dropped {
+                let held = std::mem::take(&mut req.held);
+                self.process(&mut req, held);
+            }
             let cause = self.parts.speech_error.as_ref().and_then(|f| f());
             if req.runs == 0 && req.failure.is_none() && !req.dropped {
                 match cause {
@@ -3371,7 +3647,52 @@ impl Session {
         Admission::Go(text)
     }
 
+    /// A short press the recognizer is not sure of (its verdict: short,
+    /// low confidence) fires only after a yes to "Did you say “back”?".
+    /// Checked once per request, after the final; a routine with a risky
+    /// step is left to the gate's own confirmation. False: not confirmed,
+    /// nothing runs.
+    fn sure_of_press(&mut self, req: &mut Request, id: &RoutineId) -> bool {
+        if let Some(sure) = req.press_sure {
+            return sure;
+        }
+        if !req.voice || !req.reached {
+            return true;
+        }
+        let Some(verdict) = self.parts.press.verdict.clone() else {
+            return true;
+        };
+        req.press_sure = Some(true);
+        let Some(words) = verdict(crate::press::VERDICT_WAIT)
+            .and_then(|v| crate::press::unsure_of(&v, &req.text))
+        else {
+            return true;
+        };
+        if self
+            .routine_by_id(id)
+            .is_some_and(|r| crate::tier2::has_risky_step(&r))
+        {
+            return true;
+        }
+        let question = crate::press::question(&words);
+        let decision = reflex_types::GateDecision {
+            verdict: reflex_types::Verdict::Confirm,
+            reasons: vec!["a short command heard with low confidence".into()],
+            countdown_ms: self.own_countdown_ms(),
+        };
+        if self.parts.confirmer.confirm(&question, &decision) {
+            return true;
+        }
+        req.press_sure = Some(false);
+        self.emit(UiEvent::Step(format!("{question} not confirmed")));
+        req.fail(crate::outcome::NOT_CONFIRMED, "not confirmed, nothing sent");
+        false
+    }
+
     fn fire(&mut self, req: &mut Request, d: &Decision, id: &RoutineId, slots: &SlotValues) {
+        if !self.sure_of_press(req, id) {
+            return;
+        }
         if d.stage != Stage::Partial && crate::everyday::is_switch_back(id) {
             self.switch_back(req, d);
             return;
@@ -3513,12 +3834,16 @@ impl Session {
         // A quit of an app that is not running delivers nothing: asked
         // before the run, as the run changes it. Unknown counts as running.
         let not_running = self.quit_targets_not_running(&routine);
+        let order = crate::menus::shortcut_first(&routine)
+            .or_else(|| route_order(&routine, d.route.as_deref()));
+        self.show_me_before(&routine, order.as_deref());
         self.capture
             .set_rendering(Some((routine.clone(), slots.clone())));
         self.set_scope(Some(crate::confirms::RunScope {
             routine: id.clone(),
             eligible: self.may_remember_yes(&routine, d.tier),
             menu: self.menu_prompt(&routine),
+            apps: self.apps_of(&routine),
         }));
         let out = self.exec.run_routine(&routine, slots, &ctx, &req.cancel);
         let now = self.frontmost();
@@ -3652,6 +3977,29 @@ impl Session {
     /// and the item's title as written in the app (the press-by-title
     /// step's title, else the routine's trigger). `None` for any other
     /// routine.
+    /// The apps `routine` acts on (its own app, and the apps its steps
+    /// launch or quit), with their display names, for its questions.
+    fn apps_of(&self, routine: &Routine) -> Vec<(String, String)> {
+        let mut ids: Vec<String> = routine
+            .valid_for
+            .iter()
+            .map(|v| v.app.as_str().to_owned())
+            .collect();
+        for step in routine.routes.iter().flat_map(|r| r.steps()) {
+            if let StepAction::Launch(a) | StepAction::Quit(a) = &step.action {
+                ids.push(a.clone());
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        ids.into_iter()
+            .map(|id| {
+                let name = self.matcher.app_display_name(&AppId::from(id.as_str()));
+                (id, name)
+            })
+            .collect()
+    }
+
     fn menu_prompt(&self, routine: &Routine) -> Option<crate::confirms::MenuPrompt> {
         if !crate::menus::is_menu_routine(routine) {
             return None;
@@ -4358,6 +4706,15 @@ impl Session {
         if req.voice {
             self.after_spoken(&req, &record);
             self.record_sound(&req, &record);
+            // A short command that ran and was not refused: its sound
+            // becomes an exemplar (sound matching on only).
+            if ended_well && req.press_sure != Some(false) {
+                let outcome = reflex_voice::exemplars::PressOutcome {
+                    succeeded: true,
+                    ..Default::default()
+                };
+                self.learn_sound(&req.text, outcome);
+            }
         }
         // Learning may have changed the stored vocabulary: rebuild the
         // index now, between requests.

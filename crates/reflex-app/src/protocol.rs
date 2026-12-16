@@ -185,6 +185,14 @@ pub struct SettingsInfo {
     /// with its runtime; absent otherwise (the switch stays disabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier2_enabled: Option<bool>,
+    /// Show each step before it acts: the element pointed at, a menu
+    /// command as its path in the pill (`annotate`, `annotate_menu`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_me: Option<bool>,
+    /// Compare short presses with the user's own sound exemplars
+    /// (vectors only, kept on this Mac).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_match_enabled: Option<bool>,
     /// How many presses are kept. Absent when the folder cannot be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recordings: Option<u64>,
@@ -403,6 +411,43 @@ pub enum Out {
     },
     /// The request ended: hide the drawn cursor.
     PointerHide,
+    /// Show-me (`show_me` on): the element the next step presses, in the
+    /// same space as `pointer`, with its label and where it is in the
+    /// steps. Only drawn: nothing is pressed by it.
+    Annotate {
+        /// Left edge.
+        x: f64,
+        /// Top edge.
+        y: f64,
+        /// Width.
+        w: f64,
+        /// Height.
+        h: f64,
+        /// The control's title, when known and not secure.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        /// From 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<usize>,
+        /// Steps in the route.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<usize>,
+    },
+    /// Show-me: the next step is a menu command. No position, ever:
+    /// nothing points at the menu bar. The shell shows the path as text
+    /// ("View › Week").
+    AnnotateMenu {
+        /// The menu path, menu first.
+        path: Vec<String>,
+        /// From 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<usize>,
+        /// Steps in the route.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<usize>,
+    },
+    /// Show-me is over for this request.
+    AnnotateClear,
     /// The Automation consent of each app Reflex sends Apple Events to,
     /// read without a prompt: after `check_automation` and after
     /// `request_automation`. For setup's row "Automation: System Events,
@@ -441,6 +486,15 @@ pub enum PointerAction {
     Type,
     /// Moving keyboard focus.
     Focus,
+}
+
+/// A practice list other than the usual one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PracticeSet {
+    /// The short spoken commands ("back", "undo"), five times each,
+    /// shuffled.
+    ShortCommands,
 }
 
 /// A message from the shell to the engine.
@@ -549,8 +603,13 @@ pub enum In {
         pid: i32,
     },
     /// Start practice mode: presses become labeled samples of the phrase
-    /// shown, and nothing is matched or run.
-    PracticeStart,
+    /// shown, and nothing is matched or run. `set`: which list (absent:
+    /// the usual one).
+    PracticeStart {
+        /// `short_commands`: the short spoken commands, five times each.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        set: Option<PracticeSet>,
+    },
     /// Next practice phrase, without a take.
     PracticeSkip,
     /// Stop practice mode.
@@ -635,6 +694,25 @@ impl From<UiEvent> for Out {
                 label: p.label,
             },
             UiEvent::PointerHide => Out::PointerHide,
+            UiEvent::Annotate {
+                target,
+                step,
+                total,
+            } => Out::Annotate {
+                x: target.x,
+                y: target.y,
+                w: target.w,
+                h: target.h,
+                label: target.label,
+                step: Some(step),
+                total: Some(total),
+            },
+            UiEvent::AnnotateMenu { path, step, total } => Out::AnnotateMenu {
+                path,
+                step: Some(step),
+                total: Some(total),
+            },
+            UiEvent::AnnotateClear => Out::AnnotateClear,
         }
     }
 }
@@ -702,7 +780,16 @@ mod tests {
     #[test]
     fn practice_messages_match_the_contract() {
         for (line, want) in [
-            (r#"{"type":"practice_start"}"#, In::PracticeStart),
+            (
+                r#"{"type":"practice_start"}"#,
+                In::PracticeStart { set: None },
+            ),
+            (
+                r#"{"type":"practice_start","set":"short_commands"}"#,
+                In::PracticeStart {
+                    set: Some(PracticeSet::ShortCommands),
+                },
+            ),
             (r#"{"type":"practice_skip"}"#, In::PracticeSkip),
             (r#"{"type":"practice_stop"}"#, In::PracticeStop),
         ] {
@@ -802,13 +889,15 @@ mod tests {
             speed_mode: Some("balanced".into()),
             background_mode: Some(false),
             tier2_enabled: None,
+            show_me: Some(true),
+            sound_match_enabled: Some(false),
             recordings: Some(12),
             spend_today_usd: Some(0.04),
             spend_month_usd: Some(1.2),
         };
         assert_eq!(
             encode(&Out::Settings { settings: s }),
-            r#"{"type":"settings","settings":{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":true,"confirm_countdown_ms":15000,"show_cursor":true,"learn_enabled":false,"speed_mode":"balanced","background_mode":false,"recordings":12,"spend_today_usd":0.04,"spend_month_usd":1.2}}"#
+            r#"{"type":"settings","settings":{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":true,"confirm_countdown_ms":15000,"show_cursor":true,"learn_enabled":false,"speed_mode":"balanced","background_mode":false,"show_me":true,"sound_match_enabled":false,"recordings":12,"spend_today_usd":0.04,"spend_month_usd":1.2}}"#
         );
     }
 
@@ -905,6 +994,8 @@ mod tests {
                     speed_mode: Some("fast".into()),
                     background_mode: None,
                     tier2_enabled: Some(false),
+                    show_me: None,
+                    sound_match_enabled: None,
                     recordings: None,
                     spend_today_usd: Some(0.02),
                     spend_month_usd: None,

@@ -1497,13 +1497,13 @@ impl AppVerb {
             _ => None,
         }
     }
-    /// The declared risk of the step. Quitting can drop unsaved work in an
-    /// app that does not ask first, so a generated quit declares `quit` and
-    /// the gate confirms it (`declared:quit`).
+    /// The declared risk of the step: none. A quit is a graceful
+    /// terminate, so the app itself asks about unsaved work; a generated
+    /// quit said as written runs without the gate's confirmation. A fuzzy
+    /// or misheard match still asks through the matcher's own confirm.
     fn risk(self) -> Option<&'static str> {
         match self {
-            AppVerb::Open => None,
-            AppVerb::Quit => Some("quit"),
+            AppVerb::Open | AppVerb::Quit => None,
         }
     }
     /// True when an active hand-written routine of the same verb for the
@@ -1561,9 +1561,11 @@ pub fn open_routines(apps: &[InstalledApp], handwritten: &[Routine]) -> Vec<Rout
 /// "quit x", "close x" and "exit x". A taken id still wins.
 ///
 /// - id `quit.<bundle id, lowercased>`, verb `quit`, `active`, source
-///   `app_map`, not reversible, and the step declares risk `quit`, so the
-///   gate asks for confirmation (`declared:quit`): an app that does not ask
-///   first can drop unsaved work. The hand-written quits are not changed;
+///   `app_map`, not reversible, and the step declares no risk: the quit is
+///   a graceful terminate, so the app itself asks about unsaved work, and
+///   the gate does not confirm it (a fuzzy or misheard match still asks
+///   through the matcher's own confirm). The hand-written quits are not
+///   changed;
 /// - triggers `quit x`, `close x`, `exit x`; negatives `open x`, `launch x`;
 ///   opposite `open x`;
 /// - one `quit: <bundle id>` step with a [`QUIT_TIMEOUT_MS`] timeout;
@@ -1716,8 +1718,9 @@ fn app_routines(
             slots: BTreeMap::new(),
             goal,
             verb: Some(kind.verb().to_owned()),
-            // Validation refuses a reversible routine with a risky step.
-            reversible: kind.risk().is_none(),
+            // A quit cannot be undone, risk or not. Validation refuses a
+            // reversible routine with a risky step.
+            reversible: kind == AppVerb::Open && kind.risk().is_none(),
             routes: vec![Route::Ui { steps: vec![step] }],
             stats: Default::default(),
             valid_for: Some(ValidFor {

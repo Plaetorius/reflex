@@ -441,8 +441,9 @@ fn installed_apps_get_quit_routines_that_never_overlap_open() {
     assert_eq!(q.verb.as_deref(), Some("quit"));
     assert_eq!(q.status, Status::Active);
     assert_eq!(q.source, Source::AppMap);
-    // Quitting asks first: irreversible, and the step declares risk "quit"
-    // (the gate confirms it as `declared:quit`). Still active and valid.
+    // Irreversible, but the step declares no risk: the quit is a graceful
+    // terminate (the app asks about unsaved work), so the gate does not
+    // confirm it. Still active and valid.
     assert!(!q.reversible);
     assert!(q.validate().iter().all(|i| !i.fatal), "{:?}", q.validate());
     // Goal and check: not running (false for a background app too, so
@@ -459,7 +460,7 @@ fn installed_apps_get_quit_routines_that_never_overlap_open() {
         steps[0].action,
         reflex_types::StepAction::Quit("md.obsidian".into())
     );
-    assert_eq!(steps[0].risk.as_deref(), Some("quit"));
+    assert_eq!(steps[0].risk, None);
     // The generated open is unchanged: reversible, no risk.
     assert!(o.reversible);
     assert!(o.routes[0].steps().iter().all(|s| s.risk.is_none()));

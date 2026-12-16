@@ -190,7 +190,13 @@ top of the screen.
 When the pill is shown, the engine's confirm prompt (for example "Did you
 mean: open Obsidian?") is attached above it in the same glass: the
 question, the gate's reasons, **No esc** and **Yes ⏎**, and a ring that
-counts down. The question and every reason wrap and are never cut: the
+counts down. The question names apps by their display names, never a
+bundle id, and names the app once when the target is the app ("Quit
+Slack?", `confirms::plain_question`). The reasons line is plain words: the
+shell turns each gate code into a short phrase (`declared:send` "sends a
+message", `submit:unknown-effect` "may submit something", `secure-field`
+"password field"), leaves out a code it has no phrase for, and keeps the
+engine's own reasons, which are already words (`ConfirmPrompt.detail`). The question and every reason wrap and are never cut: the
 prompt grows upward to fit them, up to 240 pt. A prompt that would not fit
 goes to the separate panel instead, which also sizes itself to the whole
 text. If even that does not fit on the screen, Confirm is turned off there
@@ -644,12 +650,16 @@ project_dirs: []              # e.g. ["~/code/myapp"]: project terms when the wi
 log_text: true                # false: logs keep routine, outcome and timings, never the request text
 keep_audio: false             # true: keep each talk-key press (WAV + transcript) in recordings/, this Mac only
 show_cursor: true             # false: no element position is read, no `pointer` is sent
+show_me: false                # true: before each live step, annotate the control it presses; a menu command is named as text
+sound_match_enabled: false    # true: keep sound exemplars (vectors only) of short commands and let the recognizer use them
 speed_mode: balanced          # pause after each passed step: deliberate 0.6 s | balanced 0.15 s | fast none; checks unchanged
 background_mode: false        # true: real input acts inside the app (pointer and front app left alone) where it can
 menus:
   enabled: false              # true: read app menus and use their routines (off until it has run on real apps)
 learn:
   enabled: false              # true: learn a routine from a verified step-planned request (needs the fallback)
+tier2:
+  enabled: false              # true (a build with the tier2 feature): the local decision model picks when tier 1 cannot
 ```
 
 With `keep_audio: true` each press is saved in the support folder's
@@ -844,6 +854,12 @@ moves on without a take, and a skipped phrase is not kept. Practice ends on
 `practice_stop`, at the end of the list, or when the shell goes away;
 normal behaviour resumes.
 
+`practice_start` with `"set":"short_commands"` practises the short spoken
+commands instead (`reflex_store::short_commands`, the first trigger of
+each): each is asked five times, shuffled, never the same phrase twice in
+a row. With `sound_match_enabled` on, each take heard right becomes a
+sound exemplar of its command.
+
 ## The serve protocol
 
 `reflex serve` reads JSON lines on stdin and writes JSON lines on stdout.
@@ -869,9 +885,14 @@ Engine to shell:
 | `status` | `state` (`idle`/`listening`/`working`/`done`/`failed`/`stopped`), `line`, `ms`?, `dry_run`, `reason`? | state changed; `line` is ready to show |
 | `partial` | `text` | live transcript |
 | `corrected` | `text`, `parts` [{`text`, `heard`?}] | the final transcript after vocabulary correction; a part with `heard` was corrected (the shell underlines it) |
+| `heard` | `text`, `parts` | the final words of a press, every time, before the corrected line and the intended outcome |
 | `intended` | `text` | intended outcome, before any action |
 | `ask` | `text` | question for one missing slot; nothing ran |
-| `reply`, `step`, `notice` | `text` | fallback text; a step ("would …" in dry run); anything else |
+| `reply` | `id`, `text`, `speak` | an answer from Reflex itself (what can you do, the time, the app in front, spend); nothing ran |
+| `step`, `notice` | `text` | a step ("would …" in dry run); anything else |
+| `annotate` | `x`, `y`, `w`, `h`, `label`?, `step`?, `total`? | show-me: a live step is about to press or click this on-screen control (see "Show-me mode") |
+| `annotate_menu` | `path` [string], `step`?, `total`? | show-me: a live step runs this menu command; text only, never a position |
+| `annotate_clear` | | the request that sent an annotation ended |
 | `mode` | `mode` | the mode changed |
 | `confirm` | `id`, `description`, `reasons`, `countdown_ms` | ask the user |
 | `confirm_closed` | `id`, `confirmed`, `reason` (`answered` by the shell or by voice/`timed_out`/`cancelled`) | hide the prompt; always sent before any step the answer allows and before the final status |
@@ -884,7 +905,7 @@ Engine to shell:
 | `pointer` | `x`, `y`, `w`, `h` (global screen points, origin top left of the main display), `action` (`press`/`click`), `label` (the control's title, or null) | a live step is about to press or click an on-screen control (see "The drawn cursor") |
 | `pointer_hide` | | the request that sent a `pointer` ended, whatever its outcome |
 | `automation` | `targets` [{`bundle_id`, `name`, `state` (`granted`/`denied`/`not_asked`/`unknown`)}] | answer to `check_automation` and `request_automation` (see "Automation") |
-| `settings` | `settings` {`keep_audio`, `log_text`, `menus_enabled`, `fallback_enabled`, `confirm_countdown_ms`, `show_cursor`, `learn_enabled`, `speed_mode`?, `background_mode`?, `recordings`?, `spend_today_usd`?, `spend_month_usd`?} | answer to `get_settings` and to every `set_setting`, applied or not: always the full state. `recordings` is the count of kept presses, the spend figures come from the spend guard's ledger; each is absent when it cannot be read |
+| `settings` | `settings` {`keep_audio`, `log_text`, `menus_enabled`, `fallback_enabled`, `confirm_countdown_ms`, `show_cursor`, `learn_enabled`, `speed_mode`?, `background_mode`?, `tier2_enabled`? (only in a build with tier 2), `show_me`?, `sound_match_enabled`?, `recordings`?, `spend_today_usd`?, `spend_month_usd`?} | answer to `get_settings` and to every `set_setting`, applied or not: always the full state. `recordings` is the count of kept presses, the spend figures come from the spend guard's ledger; each is absent when it cannot be read |
 
 Shell to engine: `hello` {`protocol`} (optional), `typed` {`text`},
 `talk_down`, `talk_up`, `talk_cancel`, `speaking` {`on`} (see "Reflex's own voice"), `confirm` {`id`, `yes`},
@@ -903,15 +924,16 @@ answered), `check_automation` (answered with `automation`, never
 prompting), `request_automation` {`bundle_id`} (setup's button: shows the
 system prompt for that app, answered with `automation` once the user
 answered),
-`practice_start`, `practice_skip`, `practice_stop`, `quit`. Closing stdin
+`practice_start` {`set`? (`short_commands`)}, `practice_skip`, `practice_stop`, `quit`. Closing stdin
 is the same as `quit`.
 
 ### Settings (the Settings window)
 
 `get_settings` and `set_setting` are answered at once, in any state, with
 `settings`. Keys: `keep_audio`, `log_text`, `menus_enabled`,
-`fallback_enabled`, `show_cursor`, `learn_enabled`, `background_mode`
-(booleans), `speed_mode` (`deliberate`, `balanced` or `fast`) and `confirm_countdown_ms` (a whole number,
+`fallback_enabled`, `show_cursor`, `learn_enabled`, `background_mode`,
+`show_me`, `sound_match_enabled`, `tier2_enabled` (only in a build with
+tier 2) (booleans), `speed_mode` (`deliberate`, `balanced` or `fast`) and `confirm_countdown_ms` (a whole number,
 3000 to 60000). An unknown key, a wrong type or a value out of range is
 answered with an `error` (its message names `set_setting`, which the shell
 treats as a refused change, not a request error), then `settings`;
@@ -972,9 +994,47 @@ control with no size send nothing; a position is never made up. `label`
 is the control's title, never for a secure field, never a value or typed
 text. When the request ends (any outcome) a `pointer_hide` follows if a
 pointer was sent; one lock orders a late hint against that end, so no
-pointer follows the hide. Dry runs send nothing and read no frame (the
+pointer follows the hide. The executor hands hints to its own thread, so
+a run can return before its last hint arrived: every frame read that
+found a frame is counted before its hint is sent, and the end waits for
+the session to have received as many (at most 100 ms, only reached when a
+read finished after its hint went without it). A press or click of a
+menu, menu item or the menu bar is never shown. Dry runs send nothing and read no frame (the
 executor fires no hint). With `show_cursor` off no observer is set and no
 frame is read. No frame reaches a record or a log.
+
+### Show-me mode
+
+With `show_me` on, before a live step presses or clicks an on-screen
+control the session sends `annotate` (its frame, title and the step: "Send
+· 1 of 3" in the shell), from the same hints as the drawn cursor (frames
+are read when either is on). A menu command is never pointed at: before
+the run the session sends `annotate_menu` with its path ("View › Week" in
+the pill; a menu routine read from the app's menus is named by its item's
+title, also when its shortcut runs). `annotate_clear` ends the request when
+anything was annotated. Dry runs send nothing and read no frame.
+
+### Short spoken commands
+
+On this Mac the recognizer gives each press a verdict
+(`wait_press_verdict`: short or not, confidence, the command). A short
+press (under 1.2 s) holds the fires the matcher commits at the key's
+release until the final, where its verdict is known; a short press heard
+with low confidence asks "Did you say “back”?" on the confirm prompt and
+runs only on a yes (outcome `not_confirmed` on a no). A routine with a
+risky step keeps the gate's own confirmation instead. With no verdict (the
+fixture, typed requests) nothing changes.
+
+With `sound_match_enabled` on, a short command (one or two words) that ran
+and was not refused, and a practice take heard right, add the press's
+pooled encoder vector as an exemplar of the command (vectors only, never
+audio), kept in `exemplars.bin` in the support folder and handed to the
+recognizer, which may then use the sound match in its verdict. Off, the
+recognizer gets none and the file is kept.
+
+While the recognizer still captures the release tail after the talk key
+comes up (`is_capturing`), the pill stays on listening; the end of the
+utterance turns it to working.
 
 ### Automation
 
@@ -1087,7 +1147,18 @@ swift test --package-path crates/reflex-app/swift --scratch-path target/reflex-a
 - `tests/pointer.rs`: the drawn cursor with `FakeFrames`: one `pointer`
   then `pointer_hide` for a live press, nothing for a value set, a dry
   run, the setting off or a hint without a frame; no label for a secure
-  target; no coordinate in any record.
+  target; no coordinate in any record. The live-press test has no sleep:
+  the end of the request waits for the hints still on their way.
+- `tests/show_me.rs`: `annotate` then `annotate_clear` for a live press,
+  with the cursor too, nothing when off or in a dry run, the setting
+  switched between requests, nothing ever points into a menu, the
+  `annotate_menu` wire shape; `tests/menus.rs` checks a menu command is
+  named as text with no position.
+- `tests/press.rs`: a short press heard with low confidence asks and runs
+  only on a yes, a sure press asks nothing, the pill stays on listening
+  while the tail is captured, exemplars learned only while
+  `sound_match_enabled` is on (a temporary file, a fake encoder vector),
+  and the short-commands practice set.
 - `tests/automation.rs`: a call refused for lack of consent gets the plain
   line, with a fake probe and without one; consent granted keeps the
   call's own failure; a failure never prompts.
@@ -1109,8 +1180,9 @@ No test opens a window, registers a hotkey, or touches a real app.
 
 ## Not built (deferred)
 
-Overlay pointing and annotations, show-me mode, spoken replies, tier 2, the sound cache's
-matching (only sound records are written), anything specific to people,
+The Settings window's switches for `show_me` and `sound_match_enabled`,
+and a button for the short-commands practice set (the engine takes both
+already), anything specific to people,
 channels or messaging beyond what the matcher passes through.
 
 ## Which copy of an app is used

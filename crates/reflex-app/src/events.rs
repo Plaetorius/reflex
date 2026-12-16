@@ -37,6 +37,9 @@ pub enum Input {
     Setting(crate::settings::SessionSetting),
     /// Start practice mode (see [`crate::practice`]).
     PracticeStart,
+    /// Start practice mode with the "Short commands" set
+    /// ([`crate::practice::short_list`]).
+    PracticeShortCommands,
     /// Move to the next practice phrase without a take.
     PracticeSkip,
     /// Stop practice mode; normal behaviour resumes.
@@ -272,6 +275,27 @@ pub enum UiEvent {
     Pointer(PointerTarget),
     /// The request that showed a pointer ended: hide it.
     PointerHide,
+    /// Show-me: the element the next step presses (never stored or
+    /// logged), and where the step is in its route.
+    Annotate {
+        /// The element.
+        target: PointerTarget,
+        /// From 1.
+        step: usize,
+        /// Steps in the route.
+        total: usize,
+    },
+    /// Show-me: the next step is a menu command, shown as its path only.
+    AnnotateMenu {
+        /// The menu path, menu first.
+        path: Vec<String>,
+        /// From 1.
+        step: usize,
+        /// Steps in the route.
+        total: usize,
+    },
+    /// Show-me is over for this request.
+    AnnotateClear,
 }
 
 /// Where a live step is about to act, for the shell's drawn cursor: the
@@ -312,6 +336,17 @@ impl PointerTarget {
             T::Click => P::Click,
             T::Type | T::Focus => return None,
         };
+        // Nothing ever points at the menu bar or into a menu, open or not:
+        // a menu command is shown as its path, as text (show-me).
+        let menu_role = hint.role.as_deref().is_some_and(|r| {
+            let r = r.trim_start_matches("AX");
+            ["MenuBar", "MenuBarItem", "Menu", "MenuItem"]
+                .iter()
+                .any(|m| r.eq_ignore_ascii_case(m))
+        });
+        if menu_role {
+            return None;
+        }
         let f = hint.frame.filter(|f| f.w > 0.0 && f.h > 0.0)?;
         Some(PointerTarget {
             x: f.x,

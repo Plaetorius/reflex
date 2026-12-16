@@ -181,6 +181,9 @@ final class ShowMeTests: XCTestCase {
         XCTAssertNil(ShowMe.stepText(step: 1, total: 1), "a single step needs no count")
         XCTAssertNil(ShowMe.stepText(step: nil, total: 3))
         XCTAssertEqual(ShowMe.caption(Annotation(x: 0, y: 0, w: 1, h: 1, label: nil, step: 2, total: 3)), "2 of 3")
+        XCTAssertEqual(ShowMe.menuLine(MenuAnnotation(path: ["View", "Week"], step: nil, total: nil)), "View \u{203A} Week")
+        XCTAssertEqual(ShowMe.menuLine(MenuAnnotation(path: ["View", "Week"], step: 2, total: 3)), "View \u{203A} Week · 2 of 3")
+        XCTAssertEqual(ShowMe.menuLine(MenuAnnotation(path: ["Zoom In"], step: 1, total: 1)), "Zoom In")
         XCTAssertEqual(ShowMe.caption(Annotation(x: 0, y: 0, w: 1, h: 1, label: " Send ", step: nil, total: nil)), "Send")
         XCTAssertNil(ShowMe.caption(Annotation(x: 0, y: 0, w: 1, h: 1, label: "", step: nil, total: nil)))
     }

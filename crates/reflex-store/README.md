@@ -225,9 +225,11 @@ runs in this order, in one transaction:
    The same generator makes one `quit.<bundle id>` routine per app
    (triggers `quit x`, `close x`, `exit x`; one `quit: <bundle id>` step;
    goal and check `!running("<bundle id>")`, with a 5 s step timeout
-   (`QUIT_TIMEOUT_MS`) for the app to exit; not reversible, and the step
-   declares risk `quit`, so the gate asks for confirmation (`declared:quit`):
-   an app that does not ask first can drop unsaved work; `active`). The
+   (`QUIT_TIMEOUT_MS`) for the app to exit; not reversible; the step
+   declares no risk: the quit is a graceful terminate, so the app itself
+   asks about unsaved work and the gate does not confirm it, while a fuzzy
+   or misheard match still asks through the matcher's own confirm;
+   `active`). The
    hand-written quits in the bundled maps keep their own marking. Each
    generated open lists `quit x`, `close x`, `exit x` as negatives and each
    quit lists `open x`, `launch x`, `switch to x`, `go to x`, so neither can

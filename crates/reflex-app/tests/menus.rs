@@ -883,3 +883,53 @@ fn a_routine_for_an_updated_app_in_the_background_is_held_back() {
         Some("Fixture was updated; checking this command again")
     );
 }
+
+#[test]
+fn show_me_names_a_menu_command_as_text_and_never_its_position() {
+    let mut h = harness(|p| p.show_me = true);
+    h.typed(FOCUS);
+    assert_eq!(h.pressed(), vec!["cmd+k".to_string()]);
+    let events = h.events.lock().unwrap().clone();
+    let menu: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            UiEvent::AnnotateMenu { path, step, total } => Some((path.clone(), *step, *total)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        menu,
+        vec![(vec!["Focus Search Field".to_string()], 2, 2)],
+        "{events:?}"
+    );
+    // No position for a menu command, and the annotation is cleared.
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, UiEvent::Annotate { .. } | UiEvent::Pointer(_))));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, UiEvent::AnnotateClear))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn show_me_off_or_a_dry_run_names_no_menu_command() {
+    for (show_me, mode) in [(false, ExecMode::Drive), (true, ExecMode::DryRun)] {
+        let mut h = harness(|p| {
+            p.show_me = show_me;
+            p.mode = mode;
+        });
+        h.typed(FOCUS);
+        let events = h.events.lock().unwrap().clone();
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                UiEvent::AnnotateMenu { .. } | UiEvent::Annotate { .. } | UiEvent::AnnotateClear
+            )),
+            "{events:?}"
+        );
+    }
+}

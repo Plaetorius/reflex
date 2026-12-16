@@ -729,7 +729,10 @@ where
             In::Reload => Input::Reload,
             In::Undo => Input::Undo,
             In::Edit { text } => Input::Edit(text),
-            In::PracticeStart => Input::PracticeStart,
+            In::PracticeStart { set: None } => Input::PracticeStart,
+            In::PracticeStart {
+                set: Some(crate::protocol::PracticeSet::ShortCommands),
+            } => Input::PracticeShortCommands,
             In::PracticeSkip => Input::PracticeSkip,
             In::PracticeStop => Input::PracticeStop,
         };

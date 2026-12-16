@@ -214,6 +214,58 @@ pub struct RunScope {
     pub eligible: bool,
     /// For a menu routine (id `menu.…`): what its prompt names.
     pub menu: Option<MenuPrompt>,
+    /// The apps the routine acts on, bundle id and display name: a
+    /// question names them by their names (see [`plain_question`]).
+    pub apps: Vec<(String, String)>,
+}
+
+/// True when `word` looks like a bundle identifier (`com.example.app`):
+/// three or more dot-separated parts of letters, digits, `-` and `_`.
+fn is_bundle_id(word: &str) -> bool {
+    let parts: Vec<&str> = word.split('.').collect();
+    parts.len() >= 3
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+}
+
+/// The executor's sentence as a question for the user: every bundle id
+/// becomes the app's display name (from `apps`, else a name made from the
+/// id, never the id itself), "X in X" is said once ("Quit Slack in Slack"
+/// is "Quit Slack?"), and it ends with a question mark.
+pub fn plain_question(description: &str, apps: &[(String, String)]) -> String {
+    let name_of = |id: &str| {
+        apps.iter()
+            .find(|(b, _)| b.eq_ignore_ascii_case(id))
+            .map(|(_, n)| n.clone())
+            .unwrap_or_else(|| reflex_match::plan::AppNames::fallback(id))
+    };
+    let words: Vec<String> = description
+        .split(' ')
+        .map(|w| {
+            // Punctuation around the id stays ("[com.a.b]" is "[A]").
+            let core = w.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            if !core.is_empty() && is_bundle_id(core) {
+                w.replacen(core, &name_of(core), 1)
+            } else {
+                w.to_owned()
+            }
+        })
+        .collect();
+    let mut s = words.join(" ");
+    // "Quit Slack in Slack": the target is the app.
+    if let Some(i) = s.rfind(" in ") {
+        let (head, app) = (&s[..i], &s[i + 4..]);
+        let app = app.trim_end_matches('?');
+        let target = head.split_once(' ').map(|(_, t)| t.trim_matches('"'));
+        if !app.is_empty() && target.is_some_and(|t| t.eq_ignore_ascii_case(app)) {
+            s.truncate(i);
+        }
+    }
+    let s = s.trim_end().trim_end_matches(['.', '?']).to_owned();
+    format!("{s}?")
 }
 
 /// What the first-use prompt of a menu routine names.
@@ -252,7 +304,14 @@ pub struct RememberingConfirmer {
 
 impl Confirmer for RememberingConfirmer {
     fn confirm(&self, description: &str, decision: &GateDecision) -> bool {
-        self.inner.confirm(description, decision)
+        let apps = self
+            .scope
+            .lock()
+            .ok()
+            .and_then(|s| s.as_ref().map(|s| s.apps.clone()))
+            .unwrap_or_default();
+        self.inner
+            .confirm(&plain_question(description, &apps), decision)
     }
 
     fn confirm_at(&self, description: &str, decision: &GateDecision, at: &ConfirmAt) -> bool {
@@ -263,7 +322,11 @@ impl Confirmer for RememberingConfirmer {
             .and_then(|s| s.menu.as_ref())
             .filter(|_| decision.reasons.iter().any(|r| r == MENU_REASON))
             .map(MenuPrompt::question);
-        let description = question.as_deref().unwrap_or(description);
+        let plain = plain_question(
+            description,
+            scope.as_ref().map(|s| s.apps.as_slice()).unwrap_or(&[]),
+        );
+        let description = question.as_deref().unwrap_or(&plain);
         let remembering = scope
             .filter(|s| s.eligible && rememberable_in(s, &decision.reasons))
             .zip(self.memory.as_ref());
@@ -304,6 +367,32 @@ mod tests {
                 "{never}"
             );
         }
+    }
+
+    #[test]
+    fn a_question_names_apps_never_bundle_ids_and_says_the_app_once() {
+        let slack = vec![("com.tinyspeck.slackmacgap".to_string(), "Slack".to_string())];
+        assert_eq!(
+            plain_question(
+                "Quit com.tinyspeck.slackmacgap in com.tinyspeck.slackmacgap",
+                &slack
+            ),
+            "Quit Slack?"
+        );
+        assert_eq!(
+            plain_question("Press \"Send\" in com.tinyspeck.slackmacgap", &slack),
+            "Press \"Send\" in Slack?"
+        );
+        // An app the routine does not list: a name made from the id.
+        let q = plain_question("Launch com.example.notes in com.example.notes", &[]);
+        assert_eq!(q, "Launch Notes?");
+        assert!(!q.contains("com."));
+        // Not a bundle id: left alone; a question mark is not doubled.
+        assert_eq!(
+            plain_question("Open https://example.com/a.b.c", &[]),
+            "Open https://example.com/a.b.c?"
+        );
+        assert_eq!(plain_question("Did you say it?", &[]), "Did you say it?");
     }
 
     fn at(route: usize, step: usize, action: &str) -> ConfirmAt {
@@ -373,6 +462,7 @@ mod tests {
                 routine: RoutineId::from("example.switch"),
                 eligible,
                 menu: None,
+                apps: Vec::new(),
             }))),
         };
         (c, yes)

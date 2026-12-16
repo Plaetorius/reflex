@@ -6,7 +6,7 @@ A realtime computer use agent for macOS. Reflex answers each request with the ch
 
 **Status: a working prototype on one Mac.** Hold the talk key (Right Option), say a command, release. What works today: opening, switching to and quitting apps, Calendar views, and commands read from an app's menu bar. Opening an app takes about 0.6 to 0.75 s after the end of speech (measured on real presses). Recognition of short commands on real speech is the weak point: about half of real presses were misheard before the recognizer was taught to prefer known commands, and the effect of that change on real speech is not measured yet.
 
-The app starts in real mode and shows it (set `start_mode: dry` to change that); one-shot `reflex run` is a dry run unless `--real` is given. Anything risky (quit, send, a menu item used for the first time) asks first.
+The app starts in real mode and shows it (set `start_mode: dry` to change that); one-shot `reflex run` is a dry run unless `--real` is given. Anything risky (send, delete, log out, a menu item used for the first time) asks first. A clearly heard quit does not ask: the app is quit the normal way, so it shows its own prompt for unsaved work.
 
 ## How it works
 

@@ -267,6 +267,21 @@ public struct Reply: Equatable, Sendable {
     }
 }
 
+/// Show-me mode, a menu command (`annotate_menu`): its path as text
+/// ("View", "Week"), never a position: nothing points at the menu bar.
+public struct MenuAnnotation: Equatable, Sendable {
+    /// The menu levels, top first; never empty.
+    public let path: [String]
+    /// From 1, within 1...total; both set or both nil.
+    public let step: Int?
+    public let total: Int?
+    public init(path: [String], step: Int?, total: Int?) {
+        self.path = path
+        self.step = step
+        self.total = total
+    }
+}
+
 /// Show-me mode (`annotate`): the element to point at, in the same space
 /// as `pointer` (global screen points, origin at the top-left of the main
 /// display, y down), a short label, and where it is in the steps (both nil
@@ -401,6 +416,9 @@ public enum EngineMessage: Equatable, Sendable {
     case automation([AutomationTarget])
     /// Show-me mode: point at this element and stay; nothing is pressed.
     case annotate(Annotation)
+    /// Show-me mode, a menu command: its path shown as text in the pill;
+    /// nothing points anywhere.
+    case annotateMenu(MenuAnnotation)
     /// Show-me mode is over: the yarn ball goes back.
     case annotateClear
     /// A type this shell does not know (a newer engine). Ignored.
@@ -491,6 +509,7 @@ private struct Raw: Decodable {
     let confirmed: Bool?
     let message: String?
     let parts: [CorrectedPart]?
+    let path: [String]?
     let settings: Lenient<EngineSettings>?
     let x: Double?
     let y: Double?
@@ -519,7 +538,7 @@ private struct Raw: Decodable {
         case active, phrase, index, total, targets, speak, step
         case lastHeard = "last_heard"
         case lastOk = "last_ok"
-        case description, reasons, confirmed, message, parts
+        case description, reasons, confirmed, message, parts, path
         case protocolVersion = "protocol"
         case talkKey = "talk_key"
         case commandKey = "command_key"
@@ -615,6 +634,16 @@ extension EngineMessage {
             if step == nil { total = nil }
             return .annotate(Annotation(x: try finite(raw.x, "x"), y: try finite(raw.y, "y"), w: w, h: h,
                                         label: raw.label, step: step, total: total))
+        case "annotate_menu":
+            let path = try need(raw.path, "path")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            guard !path.isEmpty else { throw DecodeError.missing(type: raw.type, field: "path") }
+            var step = raw.step?.value, total = raw.total?.value
+            if let t = total, t < 1 { total = nil }
+            if let s = step, s < 1 || total.map({ s > $0 }) != false { step = nil }
+            if step == nil { total = nil }
+            return .annotateMenu(MenuAnnotation(path: path, step: step, total: total))
         case "annotate_clear": return .annotateClear
         case "automation":
             // A malformed target is left out; the rest still show.
