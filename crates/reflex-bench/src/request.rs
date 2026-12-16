@@ -165,6 +165,9 @@ pub fn runner_line(
             steps_skipped: facts.steps_skipped,
             confirmations: facts.confirmations,
             ok: facts.ok,
+            source: None,
+            dry_run: false,
+            outcome: None,
         },
         ctx,
     }

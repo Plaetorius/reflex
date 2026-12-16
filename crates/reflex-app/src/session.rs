@@ -94,6 +94,17 @@ pub trait StoreLoader: Send + Sync {
         _done_ms: Option<u64>,
     ) {
     }
+
+    /// Adds an app found on demand to the store the last load returned
+    /// (`SqliteStore::add_found_app`), until the next load. Returns the
+    /// routine that opens it; `None` when none can (or this loader keeps no
+    /// catalogue).
+    fn add_found_app(
+        &self,
+        _app: &reflex_store::InstalledApp,
+    ) -> Result<Option<RoutineId>, String> {
+        Ok(None)
+    }
 }
 
 /// A [`StoreLoader`] that always returns the same store, for tests.
@@ -182,6 +193,9 @@ pub struct Parts {
     pub exec_config: ExecConfig,
     /// Called after each load.
     pub on_load: Option<OnLoad>,
+    /// Finds an app tier 1 does not know, for "open X" (see
+    /// [`crate::lookup`]). `None`: no lookup.
+    pub app_finder: Option<Arc<dyn crate::lookup::AppFinder>>,
     /// Vocabulary correction (D35), when wired.
     pub vocab: Option<crate::vocab::VocabParts>,
 }
@@ -234,6 +248,13 @@ struct Request {
     /// Runs and plans started.
     runs: usize,
     failure: Option<String>,
+    /// The outcome kind of `failure` (see [`crate::outcome`]), set with it
+    /// from a typed result, never from its text.
+    failure_kind: Option<&'static str>,
+    /// The goal already held when a routine was run: nothing was sent.
+    already: bool,
+    /// The app lookup ran for this request (at most once).
+    looked_up: bool,
     asked: bool,
     stopped: bool,
     /// The talk key was part of a shortcut: run nothing.
@@ -522,19 +543,8 @@ impl Session {
                 return;
             }
         };
-        if let Some(on_load) = &self.parts.on_load {
-            on_load(loaded.store.as_ref());
-        }
-        let correction = self
-            .vocab
-            .on
-            .then(|| Arc::new(Vocabulary::build(Vec::new())));
-        match build_matcher(&loaded.store, self.parts.candidates.as_ref(), correction) {
-            Ok(m) => {
-                self.matcher = m;
-                self.vocab.version = None;
-                self.enable_correction();
-                self.store = loaded.store;
+        match self.install(loaded.store) {
+            Ok(()) => {
                 self.summary = loaded.summary;
                 self.emit(UiEvent::Notice(format!(
                     "routes reloaded: {} routines ({} active), {} skipped files",
@@ -544,6 +554,94 @@ impl Session {
                 )));
             }
             Err(e) => self.emit(UiEvent::Notice(format!("reload failed: {e}"))),
+        }
+    }
+
+    /// Puts a store's routines in use: the load hook, a new matcher, the
+    /// vocabulary index rebuilt. The one path for a reload and for an app
+    /// found on demand.
+    fn install(&mut self, store: Arc<dyn Store>) -> Result<(), String> {
+        if let Some(on_load) = &self.parts.on_load {
+            on_load(store.as_ref());
+        }
+        let correction = self
+            .vocab
+            .on
+            .then(|| Arc::new(Vocabulary::build(Vec::new())));
+        let m = build_matcher(&store, self.parts.candidates.as_ref(), correction)
+            .map_err(|e| e.to_string())?;
+        self.matcher = m;
+        self.vocab.version = None;
+        self.enable_correction();
+        self.store = store;
+        Ok(())
+    }
+
+    /// "Open X" where tier 1 knows no X: looks the app up (once per
+    /// request, only for a final or typed request in an open phrasing).
+    /// One app: added to the store, the routines installed again, and the
+    /// request matched again at tier 1, so it runs through the normal path
+    /// (gate, dry run, records). Several: the user is asked for the full
+    /// name. None, or not an open request: `false`, and the caller goes on
+    /// (fallback or no match).
+    fn try_lookup(&mut self, req: &mut Request, d: &Decision) -> bool {
+        if req.looked_up || !matches!(d.stage, Stage::Final | Stage::Typed) {
+            return false;
+        }
+        let Some(finder) = self.parts.app_finder.clone() else {
+            return false;
+        };
+        let Some(query) = crate::lookup::open_query(&req.text) else {
+            return false;
+        };
+        req.looked_up = true;
+        // Off the session's thread, so Esc twice and cancel still count
+        // while the system index answers.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(finder.find(&query));
+        });
+        let found = loop {
+            if self.stop_requested(req) {
+                req.stopped = true;
+                return true;
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(f) => break f,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
+            }
+        };
+        match found {
+            reflex_store::AppLookup::None => false,
+            reflex_store::AppLookup::Many(apps) => {
+                let names: Vec<&str> = apps.iter().take(5).map(|a| a.name.as_str()).collect();
+                self.emit(UiEvent::Ask(format!(
+                    "Several apps match: {}. Say the full name.",
+                    names.join(", ")
+                )));
+                req.fail(crate::outcome::NEEDS_SLOT, "several apps match");
+                true
+            }
+            reflex_store::AppLookup::One(app) => {
+                let added = self.parts.loader.add_found_app(&app);
+                let installed = match added {
+                    Ok(Some(_)) => self.install(self.store.clone()),
+                    Ok(None) => Err("no routine opens it".into()),
+                    Err(e) => Err(e),
+                };
+                if installed.is_err() {
+                    req.fail(crate::outcome::NO_MATCH, "no match");
+                    return true;
+                }
+                self.emit(UiEvent::Notice(format!("Found {}", app.name)));
+                let end = req.end_ms.unwrap_or_else(now_unix_ms);
+                match self.matcher.on_typed(&req.text, end) {
+                    Ok(decisions) => self.process(req, decisions),
+                    Err(e) => req.fail(crate::outcome::ENGINE_ERROR, format!("matcher: {e}")),
+                }
+                true
+            }
         }
     }
 
@@ -571,6 +669,9 @@ impl Session {
             tier: Tier::Reflex,
             runs: 0,
             failure: None,
+            failure_kind: None,
+            already: false,
+            looked_up: false,
             asked: false,
             stopped: false,
             dropped: false,
@@ -603,7 +704,7 @@ impl Session {
         req.reached = true;
         match self.matcher.on_typed(text, end) {
             Ok(decisions) => self.process(&mut req, decisions),
-            Err(e) => req.failure = Some(format!("matcher: {e}")),
+            Err(e) => req.fail(crate::outcome::ENGINE_ERROR, format!("matcher: {e}")),
         }
         if req.undo {
             req.dropped = true;
@@ -685,7 +786,7 @@ impl Session {
             self.emit(UiEvent::Status(Status::Working));
             match self.matcher.on_key_release(now_unix_ms()) {
                 Ok(d) => self.process(&mut req, d),
-                Err(e) => req.failure = Some(format!("matcher: {e}")),
+                Err(e) => req.fail(crate::outcome::ENGINE_ERROR, format!("matcher: {e}")),
             }
         }
         self.current = Some(req);
@@ -747,7 +848,7 @@ impl Session {
         if !req.dropped {
             match decisions {
                 Ok(d) => self.process(&mut req, d),
-                Err(e) => req.failure = Some(format!("matcher: {e}")),
+                Err(e) => req.fail(crate::outcome::ENGINE_ERROR, format!("matcher: {e}")),
             }
         }
         if is_final && req.undo {
@@ -780,7 +881,8 @@ impl Session {
         if let Some(mut req) = self.current.take() {
             let cause = self.parts.speech_error.as_ref().and_then(|f| f());
             if req.runs == 0 && req.failure.is_none() && !req.dropped {
-                req.failure = Some(
+                req.fail(
+                    crate::outcome::NO_SPEECH,
                     cause.map_or_else(|| "no speech heard".into(), |c| format!("speech: {c}")),
                 );
             }
@@ -849,7 +951,7 @@ impl Session {
                     candidates,
                 } => {
                     req.asked = true;
-                    req.failure.get_or_insert_with(|| format!("needs {slot}"));
+                    req.fail_once(crate::outcome::NEEDS_SLOT, || format!("needs {slot}"));
                     self.emit(UiEvent::Ask(question(slot, heard.as_deref(), candidates)));
                 }
                 Action::Confirmed | Action::Release { .. } | Action::Planned(_) => {}
@@ -862,18 +964,19 @@ impl Session {
                         undo_d.stage = Stage::Final;
                         undo_d.route = None;
                         self.fire(req, &undo_d, &u.routine.clone(), &u.slots.clone());
-                        req.failure
-                            .get_or_insert_with(|| "heard differently".into());
+                        req.fail_once(crate::outcome::HEARD_DIFFERENTLY, || {
+                            "heard differently".into()
+                        });
                     }
                     None => {
                         let msg =
                             format!("{fired} already ran and nothing can undo it automatically");
                         self.emit(UiEvent::Notice(msg.clone()));
-                        req.failure = Some(msg);
+                        req.fail(crate::outcome::HEARD_DIFFERENTLY, msg);
                     }
                 },
                 Action::Escalate => {
-                    if d.stage == Stage::Partial {
+                    if d.stage == Stage::Partial || self.try_lookup(req, &d) {
                         continue;
                     }
                     self.fallback(req, &d);
@@ -882,8 +985,11 @@ impl Session {
                 // correction is wired; here it has nothing to act on.
                 Action::Control(ControlRequest::UndoCorrection) => req.undo = true,
                 Action::Nothing => {
-                    if d.stage != Stage::Partial && !d.explanation.contains("empty request") {
-                        req.failure.get_or_insert_with(|| {
+                    if d.stage != Stage::Partial
+                        && !d.explanation.contains("empty request")
+                        && !self.try_lookup(req, &d)
+                    {
+                        req.fail_once(crate::outcome::NO_MATCH, || {
                             if d.explanation.contains("vetoed") {
                                 "not done (negated or excluded)".into()
                             } else {
@@ -971,7 +1077,7 @@ impl Session {
         );
         let (text, shown) = match guard {
             Guard::Refuse(why) => {
-                req.failure = Some(why);
+                req.fail(crate::outcome::CORRECTION_REFUSED, why);
                 return Admission::Refused;
             }
             Guard::Go(text) => return Admission::Go(text),
@@ -1004,7 +1110,10 @@ impl Session {
         };
         if !self.parts.confirmer.confirm(&description, &decision) {
             self.emit(UiEvent::Step(format!("{what}: not confirmed")));
-            req.failure = Some("correction not confirmed, nothing sent".into());
+            req.fail(
+                crate::outcome::CORRECTION_NOT_CONFIRMED,
+                "correction not confirmed, nothing sent",
+            );
             return Admission::Refused;
         }
         req.confirmed.push(this);
@@ -1013,7 +1122,10 @@ impl Session {
 
     fn fire(&mut self, req: &mut Request, d: &Decision, id: &RoutineId, slots: &SlotValues) {
         let Some(routine) = self.matcher.tier1().routine(id).cloned() else {
-            req.failure = Some(format!("unknown routine {id}"));
+            req.fail(
+                crate::outcome::ENGINE_ERROR,
+                format!("unknown routine {id}"),
+            );
             return;
         };
         // Nothing visible on a partial, whatever the decision says.
@@ -1069,6 +1181,7 @@ impl Session {
                 "{id} did not reach its goal: asking the fallback"
             )));
             req.failure = None;
+            req.failure_kind = None;
             self.fallback(req, d);
         }
     }
@@ -1101,8 +1214,11 @@ impl Session {
                 fail(format!("goal not reached: {explanation}"))
             }
         };
+        let kind = crate::outcome::of_run(out);
         if let Some(f) = failure {
-            req.failure = Some(f);
+            req.fail(kind, f);
+        } else if kind == crate::outcome::GOAL_ALREADY_TRUE {
+            req.already = true;
         }
     }
 
@@ -1141,7 +1257,7 @@ impl Session {
 
     fn fallback(&mut self, req: &mut Request, d: &Decision) {
         let Some(planner) = self.parts.planner.clone() else {
-            req.failure.get_or_insert_with(|| "no match".into());
+            req.fail_once(crate::outcome::NO_MATCH, || "no match".into());
             return;
         };
         if self.stop_requested(req) {
@@ -1157,7 +1273,7 @@ impl Session {
         self.intended(req, &format!("Working out: {text}"));
         let cancel = req.cancel.clone();
         if let Err(e) = self.ensure_connected(&planner, &cancel) {
-            req.failure = Some(format!("fallback: {e}"));
+            req.fail(crate::outcome::PLANNER_FAILED, format!("fallback: {e}"));
             return;
         }
         let app = self.parts.source.frontmost().ok();
@@ -1249,23 +1365,30 @@ impl Session {
             return;
         }
         if let Err(e) = result {
-            req.failure = Some(format!("fallback: {e}"));
+            req.fail(crate::outcome::PLANNER_FAILED, format!("fallback: {e}"));
             return;
         }
         if let Some(bad) = steps
             .iter()
             .find(|s| !s.ok() && s.status != StepStatus::Skipped)
         {
-            req.failure = Some(match &bad.status {
+            let why = match &bad.status {
                 StepStatus::NotConfirmed => "not confirmed, nothing sent".into(),
                 StepStatus::CheckFailed { explanation } => explanation.clone(),
                 StepStatus::Failed(e) => e.to_string(),
                 other => format!("{other:?}"),
-            });
+            };
+            req.fail(crate::outcome::of_step(bad), why);
         } else if steps.is_empty() {
-            req.failure = Some("the fallback proposed no action".into());
+            req.fail(
+                crate::outcome::PLANNER_FAILED,
+                "the fallback proposed no action",
+            );
         } else if !record.ok && self.mode != ExecMode::DryRun {
-            req.failure = Some("the fallback did not finish".into());
+            req.fail(
+                crate::outcome::PLANNER_FAILED,
+                "the fallback did not finish",
+            );
         }
     }
 
@@ -1323,6 +1446,23 @@ impl Session {
             tier: req.tier,
             end_unix_ms: req.end_ms.unwrap_or_else(now_unix_ms),
             failed: req.failure.is_some() || req.stopped || req.runs == 0,
+            source: if req.voice {
+                reflex_types::RequestSource::Spoken
+            } else {
+                reflex_types::RequestSource::Typed
+            },
+            dry_run: self.mode == ExecMode::DryRun,
+            outcome: if req.stopped {
+                Some(crate::outcome::STOPPED)
+            } else if req.failure.is_some() {
+                Some(req.failure_kind.unwrap_or(crate::outcome::ENGINE_ERROR))
+            } else if req.runs == 0 {
+                Some(crate::outcome::NO_MATCH)
+            } else if req.already {
+                Some(crate::outcome::GOAL_ALREADY_TRUE)
+            } else {
+                None
+            },
         };
         let record = merge(&facts, &runs);
         self.capture.write(&record);
@@ -1684,6 +1824,22 @@ impl Session {
             .and_then(|t| t.last_utterance_sound())
         {
             recorder.record_sound(&sound_record(&sound, &heard, &entities, &record));
+        }
+    }
+}
+
+impl Request {
+    /// Fails the request with `kind` (a [`crate::outcome`] constant) and a
+    /// line for the user, replacing an earlier failure.
+    fn fail(&mut self, kind: &'static str, why: impl Into<String>) {
+        self.failure = Some(why.into());
+        self.failure_kind = Some(kind);
+    }
+
+    /// Fails the request unless it already failed.
+    fn fail_once(&mut self, kind: &'static str, why: impl FnOnce() -> String) {
+        if self.failure.is_none() {
+            self.fail(kind, why());
         }
     }
 }

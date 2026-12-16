@@ -1,0 +1,122 @@
+{
+  "command": "cargo run -p reflex-trials -- act --apps obsidian --routines probe_focus --runs 1 --real --tag obsidian-probe-focus --i-understand-this-drives-real-apps",
+  "machine": "Apple M4 (this development machine)",
+  "measured_unix_ms": 1797388881964,
+  "results": {
+    "summary": [
+      {
+        "app": "obsidian",
+        "routine": "trial.obsidian.probe_focus",
+        "route": "ui#0 press(cmd+n)",
+        "mode": "drive",
+        "runs": 1,
+        "ok": 0,
+        "time_to_done_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "time_to_first_action_ms": {
+          "n": 1,
+          "p50": 77.0,
+          "p95": 77.0,
+          "min": 77.0,
+          "max": 77.0
+        },
+        "skipped": 0,
+        "confirmations": 0,
+        "retries": 1,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "check_failed",
+            1
+          ]
+        ]
+      }
+    ],
+    "runs": [
+      {
+        "app": "obsidian",
+        "routine": "trial.obsidian.probe_focus",
+        "route": "ui#0 press(cmd+n)",
+        "mode": "drive",
+        "run": 1,
+        "status": "check_failed",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": 77,
+        "elapsed_ms": 25470,
+        "steps_run": 2,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 59.118,
+            "app_response_ms": 0.0,
+            "feedback_ms": 0.076
+          },
+          {
+            "index": 1,
+            "action": "press(cmd+n)",
+            "status": "check_failed",
+            "deliveries": 2,
+            "retries": 1,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 29.533,
+            "app_response_ms": null,
+            "feedback_ms": null
+          }
+        ],
+        "marker": "Reflex trial 1797388853365",
+        "started_unix_ms": 1797388853365,
+        "line_found": "none",
+        "focused_after": null,
+        "before": null,
+        "first_true_ms": [
+          [
+            "focused(role=TextArea)",
+            null
+          ],
+          [
+            "focused.value starts_with \"Untitled\"",
+            null
+          ],
+          [
+            "window.title starts_with \"Untitled\"",
+            null
+          ]
+        ],
+        "polls": 184,
+        "refused": null,
+        "unexpected": "the app that was frontmost before the trial is in front after the run"
+      }
+    ],
+    "cleanup": [
+      "obsidian: was running before (left running)"
+    ],
+    "stopped": "obsidian: the app that was frontmost before the trial is in front after the run",
+    "artifacts_removed": {
+      "items": [],
+      "left_new": 0,
+      "errors": [],
+      "notes_deleted": 0
+    }
+  }
+}

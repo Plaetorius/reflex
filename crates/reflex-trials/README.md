@@ -180,6 +180,27 @@ In this run the AX press did not block for 900 ms (dispatch about 17 ms),
 so that delay is not explained. The menu mark often read `1` before the
 press was delivered (about -45 ms), so it is not a reliable check.
 
+## Removing this run's artifacts
+
+At the end of `act --real` the runner removes what that run created and
+marked, and nothing else (D29, with the exception the human asked for):
+
+- Obsidian: in each vault Obsidian's own config marks open, a `.md` file
+  created after the run started whose name, or whole content (one trailing
+  newline allowed), is exactly one of the run's marker lines
+  (`Reflex trial <13 digits>`), or an empty `Untitled*.md` created after the
+  run started. Each is moved to `~/.Trash` (renamed if the name is taken),
+  never unlinked. Dot folders are not entered.
+- Notes: a note whose whole text is exactly one of the run's marker lines,
+  deleted through AppleScript (Notes moves it to Recently Deleted); one
+  already in Recently Deleted is not touched.
+
+Every other new file is counted and left. The output and the results file
+list the reason and the marker of each item, never a path.
+`--keep-artifacts` skips this step. The reasons also say where Obsidian put
+the text: `MarkerContentUntitled` (the body of an Untitled note) or
+`MarkerName` (the note's title).
+
 ## Trial artifacts left on the machine
 
 All are marked by a line starting `Reflex trial ` followed by a 13-digit Unix

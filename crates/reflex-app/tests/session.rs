@@ -236,6 +236,15 @@ fn dry_run_delivers_nothing() {
         .iter()
         .any(|e| matches!(e, UiEvent::Step(s) if s.starts_with("would"))));
     assert_eq!(h.recorder.requests().len(), 2);
+    for r in h.recorder.requests() {
+        assert!(r.dry_run, "{r:?}");
+        assert_eq!(
+            r.outcome.as_deref(),
+            Some(reflex_app::outcome::DRY_RUN),
+            "{r:?}"
+        );
+        assert_eq!(r.source, Some(reflex_types::RequestSource::Typed));
+    }
 }
 
 #[test]
@@ -388,7 +397,11 @@ fn unmatched_without_a_fallback_says_no_match() {
     );
     assert!(h.world.action_log().is_empty());
     assert_eq!(h.recorder.requests().len(), 1);
-    assert!(!h.recorder.requests()[0].ok);
+    let r = &h.recorder.requests()[0];
+    assert!(!r.ok);
+    assert!(!r.dry_run);
+    assert_eq!(r.outcome.as_deref(), Some(reflex_app::outcome::NO_MATCH));
+    assert_eq!(r.source, Some(reflex_types::RequestSource::Typed));
 }
 
 #[test]
@@ -648,4 +661,229 @@ fn a_quick_checker_in_parts_reaches_the_executor() {
         "{:?}",
         h.events()
     );
+}
+
+#[test]
+fn records_say_how_the_request_came_and_how_it_ended() {
+    // Spoken and done.
+    let mic = Arc::new(Mic::default());
+    let sounds = Arc::new(Sounds::default());
+    let _h = spoken(&mic, &sounds, OPEN_MARIA);
+    let r = &sounds.inner.requests()[0];
+    assert_eq!(r.source, Some(reflex_types::RequestSource::Spoken));
+    assert_eq!(
+        r.outcome.as_deref(),
+        Some(reflex_app::outcome::DONE),
+        "{r:?}"
+    );
+    // A declined prompt: not confirmed, from the typed run status.
+    let mut h = harness(ExecMode::Drive, Answer::new(false), |_| {});
+    h.session.handle(Input::Typed(SEND.into()));
+    let r = &h.recorder.requests()[0];
+    assert_eq!(
+        r.outcome.as_deref(),
+        Some(reflex_app::outcome::NOT_CONFIRMED),
+        "{r:?}"
+    );
+    // A slot question.
+    let mut h = harness(ExecMode::Drive, Answer::new(true), |_| {});
+    h.session
+        .handle(Input::Typed("message maria garcia hello in fixture".into()));
+    let r = &h.recorder.requests()[0];
+    assert_eq!(
+        r.outcome.as_deref(),
+        Some(reflex_app::outcome::NEEDS_SLOT),
+        "{r:?}"
+    );
+}
+
+// ----- On-demand app lookup -----
+
+/// A lookup that answers what the test says and counts calls.
+struct FakeFinder {
+    answer: reflex_store::AppLookup,
+    calls: AtomicUsize,
+}
+
+impl reflex_app::lookup::AppFinder for FakeFinder {
+    fn find(&self, _query: &str) -> reflex_store::AppLookup {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.answer.clone()
+    }
+}
+
+/// An app the fixture world can launch, under a name tier 1 does not know.
+/// Its path is never shown or recorded.
+fn beta(name: &str) -> reflex_store::InstalledApp {
+    reflex_store::InstalledApp {
+        name: name.into(),
+        bundle_id: "dev.reflex.fixture".into(),
+        path: "/Applications/Private Folder/Zorblax Beta.app".into(),
+    }
+}
+
+fn with_finder(mode: ExecMode, answer: reflex_store::AppLookup) -> (H, Arc<FakeFinder>) {
+    let finder = Arc::new(FakeFinder {
+        answer,
+        calls: AtomicUsize::new(0),
+    });
+    let f = finder.clone();
+    let h = harness(mode, Answer::new(true), move |p| p.app_finder = Some(f));
+    (h, finder)
+}
+
+fn no_path_anywhere(h: &H) {
+    let shown = format!("{:?}{:?}", h.events(), h.recorder.requests());
+    assert!(!shown.contains("Private Folder"), "{shown}");
+}
+
+/// The fixture sink, but a launch of any bundle is accepted and recorded
+/// (the fixture world itself only knows its own app id).
+struct LaunchSink {
+    world: Arc<FixtureWorld>,
+    launched: Arc<Mutex<Vec<String>>>,
+}
+
+impl reflex_types::InputSink for LaunchSink {
+    fn perform(
+        &self,
+        app: Option<&reflex_types::AppId>,
+        action: &reflex_types::StepAction,
+        background: bool,
+    ) -> Result<(), reflex_types::ActError> {
+        if let reflex_types::StepAction::Launch(b) = action {
+            self.launched.lock().unwrap().push(b.clone());
+            return Ok(());
+        }
+        reflex_types::InputSink::perform(self.world.as_ref(), app, action, background)
+    }
+}
+
+/// The system's front process: the launched app once it was launched.
+struct FrontOnceLaunched(Arc<Mutex<Vec<String>>>);
+
+impl reflex_ax::QuickCheck for FrontOnceLaunched {
+    fn quick_check(
+        &self,
+        _app: &reflex_types::AppId,
+        _p: &reflex_types::Predicate,
+    ) -> Option<Result<bool, reflex_types::AxError>> {
+        Some(Ok(!self.0.lock().unwrap().is_empty()))
+    }
+}
+
+#[test]
+fn an_unknown_app_found_by_lookup_is_opened_and_then_known() {
+    let finder = Arc::new(FakeFinder {
+        answer: reflex_store::AppLookup::One(beta("Zorblax Beta")),
+        calls: AtomicUsize::new(0),
+    });
+    let launched = Arc::new(Mutex::new(Vec::new()));
+    let (f, l) = (finder.clone(), launched.clone());
+    let mut h = harness(ExecMode::Drive, Answer::new(true), move |p| {
+        p.app_finder = Some(f);
+        p.quick = Some(Arc::new(FrontOnceLaunched(l.clone())));
+        p.sink = Arc::new(LaunchSink {
+            world: Arc::new(FixtureWorld::new()),
+            launched: l,
+        });
+    });
+    h.session.handle(Input::Typed("open zorblax beta".into()));
+    assert_eq!(finder.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        h.events()
+            .iter()
+            .any(|e| matches!(e, UiEvent::Notice(n) if n == "Found Zorblax Beta")),
+        "{:?}",
+        h.events()
+    );
+    assert!(
+        matches!(h.last_status(), Some(Status::Done { .. })),
+        "{:?}",
+        h.events()
+    );
+    assert_eq!(
+        *launched.lock().unwrap(),
+        vec!["dev.reflex.fixture".to_string()]
+    );
+    let r = &h.recorder.requests()[0];
+    assert_eq!(r.tier, reflex_types::Tier::Reflex);
+    assert_eq!(r.outcome.as_deref(), Some("done"), "{r:?}");
+    // The second time it is matched at tier 1: no lookup.
+    h.session.handle(Input::Typed("open zorblax beta".into()));
+    assert_eq!(finder.calls.load(Ordering::SeqCst), 1, "{:?}", h.events());
+    assert!(
+        matches!(h.last_status(), Some(Status::Done { .. })),
+        "{:?}",
+        h.events()
+    );
+    no_path_anywhere(&h);
+}
+
+#[test]
+fn a_found_app_in_dry_run_delivers_nothing() {
+    let (mut h, finder) = with_finder(
+        ExecMode::DryRun,
+        reflex_store::AppLookup::One(beta("Zorblax Beta")),
+    );
+    h.session.handle(Input::Typed("open zorblax beta".into()));
+    assert_eq!(finder.calls.load(Ordering::SeqCst), 1);
+    assert!(h.world.action_log().is_empty());
+    let r = &h.recorder.requests()[0];
+    assert_eq!(
+        r.outcome.as_deref(),
+        Some("dry_run"),
+        "{r:?} {:?}",
+        h.events()
+    );
+    no_path_anywhere(&h);
+}
+
+#[test]
+fn several_apps_ask_for_the_full_name() {
+    let (mut h, _f) = with_finder(
+        ExecMode::Drive,
+        reflex_store::AppLookup::Many(vec![beta("Zorblax Beta"), beta("Zorblax Nightly")]),
+    );
+    h.session.handle(Input::Typed("open zorblax".into()));
+    assert!(
+        h.events().iter().any(|e| matches!(e, UiEvent::Ask(a)
+            if a == "Several apps match: Zorblax Beta, Zorblax Nightly. Say the full name.")),
+        "{:?}",
+        h.events()
+    );
+    assert!(h.world.action_log().is_empty());
+    assert_eq!(
+        h.recorder.requests()[0].outcome.as_deref(),
+        Some("needs_slot")
+    );
+    no_path_anywhere(&h);
+}
+
+#[test]
+fn nothing_found_is_no_match() {
+    let (mut h, finder) = with_finder(ExecMode::Drive, reflex_store::AppLookup::None);
+    h.session.handle(Input::Typed("open zorblax beta".into()));
+    assert_eq!(finder.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        h.recorder.requests()[0].outcome.as_deref(),
+        Some("no_match")
+    );
+}
+
+#[test]
+fn only_an_open_request_looks_an_app_up() {
+    let (mut h, finder) = with_finder(
+        ExecMode::DryRun,
+        reflex_store::AppLookup::One(beta("Zorblax Beta")),
+    );
+    for text in [
+        "quit zorblax beta",
+        "close zorblax beta",
+        "rearrange the zebra sock drawer",
+        "send hello to zorblax beta",
+    ] {
+        h.session.handle(Input::Typed(text.into()));
+    }
+    assert_eq!(finder.calls.load(Ordering::SeqCst), 0, "{:?}", h.events());
 }

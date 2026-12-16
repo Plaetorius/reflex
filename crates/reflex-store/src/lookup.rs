@@ -1,0 +1,394 @@
+//! On-demand app lookup: an app the start-up catalogue does not know, found
+//! by name in the system's own index of application bundles and a fresh
+//! scan of the standard app folders. Deterministic and local: no model, no
+//! fuzzy guessing, no UI.
+//!
+//! The query never reaches another process. [`SpotlightIndex`] runs
+//! `/usr/bin/mdfind` with fixed arguments that list every application
+//! bundle ([`SpotlightIndex::ARGS`]); the matching happens here. Nothing is
+//! logged, and the paths found are for the caller to launch from, not to
+//! record.
+
+use crate::startup::{fold_name, name_variants, InstalledApp};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// At most this many apps in [`AppLookup::Many`].
+pub const MAX_LOOKUP_RESULTS: usize = 5;
+
+/// What [`find_app`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppLookup {
+    /// Exactly one app answers to the name.
+    One(InstalledApp),
+    /// Several do, best first, at most [`MAX_LOOKUP_RESULTS`].
+    Many(Vec<InstalledApp>),
+    /// None does.
+    None,
+}
+
+/// One application bundle an index knows about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedApp {
+    /// Path of the `.app` bundle.
+    pub path: PathBuf,
+    /// When it was last used, in seconds since the Unix epoch, when the
+    /// index knows.
+    pub last_used: Option<i64>,
+}
+
+/// A source of application bundles. It is never given the query: it lists
+/// every application bundle it knows, and the lookup matches names itself.
+pub trait AppIndex {
+    /// Every application bundle the index knows. An index that fails gives
+    /// an empty list.
+    fn application_bundles(&self) -> Vec<IndexedApp>;
+}
+
+/// The Spotlight metadata index, through `/usr/bin/mdfind`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpotlightIndex;
+
+impl SpotlightIndex {
+    /// The program run.
+    pub const PROGRAM: &'static str = "/usr/bin/mdfind";
+    /// Its arguments, always these: every application bundle, with its
+    /// last-used date. No part of a query is ever added.
+    pub const ARGS: [&'static str; 3] = [
+        "-attr",
+        "kMDItemLastUsedDate",
+        "kMDItemContentType == \"com.apple.application-bundle\"",
+    ];
+    /// How long `mdfind` may take before it is stopped and the lookup goes
+    /// on with the folder scan alone.
+    pub const TIMEOUT: Duration = Duration::from_secs(3);
+}
+
+impl AppIndex for SpotlightIndex {
+    fn application_bundles(&self) -> Vec<IndexedApp> {
+        let Ok(mut child) = Command::new(Self::PROGRAM)
+            .args(Self::ARGS)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return Vec::new();
+        };
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Vec::new();
+        };
+        let reader = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stdout.read_to_string(&mut text);
+            text
+        });
+        let deadline = Instant::now() + Self::TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+        reader
+            .join()
+            .map(|text| parse_mdfind_output(&text))
+            .unwrap_or_default()
+    }
+}
+
+/// The lines of `mdfind -attr kMDItemLastUsedDate ...`: a path, then
+/// `   kMDItemLastUsedDate = <date or (null)>`.
+pub(crate) fn parse_mdfind_output(text: &str) -> Vec<IndexedApp> {
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| match line.rsplit_once("   kMDItemLastUsedDate = ") {
+            Some((path, date)) => IndexedApp {
+                path: PathBuf::from(path),
+                last_used: parse_date(date.trim()),
+            },
+            None => IndexedApp {
+                path: PathBuf::from(line),
+                last_used: None,
+            },
+        })
+        .collect()
+}
+
+/// `2026-12-16 02:40:53 +0000` as seconds since the Unix epoch.
+fn parse_date(s: &str) -> Option<i64> {
+    let mut parts = s.split_whitespace();
+    let date = parts.next()?;
+    let time = parts.next()?;
+    let zone = parts.next()?;
+    let num = |t: &str| t.parse::<i64>().ok();
+    let d: Vec<i64> = date.split('-').map(num).collect::<Option<_>>()?;
+    let t: Vec<i64> = time.split(':').map(num).collect::<Option<_>>()?;
+    let ([y, m, day], [hh, mm, ss]) = (d.as_slice(), t.as_slice()) else {
+        return None;
+    };
+    let (sign, digits) = zone.split_at(1);
+    let z = num(digits)?;
+    let offset = (z / 100 * 3600 + z % 100 * 60) * if sign == "-" { -1 } else { 1 };
+    // Days from the civil date (proleptic Gregorian).
+    let y = if *m <= 2 { y - 1 } else { *y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss - offset)
+}
+
+/// Finds an installed app by name: the Spotlight index plus a fresh scan
+/// of [`default_app_dirs`](crate::default_app_dirs). See [`find_app_in`].
+pub fn find_app(query: &str) -> AppLookup {
+    find_app_in(query, &SpotlightIndex, &crate::default_app_dirs())
+}
+
+/// Finds an installed app by name in `index` and in a fresh scan of
+/// `app_dirs` (each folder and its direct subfolders, as the start-up
+/// scan), so an app installed after start is found.
+///
+/// Only a real `.app` bundle with a `CFBundleIdentifier` counts. Never
+/// returned: Reflex itself (`dev.reflex.*`); a bundle inside another
+/// bundle (helpers, nested uninstallers and updaters); an agent or
+/// background-only app (`LSUIElement`, `LSBackgroundOnly`); anything under
+/// `/System/Library/` that is not in `app_dirs`; and an app whose name
+/// says it uninstalls or updates.
+///
+/// The query and the names are folded as the generated routines' names
+/// (lower case, punctuation a word break, bracketed and trailing
+/// qualifiers such as "(Beta)" also taken off). Tiers, best first, and
+/// only the best tier found is kept: a name equal to the query; every word
+/// of the query in a name, in order; a name starting with the query. One
+/// app gives [`AppLookup::One`]; several give [`AppLookup::Many`], ranked by
+/// tier, then apps in `/Applications` first, then most recently used.
+pub fn find_app_in(query: &str, index: &dyn AppIndex, app_dirs: &[PathBuf]) -> AppLookup {
+    let q = fold_name(query);
+    if q.is_empty() {
+        return AppLookup::None;
+    }
+    let q_words: Vec<&str> = q.split(' ').collect();
+
+    // Every candidate path: scanned folders first, then the index.
+    let mut paths: BTreeMap<PathBuf, (bool, Option<i64>)> = BTreeMap::new();
+    for dir in app_dirs {
+        for p in scan_dir(dir) {
+            paths.entry(p).or_insert((true, None));
+        }
+    }
+    for found in index.application_bundles() {
+        let e = paths.entry(found.path).or_insert((false, None));
+        e.1 = e.1.max(found.last_used);
+    }
+
+    struct Hit {
+        tier: u8,
+        app: InstalledApp,
+        in_applications: bool,
+        last_used: Option<i64>,
+    }
+    let mut best: BTreeMap<String, Hit> = BTreeMap::new();
+    for (path, (scanned, last_used)) in paths {
+        if !scanned && path.starts_with("/System/Library") {
+            continue;
+        }
+        let Some(app) = read_app(&path) else {
+            continue;
+        };
+        let (_, names) = name_variants(&app);
+        let tier = if names.contains(&q) {
+            0
+        } else if names.iter().any(|n| in_order(&q_words, n)) {
+            1
+        } else if names.iter().any(|n| n.starts_with(&q)) {
+            2
+        } else {
+            continue;
+        };
+        let hit = Hit {
+            tier,
+            in_applications: path.starts_with("/Applications"),
+            last_used,
+            app,
+        };
+        let key = hit.app.bundle_id.to_lowercase();
+        let better = best.get(&key).is_none_or(|old| rank(&hit) < rank(old));
+        fn rank(h: &Hit) -> (u8, bool, std::cmp::Reverse<Option<i64>>) {
+            (h.tier, !h.in_applications, std::cmp::Reverse(h.last_used))
+        }
+        if better {
+            best.insert(key, hit);
+        }
+    }
+    let Some(top) = best.values().map(|h| h.tier).min() else {
+        return AppLookup::None;
+    };
+    let mut hits: Vec<Hit> = best.into_values().filter(|h| h.tier == top).collect();
+    hits.sort_by(|a, b| {
+        (
+            !a.in_applications,
+            std::cmp::Reverse(a.last_used),
+            &a.app.name,
+            &a.app.path,
+        )
+            .cmp(&(
+                !b.in_applications,
+                std::cmp::Reverse(b.last_used),
+                &b.app.name,
+                &b.app.path,
+            ))
+    });
+    hits.truncate(MAX_LOOKUP_RESULTS);
+    let mut apps: Vec<InstalledApp> = hits.into_iter().map(|h| h.app).collect();
+    match apps.len() {
+        0 => AppLookup::None,
+        1 => AppLookup::One(apps.remove(0)),
+        _ => AppLookup::Many(apps),
+    }
+}
+
+/// Every word of the query in the name, in order, as whole words.
+fn in_order(query: &[&str], name: &str) -> bool {
+    let mut words = name.split(' ');
+    query.iter().all(|q| words.any(|w| w == *q))
+}
+
+/// `*.app` bundles directly in `dir` and one level down in plain folders.
+fn scan_dir(dir: &Path) -> Vec<PathBuf> {
+    let list = |d: &Path| -> Vec<PathBuf> {
+        fs::read_dir(d)
+            .map(|es| {
+                es.filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut out = Vec::new();
+    for p in list(dir) {
+        if is_app(&p) {
+            out.push(p);
+        } else {
+            out.extend(list(&p).into_iter().filter(|q| is_app(q)));
+        }
+    }
+    out
+}
+
+fn is_app(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app"))
+}
+
+/// Extensions of bundles an app may not be nested in.
+const BUNDLE_EXTENSIONS: [&str; 8] = [
+    "app",
+    "framework",
+    "bundle",
+    "xpc",
+    "appex",
+    "plugin",
+    "systemextension",
+    "kext",
+];
+
+/// Words in a name that mark an uninstaller or updater.
+const MAINTENANCE_WORDS: [&str; 4] = ["uninstall", "uninstaller", "updater", "update"];
+
+/// The app at `path`, when it is one the lookup may return.
+fn read_app(path: &Path) -> Option<InstalledApp> {
+    if !is_app(path) || !path.is_dir() {
+        return None;
+    }
+    let nested = path.parent().is_some_and(|parent| {
+        parent.ancestors().any(|a| {
+            a.extension()
+                .is_some_and(|e| BUNDLE_EXTENSIONS.iter().any(|b| e.eq_ignore_ascii_case(b)))
+        })
+    });
+    if nested {
+        return None;
+    }
+    let value = plist::Value::from_file(path.join("Contents").join("Info.plist")).ok()?;
+    let dict = value.as_dictionary()?;
+    let text = |key: &str| {
+        dict.get(key)
+            .and_then(plist::Value::as_string)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let truthy = |key: &str| match dict.get(key) {
+        Some(plist::Value::Boolean(b)) => *b,
+        Some(plist::Value::Integer(i)) => i.as_signed() == Some(1),
+        Some(plist::Value::String(s)) => {
+            matches!(s.trim().to_lowercase().as_str(), "1" | "yes" | "true")
+        }
+        _ => false,
+    };
+    let bundle_id = text("CFBundleIdentifier")?;
+    if bundle_id.to_lowercase().starts_with("dev.reflex.")
+        || truthy("LSUIElement")
+        || truthy("LSBackgroundOnly")
+    {
+        return None;
+    }
+    let name = text("CFBundleDisplayName")
+        .or_else(|| text("CFBundleName"))
+        .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))?;
+    if fold_name(&name)
+        .split(' ')
+        .any(|w| MAINTENANCE_WORDS.contains(&w))
+    {
+        return None;
+    }
+    Some(InstalledApp {
+        name,
+        bundle_id,
+        path: path.to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mdfind_lines_parse_with_and_without_a_date() {
+        let out = parse_mdfind_output(
+            "/Applications/A B.app   kMDItemLastUsedDate = 1970-01-02 00:00:01 +0000\n\
+             /Applications/C.app   kMDItemLastUsedDate = (null)\n\
+             /Applications/D.app\n",
+        );
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].path, PathBuf::from("/Applications/A B.app"));
+        assert_eq!(out[0].last_used, Some(86_401));
+        assert_eq!(out[1].last_used, None);
+        assert_eq!(out[2].path, PathBuf::from("/Applications/D.app"));
+        assert_eq!(parse_date("2026-12-16 02:40:53 +0100"), Some(1_797_385_253));
+    }
+
+    #[test]
+    fn the_spotlight_arguments_are_fixed() {
+        assert_eq!(SpotlightIndex::PROGRAM, "/usr/bin/mdfind");
+        assert!(SpotlightIndex::ARGS
+            .iter()
+            .all(|a| !a.contains('$') && !a.contains(';')));
+    }
+}

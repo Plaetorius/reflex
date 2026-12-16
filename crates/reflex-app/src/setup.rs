@@ -158,6 +158,10 @@ impl StoreLoader for DiskLoader {
         })
     }
 
+    fn add_found_app(&self, app: &reflex_store::InstalledApp) -> Result<Option<RoutineId>, String> {
+        self.store.add_found_app(app).map_err(|e| e.to_string())
+    }
+
     fn record_route(&self, routine: &RoutineId, route_key: &str, ok: bool, done_ms: Option<u64>) {
         // A run that passed without a measured time is not evidence either
         // way for the route's time-to-done.
@@ -265,6 +269,10 @@ impl StoreLoader for FixtureLoader {
             summary,
         })
     }
+
+    fn add_found_app(&self, app: &reflex_store::InstalledApp) -> Result<Option<RoutineId>, String> {
+        self.store.add_found_app(app).map_err(|e| e.to_string())
+    }
 }
 
 /// The parts of a session against the headless fixture world: nothing
@@ -298,6 +306,7 @@ pub fn fixture_parts(
         speed: SpeedMode::Fast,
         exec_config: ExecConfig::default(),
         on_load: None,
+        app_finder: None,
     })
 }
 
@@ -367,5 +376,6 @@ pub fn mac_parts(
         speed: SpeedMode::Balanced,
         exec_config: ExecConfig::default(),
         on_load: Some(on_load),
+        app_finder: Some(Arc::new(crate::lookup::SystemApps)),
     }
 }

@@ -434,9 +434,14 @@ risk-labelled step was delivered, no end escalates.
   `element_bad_path`, `element_process_changed`). Several unpinned
   instances are `AxError::Ambiguous` (`ambiguous_instances`). Values are
   never read. `press` and `type` post keyboard events to the target process
-  in background (`CGEventPostToPid`) and at the HID level in drive mode,
-  where the system's front process (`reflex_ax::front_pid`) must be the
-  target right before every event, or nothing more is posted. The
+  only (`CGEventPostToPid`), in both modes. In drive mode the engine also
+  proves the target is the app in front right before every key delivery
+  and every retry (the executor's quick check, or the source), activates
+  it once if not, and otherwise sends nothing
+  (`ExecError::WrongAppInFront`, kind `wrong_app_in_front`); an earlier
+  launch check is never taken as proof. The sink checks the system's
+  front process (`reflex_ax::front_pid`) again right before every event.
+  Scroll in drive mode goes to the HID level, with the same check. The
   target process is the one the gated tree came from; a delivery is
   refused when it is no longer an instance of the app, or, when the tree
   did not say, when several instances run. `pin_bundle(app, path)` and

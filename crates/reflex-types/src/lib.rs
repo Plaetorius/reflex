@@ -37,7 +37,9 @@ mod vocab;
 mod voice;
 
 pub use cancel::CancelToken;
-pub use clock::{ActionRecord, CheckRecord, Clocks, ConfirmationRecord, Recorder, RequestRecord};
+pub use clock::{
+    ActionRecord, CheckRecord, Clocks, ConfirmationRecord, Recorder, RequestRecord, RequestSource,
+};
 pub use decide::{
     DecideAnswer, DecideContext, DecideError, DecideKind, DecideQuestion, DecisionModel, Embedder,
 };

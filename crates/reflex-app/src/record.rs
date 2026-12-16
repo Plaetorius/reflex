@@ -212,6 +212,50 @@ pub struct RequestFacts {
     /// True when the session decided the request failed (a question, no
     /// match, a step it refused), whatever the runs say.
     pub failed: bool,
+    /// Typed (command field, `reflex run`, the repl) or spoken.
+    pub source: reflex_types::RequestSource,
+    /// The session ran it in dry run.
+    pub dry_run: bool,
+    /// The session's own outcome kind (see [`crate::outcome`]), when it has
+    /// one: why it failed, or `goal_already_true`.
+    pub outcome: Option<&'static str>,
+}
+
+/// The outcome kind of a merged record: the first non-success kind among
+/// the runs; else, when the session decided the request failed, its own
+/// kind; else dry run, goal already true or done. Always one of
+/// [`crate::outcome::ALL`] or a kind the executor wrote.
+fn merged_outcome(facts: &RequestFacts, runs: &[RequestRecord], ok: bool) -> String {
+    use crate::outcome as k;
+    if let Some(bad) = runs
+        .iter()
+        .filter_map(|r| r.outcome.as_deref())
+        .find(|o| !k::is_success(o))
+    {
+        return bad.to_owned();
+    }
+    if facts.failed || (!ok && !facts.dry_run) {
+        return match facts.outcome {
+            Some(o) if !k::is_success(o) => o,
+            _ if runs.is_empty() => k::NO_MATCH,
+            _ => k::ENGINE_ERROR,
+        }
+        .to_owned();
+    }
+    if facts.dry_run || runs.iter().any(|r| r.dry_run) {
+        return k::DRY_RUN.to_owned();
+    }
+    let already = facts.outcome == Some(k::GOAL_ALREADY_TRUE)
+        || (!runs.is_empty()
+            && runs
+                .iter()
+                .all(|r| r.outcome.as_deref() == Some(k::GOAL_ALREADY_TRUE)));
+    (if already {
+        k::GOAL_ALREADY_TRUE
+    } else {
+        k::DONE
+    })
+    .to_owned()
 }
 
 /// Merges the records of the runs of one request into one.
@@ -238,6 +282,9 @@ pub fn merge(facts: &RequestFacts, runs: &[RequestRecord]) -> RequestRecord {
             steps_skipped: 0,
             confirmations: 0,
             ok: false,
+            source: Some(facts.source),
+            dry_run: facts.dry_run,
+            outcome: Some(merged_outcome(facts, runs, false)),
         };
     };
     let ok = !facts.failed && runs.iter().all(|r| r.ok);
@@ -264,6 +311,9 @@ pub fn merge(facts: &RequestFacts, runs: &[RequestRecord]) -> RequestRecord {
         steps_skipped: runs.iter().map(|r| r.steps_skipped).sum(),
         confirmations: runs.iter().map(|r| r.confirmations).sum(),
         ok,
+        source: Some(facts.source),
+        dry_run: facts.dry_run || runs.iter().any(|r| r.dry_run),
+        outcome: Some(merged_outcome(facts, runs, ok)),
     }
 }
 
@@ -401,6 +451,9 @@ mod tests {
             steps_skipped: 0,
             confirmations: 0,
             ok,
+            source: None,
+            dry_run: false,
+            outcome: None,
         }
     }
 
@@ -411,7 +464,61 @@ mod tests {
             tier: Tier::Reflex,
             end_unix_ms: 100,
             failed,
+            source: reflex_types::RequestSource::Typed,
+            dry_run: false,
+            outcome: None,
         }
+    }
+
+    fn with_outcome(mut r: RequestRecord, o: &str) -> RequestRecord {
+        r.outcome = Some(o.into());
+        r
+    }
+
+    #[test]
+    fn the_merged_outcome_keeps_the_first_non_success_kind() {
+        use crate::outcome as k;
+        let ok = run(100, Some(120), Some(150), true);
+        let bad = |o| with_outcome(run(100, None, None, false), o);
+        // The executor's own kinds win, first non-success first.
+        let r = merge(
+            &facts(false),
+            &[
+                with_outcome(ok.clone(), k::DONE),
+                bad(k::CHECK_FAILED),
+                bad(k::STOPPED),
+            ],
+        );
+        assert_eq!(r.outcome.as_deref(), Some(k::CHECK_FAILED));
+        // The session's kind when the runs say nothing.
+        let mut f = facts(true);
+        f.outcome = Some(k::CORRECTION_NOT_CONFIRMED);
+        assert_eq!(
+            merge(&f, &[]).outcome.as_deref(),
+            Some(k::CORRECTION_NOT_CONFIRMED)
+        );
+        // A plain success.
+        let r = merge(&facts(false), std::slice::from_ref(&ok));
+        assert_eq!((r.ok, r.outcome.as_deref()), (true, Some(k::DONE)));
+        // Goal already true, from the session or every run.
+        let mut f = facts(false);
+        f.outcome = Some(k::GOAL_ALREADY_TRUE);
+        assert_eq!(
+            merge(&f, std::slice::from_ref(&ok)).outcome.as_deref(),
+            Some(k::GOAL_ALREADY_TRUE)
+        );
+        // Dry run.
+        let mut f = facts(false);
+        f.dry_run = true;
+        let r = merge(&f, &[run(100, None, None, false)]);
+        assert_eq!((r.dry_run, r.outcome.as_deref()), (true, Some(k::DRY_RUN)));
+        assert_eq!(r.source, Some(reflex_types::RequestSource::Typed));
+    }
+
+    #[test]
+    fn no_match_when_nothing_ran_and_the_session_says_nothing() {
+        let r = merge(&facts(true), &[]);
+        assert_eq!(r.outcome.as_deref(), Some(crate::outcome::NO_MATCH));
     }
 
     #[test]

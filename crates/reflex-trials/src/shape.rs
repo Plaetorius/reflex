@@ -151,6 +151,9 @@ pub struct NodeShape {
     /// a radio button, check box or menu item mark, never user text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value01: Option<&'static str>,
+    /// Description length bucket ([`len_bucket`]); the text is never read
+    /// out.
+    pub desc_len: &'static str,
     /// Identifier, only when [`reportable_id`] keeps it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -179,6 +182,7 @@ impl NodeShape {
                 Some("1") if !node.secure => Some("1"),
                 _ => None,
             },
+            desc_len: len_bucket(node.description.as_deref()),
             id: reportable_id(node, texts),
             enabled: node.enabled,
             focused: node.focused,
@@ -198,6 +202,9 @@ impl NodeShape {
             if self.has_title { "yes" } else { "no" },
             self.title_len
         ));
+        if self.desc_len != "0" {
+            s.push_str(&format!(" desc=({})", self.desc_len));
+        }
         match (self.value01, self.has_value) {
             (Some(v), _) => s.push_str(&format!(" value={v}")),
             (None, true) => s.push_str(" value=yes"),
@@ -333,6 +340,53 @@ pub fn structure_dump(
     }
     if left == 0 {
         out.push_str("... line limit reached\n");
+    }
+    out
+}
+
+/// The chain from the root to each focused element, shape only, then the
+/// children of the focused element's parent (at most `siblings`), so a
+/// person can tell which of two look-alike fields has focus.
+pub fn focus_dump(tree: &AxTree, siblings: usize) -> String {
+    let texts = TreeTexts::of(tree);
+    let mut out = String::new();
+    fn go<'a>(n: &'a AxNode, path: &mut Vec<&'a AxNode>, found: &mut Vec<Vec<&'a AxNode>>) {
+        path.push(n);
+        if n.focused {
+            found.push(path.clone());
+        }
+        for c in &n.children {
+            go(c, path, found);
+        }
+        path.pop();
+    }
+    let mut found = Vec::new();
+    go(&tree.root, &mut Vec::new(), &mut found);
+    if found.is_empty() {
+        out.push_str("no focused element in the tree\n");
+    }
+    for (k, chain) in found.iter().enumerate() {
+        out.push_str(&format!(
+            "focused element {k}, depth {}:\n",
+            chain.len() - 1
+        ));
+        for (d, n) in chain.iter().enumerate() {
+            out.push_str(&"  ".repeat(d));
+            out.push_str(&NodeShape::of(n, &texts).line());
+            out.push('\n');
+        }
+        if chain.len() >= 2 {
+            let parent = chain[chain.len() - 2];
+            out.push_str("  parent's children:\n");
+            for c in parent.children.iter().take(siblings) {
+                out.push_str("    ");
+                out.push_str(&NodeShape::of(c, &texts).line());
+                if c.focused {
+                    out.push_str("  <- focused");
+                }
+                out.push('\n');
+            }
+        }
     }
     out
 }

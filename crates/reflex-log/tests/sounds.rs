@@ -83,6 +83,9 @@ fn request(id: &str, text: &str) -> RequestRecord {
         steps_skipped: 0,
         confirmations: 0,
         ok: true,
+        source: None,
+        dry_run: false,
+        outcome: None,
     }
 }
 

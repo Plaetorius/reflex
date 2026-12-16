@@ -331,6 +331,12 @@ pub struct RunResult {
     pub confirmations: Vec<Asked>,
     /// Every step.
     pub steps: Vec<StepResult>,
+    /// The marked line this run typed (the trial's own text,
+    /// `Reflex trial <13 digits>`): cleanup looks for exactly this.
+    pub marker: String,
+    /// When the run started, Unix ms. Cleanup only touches files created
+    /// after the first run's start.
+    pub started_unix_ms: u64,
     /// Where the trial's line was found afterwards: `focused`, `title`,
     /// `elsewhere`, `none`, or `-` when not looked for.
     pub line_found: String,
@@ -443,7 +449,8 @@ pub fn run_once(
     spec: &RunSpec<'_>,
 ) -> RunResult {
     let routine = single_route(spec.routine, spec.route);
-    let line = format!("{MARK} {}", now_unix_ms());
+    let started_unix_ms = now_unix_ms();
+    let line = format!("{MARK} {started_unix_ms}");
     let live = exec.mode() != reflex_types::ExecMode::DryRun;
     let mut result = RunResult {
         app: spec.trial.app.key.to_owned(),
@@ -461,6 +468,8 @@ pub fn run_once(
         confirmations: Vec::new(),
         steps: Vec::new(),
         line_found: "-".into(),
+        marker: line.clone(),
+        started_unix_ms,
         focused_after: None,
         before: None,
         first_true_ms: Vec::new(),
@@ -508,7 +517,12 @@ pub fn run_once(
         .extras
         .poll
         .iter()
-        .filter_map(|t| t.parse().ok().map(|p| (t.clone(), p)))
+        .filter_map(|t| {
+            t.replace("{line}", &line)
+                .parse()
+                .ok()
+                .map(|p| (t.clone(), p))
+        })
         .collect();
 
     let slots: SlotValues = [("line".to_owned(), SlotValue::Text(line.clone()))].into();

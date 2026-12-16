@@ -67,9 +67,10 @@ mod doubles;
 mod engine;
 mod error;
 mod executor;
-mod outcome;
+pub mod outcome;
 mod prepare;
 mod resolve;
+mod results;
 
 #[cfg(target_os = "macos")]
 pub mod mac;
@@ -82,9 +83,9 @@ pub use context::{PriorConfirmation, RunContext};
 pub use doubles::{AutoConfirmer, ManualKillSwitch, MemoryRecorder};
 pub use error::{ExecError, Unlocated};
 pub use executor::{Executor, ExecutorBuilder};
-pub use outcome::{
+pub use prepare::{AppControl, Preparation, PrepareFor, Prepared};
+pub use resolve::MENU_SEPARATOR;
+pub use results::{
     RouteResult, RouteSkip, RouteUsed, RunOutcome, RunStatus, RunSummary, SkipReason, StepOutcome,
     StepStatus, StepSummary,
 };
-pub use prepare::{AppControl, Preparation, PrepareFor, Prepared};
-pub use resolve::MENU_SEPARATOR;

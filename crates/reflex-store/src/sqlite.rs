@@ -77,6 +77,9 @@ pub struct SqliteStore {
     /// The generated "open X" routines of installed apps, kept in memory
     /// only. See [`SqliteStore::load_at_start`].
     pub(crate) generated: Mutex<BTreeMap<RoutineId, Routine>>,
+    /// The installed apps the generated routines were made from: the last
+    /// load's, plus any added with [`SqliteStore::add_found_app`].
+    pub(crate) installed: Mutex<Vec<crate::InstalledApp>>,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -119,6 +122,7 @@ impl SqliteStore {
         Ok(SqliteStore {
             conn: Mutex::new(conn),
             generated: Mutex::new(BTreeMap::new()),
+            installed: Mutex::new(Vec::new()),
         })
     }
 

@@ -27,6 +27,7 @@ struct Args {
     routines: Option<String>,
     max_nodes: Option<usize>,
     real: bool,
+    keep_artifacts: bool,
     consent: bool,
 }
 
@@ -91,6 +92,7 @@ fn parse() -> Result<Args, String> {
                 )
             }
             "--real" => a.real = true,
+            "--keep-artifacts" => a.keep_artifacts = true,
             CONSENT => a.consent = true,
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -134,7 +136,7 @@ fn main() -> ExitCode {
 const HELP: &str = "usage:
   reflex-trials validate
   reflex-trials observe [--apps fixture,notes,obsidian] [--snapshots N] [--idle-secs S] [--dump] [--interval-ms MS] [--tag NAME] [--budget-ms MS] [--max-nodes N] --i-understand-this-drives-real-apps
-  reflex-trials act [--apps fixture,notes,obsidian] [--runs N] [--routes 0,1] [--routines ID_PART] [--real] [--budget-ms MS] [--max-nodes N] [--tag NAME] --i-understand-this-drives-real-apps
+  reflex-trials act [--apps fixture,notes,obsidian] [--runs N] [--routes 0,1] [--routines ID_PART] [--real] [--keep-artifacts] [--budget-ms MS] [--max-nodes N] [--tag NAME] --i-understand-this-drives-real-apps
 
 observe is read-only. act is a dry run unless --real is given.";
 

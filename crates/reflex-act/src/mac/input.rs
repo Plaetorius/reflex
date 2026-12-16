@@ -92,11 +92,12 @@ pub struct AppState {
 ///   executor passes with each delivery. A delivery is refused when that
 ///   process is no longer an instance of the app, or, when the tree did
 ///   not say, when more than one instance runs.
-/// - `press` and `type`: keyboard events. In background they go to the
-///   target process only (`CGEventPostToPid`); in drive mode to the HID
-///   level, and only after checking, right before each event, that the
-///   focused application's pid is the target's; otherwise nothing more is
-///   posted. Text is sent as Unicode strings, not guessed key codes.
+/// - `press` and `type`: keyboard events, always to the target process
+///   only (`CGEventPostToPid`), so a change of the front app between a
+///   check and the post cannot send them elsewhere. In drive mode they
+///   are also posted only while the system's front process is the
+///   target's, checked right before each event; otherwise nothing more is
+///   posted (`ExecError::WrongAppInFront`). Text is sent as Unicode strings, not guessed key codes.
 /// - Text with a control character is refused before anything is sent:
 ///   always for `type`, and for `ax_set` except a newline into a
 ///   multi-line text area (`AXTextArea`).
@@ -668,25 +669,32 @@ impl MacInput {
         Ok(())
     }
 
+    /// Posts `events` for `app`. Keys (`keys`) always go to the target
+    /// process itself (`CGEventPostToPid`), in both modes: a focus change
+    /// between the front check and the post cannot hand them to another
+    /// app. In drive mode they also leave only while the system's front
+    /// process is the target, checked right before every event. Scroll
+    /// events in drive mode go to the HID level (they land under the
+    /// pointer), with the same front check.
     fn keyboard(
         &self,
         app: Option<&AppId>,
         background: bool,
+        keys: bool,
         events: &[ffi::CGEventRef],
     ) -> Result<(), ActError> {
         let app =
             app.ok_or_else(|| ActError::Invalid("keyboard input needs a target app".into()))?;
-        // Background events go to the judged process itself, never to a
-        // fresh lookup by name.
+        // Events go to the judged process itself, never to a fresh lookup
+        // by name.
         let pid = self.target_pid(app.as_str())?;
         for &ev in events {
-            // Drive mode posts at the HID level, where the event goes to
-            // whichever app is frontmost. Right before every event the
-            // system's frontmost process must be the target (never the
-            // app's own `AXFrontmost`); otherwise nothing more is posted.
-            // The engine re-asserts activation once before the step
-            // (`AppControl::activate`); the sink never activates on its own.
+            // The system's front process (never the app's own
+            // `AXFrontmost`); unknown counts as another app. The engine
+            // re-asserts activation once before the step and again right
+            // before keys; the sink never activates on its own.
             if !background && reflex_ax::front_pid() != Some(pid) {
+                crate::delivery::report(ExecError::WrongAppInFront(app.clone()));
                 return Err(ActError::Invalid(format!(
                     "{app} is not frontmost: refusing to post input another app would receive"
                 )));
@@ -694,7 +702,7 @@ impl MacInput {
             // SAFETY: each event is a valid, owned CGEvent created by
             // `Events`, alive until `Events` is dropped by the caller.
             unsafe {
-                if background {
+                if background || keys {
                     ffi::CGEventPostToPid(pid, ev);
                 } else {
                     ffi::CGEventPost(ffi::kCGHIDEventTap, ev);
@@ -911,7 +919,7 @@ impl InputSink for MacInput {
                     .map_err(|e| ActError::Invalid(format!("{e}")))?;
                 let mut events = Events::new()?;
                 events.chord(&chord)?;
-                self.keyboard(app, background, &events.list)
+                self.keyboard(app, background, true, &events.list)
             }
             StepAction::Type(text) => {
                 if let Some(problem) = resolve::control_char_problem(action, None) {
@@ -919,12 +927,12 @@ impl InputSink for MacInput {
                 }
                 let mut events = Events::new()?;
                 events.text(text)?;
-                self.keyboard(app, background, &events.list)
+                self.keyboard(app, background, true, &events.list)
             }
             StepAction::Scroll { direction, amount } => {
                 let mut events = Events::new()?;
                 events.scroll(*direction, *amount)?;
-                self.keyboard(app, background, &events.list)
+                self.keyboard(app, background, false, &events.list)
             }
             StepAction::Click(_) => Err(ActError::Unsupported(
                 "pixel clicks need the vision backend".into(),

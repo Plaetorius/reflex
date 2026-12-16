@@ -9,9 +9,10 @@
 //!    [`Trust::User`];
 //! 3. the user's `entities.yaml`, people and channels by hand
 //!    ([`parse_entities`]);
-//! 4. one generated "open X" routine per installed app that no hand-written
-//!    routine already opens ([`open_routines`]), and one "quit X" routine
-//!    likewise ([`quit_routines`]), kept in memory only.
+//! 4. one generated "open X" routine per installed app, holding the
+//!    phrasings no hand-written routine has ([`open_routines`]), and one
+//!    "quit X" routine per app no hand-written routine quits
+//!    ([`quit_routines`]), kept in memory only.
 //!
 //! [`SqliteStore::reload`] does the same again when a file changed. A broken
 //! file is skipped and reported; it never stops the load.
@@ -170,6 +171,11 @@ pub struct StartupReport {
     pub generated: usize,
     /// "Quit X" routines generated for installed apps.
     pub generated_quit: usize,
+    /// Spoken app names that two installed apps would share: each is used
+    /// for neither, or only for the app whose full name it is.
+    pub name_collisions: usize,
+    /// Those names, listed only when [`Startup::verbose`] is on.
+    pub collided_names: Vec<String>,
     /// Bundled things a user file replaced on purpose: a routine of the
     /// same id, or the map of the same app.
     pub overrides: Vec<FileIssue>,
@@ -204,8 +210,14 @@ impl fmt::Display for StartupReport {
             self.generated,
             self.generated_quit
         )?;
+        if self.name_collisions > 0 {
+            write!(f, "; {} app names shared by two apps", self.name_collisions)?;
+        }
         if !self.skipped.is_empty() {
             write!(f, "; {} skipped", self.skipped.len())?;
+        }
+        for name in &self.collided_names {
+            write!(f, "\nshared app name: {name}")?;
         }
         for (label, list) in [
             ("override", &self.overrides),
@@ -463,14 +475,88 @@ impl SqliteStore {
         generated.clear();
         drop(generated);
         let handwritten = self.all_routines(None)?;
-        let mut fresh = open_routines(&startup.installed_apps, &handwritten);
-        report.generated = fresh.len();
-        let quit = quit_routines(&startup.installed_apps, &handwritten);
-        report.generated_quit = quit.len();
+        let (open, quit) = self.set_generated(startup.installed_apps.clone(), &handwritten);
+        report.generated = open;
+        report.generated_quit = quit;
+        let collisions = app_name_variants(&startup.installed_apps).collisions;
+        report.name_collisions = collisions.len();
+        if verbose {
+            report.collided_names = collisions;
+        }
+        Ok(report)
+    }
+
+    /// Makes the generated routines those of `apps` against `handwritten`
+    /// and keeps `apps`. Returns how many open and quit routines.
+    fn set_generated(&self, apps: Vec<InstalledApp>, handwritten: &[Routine]) -> (usize, usize) {
+        let mut fresh = open_routines(&apps, handwritten);
+        let open = fresh.len();
+        let quit = quit_routines(&apps, handwritten);
+        let quit_n = quit.len();
         fresh.extend(quit);
         *self.generated.lock().unwrap_or_else(|e| e.into_inner()) =
             fresh.into_iter().map(|r| (r.id.clone(), r)).collect();
-        Ok(report)
+        *self.installed.lock().unwrap_or_else(|e| e.into_inner()) = apps;
+        (open, quit_n)
+    }
+
+    /// Adds an app found after start (see [`find_app`](crate::find_app)) to
+    /// the in-memory catalogue, so the next request matches it at tier 1
+    /// without a lookup: its generated open and quit routines are made as
+    /// at start, with the same precedence, exclusions and name collision
+    /// rule against every app already known. Kept until the next load,
+    /// which starts again from [`Startup::installed_apps`].
+    ///
+    /// Returns the routine that now opens it: the generated
+    /// `open.<bundle id>` (also for an app with a hand-written open, which
+    /// no longer suppresses it), else the hand-written routine without
+    /// slots that launches it (every generated trigger was taken); `None`
+    /// when neither exists.
+    pub fn add_found_app(&self, app: &InstalledApp) -> Result<Option<RoutineId>, StoreError> {
+        let key = app.bundle_id.trim().to_lowercase();
+        let generated_ids: BTreeSet<RoutineId> = self
+            .generated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        let handwritten: Vec<Routine> = self
+            .all_routines(None)?
+            .into_iter()
+            .filter(|r| !generated_ids.contains(&r.id))
+            .collect();
+        let mut apps = self
+            .installed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !apps
+            .iter()
+            .any(|a| a.bundle_id.trim().eq_ignore_ascii_case(&key))
+        {
+            apps.push(app.clone());
+        }
+        self.set_generated(apps, &handwritten);
+        let id = RoutineId::from(format!("open.{key}"));
+        if self
+            .generated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&id)
+        {
+            return Ok(Some(id));
+        }
+        Ok(handwritten
+            .iter()
+            .filter(|r| r.slots.is_empty())
+            .find(|r| {
+                r.routes
+                    .iter()
+                    .flat_map(Route::steps)
+                    .any(|s| AppVerb::Open.target(&s.action).as_deref() == Some(key.as_str()))
+            })
+            .map(|r| r.id.clone()))
     }
 
     /// Loads again after a file changed: the same as
@@ -490,6 +576,197 @@ impl SqliteStore {
             .cloned()
             .collect()
     }
+}
+
+/// At most this many spoken names per app, the full name first.
+pub const MAX_NAME_VARIANTS: usize = 4;
+
+/// Trailing words that name a release channel or edition, not the app:
+/// "T3 Code Beta" is also "t3 code".
+const RELEASE_WORDS: [&str; 8] = [
+    "beta", "alpha", "preview", "nightly", "canary", "dev", "insiders", "desktop",
+];
+
+/// Words too generic to name an app alone: a shortened name that is only
+/// one of these is not used ("Code Insiders" never becomes "code"; an app
+/// whose full name is "Code" keeps it).
+const GENERIC_WORDS: [&str; 16] = [
+    "app", "code", "studio", "editor", "browser", "client", "desktop", "tools", "player", "viewer",
+    "helper", "mac", "pro", "beta", "preview", "dev",
+];
+
+/// The spoken names of every installed app, and the names two apps would
+/// share.
+#[derive(Debug, Default)]
+struct AppNameTable {
+    /// By lowercased bundle id: the names left after collisions, full
+    /// name first. An app whose names all collide has an empty list.
+    variants: BTreeMap<String, Vec<String>>,
+    /// Names more than one app would have, sorted.
+    collisions: Vec<String>,
+}
+
+/// A name as it is said: lower case, `&` is "and", `+` is "plus", other
+/// punctuation is a word break ("wispr-flow" is "wispr flow").
+pub(crate) fn fold_name(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str(" and "),
+            '+' => out.push_str(" plus "),
+            c if c.is_alphanumeric() || c == '\'' => out.extend(c.to_lowercase()),
+            _ => out.push(' '),
+        }
+    }
+    norm(&out)
+}
+
+/// The name without parenthetical or bracketed qualifiers.
+fn without_brackets(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    for c in s.chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            c if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// One trailing qualifier off: a release word, "for mac", a version
+/// number or year, or digits glued to a word of at least three letters
+/// ("iterm2" is "iterm"). `None` when there is nothing to take off.
+fn strip_qualifier(words: &[String]) -> Option<Vec<String>> {
+    let (last, rest) = words.split_last()?;
+    if RELEASE_WORDS.contains(&last.as_str()) || last.chars().all(|c| c.is_ascii_digit()) {
+        return Some(rest.to_vec());
+    }
+    if matches!(last.as_str(), "mac" | "macos") && rest.last().is_some_and(|w| w == "for") {
+        return Some(rest[..rest.len() - 1].to_vec());
+    }
+    let letters = last.trim_end_matches(|c: char| c.is_ascii_digit());
+    if letters.len() < last.len()
+        && letters.chars().count() >= 3
+        && letters.chars().all(char::is_alphabetic)
+    {
+        let mut out = rest.to_vec();
+        out.push(letters.to_owned());
+        return Some(out);
+    }
+    None
+}
+
+/// A shortened name may be used: not empty, and not a single generic or
+/// one-letter word.
+fn usable_short_name(words: &[String]) -> bool {
+    match words {
+        [] => false,
+        [one] => one.chars().count() >= 2 && !GENERIC_WORDS.contains(&one.as_str()),
+        _ => true,
+    }
+}
+
+/// The names of one app, full first, before collisions: the display name
+/// and the bundle's file name (when it differs), each folded, without
+/// bracketed qualifiers, and with trailing qualifiers taken off one at a
+/// time. Returns the full names and every name.
+pub(crate) fn name_variants(app: &InstalledApp) -> (Vec<String>, Vec<String>) {
+    let mut sources = vec![app.name.clone()];
+    if let Some(stem) = app.path.file_stem().and_then(|s| s.to_str()) {
+        sources.push(stem.to_owned());
+    }
+    let mut exact: Vec<String> = Vec::new();
+    let mut all: Vec<String> = Vec::new();
+    let push = |v: String, list: &mut Vec<String>| {
+        if !v.is_empty() && !list.contains(&v) {
+            list.push(v);
+        }
+    };
+    for source in &sources {
+        push(fold_name(source), &mut exact);
+    }
+    for source in &sources {
+        let full = fold_name(source);
+        let bare = fold_name(&without_brackets(source));
+        for start in [full, bare] {
+            let mut words: Vec<String> = start.split(' ').map(str::to_owned).collect();
+            if words.len() > 1 || usable_short_name(&words) || exact.contains(&start) {
+                push(start, &mut all);
+            }
+            while let Some(shorter) = strip_qualifier(&words) {
+                if !usable_short_name(&shorter) {
+                    break;
+                }
+                push(shorter.join(" "), &mut all);
+                words = shorter;
+            }
+        }
+    }
+    // The full display name stays first.
+    if let Some(first) = exact.first() {
+        all.retain(|v| v != first);
+        all.insert(0, first.clone());
+    }
+    all.truncate(MAX_NAME_VARIANTS);
+    (exact, all)
+}
+
+/// The names of every installed app (once per bundle id, apps whose name
+/// or bundle id cannot be used left out). A name two apps would share
+/// is dropped for both unless it is the full name of exactly one of them,
+/// which keeps it: "Code" stays VS Code's, and "T3 Code (Beta)" and "T3
+/// Code (Nightly)" both lose "t3 code".
+fn app_name_variants(apps: &[InstalledApp]) -> AppNameTable {
+    let mut per_app: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
+    for app in apps {
+        let bundle = app.bundle_id.trim();
+        let bad = |s: &str| s.trim().is_empty() || s.contains(['{', '}']);
+        if bad(bundle) || bad(&app.name) || bundle.contains(char::is_whitespace) {
+            continue;
+        }
+        let key = bundle.to_lowercase();
+        if per_app.iter().any(|(k, _, _)| *k == key) {
+            continue;
+        }
+        let (exact, all) = name_variants(app);
+        per_app.push((key, exact, all));
+    }
+    let mut owners: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut exact_owners: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (key, exact, all) in &per_app {
+        for v in all {
+            owners.entry(v).or_default().insert(key);
+        }
+        for v in exact {
+            exact_owners.entry(v).or_default().insert(key);
+        }
+    }
+    let mut table = AppNameTable::default();
+    for (v, keys) in &owners {
+        if keys.len() > 1 {
+            table.collisions.push((*v).to_owned());
+        }
+    }
+    for (key, _, all) in &per_app {
+        let kept = all
+            .iter()
+            .filter(|v| {
+                let keys = &owners[v.as_str()];
+                if keys.len() == 1 {
+                    return true;
+                }
+                exact_owners
+                    .get(v.as_str())
+                    .is_some_and(|e| e.len() == 1 && e.contains(key.as_str()))
+            })
+            .cloned()
+            .collect();
+        table.variants.insert(key.clone(), kept);
+    }
+    table
 }
 
 /// Runs `f` inside a savepoint: what it wrote is undone when it fails, and
@@ -900,15 +1177,26 @@ impl AppVerb {
     }
     fn trigger_verbs(self) -> &'static [&'static str] {
         match self {
-            AppVerb::Open => &["open", "launch", "switch to"],
+            AppVerb::Open => &[
+                "open",
+                "launch",
+                "start",
+                "switch to",
+                "go to",
+                "show",
+                "bring up",
+                "focus",
+            ],
             AppVerb::Quit => &["quit", "close", "exit"],
         }
     }
-    /// Phrasings of the other verb that must never match this routine.
+    /// Phrasings of the other verb that must never match this routine:
+    /// every quit phrasing for open; for quit, the open phrasings closest
+    /// to it ("go to x" is never quit).
     fn negative_verbs(self) -> &'static [&'static str] {
         match self {
             AppVerb::Open => &["quit", "close", "exit"],
-            AppVerb::Quit => &["open", "launch"],
+            AppVerb::Quit => &["open", "launch", "switch to", "go to"],
         }
     }
     /// Triggers of the opposite routine.
@@ -950,6 +1238,13 @@ impl AppVerb {
             AppVerb::Quit => Some("quit"),
         }
     }
+    /// True when a hand-written routine of the same verb for the app
+    /// suppresses the generated one whole (quit: the hand-written quits
+    /// are shadow on purpose). An open is only kept off the hand-written
+    /// routines' triggers and the app's negatives.
+    fn suppressed_by_hand_written(self) -> bool {
+        matches!(self, AppVerb::Quit)
+    }
     fn excluded(self, bundle_key: &str) -> bool {
         match self {
             AppVerb::Open => false,
@@ -958,8 +1253,8 @@ impl AppVerb {
     }
 }
 
-/// One "open X" routine per installed app, for apps no hand-written routine
-/// already opens. Each launches the app by bundle id:
+/// One "open X" routine per installed app. Each launches the app by bundle
+/// id:
 ///
 /// - id `open.<bundle id, lowercased>`, verb `open`, `active`, source
 ///   `app_map`, `valid_for` the bundle id;
@@ -968,11 +1263,15 @@ impl AppVerb {
 ///   `quit x`, `close x`;
 /// - goal and check `frontmost("<bundle id>")`.
 ///
-/// Hand-written routines win: an app is left out when a routine without
-/// slots launches its bundle id (its own "open" routine), or when its id is
-/// taken; a trigger that a hand-written routine (or an earlier app of the
-/// list) already has is dropped, and an app left with no trigger is left
-/// out. Apps are taken in list order, once per bundle id; a name or bundle
+/// Hand-written routines win trigger by trigger: a trigger that any
+/// hand-written routine (or an earlier app of the list) already has, or
+/// that is a negative of one of the app's hand-written routines, is
+/// dropped, and an app left with no trigger is left out. A hand-written
+/// open routine does not suppress the generated one: "open calendar" stays
+/// `calendar.open`'s and `open.com.apple.ical` keeps "go to calendar" and
+/// the other phrasings (it is the same launch step, so it runs even when
+/// the hand-written one is shadow). An app is left out when the id
+/// `open.<bundle id>` is taken. Apps are taken in list order, once per bundle id; a name or bundle
 /// id that cannot be a trigger or an id (empty, braces, whitespace in the
 /// bundle id) is left out.
 pub fn open_routines(apps: &[InstalledApp], handwritten: &[Routine]) -> Vec<Routine> {
@@ -982,7 +1281,8 @@ pub fn open_routines(apps: &[InstalledApp], handwritten: &[Routine]) -> Vec<Rout
 /// One "quit X" routine per installed app, built by the same generator as
 /// [`open_routines`] with the same precedence (a hand-written routine
 /// without slots that quits the bundle id, a taken id, or taken triggers
-/// win), except for the apps in [`NO_GENERATED_QUIT`]:
+/// win: unlike open, a hand-written quit suppresses the generated quit
+/// whole), except for the apps in [`NO_GENERATED_QUIT`]:
 ///
 /// - id `quit.<bundle id, lowercased>`, verb `quit`, `active`, source
 ///   `app_map`, not reversible, and the step declares risk `quit`, so the
@@ -994,6 +1294,48 @@ pub fn open_routines(apps: &[InstalledApp], handwritten: &[Routine]) -> Vec<Rout
 ///   `!frontmost("<bundle id>")`, as in the bundled maps.
 pub fn quit_routines(apps: &[InstalledApp], handwritten: &[Routine]) -> Vec<Routine> {
     app_routines(AppVerb::Quit, apps, handwritten)
+}
+
+/// The generated open routine of one app, as [`open_routines`] makes it,
+/// for a caller that found the app on demand and runs it through the
+/// normal routine (same checks, same gate). `None` when the generator
+/// makes none: its name or bundle id cannot be used, the id is taken, or
+/// every trigger is taken. An app with a hand-written open routine still
+/// gets one, holding the phrasings the hand-written routine does not have.
+pub fn open_routine_for(app: &InstalledApp, handwritten: &[Routine]) -> Option<Routine> {
+    open_routines(std::slice::from_ref(app), handwritten)
+        .into_iter()
+        .next()
+}
+
+/// The negatives of the hand-written routines of one app (by lowercased
+/// bundle id), normalized: routines with a step that launches or quits the
+/// bundle, and routines that share their `valid_for` app, or whose
+/// `valid_for` app is the bundle id itself.
+fn app_negatives(handwritten: &[Routine], bundle_key: &str) -> HashSet<String> {
+    let targets_bundle = |r: &Routine| {
+        r.routes.iter().flat_map(Route::steps).any(|s| {
+            [AppVerb::Open, AppVerb::Quit]
+                .iter()
+                .any(|k| k.target(&s.action).as_deref() == Some(bundle_key))
+        })
+    };
+    let mut app_ids: HashSet<String> = HashSet::from([bundle_key.to_owned()]);
+    for r in handwritten.iter().filter(|r| targets_bundle(r)) {
+        if let Some(v) = &r.valid_for {
+            app_ids.insert(v.app.as_str().to_lowercase());
+        }
+    }
+    handwritten
+        .iter()
+        .filter(|r| {
+            targets_bundle(r)
+                || r.valid_for
+                    .as_ref()
+                    .is_some_and(|v| app_ids.contains(&v.app.as_str().to_lowercase()))
+        })
+        .flat_map(|r| r.negatives.iter().map(|n| norm(n)))
+        .collect()
 }
 
 /// The generator behind [`open_routines`] and [`quit_routines`].
@@ -1009,29 +1351,42 @@ fn app_routines(kind: AppVerb, apps: &[InstalledApp], handwritten: &[Routine]) -
         .flat_map(|r| r.routes.iter().flat_map(Route::steps))
         .filter_map(|s| kind.target(&s.action))
         .collect();
+    let names = app_name_variants(apps);
     let mut done: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
     for app in apps {
         let bundle = app.bundle_id.trim();
-        let name = norm(&app.name);
-        let bad = |s: &str| s.is_empty() || s.contains(['{', '}']);
-        if bad(bundle) || bad(&name) || bundle.contains(char::is_whitespace) {
-            continue;
-        }
         let key = bundle.to_lowercase();
-        if kind.excluded(&key) || covered.contains(&key) || !done.insert(key.clone()) {
+        let Some(variants) = names.variants.get(&key).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        // A hand-written quit suppresses the generated quit whole; a
+        // hand-written open only takes its own triggers (below).
+        let suppressed = kind.suppressed_by_hand_written() && covered.contains(&key);
+        if kind.excluded(&key) || suppressed || !done.insert(key.clone()) {
             continue;
         }
         let id = RoutineId::from(format!("{}.{key}", kind.verb()));
         if ids.contains(&id) {
             continue;
         }
-        let phrase = |verbs: &[&str]| -> Vec<String> {
-            verbs.iter().map(|verb| format!("{verb} {name}")).collect()
+        // Every verb with every name variant, the full name first.
+        let phrase = |verbs: &[&str], names: &[String]| -> Vec<String> {
+            names
+                .iter()
+                .flat_map(|name| verbs.iter().map(move |verb| format!("{verb} {name}")))
+                .collect()
         };
-        let fresh: Vec<String> = phrase(kind.trigger_verbs())
+        // An open also leaves out the negatives of the app's hand-written
+        // routines: what they say must not open the app, it does not.
+        let refused: HashSet<String> = if kind.suppressed_by_hand_written() {
+            HashSet::new()
+        } else {
+            app_negatives(handwritten, &key)
+        };
+        let fresh: Vec<String> = phrase(kind.trigger_verbs(), variants)
             .into_iter()
-            .filter(|t| !triggers.contains(t))
+            .filter(|t| !triggers.contains(t) && !refused.contains(t))
             .collect();
         if fresh.is_empty() {
             continue;
@@ -1057,8 +1412,9 @@ fn app_routines(kind: AppVerb, apps: &[InstalledApp], handwritten: &[Routine]) -
         out.push(Routine {
             id,
             triggers: fresh,
-            negatives: phrase(kind.negative_verbs()),
-            opposites: phrase(kind.opposite_verbs()),
+            negatives: phrase(kind.negative_verbs(), variants),
+            // Opposites name the app by its full name only.
+            opposites: phrase(kind.opposite_verbs(), &variants[..1]),
             slots: BTreeMap::new(),
             goal,
             verb: Some(kind.verb().to_owned()),

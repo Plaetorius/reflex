@@ -42,3 +42,80 @@
           expect: 'window.title starts_with "Untitled" && !(focused.value contains "Reflex trial")'
           timeout_ms: 10000
         - { type: "{line}", expect: 'focused.value contains "{line}" || window.title contains "{line}"', timeout_ms: 10000 }
+
+# Candidate fix, NOT RUN YET (the first probe stopped: see the README). A new
+# note focuses its inline title; `return` there moves the caret to the body
+# in current Obsidian, so the typed line becomes the body and the file keeps
+# its "Untitled" name. The value checks cannot tell title from body (both
+# hold exactly the line), so the proof is on disk: the runner's cleanup
+# reports `MarkerContentUntitled` (body) or `MarkerName` (title) per run.
+- id: trial.obsidian.new_note_body
+  verb: type
+  triggers:
+    - "write a reflex trial note body in obsidian"
+  negatives:
+    - "delete the reflex trial note in obsidian"
+    - "open my obsidian vault"
+  opposites:
+    - "delete the reflex trial note in obsidian"
+  slots:
+    line: { type: String, resolve: literal, missing: ask }
+  goal: 'window.title starts_with "Untitled" && focused.value contains "{line}"'
+  reversible: true
+  status: shadow
+  valid_for: { app: md.obsidian }
+  poll:
+    - 'focused(role=TextArea)'
+    - 'focused.value starts_with "Untitled"'
+    - 'focused.value contains "{line}"'
+  routes:
+    - via: ui # keyboard: cmd+n, return (title to body), typed text
+      steps:
+        - { launch: md.obsidian, expect: 'frontmost(md.obsidian)', timeout_ms: 15000 }
+        - { press: cmd+n, always: true, expect: 'window.title starts_with "Untitled" && focused.value starts_with "Untitled"', timeout_ms: 10000 }
+        - { press: return, always: true, expect: 'window.title starts_with "Untitled" && focused(role=TextArea) && !(focused.value starts_with "Untitled")', timeout_ms: 5000 }
+        - { type: "{line}", expect: 'window.title starts_with "Untitled" && focused.value contains "{line}"', timeout_ms: 10000 }
+    - via: ui # File > New note pressed by AX, return, typed text
+      steps:
+        - { launch: md.obsidian, expect: 'frontmost(md.obsidian)', timeout_ms: 15000 }
+        - ax_press: { role: MenuItem, title: "New note" }
+          always: true
+          expect: 'window.title starts_with "Untitled" && focused.value starts_with "Untitled"'
+          timeout_ms: 10000
+        - { press: return, always: true, expect: 'window.title starts_with "Untitled" && focused(role=TextArea) && !(focused.value starts_with "Untitled")', timeout_ms: 5000 }
+        - { type: "{line}", expect: 'window.title starts_with "Untitled" && focused.value contains "{line}"', timeout_ms: 10000 }
+
+# Investigation only (temporary): where focus is after a new note, and after
+# one candidate key. Each route makes one empty new note; cleanup trashes it.
+- id: trial.obsidian.probe_focus
+  verb: type
+  triggers:
+    - "probe obsidian focus after a new note"
+  reversible: true
+  status: shadow
+  valid_for: { app: md.obsidian }
+  goal: 'window.title starts_with "Untitled" && focused(role=TextArea)'
+  poll:
+    - 'focused(role=TextArea)'
+    - 'focused.value starts_with "Untitled"'
+    - 'window.title starts_with "Untitled"'
+  routes:
+    - via: ui
+      steps:
+        - { launch: md.obsidian, expect: 'frontmost(md.obsidian)', timeout_ms: 15000 }
+        - { press: cmd+n, always: true, expect: 'window.title starts_with "Untitled"', timeout_ms: 10000 }
+    - via: ui
+      steps:
+        - { launch: md.obsidian, expect: 'frontmost(md.obsidian)', timeout_ms: 15000 }
+        - { press: cmd+n, always: true, expect: 'window.title starts_with "Untitled"', timeout_ms: 10000 }
+        - { press: return, always: true, expect: 'window.title starts_with "Untitled"', timeout_ms: 5000 }
+    - via: ui
+      steps:
+        - { launch: md.obsidian, expect: 'frontmost(md.obsidian)', timeout_ms: 15000 }
+        - { press: cmd+n, always: true, expect: 'window.title starts_with "Untitled"', timeout_ms: 10000 }
+        - { press: down, always: true, expect: 'window.title starts_with "Untitled"', timeout_ms: 5000 }
+    - via: ui
+      steps:
+        - { launch: md.obsidian, expect: 'frontmost(md.obsidian)', timeout_ms: 15000 }
+        - { press: cmd+n, always: true, expect: 'window.title starts_with "Untitled"', timeout_ms: 10000 }
+        - { press: tab, always: true, expect: 'window.title starts_with "Untitled"', timeout_ms: 5000 }

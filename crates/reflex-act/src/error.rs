@@ -64,6 +64,11 @@ pub enum ExecError {
     /// other way of finding the element was tried.
     #[error("the target element was not reached: {0}")]
     Unlocated(Unlocated),
+    /// A keyboard step (`press`, `type`) in drive mode, and the system's
+    /// front process was not the target's (or could not be read) right
+    /// before delivery, still after one activation. Nothing was posted.
+    #[error("{0} is not the app in front: refusing to send keys another app would receive")]
+    WrongAppInFront(reflex_types::AppId),
 }
 
 /// Why the element a gated path names was not reached. Each case has its
@@ -155,6 +160,7 @@ impl ExecError {
             ExecError::ClickDisabled => "click_disabled",
             ExecError::UnknownRoutine(_) => "unknown_routine",
             ExecError::Unlocated(u) => u.kind(),
+            ExecError::WrongAppInFront(_) => "wrong_app_in_front",
         }
     }
 

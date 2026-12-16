@@ -11,6 +11,18 @@ use reflex_types::{
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// The open phrasings, in trigger order.
+const OPEN_VERBS: [&str; 8] = [
+    "open",
+    "launch",
+    "start",
+    "switch to",
+    "go to",
+    "show",
+    "bring up",
+    "focus",
+];
+
 fn app(name: &str, bundle: &str) -> InstalledApp {
     InstalledApp {
         name: name.into(),
@@ -89,15 +101,15 @@ fn installed_apps_get_open_routines_and_hand_written_ones_win() {
     startup.installed_apps = vec![
         app("Example Notes", "dev.example.notes"),
         app("Example Notes", "dev.example.notes"), // same bundle twice
-        app("Vault", "dev.example.vault"),         // opened by vault.open
-        app("Slack", "com.tinyspeck.slackmacgap"), // opened by the bundled map
+        app("Vault", "dev.example.vault"),         // also opened by vault.open
+        app("Slack", "com.tinyspeck.slackmacgap"), // also by the bundled map
         app("Example Notes Copy", "dev.example.notes2"),
         app("Bad {name}", "dev.example.bad"),
     ];
     let store = SqliteStore::open_in_memory().unwrap();
     let report = store.load_at_start(&startup).unwrap();
     assert!(report.is_ok(), "{report}");
-    assert_eq!(report.generated, 2, "{report}");
+    assert_eq!(report.generated, 4, "{report}");
 
     let all = store.all_routines(Some(Status::Active)).unwrap();
     let notes = all
@@ -106,11 +118,7 @@ fn installed_apps_get_open_routines_and_hand_written_ones_win() {
         .expect("generated routine in all_routines");
     assert_eq!(
         notes.triggers,
-        [
-            "open example notes",
-            "launch example notes",
-            "switch to example notes"
-        ]
+        OPEN_VERBS.map(|v| format!("{v} example notes"))
     );
     assert_eq!(notes.verb.as_deref(), Some("open"));
     assert_eq!(notes.source, Source::AppMap);
@@ -123,10 +131,19 @@ fn installed_apps_get_open_routines_and_hand_written_ones_win() {
         notes.routes[0].steps()[0].action.launches_app(),
         Some("dev.example.notes")
     );
-    // vault.open is hand-written: no generated open (a generated quit is
-    // fine, nothing hand-written quits it).
-    assert!(!ids(&store).contains(&"open.dev.example.vault".to_owned()));
-    assert!(!ids(&store).contains(&"open.com.tinyspeck.slackmacgap".to_owned()));
+    // vault.open and slack.open are hand-written: the generated opens keep
+    // only the phrasings those do not have.
+    let vault = all
+        .iter()
+        .find(|r| r.id.as_str() == "open.dev.example.vault")
+        .unwrap();
+    assert!(vault.triggers.contains(&"go to vault".to_owned()));
+    let slack = all
+        .iter()
+        .find(|r| r.id.as_str() == "open.com.tinyspeck.slackmacgap")
+        .unwrap();
+    assert!(!slack.triggers.contains(&"open slack".to_owned()));
+    assert!(slack.triggers.contains(&"focus slack".to_owned()));
 
     // Time-to-done works on a generated routine.
     let rs = store
@@ -151,7 +168,13 @@ fn a_trigger_taken_by_a_hand_written_routine_is_dropped() {
     taken.routes.clear(); // launches nothing: only the trigger clashes
     let out = open_routines(&[app("Mail", "dev.example.othermail")], &[taken]);
     assert_eq!(out.len(), 1);
-    assert_eq!(out[0].triggers, ["launch mail", "switch to mail"]);
+    assert_eq!(
+        out[0].triggers,
+        OPEN_VERBS[1..]
+            .iter()
+            .map(|v| format!("{v} mail"))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -425,7 +448,15 @@ fn installed_apps_get_quit_routines_that_never_overlap_open() {
     // The generated open is unchanged: reversible, no risk.
     assert!(o.reversible);
     assert!(o.routes[0].steps().iter().all(|s| s.risk.is_none()));
-    assert_eq!(q.negatives, ["open obsidian", "launch obsidian"]);
+    assert_eq!(
+        q.negatives,
+        [
+            "open obsidian",
+            "launch obsidian",
+            "switch to obsidian",
+            "go to obsidian"
+        ]
+    );
     assert_eq!(q.opposites, ["open obsidian"]);
     // "close obsidian" is a quit trigger and an open negative, never an
     // open trigger; "open obsidian" the other way round.
@@ -489,4 +520,221 @@ fn a_hand_written_quit_wins_over_the_generated_one() {
         .any(|i| i == "quit.com.google.chrome" || i == "quit.com.apple.mail"));
     let active = store.all_routines(Some(Status::Active)).unwrap();
     assert!(by_id(&active, "quit.md.obsidian").is_some());
+}
+
+fn triggers_of(rs: &[reflex_types::Routine], id: &str) -> Vec<String> {
+    by_id(rs, id)
+        .map(|r| r.triggers.clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn an_app_with_a_qualifier_answers_to_its_short_name() {
+    let apps = [app("T3 Code (Beta)", "com.t3tools.t3code")];
+    let open = open_routines(&apps, &[]);
+    let quit = quit_routines(&apps, &[]);
+    let o = triggers_of(&open, "open.com.t3tools.t3code");
+    for t in [
+        "open t3 code",
+        "switch to t3 code",
+        "go to t3 code",
+        "show t3 code",
+        "bring up t3 code",
+        "focus t3 code",
+        "start t3 code",
+        "open t3 code beta",
+    ] {
+        assert!(o.contains(&t.to_owned()), "{t} missing from {o:?}");
+    }
+    // The full name comes first.
+    assert_eq!(o[0], "open t3 code beta");
+    assert_eq!(o.len(), 16, "8 phrasings x 2 names");
+    let q = triggers_of(&quit, "quit.com.t3tools.t3code");
+    assert!(q.contains(&"quit t3 code".to_owned()));
+    assert!(q.contains(&"close t3 code beta".to_owned()));
+    // "go to x" is never quit, "close x" never open.
+    let qr = by_id(&quit, "quit.com.t3tools.t3code").unwrap();
+    assert!(qr.negatives.contains(&"go to t3 code".to_owned()));
+    assert!(!q.iter().any(|t| t.starts_with("go to")));
+    assert!(!o
+        .iter()
+        .any(|t| t.starts_with("close") || t.starts_with("quit")));
+    assert!(validate_ok(
+        by_id(&open, "open.com.t3tools.t3code").unwrap()
+    ));
+    assert!(validate_ok(qr));
+}
+
+fn validate_ok(r: &reflex_types::Routine) -> bool {
+    r.validate().iter().all(|i| !i.fatal)
+}
+
+#[test]
+fn a_shared_short_name_belongs_to_the_app_whose_full_name_it_is() {
+    let apps = [
+        app("Code", "com.microsoft.VSCode"),
+        app("T3 Code (Beta)", "com.t3tools.t3code"),
+        app("Code Insiders", "com.microsoft.VSCodeInsiders"),
+        app("Xcode", "com.apple.dt.Xcode"),
+        app("Xcode 16", "com.apple.dt.Xcode16"),
+    ];
+    let open = open_routines(&apps, &[]);
+    let all: Vec<String> = open.iter().flat_map(|r| r.triggers.clone()).collect();
+    // "code" is VS Code's own name; nothing else is ever shortened to it.
+    assert!(triggers_of(&open, "open.com.microsoft.vscode").contains(&"open code".to_owned()));
+    assert_eq!(all.iter().filter(|t| *t == "open code").count(), 1);
+    assert!(triggers_of(&open, "open.com.t3tools.t3code").contains(&"open t3 code".to_owned()));
+    // "Xcode 16" would also be "xcode": that is Xcode's full name.
+    assert!(triggers_of(&open, "open.com.apple.dt.xcode").contains(&"open xcode".to_owned()));
+    assert_eq!(
+        triggers_of(&open, "open.com.apple.dt.xcode16"),
+        OPEN_VERBS.map(|v| format!("{v} xcode 16"))
+    );
+}
+
+#[test]
+fn version_digits_and_punctuation_fold_into_spoken_names() {
+    let apps = [
+        app("iTerm2", "com.googlecode.iterm2"),
+        app("Wispr-Flow", "com.electron.wispr-flow"),
+        app("Foo for Mac", "dev.example.foo"),
+    ];
+    let open = open_routines(&apps, &[]);
+    let iterm = triggers_of(&open, "open.com.googlecode.iterm2");
+    assert!(iterm.contains(&"open iterm2".to_owned()));
+    assert!(iterm.contains(&"open iterm".to_owned()));
+    assert!(
+        triggers_of(&open, "open.com.electron.wispr-flow").contains(&"open wispr flow".to_owned())
+    );
+    let foo = triggers_of(&open, "open.dev.example.foo");
+    assert!(foo.contains(&"open foo for mac".to_owned()));
+    assert!(foo.contains(&"open foo".to_owned()));
+}
+
+#[test]
+fn the_bundle_file_name_is_a_name_too() {
+    let mut a = app("Visual Studio Code", "com.example.vscode");
+    a.path = PathBuf::from("VS Code.app");
+    let open = open_routines(&[a], &[]);
+    let o = triggers_of(&open, "open.com.example.vscode");
+    assert_eq!(o[0], "open visual studio code");
+    assert!(o.contains(&"open vs code".to_owned()));
+}
+
+#[test]
+fn a_name_two_apps_share_only_by_a_qualifier_is_dropped_for_both() {
+    let apps = [
+        app("Foo (Beta)", "dev.example.foo.beta"),
+        app("Foo (Nightly)", "dev.example.foo.nightly"),
+    ];
+    let open = open_routines(&apps, &[]);
+    let beta = triggers_of(&open, "open.dev.example.foo.beta");
+    let nightly = triggers_of(&open, "open.dev.example.foo.nightly");
+    assert!(!beta.contains(&"open foo".to_owned()));
+    assert!(!nightly.contains(&"open foo".to_owned()));
+    assert!(beta.contains(&"open foo beta".to_owned()));
+    assert!(nightly.contains(&"open foo nightly".to_owned()));
+
+    // The report counts it; names only when verbose.
+    let store = SqliteStore::open_in_memory().unwrap();
+    let mut startup = Startup {
+        installed_apps: apps.to_vec(),
+        ..Startup::default()
+    };
+    let report = store.load_at_start(&startup).unwrap();
+    assert_eq!(report.name_collisions, 1, "{report}");
+    assert!(report.collided_names.is_empty());
+    startup.verbose = true;
+    let report = store.load_at_start(&startup).unwrap();
+    assert_eq!(report.collided_names, ["foo"]);
+}
+
+#[test]
+fn trigger_counts_stay_bounded() {
+    // A typical app has one name: 8 open and 3 quit triggers.
+    let one = [app("Slackish", "dev.example.slackish")];
+    assert_eq!(open_routines(&one, &[])[0].triggers.len(), 8);
+    assert_eq!(quit_routines(&one, &[])[0].triggers.len(), 3);
+    // Never more than MAX_NAME_VARIANTS names per app.
+    let mut many = app("Foo Bar 2 (Beta)", "dev.example.many");
+    many.path = PathBuf::from("Foo Bar Two Preview.app");
+    let open = open_routines(&[many], &[]);
+    assert!(open[0].triggers.len() <= 8 * reflex_store::MAX_NAME_VARIANTS);
+    // 110 apps: report the total for a typical spread.
+    let apps: Vec<InstalledApp> = (0..110)
+        .map(|i| {
+            let name = if i % 10 == 0 {
+                format!("App{i} Beta")
+            } else {
+                format!("Thing {i}x")
+            };
+            app(&name, &format!("dev.example.app{i}"))
+        })
+        .collect();
+    let total: usize = open_routines(&apps, &[])
+        .iter()
+        .chain(&quit_routines(&apps, &[]))
+        .map(|r| r.triggers.len())
+        .sum();
+    assert!(total <= 110 * 11 * 2, "{total}");
+    eprintln!("triggers for 110 apps: {total}");
+}
+
+#[test]
+fn a_hand_written_open_takes_only_its_own_triggers_and_negatives() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let startup = Startup {
+        installed_apps: vec![
+            app("Calendar", "com.apple.iCal"),
+            app("Google Chrome", "com.google.Chrome"),
+            app("Obsidian", "md.obsidian"),
+            app("Notes", "com.apple.Notes"),
+        ],
+        ..Startup::default()
+    };
+    store.load_at_start(&startup).unwrap();
+    let all = store.all_routines(None).unwrap();
+    let cal = triggers_of(&all, "open.com.apple.ical");
+    assert!(cal.contains(&"go to calendar".to_owned()), "{cal:?}");
+    assert!(!cal.contains(&"open calendar".to_owned()));
+    assert!(!cal.contains(&"switch to calendar".to_owned()));
+    assert!(triggers_of(&all, "calendar.open").contains(&"open calendar".to_owned()));
+    assert!(triggers_of(&all, "open.md.obsidian").contains(&"focus obsidian".to_owned()));
+    assert!(triggers_of(&all, "open.com.apple.notes").contains(&"show notes".to_owned()));
+    // Every generated open trigger is unique across all routines.
+    let mut seen = std::collections::HashSet::new();
+    for r in &all {
+        for t in &r.triggers {
+            assert!(seen.insert(t.clone()), "{t} twice");
+        }
+    }
+    // Quit keeps whole-routine suppression: chrome.quit is shadow on purpose.
+    assert!(!all
+        .iter()
+        .any(|r| r.id.as_str() == "quit.com.google.chrome"));
+    assert!(triggers_of(&all, "open.com.google.chrome").contains(&"go to google chrome".to_owned()));
+
+    // A negative of the app's hand-written routines is never a generated
+    // open trigger.
+    let mut mine = open_routines(&[app("Vault", "dev.example.vault")], &[]).remove(0);
+    mine.id = RoutineId::from("vault.today");
+    mine.triggers = vec!["show today in vault".into()];
+    mine.negatives = vec!["focus vault".into()];
+    mine.routes.clear();
+    mine.valid_for = Some(reflex_types::ValidFor {
+        app: AppId::from("vault"),
+        versions: None,
+    });
+    let mut opener = mine.clone();
+    opener.id = RoutineId::from("vault.open");
+    opener.triggers = vec!["open vault".into()];
+    opener.negatives.clear();
+    opener.routes = open_routines(&[app("Vault", "dev.example.vault")], &[])[0]
+        .routes
+        .clone();
+    let g = open_routines(&[app("Vault", "dev.example.vault")], &[mine, opener]);
+    assert_eq!(g.len(), 1);
+    assert!(!g[0].triggers.contains(&"focus vault".to_owned()));
+    assert!(!g[0].triggers.contains(&"open vault".to_owned()));
+    assert!(g[0].triggers.contains(&"go to vault".to_owned()));
 }

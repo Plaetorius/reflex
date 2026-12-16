@@ -19,6 +19,8 @@ pub mod confirm;
 pub mod doctor;
 pub mod events;
 pub mod fallback;
+pub mod lookup;
+pub mod outcome;
 pub mod paths;
 pub mod protocol;
 pub mod record;

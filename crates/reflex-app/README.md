@@ -285,6 +285,27 @@ and asks for no permission; the permission states are fakes. Glass and
 vibrancy do not render offscreen, so the files show a solid stand-in
 background.
 
+## Apps found on demand
+
+When tier 1 finds no routine and the request starts with one of the open
+phrasings of the generated "open X" routines (open, launch, start, switch
+to, go to, show, bring up, focus; read from the store's generator, not
+copied), the rest is looked up as an app name (`reflex_store::find_app`:
+the system's list of application bundles and the app folders; the query
+never leaves the process). Once per request, cancelled by Esc twice.
+
+- One app: it is added to the catalogue until the next load, the routines
+  are installed again (the same path as a reload), a notice says "Found
+  <name>", and the request is matched again at tier 1, so it runs through
+  the normal path: same gate, same dry run, same records (tier `reflex`).
+  The next identical request matches at once, without a lookup.
+- Several: "Several apps match: A, B, C. Say the full name." (at most 5),
+  outcome `needs_slot`.
+- None, or no routine can open it: unchanged (fallback, or no match).
+
+The path of a found app is never recorded or sent to the shell. Quit and
+close phrasings never trigger a lookup.
+
 ## Vocabulary correction (D35)
 
 `reflex serve` corrects each final transcript through the matcher

@@ -73,6 +73,9 @@ fn run(
         steps_skipped: 1,
         confirmations: 0,
         ok,
+        source: None,
+        dry_run: false,
+        outcome: None,
     }
 }
 

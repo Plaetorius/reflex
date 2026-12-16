@@ -211,11 +211,16 @@ runs in this order, in one transaction:
    allowed (D30) and hidden unless `verbose`.
 3. **`entities.yaml`**, below. A bad entry is skipped; the others load.
 4. **Installed apps**: one `open.<bundle id>` routine per app (triggers
-   `open x`, `launch x`, `switch to x`; goal and check
+   `open x`, `launch x`, `start x`, `switch to x`, `go to x`, `show x`,
+   `bring up x`, `focus x`; goal and check
    `frontmost("<bundle id>")`; verb `open`; one launch-by-bundle-id step;
-   `active`). Hand-written routines win: an app whose bundle id a routine
-   without slots already launches is left out, and a trigger a hand-written
-   routine already has is dropped. These routines are held in memory only,
+   `active`). Hand-written routines win trigger by trigger: a trigger any
+   hand-written routine already has, or that is a negative of one of the
+   app's hand-written routines, is dropped. A hand-written open does not
+   suppress the generated one: `calendar.open` keeps "open calendar" and
+   `open.com.apple.ical` gets "go to calendar" and the other phrasings and
+   names (the same launch step, so it runs even when the hand-written open
+   is shadow). These routines are held in memory only,
    come last in `all_routines`, and are rebuilt by every load.
    The same generator makes one `quit.<bundle id>` routine per app
    (triggers `quit x`, `close x`, `exit x`; one `quit: <bundle id>` step;
@@ -223,11 +228,42 @@ runs in this order, in one transaction:
    since the grammar cannot say "not running"; not reversible, and the step
    declares risk `quit`, so the gate asks for confirmation (`declared:quit`):
    an app that does not ask first can drop unsaved work; `active`). The
-   hand-written quits in the bundled maps keep their own marking. Each generated open lists `quit x`, `close x`, `exit x` as
-   negatives and each quit lists `open x`, `launch x`, so neither can match
-   the other. No quit is generated for Reflex (`dev.reflex.app`), the
+   hand-written quits in the bundled maps keep their own marking. Each
+   generated open lists `quit x`, `close x`, `exit x` as negatives and each
+   quit lists `open x`, `launch x`, `switch to x`, `go to x`, so neither can
+   match the other.
+   `x` is every spoken name of the app, the full display name first (at
+   most `MAX_NAME_VARIANTS`): the display name and the bundle's file name,
+   folded (lower case, punctuation a word break, `&` "and"), without
+   bracketed qualifiers ("T3 Code (Beta)" is also "t3 code"), and with
+   trailing release words (beta, alpha, preview, nightly, canary, dev,
+   insiders, desktop), "for mac" and version numbers taken off ("Xcode 16"
+   is "xcode", "iTerm2" "iterm") unless what is left is a single generic
+   word. A name two installed apps would share is used for neither, unless
+   it is the full name of exactly one of them ("code" stays VS Code's);
+   `report.name_collisions` counts them, `report.collided_names` lists
+   them when `verbose`. No quit is generated for Reflex (`dev.reflex.app`), the
    fixture, the Finder or system UI agents (`NO_GENERATED_QUIT`), and a
-   hand-written quit of the same bundle id wins.
+   hand-written quit of the same bundle id suppresses the generated quit
+   whole (unlike open: `chrome.quit` and `mail.quit` are shadow on purpose,
+   so no quit runs for those apps).
+
+**On-demand app lookup.** `find_app(query)` finds an app the catalogue
+does not know: the Spotlight index (`/usr/bin/mdfind` with fixed arguments
+listing every application bundle; the query never reaches the process) plus
+a fresh scan of the standard app folders, so an app installed after start
+is found. Only `.app` bundles with a bundle id; never Reflex, nested
+bundles (helpers, uninstallers, updaters), `LSUIElement` or
+`LSBackgroundOnly` apps, `/System/Library` outside the scanned folders, or
+an app whose name says it uninstalls or updates. Names fold as above; an
+exact name wins, then every query word in order, then a prefix. One app is
+`AppLookup::One`, several `Many` (at most 5: `/Applications` first, then
+most recently used), none `None`. `find_app_in(query, index, dirs)` takes
+any `AppIndex` (tests use a fake). `open_routine_for(app, handwritten)`
+gives the generated open routine (also for an app with a hand-written
+open: the phrasings that one lacks), and `SqliteStore::add_found_app(app)` adds
+the app to the in-memory catalogue (its open and quit routines, made as at
+start) until the next load. Nothing is logged and paths are not recorded.
 
 The app scan itself is `reflex_ax::scan_url_schemes` (it already reads the
 bundle id, display name and path of every `.app` in a folder and its

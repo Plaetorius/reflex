@@ -69,6 +69,9 @@ fn run(id: &str, text: &str, ok: bool) -> RequestRecord {
         steps_skipped: 0,
         confirmations: 0,
         ok,
+        source: None,
+        dry_run: false,
+        outcome: None,
     }
 }
 

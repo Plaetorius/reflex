@@ -256,6 +256,10 @@ fn a_correction_on_an_irreversible_target_forces_the_prompt_even_when_the_gate_a
     assert!(h.world.action_log().is_empty());
     assert_eq!(h.rec.inner.requests().len(), 1);
     assert!(!h.rec.inner.requests()[0].ok);
+    assert_eq!(
+        h.rec.inner.requests()[0].outcome.as_deref(),
+        Some(reflex_app::outcome::CORRECTION_NOT_CONFIRMED)
+    );
 }
 
 #[test]
@@ -687,6 +691,10 @@ fn scrub_the_request_record_has_the_heard_text() {
     let reqs = h.rec.inner.requests();
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].request, OPEN_MISHEARD, "{:?}", reqs[0]);
+    // The outcome is a fixed kind, never request or screen text.
+    let o = reqs[0].outcome.clone().unwrap();
+    assert!(reflex_app::outcome::ALL.contains(&o.as_str()), "{o}");
+    assert!(!o.contains("garcia") && !o.contains("Garcia") && !o.contains("fixture"));
 }
 
 #[test]

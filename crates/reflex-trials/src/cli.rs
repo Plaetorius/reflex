@@ -34,11 +34,12 @@ pub use mac::{act, observe};
 mod mac {
     use super::*;
     use reflex_act::{Executor, MemoryRecorder, RunContext, RunStatus};
+    use reflex_trials::cleanup;
     use reflex_trials::confirm::TrialConfirmer;
     use reflex_trials::host::{permissions, Host};
     use reflex_trials::observe::{observe as observe_app, Caps, Observation, ObserveConfig};
     use reflex_trials::report::{self, Saved, MACHINE};
-    use reflex_trials::shape::{modal_count, shape_dump, structure_dump};
+    use reflex_trials::shape::{focus_dump, modal_count, shape_dump, structure_dump};
     use reflex_trials::trials::{
         act_table, latency_table, load, load_extras, run_once, step_lines, summarize, trial_for,
         RunResult, RunSpec, MARK,
@@ -269,6 +270,91 @@ mod mac {
         Ok(())
     }
 
+    /// Removes what this run created and marked (see
+    /// `reflex_trials::cleanup`): Obsidian files to the Trash, Notes notes
+    /// to Recently Deleted. Only this run's own markers are used.
+    fn remove_artifacts(runs: &[RunResult]) -> cleanup::Report {
+        let mut report = cleanup::Report::default();
+        let markers_of = |app: &str| -> Vec<String> {
+            runs.iter()
+                .filter(|r| r.app == app && r.mode == "drive")
+                .map(|r| r.marker.clone())
+                .filter(|m| cleanup::is_marker(m))
+                .collect()
+        };
+        let obsidian = markers_of("obsidian");
+        let obsidian_ran = runs
+            .iter()
+            .any(|r| r.app == "obsidian" && r.mode == "drive");
+        if obsidian_ran {
+            // Obsidian writes a note a moment after the last keystroke.
+            std::thread::sleep(Duration::from_secs(3));
+            let since = runs
+                .iter()
+                .filter(|r| r.app == "obsidian")
+                .map(|r| r.started_unix_ms)
+                .min()
+                .map(|ms| std::time::UNIX_EPOCH + Duration::from_millis(ms.saturating_sub(1)));
+            match (cleanup::open_obsidian_vaults(), cleanup::trash_dir(), since) {
+                (Ok(vaults), Some(trash), Some(since)) => {
+                    for v in vaults {
+                        let sel = cleanup::select(&v, &obsidian, since);
+                        report.left_new += sel.left_new;
+                        for c in sel.chosen {
+                            let done = cleanup::move_to_trash(&c.path, &trash).is_ok();
+                            report.items.push(cleanup::Trashed {
+                                app: "obsidian".into(),
+                                reason: c.reason,
+                                marker: c.marker,
+                                done,
+                            });
+                        }
+                    }
+                }
+                (Err(e), _, _) => report.errors.push(e),
+                _ => report
+                    .errors
+                    .push("obsidian: no trash folder or no run start".into()),
+            }
+        }
+        let notes = markers_of("notes");
+        if !notes.is_empty() {
+            match cleanup::delete_notes(&notes) {
+                Ok(n) => report.notes_deleted = n,
+                Err(e) => report.errors.push(format!("notes: {e}")),
+            }
+        }
+        report
+    }
+
+    fn artifacts_text(r: &cleanup::Report) -> String {
+        let mut out = String::from("artifacts removed:\n");
+        for i in &r.items {
+            out.push_str(&format!(
+                "  {} {:?} marker={} {}\n",
+                i.app,
+                i.reason,
+                i.marker.as_deref().unwrap_or("-"),
+                if i.done {
+                    "moved to Trash"
+                } else {
+                    "NOT moved (left)"
+                }
+            ));
+        }
+        out.push_str(&format!(
+            "  notes deleted to Recently Deleted: {}; new files left (not ours): {}; errors: {}\n",
+            r.notes_deleted,
+            r.left_new,
+            if r.errors.is_empty() {
+                "none".into()
+            } else {
+                r.errors.join("; ")
+            }
+        ));
+        out
+    }
+
     /// `act`: phase 2. Dry run unless `--real`.
     pub fn act(args: &Args) -> Result<(), String> {
         let perms = permissions();
@@ -368,7 +454,11 @@ mod mac {
                             host.pin_fixture_pid();
                         }
                         print!("{}", step_lines(&r));
-                        if args.dump && run == 1 && args.real {
+                        if args.dump && args.real && spec.key == "obsidian" {
+                            if let Ok(t) = host.ax.snapshot(&app) {
+                                print!("{}", focus_dump(&t, 12));
+                            }
+                        } else if args.dump && run == 1 && args.real {
                             if let Ok(t) = host.ax.snapshot(&app) {
                                 if spec.key == "calendar" {
                                     println!(
@@ -454,6 +544,13 @@ mod mac {
                 }
             }
         }
+        let removed = if args.real && !args.keep_artifacts {
+            let r = remove_artifacts(&runs);
+            println!("{}", artifacts_text(&r));
+            Some(r)
+        } else {
+            None
+        };
         let rows = summarize(&runs);
         println!("\n{}", act_table(&rows));
         if runs.iter().any(|r| !r.first_true_ms.is_empty()) {
@@ -497,6 +594,9 @@ mod mac {
         if args.real {
             command.push_str(" --real");
         }
+        if args.keep_artifacts {
+            command.push_str(" --keep-artifacts");
+        }
         if let Some(t) = &args.tag {
             command.push_str(&format!(" --tag {t}"));
         }
@@ -507,6 +607,7 @@ mod mac {
             runs: &'a [RunResult],
             cleanup: &'a [String],
             stopped: &'a Option<String>,
+            artifacts_removed: &'a Option<reflex_trials::cleanup::Report>,
         }
         let name = match (&args.tag, args.real) {
             (Some(t), _) => format!(
@@ -527,6 +628,7 @@ mod mac {
                     runs: &runs,
                     cleanup: &cleanup,
                     stopped: &stopped,
+                    artifacts_removed: &removed,
                 },
             },
         )?;

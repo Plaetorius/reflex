@@ -196,6 +196,29 @@ pub struct RequestRecord {
     pub confirmations: u32,
     /// Whether the request reached its goal.
     pub ok: bool,
+    /// How the request arrived, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<RequestSource>,
+    /// True when the run was a dry run: nothing was delivered, so `ok` is
+    /// false by construction and says nothing about the routine.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+    /// Why the request ended as it did, as a short fixed kind such as
+    /// `no_match`, `not_confirmed`, `check_failed`, `permission` or
+    /// `stopped`. Never free text: no request text, no screen text, no
+    /// path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+}
+
+/// How a request arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestSource {
+    /// Typed into the command field or the command line.
+    Typed,
+    /// Spoken and transcribed on this machine.
+    Spoken,
 }
 
 impl RequestRecord {

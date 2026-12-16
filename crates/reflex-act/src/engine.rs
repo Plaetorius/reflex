@@ -10,11 +10,11 @@
 //! changed it runs the gate again on the fresh state. The sink then gets a
 //! selector pinned to the exact node the gate judged.
 
-use crate::outcome::{secrets_of, REDACTED};
 use crate::resolve::{
     action_for_record, control_char_problem, dialog_context, landing_path, pinned_action,
     press_label, selector_of, target_kind, TargetKind,
 };
+use crate::results::{secrets_of, REDACTED};
 use crate::{
     ExecError, Executor, RouteSkip, RouteUsed, RunContext, RunOutcome, RunStatus, SkipReason,
     StepOutcome, StepStatus,
@@ -76,9 +76,9 @@ fn is_live(exec: &Executor) -> bool {
     exec.mode != ExecMode::DryRun
 }
 
-/// True when the action reaches whatever app is frontmost: keyboard,
-/// scroll and pixel input in drive mode goes to the HID level, not to the
-/// target process.
+/// True when the action needs the target in front: in drive mode, keys
+/// (posted to the target process, but meant for its focused window),
+/// scroll and pixel input (at the HID level).
 fn posts_to_frontmost(exec: &Executor, action: &StepAction) -> bool {
     exec.mode == ExecMode::Drive
         && matches!(
@@ -569,6 +569,7 @@ struct Draft<'a> {
     before: Option<AxTree>,
     after: Option<AxTree>,
     passed_late: bool,
+    unreadable: bool,
     check_timeout: Option<Duration>,
     user_pause: Duration,
     confirm_wait: Duration,
@@ -620,6 +621,7 @@ impl<'a> Draft<'a> {
             before: None,
             after: None,
             passed_late: false,
+            unreadable: false,
             check_timeout: None,
             user_pause: Duration::ZERO,
             confirm_wait: Duration::ZERO,
@@ -790,6 +792,7 @@ impl<'a> Draft<'a> {
             after: self.after,
             deliveries: self.deliveries,
             passed_late: self.passed_late,
+            unreadable: self.unreadable,
             check_timeout: self.check_timeout,
             user_pause: self.user_pause,
             confirm_wait: self.confirm_wait,
@@ -934,6 +937,57 @@ fn before_delivery(exec: &Executor, cancel: &CancelToken, d: &mut Draft<'_>) -> 
         }
         None => Some(StepStatus::Stopped),
     }
+}
+
+/// True for keys: in drive mode they reach whichever app has the keyboard,
+/// so they leave only while the target is proven in front.
+fn sends_keys(exec: &Executor, action: &StepAction) -> bool {
+    exec.mode == ExecMode::Drive && matches!(action, StepAction::Press(_) | StepAction::Type(_))
+}
+
+/// Whether `app` is the app in front now, read at this moment: with the
+/// [`reflex_ax::QuickCheck`] the system's front process against the app's
+/// pinned one; without it the source's front app name, then a fresh tree's
+/// `frontmost` (the system's front process at capture). Anything not
+/// proven, unread included, is "not in front".
+fn front_now(exec: &Executor, app: &AppId) -> bool {
+    let p = Predicate::Frontmost(app.clone());
+    if exec.quick.is_some() {
+        return tree_free(exec, app, &p) == Truth::True;
+    }
+    tree_free(exec, app, &p) == Truth::True || exec.source.snapshot(app).is_ok_and(|t| t.frontmost)
+}
+
+/// Right before keys leave (every delivery and every retry): the target
+/// must be in front at this moment, whatever an earlier step or check
+/// proved. If not, the existing activation is tried once (bounded by the
+/// app control's own timeout) and the front read again; still not in
+/// front, or unreadable, nothing is posted.
+fn keys_go_to_target(exec: &Executor, app: &AppId, d: &mut Draft<'_>) -> Result<(), ExecError> {
+    if front_now(exec, app) {
+        return Ok(());
+    }
+    let Some(apps) = exec.apps.as_ref() else {
+        d.notes
+            .push("the target was not in front right before the keys: nothing sent".to_owned());
+        return Err(ExecError::WrongAppInFront(app.clone()));
+    };
+    let activated = apps.activate(app);
+    if activated.is_ok() && front_now(exec, app) {
+        d.notes.push(
+            "the target was not in front right before the keys: activated it once more".to_owned(),
+        );
+        return Ok(());
+    }
+    d.notes.push(match activated {
+        Ok(()) => "the target was not in front right before the keys, nor after one activation:                    nothing sent"
+            .to_owned(),
+        Err(e) => format!(
+            "the target was not in front right before the keys and could not be activated ({}):              nothing sent",
+            ExecError::from(e).kind()
+        ),
+    });
+    Err(ExecError::WrongAppInFront(app.clone()))
 }
 
 /// Reads the target again and assesses it. Time goes to the observation
@@ -1118,6 +1172,11 @@ fn execute(
     };
     d.before = state;
     let background = exec.mode == ExecMode::Background;
+    if sends_keys(exec, &delivered) {
+        if let Err(e) = keys_go_to_target(exec, app, &mut d) {
+            return d.finish(StepStatus::Failed(e));
+        }
+    }
     // The sink acts on the process the gate judged, and refuses another.
     let to = sink_app(&delivered, app, sc.named_app);
     let (result, precise) =
@@ -1212,6 +1271,7 @@ fn check_and_recover(
     };
     let mut outcome = wait_check(exec, app, predicate, timeout, cancel);
     loop {
+        d.unreadable = false;
         let failure = match outcome {
             CheckOutcome::Passed {
                 app_response,
@@ -1229,10 +1289,13 @@ fn check_and_recover(
                 return StepStatus::Stopped;
             }
             CheckOutcome::TimedOut => format!("timed out after {} ms", timeout.as_millis()),
-            CheckOutcome::Error(e) if heals_by_waiting(&e) => format!(
-                "the app's state could not be read within {} ms: {e}",
-                timeout.as_millis()
-            ),
+            CheckOutcome::Error(e) if heals_by_waiting(&e) => {
+                d.unreadable = true;
+                format!(
+                    "the app's state could not be read within {} ms: {e}",
+                    timeout.as_millis()
+                )
+            }
             CheckOutcome::Error(e) => format!("the check failed: {e}"),
         };
 
@@ -1278,6 +1341,13 @@ fn check_and_recover(
                 };
             }
             let background = exec.mode == ExecMode::Background;
+            if sends_keys(exec, delivery.action) {
+                if let Err(e) = keys_go_to_target(exec, app, d) {
+                    d.check = Some(record(d, false));
+                    d.after = again;
+                    return StepStatus::Failed(e);
+                }
+            }
             let to = sink_app(delivery.action, app, d.sc.named_app);
             let (sent, precise) =
                 crate::delivery::with_target(delivery.identity.pid, d.before.as_ref(), || {
@@ -1384,6 +1454,10 @@ struct RunFacts {
     /// A risk-labelled step was delivered: the run must not be handed to a
     /// fallback that could repeat it.
     risky_delivered: bool,
+    /// The goal held before anything was sent.
+    goal_already_true: bool,
+    /// The goal could not be read until its timeout.
+    goal_unreadable: bool,
 }
 
 pub(crate) fn run_routine(
@@ -1447,12 +1521,39 @@ pub(crate) fn run_routine(
         steps_skipped: count(skipped_steps),
         confirmations: count(confirmations),
         ok,
+        source: None,
+        dry_run: out.status == RunStatus::DryRun,
+        outcome: Some(
+            crate::outcome::of_run(&out, facts.goal_already_true, facts.goal_unreadable).to_owned(),
+        ),
     };
     if let Some(r) = &exec.recorder {
         r.record_request(&request);
     }
     out.request = Some(request);
     out
+}
+
+/// The outcome kind of a plan: dry run, else the first step that did not
+/// end done or skipped, else the goal's wait, else done.
+fn plan_outcome(
+    exec: &Executor,
+    steps: &[StepOutcome],
+    goal: Option<&'static str>,
+) -> &'static str {
+    if !is_live(exec) {
+        return crate::outcome::DRY_RUN;
+    }
+    if let Some(s) = steps
+        .iter()
+        .find(|s| !matches!(s.status, StepStatus::Done | StepStatus::Skipped))
+    {
+        return crate::outcome::of_step(s);
+    }
+    if steps.is_empty() {
+        return crate::outcome::ENGINE_ERROR;
+    }
+    goal.unwrap_or(crate::outcome::DONE)
 }
 
 fn count(n: usize) -> u32 {
@@ -1521,6 +1622,8 @@ fn run_routine_inner(
         app: None,
         done_unix_ms: None,
         risky_delivered: false,
+        goal_already_true: false,
+        goal_unreadable: false,
     };
     let fatal: Vec<String> = routine
         .validate()
@@ -1618,6 +1721,7 @@ fn run_routine_inner(
                 });
             }
             facts.done_unix_ms = Some(reflex_types::now_unix_ms());
+            facts.goal_already_true = true;
             out.notes.push(GOAL_ALREADY_TRUE.to_owned());
             return (finish_run(out, RunStatus::Done, start), facts);
         }
@@ -1720,6 +1824,10 @@ fn run_routine_inner(
                     }
                     CheckOutcome::Cancelled => RunStatus::Stopped,
                     other => 'goal: {
+                        facts.goal_unreadable = matches!(
+                            &other,
+                            CheckOutcome::Error(e) if heals_by_waiting(e)
+                        );
                         let fresh = exec.source.snapshot(app);
                         let truth = fresh.as_ref().ok().map(|t| reflex_ax::judge(goal, t));
                         // Unread, a front-only goal is still judged
@@ -1904,13 +2012,20 @@ pub(crate) fn finish_plan(
         && steps
             .iter()
             .all(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped));
+    let mut goal_outcome = None;
     let done = match (is_live(exec) && steps_ok, goal, &app) {
         (false, _, _) => None,
         (true, Some(goal), Some(app)) => {
-            match wait_check(exec, app, goal, exec.config.check_timeout, cancel) {
-                CheckOutcome::Passed { .. } => Some(reflex_types::now_unix_ms()),
-                _ => None,
-            }
+            let waited = wait_check(exec, app, goal, exec.config.check_timeout, cancel);
+            let done = waited.passed().then(reflex_types::now_unix_ms);
+            goal_outcome = Some(match waited {
+                CheckOutcome::Passed { .. } => crate::outcome::DONE,
+                CheckOutcome::Cancelled => crate::outcome::STOPPED,
+                CheckOutcome::Error(e) if heals_by_waiting(&e) => crate::outcome::APP_UNREACHABLE,
+                CheckOutcome::Error(AxError::NotTrusted) => crate::outcome::PERMISSION,
+                _ => crate::outcome::CHECK_FAILED,
+            });
+            done
         }
         // A goal with no app to read cannot be checked.
         (true, Some(_), None) => None,
@@ -1939,6 +2054,9 @@ pub(crate) fn finish_plan(
                 .count(),
         ),
         ok: done.is_some(),
+        source: None,
+        dry_run: !is_live(exec),
+        outcome: Some(plan_outcome(exec, steps, goal_outcome).to_owned()),
     };
     if let Some(r) = &exec.recorder {
         r.record_request(&request);

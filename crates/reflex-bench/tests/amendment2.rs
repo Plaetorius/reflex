@@ -75,6 +75,9 @@ fn request(id: &str, route: &str, ttd_ms: Option<u64>, skipped: u32) -> RequestR
         steps_skipped: skipped,
         confirmations: 0,
         ok: ttd_ms.is_some(),
+        source: None,
+        dry_run: false,
+        outcome: None,
     }
 }
 

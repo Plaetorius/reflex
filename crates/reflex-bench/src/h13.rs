@@ -541,6 +541,9 @@ pub fn run_one(
             steps_skipped,
             confirmations: 0,
             ok,
+            source: None,
+            dry_run: false,
+            outcome: None,
         },
     }));
     Ok(H13Row {
