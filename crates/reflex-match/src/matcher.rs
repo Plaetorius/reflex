@@ -182,6 +182,83 @@ impl std::fmt::Debug for Matcher {
     }
 }
 
+/// Verbs whose request takes an app away rather than needing it running.
+pub const EXIT_VERBS: &[&str] = &[
+    "quit", "close", "hide", "minimize", "minimise", "exit", "switch",
+];
+
+/// Direct calls that close, minimize or hide the front app's window.
+const EXIT_CALLS: &[&str] = &["window.close", "window.minimize", "app.hide"];
+
+/// Apple system UI helpers, by lowercase bundle id. They have no Dock
+/// presence of their own: a quit, close or hide routine never targets one
+/// by name (a misheard "close chrome" heard as "close control" must not
+/// quit Mission Control). Their other routines (show Mission Control)
+/// stay.
+pub const SYSTEM_HELPERS: &[&str] = &[
+    "com.apple.dock",
+    "com.apple.exposelauncher",
+    "com.apple.launchpad.launcher",
+    "com.apple.apps.launcher",
+    "com.apple.loginwindow",
+    "com.apple.controlcenter",
+    "com.apple.spotlight",
+    "com.apple.systemuiserver",
+    "com.apple.notificationcenterui",
+    "com.apple.windowmanager",
+    "com.apple.wallpaper.agent",
+    "com.apple.coreservices.uiagent",
+];
+
+/// True for a system UI helper's bundle id ([`SYSTEM_HELPERS`]).
+pub fn system_helper(bundle: &str) -> bool {
+    SYSTEM_HELPERS.contains(&bundle.to_lowercase().as_str())
+}
+
+/// True when a routine takes its app away instead of needing it running:
+/// switch back, a quit routine, an exit verb (its own or its frame's,
+/// `frame_verb`), a quit step, a close, minimize or hide call, or a goal
+/// that holds only with the app gone or hidden.
+pub fn takes_app_away(r: &Routine, frame_verb: Option<&str>) -> bool {
+    let id = r.id.as_str();
+    id == "switch.back"
+        || id.starts_with("quit.")
+        || r.verb
+            .as_deref()
+            .into_iter()
+            .chain(frame_verb)
+            .any(|v| EXIT_VERBS.contains(&v))
+        || r.routes
+            .iter()
+            .flat_map(Route::steps)
+            .any(|s| match &s.action {
+                reflex_types::StepAction::Quit(_) => true,
+                reflex_types::StepAction::Call { name, .. } => EXIT_CALLS.contains(&name.as_str()),
+                _ => false,
+            })
+        || r.goal.as_deref().is_some_and(|g| {
+            let g = g.replace(' ', "");
+            g.contains("!frontmost(") || g.contains("!running(") || g.contains("hidden(")
+        })
+}
+
+/// The app a routine acts on: its `valid_for` app, else the app of its
+/// first quit step.
+fn routine_app(r: &Routine) -> Option<String> {
+    r.valid_for
+        .as_ref()
+        .map(|v| v.app.as_str().to_owned())
+        .or_else(|| {
+            r.routes
+                .iter()
+                .flat_map(Route::steps)
+                .find_map(|s| match &s.action {
+                    reflex_types::StepAction::Quit(a) => Some(a.clone()),
+                    _ => None,
+                })
+        })
+}
+
 /// Most nodes of the front window put into a tier 2 question. A cap on
 /// prompt length, not a measured optimum.
 pub const SCREEN_NODES: usize = 60;
@@ -267,6 +344,13 @@ impl Matcher {
         frames: Frames,
         config: MatchConfig,
     ) -> Result<Self, MatchError> {
+        // A system UI helper is never quit, closed or hidden by name.
+        let routines: Vec<Routine> = routines
+            .into_iter()
+            .filter(|r| {
+                !(takes_app_away(r, None) && routine_app(r).is_some_and(|a| system_helper(&a)))
+            })
+            .collect();
         let mut names: Vec<CandidateItem> = Vec::new();
         let mut app_names = AppNames::new();
         if let Some(src) = candidates {
@@ -886,9 +970,22 @@ impl Matcher {
                     }
                     // A hidden launch has an external effect: never for an
                     // irreversible frame or routine, never on a negated
-                    // request, never for a step made redundant.
-                    let launch_ok =
-                        !m.irreversible && !irreversible_verb && !negated && dropped[i].is_none();
+                    // request, never for a step made redundant, and never
+                    // for a request that takes an app away (quit, close,
+                    // hide, minimize, switch back): launching the app it
+                    // quits would start it.
+                    let frame_verb = c.result.frame.as_ref().map(|f| f.verb.as_str());
+                    let launch_ok = !m.irreversible
+                        && !irreversible_verb
+                        && !negated
+                        && dropped[i].is_none()
+                        && !c.words.iter().any(|w| EXIT_VERBS.contains(&w.as_str()))
+                        && !takes_app_away(&routine, frame_verb)
+                        && !self
+                            .tier1
+                            .frames()
+                            .of_routine(&routine)
+                            .is_some_and(|f| EXIT_VERBS.contains(&f.verb.as_str()));
                     if let (true, Some(app)) = (launch_ok, &m.app) {
                         if let Some(bundle) = self.bundle_of(app) {
                             if !self.utt.launched.iter().any(|(_, b)| *b == bundle) {

@@ -24,6 +24,16 @@ preparation, an `Escalate` to tier 3.
   irreversible frame, gets no externally effective prepare: no hidden launch
   and no tier 3 connection. It commits only after the final transcript. If
   any clause of a request is irreversible, the whole request waits.
+- A request that takes an app away never asks for a hidden launch
+  (`takes_app_away`, `EXIT_VERBS`): a quit, close, hide, minimize, exit or
+  switch word in the clause; such a verb on the routine or its frame; a
+  quit step; a `window.close`, `window.minimize` or `app.hide` call; a goal
+  that holds only with the app gone or hidden; switch back. Saying "quit
+  chrome" with Chrome closed must not start Chrome.
+- Apple system UI helpers (`SYSTEM_HELPERS`: Dock, Mission Control,
+  Launchpad, loginwindow, Control Center, Spotlight and others) lose their
+  quit, close and hide routines at build: a misheard "close control" never
+  quits Mission Control. Their other routines (open Mission Control) stay.
 - When the final transcript contradicts a commit, `Correct` names the
   committed routine and, when it is known, the opposite routine to undo it.
   `undo: None` means the caller must tell the user that nothing can undo it

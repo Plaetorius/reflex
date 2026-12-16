@@ -33,6 +33,8 @@ pub struct Executor {
     pub(crate) mode: ExecMode,
     pub(crate) speed: SpeedMode,
     pub(crate) config: ExecConfig,
+    /// Launches in flight, apps quit, launches to undo, across requests.
+    pub(crate) life: Arc<crate::prepare::AppLife>,
 }
 
 impl std::fmt::Debug for Executor {
@@ -151,6 +153,7 @@ impl Executor {
                 mode: ExecMode::default(),
                 speed: SpeedMode::default(),
                 config: ExecConfig::default(),
+                life: Arc::default(),
             },
         }
     }

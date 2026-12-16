@@ -253,7 +253,40 @@ is never quit. Each launch and quit is logged as an `ActionRecord` (a
 process starts). PREPARE is refused (`ExecError::PrepareRefused`) for an
 irreversible routine (`reversible: false`) or verb frame
 (`RiskClass::Irreversible`), and does nothing in dry run, after a stop, or
-without an `AppControl`. On macOS the hidden launch uses an
+without an `AppControl`.
+
+**Launches that land late, and quits.** A hidden launch can still be in
+flight when the request commits (a cold start takes seconds;
+LaunchServices finishes a launch it did not confirm within the launch
+timeout, and queues one for an app still terminating). The executor keeps
+one record of app lifecycles across requests (`prepare::AppLife`):
+
+- PREPARE is also refused for a routine or frame whose effect does not
+  need the app running (`prepare::no_launch_reason`: a `quit`, `close`,
+  `hide`, `exit`, `minimize`... verb or alias; a `quit` step or a
+  `window.close`, `window.minimize`, `app.hide` call in any route; a goal
+  that holds only with the app not running or hidden), whatever the caller
+  asks, and for an app Reflex quit in the last `RECENT_QUIT` (10 s).
+- A launch whose call returned an error still counts as launched. `release`
+  quits every unused launch at once and keeps watching it for
+  `UNDO_WINDOW` (20 s): if it lands later, it is quit then. A launch step of
+  the app in the same request counts as use (an open routine whose app is a
+  slot is not marked used by the caller).
+- A quit step (done, or skipped because the app is not running, also when
+  the whole routine is skipped as "goal already true") neutralizes every
+  launch of the app Reflex has in flight (quit when it lands) and waits a
+  settle (the check timeout, at most `QUIT_SETTLE_CAP`, 1 s) for the app to
+  stay gone: one that comes back is quit once more; one still running then
+  fails the step. A later launch step of the app cancels the undo.
+- Apps are compared by bundle identifier (`AppControl::bundle_id`, default
+  none: by name), so `chrome` and `com.google.Chrome` are one app.
+- On macOS a quit that the app refuses while it finishes launching
+  (`terminate` returns NO) is asked again until accepted, at most
+  `QUIT_ACCEPT_WAIT` (5 s).
+- The retry rule re-sends a `launch` only when no later step of the route
+  quits an app.
+
+Tests: tests/app_lifecycle.rs. On macOS the hidden launch uses an
 `NSWorkspaceOpenConfiguration` with `activates = NO`, `hides = YES`,
 `addsToRecentItems = NO`, `promptsUserIfNeeded = NO`,
 `createsNewApplicationInstance = NO` (yes when the app is pinned to a bundle

@@ -1645,6 +1645,95 @@ fn execute(
     sc: &StepCtx<'_>,
     cancel: &CancelToken,
 ) -> StepOutcome {
+    // A launch step wants the app: no earlier quit or unused preparation
+    // may undo it.
+    if is_live(exec) {
+        if let Ok(StepAction::Launch(app)) = step.action.render(slots) {
+            exec.life.wanted(&exec.app_key(&AppId::from(app)));
+        }
+    }
+    let mut outcome = execute_step(exec, step, slots, sc, cancel);
+    // Also when skipped because the app was not running: a launch of it
+    // may be in flight.
+    if let (StepAction::Quit(app), StepStatus::Done | StepStatus::Skipped, true) =
+        (&outcome.record.action, &outcome.status, is_live(exec))
+    {
+        let app = AppId::from(app.as_str());
+        after_quit(exec, &app, sc, cancel, &mut outcome);
+    }
+    outcome
+}
+
+/// The longest wait after a quit to see the app stay gone.
+pub(crate) const QUIT_SETTLE_CAP: Duration = Duration::from_millis(1000);
+
+/// After a quit step passed: every launch of the app Reflex still has in
+/// flight is undone when it lands (a watcher, [`crate::prepare::UNDO_WINDOW`]),
+/// and the app must stay gone for a settle (the check timeout, at most
+/// [`QUIT_SETTLE_CAP`]). One that comes back is quit once more; one still
+/// running at the end of the settle fails the step: never "done" while the
+/// app is there.
+fn after_quit(
+    exec: &Executor,
+    app: &AppId,
+    sc: &StepCtx<'_>,
+    cancel: &CancelToken,
+    outcome: &mut StepOutcome,
+) {
+    let key = exec.app_key(app);
+    let Some(apps) = exec.apps.as_ref() else {
+        exec.life.quit(&key);
+        return;
+    };
+    if let Some(generation) = exec.life.quit(&key) {
+        outcome.notes.push(format!(
+            "a launch of {app} was in flight: it is quit if it lands"
+        ));
+        crate::prepare::watch_and_undo(
+            apps.clone(),
+            exec.life.clone(),
+            exec.recorder.clone(),
+            sc.ctx.clone(),
+            app.clone(),
+            key,
+            generation,
+        );
+    }
+    let settle = exec.config.check_timeout.min(QUIT_SETTLE_CAP);
+    let started = Instant::now();
+    let mut requit = false;
+    let mut running = false;
+    while started.elapsed() < settle && !cancel.is_cancelled() {
+        running = apps.is_running(app).unwrap_or(false);
+        if running && !requit {
+            requit = true;
+            outcome.notes.push(format!(
+                "{app} came back after the quit: quitting it once more"
+            ));
+            let _ = apps.quit(app);
+        }
+        std::thread::sleep(exec.config.poll.min(Duration::from_millis(50)));
+    }
+    if started.elapsed() >= settle {
+        running = apps.is_running(app).unwrap_or(false);
+    }
+    if running {
+        outcome.status = StepStatus::CheckFailed {
+            explanation: format!(
+                "{app} was quit but is running again after {} ms",
+                settle.as_millis()
+            ),
+        };
+    }
+}
+
+fn execute_step(
+    exec: &Executor,
+    step: &Step,
+    slots: &SlotValues,
+    sc: &StepCtx<'_>,
+    cancel: &CancelToken,
+) -> StepOutcome {
     let mut d = Draft::new(exec, step, sc);
 
     // a. Stop, and in drive mode wait for the user to be idle.
@@ -2294,7 +2383,8 @@ fn check_and_recover(
 /// `later` holds the actions of the route's steps after this one (`None`:
 /// not known, as for a streamed plan step).
 ///
-/// - `launch`: a running app launched again stays as it is.
+/// - `launch`: a running app launched again stays as it is; only when no
+///   later step quits an app (a late copy would start it again).
 /// - `ax_focus`: only when every later step is typed text, which leaves
 ///   the focus where it is (a late focus then moves nothing).
 /// - `ax_set`: only as the route's last step (a late copy sets the same
@@ -2305,7 +2395,10 @@ fn check_and_recover(
 /// presses, menu choices, scrolls, clicks, quits and calls.
 pub(crate) fn resend_is_safe(action: &StepAction, later: Option<&[StepAction]>) -> bool {
     match action {
-        StepAction::Launch(_) => true,
+        // A later quit of the app would be undone by a late copy.
+        StepAction::Launch(_) => {
+            later.is_some_and(|l| !l.iter().any(|a| matches!(a, StepAction::Quit(_))))
+        }
         StepAction::AxFocus(_) => {
             later.is_some_and(|l| l.iter().all(|a| matches!(a, StepAction::Type(_))))
         }
@@ -2698,8 +2791,32 @@ fn run_routine_inner(
                     &sc,
                     tree.as_ref(),
                 );
+                // A quit whose goal already holds (the app is not running)
+                // may still have a launch of the app in flight: neutralized,
+                // and the app must stay gone for the settle.
+                let mut came_back = None;
+                if is_live(exec) {
+                    for o in &mut out.steps {
+                        if let StepAction::Quit(a) = o.record.action.clone() {
+                            after_quit(exec, &AppId::from(a.as_str()), &sc, cancel, o);
+                            if let StepStatus::CheckFailed { explanation } = &o.status {
+                                came_back.get_or_insert_with(|| explanation.clone());
+                            }
+                        }
+                    }
+                }
                 for o in &out.steps {
                     send(exec, &o.record);
+                }
+                if let Some(explanation) = came_back {
+                    out.route = Some(RouteUsed {
+                        index,
+                        rung: route.rung(),
+                    });
+                    return (
+                        finish_run(out, RunStatus::CheckFailed { explanation }, start),
+                        facts,
+                    );
                 }
                 out.route = Some(RouteUsed {
                     index,

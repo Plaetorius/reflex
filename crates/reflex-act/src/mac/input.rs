@@ -368,6 +368,10 @@ pub const DEFAULT_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(2);
 /// Default wait for LaunchServices to report a launch.
 pub const DEFAULT_LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long a quit keeps asking an app that refuses it because it is still
+/// finishing its launch.
+pub const QUIT_ACCEPT_WAIT: Duration = Duration::from_secs(5);
+
 impl Default for MacInput {
     fn default() -> Self {
         Self::new()
@@ -1002,7 +1006,19 @@ impl MacInput {
     fn quit(&self, name: &str) -> Result<(), ActError> {
         for app in self.instances(name)? {
             // Normal termination: the app may ask to save. Never forced.
-            app.terminate();
+            // An app still finishing its launch refuses (`terminate`
+            // returns false) and would stay: asked again until it accepts,
+            // at most `QUIT_ACCEPT_WAIT`.
+            let started = Instant::now();
+            while !app.terminate() && !app.isTerminated() {
+                if started.elapsed() >= QUIT_ACCEPT_WAIT {
+                    return Err(ActError::Platform(format!(
+                        "{name} did not accept the quit within {} ms (still launching?)",
+                        QUIT_ACCEPT_WAIT.as_millis()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
         Ok(())
     }
@@ -1385,6 +1401,10 @@ impl AppControl for MacInput {
 
     fn quit(&self, app: &AppId) -> Result<(), ActError> {
         MacInput::quit(self, app.as_str())
+    }
+
+    fn bundle_id(&self, app: &AppId) -> Option<String> {
+        MacInput::bundle_id(self, app.as_str())
     }
 
     fn pid(&self, app: &AppId) -> Option<Result<Option<i32>, ActError>> {

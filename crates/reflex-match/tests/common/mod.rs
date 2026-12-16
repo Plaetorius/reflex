@@ -236,6 +236,11 @@ pub fn app(name: &str, bundle: &str) -> InstalledApp {
 
 /// A store and matcher over the bundled maps with these installed apps.
 pub fn with_apps(apps: &[(&str, &str)]) -> Matcher {
+    with_apps_and(apps, Vec::new())
+}
+
+/// [`with_apps`] with extra routines.
+pub fn with_apps_and(apps: &[(&str, &str)], extra: Vec<reflex_types::Routine>) -> Matcher {
     let list: Vec<InstalledApp> = apps.iter().map(|(n, b)| app(n, b)).collect();
     let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
     store
@@ -245,7 +250,8 @@ pub fn with_apps(apps: &[(&str, &str)]) -> Matcher {
             verbose: false,
         })
         .expect("load");
-    let routines = store.all_routines(None).expect("routines");
+    let mut routines = store.all_routines(None).expect("routines");
+    routines.extend(extra);
     let cands = StaticCandidates(
         list.iter()
             .map(|a| CandidateItem::app(&a.name, &a.bundle_id))

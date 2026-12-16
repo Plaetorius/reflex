@@ -7,12 +7,47 @@
 //! posted. A [`Preparation`] remembers which apps Reflex launched during
 //! the utterance, so [`Executor::release`] quits only those that turned out
 //! unused, and never an app that was running before.
+//!
+//! **App lifecycle.** A hidden launch may still be in flight when the
+//! request commits (a cold start takes seconds; LaunchServices finishes a
+//! launch it did not confirm in time, and queues one for an app that is
+//! still terminating). The executor keeps one [`AppLife`] across requests:
+//!
+//! - nothing is prepared for a routine or frame whose effect does not need
+//!   the app running (quit, close, hide: [`no_launch_reason`]), nor for an
+//!   app quit in the last [`RECENT_QUIT`];
+//! - a prepared launch not used by the request is undone, also when it
+//!   lands after the request ended: a watcher quits it when it appears,
+//!   within [`UNDO_WINDOW`];
+//! - a quit step of an app neutralizes every launch of it Reflex has in
+//!   flight (they are quit when they appear) and waits a settle to see the
+//!   app stay gone; a launch step of the app cancels that.
+//!
+//! Apps are compared by bundle identifier when the app control can name it
+//! ([`AppControl::bundle_id`]), so `chrome` and `com.google.Chrome` are one
+//! app.
 
 use crate::{ExecError, Executor, RunContext};
 use reflex_types::{
-    ActError, ActionRecord, AppId, Clocks, ExecMode, RiskClass, Routine, StepAction, VerbFrame,
+    ActError, ActionRecord, AppId, Clocks, ExecMode, Predicate, Recorder, RiskClass, Routine,
+    StepAction, VerbFrame,
 };
-use std::time::Instant;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long after Reflex quit an app no preparation launches it: a launch
+/// of an app that is still terminating is queued by the system and
+/// relaunches it once it is gone.
+pub const RECENT_QUIT: Duration = Duration::from_secs(10);
+
+/// How long a launch Reflex no longer wants (unused, or quit since) is
+/// watched for: it is quit if it appears within this window. Longer than a
+/// cold start of a large app.
+pub const UNDO_WINDOW: Duration = Duration::from_secs(20);
+
+/// How often the watcher looks.
+const WATCH_POLL: Duration = Duration::from_millis(100);
 
 /// Launching, finding and quitting apps without showing anything. The
 /// input sink cannot carry this (its trait only delivers actions), so it is
@@ -48,6 +83,212 @@ pub trait AppControl: Send + Sync {
         let _ = app;
         None
     }
+    /// The bundle identifier `app` names (`chrome` and
+    /// `com.google.Chrome` name the same one), when this control knows it.
+    /// The default knows none: apps are then compared by name.
+    fn bundle_id(&self, app: &AppId) -> Option<String> {
+        let _ = app;
+        None
+    }
+}
+
+/// What the executor knows about apps across requests: launches it started
+/// that may still land, apps it quit, launches it no longer wants. Keyed by
+/// [`Executor::app_key`].
+#[derive(Debug, Default)]
+pub(crate) struct AppLife {
+    apps: Mutex<HashMap<String, Life>>,
+}
+
+#[derive(Debug, Default)]
+struct Life {
+    /// Reflex quit the app at this time.
+    quit_at: Option<Instant>,
+    /// Reflex launched the app on purpose (a launch or open step) at this
+    /// time: a preparation of it is used.
+    wanted_at: Option<Instant>,
+    /// A launch Reflex started may still land until then.
+    in_flight_until: Option<Instant>,
+    /// Any launch that lands before then is quit.
+    undo_until: Option<Instant>,
+    /// Bumped by every change of intent: a watcher stops when it changes.
+    generation: u64,
+}
+
+impl AppLife {
+    fn with<T>(&self, key: &str, f: impl FnOnce(&mut Life) -> T) -> T {
+        let mut apps = self.apps.lock().unwrap_or_else(|e| e.into_inner());
+        f(apps.entry(key.to_owned()).or_default())
+    }
+
+    /// A hidden launch was started; it may land until the undo window ends.
+    fn launching(&self, key: &str) {
+        self.with(key, |l| {
+            l.in_flight_until = Some(Instant::now() + UNDO_WINDOW)
+        });
+    }
+
+    /// The app was quit by a step. Every launch of it in flight is undone
+    /// when it lands. Returns the watcher generation, when one is needed.
+    pub(crate) fn quit(&self, key: &str) -> Option<u64> {
+        self.with(key, |l| {
+            let now = Instant::now();
+            l.quit_at = Some(now);
+            l.generation += 1;
+            let in_flight = l.in_flight_until.is_some_and(|t| t > now);
+            in_flight.then(|| {
+                l.undo_until = l.in_flight_until;
+                l.generation
+            })
+        })
+    }
+
+    /// A step launched or opened the app on purpose: nothing undoes it.
+    pub(crate) fn wanted(&self, key: &str) {
+        self.with(key, |l| {
+            l.wanted_at = Some(Instant::now());
+            l.quit_at = None;
+            l.undo_until = None;
+            l.generation += 1;
+        });
+    }
+
+    /// An unused preparation: undo its launch when it lands. Returns the
+    /// watcher generation.
+    fn undo(&self, key: &str) -> u64 {
+        self.with(key, |l| {
+            l.undo_until = Some(Instant::now() + UNDO_WINDOW);
+            l.generation += 1;
+            l.generation
+        })
+    }
+
+    fn recently_quit(&self, key: &str) -> bool {
+        self.with(key, |l| {
+            l.quit_at.is_some_and(|t| t.elapsed() < RECENT_QUIT)
+        })
+    }
+
+    fn wanted_since(&self, key: &str, since: Instant) -> bool {
+        self.with(key, |l| l.wanted_at.is_some_and(|t| t >= since))
+    }
+
+    /// Whether a watcher started at `generation` should still undo.
+    fn undoing(&self, key: &str, generation: u64) -> bool {
+        self.with(key, |l| {
+            l.generation == generation && l.undo_until.is_some_and(|t| t > Instant::now())
+        })
+    }
+}
+
+/// Quits `app` whenever it appears until the watch is cancelled
+/// ([`AppLife::undoing`] turns false) or its window ends. On its own
+/// thread: the request is not held up.
+pub(crate) fn watch_and_undo(
+    apps: Arc<dyn AppControl>,
+    life: Arc<AppLife>,
+    recorder: Option<Arc<dyn Recorder>>,
+    ctx: RunContext,
+    app: AppId,
+    key: String,
+    generation: u64,
+) {
+    let _ = std::thread::Builder::new()
+        .name("reflex-undo-launch".into())
+        .spawn(move || {
+            let mut last_quit: Option<Instant> = None;
+            while life.undoing(&key, generation) {
+                if apps.is_running(&app).unwrap_or(false)
+                    && last_quit.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                {
+                    let started = Instant::now();
+                    let result = apps.quit(&app);
+                    log_record(
+                        recorder.as_deref(),
+                        &ctx,
+                        StepAction::Quit(app.to_string()),
+                        started,
+                        &result,
+                    );
+                    last_quit = Some(Instant::now());
+                }
+                std::thread::sleep(WATCH_POLL);
+            }
+        });
+}
+
+/// Why nothing may be launched in advance for `routine` or `frame`: their
+/// effect does not need the app running (it quits, closes or hides it, or
+/// its goal is that the app is not running or is hidden). `None` when a
+/// launch may help.
+pub fn no_launch_reason(routine: Option<&Routine>, frame: Option<&VerbFrame>) -> Option<String> {
+    if let Some(f) = frame {
+        let mut verbs = std::iter::once(&f.verb).chain(&f.aliases);
+        if let Some(v) = verbs.find(|v| stops_app(v)) {
+            return Some(format!("the frame {v:?} does not need the app running"));
+        }
+    }
+    let r = routine?;
+    if let Some(Ok(goal)) = r.goal_predicate() {
+        if wants_gone(&goal, false) {
+            return Some(format!(
+                "the goal of {} is that the app is not running or hidden",
+                r.id
+            ));
+        }
+    }
+    let quits = r.routes.iter().any(|route| {
+        route.steps().iter().any(|s| match &s.action {
+            StepAction::Quit(_) => true,
+            StepAction::Call { name, .. } => STOPPING_CALLS.contains(&name.as_str()),
+            _ => false,
+        })
+    });
+    quits.then(|| format!("{} quits, closes or hides the app", r.id))
+}
+
+/// Verbs whose effect is that the app stops, closes or goes away.
+const STOPPING_VERBS: &[&str] = &[
+    "quit",
+    "close",
+    "hide",
+    "exit",
+    "kill",
+    "terminate",
+    "force quit",
+    "shut",
+    "stop",
+    "minimize",
+    "minimise",
+];
+
+/// Direct calls that close or hide the app's window or the app.
+const STOPPING_CALLS: &[&str] = &[
+    crate::system::WINDOW_CLOSE,
+    crate::system::WINDOW_MINIMIZE,
+    crate::system::APP_HIDE,
+];
+
+fn stops_app(verb: &str) -> bool {
+    let v = verb.trim().to_lowercase();
+    STOPPING_VERBS
+        .iter()
+        .any(|s| v == *s || v.starts_with(&format!("{s} ")))
+}
+
+/// True when `p` (under `negated` negations) holds only with an app not
+/// running, or hidden.
+fn wants_gone(p: &Predicate, negated: bool) -> bool {
+    match p {
+        Predicate::Running(_) => negated,
+        Predicate::Hidden(_) => !negated,
+        Predicate::Not(inner) => wants_gone(inner, !negated),
+        Predicate::All(ps) if !negated => ps.iter().any(|p| wants_gone(p, false)),
+        Predicate::Any(ps) if !negated => ps.iter().all(|p| wants_gone(p, false)),
+        Predicate::All(ps) => ps.iter().all(|p| wants_gone(p, true)),
+        Predicate::Any(ps) => ps.iter().any(|p| wants_gone(p, true)),
+        _ => false,
+    }
 }
 
 /// What one utterance prepared. Create one per utterance; hand it to
@@ -58,6 +299,7 @@ pub struct Preparation {
     launched: Vec<AppId>,
     running_before: Vec<AppId>,
     used: Vec<AppId>,
+    started: Instant,
 }
 
 impl Preparation {
@@ -68,6 +310,7 @@ impl Preparation {
             launched: Vec::new(),
             running_before: Vec::new(),
             used: Vec::new(),
+            started: Instant::now(),
         }
     }
 
@@ -87,10 +330,6 @@ impl Preparation {
         if !self.used.contains(app) {
             self.used.push(app.clone());
         }
-    }
-
-    fn knows(&self, app: &AppId) -> bool {
-        self.launched.contains(app) || self.running_before.contains(app)
     }
 }
 
@@ -125,10 +364,16 @@ impl Executor {
     /// unless it is running. Callable on a partial transcript.
     ///
     /// Refused ([`ExecError::PrepareRefused`]) for an irreversible routine
-    /// or frame: those prepare nothing with an effect. Refused after a stop
-    /// request. Never asks the gate or the confirmer, never posts input.
-    /// Each launch is logged as one [`ActionRecord`] (a process starts);
-    /// dry run logs nothing and launches nothing.
+    /// or frame: those prepare nothing with an effect; for a routine or
+    /// frame whose effect does not need the app running
+    /// ([`no_launch_reason`]: quit, close, hide), whatever the caller asks;
+    /// and for an app Reflex quit in the last [`RECENT_QUIT`] (a launch of
+    /// an app still terminating is queued and relaunches it). Refused after
+    /// a stop request. Never asks the gate or the confirmer, never posts
+    /// input. Each launch is logged as one [`ActionRecord`] (a process
+    /// starts); dry run logs nothing and launches nothing. A launch that
+    /// returned an error may still land later: it counts as launched, so
+    /// [`Executor::release`] undoes it when unused.
     pub fn prepare(
         &self,
         prep: &mut Preparation,
@@ -146,11 +391,22 @@ impl Executor {
                 f.verb
             )));
         }
+        if let Some(why) = no_launch_reason(what.routine, what.frame) {
+            return Err(ExecError::PrepareRefused(why));
+        }
         if self.kill.stop_requested() {
             return Err(ActError::Stopped.into());
         }
-        if prep.knows(what.app) {
+        let key = self.app_key(what.app);
+        let knows = |list: &[AppId]| list.iter().any(|a| self.app_key(a) == key);
+        if knows(&prep.launched) || knows(&prep.running_before) {
             return Ok(Prepared::AlreadyPrepared);
+        }
+        if self.life.recently_quit(&key) {
+            return Err(ExecError::PrepareRefused(format!(
+                "{} was quit moments ago: a launch now could start it again",
+                what.app
+            )));
         }
         if self.mode == ExecMode::DryRun {
             return Ok(Prepared::DryRun);
@@ -164,6 +420,10 @@ impl Executor {
             return Ok(Prepared::AlreadyRunning);
         }
         let started = Instant::now();
+        self.life.launching(&key);
+        // Counted before the result: a launch LaunchServices did not
+        // confirm in time may still land, and must be undone if unused.
+        prep.launched.push(what.app.clone());
         let result = apps.launch_hidden(what.app);
         self.log(
             prep,
@@ -172,27 +432,62 @@ impl Executor {
             &result,
         );
         result?;
-        prep.launched.push(what.app.clone());
         Ok(Prepared::Launched)
     }
 
-    /// Ends a preparation: quits every app Reflex launched during the
-    /// utterance that was not marked used. An app that was running before
-    /// is never quit. Returns the apps asked to quit.
+    /// The key apps are compared by: the bundle identifier when the app
+    /// control knows it, else the name in lowercase.
+    pub(crate) fn app_key(&self, app: &AppId) -> String {
+        self.apps
+            .as_ref()
+            .and_then(|a| a.bundle_id(app))
+            .unwrap_or_else(|| app.as_str().to_owned())
+            .trim()
+            .to_lowercase()
+    }
+
+    /// Ends a preparation: undoes every launch Reflex started during the
+    /// utterance that was not used: not marked used, and not launched or
+    /// opened on purpose by a step since the utterance began. A running
+    /// one is quit now; one still in flight is watched and quit when it
+    /// appears (within [`UNDO_WINDOW`], unless a later launch step wants
+    /// it). The quit is asked at once in any case. An app that was running before is never quit. Apps are
+    /// compared by bundle identifier when known. Returns the apps undone.
     pub fn release(&self, prep: Preparation) -> Vec<AppId> {
         let Some(apps) = self.apps.as_ref() else {
             return Vec::new();
         };
-        let unused: Vec<AppId> = prep
-            .launched
-            .iter()
-            .filter(|a| !prep.used.contains(a) && !prep.running_before.contains(a))
-            .cloned()
-            .collect();
-        for app in &unused {
+        let keys =
+            |list: &[AppId]| -> Vec<String> { list.iter().map(|a| self.app_key(a)).collect() };
+        let (used, before) = (keys(&prep.used), keys(&prep.running_before));
+        let mut unused: Vec<AppId> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for app in &prep.launched {
+            let key = self.app_key(app);
+            if used.contains(&key)
+                || before.contains(&key)
+                || seen.contains(&key)
+                || self.life.wanted_since(&key, prep.started)
+            {
+                continue;
+            }
+            seen.push(key.clone());
+            let generation = self.life.undo(&key);
+            // Quit now (nothing happens to an app that is not there yet).
             let started = Instant::now();
             let result = apps.quit(app);
             self.log(&prep, StepAction::Quit(app.to_string()), started, &result);
+            // Still in flight, or a second copy queued: quit when it lands.
+            watch_and_undo(
+                apps.clone(),
+                self.life.clone(),
+                self.recorder.clone(),
+                prep.ctx.clone(),
+                app.clone(),
+                key,
+                generation,
+            );
+            unused.push(app.clone());
         }
         unused
     }
@@ -204,35 +499,45 @@ impl Executor {
         started: Instant,
         result: &Result<(), ActError>,
     ) {
-        let Some(recorder) = &self.recorder else {
-            return;
-        };
-        let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let record = ActionRecord {
-            request_id: prep.ctx.request_id.clone(),
-            ts_unix_ms: reflex_types::now_unix_ms(),
-            request: prep.ctx.request.clone(),
-            tier: prep.ctx.tier,
-            routine: prep.ctx.routine.clone(),
-            step_index: 0,
-            rung: action.rung(),
-            action,
-            // A preparation acts in the background, whatever the mode.
-            mode: ExecMode::Background,
-            clocks: Clocks {
-                dispatch_us: Some(micros),
-                ..Clocks::default()
-            },
-            check: None,
-            gate: None,
-            confirmation: None,
-            retries: 0,
-            usage: Default::default(),
-            local_model_calls: 0,
-            ok: result.is_ok(),
-            error: result.as_ref().err().map(|e| e.to_string()),
-            skipped: false,
-        };
-        recorder.record(&record);
+        log_record(self.recorder.as_deref(), &prep.ctx, action, started, result);
     }
+}
+
+fn log_record(
+    recorder: Option<&dyn Recorder>,
+    ctx: &RunContext,
+    action: StepAction,
+    started: Instant,
+    result: &Result<(), ActError>,
+) {
+    let Some(recorder) = recorder else {
+        return;
+    };
+    let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let record = ActionRecord {
+        request_id: ctx.request_id.clone(),
+        ts_unix_ms: reflex_types::now_unix_ms(),
+        request: ctx.request.clone(),
+        tier: ctx.tier,
+        routine: ctx.routine.clone(),
+        step_index: 0,
+        rung: action.rung(),
+        action,
+        // A preparation acts in the background, whatever the mode.
+        mode: ExecMode::Background,
+        clocks: Clocks {
+            dispatch_us: Some(micros),
+            ..Clocks::default()
+        },
+        check: None,
+        gate: None,
+        confirmation: None,
+        retries: 0,
+        usage: Default::default(),
+        local_model_calls: 0,
+        ok: result.is_ok(),
+        error: result.as_ref().err().map(|e| e.to_string()),
+        skipped: false,
+    };
+    recorder.record(&record);
 }
