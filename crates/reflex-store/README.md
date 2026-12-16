@@ -319,18 +319,45 @@ Terms the speech model may mishear, kept locally for the corrector in
   the directory name and the remotes' repository names from `.git/config`.
   A dependency is `ProjectName` (local only) unless there is positive
   evidence it is a public registry package; only then is it `Project`
-  (may get cloud spoken forms). One function decides
-  (`is_public_dependency`):
+  (may get cloud spoken forms). "Public" here means **no redirect was
+  found**, not "proven public": there are many ways to point a package
+  manager at another registry, and this checks the ones listed below. The
+  deterministic spoken forms are made on the machine for every term and
+  need none of this. One function decides (`is_public_dependency`):
 
   | Ecosystem | Public only when |
   |---|---|
-  | Cargo | a plain version, or `{ version, features, optional, default-features }`; no `[registries]`/`[source]` in the manifest and no registry or source in `.cargo/config(.toml)` |
-  | Poetry | the same, with `extras`, `python`, `markers`; no package index anywhere in the project's Python files |
-  | npm | an unscoped name with a plain semver range; no `publishConfig.registry`, no `workspaces`, no `.npmrc` naming a registry, no `pnpm-workspace.yaml` |
-  | Python (PEP 508) | name, extras, version and marker only; no `-r`/`-i`/`-e`/index option, no `tool.uv` index or sources, no Poetry/PDM source, no `uv.toml`, `poetry.toml` or `pip.conf` |
-  | Go | a module under `golang.org/x/`, `google.golang.org/`, `k8s.io/`, `sigs.k8s.io/` or `go.uber.org/` (vanity domains of one organisation each); github.com and other general hosts are private; no `go.env` |
+  | Cargo | a plain version, or `{ version, features, optional, default-features }` (no `package` rename); no `[registries]`, `[source]`, `[patch]` or `[replace]` in the manifest |
+  | Poetry | the same, with `extras`, `python`, `markers` |
+  | npm | an unscoped name with a plain semver range; no `publishConfig.registry`, no `workspaces` |
+  | Python (PEP 508) | name, extras, version and marker only; no option line in `requirements.txt`, no `tool.uv` index or sources, no Poetry/PDM source |
+  | Go | a module under `golang.org/x/`, `google.golang.org/`, `k8s.io/`, `sigs.k8s.io/` or `go.uber.org/` (vanity domains of one organisation each); github.com and other general hosts are private |
   | Swift | never: a `url:` package may be on any git host |
 
+  An ecosystem is also entirely private when a redirect is found in:
+
+  - registry configuration in the project directory or any ancestor up to
+    the repository root (the nearest one holding `.git`; never above home):
+    `.cargo/config(.toml)`, `.npmrc`, `.yarnrc.yml`, `.yarnrc`,
+    `bunfig.toml` (naming a registry, scope, source or patch), and
+    `pnpm-workspace.yaml`, `uv.toml`, `poetry.toml`, `pip.conf`, `pip.ini`,
+    `go.env` (present at all);
+  - user-level configuration: the Cargo home's `config(.toml)`,
+    `~/.npmrc`, `~/.yarnrc(.yml)`, `~/.bunfig.toml`, pip's `pip.conf`
+    (XDG, `~/.pip`, `~/Library/Application Support/pip`), uv's `uv.toml`,
+    Poetry's `config.toml`, Go's `env` file;
+  - the environment: `CARGO_REGISTRIES_*`, `CARGO_REGISTRY_*`,
+    `CARGO_SOURCE_*`, `npm_config_*registry*`, `YARN_NPM_REGISTRY*`,
+    `BUN_CONFIG_REGISTRY`, `PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`,
+    `PIP_FIND_LINKS`, `PIP_CONFIG_FILE`, `UV_INDEX*`, `UV_DEFAULT_INDEX`,
+    `POETRY_REPOSITORIES_*`, `GOPRIVATE`, `GONOSUMDB`, `GONOPROXY`,
+    `GOPROXY`, `GOINSECURE`, `GOENV`, when set and not empty.
+
+  A configuration file that exists but cannot be read (a symbolic link,
+  too large) counts as a redirect. These files are read only to decide,
+  never for names; no path or content is kept. `project_terms(dir)` uses
+  this process's home and environment; `project_terms_in(dir, &env)` takes
+  them explicitly (tests use an empty one).
   A manifest line the scanner cannot read makes that ecosystem's names
   private. The project's own names (directory, remotes, package names,
   workspace members) are always `ProjectName`. A name found both ways is

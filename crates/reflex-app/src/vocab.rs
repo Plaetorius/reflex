@@ -259,6 +259,59 @@ pub fn redact(text: &str, hidden: &[(String, String)]) -> String {
     out
 }
 
+/// The percent-encoding `reflex_types::render_url` gives a slot value: every
+/// byte but `A-Z a-z 0-9 - . _ ~` as `%XX`, upper-case hex.
+pub fn percent_encode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char);
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// The forms a name takes once rendered: as is, percent-encoded (as
+/// `render_url` does), percent-encoded with `+` for spaces (form
+/// encoding), and escaped inside a quoted predicate or a debug rendering
+/// (`"` as `\"`, `\` as `\\`).
+///
+/// Always four forms in the same order, so the forms of a hidden name pair
+/// by position with the forms of what was heard. Removing duplicates here
+/// would shift or shorten one list against the other and leave a form
+/// unredacted; [`redact_all`] drops repeated hidden forms after pairing.
+fn encoded_forms(name: &str) -> [String; 4] {
+    let pct = percent_encode(name);
+    let debug = format!("{name:?}");
+    let escaped = debug[1..debug.len() - 1].to_owned();
+    let plus = pct.replace("%20", "+");
+    [name.to_owned(), pct, plus, escaped]
+}
+
+/// [`redact`] for every rendered form of each hidden name (see
+/// [`percent_encode`]): each form is replaced by the same form of what was
+/// heard. A second net behind redacting the values before rendering.
+pub fn redact_all(text: &str, hidden: &[(String, String)]) -> String {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for (canonical, heard) in hidden {
+        if canonical.is_empty() {
+            continue;
+        }
+        for (c, h) in encoded_forms(canonical)
+            .into_iter()
+            .zip(encoded_forms(heard))
+        {
+            if !pairs.iter().any(|(x, _)| *x == c) {
+                pairs.push((c, h));
+            }
+        }
+    }
+    redact(text, &pairs)
+}
+
 /// A correction made fit to leave the session (a record, the log, the
 /// store), by [`scrub`].
 #[derive(Debug, Clone, PartialEq)]

@@ -7,7 +7,7 @@
 //! action records through and holds request records back, and the session
 //! writes exactly one merged record when the request ends.
 
-use reflex_types::{ActionRecord, Recorder, RequestRecord, Tier};
+use reflex_types::{ActionRecord, Predicate, Recorder, RequestRecord, Routine, SlotValues, Tier};
 use std::sync::{Arc, Mutex};
 
 /// A recorder that forwards action records and keeps request records for
@@ -23,6 +23,9 @@ pub struct Capture {
     /// in every string of an action record (request, action, check
     /// predicate, anything else) before it is forwarded.
     hidden: Mutex<Vec<(String, String)>>,
+    /// The routine running and its slot values, so a record's action and
+    /// check can be rendered again from redacted values.
+    rendering: Mutex<Option<(Routine, SlotValues)>>,
 }
 
 impl std::fmt::Debug for Capture {
@@ -39,6 +42,7 @@ impl Capture {
             requests: Mutex::new(Vec::new()),
             text: Mutex::new(None),
             hidden: Mutex::new(Vec::new()),
+            rendering: Mutex::new(None),
         }
     }
 
@@ -54,6 +58,13 @@ impl Capture {
     pub fn set_hidden(&self, hidden: Vec<(String, String)>) {
         if let Ok(mut h) = self.hidden.lock() {
             *h = hidden;
+        }
+    }
+
+    /// Sets (or clears) the routine running and its slot values.
+    pub fn set_rendering(&self, rendering: Option<(Routine, SlotValues)>) {
+        if let Ok(mut r) = self.rendering.lock() {
+            *r = rendering;
         }
     }
 
@@ -90,6 +101,9 @@ impl Recorder for Capture {
         }
         let hidden = self.hidden.lock().map(|h| h.clone()).unwrap_or_default();
         if !hidden.is_empty() {
+            if let Some((routine, slots)) = self.rendering.lock().ok().and_then(|x| x.clone()) {
+                rerender(&mut r, &routine, &slots, &hidden);
+            }
             r = redact_record(&r, &hidden);
         }
         self.inner.record(&r);
@@ -102,30 +116,84 @@ impl Recorder for Capture {
     }
 }
 
+/// Slot values with every hidden name replaced by what was heard.
+fn redact_slots(slots: &SlotValues, hidden: &[(String, String)]) -> Option<SlotValues> {
+    let mut v = serde_json::to_value(slots).ok()?;
+    walk(&mut v, hidden);
+    serde_json::from_value(v).ok()
+}
+
+fn walk(v: &mut serde_json::Value, hidden: &[(String, String)]) {
+    match v {
+        serde_json::Value::String(s) => *s = crate::vocab::redact_all(s, hidden),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|x| walk(x, hidden)),
+        serde_json::Value::Object(o) => o.values_mut().for_each(|x| walk(x, hidden)),
+        _ => {}
+    }
+}
+
+/// Redaction at the typed level, before any rendering: the step the record
+/// is of is found in the routine (the route whose step at that index
+/// renders to the recorded action), then its action and the check's
+/// predicate (the step's `expect` or the routine's goal) are rendered again
+/// from redacted slot values. URL encoding and predicate escaping then
+/// apply to values that hold no hidden name.
+fn rerender(
+    r: &mut ActionRecord,
+    routine: &Routine,
+    slots: &SlotValues,
+    hidden: &[(String, String)],
+) {
+    if r.routine.as_ref() != Some(&routine.id) {
+        return;
+    }
+    let Some(redacted) = redact_slots(slots, hidden) else {
+        return;
+    };
+    for route in &routine.routes {
+        let steps = route.steps();
+        let Some(step) = steps.get(r.step_index) else {
+            continue;
+        };
+        if step.action.render(slots).ok().as_ref() != Some(&r.action) {
+            continue;
+        }
+        if let Ok(a) = step.action.render(&redacted) {
+            r.action = a;
+        }
+        if let Some(check) = r.check.as_mut() {
+            for template in step.expect.iter().chain(routine.goal.iter()) {
+                let Ok(p) = template.parse::<Predicate>() else {
+                    continue;
+                };
+                if let (Ok(o), Ok(n)) = (p.render(slots), p.render(&redacted)) {
+                    let (o, n) = (o.to_string(), n.to_string());
+                    if check.predicate.contains(&o) {
+                        check.predicate = check.predicate.replace(&o, &n);
+                    }
+                }
+            }
+        }
+        return;
+    }
+}
+
 /// The record with every hidden name replaced in every string it holds.
 /// Goes through its JSON form so no field (a text slot of the action, the
 /// check predicate, a gate reason, an error) is missed. Should the record
 /// not round-trip, the strings that are known to carry text are redacted
 /// and the action is dropped to a redacted copy.
 fn redact_record(r: &ActionRecord, hidden: &[(String, String)]) -> ActionRecord {
-    fn walk(v: &mut serde_json::Value, hidden: &[(String, String)]) {
-        match v {
-            serde_json::Value::String(s) => *s = crate::vocab::redact(s, hidden),
-            serde_json::Value::Array(a) => a.iter_mut().for_each(|x| walk(x, hidden)),
-            serde_json::Value::Object(o) => o.values_mut().for_each(|x| walk(x, hidden)),
-            _ => {}
-        }
-    }
     let back = serde_json::to_value(r).ok().and_then(|mut v| {
         walk(&mut v, hidden);
         serde_json::from_value::<ActionRecord>(v).ok()
     });
     back.unwrap_or_else(|| {
         let mut c = r.clone();
-        c.request = crate::vocab::redact(&c.request, hidden);
+        c.request = crate::vocab::redact_all(&c.request, hidden);
         c.action = c.action.redacted();
         c.check = None;
-        c.error = c.error.map(|e| crate::vocab::redact(&e, hidden));
+        c.error = c.error.map(|e| crate::vocab::redact_all(&e, hidden));
         c
     })
 }
@@ -206,6 +274,101 @@ mod tests {
     /// An action record as the executor writes it for "open the fixture
     /// conversation with Maria Garcia": the name is in the check predicate.
     const OPEN: &str = r#"{"request_id":"r-1","ts_unix_ms":1,"request":"open the fixture conversation with Maria Garcia","tier":"reflex","routine":"fixture.open_conversation","step_index":0,"action":{"ax_set":{"target":{"identifier":"search"},"value":"Maria Garcia"}},"rung":"link","mode":"drive","clocks":{"connection_us":null,"observation_us":null,"transport_us":null,"inference_us":null,"dispatch_us":143,"app_response_us":0,"feedback_us":11},"check":{"predicate":"window.title == \"Fixture - Maria Garcia\"","kind":"predicate","passed":true},"gate":{"verdict":"allow","reasons":[],"countdown_ms":0},"confirmation":null,"retries":0,"usage":{"calls":0,"tokens_in":0,"tokens_out":0,"cost_usd":null},"local_model_calls":0,"skipped":false,"ok":true,"error":null}"#;
+
+    /// A routine whose link carries the name in its URL and whose check
+    /// quotes it.
+    fn routine() -> Routine {
+        let route = reflex_types::Route::Link {
+            open: "reflextest://search?q={who}".into(),
+            expect: Some(r#"window.title == "Search - {who}""#.into()),
+            then: Vec::new(),
+        };
+        serde_json::from_value(serde_json::json!({
+            "id": "test.find",
+            "triggers": ["find {who} in test"],
+            "reversible": true,
+            "routes": [route],
+        }))
+        .unwrap()
+    }
+
+    fn strings(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::String(s) => out.push(s.clone()),
+            serde_json::Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
+            serde_json::Value::Object(o) => o.values().for_each(|x| strings(x, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn a_hidden_name_leaves_no_field_in_any_rendered_form() {
+        let name = r#"Zed "Z" Corp"#;
+        let heard = "said corp";
+        let routine = routine();
+        let mut slots = SlotValues::new();
+        slots.insert("who".into(), reflex_types::SlotValue::Text(name.into()));
+        // What the executor writes: rendered from the real values.
+        let step = &routine.routes[0].steps()[0];
+        let mut record: ActionRecord = serde_json::from_str(OPEN).unwrap();
+        record.routine = Some(routine.id.clone());
+        record.step_index = 0;
+        record.action = step.action.render(&slots).unwrap();
+        let predicate: Predicate = step.expect.as_ref().unwrap().parse().unwrap();
+        record.check.as_mut().unwrap().predicate = predicate.render(&slots).unwrap().to_string();
+        let forms = [
+            name.to_owned(),
+            crate::vocab::percent_encode(name),
+            crate::vocab::percent_encode(name).replace("%20", "+"),
+            r#"Zed \"Z\" Corp"#.to_owned(),
+        ];
+        let rendered = serde_json::to_value(&record).unwrap();
+        let mut all = Vec::new();
+        strings(&rendered, &mut all);
+        assert!(
+            forms
+                .iter()
+                .any(|f| all.iter().any(|s| s.contains(f.as_str()))),
+            "the test record holds the name: {all:?}"
+        );
+        let hidden = vec![(name.to_owned(), heard.to_owned())];
+        // With the routine known (typed level), and without (string net).
+        for with_rendering in [true, false] {
+            let inner = Arc::new(reflex_act::MemoryRecorder::new());
+            let capture = Capture::new(inner.clone());
+            capture.set_hidden(hidden.clone());
+            if with_rendering {
+                capture.set_rendering(Some((routine.clone(), slots.clone())));
+            }
+            capture.record(&record);
+            let out = serde_json::to_value(&inner.records()[0]).unwrap();
+            let mut all = Vec::new();
+            strings(&out, &mut all);
+            for f in &forms {
+                assert!(
+                    !all.iter().any(|s| s.contains(f.as_str())),
+                    "{f:?} in {all:?} (typed level: {with_rendering})"
+                );
+                assert!(
+                    !all.iter().any(|s| s.to_lowercase().contains("zed")),
+                    "{all:?} (typed level: {with_rendering})"
+                );
+            }
+            if with_rendering {
+                let r = &inner.records()[0];
+                assert_eq!(
+                    r.action,
+                    step.action
+                        .render(&{
+                            let mut s = SlotValues::new();
+                            s.insert("who".into(), reflex_types::SlotValue::Text(heard.into()));
+                            s
+                        })
+                        .unwrap()
+                );
+            }
+        }
+    }
 
     #[test]
     fn hidden_names_leave_no_field_of_an_action_record() {

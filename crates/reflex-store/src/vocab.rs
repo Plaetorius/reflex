@@ -20,7 +20,7 @@ use crate::yaml::{read_limited, FileIssue};
 use reflex_types::{Alias, AliasOrigin, StoreError, Term, TermSource};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Generates the spoken forms of a term when it is first added. Owned by
 /// the caller (the generator lives in `reflex-match`).
@@ -1198,10 +1198,19 @@ fn uses_workspace(spec: &str) -> bool {
 /// Cargo.toml.
 fn cargo_names(text: &str, out: &mut Scan) {
     let (entries, tables, clean) = toml_entries(text);
+    // Registries, source replacement, and any [patch] or [replace] table
+    // (which can swap any crate for another) leave no Cargo name public.
     if !clean
-        || tables
-            .iter()
-            .any(|t| t == "registries" || t.starts_with("registries.") || t.starts_with("source"))
+        || tables.iter().any(|t| {
+            t == "registries"
+                || t.starts_with("registries.")
+                || t == "source"
+                || t.starts_with("source.")
+                || t == "patch"
+                || t.starts_with("patch.")
+                || t == "replace"
+                || t.starts_with("replace.")
+        })
     {
         out.cargo_clean = false;
     }
@@ -1216,8 +1225,6 @@ fn cargo_names(text: &str, out: &mut Scan) {
             for m in quoted(&e.value) {
                 out.own.extend(last_segment(m));
             }
-        } else if t.starts_with("patch.") || t == "replace" {
-            out.own([e.key.split('.').next().unwrap_or(&e.key)]);
         } else if t == "workspace.dependencies" || t.starts_with("workspace.dependencies.") {
             group_dep(&mut workspace, t, "workspace.dependencies", e);
         } else if let Some(base) = dep_table(t) {
@@ -1504,28 +1511,190 @@ fn side_file(dir: &Path, rel: &[&str]) -> Result<Option<String>, ()> {
     read_limited(&path).map(Some).map_err(drop)
 }
 
-/// The terms of a project directory: names of dependencies that are
-/// public registry packages (see [`is_public_dependency`]: private unless
-/// proven public) as [`TermSource::Project`], and everything else as
-/// [`TermSource::ProjectName`], local only: the project's own names (the
-/// directory, the remotes' repositories in `.git/config`, the package names
-/// its manifests declare, workspace members) and every dependency without
-/// positive evidence of a public registry. A name found both ways is
-/// private.
-///
-/// The manifests read are `Cargo.toml`, `package.json`, `pyproject.toml`,
-/// `requirements.txt`, `go.mod` and `Package.swift`, those present at the
-/// top of `dir`; these files only decide privacy and give no names:
-/// `.cargo/config.toml` (or `.cargo/config`), `.npmrc`,
-/// `pnpm-workspace.yaml`, `uv.toml`, `poetry.toml`, `pip.conf` and
-/// `go.env`. Which directory is active is the caller's business.
-///
-/// Reads only those files and `.git/config`, directly inside `dir`, each a
-/// regular file of at most [`crate::MAX_FILE_BYTES`] and never through a
-/// symbolic link; keeps only names, at most [`MAX_PROJECT_TERMS`]. Refuses
-/// `dir` when it is not a directory, is a symbolic link, is the home
-/// directory or is a filesystem root. Does not run git.
+/// What [`project_terms_in`] reads besides the project itself, to decide
+/// whether a registry may be redirected: the user's home (for user-level
+/// registry configuration) and the environment variables that can redirect
+/// a registry. Nothing of it is stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectEnv {
+    /// The home directory. `None`: no user-level file is read, and the
+    /// home refusal does not apply.
+    pub home: Option<PathBuf>,
+    /// Environment variables, by name. Only the names of variables that can
+    /// redirect a registry matter; [`ProjectEnv::from_process`] keeps only those.
+    pub vars: BTreeMap<String, String>,
+}
+
+impl ProjectEnv {
+    /// This process's `HOME` and the registry-related environment variables
+    /// (plus `CARGO_HOME` and `XDG_CONFIG_HOME`, which say where user-level
+    /// files are).
+    pub fn from_process() -> Self {
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from);
+        let vars = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .filter(|(k, _)| {
+                redirect_var(k).is_some() || k == "CARGO_HOME" || k == "XDG_CONFIG_HOME"
+            })
+            .collect();
+        ProjectEnv { home, vars }
+    }
+}
+
+/// The ecosystem an environment variable can redirect, if any. A set,
+/// non-empty variable of these makes that ecosystem private.
+fn redirect_var(name: &str) -> Option<Ecosystem> {
+    let lower = name.to_ascii_lowercase();
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|p| name.starts_with(p));
+    if starts(&["CARGO_REGISTRIES_", "CARGO_REGISTRY_", "CARGO_SOURCE_"]) {
+        Some(Ecosystem::Cargo)
+    } else if lower.starts_with("npm_config_") && lower.contains("registr")
+        || starts(&[
+            "YARN_NPM_REGISTRY",
+            "YARN_REGISTRY",
+            "YARN_NPM_SCOPES",
+            "BUN_CONFIG_REGISTRY",
+        ])
+    {
+        Some(Ecosystem::Npm)
+    } else if starts(&[
+        "PIP_INDEX_URL",
+        "PIP_EXTRA_INDEX_URL",
+        "PIP_FIND_LINKS",
+        "PIP_CONFIG_FILE",
+        "UV_INDEX",
+        "UV_DEFAULT_INDEX",
+        "UV_EXTRA_INDEX_URL",
+        "UV_FIND_LINKS",
+        "UV_CONFIG_FILE",
+        "POETRY_REPOSITORIES_",
+        "POETRY_SOURCE",
+        "PDM_PYPI_URL",
+    ]) {
+        Some(Ecosystem::Python)
+    } else if starts(&[
+        "GOPRIVATE",
+        "GONOSUMDB",
+        "GONOPROXY",
+        "GOPROXY",
+        "GOINSECURE",
+        "GOENV",
+    ]) {
+        Some(Ecosystem::Go)
+    } else {
+        None
+    }
+}
+
+/// Words that, in a registry configuration file of an ecosystem, show a
+/// redirect. Matched case-insensitively.
+fn redirect_words(eco: Ecosystem) -> &'static [&'static str] {
+    match eco {
+        Ecosystem::Cargo => &["registr", "source", "replace-with", "patch"],
+        Ecosystem::Npm => &["registr", "scope"],
+        Ecosystem::Poetry | Ecosystem::Python => {
+            &["index", "find-links", "find_links", "repositor", "source"]
+        }
+        Ecosystem::Go => &[
+            "goprivate",
+            "gonosumdb",
+            "gonoproxy",
+            "goproxy",
+            "goinsecure",
+        ],
+        Ecosystem::Swift => &[],
+    }
+}
+
+/// Registry configuration files looked for in the project directory and
+/// each ancestor up to the repository root. `true`: the file's mere
+/// presence counts as a redirect.
+const PROJECT_REDIRECT_FILES: [(&[&str], Ecosystem, bool); 12] = [
+    (&[".cargo", "config.toml"], Ecosystem::Cargo, false),
+    (&[".cargo", "config"], Ecosystem::Cargo, false),
+    (&[".npmrc"], Ecosystem::Npm, false),
+    (&[".yarnrc.yml"], Ecosystem::Npm, false),
+    (&[".yarnrc"], Ecosystem::Npm, false),
+    (&["bunfig.toml"], Ecosystem::Npm, false),
+    (&["pnpm-workspace.yaml"], Ecosystem::Npm, true),
+    (&["uv.toml"], Ecosystem::Python, true),
+    (&["poetry.toml"], Ecosystem::Python, true),
+    (&["pip.conf"], Ecosystem::Python, true),
+    (&["pip.ini"], Ecosystem::Python, true),
+    (&["go.env"], Ecosystem::Go, true),
+];
+
+/// Applies one registry configuration file: present and showing a redirect
+/// (or present at all when `presence`), or present but unreadable, makes
+/// `eco` private. Only the decision is kept, never the content.
+fn check_redirect_file(scan: &mut Scan, base: &Path, rel: &[&str], eco: Ecosystem, presence: bool) {
+    match side_file(base, rel) {
+        Ok(None) => {}
+        Ok(Some(text)) => {
+            let text = text.to_lowercase();
+            if presence || redirect_words(eco).iter().any(|w| text.contains(w)) {
+                scan.distrust(eco);
+            }
+        }
+        Err(()) => scan.distrust(eco),
+    }
+}
+
+/// The directories whose registry configuration applies to `real`: itself,
+/// then each ancestor up to the repository root (the nearest ancestor
+/// holding `.git`), never above `home`. Without a repository root above
+/// it, only `real`.
+fn config_levels(real: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut levels = vec![real.to_owned()];
+    let mut at = real;
+    loop {
+        if std::fs::symlink_metadata(at.join(".git")).is_ok() || Some(at) == home {
+            return levels;
+        }
+        match at.parent() {
+            Some(up) => {
+                levels.push(up.to_owned());
+                at = up;
+            }
+            None => return vec![real.to_owned()],
+        }
+    }
+}
+
+/// [`project_terms_in`] with [`ProjectEnv::from_process`].
 pub fn project_terms(dir: &Path) -> Result<Vec<Term>, String> {
+    project_terms_in(dir, &ProjectEnv::from_process())
+}
+
+/// The terms of a project directory: names of dependencies that are
+/// public registry packages (by one rule, `is_public_dependency`: private unless
+/// nothing could redirect where they come from) as [`TermSource::Project`],
+/// and everything else as [`TermSource::ProjectName`], local only: the
+/// project's own names (the directory, the remotes' repositories in
+/// `.git/config`, the package names its manifests declare, workspace
+/// members) and every dependency without positive evidence of a public
+/// registry. A name found both ways is private.
+///
+/// Names come only from `Cargo.toml`, `package.json`, `pyproject.toml`,
+/// `requirements.txt`, `go.mod` and `Package.swift` at the top of `dir`, and
+/// `.git/config` there. To decide public or private, and for nothing else,
+/// it also reads registry configuration files, keeping no path and no
+/// content: in `dir` and each ancestor up to the repository root (never
+/// above home), `.cargo/config(.toml)`, `.npmrc`, `.yarnrc(.yml)`,
+/// `bunfig.toml`, `pnpm-workspace.yaml`, `uv.toml`, `poetry.toml`,
+/// `pip.conf`, `pip.ini`, `go.env`; and the user-level files of Cargo, npm,
+/// yarn, bun, pip, uv, Poetry and Go under `env.home`. Any such file naming
+/// a registry, index or source, or present but unreadable, and any set
+/// redirect variable in `env.vars`, makes that ecosystem private. Which
+/// directory is active is the caller's business.
+///
+/// Every file is a regular file of at most [`crate::MAX_FILE_BYTES`], never
+/// read through a symbolic link; at most [`MAX_PROJECT_TERMS`] names are
+/// kept. Refuses `dir` when it is not a directory, is a symbolic link, is
+/// the home directory or is a filesystem root. Does not run git.
+pub fn project_terms_in(dir: &Path, env: &ProjectEnv) -> Result<Vec<Term>, String> {
     let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("cannot read: {e}"))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err("not a directory (symbolic links are not followed)".into());
@@ -1536,10 +1705,12 @@ pub fn project_terms(dir: &Path) -> Result<Vec<Term>, String> {
     if real.parent().is_none() {
         return Err("a filesystem root is not a project".into());
     }
-    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        if Path::new(&home).canonicalize().is_ok_and(|h| h == real) {
-            return Err("the home directory is not a project".into());
-        }
+    let home = env
+        .home
+        .as_ref()
+        .map(|h| h.canonicalize().unwrap_or_else(|_| h.clone()));
+    if home.as_deref() == Some(real.as_path()) {
+        return Err("the home directory is not a project".into());
     }
     let mut scan = Scan::new();
     if let Some(n) = real.file_name() {
@@ -1561,25 +1732,46 @@ pub fn project_terms(dir: &Path) -> Result<Vec<Term>, String> {
             Err(()) => scan.distrust(eco),
         }
     }
-    // Files that may redirect where packages come from: present (or
-    // unreadable) and naming a registry or source (an empty word: present
-    // at all), that ecosystem is not trusted. They give no names.
-    const CARGO_WORDS: &[&str] = &["registr", "source", "replace-with"];
-    let side: [(&[&str], &[&str], Ecosystem); 8] = [
-        (&[".cargo", "config.toml"], CARGO_WORDS, Cargo),
-        (&[".cargo", "config"], CARGO_WORDS, Cargo),
-        (&[".npmrc"], &["registry"], Npm),
-        (&["pnpm-workspace.yaml"], &[""], Npm),
-        (&["uv.toml"], &[""], Python),
-        (&["poetry.toml"], &[""], Python),
-        (&["pip.conf"], &[""], Python),
-        (&["go.env"], &[""], Go),
-    ];
-    for (rel, words, eco) in side {
-        match side_file(&real, rel) {
-            Ok(Some(text)) if words.iter().any(|w| text.contains(w)) => scan.distrust(eco),
-            Ok(_) => {}
-            Err(()) => scan.distrust(eco),
+
+    // Registry redirects: project and ancestors, user level, environment.
+    for level in config_levels(&real, home.as_deref()) {
+        for (rel, eco, presence) in PROJECT_REDIRECT_FILES {
+            check_redirect_file(&mut scan, &level, rel, eco, presence);
+        }
+    }
+    if let Some(home) = &home {
+        let var = |k: &str| env.vars.get(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let cargo_home = var("CARGO_HOME").unwrap_or_else(|| home.join(".cargo"));
+        let xdg = var("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+        let support = home.join("Library").join("Application Support");
+        let user: [(&Path, &[&str], Ecosystem); 15] = [
+            (&cargo_home, &["config.toml"], Cargo),
+            (&cargo_home, &["config"], Cargo),
+            (home, &[".npmrc"], Npm),
+            (home, &[".yarnrc.yml"], Npm),
+            (home, &[".yarnrc"], Npm),
+            (home, &[".bunfig.toml"], Npm),
+            (&xdg, &[".bunfig.toml"], Npm),
+            (&xdg, &["pip", "pip.conf"], Python),
+            (home, &[".pip", "pip.conf"], Python),
+            (&support, &["pip", "pip.conf"], Python),
+            (&xdg, &["uv", "uv.toml"], Python),
+            (&xdg, &["pypoetry", "config.toml"], Python),
+            (&support, &["pypoetry", "config.toml"], Python),
+            (&xdg, &["go", "env"], Go),
+            (&support, &["go", "env"], Go),
+        ];
+        for (base, rel, eco) in user {
+            if std::fs::symlink_metadata(base).is_ok_and(|m| m.file_type().is_symlink()) {
+                scan.distrust(eco);
+            } else {
+                check_redirect_file(&mut scan, base, rel, eco, false);
+            }
+        }
+    }
+    for (name, value) in &env.vars {
+        if let Some(eco) = redirect_var(name).filter(|_| !value.is_empty()) {
+            scan.distrust(eco);
         }
     }
     if let Ok(Some(text)) = side_file(&real, &[".git", "config"]) {

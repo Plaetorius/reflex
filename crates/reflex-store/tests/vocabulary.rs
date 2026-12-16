@@ -1,8 +1,8 @@
 //! The vocabulary (D35): terms, spoken forms, aliases, project terms.
 
 use reflex_store::{
-    project_terms, InstalledApp, SqliteStore, Startup, UserFiles, HAND_WRITTEN_CONFIDENCE,
-    SCHEMA_VERSION,
+    project_terms, project_terms_in, InstalledApp, ProjectEnv, SqliteStore, Startup, UserFiles,
+    HAND_WRITTEN_CONFIDENCE, SCHEMA_VERSION,
 };
 use reflex_types::{
     Alias, AliasOrigin, Entity, ResolvedBy, SlotType, Store, StoreError, Term, TermSource,
@@ -10,6 +10,12 @@ use reflex_types::{
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// The project's terms with no home and no environment, so the tests never
+/// depend on the machine's own registry configuration.
+fn terms_of(dir: &Path) -> Result<Vec<Term>, String> {
+    project_terms_in(dir, &ProjectEnv::default())
+}
 
 fn app(name: &str, bundle: &str) -> InstalledApp {
     InstalledApp {
@@ -330,7 +336,7 @@ fn fake_project(root: &Path) -> PathBuf {
 fn project_terms_reads_only_names_and_keeps_private_ones_private() {
     let root = tempfile::tempdir().unwrap();
     let dir = fake_project(root.path());
-    let terms = project_terms(&dir).unwrap();
+    let terms = terms_of(&dir).unwrap();
     let source = |name: &str| {
         terms
             .iter()
@@ -389,7 +395,7 @@ fn a_private_registry_makes_every_dependency_private() {
         r#"{"dependencies":{"left-pad":"1"},"publishConfig":{"registry":"https://example.com"}}"#,
     )
     .unwrap();
-    let terms = project_terms(&dir).unwrap();
+    let terms = terms_of(&dir).unwrap();
     assert!(
         terms.iter().all(|t| t.source == TermSource::ProjectName),
         "{terms:?}"
@@ -452,7 +458,7 @@ fn unrecognised_sources_stay_private() {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
         }
-        let terms = project_terms(&dir).unwrap();
+        let terms = terms_of(&dir).unwrap();
         let source = |n: &str| {
             terms
                 .iter()
@@ -475,7 +481,7 @@ fn private_names_are_never_offered_for_cloud_spoken_forms() {
     let dir = fake_project(root.path());
     let store = SqliteStore::open_in_memory().unwrap();
     store
-        .set_project_terms(&dir, &project_terms(&dir).unwrap(), &|_| Vec::new())
+        .set_project_terms(&dir, &terms_of(&dir).unwrap(), &|_| Vec::new())
         .unwrap();
     // A name that is both an entity and an installed app, and both the
     // user's and a dependency.
@@ -558,7 +564,7 @@ fn project_terms_never_follows_a_symbolic_link_out() {
     let dir = root.path().join("proj");
     fs::create_dir_all(&dir).unwrap();
     std::os::unix::fs::symlink(outside.join("Cargo.toml"), dir.join("Cargo.toml")).unwrap();
-    let names: Vec<String> = project_terms(&dir)
+    let names: Vec<String> = terms_of(&dir)
         .unwrap()
         .into_iter()
         .map(|t| t.canonical)
@@ -566,7 +572,7 @@ fn project_terms_never_follows_a_symbolic_link_out() {
     assert_eq!(names, ["proj"]);
     let link = root.path().join("link");
     std::os::unix::fs::symlink(&outside, &link).unwrap();
-    assert!(project_terms(&link).is_err());
+    assert!(terms_of(&link).is_err());
 }
 
 #[test]
@@ -587,15 +593,15 @@ fn project_terms_are_kept_per_project_under_a_hash() {
     let store = SqliteStore::open_in_memory().unwrap();
     let none = |_: &str| Vec::new();
     store
-        .set_project_terms(&a, &project_terms(&a).unwrap(), &none)
+        .set_project_terms(&a, &terms_of(&a).unwrap(), &none)
         .unwrap();
     store
-        .set_project_terms(&b, &project_terms(&b).unwrap(), &none)
+        .set_project_terms(&b, &terms_of(&b).unwrap(), &none)
         .unwrap();
     // Project b drops numpy; project a still has it.
     fs::write(b.join("requirements.txt"), "flask\n").unwrap();
     store
-        .set_project_terms(&b, &project_terms(&b).unwrap(), &none)
+        .set_project_terms(&b, &terms_of(&b).unwrap(), &none)
         .unwrap();
     let vocab = store.vocabulary().unwrap();
     assert!(term(&vocab, "numpy").is_some());
@@ -610,7 +616,7 @@ fn project_terms_are_kept_per_project_under_a_hash() {
     let db = root.path().join("db.sqlite");
     let file_store = SqliteStore::open(&db).unwrap();
     file_store
-        .set_project_terms(&a, &project_terms(&a).unwrap(), &none)
+        .set_project_terms(&a, &terms_of(&a).unwrap(), &none)
         .unwrap();
     drop(file_store);
     let conn = rusqlite::Connection::open(&db).unwrap();
@@ -625,4 +631,154 @@ fn project_terms_are_kept_per_project_under_a_hash() {
     assert!(projects
         .iter()
         .all(|p| !p.contains(&root_text) && !p.contains('/')));
+}
+
+/// Where a redirect file of a case goes.
+#[derive(Clone, Copy)]
+enum At {
+    /// The project directory.
+    Project,
+    /// The repository root, two levels above the project.
+    Repo,
+    /// Above the repository root: never read.
+    AboveRepo,
+    /// The user's home.
+    Home,
+}
+
+/// A label, files to place, environment variables, a Cargo.toml to use
+/// instead of the clean one, and the probe names that must be private.
+type RedirectCase = (
+    &'static str,
+    &'static [(At, &'static str, &'static str)],
+    &'static [(&'static str, &'static str)],
+    Option<&'static str>,
+    &'static [&'static str],
+);
+
+/// Every way a registry may be redirected makes that ecosystem private,
+/// and only that one. The probes: `serde` (Cargo), `left-pad` (npm),
+/// `numpy` (Python), `text` (Go).
+#[test]
+fn any_registry_redirect_makes_its_ecosystem_private() {
+    use At::*;
+    #[rustfmt::skip]
+    let cases: &[RedirectCase] = &[
+        ("clean", &[], &[], None, &[]),
+        // Project level.
+        ("p-npmrc", &[(Project, ".npmrc", "registry=https://npm.internal.example/\n")], &[], None, &["left-pad"]),
+        ("p-yarnrc-yml", &[(Project, ".yarnrc.yml", "npmRegistryServer: https://npm.internal.example\n")], &[], None, &["left-pad"]),
+        ("p-yarnrc", &[(Project, ".yarnrc", "registry \"https://npm.internal.example\"\n")], &[], None, &["left-pad"]),
+        ("p-bunfig", &[(Project, "bunfig.toml", "[install]\nregistry = \"https://npm.internal.example\"\n")], &[], None, &["left-pad"]),
+        ("p-cargo", &[(Project, ".cargo/config.toml", "[source.crates-io]\nreplace-with = \"corp\"\n")], &[], None, &["serde"]),
+        ("p-pip", &[(Project, "pip.conf", "[global]\n")], &[], None, &["numpy"]),
+        ("p-go-env", &[(Project, "go.env", "GOFLAGS=-mod=mod\n")], &[], None, &["text"]),
+        // Ancestor level, up to the repository root.
+        ("r-npmrc", &[(Repo, ".npmrc", "@corp:registry=https://npm.internal.example/\n")], &[], None, &["left-pad"]),
+        ("r-yarnrc-yml", &[(Repo, ".yarnrc.yml", "npmScopes:\n  corp:\n    npmRegistryServer: https://x\n")], &[], None, &["left-pad"]),
+        ("r-yarnrc", &[(Repo, ".yarnrc", "registry \"https://npm.internal.example\"\n")], &[], None, &["left-pad"]),
+        ("r-bunfig", &[(Repo, "bunfig.toml", "[install.scopes]\ncorp = \"https://x\"\n")], &[], None, &["left-pad"]),
+        ("r-cargo", &[(Repo, ".cargo/config", "[registries.corp]\nindex = \"https://x\"\n")], &[], None, &["serde"]),
+        ("r-uv", &[(Repo, "uv.toml", "")], &[], None, &["numpy"]),
+        ("r-go-env", &[(Repo, "go.env", "")], &[], None, &["text"]),
+        // Above the repository root nothing is read.
+        ("above-repo", &[(AboveRepo, ".npmrc", "registry=https://npm.internal.example/\n")], &[], None, &[]),
+        // User level.
+        ("u-npmrc", &[(Home, ".npmrc", "registry=https://npm.internal.example/\n")], &[], None, &["left-pad"]),
+        ("u-npmrc-harmless", &[(Home, ".npmrc", "fund=false\n")], &[], None, &[]),
+        ("u-yarnrc-yml", &[(Home, ".yarnrc.yml", "npmRegistryServer: https://x\n")], &[], None, &["left-pad"]),
+        ("u-bunfig", &[(Home, ".bunfig.toml", "[install]\nregistry = \"https://x\"\n")], &[], None, &["left-pad"]),
+        ("u-cargo", &[(Home, ".cargo/config.toml", "[registries.corp]\nindex = \"https://x\"\n")], &[], None, &["serde"]),
+        ("u-pip-xdg", &[(Home, ".config/pip/pip.conf", "[global]\nindex-url = https://x\n")], &[], None, &["numpy"]),
+        ("u-pip-mac", &[(Home, "Library/Application Support/pip/pip.conf", "[global]\nextra-index-url = https://x\n")], &[], None, &["numpy"]),
+        ("u-uv", &[(Home, ".config/uv/uv.toml", "[[index]]\nurl = \"https://x\"\n")], &[], None, &["numpy"]),
+        ("u-go-env", &[(Home, ".config/go/env", "GOPRIVATE=git.internal.example\n")], &[], None, &["text"]),
+        // Environment.
+        ("e-cargo", &[], &[("CARGO_REGISTRIES_CORP_INDEX", "https://x")], None, &["serde"]),
+        ("e-npm", &[], &[("npm_config_registry", "https://x")], None, &["left-pad"]),
+        ("e-pip", &[], &[("PIP_INDEX_URL", "https://x")], None, &["numpy"]),
+        ("e-uv", &[], &[("UV_INDEX_URL", "https://x")], None, &["numpy"]),
+        ("e-goprivate", &[], &[("GOPRIVATE", "git.internal.example")], None, &["text"]),
+        ("e-goproxy", &[], &[("GOPROXY", "https://proxy.internal.example")], None, &["text"]),
+        ("e-empty", &[], &[("GOPROXY", "")], None, &[]),
+        // Patch, replace, rename in the manifest.
+        ("patch-table", &[], &[], Some("[dependencies]\nserde = \"1\"\n\n[patch.crates-io.mycrate]\npath = \"../mycrate\"\n"), &["serde"]),
+        ("patch-entry", &[], &[], Some("[dependencies]\nserde = \"1\"\n\n[patch.crates-io]\nmycrate = { path = \"../mycrate\" }\n"), &["serde"]),
+        ("replace", &[], &[], Some("[dependencies]\nserde = \"1\"\n\n[replace]\n\"foo:0.1.0\" = { path = \"../foo\" }\n"), &["serde"]),
+        ("rename", &[], &[], Some("[dependencies]\nserde = { version = \"1\", package = \"serde_json\" }\n"), &["serde"]),
+    ];
+    let probes = ["serde", "left-pad", "numpy", "text"];
+    let root = tempfile::tempdir().unwrap();
+    for (label, files, vars, cargo, private) in cases {
+        let base = root.path().join(label);
+        let repo = base.join("repo");
+        let project = repo.join("a").join("project");
+        let home = base.join("home");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let cargo_toml = cargo.unwrap_or("[dependencies]\nserde = \"1\"\n");
+        fs::write(project.join("Cargo.toml"), cargo_toml).unwrap();
+        fs::write(
+            project.join("package.json"),
+            r#"{"dependencies":{"left-pad":"^1.3.0"}}"#,
+        )
+        .unwrap();
+        fs::write(project.join("requirements.txt"), "numpy>=1.26\n").unwrap();
+        fs::write(
+            project.join("go.mod"),
+            "module example.com/p\nrequire golang.org/x/text v0.14.0\n",
+        )
+        .unwrap();
+        for (at, rel, text) in *files {
+            let dir = match at {
+                Project => &project,
+                Repo => &repo,
+                AboveRepo => &base,
+                Home => &home,
+            };
+            let path = dir.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let env = ProjectEnv {
+            home: Some(home.clone()),
+            vars: vars
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        };
+        let terms = project_terms_in(&project, &env).unwrap();
+        for probe in probes {
+            let got = terms
+                .iter()
+                .find(|t| t.canonical == probe)
+                .unwrap_or_else(|| panic!("{label}: {probe} missing"))
+                .source;
+            let want = if private.contains(&probe) {
+                TermSource::ProjectName
+            } else {
+                TermSource::Project
+            };
+            assert_eq!(got, want, "{label}: {probe}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_redirect_file_makes_its_ecosystem_private() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("p");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join("package.json"),
+        r#"{"dependencies":{"left-pad":"^1.3.0"}}"#,
+    )
+    .unwrap();
+    fs::write(root.path().join("elsewhere"), "fund=false\n").unwrap();
+    std::os::unix::fs::symlink(root.path().join("elsewhere"), project.join(".npmrc")).unwrap();
+    let terms = terms_of(&project).unwrap();
+    let pad = terms.iter().find(|t| t.canonical == "left-pad").unwrap();
+    assert_eq!(pad.source, TermSource::ProjectName);
 }

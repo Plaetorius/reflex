@@ -781,3 +781,59 @@ fn only_the_next_request_inherits_a_slot_question() {
     assert_eq!(h.asked().len(), after_answer, "{:?}", h.events());
     assert_eq!(h.world.sent_messages().len(), 1);
 }
+
+/// A microphone that can be made to fail to open.
+struct Flaky(Arc<std::sync::atomic::AtomicBool>);
+
+impl Transcriber for Flaky {
+    fn start(&self) -> Result<Receiver<TranscriptEvent>, VoiceError> {
+        if self.0.load(Ordering::SeqCst) {
+            return Err(VoiceError::Unavailable("microphone failed".into()));
+        }
+        let (tx, rx) = mpsc::channel();
+        std::mem::forget(tx);
+        Ok(rx)
+    }
+    fn stop(&self) {}
+    fn last_utterance_audio(&self) -> Option<AudioClip> {
+        None
+    }
+}
+
+#[test]
+fn a_microphone_that_fails_between_the_question_and_the_answer_keeps_the_guard() {
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let f = fail.clone();
+    let mut h = harness(ExecMode::Drive, false, maria(), vec![], move |p| {
+        p.transcriber = Some(Arc::new(Flaky(f)));
+    });
+    h.say(ASKING);
+    let first = h.asked().len();
+    assert!(h.events().iter().any(|e| matches!(e, UiEvent::Ask(_))));
+    // The talk key goes down and the microphone does not open.
+    fail.store(true, Ordering::SeqCst);
+    h.session.handle(Input::TalkDown);
+    h.session.handle(Input::TalkUp);
+    assert!(
+        h.events()
+            .iter()
+            .any(|e| matches!(e, UiEvent::Status(Status::Failed(f)) if f.starts_with("speech"))),
+        "{:?}",
+        h.events()
+    );
+    // The answer, typed: still under the question's guard.
+    h.session.handle(Input::Typed(RIGHT.into()));
+    assert_eq!(h.asked().len(), first + 1, "{:?}", h.events());
+    assert!(h.world.sent_messages().is_empty());
+}
+
+/// The forms of a hidden name pair by position with the forms of what was
+/// heard, even when what was heard needs no encoding at all (so all four of
+/// its forms are equal) and the hidden name does.
+#[test]
+fn every_encoded_form_is_redacted_when_the_heard_text_is_plain() {
+    let hidden = vec![("Zed \"Z\" Corp".to_owned(), "zed".to_owned())];
+    let text = "a Zed \"Z\" Corp b Zed%20%22Z%22%20Corp c Zed+%22Z%22+Corp d Zed \\\"Z\\\" Corp e";
+    let out = reflex_app::vocab::redact_all(text, &hidden);
+    assert_eq!(out, "a zed b zed c zed d zed e");
+}

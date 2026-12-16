@@ -44,6 +44,7 @@
         - { press: cmd+t }
 
 - id: trial.calendar.view_day
+  goal: 'value(role=MenuItem, id=day-view-menu-item) == "1"'
   verb: show
   triggers: ["show the day view in calendar", "calendar day view"]
   negatives: ["add an event this day"]
@@ -56,12 +57,15 @@
       steps:
         - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
         - ax_press: { role: MenuItem, identifier: day-view-menu-item }
+          expect: 'value(role=MenuItem, id=day-view-menu-item) == "1"'
+          timeout_ms: 5000
     - via: ui # keyboard
       steps:
         - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
-        - { press: cmd+1 }
+        - { press: cmd+1, expect: 'value(role=MenuItem, id=day-view-menu-item) == "1"', timeout_ms: 5000 }
 
 - id: trial.calendar.view_week
+  goal: 'value(role=MenuItem, id=week-view-menu-item) == "1"'
   verb: show
   triggers: ["show the week view in calendar", "calendar week view"]
   negatives: ["add an event this week"]
@@ -74,12 +78,15 @@
       steps:
         - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
         - ax_press: { role: MenuItem, identifier: week-view-menu-item }
+          expect: 'value(role=MenuItem, id=week-view-menu-item) == "1"'
+          timeout_ms: 5000
     - via: ui # keyboard
       steps:
         - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
-        - { press: cmd+2 }
+        - { press: cmd+2, expect: 'value(role=MenuItem, id=week-view-menu-item) == "1"', timeout_ms: 5000 }
 
 - id: trial.calendar.view_month
+  goal: 'value(role=MenuItem, id=month-view-menu-item) == "1"'
   verb: show
   triggers: ["show the month view in calendar", "calendar month view"]
   negatives: ["add an event this month"]
@@ -92,12 +99,15 @@
       steps:
         - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
         - ax_press: { role: MenuItem, identifier: month-view-menu-item }
+          expect: 'value(role=MenuItem, id=month-view-menu-item) == "1"'
+          timeout_ms: 5000
     - via: ui # keyboard
       steps:
         - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
-        - { press: cmd+3 }
+        - { press: cmd+3, expect: 'value(role=MenuItem, id=month-view-menu-item) == "1"', timeout_ms: 5000 }
 
 - id: trial.calendar.view_year
+  goal: 'value(role=MenuItem, id=year-view-menu-item) == "1"'
   verb: show
   triggers: ["show the year view in calendar", "calendar year view"]
   negatives: ["add an event this year"]
@@ -110,7 +120,9 @@
       steps:
         - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
         - ax_press: { role: MenuItem, identifier: year-view-menu-item }
+          expect: 'value(role=MenuItem, id=year-view-menu-item) == "1"'
+          timeout_ms: 5000
     - via: ui # keyboard
       steps:
         - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
-        - { press: cmd+4 }
+        - { press: cmd+4, expect: 'value(role=MenuItem, id=year-view-menu-item) == "1"', timeout_ms: 5000 }

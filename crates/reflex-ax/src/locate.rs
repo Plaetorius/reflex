@@ -22,7 +22,12 @@
 //!   re-sorted, a new message). The content of the snapshot node's subtree
 //!   (roles, titles and values, at most 4 levels and 64 nodes) is then
 //!   compared with the same content read live from each look-alike, and
-//!   only a single match is taken; otherwise [`Refusal::Ambiguous`]. That
+//!   only a single match is taken; otherwise [`Refusal::Ambiguous`]. It is
+//!   also refused when that content does not single the target out in the
+//!   snapshot (a snapshot look-alike has the same content), or is not
+//!   complete (the bound left nodes out, or a value in it was not read:
+//!   secure or failed); a live look-alike whose content is incomplete is
+//!   never taken. That
 //!   content is compared in memory and never printed or logged. It costs up
 //!   to 64 reads (plus value reads) per look-alike at that level.
 //!
@@ -182,18 +187,30 @@ pub(crate) fn locate<E: Element>(
                 ([i], 0) if !shared => *i,
                 (m, 0) => {
                     // Look-alikes: the index alone could name a sibling whose
-                    // content moved. Only the one live child whose content
-                    // matches the snapshot's is taken.
+                    // content moved. The snapshot's content must single the
+                    // target out among its own look-alikes, be complete, and
+                    // match exactly one live child.
                     let want_fp = snapshot_fingerprint(target);
+                    let alike_in_snapshot = parent
+                        .children
+                        .iter()
+                        .filter(|n| !std::ptr::eq(*n, target) && Identity::of(n) == want)
+                        .any(|n| snapshot_fingerprint(n).prints == want_fp.prints);
+                    if !want_fp.complete || alike_in_snapshot {
+                        return Err(Refusal::Ambiguous {
+                            depth,
+                            candidates: m.len(),
+                        });
+                    }
                     let mut fitting = Vec::new();
                     for &i in m {
                         let Ok(read) = &live[i] else { continue };
-                        let mut fp = Vec::new();
+                        let mut fp = Fingerprint::default();
                         live_fingerprint(&children[i], read, 0, &mut fp, &mut reads);
                         if reads > max_reads {
                             return Err(Refusal::TooLarge);
                         }
-                        if fp == want_fp {
+                        if fp.complete && fp.prints == want_fp.prints {
                             fitting.push(i);
                         }
                     }
@@ -237,65 +254,88 @@ const FP_NODES: usize = 64;
 /// memory only; never printed, logged or saved.
 type Print = (usize, String, Option<String>, Option<String>);
 
-/// The content of a snapshot node's subtree, in document order, bounded by
-/// [`FP_DEPTH`] and [`FP_NODES`]. A secure node's value is never there.
-fn snapshot_fingerprint(node: &AxNode) -> Vec<Print> {
-    fn go(n: &AxNode, depth: usize, out: &mut Vec<Print>) {
-        out.push((depth, n.role.clone(), n.title.clone(), n.value.clone()));
+/// The content of a subtree, in document order, bounded by [`FP_DEPTH`] and
+/// [`FP_NODES`].
+struct Fingerprint {
+    prints: Vec<Print>,
+    /// False when the bound left nodes out, or a value in it was not read
+    /// (secure or failed), or (live) a child could not be read. An
+    /// incomplete fingerprint is not evidence of which element is which.
+    complete: bool,
+}
+
+impl Default for Fingerprint {
+    fn default() -> Self {
+        Fingerprint {
+            prints: Vec::new(),
+            complete: true,
+        }
+    }
+}
+
+impl Fingerprint {
+    fn push(&mut self, depth: usize, role: String, title: Option<String>, value: Option<String>) {
+        self.complete &= value.is_some();
+        self.prints.push((depth, role, title, value));
+    }
+}
+
+/// The fingerprint of a snapshot node. A secure node's value is never
+/// there (so its fingerprint is incomplete).
+fn snapshot_fingerprint(node: &AxNode) -> Fingerprint {
+    fn go(n: &AxNode, depth: usize, out: &mut Fingerprint) {
+        out.push(depth, n.role.clone(), n.title.clone(), n.value.clone());
         if depth >= FP_DEPTH {
+            out.complete &= n.children.is_empty();
             return;
         }
         for c in &n.children {
-            if out.len() >= FP_NODES {
+            if out.prints.len() >= FP_NODES {
+                out.complete = false;
                 return;
             }
             go(c, depth + 1, out);
         }
     }
-    let mut out = Vec::new();
+    let mut out = Fingerprint::default();
     go(node, 0, &mut out);
     out
 }
 
 /// The same fingerprint read live, with the walk's rules (a secure value is
-/// never requested). A read that fails leaves a mark that matches nothing a
-/// snapshot holds, so the child is not taken.
+/// never requested). A read that fails makes it incomplete, so the child is
+/// not taken.
 fn live_fingerprint<E: Element>(
     el: &E,
     read: &Read<E>,
     depth: usize,
-    out: &mut Vec<Print>,
+    out: &mut Fingerprint,
     reads: &mut usize,
 ) {
     let mut node = node_of(read);
     // A failed value read leaves `None`, as in a snapshot.
     let _ = fill_value(el, &mut node);
-    out.push((depth, node.role, node.title, node.value));
-    if depth >= FP_DEPTH {
-        return;
-    }
+    out.push(depth, node.role, node.title, node.value);
     let Ok(kids) = &read.children else {
-        out.push((
-            depth + 1,
-            String::new(),
-            None,
-            Some("\u{0}unreadable".into()),
-        ));
+        out.complete = false;
         return;
     };
+    if depth >= FP_DEPTH {
+        out.complete &= kids.is_empty();
+        return;
+    }
     for k in kids {
-        if out.len() >= FP_NODES {
+        if out.prints.len() >= FP_NODES {
+            out.complete = false;
             return;
         }
         *reads += 1;
         match k.read() {
             Ok(r) => live_fingerprint(k, &r, depth + 1, out, reads),
-            Err(_) => out.push((
-                depth + 1,
-                String::new(),
-                None,
-                Some("\u{0}unreadable".into()),
-            )),
+            Err(_) => {
+                out.complete = false;
+                return;
+            }
         }
     }
 }
@@ -518,6 +558,112 @@ mod tests {
                 depth: 1,
                 candidates: 2
             }
+        );
+    }
+
+    #[test]
+    fn one_live_match_is_refused_when_snapshot_look_alikes_share_its_content() {
+        // Snapshot: both rows hold "a"; the target is the second. Live, the
+        // second now holds "b": the one live row holding "a" is the first,
+        // which is not the target.
+        let tree = snap(&two_rows((10, "a"), (11, "a")), 50);
+        for k in [0, 1] {
+            assert_eq!(
+                locate(
+                    register(two_rows((10, "a"), (11, "b"))),
+                    &tree,
+                    &[0, k],
+                    1000
+                )
+                .unwrap_err(),
+                Refusal::Ambiguous {
+                    depth: 1,
+                    candidates: 2
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_truncated_fingerprint_is_not_evidence() {
+        // Rows alike in identity whose content differs only below the bound:
+        // too deep, or past the node count.
+        let deep = |id: usize, text: &'static str| {
+            let mut n = Fake {
+                anon: true,
+                title: Some(text),
+                ..el(id + 100, "AXStaticText", vec![])
+            };
+            for d in 0..FP_DEPTH {
+                n = Fake {
+                    anon: true,
+                    ..el(id + 200 + d, "AXGroup", vec![n])
+                };
+            }
+            Fake {
+                anon: true,
+                ..el(id, "AXRow", vec![n])
+            }
+        };
+        let wide = |id: usize, text: &'static str| {
+            let mut kids: Vec<Fake> = (0..FP_NODES)
+                .map(|i| Fake {
+                    anon: true,
+                    ..el(id * 1000 + i, "AXCell", vec![])
+                })
+                .collect();
+            kids.push(Fake {
+                anon: true,
+                title: Some(text),
+                ..el(id * 1000 + 999, "AXStaticText", vec![])
+            });
+            Fake {
+                anon: true,
+                ..el(id, "AXRow", kids)
+            }
+        };
+        let shallow = |id: usize| Fake {
+            anon: true,
+            ..el(id, "AXRow", vec![])
+        };
+        let list = |rows| el(0, "AXApplication", vec![el(1, "AXList", rows)]);
+        for make in [deep as fn(usize, &'static str) -> Fake, wide] {
+            // The target's content past the bound changed from "a" to "c":
+            // what the fingerprint covers still matches one live row only.
+            let tree = snap(&list(vec![make(10, "a"), shallow(11)]), 50);
+            let after = list(vec![make(10, "c"), shallow(11)]);
+            assert_eq!(
+                locate(register(after), &tree, &[0, 0], 100_000).unwrap_err(),
+                Refusal::Ambiguous {
+                    depth: 1,
+                    candidates: 2
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn an_unread_value_in_the_fingerprint_is_not_evidence() {
+        // The text in the target row has a value that cannot be read: the
+        // snapshot holds `None` there, which says nothing about the content.
+        let rows = || {
+            let mut r = two_rows((10, "a"), (11, "b"));
+            r.children[0].children[0].children[0].fail_value = true;
+            r
+        };
+        let tree = snap(&rows(), 50);
+        assert_eq!(tree.children[0].children[0].children[0].value, None);
+        assert_eq!(
+            locate(register(rows()), &tree, &[0, 0], 1000).unwrap_err(),
+            Refusal::Ambiguous {
+                depth: 1,
+                candidates: 2
+            }
+        );
+        // The other row's content is complete and found as before.
+        assert_eq!(
+            locate(register(rows()), &tree, &[0, 1], 1000).unwrap().id,
+            11
         );
     }
 

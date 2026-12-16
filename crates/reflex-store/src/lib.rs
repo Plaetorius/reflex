@@ -43,7 +43,8 @@ pub use startup::{
     StartupReport, UserFiles, ENTITIES_TEMPLATE,
 };
 pub use vocab::{
-    project_key, project_terms, SpokenForms, HAND_WRITTEN_CONFIDENCE, MAX_PROJECT_TERMS,
+    project_key, project_terms, project_terms_in, ProjectEnv, SpokenForms, HAND_WRITTEN_CONFIDENCE,
+    MAX_PROJECT_TERMS,
 };
 pub use yaml::{
     apply_trust, check_doc, parse_yaml, parse_yaml_file, parse_yaml_file_with_trust, FileIssue,

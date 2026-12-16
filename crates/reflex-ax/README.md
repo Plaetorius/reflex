@@ -106,6 +106,12 @@ The accessibility layer of Reflex and its model-free checker.
       subtree (roles, titles and values, at most 4 levels and 64 nodes)
       with the same content read live from each look-alike, and takes only
       a single match. The comparison happens in memory and is never logged.
+    - That content counts as evidence only when it is complete and unique.
+      It refuses with `Ambiguous` when another snapshot look-alike has the
+      same content, when the 4-level / 64-node bound left part of the
+      target's subtree out, or when a value in it was not read (secure or
+      failed). A live look-alike whose content is incomplete is never
+      taken.
     - Cost per level of the path: one read per live child; with
       look-alikes, up to 64 more reads, plus value reads, per look-alike.
       All of it counts against `max_nodes`.

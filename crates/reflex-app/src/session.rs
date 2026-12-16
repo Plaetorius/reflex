@@ -642,9 +642,28 @@ impl Session {
                 self.emit(UiEvent::Status(Status::Listening));
             }
             Err(e) => {
+                self.abandon(req);
                 self.emit(UiEvent::Status(Status::Failed(format!("speech: {e}"))));
             }
         }
+    }
+
+    /// Ends a request that never started (the microphone did not open):
+    /// gives back everything `begin` took from the session. The slot
+    /// question's corrections go back for the answer still to come, busy
+    /// and the capture's text and hidden names are cleared, a preparation is
+    /// released. No request record: nothing was asked.
+    fn abandon(&mut self, mut req: Request) {
+        if let Some(prep) = req.prep.take() {
+            let _ = self.exec.release(prep);
+        }
+        if !req.inherited.is_empty() && self.vocab.slot_answer.is_none() {
+            self.vocab.slot_answer = Some(std::mem::take(&mut req.inherited));
+        }
+        self.capture.set_text(None);
+        self.capture.set_hidden(Vec::new());
+        self.capture.set_rendering(None);
+        self.vocab.busy.store(false, Ordering::SeqCst);
     }
 
     fn talk_up(&mut self) {
@@ -1032,7 +1051,10 @@ impl Session {
             ctx = ctx.with_route_order(order);
         }
         req.runs += 1;
+        self.capture
+            .set_rendering(Some((routine.clone(), slots.clone())));
         let out = self.exec.run_routine(&routine, slots, &ctx, &req.cancel);
+        self.capture.set_rendering(None);
         self.report_run(req, &routine, &out);
         if out.escalate && self.parts.planner.is_some() && !self.stop_requested(req) {
             self.emit(UiEvent::Notice(format!(
@@ -1264,6 +1286,7 @@ impl Session {
         );
         self.capture.set_text(None);
         self.capture.set_hidden(Vec::new());
+        self.capture.set_rendering(None);
         if req.asked {
             // A slot question: its answer, the next request, is weighed with
             // these corrections (the inherited ones and its own, both kept).

@@ -28,12 +28,12 @@
     - via: ui # keyboard: cmd+n, then typed text
       steps:
         - { launch: com.apple.Notes, expect: 'frontmost(com.apple.Notes)', timeout_ms: 15000 }
-        - { press: cmd+n, expect: 'focused(role=TextArea) && !(focused.value contains "Reflex trial")', timeout_ms: 20000 }
+        - { press: cmd+n, expect: 'focused(role=TextArea) && focused.value == ""', timeout_ms: 20000 }
         - { type: "{line}", expect: 'value(role=TextArea) contains "{line}"', timeout_ms: 20000 }
     - via: ui # accessibility: File > New Note pressed by AX, then typed text
       steps:
         - { launch: com.apple.Notes, expect: 'frontmost(com.apple.Notes)', timeout_ms: 15000 }
         - ax_press: { role: MenuItem, title: "New Note" }
-          expect: 'focused(role=TextArea) && !(focused.value contains "Reflex trial")'
+          expect: 'focused(role=TextArea) && focused.value == ""'
           timeout_ms: 20000
         - { type: "{line}", expect: 'value(role=TextArea) contains "{line}"', timeout_ms: 20000 }
