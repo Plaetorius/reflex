@@ -96,4 +96,41 @@ final class DecodeTests: XCTestCase {
         XCTAssertEqual(ShellMessage.hello.encoded(), #"{"protocol":1,"type":"hello"}"#)
         XCTAssertEqual(ShellMessage.typed("open notes").encoded(), #"{"text":"open notes","type":"typed"}"#)
     }
+
+    // The settings contract the engine implements (see the report).
+    func testSettingsMessage() throws {
+        let line = #"{"type":"settings","settings":{"keep_audio":true,"log_text":false,"menus_enabled":true,"fallback_enabled":false,"confirm_countdown_ms":15000,"recordings":12,"spend_today_usd":0.04,"spend_month_usd":1.2}}"#
+        XCTAssertEqual(try EngineMessage.decode(line), .settings(EngineSettings(
+            keepAudio: true, logText: false, menusEnabled: true, fallbackEnabled: false,
+            confirmCountdownMs: 15000, recordings: 12, spendTodayUsd: 0.04, spendMonthUsd: 1.2)))
+        // Numbers as decimals; information fields may be absent.
+        let lean = #"{"type":"settings","settings":{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":true,"confirm_countdown_ms":8000.0}}"#
+        guard case .settings(let s) = try EngineMessage.decode(lean) else { return XCTFail() }
+        XCTAssertEqual(s.confirmCountdownMs, 8000)
+        XCTAssertNil(s.recordings)
+        XCTAssertNil(s.spendTodayUsd)
+        // A settable field missing or of the wrong type: not a settings message.
+        XCTAssertThrowsError(try EngineMessage.decode(#"{"type":"settings","settings":{"keep_audio":true}}"#))
+        XCTAssertThrowsError(try EngineMessage.decode(#"{"type":"settings","settings":{"keep_audio":"yes","log_text":false,"menus_enabled":true,"fallback_enabled":false,"confirm_countdown_ms":1}}"#))
+        XCTAssertThrowsError(try EngineMessage.decode(#"{"type":"settings"}"#))
+        // A malformed information field does not lose the message.
+        let odd = #"{"type":"settings","settings":{"keep_audio":true,"log_text":true,"menus_enabled":true,"fallback_enabled":true,"confirm_countdown_ms":3000,"recordings":"many","spend_today_usd":null}}"#
+        guard case .settings(let o) = try EngineMessage.decode(odd) else { return XCTFail() }
+        XCTAssertNil(o.recordings)
+        XCTAssertNil(o.spendTodayUsd)
+    }
+
+    func testSettingsRequests() {
+        XCTAssertEqual(ShellMessage.getSettings.encoded(), #"{"type":"get_settings"}"#)
+        XCTAssertEqual(ShellMessage.setSetting(.keepAudio(true)).encoded(),
+                       #"{"key":"keep_audio","type":"set_setting","value":true}"#)
+        XCTAssertEqual(ShellMessage.setSetting(.logText(false)).encoded(),
+                       #"{"key":"log_text","type":"set_setting","value":false}"#)
+        XCTAssertEqual(ShellMessage.setSetting(.menusEnabled(true)).encoded(),
+                       #"{"key":"menus_enabled","type":"set_setting","value":true}"#)
+        XCTAssertEqual(ShellMessage.setSetting(.fallbackEnabled(false)).encoded(),
+                       #"{"key":"fallback_enabled","type":"set_setting","value":false}"#)
+        XCTAssertEqual(ShellMessage.setSetting(.confirmCountdownMs(20000)).encoded(),
+                       #"{"key":"confirm_countdown_ms","type":"set_setting","value":20000}"#)
+    }
 }

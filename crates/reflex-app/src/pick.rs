@@ -53,6 +53,11 @@ pub const NEVER_OFFERED_VERBS: [&str; 10] = [
 /// not one of [`NEVER_OFFERED_VERBS`]. The caller also asks the matcher
 /// whether it treats the routine as irreversible.
 pub fn offerable(r: &Routine) -> bool {
+    // "Switch back" depends on what was in front before: never a model's
+    // pick, so it is never offered for "undo" or learned for other words.
+    if crate::everyday::is_switch_back(&r.id) {
+        return false;
+    }
     // A menu routine is irreversible with the risk `menu` only: offered (it
     // still asks on first use, and a pick is never remembered).
     if crate::menus::first_use_only(r) {

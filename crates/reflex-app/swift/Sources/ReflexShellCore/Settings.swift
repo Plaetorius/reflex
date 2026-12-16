@@ -1,0 +1,181 @@
+// The Settings window's state for the engine's settings: what to show,
+// whether the controls are usable, and the note when they are not. The
+// engine owns the values (`get_settings`, `set_setting`, answered by
+// `settings`); this only tracks what was asked and what came back, so an
+// engine that never answers leaves the controls disabled with a short note
+// instead of showing values nobody confirmed.
+
+import Foundation
+import ReflexProtocol
+
+/// Whether the engine settings can be used.
+public enum EngineSettingsAvailability: Equatable, Sendable {
+    /// The engine is not running.
+    case engineDown
+    /// Asked; no answer yet (and not yet past the timeout).
+    case waiting
+    /// The engine answered: show these, controls enabled.
+    case ready(EngineSettings)
+    /// Asked and never answered: an engine without settings support.
+    case noAnswer
+}
+
+public struct EngineSettingsSession: Equatable, Sendable {
+    /// How long to wait for a `settings` answer.
+    public static let answerTimeout: TimeInterval = 3
+
+    /// The values the engine last sent.
+    public private(set) var confirmed: EngineSettings?
+    /// A change sent and not yet answered, applied on top of `confirmed`.
+    public private(set) var pending: SettingChange?
+    private var askedAt: Date?
+    /// A change that the engine never confirmed (shown as a note).
+    public private(set) var lastChangeUnconfirmed = false
+    public private(set) var engineUp = false
+    /// The engine answered a settings message with an error: it does not
+    /// know them (an older engine).
+    public private(set) var unsupported = false
+
+    public init() {}
+
+    /// An engine `error` caused by a settings message (an older engine
+    /// answers "bad message: unknown variant `get_settings`…"). The shell
+    /// treats it as "no settings support" and does not show it as a
+    /// request error.
+    public static func isSettingsError(_ message: String) -> Bool {
+        message.contains("get_settings") || message.contains("set_setting")
+    }
+
+    /// The engine refused a settings message.
+    public mutating func refused() {
+        unsupported = true
+        pending = nil
+        askedAt = nil
+    }
+
+    /// The engine started or stopped. A new engine is asked again.
+    public mutating func setEngineUp(_ up: Bool) {
+        engineUp = up
+        if !up {
+            askedAt = nil
+            pending = nil
+            unsupported = false
+        }
+    }
+
+    /// `get_settings` was sent.
+    public mutating func asked(at now: Date) {
+        if askedAt == nil { askedAt = now }
+    }
+
+    /// `set_setting` was sent. The change shows until the answer.
+    public mutating func changed(_ c: SettingChange, at now: Date) {
+        pending = c
+        askedAt = now
+        lastChangeUnconfirmed = false
+    }
+
+    /// The engine's `settings` message.
+    public mutating func received(_ s: EngineSettings) {
+        confirmed = s
+        pending = nil
+        askedAt = nil
+        unsupported = false
+        lastChangeUnconfirmed = false
+    }
+
+    /// Called on a timer while the window is open: a change past the
+    /// timeout falls back to the engine's last values.
+    public mutating func tick(now: Date) {
+        guard let askedAt, pending != nil, now.timeIntervalSince(askedAt) >= Self.answerTimeout else { return }
+        pending = nil
+        self.askedAt = nil
+        lastChangeUnconfirmed = true
+    }
+
+    public func availability(now: Date) -> EngineSettingsAvailability {
+        guard engineUp else { return .engineDown }
+        if let confirmed { return .ready(pending.map(confirmed.applying) ?? confirmed) }
+        if unsupported { return .noAnswer }
+        guard let askedAt else { return .waiting }
+        return now.timeIntervalSince(askedAt) >= Self.answerTimeout ? .noAnswer : .waiting
+    }
+
+    /// The short note under the engine settings, or nil.
+    public func note(now: Date) -> String? {
+        switch availability(now: now) {
+        case .engineDown: return "The engine is not running. Restart it from the menu to change these."
+        case .waiting: return "Asking the engine…"
+        case .noAnswer: return "This engine does not report its settings. Edit config.yaml, or update Reflex."
+        case .ready:
+            return lastChangeUnconfirmed ? "The engine did not confirm the last change." : nil
+        }
+    }
+}
+
+/// Wording and units for the Settings window.
+public enum SettingsText {
+    /// The countdown stepper's range, in seconds.
+    public static let countdownRange: ClosedRange<Int> = 3...60
+
+    /// Milliseconds to whole seconds, inside the stepper's range.
+    public static func countdownSeconds(_ ms: UInt64) -> Int {
+        let s = Int((Double(ms) / 1000).rounded())
+        return min(max(s, countdownRange.lowerBound), countdownRange.upperBound)
+    }
+
+    public static func countdownMs(_ seconds: Int) -> UInt64 {
+        UInt64(min(max(seconds, countdownRange.lowerBound), countdownRange.upperBound)) * 1000
+    }
+
+    /// "15 s".
+    public static func countdown(_ ms: UInt64) -> String { "\(countdownSeconds(ms)) s" }
+
+    /// "$0.42". Negative or not-a-number reads as $0.00.
+    public static func usd(_ v: Double) -> String {
+        String(format: "$%.2f", v.isFinite && v > 0 ? v : 0)
+    }
+
+    /// "Today $0.04 · This month $1.20", or nil when the engine sent neither.
+    public static func spend(today: Double?, month: Double?) -> String? {
+        var parts: [String] = []
+        if let today { parts.append("Today \(usd(today))") }
+        if let month { parts.append("This month \(usd(month))") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// "12 recordings kept. Nothing is uploaded."
+    public static func recordings(_ n: UInt64?) -> String {
+        let count: String
+        switch n {
+        case nil: count = ""
+        case 0?: count = "No recordings kept. "
+        case 1?: count = "1 recording kept. "
+        case let n?: count = "\(n) recordings kept. "
+        }
+        return count + "Only on this Mac; nothing is uploaded."
+    }
+}
+
+/// The launch-at-login state as the system reports it (SMAppService),
+/// without the framework, so the wording is tested.
+public enum LoginItemState: Equatable, Sendable {
+    case enabled
+    case requiresApproval
+    case notRegistered
+    /// Not found: Reflex is not running from an app bundle.
+    case notFound
+
+    /// What the switch shows.
+    public var isOn: Bool { self == .enabled || self == .requiresApproval }
+
+    /// The line under the switch, or nil.
+    public var note: String? {
+        switch self {
+        case .enabled, .notRegistered: return nil
+        case .requiresApproval:
+            return "Waiting for your approval in System Settings > General > Login Items."
+        case .notFound: return "Only available when Reflex runs from Reflex.app."
+        }
+    }
+}

@@ -65,6 +65,15 @@ No route needs to be written for "open X". The store generates an "open"
 routine for every installed app from its bundle id, so `reflex run "open
 notes"` works as it comes.
 
+Everyday commands (`src/everyday.rs`): "switch back", "go back" and
+"previous app" run the open routine of the app that was in front before
+the current one (seen at the start of each request and after each run),
+only while it runs; the app's own menu command of the same words wins.
+"search for …" and "google …" open a web search in the default browser,
+except when the request ends by naming an app ("search for x in notes").
+"hide this", "minimize" and "full screen" act on the app in front once
+its menus are read (menus on).
+
 ## The menu-bar app
 
 ### Build and launch

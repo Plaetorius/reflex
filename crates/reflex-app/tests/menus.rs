@@ -432,9 +432,11 @@ fn the_menus_command_reads_and_forgets() {
     assert!(out.contains("Edit > Delete Contact: "), "{out}");
     assert!(out.contains("unsafe (destroy: erase)"), "{out}");
     let routines = loader.load().unwrap().store.all_routines(None).unwrap();
+    // The 3 scanned items, and the 7 standard window commands a scanned
+    // app gets (reflex_store::standard_window_routines).
     assert_eq!(
         reflex_app::cli::menu_counts(&routines),
-        vec![("fixture".to_string(), 3)]
+        vec![("fixture".to_string(), 10)]
     );
     assert_eq!(
         run(&["forget", "fixture"]).unwrap(),

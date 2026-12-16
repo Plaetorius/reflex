@@ -523,9 +523,58 @@ impl SqliteStore {
             .map(|r| r.id.clone())
             .collect();
         let names = app_name_variants(&apps).variants;
-        let menus =
-            crate::menus::admit_menu_routines(self.stored_menu_routines()?, &taken, &ids, &names);
-        let menu_n = menus.len();
+        // Everyday routines (switch back, web search): hand-written
+        // triggers and ids win.
+        let hand_triggers: HashSet<String> = handwritten
+            .iter()
+            .flat_map(|r| r.triggers.iter().map(|t| norm(t)))
+            .collect();
+        let everyday = crate::everyday::everyday_routines(&hand_triggers, &ids);
+        // A menu routine keeps a trigger an everyday routine also has ("go
+        // back" in an app with a Go Back command): the session runs the
+        // front app's own command first.
+        let mut ids = ids;
+        ids.extend(everyday.iter().map(|r| r.id.clone()));
+        fresh.extend(everyday);
+        // Menu routines, then the standard window commands of every
+        // scanned app that its own menus do not already cover.
+        let mut menus = self.stored_menu_routines()?;
+        let mut standard = Vec::new();
+        for key in self.menu_scanned_bundles()? {
+            let of_app: Vec<Routine> = menus
+                .iter()
+                .filter(|r| {
+                    r.valid_for
+                        .as_ref()
+                        .is_some_and(|v| v.app.as_str().eq_ignore_ascii_case(&key))
+                })
+                .cloned()
+                .collect();
+            // The bundle id as the system writes it, when known.
+            let bundle = apps
+                .iter()
+                .map(|a| a.bundle_id.trim())
+                .chain(
+                    of_app
+                        .iter()
+                        .filter_map(|r| r.valid_for.as_ref().map(|v| v.app.as_str())),
+                )
+                .find(|b| b.eq_ignore_ascii_case(&key))
+                .unwrap_or(&key)
+                .to_owned();
+            let app_names = names.get(&key).cloned().unwrap_or_default();
+            standard.extend(crate::everyday::standard_window_routines(
+                &bundle, &app_names, &of_app,
+            ));
+        }
+        let standard_ids: HashSet<RoutineId> = standard.iter().map(|r| r.id.clone()).collect();
+        menus.extend(standard);
+        let menus = crate::menus::admit_menu_routines(menus, &taken, &ids, &names);
+        // Counted: the routines read from menus, not the standard ones.
+        let menu_n = menus
+            .iter()
+            .filter(|r| !standard_ids.contains(&r.id))
+            .count();
         fresh.extend(menus);
         *self.generated.lock().unwrap_or_else(|e| e.into_inner()) =
             fresh.into_iter().map(|r| (r.id.clone(), r)).collect();

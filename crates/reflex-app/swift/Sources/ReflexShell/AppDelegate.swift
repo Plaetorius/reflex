@@ -60,6 +60,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private let permissions = PermissionCenter(system: MacPermissions(), prompted: PromptedStore.load())
     private lazy var onboarding = OnboardingWindow(center: permissions)
+    private lazy var settingsWindow = SettingsWindow(center: permissions)
+    private let history = HistoryWindow()
     /// The engine's hello carried its permissions, so it answers
     /// `check_permissions`.
     private var engineReportsPermissions = false
@@ -88,6 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         buildMenu()
         statusItem.menu = menu
+        buildMainMenu()
         refreshTitle()
         confirm.onAnswer = { [weak self] id, yes in self?.engine?.send(.confirm(id: id, yes: yes)) }
         // Only a prompt reported fully shown can take a spoken yes.
@@ -126,6 +129,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         onboarding.onTurnOnReal = { [weak self] in self?.chooseReal() }
         onboarding.onShowPill = { [weak self] in self?.setPillShown(true) }
+        settingsWindow.onAsk = { [weak self] in self?.send(.getSettings) }
+        settingsWindow.onChange = { [weak self] c in self?.send(.setSetting(c)) }
+        // The same paths as the menu: Real input is checked for permissions.
+        settingsWindow.onChooseMode = { [weak self] m in m == .real ? self?.chooseReal() : self?.chooseDry() }
+        settingsWindow.onPress = { [weak self] p in
+            guard let self else { return }
+            self.onboarding.press(p)
+            self.settingsWindow.permissionsChanged()
+            self.refreshPermissionLine()
+        }
+        settingsWindow.onTick = { [weak self] in
+            guard let self, self.engineUp, self.engineReportsPermissions else { return }
+            self.engine?.send(.checkPermissions)
+        }
+        history.file = HistoryLog.defaultURL(environment: ProcessInfo.processInfo.environment,
+                                             home: NSHomeDirectory())
         refreshPermissionLine()
         if SelfCheck.enabled {
             for p in permissions.rows { SelfCheck.say("permission_\(p.rawValue)", permissions.state(p).label) }
@@ -212,6 +231,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item("Open routes folder", #selector(openRoutes)),
             item("Open log", #selector(openLog)),
             spendItem, .separator(),
+            item("Settings…", #selector(openSettings), ","),
+            item("History…", #selector(openHistory)),
             item("Permissions…", #selector(openPermissions)),
             item("Test microphone…", #selector(testMicrophone)),
             item("Copy diagnostics", #selector(copyDiagnostics)),
@@ -220,6 +241,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ] {
             menu.addItem(i)
         }
+    }
+
+    /// The app menu (shown while a Reflex window is in front), so ⌘, opens
+    /// Settings and the text fields get the standard edit keys.
+    private func buildMainMenu() {
+        let main = NSMenu()
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu(title: "Reflex")
+        appMenu.addItem(item("Settings…", #selector(openSettings), ","))
+        appMenu.addItem(item("History…", #selector(openHistory), "y"))
+        appMenu.addItem(.separator())
+        appMenu.addItem(NSMenuItem(title: "Hide Reflex", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
+        appMenu.addItem(.separator())
+        appMenu.addItem(item("Quit Reflex", #selector(quit), "q"))
+        appItem.submenu = appMenu
+        main.addItem(appItem)
+
+        let editItem = NSMenuItem()
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(NSMenuItem(title: "Undo", action: Selector(("undo:")), keyEquivalent: "z"))
+        let redo = NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(redo)
+        edit.addItem(.separator())
+        edit.addItem(NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
+        edit.addItem(NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
+        edit.addItem(NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
+        edit.addItem(NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
+        editItem.submenu = edit
+        main.addItem(editItem)
+
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(NSMenuItem(title: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+        windowItem.submenu = windowMenu
+        main.addItem(windowItem)
+        NSApp.mainMenu = main
     }
 
     /// The visible menu lines, for the self-check.
@@ -299,6 +357,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         realItem?.state = mode == .real ? .on : .off
         typePanel.setMode(mode)
         onboarding.mode = mode
+        settingsWindow.mode = mode
     }
 
     private func setState(_ line: String) {
@@ -332,6 +391,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc private func togglePill() { setPillShown(!typePanel.pinned) }
     @objc private func openPermissions() { onboarding.showPermissions() }
+    @objc private func openSettings() { settingsWindow.show() }
+    @objc private func openHistory() { history.show() }
     /// Records 3 s with the bundled speech helper, only on this click.
     @objc private func testMicrophone() { micTest.run() }
     @objc private func noteClicked() {
@@ -464,6 +525,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func engineExited(_ code: Int32, why: String? = nil) {
         engineUp = false
         typePanel.setEngineUp(false)
+        settingsWindow.setEngineUp(false)
         listening = false
         talkSent = false  // nothing to close: the engine is gone
         talkKey?.stop()
@@ -504,6 +566,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             talkKeyInfo = h.talkKey
             routesDir = h.routesDir
             logFile = h.logFile
+            if let f = h.logFile, !f.isEmpty { history.file = URL(fileURLWithPath: f) }
             overlay.atTop = h.overlay.position != "bottom"
             overlay.linger = Double(h.overlay.lingerMs) / 1000
             linger = overlay.linger
@@ -517,6 +580,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let sp = h.speech { showSpeech(sp) }
             showSpend(h.spend)
             setState("Ready")
+            settingsWindow.setEngineUp(true)
             if !SelfCheck.enabled { startTalkKey(h.talkKey) }
             refreshTitle()
         case .status(let state, let line, _, let dryRun, let reason):
@@ -528,7 +592,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if state == .failed { permissions.refresh() }
             let guidance = state == .failed ? permissions.requestGuidance : nil
             show(display.status(state, line: line, dryRun: dryRun, reason: reason, guidance: guidance))
-            if [.done, .failed, .stopped].contains(state) { refreshPermissionLine() }
+            if [.done, .failed, .stopped].contains(state) {
+                refreshPermissionLine()
+                history.requestFinished()
+            }
         case .partial(let t):
             // Live words replace "Listening…" while the key is held.
             lastTranscript = t
@@ -568,6 +635,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             confirm.close(id: id)
             typePanel.closeConfirm(id: id)
         case .spend(let line): showSpend(line)
+        case .error(let message) where EngineSettingsSession.isSettingsError(message):
+            // An engine without settings support refused get_settings or
+            // set_setting: the Settings window says so; not a request error.
+            settingsWindow.refused()
         case .error(let message):
             // The engine could not use a line: nothing runs. Say so where
             // the request was made, not only in the menu.
@@ -578,7 +649,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             engineReportsPermissions = true
             permissions.setEngine(accessibility: p.accessibility, inputMonitoring: p.inputMonitoring)
             onboarding.permissionsChanged()
+            settingsWindow.permissionsChanged()
             refreshPermissionLine()
+        case .settings(let s): settingsWindow.received(s)
         case .bye, .unknown: break
         }
     }

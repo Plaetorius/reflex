@@ -44,6 +44,9 @@ public struct DiagnosticsLog: Equatable, Sendable {
         case .confirmShown(_, let fully): return "confirm_shown " + (fully ? "fully" : "cut")
         case .setMode(let m): return "set_mode \(m.rawValue)"
         case .cancel: return "cancel"
+        // The key only: never the value.
+        case .getSettings: return "get_settings"
+        case .setSetting(let c): return "set_setting \(c.key)"
         default: return "other"
         }
     }
@@ -78,6 +81,7 @@ public struct DiagnosticsLog: Equatable, Sendable {
         case .speech(let sp): return "speech \(sp.state.rawValue)"
         case .permissions(let p):
             return "permissions accessibility=\(p.accessibility) input_monitoring=\(p.inputMonitoring)"
+        case .settings: return "settings"
         case .bye: return "bye"
         case .spend, .unknown: return nil
         }

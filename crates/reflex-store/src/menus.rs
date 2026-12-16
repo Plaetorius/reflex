@@ -789,6 +789,18 @@ impl SqliteStore {
             .map_err(engine)
     }
 
+    /// The lowercased bundle id of every app with a stored scan, in order.
+    pub(crate) fn menu_scanned_bundles(&self) -> Result<Vec<String>, StoreError> {
+        let c = self.conn();
+        let mut st = c
+            .prepare("SELECT bundle_id FROM menu_scans ORDER BY bundle_id")
+            .map_err(engine)?;
+        let rows = st
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(engine)?;
+        rows.collect::<Result<_, _>>().map_err(engine)
+    }
+
     /// Deletes the menu routines and scan state of one app. True when there
     /// was any.
     pub fn forget_menu_routines(&self, bundle_id: &str) -> Result<bool, StoreError> {

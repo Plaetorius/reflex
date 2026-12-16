@@ -19,6 +19,7 @@ pub mod confirm;
 pub mod confirms;
 pub mod doctor;
 pub mod events;
+pub mod everyday;
 pub mod fallback;
 pub mod lookup;
 pub mod menus;

@@ -520,6 +520,9 @@ pub struct Session {
     /// its app is in front). Kept across a new matcher (a reload, a menu
     /// scan's re-match).
     front: Option<AppId>,
+    /// The frontmost apps seen at the start of each request and after each
+    /// run: "switch back" goes to the previous one.
+    fronts: crate::everyday::FrontHistory,
     /// A background scan stored routines the matcher does not have yet.
     menus_pending: Arc<AtomicBool>,
     /// A background scan is running.
@@ -736,6 +739,7 @@ impl Session {
             last_phrase: None,
             menu_scanner,
             front: None,
+            fronts: Default::default(),
             menus_pending: Arc::new(AtomicBool::new(false)),
             menus_scanning: Arc::new(AtomicBool::new(false)),
         };
@@ -1516,6 +1520,7 @@ impl Session {
         // What is in front now decides which apps' menu commands match
         // without the app's name.
         self.front = self.frontmost();
+        self.fronts.note(self.front.as_ref());
         self.matcher.set_frontmost_app(self.front.clone());
         // A stop from an earlier request does not carry over.
         self.parts.kill.reset();
@@ -2076,6 +2081,21 @@ impl Session {
     }
 
     fn fire(&mut self, req: &mut Request, d: &Decision, id: &RoutineId, slots: &SlotValues) {
+        if d.stage != Stage::Partial && crate::everyday::is_switch_back(id) {
+            self.switch_back(req, d);
+            return;
+        }
+        if crate::everyday::is_web_search(id) {
+            if let Some(app) = self.named_app(&req.text) {
+                // "search for x in notes" asks for that app's search.
+                let name = self.matcher.app_display_name(&app);
+                self.emit(UiEvent::Notice(format!(
+                    "not searching the web: the request names {name}"
+                )));
+                req.fail(crate::outcome::NO_MATCH, format!("names {name}"));
+                return;
+            }
+        }
         let Some(routine) = self.matcher.tier1().routine(id).cloned() else {
             req.fail(
                 crate::outcome::ENGINE_ERROR,
@@ -2141,6 +2161,8 @@ impl Session {
             menu: self.menu_prompt(&routine),
         }));
         let out = self.exec.run_routine(&routine, slots, &ctx, &req.cancel);
+        let now = self.frontmost();
+        self.fronts.note(now.as_ref());
         self.set_scope(None);
         self.capture.set_rendering(None);
         self.report_run(req, &routine, &out);
@@ -2158,6 +2180,57 @@ impl Session {
             req.failure_kind = None;
             self.fallback(req, d);
         }
+    }
+
+    /// "Switch back": the frontmost app's own command of the same words
+    /// when it has one, else the open routine of the app that was in front
+    /// before the current one, only while that app runs. Nothing runs
+    /// otherwise; the app switcher's key is never posted.
+    fn switch_back(&mut self, req: &mut Request, d: &Decision) {
+        let mut via = d.clone();
+        via.route = None;
+        via.slots = SlotValues::default();
+        if let Some(front) = self.front.clone() {
+            if let Some(own) = crate::everyday::front_menu_routine(
+                self.matcher.tier1().routines(),
+                &front,
+                &req.text,
+            ) {
+                via.routine = Some(own.clone());
+                self.fire(req, &via, &own, &SlotValues::default());
+                return;
+            }
+        }
+        let Some(app) = self.fronts.previous().cloned() else {
+            self.emit(UiEvent::Notice("no earlier app to switch back to".into()));
+            req.fail(
+                crate::outcome::APP_UNREACHABLE,
+                "no earlier app to switch back to",
+            );
+            return;
+        };
+        let name = self.matcher.app_display_name(&app);
+        if !matches!(self.parts.source.running(&app), Ok(true)) {
+            self.emit(UiEvent::Notice(format!(
+                "{name} is not running: not switching back"
+            )));
+            req.fail(
+                crate::outcome::APP_UNREACHABLE,
+                format!("{name} is not running"),
+            );
+            return;
+        }
+        let Some(open) = crate::everyday::open_routine_of(self.matcher.tier1().routines(), &app)
+        else {
+            req.fail(
+                crate::outcome::APP_UNREACHABLE,
+                format!("no routine brings {name} forward"),
+            );
+            return;
+        };
+        via.routine = Some(open.clone());
+        via.explanation = format!("switch back to {name}");
+        self.fire(req, &via, &open, &SlotValues::default());
     }
 
     /// The apps the routine's quit steps name that are known not to run.

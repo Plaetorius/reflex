@@ -30,6 +30,7 @@
 //! installed apps. See [`Startup`].
 #![forbid(unsafe_code)]
 
+mod everyday;
 mod lookup;
 mod menus;
 mod phrases;
@@ -39,6 +40,10 @@ mod startup;
 mod vocab;
 mod yaml;
 
+pub use everyday::{
+    everyday_routines, standard_window_routines, CLOSE_RISK, STANDARD_SEGMENT, SWITCH_BACK_ID,
+    SWITCH_BACK_TRIGGERS, WEB_SEARCH_ID, WEB_SEARCH_URL,
+};
 pub use lookup::{
     find_app, find_app_in, AppIndex, AppLookup, AppPlaces, FoundAppAdded, IndexedApp,
     SpotlightIndex, MAX_LOOKUP_RESULTS,

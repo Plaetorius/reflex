@@ -294,6 +294,25 @@ replacing the app's earlier rows; only well-formed menu routines),
 routines at every start, after hand-written, open and quit routines, which
 keep any trigger a menu routine also has.
 
+**Standard window commands.** Every app with a menu scan also gets
+`standard_window_routines` at load: `menu.<bundle id>.standard.<name>`
+for hide (`cmd+h`, goal `!frontmost`), minimize (`cmd+m`), full screen
+(`ctrl+cmd+f`), close window and close tab (`cmd+w`, risk `close`: the gate
+asks every time), new window (`cmd+n`) and new tab (`cmd+t`). They are menu
+routines, so a bare trigger matches only while the app is in front. A
+scanned item wins: a command is left out when the scan has its trigger, or
+uses its shortcut for another command. Hide, minimize and full screen are
+active; close, new window and new tab are shadow until a live run. Not
+stored; gone when the scan is forgotten.
+
+**Everyday routines.** `everyday_routines` adds, at every load and with no
+`valid_for`: `switch.back` ("switch back", "go back", "previous app"; the
+app's session runs the previous app's open routine in its place) and
+`web.search` ("search for {text}", "google {text}": opens
+`WEB_SEARCH_URL` in the default browser, the query percent-encoded by
+`render_url`; the open step has no check, as the default browser is not
+known). Hand-written triggers and ids win.
+
 **Learned phrases (D38).** `learn_phrase` stores a wording for an existing
 routine (table `learned_phrases`, schema 7, keyed by the normalized
 phrase). Refused: a bundled origin; an empty phrase, over 120 characters or

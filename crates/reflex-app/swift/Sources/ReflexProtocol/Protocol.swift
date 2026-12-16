@@ -99,6 +99,102 @@ public struct CorrectedPart: Codable, Equatable, Sendable {
     }
 }
 
+/// The engine's settings the Settings window shows, in a `settings`
+/// message (the answer to `get_settings` and to every `set_setting`).
+///
+/// The five settable fields are required; `recordings` and the two spend
+/// figures are information only and may be absent (nil). Numbers may come
+/// as integers or decimals.
+public struct EngineSettings: Decodable, Equatable, Sendable {
+    public var keepAudio: Bool
+    public var logText: Bool
+    public var menusEnabled: Bool
+    public var fallbackEnabled: Bool
+    public var confirmCountdownMs: UInt64
+    /// How many voice recordings are kept on this Mac.
+    public var recordings: UInt64?
+    public var spendTodayUsd: Double?
+    public var spendMonthUsd: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case keepAudio = "keep_audio"
+        case logText = "log_text"
+        case menusEnabled = "menus_enabled"
+        case fallbackEnabled = "fallback_enabled"
+        case confirmCountdownMs = "confirm_countdown_ms"
+        case recordings
+        case spendTodayUsd = "spend_today_usd"
+        case spendMonthUsd = "spend_month_usd"
+    }
+
+    public init(keepAudio: Bool, logText: Bool, menusEnabled: Bool, fallbackEnabled: Bool,
+                confirmCountdownMs: UInt64, recordings: UInt64? = nil,
+                spendTodayUsd: Double? = nil, spendMonthUsd: Double? = nil) {
+        self.keepAudio = keepAudio
+        self.logText = logText
+        self.menusEnabled = menusEnabled
+        self.fallbackEnabled = fallbackEnabled
+        self.confirmCountdownMs = confirmCountdownMs
+        self.recordings = recordings
+        self.spendTodayUsd = spendTodayUsd
+        self.spendMonthUsd = spendMonthUsd
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func count(_ k: CodingKeys) throws -> UInt64? {
+            guard let d = try c.decodeIfPresent(Double.self, forKey: k), d.isFinite, d >= 0 else { return nil }
+            return UInt64(d.rounded())
+        }
+        keepAudio = try c.decode(Bool.self, forKey: .keepAudio)
+        logText = try c.decode(Bool.self, forKey: .logText)
+        menusEnabled = try c.decode(Bool.self, forKey: .menusEnabled)
+        fallbackEnabled = try c.decode(Bool.self, forKey: .fallbackEnabled)
+        guard let ms = try count(.confirmCountdownMs) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .confirmCountdownMs, in: c, debugDescription: "not a count")
+        }
+        confirmCountdownMs = ms
+        recordings = try? count(.recordings)
+        spendTodayUsd = try? c.decodeIfPresent(Double.self, forKey: .spendTodayUsd)
+        spendMonthUsd = try? c.decodeIfPresent(Double.self, forKey: .spendMonthUsd)
+    }
+
+    /// These settings with one change applied (what the window shows until
+    /// the engine answers).
+    public func applying(_ change: SettingChange) -> EngineSettings {
+        var s = self
+        switch change {
+        case .keepAudio(let v): s.keepAudio = v
+        case .logText(let v): s.logText = v
+        case .menusEnabled(let v): s.menusEnabled = v
+        case .fallbackEnabled(let v): s.fallbackEnabled = v
+        case .confirmCountdownMs(let v): s.confirmCountdownMs = v
+        }
+        return s
+    }
+}
+
+/// One change for `set_setting`: the key and its typed value.
+public enum SettingChange: Equatable, Sendable {
+    case keepAudio(Bool)
+    case logText(Bool)
+    case menusEnabled(Bool)
+    case fallbackEnabled(Bool)
+    case confirmCountdownMs(UInt64)
+
+    /// The `key` on the wire.
+    public var key: String {
+        switch self {
+        case .keepAudio: return "keep_audio"
+        case .logText: return "log_text"
+        case .menusEnabled: return "menus_enabled"
+        case .fallbackEnabled: return "fallback_enabled"
+        case .confirmCountdownMs: return "confirm_countdown_ms"
+        }
+    }
+}
+
 /// The engine's first message.
 public struct Hello: Equatable, Sendable {
     public let protocolVersion: UInt32
@@ -141,6 +237,8 @@ public enum EngineMessage: Equatable, Sendable {
     case speech(SpeechInfo)
     /// The engine's permissions, in answer to `check_permissions`.
     case permissions(EnginePermissions)
+    /// The engine's settings, in answer to `get_settings` or `set_setting`.
+    case settings(EngineSettings)
     /// A type this shell does not know (a newer engine). Ignored.
     case unknown(String)
 }
@@ -188,9 +286,10 @@ private struct Raw: Decodable {
     let confirmed: Bool?
     let message: String?
     let parts: [CorrectedPart]?
+    let settings: Lenient<EngineSettings>?
 
     enum CodingKeys: String, CodingKey {
-        case type, version, mode, overlay, spend, notes, speech, permissions, state, line, ms, reason, text, id
+        case type, version, mode, overlay, spend, notes, speech, permissions, settings, state, line, ms, reason, text, id
         case description, reasons, confirmed, message, parts
         case protocolVersion = "protocol"
         case talkKey = "talk_key"
@@ -256,6 +355,8 @@ extension EngineMessage {
         case "bye": return .bye
         case "permissions":
             return .permissions(try need(raw.permissions?.value, "permissions"))
+        case "settings":
+            return .settings(try need(raw.settings?.value, "settings"))
         case "speech":
             // Decoded from the same fields as the hello's speech object.
             let info = try? JSONDecoder().decode(SpeechInfo.self, from: Data(line.utf8))
@@ -288,7 +389,24 @@ public enum ShellMessage: Equatable, Sendable {
     /// Ask the engine to re-check its permissions (only to an engine whose
     /// hello carried `permissions`).
     case checkPermissions
+    /// Ask for the engine's settings; it answers with `settings`.
+    case getSettings
+    /// Change one setting; the engine answers with all of `settings`.
+    case setSetting(SettingChange)
     case quit
+
+    /// A setting's value: a JSON boolean or number.
+    private enum Value: Encodable {
+        case bool(Bool)
+        case number(UInt64)
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.singleValueContainer()
+            switch self {
+            case .bool(let b): try c.encode(b)
+            case .number(let n): try c.encode(n)
+            }
+        }
+    }
 
     private struct Wire: Encodable {
         let type: String
@@ -298,8 +416,10 @@ public enum ShellMessage: Equatable, Sendable {
         var fully: Bool? = nil
         var mode: Mode? = nil
         var protocolVersion: UInt32? = nil
+        var key: String? = nil
+        var value: Value? = nil
         enum CodingKeys: String, CodingKey {
-            case type, text, id, yes, fully, mode
+            case type, text, id, yes, fully, mode, key, value
             case protocolVersion = "protocol"
         }
     }
@@ -322,6 +442,14 @@ public enum ShellMessage: Equatable, Sendable {
         case .edit(let t): w = Wire(type: "edit", text: t)
         case .spend: w = Wire(type: "spend")
         case .checkPermissions: w = Wire(type: "check_permissions")
+        case .getSettings: w = Wire(type: "get_settings")
+        case .setSetting(let c):
+            let v: Value
+            switch c {
+            case .keepAudio(let b), .logText(let b), .menusEnabled(let b), .fallbackEnabled(let b): v = .bool(b)
+            case .confirmCountdownMs(let n): v = .number(n)
+            }
+            w = Wire(type: "set_setting", key: c.key, value: v)
         case .quit: w = Wire(type: "quit")
         }
         let enc = JSONEncoder()
