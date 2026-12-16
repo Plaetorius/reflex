@@ -662,12 +662,11 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
             let context: crate::serve::ContextSink =
                 Arc::new(move |list: Vec<String>| c.set_context_phrases(list));
             let h = t.clone();
-            let raw_heard: crate::session::RawHeard =
-                Arc::new(move || h.last_hypotheses().map(|x| (x.heard, x.chosen)));
+            let raw_heard: crate::session::RawHeard = Arc::new(move || h.last_heard());
             Speech {
                 phrases,
                 context: phrase_model.then_some(context),
-                raw_heard: Some(raw_heard),
+                raw_heard: phrase_model.then_some(raw_heard),
                 transcriber: Some(t),
                 error: Some(Arc::new(move || errors.take_error())),
                 sound_wait: Some(Arc::new(move |d| sounds.wait_utterance_sound(d))),

@@ -190,7 +190,9 @@ the prompt open when the key went down. A spoken yes follows the rule for
 Return: it counts only if, at key down, the shell had reported the prompt
 fully shown (`confirm_shown`) at least half a second earlier; otherwise the
 line says "press Return to confirm", "say yes again", or that only no is
-possible (text cut). A spoken no is always taken. The prompt
+possible (text cut). A yes is judged on the raw text heard, before any
+phrase replaced words: every final of the press must carry it, or the press
+can answer no but never yes. A spoken no is always taken. The prompt
 takes the keyboard while it is open; on an answer it hides and gives the
 keyboard back before the answer is sent, then the pill comes back, as on
 submit. Return in the first half second does not say yes. A timeout sends

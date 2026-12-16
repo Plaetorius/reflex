@@ -37,9 +37,10 @@ use std::time::{Duration, Instant};
 /// What the shell is told in the hello, and what the engine can do besides
 /// the session.
 pub struct ServeInfo {
-    /// What the recognizer heard before a phrase replaced it, for the last
-    /// final (see [`crate::session::RawHeard`]). A spoken yes counts only
-    /// from that raw text. `None`: finals are never replaced.
+    /// What the recognizer heard before a phrase replaced it, read as each
+    /// final arrives (see [`crate::session::RawHeard`]). A spoken yes
+    /// counts only from that raw text. `None`: finals are never replaced,
+    /// each is its own raw text.
     pub raw_heard: Option<crate::session::RawHeard>,
     /// Gives the recognizer phrases that make sense only now: the yes and
     /// no words ([`ANSWER_PHRASES`]) while a prompt is open, an empty list
@@ -107,8 +108,7 @@ pub type ContextSink = Arc<dyn Fn(Vec<String>) + Send + Sync>;
 /// are spelled: [`YES_WORDS`] and [`NO_WORDS`] ("don't" with its
 /// apostrophe).
 pub const ANSWER_PHRASES: &[&str] = &[
-    "yes", "yeah", "yep", "confirm", "do it", "go ahead", "ok", "okay", "no", "nope", "cancel",
-    "stop", "don't",
+    "yes", "confirm", "do it", "go ahead", "no", "nope", "cancel", "stop", "don't",
 ];
 
 /// Tells the recognizer the context after a prompt opened or closed: the
@@ -145,10 +145,10 @@ pub const NOT_IN_FULL: &str = "the prompt is not shown in full: only no is possi
 /// A spoken yes whose key went down within the guard time.
 pub const SAY_YES_AGAIN: &str = "say yes again";
 
-/// Spoken words that answer an open prompt with yes.
-pub const YES_WORDS: &[&str] = &[
-    "yes", "yeah", "yep", "confirm", "do it", "go ahead", "ok", "okay",
-];
+/// Spoken words that answer an open prompt with yes. Kept to deliberate
+/// words: "okay", "ok", "yeah" and "yep" are what a speech model writes for
+/// a breath, a filler or noise, and must not confirm anything.
+pub const YES_WORDS: &[&str] = &["yes", "confirm", "do it", "go ahead"];
 
 /// Spoken words that answer an open prompt with no.
 pub const NO_WORDS: &[&str] = &["no", "nope", "cancel", "stop", "dont"];
@@ -183,35 +183,33 @@ pub fn voice_answer(transcript: &str) -> Option<bool> {
     }
 }
 
-/// The answer of a press, judged on what the recognizer really heard:
-/// `final_text` is the final as given (a known phrase may have replaced
-/// what was heard), `raw` what was heard before that, when it was replaced.
-/// A yes counts only when the raw text is exactly a yes word, never from a
-/// replaced text ("don't confirm" turned into "confirm" is no yes). A no
-/// counts from either.
-pub fn spoken_answer(final_text: &str, raw: Option<&str>) -> Option<bool> {
-    let heard = voice_answer(raw.unwrap_or(final_text));
-    if heard.is_some() {
-        return heard;
-    }
-    match voice_answer(final_text) {
-        Some(false) => Some(false),
+/// The answer of a press from its finals, each with what was really heard
+/// for it (a known phrase may have replaced it). Fails closed:
+///
+/// - a yes only when every final's raw text is known and the raw texts,
+///   joined, are exactly a yes word ("don't confirm" turned into
+///   "confirm" is no yes; one unknown raw text and there is no yes);
+/// - a no from either the raw texts (when all are known) or the finals.
+pub fn spoken_answer(finals: &[(String, crate::events::Raw)]) -> Option<bool> {
+    use crate::events::Raw;
+    let given = finals
+        .iter()
+        .map(|(t, _)| t.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let raw: Option<Vec<&str>> = finals
+        .iter()
+        .map(|(_, r)| match r {
+            Raw::Known(h) => Some(h.as_str()),
+            Raw::Unknown => None,
+        })
+        .collect();
+    let heard = raw.map(|r| voice_answer(&r.join(" ")));
+    match (heard, voice_answer(&given)) {
+        (Some(Some(yes)), _) => Some(yes),
+        (_, Some(false)) => Some(false),
         _ => None,
     }
-}
-
-/// The finals of a press as heard: the last one replaced by its raw text
-/// when a phrase replaced it (the recognizer reports the last final only).
-fn raw_of(finals: &[String], raw_heard: &Option<crate::session::RawHeard>) -> Option<String> {
-    let (heard, chosen) = raw_heard.as_ref().and_then(|f| f())?;
-    let chosen = chosen?;
-    let (last, rest) = finals.split_last()?;
-    if last.trim() != chosen.trim() {
-        return None;
-    }
-    let mut all = rest.to_vec();
-    all.push(heard);
-    Some(all.join(" "))
 }
 
 /// A talk-key press taken while a prompt was open: what its key up or
@@ -254,15 +252,20 @@ fn listen_for_answer(
     let (pending, out, gone) = (pending.clone(), out.clone(), dropped.clone());
     let (context, raw_heard) = (context.clone(), raw_heard.clone());
     std::thread::spawn(move || {
-        let mut heard = Vec::new();
+        let mut finals = Vec::new();
         for ev in rx {
             if let TranscriptUpdate::Final(t) = ev.update {
-                heard.push(t);
+                // Read as the final arrives: it belongs to this final.
+                let raw = match &raw_heard {
+                    Some(r) => crate::session::raw_now(r),
+                    None => crate::events::Raw::Known(t.clone()),
+                };
+                finals.push((t, raw));
             }
         }
         let said = match gone.load(Ordering::SeqCst) {
             true => None,
-            false => spoken_answer(&heard.join(" "), raw_of(&heard, &raw_heard).as_deref()),
+            false => spoken_answer(&finals),
         };
         // A yes the prompt could not take yet answers nothing.
         let refused = match (said, yes_ok) {

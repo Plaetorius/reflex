@@ -223,10 +223,22 @@ pub type SpeechError = Arc<dyn Fn() -> Option<reflex_types::VoiceError> + Send +
 /// routines; must return quickly.
 pub type PhraseSink = Arc<dyn Fn(Vec<String>) + Send + Sync>;
 
-/// What the recognizer heard for the last final, and the known phrase
-/// that replaced it in the final, if one did: `(heard, chosen)`. `None`
-/// before a final, or without phrases.
-pub type RawHeard = Arc<dyn Fn() -> Option<(String, Option<String>)> + Send + Sync>;
+/// What the recognizer heard for its latest final, before any known
+/// phrase replaced it; read as each final arrives (see
+/// [`crate::events::Raw`]). `None`: not known. Wired only when phrases
+/// may replace what was heard; without it a final is taken as heard.
+pub type RawHeard = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// Reads the raw text of a final that just arrived.
+pub fn raw_now(raw_heard: &RawHeard) -> crate::events::Raw {
+    match raw_heard() {
+        Some(h) => crate::events::Raw::Known(h),
+        None => crate::events::Raw::Unknown,
+    }
+}
+
+/// What a request says when a final's raw text is not known.
+pub const SAY_AGAIN: &str = "say that again";
 
 /// The most phrases the recognizer is given.
 pub const MAX_PHRASES: usize = 2000;
@@ -794,6 +806,10 @@ impl Session {
             Input::TalkUp => self.talk_up(),
             Input::TalkCancel => self.talk_cancel(),
             Input::Transcript(ev) => self.transcript(ev),
+            Input::Heard(ev, raw) => {
+                let ev = self.as_heard(ev, raw);
+                self.transcript(ev)
+            }
             Input::TranscriptClosed(n) => self.transcript_closed(n),
             Input::SetMode(mode) => self.set_mode(mode),
             Input::Reload => self.reload(),
@@ -1598,9 +1614,19 @@ impl Session {
             Ok(rx) => {
                 if let Some(tx) = self.input_tx.clone() {
                     let n = req.utterance;
+                    let raw_heard = self.parts.raw_heard.clone();
                     std::thread::spawn(move || {
                         for ev in rx {
-                            if tx.send(Input::Transcript(ev)).is_err() {
+                            // A final's raw text is read as it arrives, so
+                            // it belongs to that final.
+                            let input = match (&ev.update, &raw_heard) {
+                                (TranscriptUpdate::Final(_), Some(r)) => {
+                                    let raw = raw_now(r);
+                                    Input::Heard(ev, raw)
+                                }
+                                _ => Input::Transcript(ev),
+                            };
+                            if tx.send(input).is_err() {
                                 return;
                             }
                         }
@@ -1670,30 +1696,42 @@ impl Session {
         ));
     }
 
-    /// The final as heard when a known phrase replaced it but what was
-    /// heard holds a negation the matcher would refuse ("don't quit
-    /// slack" must not become "quit slack"). Any other event as given.
-    fn as_heard(&self, ev: reflex_types::TranscriptEvent) -> reflex_types::TranscriptEvent {
+    /// The final the matcher gets, given what was really heard for it.
+    /// Raw text unknown: the final may have been rewritten, so the matcher
+    /// gets nothing (an empty final) and the line says [`SAY_AGAIN`]. A
+    /// known phrase replaced what was heard and that holds a negation the
+    /// matcher would refuse ("don't quit slack" must not become "quit
+    /// slack"): the raw text. Otherwise the final as given.
+    fn as_heard(
+        &self,
+        ev: reflex_types::TranscriptEvent,
+        raw: crate::events::Raw,
+    ) -> reflex_types::TranscriptEvent {
         let TranscriptUpdate::Final(t) = &ev.update else {
             return ev;
         };
-        let Some((heard, Some(chosen))) = self.parts.raw_heard.as_ref().and_then(|f| f()) else {
-            return ev;
+        let at = ev.at_unix_ms;
+        let final_of = |text: String| reflex_types::TranscriptEvent {
+            at_unix_ms: at,
+            update: TranscriptUpdate::Final(text),
+        };
+        let heard = match raw {
+            crate::events::Raw::Known(h) => h,
+            crate::events::Raw::Unknown => {
+                self.emit(UiEvent::Notice(SAY_AGAIN.into()));
+                return final_of(String::new());
+            }
         };
         let negated = reflex_match::normalize::normalize(&heard)
             .iter()
             .any(|w| reflex_match::normalize::is_negation(w));
-        if chosen.trim() != t.trim() || !negated {
-            return ev;
+        if heard.trim() != t.trim() && negated {
+            return final_of(heard);
         }
-        reflex_types::TranscriptEvent {
-            at_unix_ms: ev.at_unix_ms,
-            update: TranscriptUpdate::Final(heard),
-        }
+        ev
     }
 
     fn transcript(&mut self, ev: reflex_types::TranscriptEvent) {
-        let ev = self.as_heard(ev);
         let Some(mut req) = self.current.take() else {
             // A stray event after the request ended: let the matcher see a
             // final so its utterance state is clean, run nothing.
@@ -3974,8 +4012,9 @@ mod phrase_tests {
     }
 
     #[test]
-    fn a_final_a_phrase_replaced_is_matched_as_heard_when_heard_had_a_negation() {
-        let mut s = session(None);
+    fn the_matcher_gets_the_raw_text_of_a_negation_and_nothing_when_it_is_unknown() {
+        use crate::events::Raw;
+        let s = session(None);
         let final_of = |t: &str| reflex_types::TranscriptEvent {
             at_unix_ms: 0,
             update: TranscriptUpdate::Final(t.into()),
@@ -3984,26 +4023,53 @@ mod phrase_tests {
             TranscriptUpdate::Final(t) => t,
             _ => unreachable!(),
         };
-        s.parts.raw_heard = Some(Arc::new(|| {
-            Some(("don't mute fixture".into(), Some("mute fixture".into())))
-        }));
+        let known = |h: &str| Raw::Known(h.into());
+        // A phrase dropped a "don't": matched as heard.
         assert_eq!(
-            text(s.as_heard(final_of("mute fixture"))),
+            text(s.as_heard(final_of("mute fixture"), known("don't mute fixture"))),
             "don't mute fixture"
         );
-        // Not the replaced final: as given.
-        assert_eq!(
-            text(s.as_heard(final_of("unmute fixture"))),
-            "unmute fixture"
-        );
         // No negation heard: the phrase stands.
-        s.parts.raw_heard = Some(Arc::new(|| {
-            Some(("mute fixtur".into(), Some("mute fixture".into())))
-        }));
-        assert_eq!(text(s.as_heard(final_of("mute fixture"))), "mute fixture");
+        assert_eq!(
+            text(s.as_heard(final_of("mute fixture"), known("mute fixtur"))),
+            "mute fixture"
+        );
         // Nothing replaced.
-        s.parts.raw_heard = Some(Arc::new(|| Some(("mute fixture".into(), None))));
-        assert_eq!(text(s.as_heard(final_of("mute fixture"))), "mute fixture");
+        assert_eq!(
+            text(s.as_heard(final_of("mute fixture"), known("mute fixture"))),
+            "mute fixture"
+        );
+        // Raw text unknown: nothing rewritten reaches the matcher.
+        assert_eq!(text(s.as_heard(final_of("mute fixture"), Raw::Unknown)), "");
+    }
+
+    #[test]
+    fn a_spoken_request_whose_raw_text_is_unknown_runs_nothing() {
+        let world = Arc::new(fixture_app::FixtureWorld::new());
+        let mut parts = crate::setup::fixture_parts(
+            world.clone(),
+            ExecMode::Drive,
+            Arc::new(No),
+            Arc::new(reflex_act::MemoryRecorder::new()),
+        )
+        .unwrap();
+        parts.raw_heard = Some(Arc::new(|| None));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let e = events.clone();
+        let mut s = Session::new(parts, Arc::new(move |u| e.lock().unwrap().push(u))).unwrap();
+        s.handle(Input::Heard(
+            reflex_types::TranscriptEvent {
+                at_unix_ms: 0,
+                update: TranscriptUpdate::Final("mute fixture".into()),
+            },
+            crate::events::Raw::Unknown,
+        ));
+        assert!(!world.model().muted());
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|u| matches!(u, UiEvent::Notice(n) if n == SAY_AGAIN)));
     }
 
     #[test]

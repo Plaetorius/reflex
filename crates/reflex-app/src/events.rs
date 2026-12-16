@@ -18,6 +18,10 @@ pub enum Input {
     TalkCancel,
     /// One event from the transcriber.
     Transcript(TranscriptEvent),
+    /// A final from a transcriber that may replace what it heard with a
+    /// known phrase, with what it really heard for that final, read when
+    /// the final arrived.
+    Heard(TranscriptEvent, Raw),
     /// The transcriber's channel of the utterance with this number closed.
     TranscriptClosed(u64),
     /// Switch between dry run and real input.
@@ -34,6 +38,17 @@ pub enum Input {
     MenusScanned,
     /// Stop the session loop.
     Shutdown,
+}
+
+/// What the recognizer really heard for one final, before any known
+/// phrase replaced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Raw {
+    /// The raw text: equal to the final when nothing replaced it.
+    Known(String),
+    /// Not known (the recognizer did not say). The final may have been
+    /// replaced: it never counts as a yes, and the matcher is not given it.
+    Unknown,
 }
 
 /// What the session is doing, for the status item and the overlay.

@@ -757,19 +757,12 @@ fn press(p: &mut Peer) {
 #[test]
 fn only_an_exact_yes_or_no_word_answers_a_prompt() {
     use reflex_app::serve::voice_answer;
-    for yes in [
-        "yes",
-        "Yes.",
-        "YEAH!",
-        "yep",
-        "Confirm.",
-        "do it",
-        "Go ahead.",
-        "OK.",
-        "okay",
-        " ok ",
-    ] {
+    for yes in ["yes", "Yes.", " YES! ", "Confirm.", "do it", "Go ahead."] {
         assert_eq!(voice_answer(yes), Some(true), "{yes}");
+    }
+    // What a speech model writes for a filler or noise confirms nothing.
+    for filler in ["okay", "OK.", "yeah", "Yep.", "uh", "mm"] {
+        assert_eq!(voice_answer(filler), None, "{filler}");
     }
     for no in [
         "no", "No.", "nope", "Cancel!", "stop", "Don't.", "don’t", "dont",
@@ -1130,26 +1123,66 @@ fn the_answer_words_are_context_only_while_a_prompt_is_open() {
 
 #[test]
 fn a_spoken_yes_counts_only_from_what_was_really_heard() {
+    use reflex_app::events::Raw;
     use reflex_app::serve::spoken_answer;
+    let k = |t: &str, h: &str| (t.to_owned(), Raw::Known(h.to_owned()));
+    let u = |t: &str| (t.to_owned(), Raw::Unknown);
     // A phrase turned "don't confirm" into "confirm": no yes.
-    assert_eq!(spoken_answer("confirm", Some("don't confirm")), None);
-    assert_eq!(spoken_answer("yes", Some("yes please")), None);
+    assert_eq!(spoken_answer(&[k("confirm", "don't confirm")]), None);
+    assert_eq!(spoken_answer(&[k("yes", "yes please")]), None);
     // Heard as said.
-    assert_eq!(spoken_answer("yes", None), Some(true));
-    assert_eq!(spoken_answer("Yes.", Some("yes")), Some(true));
+    assert_eq!(spoken_answer(&[k("yes", "yes")]), Some(true));
+    assert_eq!(spoken_answer(&[k("Yes.", "yes")]), Some(true));
     // A no counts from either.
-    assert_eq!(spoken_answer("no", Some("nope")), Some(false));
-    assert_eq!(spoken_answer("no", Some("know")), Some(false));
+    assert_eq!(spoken_answer(&[k("no", "nope")]), Some(false));
+    assert_eq!(spoken_answer(&[k("no", "know")]), Some(false));
+    // Raw text unknown (missing hypotheses): never a yes, a no still.
+    assert_eq!(spoken_answer(&[u("yes")]), None);
+    assert_eq!(spoken_answer(&[u("no")]), Some(false));
+    // Two finals in one press: every raw text must be known, and their
+    // join must be exactly a yes word.
+    assert_eq!(spoken_answer(&[k("", ""), k("yes", "yes")]), Some(true));
+    assert_eq!(spoken_answer(&[u(""), k("yes", "yes")]), None);
+    assert_eq!(
+        spoken_answer(&[k("don't", "don't"), k("confirm", "confirm")]),
+        None
+    );
+    assert_eq!(spoken_answer(&[k("yes", "yes"), k("yes", "yes")]), None);
+    assert_eq!(spoken_answer(&[k("yes", "no"), k("", "")]), Some(false));
 }
 
 #[test]
 fn a_replaced_yes_does_not_answer_the_prompt() {
     let mut i = info();
     i.confirm_countdown = Duration::from_secs(20);
-    i.raw_heard = Some(Arc::new(|| {
-        Some(("don't confirm".to_owned(), Some("confirm".to_owned())))
-    }));
+    i.raw_heard = Some(Arc::new(|| Some("don't confirm".to_owned())));
     let say = Say::new(&["confirm"]);
+    let mut p = start_parts(ExecMode::Drive, i, move |parts| {
+        parts.transcriber = Some(say)
+    });
+    let id = open_prompt(&mut p);
+    shown(&mut p, id, true);
+    press(&mut p);
+    let seen = p.until(
+        "say yes or no",
+        |m| matches!(m, Out::Notice { text } if text == "say yes or no"),
+    );
+    assert!(
+        !seen.iter().any(|m| matches!(m, Out::ConfirmClosed { .. })),
+        "{seen:?}"
+    );
+    p.send(&In::Confirm { id, yes: false });
+    p.finished();
+    assert!(p.world.sent_messages().is_empty());
+    p.quit();
+}
+
+#[test]
+fn a_yes_with_its_raw_text_unknown_does_not_answer_the_prompt() {
+    let mut i = info();
+    i.confirm_countdown = Duration::from_secs(20);
+    i.raw_heard = Some(Arc::new(|| None));
+    let say = Say::new(&["yes"]);
     let mut p = start_parts(ExecMode::Drive, i, move |parts| {
         parts.transcriber = Some(say)
     });
