@@ -51,23 +51,31 @@ pub struct ServeInfo {
 
 type Pending = Arc<Mutex<HashMap<u64, Sender<bool>>>>;
 
+/// Closes one prompt: `confirm_closed` goes on the wire FIRST, and only
+/// then is the waiting confirmer answered. The session thread is blocked on
+/// that answer, so everything it sends afterwards (steps, the final status)
+/// is queued behind `confirm_closed` on the one output channel: the wire
+/// order is always prompt shown, prompt closed, steps, done.
+///
+/// A prompt still in `pending` always has its confirmer waiting: the
+/// confirmer waits a little longer than the countdown, and the countdown
+/// removes the prompt first. So the answer reaches it.
+fn close(out: &Sender<Out>, id: u64, reply: Sender<bool>, yes: bool, reason: &str) {
+    let _ = out.send(Out::ConfirmClosed {
+        id,
+        confirmed: yes,
+        reason: reason.into(),
+    });
+    let _ = reply.send(yes);
+}
+
 fn close_all(pending: &Pending, out: &Sender<Out>, reason: &str) {
-    let open: Vec<u64> = match pending.lock() {
-        Ok(mut p) => p
-            .drain()
-            .map(|(id, reply)| {
-                let _ = reply.send(false);
-                id
-            })
-            .collect(),
+    let open: Vec<(u64, Sender<bool>)> = match pending.lock() {
+        Ok(mut p) => p.drain().collect(),
         Err(_) => Vec::new(),
     };
-    for id in open {
-        let _ = out.send(Out::ConfirmClosed {
-            id,
-            confirmed: false,
-            reason: reason.into(),
-        });
+    for (id, reply) in open {
+        close(out, id, reply, false, reason);
     }
 }
 
@@ -129,12 +137,7 @@ where
                     std::thread::sleep(countdown);
                     let timed_out = pending.lock().map(|mut p| p.remove(&id)).ok().flatten();
                     if let Some(reply) = timed_out {
-                        let _ = reply.send(false);
-                        let _ = out.send(Out::ConfirmClosed {
-                            id,
-                            confirmed: false,
-                            reason: "timed_out".into(),
-                        });
+                        close(&out, id, reply, false, "timed_out");
                     }
                 });
             }
@@ -236,17 +239,7 @@ where
             In::Confirm { id, yes } => {
                 let reply = pending.lock().ok().and_then(|mut p| p.remove(&id));
                 match reply {
-                    Some(reply) => {
-                        let confirmed = yes && reply.send(true).is_ok();
-                        if !yes {
-                            let _ = reply.send(false);
-                        }
-                        let _ = out_tx.send(Out::ConfirmClosed {
-                            id,
-                            confirmed,
-                            reason: "answered".into(),
-                        });
-                    }
+                    Some(reply) => close(&out_tx, id, reply, yes, "answered"),
                     None => {
                         let _ = out_tx.send(Out::Error {
                             message: format!("prompt {id} is already closed"),

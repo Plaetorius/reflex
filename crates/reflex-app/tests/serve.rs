@@ -243,14 +243,18 @@ fn a_confirmed_prompt_runs_and_the_prompt_is_closed() {
     assert!(!description.is_empty());
     p.send(&In::Confirm { id, yes: true });
     let seen = p.finished();
-    assert!(
-        seen.contains(&Out::ConfirmClosed {
+    // The wire order is guaranteed: the prompt closes before any step of
+    // what it allowed, and before the final status.
+    let closed = seen.iter().position(|m| {
+        *m == Out::ConfirmClosed {
             id,
             confirmed: true,
-            reason: "answered".into()
-        }),
-        "{seen:?}"
-    );
+            reason: "answered".into(),
+        }
+    });
+    let first_step = seen.iter().position(|m| matches!(m, Out::Step { .. }));
+    assert!(closed.is_some(), "{seen:?}");
+    assert!(first_step.is_none() || closed < first_step, "{seen:?}");
     assert_eq!(p.world.sent_messages().len(), 1);
     p.quit();
 }
