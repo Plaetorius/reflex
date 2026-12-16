@@ -80,12 +80,13 @@ routines:
     negatives:
       - "add an event today"
       - "what's on my calendar today"
-    # Closest true statement: no view state is readable yet.
-    goal: 'frontmost(calendar)'
+    goal: 'frontmost(calendar) && exists(role=RadioButton, id=day-button)'
     reversible: true
-    # unverified: needs a live check (no predicate can tell "showing today";
-    # the command itself passed 3 of 3 on both routes)
-    status: shadow
+    # Live trial 2026-12-15 passed with this check (a Calendar window with
+    # its view switcher is in front); no predicate can tell "showing today".
+    status: active
+    # trial-evidence: 2026-12-15 route=ui#0 runs=3 ok=3 results=crates/reflex-trials/results/act-map-calendar-today.json
+    # trial-evidence: 2026-12-15 route=ui#1 runs=3 ok=3 results=crates/reflex-trials/results/act-map-calendar-today.json
     valid_for: { app: calendar }
     routes:
       - via: ui # menu command by accessibility identifier
@@ -93,13 +94,15 @@ routines:
           - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
           - ax_press: { role: MenuItem, identifier: go-to-today-menu-item }
             always: true
+            expect: 'frontmost(calendar) && exists(role=RadioButton, id=day-button)'
+            timeout_ms: 3000
       - via: ui # keyboard
         steps:
           - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
           # always (2026-12-15): the goal holds whenever Calendar is in
           # front, so without it the routine did nothing. Now it always
           # presses and only checks the goal afterwards.
-          - { press: cmd+t, always: true }
+          - { press: cmd+t, always: true, expect: 'frontmost(calendar) && exists(role=RadioButton, id=day-button)', timeout_ms: 3000 }
 
   - id: calendar.view_day
     verb: show
@@ -257,8 +260,10 @@ routines:
     # it moved one period forward (the shown date is not readable).
     goal: 'frontmost(calendar) && exists(role=RadioButton, id=day-button)'
     reversible: true
-    # unverified: needs a live check (the press moves the shown period)
-    status: shadow
+    # passed the live trial of 2026-12-15 (before it, unverified: the press moves the shown period)
+    status: active
+    # trial-evidence: 2026-12-15 route=ui#0 runs=3 ok=3 results=crates/reflex-trials/results/act-map-calendar.json
+    # trial-evidence: 2026-12-15 route=ui#1 runs=3 ok=3 results=crates/reflex-trials/results/act-map-calendar.json
     valid_for: { app: calendar }
     routes:
       - via: ui # keyboard
@@ -288,8 +293,10 @@ routines:
     # it moved one period back (the shown date is not readable).
     goal: 'frontmost(calendar) && exists(role=RadioButton, id=day-button)'
     reversible: true
-    # unverified: needs a live check (the press moves the shown period)
-    status: shadow
+    # passed the live trial of 2026-12-15 (before it, unverified: the press moves the shown period)
+    status: active
+    # trial-evidence: 2026-12-15 route=ui#0 runs=3 ok=3 results=crates/reflex-trials/results/act-map-calendar.json
+    # trial-evidence: 2026-12-15 route=ui#1 runs=3 ok=3 results=crates/reflex-trials/results/act-map-calendar.json
     valid_for: { app: calendar }
     routes:
       - via: ui # keyboard
@@ -319,9 +326,11 @@ routines:
     # Unproven: that it shows the current week (the shown date is not readable).
     goal: 'frontmost(calendar) && value(role=RadioButton, id=week-button) == "1"'
     reversible: true
-    # unverified: needs a live check (view, then today;
+    # passed the live trial of 2026-12-15 (before it, unverified: view, then today;
     # the view step is the proven one, the others never ran here)
-    status: shadow
+    status: active
+    # trial-evidence: 2026-12-15 route=ui#0 runs=3 ok=3 results=crates/reflex-trials/results/act-map-calendar.json
+    # trial-evidence: 2026-12-15 route=ui#1 runs=3 ok=3 results=crates/reflex-trials/results/act-map-calendar.json
     valid_for: { app: calendar }
     routes:
       - via: ui # keyboard
@@ -355,9 +364,11 @@ routines:
     # Unproven: that it shows the week after the current one (the shown date is not readable).
     goal: 'frontmost(calendar) && value(role=RadioButton, id=week-button) == "1"'
     reversible: true
-    # unverified: needs a live check (view, then today, then one next;
+    # passed the live trial of 2026-12-15 (before it, unverified: view, then today, then one next;
     # the view step is the proven one, the others never ran here)
-    status: shadow
+    status: active
+    # trial-evidence: 2026-12-15 route=ui#0 runs=3 ok=3 results=crates/reflex-trials/results/act-map-calendar.json
+    # trial-evidence: 2026-12-15 route=ui#1 runs=3 ok=3 results=crates/reflex-trials/results/act-map-calendar.json
     valid_for: { app: calendar }
     routes:
       - via: ui # keyboard
@@ -395,9 +406,11 @@ routines:
     # Unproven: that it shows the current month (the shown date is not readable).
     goal: 'frontmost(calendar) && value(role=RadioButton, id=month-button) == "1"'
     reversible: true
-    # unverified: needs a live check (view, then today;
+    # passed the live trial of 2026-12-15 (before it, unverified: view, then today;
     # the view step is the proven one, the others never ran here)
-    status: shadow
+    status: active
+    # trial-evidence: 2026-12-15 route=ui#0 runs=3 ok=3 results=crates/reflex-trials/results/act-map-calendar.json
+    # trial-evidence: 2026-12-15 route=ui#1 runs=3 ok=3 results=crates/reflex-trials/results/act-map-calendar.json
     valid_for: { app: calendar }
     routes:
       - via: ui # keyboard
@@ -431,9 +444,11 @@ routines:
     # Unproven: that it shows the month after the current one (the shown date is not readable).
     goal: 'frontmost(calendar) && value(role=RadioButton, id=month-button) == "1"'
     reversible: true
-    # unverified: needs a live check (view, then today, then one next;
+    # passed the live trial of 2026-12-15 (before it, unverified: view, then today, then one next;
     # the view step is the proven one, the others never ran here)
-    status: shadow
+    status: active
+    # trial-evidence: 2026-12-15 route=ui#0 runs=3 ok=3 results=crates/reflex-trials/results/act-map-calendar.json
+    # trial-evidence: 2026-12-15 route=ui#1 runs=3 ok=3 results=crates/reflex-trials/results/act-map-calendar.json
     valid_for: { app: calendar }
     routes:
       - via: ui # keyboard
@@ -472,9 +487,11 @@ routines:
     # Unproven: that it shows tomorrow (the shown date is not readable).
     goal: 'frontmost(calendar) && value(role=RadioButton, id=day-button) == "1"'
     reversible: true
-    # unverified: needs a live check (view, then today, then one next;
+    # passed the live trial of 2026-12-15 (before it, unverified: view, then today, then one next;
     # the view step is the proven one, the others never ran here)
-    status: shadow
+    status: active
+    # trial-evidence: 2026-12-15 route=ui#0 runs=3 ok=3 results=crates/reflex-trials/results/act-map-calendar.json
+    # trial-evidence: 2026-12-15 route=ui#1 runs=3 ok=3 results=crates/reflex-trials/results/act-map-calendar.json
     valid_for: { app: calendar }
     routes:
       - via: ui # keyboard
@@ -515,30 +532,29 @@ routines:
       date: { type: String, resolve: literal, missing: ask }
     # Weakest honest check: the date sheet closed with Calendar in front.
     # Unproven: that the calendar shows that date.
-    goal: 'frontmost(calendar) && !exists(role=DateField)'
+    goal: 'frontmost(calendar) && !focused(role=DateTimeArea)'
     reversible: true
-    # unverified: needs a live check (the sheet's date field is a focused
-    # DateField; typed digits fill it; Return goes to the date)
-    status: shadow
+    # Trial 2026-12-15: the sheet's date field is a focused DateTimeArea (not
+    # a DateField); the typing is `always` (its check holds before typing, so
+    # it was skipped); after Return focus leaves the date field.
+    status: active
+    # trial-evidence: 2026-12-15 route=ui#0 runs=3 ok=3 results=crates/reflex-trials/results/act-map-calendar-5.json
     valid_for: { app: calendar }
     routes:
       - via: ui # keyboard
         steps:
           - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          # Escape first (2026-12-15): closes a prompt or field left open by an
+          # earlier run; harmless when nothing is open.
+          - { press: escape, always: true, expect: 'frontmost(calendar)', timeout_ms: 3000 }
           # Typing follows only a check that the date field has focus, so it
           # can never reach an event.
-          - { press: shift+cmd+t, always: true, expect: 'focused(role=DateField)', timeout_ms: 3000 }
-          - { type: "{date}", expect: 'focused(role=DateField)', timeout_ms: 3000 }
-          - { press: return, expect: 'frontmost(calendar) && !exists(role=DateField)', timeout_ms: 3000 }
-      - via: ui # Go to Date by accessibility identifier, then the keyboard
-        steps:
-          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
-          - ax_press: { role: MenuItem, identifier: go-to-date-menu-item }
-            always: true
-            expect: 'focused(role=DateField)'
-            timeout_ms: 3000
-          - { type: "{date}", expect: 'focused(role=DateField)', timeout_ms: 3000 }
-          - { press: return, expect: 'frontmost(calendar) && !exists(role=DateField)', timeout_ms: 3000 }
+          - { press: shift+cmd+t, always: true, expect: 'focused(role=DateTimeArea)', timeout_ms: 3000 }
+          - { type: "{date}", always: true, expect: 'focused(role=DateTimeArea)', timeout_ms: 3000 }
+          - { press: return, expect: 'frontmost(calendar) && !focused(role=DateTimeArea)', timeout_ms: 3000 }
+      # Dropped after two attempts (3 s, then 5 s): the Go to Date menu
+      # item pressed by accessibility failed to focus the date field in 1 of
+      # 3 runs each time (trial 2026-12-15, act-map-calendar-3/-4.json).
 
   - id: calendar.search
     verb: search
@@ -558,23 +574,36 @@ routines:
     # out (the gate would confirm it, and the field already shows matches).
     goal: 'focused(role=TextField) && focused.value == "{query}"'
     reversible: true
-    # unverified: needs a live check (Command-F focuses a TextField; an older
+    # passed the live trial of 2026-12-15 (before it, unverified: Command-F focuses a TextField; an older
     # query is replaced, not appended to)
-    status: shadow
+    status: active
+    # Trial (Escape and select-all added): each run started with the search field holding other text.
+    # trial-evidence: 2026-12-15 route=ui#0 runs=3 ok=3 results=crates/reflex-trials/results/act-map-calendar-5.json
+    # trial-evidence: 2026-12-15 route=ui#1 runs=3 ok=3 results=crates/reflex-trials/results/act-map-calendar-5.json
     valid_for: { app: calendar }
     routes:
       - via: ui # keyboard
         steps:
           - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          # Escape first (2026-12-15): closes a prompt or field left open by an
+          # earlier run; harmless when nothing is open.
+          - { press: escape, always: true, expect: 'frontmost(calendar)', timeout_ms: 3000 }
           - { press: cmd+f, always: true, expect: 'focused(role=TextField)', timeout_ms: 3000 }
+          # select-all so typing replaces any leftover text
+          - { press: cmd+a, always: true, expect: 'focused(role=TextField)', timeout_ms: 3000 }
           - { type: "{query}", expect: 'focused(role=TextField) && focused.value == "{query}"', timeout_ms: 3000 }
       - via: ui # Find by accessibility identifier
         steps:
           - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          # Escape first (2026-12-15): closes a prompt or field left open by an
+          # earlier run; harmless when nothing is open.
+          - { press: escape, always: true, expect: 'frontmost(calendar)', timeout_ms: 3000 }
           - ax_press: { role: MenuItem, identifier: find-menu-item }
             always: true
             expect: 'focused(role=TextField)'
             timeout_ms: 3000
+          # select-all so typing replaces any leftover text
+          - { press: cmd+a, always: true, expect: 'focused(role=TextField)', timeout_ms: 3000 }
           - { type: "{query}", expect: 'focused(role=TextField) && focused.value == "{query}"', timeout_ms: 3000 }
 
   - id: calendar.show_calendar_list
@@ -587,18 +616,18 @@ routines:
       - "add a new calendar"
       - "delete a calendar"
       - "share my calendar"
-    # The calendar list is assumed to be the window's only Outline
-    # (unverified: the recorded tree was taken on the splash screen).
-    goal: 'exists(role=Outline)'
+    # Trial 2026-12-15: the toolbar's Calendars segment
+    # (RadioButton#calendars-button) reads "1" while the list shows; the
+    # View menu item has the constant identifier show-calendar-list-menu-item.
+    goal: 'value(role=RadioButton, id=calendars-button) == "1"'
     reversible: true
-    # unverified: needs a live check (the list is an Outline and absent when
-    # hidden; no shortcut is documented, so there is no keyboard route)
-    status: shadow
+    status: active
+    # trial-evidence: 2026-12-15 route=ui#0 runs=3 ok=3 results=crates/reflex-trials/results/act-map-calendar-3.json
     valid_for: { app: calendar }
     routes:
-      - via: ui # View > Show Calendar List (title documented by Apple)
+      - via: ui # View > Show Calendar List, by accessibility identifier
         steps:
           - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
-          - ax_press: { role: MenuItem, title: "Show Calendar List" }
-            expect: 'exists(role=Outline)'
+          - ax_press: { role: MenuItem, identifier: show-calendar-list-menu-item }
+            expect: 'value(role=RadioButton, id=calendars-button) == "1"'
             timeout_ms: 3000

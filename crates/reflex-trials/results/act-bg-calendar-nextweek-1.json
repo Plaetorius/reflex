@@ -1,0 +1,270 @@
+{
+  "command": "cargo run -p reflex-trials -- act --apps calendar --routines next_week --runs 1 --real --map --slot query=\"reflex trial\" --tag bg-calendar-next_week-1 --i-understand-this-drives-real-apps",
+  "machine": "Apple M4 (this development machine)",
+  "measured_unix_ms": 1797396107915,
+  "results": {
+    "summary": [
+      {
+        "app": "calendar",
+        "routine": "calendar.next_week",
+        "route": "ui#0 press(cmd+2) > press(cmd+t) > press(cmd+right)",
+        "mode": "drive",
+        "runs": 1,
+        "ok": 1,
+        "time_to_done_ms": {
+          "n": 1,
+          "p50": 1084.0,
+          "p95": 1084.0,
+          "min": 1084.0,
+          "max": 1084.0
+        },
+        "time_to_first_action_ms": {
+          "n": 1,
+          "p50": 111.0,
+          "p95": 111.0,
+          "min": 111.0,
+          "max": 111.0
+        },
+        "skipped": 0,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "done",
+            1
+          ]
+        ]
+      },
+      {
+        "app": "calendar",
+        "routine": "calendar.next_week",
+        "route": "ui#1 ax_press(MenuItem#week-view-menu-item) > ax_press(MenuItem#go-to-today-menu-item) > ax_press(MenuItem#next-menu-item)",
+        "mode": "drive",
+        "runs": 1,
+        "ok": 1,
+        "time_to_done_ms": {
+          "n": 1,
+          "p50": 672.0,
+          "p95": 672.0,
+          "min": 672.0,
+          "max": 672.0
+        },
+        "time_to_first_action_ms": {
+          "n": 1,
+          "p50": 51.0,
+          "p95": 51.0,
+          "min": 51.0,
+          "max": 51.0
+        },
+        "skipped": 1,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "done",
+            1
+          ]
+        ]
+      }
+    ],
+    "runs": [
+      {
+        "app": "calendar",
+        "routine": "calendar.next_week",
+        "route": "ui#0 press(cmd+2) > press(cmd+t) > press(cmd+right)",
+        "mode": "drive",
+        "run": 1,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 1084,
+        "time_to_first_action_ms": 111,
+        "elapsed_ms": 1084,
+        "steps_run": 4,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 110.393,
+            "app_response_ms": 0.0,
+            "feedback_ms": 0.118
+          },
+          {
+            "index": 1,
+            "action": "press(cmd+2)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 59.209,
+            "app_response_ms": 0.0,
+            "feedback_ms": 100.966
+          },
+          {
+            "index": 2,
+            "action": "press(cmd+t)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 39.971,
+            "app_response_ms": 0.0,
+            "feedback_ms": 40.298
+          },
+          {
+            "index": 3,
+            "action": "press(cmd+right)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 39.035,
+            "app_response_ms": 0.0,
+            "feedback_ms": 21.486
+          }
+        ],
+        "marker": "Reflex trial 1797396105601",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797396105601,
+        "line_found": "none",
+        "focused_after": null,
+        "before": {
+          "action": "press(cmd+1)",
+          "status": "done",
+          "elapsed_ms": 58
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "calendar",
+        "routine": "calendar.next_week",
+        "route": "ui#1 ax_press(MenuItem#week-view-menu-item) > ax_press(MenuItem#go-to-today-menu-item) > ax_press(MenuItem#next-menu-item)",
+        "mode": "drive",
+        "run": 1,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 672,
+        "time_to_first_action_ms": 51,
+        "elapsed_ms": 671,
+        "steps_run": 3,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "ax_press(MenuItem#week-view-menu-item)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 18.262,
+            "app_response_ms": 0.0,
+            "feedback_ms": 49.574
+          },
+          {
+            "index": 2,
+            "action": "ax_press(MenuItem#go-to-today-menu-item)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 40.134,
+            "app_response_ms": 0.0,
+            "feedback_ms": 34.288
+          },
+          {
+            "index": 3,
+            "action": "ax_press(MenuItem#next-menu-item)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 40.595,
+            "app_response_ms": 0.0,
+            "feedback_ms": 36.834
+          }
+        ],
+        "marker": "Reflex trial 1797396106953",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797396106953,
+        "line_found": "none",
+        "focused_after": "List",
+        "before": {
+          "action": "press(cmd+1)",
+          "status": "done",
+          "elapsed_ms": 208
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      }
+    ],
+    "cleanup": [
+      "calendar: was running before (left running)",
+      "previous frontmost app brought back: yes"
+    ],
+    "stopped": null,
+    "artifacts_removed": {
+      "items": [],
+      "left_new": 0,
+      "errors": [],
+      "notes_deleted": 0
+    }
+  }
+}

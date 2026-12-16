@@ -1,0 +1,96 @@
+{
+  "command": "cargo run -p reflex-trials -- act --apps calendar --routines today,next,previous,this_week,next_week,this_month,next_month,tomorrow,go_to_date,search,show_calendar_list --runs 3 --real --map --slot date=\"12/16/2026\" --slot query=\"reflex trial\" --tag map-calendar-1 --i-understand-this-drives-real-apps",
+  "machine": "Apple M4 (this development machine)",
+  "measured_unix_ms": 1797394140260,
+  "results": {
+    "summary": [
+      {
+        "app": "calendar",
+        "routine": "calendar.today",
+        "route": "ui#0 ax_press(MenuItem#go-to-today-menu-item)",
+        "mode": "drive",
+        "runs": 1,
+        "ok": 0,
+        "time_to_done_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "time_to_first_action_ms": {
+          "n": 1,
+          "p50": 626.0,
+          "p95": 626.0,
+          "min": 626.0,
+          "max": 626.0
+        },
+        "skipped": 0,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "check_failed",
+            1
+          ]
+        ]
+      }
+    ],
+    "runs": [
+      {
+        "app": "calendar",
+        "routine": "calendar.today",
+        "route": "ui#0 ax_press(MenuItem#go-to-today-menu-item)",
+        "mode": "drive",
+        "run": 1,
+        "status": "check_failed",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": 626,
+        "elapsed_ms": 15668,
+        "steps_run": 1,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "check_failed",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 84.782,
+            "app_response_ms": null,
+            "feedback_ms": null
+          }
+        ],
+        "marker": "Reflex trial 1797394124475",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797394124475,
+        "line_found": "none",
+        "focused_after": null,
+        "before": null,
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": "the app that was frontmost before the trial is in front after the run"
+      }
+    ],
+    "cleanup": [
+      "calendar: was running before (left running)"
+    ],
+    "stopped": "calendar: the app that was frontmost before the trial is in front after the run",
+    "artifacts_removed": {
+      "items": [],
+      "left_new": 0,
+      "errors": [],
+      "notes_deleted": 0
+    }
+  }
+}

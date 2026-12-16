@@ -1,0 +1,37 @@
+# Runner-only keys for `act --map` on maps/notes.yaml (reflex-trials).
+
+- id: notes.show_folders
+  before:
+    press: ctrl+cmd+s
+    expect: '!exists(role=Outline)'
+    timeout_ms: 5000
+
+- id: notes.hide_folders
+  before:
+    press: ctrl+cmd+s
+    expect: 'exists(role=Outline)'
+    timeout_ms: 5000
+
+- id: notes.list_view
+  before:
+    press: cmd+2
+    expect: 'exists(role=List)'
+    timeout_ms: 5000
+
+- id: notes.gallery_view
+  before:
+    press: cmd+1
+    expect: 'exists(role=Table)'
+    timeout_ms: 5000
+
+# Another search text first, so the run must replace it.
+- id: notes.search
+  before:
+    - { press: alt+cmd+f, always: true, expect: 'focused(role=TextField)', timeout_ms: 5000 }
+    - { type: "zz", always: true, expect: 'focused(role=TextField)', timeout_ms: 5000 }
+
+# A search with no match first, so the trial note is not already showing.
+- id: notes.open_note
+  before:
+    - { press: alt+cmd+f, always: true, expect: 'focused(role=TextField)', timeout_ms: 5000 }
+    - { type: "zz reflex trial nothing", always: true, expect: 'focused(role=TextField)', timeout_ms: 5000 }

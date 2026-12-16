@@ -45,6 +45,17 @@ fn untitled_stem(stem: &str) -> bool {
     }
 }
 
+/// `YYYY-MM-DD`: the default name of an Obsidian daily note.
+fn date_stem(stem: &str) -> bool {
+    let b = stem.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+}
+
 /// Why a file was chosen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,6 +69,9 @@ pub enum Reason {
     MarkerContentOtherName,
     /// An empty `Untitled*.md` created during the run.
     EmptyUntitled,
+    /// An empty `YYYY-MM-DD.md` created during the run (a daily note the
+    /// run opened, which Obsidian creates empty).
+    EmptyDailyNote,
 }
 
 /// One chosen file. The path stays in memory; it is never saved.
@@ -130,10 +144,14 @@ fn walk(dir: &Path, depth: usize, markers: &[&str], since: SystemTime, sel: &mut
             continue;
         }
         if meta.len() == 0 {
-            if untitled_stem(stem) {
+            if untitled_stem(stem) || date_stem(stem) {
                 sel.chosen.push(Chosen {
                     path: e.path(),
-                    reason: Reason::EmptyUntitled,
+                    reason: if date_stem(stem) {
+                        Reason::EmptyDailyNote
+                    } else {
+                        Reason::EmptyUntitled
+                    },
                     marker: None,
                 });
             } else {
@@ -248,20 +266,31 @@ pub fn delete_notes(markers: &[String]) -> Result<usize, String> {
     if markers.is_empty() {
         return Ok(0);
     }
+    // Folder by folder, so a note already in Recently Deleted is never
+    // touched (deleting it there would remove it for good); ids are
+    // collected first so a note listed twice is deleted once.
     const SCRIPT: &str = r#"on run argv
-    set n to 0
+    set found to {}
     tell application "Notes"
-        repeat with m in argv
-            set t to m as text
-            repeat with x in (every note whose plaintext is t)
-                if name of (container of x) is not "Recently Deleted" then
-                    delete x
-                    set n to n + 1
-                end if
-            end repeat
+        set fs to every folder
+        repeat with k from 1 to count of fs
+            set f to item k of fs
+            if (name of f as text) is not "Recently Deleted" then
+                repeat with m in argv
+                    set t to m as text
+                    set ids to (id of every note of f whose plaintext is t)
+                    repeat with j from 1 to count of ids
+                        set i to item j of ids
+                        if found does not contain i then set end of found to i
+                    end repeat
+                end repeat
+            end if
+        end repeat
+        repeat with i in found
+            delete note id (contents of i)
         end repeat
     end tell
-    return n
+    return count of found
 end run"#;
     let out = std::process::Command::new("osascript")
         .arg("-e")
@@ -312,6 +341,7 @@ mod tests {
         let root = dir.path();
         // Older than the run: never chosen, whatever they hold.
         fs::write(root.join("Untitled.md"), "").unwrap();
+        fs::write(root.join("2026-12-13.md"), "").unwrap();
         fs::write(root.join(format!("{M1}.md")), "").unwrap();
         fs::write(root.join("old.md"), M1).unwrap();
         std::thread::sleep(Duration::from_millis(50));
@@ -323,6 +353,8 @@ mod tests {
         fs::write(root.join("Untitled 1.md"), format!("{M1}\n")).unwrap();
         fs::write(root.join(format!("{M2}.md")), "").unwrap();
         fs::write(root.join("sub/Untitled 2.md"), "").unwrap();
+        fs::write(root.join("2026-12-15.md"), "").unwrap();
+        fs::write(root.join("2026-12-14.md"), "kept: not empty").unwrap();
         fs::write(root.join("sub/Other.md"), M2).unwrap();
         // Created during the run but not ours: left.
         fs::write(root.join("Untitled 3.md"), "something else").unwrap();
@@ -352,6 +384,7 @@ mod tests {
         assert_eq!(
             got,
             vec![
+                ("2026-12-15.md".into(), Reason::EmptyDailyNote, None),
                 (format!("{M2}.md"), Reason::MarkerName, Some(M2.into())),
                 (
                     "Untitled 1.md".into(),
@@ -366,7 +399,7 @@ mod tests {
                 ("sub/Untitled 2.md".into(), Reason::EmptyUntitled, None),
             ]
         );
-        assert_eq!(sel.left_new, 4);
+        assert_eq!(sel.left_new, 5);
     }
 
     #[test]

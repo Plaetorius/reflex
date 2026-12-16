@@ -91,16 +91,7 @@ pub fn trials_dir() -> PathBuf {
 /// ships in this repository). Returns the routines and the number of
 /// warnings. Errors are reported by file name only.
 pub fn load(t: &TrialFile) -> Result<(Vec<Routine>, usize), String> {
-    let path = trials_dir().join(t.file);
-    let parsed = parse_yaml_file_with_trust(&path, Trust::Bundled).map_err(|errs| {
-        let msgs: Vec<String> = errs.iter().map(|e| e.message.clone()).collect();
-        format!("{}: {}", t.file, msgs.join("; "))
-    })?;
-    let routines = match parsed.doc {
-        YamlDoc::Routines(rs) => rs,
-        YamlDoc::Map(m) => m.routines,
-    };
-    Ok((routines, parsed.warnings.len()))
+    load_path(&trials_dir().join(t.file), t.file)
 }
 
 /// Runner-only keys of a trial routine, which reflex-store's typed parser
@@ -109,47 +100,138 @@ pub fn load(t: &TrialFile) -> Result<(Vec<Routine>, usize), String> {
 /// `poll` (predicates whose first-true time is measured during a run).
 #[derive(Debug, Clone, Default)]
 pub struct RunnerExtras {
-    /// The step run before each run, with its own check.
-    pub before: Option<Step>,
+    /// The steps run before each run; the last one's check is their goal.
+    pub before: Vec<Step>,
+    /// Steps run after each run (to leave the app as it was, such as
+    /// Escape for a palette the routine leaves open). Reported, not timed.
+    pub after: Vec<Step>,
+    /// The routine is meant to leave a sheet or dialog open: a new one is
+    /// not a stop.
+    pub expect_modal: bool,
     /// Predicate texts polled every 50 ms.
     pub poll: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OneOrMany {
+    One(Box<Step>),
+    Many(Vec<Step>),
+}
+
+impl OneOrMany {
+    fn steps(self) -> Vec<Step> {
+        match self {
+            OneOrMany::One(s) => vec![*s],
+            OneOrMany::Many(v) => v,
+        }
+    }
 }
 
 #[derive(Deserialize)]
 struct ExtraDoc {
     id: String,
     #[serde(default)]
-    before: Option<Step>,
+    before: Option<OneOrMany>,
+    #[serde(default)]
+    after: Option<OneOrMany>,
+    #[serde(default)]
+    expect_modal: bool,
     #[serde(default)]
     poll: Vec<String>,
+}
+
+/// A map file's routines: `maps/<key>.yaml`. The map writes
+/// `frontmost(<key>)`, which the product resolves through the map; this
+/// runner reads trees under the bundle id, so the text is rewritten to
+/// `frontmost(<bundle id>)` first.
+pub fn load_map(key: &str, bundle_id: &str) -> Result<(Vec<Routine>, usize), String> {
+    let file = format!("{key}.yaml");
+    let text = std::fs::read_to_string(maps_dir().join(&file))
+        .map_err(|e| format!("{file}: {}", e.kind()))?;
+    let text = text.replace(
+        &format!("frontmost({key})"),
+        &format!("frontmost({bundle_id})"),
+    );
+    let mut routines = match reflex_store::parse_yaml(&text).map_err(|e| format!("{file}: {e}"))? {
+        YamlDoc::Routines(rs) => rs,
+        YamlDoc::Map(m) => m.routines,
+    };
+    // The executor runs an `active` routine only once it has earned
+    // promotion in use; a trial re-checks candidates, so every routine
+    // runs as `shadow` here.
+    for r in &mut routines {
+        r.status = reflex_types::Status::Shadow;
+    }
+    Ok((routines, 0))
+}
+
+/// `maps/` at the workspace root.
+pub fn maps_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../maps")
+}
+
+fn load_path(path: &std::path::Path, label: &str) -> Result<(Vec<Routine>, usize), String> {
+    let parsed = parse_yaml_file_with_trust(path, Trust::Bundled).map_err(|errs| {
+        let msgs: Vec<String> = errs.iter().map(|e| e.message.clone()).collect();
+        format!("{label}: {}", msgs.join("; "))
+    })?;
+    let routines = match parsed.doc {
+        YamlDoc::Routines(rs) => rs,
+        YamlDoc::Map(m) => m.routines,
+    };
+    Ok((routines, parsed.warnings.len()))
 }
 
 /// Reads the runner-only keys of every routine in a trial file, by
 /// routine id.
 pub fn load_extras(t: &TrialFile) -> Result<BTreeMap<String, RunnerExtras>, String> {
-    let path = trials_dir().join(t.file);
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", t.file))?;
+    load_extras_file(t.file)
+}
+
+/// Reads runner-only keys from `trials/<file>` (a list of `{id, before,
+/// after, expect_modal, poll}`), by routine id.
+pub fn load_extras_file(file: &str) -> Result<BTreeMap<String, RunnerExtras>, String> {
+    let path = trials_dir().join(file);
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{file}: {}", e.kind()))?;
+    extras_from_str(&text, file)
+}
+
+fn extras_from_str(text: &str, file: &str) -> Result<BTreeMap<String, RunnerExtras>, String> {
+    let t = TrialFileName(file);
     let docs: Vec<ExtraDoc> =
-        serde_yaml_ng::from_str(&text).map_err(|e| format!("{}: {e}", t.file))?;
+        serde_yaml_ng::from_str(text).map_err(|e| format!("{}: {e}", t.file()))?;
     let mut out = BTreeMap::new();
     for d in docs {
         for p in &d.poll {
             p.parse::<Predicate>()
-                .map_err(|e| format!("{}: {}: poll: {e}", t.file, d.id))?;
+                .map_err(|e| format!("{}: {}: poll: {e}", t.file(), d.id))?;
         }
-        if let Some(b) = &d.before {
+        let before = d.before.map(OneOrMany::steps).unwrap_or_default();
+        let after = d.after.map(OneOrMany::steps).unwrap_or_default();
+        for b in before.iter().chain(&after) {
             b.predicate()
-                .map_err(|e| format!("{}: {}: before: {e}", t.file, d.id))?;
+                .map_err(|e| format!("{}: {}: before/after: {e}", t.file(), d.id))?;
         }
         out.insert(
             d.id,
             RunnerExtras {
-                before: d.before,
+                before,
+                after,
+                expect_modal: d.expect_modal,
                 poll: d.poll,
             },
         );
     }
     Ok(out)
+}
+
+struct TrialFileName<'a>(&'a str);
+
+impl TrialFileName<'_> {
+    fn file(&self) -> &str {
+        self.0
+    }
 }
 
 /// The routine with only route `index`.
@@ -334,6 +416,11 @@ pub struct RunResult {
     /// The marked line this run typed (the trial's own text,
     /// `Reflex trial <13 digits>`): cleanup looks for exactly this.
     pub marker: String,
+    /// Marker-shaped slot values given on the command line (a note this
+    /// run's setup created); cleanup matches them too.
+    pub extra_markers: Vec<String>,
+    /// The `after` steps' result, when the routine has some.
+    pub after: Option<BeforeResult>,
     /// When the run started, Unix ms. Cleanup only touches files created
     /// after the first run's start.
     pub started_unix_ms: u64,
@@ -439,6 +526,11 @@ pub struct RunSpec<'a> {
     pub front_before: Option<AppId>,
     /// Runner-only keys of the routine.
     pub extras: RunnerExtras,
+    /// Slot values given on the command line; every other slot of the
+    /// routine gets this run's marker line.
+    pub slots: Vec<(String, String)>,
+    /// Apply the trial's guard (trial files); map runs do not.
+    pub guard: bool,
 }
 
 /// Runs one route once: guard, executor, then a look for the unexpected.
@@ -469,6 +561,8 @@ pub fn run_once(
         steps: Vec::new(),
         line_found: "-".into(),
         marker: line.clone(),
+        extra_markers: Vec::new(),
+        after: None,
         started_unix_ms,
         focused_after: None,
         before: None,
@@ -478,20 +572,20 @@ pub fn run_once(
         unexpected: None,
     };
     let before = source.snapshot(&spec.app).ok();
-    if let (Some(g), Some(t)) = (spec.trial.guard, &before) {
+    if let (Some(g), Some(t), true) = (spec.trial.guard, &before, spec.guard) {
         if g.parse::<Predicate>().is_ok_and(|p| proven(&p, t)) {
             result.refused = Some("guard_holds_new_step_would_be_skipped".into());
             return result;
         }
     }
     let mut before = before;
-    if let Some(step) = &spec.extras.before {
-        let lead = spec.routine.routes[spec.route]
-            .steps()
-            .first()
-            .filter(|s| matches!(s.action, StepAction::Launch(_)))
-            .cloned();
-        let b = run_before(exec, lead, step, &spec.app);
+    let lead = spec.routine.routes[spec.route]
+        .steps()
+        .first()
+        .filter(|s| matches!(s.action, StepAction::Launch(_)))
+        .cloned();
+    if !spec.extras.before.is_empty() {
+        let b = run_before(exec, lead.clone(), &spec.extras.before, &spec.app);
         let failed = b.status != "done" && b.status != "dry_run";
         result.before = Some(b);
         if failed {
@@ -499,7 +593,14 @@ pub fn run_once(
             return result;
         }
         before = source.snapshot(&spec.app).ok();
+        // A route with an `always` step acts even when the goal holds; the
+        // "nothing delivered" check below covers it.
+        let has_always = spec.routine.routes[spec.route]
+            .steps()
+            .iter()
+            .any(|s| s.always);
         let goal_holds = live
+            && !has_always
             && spec
                 .routine
                 .goal_predicate()
@@ -525,7 +626,19 @@ pub fn run_once(
         })
         .collect();
 
-    let slots: SlotValues = [("line".to_owned(), SlotValue::Text(line.clone()))].into();
+    let mut slots: SlotValues = [("line".to_owned(), SlotValue::Text(line.clone()))].into();
+    for name in routine.slots.keys() {
+        let v = spec
+            .slots
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| line.clone());
+        if crate::cleanup::is_marker(&v) && v != line {
+            result.extra_markers.push(v.clone());
+        }
+        slots.insert(name.clone(), SlotValue::Text(v));
+    }
     let ctx = RunContext::new(
         format!("{}-{}-{}", routine.id, spec.route, spec.run),
         format!("trial {} route {}", routine.id, spec.route),
@@ -577,6 +690,15 @@ pub fn run_once(
         result.steps_run = req.steps_run;
         result.steps_skipped = req.steps_skipped;
     }
+    // A run is exercised when a step after the launch delivered input.
+    let exercised = result
+        .steps
+        .iter()
+        .any(|s| s.action != "launch" && s.deliveries > 0);
+    if live && result.ok && !exercised {
+        result.ok = false;
+        result.refused = Some("not_exercised_nothing_delivered".into());
+    }
     if live {
         let after = source.snapshot(&spec.app).ok();
         if let Some(t) = &after {
@@ -588,7 +710,7 @@ pub fn run_once(
                     None => shape.role,
                 }
             });
-            if modal_count(t) > modal_before {
+            if modal_count(t) > modal_before && !spec.extras.expect_modal {
                 result.unexpected = Some("a sheet, dialog or alert appeared".into());
             }
             if windows_before.is_some_and(|w| window_count(t) > w + 1) {
@@ -613,6 +735,9 @@ pub fn run_once(
             }
         }
     }
+    if !spec.extras.after.is_empty() && result.unexpected.is_none() {
+        result.after = Some(run_before(exec, None, &spec.extras.after, &spec.app));
+    }
     result
 }
 
@@ -620,7 +745,8 @@ pub fn run_once(
 /// the route's own launch step when it has one (a press into an app with
 /// no window in front changes nothing the check can read); its goal is the
 /// step's check.
-fn run_before(exec: &Executor, lead: Option<Step>, step: &Step, app: &AppId) -> BeforeResult {
+fn run_before(exec: &Executor, lead: Option<Step>, steps: &[Step], app: &AppId) -> BeforeResult {
+    let step = steps.last().expect("before steps are not empty");
     let routine = Routine {
         id: "trials.before".into(),
         triggers: vec!["trials before".into()],
@@ -631,7 +757,7 @@ fn run_before(exec: &Executor, lead: Option<Step>, step: &Step, app: &AppId) -> 
         verb: None,
         reversible: true,
         routes: vec![Route::Ui {
-            steps: lead.into_iter().chain([step.clone()]).collect(),
+            steps: lead.into_iter().chain(steps.iter().cloned()).collect(),
         }],
         stats: Default::default(),
         valid_for: None,
@@ -849,6 +975,12 @@ pub fn step_lines(r: &RunResult) -> String {
     if let Some(b) = &r.before {
         out.push_str(&format!(
             "    before: {} {} in {} ms (not in time-to-done)\n",
+            b.action, b.status, b.elapsed_ms
+        ));
+    }
+    if let Some(b) = &r.after {
+        out.push_str(&format!(
+            "    after: {} {} in {} ms (not in time-to-done)\n",
             b.action, b.status, b.elapsed_ms
         ));
     }

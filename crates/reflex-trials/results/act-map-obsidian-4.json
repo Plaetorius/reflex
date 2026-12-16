@@ -1,0 +1,1266 @@
+{
+  "command": "cargo run -p reflex-trials -- act --apps obsidian --routines daily_note,toggle_left_sidebar,toggle_right_sidebar --runs 3 --real --map --open-first --tag map-obsidian-4 --i-understand-this-drives-real-apps",
+  "machine": "Apple M4 (this development machine)",
+  "measured_unix_ms": 1797396207718,
+  "results": {
+    "summary": [
+      {
+        "app": "obsidian",
+        "routine": "obsidian.daily_note",
+        "route": "ui#0 press(escape) > press(cmd+p) > press(cmd+a) > type > press(return)",
+        "mode": "drive",
+        "runs": 3,
+        "ok": 3,
+        "time_to_done_ms": {
+          "n": 3,
+          "p50": 1667.0,
+          "p95": 1920.0,
+          "min": 1285.0,
+          "max": 1920.0
+        },
+        "time_to_first_action_ms": {
+          "n": 3,
+          "p50": 78.0,
+          "p95": 194.0,
+          "min": 58.0,
+          "max": 194.0
+        },
+        "skipped": 3,
+        "confirmations": 3,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "done",
+            3
+          ]
+        ]
+      },
+      {
+        "app": "obsidian",
+        "routine": "obsidian.toggle_left_sidebar",
+        "route": "ui#0 press(escape) > press(cmd+p) > press(cmd+a) > type > press(return)",
+        "mode": "drive",
+        "runs": 3,
+        "ok": 3,
+        "time_to_done_ms": {
+          "n": 3,
+          "p50": 1313.0,
+          "p95": 1424.0,
+          "min": 1271.0,
+          "max": 1424.0
+        },
+        "time_to_first_action_ms": {
+          "n": 3,
+          "p50": 72.0,
+          "p95": 83.0,
+          "min": 68.0,
+          "max": 83.0
+        },
+        "skipped": 3,
+        "confirmations": 3,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "done",
+            3
+          ]
+        ]
+      },
+      {
+        "app": "obsidian",
+        "routine": "obsidian.toggle_right_sidebar",
+        "route": "ui#0 press(escape) > press(cmd+p) > press(cmd+a) > type > press(return)",
+        "mode": "drive",
+        "runs": 3,
+        "ok": 3,
+        "time_to_done_ms": {
+          "n": 3,
+          "p50": 1300.0,
+          "p95": 1399.0,
+          "min": 1250.0,
+          "max": 1399.0
+        },
+        "time_to_first_action_ms": {
+          "n": 3,
+          "p50": 88.0,
+          "p95": 182.0,
+          "min": 69.0,
+          "max": 182.0
+        },
+        "skipped": 3,
+        "confirmations": 3,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "done",
+            3
+          ]
+        ]
+      }
+    ],
+    "runs": [
+      {
+        "app": "obsidian",
+        "routine": "obsidian.daily_note",
+        "route": "ui#0 press(escape) > press(cmd+p) > press(cmd+a) > type > press(return)",
+        "mode": "drive",
+        "run": 1,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 1920,
+        "time_to_first_action_ms": 194,
+        "elapsed_ms": 1919,
+        "steps_run": 5,
+        "steps_skipped": 1,
+        "confirmations": [
+          {
+            "reasons": [
+              "submit:unknown-effect"
+            ],
+            "approved_as": "Press return"
+          }
+        ],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(escape)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 69.244,
+            "app_response_ms": 0.0,
+            "feedback_ms": 0.074
+          },
+          {
+            "index": 2,
+            "action": "press(cmd+p)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 66.703,
+            "app_response_ms": 18.941,
+            "feedback_ms": 102.222
+          },
+          {
+            "index": 3,
+            "action": "press(cmd+a)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 81.082,
+            "app_response_ms": 0.0,
+            "feedback_ms": 70.407
+          },
+          {
+            "index": 4,
+            "action": "type",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 85.021,
+            "app_response_ms": 0.0,
+            "feedback_ms": 65.786
+          },
+          {
+            "index": 5,
+            "action": "press(return)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "confirm",
+            "gate_reasons": [
+              "submit:unknown-effect"
+            ],
+            "confirmation": true,
+            "dispatch_ms": 54.594,
+            "app_response_ms": 0.0,
+            "feedback_ms": 28.069
+          }
+        ],
+        "marker": "Reflex trial 1797396191301",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797396191301,
+        "line_found": "none",
+        "focused_after": "TextArea",
+        "before": null,
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "obsidian",
+        "routine": "obsidian.daily_note",
+        "route": "ui#0 press(escape) > press(cmd+p) > press(cmd+a) > type > press(return)",
+        "mode": "drive",
+        "run": 2,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 1285,
+        "time_to_first_action_ms": 78,
+        "elapsed_ms": 1285,
+        "steps_run": 5,
+        "steps_skipped": 1,
+        "confirmations": [
+          {
+            "reasons": [
+              "submit:unknown-effect"
+            ],
+            "approved_as": "Press return"
+          }
+        ],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(escape)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 23.903,
+            "app_response_ms": 0.0,
+            "feedback_ms": 0.067
+          },
+          {
+            "index": 2,
+            "action": "press(cmd+p)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 28.649,
+            "app_response_ms": 15.92,
+            "feedback_ms": 73.873
+          },
+          {
+            "index": 3,
+            "action": "press(cmd+a)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 38.98,
+            "app_response_ms": 0.0,
+            "feedback_ms": 46.624
+          },
+          {
+            "index": 4,
+            "action": "type",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 34.939,
+            "app_response_ms": 0.0,
+            "feedback_ms": 33.702
+          },
+          {
+            "index": 5,
+            "action": "press(return)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "confirm",
+            "gate_reasons": [
+              "submit:unknown-effect"
+            ],
+            "confirmation": true,
+            "dispatch_ms": 24.091,
+            "app_response_ms": 0.0,
+            "feedback_ms": 20.926
+          }
+        ],
+        "marker": "Reflex trial 1797396193351",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797396193351,
+        "line_found": "none",
+        "focused_after": "TextArea",
+        "before": null,
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "obsidian",
+        "routine": "obsidian.daily_note",
+        "route": "ui#0 press(escape) > press(cmd+p) > press(cmd+a) > type > press(return)",
+        "mode": "drive",
+        "run": 3,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 1667,
+        "time_to_first_action_ms": 58,
+        "elapsed_ms": 1666,
+        "steps_run": 5,
+        "steps_skipped": 1,
+        "confirmations": [
+          {
+            "reasons": [
+              "submit:unknown-effect"
+            ],
+            "approved_as": "Press return"
+          }
+        ],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(escape)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 18.944,
+            "app_response_ms": 0.0,
+            "feedback_ms": 0.062
+          },
+          {
+            "index": 2,
+            "action": "press(cmd+p)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 23.333,
+            "app_response_ms": 14.456,
+            "feedback_ms": 72.456
+          },
+          {
+            "index": 3,
+            "action": "press(cmd+a)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 105.759,
+            "app_response_ms": 0.0,
+            "feedback_ms": 38.884
+          },
+          {
+            "index": 4,
+            "action": "type",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 43.741,
+            "app_response_ms": 0.0,
+            "feedback_ms": 99.11
+          },
+          {
+            "index": 5,
+            "action": "press(return)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "confirm",
+            "gate_reasons": [
+              "submit:unknown-effect"
+            ],
+            "confirmation": true,
+            "dispatch_ms": 43.907,
+            "app_response_ms": 0.0,
+            "feedback_ms": 50.62
+          }
+        ],
+        "marker": "Reflex trial 1797396194689",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797396194689,
+        "line_found": "none",
+        "focused_after": "TextArea",
+        "before": null,
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "obsidian",
+        "routine": "obsidian.toggle_left_sidebar",
+        "route": "ui#0 press(escape) > press(cmd+p) > press(cmd+a) > type > press(return)",
+        "mode": "drive",
+        "run": 1,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 1271,
+        "time_to_first_action_ms": 72,
+        "elapsed_ms": 1271,
+        "steps_run": 5,
+        "steps_skipped": 1,
+        "confirmations": [
+          {
+            "reasons": [
+              "submit:unknown-effect"
+            ],
+            "approved_as": "Press return"
+          }
+        ],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(escape)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 25.254,
+            "app_response_ms": 0.0,
+            "feedback_ms": 0.09
+          },
+          {
+            "index": 2,
+            "action": "press(cmd+p)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 21.383,
+            "app_response_ms": 15.172,
+            "feedback_ms": 62.479
+          },
+          {
+            "index": 3,
+            "action": "press(cmd+a)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 38.737,
+            "app_response_ms": 0.0,
+            "feedback_ms": 43.319
+          },
+          {
+            "index": 4,
+            "action": "type",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 40.153,
+            "app_response_ms": 0.0,
+            "feedback_ms": 32.821
+          },
+          {
+            "index": 5,
+            "action": "press(return)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "confirm",
+            "gate_reasons": [
+              "submit:unknown-effect"
+            ],
+            "confirmation": true,
+            "dispatch_ms": 25.053,
+            "app_response_ms": 0.0,
+            "feedback_ms": 30.745
+          }
+        ],
+        "marker": "Reflex trial 1797396196419",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797396196419,
+        "line_found": "none",
+        "focused_after": "TextArea",
+        "before": null,
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "obsidian",
+        "routine": "obsidian.toggle_left_sidebar",
+        "route": "ui#0 press(escape) > press(cmd+p) > press(cmd+a) > type > press(return)",
+        "mode": "drive",
+        "run": 2,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 1424,
+        "time_to_first_action_ms": 83,
+        "elapsed_ms": 1424,
+        "steps_run": 5,
+        "steps_skipped": 1,
+        "confirmations": [
+          {
+            "reasons": [
+              "submit:unknown-effect"
+            ],
+            "approved_as": "Press return"
+          }
+        ],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(escape)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 1,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 20.875,
+            "app_response_ms": 0.0,
+            "feedback_ms": 0.071
+          },
+          {
+            "index": 2,
+            "action": "press(cmd+p)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 18.657,
+            "app_response_ms": 17.935,
+            "feedback_ms": 79.308
+          },
+          {
+            "index": 3,
+            "action": "press(cmd+a)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 40.082,
+            "app_response_ms": 0.0,
+            "feedback_ms": 56.374
+          },
+          {
+            "index": 4,
+            "action": "type",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 57.637,
+            "app_response_ms": 0.0,
+            "feedback_ms": 27.454
+          },
+          {
+            "index": 5,
+            "action": "press(return)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "confirm",
+            "gate_reasons": [
+              "submit:unknown-effect"
+            ],
+            "confirmation": true,
+            "dispatch_ms": 25.034,
+            "app_response_ms": 0.0,
+            "feedback_ms": 27.154
+          }
+        ],
+        "marker": "Reflex trial 1797396197763",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797396197763,
+        "line_found": "none",
+        "focused_after": "TextArea",
+        "before": null,
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "obsidian",
+        "routine": "obsidian.toggle_left_sidebar",
+        "route": "ui#0 press(escape) > press(cmd+p) > press(cmd+a) > type > press(return)",
+        "mode": "drive",
+        "run": 3,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 1313,
+        "time_to_first_action_ms": 68,
+        "elapsed_ms": 1312,
+        "steps_run": 5,
+        "steps_skipped": 1,
+        "confirmations": [
+          {
+            "reasons": [
+              "submit:unknown-effect"
+            ],
+            "approved_as": "Press return"
+          }
+        ],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(escape)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 22.948,
+            "app_response_ms": 0.0,
+            "feedback_ms": 0.144
+          },
+          {
+            "index": 2,
+            "action": "press(cmd+p)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 23.892,
+            "app_response_ms": 13.832,
+            "feedback_ms": 64.644
+          },
+          {
+            "index": 3,
+            "action": "press(cmd+a)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 92.339,
+            "app_response_ms": 0.0,
+            "feedback_ms": 42.325
+          },
+          {
+            "index": 4,
+            "action": "type",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 39.026,
+            "app_response_ms": 0.0,
+            "feedback_ms": 32.101
+          },
+          {
+            "index": 5,
+            "action": "press(return)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "confirm",
+            "gate_reasons": [
+              "submit:unknown-effect"
+            ],
+            "confirmation": true,
+            "dispatch_ms": 22.826,
+            "app_response_ms": 0.0,
+            "feedback_ms": 26.944
+          }
+        ],
+        "marker": "Reflex trial 1797396199239",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797396199239,
+        "line_found": "none",
+        "focused_after": "TextArea",
+        "before": null,
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "obsidian",
+        "routine": "obsidian.toggle_right_sidebar",
+        "route": "ui#0 press(escape) > press(cmd+p) > press(cmd+a) > type > press(return)",
+        "mode": "drive",
+        "run": 1,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 1250,
+        "time_to_first_action_ms": 88,
+        "elapsed_ms": 1249,
+        "steps_run": 5,
+        "steps_skipped": 1,
+        "confirmations": [
+          {
+            "reasons": [
+              "submit:unknown-effect"
+            ],
+            "approved_as": "Press return"
+          }
+        ],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(escape)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 1,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 23.884,
+            "app_response_ms": 0.0,
+            "feedback_ms": 0.068
+          },
+          {
+            "index": 2,
+            "action": "press(cmd+p)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 20.188,
+            "app_response_ms": 16.857,
+            "feedback_ms": 48.062
+          },
+          {
+            "index": 3,
+            "action": "press(cmd+a)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 37.474,
+            "app_response_ms": 0.0,
+            "feedback_ms": 39.979
+          },
+          {
+            "index": 4,
+            "action": "type",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 48.468,
+            "app_response_ms": 0.0,
+            "feedback_ms": 27.876
+          },
+          {
+            "index": 5,
+            "action": "press(return)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "confirm",
+            "gate_reasons": [
+              "submit:unknown-effect"
+            ],
+            "confirmation": true,
+            "dispatch_ms": 27.342,
+            "app_response_ms": 0.0,
+            "feedback_ms": 21.341
+          }
+        ],
+        "marker": "Reflex trial 1797396200606",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797396200606,
+        "line_found": "none",
+        "focused_after": "TextArea",
+        "before": null,
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "obsidian",
+        "routine": "obsidian.toggle_right_sidebar",
+        "route": "ui#0 press(escape) > press(cmd+p) > press(cmd+a) > type > press(return)",
+        "mode": "drive",
+        "run": 2,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 1300,
+        "time_to_first_action_ms": 69,
+        "elapsed_ms": 1300,
+        "steps_run": 5,
+        "steps_skipped": 1,
+        "confirmations": [
+          {
+            "reasons": [
+              "submit:unknown-effect"
+            ],
+            "approved_as": "Press return"
+          }
+        ],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(escape)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 24.289,
+            "app_response_ms": 0.0,
+            "feedback_ms": 0.063
+          },
+          {
+            "index": 2,
+            "action": "press(cmd+p)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 31.391,
+            "app_response_ms": 13.9,
+            "feedback_ms": 65.932
+          },
+          {
+            "index": 3,
+            "action": "press(cmd+a)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 51.648,
+            "app_response_ms": 0.0,
+            "feedback_ms": 40.184
+          },
+          {
+            "index": 4,
+            "action": "type",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 50.982,
+            "app_response_ms": 0.0,
+            "feedback_ms": 34.87
+          },
+          {
+            "index": 5,
+            "action": "press(return)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "confirm",
+            "gate_reasons": [
+              "submit:unknown-effect"
+            ],
+            "confirmation": true,
+            "dispatch_ms": 26.969,
+            "app_response_ms": 0.0,
+            "feedback_ms": 27.677
+          }
+        ],
+        "marker": "Reflex trial 1797396201907",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797396201907,
+        "line_found": "none",
+        "focused_after": "TextArea",
+        "before": null,
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "obsidian",
+        "routine": "obsidian.toggle_right_sidebar",
+        "route": "ui#0 press(escape) > press(cmd+p) > press(cmd+a) > type > press(return)",
+        "mode": "drive",
+        "run": 3,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 1399,
+        "time_to_first_action_ms": 182,
+        "elapsed_ms": 1399,
+        "steps_run": 5,
+        "steps_skipped": 1,
+        "confirmations": [
+          {
+            "reasons": [
+              "submit:unknown-effect"
+            ],
+            "approved_as": "Press return"
+          }
+        ],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(escape)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 86.179,
+            "app_response_ms": 0.0,
+            "feedback_ms": 0.073
+          },
+          {
+            "index": 2,
+            "action": "press(cmd+p)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 34.134,
+            "app_response_ms": 16.618,
+            "feedback_ms": 91.033
+          },
+          {
+            "index": 3,
+            "action": "press(cmd+a)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 39.831,
+            "app_response_ms": 0.0,
+            "feedback_ms": 42.962
+          },
+          {
+            "index": 4,
+            "action": "type",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 39.408,
+            "app_response_ms": 0.0,
+            "feedback_ms": 27.22
+          },
+          {
+            "index": 5,
+            "action": "press(return)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "confirm",
+            "gate_reasons": [
+              "submit:unknown-effect"
+            ],
+            "confirmation": true,
+            "dispatch_ms": 26.661,
+            "app_response_ms": 0.0,
+            "feedback_ms": 20.502
+          }
+        ],
+        "marker": "Reflex trial 1797396203258",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797396203258,
+        "line_found": "none",
+        "focused_after": "TextArea",
+        "before": null,
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      }
+    ],
+    "cleanup": [
+      "obsidian: was running before (left running)"
+    ],
+    "stopped": null,
+    "artifacts_removed": {
+      "items": [
+        {
+          "app": "obsidian",
+          "reason": "empty_daily_note",
+          "done": true
+        }
+      ],
+      "left_new": 0,
+      "errors": [],
+      "notes_deleted": 0
+    }
+  }
+}

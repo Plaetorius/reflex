@@ -451,6 +451,7 @@ pub fn fixture_parts(
         on_load: None,
         app_finder: None,
         picker: None,
+        confirm_memory: None,
     })
 }
 
@@ -582,6 +583,8 @@ pub fn mac_parts(
         on_load: Some(on_load),
         app_finder: Some(Arc::new(crate::lookup::SystemApps)),
         picker: None,
+        confirm_memory: crate::confirms::ConfirmMemory::default_location()
+            .map(|p| Arc::new(crate::confirms::ConfirmMemory::at(p))),
     }
 }
 

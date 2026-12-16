@@ -391,6 +391,51 @@ pub fn focus_dump(tree: &AxTree, siblings: usize) -> String {
     out
 }
 
+/// The chain from the root to every node whose role is in `roles` (at most
+/// `max` chains), shape only.
+pub fn role_paths(tree: &AxTree, roles: &[&str], max: usize) -> String {
+    let texts = TreeTexts::of(tree);
+    let mut out = String::new();
+    let mut n_found = 0;
+    fn go<'a>(
+        n: &'a AxNode,
+        path: &mut Vec<&'a AxNode>,
+        roles: &[&str],
+        max: usize,
+        found: &mut usize,
+        texts: &TreeTexts,
+        out: &mut String,
+    ) {
+        path.push(n);
+        if roles.contains(&n.role.as_str()) && *found < max {
+            *found += 1;
+            out.push_str(&format!("match {}:\n", *found));
+            for (d, m) in path.iter().enumerate() {
+                out.push_str(&"  ".repeat(d + 1));
+                out.push_str(&NodeShape::of(m, texts).line());
+                out.push('\n');
+            }
+        }
+        for c in &n.children {
+            go(c, path, roles, max, found, texts, out);
+        }
+        path.pop();
+    }
+    go(
+        &tree.root,
+        &mut Vec::new(),
+        roles,
+        max,
+        &mut n_found,
+        &texts,
+        &mut out,
+    );
+    if n_found == 0 {
+        out.push_str("no match\n");
+    }
+    out
+}
+
 /// Counts and flags of one tree, shape only.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct TreeStats {

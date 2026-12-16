@@ -1,0 +1,1254 @@
+{
+  "command": "cargo run -p reflex-trials -- act --apps notes --routines search,open_note,show_folders,hide_folders,list_view,gallery_view --runs 3 --real --map --open-first --slot note=\"Reflex trial 1797395110091\" --slot query=\"reflex trial\" --tag map-notes-3 --i-understand-this-drives-real-apps",
+  "machine": "Apple M4 (this development machine)",
+  "measured_unix_ms": 1797395253717,
+  "results": {
+    "summary": [
+      {
+        "app": "notes",
+        "routine": "notes.search",
+        "route": "ui#0 press(alt+cmd+f) > press(cmd+a) > type",
+        "mode": "drive",
+        "runs": 2,
+        "ok": 0,
+        "time_to_done_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "time_to_first_action_ms": {
+          "n": 2,
+          "p50": 124.5,
+          "p95": 189.0,
+          "min": 60.0,
+          "max": 189.0
+        },
+        "skipped": 2,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "check_failed",
+            2
+          ]
+        ]
+      },
+      {
+        "app": "notes",
+        "routine": "notes.search",
+        "route": "ui#1 ax_focus(TextField) > press(cmd+a) > type",
+        "mode": "drive",
+        "runs": 3,
+        "ok": 2,
+        "time_to_done_ms": {
+          "n": 2,
+          "p50": 931.0,
+          "p95": 988.0,
+          "min": 874.0,
+          "max": 988.0
+        },
+        "time_to_first_action_ms": {
+          "n": 2,
+          "p50": 300.5,
+          "p95": 349.0,
+          "min": 252.0,
+          "max": 349.0
+        },
+        "skipped": 4,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "done",
+            2
+          ],
+          [
+            "before_failed",
+            1
+          ]
+        ]
+      },
+      {
+        "app": "notes",
+        "routine": "notes.open_note",
+        "route": "ui#0 press(alt+cmd+f) > press(cmd+a) > type > press(tab)",
+        "mode": "drive",
+        "runs": 3,
+        "ok": 0,
+        "time_to_done_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "time_to_first_action_ms": {
+          "n": 2,
+          "p50": 107.0,
+          "p95": 138.0,
+          "min": 76.0,
+          "max": 138.0
+        },
+        "skipped": 2,
+        "confirmations": 0,
+        "retries": 2,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "before_failed",
+            1
+          ],
+          [
+            "check_failed",
+            2
+          ]
+        ]
+      },
+      {
+        "app": "notes",
+        "routine": "notes.show_folders",
+        "route": "ui#0 press(ctrl+cmd+s)",
+        "mode": "drive",
+        "runs": 3,
+        "ok": 0,
+        "time_to_done_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "time_to_first_action_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "skipped": 0,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "before_failed",
+            3
+          ]
+        ]
+      },
+      {
+        "app": "notes",
+        "routine": "notes.hide_folders",
+        "route": "ui#0 press(ctrl+cmd+s)",
+        "mode": "drive",
+        "runs": 2,
+        "ok": 0,
+        "time_to_done_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "time_to_first_action_ms": {
+          "n": 2,
+          "p50": 122.0,
+          "p95": 143.0,
+          "min": 101.0,
+          "max": 143.0
+        },
+        "skipped": 2,
+        "confirmations": 3,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "check_failed",
+            2
+          ]
+        ]
+      },
+      {
+        "app": "notes",
+        "routine": "notes.list_view",
+        "route": "ui#0 press(cmd+1)",
+        "mode": "drive",
+        "runs": 3,
+        "ok": 0,
+        "time_to_done_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "time_to_first_action_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "skipped": 0,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "before_failed",
+            3
+          ]
+        ]
+      },
+      {
+        "app": "notes",
+        "routine": "notes.gallery_view",
+        "route": "ui#0 press(cmd+2)",
+        "mode": "drive",
+        "runs": 2,
+        "ok": 0,
+        "time_to_done_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "time_to_first_action_ms": {
+          "n": 2,
+          "p50": 89.5,
+          "p95": 90.0,
+          "min": 89.0,
+          "max": 90.0
+        },
+        "skipped": 2,
+        "confirmations": 0,
+        "retries": 2,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "check_failed",
+            2
+          ]
+        ]
+      }
+    ],
+    "runs": [
+      {
+        "app": "notes",
+        "routine": "notes.search",
+        "route": "ui#0 press(alt+cmd+f) > press(cmd+a) > type",
+        "mode": "drive",
+        "run": 1,
+        "status": "check_failed",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": 60,
+        "elapsed_ms": 5168,
+        "steps_run": 1,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(alt+cmd+f)",
+            "status": "check_failed",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 19.815,
+            "app_response_ms": null,
+            "feedback_ms": null
+          }
+        ],
+        "marker": "Reflex trial 1797395113358",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797395113358,
+        "line_found": "none",
+        "focused_after": "TextArea",
+        "before": {
+          "action": "type",
+          "status": "done",
+          "elapsed_ms": 3887
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "notes",
+        "routine": "notes.search",
+        "route": "ui#0 press(alt+cmd+f) > press(cmd+a) > type",
+        "mode": "drive",
+        "run": 2,
+        "status": "check_failed",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": 189,
+        "elapsed_ms": 5749,
+        "steps_run": 2,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(alt+cmd+f)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 60.686,
+            "app_response_ms": 0.0,
+            "feedback_ms": 83.387
+          },
+          {
+            "index": 2,
+            "action": "press(cmd+a)",
+            "status": "check_failed",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 77.465,
+            "app_response_ms": null,
+            "feedback_ms": null
+          }
+        ],
+        "marker": "Reflex trial 1797395122798",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797395122798,
+        "line_found": "none",
+        "focused_after": "TextArea",
+        "before": {
+          "action": "type",
+          "status": "done",
+          "elapsed_ms": 1266
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "notes",
+        "routine": "notes.search",
+        "route": "ui#1 ax_focus(TextField) > press(cmd+a) > type",
+        "mode": "drive",
+        "run": 1,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 874,
+        "time_to_first_action_ms": 252,
+        "elapsed_ms": 873,
+        "steps_run": 2,
+        "steps_skipped": 2,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "ax_focus(TextField)",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 2,
+            "action": "press(cmd+a)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 66.35,
+            "app_response_ms": 0.0,
+            "feedback_ms": 69.55
+          },
+          {
+            "index": 3,
+            "action": "type",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 91.599,
+            "app_response_ms": 0.0,
+            "feedback_ms": 67.595
+          }
+        ],
+        "marker": "Reflex trial 1797395130002",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797395130002,
+        "line_found": "none",
+        "focused_after": "TextField/SearchField",
+        "before": {
+          "action": "type",
+          "status": "done",
+          "elapsed_ms": 1320
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "notes",
+        "routine": "notes.search",
+        "route": "ui#1 ax_focus(TextField) > press(cmd+a) > type",
+        "mode": "drive",
+        "run": 2,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "marker": "Reflex trial 1797395132401",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797395132401,
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "type",
+          "status": "check_failed",
+          "elapsed_ms": 6127
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "notes",
+        "routine": "notes.search",
+        "route": "ui#1 ax_focus(TextField) > press(cmd+a) > type",
+        "mode": "drive",
+        "run": 3,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 988,
+        "time_to_first_action_ms": 349,
+        "elapsed_ms": 988,
+        "steps_run": 2,
+        "steps_skipped": 2,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "ax_focus(TextField)",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 2,
+            "action": "press(cmd+a)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 64.66,
+            "app_response_ms": 0.0,
+            "feedback_ms": 75.877
+          },
+          {
+            "index": 3,
+            "action": "type",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 71.787,
+            "app_response_ms": 0.0,
+            "feedback_ms": 74.017
+          }
+        ],
+        "marker": "Reflex trial 1797395138606",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797395138606,
+        "line_found": "none",
+        "focused_after": "TextField/SearchField",
+        "before": {
+          "action": "type",
+          "status": "done",
+          "elapsed_ms": 2985
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "notes",
+        "routine": "notes.open_note",
+        "route": "ui#0 press(alt+cmd+f) > press(cmd+a) > type > press(tab)",
+        "mode": "drive",
+        "run": 1,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "marker": "Reflex trial 1797395142962",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797395142962,
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "type",
+          "status": "check_failed",
+          "elapsed_ms": 6516
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "notes",
+        "routine": "notes.open_note",
+        "route": "ui#0 press(alt+cmd+f) > press(cmd+a) > type > press(tab)",
+        "mode": "drive",
+        "run": 2,
+        "status": "check_failed",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": 138,
+        "elapsed_ms": 10539,
+        "steps_run": 2,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(alt+cmd+f)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 26.735,
+            "app_response_ms": 0.0,
+            "feedback_ms": 39.524
+          },
+          {
+            "index": 2,
+            "action": "press(cmd+a)",
+            "status": "check_failed",
+            "deliveries": 2,
+            "retries": 1,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 27.514,
+            "app_response_ms": null,
+            "feedback_ms": null
+          }
+        ],
+        "marker": "Reflex trial 1797395149565",
+        "extra_markers": [
+          "Reflex trial 1797395110091"
+        ],
+        "after": null,
+        "started_unix_ms": 1797395149565,
+        "line_found": "none",
+        "focused_after": "TextArea",
+        "before": {
+          "action": "type",
+          "status": "done",
+          "elapsed_ms": 3328
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "notes",
+        "routine": "notes.open_note",
+        "route": "ui#0 press(alt+cmd+f) > press(cmd+a) > type > press(tab)",
+        "mode": "drive",
+        "run": 3,
+        "status": "check_failed",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": 76,
+        "elapsed_ms": 10501,
+        "steps_run": 2,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(alt+cmd+f)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 24.777,
+            "app_response_ms": 0.0,
+            "feedback_ms": 36.605
+          },
+          {
+            "index": 2,
+            "action": "press(cmd+a)",
+            "status": "check_failed",
+            "deliveries": 2,
+            "retries": 1,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 36.232,
+            "app_response_ms": null,
+            "feedback_ms": null
+          }
+        ],
+        "marker": "Reflex trial 1797395163867",
+        "extra_markers": [
+          "Reflex trial 1797395110091"
+        ],
+        "after": null,
+        "started_unix_ms": 1797395163867,
+        "line_found": "none",
+        "focused_after": "TextArea",
+        "before": {
+          "action": "type",
+          "status": "done",
+          "elapsed_ms": 701
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "notes",
+        "routine": "notes.show_folders",
+        "route": "ui#0 press(ctrl+cmd+s)",
+        "mode": "drive",
+        "run": 1,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "marker": "Reflex trial 1797395175148",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797395175148,
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "press(ctrl+cmd+s)",
+          "status": "check_failed",
+          "elapsed_ms": 5147
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "notes",
+        "routine": "notes.show_folders",
+        "route": "ui#0 press(ctrl+cmd+s)",
+        "mode": "drive",
+        "run": 2,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "marker": "Reflex trial 1797395180322",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797395180322,
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "press(ctrl+cmd+s)",
+          "status": "check_failed",
+          "elapsed_ms": 5173
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "notes",
+        "routine": "notes.show_folders",
+        "route": "ui#0 press(ctrl+cmd+s)",
+        "mode": "drive",
+        "run": 3,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "marker": "Reflex trial 1797395185532",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797395185532,
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "press(ctrl+cmd+s)",
+          "status": "check_failed",
+          "elapsed_ms": 5152
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "notes",
+        "routine": "notes.hide_folders",
+        "route": "ui#0 press(ctrl+cmd+s)",
+        "mode": "drive",
+        "run": 1,
+        "status": "check_failed",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": 101,
+        "elapsed_ms": 5158,
+        "steps_run": 1,
+        "steps_skipped": 1,
+        "confirmations": [
+          {
+            "reasons": [
+              "ctrl-chord:cmd+ctrl+s"
+            ],
+            "approved_as": "Press ctrl+cmd+s"
+          }
+        ],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(ctrl+cmd+s)",
+            "status": "check_failed",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "confirm",
+            "gate_reasons": [
+              "ctrl-chord:cmd+ctrl+s"
+            ],
+            "confirmation": true,
+            "dispatch_ms": 26.171,
+            "app_response_ms": null,
+            "feedback_ms": null
+          }
+        ],
+        "marker": "Reflex trial 1797395190716",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797395190716,
+        "line_found": "none",
+        "focused_after": "TextArea",
+        "before": {
+          "action": "press(ctrl+cmd+s)",
+          "status": "done",
+          "elapsed_ms": 26
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "notes",
+        "routine": "notes.hide_folders",
+        "route": "ui#0 press(ctrl+cmd+s)",
+        "mode": "drive",
+        "run": 2,
+        "status": "check_failed",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": 143,
+        "elapsed_ms": 5195,
+        "steps_run": 1,
+        "steps_skipped": 1,
+        "confirmations": [
+          {
+            "reasons": [
+              "ctrl-chord:cmd+ctrl+s"
+            ],
+            "approved_as": "Press ctrl+cmd+s"
+          },
+          {
+            "reasons": [
+              "ctrl-chord:cmd+ctrl+s"
+            ],
+            "approved_as": "Press ctrl+cmd+s"
+          }
+        ],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(ctrl+cmd+s)",
+            "status": "check_failed",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "confirm",
+            "gate_reasons": [
+              "ctrl-chord:cmd+ctrl+s"
+            ],
+            "confirmation": true,
+            "dispatch_ms": 34.64,
+            "app_response_ms": null,
+            "feedback_ms": null
+          }
+        ],
+        "marker": "Reflex trial 1797395195985",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797395195985,
+        "line_found": "none",
+        "focused_after": "TextArea",
+        "before": {
+          "action": "press(ctrl+cmd+s)",
+          "status": "done",
+          "elapsed_ms": 335
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "notes",
+        "routine": "notes.list_view",
+        "route": "ui#0 press(cmd+1)",
+        "mode": "drive",
+        "run": 1,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "marker": "Reflex trial 1797395201615",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797395201615,
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "press(cmd+2)",
+          "status": "check_failed",
+          "elapsed_ms": 10218
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "notes",
+        "routine": "notes.list_view",
+        "route": "ui#0 press(cmd+1)",
+        "mode": "drive",
+        "run": 2,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "marker": "Reflex trial 1797395211861",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797395211861,
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "press(cmd+2)",
+          "status": "check_failed",
+          "elapsed_ms": 10259
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "notes",
+        "routine": "notes.list_view",
+        "route": "ui#0 press(cmd+1)",
+        "mode": "drive",
+        "run": 3,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "marker": "Reflex trial 1797395222153",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797395222153,
+        "line_found": "-",
+        "focused_after": null,
+        "before": {
+          "action": "press(cmd+2)",
+          "status": "check_failed",
+          "elapsed_ms": 10220
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": "before_failed",
+        "unexpected": null
+      },
+      {
+        "app": "notes",
+        "routine": "notes.gallery_view",
+        "route": "ui#0 press(cmd+2)",
+        "mode": "drive",
+        "run": 1,
+        "status": "check_failed",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": 89,
+        "elapsed_ms": 10200,
+        "steps_run": 1,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(cmd+2)",
+            "status": "check_failed",
+            "deliveries": 2,
+            "retries": 1,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 22.341,
+            "app_response_ms": null,
+            "feedback_ms": null
+          }
+        ],
+        "marker": "Reflex trial 1797395232402",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797395232402,
+        "line_found": "none",
+        "focused_after": "TextArea",
+        "before": {
+          "action": "press(cmd+1)",
+          "status": "done",
+          "elapsed_ms": 23
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "notes",
+        "routine": "notes.gallery_view",
+        "route": "ui#0 press(cmd+2)",
+        "mode": "drive",
+        "run": 2,
+        "status": "check_failed",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": 90,
+        "elapsed_ms": 10229,
+        "steps_run": 1,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "press(cmd+2)",
+            "status": "check_failed",
+            "deliveries": 2,
+            "retries": 1,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 23.111,
+            "app_response_ms": null,
+            "feedback_ms": null
+          }
+        ],
+        "marker": "Reflex trial 1797395242697",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797395242697,
+        "line_found": "none",
+        "focused_after": "TextArea",
+        "before": {
+          "action": "press(cmd+1)",
+          "status": "done",
+          "elapsed_ms": 25
+        },
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      }
+    ],
+    "cleanup": [
+      "notes: was running before (left running)"
+    ],
+    "stopped": null,
+    "artifacts_removed": {
+      "items": [],
+      "left_new": 0,
+      "errors": [],
+      "notes_deleted": 1
+    }
+  }
+}

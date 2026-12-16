@@ -277,11 +277,19 @@ fn irreversible_shadow_and_quit_routines_are_never_offered() {
         "fixture.send_message",
         "fixture.delete_transcript",
         "fixture.close_conversation",
-        "calendar.today",
         "chrome.quit",
         "slack.send_dm",
     ] {
         assert!(!ids.contains(&never), "{never} offered: {ids:?}");
+    }
+    // Every shadow routine of the loaded maps, whichever they are today.
+    let store = h.loader.load().unwrap().store;
+    let shadows = store
+        .all_routines(Some(reflex_types::Status::Shadow))
+        .unwrap();
+    assert!(!shadows.is_empty(), "the maps have shadow routines");
+    for r in &shadows {
+        assert!(!ids.contains(&r.id.as_str()), "{} offered", r.id);
     }
     assert!(ids.contains(&"fixture.mute"), "{ids:?}");
 }

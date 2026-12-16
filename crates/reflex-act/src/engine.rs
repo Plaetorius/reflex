@@ -22,9 +22,9 @@ use crate::{
 use reflex_ax::Truth;
 use reflex_types::{
     ActError, ActionRecord, AppId, AxError, AxNode, AxTree, CancelToken, CheckKind, CheckOutcome,
-    CheckRecord, Clocks, ConfirmationRecord, ExecMode, GateDecision, GateInput, Predicate,
-    RequestRecord, Routine, Rung, SlotType, SlotValue, SlotValues, Step, StepAction, TemplateError,
-    Verdict,
+    CheckRecord, Clocks, ConfirmAt, ConfirmationRecord, ExecMode, GateDecision, GateInput,
+    Predicate, RequestRecord, Routine, Rung, SlotType, SlotValue, SlotValues, Step, StepAction,
+    TemplateError, Verdict,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -55,6 +55,22 @@ struct StepCtx<'a> {
     /// contact, channel, app, file, folder, URL or setting), shown in the
     /// confirmation of a risky step.
     target_slots: &'a [String],
+    /// What this run did that later steps must know.
+    run: &'a RunState,
+    /// The routine is marked reversible (false for a plan step).
+    reversible: bool,
+    /// The route's index within the routine's routes as written; `None`
+    /// for a step that is not from a routine (a plan step).
+    route: Option<usize>,
+}
+
+/// Run-wide state shared by the steps of one run.
+#[derive(Debug, Default)]
+struct RunState {
+    /// The engine brought the target forward (a launch or open in drive
+    /// mode, or an activation of its own) and no key has been delivered
+    /// since: the next key step first waits for the app to take input.
+    activated: std::cell::Cell<bool>,
 }
 
 /// A step with its placeholders filled.
@@ -660,6 +676,8 @@ struct Draft<'a> {
     started: Instant,
     ts_unix_ms: u64,
     action: StepAction,
+    /// The action as written in the routine, before slots are filled.
+    written: StepAction,
     redact: bool,
     gate: Option<GateDecision>,
     confirmation: Option<ConfirmationRecord>,
@@ -671,6 +689,9 @@ struct Draft<'a> {
     after: Option<AxTree>,
     passed_late: bool,
     unreadable: bool,
+    /// This step's key delivery is the first since the engine brought the
+    /// app forward in this run.
+    first_after_activation: bool,
     check_timeout: Option<Duration>,
     user_pause: Duration,
     confirm_wait: Duration,
@@ -705,6 +726,7 @@ impl<'a> Draft<'a> {
             started: Instant::now(),
             ts_unix_ms: reflex_types::now_unix_ms(),
             action: step.action.clone(),
+            written: step.action.clone(),
             // Until the target is known its secure state is unknown.
             redact: step.action.reveals_text(),
             gate: None,
@@ -723,6 +745,7 @@ impl<'a> Draft<'a> {
             after: None,
             passed_late: false,
             unreadable: false,
+            first_after_activation: false,
             check_timeout: None,
             user_pause: Duration::ZERO,
             confirm_wait: Duration::ZERO,
@@ -1002,7 +1025,21 @@ fn ask(
         text.push_str(&format!(" ({note})"));
     }
     let asked = Instant::now();
-    let approved = exec.confirmer.confirm(&text, &gated.decision);
+    // A routine step is named by where it is written and what it says
+    // before slots are filled, so a confirmer that remembers answers keys
+    // them on the step, never on a count of calls or on a slot value.
+    let approved = match d.sc.route {
+        Some(route) => exec.confirmer.confirm_at(
+            &text,
+            &gated.decision,
+            &ConfirmAt {
+                route,
+                step: d.sc.index,
+                action: format!("{:?}", d.written),
+            },
+        ),
+        None => exec.confirmer.confirm(&text, &gated.decision),
+    };
     let waited = asked.elapsed();
     d.confirm_wait += waited;
     let ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
@@ -1095,6 +1132,73 @@ fn keys_go_to_target(exec: &Executor, app: &AppId, d: &mut Draft<'_>) -> Result<
         ),
     });
     Err(ExecError::WrongAppInFront(app.clone()))
+}
+
+/// Longest wait for an app the engine brought forward to take input.
+const READY_CAP: Duration = Duration::from_millis(1000);
+/// Interval between two readiness reads.
+const READY_POLL: Duration = Duration::from_millis(25);
+
+/// True for the actions after which the engine has brought the app
+/// forward itself: a launch or a URL open outside background mode.
+fn brings_forward(exec: &Executor, action: &StepAction) -> bool {
+    exec.mode == ExecMode::Drive && matches!(action, StepAction::Launch(_) | StepAction::Open(_))
+}
+
+/// True for key input (`press`, `type`).
+fn is_keys(action: &StepAction) -> bool {
+    matches!(action, StepAction::Press(_) | StepAction::Type(_))
+}
+
+/// Key input in drive mode, where the app must be in front to take it.
+fn live_keys(exec: &Executor, action: &StepAction) -> bool {
+    exec.mode == ExecMode::Drive && is_keys(action)
+}
+
+/// Whether `app` has a main or key window to receive input: the app
+/// control's `AXMainWindow` read when it can tell, else a fresh tree with
+/// a focused window (its title) or a window listed.
+fn window_ready(exec: &Executor, app: &AppId) -> bool {
+    if let Some(apps) = &exec.apps {
+        if let Ok(Some(b)) = apps.has_main_window(app) {
+            return b;
+        }
+    }
+    exec.source
+        .snapshot(app)
+        .is_ok_and(|t| t.window_title.is_some() || has_window(Some(&t)))
+}
+
+/// After the engine brought the app forward, waits until it can take
+/// input: in front by the system's view and with a main or key window,
+/// polled every [`READY_POLL`] up to [`READY_CAP`], then goes on as
+/// before (the front proofs at delivery still apply). An app activated
+/// right before a key may drop it while its window is not key yet. Time
+/// goes to the observation clock.
+fn wait_ready(exec: &Executor, app: &AppId, cancel: &CancelToken, d: &mut Draft<'_>) {
+    let start = Instant::now();
+    loop {
+        if front_now(exec, app) && window_ready(exec, app) {
+            if start.elapsed() >= READY_POLL {
+                d.notes.push(
+                    "waited for the app to take input after it was brought forward".to_owned(),
+                );
+            }
+            break;
+        }
+        if stop_requested(exec, cancel) {
+            break;
+        }
+        if start.elapsed() >= READY_CAP {
+            d.notes.push(format!(
+                "the app was not seen ready for input within {} ms after it was brought                  forward: went on",
+                READY_CAP.as_millis()
+            ));
+            break;
+        }
+        thread::sleep(READY_POLL);
+    }
+    d.extra_observation += start.elapsed();
 }
 
 /// True for keys that need a window to receive them: `type`, and a key
@@ -1207,6 +1311,7 @@ fn execute(
         if is_live(exec) {
             match apps.activate(app) {
                 Ok(()) => {
+                    sc.run.activated.set(true);
                     d.notes
                         .push("the target had lost the front: activated it once more".to_owned());
                     let t = Instant::now();
@@ -1254,6 +1359,14 @@ fn execute(
     let Some(app) = sc.app else {
         return d.finish(StepStatus::Failed(ExecError::NoTargetApp));
     };
+    // The first key since the engine brought the app forward waits until
+    // the app takes input; the state is then read again below before
+    // anything leaves.
+    let keys_now = live_keys(exec, &d.action);
+    if keys_now && sc.run.activated.get() {
+        wait_ready(exec, app, cancel, &mut d);
+        d.first_after_activation = true;
+    }
     loop {
         if let Some(status) = before_delivery(exec, cancel, &mut d) {
             d.before = state;
@@ -1267,6 +1380,8 @@ fn execute(
             match keys_go_to_target(exec, app, &mut d) {
                 Ok(false) => {}
                 Ok(true) => {
+                    wait_ready(exec, app, cancel, &mut d);
+                    d.first_after_activation = true;
                     if let Some(status) = before_delivery(exec, cancel, &mut d) {
                         d.before = state;
                         return d.finish(status);
@@ -1335,6 +1450,11 @@ fn execute(
     }
     d.deliveries += 1;
     d.delivered_unix_ms = Some(reflex_types::now_unix_ms());
+    if keys_now {
+        sc.run.activated.set(false);
+    } else if brings_forward(exec, &delivered) {
+        sc.run.activated.set(true);
+    }
 
     // f. Check, and g. recover.
     let kind = step.check_kind();
@@ -1418,6 +1538,7 @@ fn check_and_recover(
     let mut outcome = wait_check(exec, app, predicate, timeout, cancel);
     loop {
         d.unreadable = false;
+        let timed_out = matches!(outcome, CheckOutcome::TimedOut);
         let failure = match outcome {
             CheckOutcome::Passed {
                 app_response,
@@ -1470,11 +1591,25 @@ fn check_and_recover(
 
         let reversible =
             d.retries == 0 && delivery.allowed && d.confirmation.is_none() && step.risk.is_none();
-        if reversible && same_state(d.before.as_ref(), fresh_tree) {
+        // A key press right after the engine brought the app forward may
+        // have been dropped while the app was not ready, even when other
+        // parts of the screen moved: sent once more, only for a key press
+        // (never typed text) of a reversible routine, never `always`.
+        let first_key_lost = timed_out
+            && d.first_after_activation
+            && d.sc.reversible
+            && !step.always
+            && matches!(delivery.action, StepAction::Press(_));
+        let unchanged = same_state(d.before.as_ref(), fresh_tree);
+        if reversible && (unchanged || first_key_lost) {
             d.retries = 1;
-            d.notes.push(format!(
-                "{failure} and the state did not change: retrying once"
-            ));
+            d.notes.push(if unchanged {
+                format!("{failure} and the state did not change: retrying once")
+            } else {
+                format!(
+                    "{failure}; the first key after the app was brought forward may have been                      dropped: sending it once more"
+                )
+            });
             if let Some(status) = before_delivery(exec, cancel, d) {
                 d.check = Some(record(d, false));
                 d.after = fresh.ok();
@@ -1493,6 +1628,7 @@ fn check_and_recover(
                     }
                 };
                 if activated {
+                    wait_ready(exec, app, cancel, d);
                     if let Some(status) = before_delivery(exec, cancel, d) {
                         d.check = Some(record(d, false));
                         d.after = fresh.ok();
@@ -1853,6 +1989,7 @@ fn run_routine_inner(
         .collect();
     let routine_id = ctx.routine.clone().or_else(|| Some(routine.id.clone()));
     let mut upstream = Some(ctx.upstream);
+    let run_state = RunState::default();
 
     // The goal is evaluated before anything is done. When it already
     // holds, the first route that exists is reported with every step
@@ -1886,6 +2023,9 @@ fn run_routine_inner(
                     secure_slots: &secure_slots,
                     target_slots: &target_slots,
                     named_app,
+                    run: &run_state,
+                    reversible: routine.reversible,
+                    route: Some(index),
                 };
                 out.steps = skip_all(exec, &route.steps(), slots, &sc, tree.as_ref());
                 for o in &out.steps {
@@ -1939,6 +2079,9 @@ fn run_routine_inner(
                 secure_slots: &secure_slots,
                 target_slots: &target_slots,
                 named_app,
+                run: &run_state,
+                reversible: routine.reversible,
+                route: Some(index),
             };
             let outcome = execute(exec, step, slots, &sc, cancel);
             if i == 0 {
@@ -2154,6 +2297,7 @@ pub(crate) fn run_step(
     cancel: &CancelToken,
 ) -> StepOutcome {
     let app = target_app(exec, ctx, None);
+    let run_state = RunState::default();
     let sc = StepCtx {
         ctx,
         app: app.as_ref(),
@@ -2166,6 +2310,9 @@ pub(crate) fn run_step(
         secure_slots: &[],
         target_slots: &[],
         named_app: ctx.app.is_some(),
+        run: &run_state,
+        reversible: false,
+        route: None,
     };
     let refusal = preflight(exec)
         .err()

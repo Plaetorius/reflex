@@ -41,8 +41,8 @@ mod mac {
     use reflex_trials::report::{self, Saved, MACHINE};
     use reflex_trials::shape::{focus_dump, modal_count, shape_dump, structure_dump};
     use reflex_trials::trials::{
-        act_table, latency_table, load, load_extras, run_once, step_lines, summarize, trial_for,
-        RunResult, RunSpec, MARK,
+        act_table, latency_table, load, load_extras, load_extras_file, load_map, run_once,
+        step_lines, summarize, trial_for, RunResult, RunSpec, MARK,
     };
     use reflex_types::{
         now_unix_ms, AppId, AxSource, CancelToken, ExecMode, Route, Routine, SlotValues, Step,
@@ -134,6 +134,16 @@ mod mac {
             obs.system_frontmost = system_frontmost;
             obs.ready_ms = ready.map(|d| d.as_millis() as u64);
             obs.notes.extend(notes);
+            if let Some(roles) = &args.find_roles {
+                if let Ok(t) = host.ax.snapshot(&app) {
+                    let roles: Vec<&str> = roles.split(',').collect();
+                    println!(
+                        "\n# paths to {roles:?} in {} (shape only)\n{}",
+                        spec.key,
+                        reflex_trials::shape::role_paths(&t, &roles, 600)
+                    );
+                }
+            }
             if args.dump {
                 if let Ok(t) = host.ax.snapshot(&app) {
                     println!(
@@ -278,7 +288,7 @@ mod mac {
         let markers_of = |app: &str| -> Vec<String> {
             runs.iter()
                 .filter(|r| r.app == app && r.mode == "drive")
-                .map(|r| r.marker.clone())
+                .flat_map(|r| std::iter::once(r.marker.clone()).chain(r.extra_markers.clone()))
                 .filter(|m| cleanup::is_marker(m))
                 .collect()
         };
@@ -355,6 +365,25 @@ mod mac {
         out
     }
 
+    /// Confirmations a map trial approves: Return in a search or palette
+    /// field (the gate asks because the effect of a submit is unknown). The
+    /// map routines that press it run only in Obsidian, Notes and Calendar
+    /// and open, search or switch views. Each approval is still reported.
+    const MAP_APPROVALS: &[reflex_trials::confirm::Approval] = &[
+        reflex_trials::confirm::Approval {
+            prefix: "Press return",
+            why: "Return in a palette, switcher or date field of a trial app",
+        },
+        reflex_trials::confirm::Approval {
+            prefix: "Press ctrl+cmd+s",
+            why: "Notes' show/hide folders shortcut (the gate asks for every ctrl chord)",
+        },
+        reflex_trials::confirm::Approval {
+            prefix: "Press enter",
+            why: "Return in a palette, switcher or date field of a trial app",
+        },
+    ];
+
     /// `act`: phase 2. Dry run unless `--real`.
     pub fn act(args: &Args) -> Result<(), String> {
         let perms = permissions();
@@ -415,14 +444,31 @@ mod mac {
                     Err(e) => return Err(format!("{}: {e}", spec.key)),
                 }
             }
-            let (routines, _) = load(&trial)?;
-            let extras = load_extras(&trial)?;
-            'routes: for routine in &routines {
-                if args
-                    .routines
-                    .as_ref()
-                    .is_some_and(|f| !routine.id.as_str().contains(f.as_str()))
+            let (routines, extras) = if args.map {
+                let (rs, _) = load_map(spec.key, spec.bundle_id)?;
+                let extras_file = format!("{}-map.yaml", spec.key);
+                let ex = if reflex_trials::trials::trials_dir()
+                    .join(&extras_file)
+                    .exists()
                 {
+                    load_extras_file(&extras_file)?
+                } else {
+                    Default::default()
+                };
+                (rs, ex)
+            } else {
+                (load(&trial)?.0, load_extras(&trial)?)
+            };
+            let approvals: &[reflex_trials::confirm::Approval] = if args.map {
+                MAP_APPROVALS
+            } else {
+                trial.approvals
+            };
+            'routes: for routine in &routines {
+                if args.routines.as_ref().is_some_and(|f| {
+                    !f.split(',')
+                        .any(|one| routine.id.as_str().ends_with(one.trim()))
+                }) {
                     continue;
                 }
                 for route in 0..routine.routes.len() {
@@ -431,7 +477,28 @@ mod mac {
                     }
                     let mut failures = 0;
                     for run in 1..=args.runs.max(1) {
-                        let confirmer = Arc::new(TrialConfirmer::new(trial.approvals));
+                        if args.open_first
+                            && args.real
+                            && spec.real
+                            && host.frontmost().as_ref().map(|f| f.as_str()) != Some(spec.bundle_id)
+                        {
+                            // Outside the executor, reported: LaunchServices'
+                            // `open -b`, which brings an allowed app forward
+                            // when the executor's activation is refused.
+                            let _ = std::process::Command::new("open")
+                                .args(["-b", spec.bundle_id])
+                                .status();
+                            let front = (0..30).any(|_| {
+                                std::thread::sleep(Duration::from_millis(100));
+                                host.frontmost().as_ref().map(|f| f.as_str())
+                                    == Some(spec.bundle_id)
+                            });
+                            println!(
+                                "  open-first: open -b {} -> frontmost {front}",
+                                spec.bundle_id
+                            );
+                        }
+                        let confirmer = Arc::new(TrialConfirmer::new(approvals));
                         let exec = host.executor(mode, confirmer.clone(), recorder.clone());
                         let r = run_once(
                             &exec,
@@ -448,6 +515,8 @@ mod mac {
                                     .get(routine.id.as_str())
                                     .cloned()
                                     .unwrap_or_default(),
+                                slots: args.slots.clone(),
+                                guard: !args.map,
                             },
                         );
                         if spec.key == "fixture" && args.real {
@@ -457,6 +526,11 @@ mod mac {
                         if args.dump && args.real && spec.key == "obsidian" {
                             if let Ok(t) = host.ax.snapshot(&app) {
                                 print!("{}", focus_dump(&t, 12));
+                            }
+                        } else if let (Some(roles), true) = (&args.find_roles, args.real) {
+                            if let Ok(t) = host.ax.snapshot(&app) {
+                                let roles: Vec<&str> = roles.split(',').collect();
+                                print!("{}", reflex_trials::shape::role_paths(&t, &roles, 8));
                             }
                         } else if args.dump && run == 1 && args.real {
                             if let Ok(t) = host.ax.snapshot(&app) {
@@ -593,6 +667,15 @@ mod mac {
         }
         if args.real {
             command.push_str(" --real");
+        }
+        if args.map {
+            command.push_str(" --map");
+        }
+        if args.open_first {
+            command.push_str(" --open-first");
+        }
+        for (k, v) in &args.slots {
+            command.push_str(&format!(" --slot {k}={v:?}"));
         }
         if args.keep_artifacts {
             command.push_str(" --keep-artifacts");

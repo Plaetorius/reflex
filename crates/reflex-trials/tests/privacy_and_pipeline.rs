@@ -176,6 +176,8 @@ fn a_trial_runs_through_the_real_executor_in_dry_run() {
                 app: "fixture".into(),
                 front_before: None,
                 extras: Default::default(),
+                slots: Vec::new(),
+                guard: true,
             },
         ));
     }

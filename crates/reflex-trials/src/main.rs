@@ -28,6 +28,10 @@ struct Args {
     max_nodes: Option<usize>,
     real: bool,
     keep_artifacts: bool,
+    map: bool,
+    open_first: bool,
+    find_roles: Option<String>,
+    slots: Vec<(String, String)>,
     consent: bool,
 }
 
@@ -93,6 +97,14 @@ fn parse() -> Result<Args, String> {
             }
             "--real" => a.real = true,
             "--keep-artifacts" => a.keep_artifacts = true,
+            "--map" => a.map = true,
+            "--open-first" => a.open_first = true,
+            "--find-roles" => a.find_roles = Some(value("--find-roles")?),
+            "--slot" => {
+                let v = value("--slot")?;
+                let (k, v) = v.split_once('=').ok_or("--slot needs name=value")?;
+                a.slots.push((k.to_owned(), v.to_owned()));
+            }
             CONSENT => a.consent = true,
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -136,7 +148,7 @@ fn main() -> ExitCode {
 const HELP: &str = "usage:
   reflex-trials validate
   reflex-trials observe [--apps fixture,notes,obsidian] [--snapshots N] [--idle-secs S] [--dump] [--interval-ms MS] [--tag NAME] [--budget-ms MS] [--max-nodes N] --i-understand-this-drives-real-apps
-  reflex-trials act [--apps fixture,notes,obsidian] [--runs N] [--routes 0,1] [--routines ID_PART] [--real] [--keep-artifacts] [--budget-ms MS] [--max-nodes N] [--tag NAME] --i-understand-this-drives-real-apps
+  reflex-trials act [--apps fixture,notes,obsidian] [--runs N] [--routes 0,1] [--routines ID_PART] [--real] [--keep-artifacts] [--map] [--open-first] [--slot NAME=VALUE] [--budget-ms MS] [--max-nodes N] [--tag NAME] --i-understand-this-drives-real-apps
 
 observe is read-only. act is a dry run unless --real is given.";
 

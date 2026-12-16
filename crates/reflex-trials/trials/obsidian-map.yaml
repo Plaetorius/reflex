@@ -1,0 +1,37 @@
+# Runner-only keys for `act --map` on maps/obsidian.yaml (reflex-trials).
+
+# A new empty note first (trashed by cleanup), so the trial note is not
+# the one showing.
+- id: obsidian.open_note
+  before:
+    - { press: cmd+n, always: true, expect: 'window.title starts_with "Untitled"', timeout_ms: 10000 }
+    # leftover: the switcher open with junk text, as a failed run leaves it
+    - { press: cmd+o, always: true, expect: 'focused(role=TextField)', timeout_ms: 5000 }
+    - { type: "zz leftover", always: true, expect: 'focused(role=TextField)', timeout_ms: 5000 }
+
+- id: obsidian.command_palette
+  expect_modal: true
+  poll:
+    - 'focused(role=TextField)'
+    - 'focused.value == ""'
+    - 'exists(role=TextField)'
+    - 'frontmost(md.obsidian)'
+  after:
+    { press: escape, expect: '!focused(role=TextField)', timeout_ms: 3000 }
+
+- id: obsidian.reading_view
+  before:
+    { press: cmd+e, expect: 'exists(role=TextArea)', timeout_ms: 3000 }
+
+- id: obsidian.editing_view
+  before:
+    { press: cmd+e, expect: '!exists(role=TextArea)', timeout_ms: 3000 }
+
+- id: obsidian.search_vault
+  poll:
+    - 'focused(role=TextField)'
+
+- id: obsidian.new_note_with_text
+  poll:
+    - 'focused.value starts_with "Untitled"'
+    - 'focused(role=TextArea)'

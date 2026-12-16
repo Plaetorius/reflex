@@ -32,6 +32,10 @@ Commands:
   log report [--text]
                     outcomes: real vs dry run, typed vs spoken, the
                     routines that fail most; unmatched texts only with --text
+  confirms list     the confirmations answered yes once and remembered
+  confirms forget \"<routine id>\"
+                    ask again for that routine's steps
+  confirms clear    ask again for every one
   phrases list      learned phrases: routine, successes, failures, origin
   phrases forget \"<phrase>\"
                     forget one learned phrase
@@ -438,6 +442,21 @@ pub fn main(args: &[String]) -> i32 {
         }
         "serve" => serve_command(&o),
         "phrases" => phrases(&o),
+        "confirms" => {
+            let Some(path) = crate::confirms::ConfirmMemory::default_location() else {
+                eprintln!("reflex confirms: no support folder (HOME is not set)");
+                return 1;
+            };
+            let memory = crate::confirms::ConfirmMemory::at(path);
+            let mut out = std::io::stdout().lock();
+            match confirms_command(&memory, &o.command[1..], &mut out) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("reflex confirms: {e}");
+                    1
+                }
+            }
+        }
         "log" => {
             let Some(path) = paths::log_file() else {
                 eprintln!("reflex log: no request log (HOME is not set)");
@@ -635,6 +654,50 @@ fn serve_command(o: &Options) -> i32 {
             eprintln!("reflex serve: {e}");
             1
         }
+    }
+}
+
+/// `reflex confirms list | forget <routine id> | clear` (D40).
+pub fn confirms_command(
+    memory: &crate::confirms::ConfirmMemory,
+    args: &[String],
+    w: &mut dyn Write,
+) -> Result<(), String> {
+    let io = |e: std::io::Error| e.to_string();
+    match args.first().map(String::as_str) {
+        Some("list") | None => {
+            let all = memory.list();
+            for r in &all {
+                writeln!(
+                    w,
+                    "{}  route {} step {}  {}  ({})",
+                    r.routine,
+                    r.route,
+                    r.step,
+                    r.action,
+                    r.reasons.join(", ")
+                )
+                .map_err(io)?;
+            }
+            writeln!(w, "{} remembered confirmations", all.len()).map_err(io)
+        }
+        Some("forget") => {
+            let id = args[1..].join(" ");
+            if id.trim().is_empty() {
+                return Err("give the routine id, as `reflex confirms list` shows it".into());
+            }
+            match memory.forget(&id)? {
+                0 => Err(format!("nothing remembered for {}", id.trim())),
+                n => writeln!(w, "Forgot {n} for {}: it asks again", id.trim()).map_err(io),
+            }
+        }
+        Some("clear") => {
+            let n = memory.clear()?;
+            writeln!(w, "Forgot {n}: every confirmation asks again").map_err(io)
+        }
+        Some(other) => Err(format!(
+            "unknown confirms command {other:?}: list, forget or clear"
+        )),
     }
 }
 

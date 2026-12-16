@@ -16,6 +16,7 @@
 pub mod cli;
 pub mod config;
 pub mod confirm;
+pub mod confirms;
 pub mod doctor;
 pub mod events;
 pub mod fallback;

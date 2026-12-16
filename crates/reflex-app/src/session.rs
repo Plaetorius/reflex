@@ -247,6 +247,10 @@ pub struct Parts {
     /// Finds an app tier 1 does not know, for "open X" (see
     /// [`crate::lookup`]). `None`: no lookup.
     pub app_finder: Option<Arc<dyn crate::lookup::AppFinder>>,
+    /// Yeses remembered for `submit:unknown-effect` steps of reversible
+    /// routines (D40, see [`crate::confirms`]). `None`: every such step
+    /// asks every time.
+    pub confirm_memory: Option<Arc<crate::confirms::ConfirmMemory>>,
     /// Picks an existing routine for a request nothing else matched (D38,
     /// see [`crate::pick`]). `None`: no pick.
     pub picker: Option<Arc<dyn crate::pick::RoutinePicker>>,
@@ -362,6 +366,8 @@ pub struct Session {
     /// Display names and bundle ids of the apps found on demand since the
     /// last reload, given to every matcher built until then.
     found_names: Vec<(String, String)>,
+    /// The routine running, for the confirmer that remembers (D40).
+    scope: crate::confirms::Scope,
     /// Learned phrases (normalized, slot values as `{name}`) and their
     /// routines, as last loaded: a tier 1 run through one is counted.
     learned: HashMap<String, RoutineId>,
@@ -477,13 +483,26 @@ fn build_matcher(
     .map_err(|e| SessionError::Matcher(e.to_string()))
 }
 
-fn build_executor(parts: &Parts, mode: ExecMode, capture: &Arc<Capture>) -> Arc<Executor> {
+fn build_executor(
+    parts: &Parts,
+    mode: ExecMode,
+    capture: &Arc<Capture>,
+    scope: &crate::confirms::Scope,
+) -> Arc<Executor> {
+    let confirmer: Arc<dyn Confirmer> = match &parts.confirm_memory {
+        Some(memory) => Arc::new(crate::confirms::RememberingConfirmer {
+            inner: parts.confirmer.clone(),
+            memory: memory.clone(),
+            scope: scope.clone(),
+        }),
+        None => parts.confirmer.clone(),
+    };
     let mut b = Executor::builder(
         parts.sink.clone(),
         parts.source.clone(),
         parts.checker.clone(),
         parts.gate.clone(),
-        parts.confirmer.clone(),
+        confirmer,
         parts.kill.clone(),
     )
     .mode(mode)
@@ -520,7 +539,8 @@ impl Session {
         let matcher = build_matcher(&loaded.store, parts.candidates.as_ref(), correction)?;
         let capture = Arc::new(Capture::new(parts.recorder.clone()));
         let mode = parts.mode;
-        let exec = build_executor(&parts, mode, &capture);
+        let scope = crate::confirms::Scope::default();
+        let exec = build_executor(&parts, mode, &capture, &scope);
         let mut session = Session {
             parts,
             events,
@@ -540,6 +560,7 @@ impl Session {
             vocab: VocabState::default(),
             found: HashMap::new(),
             found_names: Vec::new(),
+            scope,
             learned: HashMap::new(),
             declined: HashSet::new(),
             last_phrase: None,
@@ -619,7 +640,7 @@ impl Session {
             ));
         }
         self.mode = mode;
-        self.exec = build_executor(&self.parts, mode, &self.capture);
+        self.exec = build_executor(&self.parts, mode, &self.capture, &self.scope);
         self.emit(UiEvent::Mode(mode));
     }
 
@@ -1637,7 +1658,12 @@ impl Session {
         req.runs += 1;
         self.capture
             .set_rendering(Some((routine.clone(), slots.clone())));
+        self.set_scope(Some(crate::confirms::RunScope {
+            routine: id.clone(),
+            eligible: self.may_remember_yes(&routine, d.tier),
+        }));
         let out = self.exec.run_routine(&routine, slots, &ctx, &req.cancel);
+        self.set_scope(None);
         self.capture.set_rendering(None);
         self.report_run(req, &routine, &out);
         if d.tier == Tier::Reflex && self.mode != ExecMode::DryRun && !self.stop_requested(req) {
@@ -1652,6 +1678,29 @@ impl Session {
             req.failure_kind = None;
             self.fallback(req, d);
         }
+    }
+
+    fn set_scope(&self, scope: Option<crate::confirms::RunScope>) {
+        if let Ok(mut s) = self.scope.lock() {
+            *s = scope;
+        }
+    }
+
+    /// Whether a yes for a step of this run may be remembered and used
+    /// (D40): a tier 1 run, not a dry run, of an active, reversible routine
+    /// with no declared risk that the matcher does not treat as
+    /// irreversible.
+    fn may_remember_yes(&self, routine: &Routine, tier: Tier) -> bool {
+        tier == Tier::Reflex
+            && self.mode != ExecMode::DryRun
+            && routine.status == reflex_types::Status::Active
+            && routine.reversible
+            && !self.matcher.tier1().irreversible(&routine.id)
+            && !routine
+                .routes
+                .iter()
+                .flat_map(|r| r.steps())
+                .any(|s| s.risk.is_some())
     }
 
     fn report_run(&self, req: &mut Request, routine: &Routine, out: &RunOutcome) {

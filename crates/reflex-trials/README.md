@@ -80,7 +80,7 @@ CARGO_TARGET_DIR=target/reflex-trials cargo run -p reflex-trials -- observe \
 
 # phase 2: a dry run unless --real
 CARGO_TARGET_DIR=target/reflex-trials cargo run -p reflex-trials -- act \
-  [--apps ...] [--routines ID_PART] [--routes 0,1] [--runs 3] [--budget-ms MS] [--max-nodes N] \
+  [--apps ...] [--routines ID_SUFFIX,...] [--map] [--slot NAME=VALUE] [--routes 0,1] [--runs 3] [--budget-ms MS] [--max-nodes N] \
   [--dump] [--real] [--tag NAME] --i-understand-this-drives-real-apps
 ```
 
@@ -180,6 +180,26 @@ In this run the AX press did not block for 900 ms (dispatch about 17 ms),
 so that delay is not explained. The menu mark often read `1` before the
 press was delivered (about -45 ms), so it is not a reliable check.
 
+## Map trials
+
+`act --map` runs the routines of `maps/<app>.yaml` instead of the trial
+file, as `shadow` (the executor refuses an `active` routine that has not
+earned promotion in use) and with `frontmost(<app key>)` rewritten to the
+bundle id the runner reads trees under. `trials/<app>-map.yaml` holds the
+runner-only keys for them by routine id: `before`/`after` (one step or a
+list), `expect_modal` (the routine leaves a sheet or palette open) and
+`poll`. Slots come from `--slot NAME=VALUE`; any other slot gets the run's
+marker line. Return in a palette, switcher or date field, and Notes'
+Control-Command-S, are approved (the gate asks for each) and reported. A run
+in which no step after the launch delivered input is reported
+`not_exercised_nothing_delivered`, never as passed.
+
+`--open-first` brings the app forward with `open -b <bundle id>` before a run
+when it is not in front (reported on stdout): the executor's own activation
+lost to whatever app the person was using. `--find-roles R1,R2` prints the
+shape-only path to every node of those roles (observe, or after each act
+run).
+
 ## Removing this run's artifacts
 
 At the end of `act --real` the runner removes what that run created and
@@ -189,7 +209,8 @@ marked, and nothing else (D29, with the exception the human asked for):
   created after the run started whose name, or whole content (one trailing
   newline allowed), is exactly one of the run's marker lines
   (`Reflex trial <13 digits>`), or an empty `Untitled*.md` created after the
-  run started. Each is moved to `~/.Trash` (renamed if the name is taken),
+  run started, or an empty `YYYY-MM-DD.md` (a daily note the run opened)
+  created after the run started. Each is moved to `~/.Trash` (renamed if the name is taken),
   never unlinked. Dot folders are not entered.
 - Notes: a note whose whole text is exactly one of the run's marker lines,
   deleted through AppleScript (Notes moves it to Recently Deleted); one

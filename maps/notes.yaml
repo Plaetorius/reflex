@@ -124,21 +124,26 @@ routines:
     reversible: true
     # unverified: needs a live check (search field reached by the shortcut;
     # an older query is replaced, not appended to; list filters live)
+    # Left shadow after two fix attempts (trial 2026-12-15, act-map-notes-2/-3.json): after Option-Command-F focus moves on to the note before typing (check fails), and an older search text is appended to, not replaced; ui#1 2/3.
     status: shadow
     valid_for: { app: notes }
     routes:
       - via: ui # ui#0, keyboard
         steps:
           - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
+          - { press: escape, always: true, expect: 'frontmost(notes)', timeout_ms: 3000 }
           # The only TextField in Notes is the search field, so typing can
           # never reach a note: the editor is a TextArea.
-          - { press: alt+cmd+f, expect: 'focused(role=TextField)', timeout_ms: 5000 }
+          - { press: alt+cmd+f, always: true, expect: 'focused(role=TextField)', timeout_ms: 5000 }
+          - { press: cmd+a, always: true, expect: 'focused(role=TextField)', timeout_ms: 5000 }
           # An older query left in the field makes this check fail: stop.
           - { type: "{query}", expect: 'focused(role=TextField) && focused.value == "{query}"', timeout_ms: 5000 }
       - via: ui # ui#1, focus the search field by accessibility
         steps:
           - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
+          - { press: escape, always: true, expect: 'frontmost(notes)', timeout_ms: 3000 }
           - { ax_focus: { role: TextField }, expect: 'focused(role=TextField)', timeout_ms: 5000 }
+          - { press: cmd+a, always: true, expect: 'focused(role=TextField)', timeout_ms: 5000 }
           - { type: "{query}", expect: 'focused(role=TextField) && focused.value == "{query}"', timeout_ms: 5000 }
 
   - id: notes.open_note
@@ -161,13 +166,16 @@ routines:
     reversible: true
     # unverified: needs a live check (Tab from the search field reaches the
     # notes list and the first match shows in the editor)
+    # Left shadow after two fix attempts (trial 2026-12-15, act-map-notes-2/-3.json): same search-field problems as notes.search; never reached Tab.
     status: shadow
     valid_for: { app: notes }
     routes:
       - via: ui # ui#0, keyboard: search, then Tab to the results
         steps:
           - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
-          - { press: alt+cmd+f, expect: 'focused(role=TextField)', timeout_ms: 5000 }
+          - { press: escape, always: true, expect: 'frontmost(notes)', timeout_ms: 3000 }
+          - { press: alt+cmd+f, always: true, expect: 'focused(role=TextField)', timeout_ms: 5000 }
+          - { press: cmd+a, always: true, expect: 'focused(role=TextField)', timeout_ms: 5000 }
           - { type: "{note}", expect: 'focused(role=TextField) && focused.value == "{note}"', timeout_ms: 5000 }
           # Tab is pressed only after the check above proved the search
           # field has focus, so it never lands in a note's text.
@@ -188,9 +196,11 @@ routines:
     # makes a note every time (the goal is only checked after it).
     goal: 'focused(role=TextArea) && focused.value == ""'
     reversible: true # an added empty note; deleting it undoes it
-    # unverified: needs a live check (same check as notes.new_note_with_text,
-    # which passed 3 of 3, but this routine was never run)
-    status: shadow
+    # Trial 2026-12-15: 3/3 on both routes. Each run leaves one empty note
+    # unless Notes drops it when another note is selected.
+    status: active
+    # trial-evidence: 2026-12-15 route=ui#0 runs=3 ok=3 results=crates/reflex-trials/results/act-map-notes.json
+    # trial-evidence: 2026-12-15 route=ui#1 runs=3 ok=3 results=crates/reflex-trials/results/act-map-notes.json
     valid_for: { app: notes }
     routes:
       # Menu first, as in notes.new_note_with_text: it was the faster
@@ -228,19 +238,16 @@ routines:
     reversible: true
     # unverified: needs a live check (the shortcut toggles; the goal decides
     # whether to press, so the Outline must leave the tree when hidden)
+    # Left shadow after two fix attempts (trial 2026-12-15, act-map-notes-2/-3.json): Control-Command-S (gate confirms every ctrl chord) did not change exists(role=Outline) within 5 s; the menu item is outside the default read limits.
     status: shadow
     valid_for: { app: notes }
     routes:
       - via: ui # ui#0, keyboard (current macOS; Option-Command-S on macOS 15)
         steps:
           - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
-          - { press: ctrl+cmd+s, expect: 'exists(role=Outline)', timeout_ms: 3000 }
-      - via: ui # ui#1, View > Show Folders (title documented for macOS 15)
-        steps:
-          - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
-          - ax_press: { role: MenuItem, title: "Show Folders" }
-            expect: 'exists(role=Outline)'
-            timeout_ms: 3000
+          - { press: ctrl+cmd+s, expect: 'exists(role=Outline)', timeout_ms: 5000 }
+      # Menu route dropped (trial 2026-12-15): under the default reader
+      # limits Notes' menu bar is not read, so the item is never found.
 
   - id: notes.hide_folders
     verb: close
@@ -258,13 +265,16 @@ routines:
     reversible: true
     # unverified: needs a live check (as notes.show_folders; the hide title
     # of the View menu is not documented, so there is no menu route)
+    # Left shadow after two fix attempts (trial 2026-12-15, act-map-notes-2/-3.json): the negative check !exists(role=Outline) never proved true within 5 s on Notes' large tree.
     status: shadow
     valid_for: { app: notes }
     routes:
       - via: ui # keyboard (current macOS; Option-Command-S on macOS 15)
         steps:
           - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
-          - { press: ctrl+cmd+s, expect: '!exists(role=Outline)', timeout_ms: 3000 }
+          - { press: ctrl+cmd+s, expect: '!exists(role=Outline)', timeout_ms: 5000 }
+      # Menu route dropped (trial 2026-12-15): under the default reader
+      # limits Notes' menu bar is not read, so the item is never found.
 
   - id: notes.list_view
     verb: show
@@ -283,19 +293,16 @@ routines:
     reversible: true
     # unverified: needs a live check (the Table is the notes list in list
     # view and is absent in gallery view)
+    # Left shadow after two fix attempts (trial 2026-12-15, act-map-notes-2/-3.json): Command-2 (to leave list view first) never proved exists(role=List) within 10 s; menu route outside the default read limits.
     status: shadow
     valid_for: { app: notes }
     routes:
       - via: ui # ui#0, keyboard
         steps:
           - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
-          - { press: cmd+1, expect: 'exists(role=Table)', timeout_ms: 3000 }
-      - via: ui # ui#1, View > as List (title documented for current macOS)
-        steps:
-          - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
-          - ax_press: { role: MenuItem, title: "as List" }
-            expect: 'exists(role=Table)'
-            timeout_ms: 3000
+          - { press: cmd+1, expect: 'exists(role=Table)', timeout_ms: 5000 }
+      # Menu route dropped (trial 2026-12-15): under the default reader
+      # limits Notes' menu bar is not read, so the item is never found.
 
   - id: notes.gallery_view
     verb: show
@@ -312,20 +319,18 @@ routines:
     # Weakest honest check: Notes is in front and no notes Table shows. The
     # attachments browser also has no Table, so it cannot tell gallery from
     # attachments.
-    goal: 'frontmost(notes) && !exists(role=Table)'
+    goal: 'frontmost(notes) && exists(role=List)'
     reversible: true
     # unverified: needs a live check (the gallery is not a Table; the goal
     # cannot tell the gallery from the attachments browser)
+    # Left shadow after two fix attempts (trial 2026-12-15, act-map-notes-2/-3.json): Command-2 did not prove exists(role=List) within 5 s (Notes' tree is read in part under default limits).
     status: shadow
     valid_for: { app: notes }
     routes:
       - via: ui # ui#0, keyboard
         steps:
           - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
-          - { press: cmd+2, expect: '!exists(role=Table)', timeout_ms: 3000 }
-      - via: ui # ui#1, View > as Gallery (title documented for current macOS)
-        steps:
-          - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
-          - ax_press: { role: MenuItem, title: "as Gallery" }
-            expect: '!exists(role=Table)'
-            timeout_ms: 3000
+          - { press: cmd+2, expect: 'exists(role=List)', timeout_ms: 5000 }
+      # Menu route dropped (trial 2026-12-15): under the default reader
+      # limits Notes' menu bar is not read, so the item is never found.
+

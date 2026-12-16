@@ -60,7 +60,7 @@ pub use llm::{
     Planner, SessionConfig, SessionInput, SessionOutput,
 };
 pub use predicate::{CmpOp, ParseError, Predicate, TextOp};
-pub use risk::{Confirmer, GateDecision, GateInput, SafetyGate, Verdict};
+pub use risk::{ConfirmAt, Confirmer, GateDecision, GateInput, SafetyGate, Verdict};
 pub use routine::{
     CheckKind, ChooseVia, Debt, Direction, Promotion, Route, RouteStats, Routine, Rung, Source,
     Stats, Status, Step, StepAction, Thresholds, ValidFor, ValidationIssue,

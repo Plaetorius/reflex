@@ -44,6 +44,9 @@ $R phrases list                        # learned phrases: routine, successes, fa
 $R phrases forget "pull up my week"    # forget one
 $R phrases export                      # what may ship (D39) and what is held back, and why
 $R phrases export --out phrases.yaml   # also writes the phrase file there (and nowhere else)
+$R confirms list                       # yeses remembered for routine steps (D40)
+$R confirms forget "notes.search"      # that routine asks again
+$R confirms clear                      # every confirmation asks again
 $R serve                               # the engine for Reflex.app (see the protocol below)
 ```
 
@@ -417,6 +420,39 @@ and home folder parts of this Mac. It prints what is kept and what is held
 back with the reason, writes the phrase file only with `--out`, never sends
 anything, and ends by asking you to read the file before committing it.
 
+## Ask once, then remember (D40)
+
+Many everyday routines press Return in a switcher, palette, search or date
+field, and the gate asks each time with the reason `submit:unknown-effect`.
+A yes to such a prompt is remembered as (routine id, route index, step
+index, the step's action as written, reasons). The executor says which
+route and step a prompt is for; nothing is inferred. The same step with all
+five equal runs without a prompt next time.
+
+Only a yes is remembered, and only when all of these hold:
+
+- the reasons are only `submit:unknown-effect` (the gate has no "first time
+  for this app" reason);
+- the request matched at tier 1 and runs for real (a dry run, a model pick
+  and a planned step are never remembered);
+- the routine is active and reversible, its verb is not irreversible, and
+  no step of it declares a risk.
+
+A secure field (`secure-field`, `secure-unknown`), a chord, a declared risk
+or any other reason is asked every time, and a step whose reasons differ
+from the remembered ones asks again. The session's own prompts ("Did you
+mean", the correction guard) are never remembered.
+
+A route fallback, an edited step or other reasons ask again. Only routine
+steps are remembered: a prompt that comes without its position (a planner
+step, any other prompt) never reads or writes the memory.
+
+The yeses are kept in `confirms.json` in the Reflex support folder, next to
+the config: routine ids, positions, actions as written (placeholders, never
+their values) and reason strings, never the request text or a slot value.
+`reflex confirms list | forget "<routine id>" | clear` shows and clears
+them.
+
 ## Vocabulary correction (D35)
 
 `reflex serve` corrects each final transcript through the matcher
@@ -566,6 +602,8 @@ swift test --package-path crates/reflex-app/swift --scratch-path target/reflex-a
 - `tests/serve.rs`: the protocol both ways with a fake shell on two pipes.
 - `tests/pick.rs`: the routine pick with a recording fake picker.
 - `tests/phrases.rs`: `reflex phrases` on the fixture store.
+- `tests/confirms.rs`: ask once, then remember (D40) with a fake gate, and
+  `reflex confirms`.
 - The Swift tests cover message decoding (and the encoding of the shell's
   messages), and the shell's pure state: the close, resign key, send order
   on submit (pop-up and pill), nothing sent while the engine is down,

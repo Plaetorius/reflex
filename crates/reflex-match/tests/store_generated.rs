@@ -380,29 +380,12 @@ fn loose_matching_keeps_vetoes_other_apps_and_opposite_verbs_out() {
 }
 
 #[test]
-fn today_is_matched_loosely_but_stays_shadow() {
+fn today_is_matched_loosely() {
     let store = loaded();
     let mut m = matcher_over(&store);
-    for text in [
-        "today",
-        "show today",
-        "go to today",
-        "today in calendar",
-        "show me today",
-    ] {
-        let ds = say(&mut m, text);
-        assert!(fired(&ds).is_empty(), "{text}: calendar.today is shadow");
-        if text == "show me today" {
-            continue;
-        }
-        assert!(
-            ds.iter().any(|d| d
-                .would_have_fired
-                .iter()
-                .any(|h| h.routine.as_str() == "calendar.today")),
-            "{text}:\n{}",
-            dump(&ds)
-        );
+    for text in ["today", "show today", "go to today", "today in calendar"] {
+        let d = tier1_fires(&mut m, text);
+        assert_eq!(d.routine.unwrap().as_str(), "calendar.today", "{text}");
     }
 }
 
@@ -499,4 +482,80 @@ fn a_loose_tie_goes_to_the_frontmost_app_or_to_nobody() {
     m.set_frontmost_app(Some("fantastical".into()));
     let d = tier1_fires(&mut m, "week view");
     assert_eq!(d.routine.unwrap().as_str(), "fantastical.view_week");
+}
+
+#[test]
+fn every_request_reaches_its_own_routine_never_a_free_text_slot() {
+    let store = loaded();
+    let mut m = matcher_over(&store);
+    for (text, id, slot) in [
+        (
+            "open the command palette in obsidian",
+            "obsidian.command_palette",
+            None,
+        ),
+        ("open the command palette", "obsidian.command_palette", None),
+        ("command palette", "obsidian.command_palette", None),
+        ("open today's daily note", "obsidian.daily_note", None),
+        (
+            "search obsidian for reflex",
+            "obsidian.search_vault",
+            Some(("query", "reflex")),
+        ),
+        (
+            "search obsidian for reflex in obsidian",
+            "obsidian.search_vault",
+            Some(("query", "reflex")),
+        ),
+        (
+            "open note project plan in obsidian",
+            "obsidian.open_note",
+            Some(("note", "note project plan")),
+        ),
+        ("today", "calendar.today", None),
+        ("next week", "calendar.next_week", None),
+        ("tomorrow", "calendar.tomorrow", None),
+        (
+            "go to date 12/25/2026",
+            "calendar.go_to_date",
+            Some(("date", "12/25/2026")),
+        ),
+        (
+            "go to 12/25/2026 in calendar",
+            "calendar.go_to_date",
+            Some(("date", "12/25/2026")),
+        ),
+        (
+            "search calendar for standup",
+            "calendar.search",
+            Some(("query", "standup")),
+        ),
+        (
+            "toggle the left sidebar",
+            "obsidian.toggle_left_sidebar",
+            None,
+        ),
+        (
+            "new note in obsidian saying hello",
+            "obsidian.new_note_with_text",
+            Some(("text", "hello")),
+        ),
+    ] {
+        let d = tier1_fires(&mut m, text);
+        assert_eq!(
+            d.routine.as_ref().unwrap().as_str(),
+            id,
+            "{text}: {}",
+            d.explanation
+        );
+        if let Some((name, value)) = slot {
+            assert_eq!(
+                d.slots.get(name),
+                Some(&SlotValue::Text(value.into())),
+                "{text}"
+            );
+        } else {
+            assert!(d.slots.is_empty(), "{text}: {:?}", d.slots);
+        }
+    }
 }

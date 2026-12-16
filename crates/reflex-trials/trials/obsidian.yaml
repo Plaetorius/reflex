@@ -119,3 +119,18 @@
         - { launch: md.obsidian, expect: 'frontmost(md.obsidian)', timeout_ms: 15000 }
         - { press: cmd+n, always: true, expect: 'window.title starts_with "Untitled"', timeout_ms: 10000 }
         - { press: tab, always: true, expect: 'window.title starts_with "Untitled"', timeout_ms: 5000 }
+
+# Utility: closes a switcher, palette or prompt left open (Escape only).
+- id: trial.obsidian.escape
+  verb: close
+  triggers:
+    - "close the obsidian prompt for the reflex trial"
+  reversible: true
+  status: shadow
+  valid_for: { app: md.obsidian }
+  goal: '!focused(role=TextField)'
+  routes:
+    - via: ui
+      steps:
+        - { launch: md.obsidian, expect: 'frontmost(md.obsidian)', timeout_ms: 15000 }
+        - { press: escape, expect: '!focused(role=TextField)', timeout_ms: 3000 }

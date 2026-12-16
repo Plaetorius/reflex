@@ -1,0 +1,112 @@
+{
+  "command": "cargo run -p reflex-trials -- act --apps calendar --routes 1 --routines view_week --runs 1 --real --map --tag bg-calendar-view_week-r1-2 --i-understand-this-drives-real-apps",
+  "machine": "Apple M4 (this development machine)",
+  "measured_unix_ms": 1797396166275,
+  "results": {
+    "summary": [
+      {
+        "app": "calendar",
+        "routine": "calendar.view_week",
+        "route": "ui#1 ax_press(MenuItem#week-view-menu-item)",
+        "mode": "drive",
+        "runs": 1,
+        "ok": 1,
+        "time_to_done_ms": {
+          "n": 1,
+          "p50": 422.0,
+          "p95": 422.0,
+          "min": 422.0,
+          "max": 422.0
+        },
+        "time_to_first_action_ms": {
+          "n": 1,
+          "p50": 79.0,
+          "p95": 79.0,
+          "min": 79.0,
+          "max": 79.0
+        },
+        "skipped": 0,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "done",
+            1
+          ]
+        ]
+      }
+    ],
+    "runs": [
+      {
+        "app": "calendar",
+        "routine": "calendar.view_week",
+        "route": "ui#1 ax_press(MenuItem#week-view-menu-item)",
+        "mode": "drive",
+        "run": 1,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 422,
+        "time_to_first_action_ms": 79,
+        "elapsed_ms": 421,
+        "steps_run": 2,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 60.408,
+            "app_response_ms": 0.0,
+            "feedback_ms": 0.091
+          },
+          {
+            "index": 1,
+            "action": "ax_press(MenuItem#week-view-menu-item)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 28.915,
+            "app_response_ms": 0.0,
+            "feedback_ms": 33.013
+          }
+        ],
+        "marker": "Reflex trial 1797396165755",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797396165755,
+        "line_found": "none",
+        "focused_after": "List",
+        "before": null,
+        "first_true_ms": [],
+        "polls": 0,
+        "refused": null,
+        "unexpected": null
+      }
+    ],
+    "cleanup": [
+      "calendar: was running before (left running)",
+      "previous frontmost app brought back: yes"
+    ],
+    "stopped": null,
+    "artifacts_removed": {
+      "items": [],
+      "left_new": 0,
+      "errors": [],
+      "notes_deleted": 0
+    }
+  }
+}

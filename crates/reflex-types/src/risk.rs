@@ -98,4 +98,26 @@ pub trait Confirmer: Send + Sync {
     /// countdown ends. Returns true only on an explicit yes: a countdown that
     /// runs out is a no.
     fn confirm(&self, description: &str, decision: &GateDecision) -> bool;
+
+    /// The same question, with where it comes from: the executor calls this
+    /// for a routine step. A confirmer that remembers answers must key them
+    /// on `at`, never on its own count of the calls it has seen. The default
+    /// ignores `at`.
+    fn confirm_at(&self, description: &str, decision: &GateDecision, at: &ConfirmAt) -> bool {
+        let _ = at;
+        self.confirm(description, decision)
+    }
+}
+
+/// Which routine step a confirmation is for. Holds no slot value and no
+/// request text.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ConfirmAt {
+    /// Index of the route within the routine's routes, as written.
+    pub route: usize,
+    /// Index of the step within that route.
+    pub step: usize,
+    /// The step's action as written in the routine, before slots are
+    /// filled (placeholders kept), so an edited routine no longer matches.
+    pub action: String,
 }

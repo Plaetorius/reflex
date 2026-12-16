@@ -1,0 +1,162 @@
+{
+  "command": "cargo run -p reflex-trials -- act --apps obsidian --routines search_vault --runs 1 --real --map --slot query=\"reflex trial\" --tag bg-obsidian-search_vault-1 --i-understand-this-drives-real-apps",
+  "machine": "Apple M4 (this development machine)",
+  "measured_unix_ms": 1797396136094,
+  "results": {
+    "summary": [
+      {
+        "app": "obsidian",
+        "routine": "obsidian.search_vault",
+        "route": "ui#0 press(escape) > press(cmd+shift+f) > press(cmd+a) > type",
+        "mode": "drive",
+        "runs": 1,
+        "ok": 1,
+        "time_to_done_ms": {
+          "n": 1,
+          "p50": 1740.0,
+          "p95": 1740.0,
+          "min": 1740.0,
+          "max": 1740.0
+        },
+        "time_to_first_action_ms": {
+          "n": 1,
+          "p50": 114.0,
+          "p95": 114.0,
+          "min": 114.0,
+          "max": 114.0
+        },
+        "skipped": 1,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "done",
+            1
+          ]
+        ]
+      }
+    ],
+    "runs": [
+      {
+        "app": "obsidian",
+        "routine": "obsidian.search_vault",
+        "route": "ui#0 press(escape) > press(cmd+shift+f) > press(cmd+a) > type",
+        "mode": "drive",
+        "run": 1,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 1740,
+        "time_to_first_action_ms": 114,
+        "elapsed_ms": 1739,
+        "steps_run": 4,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 110.978,
+            "app_response_ms": 0.0,
+            "feedback_ms": 0.076
+          },
+          {
+            "index": 1,
+            "action": "press(escape)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 94.005,
+            "app_response_ms": 0.0,
+            "feedback_ms": 0.097
+          },
+          {
+            "index": 2,
+            "action": "press(cmd+shift+f)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 70.551,
+            "app_response_ms": 14.466,
+            "feedback_ms": 111.001
+          },
+          {
+            "index": 3,
+            "action": "press(cmd+a)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 67.475,
+            "app_response_ms": 0.0,
+            "feedback_ms": 71.416
+          },
+          {
+            "index": 4,
+            "action": "type",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          }
+        ],
+        "marker": "Reflex trial 1797396131144",
+        "extra_markers": [],
+        "after": null,
+        "started_unix_ms": 1797396131144,
+        "line_found": "none",
+        "focused_after": "TextField/SearchField",
+        "before": null,
+        "first_true_ms": [
+          [
+            "focused(role=TextField)",
+            -274
+          ]
+        ],
+        "polls": 15,
+        "refused": null,
+        "unexpected": null
+      }
+    ],
+    "cleanup": [
+      "obsidian: was running before (left running)",
+      "previous frontmost app brought back: yes"
+    ],
+    "stopped": null,
+    "artifacts_removed": {
+      "items": [],
+      "left_new": 0,
+      "errors": [],
+      "notes_deleted": 0
+    }
+  }
+}

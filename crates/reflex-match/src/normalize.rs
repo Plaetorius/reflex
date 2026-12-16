@@ -170,6 +170,14 @@ pub fn raw_words(text: &str) -> Vec<String> {
             // Inside a word: dropped, so `don't` is `dont`.
         } else if c == '-' && prev_alpha && next_alpha {
             // Between letters: joins, so `un-mute` is `unmute`.
+        } else if matches!(c, '/' | ':' | '.')
+            && i > 0
+            && chars[i - 1].is_ascii_digit()
+            && chars.get(i + 1).is_some_and(char::is_ascii_digit)
+        {
+            // Between digits: kept, so a date, a time or a decimal stays
+            // one word with its separators (`12/25/2026`, `3:30`).
+            cur.push(c);
         } else if !cur.is_empty() {
             words.push(std::mem::take(&mut cur));
         }

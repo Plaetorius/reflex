@@ -138,6 +138,9 @@ pub struct Tier1Match {
     pub pending: Vec<PendingSlot>,
     /// Words matched fuzzily.
     pub fuzzy: Vec<FuzzyHit>,
+    /// True when a free-text slot (resolved literally or by the model) took
+    /// words of the request. Such a match loses to one without.
+    pub free_text: bool,
 }
 
 impl Tier1Match {
@@ -239,13 +242,81 @@ pub(crate) struct Compiled {
     /// Treated as irreversible (routine or frame says so).
     pub irreversible: bool,
     /// The triggers with the parts a loose request may leave out marked
-    /// optional ([`Tier1::relaxed`]), in trigger order.
-    pub relaxed: Vec<Template>,
+    /// optional ([`Tier1::relaxed`]), each with the index of its trigger.
+    pub relaxed: Vec<(usize, Template)>,
     /// What a loose request may add.
     pub relax: Relax,
     /// The verb of the routine's frame: its `verb`, else the verb its
     /// first trigger starts with.
     pub frame_verb: Option<String>,
+}
+
+/// Marks the parts of a trigger a loose request may leave out: the
+/// `optional_words`; for a reversible routine also the leading verb (when
+/// `verb_optional`) and a qualifier naming the app by one of `names`
+/// (`in <name>` anywhere, `<name>` at either end), unless the app is then
+/// all that is left and `object_fallback` (`launch obsidian`: the app is
+/// the object).
+fn mark_optional(
+    parts: &[Part],
+    optional_words: &[&str],
+    reversible: bool,
+    verb_optional: bool,
+    object_fallback: bool,
+    frames: &Frames,
+    names: &[Vec<String>],
+) -> Vec<bool> {
+    let lit = |i: usize| match parts.get(i) {
+        Some(Part::Lit(w)) => Some(w.as_str()),
+        _ => None,
+    };
+    let mut optional: Vec<bool> = (0..parts.len())
+        .map(|i| lit(i).is_some_and(|w| optional_words.contains(&w)))
+        .collect();
+    if !reversible {
+        return optional;
+    }
+    let lead: Vec<String> = (0..parts.len()).map_while(lit).map(str::to_owned).collect();
+    let verb = frames.leading(&lead).map_or(0, |h| h.words);
+    if verb_optional {
+        optional[..verb].iter_mut().for_each(|o| *o = true);
+    }
+    let before_app = optional.clone();
+    for name in names {
+        let n = name.len();
+        for i in 0..parts.len().saturating_sub(n - 1) {
+            if !(0..n).all(|k| lit(i + k) == Some(name[k].as_str())) {
+                continue;
+            }
+            let prep = i > 0 && lit(i - 1).is_some_and(|w| APP_PREPOSITIONS.contains(&w));
+            let edge = i <= verb || i + n == parts.len();
+            if prep {
+                optional[i - 1..i + n].iter_mut().for_each(|o| *o = true);
+            } else if edge {
+                optional[i..i + n].iter_mut().for_each(|o| *o = true);
+            }
+        }
+    }
+    if object_fallback && !has_required(parts, &optional) {
+        optional = before_app;
+    }
+    optional
+}
+
+/// Removes a trailing qualifier naming the app (`in obsidian`, or
+/// `obsidian`) from a free-text value, when words are left.
+fn strip_app_tail(heard: &mut Vec<String>, names: &[Vec<String>]) {
+    for name in names {
+        let n = name.len();
+        if heard.len() > n && heard[heard.len() - n..] == name[..] {
+            let mut cut = heard.len() - n;
+            if cut > 1 && APP_PREPOSITIONS.contains(&heard[cut - 1].as_str()) {
+                cut -= 1;
+            }
+            heard.truncate(cut);
+            return;
+        }
+    }
 }
 
 /// True when a part not marked optional is a literal word.
@@ -361,59 +432,74 @@ impl Compiled {
             words: optional_words.iter().map(|w| (*w).to_owned()).collect(),
             app_names: names.clone(),
         };
+        // With a slot, the app is never the object: no fallback to keeping
+        // it required (the slot-named form below is used instead).
+        let mark = |parts: &[Part], verb_optional: bool| {
+            let object_fallback = !parts.iter().any(|p| matches!(p, Part::Slot(_)));
+            mark_optional(
+                parts,
+                optional_words,
+                reversible,
+                verb_optional,
+                object_fallback,
+                frames,
+                &names,
+            )
+        };
         self.relaxed = self
             .triggers
             .iter()
-            .map(|t| {
-                let lit = |i: usize| match t.parts.get(i) {
-                    Some(Part::Lit(w)) => Some(w.as_str()),
-                    _ => None,
-                };
-                let mut optional = vec![false; t.parts.len()];
-                for (i, o) in optional.iter_mut().enumerate() {
-                    *o = lit(i).is_some_and(|w| optional_words.contains(&w));
+            .enumerate()
+            .map(|(i, t)| {
+                let optional = mark(&t.parts, true);
+                if has_required(&t.parts, &optional) {
+                    return (
+                        i,
+                        Template {
+                            text: t.text.clone(),
+                            parts: t.parts.clone(),
+                            optional,
+                        },
+                    );
                 }
-                if reversible {
-                    let lead: Vec<String> = (0..t.parts.len())
-                        .map_while(lit)
-                        .map(str::to_owned)
-                        .collect();
-                    let verb = frames.leading(&lead).map_or(0, |h| h.words);
-                    optional[..verb].iter_mut().for_each(|o| *o = true);
-                    let before_app = optional.clone();
-                    for name in &names {
-                        let n = name.len();
-                        for i in 0..t.parts.len().saturating_sub(n - 1) {
-                            if !(0..n).all(|k| lit(i + k) == Some(name[k].as_str())) {
-                                continue;
-                            }
-                            let prep =
-                                i > 0 && lit(i - 1).is_some_and(|w| APP_PREPOSITIONS.contains(&w));
-                            let edge = i <= verb || i + n == t.parts.len();
-                            if prep {
-                                optional[i - 1..i + n].iter_mut().for_each(|o| *o = true);
-                            } else if edge {
-                                optional[i..i + n].iter_mut().for_each(|o| *o = true);
-                            }
+                // Only a verb and a slot would be left (`go to {date} in
+                // calendar`): loosely, the slot must be named before its
+                // value (`go to date 12/25`), and the verb stays.
+                let slot = t.parts.iter().find_map(|p| match p {
+                    Part::Slot(s) => Some(s.clone()),
+                    Part::Lit(_) => None,
+                });
+                if let (true, Some(slot)) = (reversible, slot) {
+                    let mut parts = Vec::new();
+                    for p in &t.parts {
+                        if *p == Part::Slot(slot.clone()) {
+                            parts.extend(fold_numbers(raw_words(&slot)).into_iter().map(Part::Lit));
                         }
+                        parts.push(p.clone());
                     }
-                    // When the app is all that is left after the verb, it
-                    // is the object (`launch obsidian`), not a qualifier.
-                    if !has_required(&t.parts, &optional) {
-                        optional = before_app;
+                    let optional = mark(&parts, false);
+                    if has_required(&parts, &optional) {
+                        return (
+                            i,
+                            Template {
+                                text: t.text.clone(),
+                                parts,
+                                optional,
+                            },
+                        );
                     }
                 }
                 // A word of the trigger's own must be said: a trigger left
                 // with no required literal (`go to {channel} on slack` is
                 // only `{channel}`) is not relaxed.
-                if !has_required(&t.parts, &optional) {
-                    optional = vec![false; t.parts.len()];
-                }
-                Template {
-                    text: t.text.clone(),
-                    parts: t.parts.clone(),
-                    optional,
-                }
+                (
+                    i,
+                    Template {
+                        text: t.text.clone(),
+                        parts: t.parts.clone(),
+                        optional: vec![false; t.parts.len()],
+                    },
+                )
             })
             .collect();
     }
@@ -589,6 +675,14 @@ impl Tier1 {
     /// (`close` is never `open`), and never for an irreversible frame.
     pub fn match_words(&self, words: Vec<String>) -> Result<Tier1Result, StoreError> {
         let strict = self.match_words_strict(words)?;
+        if strict.confident().is_some_and(|m| m.free_text) {
+            // A free-text slot took words: a loose match without one wins.
+            let loose = self.relaxed(&strict.words)?;
+            if loose.confident().is_some_and(|l| !l.free_text) {
+                return Ok(loose);
+            }
+            return Ok(strict);
+        }
         if !matches!(strict.outcome, Tier1Outcome::NoMatch) {
             return Ok(strict);
         }
@@ -666,7 +760,8 @@ impl Tier1 {
             };
             let mut best: Option<(usize, Alignment, &[String])> = None;
             for t_words in tries {
-                for (i, t) in c.relaxed.iter().enumerate() {
+                for (i, t) in &c.relaxed {
+                    let i = *i;
                     let Some(a) = align_relaxed(t, t_words, &self.vocab, allowed, typos, &c.relax)
                     else {
                         continue;
@@ -708,6 +803,37 @@ impl Tier1 {
             outcome,
             shadow,
         })
+    }
+
+    /// Another routine of `c`'s app, without slots, that `value` asks for
+    /// by one of its triggers, as written or loosely.
+    fn literal_routine_of_app(&self, c: &Compiled, value: &[String]) -> Option<&RoutineId> {
+        let app = |c: &Compiled| {
+            c.routine
+                .valid_for
+                .as_ref()
+                .map(|v| self.apps.display(v.app.as_str()).to_lowercase())
+        };
+        let mine = app(c)?;
+        let mut tries: Vec<&[String]> = vec![value];
+        if let Some(h) = self.frames.leading(value).filter(|h| h.words < value.len()) {
+            tries.push(&value[h.words..]);
+        }
+        self.routines
+            .iter()
+            .filter(|d| d.routine.id != c.routine.id && d.routine.slots.is_empty())
+            .filter(|d| app(d).as_deref() == Some(mine.as_str()))
+            .find(|d| {
+                tries.iter().any(|w| {
+                    d.triggers
+                        .iter()
+                        .any(|t| align(t, w, &self.vocab, false, None).is_some())
+                        || d.relaxed.iter().any(|(_, t)| {
+                            align_relaxed(t, w, &self.vocab, None, Typos::Off, &d.relax).is_some()
+                        })
+                })
+            })
+            .map(|d| &d.routine.id)
     }
 
     /// Among tied matches, the only one for the frontmost app wins; with
@@ -819,6 +945,11 @@ impl Tier1 {
 
     /// Ranks the matches of active routines.
     fn rank(&self, mut matches: Vec<Tier1Match>) -> Tier1Outcome {
+        // A match without free text beats one where a free-text slot took
+        // the words.
+        if matches.iter().any(|m| !m.free_text) {
+            matches.retain(|m| !m.free_text);
+        }
         matches.sort_by(|a, b| {
             b.confidence
                 .total_cmp(&a.confidence)
@@ -960,13 +1091,27 @@ impl Tier1 {
         let mut slots = SlotValues::new();
         let mut pending = Vec::new();
         let mut conf = a.conf;
+        let mut free_text = false;
         for (name, spec) in &c.routine.slots {
-            let heard: Vec<String> = a
+            let mut heard: Vec<String> = a
                 .captures
                 .iter()
                 .find(|(n, _)| n == name)
                 .map(|(_, r)| words[r.clone()].to_vec())
                 .unwrap_or_default();
+            if !heard.is_empty() && matches!(spec.resolve, Resolve::Literal | Resolve::Decide) {
+                free_text = true;
+                // The routine's own app at the end is its qualifier, not
+                // part of the value: `notes in obsidian` is `notes`.
+                strip_app_tail(&mut heard, &c.relax.app_names);
+                // A value that is itself a request for another routine of
+                // the same app is that routine's, not this slot's: `open
+                // the command palette in obsidian` is not a note called
+                // "the command palette".
+                if self.literal_routine_of_app(c, &heard).is_some() {
+                    return Ok(None);
+                }
+            }
             if heard.is_empty() {
                 if !in_trigger.contains(name.as_str()) && !c.route_slots.contains(name) {
                     continue;
@@ -1038,6 +1183,7 @@ impl Tier1 {
             slots,
             pending,
             fuzzy: a.fuzzy,
+            free_text,
         })))
     }
 

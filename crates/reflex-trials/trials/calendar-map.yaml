@@ -1,0 +1,47 @@
+# Runner-only keys for `act --map` on maps/calendar.yaml (reflex-trials).
+# Not routines: a list of {id, before, after, expect_modal, poll} by the
+# map routine's id. `before` puts Calendar where the goal does not hold.
+
+- id: calendar.show_calendar_list
+  before:
+    ax_press: { role: MenuItem, identifier: show-calendar-list-menu-item }
+    expect: 'value(role=RadioButton, id=calendars-button) == "0"'
+    timeout_ms: 3000
+  after:
+    ax_press: { role: MenuItem, identifier: show-calendar-list-menu-item }
+    expect: 'value(role=RadioButton, id=calendars-button) == "0"'
+    timeout_ms: 3000
+
+- id: calendar.this_week
+  before:
+    { press: cmd+1, expect: 'value(role=RadioButton, id=day-button) == "1"', timeout_ms: 3000 }
+  poll:
+    - 'value(role=RadioButton, id=week-button) == "1"'
+
+- id: calendar.this_month
+  before:
+    { press: cmd+1, expect: 'value(role=RadioButton, id=day-button) == "1"', timeout_ms: 3000 }
+
+- id: calendar.next_week
+  before:
+    { press: cmd+1, expect: 'value(role=RadioButton, id=day-button) == "1"', timeout_ms: 3000 }
+
+- id: calendar.next_month
+  before:
+    { press: cmd+1, expect: 'value(role=RadioButton, id=day-button) == "1"', timeout_ms: 3000 }
+
+- id: calendar.tomorrow
+  before:
+    { press: cmd+2, expect: 'value(role=RadioButton, id=week-button) == "1"', timeout_ms: 3000 }
+
+- id: calendar.search
+  expect_modal: true
+  # leftover: the search field focused with other text
+  before:
+    - { press: cmd+f, always: true, expect: 'focused(role=TextField)', timeout_ms: 3000 }
+    - { type: "zz leftover", always: true, expect: 'focused(role=TextField)', timeout_ms: 3000 }
+  after:
+    { press: escape, expect: '!focused(role=TextField)', timeout_ms: 3000 }
+
+- id: calendar.go_to_date
+  expect_modal: true
