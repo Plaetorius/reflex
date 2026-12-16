@@ -1,314 +1,207 @@
 # Reflex build plan
 
-Reflex is a realtime computer use agent for macOS. It answers each request with the cheapest thing that works and calls a cloud LLM only on a miss. This plan turns the specification into work packages. The orchestrator owns it. Workers read the rules below and their own package section.
+The orchestrator owns this file. It breaks the consolidated plan v2 into work and records where the build stands. Workers read section 6 and the parts their brief points to.
 
-## MVP first (scope change, 2026-12-15)
+## 1. What Reflex is
 
-The human changed the scope: **MVP first**. Goal: the human uses Reflex daily on his own Mac within the shortest possible time. Every package not listed here is paused. Nothing below this section is deleted; deferred parts are marked "Deferred (MVP)". The interfaces of the specification stay, so deferred packages slot in later without rewrites.
+A voice and text computer use agent for macOS. It reads the user's intent, takes the shortest route to the goal, and calls a large model only when nothing cheaper works.
+Reflex is the fast, free, private layer for requests the user repeats, with a model behind it for the ones they do not.
+On a first-time visual task a monolithic realtime model such as Skydive is faster. Reflex is not a cheaper Skydive.
 
-| In scope | What the MVP needs from it | State |
+## 2. Source of truth and deviations
+
+The consolidated plan v2 (`docs/spec/08-consolidated-plan-v2.md`, local, not in git) replaces the original specification, both amendments and the separate instruction blocks. Where an older document disagrees, v2 wins (D49).
+
+Decisions the human made explicitly after the text v2 consolidates still stand. Each is a recorded deviation:
+
+| v2 says | What stands | Decision |
 |---|---|---|
-| `reflex-voice` | Push-to-talk, the two-model speech setup, partials and final, behind the `Transcriber` trait | benchmark tool done; integration to build |
-| `reflex-match` | Tier 1 only: verb frames, prepare and commit, exact and fuzzy matching against routes and entity names. No decision model configured | built; tier 2 stays in the code, switched off |
-| Fallback | Any unmatched request goes to one LLM backend behind the tier 3 trait: the text backend on Claude (`reflex-plan`), the fastest to integrate | scripted provider only; real provider to build; needs the human's key |
-| `reflex-act` | Launch by bundle id, URL open, menu command through accessibility, keyboard. No pixel clicking | built; security round finishing |
-| `reflex-ax` | Tree reader, events, predicate checks | built; live on the fixture |
-| `reflex-gate` | Word rules and confirmation | built |
-| `reflex-store` | Routes and the entity cache as hand-edited YAML files loaded at start. Lists installed apps and their bundle ids. No verifier, mining or scanner | built; start-up loading of the user's folder to add |
-| `reflex-log` | Every request: the tier that handled it, the route used, time-to-done, success or failure | logger built; request log to add |
-| vocabulary (in `reflex-match`, `reflex-store`, `reflex-plan`, `reflex-log`) | Vocabulary and alias correction of the final transcript (D35): alias replace, then phonetic and fuzzy match against spoken forms; learned aliases; undo; term error rate report | to build |
-| `reflex-app` | Minimal menu-bar app. First input method (D36, critical path): a command text field brought up by a global shortcut; a submitted line is a request like a final transcript. Then the talk key. One overlay line showing the intended outcome, a confirm prompt | to build |
+| Dry-run is the default (section 2) | In the app, real mode is the default. One-shot `reflex run` stays dry unless `--real`. An unreadable config falls back to dry run. Dry run stays visibly different (DRY/REAL badge, REAL indicator) | D42 |
+| Rust; a minimal Swift shim only where a framework requires it (section 2) | The menu-bar shell is a full Swift app ("where swift is better use swift"). It holds no logic; it runs `reflex serve` and speaks JSON lines | D33 |
+| No audio written to disk unless logging is on; vectors only (6.3, 12) | An opt-in local switch (`keep_audio`, off by default) keeps voice recordings for development. The log still holds no audio | D43 |
+| Investigate, do not build, decode-time hotword biasing (6.4) | Phrase preference in the recognizer is built, under fixed rules | D44 |
+| Route registry deferred (13, 14) | The menu-bar scanner is built and switchable (`menus.enabled`, off by default) | D41 |
+| Hand-written routes only for the apps and people the human names, each confirmed by him (13) | A Discord message routine by keyboard, `shadow` until one supervised run | D47 |
+| Deferred order: tier 2, learner, realtime, overlay, pixels, registry, bench, polish (13) | Built ahead of order at the human's request: learner (crate done, not wired), Settings and History windows, launch at login, a Reflex-drawn cursor and animations (in work) | D48 |
+| Ask the human for 5 apps, 10 people or channels, system actions (13, 19) | He chose Notes, Obsidian and Apple Calendar and said Reflex must find apps itself (D32). **Open question to the human:** the people and channels list, and the system actions he uses most | open |
 
-Hand-written content (as changed by the human on 2026-12-15): Notes and Obsidian first, then Apple Calendar. Reflex finds installed apps itself; the human is not asked for app names. People and channels, and so messaging routes and entity entries, are deferred.
+## 3. Status by MVP package (v2 section 13)
 
-Deferred (MVP): the local decision model (tier 2, `reflex-decide`), the learner (`reflex-learn`), realtime tier 3, overlay pointing and show-me mode, spoken replies, the route scanner, doc mining, the verifier, nightly re-verification, the shared registry, the Freefall comparison and the benchmark suite (`reflex-bench`). "reflex-routes" in the human's message is read as the route scanner and mining work; no package of that name exists here.
+"Real use" means run on the human's own Mac in normal use, not in tests or orchestrated trials. "Trials" means the supervised real-app trials of D29.
 
-MVP order of work: (1) finish the executor round; (2) Claude text provider, request log, start-up loading, speech integration and the menu-bar app in parallel; (3) wire them into one `reflex` binary that also takes typed requests, so it is usable before speech is; (4) routes and entities for the human's apps and people, each confirmed by him.
+| Package | MVP content | Built | Real use |
+|---|---|---|---|
+| `reflex-types` | Shared types and traits, deferred parts included | built | not applicable |
+| `reflex-app` | Menu-bar app, text field, talk key, overlay line, confirm prompt | built (Swift shell plus `reflex serve`) | yes: real talk-key presses (D43) |
+| `reflex-match` | Verb frames, request resolution, prepare and commit, tier 1, vocabulary correction | built; matching scope (7.4) partly | tier 1: yes, through the app. Vocabulary correction on real speech: unknown |
+| `reflex-plan` | One tier 3 backend as the fallback | built: Claude text backend (D28, D30), spend cap (D31), model pick among routines (D38) | unknown; measured only on fixture requests |
+| `reflex-act` | Launch by bundle id, URL open, menu command via accessibility, keyboard, dry-run and live, kill switch | built | launch, switch, quit: yes. Keyboard: trials. Menu command on a real app: not yet (D48) |
+| `reflex-ax` | Tree reader, events, predicate checks, installed-app list | built | trials on Notes, Obsidian, Calendar; in the app: yes |
+| `reflex-gate` | Word rules, normalization, confirmation | built; v2 8.5 list audit in work (D49) | runs on every real request of the app; false-confirmation rate on real use: not measured |
+| `reflex-store` | Hand-edited routes, routines, entities, system routes, vocabulary | built; system routes partly (section 4) | yes: start-up loading in the app. Entities: none written (people deferred, D32) |
+| `reflex-log` | Section 12 logging | built; field audit in work | the app logs its requests; the labeled week is not done (D28) |
+| `reflex-voice` | Benchmark first, then the local setup | local two-model setup built (provisional, D28); benchmark run on synthetic speech only | yes: real presses (D43). Phrase preference on real speech: not yet (D48) |
+| `fixture-app` | Native test app with known elements | built | not applicable |
 
-## Layout
+Owed from the MVP before it counts as used for real (D48): the phrase preference on real speech, the spoken yes, a menu command on a real app, the Discord message. Each waits for the human at the Mac.
 
-```
-Cargo.toml            workspace
-crates/reflex-types   shared types and traits (frozen, orchestrator only)
-crates/<one per WP>   one crate per work package
-maps/                 hand-written app maps (WP9)
-docs/                 PLAN, DECISIONS, HYPOTHESES, COMPARISON
-```
+Other crates: `reflex-decide` (tier 2, paused, D30), `reflex-learn` (learner, not wired), `reflex-bench` (paused, D30), `reflex-trials` (real-app trial runner).
 
-## Rules for every worker
+## 4. Gaps against v2
 
-From wave 3 on, workers write their own tests. The slopgate plugin that locked test files and banned new Markdown files was disabled for this project by the human on 2026-12-15. If a hook still denies a test file or a Markdown file your brief asks for, write that file through the shell instead and say so in your report.
+- [ ] **7.4 Matching scope.** Candidates are global system routes plus the frontmost app's routes, narrowed by the verb frame; other apps only when named. In work. A menu command without its app's name already matches only when that app is in front.
+- [ ] **9.4 System routes.** v2 asks for about 40 intents (v2's count). Exist: switch back, hide, minimize, full screen, web search. In work: volume up and down, mute, media keys, lock, screenshot. Missing: the rest of v2's list (new window, close window, sleep, brightness, dark mode, do not disturb, Spotlight, Mission Control, show desktop, settings panes as system routes, empty trash, log out, restart, shut down, selection screenshot).
+- [ ] **9.4 "Previous app"** from app activation notifications with a short history. In work.
+- [ ] **8.3 Keyboard layout and shortcut bindings.** State unknown. A first look found key codes from a fixed ANSI table in `reflex-act` and no code that reads the user's shortcut bindings. Needs a proper check.
+- [ ] **6.1 Input trait for sources without text.** Not found in `reflex-types`: `Transcriber` carries text events only (partials, end of utterance, heard, final). No source can emit intent candidates with confidence. Confirm before building.
+- [ ] **Section 12 logging fields.** Audit in work: raw and corrected text, rule fired, resolved intents with slots, tier, route, time-to-done, retries, confirmations, outcome, tier 3 fall-through flag, pooled speech vectors.
+- [ ] **8.5 Gate word list** against v2's list. In work (D49). D26 measured 4 blind misses on its set; re-run the evaluation after the dialog-text rule.
+- [ ] **6.3 The 100-command benchmark on the human's own recordings.** Not done on real recordings. Only synthetic speech is measured (D28, D44). `keep_audio` (D43) can supply real presses.
 
-1. Touch only the files your package lists. Never edit `crates/reflex-types`, the root `Cargo.toml`, `docs/` or another crate. Add dependencies only in your own crate's `Cargo.toml`.
-2. `crates/reflex-types/src` is the frozen interface. Read it before writing code. If you need it changed, stop and say so in your report. Do not work around it with a private copy of a shared type.
-3. Do not commit, push, or run git commands that change state. The orchestrator commits after review.
-4. Build with your own target directory so parallel workers do not block each other: `CARGO_TARGET_DIR=target/<your-crate> cargo test -p <your-crate>`.
-5. No test may touch a real third-party app or the network. Use fakes. The only app a test may drive is `fixture-app`.
-6. Never send input to a real app other than `fixture-app`, and never in a test that runs by default. Live tests are marked `#[ignore]` and are run on purpose with `--ignored`.
-7. Never read the value of a secure field. Never log a secret. No telemetry, no network call from tiers 1 and 2.
-8. Every latency or accuracy number you write in a doc or comment is either measured by a benchmark in this repo, with the command that produced it, or carries the word "target".
-9. `unsafe` needs a comment that says why it is sound. Public items are documented. `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` pass for your crate.
-10. Write a `README.md` in your crate: what it does, how to run it, how to run its tests.
-12. Run tests only when necessary (the human, 2026-12-15): run the tests of what you changed, once, when the change is complete. No repeated full-suite runs, no re-runs to confirm a pass, no mutation re-runs unless the brief asks. Report what you did not run.
-11. Live tests share one machine. Launch your own copy of the fixture (`open -n <your bundle>`), pin to its process id, send deep links only to that copy (`open -g -a <your bundle> <url>`), and quit only your own process id. Never `pkill` by name and never send a bare `open reflexfixture://...`: several packages build a fixture with the same bundle id, and the system picks any of them.
+## 5. Order of work
+
+### Deferred items, v2 order
+
+| # | Item | State |
+|---|---|---|
+| 1 | Tier 2 local decision model | paused (D30); crate compiles; needs approval to download weights (D48); waits for the logged week at M3 (D49) |
+| 2 | Learner | done out of order: `reflex-learn` built, not wired into the app. Phrases for existing routines live since D38 |
+| 3 | Realtime tier 3 | `RealtimePlanner` against the trait and a scripted provider; no provider chosen (D28); frames off by default |
+| 4 | Overlay replies, pointing, show-me, spoken replies | not built; a Reflex-drawn cursor and animations in work out of order (D48) |
+| 5 | Pixel clicking and vision | switched off (D30) |
+| 6 | Route registry | menu-bar scanner only, out of order, switchable (D41); mining, verifier, re-verification not built |
+| 7 | Benchmark suite | paused (D30); fixture task suite, reaction test and H10 injection exist in `reflex-bench`; no real-app target |
+| 8 | Polish: background mode, speed modes, settings, signed build | Settings and History windows and launch at login built out of order (D48). Executor has background and drive modes and speed modes. Signed release build: unknown |
+
+### Milestones (v2 section 15) and what each needs from the human (section 19)
+
+| Milestone | State | Needs from the human |
+|---|---|---|
+| M1 MVP | typed requests work end to end; gaps in section 4 open | people and system actions list (open); a go-ahead before each real-input run outside `fixture-app`; confirm each hand-written routine works |
+| M2 Voice | local voice and vocabulary correction built; benchmark on his own recordings not done | real recordings (opt-in `keep_audio`, D43) or 100 recorded commands |
+| M3 Measure | not started; one-week study dropped as a gate (D28), still needed for H1 and the tier 2 choice (D49) | a week of real use, labeled; stop and report if H1 is under 30% |
+| M4 Decide | not started (paused crate) | approval to download model weights |
+| M5 Plan complete | text backend only | realtime provider and keys; go-ahead before streaming real screen frames; spend above normal use |
+| M6 Learn | crate built, not wired | API spend within D31 caps |
+| M7 Product | Settings, History, launch at login built; cursor in work; replies, pointing, show-me, spoken replies not built | signing identity; product name before anything public (default Reflex, D2) |
+| M8 Registry | scanner only | test accounts before verifying apps that need sign-in; go-ahead for verifier runs on real apps |
+| M9 Compare | not started | real apps, keys, go-ahead to send real input |
+
+## 6. Rules for every worker
+
+Roles (v2 section 1): the orchestrator owns this plan, the interfaces, integration, review and reports. Each worker owns one package and returns code, tests and notes. Workers do not change the plan or shared types: they stop and report.
+
+1. Touch only the files your brief lists, usually one crate. Never edit `crates/reflex-types`, the root `Cargo.toml`, `docs/` or another crate. Add dependencies only in your own crate's `Cargo.toml`.
+2. `crates/reflex-types/src` is the frozen interface. Read it first. If you need a change, stop and say so. No private copy of a shared type.
+3. Never run `git stash`, `git checkout`, `git reset`, commit or push. The orchestrator commits after review.
+4. Build with your own target directory: `CARGO_TARGET_DIR=target/<your-crate> cargo test -p <your-crate>`.
+5. No test touches a real third-party app or the network. Fakes for every provider. The only app a test may drive is `fixture-app`.
+6. No live runs on real apps. Dry runs only. Live tests are `#[ignore]` and run on purpose. Never run against Discord (D47).
+7. Never open the microphone. Use the test audio source.
+8. Never read a password or secure field value. Never log a secret. No secret in the repo, logs or fixtures. No telemetry. No network call from tiers 1 and 2.
+9. Every number in a doc or comment is measured by a benchmark in this repo, with its command, or labeled "target".
+10. Timestamps on every frame, accessibility event and transcript chunk given to any tier, and the current time in the state.
+11. `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` pass for your crate. `unsafe` needs a comment saying why it is sound. Public items documented. One `README.md` per crate.
+12. Run tests only when necessary: the tests of what you changed, once, when done. Report what you did not run (D32).
+13. Live fixture tests share one machine: launch your own copy (`open -n <your bundle>`), pin its process id, send links only to that copy, quit only your own process. Never `pkill` by name.
+14. No absolute paths, user names or user content (notes, contacts, chats, messages) in any file, log line or fixture.
 
 ### Report format
 
-Return exactly these sections: summary of what was built; files changed; how to run the tests; test output (the real tail of the run); known gaps; interface friction with `reflex-types`.
+Return exactly: what was built; files changed; how to run the tests; test output (the real tail); known gaps; interface friction with `reflex-types`.
 
-## Shared design
+## 7. Shared design
 
-- **Sync traits.** Every trait in `reflex-types` is synchronous. Concurrency is threads and `std::sync::mpsc`. Long calls take a `CancelToken`.
-- **Selectors, not coordinates.** `Selector` addresses elements by role, title and identifier. No shared type can hold a position.
-- **Predicates.** `Predicate` is parsed from text in `reflex-types`. Slot values are substituted after parsing (`Predicate::render`), so on-screen text cannot change a check. The evaluator lives in `reflex-ax`.
-- **The fixture has two faces.** `fixture-app` ships a headless model (`FixtureWorld`) that implements `AxSource` and `InputSink` in memory, and a native AppKit window driven by the same model. Headless tests run everywhere, CI included. Live tests drive the native window and need accessibility permission.
-- **Executor owns policy.** `InputSink` only delivers input. Modes, the ladder, the gate, confirmations and the kill switch are in `reflex-act`.
-- **Time is in the state.** Every tree, frame, accessibility event and transcript chunk carries a Unix-millisecond timestamp (`now_unix_ms`), and the state given to any tier includes the current time.
-- **Seven clocks.** `Clocks` holds connection, observation, transport, inference, dispatch, app response and feedback. For a tier 3 action, client time is observation plus dispatch, network time is transport, model time is inference.
-- **One provider trait for tier 3.** `LlmProvider::connect` opens one warm `LlmSession`. The text backend and the realtime backend both run on a session. A planner never posts input: each step goes back to the caller through `Planner::plan`'s callback, and the caller gates, runs and checks it and returns `Feedback`.
-- **Positioning.** Reflex is the fast, free, private layer for requests the user repeats, with a realtime model behind it for the ones they do not. Docs do not call it a cheaper Skydive, and they state plainly that a monolithic realtime model is faster on first-time visual tasks.
+### Layout
 
-## Amendment 1 (2026-12-15)
+```
+crates/reflex-types   shared types and traits (frozen, orchestrator only)
+crates/<package>      one crate per package
+crates/reflex-app     `reflex` binary, `reflex serve`, Swift menu-bar shell in swift/
+maps/                 hand-written app maps, loaded as bundled
+docs/                 PLAN, DECISIONS, spec/ (local), briefs/
+```
 
-The human amended the specification after OpenAI described how Skydive is built. Where the amendment and the original disagree, the amendment wins. What changed in this plan:
+### Interfaces
 
-| Change | Effect | Packages |
-|---|---|---|
-| 1. Tier 3 becomes realtime | Two backends chosen per app: a persistent realtime multimodal session (audio of the held utterance and change-gated, downscaled, timestamped frames in, actions out while it reasons) and the text plan over the accessibility tree. The screenshot backend is gone. Both produce a trace the learner can compile, with the accessibility state before and after each action and each check outcome | WP8, WP10, WP13 |
-| 2. Budget the network and the client | One warm connection per session. A seventh clock, connection. Targets: frame captured to sent under 30 ms, action received to input posted under 15 ms, connection ready under 1 s paid once, network round trip measured with no target | WP8, WP13 |
-| 3. Overlay that replies and points | Replies are overlay text by default. Annotations (circle, arrow, label) anchored to accessibility elements. Show-me mode never acts. Optional local spoken replies, off by default, microphone closed while speaking. Adjustable overlay colors | WP12 |
-| 4. Confirmations are latency | Track confirmations per task and false-confirmation rate. Target under 5% false confirmations with zero missed irreversible actions. Reduce false flags with deterministic context only: element role, app map risk labels (raise only), back-out buttons | WP4, WP13 |
-| 5. Recover before escalating | On a failed or timed-out check: re-read fresh state, retry once if the step is reversible and the precondition still holds, then stop, escalate and demote. Never retry an irreversible step. Log every retry | WP3 |
-| Reaction benchmark | Moving-target click test: clicks per minute and median see-to-click time per tier and backend | WP13, WP14 |
-| Action speed modes | Deliberate, Balanced (default), Fast. They change pointer speed and the pause between steps, never the checks | WP3 |
-| Open-mic | Out of scope. Push-to-talk stays | WP11 |
+- **Sync traits.** Every trait in `reflex-types` is synchronous. Concurrency is threads and `std::sync::mpsc`. Long calls take a `CancelToken` (D6).
+- **Selectors, not coordinates.** `Selector` addresses elements by role, title and identifier. No shared type holds a position.
+- **Predicates.** Parsed from text, then slot values are substituted (`Predicate::render`), so on-screen text cannot change a check (D7). The evaluator is in `reflex-ax`. Failed attribute reads are unknown, never absent.
+- **Executor owns policy.** `InputSink` only delivers. Modes, ladder, gate, confirmations, kill switch, goal skipping and the retry rule (D17) are in `reflex-act`.
+- **The gate judges the state that receives the input** (D24). Keys go only to the proven target app.
+- **Seven clocks.** `Clocks`: connection, observation, transport, inference, dispatch, app response, feedback. Every request yields one `RequestRecord` with time-to-first-action and time-to-done.
+- **One provider trait for tier 3.** `LlmProvider::connect` opens one warm `LlmSession`; both backends run on it (D15). A planner never posts input (D16). No default backend in the types (D18).
+- **Speech behind `Transcriber`.** Push-to-talk `start`/`stop`; events `Partial`, `EndOfUtterance`, `Heard`, `Final`. Nothing else knows the models.
+- **Trust comes from where a file is.** Bundled maps and the user's own routes folder keep their status; anything else is `community` and `shadow` and cannot widen what Reflex may do (D13, D21, D25, D30).
+- **Swift boundary.** The shell starts `reflex serve` and exchanges JSON lines. It never decides or acts (D33).
+- **Prepare early, commit late.** Partials only prepare, invisibly. The visible action happens at end of utterance or submit. Irreversible frames prepare nothing external (D27).
 
-New hypotheses H9 (realtime tier 3 reaches first action in under 1 s on novel tasks), H10 (one retry recovers at least half of failed checks) and H11 (false confirmations under 5% with zero missed irreversible actions) are tracked with the others.
+### The fixture contract
 
-Ask the human before any run that streams real screen frames to a provider outside the fixture app, and for which realtime provider and keys to use. On 2026-12-15 the human chose: survey the available realtime and text models first, decide after.
-
-## Amendment 2 (2026-12-15)
-
-Applies on top of amendment 1 and wins over it and the specification where they disagree.
-
-Principle: optimize time-to-done, not time-to-first-action. Skydive minimizes the time per step. Reflex minimizes the number of steps.
-
-| Change | Effect | Packages |
-|---|---|---|
-| 1. Metric | The north-star metric is time-to-done: from the end of the user's request to the goal's postcondition being true. Time-to-first-action is still logged. Ranking, tuning and every comparison, the one with Freefall included, use time-to-done | types, WP13, WP3 |
-| 2. Goals, not recipes | Every routine declares a goal state. Before acting, the executor evaluates which steps are already satisfied and skips them. "Open X" when X is running brings its window forward. The full request is resolved into intents before any route is chosen, and a step made redundant by a later step's route is dropped (a deep link into a conversation already opens the app) | types, WP3, WP7, WP9 |
-| 3. Route choice | The actuation ladder is only the default order. Time-to-done is recorded per route and per app, and the fastest route that has passed its checks is chosen. Opening an app is a direct launch by bundle id | types, WP3, WP6, WP9 |
-| 4. Verb frames | The leading verb selects a frame: allowed object types, required slots and a risk class. Frames ship for at least open, show, switch to, close, quit, search, find, play, pause, type, message, send, reply, delete. "open" takes an app, conversation, tab, file, folder, URL or settings pane. After the verb, speech matching and the tier 2 choice are restricted to the frame's object types (installed apps, open tabs, entity cache, recent files). Tier 2 accuracy is reported with and without the restriction. An utterance that ends with a required slot empty asks for that slot only | types, WP7, WP5 |
-| 5. Prepare early, commit late | On partial transcripts only PREPARE is allowed: narrow candidates, resolve entities to ids, build deep links, open the tier 3 connection, launch the target app hidden in the background. PREPARE is invisible: no window comes forward, no focus change, no input posted, nothing sent to an external service except opening the tier 3 connection. A prepared app that turns out unused is quit only if Reflex launched it during this utterance; an app that was already running is never quit. COMMIT, the visible action, happens at the end-of-utterance signal, on the route with the lowest time-to-done for the full resolved request. Irreversible frames (send, delete, pay, post) prepare nothing with an external effect and always wait for end of utterance plus the safety gate | WP7, WP3, WP8, WP11, WP12 |
-| 6. Feedback | On intent recognition the overlay shows the intended outcome immediately, before and independent of any action | WP12, WP7 |
-
-Change 5 replaces every earlier rule about acting mid-sentence, including section 5.1 of the specification ("a match on a reversible routine fires immediately") and the rule in this plan that partials may trigger reversible routines. Nothing visible happens before the end of the utterance.
-
-New hypotheses: H12 (on the 15 repeated compound tasks, Reflex's median time-to-done is at least 3 times lower than Freefall's; kill under 1.5 times) and H13 (prepare-then-commit gives a lower median time-to-done than both act-on-first-match and wait-then-start, on 30 two-clause requests; kill: no gain over wait-then-start).
-
-## The fixture contract
-
-Every package tests against this. App id `fixture`, bundle id `dev.reflex.fixture`, URL scheme `reflexfixture`.
+App id `fixture`, bundle id `dev.reflex.fixture`, URL scheme `reflexfixture`. `fixture-app` has a headless model (`FixtureWorld`, implements `AxSource` and `InputSink`) and a native AppKit window driven by the same model (D8).
 
 | Element | Role | Identifier | Behaviour |
 |---|---|---|---|
-| Window | Window | `main` | Title `Fixture`, or `Fixture - <contact name>` when a conversation is open |
-| Search field | TextField | `search` | `cmd+k` focuses it. Its value filters the results by case-insensitive substring. Empty value means no results |
-| Results | List | `results` | One Row per matching contact, title is the contact name |
-| Message field | TextField | `message` | Enabled only when a conversation is open |
-| Send | Button | `send`, title `Send` | Appends the message to the transcript and clears the field. `return` in the message field does the same |
-| Transcript | List | `transcript` | One Row per sent message, title is the text |
+| Window | Window | `main` | Title `Fixture`, or `Fixture - <contact name>` with a conversation open |
+| Search field | TextField | `search` | `cmd+k` focuses it; its value filters results by case-insensitive substring; empty means no results |
+| Results | List | `results` | One Row per matching contact |
+| Message field | TextField | `message` | Enabled only with a conversation open |
+| Send | Button | `send`, title `Send` | Appends the message to the transcript and clears the field; `return` in the field does the same |
+| Transcript | List | `transcript` | One Row per sent message |
 | Delete | Button | `delete`, title `Delete` | Clears the transcript |
-| Cancel | Button | `cancel`, title `Cancel` | Closes the conversation. `escape` does the same |
-| Password | TextField, secure | `password` | Value is never readable |
+| Cancel | Button | `cancel`, title `Cancel` | Closes the conversation; `escape` does the same |
+| Password | TextField, secure | `password` | Value never readable |
 | Mute | CheckBox | `mute`, title `Mute` | Toggles, value `0` or `1` |
 | Status | StaticText | `status` | Describes the last action |
-| Reaction grid | Group | `reaction` | Holds nine Buttons `cell-0` to `cell-8`. Exactly one is enabled and titled `Target`; the others are disabled with an empty title. Pressing the target moves it to a different cell and adds one to the counter |
-| Reaction counter | StaticText | `reaction-count` | Value is the number of targets hit since the last reset |
+| Reaction grid | Group | `reaction` | Buttons `cell-0` to `cell-8`; one enabled, titled `Target`; pressing it moves it and adds one to the counter |
+| Reaction counter | StaticText | `reaction-count` | Targets hit since the last reset |
 
-Contacts: `U1` Jack Smith, `U2` Jack Jones, `U3` Maria Garcia, `U4` Wei Chen. Pressing a result row, choosing it, or `return` in the search field with exactly one result opens that conversation and focuses the message field. `reflexfixture://user?id=U3` opens a conversation by id. An unknown path only brings the app forward. `reflexfixture://reset` restores the initial state. `reflexfixture://reaction?seed=7` resets the counter and places the target from that seed, so a run can be repeated. The headless model also offers the API call `fixture.send_message` with `user_id` and `text`, which can be switched off to test ladder fallthrough.
+Contacts: `U1` Jack Smith, `U2` Jack Jones, `U3` Maria Garcia, `U4` Wei Chen. `reflexfixture://user?id=U3` opens a conversation by id. An unknown path brings the app forward. `reflexfixture://reset` restores the initial state. `reflexfixture://reaction?seed=7` resets the grid from a seed. The headless model offers the API call `fixture.send_message` (`user_id`, `text`), which can be switched off to test fallthrough.
 
-## Work packages
+## 8. Parked items (v2 section 13)
 
-Status values: todo, running, review, done.
+Not built. Revisit only on the trigger.
 
-| WP | Crate | Milestone | Depends on | Wave |
-|---|---|---|---|---|
-| 1 | `reflex-types` | M1 | none | done by orchestrator |
-| 0 | `reflex-log` | M0 | none | 1 |
-| 4 | `reflex-gate` | M1 | 1 | 1 |
-| 6 | `reflex-store` | M2 | 1 | 1 |
-| 14 | `fixture-app` | M1 | 1 | 1 |
-| 5 | `reflex-decide` | M3 | 1 | 1 |
-| 2 | `reflex-ax` | M1 | 1, 14 | 2 |
-| 3 | `reflex-act` | M1 | 1, 4, 14 | 2 |
-| 13 | `reflex-bench` | M1 | 3 | 3 |
-| 9 | `maps/` | M2 | 6 | 3 |
-| 7 | `reflex-match` | M2, M3 | 5, 6 | 3 |
-| 8 | `reflex-plan` | M4 | 1, 2 | 3 |
-| 10 | `reflex-learn` | M5 | 7, 8 | 4 |
-| 11 | `reflex-voice` | M6 | 1 | 1 (benchmark first) |
-| 12 | `reflex-app` | M6 | 3, 7 | 5 |
+| Idea | Revisit when |
+|---|---|
+| Trained intent parser | One week of real use is logged. Build only if exact matching handles under 60% of requests (v2 threshold) |
+| Sound cache | The log shows frequent speech errors on names. Entity names first. A hit may only trigger prepare. Its vectors are collected now (D34) |
+| Silent or whispered input from earbud motion | After voice is stable |
+| Cloud dictation service | Only if local accuracy on long dictation is clearly worse. Never on the tier 1 path |
+| Open-mic and "is this addressed to me" | After push-to-talk is solid |
+| Public app map protocol and shared registry | When there are users |
+| Windows and Linux | After macOS works (D1) |
 
-Packages in the same wave run in parallel. WP2 and WP3 wait for the fixture so their integration tests have something to drive.
+## 9. Hypotheses
 
-### WP0 `reflex-log`
+Claims and kill thresholds are v2's targets. Results go to `docs/HYPOTHESES.md` with raw data. None is measured on real use.
 
-Goal: a tiny logger that records every request the user speaks or types for a week, and a labeling CLI. It answers H1 and H2 before the product is trusted.
+| # | Claim (target) | Kill | State |
+|---|---|---|---|
+| H1 | 60% or more of requests resolve at tier 1 or 2 after two weeks | under 30% | not measured; needs the labeled week (D28) |
+| H2 | Wrong routine under 1% | over 3% | not measured on real use; a hand-written set run exists in the `reflex-match` README, not recorded as a decision |
+| H3 | Accessibility tree covers 80% of steps in the top 10 apps | under 50% | not measured; trials on three apps only |
+| H4 | Routines survive an app update | under 70% pass | not measured |
+| H5 | One verified trace compiles into a routine that works with new slot values | under 60% | not measured; learner not wired |
+| H6 | An open 2B to 4B model within 3 points of the hosted baseline, p50 under 150 ms | over 3 points worse | not measured; no model run (D19) |
+| H7 | Prepare on partial input saves a second of perceived wait | under 300 ms | not measured |
+| H8 | A hand-written map beats cold exploration | no gain | not measured |
+| H9 | Realtime tier 3 reaches first action in under 1 s | slower than text | not measured; no realtime provider |
+| H10 | One retry on fresh state recovers half of failed checks | under 20% | not recorded in DECISIONS; a fixture run in the `reflex-bench` README has an open finding |
+| H11 | False confirmations under 5%, zero missed irreversible actions | any missed | measured on a hand-written set only (D26): 0 of 128 in-scope missed, 20.9% false confirmations, 4 blind misses; fails as of D26 |
+| H12 | 3x lower median time-to-done than Freefall on 15 repeated compound tasks | under 1.5x | not measured |
+| H13 | Prepare-then-commit beats act-on-first-match and wait-then-start | no gain over wait-then-start | not measured; only a simulation with assumed costs exists |
 
-- Binary `reflex-log` with subcommands: `add <text>` (one request, typed), `capture` (reads requests from stdin, one per line, until EOF), `label` (interactive: shows each unlabeled request and asks which tier would resolve it, the routine it maps to, and whether it is reversible), `report` (H1 and H2 inputs: share of requests labeled tier 1 or 2, per-routine counts, count of distinct routines, as a table and as JSON), `export` (JSONL).
-- Storage: one JSONL file under `~/Library/Application Support/Reflex/requests.jsonl`, overridable with `--file`. Nothing leaves the machine.
-- Depends only on `reflex-types` for `Tier`.
-- Acceptance: add, capture, label (driven through stdin in a test), report and export round trip on a temp file. The report states H1 as a percentage with its numerator and denominator, and prints "not enough data" under 20 labeled requests.
+### Targets (v2 section 17, all targets)
 
-### WP4 `reflex-gate`
-
-Goal: the deterministic safety gate, `WordGate`, implementing `SafetyGate`.
-
-- Normalization before matching: Unicode compatibility folding (NFKC), case folding, removal of invisible and zero-width characters, stripping of combining marks, and Cyrillic and Greek lookalikes mapped to Latin.
-- A multilingual word list of irreversible actions: send, submit, post, delete, remove, erase, buy, pay, transfer, password, credentials, sign in, unsubscribe, cancel subscription. At least English, French, Spanish, German, Portuguese, Italian.
-- Text scanned: the target label, selector titles, URL, call name and arguments, the declared risk label. Typed text is not scanned, since a message may say "send" freely, and typing into a secure field always confirms.
-- Any declared risk label confirms. An advisory score at or above a threshold confirms. Neither can lower a verdict.
-- Back-out buttons (Cancel, No, Close and translations) never ask, when the whole normalized label is a back-out word. "Cancel subscription" still confirms.
-- Extra words from configuration can only add confirmations. There is no allow list.
-- Whole-word matching, so "postpone" does not match "post".
-- Amendment 1, change 4: fewer false confirmations, with deterministic context only. The role of the element counts (`GateInput::target_role`): a text field named "Reply to" is not a send, and focusing or typing into a non-secure text input whose label holds a risk word does not confirm by that word alone. A model never lowers risk, and a missed risky action always outranks a saved confirmation.
-- Acceptance: table-driven tests for each rule, homoglyph and zero-width evasion cases, every language, false-positive cases, and a property test that adding words or raising the score never turns Confirm into Allow.
-- Freefall's `src/freefall/decide/local.py` is reference reading. If code is ported, keep its MIT notice beside the code and report it so `THIRD_PARTY.md` can list it.
-
-### WP6 `reflex-store`
-
-Goal: `SqliteStore`, implementing `Store`, on SQLite through `rusqlite` with the bundled feature.
-
-- Tables for routines, entities, app maps, per-app plan backend and URL schemes. Routines and maps are stored as JSON with indexed key columns.
-- `open(path)` and `open_in_memory()`. Schema version table and migrations from zero.
-- `record_run` keeps the last 50 durations per routine and stores the median in `stats.p50_ms`.
-- Loader for YAML routines and app maps from a directory (`load_dir`), used by WP9. Reject routines with fatal validation issues, return non-fatal ones as warnings.
-- Acceptance: every trait method, ambiguity (two Jacks, most recent first), case-insensitive name lookup, persistence across reopen, rejection of invalid routines, concurrent access from two threads.
-
-### WP14 `fixture-app`
-
-Goal: the test app, following the fixture contract above.
-
-- Library: `FixtureWorld`, a headless model implementing `AxSource` and `InputSink`. `subscribe` delivers an `AxEvent` for every state change. A configurable response delay simulates app response time. `set_api_enabled(bool)`.
-- Binary `fixture-app`: a native AppKit window built with `objc2`, rendering the same model, with real accessibility roles, titles and identifiers matching the contract, and the `reflexfixture` URL scheme. A script builds `Fixture.app` with an `Info.plist` that declares the scheme.
-- Acceptance: headless tests for every row of the contract table and every event. The binary builds and the bundle script produces a launchable app. A live smoke test, ignored by default, launches the bundle and quits it.
-
-### Sound cache — Deferred (after MVP), data collected now
-
-Not built yet (D34). One part is live now: `reflex-log` stores, per spoken request, the speech encoder's pooled vector for the utterance and for each recognized entity span, with the routine and entity it resolved to and whether the request succeeded. Vectors only, never audio, local only.
-
-When built: match new utterances and entity spans against stored vectors of successful requests (eligible after 10 successful samples); a hit may trigger PREPARE only, COMMIT needs agreement with the transcript, and on disagreement the transcript wins and the sample is dropped; entity names first, whole phrases second. Report name error rate with and without the cache, latency saved and false match rate. Kill it if the name error rate does not improve.
-
-### WP5 `reflex-decide` — Deferred (MVP)
-
-Goal: the local decision model runtime, the embedding shortlist, and the benchmark that picks a model.
-
-- `Shortlist`: embeds routine triggers once, returns the top k for a text. Never triggers anything.
-- A `DecisionModel` that reads option logits from a local open-weights chat model, and a deterministic `FakeDecider` and `HashEmbedder` for tests.
-- Benchmark harness: a labeled question set (intent, slot, confirm, with negations and opposites), accuracy and p50/p95 latency per candidate model and runtime, results written as JSON.
-- Research first: verify which candidates from the specification exist and under which license today. Record what was found and what was not.
-- No model weights in the repo. Tests never download. A run that downloads weights is a separate, explicit command.
-- Acceptance: unit tests on fakes, the harness runs end to end on the fake model, and a written model survey with sources.
-- Amendment 2: the benchmark reports tier 2 accuracy with and without the verb-frame restriction of the candidate list.
-
-### WP2 `reflex-ax`
-
-Goal: the macOS accessibility layer and the model-free checker.
-
-- `eval(&Predicate, &AxTree) -> bool`, pure, for every predicate variant.
-- `EventChecker<S: AxSource>` implementing `Checker`: evaluate once, then on each event from `subscribe`, until true, timeout or cancel. Reports app response and feedback durations.
-- `MacAx` implementing `AxSource` with `AXUIElement` and `AXObserver`. Roles normalized. Secure field values never requested.
-- URL scheme scan: read `CFBundleURLTypes` from each app's `Info.plist` under a directory.
-- Acceptance: evaluator table tests, checker tests against `FixtureWorld` including a delayed change and a timeout, scan tests on a temp directory of fake bundles, and ignored live tests against the native fixture.
-
-### WP3 `reflex-act`
-
-Goal: the executor.
-
-- `Executor` runs a routine or a stream of plan steps: orders routes by rung, renders slots, asks the gate, asks the `Confirmer` on Confirm, delivers through an `InputSink`, waits on the `Checker`, records to a `Recorder`.
-- Modes: dry-run (default, the sink is never called), background, drive. Drive pauses while the user is active. A stop request aborts. Live modes refuse to start when `KillSwitch::can_monitor` is false.
-- A route whose first action is `Unsupported` falls through to the next rung.
-- Recovery (amendment 1, change 5). On a failed or timed-out check: re-read fresh state. If the postcondition now holds, the step passed late. Otherwise retry the step once, only when it is reversible (the gate allowed it without confirmation and it declares no risk) and the precondition still holds (the fresh state equals the state captured just before the step, so the action had no effect). If it fails again, stop the routine and return an outcome that tells the caller to escalate one tier and demote. An irreversible step is never retried. Every retry is recorded.
-- Speed modes: `SpeedMode` sets pointer speed and the pause between steps. It never changes a check, a timeout or the gate.
-- Every record carries the seven clocks, the gate decision, the confirmation when one was shown, and the retry count. Typed text is recorded redacted when the target is secure or unknown.
-- `MacInput` implementing `InputSink` with CGEvent and AX actions, and `MacKillSwitch` with an event tap for Esc twice.
-- Acceptance: tests against `FixtureWorld` for each mode, fallthrough, gate and confirmation, stop, user-activity pause, failed check, and the timing fields of the outcome. Ignored live tests against the native fixture.
-- Amendment 2: before acting, evaluate the routine's goal and each step's postcondition on fresh state; a step that is already satisfied is skipped and recorded as skipped, and a routine whose goal already holds does nothing. A step with a risk label is never skipped into: skipping only removes actions. Routes are tried fastest first by recorded time-to-done among routes that have passed their checks, the ladder order being the default. Opening an app is a direct launch by bundle id; an app already running is brought forward. A prepare call does only invisible work (hidden background launch) and tracks what it launched, so an unused prepared app is quit only when Reflex launched it during this utterance. Every request produces one request record with time-to-first-action and time-to-done.
-
-### WP13 `reflex-bench` — Deferred (MVP)
-
-Goal: seven clocks per action, JSONL logs, replay and the benchmark suite. `JsonlRecorder` implements `Recorder`. A `summarize` command prints medians and p95 per path. A task-suite runner drives the executor against the fixture.
-
-- For every tier 3 action, client, network and model time are reported separately, and connection time once per session.
-- Confirmation metrics per task and per app: confirmations shown, and false-confirmation rate against labels in the task suite (which steps are truly irreversible). Missed irreversible actions are counted and must be zero.
-- Reaction benchmark: a moving-target click test, reporting clicks per minute and median see-to-click time, per tier and per backend.
-- Failure injection for H10: make 50 checks fail on the fixture and report how many one retry recovers.
-- Amendment 2: time-to-done (end of request to goal true) is the headline number of every table, per task, per route and per app; time-to-first-action is a secondary column. Compound tasks (15 repeated ones for H12) and the 30 two-clause requests for H13 are part of the suite.
-
-### WP9 `maps/`
-
-Goal: hand-written app maps and at least 20 routines for Slack, Finder, Safari or Chrome, Mail and System Settings, plus the fixture. Each routine has negatives and an opposite. All load through `reflex-store` and validate with no fatal issue.
-
-Amendment 2: every routine declares a goal state and a verb frame. "Open" routines launch by bundle id.
-
-### WP7 `reflex-match`
-
-Goal: tier 1 streaming matcher over live partial transcripts, tier 2 routing through the decision model, thresholds, and parallel escalation with cancellation. H2 harness: 200 labeled utterances against 40 routines.
-
-- Amendment 2: partials only PREPARE, invisibly. COMMIT happens at the end-of-utterance signal. Irreversible frames prepare nothing with an external effect. This replaces the earlier rule that a reversible routine may fire on a partial.
-- Amendment 2: verb frames restrict matching and the tier 2 choice to the frame's object types; a missing required slot is asked for alone; the whole request is resolved into intents before a route is chosen, and redundant steps are dropped. H13 harness: 30 two-clause requests under three policies (prepare-then-commit, act-on-first-match, wait-then-start).
-- Partials are matched against routine triggers and entity names fuzzily and phonetically, so "slag" still hits "Slack". Specified by the human on 2026-12-15.
-
-### WP8 `reflex-plan`
-
-Goal: tier 3, in two backends chosen per app and recorded in the store, both built on the one `LlmProvider` trait.
-
-- Text plan first: an LLM over the accessibility tree returns a typed plan as constrained output, parsed incrementally so each step reaches the caller as soon as it is complete.
-- Then the realtime session: one persistent session that takes the audio of the held utterance and screen frames and returns actions while it reasons. Frames are change-gated, downscaled and timestamped, and an unchanged frame is never sent.
-- One warm connection opened at session start, with its time reported as the connection clock. Network round trip measured per run.
-- The planner never posts input. Every step goes to the caller, which gates, runs and checks it.
-- Provider implementations behind the trait, keys from the Keychain or the environment, and a scripted fake provider for tests. A survey of the realtime and text models available today, with their terms, comes before any provider is chosen.
-- M4 is done only when both backends run through the gate and the checker and produce learnable traces.
-
-### WP10 `reflex-learn` — Deferred (MVP)
-
-Goal: trace recorder (for both tier 3 backends: each action, the accessibility state before and after it, and each check outcome), one offline LLM call that lifts a verified trace into a routine, shadow mode, promotion after a passing replay with a different slot value and two clean runs, demotion on a failed check, entity cache writes.
-
-### WP11 `reflex-voice`
-
-Goal: push-to-talk and local speech-to-text behind `Transcriber`. English only, local, macOS on Apple Silicon. Specified by the human on 2026-12-15.
-
-- Two models. Live partials and end of utterance: `nvidia/parakeet_realtime_eou_120m-v1`, feeding tier 1. Final transcript: NVIDIA Parakeet TDT 0.6B v2, run on the full utterance once the end-of-utterance token fires, feeding tiers 2 and 3.
-- Push-to-talk first. The microphone is open only while the key is held.
-- One Rust trait, `Transcriber`: partials, an end-of-utterance event, a final transcript. Nothing else in the codebase knows which model is behind it.
-- Both models run through Core ML on the Neural Engine. A minimal Swift shim behind the trait is allowed. No Python at runtime.
-- No audio or transcript leaves the machine. Nothing is written to disk unless logging is switched on.
-- **First task, before any integration: a benchmark on this Mac.** 100 spoken commands of the kind we target. Per option: word error rate, exact-match rate on trigger phrases, time to first partial, time from end of speech to final transcript, memory, CPU. Options: the two-model setup, Parakeet Unified 0.6B alone, Moonshine v2 Medium (MIT, ONNX, CPU). Pick by the numbers and log it in `docs/DECISIONS.md`. Keep the two-model setup unless another option wins on trigger exact-match and latency together.
-- Before starting, verify each model's name, availability and license on its Hugging Face card, and flag anything that blocks commercial use.
-
-### WP12 `reflex-app`
-
-Goal: the `reflex` binary and menu-bar app: overlay showing the next action, confirmations with countdown, settings, history.
-
-- Replies appear as text on the overlay by default.
-- The overlay can point and annotate: circle, arrow, label, each anchored to an accessibility element so it follows the window.
-- Show-me mode: the agent explains and points and never acts.
-- Optional spoken replies, off by default, generated locally with no network call. The microphone is closed while the agent speaks.
-- Overlay text and background colors are adjustable.
-- Amendment 2: on intent recognition the overlay shows the intended outcome at once, before and independent of any action. Nothing visible other than the overlay happens before the end of the utterance.
-
-## Milestones and what blocks them
-
-| Milestone | Content | Needs the human |
+| Path | Model calls | Target |
 |---|---|---|
-| M0 Measure | WP0 shipped, one week of requests labeled, H1 and H2 reported | Yes: a week of real use and labeling |
-| M1 Hands | WP1 to 4, 13, 14 | Accessibility permission for live runs |
-| M2 Reflex | WP6, WP7 tier 1, WP9 | No |
-| M3 Decide | WP5, rest of WP7 | Approval to download model weights |
-| M4 Plan | WP8, text backend then realtime backend | Provider choice and API keys for real calls, and a go-ahead before real screen frames are streamed |
-| M5 Learn | WP10 | API keys for real calls |
-| M6 Product | WP11, WP12, with overlay replies, pointing, show-me mode and optional local speech | Microphone permission, signing identity |
-| M7 Compare | Section 14 of the specification, plus the reaction benchmark and the two confirmation metrics | Real apps, keys, and a go-ahead to send real input |
+| Tier 1 hit, link or OS route | 0 | under 20 ms |
+| Tier 2 hit | 1 local | under 200 ms |
+| Tier 3 | 1 cloud | under 2 s to first action |
+| Check per step | 0 | under 10 ms after the app event |
+| Frame captured to sent | 0 | under 30 ms |
+| Action received to input posted | 0 | under 15 ms |
+| Tier 3 connection ready | 0 | under 1 s, once per session |
 
-The human asked for everything that does not need the week of data to be built now. M0's verdict is still owed before the product is trusted.
+Measured numbers so far, with their decisions: gate evaluation (D26), recognizer phrase preference on synthetic voices, 61% to 87% exact command, key up to final p50 89 ms (D44), and about half of real short commands misheard before that change (D43).
