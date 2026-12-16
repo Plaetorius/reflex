@@ -59,6 +59,7 @@ pub mod phonetic;
 pub mod plan;
 mod template;
 mod tier1;
+pub mod vocab;
 
 pub use candidates::{CandidateItem, CandidateSource, StaticCandidates};
 pub use decision::{Action, Decision, Prepare, RaceReport, ShadowHit, Stage, Undo};

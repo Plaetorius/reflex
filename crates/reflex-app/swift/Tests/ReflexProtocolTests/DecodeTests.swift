@@ -1,0 +1,62 @@
+import XCTest
+@testable import ReflexProtocol
+
+final class DecodeTests: XCTestCase {
+    // Lines exactly as the engine writes them (see the Rust protocol tests).
+    func testHello() throws {
+        let line = #"{"type":"hello","protocol":1,"version":"0.1.0","mode":"dry_run","talk_key":{"name":"right_option","keycode":61},"overlay":{"position":"top","linger_ms":2500},"notes":["speech is off"]}"#
+        guard case .hello(let h) = try EngineMessage.decode(line) else { return XCTFail() }
+        XCTAssertEqual(h.protocolVersion, supportedProtocol)
+        XCTAssertEqual(h.mode, .dryRun)
+        XCTAssertEqual(h.talkKey, TalkKey(name: "right_option", keycode: 61))
+        XCTAssertEqual(h.overlay.lingerMs, 2500)
+        XCTAssertNil(h.spend)
+        XCTAssertEqual(h.notes, ["speech is off"])
+    }
+
+    func testStatusAndLines() throws {
+        XCTAssertEqual(
+            try EngineMessage.decode(#"{"type":"status","state":"done","line":"Done in 12 ms","ms":12,"dry_run":false}"#),
+            .status(state: .done, line: "Done in 12 ms", ms: 12, dryRun: false, reason: nil))
+        XCTAssertEqual(
+            try EngineMessage.decode(#"{"type":"status","state":"failed","line":"Failed: no match","dry_run":false,"reason":"no match"}"#),
+            .status(state: .failed, line: "Failed: no match", ms: nil, dryRun: false, reason: "no match"))
+        XCTAssertEqual(try EngineMessage.decode(#"{"type":"intended","text":"Open Notes"}"#), .intended("Open Notes"))
+        XCTAssertEqual(try EngineMessage.decode(#"{"type":"mode","mode":"real"}"#), .mode(.real))
+        XCTAssertEqual(try EngineMessage.decode(#"{"type":"bye"}"#), .bye)
+    }
+
+    func testConfirm() throws {
+        XCTAssertEqual(
+            try EngineMessage.decode(#"{"type":"confirm","id":3,"description":"Send hello","reasons":["word:send"],"countdown_ms":8000}"#),
+            .confirm(id: 3, description: "Send hello", reasons: ["word:send"], countdownMs: 8000))
+        XCTAssertEqual(
+            try EngineMessage.decode(#"{"type":"confirm_closed","id":3,"confirmed":false,"reason":"timed_out"}"#),
+            .confirmClosed(id: 3, confirmed: false, reason: "timed_out"))
+    }
+
+    func testCorrected() throws {
+        XCTAssertEqual(
+            try EngineMessage.decode(#"{"type":"corrected","text":"send hi to Maria Garcia","parts":[{"text":"send hi to "},{"text":"Maria Garcia","heard":"marie garcia"}]}"#),
+            .corrected(text: "send hi to Maria Garcia", parts: [
+                CorrectedPart(text: "send hi to ", heard: nil),
+                CorrectedPart(text: "Maria Garcia", heard: "marie garcia"),
+            ]))
+        XCTAssertEqual(ShellMessage.undo.encoded(), #"{"type":"undo"}"#)
+        XCTAssertEqual(ShellMessage.edit("open notes").encoded(), #"{"text":"open notes","type":"edit"}"#)
+    }
+
+    func testBadAndUnknownLines() {
+        XCTAssertThrowsError(try EngineMessage.decode("not json"))
+        XCTAssertThrowsError(try EngineMessage.decode(#"{"type":"confirm","id":3}"#))
+        XCTAssertEqual(try EngineMessage.decode(#"{"type":"from_the_future","x":1}"#), .unknown("from_the_future"))
+    }
+
+    func testShellMessagesEncodeAsTheEngineExpects() {
+        XCTAssertEqual(ShellMessage.talkDown.encoded(), #"{"type":"talk_down"}"#)
+        XCTAssertEqual(ShellMessage.confirm(id: 3, yes: false).encoded(), #"{"id":3,"type":"confirm","yes":false}"#)
+        XCTAssertEqual(ShellMessage.setMode(.real).encoded(), #"{"mode":"real","type":"set_mode"}"#)
+        XCTAssertEqual(ShellMessage.hello.encoded(), #"{"protocol":1,"type":"hello"}"#)
+        XCTAssertEqual(ShellMessage.typed("open notes").encoded(), #"{"text":"open notes","type":"typed"}"#)
+    }
+}

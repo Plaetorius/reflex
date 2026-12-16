@@ -1,0 +1,254 @@
+{
+  "command": "cargo run -p reflex-trials -- observe --i-understand-this-drives-real-apps --interval-ms 1000 --snapshots 10",
+  "machine": "Apple M4 (this development machine)",
+  "measured_unix_ms": 1797379578399,
+  "results": [
+    {
+      "app": "calendar",
+      "bundle_id": "com.apple.iCal",
+      "launched_by_trial": true,
+      "ready_ms": 477,
+      "snapshots": 10,
+      "snapshot_errors": {},
+      "snapshot_ms": {
+        "n": 10,
+        "p50": 46.9239375,
+        "p95": 51.269042,
+        "min": 14.514041,
+        "max": 51.269042
+      },
+      "nodes": {
+        "n": 10,
+        "p50": 199.0,
+        "p95": 199.0,
+        "min": 199.0,
+        "max": 199.0
+      },
+      "nodes_seq": [
+        199,
+        199,
+        199,
+        199,
+        199,
+        199,
+        199,
+        199,
+        199,
+        199
+      ],
+      "system_frontmost": false,
+      "last": {
+        "nodes": 199,
+        "max_depth": 6,
+        "roles": {
+          "Application": 1,
+          "Button": 4,
+          "Group": 1,
+          "Image": 1,
+          "Menu": 12,
+          "MenuBar": 1,
+          "MenuBarItem": 7,
+          "MenuItem": 167,
+          "StaticText": 4,
+          "Window": 1
+        },
+        "unlabeled": 21,
+        "secure_fields": 0,
+        "web_area": false,
+        "windows": 1,
+        "focused": {
+          "role": "Window",
+          "subrole": "Dialog",
+          "has_title": true,
+          "title_len": "1-8",
+          "has_value": false,
+          "enabled": true,
+          "focused": true,
+          "secure": false,
+          "children": 9
+        },
+        "modal_nodes": 0,
+        "dialog_subrole_windows": 1,
+        "identifiers": [
+          "MenuBar#main-menu-bar",
+          "MenuBarItem#edit-menu",
+          "MenuBarItem#file-menu",
+          "MenuBarItem#view-menu",
+          "MenuBarItem#window-menu",
+          "MenuItem#NSAlternateQuitMenuItem",
+          "MenuItem#availability-panel-menu-item",
+          "MenuItem#bring-all-front-menu-item",
+          "MenuItem#close-menu-item",
+          "MenuItem#contacts-menu-item",
+          "MenuItem#copy-menu-item",
+          "MenuItem#cut-menu-item",
+          "MenuItem#day-view-menu-item",
+          "MenuItem#decrease-font-menu-item",
+          "MenuItem#delete-menu-item",
+          "MenuItem#duplicate-menu-item",
+          "MenuItem#edit-event-menu-item",
+          "MenuItem#enter-full-screen-menu-item",
+          "MenuItem#export-event-menu-item",
+          "MenuItem#export-menu-item",
+          "MenuItem#find-menu-item",
+          "MenuItem#get-info-menu-item",
+          "MenuItem#go-to-date-menu-item",
+          "MenuItem#go-to-next-occurrence-menu-item",
+          "MenuItem#go-to-previous-occurrence-menu-item",
+          "MenuItem#go-to-today-menu-item",
+          "MenuItem#import-menu-item",
+          "MenuItem#increase-font-menu-item",
+          "MenuItem#keyboard-shortcuts-menu-item",
+          "MenuItem#mark-as-completed-menu-item",
+          "MenuItem#minimize-menu-item",
+          "MenuItem#month-view-menu-item",
+          "MenuItem#new-event-menu-item",
+          "MenuItem#next-menu-item",
+          "MenuItem#paste-menu-item",
+          "MenuItem#previous-menu-item",
+          "MenuItem#print-menu-item",
+          "MenuItem#redo-menu-item",
+          "MenuItem#select-all-menu-item",
+          "MenuItem#share-menu-item",
+          "MenuItem#show-all-day-events-menu-item",
+          "MenuItem#show-completed-reminders-menu-item",
+          "MenuItem#show-declined-events-menu-item",
+          "MenuItem#show-inspector-menu-item",
+          "MenuItem#show-list-view-menu-item",
+          "MenuItem#show-notifications-menu-item",
+          "MenuItem#show-travel-time-menu-item",
+          "MenuItem#stop-sharing-menu-item",
+          "MenuItem#undo-menu-item",
+          "MenuItem#week-view-menu-item",
+          "MenuItem#year-view-menu-item",
+          "MenuItem#zoom-menu-item",
+          "StaticText#splash-screen-subtitle-field",
+          "StaticText#splash-screen-title-field"
+        ],
+        "with_identifier": 167
+      },
+      "unlabeled_share": 0.10552763819095477,
+      "hit_node_cap": false,
+      "hit_depth_cap": false,
+      "hit_time_budget": false,
+      "frontmost": false,
+      "window_title_present": true,
+      "events": {
+        "listened_ms": 3005,
+        "subscribe_ms": 1.373041,
+        "total": 0,
+        "kinds": {},
+        "per_sec": 0.0,
+        "error": null
+      },
+      "probes": [
+        {
+          "name": "window",
+          "predicate": "exists(role=Window)",
+          "outcome": true,
+          "eval_us": 25
+        },
+        {
+          "name": "frontmost",
+          "predicate": "frontmost(com.apple.iCal)",
+          "outcome": false,
+          "eval_us": 0
+        },
+        {
+          "name": "radio_group",
+          "predicate": "exists(role=RadioGroup)",
+          "outcome": false,
+          "eval_us": 17
+        },
+        {
+          "name": "radio_day",
+          "predicate": "exists(role=RadioButton, title=\"Day\")",
+          "outcome": false,
+          "eval_us": 17
+        },
+        {
+          "name": "radio_week",
+          "predicate": "exists(role=RadioButton, title=\"Week\")",
+          "outcome": false,
+          "eval_us": 16
+        },
+        {
+          "name": "radio_month",
+          "predicate": "exists(role=RadioButton, title=\"Month\")",
+          "outcome": false,
+          "eval_us": 16
+        },
+        {
+          "name": "radio_year",
+          "predicate": "exists(role=RadioButton, title=\"Year\")",
+          "outcome": false,
+          "eval_us": 16
+        },
+        {
+          "name": "week_selected",
+          "predicate": "value(role=RadioButton, title=\"Week\") == \"1\"",
+          "outcome": false,
+          "eval_us": 16
+        },
+        {
+          "name": "month_selected",
+          "predicate": "value(role=RadioButton, title=\"Month\") == \"1\"",
+          "outcome": false,
+          "eval_us": 16
+        },
+        {
+          "name": "menu_day",
+          "predicate": "exists(role=MenuItem, title=\"Day\")",
+          "outcome": false,
+          "eval_us": 113
+        },
+        {
+          "name": "menu_week",
+          "predicate": "exists(role=MenuItem, title=\"Week\")",
+          "outcome": false,
+          "eval_us": 108
+        },
+        {
+          "name": "menu_month",
+          "predicate": "exists(role=MenuItem, title=\"Month\")",
+          "outcome": false,
+          "eval_us": 107
+        },
+        {
+          "name": "menu_year",
+          "predicate": "exists(role=MenuItem, title=\"Year\")",
+          "outcome": false,
+          "eval_us": 108
+        },
+        {
+          "name": "menu_go_to_today",
+          "predicate": "exists(role=MenuItem, title=\"Go to Today\")",
+          "outcome": true,
+          "eval_us": 108
+        },
+        {
+          "name": "button_today",
+          "predicate": "exists(role=Button, title=\"Today\")",
+          "outcome": false,
+          "eval_us": 18
+        },
+        {
+          "name": "search_field",
+          "predicate": "exists(role=TextField)",
+          "outcome": false,
+          "eval_us": 16
+        },
+        {
+          "name": "web_area",
+          "predicate": "exists(role=WebArea)",
+          "outcome": false,
+          "eval_us": 16
+        }
+      ],
+      "notes": [
+        "1 window(s) with a dialog subrole: reflex-act's dialog context treats every target inside as in a dialog",
+        "quit after observing (the trial launched it)"
+      ]
+    }
+  ]
+}

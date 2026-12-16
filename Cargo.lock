@@ -1889,6 +1889,7 @@ dependencies = [
 name = "reflex-act"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "fixture-app",
  "objc2",
  "objc2-app-kit",
@@ -1905,9 +1906,6 @@ name = "reflex-app"
 version = "0.1.0"
 dependencies = [
  "fixture-app",
- "objc2",
- "objc2-app-kit",
- "objc2-foundation",
  "reflex-act",
  "reflex-ax",
  "reflex-gate",
@@ -2034,8 +2032,6 @@ name = "reflex-trials"
 version = "0.1.0"
 dependencies = [
  "fixture-app",
- "objc2-app-kit",
- "objc2-foundation",
  "reflex-act",
  "reflex-ax",
  "reflex-gate",

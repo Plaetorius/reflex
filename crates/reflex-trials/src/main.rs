@@ -1,0 +1,139 @@
+//! `reflex-trials`: real-app trials (D29). See the crate README.
+//!
+//! ```text
+//! reflex-trials observe [--apps fixture,notes,obsidian] [--snapshots 10] [--idle-secs 3] [--dump] --i-understand-this-drives-real-apps
+//! reflex-trials act [--apps ...] [--runs 5] [--real] --i-understand-this-drives-real-apps
+//! reflex-trials validate
+//! ```
+
+use std::process::ExitCode;
+
+/// The flag every command that reaches a real app needs.
+const CONSENT: &str = "--i-understand-this-drives-real-apps";
+
+/// Parsed command line.
+#[derive(Debug, Default)]
+struct Args {
+    cmd: String,
+    apps: Vec<String>,
+    snapshots: usize,
+    idle_secs: u64,
+    runs: usize,
+    dump: bool,
+    budget_ms: Option<u64>,
+    interval_ms: u64,
+    tag: Option<String>,
+    routes: Option<Vec<usize>>,
+    max_nodes: Option<usize>,
+    real: bool,
+    consent: bool,
+}
+
+fn parse() -> Result<Args, String> {
+    let mut a = Args {
+        snapshots: 10,
+        idle_secs: 3,
+        runs: 5,
+        ..Default::default()
+    };
+    let mut it = std::env::args().skip(1);
+    a.cmd = it.next().unwrap_or_else(|| "help".into());
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
+        match arg.as_str() {
+            "--apps" => {
+                a.apps = value("--apps")?
+                    .split(',')
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            }
+            "--snapshots" => {
+                a.snapshots = value("--snapshots")?
+                    .parse()
+                    .map_err(|_| "bad --snapshots")?
+            }
+            "--idle-secs" => {
+                a.idle_secs = value("--idle-secs")?
+                    .parse()
+                    .map_err(|_| "bad --idle-secs")?
+            }
+            "--runs" => a.runs = value("--runs")?.parse().map_err(|_| "bad --runs")?,
+            "--dump" => a.dump = true,
+            "--interval-ms" => {
+                a.interval_ms = value("--interval-ms")?
+                    .parse()
+                    .map_err(|_| "bad --interval-ms")?
+            }
+            "--tag" => a.tag = Some(value("--tag")?),
+            "--routes" => {
+                a.routes = Some(
+                    value("--routes")?
+                        .split(',')
+                        .map(|x| x.trim().parse::<usize>().map_err(|_| "bad --routes"))
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+            "--budget-ms" => {
+                a.budget_ms = Some(
+                    value("--budget-ms")?
+                        .parse()
+                        .map_err(|_| "bad --budget-ms")?,
+                )
+            }
+            "--max-nodes" => {
+                a.max_nodes = Some(
+                    value("--max-nodes")?
+                        .parse()
+                        .map_err(|_| "bad --max-nodes")?,
+                )
+            }
+            "--real" => a.real = true,
+            CONSENT => a.consent = true,
+            other => return Err(format!("unknown argument {other:?}")),
+        }
+    }
+    Ok(a)
+}
+
+fn main() -> ExitCode {
+    let args = match parse() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = match args.cmd.as_str() {
+        "validate" => cli::validate(),
+        "observe" | "act" if !args.consent => Err(format!(
+            "{} reaches real apps (Notes, Obsidian). Rerun with {CONSENT} if you mean it.",
+            args.cmd
+        )),
+        #[cfg(target_os = "macos")]
+        "observe" => cli::observe(&args),
+        #[cfg(target_os = "macos")]
+        "act" => cli::act(&args),
+        "help" | "--help" | "-h" => {
+            println!("{}", HELP);
+            Ok(())
+        }
+        other => Err(format!("unknown command {other:?}\n{HELP}")),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+const HELP: &str = "usage:
+  reflex-trials validate
+  reflex-trials observe [--apps fixture,notes,obsidian] [--snapshots N] [--idle-secs S] [--dump] [--interval-ms MS] [--tag NAME] [--budget-ms MS] [--max-nodes N] --i-understand-this-drives-real-apps
+  reflex-trials act [--apps fixture,notes,obsidian] [--runs N] [--routes 0,1] [--real] [--budget-ms MS] [--max-nodes N] [--tag NAME] --i-understand-this-drives-real-apps
+
+observe is read-only. act is a dry run unless --real is given.";
+
+mod cli;

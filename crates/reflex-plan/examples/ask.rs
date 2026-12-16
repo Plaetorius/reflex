@@ -5,17 +5,21 @@
 //!
 //! ```text
 //! cargo run -p reflex-plan --features anthropic --example ask -- "open the conversation with Maria"
+//! cargo run -p reflex-plan --features anthropic --example ask -- --vocab 100 "type hello"
 //! ```
+//!
+//! `--vocab N` adds a vocabulary block of N public software names (at most
+//! 100), to measure what it adds to the input tokens.
 //!
 //! Steps are validated and printed, never run: the executor is not a
 //! dependency of this crate, so each step is answered `not_run`.
 
 use fixture_app::FixtureWorld;
 use reflex_plan::anthropic::{default_key_source, AnthropicConfig, AnthropicProvider};
-use reflex_plan::{PlannerConfig, TextPlanner};
+use reflex_plan::{PlannerConfig, TextPlanner, Vocabulary};
 use reflex_types::{
     now_unix_ms, AxSource, AxTree, CancelToken, Feedback, Frame, LlmProvider, Observer,
-    PlanBackend, PlanEvent, PlanRequest, Planner,
+    PlanBackend, PlanEvent, PlanRequest, Planner, Term, TermSource,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -32,8 +36,26 @@ impl Observer for Fixture {
     }
 }
 
+/// 100 public software names, for `--vocab`.
+const NAMES: &str = "Slack Xcode Safari Finder Notes Obsidian Figma Notion Spotify Zoom \
+    VSCode iTerm2 Docker Postman TablePlus Raycast Alfred Arc Chrome Firefox \
+    NextJS React Vue Svelte Angular Tailwind Vite Webpack esbuild Rollup \
+    TypeScript Deno Bun NodeJS npm pnpm Yarn Prettier ESLint Jest \
+    Vitest Playwright Cypress Storybook Prisma Drizzle tRPC GraphQL Apollo Redux \
+    Zustand Tokio serde_json reqwest ureq rustls clap anyhow thiserror tracing \
+    Axum Actix Rocket Diesel SQLx Rayon crossbeam parking_lot once_cell regex \
+    NumPy pandas PyTorch TensorFlow scikit-learn FastAPI Django Flask Pydantic Poetry \
+    Kubernetes Terraform Ansible Grafana Prometheus PostgreSQL SQLite Redis MongoDB Kafka \
+    GitHub GitLab Bitbucket Jira Linear Sentry Datadog Vercel Netlify Cloudflare";
+
 fn main() {
-    let request: String = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut vocab = 0usize;
+    if args.first().map(String::as_str) == Some("--vocab") && args.len() >= 2 {
+        vocab = args[1].parse().unwrap_or(0);
+        args.drain(..2);
+    }
+    let request: String = args.join(" ");
     if request.trim().is_empty() {
         eprintln!("usage: ask <request>");
         std::process::exit(2);
@@ -86,7 +108,18 @@ fn main() {
         }
         Feedback::NotRun
     };
-    let result = planner.plan(&req, &world, &cancel, &mut on_event);
+    let result = if vocab > 0 {
+        let terms = NAMES
+            .split_whitespace()
+            .take(vocab)
+            .map(|n| Term::new(n, TermSource::Project))
+            .collect();
+        let v = Vocabulary::new(terms);
+        println!("vocabulary: {} terms", v.lines(None).len());
+        planner.plan_with_vocabulary(&req, &v, &world, &cancel, &mut on_event)
+    } else {
+        planner.plan(&req, &world, &cancel, &mut on_event)
+    };
     let total = t0.elapsed();
     match &result {
         Ok(u) => println!(

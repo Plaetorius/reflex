@@ -257,9 +257,14 @@ fn typed_text_with_a_control_character_is_refused_before_the_gate() {
             out.status
         );
         assert!(out.record.gate.is_none());
-        let error = out.record.error.unwrap_or_default();
-        assert!(error.contains("control character"), "{error}");
-        assert!(!error.contains(text), "the text itself is not quoted");
+        let shown = match &out.status {
+            StepStatus::Failed(e) => e.to_string(),
+            _ => String::new(),
+        };
+        assert!(shown.contains("control character"), "{shown}");
+        assert!(!shown.contains(text), "the text itself is not quoted");
+        // The record keeps the kind only.
+        assert_eq!(out.record.error.as_deref(), Some("failed: invalid"));
     }
     assert!(world.action_log().is_empty());
     assert_eq!(rig.confirmer.calls(), 0);

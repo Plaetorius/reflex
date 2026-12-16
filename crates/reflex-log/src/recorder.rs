@@ -2,11 +2,13 @@
 //! [`reflex_types::Recorder`] and appends what the app did to the same file
 //! the CLI labels and reports on.
 
+use crate::corrections;
 use crate::error::Result;
-use crate::hash::Hasher;
+use crate::hash::{Hasher, SALT_FILE};
 use crate::record::Record;
-use crate::store::{Store, ACTIONS_FILE};
-use reflex_types::{ActionRecord, Recorder, RequestRecord};
+use crate::sound;
+use crate::store::{Store, ACTIONS_FILE, CORRECTIONS_FILE, REQUESTS_FILE, SOUNDS_FILE};
+use reflex_types::{ActionRecord, CorrectionRecord, Recorder, RequestRecord, SoundRecord};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -42,17 +44,25 @@ pub fn hash_from_env() -> bool {
 }
 
 /// Appends each [`RequestRecord`] as one JSON line (`kind: run`) to the
-/// request log, and, when enabled, each [`ActionRecord`] to a second file.
+/// request log, each [`SoundRecord`] to `sounds.jsonl` beside it, each
+/// [`CorrectionRecord`] to `corrections.jsonl`, and, when
+/// enabled, each [`ActionRecord`] to `actions.jsonl`.
+///
+/// [`RequestLog::off`] is the log switched off: it writes nothing at all,
+/// sounds and corrections included.
 ///
 /// Safe to share between threads (`Send + Sync`). Every append takes the
-/// log's shared lock, opens the file afresh and writes the whole line at
-/// once, so it never interleaves with other appenders and never lands on a
-/// file that a `label` rewrite is replacing. [`Recorder`] methods cannot
+/// file's exclusive lock, opens the file afresh and writes the whole line
+/// at once, so it never interleaves with other appenders and never lands on
+/// a file that a `label` rewrite is replacing. [`Recorder`] methods cannot
 /// return errors: failures are counted in [`RequestLog::errors`], and the
 /// `write_*` methods return them.
 #[derive(Debug)]
 pub struct RequestLog {
-    requests: Store,
+    /// `None` when the log is off.
+    requests: Option<Store>,
+    sounds: Option<Store>,
+    corrections: Option<Store>,
     actions: Option<Store>,
     hasher: Option<Hasher>,
     errors: AtomicU64,
@@ -80,15 +90,45 @@ impl RequestLog {
             actions: options
                 .record_actions
                 .then(|| Store::new(dir.join(ACTIONS_FILE))),
-            requests: Store::new(path),
+            sounds: Some(Store::new(dir.join(SOUNDS_FILE))),
+            corrections: Some(Store::new(dir.join(CORRECTIONS_FILE))),
+            requests: Some(Store::new(path)),
             hasher,
             errors: AtomicU64::new(0),
         })
     }
 
-    /// The request log file.
+    /// The log switched off: every method succeeds and writes nothing, no
+    /// file or directory is created.
+    pub fn off() -> Self {
+        RequestLog {
+            requests: None,
+            sounds: None,
+            corrections: None,
+            actions: None,
+            hasher: None,
+            errors: AtomicU64::new(0),
+        }
+    }
+
+    /// True unless this is [`RequestLog::off`].
+    pub fn is_on(&self) -> bool {
+        self.requests.is_some()
+    }
+
+    /// The request log file; empty when the log is off.
     pub fn path(&self) -> &Path {
-        self.requests.path()
+        self.requests.as_ref().map_or(Path::new(""), Store::path)
+    }
+
+    /// The correction log file, when the log is on.
+    pub fn corrections_path(&self) -> Option<&Path> {
+        self.corrections.as_ref().map(Store::path)
+    }
+
+    /// The sound log file, when the log is on.
+    pub fn sounds_path(&self) -> Option<&Path> {
+        self.sounds.as_ref().map(Store::path)
     }
 
     /// The action log file, when actions are recorded.
@@ -98,12 +138,37 @@ impl RequestLog {
 
     /// Appends one request record.
     pub fn write_request(&self, run: &RequestRecord) -> Result<()> {
+        let Some(store) = &self.requests else {
+            return Ok(());
+        };
         let mut record = Record::from_run(run);
         if let Some(h) = &self.hasher {
             record.text = h.hash(&run.request);
             record.hashed = true;
         }
-        self.requests.append(&record)
+        store.append(&record)
+    }
+
+    /// Appends one correction record to `corrections.jsonl`. In hashed mode
+    /// the raw and corrected transcripts and each heard and canonical text
+    /// are hashed with the request salt.
+    pub fn write_correction(&self, record: &CorrectionRecord) -> Result<()> {
+        let Some(store) = &self.corrections else {
+            return Ok(());
+        };
+        store.append_json(&corrections::for_storage(record, self.hasher.as_ref()))
+    }
+
+    /// Appends one sound record to `sounds.jsonl`: vectors packed as
+    /// base64 little-endian `f32` with their dimension, never audio or a
+    /// transcript. In hashed mode each entity name is hashed with the same
+    /// salt as the requests.
+    pub fn write_sound(&self, sound: &SoundRecord) -> Result<()> {
+        let Some(store) = &self.sounds else {
+            return Ok(());
+        };
+        let line = sound::encode(sound, self.hasher.as_ref());
+        store.append_raw_line(line.as_bytes())
     }
 
     /// Appends one action record, when actions are recorded. In hashed mode
@@ -144,4 +209,37 @@ impl Recorder for RequestLog {
     fn record_request(&self, record: &RequestRecord) {
         self.count(self.write_request(record));
     }
+
+    fn record_sound(&self, record: &SoundRecord) {
+        self.count(self.write_sound(record));
+    }
+
+    fn record_correction(&self, record: &CorrectionRecord) {
+        self.count(self.write_correction(record));
+    }
+}
+
+/// Deletes the request log at `requests_path` and everything kept beside
+/// it: `sounds.jsonl`, `corrections.jsonl`, `actions.jsonl` and the hash
+/// salt. Each log is
+/// removed under its own exclusive lock. Returns the file names removed.
+/// Writers that append afterwards start new, empty files.
+pub fn forget(requests_path: &Path) -> Result<Vec<&'static str>> {
+    let mut removed = Vec::new();
+    let sibling = |name: &str| requests_path.with_file_name(name);
+    if Store::new(requests_path).remove()? {
+        removed.push(REQUESTS_FILE);
+    }
+    for name in [SOUNDS_FILE, CORRECTIONS_FILE, ACTIONS_FILE] {
+        if Store::new(sibling(name)).remove()? {
+            removed.push(name);
+        }
+    }
+    let salt = sibling(SALT_FILE);
+    match std::fs::remove_file(&salt) {
+        Ok(()) => removed.push(SALT_FILE),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(crate::Error::io("delete", &salt)(e)),
+    }
+    Ok(removed)
 }

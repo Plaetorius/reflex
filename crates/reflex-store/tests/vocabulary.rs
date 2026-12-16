@@ -1,0 +1,452 @@
+//! The vocabulary (D35): terms, spoken forms, aliases, project terms.
+
+use reflex_store::{
+    project_terms, InstalledApp, SqliteStore, Startup, UserFiles, HAND_WRITTEN_CONFIDENCE,
+    SCHEMA_VERSION,
+};
+use reflex_types::{
+    Alias, AliasOrigin, Entity, ResolvedBy, SlotType, Store, StoreError, Term, TermSource,
+};
+use std::cell::RefCell;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn app(name: &str, bundle: &str) -> InstalledApp {
+    InstalledApp {
+        name: name.into(),
+        bundle_id: bundle.into(),
+        path: PathBuf::from(format!("{name}.app")),
+    }
+}
+
+fn learned(heard: &str) -> Alias {
+    Alias {
+        heard: heard.into(),
+        confidence: 0.6,
+        learned_from: AliasOrigin::UserCorrection,
+    }
+}
+
+fn term<'a>(vocab: &'a [Term], canonical: &str) -> Option<&'a Term> {
+    vocab.iter().find(|t| t.canonical == canonical)
+}
+
+/// A generator that records every call.
+struct Gen(RefCell<Vec<String>>);
+
+impl Gen {
+    fn new() -> Self {
+        Gen(RefCell::new(Vec::new()))
+    }
+    fn forms(&self, s: &str) -> Vec<String> {
+        self.0.borrow_mut().push(s.to_owned());
+        vec![s.to_lowercase(), format!("{} app", s.to_lowercase())]
+    }
+}
+
+fn startup(dir: &Path, apps: Vec<InstalledApp>) -> Startup {
+    Startup {
+        user: Some(UserFiles::in_dir(dir)),
+        installed_apps: apps,
+        verbose: false,
+    }
+}
+
+#[test]
+fn migration_adds_the_vocabulary_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    drop(SqliteStore::open(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "DROP TABLE terms; DROP TABLE term_aliases; DROP TABLE vocab_version;
+         UPDATE schema_version SET version = 4;",
+    )
+    .unwrap();
+    drop(conn);
+    let store = SqliteStore::open(&path).unwrap();
+    assert_eq!(SCHEMA_VERSION, 5);
+    assert_eq!(store.schema_version().unwrap(), 5);
+    assert_eq!(store.vocabulary_version().unwrap(), 0);
+    assert!(store
+        .add_term(&Term::new("Reflex", TermSource::User))
+        .unwrap());
+    assert_eq!(store.vocabulary().unwrap().len(), 1);
+}
+
+#[test]
+fn on_screen_terms_are_refused() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let err = store
+        .add_term(&Term::new("Quarterly", TermSource::OnScreen))
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Invalid(_)), "{err:?}");
+    let err = store
+        .set_project_terms(
+            Path::new("."),
+            &[Term::new("Quarterly", TermSource::OnScreen)],
+            &|_| Vec::new(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Invalid(_)));
+    assert!(store.vocabulary().unwrap().is_empty());
+}
+
+#[test]
+fn start_up_adds_app_and_entity_terms_and_generates_forms_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = UserFiles::in_dir(dir.path());
+    fs::create_dir_all(&files.routes_dir).unwrap();
+    fs::write(
+        &files.entities_file,
+        "- { name: Jack Smith, aliases: [jacky], app: slack, kind: contact, id: { user_id: U1 } }\n",
+    )
+    .unwrap();
+    let st = startup(
+        dir.path(),
+        vec![
+            app("Obsidian", "md.obsidian"),
+            app("Notes", "com.apple.Notes"),
+        ],
+    );
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .put_entity(&Entity {
+            name: "design".into(),
+            app: "slack".into(),
+            kind: SlotType::Channel,
+            ids: Default::default(),
+            resolved_by: ResolvedBy::Api,
+            last_used: None,
+        })
+        .unwrap();
+    let g = Gen::new();
+    store
+        .load_at_start_with_vocabulary(&st, &|s| g.forms(s))
+        .unwrap();
+    let mut called = g.0.borrow().clone();
+    called.sort();
+    assert_eq!(called, ["Jack Smith", "Notes", "Obsidian", "design"]);
+
+    let vocab = store.vocabulary().unwrap();
+    let obsidian = term(&vocab, "Obsidian").unwrap();
+    assert_eq!(obsidian.source, TermSource::InstalledApp);
+    assert_eq!(obsidian.spoken_forms, ["obsidian", "obsidian app"]);
+    let jack = term(&vocab, "Jack Smith").unwrap();
+    assert_eq!(jack.source, TermSource::Entity);
+    assert_eq!(jack.aliases.len(), 1);
+    assert_eq!(jack.aliases[0].heard, "jacky");
+    assert_eq!(jack.aliases[0].learned_from, AliasOrigin::HandWritten);
+    assert!(term(&vocab, "jacky").is_none(), "an alias is not a term");
+    assert_eq!(term(&vocab, "design").unwrap().source, TermSource::Entity);
+
+    // A reload neither regenerates nor changes anything.
+    let version = store.vocabulary_version().unwrap();
+    g.0.borrow_mut().clear();
+    store.reload_with_vocabulary(&st, &|s| g.forms(s)).unwrap();
+    assert!(g.0.borrow().is_empty());
+    assert_eq!(store.vocabulary_version().unwrap(), version);
+
+    // An undo never lowers a hand-written alias.
+    let kept = store
+        .set_alias_confidence("Jack Smith", "jacky", 0.1)
+        .unwrap();
+    assert_eq!(kept, HAND_WRITTEN_CONFIDENCE);
+}
+
+#[test]
+fn a_gone_term_is_removed_unless_learned_or_used_then_kept_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let apps = vec![
+        app("Alpha", "dev.example.alpha"),
+        app("Beta", "dev.example.beta"),
+        app("Gamma", "dev.example.gamma"),
+    ];
+    let store = SqliteStore::open_in_memory().unwrap();
+    let none = |_: &str| Vec::new();
+    store
+        .load_at_start_with_vocabulary(&startup(dir.path(), apps), &none)
+        .unwrap();
+    assert_eq!(store.add_alias("Beta", &learned("better")).unwrap(), None);
+    store.touch_term("Gamma", 1_000).unwrap();
+
+    let v0 = store.vocabulary_version().unwrap();
+    store
+        .reload_with_vocabulary(&startup(dir.path(), Vec::new()), &none)
+        .unwrap();
+    assert!(store.vocabulary_version().unwrap() > v0);
+    let vocab = store.vocabulary().unwrap();
+    assert!(term(&vocab, "Alpha").is_none());
+    assert_eq!(term(&vocab, "Beta").unwrap().aliases[0].heard, "better");
+    assert_eq!(term(&vocab, "Gamma").unwrap().last_used, Some(1_000));
+
+    store.forget_vocabulary().unwrap();
+    let vocab = store.vocabulary().unwrap();
+    assert!(vocab.is_empty(), "{vocab:?}");
+}
+
+#[test]
+fn forget_clears_learned_aliases_and_use_and_keeps_generated_terms() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let mut t = Term::new("Reflex", TermSource::User);
+    t.spoken_forms = vec!["reflex".into()];
+    store.add_term(&t).unwrap();
+    store.add_alias("Reflex", &learned("reflects")).unwrap();
+    store
+        .add_alias(
+            "Reflex",
+            &Alias {
+                heard: "re flex".into(),
+                confidence: 0.2,
+                learned_from: AliasOrigin::HandWritten,
+            },
+        )
+        .unwrap();
+    store.touch_term("Reflex", 5).unwrap();
+    store.forget_vocabulary().unwrap();
+    let vocab = store.vocabulary().unwrap();
+    let r = term(&vocab, "Reflex").unwrap();
+    assert_eq!(r.last_used, None);
+    assert_eq!(r.spoken_forms, ["reflex"]);
+    assert_eq!(r.aliases.len(), 1);
+    assert_eq!(r.aliases[0].heard, "re flex");
+    assert_eq!(r.aliases[0].confidence, HAND_WRITTEN_CONFIDENCE);
+}
+
+#[test]
+fn an_alias_means_one_canonical_and_the_owner_is_returned() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .add_term(&Term::new("Slack", TermSource::User))
+        .unwrap();
+    store
+        .add_term(&Term::new("Slick", TermSource::User))
+        .unwrap();
+    assert_eq!(store.add_alias("Slack", &learned("Slag")).unwrap(), None);
+    assert_eq!(
+        store.add_alias("Slick", &learned("slag")).unwrap(),
+        Some("Slack".to_owned())
+    );
+    assert!(matches!(
+        store.add_alias("Nope", &learned("x")).unwrap_err(),
+        StoreError::NotFound(_)
+    ));
+    assert_eq!(
+        store.set_alias_confidence("Slack", "slag", 0.3).unwrap(),
+        0.3
+    );
+    assert!(store.set_alias_confidence("Slick", "slag", 0.3).is_err());
+    assert!(store.remove_alias("SLAG").unwrap());
+    assert_eq!(store.add_alias("Slick", &learned("slag")).unwrap(), None);
+}
+
+#[test]
+fn the_same_canonical_from_two_sources_merges_into_one_term() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let mut a = Term::new("Notes", TermSource::InstalledApp);
+    a.spoken_forms = vec!["notes".into()];
+    let mut b = Term::new("Notes", TermSource::Entity);
+    b.spoken_forms = vec!["the notes".into(), "notes".into()];
+    store.add_term(&a).unwrap();
+    store.add_term(&b).unwrap();
+    assert!(
+        !store.add_term(&a).unwrap(),
+        "an existing row is not replaced"
+    );
+    let vocab = store.vocabulary().unwrap();
+    assert_eq!(vocab.len(), 1);
+    assert_eq!(vocab[0].source, TermSource::Entity);
+    assert_eq!(vocab[0].spoken_forms, ["the notes", "notes"]);
+}
+
+#[test]
+fn extra_forms_are_added_once_by_a_background_job() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .add_term(&Term::new("Obsidian", TermSource::InstalledApp))
+        .unwrap();
+    store
+        .add_term(&Term::new("Jack", TermSource::Entity))
+        .unwrap();
+    let todo = store
+        .terms_without_extra_forms(Some(TermSource::InstalledApp))
+        .unwrap();
+    assert_eq!(todo.len(), 1);
+    assert_eq!(todo[0].canonical, "Obsidian");
+    store
+        .add_spoken_forms("Obsidian", &["ob sidian".into(), "Obsidian".into()])
+        .unwrap();
+    assert!(store
+        .terms_without_extra_forms(Some(TermSource::InstalledApp))
+        .unwrap()
+        .is_empty());
+    assert_eq!(store.terms_without_extra_forms(None).unwrap().len(), 1);
+    let vocab = store.vocabulary().unwrap();
+    assert_eq!(
+        term(&vocab, "Obsidian").unwrap().spoken_forms,
+        ["ob sidian", "obsidian"]
+    );
+    assert!(store.add_spoken_forms("Nope", &[]).is_err());
+}
+
+fn fake_project(root: &Path) -> PathBuf {
+    let dir = root.join("my-project");
+    fs::create_dir_all(dir.join(".git")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"my-project\"\n\n[dependencies]\nserde = { version = \"1\" }\ntokio.workspace = true\n\n[dev-dependencies]\ntempfile = \"3\" # tests\n\n[dependencies.rusqlite]\nversion = \"0.39\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name":"x","dependencies":{"next":"14","@types/node":"20"},"devDependencies":{"vitest":"1"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("pyproject.toml"),
+        "[project]\nname = \"x\"\ndependencies = [\n  \"requests>=2\",\n  \"numpy\",\n]\n\n[tool.poetry.dependencies]\npython = \"^3.11\"\npandas = \"*\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("requirements.txt"),
+        "# pinned\nflask==3.0\n-r other.txt\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("go.mod"),
+        "module example.com/x\n\nrequire github.com/spf13/cobra v1.8.0\nrequire (\n\tgithub.com/example/thing/v2 v2.0.0 // indirect\n)\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("Package.swift"),
+        "dependencies: [\n  .package(url: \"https://github.com/apple/swift-argument-parser.git\", from: \"1.0.0\"),\n]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join(".git").join("config"),
+        "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = git@github.com:someone/glider-repo.git\n",
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn project_terms_reads_only_names_from_the_manifests() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = fake_project(root.path());
+    let names: Vec<String> = project_terms(&dir)
+        .unwrap()
+        .into_iter()
+        .inspect(|t| assert_eq!(t.source, TermSource::Project))
+        .map(|t| t.canonical)
+        .collect();
+    for want in [
+        "my-project",
+        "serde",
+        "tokio",
+        "tempfile",
+        "rusqlite",
+        "next",
+        "@types/node",
+        "vitest",
+        "requests",
+        "numpy",
+        "pandas",
+        "flask",
+        "cobra",
+        "thing",
+        "swift-argument-parser",
+        "glider-repo",
+    ] {
+        assert!(
+            names.contains(&want.to_owned()),
+            "{want} missing from {names:?}"
+        );
+    }
+    for never in ["python", "version", "name", "x"] {
+        assert!(!names.contains(&never.to_owned()), "{never} in {names:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn project_terms_never_follows_a_symbolic_link_out() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = root.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(
+        outside.join("Cargo.toml"),
+        "[dependencies]\nsecretdep = \"1\"\n",
+    )
+    .unwrap();
+    let dir = root.path().join("proj");
+    fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(outside.join("Cargo.toml"), dir.join("Cargo.toml")).unwrap();
+    let names: Vec<String> = project_terms(&dir)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.canonical)
+        .collect();
+    assert_eq!(names, ["proj"]);
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    assert!(project_terms(&link).is_err());
+}
+
+#[test]
+fn project_terms_refuses_root_and_home() {
+    assert!(project_terms(Path::new("/")).is_err());
+    if let Some(home) = std::env::var_os("HOME") {
+        assert!(project_terms(Path::new(&home)).is_err());
+    }
+}
+
+#[test]
+fn project_terms_are_kept_per_project_under_a_hash() {
+    let root = tempfile::tempdir().unwrap();
+    let a = fake_project(root.path());
+    let b = root.path().join("other");
+    fs::create_dir_all(&b).unwrap();
+    fs::write(b.join("requirements.txt"), "flask\nnumpy\n").unwrap();
+    let store = SqliteStore::open_in_memory().unwrap();
+    let none = |_: &str| Vec::new();
+    store
+        .set_project_terms(&a, &project_terms(&a).unwrap(), &none)
+        .unwrap();
+    store
+        .set_project_terms(&b, &project_terms(&b).unwrap(), &none)
+        .unwrap();
+    // Project b drops numpy; project a still has it.
+    fs::write(b.join("requirements.txt"), "flask\n").unwrap();
+    store
+        .set_project_terms(&b, &project_terms(&b).unwrap(), &none)
+        .unwrap();
+    let vocab = store.vocabulary().unwrap();
+    assert!(term(&vocab, "numpy").is_some());
+    assert!(term(&vocab, "other").is_some());
+    // Project a is emptied: numpy is gone everywhere, flask stays for b.
+    store.set_project_terms(&a, &[], &none).unwrap();
+    let vocab = store.vocabulary().unwrap();
+    assert!(term(&vocab, "numpy").is_none());
+    assert!(term(&vocab, "flask").is_some());
+
+    // No path is stored, only hashes.
+    let db = root.path().join("db.sqlite");
+    let file_store = SqliteStore::open(&db).unwrap();
+    file_store
+        .set_project_terms(&a, &project_terms(&a).unwrap(), &none)
+        .unwrap();
+    drop(file_store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let projects: Vec<String> = conn
+        .prepare("SELECT projects FROM terms")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let root_text = root.path().to_string_lossy().into_owned();
+    assert!(projects
+        .iter()
+        .all(|p| !p.contains(&root_text) && !p.contains('/')));
+}

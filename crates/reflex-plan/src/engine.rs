@@ -5,6 +5,7 @@
 use crate::parser::{LineParser, DEFAULT_MAX_LINE_BYTES, DEFAULT_MAX_STEPS};
 use crate::prompt::{self, TurnLimits};
 use crate::validate::Validator;
+use crate::vocabulary::Vocabulary;
 use crate::wire::{LineError, WireLine};
 use reflex_types::{
     now_unix_ms, AppMap, CancelToken, Feedback, LlmError, LlmProvider, LlmSession, LlmUsage,
@@ -269,6 +270,7 @@ impl Core {
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(PlanEvent) -> Feedback,
         reconnect: bool,
+        vocabulary: Option<&Vocabulary>,
     ) -> Result<LlmUsage, PlanError> {
         let _one_at_a_time = lock(&self.run_lock);
         let (session, needs_drain) = {
@@ -285,6 +287,7 @@ impl Core {
             core: self,
             session: Some(session),
             request,
+            vocabulary,
             observer,
             cancel,
             on_event,
@@ -353,6 +356,7 @@ struct Run<'a> {
     core: &'a Core,
     session: Option<Box<dyn LlmSession>>,
     request: &'a PlanRequest,
+    vocabulary: Option<&'a Vocabulary>,
     observer: &'a dyn Observer,
     cancel: &'a CancelToken,
     on_event: &'a mut dyn FnMut(PlanEvent) -> Feedback,
@@ -586,7 +590,16 @@ impl Run<'_> {
     fn start_turn(&mut self, note: Option<String>) -> Result<(), Fail> {
         let t0 = Instant::now();
         let tree = self.target_tree();
-        let mut text = prompt::user_turn(self.request, tree.as_ref(), self.cfg().limits);
+        let words = self
+            .vocabulary
+            .map(|v| v.lines(tree.as_ref()))
+            .unwrap_or_default();
+        let mut text = prompt::user_turn_with_vocabulary(
+            self.request,
+            tree.as_ref(),
+            &words,
+            self.cfg().limits,
+        );
         if let Some(note) = note.filter(|n| !n.is_empty()) {
             text.push_str(&note);
         }

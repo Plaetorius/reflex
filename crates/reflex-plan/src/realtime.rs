@@ -2,6 +2,7 @@
 //! held utterance's audio and change-gated screen frames.
 
 use crate::engine::{Core, PlanStats, PlannerConfig};
+use crate::vocabulary::Vocabulary;
 use reflex_types::{
     CancelToken, Feedback, LlmError, LlmProvider, LlmUsage, Observer, PlanBackend, PlanError,
     PlanEvent, PlanRequest, Planner, Store,
@@ -77,6 +78,44 @@ impl RealtimePlanner {
         &self.core.config
     }
 
+    /// [`Planner::plan`] with a vocabulary block in the request's turn
+    /// (see [`Vocabulary`]).
+    pub fn plan_with_vocabulary(
+        &self,
+        request: &PlanRequest,
+        vocabulary: &Vocabulary,
+        observer: &dyn Observer,
+        cancel: &CancelToken,
+        on_event: &mut dyn FnMut(PlanEvent) -> Feedback,
+    ) -> Result<LlmUsage, PlanError> {
+        self.run(request, Some(vocabulary), observer, cancel, on_event)
+    }
+
+    fn run(
+        &self,
+        request: &PlanRequest,
+        vocabulary: Option<&Vocabulary>,
+        observer: &dyn Observer,
+        cancel: &CancelToken,
+        on_event: &mut dyn FnMut(PlanEvent) -> Feedback,
+    ) -> Result<LlmUsage, PlanError> {
+        if !self.core.config.allow_frames {
+            return Err(PlanError::MissingInput(format!(
+                "{ALLOW_FRAMES_FLAG} is false: the realtime backend sends screen frames, which \
+                 never leave the machine unless the user enables it"
+            )));
+        }
+        self.require_frames()?;
+        if request.audio.is_some() && !self.core.provider.capabilities().audio {
+            return Err(PlanError::Llm(LlmError::Unsupported(format!(
+                "{} does not take audio",
+                self.core.provider.name()
+            ))));
+        }
+        self.core
+            .run(request, observer, cancel, on_event, true, vocabulary)
+    }
+
     fn require_frames(&self) -> Result<(), PlanError> {
         if !self.core.provider.capabilities().frames {
             return Err(PlanError::Llm(LlmError::Unsupported(format!(
@@ -105,19 +144,6 @@ impl Planner for RealtimePlanner {
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(PlanEvent) -> Feedback,
     ) -> Result<LlmUsage, PlanError> {
-        if !self.core.config.allow_frames {
-            return Err(PlanError::MissingInput(format!(
-                "{ALLOW_FRAMES_FLAG} is false: the realtime backend sends screen frames, which \
-                 never leave the machine unless the user enables it"
-            )));
-        }
-        self.require_frames()?;
-        if request.audio.is_some() && !self.core.provider.capabilities().audio {
-            return Err(PlanError::Llm(LlmError::Unsupported(format!(
-                "{} does not take audio",
-                self.core.provider.name()
-            ))));
-        }
-        self.core.run(request, observer, cancel, on_event, true)
+        self.run(request, None, observer, cancel, on_event)
     }
 }

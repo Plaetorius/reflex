@@ -33,6 +33,7 @@ mod store;
 mod template;
 mod trace;
 mod tree;
+mod vocab;
 mod voice;
 
 pub use cancel::CancelToken;
@@ -64,4 +65,10 @@ pub use store::{Store, StoreError};
 pub use template::{placeholders, render, render_url, tokens, TemplateError, Token};
 pub use trace::{Trace, TraceStep};
 pub use tree::{AxNode, AxTree, Selector};
-pub use voice::{AudioClip, Transcriber, TranscriptEvent, TranscriptUpdate, VoiceError};
+pub use vocab::{
+    Alias, AliasOrigin, Correction, CorrectionRecord, CorrectionRule, Term, TermSource,
+};
+pub use voice::{
+    AudioClip, EntitySound, SoundRecord, Transcriber, TranscriptEvent, TranscriptUpdate,
+    UtteranceSound, VoiceError, WordSound,
+};

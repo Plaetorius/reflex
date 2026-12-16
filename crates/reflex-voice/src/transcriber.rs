@@ -11,7 +11,7 @@
 use crate::locate::{self, ModelDirs};
 use crate::protocol::{self, HelperLine, MicPermission};
 use crate::session::Session;
-use reflex_types::{AudioClip, Transcriber, TranscriptEvent, VoiceError};
+use reflex_types::{AudioClip, Transcriber, TranscriptEvent, UtteranceSound, VoiceError};
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -99,7 +99,15 @@ struct Inner {
     chunk: Duration,
     st: Mutex<State>,
     ready_cv: Condvar,
+    sound_cv: Condvar,
 }
+
+/// Names the encoder behind the sound vectors: the final model's Core ML
+/// encoder at the revision `scripts/download-models.sh` pins (update both
+/// together), mean-pooled over 80 ms frames. Vectors with another name are
+/// never compared with these.
+const ENCODER_ID: &str =
+    "parakeet-tdt-0.6b-v2-coreml@ee09c569f73759e6d44c9bd16766f477b2b36d39/Encoder/mean-80ms";
 
 struct State {
     generation: u64,
@@ -113,6 +121,13 @@ struct State {
     restarts_left: u32,
     restarted: bool,
     last_clip: Option<AudioClip>,
+    /// Sound vectors of the latest key press, once they arrived.
+    last_sound: Option<UtteranceSound>,
+    /// Key presses started on the current helper, and sound lines received
+    /// from it (one per press, in order). The latest press's sound is in when
+    /// they are equal.
+    presses: u64,
+    sounds: u64,
     last_error: Option<VoiceError>,
     shutting_down: bool,
 }
@@ -173,6 +188,8 @@ impl LocalTranscriber {
             dirs.offline.into_os_string(),
             "--eou-debounce-ms".into(),
             config.end_of_utterance_debounce_ms.to_string().into(),
+            "--encoder-id".into(),
+            ENCODER_ID.into(),
         ];
         Self::start_helper(
             HelperCommand {
@@ -214,10 +231,14 @@ impl LocalTranscriber {
                 restarts_left: 1,
                 restarted: false,
                 last_clip: None,
+                last_sound: None,
+                presses: 0,
+                sounds: 0,
                 last_error: None,
                 shutting_down: false,
             }),
             ready_cv: Condvar::new(),
+            sound_cv: Condvar::new(),
         });
         {
             let mut st = lock(&inner.st);
@@ -270,6 +291,28 @@ impl LocalTranscriber {
     pub fn take_error(&self) -> Option<VoiceError> {
         lock(&self.inner.st).last_error.take()
     }
+
+    /// Waits until the sound vectors of the latest key press were computed
+    /// (they follow its final, off the final's path), then returns them, as
+    /// [`Transcriber::last_utterance_sound`] does. `None` on timeout, when the
+    /// press had no audio, or when computing them failed.
+    pub fn wait_utterance_sound(&self, timeout: Duration) -> Option<UtteranceSound> {
+        let deadline = Instant::now() + timeout;
+        let mut st = lock(&self.inner.st);
+        while st.sounds < st.presses {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || st.proc.is_none() {
+                return None;
+            }
+            st = self
+                .inner
+                .sound_cv
+                .wait_timeout(st, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        st.last_sound.clone()
+    }
 }
 
 /// Starts a helper process and its reader threads. Called with the state lock.
@@ -306,6 +349,8 @@ fn spawn(inner: &Arc<Inner>, st: &mut State) -> Result<(), VoiceError> {
         feeder_stop: None,
     });
     st.readiness = Readiness::Loading;
+    st.presses = 0;
+    st.sounds = 0;
     Ok(())
 }
 
@@ -436,6 +481,17 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
             "no_input" => st.last_error = Some(VoiceError::Unavailable(message)),
             _ => st.last_error = Some(VoiceError::Runtime(message)),
         },
+        HelperLine::Sound { sound, error, .. } => {
+            st.sounds += 1;
+            // A late line for an earlier press is not the latest press's sound.
+            if st.sounds == st.presses {
+                st.last_sound = sound;
+            }
+            if let Some(e) = error {
+                st.last_error = Some(VoiceError::Runtime(format!("sound vectors: {e}")));
+            }
+            inner.sound_cv.notify_all();
+        }
         HelperLine::Other(_) => {}
     }
 }
@@ -484,6 +540,7 @@ fn helper_exited(inner: &Arc<Inner>, generation: u64) {
         )));
     }
     inner.ready_cv.notify_all();
+    inner.sound_cv.notify_all();
 }
 
 /// Plays `samples` then silence in real time, one chunk per period, until
@@ -590,6 +647,8 @@ impl Transcriber for LocalTranscriber {
             session: Session::new(),
         });
         st.holding = true;
+        st.presses += 1;
+        st.last_sound = None;
         Ok(rx)
     }
 
@@ -600,6 +659,14 @@ impl Transcriber for LocalTranscriber {
 
     fn last_utterance_audio(&self) -> Option<AudioClip> {
         lock(&self.inner.st).last_clip.clone()
+    }
+
+    /// The final model's encoder output, mean-pooled over the latest press
+    /// and over each word it recognized. Computed in the helper after the
+    /// final; `None` until then (see
+    /// [`LocalTranscriber::wait_utterance_sound`]).
+    fn last_utterance_sound(&self) -> Option<UtteranceSound> {
+        lock(&self.inner.st).last_sound.clone()
     }
 }
 

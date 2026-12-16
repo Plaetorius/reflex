@@ -16,6 +16,7 @@ The human changed the scope: **MVP first**. Goal: the human uses Reflex daily on
 | `reflex-gate` | Word rules and confirmation | built |
 | `reflex-store` | Routes and the entity cache as hand-edited YAML files loaded at start. Lists installed apps and their bundle ids. No verifier, mining or scanner | built; start-up loading of the user's folder to add |
 | `reflex-log` | Every request: the tier that handled it, the route used, time-to-done, success or failure | logger built; request log to add |
+| vocabulary (in `reflex-match`, `reflex-store`, `reflex-plan`, `reflex-log`) | Vocabulary and alias correction of the final transcript (D35): alias replace, then phonetic and fuzzy match against spoken forms; learned aliases; undo; term error rate report | to build |
 | `reflex-app` | Minimal menu-bar app: talk key, one overlay line showing the intended outcome, a confirm prompt | to build |
 
 Hand-written content (as changed by the human on 2026-12-15): Notes and Obsidian first, then Apple Calendar. Reflex finds installed apps itself; the human is not asked for app names. People and channels, and so messaging routes and entity entries, are deferred.
@@ -192,6 +193,12 @@ Goal: the test app, following the fixture contract above.
 - Library: `FixtureWorld`, a headless model implementing `AxSource` and `InputSink`. `subscribe` delivers an `AxEvent` for every state change. A configurable response delay simulates app response time. `set_api_enabled(bool)`.
 - Binary `fixture-app`: a native AppKit window built with `objc2`, rendering the same model, with real accessibility roles, titles and identifiers matching the contract, and the `reflexfixture` URL scheme. A script builds `Fixture.app` with an `Info.plist` that declares the scheme.
 - Acceptance: headless tests for every row of the contract table and every event. The binary builds and the bundle script produces a launchable app. A live smoke test, ignored by default, launches the bundle and quits it.
+
+### Sound cache — Deferred (after MVP), data collected now
+
+Not built yet (D34). One part is live now: `reflex-log` stores, per spoken request, the speech encoder's pooled vector for the utterance and for each recognized entity span, with the routine and entity it resolved to and whether the request succeeded. Vectors only, never audio, local only.
+
+When built: match new utterances and entity spans against stored vectors of successful requests (eligible after 10 successful samples); a hit may trigger PREPARE only, COMMIT needs agreement with the transcript, and on disagreement the transcript wins and the sample is dropped; entity names first, whole phrases second. Report name error rate with and without the cache, latency saved and false match rate. Kill it if the name error rate does not improve.
 
 ### WP5 `reflex-decide` — Deferred (MVP)
 

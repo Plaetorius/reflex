@@ -1,7 +1,8 @@
 //! [`EventChecker`]: waits for a postcondition by evaluating it each time the
-//! app reports a change. No polling, no screenshot, no model.
+//! app reports a change, plus a few re-reads at fixed times. No polling, no
+//! screenshot, no model.
 
-use crate::eval::eval;
+use crate::eval::proven;
 use reflex_types::{
     AppId, AxError, AxEvent, AxSource, AxTree, CancelToken, CheckOutcome, Checker, Predicate,
 };
@@ -14,15 +15,35 @@ use std::time::{Duration, Instant};
 /// tree on this timer.
 pub const DEFAULT_SLICE: Duration = Duration::from_millis(20);
 
+/// Default times, from the start of a wait, at which the checker reads the
+/// state again even without an event: some apps (Notes) post almost no
+/// notifications, and a check whose state is already true must not wait for
+/// its timeout. Three reads at most, so this is not a poll.
+pub const DEFAULT_REREADS: [Duration; 3] = [
+    Duration::from_millis(150),
+    Duration::from_millis(400),
+    Duration::from_millis(1000),
+];
+
+/// A re-read is skipped when the state was read this recently.
+const RECENT: Duration = Duration::from_millis(50);
+
 /// A [`Checker`] driven by an [`AxSource`]'s change notifications.
 ///
 /// `wait_for` subscribes first, then takes one snapshot and evaluates it, so
 /// a change between the two cannot be missed. After that it blocks on the
-/// event channel and takes a fresh snapshot only when an event arrives. A
-/// burst of events already queued is drained first, so one snapshot covers
-/// it. With no events the tree is read exactly once, however long the
-/// timeout. A partial tree ([`AxTree::partial`]) never passes: it is
-/// unknown, so the checker keeps waiting and a timeout returns it as is.
+/// event channel and reads the state again when an event arrives. A burst of
+/// events already queued is drained first, so one read covers it.
+///
+/// It also reads the state at a few fixed times after the start
+/// ([`DEFAULT_REREADS`]: 150 ms, 400 ms, 1 s), for apps that post no
+/// notification for the change; a re-read is skipped when an event caused a
+/// read within the last 50 ms. With no events the tree is read at most
+/// `1 + rereads` times, however long the timeout.
+///
+/// A tree passes only when it proves the predicate ([`crate::proven`]): on a
+/// partial tree ([`AxTree::partial`]) what present nodes show passes, while
+/// absence and counts stay unknown and the checker keeps waiting.
 ///
 /// Generic over the source: `EventChecker::new(Arc<FixtureWorld>)` and
 /// `EventChecker::new(Arc<dyn AxSource>)` both work.
@@ -30,6 +51,7 @@ pub struct EventChecker<S: AxSource + ?Sized = dyn AxSource> {
     source: Arc<S>,
     slice: Duration,
     quick: Option<Arc<dyn QuickCheck>>,
+    rereads: Vec<Duration>,
 }
 
 /// A cheaper way to answer some predicates than a full snapshot, tried by
@@ -50,6 +72,7 @@ impl<S: AxSource + ?Sized> Clone for EventChecker<S> {
             source: Arc::clone(&self.source),
             slice: self.slice,
             quick: self.quick.clone(),
+            rereads: self.rereads.clone(),
         }
     }
 }
@@ -59,6 +82,7 @@ impl<S: AxSource + ?Sized> std::fmt::Debug for EventChecker<S> {
         f.debug_struct("EventChecker")
             .field("slice", &self.slice)
             .field("quick", &self.quick.is_some())
+            .field("rereads", &self.rereads)
             .finish_non_exhaustive()
     }
 }
@@ -70,7 +94,18 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
             source,
             slice: DEFAULT_SLICE,
             quick: None,
+            rereads: DEFAULT_REREADS.to_vec(),
         }
+    }
+
+    /// Sets the times, from the start of a wait, at which the state is read
+    /// again without an event (default [`DEFAULT_REREADS`]). Empty turns
+    /// re-reads off. A pass from a re-read reports `app_response` up to that
+    /// read and `feedback` as the read's own cost.
+    pub fn with_rereads(mut self, mut at: Vec<Duration>) -> Self {
+        at.sort();
+        self.rereads = at;
+        self
     }
 
     /// Tries `quick` after each event before taking a snapshot. When it
@@ -123,13 +158,20 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
             Ok(t) => t,
             Err(e) => return (CheckOutcome::Error(e), None),
         };
-        if judged_true(predicate, &tree) {
+        if proven(predicate, &tree) {
             let outcome = CheckOutcome::Passed {
                 app_response: Duration::ZERO,
                 feedback: eval_start.elapsed(),
             };
             return (outcome, Some(tree));
         }
+        let mut last_read = Instant::now();
+        let mut rereads = self
+            .rereads
+            .iter()
+            .map(|d| start + *d)
+            .filter(|t| *t < deadline)
+            .peekable();
         loop {
             if cancel.is_cancelled() {
                 return (CheckOutcome::Cancelled, Some(tree));
@@ -138,7 +180,34 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
             if now >= deadline {
                 return (CheckOutcome::TimedOut, Some(tree));
             }
-            let wait = self.slice.min(deadline - now);
+            if let Some(&due) = rereads.peek() {
+                if now >= due {
+                    rereads.next();
+                    if last_read + RECENT > due {
+                        continue;
+                    }
+                    // A read with no event behind it.
+                    let read_start = Instant::now();
+                    drain(&events);
+                    last_read = read_start;
+                    match self.judge(app, predicate, &mut tree) {
+                        Ok(Judged::Fail) => continue,
+                        Ok(pass) => {
+                            let outcome = CheckOutcome::Passed {
+                                app_response: read_start.saturating_duration_since(start),
+                                feedback: read_start.elapsed(),
+                            };
+                            self.record(pass, app, &mut tree);
+                            return (outcome, Some(tree));
+                        }
+                        Err(e) => return (CheckOutcome::Error(e), Some(tree)),
+                    }
+                }
+            }
+            let mut wait = self.slice.min(deadline - now);
+            if let Some(&due) = rereads.peek() {
+                wait = wait.min(due.saturating_duration_since(now));
+            }
             let first = match events.recv_timeout(wait) {
                 Ok(event) => event,
                 Err(RecvTimeoutError::Timeout) => continue,
@@ -151,45 +220,70 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
             // it, the state those events announced is still judged and the
             // next turn reports the closed channel.
             drain(&events);
-            // The first event of the burst is the earliest moment the app
-            // reported the change, so `feedback` errs long rather than short.
-            let passed = || CheckOutcome::Passed {
-                app_response: first.at.saturating_duration_since(start),
-                feedback: first.at.elapsed(),
-            };
-            match self
-                .quick
-                .as_ref()
-                .and_then(|q| q.quick_check(app, predicate))
-            {
-                Some(Ok(true)) => {
-                    let outcome = passed();
-                    // For the record only: the verdict is already given.
-                    if let Ok(t) = self.source.snapshot(app) {
-                        tree = t;
-                    }
+            last_read = Instant::now();
+            match self.judge(app, predicate, &mut tree) {
+                Ok(Judged::Fail) => {}
+                Ok(pass) => {
+                    // The first event of the burst is the earliest moment
+                    // the app reported the change, so `feedback` errs long
+                    // rather than short.
+                    let outcome = CheckOutcome::Passed {
+                        app_response: first.at.saturating_duration_since(start),
+                        feedback: first.at.elapsed(),
+                    };
+                    self.record(pass, app, &mut tree);
                     return (outcome, Some(tree));
                 }
-                Some(Ok(false)) => continue,
-                Some(Err(_)) | None => {}
-            }
-            tree = match self.source.snapshot(app) {
-                Ok(t) => t,
                 Err(e) => return (CheckOutcome::Error(e), Some(tree)),
-            };
-            if judged_true(predicate, &tree) {
-                return (passed(), Some(tree));
+            }
+        }
+    }
+
+    /// Reads the state once: the quick path when it answers, else a
+    /// snapshot, which replaces `tree`.
+    fn judge(
+        &self,
+        app: &AppId,
+        predicate: &Predicate,
+        tree: &mut AxTree,
+    ) -> Result<Judged, AxError> {
+        match self
+            .quick
+            .as_ref()
+            .and_then(|q| q.quick_check(app, predicate))
+        {
+            Some(Ok(true)) => return Ok(Judged::QuickPass),
+            Some(Ok(false)) => return Ok(Judged::Fail),
+            Some(Err(_)) | None => {}
+        }
+        *tree = self.source.snapshot(app)?;
+        Ok(if proven(predicate, tree) {
+            Judged::TreePass
+        } else {
+            Judged::Fail
+        })
+    }
+
+    /// After a quick pass, one snapshot for the record, taken once the
+    /// verdict and its timing are fixed. A failed read keeps the older tree.
+    fn record(&self, judged: Judged, app: &AppId, tree: &mut AxTree) {
+        if judged == Judged::QuickPass {
+            if let Ok(t) = self.source.snapshot(app) {
+                *tree = t;
             }
         }
     }
 }
 
-/// True when the tree shows the predicate true. A partial tree is unknown,
-/// never evidence: something cut away could change the answer either way
-/// (a `!exists(..)` or a `count(..)` most obviously), so it never passes and
-/// the checker waits for the next event.
-fn judged_true(predicate: &Predicate, tree: &AxTree) -> bool {
-    !tree.partial && eval(predicate, tree)
+/// The outcome of one read of the state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Judged {
+    /// Not proven.
+    Fail,
+    /// Proven by the quick path; the tree held is older.
+    QuickPass,
+    /// Proven by the snapshot just taken.
+    TreePass,
 }
 
 /// Empties the events already queued.

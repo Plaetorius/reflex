@@ -16,8 +16,13 @@ forced to `shadow` and loses its links and calls (D13, D21).
 | `chrome.yaml` | `chrome` | `com.google.Chrome` | 3 | 1 |
 | `mail.yaml` | `mail` | `com.apple.mail` | 6 | 1 |
 | `system-settings.yaml` | `system_settings` | `com.apple.systempreferences` | 16 | 1 |
+| `obsidian.yaml` | `obsidian` | `md.obsidian` | 1 | 1 |
+| `notes.yaml` | `notes` | `com.apple.Notes` | 1 | 0 |
+| `calendar.yaml` | `calendar` | `com.apple.iCal` | 6 | 0 |
 
-51 routines, 40 of them outside the fixture.
+59 routines, 48 of them outside the fixture. Obsidian, Notes and Calendar
+are the MVP apps; their maps are written from the real-app trial of
+2026-12-15 (`crates/reflex-trials`).
 
 ## The format, by example
 
@@ -79,9 +84,18 @@ percent-encoded.
    before it acts. A keyboard shortcut whose only possible check is "the app
    is frontmost" would never run, so such shortcuts are left out of the
    routines and kept as landmarks only.
-2. **Opening an app** is `<app>.open`: one `launch` step with the map's
-   `bundle_id` and goal `frontmost(<app>)`. A deep-link route never starts
-   with a launch step, because the link opens the app itself.
+2. **Opening an app.** The store generates "open / launch / switch to X"
+   for every installed app (a direct launch by bundle id), and a
+   hand-written routine that launches the same bundle wins. A map keeps a
+   hand-written `<app>.open` only when it adds something: one `launch` step
+   with the map's `bundle_id`, goal `frontmost(<app>)`, plus negatives, an
+   opposite (`quit`), extra phrasings, or a status. Kept: fixture, Slack,
+   Finder, Safari, Chrome, Mail and System Settings (negatives, the quit
+   opposite, extra phrasings such as "open my email"), and Calendar (shadow
+   on purpose, so the failed trial launch is not generated as active).
+   Left to the generated routine: Obsidian and Notes, whose launches passed
+   in the trial. A deep-link route never starts with a launch step, because
+   the link opens the app itself.
 3. **Every step is checked.** An `active` routine has no unchecked step
    (`debt()` is zero).
 4. **Risk.** Every irreversible step carries a `risk` label (send, delete,
@@ -101,8 +115,18 @@ percent-encoded.
    titles) is `shadow` and carries the comment
    `# unverified: needs a live check (...)`. A real-app routine may be
    `active` only when it is reversible, uses only a documented launch or
-   URL, and has a goal that needs no UI assumption. Today that is the six
-   `<app>.open` routines.
+   URL, and has a goal that needs no UI assumption. Today those are the
+   six `<app>.open` routines.
+
+   One narrow exception: a real-app routine that needs the UI may be
+   `active` when every one of its routes passed a real-app trial, recorded
+   in its block as
+   `# trial-evidence: <date> route=<route key> runs=<n> ok=<n> results=<files>`
+   with at least 3 runs, all passing, and result files under
+   `crates/reflex-trials/results/`. Today that is only
+   `obsidian.new_note_with_text`. A step that creates something (a new
+   note) carries `always: true` so it is never skipped because its check
+   already holds.
 8. **Sources.** Every URL scheme, pane id and shortcut has its source URL in
    a comment in its file. Anything that could not be verified was left out,
    and each file's header says what and why.
@@ -152,6 +176,11 @@ routine built only from documented launches or URLs, `no` for shadow.
 | mail | `mail.forward` | 2 | keyboard | shadow | yes | - | no |
 | system_settings | `system_settings.open` | 3 | link (launch) | active | yes | - | docs |
 | system_settings | `system_settings.quit` | 2 | link (quit) | shadow | yes | - | no |
+| obsidian | `obsidian.new_note_with_text` | 3 | ax, keyboard | active | yes | - | real trial (3/3 per route) |
+| notes | `notes.new_note_with_text` | 3 | ax, keyboard | shadow | yes | - | no (keyboard 1/2, menu never run) |
+| calendar | `calendar.open` | 3 | link (launch) | shadow | yes | - | no (failed 0/1) |
+| calendar | `calendar.today` | 2 | ax, keyboard | shadow | yes | - | no |
+| calendar | `calendar.view_day`, `view_week`, `view_month`, `view_year` | 2 each | ax, keyboard | shadow | yes | - | no |
 | system_settings | 14 pane routines (`wifi`, `bluetooth`, `network`, `sound`, `displays`, `notifications`, `focus`, `battery`, `keyboard`, `trackpad`, `appearance`, `desktop_dock`, `privacy_security`, `software_update`) | 2 or 3 each | link | shadow | yes | - | no |
 
 ## What a human must check live before promoting a shadow routine
@@ -187,7 +216,18 @@ before the run, true after it, and every step's check passed.
    Wi-Fi and Focus come from fewer sources), and that the window title is
    the pane name. Check whether "Wi-Fi" is written with a non-breaking
    hyphen (U+2011).
-8. **Bundle ids** not stated on an Apple page: `com.apple.finder`,
+8. **Notes** (`notes.new_note_with_text`): the keyboard route passed 1 of
+   2 runs and the menu route never ran. It needs raised accessibility
+   limits (about 4000 table rows come before the editor), and the new
+   check `focused(role=TextArea) && focused.value == ""` has not run.
+9. **Calendar**: why bring-forward failed in its only run; then find a
+   readable view state (the selected view) so the view and today steps get
+   a check and a goal that is false before acting.
+10. **Obsidian** (already active): the checks need the English default
+   note name "Untitled"; the map spells `frontmost(obsidian)` where the
+   trial wrote `frontmost(md.obsidian)`, so the app id to bundle id
+   mapping should be seen once live.
+11. **Bundle ids** not stated on an Apple page: `com.apple.finder`,
    `com.apple.Safari`, `com.apple.systempreferences` (read
    `CFBundleIdentifier` from each app's `Info.plist`).
 
@@ -200,8 +240,10 @@ mutual opposites, risk and reversibility, no debt on active routines,
 every URL template rendering with sample values, real-app UI routines in
 shadow with the comment, unique triggers, no trigger that is also its own
 routine's negative, no secure target, a goal that parses and a verb from
-the frames, a launch for every `<app>.open`, and no launch in front of a
-deep link.
+the frames, a hand-written `<app>.open` (where one exists) being a single
+launch, no launch in front of a deep link, `always: true` on every step
+that creates a note, and trial evidence for every route of an active
+real-app UI routine.
 
 ```sh
 CARGO_TARGET_DIR=target/maps cargo test -p reflex-store --test bundled_maps
@@ -225,3 +267,13 @@ That harness lives outside the repository, because `reflex-store` cannot
 depend on `reflex-act` or `fixture-app` without a change to its
 `Cargo.toml`. Adding those dev-dependencies would let it move into this
 test.
+
+## Known limits of the format
+
+- No "new" or "create" verb frame exists, so the new-note routines use
+  `type`, as the trial did.
+- The grammar cannot say "a new note", "a new row" or "not running", so
+  several goals are the closest true statement and may already hold before
+  acting. Each such goal has a comment saying so.
+- Trial evidence has no field in the types. It is a structured comment that
+  the test reads.

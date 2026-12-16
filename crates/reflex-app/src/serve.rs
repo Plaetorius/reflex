@@ -1,0 +1,276 @@
+//! `reflex serve`: the engine as a child process of the Swift shell,
+//! speaking the [`crate::protocol`] on stdin and stdout.
+//!
+//! Threads: the caller's thread reads the shell's lines; the session runs on
+//! its own thread; one writer thread owns the output, so lines never
+//! interleave; one thread turns the confirmer's questions into
+//! [`Out::Confirm`] messages and closes each one when it times out.
+//!
+//! A prompt is confirmed only by an explicit `{"type":"confirm","yes":true}`
+//! with its id, sent before its countdown ends. A timeout, a cancel, a closed
+//! pipe or the engine stopping are all a no.
+
+use crate::confirm::{ChannelConfirmer, ConfirmRequest};
+use crate::events::{Input, UiEvent};
+use crate::protocol::{decode, encode, In, Out, OverlayInfo, TalkKeyInfo, PROTOCOL_VERSION};
+use crate::session::{Parts, Session};
+use reflex_types::Confirmer;
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// What the shell is told in the hello, and what the engine can do besides
+/// the session.
+pub struct ServeInfo {
+    /// The talk key.
+    pub talk_key: TalkKeyInfo,
+    /// The overlay settings.
+    pub overlay: OverlayInfo,
+    /// The countdown of a prompt when the gate gives none.
+    pub confirm_countdown: Duration,
+    /// Notes for the hello.
+    pub notes: Vec<String>,
+    /// The user routes folder.
+    pub routes_dir: Option<String>,
+    /// The request log.
+    pub log_file: Option<String>,
+    /// Spend figures, when a fallback is configured.
+    pub spend: Option<Box<dyn Fn() -> String + Send>>,
+    /// Waits until speech is ready; its result is sent as a notice.
+    pub speech_ready: Option<Box<dyn FnOnce() -> Result<u64, String> + Send>>,
+}
+
+type Pending = Arc<Mutex<HashMap<u64, Sender<bool>>>>;
+
+fn close_all(pending: &Pending, out: &Sender<Out>, reason: &str) {
+    let open: Vec<u64> = match pending.lock() {
+        Ok(mut p) => p
+            .drain()
+            .map(|(id, reply)| {
+                let _ = reply.send(false);
+                id
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    for id in open {
+        let _ = out.send(Out::ConfirmClosed {
+            id,
+            confirmed: false,
+            reason: reason.into(),
+        });
+    }
+}
+
+/// Runs the engine until the shell sends `quit` or closes stdin. `build`
+/// gets the confirmer that asks the shell and returns the session's parts.
+pub fn serve<R, W>(
+    reader: R,
+    writer: W,
+    info: ServeInfo,
+    build: impl FnOnce(Arc<dyn Confirmer>) -> Result<Parts, String>,
+) -> Result<(), String>
+where
+    R: BufRead,
+    W: Write + Send + 'static,
+{
+    let (out_tx, out_rx) = mpsc::channel::<Out>();
+    let writer_thread = std::thread::Builder::new()
+        .name("reflex-serve-out".into())
+        .spawn(move || {
+            let mut w = writer;
+            for m in out_rx {
+                let bye = m == Out::Bye;
+                if writeln!(w, "{}", encode(&m))
+                    .and_then(|_| w.flush())
+                    .is_err()
+                    || bye
+                {
+                    return;
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+
+    // The confirmer asks through a channel; this thread numbers each
+    // question, sends it out and closes it when its countdown ends.
+    let pending: Pending = Arc::default();
+    let (ask_tx, ask_rx) = mpsc::channel::<ConfirmRequest>();
+    let confirmer: Arc<dyn Confirmer> =
+        Arc::new(ChannelConfirmer::new(ask_tx, info.confirm_countdown));
+    {
+        let (pending, out) = (pending.clone(), out_tx.clone());
+        std::thread::spawn(move || {
+            for (n, q) in ask_rx.into_iter().enumerate() {
+                let id = n as u64 + 1;
+                if let Ok(mut p) = pending.lock() {
+                    p.insert(id, q.reply);
+                }
+                let _ = out.send(Out::Confirm {
+                    id,
+                    description: q.description,
+                    reasons: q.reasons,
+                    countdown_ms: q.countdown.as_millis() as u64,
+                });
+                // The confirmer itself waits a little longer than the
+                // countdown, so once this removes the prompt no late yes can
+                // reach it: the shell and the engine agree it was a no.
+                let (pending, out, countdown) = (pending.clone(), out.clone(), q.countdown);
+                std::thread::spawn(move || {
+                    std::thread::sleep(countdown);
+                    let timed_out = pending.lock().map(|mut p| p.remove(&id)).ok().flatten();
+                    if let Some(reply) = timed_out {
+                        let _ = reply.send(false);
+                        let _ = out.send(Out::ConfirmClosed {
+                            id,
+                            confirmed: false,
+                            reason: "timed_out".into(),
+                        });
+                    }
+                });
+            }
+        });
+    }
+
+    let parts = match build(confirmer) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = out_tx.send(Out::Error { message: e.clone() });
+            let _ = out_tx.send(Out::Bye);
+            let _ = writer_thread.join();
+            return Err(e);
+        }
+    };
+    let _ = out_tx.send(Out::Hello {
+        protocol: PROTOCOL_VERSION,
+        version: env!("CARGO_PKG_VERSION").into(),
+        mode: parts.mode.into(),
+        talk_key: info.talk_key,
+        overlay: info.overlay,
+        spend: info.spend.as_ref().map(|f| f()),
+        notes: info.notes,
+        routes_dir: info.routes_dir,
+        log_file: info.log_file,
+    });
+    let sink = {
+        let out = out_tx.clone();
+        Arc::new(move |e: UiEvent| {
+            let _ = out.send(Out::from(e));
+        })
+    };
+    let mut session = match Session::new(parts, sink) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = out_tx.send(Out::Error {
+                message: e.to_string(),
+            });
+            let _ = out_tx.send(Out::Bye);
+            let _ = writer_thread.join();
+            return Err(e.to_string());
+        }
+    };
+    let (in_tx, in_rx) = mpsc::channel::<Input>();
+    session.attach(in_tx.clone());
+    let stop = session.stop_handle();
+    let session_thread = std::thread::Builder::new()
+        .name("reflex-session".into())
+        .spawn(move || session.run(in_rx))
+        .map_err(|e| e.to_string())?;
+
+    if let Some(wait) = info.speech_ready {
+        let out = out_tx.clone();
+        std::thread::spawn(move || {
+            let text = match wait() {
+                Ok(ms) => format!("speech ready (models loaded in {ms} ms)"),
+                Err(e) => format!("speech unavailable: {e}"),
+            };
+            let _ = out.send(Out::Notice { text });
+        });
+    }
+
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let msg = match decode(&line) {
+            Ok(m) => m,
+            Err(message) => {
+                let _ = out_tx.send(Out::Error { message });
+                continue;
+            }
+        };
+        let input = match msg {
+            In::Hello { protocol } => {
+                if protocol != PROTOCOL_VERSION {
+                    let _ = out_tx.send(Out::Error {
+                        message: format!(
+                            "protocol {protocol} is not supported: this engine speaks {PROTOCOL_VERSION}"
+                        ),
+                    });
+                }
+                continue;
+            }
+            In::Confirm { id, yes } => {
+                let reply = pending.lock().ok().and_then(|mut p| p.remove(&id));
+                match reply {
+                    Some(reply) => {
+                        let confirmed = yes && reply.send(true).is_ok();
+                        if !yes {
+                            let _ = reply.send(false);
+                        }
+                        let _ = out_tx.send(Out::ConfirmClosed {
+                            id,
+                            confirmed,
+                            reason: "answered".into(),
+                        });
+                    }
+                    None => {
+                        let _ = out_tx.send(Out::Error {
+                            message: format!("prompt {id} is already closed"),
+                        });
+                    }
+                }
+                continue;
+            }
+            In::Cancel => {
+                close_all(&pending, &out_tx, "cancelled");
+                stop.stop();
+                continue;
+            }
+            In::Spend => {
+                let line = info
+                    .spend
+                    .as_ref()
+                    .map(|f| f())
+                    .unwrap_or_else(|| "no fallback configured".into());
+                let _ = out_tx.send(Out::Spend { line });
+                continue;
+            }
+            In::Quit => break,
+            In::Typed { text } => Input::Typed(text),
+            In::TalkDown => Input::TalkDown,
+            In::TalkUp => Input::TalkUp,
+            In::TalkCancel => Input::TalkCancel,
+            In::SetMode { mode } => Input::SetMode(mode.into()),
+            In::Reload => Input::Reload,
+            In::Undo => Input::Undo,
+            In::Edit { text } => Input::Edit(text),
+        };
+        if in_tx.send(input).is_err() {
+            break;
+        }
+    }
+
+    // The shell is gone or asked to quit: decline what is open, stop what
+    // runs, let the session end, then say goodbye.
+    close_all(&pending, &out_tx, "cancelled");
+    stop.stop();
+    let _ = in_tx.send(Input::Shutdown);
+    let _ = session_thread.join();
+    let _ = out_tx.send(Out::Bye);
+    let _ = writer_thread.join();
+    Ok(())
+}

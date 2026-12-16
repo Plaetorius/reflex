@@ -6,6 +6,20 @@ The accessibility layer of Reflex and its model-free checker.
   `Predicate` variant. No I/O, no model. A secure node never satisfies a
   value predicate. A missing element satisfies nothing: `list.count == 0`
   is false when there is no list.
+- `proven(&Predicate, &AxTree) -> bool`: the pass rule. On a complete tree
+  it equals `eval`; on a partial tree see the checker below.
+- `identifier_is_safe_to_record(id, &ShownTexts::of(tree))`: the one rule for
+  whether an identifier may be printed, logged or saved. Some apps build
+  identifiers from user content; Calendar embeds calendar names in menu
+  identifiers. An identifier is kept only when all of these hold:
+  - it has the form of a developer constant;
+  - it equals no shown text;
+  - it contains no shown text of four or more characters;
+  - it is not a lowercase prefix with a capitalized name appended.
+
+  The tree itself keeps every identifier, since selectors need them.
+  `explain` applies this rule to node descriptions and to the printed
+  predicate.
 - `explain(&Predicate, &AxTree) -> String`: what was expected and what was
   seen, for failure reports. It never contains the value of a secure node, and
   it prints the predicate as `Predicate::redacted()` gives it, so the
@@ -19,8 +33,18 @@ The accessibility layer of Reflex and its model-free checker.
     of queued events gets one snapshot.
   - It does not poll: with no events the tree is read once.
   - `wait_for_with_tree` also returns the last tree read.
-  - A partial tree (`AxTree::partial`) never passes: it is unknown, so the
-    checker keeps waiting.
+  - It also reads the state at 150 ms, 400 ms and 1 s after the start, even
+    with no event (`with_rereads` changes or disables this). Some apps, such
+    as Notes, post almost no notifications, and a check whose state is
+    already true must not wait for its timeout. That is three reads at most,
+    not a poll.
+  - A tree passes only when it proves the predicate (`proven`). On a partial
+    tree, what present nodes show passes: `exists`, `focused` without an
+    index, `window.title`, `frontmost`, `focused.value` and `value(..)`.
+    Absence and counts stay unknown: `!..`, `count`, `children`, an indexed
+    `focused`. A value `== ""` counts only when the value was read
+    (`Some("")`), never after a failed read. `window.title == ""` stays
+    unknown.
   - `with_quick(Arc<dyn QuickCheck>)` answers each event with targeted reads
     before falling back to a snapshot. `MacAx` implements `QuickCheck`. On a
     quick pass one snapshot is still taken, for the record.
@@ -42,12 +66,34 @@ The accessibility layer of Reflex and its model-free checker.
     - one running instance is that instance;
     - several instances: the one frontmost, when exactly one is; otherwise
       an error `Platform("ambiguous: ...")`. Pin one.
+  - `frontmost` (in trees, in `quick_eval` and in `resolve_pid`) comes from
+    the system: the system-wide `AXFocusedApplication`, falling back to
+    `NSWorkspace`. An app's own `AXFrontmost` is not used, because Obsidian
+    (Electron) reports true while another app is in front.
+  - On the first read of a process, `AXManualAccessibility` is set to true.
+    Electron and Chromium apps otherwise build their tree lazily. Apps that
+    do not know the attribute refuse it, and the refusal is ignored.
+    `AXEnhancedUserInterface` is not set.
   - Every tree carries `pid`, the process it was read from. A sink acting on
     what a tree showed must act on `tree.pid` and refuse when its own
     resolution differs.
+  - The walk reads what a check needs first, so that limits cut the rest:
+    1. the focused element, its ancestors and its subtree;
+    2. the windows and the whole menu bar, then the focused window's direct
+       children and its toolbars;
+    3. everything else, depth first.
+
+    A table, list, outline or grid gives its first `max_rows` (50) children,
+    plus the row on the way to focus. The tree is returned in document
+    order.
+  - A menu item's value is its check mark: `1` or `0`.
+  - `value` says whether it was read. `Some("")` means read and empty (or no
+    value); `None` means not read, either because the element is secure or
+    because the read failed, and the failure is also a cut.
   - `partial` is set when anything was cut or unreadable: node cap, depth
-    cap, time budget, or an accessibility error on any read other than "no
-    value" or "attribute unsupported". `snapshot_with_cuts` returns where,
+    cap, time budget, row cap, a `WebArea` with no children (not built yet),
+    or an accessibility error on any read other than "no value" or
+    "attribute unsupported". `snapshot_with_cuts` returns where,
     as `Cut { path, reason }` with paths for `AxNode::at_path`.
   - `quick_eval(app, predicate)` answers `window.title`, `frontmost`,
     `focused(..)` without an index, `focused.value` and `&&`/`||`/`!` over
@@ -68,6 +114,8 @@ The accessibility layer of Reflex and its model-free checker.
     - A plain `Receiver` from `subscribe` is pruned at the app's next
       notification: `std::sync::mpsc` gives a sender no stable way to see a
       dropped receiver.
+    - Value, selected-text and title changes are also registered on the
+      focused element, and the registration follows focus.
     - `subscribe_scoped` returns a `MacSubscription` (derefs to the
       receiver) that removes itself on drop; the thread then ends within one
       250 ms run-loop slice, without waiting for a notification.
@@ -112,6 +160,10 @@ and say so when something else killed it.
   `burst <bundle path>` against the fixture. `PROBE_PID` pins a process and
   `PROBE_MAX_NODES` bounds the walk.
 - `examples/scan.rs`: URL scheme counts for a folder.
+- `examples/observe.rs <bundle id> [n]`: read-only shape and timing of a real
+  app under the default limits. It launches the app hidden when it is not
+  running and quits it afterwards. It prints roles, counts, flags and times
+  only, never on-screen text or identifiers.
 - `examples/timing.rs`: `eval` and checker cost on the headless model.
 
 Measured on this machine (Apple Silicon, macOS 27, 2026-12-15). Commands
@@ -128,6 +180,9 @@ are above; live numbers come from the release live tests
 | `quick_eval` at rest, 7 predicates | medians 74 to 220 µs (30 runs each) |
 | Feedback after a deep link, alternating, 10 rounds each | quick path median 16.4 ms (max 20.2 ms); snapshot path median 29.3 ms (max 39.6 ms) |
 | Observer end after a scoped subscription drops, no notification | 140 ms (debug build) |
+| Notes snapshot, default limits (round 4, `observe com.apple.Notes`, release) | 254 to 356 ms, 836 nodes, File menu and the editor `TextArea` present, partial (1 row cut and 2 attribute read failures); was 2003 ms p50 at the time budget with neither present |
+| Obsidian after launch (round 4, `observe md.obsidian 20`) | 143 nodes and no window for 3.2 s, then 551 nodes with the window and web area at once; `frontmost` false while hidden |
+| Calendar (round 4, `observe com.apple.iCal`) | 199 nodes, 3 ticked menu items, 54 of 167 identifiers recordable |
 | First notification after `open` starts | 46 to 60 ms |
 | `scan_url_schemes(/Applications)` | 56 bundles, 47 with schemes, 126 schemes, 4 skipped, 29 ms |
 

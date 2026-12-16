@@ -669,7 +669,7 @@ fn mute_titled_ok(tree: &mut AxTree) {
 fn in_a_delete_dialog(tree: &mut AxTree) {
     mute_titled_ok(tree);
     let window = &mut tree.root.children[0];
-    window.subrole = Some("AXDialog".into());
+    window.subrole = Some("AXSystemDialog".into());
     let mut text = AxNode::new("StaticText");
     text.value = Some("Delete all messages permanently?".into());
     // Appended last, so the paths of the other nodes do not move.

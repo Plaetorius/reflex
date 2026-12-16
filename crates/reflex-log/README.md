@@ -81,8 +81,133 @@ let log = RequestLog::open_default(LogOptions::from_env())?;
   `LogOptions { record_actions: true, .. }`, actions go to `actions.jsonl` next
   to the request log. Action records hold the actions as rendered, which can
   include typed text; the caller redacts secure fields.
+- `record_sound` appends one line per spoken request to `sounds.jsonl` beside
+  the request log (see "The sound log" below).
+- `record_correction` appends one line per request to `corrections.jsonl`
+  beside the request log (see "The correction log" below).
+- `RequestLog::off()` is the log switched off. It writes nothing (requests,
+  sounds, corrections, actions) and creates no file.
 - `Recorder` methods cannot return errors. Failed appends are counted in
-  `RequestLog::errors()`; `write_request` and `write_action` return them.
+  `RequestLog::errors()`; `write_request`, `write_sound`,
+  `write_correction` and `write_action` return them.
+
+## The sound log
+
+The data for the sound cache (D34, deferred: nothing here matches sounds) is
+`sounds.jsonl` beside the request log. Each line is one spoken request's
+`SoundRecord` from `reflex-types`, joined to the request log by `request_id`:
+
+```json
+{"request_id":"q42","encoder":"parakeet-tdt-0.6b-v2","routine":"slack.dm","ok":true,"utterance":{"dim":1024,"f32le":"AAA..."},"entities":[{"slot":"contact","entity":"Jack Smith","vector":{"dim":1024,"f32le":"AAA..."}}]}
+```
+
+- **Vectors only.** A line holds exactly the fields of `SoundRecord`, which has
+  no field for audio or for the transcript. Reading a line back rejects any
+  extra field.
+- **Compact.** Each vector is written as its dimension plus the base64 of its
+  values as little-endian `f32`, not as a JSON number array.
+- **Same file discipline as the request log:** an exclusive lock per append,
+  one line written at once.
+- **Hashed mode** hashes each entity name with the same salt as the requests.
+  Routine ids and slot names stay in clear.
+
+Size, measured by the test `bytes_per_request_for_1024_dimensions_and_two_entities`
+(`cargo test -p reflex-log --test sounds -- --nocapture`):
+
+- One request with a 1024-dimension encoder and 2 entities: **16,692 bytes**.
+- 100 spoken requests a day for a year: **609,258,000 bytes, about 609 MB**.
+  There is no size cap yet.
+
+`reflex-log sounds` prints counts only, never vectors:
+
+- all samples and successful samples;
+- per encoder, per routine and per entity, the number of samples and of
+  successful samples;
+- how many routines and entities have at least 10 successful samples. That is
+  the eligibility threshold of the sound cache.
+
+Vectors of different encoders are never compared, so the counts are per
+encoder.
+
+**Retention.** `reflex-log sounds --prune [--keep N]` (default N = 200) runs
+only when you ask, never by itself.
+
+- **What it keeps:** per encoder, a sample stays when it is among the newest N
+  of its routine or among the newest N of any of its entities. Samples with no
+  routine and no entity form one group of their own. Unreadable lines are kept.
+- **How it writes:** through a temp file and a rename, under the exclusive
+  lock, so samples the app appends meanwhile are kept.
+- **What it brings the size to:** each kept sample is among the newest N of at
+  least one group, so after a prune the file holds at most
+  N x (routines + entities + 1) samples per encoder, however long you have
+  logged. This is a computed upper bound, not a measurement.
+  - Assumptions: one encoder, 20 routines, 30 entities, 1024-dimension vectors,
+    2 entities per request (16,692 bytes, measured above), N = 200.
+  - Then: at most 51 x 200 = 10,200 samples, about **170 MB**
+    (170,258,400 bytes).
+  - Compared with the 609 MB of a full year at 100 requests a day, a prune at
+    the end of that year brings the file to 170 MB or less. Samples count in
+    several groups at once, so the real figure is usually lower.
+
+## The correction log
+
+The record of transcript corrections (D35) is `corrections.jsonl` beside the
+request log. Each line is one request's `CorrectionRecord` from `reflex-types`,
+joined to the request log by `request_id`. It holds the raw transcript, the
+corrected one, each replacement (heard, canonical, rule, confidence, source,
+word range) and `undone`.
+
+- **Same file discipline** as the other logs.
+- **Follows** `RequestLog::off()`.
+- **Deleted by** `forget`.
+- **Hashed mode** hashes `raw`, `corrected`, each `heard` and each `canonical`
+  with the request salt. Rule, confidence, source and word range stay readable.
+
+**Reviewing corrections in `label`.** When a request has a correction record
+(not hashed), `label` shows it after the three usual questions:
+
+```
+  heard:     open next j s docs
+  corrected: open NextJS docs
+  1. "next j s" -> "NextJS" (alias, 0.92)
+corrections (enter = all right, w = some wrong, t = type what you meant, s = skip review):
+```
+
+- **enter:** every correction was right.
+- **`w`:** you give the numbers of the wrong ones, and for each, whether the
+  heard text was right.
+- **`t`:** you type what you meant; each term's verdict is derived from it.
+  A term is right when its words appear in that text, ignoring case and
+  punctuation.
+- **`s`:** skips the review and keeps any earlier one.
+- **Then:** you give how many terms were still wrong without any correction
+  touching them.
+
+The review is stored on the request line as `correction_review`.
+
+**What the report says, and what it cannot.** The log sees what the corrector
+changed, whether the request succeeded, and whether you undid the correction.
+It does not know what you meant. So:
+
+- **Term error rate, before and after correction, on reviewed requests only.**
+  - Terms at stake: each corrected span, plus each term you marked as missed.
+  - Before: terms wrong in the raw transcript, out of the terms at stake.
+  - After: terms wrong in the corrected transcript, out of the same terms.
+  - Terms that were right and untouched are not counted, so this is the error
+    rate over the terms at stake, not over every word. It is still a fair
+    before-and-after comparison.
+- **Proxies on all requests, labelled `proxy:` and never shown as error
+  rates:**
+  - corrections kept (not undone);
+  - success of requests with a correction;
+  - success of requests where nothing was corrected.
+- **Per rule (`alias`, `phonetic`, `fuzzy`):**
+  - number of corrections;
+  - undo count: the undone correction is the last one of an undone request;
+  - success rate: the request succeeded and the correction was not undone,
+    over the corrections whose request is in the request log.
+- **Other counts:** how many requests had a correction, and the canonical
+  terms produced most often (top 10, counts only).
 
 ## Privacy
 
@@ -90,6 +215,14 @@ let log = RequestLog::open_default(LogOptions::from_env())?;
   warnings never contain it. Only `label`, `tail`, `misses`, `export` and the
   slowest-ten table in `report` print it, and only to your terminal. The JSON
   report leaves it out.
+- **A voice vector can identify a speaker.** The encoder vectors in
+  `sounds.jsonl` are a voiceprint of sorts, even without audio. They stay on
+  this machine, follow the log's on/off switch, are never part of a tier 3
+  request, and are deleted with the log (`reflex-log forget`).
+- **Deleting everything:** `reflex-log forget` deletes `requests.jsonl` and
+  everything kept beside it: `sounds.jsonl`, `corrections.jsonl`,
+  `actions.jsonl` and the hash salt. It asks for `yes` first, or takes `--yes`. Writers that append later
+  start new, empty files.
 - **Hashed mode** (off by default): set `REFLEX_LOG_HASH=1` (read by
   `LogOptions::from_env()` and by `add` and `capture`), or set
   `hash_requests: true` in `LogOptions`.
@@ -112,12 +245,14 @@ Build with `cargo build -p reflex-log --release`. The binary is
 |---|---|
 | `add <text>...` | Records one typed request by hand. Words are joined with spaces. |
 | `capture [--source voice\|typed]` | Records one request per stdin line until EOF. Blank lines are skipped. Default source `typed`. |
-| `label` | Asks about each unlabeled request, hand-captured or handled by the app. |
+| `label` | Asks about each unlabeled request, hand-captured or handled by the app, and lets you review its transcript corrections. |
 | `label --all` | Walks every request so wrong labels can be corrected. |
 | `relabel <id>...` | Labels the requests with these ids again (ids from `export`, `tail` or the report). |
-| `report [--json]` | H1 and H2, and what the app did: per tier and per route, success rate and median and p95 time-to-done and time-to-first-action; the slowest ten; the tier 3 count. |
+| `report [--json]` | H1 and H2; what the app did: per tier and per route, success rate and median and p95 time-to-done and time-to-first-action, the slowest ten, the tier 3 count; transcript corrections: per rule, the term error rate on reviewed requests, and proxies. |
 | `misses` | Requests the app sent to tier 3, grouped and most frequent first: the candidates for new hand-written routes. |
 | `tail [-n N] [--no-follow]` | Prints the last N requests (default 10), then each new one as it arrives, until Ctrl-C. |
+| `sounds [--prune [--keep N]]` | Counts of the sound log: samples, successful samples, per routine and per entity, and how many reach 10 successful samples. Never prints vectors. `--prune` keeps the newest N (default 200) per routine and per entity. |
+| `forget [--yes]` | Deletes the request log, `sounds.jsonl`, `corrections.jsonl`, `actions.jsonl` and the hash salt. Asks first without `--yes`. |
 | `export` | All records as JSONL on stdout. |
 | `help` | Usage. |
 
@@ -136,6 +271,9 @@ reflex-log report
 reflex-log report --json > report.json
 reflex-log misses
 reflex-log export > backup.jsonl
+reflex-log sounds
+reflex-log sounds --prune --keep 200
+reflex-log forget
 reflex-log --file /tmp/try.jsonl report            # any command on another file
 ```
 

@@ -14,6 +14,12 @@ pub const REQUESTS_FILE: &str = "requests.jsonl";
 /// File name of the optional action log.
 pub const ACTIONS_FILE: &str = "actions.jsonl";
 
+/// File name of the sound log (vectors only), beside the request log.
+pub const SOUNDS_FILE: &str = "sounds.jsonl";
+
+/// File name of the transcript correction log, beside the request log.
+pub const CORRECTIONS_FILE: &str = "corrections.jsonl";
+
 /// The JSONL file that holds the log.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -251,11 +257,19 @@ impl Store {
     /// `write_all` on an `O_APPEND` file, so appenders in several threads or
     /// processes never interleave inside a line.
     pub fn append_json<T: serde::Serialize>(&self, value: &T) -> Result<()> {
-        let mut line = serde_json::to_vec(value).map_err(|_| Error::Encode)?;
-        line.push(b'\n');
+        let line = serde_json::to_vec(value).map_err(|_| Error::Encode)?;
+        self.append_raw_line(&line)
+    }
+
+    /// Appends one already-encoded line (no newline in it), with the same
+    /// locking as [`Store::append_json`].
+    pub(crate) fn append_raw_line(&self, line: &[u8]) -> Result<()> {
+        let mut buf = Vec::with_capacity(line.len() + 1);
+        buf.extend_from_slice(line);
+        buf.push(b'\n');
         let _lock = self.lock(true)?;
         let mut file = self.open_append()?;
-        file.write_all(&line)
+        file.write_all(&buf)
             .and_then(|()| file.flush())
             .map_err(Error::io("append to", &self.path))
     }
@@ -334,6 +348,69 @@ impl Store {
         }
     }
 
+    /// The raw bytes of the file under the shared lock; empty when it does
+    /// not exist.
+    pub(crate) fn read_locked(&self) -> Result<Vec<u8>> {
+        if !self.path.exists() {
+            return Ok(Vec::new());
+        }
+        let _lock = self.lock(false)?;
+        match fs::read(&self.path) {
+            Ok(b) => Ok(b),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(Error::io("read", &self.path)(e)),
+        }
+    }
+
+    /// Deletes the file under the exclusive lock. Returns false when there
+    /// was nothing to delete. The lock file stays, empty, so a writer
+    /// waiting on it is not left holding a lock on a deleted file.
+    pub fn remove(&self) -> Result<bool> {
+        if !self.path.exists() {
+            return Ok(false);
+        }
+        let _lock = self.lock(true)?;
+        match fs::remove_file(&self.path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(Error::io("delete", &self.path)(e)),
+        }
+    }
+
+    /// Rewrites the file as `f` of its current bytes, through a temp file
+    /// and a rename, holding the exclusive lock from the read to the rename
+    /// so no append is lost. Does nothing when the file does not exist or
+    /// `f` returns the bytes unchanged.
+    pub(crate) fn rewrite_with(&self, f: impl FnOnce(&[u8]) -> Vec<u8>) -> Result<()> {
+        if !self.path.exists() {
+            return Ok(());
+        }
+        let _lock = self.lock(true)?;
+        let current = match fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Error::io("read", &self.path)(e)),
+        };
+        let out = f(&current);
+        if out == current {
+            return Ok(());
+        }
+        self.replace_with(&out)
+    }
+
+    /// Writes `bytes` to a temp file beside the log and renames it over the
+    /// log. The caller holds the exclusive lock.
+    fn replace_with(&self, bytes: &[u8]) -> Result<()> {
+        let tmp = self.temp_path();
+        let written = write_new(&tmp, bytes).and_then(|()| {
+            fs::rename(&tmp, &self.path).map_err(Error::io("rename onto", &self.path))
+        });
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        written
+    }
+
     /// Rewrites the file from `log` through a temp file and a rename.
     ///
     /// Lines appended by another process since `log` was loaded are kept.
@@ -367,14 +444,7 @@ impl Store {
             out.push(b'\n');
         }
 
-        let tmp = self.temp_path();
-        let written = write_new(&tmp, &out).and_then(|()| {
-            fs::rename(&tmp, &self.path).map_err(Error::io("rename onto", &self.path))
-        });
-        if written.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        written?;
+        self.replace_with(&out)?;
         *log = parse(out);
         Ok(())
     }
@@ -436,7 +506,7 @@ fn parse(raw: Vec<u8>) -> Log {
 
 /// Describes a JSON error by category and column only. serde's own message
 /// can quote values from the line, which may be private request text.
-fn describe(e: &serde_json::Error) -> String {
+pub(crate) fn describe(e: &serde_json::Error) -> String {
     use serde_json::error::Category;
     let what = match e.classify() {
         Category::Syntax => "invalid JSON",

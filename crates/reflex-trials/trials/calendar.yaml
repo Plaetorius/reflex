@@ -1,0 +1,116 @@
+# Trial routines for Apple Calendar (added by the human on 2026-12-15).
+# Loaded by reflex-trials only, with reflex-store's parser. Not in maps/.
+#
+# View changes only: bring Calendar forward, go to today, switch the view.
+# Nothing here writes an event or touches an attendee. The new-event
+# command is left out: in Calendar it creates an event at once rather than
+# opening a sheet that can be cancelled.
+#
+# Menu items are addressed by their developer identifiers (the visible
+# titles are localized). The view steps carry no check yet: the trial
+# prints the window's shape after a run so a check can be chosen from the
+# real tree.
+
+- id: trial.calendar.open
+  verb: open
+  triggers: ["open calendar"]
+  negatives: ["quit calendar"]
+  opposites: ["quit calendar"]
+  goal: 'frontmost(com.apple.iCal)'
+  reversible: true
+  status: shadow
+  valid_for: { app: com.apple.iCal }
+  routes:
+    - via: ui
+      steps:
+        - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
+
+- id: trial.calendar.today
+  verb: show
+  triggers: ["go to today in calendar", "show today in calendar"]
+  negatives: ["add an event today"]
+  opposites: ["go to next week in calendar"]
+  reversible: true
+  status: shadow
+  valid_for: { app: com.apple.iCal }
+  routes:
+    - via: ui # menu command by accessibility
+      steps:
+        - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
+        - ax_press: { role: MenuItem, identifier: go-to-today-menu-item }
+    - via: ui # keyboard
+      steps:
+        - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
+        - { press: cmd+t }
+
+- id: trial.calendar.view_day
+  verb: show
+  triggers: ["show the day view in calendar", "calendar day view"]
+  negatives: ["add an event this day"]
+  opposites: ["show the month view in calendar"]
+  reversible: true
+  status: shadow
+  valid_for: { app: com.apple.iCal }
+  routes:
+    - via: ui # menu command by accessibility
+      steps:
+        - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
+        - ax_press: { role: MenuItem, identifier: day-view-menu-item }
+    - via: ui # keyboard
+      steps:
+        - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
+        - { press: cmd+1 }
+
+- id: trial.calendar.view_week
+  verb: show
+  triggers: ["show the week view in calendar", "calendar week view"]
+  negatives: ["add an event this week"]
+  opposites: ["show the month view in calendar"]
+  reversible: true
+  status: shadow
+  valid_for: { app: com.apple.iCal }
+  routes:
+    - via: ui # menu command by accessibility
+      steps:
+        - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
+        - ax_press: { role: MenuItem, identifier: week-view-menu-item }
+    - via: ui # keyboard
+      steps:
+        - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
+        - { press: cmd+2 }
+
+- id: trial.calendar.view_month
+  verb: show
+  triggers: ["show the month view in calendar", "calendar month view"]
+  negatives: ["add an event this month"]
+  opposites: ["show the week view in calendar"]
+  reversible: true
+  status: shadow
+  valid_for: { app: com.apple.iCal }
+  routes:
+    - via: ui # menu command by accessibility
+      steps:
+        - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
+        - ax_press: { role: MenuItem, identifier: month-view-menu-item }
+    - via: ui # keyboard
+      steps:
+        - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
+        - { press: cmd+3 }
+
+- id: trial.calendar.view_year
+  verb: show
+  triggers: ["show the year view in calendar", "calendar year view"]
+  negatives: ["add an event this year"]
+  opposites: ["show the month view in calendar"]
+  reversible: true
+  status: shadow
+  valid_for: { app: com.apple.iCal }
+  routes:
+    - via: ui # menu command by accessibility
+      steps:
+        - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
+        - ax_press: { role: MenuItem, identifier: year-view-menu-item }
+    - via: ui # keyboard
+      steps:
+        - { launch: com.apple.iCal, expect: 'frontmost(com.apple.iCal)', timeout_ms: 15000 }
+        - { press: cmd+4 }

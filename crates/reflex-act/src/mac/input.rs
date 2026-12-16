@@ -1,6 +1,6 @@
 //! [`MacInput`]: the macOS [`InputSink`].
 
-use super::ax::{self, Element, Mirror};
+use super::ax::{self, Element};
 use super::ffi;
 use super::keys;
 use crate::resolve;
@@ -9,13 +9,18 @@ use objc2::rc::Retained;
 use objc2_app_kit::{
     NSApplicationActivationOptions, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration,
 };
+use objc2_foundation::NSObjectProtocol;
 use objc2_foundation::{NSString, NSURL};
 use reflex_ax::MacAxConfig;
-use reflex_types::{ActError, AppId, Direction, InputSink, KeyChord, Selector, StepAction};
+use reflex_types::{
+    ActError, AppId, AxNode, AxSource, AxTree, Direction, InputSink, KeyChord, Selector, StepAction,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 /// Which copy of an app counts as the app; see [`MacInput::pin_bundle`].
 #[derive(Debug, Clone, Default)]
@@ -55,7 +60,8 @@ pub struct AppState {
     pub pid: Option<i32>,
     /// `AXHidden`, when it answered.
     pub hidden: Option<bool>,
-    /// `AXFrontmost`, when it answered.
+    /// Whether the system says the process is frontmost (not the app's own
+    /// `AXFrontmost`), when it could be read.
     pub frontmost: Option<bool>,
 }
 
@@ -72,13 +78,16 @@ pub struct AppState {
 ///   Launch is a direct LaunchServices launch by bundle id; an app that is
 ///   already running is brought forward instead. Quit asks the app to
 ///   terminate normally and never forces it.
-/// - `ax_press`, `ax_focus`, `ax_set`, `choose`: on the element found in a
-///   mirror of the tree `reflex_ax::MacAx` builds (same root, walk order,
-///   limits and role normalization), with [`reflex_types::AxNode::find_path`]
-///   for a selector, so the sink acts on the node the gate judged. Right
-///   before acting, the element's role, title, identifier and secure state
-///   are read again and the action is refused if they no longer match the
-///   node that was resolved. Work in background.
+/// - `ax_press`, `ax_focus`, `ax_set`, `choose`: the node is found in the
+///   tree the gate judged, which the executor passes with each delivery
+///   (outside a delivery, in a tree read now through `reflex_ax::MacAx`
+///   with this sink's `MacAxConfig`), with
+///   [`reflex_types::AxNode::find_path`] for a selector. The live element
+///   behind it is reached down the tree's path, each element's role,
+///   title, identifier and secure state read again and checked against its
+///   node; the action is refused if one no longer matches, or if the
+///   element cannot be told apart from a sibling the walk left out. Work in
+///   background.
 /// - The target process: the one the gated tree was read from, which the
 ///   executor passes with each delivery. A delivery is refused when that
 ///   process is no longer an instance of the app, or, when the tree did
@@ -107,7 +116,36 @@ pub struct MacInput {
     pins: RwLock<HashMap<String, Pin>>,
     calls: Option<Arc<dyn CallHandler>>,
     ax: MacAxConfig,
+    activation_hook: Option<ActivationHook>,
+    activation_timeout: Duration,
+    launch_timeout: Duration,
 }
+
+/// Called with the target's pid right before Reflex activates another app.
+/// An additional path: activation works without it, through
+/// LaunchServices. An embedding app that is the active app may set it and
+/// yield on its main thread (macOS 14 cooperative activation), for example
+/// with [`yield_activation_to`].
+pub type ActivationHook = Arc<dyn Fn(i32) + Send + Sync>;
+
+/// Yields activation to the process `pid` (`NSApplication
+/// yieldActivationToApplication:`, macOS 14 and later; nothing on older
+/// systems). Call it on the main thread of the active app, from an
+/// [`ActivationHook`].
+pub fn yield_activation_to(pid: i32, mtm: objc2::MainThreadMarker) {
+    let Some(target) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
+        return;
+    };
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    if app.respondsToSelector(objc2::sel!(yieldActivationToApplication:)) {
+        app.yieldActivationToApplication(&target);
+    }
+}
+
+/// Default wait for an activated app to be frontmost.
+pub const DEFAULT_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(2);
+/// Default wait for LaunchServices to report a launch.
+pub const DEFAULT_LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 impl Default for MacInput {
     fn default() -> Self {
@@ -134,7 +172,26 @@ impl MacInput {
             pins: RwLock::new(HashMap::new()),
             calls: None,
             ax: MacAxConfig::default(),
+            activation_hook: None,
+            activation_timeout: DEFAULT_ACTIVATION_TIMEOUT,
+            launch_timeout: DEFAULT_LAUNCH_TIMEOUT,
         }
+    }
+
+    /// Sets the hook called before Reflex activates an app (see
+    /// [`ActivationHook`]).
+    pub fn with_activation_hook(mut self, hook: ActivationHook) -> Self {
+        self.activation_hook = Some(hook);
+        self
+    }
+
+    /// How long an activated app has to become frontmost (default 2 s),
+    /// and how long a launch has to be reported and come forward (default
+    /// 15 s).
+    pub fn with_timeouts(mut self, activation: Duration, launch: Duration) -> Self {
+        self.activation_timeout = activation;
+        self.launch_timeout = launch;
+        self
     }
 
     /// Uses the same tree limits and timeout as the `MacAx` that feeds the
@@ -189,6 +246,16 @@ impl MacInput {
     /// instance is never used instead.
     pub fn pin_process(&self, app: &str, pid: i32) {
         self.edit_pin(app, |pin| pin.pid = Some(pid));
+    }
+
+    /// Pins the tree reader and this sink to the same process, in one call:
+    /// the documented way to tie a run to one instance. Pinning only one of
+    /// them lets the reader judge one process while the sink resolves
+    /// another; the executor then refuses every delivery (the gated tree's
+    /// pid differs from the sink's), but nothing would run.
+    pub fn pin_run(&self, reader: &reflex_ax::MacAx, app: &str, pid: i32) {
+        reader.pin_process(app, pid);
+        self.pin_process(app, pid);
     }
 
     /// Removes the pins of `app`.
@@ -264,7 +331,10 @@ impl MacInput {
         let Some(first) = self.instances(app)?.first().map(|a| a.processIdentifier()) else {
             return Ok(AppState::default());
         };
-        let (hidden, frontmost) = ax::app_flags(first, self.ax.messaging_timeout.as_secs_f32());
+        let timeout = self.ax.messaging_timeout.as_secs_f32();
+        let (hidden, _) = ax::app_flags(first, timeout);
+        // The system's view, not the app's own `AXFrontmost`.
+        let frontmost = ax::system_frontmost_pid(timeout).map(|p| p == first);
         Ok(AppState {
             pid: Some(first),
             hidden,
@@ -315,48 +385,41 @@ impl MacInput {
         }
     }
 
-    fn mirror(&self, app: Option<&AppId>) -> Result<Mirror, ActError> {
+    /// The tree to find a node in, and the process it was read from: the
+    /// tree the gate judged during a delivery to this app, else one read now
+    /// through `reflex_ax::MacAx` with this sink's limits.
+    fn tree_for(&self, app: Option<&AppId>) -> Result<(i32, Rc<AxTree>), ActError> {
         let app = app.ok_or_else(|| ActError::Invalid("no target app given".into()))?;
         let pid = self.target_pid(app.as_str())?;
-        let root = Element::application(pid, self.ax.messaging_timeout.as_secs_f32())?;
-        Mirror::read(root, &self.ax)
-    }
-
-    /// Resolves `path` in the mirror and re-reads the element's identity.
-    /// Refuses when the element changed between the walk and now.
-    fn checked<'m>(mirror: &'m Mirror, path: &[usize]) -> Result<&'m Element, ActError> {
-        let node = mirror
-            .root
-            .at_path(path)
-            .ok_or_else(|| ActError::NotFound("the resolved element is gone".into()))?;
-        let element = mirror
-            .element(path)
-            .ok_or_else(|| ActError::NotFound("the resolved element is gone".into()))?;
-        let now = element.identity()?;
-        let same = now.role == node.role
-            && now.title == node.title
-            && now.identifier == node.identifier
-            && now.secure == node.secure;
-        if !same {
-            return Err(ActError::NotFound(format!(
-                "the {} changed after it was resolved; not acting on it",
-                node.role
-            )));
+        if let Some(tree) = crate::delivery::gated_tree() {
+            if &tree.app == app && tree.pid.is_none_or(|p| p == pid) {
+                return Ok((pid, tree));
+            }
         }
-        Ok(element)
+        let reader = reflex_ax::MacAx::with_config(self.ax);
+        reader.pin_process(app.clone(), pid);
+        let tree = reader
+            .snapshot(app)
+            .map_err(|e| ActError::Platform(format!("reading {app} failed: {e}")))?;
+        Ok((pid, Rc::new(tree)))
     }
 
-    fn by_selector(
+    /// The live element behind the node `find` picks in the target tree.
+    fn element(
         &self,
         app: Option<&AppId>,
-        sel: &Selector,
-    ) -> Result<(Mirror, Vec<usize>), ActError> {
-        let mirror = self.mirror(app)?;
-        let path = mirror
-            .root
-            .find_path(sel)
-            .ok_or_else(|| ActError::NotFound(format!("{sel}")))?;
-        Ok((mirror, path))
+        find: impl FnOnce(&AxNode) -> Option<Vec<usize>>,
+        missing: impl FnOnce() -> String,
+    ) -> Result<Element, ActError> {
+        let (pid, tree) = self.tree_for(app)?;
+        let path = find(&tree.root).ok_or_else(|| ActError::NotFound(missing()))?;
+        let timeout = self.ax.messaging_timeout.as_secs_f32();
+        let root = Element::application(pid, timeout)?;
+        ax::element_at(root, &tree.root, &path, self.ax.max_rows, timeout)
+    }
+
+    fn by_selector(&self, app: Option<&AppId>, sel: &Selector) -> Result<Element, ActError> {
+        self.element(app, |root| root.find_path(sel), || format!("{sel}"))
     }
 
     /// Opens `url` in the step's target app: `open -b <bundle id>` when the
@@ -409,7 +472,10 @@ impl MacInput {
     /// app is located with `URLForApplicationWithBundleIdentifier:`.
     /// `promptsUserIfNeeded` is off, so no system prompt can appear.
     /// A pinned bundle path is opened as is, so the pinned copy starts.
-    fn open_app(&self, name: &str, activates: bool, hides: bool) -> Result<(), ActError> {
+    /// Launches the app and waits for LaunchServices' completion handler
+    /// (at most the launch timeout). Its error is returned: a launch that
+    /// failed is a failed step, never a silent success. Returns the pid.
+    fn open_app(&self, name: &str, activates: bool, hides: bool) -> Result<i32, ActError> {
         let workspace = NSWorkspace::sharedWorkspace();
         let pinned = self.pin(name).path;
         let url = match &pinned {
@@ -423,32 +489,80 @@ impl MacInput {
                     })?
             }
         };
+        // A pinned copy is started even when a copy at another path runs:
+        // without a new instance LaunchServices would reuse that one. The
+        // callers only launch when no pinned instance runs.
+        let new_instance = pinned.is_some();
+        match self.ls_open(&url, activates, hides, new_instance, self.launch_timeout) {
+            Ok(pid) => Ok(pid),
+            Err(None) => Err(ActError::Platform(format!(
+                "launching {name}: LaunchServices did not answer within {} ms",
+                self.launch_timeout.as_millis()
+            ))),
+            Err(Some(why)) => Err(ActError::Platform(format!(
+                "launching {name} failed: {why}"
+            ))),
+        }
+    }
+
+    /// `NSWorkspace openApplicationAtURL:configuration:completionHandler:`
+    /// for the app at `url`, waiting at most `wait` for the completion
+    /// handler. `promptsUserIfNeeded` is off, so no system prompt can
+    /// appear. Returns the pid LaunchServices names; `Err(Some(why))` for
+    /// its error, `Err(None)` when it did not answer in time.
+    fn ls_open(
+        &self,
+        url: &NSURL,
+        activates: bool,
+        hides: bool,
+        new_instance: bool,
+        wait: Duration,
+    ) -> Result<i32, Option<String>> {
         let config = NSWorkspaceOpenConfiguration::configuration();
         config.setActivates(activates);
         config.setHides(hides);
         config.setAddsToRecentItems(false);
         config.setPromptsUserIfNeeded(false);
-        // A pinned copy is started even when a copy at another path runs:
-        // without a new instance LaunchServices would reuse that one. The
-        // callers only launch when no pinned instance runs.
-        config.setCreatesNewApplicationInstance(pinned.is_some());
-        // The launch is asynchronous. Without a completion handler a
-        // failure is not reported here; the next snapshot shows whether the
-        // app came up.
-        workspace.openApplicationAtURL_configuration_completionHandler(&url, &config, None);
-        Ok(())
+        config.setCreatesNewApplicationInstance(new_instance);
+        let (tx, rx) = std::sync::mpsc::channel::<Result<i32, String>>();
+        let tx = std::sync::Mutex::new(Some(tx));
+        let handler = block2::RcBlock::new(
+            move |app: *mut NSRunningApplication, error: *mut objc2_foundation::NSError| {
+                // SAFETY: LaunchServices passes either null or a valid
+                // object for each argument, alive for this call.
+                let (app, error) = unsafe { (app.as_ref(), error.as_ref()) };
+                let result = match (app, error) {
+                    (_, Some(e)) => Err(e.localizedDescription().to_string()),
+                    (Some(a), None) => Ok(a.processIdentifier()),
+                    (None, None) => Err("LaunchServices returned no application".to_owned()),
+                };
+                if let Some(tx) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = tx.send(result);
+                }
+            },
+        );
+        NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(
+            url,
+            &config,
+            Some(&handler),
+        );
+        match rx.recv_timeout(wait) {
+            Ok(r) => r.map_err(Some),
+            Err(_) => Err(None),
+        }
     }
 
-    /// `launch`: when the app is running, brings its windows forward
-    /// (`unhide`, then `activateWithOptions(ActivateAllWindows)`; in
-    /// background mode only `unhide`, focus stays put). Otherwise a direct
-    /// launch by bundle id, activating it unless in background mode.
+    /// `launch`: a running app is unhidden and, unless in background mode,
+    /// activated and verified frontmost ([`Self::activate_pid`]). Otherwise
+    /// a direct launch by bundle id that reports LaunchServices' error, and
+    /// outside background mode the new process must become frontmost
+    /// within the launch timeout (activation is asserted once more first).
     fn launch(&self, name: &str, background: bool) -> Result<(), ActError> {
         let running = self.instances(name)?;
         if let Some(app) = running.first() {
             app.unhide();
             if !background {
-                self.bring_forward(app)?;
+                self.activate_pid(app.processIdentifier())?;
             }
             return Ok(());
         }
@@ -459,20 +573,87 @@ impl MacInput {
                 "the pinned {name} process has quit"
             )));
         }
-        self.open_app(name, !background, false)
+        let pid = self.open_app(name, !background, false)?;
+        if background {
+            return Ok(());
+        }
+        if self.wait_front(pid, self.launch_timeout) {
+            return Ok(());
+        }
+        self.activate_pid(pid)
     }
 
-    /// Brings a running app forward: `AXFrontmost` through the
-    /// accessibility server, which works from a background process, then
-    /// `activateWithOptions(ActivateAllWindows)`, which macOS 14 and later
-    /// may ignore from a process that is not active (cooperative
-    /// activation) but which raises all windows when it is honoured.
-    fn bring_forward(&self, app: &NSRunningApplication) -> Result<(), ActError> {
+    /// True once the system's frontmost process is `pid`, within `wait`.
+    fn wait_front(&self, pid: i32, wait: Duration) -> bool {
         let timeout = self.ax.messaging_timeout.as_secs_f32();
-        let element = Element::application(app.processIdentifier(), timeout)?;
-        let ax = element.set_frontmost();
-        app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
-        ax
+        let deadline = Instant::now() + wait;
+        loop {
+            if ax::system_frontmost_pid(timeout) == Some(pid) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Activates the process `pid` and verifies, against the system's
+    /// frontmost process (LaunchServices' front application, never the
+    /// app's own `AXFrontmost`), that it came forward within the activation
+    /// timeout. Works from a host that is not the active app (a terminal
+    /// running `reflex run`, a menu bar app):
+    ///
+    /// 1. when an [`ActivationHook`] is set, the hook (the active app
+    ///    yields) and `activateFromApplication:options:`, the cooperative
+    ///    form of macOS 14;
+    /// 2. LaunchServices: `openApplicationAtURL` on the bundle URL of that
+    ///    very process, `activates` on, no new instance, which brings the
+    ///    running copy forward (with several copies of one bundle id, the
+    ///    URL selects the copy);
+    /// 3. only when it is still not in front: the accessibility server
+    ///    (`AXRaise` and `AXMain` on its main window, `AXFrontmost` on the
+    ///    app).
+    ///
+    /// An error names the app that stayed in front.
+    fn activate_pid(&self, pid: i32) -> Result<(), ActError> {
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+            .ok_or_else(|| ActError::NotFound(format!("process {pid} is not running")))?;
+        app.unhide();
+        if let Some(hook) = &self.activation_hook {
+            hook(pid);
+            let me = NSRunningApplication::currentApplication();
+            if app.respondsToSelector(objc2::sel!(activateFromApplication:options:)) {
+                app.activateFromApplication_options(
+                    &me,
+                    NSApplicationActivationOptions::ActivateAllWindows,
+                );
+            }
+        }
+        if let Some(url) = app.bundleURL() {
+            // Its own error or silence is not final: the front is checked.
+            let _ = self.ls_open(&url, true, false, false, self.activation_timeout);
+        }
+        if self.wait_front(pid, self.activation_timeout) {
+            return Ok(());
+        }
+        let timeout = self.ax.messaging_timeout.as_secs_f32();
+        if let Ok(element) = Element::application(pid, timeout) {
+            element.raise_main_window();
+            let _ = element.set_frontmost();
+        }
+        if self.wait_front(pid, self.activation_timeout) {
+            return Ok(());
+        }
+        let front = ax::system_frontmost_pid(timeout)
+            .and_then(NSRunningApplication::runningApplicationWithProcessIdentifier)
+            .and_then(|a| a.bundleIdentifier())
+            .map(|b| b.to_string())
+            .unwrap_or_else(|| "an unknown app".to_owned());
+        Err(ActError::Platform(format!(
+            "process {pid} did not come to the front: {front} stayed there (tried \
+             LaunchServices and the accessibility server)"
+        )))
     }
 
     fn quit(&self, name: &str) -> Result<(), ActError> {
@@ -496,18 +677,13 @@ impl MacInput {
         let pid = self.target_pid(app.as_str())?;
         let timeout = self.ax.messaging_timeout.as_secs_f32();
         for &ev in events {
-            // The focused app must be the target process. When the
-            // accessibility server cannot say which app is focused (a busy
-            // app answers `kAXErrorCannotComplete`), the target's own
-            // `AXFrontmost` decides. Unknown on both counts is refused.
-            let focused_is_target = !background
-                && match ax::focused_app_pid(timeout) {
-                    Some(focused) => focused == pid,
-                    None => ax::app_flags(pid, timeout).1 == Some(true),
-                };
-            if !background && !focused_is_target {
-                // Drive mode posts at the HID level, where the event goes to
-                // whichever app is frontmost. Checked before every event.
+            // Drive mode posts at the HID level, where the event goes to
+            // whichever app is frontmost. Right before every event the
+            // system's frontmost process must be the target (never the
+            // app's own `AXFrontmost`); otherwise nothing more is posted.
+            // The engine re-asserts activation once before the step
+            // (`AppControl::activate`); the sink never activates on its own.
+            if !background && ax::system_frontmost_pid(timeout) != Some(pid) {
                 return Err(ActError::Invalid(format!(
                     "{app} is not frontmost: refusing to post input another app would receive"
                 )));
@@ -700,17 +876,10 @@ impl InputSink for MacInput {
             StepAction::Open(url) => self.open(app, url, background),
             StepAction::Launch(name) => self.launch(name, background),
             StepAction::Quit(name) => self.quit(name),
-            StepAction::AxPress(sel) => {
-                let (mirror, path) = self.by_selector(app, sel)?;
-                Self::checked(&mirror, &path)?.perform("AXPress")
-            }
-            StepAction::AxFocus(sel) => {
-                let (mirror, path) = self.by_selector(app, sel)?;
-                Self::checked(&mirror, &path)?.focus()
-            }
+            StepAction::AxPress(sel) => self.by_selector(app, sel)?.perform("AXPress"),
+            StepAction::AxFocus(sel) => self.by_selector(app, sel)?.focus(),
             StepAction::AxSet { target, value } => {
-                let (mirror, path) = self.by_selector(app, target)?;
-                let element = Self::checked(&mirror, &path)?;
+                let element = self.by_selector(app, target)?;
                 // Multi-line only when the platform says `AXTextArea`.
                 let role = element.raw_role();
                 let role = role.as_deref().map(|r| r.strip_prefix("AX").unwrap_or(r));
@@ -720,10 +889,11 @@ impl InputSink for MacInput {
                 element.set_value(value)
             }
             StepAction::Choose(label) => {
-                let mirror = self.mirror(app)?;
-                let path = resolve::choice_path(&mirror.root, label)
-                    .ok_or_else(|| ActError::NotFound(format!("no item {label:?}")))?;
-                let item = Self::checked(&mirror, &path)?;
+                let item = self.element(
+                    app,
+                    |root| resolve::choice_path(root, label),
+                    || format!("no item {label:?}"),
+                )?;
                 match item.perform("AXPress") {
                     Err(ActError::Unsupported(_)) => item.select(),
                     other => other,
@@ -773,7 +943,22 @@ impl AppControl for MacInput {
     }
 
     fn launch_hidden(&self, app: &AppId) -> Result<(), ActError> {
-        self.open_app(app.as_str(), false, true)
+        self.open_app(app.as_str(), false, true).map(|_| ())
+    }
+
+    fn activate(&self, app: &AppId) -> Result<(), ActError> {
+        let pid = self.target_pid(app.as_str())?;
+        self.activate_pid(pid)
+    }
+
+    fn has_main_window(&self, app: &AppId) -> Result<Option<bool>, ActError> {
+        let Some(pid) = self.pids(app.as_str())?.first().copied() else {
+            return Ok(Some(false));
+        };
+        Ok(ax::has_main_window(
+            pid,
+            self.ax.messaging_timeout.as_secs_f32(),
+        ))
     }
 
     fn quit(&self, app: &AppId) -> Result<(), ActError> {

@@ -229,3 +229,31 @@ The human's second amendment (2026-12-15). It wins over the specification and am
 - **Boundary:** the Swift app starts `reflex serve` as a child process and exchanges JSON lines with it. The Swift side holds no logic and never acts on its own.
 - **Why:** AppKit and SwiftUI code is shorter and safer in Swift than through `objc2`, and one app bundle carries the permissions.
 - **Still one bundle:** the `reflex` binary ships inside the app bundle.
+
+## D34. Sound cache: deferred; its data is collected now (the human, 2026-12-15)
+
+- **Now:** for every spoken request the log stores the speech encoder's pooled vector for the utterance and for each recognized entity span, with the routine and entity it resolved to and whether the request succeeded. Vectors only, never audio. Local only: never in a tier 3 request, never in telemetry.
+- **Later, after the MVP (not built yet):**
+  - Match new utterances and entity spans against the stored vectors of successful requests. A phrase or name becomes eligible after 10 successful samples.
+  - A sound-cache hit may trigger PREPARE only. COMMIT requires agreement with the transcript. On disagreement the transcript wins and the sample is dropped.
+  - Entity names first, whole phrases second.
+  - Report: name error rate with and without the cache, latency saved, false match rate. Kill it if the name error rate does not improve.
+- **Types:** `UtteranceSound`, `WordSound`, `SoundRecord`, `EntitySound`, `Transcriber::last_utterance_sound`, `Recorder::record_sound`.
+- **Note:** a voice vector can identify a speaker. It is stored in its own file, follows the log's on/off switch, and is deleted with the log.
+
+## D35. Vocabulary and alias correction joins the MVP (the human, 2026-12-15)
+
+- **What:** after each final transcript, replace known aliases, then match the remaining spans phonetically and by spelling against the spoken forms of known terms. Below a confidence threshold the text is left unchanged.
+- **Terms:** `{ canonical, spoken_forms[], aliases[], source, last_used }`. Sources, all automatic: installed app names, the entity cache, text visible in the frontmost window (refreshed on change), dependency and repository names of the active project when one is detectable.
+- **Preference:** terms on screen, in the active project, or used recently win ties.
+- **Spoken forms:** generated once when a term is added, never on the request path.
+  - Every term gets forms from deterministic rules on the machine (split on case and digits, spell out letters and numbers).
+  - The LLM call adds forms only for app names and dependency names, which are public names. It runs in the background under the spend cap (D31).
+  - Names of people and on-screen text are never sent for this. Reason: the spec's rule that captured screen text leaves the machine only inside a tier 3 request the user enabled. Orchestrator's reading; the human can widen it.
+- **On-screen terms** live in memory only and are replaced when the window changes. Text of secure fields is never read.
+- **Learning:** a misheard string becomes an alias when the user corrects a word (by voice or typing), or when a phonetic or fuzzy match led to a successful request.
+- **Undo:** the overlay shows the corrected transcript. "Undo that" reverts the last correction and lowers that alias's confidence.
+- **Tier 3:** a request sent to the LLM includes the active vocabulary and on-screen terms, so it can fix spellings in dictated text. This is inside a tier 3 request the user enabled.
+- **Log:** per request, the raw transcript, the corrected transcript and which rule fired. Report: term error rate before and after correction.
+- **Where:** types in `reflex-types` (`Term`, `Alias`, `Correction`, `CorrectionRecord`, `Recorder::record_correction`); the corrector in `reflex-match`; terms kept by `reflex-store`; spoken-form generation and the tier 3 prompt in `reflex-plan`; the record and report in `reflex-log`; wiring and overlay in `reflex-app`.
+- **Investigate only, not built:** whether the speech runtime supports hotword or context biasing at decode time for our models, on the Core ML path and on the ONNX path (`reflex-voice`).

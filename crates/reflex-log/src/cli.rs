@@ -3,14 +3,17 @@
 //! Usage errors never echo the arguments, because an argument can be the
 //! text of a private request.
 
+use crate::corrections::CorrectionLog;
 use crate::error::{Error, Result};
 use crate::hash::Hasher;
 use crate::label::{label_selected, Selection};
 use crate::record::Source;
-use crate::recorder::hash_from_env;
+use crate::recorder::{forget, hash_from_env};
 use crate::report;
 use crate::report::{render_text, Report};
+use crate::sound;
 use crate::store::{Log, Store};
+use crate::store::{CORRECTIONS_FILE, SOUNDS_FILE};
 use crate::tail::{tail, TailOptions};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -31,9 +34,19 @@ COMMANDS:
                                --all walks every request so wrong labels can be corrected
     relabel <id>...            label the requests with these ids again (ids from `export`)
     report [--json]            H1 and H2, and per tier and route: success, median and p95
-                               time-to-done and time-to-first-action, the slowest ten
+                               time-to-done and time-to-first-action, the slowest ten;
+                               transcript corrections per rule, term error rate on reviewed
+                               requests, and proxies
     misses                     requests the app sent to tier 3, most frequent first
     tail [-n N] [--no-follow]  print the last N requests (default 10) and follow new ones
+    sounds [--prune [--keep N]]
+                               counts of the sound log (vectors are never printed): samples,
+                               successful samples, per routine and entity, how many reach 10;
+                               --prune keeps only the newest N (default 200) samples per
+                               routine and per entity, and runs only when asked
+    forget [--yes]             delete the request log and everything beside it: sounds.jsonl,
+                               corrections.jsonl, actions.jsonl and the hash salt
+                               (asks first without --yes)
     export                     print all records as JSONL
     help                       print this help
 
@@ -62,6 +75,8 @@ enum Command {
     Report { json: bool },
     Export,
     Misses,
+    Sounds { prune: Option<usize> },
+    Forget { yes: bool },
     Tail { lines: usize, follow: bool },
     Help,
 }
@@ -213,6 +228,44 @@ fn parse(args: &[String]) -> Result<Parsed> {
             }
             Command::Tail { lines, follow }
         }
+        "forget" => {
+            no_positionals("forget")?;
+            let mut yes = false;
+            for a in &rest {
+                match a {
+                    Arg::Flag(f) if f == "--yes" => yes = true,
+                    _ => return Err(usage("unknown option for `forget`")),
+                }
+            }
+            Command::Forget { yes }
+        }
+        "sounds" => {
+            let mut prune = None;
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                match a {
+                    Arg::Flag(f) if f == "--prune" => {
+                        prune = Some(prune.unwrap_or(sound::DEFAULT_KEEP));
+                    }
+                    Arg::Flag(f) if f == "--keep" || f.starts_with("--keep=") => {
+                        let v = match f.strip_prefix("--keep=") {
+                            Some(v) => v,
+                            None => match it.next() {
+                                Some(Arg::Pos(v)) => v.as_str(),
+                                _ => return Err(usage("--keep needs a number")),
+                            },
+                        };
+                        let n: usize = v.parse().map_err(|_| usage("--keep needs a number"))?;
+                        if n == 0 {
+                            return Err(usage("--keep must be at least 1; use `forget` to delete"));
+                        }
+                        prune = Some(n);
+                    }
+                    _ => return Err(usage("unknown option for `sounds`")),
+                }
+            }
+            Command::Sounds { prune }
+        }
         "misses" | "export" | "help" => {
             no_positionals(&name)?;
             if rest.iter().any(|a| matches!(a, Arg::Flag(_))) {
@@ -344,7 +397,15 @@ fn execute<R: BufRead, O: Write, E: Write>(
         Command::Report { json } => {
             let log = store.load()?;
             warn_corrupt(&log, err);
-            let report = Report::build(&log);
+            let corrections =
+                CorrectionLog::load(&Store::new(store.path().with_file_name(CORRECTIONS_FILE)))?;
+            for (line, reason) in &corrections.corrupt {
+                let _ = writeln!(
+                    err,
+                    "warning: corrections line {line} skipped: {reason} (the line is kept in the file)"
+                );
+            }
+            let report = Report::build_with(&log, &corrections);
             let text = if json {
                 report.to_json() + "\n"
             } else {
@@ -369,6 +430,51 @@ fn execute<R: BufRead, O: Write, E: Write>(
                 writeln!(out, "{n:>5}  {text}").map_err(out_err)?;
             }
             Ok(())
+        }
+        Command::Sounds { prune } => {
+            let sounds = Store::new(store.path().with_file_name(SOUNDS_FILE));
+            if let Some(keep) = prune {
+                let p = sound::prune(&sounds, keep)?;
+                writeln!(
+                    out,
+                    "pruned: kept {} samples, removed {} (newest {keep} per routine and per entity)",
+                    p.kept, p.removed
+                )
+                .map_err(out_err)?;
+            }
+            let counts = sound::count(&sounds)?;
+            for (line, reason) in &counts.corrupt {
+                let _ = writeln!(
+                    err,
+                    "warning: sounds line {line} skipped: {reason} (the line is kept in the file)"
+                );
+            }
+            out.write_all(sound::render_counts(&counts).as_bytes())
+                .map_err(out_err)
+        }
+        Command::Forget { yes } => {
+            if !yes {
+                write!(
+                    out,
+                    "This deletes the request log, the sound log, the correction log, the action \
+                     log and the hash salt beside it. Type yes to continue: "
+                )
+                .and_then(|()| out.flush())
+                .map_err(out_err)?;
+                let mut answer = String::new();
+                stdin
+                    .read_line(&mut answer)
+                    .map_err(Error::io("read", "<stdin>"))?;
+                if answer.trim() != "yes" {
+                    return writeln!(out, "\nnothing deleted").map_err(out_err);
+                }
+            }
+            let removed = forget(store.path())?;
+            if removed.is_empty() {
+                writeln!(out, "nothing to delete").map_err(out_err)
+            } else {
+                writeln!(out, "deleted {}", removed.join(", ")).map_err(out_err)
+            }
         }
         Command::Tail { lines, follow } => {
             let opts = TailOptions {

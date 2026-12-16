@@ -578,6 +578,17 @@ fn operand(text: &str, slots: &SlotValues) -> Result<String, TemplateError> {
     Ok(rendered)
 }
 
+/// Renders the right side of a text comparison. `== ""` written by the
+/// author is kept: "the field is empty" is a real check. Every other empty
+/// result is refused: one emptied by a slot, or an empty `contains` or
+/// `starts_with`, would say nothing about the screen.
+fn compared(op: TextOp, text: &str, slots: &SlotValues) -> Result<String, TemplateError> {
+    if op == TextOp::Equals && text.trim().is_empty() {
+        return Ok(String::new());
+    }
+    operand(text, slots)
+}
+
 impl Selector {
     /// Fills `{slot}` placeholders in the selector's text fields. A field
     /// that renders to nothing is an error.
@@ -689,16 +700,16 @@ impl Predicate {
             Predicate::Frontmost(a) => Predicate::Frontmost(AppId(operand(a.as_str(), slots)?)),
             Predicate::WindowTitle { op, text } => Predicate::WindowTitle {
                 op: *op,
-                text: operand(text, slots)?,
+                text: compared(*op, text, slots)?,
             },
             Predicate::FocusedValue { op, text } => Predicate::FocusedValue {
                 op: *op,
-                text: operand(text, slots)?,
+                text: compared(*op, text, slots)?,
             },
             Predicate::Value { target, op, text } => Predicate::Value {
                 target: target.render(slots)?,
                 op: *op,
-                text: operand(text, slots)?,
+                text: compared(*op, text, slots)?,
             },
             Predicate::Count { target, op, n } => Predicate::Count {
                 target: target.render(slots)?,
@@ -960,6 +971,18 @@ mod tests {
                 "{text}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn a_written_empty_equals_checks_for_an_empty_field() {
+        let none = SlotValues::new();
+        let rendered = p("focused.value == \"\"").render(&none).unwrap();
+        assert!(matches!(
+            rendered,
+            Predicate::FocusedValue { op: TextOp::Equals, ref text } if text.is_empty()
+        ));
+        let empty = SlotValues::from([("x".to_owned(), SlotValue::Text(String::new()))]);
+        assert!(p("focused.value == {x}").render(&empty).is_err());
     }
 
     #[test]

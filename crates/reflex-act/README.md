@@ -138,7 +138,10 @@ not show in the predicate (a second message with the same text). In a route
 with a risk-labelled step, no step before it is skipped: a loose check (a
 title that `contains`, a window that exists) can hold for another
 conversation, and the risky step would act there. Nothing is skipped, and
-no goal is "already true", on a partial tree. Skipping only removes
+no goal is "already true", on a partial tree. A step with `Step::always`
+(a step that creates something, "new note") is never skipped: it runs,
+gated, and its check is evaluated after it; a route holding such a step is
+never skipped as a whole because the goal already holds. Skipping only removes
 actions; every action that runs is gated and checked as before. Streamed
 plan steps are never skipped.
 
@@ -160,6 +163,15 @@ fallback cannot repeat the risky action. The goal's explanation uses
 routine's non-secret slots whose type is not free text or a number (a
 contact, a channel, a file), for example `(person: "Maria Garcia")`.
 
+**Asked once.** When the caller already asked the user about a corrected
+target (a correction prompt), it passes that on the run context:
+`RunContext::with_confirmed(PriorConfirmation { step, target, description })`.
+It stands in for the gate's confirmation only for that step index, only when
+the step declares no risk label, and only when the node the gate judged
+matches `target` (an empty selector covers nothing); any other confirmation
+is asked as usual. The record shows an approved confirmation with no wait;
+the description goes to the outcome notes, never to the record.
+
 **Secure slots.** A step whose text uses a slot with `SlotSpec::secure` is
 treated like writing into a secure field even when the target is known not
 to be secure: the action is recorded and confirmed with the value masked,
@@ -179,13 +191,51 @@ it, from the call. First action = the first delivery that returned
 goal the end of a passing run. Steps run and skipped, and confirmations
 (including those for routes that turned out not to exist), are counted.
 
-**Opening an app.** `launch` in `MacInput` is a direct LaunchServices launch
-by bundle id (`NSWorkspace openApplicationAtURL:configuration:completionHandler:`
-after `URLForApplicationWithBundleIdentifier:`), never by display name or
-through Spotlight or the Dock, with `promptsUserIfNeeded = NO`. An app that
-is already running is brought forward instead (`unhide`, then
-`activateWithOptions(ActivateAllWindows)`; in background mode only
-`unhide`).
+**Opening and activating an app.** `launch` in `MacInput` is a direct
+LaunchServices launch by bundle id (`NSWorkspace
+openApplicationAtURL:configuration:completionHandler:` after
+`URLForApplicationWithBundleIdentifier:`), never by display name or through
+Spotlight or the Dock, with `promptsUserIfNeeded = NO` and `activates = YES`
+outside background mode. The completion handler is waited for (15 s,
+`MacInput::with_timeouts`): its error fails the step, so a launch that did
+not happen is never reported as done. An app that is already running is
+activated explicitly. Either way, outside background mode the step returns
+only once the **system** says the app is frontmost (LaunchServices' front
+application, `GetFrontProcess`, the one `lsappinfo front` reports; never the
+app's own `AXFrontmost`, which Obsidian reports wrongly), within 2 s;
+otherwise it fails and names the app that stayed in front.
+`reflex_act::mac::system_frontmost_pid` exposes that read.
+`AXFocusedApplication` and `NSWorkspace.frontmostApplication` are not used:
+in a long-running process they kept naming the earlier front app for
+seconds after another came forward.
+
+In drive mode, before each keyboard step, a target that lost the front is
+activated once more through `AppControl::activate` and verified; only then
+is the step refused (`NotFrontmost`, before the gate). Right before each
+event the sink checks the system's frontmost process again and posts
+nothing when it is not the target; it never activates on its own. Keys
+never go to whatever is in front.
+
+Activating a running app works from a host that is not the active app (a
+terminal running `reflex run`, the menu-bar app in the background):
+LaunchServices `openApplicationAtURL` on the bundle URL of the target
+process, `activates = YES`, no new instance (with several copies of one
+bundle id, that URL selects the copy). Only when the app is still not in
+front: `AXRaise` and `AXMain` on its main window and `AXFrontmost` on the
+app. Measured on the fixture from a `cargo test` process, with another
+app in front: LaunchServices brought it forward in 40 to 60 ms; the
+accessibility fallback alone in 15 to 30 ms (see the round report). An
+embedding app that is the active app can also set
+`MacInput::with_activation_hook(hook)`, where `hook(pid)` runs on its main
+thread and calls `reflex_act::mac::yield_activation_to(pid, mtm)`
+(`NSApplication yieldActivationToApplication:`); the sink then also calls
+`activateFromApplication:options:`, before LaunchServices.
+
+**A prepared app is not ready until it has a main window.** A hidden launch
+may show only a splash window, or none, for seconds (Calendar, Obsidian).
+`Executor::app_ready(app)` says whether the app runs with a main window
+(`AXMainWindow`), and `run_routine` waits for one (at most the check
+timeout) before its first step when the app runs without one, with a note.
 
 **PREPARE.** `Executor::prepare` is the only thing allowed on a partial
 transcript. It starts the target app hidden through an `AppControl` (a trait
@@ -210,14 +260,19 @@ activates itself when it finishes launching.
 **Dialog context.** `GateInput.context` follows the contract of
 `reflex_types::GateInput`:
 
-- `Some(text)`: the nearest container around the target that is a dialog
-  (role `Sheet`, `Dialog`, `Alert`, `SystemDialog`, `Popover`; or subrole
-  `Dialog`, `SystemDialog`, `Alert`, `FloatingWindow`,
-  `SystemFloatingWindow`, `ApplicationDialog`, `ApplicationAlertDialog`).
+- `Some(text)`: the nearest container around the target that is a dialog:
+  role `Sheet`, `Dialog`, `Alert`, `SystemDialog` or `Popover`; subrole
+  `SystemDialog`, `Alert`, `ApplicationDialog` or `ApplicationAlertDialog`;
+  or a node other than a window with subrole `Dialog` (a web dialog).
   The text is its title, then the title and value of every node inside with
   role `StaticText`, `TextArea`, `Heading`, `Group` or `WebArea`, joined by
   newlines. Secure nodes and button titles are left out. Nothing is cut:
   the gate sees the whole text.
+- `None` for a window with subrole `Dialog`, `FloatingWindow` or
+  `SystemFloatingWindow` nearer than any dialog: Notes and Calendar give
+  their main window subrole `Dialog`, and the tree does not say which
+  window is the main one or which is modal, so its text (the user's
+  content) never reaches the gate.
 - `None` (unknown) when that text is empty, or longer than
   20 000 characters (`CONTEXT_CEILING_CHARS`), or when the tree is
   partial, there is no snapshot, or there is no target.
@@ -228,6 +283,14 @@ activates itself when it finishes launching.
 
 A change of this text before delivery counts as a changed target and is
 gated again.
+
+**Records keep kinds only.** Check explanations and error messages may
+quote text read from the screen. They stay in `StepOutcome` and `RunStatus`
+for the caller's own display. `ActionRecord.error`, which the recorder
+receives, holds only a kind (`check_failed`, `failed: not_found`, ...;
+`ExecError::kind`, `StepStatus::kind`), and `RunOutcome::summary()`
+(`RunSummary`, `StepSummary`) gives kinds and counts for anything else
+that is written down.
 
 **Partial trees.** Everything that decides on safety treats a partial tree
 as unknown: no dialog context, a missing target is `TargetUnknown`, nothing
@@ -356,11 +419,14 @@ risk-labelled step was delivered, no end escalates.
   did not say, when several instances run. `pin_bundle(app, path)` and
   `pin_process(app, pid)` tie an app to one copy: lookups, launches, URL
   opens, keyboard checks and quits then concern that copy only, and a dead
-  pin is `NotFound`, never another instance. Chords post modifier key
+  pin is `NotFound`, never another instance. Pin a run with one call,
+  `MacInput::pin_run(&reader, app, pid)`, which pins the `MacAx` reader
+  and the sink to the same process: pinning only one of them lets the
+  reader judge one process while the sink resolves another (every delivery
+  is then refused). Chords post modifier key
   events around the key; a shortcut (cmd or ctrl) carries no Unicode
-  string, or AppKit skips the menu key equivalent. Bringing a running app
-  forward sets `AXFrontmost` (works from a background process), then
-  `activateWithOptions`. Text with
+  string, or AppKit skips the menu key equivalent. Activation is described
+  under "Opening and activating an app". Text with
   a control character is refused here too (newline allowed only into an
   `AXTextArea`), so the sink is safe without the engine. Typing uses
   Unicode strings; `scroll`
@@ -404,5 +470,8 @@ send deep links only to that copy, and quit only processes started from
 it; nothing is killed by name. They share one lock, so they run one at a
 time even with the default parallelism. The drive-mode test posts global
 keyboard events, only once the snapshot says the fixture is frontmost.
+Bringing the fixture forward is verified against the system's frontmost
+process. A locked screen makes `loginwindow` the front app: run live tests
+with the session unlocked.
 
 Latency figures in this crate's docs are targets unless a command is given.

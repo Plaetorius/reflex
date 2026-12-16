@@ -166,7 +166,8 @@ fn unrelated_change_does_not_finish_wait_and_idle_wait_does_not_poll() {
         }
     }
     let source = Arc::new(Counting(Arc::new(FixtureWorld::new()), AtomicUsize::new(0)));
-    let c = EventChecker::new(source.clone());
+    // Re-reads off: with no event the tree is read once.
+    let c = EventChecker::new(source.clone()).with_rereads(Vec::new());
     assert_eq!(
         c.wait_for(
             &app_id(),
@@ -213,29 +214,107 @@ impl AxSource for Wrapped {
 }
 
 #[test]
-fn a_partial_tree_never_passes() {
+fn a_partial_tree_passes_what_it_proves_and_nothing_else() {
     let source = Wrapped::new(true);
-    let checker = EventChecker::new(source.clone());
+    let checker = EventChecker::new(source.clone()).with_rereads(Vec::new());
     let w = source.world.clone();
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(40));
         open_maria(&w);
     });
-    // True on what was read, both at the start and after the event, but the
-    // tree is partial, so it is unknown and the wait runs out.
+    // Shown by nodes present: passes, both at the start and after an event.
     for p in [
         "window.title contains Fixture",
         "window.title contains Maria",
     ] {
+        let outcome = checker.wait_for(
+            &app_id(),
+            &pred(p),
+            Duration::from_secs(2),
+            &CancelToken::new(),
+        );
+        assert!(outcome.passed(), "{p}: {outcome:?}");
+    }
+    // Absence and counts are unknown on a partial tree: the wait runs out.
+    for p in ["!exists(id=nothing-here)", "count(role=Button) >= 1"] {
         let (outcome, tree) = checker.wait_for_with_tree(
             &app_id(),
             &pred(p),
-            Duration::from_millis(250),
+            Duration::from_millis(150),
             &CancelToken::new(),
         );
         assert_eq!(outcome, CheckOutcome::TimedOut, "{p}");
         assert!(tree.unwrap().partial);
     }
+}
+
+/// The fixture with a subscription that never delivers: an app that posts
+/// no notification for a change.
+struct Silent {
+    world: Arc<FixtureWorld>,
+    snapshots: AtomicUsize,
+    senders: std::sync::Mutex<Vec<std::sync::mpsc::Sender<AxEvent>>>,
+}
+impl AxSource for Silent {
+    fn trusted(&self) -> bool {
+        true
+    }
+    fn frontmost(&self) -> Result<AppId, AxError> {
+        self.world.frontmost()
+    }
+    fn snapshot(&self, app: &AppId) -> Result<AxTree, AxError> {
+        self.snapshots.fetch_add(1, Ordering::SeqCst);
+        self.world.snapshot(app)
+    }
+    fn subscribe(&self, _app: &AppId) -> Result<Receiver<AxEvent>, AxError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.senders.lock().unwrap().push(tx);
+        Ok(rx)
+    }
+}
+
+#[test]
+fn without_notifications_a_true_state_passes_at_the_next_reread() {
+    let source = Arc::new(Silent {
+        world: Arc::new(FixtureWorld::new()),
+        snapshots: AtomicUsize::new(0),
+        senders: std::sync::Mutex::new(Vec::new()),
+    });
+    let checker = EventChecker::new(source.clone());
+    let w = source.world.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        open_maria(&w);
+    });
+    let start = Instant::now();
+    let outcome = checker.wait_for(
+        &app_id(),
+        &pred("window.title contains Maria"),
+        Duration::from_secs(20),
+        &CancelToken::new(),
+    );
+    let took = start.elapsed();
+    let CheckOutcome::Passed { app_response, .. } = outcome else {
+        panic!("expected a pass, got {outcome:?}");
+    };
+    // The first re-read, at 150 ms, sees it: not the 20 s timeout.
+    assert!(
+        app_response >= Duration::from_millis(150),
+        "{app_response:?}"
+    );
+    assert!(took < Duration::from_millis(400), "{took:?}");
+    assert_eq!(source.snapshots.load(Ordering::SeqCst), 2);
+
+    // Never true: the start, then exactly the three re-reads, however long.
+    source.snapshots.store(0, Ordering::SeqCst);
+    let outcome = checker.wait_for(
+        &app_id(),
+        &pred("window.title contains absent"),
+        Duration::from_millis(1300),
+        &CancelToken::new(),
+    );
+    assert_eq!(outcome, CheckOutcome::TimedOut);
+    assert_eq!(source.snapshots.load(Ordering::SeqCst), 4);
 }
 
 /// Answers from the fixture's own tree, counting its calls.
@@ -251,7 +330,9 @@ impl reflex_ax::QuickCheck for Quick {
 fn the_quick_path_answers_events_and_a_snapshot_records_the_pass() {
     let source = Wrapped::new(false);
     let quick = Arc::new(Quick(source.world.clone(), AtomicUsize::new(0)));
-    let checker = EventChecker::new(source.clone()).with_quick(quick.clone());
+    let checker = EventChecker::new(source.clone())
+        .with_quick(quick.clone())
+        .with_rereads(Vec::new());
     let w = source.world.clone();
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(30));

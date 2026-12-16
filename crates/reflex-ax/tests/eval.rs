@@ -1,6 +1,6 @@
 //! Tests predicate evaluation and explanations over accessibility trees.
 
-use reflex_ax::{eval, explain};
+use reflex_ax::{eval, explain, proven};
 
 use reflex_types::{AppId, AxNode, AxTree, CmpOp, Predicate, Selector, TextOp};
 
@@ -188,4 +188,87 @@ fn explain_is_nonempty_and_describes_expected_and_seen_text() {
     assert!(message.contains("Maria"));
     assert!(message.contains("Fixture"));
     assert!(!explain(&parsed("exists(id=missing)"), &t).is_empty());
+}
+
+#[test]
+fn a_partial_tree_proves_only_what_present_nodes_show() {
+    let mut t = tree();
+    t.root.children[1].value = Some("on".into());
+    t.root.children[1].identifier = Some("toggle".into());
+    // (predicate, true on the tree, proven when the tree is partial)
+    let cases = [
+        ("exists(role=Row)", true, true),
+        ("exists(role=Row, index=1)", true, true),
+        ("focused(role=Button)", true, true),
+        ("focused(role=Button, index=0)", true, false),
+        ("window.title contains Fix", true, true),
+        ("window.title == \"\"", false, false),
+        ("frontmost(fixture)", true, true),
+        // The focused button's value was not read (`None`): unknown.
+        ("focused.value == \"\"", true, false),
+        ("value(id=toggle) == on", true, true),
+        ("value(id=toggle) contains o", true, true),
+        ("count(role=Row) == 2", true, false),
+        ("count(role=Row) >= 1", true, false),
+        ("list.count == 2", true, false),
+        ("!exists(role=Slider)", true, false),
+        ("!focused(role=Row)", true, false),
+        ("exists(role=Row) && window.title contains Fix", true, true),
+        ("exists(role=Row) && !exists(role=Slider)", true, false),
+        ("!exists(role=Slider) || exists(role=Row)", true, true),
+        ("exists(role=Slider)", false, false),
+    ];
+    for (text, holds, on_partial) in cases {
+        let p = parsed(text);
+        t.partial = false;
+        assert_eq!(eval(&p, &t), holds, "eval {text}");
+        assert_eq!(proven(&p, &t), holds, "complete {text}");
+        t.partial = true;
+        assert_eq!(proven(&p, &t), on_partial, "partial {text}");
+    }
+}
+
+#[test]
+fn explanations_leave_out_identifiers_built_from_shown_text() {
+    let mut t = tree();
+    let mut item = AxNode::new("MenuItem");
+    item.title = Some("Homebase".into());
+    item.identifier = Some("merge-calendar-with-Homebase".into());
+    item.focused = true;
+    t.root.children[0].focused = false;
+    t.root.children.push(item);
+    let why = explain(&parsed("focused(id=search)"), &t);
+    assert!(!why.contains("merge-calendar"), "{why}");
+    // A predicate quoting such an identifier is printed without it.
+    let why = explain(
+        &parsed("exists(id=merge-calendar-with-Homebase) && exists(id=nothing)"),
+        &t,
+    );
+    assert!(!why.contains("merge-calendar"), "{why}");
+    assert!(why.contains("nothing"), "{why}");
+}
+
+#[test]
+fn an_empty_value_proves_only_when_it_was_read() {
+    let mut t = tree();
+    t.partial = true;
+    let mut area = AxNode::new("TextArea");
+    area.identifier = Some("editor".into());
+    area.focused = true;
+    t.root.children[0].focused = false;
+    t.root.children.push(area);
+    let focused_empty = parsed("focused(role=TextArea) && focused.value == \"\"");
+    let value_empty = parsed("value(id=editor) == \"\"");
+    // Read and empty: proven on a partial tree.
+    t.root.children[3].value = Some(String::new());
+    assert!(proven(&focused_empty, &t));
+    assert!(proven(&value_empty, &t));
+    // The read failed (`None`): it looks empty to `eval`, but proves nothing.
+    t.root.children[3].value = None;
+    assert!(eval(&focused_empty, &t));
+    assert!(!proven(&focused_empty, &t));
+    assert!(!proven(&value_empty, &t));
+    // On a complete tree nothing changes.
+    t.partial = false;
+    assert!(proven(&focused_empty, &t));
 }

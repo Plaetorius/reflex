@@ -44,6 +44,9 @@ pub(crate) trait Element: Sized {
     /// children leave out.
     fn windows(&self) -> Result<Vec<Self>, Self::Error>;
 
+    /// The element's parent, `None` at the top or when it cannot be read.
+    fn parent(&self) -> Option<Self>;
+
     /// True when both handles name the same element.
     fn same(&self, other: &Self) -> bool;
 }
@@ -57,6 +60,13 @@ pub enum CutReason {
     DepthLimit,
     /// The time budget ran out: some children of the node were not read.
     TimeLimit,
+    /// A long table, list, outline or grid: only its first rows (and any
+    /// row on the way to the focused element) were read.
+    RowLimit,
+    /// A web area with no children. Web views (Electron, browsers) often
+    /// build their accessibility tree lazily, so an empty one is taken as
+    /// not built yet rather than as empty.
+    EmptyWebArea,
     /// A read failed: an attribute of the node (or its value), its list of
     /// children, or one of its children, which is left out.
     ReadFailed(String),
@@ -68,6 +78,8 @@ impl fmt::Display for CutReason {
             CutReason::NodeLimit => f.write_str("node limit reached"),
             CutReason::DepthLimit => f.write_str("depth limit reached"),
             CutReason::TimeLimit => f.write_str("time budget ran out"),
+            CutReason::RowLimit => f.write_str("row limit reached"),
+            CutReason::EmptyWebArea => f.write_str("web area with no children"),
             CutReason::ReadFailed(e) => write!(f, "read failed: {e}"),
         }
     }
@@ -89,7 +101,17 @@ pub struct Cut {
 pub(crate) struct Limits {
     pub max_depth: usize,
     pub max_nodes: usize,
+    /// Most children read from one table, list, outline or grid.
+    pub max_rows: usize,
     pub deadline: Instant,
+}
+
+/// Where the user is: the focused element and the focused window, both
+/// optional.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Focus<'a, E> {
+    pub element: Option<&'a E>,
+    pub window: Option<&'a E>,
 }
 
 /// True when the child at `index` of a node with role `parent_role` is read
@@ -98,6 +120,11 @@ pub(crate) struct Limits {
 /// a deliberate exclusion, not a cut.
 fn is_title_only(parent_role: &str, index: usize) -> bool {
     parent_role == "MenuBar" && index == 0
+}
+
+/// Roles whose children are rows: only the first `max_rows` are read.
+fn has_rows(role: &str) -> bool {
+    matches!(role, "Table" | "Outline" | "List" | "Grid")
 }
 
 /// Drops the platform prefix: `AXTextField` becomes `TextField`.
@@ -133,78 +160,197 @@ pub(crate) fn node_of<E>(read: &Read<E>) -> AxNode {
 
 /// Reads the value of a node that is not secure into it. A secure node's
 /// value is never requested. Returns the error text of a failed read.
+///
+/// The node's value then says whether it was read: `Some(text)` after a
+/// successful read (`Some("")` when the element has no value or an empty
+/// one), `None` when it was not read (secure, or the read failed). A failed
+/// read therefore never looks like an empty value.
 pub(crate) fn fill_value<E: Element>(el: &E, node: &mut AxNode) -> Option<String> {
     if node.secure {
         return None;
     }
     match el.value(&node.role) {
         Ok(v) => {
-            node.value = v;
+            node.value = Some(v.unwrap_or_default());
             None
         }
         Err(e) => Some(format!("AXValue: {e}")),
     }
 }
 
-/// Walks the tree under `root`. `focused` marks the focused element.
+/// Longest chain of parents followed from the focused element.
+const MAX_CHAIN: usize = 64;
+
+/// Walks the tree under `root`.
+///
+/// The order of reading is chosen so that what a check most often needs is
+/// read before a limit can stop the walk; the tree returned is still in
+/// document order:
+///
+/// 1. the focused element, every ancestor on the way to it, and its own
+///    subtree;
+/// 2. the application's direct children (windows and menu bar), the whole
+///    menu bar, the focused window's direct children and its toolbars;
+/// 3. everything else, depth first in document order.
+///
+/// A table, list, outline or grid gives at most `max_rows` children (plus
+/// any on the way to the focused element); the rest is a
+/// [`CutReason::RowLimit`] cut.
 ///
 /// Returns the tree and every cut, or the error of reading the root itself.
 pub(crate) fn walk<E: Element>(
-    root: &E,
-    focused: Option<&E>,
+    root: E,
+    focus: Focus<'_, E>,
     limits: Limits,
 ) -> Result<(AxNode, Vec<Cut>), E::Error> {
     let mut w = Walker {
-        focused,
+        focused: focus.element,
         left: limits.max_nodes,
         limits,
-        cuts: Vec::new(),
+        stop: None,
     };
-    let mut path = Vec::new();
-    let node = w.node(root, 0, false, &mut path)?;
-    Ok((node, w.cuts))
+    // The ancestors of the focused element, found through parents before
+    // anything else is read.
+    let chain = focus.element.and_then(|f| ancestors(&root, f));
+    let mut top = w.read_slot(root, 0, false)?;
+
+    // 1. The focus chain.
+    if let (Some(f), Some(chain)) = (focus.element, &chain) {
+        w.follow(&mut top, chain, f);
+    }
+    // 2. The app's direct children, the menu bar, the focused window's
+    //    direct children and its toolbars.
+    w.shallow(&mut top);
+    for i in 0..top.kids.len() {
+        if w.kid_role(&top, i) == Some("MenuBar") {
+            if let Some(Kid::Read(bar)) = top.kids.get_mut(i) {
+                w.fill(bar);
+            }
+        }
+    }
+    let window = chain.as_ref().and_then(|c| c.first()).or(focus.window);
+    if let Some(win) = window {
+        if let Some(i) = top.position(win) {
+            w.open(&mut top, i);
+            if let Some(Kid::Read(win)) = top.kids.get_mut(i) {
+                w.shallow(win);
+                for j in 0..win.kids.len() {
+                    if w.kid_role(win, j) == Some("Toolbar") {
+                        if let Some(Kid::Read(bar)) = win.kids.get_mut(j) {
+                            w.fill(bar);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 3. Everything else.
+    w.fill(&mut top);
+
+    let mut cuts = Vec::new();
+    let node = finish(top, &mut Vec::new(), &mut cuts, &w.stop);
+    Ok((node, cuts))
+}
+
+/// The ancestors of `focused` below `root`, outermost first, or `None` when
+/// the chain of parents does not reach `root` (an element the app does not
+/// place under itself, or a chain longer than [`MAX_CHAIN`]).
+fn ancestors<E: Element>(root: &E, focused: &E) -> Option<Vec<E>> {
+    let mut found = Vec::new();
+    let mut up = focused.parent();
+    while let Some(p) = up {
+        if p.same(root) {
+            found.reverse();
+            return Some(found);
+        }
+        if found.len() >= MAX_CHAIN {
+            return None;
+        }
+        up = p.parent();
+        found.push(p);
+    }
+    None
+}
+
+/// A child slot of a node being read.
+enum Kid<E> {
+    /// Not read yet.
+    Pending(E),
+    /// Left out by the row limit unless something else asks for it.
+    Capped(E),
+    /// Read.
+    Read(Box<Slot<E>>),
+    /// Its read failed; the parent carries the cut.
+    Failed(String),
+}
+
+/// A node read, with its children in document order.
+struct Slot<E> {
+    el: E,
+    node: AxNode,
+    depth: usize,
+    kids: Vec<Kid<E>>,
+    cuts: Vec<CutReason>,
+}
+
+impl<E: Element> Slot<E> {
+    /// Index of the child that is `el`.
+    fn position(&self, el: &E) -> Option<usize> {
+        self.kids.iter().position(|k| match k {
+            Kid::Pending(e) | Kid::Capped(e) => e.same(el),
+            Kid::Read(s) => s.el.same(el),
+            Kid::Failed(_) => false,
+        })
+    }
 }
 
 struct Walker<'a, E> {
     focused: Option<&'a E>,
     left: usize,
     limits: Limits,
-    cuts: Vec<Cut>,
+    /// Why the walk stopped adding nodes, once it has.
+    stop: Option<CutReason>,
 }
 
 impl<E: Element> Walker<'_, E> {
-    fn cut(&mut self, path: &[usize], reason: CutReason) {
-        self.cuts.push(Cut {
-            path: path.to_vec(),
-            reason,
-        });
+    /// True while another element may be read.
+    fn budget(&mut self) -> bool {
+        if self.stop.is_none() {
+            if self.left == 0 {
+                self.stop = Some(CutReason::NodeLimit);
+            } else if Instant::now() >= self.limits.deadline {
+                self.stop = Some(CutReason::TimeLimit);
+            }
+        }
+        self.stop.is_none()
     }
 
-    fn node(
-        &mut self,
-        el: &E,
-        depth: usize,
-        title_only: bool,
-        path: &mut Vec<usize>,
-    ) -> Result<AxNode, E::Error> {
+    fn read_slot(&mut self, el: E, depth: usize, title_only: bool) -> Result<Slot<E>, E::Error> {
         self.left = self.left.saturating_sub(1);
         let read = el.read()?;
         let mut node = node_of(&read);
-        node.focused = self.focused.is_some_and(|f| f.same(el));
-        for failed in &read.failed {
-            self.cut(path, CutReason::ReadFailed(failed.clone()));
-        }
+        node.focused = self.focused.is_some_and(|f| f.same(&el));
+        let mut cuts: Vec<CutReason> = read
+            .failed
+            .iter()
+            .map(|f| CutReason::ReadFailed(f.clone()))
+            .collect();
         if title_only {
-            return Ok(node);
+            return Ok(Slot {
+                el,
+                node,
+                depth,
+                kids: Vec::new(),
+                cuts,
+            });
         }
-        if let Some(e) = fill_value(el, &mut node) {
-            self.cut(path, CutReason::ReadFailed(e));
+        if let Some(e) = fill_value(&el, &mut node) {
+            cuts.push(CutReason::ReadFailed(e));
         }
-
         let mut children = match read.children {
             Ok(c) => c,
             Err(e) => {
-                self.cut(path, CutReason::ReadFailed(format!("AXChildren: {e}")));
+                cuts.push(CutReason::ReadFailed(format!("AXChildren: {e}")));
                 Vec::new()
             }
         };
@@ -219,42 +365,164 @@ impl<E: Element> Walker<'_, E> {
                         }
                     }
                 }
-                Err(e) => self.cut(path, CutReason::ReadFailed(format!("AXWindows: {e}"))),
+                Err(e) => cuts.push(CutReason::ReadFailed(format!("AXWindows: {e}"))),
             }
         }
+        let mut kids = Vec::new();
         if children.is_empty() {
-            return Ok(node);
-        }
-        if depth >= self.limits.max_depth {
-            self.cut(path, CutReason::DepthLimit);
-            return Ok(node);
-        }
-        for (i, child) in children.iter().enumerate() {
-            if self.left == 0 {
-                self.cut(path, CutReason::NodeLimit);
-                break;
+            if node.role == "WebArea" {
+                cuts.push(CutReason::EmptyWebArea);
             }
-            if Instant::now() >= self.limits.deadline {
-                self.cut(path, CutReason::TimeLimit);
-                break;
-            }
-            path.push(node.children.len());
-            let read = self.node(child, depth + 1, is_title_only(&node.role, i), path);
-            path.pop();
-            match read {
-                Ok(n) => node.children.push(n),
-                // The child is left out and the parent is marked.
-                Err(e) => self.cut(path, CutReason::ReadFailed(format!("child {i}: {e}"))),
-            }
+        } else if depth >= self.limits.max_depth {
+            cuts.push(CutReason::DepthLimit);
+        } else {
+            let rows = has_rows(&node.role);
+            kids = children
+                .into_iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    if rows && i >= self.limits.max_rows {
+                        Kid::Capped(c)
+                    } else {
+                        Kid::Pending(c)
+                    }
+                })
+                .collect();
         }
-        Ok(node)
+        Ok(Slot {
+            el,
+            node,
+            depth,
+            kids,
+            cuts,
+        })
     }
+
+    /// Reads child `i` of `slot` if it is not read yet and the budget
+    /// allows. True when it is read now.
+    fn open(&mut self, slot: &mut Slot<E>, i: usize) -> bool {
+        match slot.kids.get(i) {
+            Some(Kid::Read(_)) => return true,
+            Some(Kid::Pending(_) | Kid::Capped(_)) => {}
+            _ => return false,
+        }
+        if !self.budget() {
+            return false;
+        }
+        let el = match std::mem::replace(&mut slot.kids[i], Kid::Failed(String::new())) {
+            Kid::Pending(e) | Kid::Capped(e) => e,
+            _ => unreachable!("checked above"),
+        };
+        let title_only = is_title_only(&slot.node.role, i);
+        slot.kids[i] = match self.read_slot(el, slot.depth + 1, title_only) {
+            Ok(s) => Kid::Read(Box::new(s)),
+            Err(e) => Kid::Failed(format!("child {i}: {e}")),
+        };
+        matches!(slot.kids[i], Kid::Read(_))
+    }
+
+    /// Reads the direct children of `slot` that are pending.
+    fn shallow(&mut self, slot: &mut Slot<E>) {
+        for i in 0..slot.kids.len() {
+            if matches!(slot.kids[i], Kid::Pending(_)) && !self.open(slot, i) && self.stop.is_some()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Role of child `i` once read.
+    fn kid_role<'s>(&self, slot: &'s Slot<E>, i: usize) -> Option<&'s str> {
+        match slot.kids.get(i) {
+            Some(Kid::Read(s)) => Some(s.node.role.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Reads everything still pending under `slot`, depth first in document
+    /// order. Capped rows stay out.
+    fn fill(&mut self, slot: &mut Slot<E>) {
+        for i in 0..slot.kids.len() {
+            if matches!(slot.kids[i], Kid::Pending(_)) {
+                self.open(slot, i);
+            }
+            if let Kid::Read(child) = &mut slot.kids[i] {
+                self.fill(child);
+            }
+            if self.stop.is_some() {
+                return;
+            }
+        }
+    }
+
+    /// Reads the chain of ancestors from `top` down to `focused`, then the
+    /// focused element's subtree.
+    fn follow(&mut self, top: &mut Slot<E>, chain: &[E], focused: &E) {
+        let mut cur = top;
+        for el in chain.iter().chain(std::iter::once(focused)) {
+            let Some(i) = cur.position(el) else { return };
+            if !self.open(cur, i) {
+                return;
+            }
+            let Kid::Read(next) = &mut cur.kids[i] else {
+                return;
+            };
+            cur = next;
+        }
+        self.fill(cur);
+    }
+}
+
+/// Assembles the tree in document order and lists the cuts with their paths.
+fn finish<E>(
+    slot: Slot<E>,
+    path: &mut Vec<usize>,
+    cuts: &mut Vec<Cut>,
+    stop: &Option<CutReason>,
+) -> AxNode {
+    let mut node = slot.node;
+    let at = |reason| Cut {
+        path: path.clone(),
+        reason,
+    };
+    for reason in slot.cuts {
+        cuts.push(at(reason));
+    }
+    let (mut pending, mut capped) = (false, false);
+    let mut failed = Vec::new();
+    let mut read = Vec::new();
+    for kid in slot.kids {
+        match kid {
+            Kid::Pending(_) => pending = true,
+            Kid::Capped(_) => capped = true,
+            Kid::Failed(e) => failed.push(e),
+            Kid::Read(s) => read.push(s),
+        }
+    }
+    for e in failed {
+        cuts.push(at(CutReason::ReadFailed(e)));
+    }
+    if pending {
+        // Only a stopped walk leaves children pending.
+        cuts.push(at(stop.clone().unwrap_or(CutReason::NodeLimit)));
+    }
+    if capped {
+        cuts.push(at(CutReason::RowLimit));
+    }
+    for s in read {
+        path.push(node.children.len());
+        let child = finish(*s, path, cuts, stop);
+        path.pop();
+        node.children.push(child);
+    }
+    node
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
     use std::rc::Rc;
     use std::time::Duration;
 
@@ -274,6 +542,24 @@ mod tests {
         fail_value: bool,
         fail_windows: bool,
         value_reads: Rc<Cell<usize>>,
+    }
+
+    thread_local! {
+        /// Parent of each fake element by id, set by [`register`].
+        static PARENTS: RefCell<HashMap<usize, Fake>> = RefCell::new(HashMap::new());
+    }
+
+    /// Records the parent of every element under `root` and returns it.
+    fn register(root: Fake) -> Fake {
+        fn go(n: &Fake) {
+            for c in n.children.iter().chain(&n.windows) {
+                PARENTS.with(|p| p.borrow_mut().insert(c.id, n.clone()));
+                go(c);
+            }
+        }
+        PARENTS.with(|p| p.borrow_mut().clear());
+        go(&root);
+        root
     }
 
     impl Element for Fake {
@@ -326,6 +612,10 @@ mod tests {
             }
         }
 
+        fn parent(&self) -> Option<Self> {
+            PARENTS.with(|p| p.borrow().get(&self.id).cloned())
+        }
+
         fn same(&self, other: &Self) -> bool {
             self.id == other.id
         }
@@ -353,14 +643,27 @@ mod tests {
         let menu_bar = el(6, "AXMenuBar", vec![apple, el(9, "AXMenuBarItem", vec![])]);
         let mut root = el(0, "AXApplication", vec![window.clone(), menu_bar]);
         root.windows = vec![window];
-        root
+        register(root)
     }
 
     fn limits(max_depth: usize, max_nodes: usize) -> Limits {
         Limits {
             max_depth,
             max_nodes,
+            max_rows: 100,
             deadline: Instant::now() + Duration::from_secs(10),
+        }
+    }
+
+    const NO_FOCUS: Focus<'static, Fake> = Focus {
+        element: None,
+        window: None,
+    };
+
+    fn focus(element: &Fake) -> Focus<'_, Fake> {
+        Focus {
+            element: Some(element),
+            window: None,
         }
     }
 
@@ -370,12 +673,31 @@ mod tests {
         out
     }
 
+    fn cut(path: &[usize], reason: CutReason) -> Cut {
+        Cut {
+            path: path.to_vec(),
+            reason,
+        }
+    }
+
+    /// The element with this id under `root`.
+    fn find(root: &Fake, id: usize) -> Fake {
+        if root.id == id {
+            return root.clone();
+        }
+        root.children
+            .iter()
+            .find_map(|c| Some(find(c, id)).filter(|f| f.id == id))
+            .unwrap_or_default()
+    }
+
     #[test]
     fn a_complete_walk_has_no_cut_and_prunes_only_the_apple_menu() {
-        let (tree, cuts) = walk(&app(), None, limits(40, 1000)).unwrap();
+        let (tree, cuts) = walk(app(), NO_FOCUS, limits(40, 1000)).unwrap();
         assert!(cuts.is_empty(), "{cuts:?}");
-        // The window listed in both children and windows appears once; the
-        // Apple menu (7) keeps its title but not its menu (8).
+        // Document order, whatever the order of reading. The window listed
+        // in both children and windows appears once; the Apple menu (7)
+        // keeps its title but not its menu (8).
         assert_eq!(
             ids(&tree),
             ["e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7", "e9"]
@@ -391,7 +713,8 @@ mod tests {
             ..el(10, "AXWindow", vec![el(11, "AXStaticText", vec![])])
         };
         root.windows.push(dialog);
-        let (tree, cuts) = walk(&root, None, limits(40, 1000)).unwrap();
+        let root = register(root);
+        let (tree, cuts) = walk(root, NO_FOCUS, limits(40, 1000)).unwrap();
         assert!(cuts.is_empty());
         let dialog = tree.children.last().unwrap();
         assert_eq!(dialog.subrole.as_deref(), Some("Dialog"));
@@ -399,54 +722,105 @@ mod tests {
     }
 
     #[test]
-    fn the_node_limit_cuts_where_it_is_reached() {
-        let (tree, cuts) = walk(&app(), None, limits(40, 4)).unwrap();
-        assert_eq!(tree.size(), 4);
-        // Root, window, button 2, group 3 read; the group's children and
-        // the menu bar are not. The window lost none of its own children.
+    fn the_node_limit_reads_windows_and_menu_bar_before_the_rest() {
+        let (tree, cuts) = walk(app(), NO_FOCUS, limits(40, 4)).unwrap();
+        // Root, then its direct children (window, menu bar), then the menu
+        // bar's first item; the window's content waits for the last pass.
+        assert_eq!(ids(&tree), ["e0", "e1", "e6", "e7"]);
         assert_eq!(
             cuts,
             [
-                Cut {
-                    path: vec![0, 1],
-                    reason: CutReason::NodeLimit
-                },
-                Cut {
-                    path: vec![],
-                    reason: CutReason::NodeLimit
-                },
+                cut(&[0], CutReason::NodeLimit),
+                cut(&[1], CutReason::NodeLimit)
             ]
-        );
-        assert_eq!(
-            tree.at_path(&[0, 1]).unwrap().identifier.as_deref(),
-            Some("e3")
         );
     }
 
     #[test]
+    fn the_focused_element_is_read_first_with_its_ancestors() {
+        let root = app();
+        let button = find(&root, 5);
+        let (tree, cuts) = walk(root, focus(&button), limits(40, 6)).unwrap();
+        // Root, window, group, the focused button, then the menu bar and
+        // its first item. Button 2 and button 4 are left for later.
+        assert_eq!(ids(&tree), ["e0", "e1", "e3", "e5", "e6", "e7"]);
+        assert_eq!(
+            tree.focused_node().unwrap().identifier.as_deref(),
+            Some("e5")
+        );
+        assert_eq!(
+            cuts,
+            [
+                cut(&[0], CutReason::NodeLimit),
+                cut(&[0, 0], CutReason::NodeLimit),
+                cut(&[1], CutReason::NodeLimit)
+            ]
+        );
+    }
+
+    #[test]
+    fn long_lists_keep_their_first_rows_and_the_focused_one() {
+        let rows: Vec<Fake> = (10..16).map(|i| el(i, "AXRow", vec![])).collect();
+        let list = el(3, "AXList", rows);
+        let window = el(1, "AXWindow", vec![list]);
+        let root = register(el(0, "AXApplication", vec![window]));
+        let focused = find(&root, 14);
+        let mut l = limits(40, 1000);
+        l.max_rows = 2;
+        let (tree, cuts) = walk(root, focus(&focused), l).unwrap();
+        let list = tree.at_path(&[0, 0]).unwrap();
+        let kept: Vec<_> = list
+            .children
+            .iter()
+            .map(|r| r.identifier.clone().unwrap())
+            .collect();
+        assert_eq!(kept, ["e10", "e11", "e14"]);
+        assert!(list.children[2].focused);
+        assert_eq!(cuts, [cut(&[0, 0], CutReason::RowLimit)]);
+    }
+
+    #[test]
+    fn toolbars_of_the_focused_window_come_before_its_content() {
+        let content = el(
+            3,
+            "AXGroup",
+            vec![el(4, "AXButton", vec![]), el(5, "AXButton", vec![])],
+        );
+        let toolbar = el(10, "AXToolbar", vec![el(11, "AXButton", vec![])]);
+        let window = el(1, "AXWindow", vec![content, toolbar]);
+        let menu_bar = el(6, "AXMenuBar", vec![el(7, "AXMenuBarItem", vec![])]);
+        let root = register(el(0, "AXApplication", vec![window, menu_bar]));
+        let win = find(&root, 1);
+        let f = Focus {
+            element: None,
+            window: Some(&win),
+        };
+        let (tree, _) = walk(root, f, limits(40, 7)).unwrap();
+        assert_eq!(ids(&tree), ["e0", "e1", "e3", "e10", "e11", "e6", "e7"]);
+    }
+
+    #[test]
+    fn an_empty_web_area_is_a_cut() {
+        let web = el(2, "AXWebArea", vec![]);
+        let root = register(el(0, "AXApplication", vec![el(1, "AXWindow", vec![web])]));
+        let (_, cuts) = walk(root, NO_FOCUS, limits(40, 100)).unwrap();
+        assert_eq!(cuts, [cut(&[0, 0], CutReason::EmptyWebArea)]);
+    }
+
+    #[test]
     fn the_depth_limit_cuts_nodes_that_have_children() {
-        let (tree, cuts) = walk(&app(), None, limits(1, 1000)).unwrap();
+        let (tree, cuts) = walk(app(), NO_FOCUS, limits(1, 1000)).unwrap();
         assert_eq!(ids(&tree), ["e0", "e1", "e6"]);
         assert_eq!(
             cuts,
             [
-                Cut {
-                    path: vec![0],
-                    reason: CutReason::DepthLimit
-                },
-                Cut {
-                    path: vec![1],
-                    reason: CutReason::DepthLimit
-                },
+                cut(&[0], CutReason::DepthLimit),
+                cut(&[1], CutReason::DepthLimit)
             ]
         );
         // A leaf at the limit is not a cut.
-        let (_, cuts) = walk(
-            &el(0, "AXApplication", vec![el(1, "AXButton", vec![])]),
-            None,
-            limits(1, 10),
-        )
-        .unwrap();
+        let root = register(el(0, "AXApplication", vec![el(1, "AXButton", vec![])]));
+        let (_, cuts) = walk(root, NO_FOCUS, limits(1, 10)).unwrap();
         assert!(cuts.is_empty());
     }
 
@@ -456,15 +830,9 @@ mod tests {
             deadline: Instant::now(),
             ..limits(40, 1000)
         };
-        let (tree, cuts) = walk(&app(), None, spent).unwrap();
+        let (tree, cuts) = walk(app(), NO_FOCUS, spent).unwrap();
         assert!(tree.children.is_empty());
-        assert_eq!(
-            cuts,
-            [Cut {
-                path: vec![],
-                reason: CutReason::TimeLimit
-            }]
-        );
+        assert_eq!(cuts, [cut(&[], CutReason::TimeLimit)]);
     }
 
     #[test]
@@ -472,7 +840,7 @@ mod tests {
         // A child that cannot be read is left out and its parent marked.
         let mut root = app();
         root.children[0].children[1].children[0].fail_read = true;
-        let (tree, cuts) = walk(&root, None, limits(40, 1000)).unwrap();
+        let (tree, cuts) = walk(register(root), NO_FOCUS, limits(40, 1000)).unwrap();
         assert_eq!(tree.at_path(&[0, 1]).unwrap().children.len(), 1);
         assert_eq!(cuts.len(), 1);
         assert_eq!(cuts[0].path, [0, 1]);
@@ -490,14 +858,14 @@ mod tests {
         ] {
             let mut root = app();
             set(&mut root.children[0].children[1]);
-            let (_, cuts) = walk(&root, None, limits(40, 1000)).unwrap();
+            let (_, cuts) = walk(register(root), NO_FOCUS, limits(40, 1000)).unwrap();
             assert_eq!(cuts.len(), 1, "{word}: {cuts:?}");
             assert_eq!(cuts[0].path, path);
             assert!(matches!(&cuts[0].reason, CutReason::ReadFailed(e) if e.contains(word)));
         }
         let mut root = app();
         root.fail_windows = true;
-        let (_, cuts) = walk(&root, None, limits(40, 1000)).unwrap();
+        let (_, cuts) = walk(root, NO_FOCUS, limits(40, 1000)).unwrap();
         assert!(
             matches!(&cuts[..], [Cut { path, reason: CutReason::ReadFailed(e) }] if path.is_empty() && e.contains("AXWindows"))
         );
@@ -505,7 +873,7 @@ mod tests {
         // The root itself failing is an error, not a partial tree.
         let mut root = app();
         root.fail_read = true;
-        assert!(walk(&root, None, limits(40, 1000)).is_err());
+        assert!(walk(root, NO_FOCUS, limits(40, 1000)).is_err());
     }
 
     #[test]
@@ -527,12 +895,14 @@ mod tests {
             value_reads: reads.clone(),
             ..el(4, "AXTextField", vec![])
         };
-        let root = el(
+        let root = register(el(
             0,
             "AXApplication",
             vec![el(1, "AXWindow", vec![secure, secure_role, plain])],
-        );
-        let (tree, cuts) = walk(&root, None, limits(40, 1000)).unwrap();
+        ));
+        // Focus on the secure field: read first, still never asked.
+        let focused = find(&root, 2);
+        let (tree, cuts) = walk(root, focus(&focused), limits(40, 1000)).unwrap();
         assert!(cuts.is_empty());
         // Of the three fields only the plain one was asked for its value;
         // the fake panics if a secure one is.
@@ -545,10 +915,32 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_value_is_read_and_a_failed_one_is_not() {
+        let empty = el(2, "AXTextArea", vec![]);
+        let failed = Fake {
+            fail_value: true,
+            ..el(3, "AXTextArea", vec![])
+        };
+        let root = register(el(
+            0,
+            "AXApplication",
+            vec![el(1, "AXWindow", vec![empty, failed])],
+        ));
+        let (tree, cuts) = walk(root, NO_FOCUS, limits(40, 100)).unwrap();
+        let w = &tree.children[0];
+        // Read, nothing there: the empty text.
+        assert_eq!(w.children[0].value.as_deref(), Some(""));
+        // Not read: no value at all, and a cut.
+        assert_eq!(w.children[1].value, None);
+        assert_eq!(cuts.len(), 1);
+        assert!(matches!(&cuts[0].reason, CutReason::ReadFailed(e) if e.contains("AXValue")));
+    }
+
+    #[test]
     fn the_focused_element_is_marked() {
         let root = app();
-        let focused = root.children[0].children[0].clone();
-        let (tree, _) = walk(&root, Some(&focused), limits(40, 1000)).unwrap();
+        let focused = find(&root, 2);
+        let (tree, _) = walk(root, focus(&focused), limits(40, 1000)).unwrap();
         assert_eq!(
             tree.focused_node().unwrap().identifier.as_deref(),
             Some("e2")

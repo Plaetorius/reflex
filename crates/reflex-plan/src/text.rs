@@ -1,6 +1,7 @@
 //! The text plan backend: a model over the accessibility tree.
 
 use crate::engine::{Core, PlanStats, PlannerConfig};
+use crate::vocabulary::Vocabulary;
 use reflex_types::{
     CancelToken, Feedback, LlmProvider, LlmUsage, Observer, PlanBackend, PlanError, PlanEvent,
     PlanRequest, Planner, Store,
@@ -66,6 +67,20 @@ impl TextPlanner {
     pub fn config(&self) -> &PlannerConfig {
         &self.core.config
     }
+
+    /// [`Planner::plan`] with a vocabulary block in the request's turn
+    /// (see [`Vocabulary`]): spellings the model may use in dictated text.
+    pub fn plan_with_vocabulary(
+        &self,
+        request: &PlanRequest,
+        vocabulary: &Vocabulary,
+        observer: &dyn Observer,
+        cancel: &CancelToken,
+        on_event: &mut dyn FnMut(PlanEvent) -> Feedback,
+    ) -> Result<LlmUsage, PlanError> {
+        self.core
+            .run(request, observer, cancel, on_event, false, Some(vocabulary))
+    }
 }
 
 impl Planner for TextPlanner {
@@ -84,6 +99,7 @@ impl Planner for TextPlanner {
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(PlanEvent) -> Feedback,
     ) -> Result<LlmUsage, PlanError> {
-        self.core.run(request, observer, cancel, on_event, false)
+        self.core
+            .run(request, observer, cancel, on_event, false, None)
     }
 }

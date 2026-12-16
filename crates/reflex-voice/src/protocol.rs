@@ -7,6 +7,7 @@
 //! (`reflex-voice-fake-helper`) speaks the same protocol for tests.
 
 use base64::Engine as _;
+use reflex_types::{UtteranceSound, WordSound};
 
 /// Begin an utterance fed through [`AUDIO`] frames. Payload: empty, or the
 /// Unix ms of the first sample as a little-endian `u64`.
@@ -107,6 +108,17 @@ pub enum HelperLine {
     },
     /// All events of the utterance were sent.
     Done,
+    /// The pooled encoder vectors of the key press that just finished. One
+    /// per press in live mode. `None` when there was nothing to pool or the
+    /// computation failed (`error` then says why).
+    Sound {
+        /// The vectors.
+        sound: Option<UtteranceSound>,
+        /// Time the helper spent computing them.
+        compute_ms: f64,
+        /// Why there are none, if it failed.
+        error: Option<String>,
+    },
     /// Something failed.
     Error {
         /// `not_permitted`, `no_input`, `load`, `runtime`, or empty.
@@ -155,12 +167,69 @@ pub fn parse_line(line: &str) -> Result<HelperLine, String> {
             }
         }
         Some("done") => HelperLine::Done,
+        Some("sound") => parse_sound(&v)?,
         Some("error") => HelperLine::Error {
             kind: s("kind"),
             message: s("message"),
         },
         Some("trace" | "usage") => HelperLine::Other(v),
         _ => return Err(format!("helper sent an unknown line {line:?}")),
+    })
+}
+
+fn floats(v: Option<&serde_json::Value>) -> Option<Vec<f32>> {
+    v?.as_array()?
+        .iter()
+        .map(|x| x.as_f64().map(|f| f as f32))
+        .collect()
+}
+
+fn parse_sound(v: &serde_json::Value) -> Result<HelperLine, String> {
+    let compute_ms = v.get("compute_ms").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let error = v.get("error").and_then(|x| x.as_str()).map(String::from);
+    let Some(utterance) = floats(v.get("utterance")) else {
+        return Ok(HelperLine::Sound {
+            sound: None,
+            compute_ms,
+            error,
+        });
+    };
+    let mut words = Vec::new();
+    for w in v
+        .get("words")
+        .and_then(|x| x.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let ms = |k: &str| {
+            w.get(k)
+                .and_then(|x| x.as_u64())
+                .map(|x| u32::try_from(x).unwrap_or(u32::MAX))
+                .ok_or_else(|| format!("helper sent a sound word without {k}"))
+        };
+        words.push(WordSound {
+            word: w
+                .get("word")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            start_ms: ms("start_ms")?,
+            end_ms: ms("end_ms")?,
+            vector: floats(w.get("vector")).ok_or("helper sent a sound word without a vector")?,
+        });
+    }
+    Ok(HelperLine::Sound {
+        sound: Some(UtteranceSound {
+            encoder: v
+                .get("encoder")
+                .and_then(|x| x.as_str())
+                .unwrap_or("unknown")
+                .to_string(),
+            utterance,
+            words,
+        }),
+        compute_ms,
+        error,
     })
 }
 
@@ -221,6 +290,38 @@ mod tests {
         ));
         assert!(parse_line("garbage").is_err());
         assert!(parse_line(r#"{"ev":"what"}"#).is_err());
+    }
+
+    #[test]
+    fn parses_sound() {
+        let line = r#"{"ev":"sound","encoder":"e1","utterance":[0.5,1],"compute_ms":12.5,
+            "words":[{"word":"open","start_ms":0,"end_ms":320,"vector":[1,0]}]}"#
+            .replace('\n', "");
+        assert_eq!(
+            parse_line(&line),
+            Ok(HelperLine::Sound {
+                sound: Some(UtteranceSound {
+                    encoder: "e1".into(),
+                    utterance: vec![0.5, 1.0],
+                    words: vec![WordSound {
+                        word: "open".into(),
+                        start_ms: 0,
+                        end_ms: 320,
+                        vector: vec![1.0, 0.0]
+                    }]
+                }),
+                compute_ms: 12.5,
+                error: None
+            })
+        );
+        assert_eq!(
+            parse_line(r#"{"ev":"sound","encoder":"e1","compute_ms":0}"#),
+            Ok(HelperLine::Sound {
+                sound: None,
+                compute_ms: 0.0,
+                error: None
+            })
+        );
     }
 
     #[test]

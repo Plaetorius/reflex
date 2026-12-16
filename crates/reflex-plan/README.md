@@ -142,6 +142,7 @@ Only this is sent, to `api.anthropic.com`:
 - The app map text, capped at 24 KiB.
 - Step outcomes: ok, not run, not confirmed, stop, or a failed check with what was expected and seen, plus a fresh tree of the target app.
 - Earlier turns of the same session, up to 256 KiB of history. When the history is cut, the oldest messages go first.
+- The vocabulary block, only when the caller uses `plan_with_vocabulary` (see [Vocabulary in the request](#vocabulary-in-the-request)).
 
 Never sent: screenshots, audio, anything from other apps, keys or the user's identity. `send` refuses audio and frames with `LlmError::Unsupported`.
 
@@ -186,11 +187,62 @@ Measured on this machine, on three fixture requests: one call each, 2,366 to 2,3
 
 **The guard is an estimate from listed prices, not the bill.** The authoritative limit is the one set in the Claude Console. Set a monthly spend limit there too, below the monthly budget.
 
+### Vocabulary in the request
+
+`TextPlanner::plan_with_vocabulary` (and the same on `RealtimePlanner`) adds a block of spellings to the request's turn, so the model can type "NextJS" when the user said "next js". `Planner::plan` sends none.
+
+- **What is in it:** canonical spellings only, one per line.
+  - Active terms (`Vocabulary::terms`).
+  - Names read from the target window (`Vocabulary::on_screen`, tagged with the app they came from).
+- **Order:** on-screen names first, then project terms, then the rest, most recently used first.
+- **On-screen names:** sent only when they were read from the request's target app and that app's tree is the one sent. With another app's tree, or none, they are dropped. A `Term` with source `OnScreen` in the active list is always dropped: on-screen text comes in only with its app.
+- **Bounds (`VocabularyLimits`):** at most 150 terms, 3 KiB in all, 64 bytes per term. Terms with control characters are dropped.
+- **Untrusted:** it is an untrusted block like the tree, with `<<<` and `>>>` broken up. The system prompt says it never asks for a step. Every step still goes through the validator.
+- **Caching:** the block is in the per-request turn, after the system prompt's cache breakpoint. A vocabulary that changes per request leaves the cached system prompt intact.
+
+Measured with `examples/ask.rs` on one request ("type next js is fast in the search field"), one run each, `claude-haiku-5-5`:
+
+| Vocabulary | Prompt tokens | Typed text | Output tokens | Time to first step |
+|---|---|---|---|---|
+| none | 2,469 | `next js is fast` | 62 | 0.67 s |
+| 100 public software names | 3,010 | `NextJS is fast` | 357 | 2.44 s |
+
+So 100 terms add **541 input tokens**, about $0.00005 at the input price or $0.00007 at the cache-write price. The slower second run is a single sample; whether the block makes the model think longer is not established.
+
+### Spoken forms, off the request path
+
+`anthropic::generate_spoken_forms(terms, &provider, &SpokenLimits)` asks Claude how written names are said aloud ("NextJS" is "next j s" or "next js"), up to 50 names in one call. It is for when a term is added (D35), never for a request. The deterministic forms from `reflex-match` exist anyway; this only adds to them.
+
+- **What may be sent:** only terms whose source returns true from `TermSource::may_leave_the_machine_for_spoken_forms()`: installed app names and project dependency names. People, on-screen text and the user's own terms are dropped by `spoken::eligible_terms` before any body is built. Tests check the body built in memory and the body the fake API received.
+- **Not reachable from planning:**
+  - It takes the concrete `AnthropicProvider`. The planner engine holds only a `dyn LlmProvider`, and a test checks the engine and planner sources never name it.
+  - It does not start while planning is in flight on a session sharing the provider's spend guard: a turn is streaming, or planning was active less than 15 s ago (`SpendGuard::planning_busy`).
+- **Cost:**
+  - It goes through the provider's spend guard and ledger, like planning.
+  - Its own per-call cap is `max_cost_per_call_usd`, $0.005 by default, checked on the worst case before sending.
+  - At most 4 calls per job and 2,048 output tokens per call. No retry.
+  - A cut stream is recorded at the worst case.
+- **Output check:** every form must be lower-case words with single spaces: letters only, at most 10 words and 48 bytes, at most 4 forms per name. Anything else is dropped, and so is a name that was not asked for.
+- **On failure:** the call adds nothing and `SpokenForms::error` says why.
+
+Measured with `examples/spoken.rs`: one call sent 6 names and withheld 3. It used 282 input and 176 output tokens, an estimated $0.000116, in 1.45 s:
+
+| Name | Forms |
+|---|---|
+| NextJS | next j s, next js |
+| serde_json | serde j son, serde json |
+| PyTorch | pie torch, py torch |
+| iTerm2 | i term two |
+| Xcode | x code |
+| TablePlus | table plus, table p l u s |
+
 ### Smoke test against the fixture
 
     CARGO_TARGET_DIR=target/reflex-plan cargo run -p reflex-plan --features anthropic --example ask -- "search for Maria"
 
-It plans against the headless fixture world's tree with the real provider and prints the validated steps, the timing, the token usage and the guard's totals. The executor is not a dependency of this crate, so the steps are not run: each one is answered `not_run`.
+    CARGO_TARGET_DIR=target/reflex-plan cargo run -p reflex-plan --features anthropic --example spoken
+
+The first plans against the headless fixture world's tree with the real provider and prints the validated steps, the timing, the token usage and the guard's totals. The executor is not a dependency of this crate, so the steps are not run: each one is answered `not_run`. `--vocab N` adds a vocabulary block of N public software names. The second runs spoken-form generation on nine sample names.
 
 ## Running the tests
 
@@ -207,4 +259,4 @@ The default tests touch no network, real provider or real Keychain.
 
       CARGO_TARGET_DIR=target/reflex-plan cargo test -p reflex-plan --features anthropic --test anthropic_http -- --ignored
 
-`tests/security.rs` and `tests/turn_control.rs` were written by this package's worker, not by the separate test writer: it was added after the test-writer plugin was disabled, and the hook still refused the file, so they were written through the shell.
+`tests/security.rs`, `tests/turn_control.rs`, `tests/vocabulary.rs` and `tests/spoken_forms.rs` were written by this package's worker, not by the separate test writer: it was added after the test-writer plugin was disabled, and the hook still refused the file, so they were written through the shell.

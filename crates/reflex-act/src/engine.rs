@@ -12,8 +12,8 @@
 
 use crate::outcome::{secrets_of, REDACTED};
 use crate::resolve::{
-    control_char_problem, dialog_context, landing_path, pinned_action, press_label, selector_of,
-    target_kind, TargetKind,
+    action_for_record, control_char_problem, dialog_context, landing_path, pinned_action,
+    predicate_for_record, press_label, selector_of, target_kind, TargetKind,
 };
 use crate::{
     ExecError, Executor, RouteSkip, RouteUsed, RunContext, RunOutcome, RunStatus, SkipReason,
@@ -515,12 +515,29 @@ impl<'a> Draft<'a> {
     /// or unknown target, every element-value operand is hidden at the typed
     /// level ([`Predicate::redacted`]), so no escaped form of the text is
     /// printed.
+    ///
+    /// A selector identifier that may not be recorded (see
+    /// [`reflex_ax::identifier_is_safe_to_record`], against the texts of the
+    /// tree observed before delivery) is replaced by the marker.
     fn predicate_text(&self, p: &Predicate) -> String {
-        if self.redact {
-            self.hidden(p).to_string()
+        let p = if self.redact {
+            self.hidden(p)
         } else {
-            p.to_string()
-        }
+            p.clone()
+        };
+        let shown = self.shown_texts();
+        let keep = |id: &str| reflex_ax::identifier_is_safe_to_record(id, &shown);
+        predicate_for_record(&p, &keep, REDACTED).to_string()
+    }
+
+    /// The texts of the tree observed before delivery, else after; none
+    /// when the step observed nothing (only the form of an identifier then
+    /// decides).
+    fn shown_texts(&self) -> reflex_ax::ShownTexts {
+        self.before
+            .as_ref()
+            .or(self.after.as_ref())
+            .map_or_else(reflex_ax::ShownTexts::none, reflex_ax::ShownTexts::of)
     }
 
     /// Why the postcondition does not hold in `tree`. When the step may have
@@ -571,12 +588,13 @@ impl<'a> Draft<'a> {
             StepStatus::Done | StepStatus::DryRun | StepStatus::Skipped
         );
         let skipped = status == StepStatus::Skipped;
+        // The record keeps the kind only: explanations and error messages
+        // may quote text read from the screen. The full text stays in the
+        // `StepOutcome` for the caller.
         let error = match &status {
             StepStatus::Done | StepStatus::DryRun | StepStatus::Skipped => None,
-            StepStatus::NotConfirmed => Some("not confirmed".to_owned()),
-            StepStatus::CheckFailed { explanation } => Some(explanation.clone()),
-            StepStatus::Failed(e) => Some(self.scrub(e.to_string())),
-            StepStatus::Stopped => Some(ActError::Stopped.to_string()),
+            StepStatus::Failed(e) => Some(format!("failed: {}", e.kind())),
+            other => Some(other.kind().to_owned()),
         };
         let redacted = self.redact && (self.action.reveals_text() || self.uses_secure_slot);
         let shown = self.masked.clone().unwrap_or_else(|| self.action.clone());
@@ -585,6 +603,9 @@ impl<'a> Draft<'a> {
         } else {
             shown
         };
+        let texts = self.shown_texts();
+        let keep = |id: &str| reflex_ax::identifier_is_safe_to_record(id, &texts);
+        let action = action_for_record(&action, &keep, REDACTED);
         let partial = [&self.before, &self.after]
             .iter()
             .any(|t| t.as_ref().is_some_and(|t| t.partial));
@@ -704,6 +725,22 @@ fn take_slots(
 
 /// Shows a confirmation for `gated` and records it. Returns the answer.
 fn ask(exec: &Executor, d: &mut Draft<'_>, gated: &Gated, app: Option<&AppId>) -> bool {
+    if let Some(prior) =
+        d.sc.ctx
+            .confirmed
+            .as_ref()
+            .filter(|p| covers(p, d.sc.index, gated))
+    {
+        d.notes.push(format!(
+            "confirmed beforehand by the caller: {}",
+            d.scrub(prior.description.clone())
+        ));
+        d.confirmation = Some(ConfirmationRecord {
+            approved: true,
+            answered_after_ms: Some(0),
+        });
+        return true;
+    }
     let shown = d.masked.as_ref().unwrap_or(&d.action);
     let mut text = describe(shown, gated.node.as_ref(), d.redact, app);
     if let Some(note) = &d.slot_note {
@@ -722,6 +759,16 @@ fn ask(exec: &Executor, d: &mut Draft<'_>, gated: &Gated, app: Option<&AppId>) -
         answered_after_ms: (!timed_out).then_some(ms),
     });
     approved
+}
+
+/// Whether the caller's prior confirmation stands in for the gate's
+/// confirmation of step `index` (see [`crate::PriorConfirmation`]): same
+/// step, no declared risk, and the gated node is the confirmed target.
+fn covers(prior: &crate::PriorConfirmation, index: usize, gated: &Gated) -> bool {
+    prior.step == index
+        && !prior.target.is_empty()
+        && gated.input.declared_risk.is_none()
+        && gated.node.as_ref().is_some_and(|n| prior.target.matches(n))
 }
 
 /// The last stop check and user-activity wait before input leaves.
@@ -795,7 +842,10 @@ fn execute(
     ) {
         // On a partial tree nothing is "already" true: a negation or a
         // count may hold only because a node was not read.
-        if !tree.partial && reflex_ax::eval(predicate, tree) {
+        // A step marked `always` runs even when its check already holds
+        // (a "new note" step: "an empty note has focus" may hold before).
+        if !step.always && !tree.partial && reflex_ax::eval(predicate, tree) {
+            d.before = state;
             d.check = Some(CheckRecord {
                 predicate: d.predicate_text(predicate),
                 kind: CheckKind::Predicate,
@@ -803,13 +853,36 @@ fn execute(
             });
             d.notes
                 .push("already satisfied on fresh state: skipped, nothing delivered".to_owned());
-            d.before = state;
             return d.finish(StepStatus::Skipped);
         }
     }
 
     // Resolve the target, refuse what must not reach the gate.
-    let mut gated = match assess(exec, step, &d.action, state.as_ref(), sc.app) {
+    let mut first = assess(exec, step, &d.action, state.as_ref(), sc.app);
+    // In drive mode a target that lost the front (another app took it back
+    // after an earlier step brought it forward) is activated once more and
+    // read again; only then is the step refused as not frontmost.
+    if let (Err(ExecError::NotFrontmost(_)), Some(apps), Some(app)) =
+        (&first, exec.apps.as_ref(), sc.app)
+    {
+        if is_live(exec) {
+            match apps.activate(app) {
+                Ok(()) => {
+                    d.notes
+                        .push("the target had lost the front: activated it once more".to_owned());
+                    let t = Instant::now();
+                    state = observe(exec, sc.app);
+                    d.extra_observation += t.elapsed();
+                    first = assess(exec, step, &d.action, state.as_ref(), sc.app);
+                }
+                Err(e) => d.notes.push(format!(
+                    "the target had lost the front and could not be activated again: {}",
+                    ExecError::from(e).kind()
+                )),
+            }
+        }
+    }
+    let mut gated = match first {
         Ok(g) => g,
         Err(e) => {
             d.before = state;
@@ -890,7 +963,7 @@ fn execute(
     let background = exec.mode == ExecMode::Background;
     // The sink acts on the process the gate judged, and refuses another.
     let to = sink_app(&delivered, app, sc.named_app);
-    let result = crate::delivery::with_pid(gated.identity.pid, || {
+    let result = crate::delivery::with_target(gated.identity.pid, d.before.as_ref(), || {
         exec.sink.perform(to, &delivered, background)
     });
     d.clocks.dispatch_us = Some(d.dispatch());
@@ -1040,9 +1113,10 @@ fn check_and_recover(
             }
             let background = exec.mode == ExecMode::Background;
             let to = sink_app(delivery.action, app, d.sc.named_app);
-            let sent = crate::delivery::with_pid(delivery.identity.pid, || {
-                exec.sink.perform(to, delivery.action, background)
-            });
+            let sent =
+                crate::delivery::with_target(delivery.identity.pid, d.before.as_ref(), || {
+                    exec.sink.perform(to, delivery.action, background)
+                });
             if let Err(e) = sent {
                 d.check = Some(record(d, false));
                 d.after = again;
@@ -1286,6 +1360,12 @@ fn run_routine_inner(
         let status = RunStatus::Failed(ExecError::NoTargetApp);
         return (finish_run(out, status, start), facts);
     }
+    let mut out = out;
+    if is_live(exec) {
+        if let Some(note) = wait_main_window(exec, app.as_ref(), cancel) {
+            out.notes.push(note);
+        }
+    }
     // Validation refuses a goal that does not parse. The goal is rendered
     // with the slot values before it is evaluated; a goal that cannot be
     // rendered is refused before anything is delivered.
@@ -1315,13 +1395,18 @@ fn run_routine_inner(
         .map(|(n, _)| n.clone())
         .collect();
     let routine_id = ctx.routine.clone().or_else(|| Some(routine.id.clone()));
-    let mut out = out;
     let mut upstream = Some(ctx.upstream);
 
     // The goal is evaluated before anything is done. When it already
     // holds, the first route that exists is reported with every step
     // skipped.
-    if let (Some(goal), Some(tree)) = (&goal, observe(exec, app.as_ref())) {
+    // A route with an `always` step creates something each time: the goal
+    // holding before it says nothing about the new thing, so it runs.
+    let has_always = routine
+        .routes
+        .iter()
+        .any(|r| r.steps().iter().any(|s| s.always));
+    if let (Some(goal), Some(tree), false) = (&goal, observe(exec, app.as_ref()), has_always) {
         if !tree.partial && reflex_ax::eval(goal, &tree) {
             let first = route_order(routine, ctx)
                 .into_iter()
@@ -1492,6 +1577,38 @@ fn run_routine_inner(
         return (finish_run(out, end, start), facts);
     }
     (finish_run(out, RunStatus::NoRoute, start), facts)
+}
+
+/// A running app that shows no main window yet (a hidden launch by
+/// PREPARE may show only a splash window, or none, for seconds) is not
+/// ready: wait for one, at most the check timeout. Returns a note when the
+/// wait happened. Nothing is waited for when the app is not running (a
+/// `launch` step starts it) or when the sink cannot tell.
+fn wait_main_window(exec: &Executor, app: Option<&AppId>, cancel: &CancelToken) -> Option<String> {
+    let (apps, app) = (exec.apps.as_ref()?, app?);
+    if !apps.is_running(app).unwrap_or(false) {
+        return None;
+    }
+    if apps.has_main_window(app).ok().flatten() != Some(false) {
+        return None;
+    }
+    let started = Instant::now();
+    while started.elapsed() < exec.config.check_timeout {
+        if stop_requested(exec, cancel) {
+            return Some("stopped while waiting for the app's main window".to_owned());
+        }
+        thread::sleep(exec.config.poll);
+        if apps.has_main_window(app).ok().flatten() != Some(false) {
+            return Some(format!(
+                "waited {} ms for the app's main window",
+                started.elapsed().as_millis()
+            ));
+        }
+    }
+    Some(format!(
+        "the app showed no main window within {} ms; the steps ran anyway",
+        exec.config.check_timeout.as_millis()
+    ))
 }
 
 /// The routes to try, in order: the caller's order when given (indexes out

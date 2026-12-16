@@ -1,0 +1,339 @@
+//! `reflex serve` with a fake shell on the other end of two pipes, against
+//! the headless fixture world. Each test speaks the protocol both ways.
+
+use fixture_app::FixtureWorld;
+use reflex_act::MemoryRecorder;
+use reflex_app::protocol::{
+    encode, In, Mode, Out, OverlayInfo, State, TalkKeyInfo, PROTOCOL_VERSION,
+};
+use reflex_app::serve::{serve, ServeInfo};
+use reflex_app::setup::fixture_parts;
+use reflex_types::ExecMode;
+use std::io::{BufRead, BufReader, Write};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// One end of an in-memory pipe: bytes written here are read from the
+/// matching [`PipeIn`]. Dropping it is end of input.
+struct PipeOut(mpsc::Sender<Vec<u8>>);
+
+impl Write for PipeOut {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .send(b.to_vec())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct PipeIn {
+    rx: mpsc::Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+}
+
+impl std::io::Read for PipeIn {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.buf.is_empty() {
+            match self.rx.recv() {
+                Ok(b) => self.buf = b,
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.buf.len());
+        out[..n].copy_from_slice(&self.buf[..n]);
+        self.buf.drain(..n);
+        Ok(n)
+    }
+}
+
+fn pipe() -> (PipeIn, PipeOut) {
+    let (tx, rx) = mpsc::channel();
+    (
+        PipeIn {
+            rx,
+            buf: Vec::new(),
+        },
+        PipeOut(tx),
+    )
+}
+
+struct Peer {
+    to_engine: PipeOut,
+    from_engine: Receiver<Out>,
+    engine: JoinHandle<Result<(), String>>,
+    world: Arc<FixtureWorld>,
+}
+
+fn info() -> ServeInfo {
+    ServeInfo {
+        talk_key: TalkKeyInfo {
+            name: "right_option".into(),
+            keycode: 61,
+        },
+        overlay: OverlayInfo {
+            position: "top".into(),
+            linger_ms: 2500,
+        },
+        confirm_countdown: Duration::from_millis(300),
+        notes: vec![],
+        routes_dir: None,
+        log_file: None,
+        spend: Some(Box::new(|| "spent today $0.00".into())),
+        speech_ready: None,
+    }
+}
+
+fn start(mode: ExecMode) -> Peer {
+    let (engine_in, to_engine) = pipe();
+    let (from_engine_raw, engine_out) = pipe();
+    let world = Arc::new(FixtureWorld::new());
+    let w = world.clone();
+    let engine = std::thread::spawn(move || {
+        serve(
+            BufReader::new(engine_in),
+            engine_out,
+            info(),
+            move |confirmer| fixture_parts(w, mode, confirmer, Arc::new(MemoryRecorder::new())),
+        )
+    });
+    let (tx, from_engine) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(from_engine_raw).lines() {
+            let line = line.unwrap();
+            let m: Out = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}"));
+            if tx.send(m).is_err() {
+                return;
+            }
+        }
+    });
+    Peer {
+        to_engine,
+        from_engine,
+        engine,
+        world,
+    }
+}
+
+impl Peer {
+    fn send(&mut self, m: &In) {
+        writeln!(self.to_engine, "{}", serde_json::to_string(m).unwrap()).unwrap();
+    }
+    fn raw(&mut self, line: &str) {
+        writeln!(self.to_engine, "{line}").unwrap();
+    }
+    /// Messages up to and including the first that matches.
+    fn until(&self, what: &str, pred: impl Fn(&Out) -> bool) -> Vec<Out> {
+        let mut seen = Vec::new();
+        loop {
+            match self.from_engine.recv_timeout(Duration::from_secs(20)) {
+                Ok(m) => {
+                    let hit = pred(&m);
+                    seen.push(m);
+                    if hit {
+                        return seen;
+                    }
+                }
+                Err(_) => panic!("no {what}; saw {seen:?}"),
+            }
+        }
+    }
+    fn finished(&self) -> Vec<Out> {
+        self.until("final status", |m| {
+            matches!(
+                m,
+                Out::Status {
+                    state: State::Done | State::Failed | State::Stopped,
+                    ..
+                }
+            )
+        })
+    }
+    fn quit(mut self) {
+        self.send(&In::Quit);
+        self.until("bye", |m| *m == Out::Bye);
+        assert_eq!(self.engine.join().unwrap(), Ok(()));
+    }
+}
+
+#[test]
+fn hello_comes_first_then_a_typed_request_runs_and_quit_says_bye() {
+    let mut p = start(ExecMode::DryRun);
+    let hello = p.until("hello", |_| true);
+    match &hello[0] {
+        Out::Hello {
+            protocol,
+            mode,
+            talk_key,
+            spend,
+            ..
+        } => {
+            assert_eq!(*protocol, PROTOCOL_VERSION);
+            assert_eq!(*mode, Mode::DryRun, "dry run is the default");
+            assert_eq!(talk_key.keycode, 61);
+            assert!(spend.is_some());
+        }
+        other => panic!("first message was {other:?}"),
+    }
+    p.send(&In::Hello {
+        protocol: PROTOCOL_VERSION,
+    });
+    p.send(&In::Typed {
+        text: "open the fixture conversation with maria garcia".into(),
+    });
+    let seen = p.finished();
+    let intended = seen.iter().position(|m| matches!(m, Out::Intended { .. }));
+    let done = seen.iter().position(|m| {
+        matches!(
+            m,
+            Out::Status {
+                state: State::Done,
+                dry_run: true,
+                ..
+            }
+        )
+    });
+    assert!(
+        intended.is_some() && intended < done,
+        "intended outcome first: {seen:?}"
+    );
+    assert!(p.world.action_log().is_empty(), "dry run delivered nothing");
+    p.quit();
+}
+
+#[test]
+fn a_confirmed_prompt_runs_and_the_prompt_is_closed() {
+    let mut p = start(ExecMode::Drive);
+    p.until("hello", |_| true);
+    p.send(&In::Typed {
+        text: "send hello to maria garcia in fixture".into(),
+    });
+    let seen = p.until("confirm", |m| matches!(m, Out::Confirm { .. }));
+    let Some(Out::Confirm {
+        id, description, ..
+    }) = seen.last().cloned()
+    else {
+        unreachable!()
+    };
+    assert!(!description.is_empty());
+    p.send(&In::Confirm { id, yes: true });
+    let seen = p.finished();
+    assert!(
+        seen.contains(&Out::ConfirmClosed {
+            id,
+            confirmed: true,
+            reason: "answered".into()
+        }),
+        "{seen:?}"
+    );
+    assert_eq!(p.world.sent_messages().len(), 1);
+    p.quit();
+}
+
+#[test]
+fn an_unanswered_prompt_closes_as_a_no_and_a_late_yes_is_refused() {
+    let mut p = start(ExecMode::Drive);
+    p.until("hello", |_| true);
+    p.send(&In::Typed {
+        text: "send hello to maria garcia in fixture".into(),
+    });
+    let seen = p.until("confirm", |m| matches!(m, Out::Confirm { .. }));
+    let Some(Out::Confirm {
+        id, countdown_ms, ..
+    }) = seen.last().cloned()
+    else {
+        unreachable!()
+    };
+    let seen = p.until("timeout", |m| matches!(m, Out::ConfirmClosed { .. }));
+    assert_eq!(
+        seen.last(),
+        Some(&Out::ConfirmClosed {
+            id,
+            confirmed: false,
+            reason: "timed_out".into()
+        }),
+        "after {countdown_ms} ms"
+    );
+    p.send(&In::Confirm { id, yes: true });
+    let seen = p.until("refusal of the late yes", |m| {
+        matches!(m, Out::Error { .. })
+    });
+    assert!(!seen.iter().any(|m| matches!(
+        m,
+        Out::ConfirmClosed {
+            confirmed: true,
+            ..
+        }
+    )));
+    assert!(p.world.sent_messages().is_empty());
+    p.quit();
+}
+
+#[test]
+fn cancel_declines_the_open_prompt() {
+    let mut p = start(ExecMode::Drive);
+    p.until("hello", |_| true);
+    p.send(&In::Typed {
+        text: "send hello to maria garcia in fixture".into(),
+    });
+    let seen = p.until("confirm", |m| matches!(m, Out::Confirm { .. }));
+    let Some(Out::Confirm { id, .. }) = seen.last().cloned() else {
+        unreachable!()
+    };
+    p.send(&In::Cancel);
+    let seen = p.finished();
+    assert!(
+        seen.contains(&Out::ConfirmClosed {
+            id,
+            confirmed: false,
+            reason: "cancelled".into()
+        }),
+        "{seen:?}"
+    );
+    assert!(p.world.sent_messages().is_empty());
+    p.quit();
+}
+
+#[test]
+fn bad_lines_are_answered_with_an_error_and_mode_and_spend_work() {
+    let mut p = start(ExecMode::DryRun);
+    p.until("hello", |_| true);
+    p.raw("not json");
+    p.until("error", |m| matches!(m, Out::Error { .. }));
+    p.send(&In::Hello {
+        protocol: PROTOCOL_VERSION + 1,
+    });
+    p.until(
+        "version error",
+        |m| matches!(m, Out::Error { message } if message.contains("protocol")),
+    );
+    p.send(&In::SetMode { mode: Mode::Real });
+    p.until("mode", |m| *m == Out::Mode { mode: Mode::Real });
+    p.send(&In::Spend);
+    p.until("spend", |m| matches!(m, Out::Spend { .. }));
+    p.quit();
+}
+
+#[test]
+fn closing_stdin_stops_the_engine() {
+    let p = start(ExecMode::DryRun);
+    p.until("hello", |_| true);
+    let Peer {
+        to_engine,
+        from_engine,
+        engine,
+        ..
+    } = p;
+    drop(to_engine);
+    let mut last = None;
+    while let Ok(m) = from_engine.recv_timeout(Duration::from_secs(20)) {
+        last = Some(m);
+    }
+    assert_eq!(last, Some(Out::Bye));
+    assert_eq!(engine.join().unwrap(), Ok(()));
+    let _ = encode(&Out::Bye);
+}

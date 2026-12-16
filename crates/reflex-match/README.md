@@ -268,6 +268,139 @@ act-on-first-match is faster because it starts mid-utterance. It is wrong
 on 14 of 30 requests: it runs steps that the second clause makes redundant,
 or that it later has to undo.
 
+## Vocabulary correction (D35)
+
+`reflex_match::vocab` corrects final transcripts against known terms. It
+is pure and synchronous: terms come in as data and corrections go out as
+data. It does no I/O, uses no store, no model and no network.
+
+**Entry point for the app.** Send every final transcript to
+`Matcher::on_event` (a `TranscriptUpdate::Final`) on a matcher built with
+`Matcher::with_correction`. The matcher then does three things:
+
+- It recognises control requests first.
+- It corrects the transcript, then matches the corrected text.
+- It attaches the `Corrected` result and `confirm_correction` to every
+  decision it returns for that transcript.
+
+There is no other path from a final transcript to a decision. The app must
+not rewrite the text itself. `Matcher::correct` only previews the correction
+for the overlay. Typed requests are not corrected.
+
+**Spoken forms.** `spoken_forms` returns at most 8 forms per term. It splits
+the canonical name at:
+
+- separators;
+- case changes;
+- letter and digit boundaries;
+- spoken symbols.
+
+Acronyms and runs without a vowel are spelled out, numbers are also given as
+words, and the joined form comes last. Examples: `NextJS` gives `next j s`,
+`next js` and `nextjs`; `k8s` gives `k eight s`, `k 8 s` and `k8s`.
+
+**Correction order.**
+
+1. Aliases at or above `alias_threshold` (0.6), longest first, whole words
+   only.
+2. Spans of 1 to 3 words, compared with the spoken forms by phonetic key and
+   by spelling. The phonetic key and the edit distance are this crate's own
+   (`phonetic.rs`), so there is no new dependency.
+3. Exact spoken forms, up to the longest form's word count, so `g r p c` is
+   found.
+
+A replacement needs a score of at least `threshold` (0.8). Terms on screen,
+in the project or used in the last 7 days get +0.02 each, at most +0.04.
+That boost only ranks candidates and breaks ties; it never lifts a score
+over the threshold. Two different terms that rank within 0.01 of each other
+are a tie, and the span is left alone.
+
+**Protected words.** These are never replaced:
+
+- function words and negations;
+- the verbs of the verb frames;
+- every literal word of the matcher's triggers, negative examples and
+  opposites, with plural and singular, so "open notes" is never rewritten.
+
+`exact_forms_may_hold_trigger_words` (off by default) lets an exact
+multi-word spoken form such as `type script` or `post man` contain a trigger
+word.
+
+**Objects of an irreversible verb.** These are the words after send,
+delete, pay, post, message or reply:
+
+- An on-screen term never replaces them. On-screen text can be planted by a
+  web page or a message.
+- No context boost applies.
+- Only an alias at or above 0.9, or an exact spoken form, may replace them.
+- Every replacement there is listed in `Corrected::confirm`. A decision made
+  on such a transcript has `confirm_correction` set, so the app must confirm
+  whatever the gate says.
+- If a correction writes an irreversible verb into the text, every
+  correction is flagged.
+
+**Learning.** The caller persists what these functions return:
+
+- `learn_from_success`: confirmed sound or spelling matches, starting at
+  0.7.
+- `learn_from_user_correction`: starts at 0.9.
+- `reinforce`: +0.05 per success, up to 0.99.
+- `undo`: -0.25 per undo. An undone sound match is stored at 0.2, which
+  stops the rules from proposing that term for that heard text again.
+
+When one heard string is an alias of two terms, the higher confidence wins,
+then the origin (user correction, then hand-written, then confirmed match),
+then the more recently used term. With all of those equal, neither alias
+applies.
+
+**On screen.** `terms_on_screen` reads the titles, labels and static text of
+the frontmost window:
+
+- It never reads the value of a field, and nothing inside a secure element.
+- Identifiers come first, then proper nouns.
+- It returns at most 200 terms of at most 40 characters each.
+- `refresh_on_screen` never drops a term because a partial tree lacks it.
+
+**"Undo that"** and close phrasings (English only) produce
+`Action::Control(ControlRequest::UndoCorrection)`. That is never a routine,
+and the matcher executes nothing.
+
+### Measured
+
+Command:
+
+```sh
+CARGO_TARGET_DIR=target/reflex-match cargo run --release -p reflex-match --bin reflex-correct-bench [-- --relaxed | --verbose]
+```
+
+**The set is author-written, not real transcripts:**
+
+- `data/corrections.jsonl`: 161 requests with one planted realistic
+  mishearing each, and 66 clean requests.
+- `data/terms.json`: 81 terms.
+- The 2,000-term vocabulary adds deterministic made-up names.
+
+| Vocabulary | TER before | TER after | Wrong term written | False corrections (clean) | `correct` p50 / p95 |
+|---|---|---|---|---|---|
+| 81 terms | 98.8% (159/161) | 45.3% (73/161) | 0/161 | 0.0% (0/66) | 3.8 / 10.4 µs |
+| 2,000 terms | 98.8% (159/161) | 45.3% (73/161) | 0/161 | 1.5% (1/66) | 22.4 / 127.2 µs |
+| 2,000 terms, `--relaxed` | 98.8% | 39.1% (63/161) | 0/161 | 1.5% (1/66) | 21.0 / 119.3 µs |
+
+The target for `correct` was p95 under 2 ms with 2,000 terms; the measured
+p95 is 127.2 µs. Building the index for 2,000 terms took 5.0 ms.
+
+What the misses are:
+
+- Names after an irreversible verb ("send the report to wah keen") are now
+  left alone by design.
+- Some spans contain a protected word: "post gress", "red is", "eng on
+  call".
+- Some mishearings are too far from the term: "slag", "cooper netties",
+  "gyra".
+
+The one false correction ("drive" became a made-up `DriVel`) is a one-edit
+spelling match at exactly the threshold.
+
 ## Known gaps
 
 - The residue rule is lexical. It sends tier 3 a paraphrase with a

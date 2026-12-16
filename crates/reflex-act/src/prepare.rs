@@ -25,6 +25,20 @@ pub trait AppControl: Send + Sync {
     fn launch_hidden(&self, app: &AppId) -> Result<(), ActError>;
     /// Asks the app to quit normally. Never forced.
     fn quit(&self, app: &AppId) -> Result<(), ActError>;
+    /// Brings the running app to the front and returns once the system
+    /// says it is frontmost; an error when it did not come forward. Used to
+    /// re-assert the front once before a drive-mode keyboard step. The
+    /// default cannot activate.
+    fn activate(&self, app: &AppId) -> Result<(), ActError> {
+        Err(ActError::Unsupported(format!("cannot activate {app}")))
+    }
+    /// Whether the running app has a main window (`Some(false)` while it
+    /// shows only a splash window or none). `None` when unknown, the
+    /// default.
+    fn has_main_window(&self, app: &AppId) -> Result<Option<bool>, ActError> {
+        let _ = app;
+        Ok(None)
+    }
 }
 
 /// What one utterance prepared. Create one per utterance; hand it to

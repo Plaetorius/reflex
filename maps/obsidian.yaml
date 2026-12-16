@@ -1,0 +1,76 @@
+# App map of Obsidian (Electron) for macOS.
+#
+# Written from the real-app trial of 2026-12-15 (crates/reflex-trials,
+# README "Results", trial file trials/obsidian.yaml). Bundle id md.obsidian
+# as used by that trial's launch steps, which passed in every run.
+#
+# Caveats:
+# - The new-note checks rely on the English default note name "Untitled"
+#   ("Untitled", "Untitled 1", ...). Another language or a changed default
+#   name fails the check, which stops the routine before it types.
+# - The trial wrote its checks with frontmost(md.obsidian) and a literal
+#   trial mark; this map uses the app id (frontmost(obsidian), resolved to
+#   md.obsidian through the map) and the {text} slot. Same predicates,
+#   different spelling.
+# - A new note may focus its inline title instead of the body, depending on
+#   settings: then the typed text names the note. The goal accepts both, as
+#   the trial did.
+#
+# No "open Obsidian" routine here: the store generates "open / launch /
+# switch to Obsidian" from the installed app (a direct launch by bundle id),
+# and a hand-written one would add nothing.
+
+app: obsidian
+bundle_id: md.obsidian
+names: [Obsidian]
+url_schemes: []
+entities: []
+
+landmarks:
+  - { name: new_note, selector: { role: MenuItem, title: "New note" }, shortcut: cmd+n }
+
+routines:
+  - id: obsidian.new_note_with_text
+    verb: type # no "new" or "create" frame exists (see maps/README.md)
+    triggers:
+      - "new note in obsidian saying {text}"
+      - "write {text} in a new obsidian note"
+      - "jot down {text} in obsidian"
+    negatives:
+      - "delete the obsidian note"
+      - "open my obsidian vault"
+      - "search obsidian for {text}"
+    slots:
+      text: { type: String, resolve: literal, missing: ask }
+    # Closest true statement: it cannot say "in a new note", so an existing
+    # note already showing the text satisfies it.
+    goal: 'focused.value contains "{text}" || window.title contains "{text}"'
+    reversible: true # an added note; deleting it undoes it
+    status: active
+    # trial-evidence: 2026-12-15 route=ui#0 runs=3 ok=3 results=crates/reflex-trials/results/act-obsidian-1.json,crates/reflex-trials/results/act-obsidian-2.json
+    # trial-evidence: 2026-12-15 route=ui#1 runs=3 ok=3 results=crates/reflex-trials/results/act-obsidian-3.json
+    # (act-obsidian-1: one keyboard run passed; its other runs were refused
+    # by the runner before acting, under an older new-note check.)
+    valid_for: { app: obsidian }
+    routes:
+      - via: ui # ui#0, keyboard
+        steps:
+          - { launch: md.obsidian, expect: 'frontmost(obsidian)', timeout_ms: 15000 }
+          # always: never skipped, or the typing would land in an existing note
+          - press: cmd+n
+            always: true
+            expect: 'window.title starts_with "Untitled" && !(focused.value contains "{text}")'
+            timeout_ms: 10000
+          - type: "{text}"
+            expect: 'focused.value contains "{text}" || window.title contains "{text}"'
+            timeout_ms: 10000
+      - via: ui # ui#1, File > New note pressed by accessibility
+        steps:
+          - { launch: md.obsidian, expect: 'frontmost(obsidian)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, title: "New note" }
+            always: true
+            expect: 'window.title starts_with "Untitled" && !(focused.value contains "{text}")'
+            timeout_ms: 10000
+          - type: "{text}"
+            expect: 'focused.value contains "{text}" || window.title contains "{text}"'
+            timeout_ms: 10000

@@ -62,6 +62,40 @@ pub enum ExecError {
 }
 
 impl ExecError {
+    /// The error's kind, a fixed word with no text from the screen, the
+    /// request or the routine: what records and logs keep.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ExecError::Act(e) => match e {
+                ActError::Unsupported(_) => "unsupported",
+                ActError::NotFound(_) => "not_found",
+                ActError::Invalid(_) => "invalid",
+                ActError::Stopped => "stopped",
+                ActError::NotConfirmed(_) => "not_confirmed",
+                ActError::NoKillSwitch => "no_kill_switch",
+                ActError::Platform(_) => "platform",
+                #[allow(unreachable_patterns)]
+                _ => "act_other",
+            },
+            ExecError::Ax(e) => match e {
+                AxError::NotTrusted => "not_trusted",
+                AxError::AppNotFound(_) => "app_not_found",
+                AxError::Platform(_) => "ax_platform",
+                #[allow(unreachable_patterns)]
+                _ => "ax_other",
+            },
+            ExecError::Render(_) => "render",
+            ExecError::Predicate(_) => "predicate",
+            ExecError::InvalidRoutine(_) => "invalid_routine",
+            ExecError::NotFrontmost(_) => "not_frontmost",
+            ExecError::NoTargetApp => "no_target_app",
+            ExecError::PrepareRefused(_) => "prepare_refused",
+            ExecError::TargetUnknown(_) => "target_unknown",
+            ExecError::ClickDisabled => "click_disabled",
+            ExecError::UnknownRoutine(_) => "unknown_routine",
+        }
+    }
+
     /// True when this error is a live-mode refusal: the stop key cannot be
     /// monitored, or the process has no accessibility permission.
     pub fn is_refusal(&self) -> bool {

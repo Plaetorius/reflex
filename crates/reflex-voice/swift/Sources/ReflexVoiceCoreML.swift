@@ -38,6 +38,12 @@
 //                                     audio of the whole held utterance, sent at key up
 //                                     before the last final
 //     {"ev":"done"}                   all events for this utterance were sent
+//     {"ev":"sound","encoder":"...","utterance":[F...],"words":[{"word","start_ms","end_ms",
+//      "vector":[F...]}],"frames":N,"compute_ms":F}  (--live only) one per key press, after
+//                                     done: the final model's encoder output mean-pooled over
+//                                     the utterance and over each word (word times from the
+//                                     final model's token times). No utterance field when
+//                                     there was no audio; "error" when it failed.
 //     {"ev":"trace",...}              diagnostics sent just before a new partial: audio_ms
 //                                     (audio received since key down), proc_ms (model time
 //                                     for the last step) and, for two-model, where the model
@@ -57,6 +63,8 @@
 //   Optional: --eou-debounce-ms N (two-model only, default 1280, FluidAudio's default).
 //   Optional: --live: microphone frames, mic status and clip events (used by the
 //       reflex-voice library; the benchmark runs without it).
+//   Optional: --encoder-id ID: echoed in sound lines, so vectors of different encoders
+//       are never compared.
 //   --check-mic: print the microphone permission status as one mic line and exit.
 //       Never prompts and never opens the microphone.
 
@@ -178,6 +186,57 @@ protocol Engine {
     func begin() async throws
     func audio(_ samples: [Float]) async throws
     func end() async throws
+    /// Pooled encoder vectors of the held utterance (live mode), computed
+    /// after its final. `nil` when the engine has none.
+    func sound(clip: [Float]) throws -> [String: Any]?
+}
+
+extension Engine {
+    func sound(clip: [Float]) throws -> [String: Any]? { nil }
+}
+
+/// Encoder frames of the final model: 80 ms each (10 ms mel hop, 8x subsampling).
+let encoderFrameMs = 80.0
+/// The final model's encoder takes at most 15 s (1501 mel frames) per call.
+let encoderWindowSamples = 240_000
+let encoderMelFrames = 1501
+
+func soundError(_ m: String) -> NSError {
+    NSError(domain: "reflex.sound", code: 1, userInfo: [NSLocalizedDescriptionKey: m])
+}
+
+/// Copies `mel` [1, 128, T] into a zero-filled [1, 128, frames] array.
+func padMel(_ mel: MLMultiArray, frames: Int) throws -> MLMultiArray {
+    guard mel.shape.count == 3, mel.dataType == .float32 else { throw soundError("unexpected mel layout") }
+    let rows = mel.shape[1].intValue
+    let t = min(mel.shape[2].intValue, frames)
+    let out = try MLMultiArray(shape: [1, NSNumber(value: rows), NSNumber(value: frames)], dataType: .float32)
+    let dst = out.dataPointer.bindMemory(to: Float.self, capacity: out.count)
+    dst.update(repeating: 0, count: out.count)
+    let src = mel.dataPointer.bindMemory(to: Float.self, capacity: mel.count)
+    let (sr, sc) = (mel.strides[1].intValue, mel.strides[2].intValue)
+    let (dr, dc) = (out.strides[1].intValue, out.strides[2].intValue)
+    for r in 0..<rows {
+        for c in 0..<t { dst[r * dr + c * dc] = src[r * sr + c * sc] }
+    }
+    return out
+}
+
+/// The first `count` frames of an encoder output [1, dim, frames], one array per frame.
+func encoderFrames(_ e: MLMultiArray, count: Int) throws -> [[Float]] {
+    guard e.shape.count == 3, e.dataType == .float32 else { throw soundError("unexpected encoder output layout") }
+    let dim = e.shape[1].intValue
+    let n = min(count, e.shape[2].intValue)
+    let p = e.dataPointer.bindMemory(to: Float.self, capacity: e.count)
+    let (sd, sf) = (e.strides[1].intValue, e.strides[2].intValue)
+    return (0..<n).map { f in (0..<dim).map { d in p[d * sd + f * sf] } }
+}
+
+func meanPool(_ frames: ArraySlice<[Float]>) -> [Float]? {
+    guard let first = frames.first else { return nil }
+    var sum = [Double](repeating: 0, count: first.count)
+    for f in frames { for i in 0..<f.count { sum[i] += Double(f[i]) } }
+    return sum.map { Float($0 / Double(frames.count)) }
 }
 
 /// Partials and end of utterance from the streaming EOU model, finals from TDT v2.
@@ -195,6 +254,12 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
     var lastTokenCount = 0
     let state = NSLock()
     var eouFired = false
+    // The final model's own Core ML models, for the sound vectors.
+    let tdtModels: AsrModels
+    // Where the open segment starts in the utterance, and the words the final
+    // model found so far, with times in the utterance (ms).
+    var segmentStartSamples = 0
+    var words: [(word: String, startMs: Double, endMs: Double)] = []
 
     init(eouDir: URL, tdtDir: URL, debounceMs: Int) async throws {
         let cfg = MLModelConfiguration()
@@ -204,6 +269,7 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
         let models = try AsrModels.loadLocal(from: tdtDir, version: .v2)
         tdt = AsrManager(config: .default)
         try await tdt.loadModels(models)
+        tdtModels = models
         await eou.setPartialCallback { [weak self] text in
             guard let self else { return }
             let changed = self.state.withLock {
@@ -229,6 +295,8 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
         await eou.reset()
         segment.removeAll()
         utteranceSamples = 0
+        segmentStartSamples = 0
+        words.removeAll()
         streamStartSamples = -leadInSamples
         if leadInSamples > 0, let buf = pcmBuffer([Float](repeating: 0, count: leadInSamples)) {
             _ = try await eou.process(audioBuffer: buf)
@@ -247,15 +315,67 @@ final class TwoModelEngine: Engine, @unchecked Sendable {
         segment.removeAll()
         state.withLock { lastPartial = "" }
         var text = ""
+        var timings: [TokenTiming] = []
         if !samples.isEmpty {
             // TDT needs at least one second of audio; pad short segments with silence.
             var padded = samples
             if padded.count < 16000 { padded.append(contentsOf: [Float](repeating: 0, count: 16000 - padded.count)) }
             var decoderState = try TdtDecoderState()
-            text = try await tdt.transcribe(padded, decoderState: &decoderState).text
+            let result = try await tdt.transcribe(padded, decoderState: &decoderState)
+            text = result.text
+            timings = result.tokenTimings ?? []
         }
         out.send(["ev": "final", "text": text])
         finalsThisUtterance += 1
+        // After the final is out: the final model's per-token times, merged
+        // into words and moved from segment time to utterance time.
+        let offsetMs = Double(segmentStartSamples) / 16.0
+        for w in buildWordTimings(from: timings) {
+            words.append((w.word, offsetMs + w.startTime * 1000, offsetMs + w.endTime * 1000))
+        }
+        segmentStartSamples += samples.count
+    }
+
+    /// Runs the final model's preprocessor and encoder on the held utterance
+    /// (15 s windows), and mean-pools the encoder frames over the utterance
+    /// and over each word's time span.
+    func sound(clip: [Float]) throws -> [String: Any]? {
+        guard let encoder = tdtModels.encoder, !clip.isEmpty else { return nil }
+        var frames: [[Float]] = []
+        var start = 0
+        while start < clip.count {
+            let n = min(encoderWindowSamples, clip.count - start)
+            let audio = try MLMultiArray(shape: [1, NSNumber(value: n)], dataType: .float32)
+            let dst = audio.dataPointer.bindMemory(to: Float.self, capacity: n)
+            clip.withUnsafeBufferPointer { dst.update(from: $0.baseAddress! + start, count: n) }
+            let len = try MLMultiArray(shape: [1], dataType: .int32)
+            len[0] = NSNumber(value: n)
+            let pre = try tdtModels.preprocessor.prediction(
+                from: MLDictionaryFeatureProvider(dictionary: ["audio_signal": audio, "audio_length": len]))
+            guard let mel = pre.featureValue(for: "mel")?.multiArrayValue,
+                let melLen = pre.featureValue(for: "mel_length")?.multiArrayValue
+            else { throw soundError("preprocessor gave no mel") }
+            let enc = try encoder.prediction(
+                from: MLDictionaryFeatureProvider(dictionary: [
+                    "mel": try padMel(mel, frames: encoderMelFrames), "mel_length": melLen,
+                ]))
+            guard let e = enc.featureValue(for: "encoder")?.multiArrayValue,
+                let el = enc.featureValue(for: "encoder_length")?.multiArrayValue
+            else { throw soundError("encoder gave no output") }
+            frames += try encoderFrames(e, count: el[0].intValue)
+            start += n
+        }
+        guard let utterance = meanPool(frames[...]) else { return nil }
+        var wordList: [[String: Any]] = []
+        for w in words {
+            let lo = max(0, min(frames.count - 1, Int(w.startMs / encoderFrameMs)))
+            let hi = max(lo + 1, min(frames.count, Int((w.endMs / encoderFrameMs).rounded(.up))))
+            guard let v = meanPool(frames[lo..<hi]) else { continue }
+            wordList.append([
+                "word": w.word, "start_ms": Int(w.startMs.rounded()), "end_ms": Int(w.endMs.rounded()), "vector": v,
+            ])
+        }
+        return ["utterance": utterance, "words": wordList, "frames": frames.count]
     }
 
     func audio(_ samples: [Float]) async throws {
@@ -584,8 +704,11 @@ struct Main {
         out.send(["ev": "ready", "load_ms": Int(Date().timeIntervalSince(t0) * 1000)])
 
         let clip = ClipBuffer()
+        let encoderId = arg("--encoder-id") ?? "unknown"
         for await cmd in stream {
             var ending = false
+            // Live mode: the held audio of a press that just ended, for its sound vectors.
+            var soundClip: [Float]? = nil
             do {
                 switch cmd {
                 case .begin(let start):
@@ -601,6 +724,7 @@ struct Main {
                     // The clip goes first, so the caller holds it by the time the final arrives.
                     if live {
                         out.send(["ev": "clip", "started_unix_ms": Int(clock.startMs), "pcm16": clip.pcm16Base64()])
+                        soundClip = clip.samples
                         clip.reset()
                     }
                     try await engine.end()
@@ -609,10 +733,26 @@ struct Main {
                 case .failed(let kind, let message):
                     out.send(["ev": "error", "kind": kind, "message": message])
                     out.send(["ev": "done"])
+                    if live { soundClip = [] }
                 }
             } catch {
                 out.send(["ev": "error", "kind": "runtime", "message": "\(error)"])
                 if ending { out.send(["ev": "done"]) }
+            }
+            // After done, off the path of the final: one sound line per press
+            // in live mode, empty when there is nothing to pool.
+            if let held = soundClip {
+                let t = Date()
+                var obj: [String: Any] = ["ev": "sound", "encoder": encoderId]
+                do {
+                    if !held.isEmpty, let r = try engine.sound(clip: held) {
+                        obj.merge(r) { a, _ in a }
+                    }
+                } catch {
+                    obj["error"] = "\(error)"
+                }
+                obj["compute_ms"] = Date().timeIntervalSince(t) * 1000
+                out.send(obj)
             }
         }
         exit(0)

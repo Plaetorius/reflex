@@ -21,5 +21,9 @@ thiserror.workspace = true
 name = "reflex-match-bench"
 path = "src/bin/reflex-match-bench.rs"
 
+[[bin]]
+name = "reflex-correct-bench"
+path = "src/bin/reflex-correct-bench.rs"
+
 [lints]
 workspace = true

@@ -88,7 +88,106 @@ pub struct StepOutcome {
     pub delivered_unix_ms: Option<u64>,
 }
 
+impl StepStatus {
+    /// The status's kind, with no text from the screen.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            StepStatus::Done => "done",
+            StepStatus::DryRun => "dry_run",
+            StepStatus::NotConfirmed => "not_confirmed",
+            StepStatus::CheckFailed { .. } => "check_failed",
+            StepStatus::Failed(_) => "failed",
+            StepStatus::Stopped => "stopped",
+            StepStatus::Skipped => "skipped",
+        }
+    }
+}
+
+impl RunStatus {
+    /// The status's kind, with no text from the screen.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            RunStatus::Done => "done",
+            RunStatus::DryRun => "dry_run",
+            RunStatus::NotConfirmed => "not_confirmed",
+            RunStatus::CheckFailed { .. } => "check_failed",
+            RunStatus::Failed(_) => "failed",
+            RunStatus::Stopped => "stopped",
+            RunStatus::NoRoute => "no_route",
+            RunStatus::DeliveredGoalUnverified { .. } => "delivered_goal_unverified",
+            RunStatus::GoalNotReached { .. } => "goal_not_reached",
+        }
+    }
+}
+
+/// A step's outcome as kinds and counts only: what a log keeps. No
+/// explanation, error message, note or tree, any of which may quote text
+/// read from the screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepSummary {
+    /// [`StepStatus::kind`].
+    pub status: &'static str,
+    /// [`ExecError::kind`] when the step failed.
+    pub error: Option<&'static str>,
+    /// Times input was delivered.
+    pub deliveries: u32,
+    /// Retries after a failed check.
+    pub retries: u32,
+    /// Times the gate ran again before delivery.
+    pub regates: u32,
+    /// The check passed only on a fresh read.
+    pub passed_late: bool,
+    /// The step wrote into a secure or unknown target, or used a secure
+    /// slot.
+    pub redacted: bool,
+    /// A confirmation was shown.
+    pub confirmed: bool,
+    /// How many notes the step has.
+    pub notes: usize,
+}
+
+/// A run's outcome as kinds and counts only (see [`StepSummary`]). Use it
+/// for anything that is written down; [`RunOutcome`] itself is for the
+/// caller's own display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSummary {
+    /// [`RunStatus::kind`].
+    pub status: &'static str,
+    /// [`ExecError::kind`] when the run failed.
+    pub error: Option<&'static str>,
+    /// Index of the route committed to.
+    pub route: Option<usize>,
+    /// Routes skipped before they had an effect.
+    pub routes_skipped: usize,
+    /// One per step.
+    pub steps: Vec<StepSummary>,
+    /// Hand the request to the next tier.
+    pub escalate: bool,
+    /// Lower the routine's trust.
+    pub demote: bool,
+    /// How many run-level notes there are.
+    pub notes: usize,
+}
+
 impl StepOutcome {
+    /// Kinds and counts only, for recording.
+    pub fn summary(&self) -> StepSummary {
+        StepSummary {
+            status: self.status.kind(),
+            error: match &self.status {
+                StepStatus::Failed(e) => Some(e.kind()),
+                _ => None,
+            },
+            deliveries: self.deliveries,
+            retries: self.record.retries,
+            regates: self.regates,
+            passed_late: self.passed_late,
+            redacted: self.redacted,
+            confirmed: self.record.confirmation.is_some(),
+            notes: self.notes.len(),
+        }
+    }
+
     /// True for [`StepStatus::Done`] and [`StepStatus::DryRun`].
     pub fn ok(&self) -> bool {
         matches!(self.status, StepStatus::Done | StepStatus::DryRun)
@@ -273,6 +372,23 @@ pub struct RouteResult {
 }
 
 impl RunOutcome {
+    /// Kinds and counts only, for recording.
+    pub fn summary(&self) -> RunSummary {
+        RunSummary {
+            status: self.status.kind(),
+            error: match &self.status {
+                RunStatus::Failed(e) => Some(e.kind()),
+                _ => None,
+            },
+            route: self.route.map(|r| r.index),
+            routes_skipped: self.skipped.len(),
+            steps: self.steps.iter().map(StepOutcome::summary).collect(),
+            escalate: self.escalate,
+            demote: self.demote,
+            notes: self.notes.len(),
+        }
+    }
+
     pub(crate) fn count_debt(&mut self) {
         let kinds = self
             .steps

@@ -1,0 +1,44 @@
+# Trial routines for Obsidian (D29). Loaded by reflex-trials only, with
+# reflex-store's parser. Not an app map and not in maps/.
+#
+# Every route is additive: it creates a NEW note and puts one marked line,
+# "Reflex trial <unix ms>", in it. Obsidian is an Electron app: its editor
+# lives in a web view. A new note is named "Untitled" (or "Untitled <n>"),
+# which shows in the window title; with "the focused element lacks the
+# trial mark" that is the new-note check (an earlier trial note is also
+# "Untitled", since the line goes into its body). The runner refuses to
+# start a run while that check already holds.
+#
+# The goal accepts the line in the focused element or in the window title:
+# depending on settings, a new note focuses its inline title, so typed text
+# names the (new) note instead of filling its body. The runner reports
+# which one happened.
+
+- id: trial.obsidian.new_note
+  verb: type
+  triggers:
+    - "write a reflex trial note in obsidian"
+  negatives:
+    - "delete the reflex trial note in obsidian"
+    - "open my obsidian vault"
+  opposites:
+    - "delete the reflex trial note in obsidian"
+  slots:
+    line: { type: String, resolve: literal, missing: ask }
+  goal: 'focused.value contains "{line}" || window.title contains "{line}"'
+  reversible: true
+  status: shadow
+  valid_for: { app: md.obsidian }
+  routes:
+    - via: ui # keyboard: cmd+n, then typed text
+      steps:
+        - { launch: md.obsidian, expect: 'frontmost(md.obsidian)', timeout_ms: 15000 }
+        - { press: cmd+n, expect: 'window.title starts_with "Untitled" && !(focused.value contains "Reflex trial")', timeout_ms: 10000 }
+        - { type: "{line}", expect: 'focused.value contains "{line}" || window.title contains "{line}"', timeout_ms: 10000 }
+    - via: ui # accessibility: the File menu's new-note command pressed by AX
+      steps:
+        - { launch: md.obsidian, expect: 'frontmost(md.obsidian)', timeout_ms: 15000 }
+        - ax_press: { role: MenuItem, title: "New note" }
+          expect: 'window.title starts_with "Untitled" && !(focused.value contains "Reflex trial")'
+          timeout_ms: 10000
+        - { type: "{line}", expect: 'focused.value contains "{line}" || window.title contains "{line}"', timeout_ms: 10000 }

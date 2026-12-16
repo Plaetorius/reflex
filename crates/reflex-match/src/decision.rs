@@ -3,6 +3,7 @@
 //! invisible prepare call and [`Action::Fire`] to the executor.
 
 use crate::escalate::Escalation;
+use crate::vocab::{ControlRequest, Corrected};
 use reflex_types::{AppId, Entity, RoutineId, SlotValues, Tier};
 use serde::Serialize;
 
@@ -135,6 +136,9 @@ pub enum Action {
     Escalate,
     /// Tier 3 took the request, through the configured escalator.
     Planned(Escalation),
+    /// A request about Reflex itself ("undo that"), for the app to handle.
+    /// Never a routine, never executed by the matcher.
+    Control(ControlRequest),
     /// Nothing to do: no routine matched, the request was negated, or only
     /// a shadow routine matched.
     Nothing,
@@ -205,6 +209,14 @@ pub struct Decision {
     pub would_have_fired: Vec<ShadowHit>,
     /// The race, when a shaky tier 2 match started tier 3 in parallel.
     pub race: Option<RaceReport>,
+    /// The vocabulary correction of the final transcript this decision was
+    /// made on, when a correction happened. The decision was made on
+    /// `correction.text`, not on the raw transcript.
+    pub correction: Option<Corrected>,
+    /// True when a corrected span is the object of an irreversible verb, or
+    /// the routine is irreversible and anything was corrected: the app shows
+    /// the corrected text in the confirmation prompt.
+    pub confirm_correction: bool,
 }
 
 impl Decision {

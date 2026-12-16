@@ -1,3 +1,5 @@
+use crate::RoutineId;
+use serde::{Deserialize, Serialize};
 use std::sync::mpsc::Receiver;
 use thiserror::Error;
 
@@ -77,4 +79,135 @@ pub trait Transcriber: Send + Sync {
     /// push-to-talk mode no other audio exists. `None` before the first
     /// utterance.
     fn last_utterance_audio(&self) -> Option<AudioClip>;
+
+    /// The speech encoder's pooled vectors for the most recent held
+    /// utterance, kept in memory only. `None` when the implementation has
+    /// none, and before the first utterance.
+    fn last_utterance_sound(&self) -> Option<UtteranceSound> {
+        None
+    }
+}
+
+/// What one utterance sounded like, as the speech encoder saw it: pooled
+/// vectors, never audio. Held in memory by the transcriber; the logger
+/// stores a [`SoundRecord`] built from it. It feeds the sound cache, which
+/// is deferred (see `docs/DECISIONS.md`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UtteranceSound {
+    /// Which encoder made the vectors. Vectors of different encoders are
+    /// never compared.
+    pub encoder: String,
+    /// The encoder output pooled (mean) over the whole utterance.
+    pub utterance: Vec<f32>,
+    /// One entry per recognized word, in order.
+    pub words: Vec<WordSound>,
+}
+
+/// One recognized word and the encoder output pooled over its frames.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WordSound {
+    /// The word as transcribed.
+    pub word: String,
+    /// Where the word starts in the utterance, in milliseconds.
+    pub start_ms: u32,
+    /// Where it ends.
+    pub end_ms: u32,
+    /// The encoder output pooled (mean) over the word's frames.
+    pub vector: Vec<f32>,
+}
+
+impl UtteranceSound {
+    /// The pooled vector of the words `first..=last`: the mean of their
+    /// vectors weighted by how long each word lasts. `None` when the range
+    /// is empty, out of bounds, or the vectors differ in length.
+    pub fn span(&self, first: usize, last: usize) -> Option<Vec<f32>> {
+        let words = self.words.get(first..=last).filter(|w| !w.is_empty())?;
+        let dim = words[0].vector.len();
+        if dim == 0 || words.iter().any(|w| w.vector.len() != dim) {
+            return None;
+        }
+        let mut sum = vec![0.0f64; dim];
+        let mut total = 0.0f64;
+        for word in words {
+            let weight = f64::from(word.end_ms.saturating_sub(word.start_ms).max(1));
+            total += weight;
+            for (acc, value) in sum.iter_mut().zip(&word.vector) {
+                *acc += weight * f64::from(*value);
+            }
+        }
+        Some(sum.into_iter().map(|v| (v / total) as f32).collect())
+    }
+}
+
+/// What the logger stores about how one request sounded. Vectors only:
+/// no audio, and no transcript beyond the names of what was resolved.
+/// Local only; never part of a tier 3 request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SoundRecord {
+    /// Joins this record to the request record.
+    pub request_id: String,
+    /// Which encoder made the vectors.
+    pub encoder: String,
+    /// The routine the request resolved to, when one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine: Option<RoutineId>,
+    /// Whether the request succeeded.
+    pub ok: bool,
+    /// The pooled vector of the whole utterance.
+    pub utterance: Vec<f32>,
+    /// One entry per recognized entity span.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entities: Vec<EntitySound>,
+}
+
+/// The pooled vector of one entity span and what it resolved to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntitySound {
+    /// The slot the span filled.
+    pub slot: String,
+    /// The entity it resolved to, by its canonical name.
+    pub entity: String,
+    /// The pooled vector of the span.
+    pub vector: Vec<f32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn word(start_ms: u32, end_ms: u32, vector: &[f32]) -> WordSound {
+        WordSound {
+            word: "w".to_owned(),
+            start_ms,
+            end_ms,
+            vector: vector.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_span_is_the_duration_weighted_mean_of_its_words() {
+        let sound = UtteranceSound {
+            encoder: "e".to_owned(),
+            utterance: vec![0.0, 0.0],
+            words: vec![
+                word(0, 100, &[1.0, 0.0]),
+                word(100, 400, &[0.0, 1.0]),
+                word(400, 500, &[9.0, 9.0]),
+            ],
+        };
+        assert_eq!(sound.span(0, 1), Some(vec![0.25, 0.75]));
+        assert_eq!(sound.span(2, 2), Some(vec![9.0, 9.0]));
+        assert_eq!(sound.span(1, 3), None);
+        assert_eq!(sound.span(2, 1), None);
+    }
+
+    #[test]
+    fn words_with_vectors_of_different_length_give_no_span() {
+        let sound = UtteranceSound {
+            encoder: "e".to_owned(),
+            utterance: vec![],
+            words: vec![word(0, 10, &[1.0]), word(10, 20, &[1.0, 2.0])],
+        };
+        assert_eq!(sound.span(0, 1), None);
+    }
 }

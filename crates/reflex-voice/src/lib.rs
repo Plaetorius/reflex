@@ -8,9 +8,12 @@
 //! - [`LocalTranscriber`]: push-to-talk. The microphone is open only between
 //!   `start()` (key down) and `stop()` (key up). Models load once, in the
 //!   background, when it is made; a key press before they are loaded is
-//!   recorded and transcribed when they are.
+//!   recorded and transcribed when they are. After each press's final, the
+//!   final model's encoder output, mean-pooled over the utterance and over
+//!   each word, is available from `last_utterance_sound()` (memory only).
 //! - [`locate`]: where the speech helper and the models are found.
 //! - [`protocol`]: the pipe protocol to the helper process.
+//! - [`fake`]: what the fake helper answers, for tests.
 //! - [`score`], [`commands`], [`audio`]: the speech benchmark's scoring,
 //!   commands and WAV tools. The `reflex-voice-bench` binary runs it.
 //!
@@ -39,6 +42,7 @@
 
 pub mod audio;
 pub mod commands;
+pub mod fake;
 pub mod locate;
 pub mod protocol;
 pub mod score;
@@ -46,5 +50,8 @@ pub mod session;
 mod transcriber;
 
 pub use protocol::MicPermission;
-pub use reflex_types::{AudioClip, Transcriber, TranscriptEvent, TranscriptUpdate, VoiceError};
+pub use reflex_types::{
+    AudioClip, Transcriber, TranscriptEvent, TranscriptUpdate, UtteranceSound, VoiceError,
+    WordSound,
+};
 pub use transcriber::{HelperCommand, Input, LocalTranscriber, Readiness, TranscriberConfig};

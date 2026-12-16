@@ -1,0 +1,421 @@
+//! The `reflex serve` protocol: JSON lines on stdin and stdout between the
+//! engine and the Swift menu-bar shell.
+//!
+//! One JSON object per line, UTF-8, `\n` ended. Every object has a `type`.
+//! The engine speaks first with [`Out::Hello`], which carries
+//! [`PROTOCOL_VERSION`]; a shell that does not know that version shows an
+//! error and stops the child. Unknown or malformed lines from the shell are
+//! answered with [`Out::Error`] and otherwise ignored. Nothing goes over a
+//! socket or the network. The full description, with examples, is in the
+//! crate README ("The serve protocol").
+//!
+//! The outbound messages are the session's [`UiEvent`]s one for one, plus the
+//! hello, the confirm prompt, spend figures, errors and the goodbye.
+
+use crate::events::{Status, UiEvent};
+use reflex_types::ExecMode;
+use serde::{Deserialize, Serialize};
+
+/// The protocol version in [`Out::Hello`]. Raised on any change a peer
+/// written for the previous version would misread.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Dry run or real input, as the shell shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Nothing is delivered. The default.
+    DryRun,
+    /// Real input is delivered. The shell shows a visible indicator.
+    Real,
+}
+
+impl From<ExecMode> for Mode {
+    fn from(m: ExecMode) -> Self {
+        match m {
+            ExecMode::DryRun => Mode::DryRun,
+            ExecMode::Background | ExecMode::Drive => Mode::Real,
+        }
+    }
+}
+
+impl From<Mode> for ExecMode {
+    fn from(m: Mode) -> Self {
+        match m {
+            Mode::DryRun => ExecMode::DryRun,
+            Mode::Real => ExecMode::Drive,
+        }
+    }
+}
+
+/// The state part of a status message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    /// Waiting for a request.
+    Idle,
+    /// The talk key is held.
+    Listening,
+    /// The request is being carried out.
+    Working,
+    /// The request reached its goal (or, in dry run, was fully shown).
+    Done,
+    /// The request did not reach its goal.
+    Failed,
+    /// The user stopped it.
+    Stopped,
+}
+
+/// The talk key the shell should watch, from `config.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TalkKeyInfo {
+    /// Its name in `config.yaml` (`right_option`, ...).
+    pub name: String,
+    /// The macOS virtual key code of the key.
+    pub keycode: u16,
+}
+
+/// Where and how long the overlay line shows, from `config.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayInfo {
+    /// `top` or `bottom` of the main screen.
+    pub position: String,
+    /// How long a result stays before it fades, in milliseconds.
+    pub linger_ms: u64,
+}
+
+/// One piece of a corrected transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrectedPart {
+    /// The text, spaces included.
+    pub text: String,
+    /// For a corrected piece, what the speech model wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heard: Option<String>,
+}
+
+/// A message from the engine to the shell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Out {
+    /// First message. Says the protocol version and the settings the shell
+    /// needs.
+    Hello {
+        /// [`PROTOCOL_VERSION`].
+        protocol: u32,
+        /// The engine's crate version.
+        version: String,
+        /// The starting mode. Dry run unless `--real` or `config.yaml` said
+        /// otherwise.
+        mode: Mode,
+        /// The talk key.
+        talk_key: TalkKeyInfo,
+        /// The overlay settings.
+        overlay: OverlayInfo,
+        /// Fallback spend figures, when a fallback is configured.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spend: Option<String>,
+        /// Things the user should know from the start (speech missing,
+        /// known gaps).
+        #[serde(default)]
+        notes: Vec<String>,
+        /// The user routes folder, for "Open routes folder".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        routes_dir: Option<String>,
+        /// The request log, for "Open log".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        log_file: Option<String>,
+    },
+    /// The state changed. `line` is ready to show.
+    Status {
+        /// The state.
+        state: State,
+        /// One line for the overlay: "Done in 412 ms", "Failed: why".
+        line: String,
+        /// Time-to-done in milliseconds, on `done` when measured.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ms: Option<u64>,
+        /// On `done`: true when nothing was delivered (dry run).
+        #[serde(default)]
+        dry_run: bool,
+        /// On `failed`: the reason.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// The live partial transcript.
+    Partial {
+        /// The words so far.
+        text: String,
+    },
+    /// The final transcript after vocabulary correction. `text` is the
+    /// whole line; `parts` are its pieces in order, and a corrected piece
+    /// carries what was heard, so the shell can mark it.
+    Corrected {
+        /// The corrected transcript.
+        text: String,
+        /// Its pieces.
+        parts: Vec<CorrectedPart>,
+    },
+    /// The intended outcome, before any action.
+    Intended {
+        /// The sentence.
+        text: String,
+    },
+    /// A question for one missing slot. Nothing ran.
+    Ask {
+        /// The question.
+        text: String,
+    },
+    /// Text from the fallback model.
+    Reply {
+        /// The text.
+        text: String,
+    },
+    /// A step, "would ..." in dry run.
+    Step {
+        /// The step.
+        text: String,
+    },
+    /// Anything else the user should know.
+    Notice {
+        /// The notice.
+        text: String,
+    },
+    /// The mode changed.
+    Mode {
+        /// The new mode.
+        mode: Mode,
+    },
+    /// Ask the user to confirm an action. Answer with [`In::Confirm`] and
+    /// the same id before `countdown_ms` runs out; no answer is a no.
+    Confirm {
+        /// Matches the answer to the question.
+        id: u64,
+        /// What will happen, in a plain sentence.
+        description: String,
+        /// Why the gate asks.
+        reasons: Vec<String>,
+        /// How long the prompt stays, in milliseconds.
+        countdown_ms: u64,
+    },
+    /// The prompt with this id is over: answered, timed out (a no) or
+    /// cancelled. The shell hides it.
+    ConfirmClosed {
+        /// The prompt.
+        id: u64,
+        /// The answer the engine used. Never true unless the shell sent yes.
+        confirmed: bool,
+        /// `answered`, `timed_out` or `cancelled`.
+        reason: String,
+    },
+    /// Fallback spend figures (answer to [`In::Spend`]).
+    Spend {
+        /// "spent today $0.02 of $1.00, this month ...".
+        line: String,
+    },
+    /// A line from the shell could not be used.
+    Error {
+        /// What was wrong.
+        message: String,
+    },
+    /// Last message before the engine exits.
+    Bye,
+}
+
+/// A message from the shell to the engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum In {
+    /// Optional. The shell's protocol version; a mismatch is answered with
+    /// an error.
+    Hello {
+        /// The version the shell speaks.
+        protocol: u32,
+    },
+    /// A typed request.
+    Typed {
+        /// The request.
+        text: String,
+    },
+    /// The talk key went down.
+    TalkDown,
+    /// The talk key came up: end of utterance.
+    TalkUp,
+    /// The talk key was part of a shortcut: drop the utterance.
+    TalkCancel,
+    /// The answer to [`Out::Confirm`].
+    Confirm {
+        /// The prompt's id.
+        id: u64,
+        /// True only for an explicit yes.
+        yes: bool,
+    },
+    /// Stop the request in progress and decline any open prompt.
+    Cancel,
+    /// Switch between dry run and real input.
+    SetMode {
+        /// The mode.
+        mode: Mode,
+    },
+    /// Load the routes again.
+    Reload,
+    /// "Undo that": revert the last correction of a transcript.
+    Undo,
+    /// The user edited the last transcript into `text`: the engine learns
+    /// the change as a correction and runs the text.
+    Edit {
+        /// The edited request.
+        text: String,
+    },
+    /// Ask for the spend figures.
+    Spend,
+    /// Stop the engine.
+    Quit,
+}
+
+impl From<&Status> for Out {
+    fn from(s: &Status) -> Self {
+        let (state, ms, dry_run, reason) = match s {
+            Status::Idle => (State::Idle, None, false, None),
+            Status::Listening => (State::Listening, None, false, None),
+            Status::Working => (State::Working, None, false, None),
+            Status::Done { ms, dry_run } => (State::Done, *ms, *dry_run, None),
+            Status::Failed(why) => (State::Failed, None, false, Some(why.clone())),
+            Status::Stopped => (State::Stopped, None, false, None),
+        };
+        Out::Status {
+            state,
+            line: s.line(),
+            ms,
+            dry_run,
+            reason,
+        }
+    }
+}
+
+impl From<UiEvent> for Out {
+    fn from(e: UiEvent) -> Self {
+        match e {
+            UiEvent::Status(s) => Out::from(&s),
+            UiEvent::Partial(text) => Out::Partial { text },
+            UiEvent::Corrected(pieces) => Out::Corrected {
+                text: pieces.iter().map(|p| p.text.as_str()).collect(),
+                parts: pieces
+                    .into_iter()
+                    .map(|p| CorrectedPart {
+                        text: p.text,
+                        heard: p.heard,
+                    })
+                    .collect(),
+            },
+            UiEvent::Intended(text) => Out::Intended { text },
+            UiEvent::Ask(text) => Out::Ask { text },
+            UiEvent::Reply(text) => Out::Reply { text },
+            UiEvent::Step(text) => Out::Step { text },
+            UiEvent::Notice(text) => Out::Notice { text },
+            UiEvent::Mode(m) => Out::Mode { mode: m.into() },
+        }
+    }
+}
+
+/// One line of the protocol, without the newline.
+pub fn encode(m: &Out) -> String {
+    // Serializing these plain enums of strings and numbers cannot fail.
+    serde_json::to_string(m).unwrap_or_else(|_| r#"{"type":"error","message":"encode"}"#.into())
+}
+
+/// Reads one line from the shell.
+pub fn decode(line: &str) -> Result<In, String> {
+    serde_json::from_str(line.trim()).map_err(|e| format!("bad message: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_names_are_stable() {
+        assert_eq!(
+            encode(&Out::Intended {
+                text: "Open Notes".into()
+            }),
+            r#"{"type":"intended","text":"Open Notes"}"#
+        );
+        assert_eq!(
+            encode(&Out::from(&Status::Done {
+                ms: Some(12),
+                dry_run: false
+            })),
+            r#"{"type":"status","state":"done","line":"Done in 12 ms","ms":12,"dry_run":false}"#
+        );
+        assert_eq!(decode(r#"{"type":"talk_down"}"#), Ok(In::TalkDown));
+        assert_eq!(
+            decode(r#"{"type":"set_mode","mode":"real"}"#),
+            Ok(In::SetMode { mode: Mode::Real })
+        );
+        assert!(
+            decode(r#"{"type":"confirm","id":1}"#).is_err(),
+            "yes is required"
+        );
+        assert!(decode("not json").is_err());
+    }
+
+    #[test]
+    fn every_message_round_trips() {
+        let outs = [
+            Out::Status {
+                state: State::Failed,
+                line: "Failed: x".into(),
+                ms: None,
+                dry_run: false,
+                reason: Some("x".into()),
+            },
+            Out::Confirm {
+                id: 3,
+                description: "send".into(),
+                reasons: vec!["sends a message".into()],
+                countdown_ms: 8000,
+            },
+            Out::ConfirmClosed {
+                id: 3,
+                confirmed: false,
+                reason: "timed_out".into(),
+            },
+            Out::Mode { mode: Mode::DryRun },
+            Out::Corrected {
+                text: "send hi to Maria".into(),
+                parts: vec![
+                    CorrectedPart {
+                        text: "send hi to ".into(),
+                        heard: None,
+                    },
+                    CorrectedPart {
+                        text: "Maria".into(),
+                        heard: Some("marie".into()),
+                    },
+                ],
+            },
+            Out::Bye,
+        ];
+        for o in outs {
+            let back: Out = serde_json::from_str(&encode(&o)).unwrap();
+            assert_eq!(back, o);
+        }
+        let ins = [
+            In::Hello { protocol: 1 },
+            In::Typed {
+                text: "open notes".into(),
+            },
+            In::Confirm { id: 3, yes: true },
+            In::Cancel,
+            In::Undo,
+            In::Edit {
+                text: "open notes".into(),
+            },
+            In::Quit,
+        ];
+        for i in ins {
+            assert_eq!(decode(&serde_json::to_string(&i).unwrap()), Ok(i));
+        }
+    }
+}

@@ -212,6 +212,7 @@ impl PlanStep {
             check: self.check,
             risk: self.risk.clone(),
             timeout_ms: None,
+            always: false,
         }
     }
 }

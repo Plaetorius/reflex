@@ -78,12 +78,13 @@ pub use config::{
     ExecConfig, Pauses, DEFAULT_BALANCED_PAUSE, DEFAULT_CHECK_TIMEOUT, DEFAULT_DELIBERATE_PAUSE,
     DEFAULT_MAX_REGATES, DEFAULT_POLL, DEFAULT_USER_IDLE_WINDOW,
 };
-pub use context::RunContext;
+pub use context::{PriorConfirmation, RunContext};
 pub use doubles::{AutoConfirmer, ManualKillSwitch, MemoryRecorder};
 pub use error::ExecError;
 pub use executor::{Executor, ExecutorBuilder};
 pub use outcome::{
-    RouteResult, RouteSkip, RouteUsed, RunOutcome, RunStatus, SkipReason, StepOutcome, StepStatus,
+    RouteResult, RouteSkip, RouteUsed, RunOutcome, RunStatus, RunSummary, SkipReason, StepOutcome,
+    StepStatus, StepSummary,
 };
 pub use prepare::{AppControl, Preparation, PrepareFor, Prepared};
 pub use resolve::MENU_SEPARATOR;

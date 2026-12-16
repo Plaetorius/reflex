@@ -248,6 +248,12 @@ pub struct Step {
     /// How long the checker waits for the postcondition, in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Run this step even when its postcondition already holds. Set it on a
+    /// step that creates something ("new note"): a check such as "an empty
+    /// note has focus" can hold before the step, and skipping it would send
+    /// the following steps into content that already exists.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub always: bool,
 }
 
 impl Step {
@@ -260,7 +266,14 @@ impl Step {
             check: None,
             risk: None,
             timeout_ms: None,
+            always: false,
         }
+    }
+
+    /// Marks the step as never skipped (see [`Step::always`]).
+    pub fn always(mut self) -> Self {
+        self.always = true;
+        self
     }
 
     /// Adds a postcondition.

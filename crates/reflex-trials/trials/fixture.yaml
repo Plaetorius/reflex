@@ -1,0 +1,29 @@
+# The comparison trial on the native fixture app: the same shape of task
+# (bring forward, focus a text input, put the marked line in it).
+
+- id: trial.fixture.type_line
+  verb: type
+  triggers:
+    - "type a reflex trial line in fixture"
+  negatives:
+    - "clear the fixture search"
+  opposites:
+    - "clear the fixture search"
+  slots:
+    line: { type: String, resolve: literal, missing: ask }
+  goal: 'value(id=search) contains "{line}"'
+  reversible: true
+  status: shadow
+  valid_for: { app: dev.reflex.fixture }
+  routes:
+    - via: ui # keyboard
+      steps:
+        - { launch: dev.reflex.fixture, expect: 'frontmost(dev.reflex.fixture)', timeout_ms: 15000 }
+        - { press: cmd+k, expect: 'focused(id=search)' }
+        - { type: "{line}", expect: 'value(id=search) contains "{line}"' }
+    - via: ui # accessibility
+      steps:
+        - { launch: dev.reflex.fixture, expect: 'frontmost(dev.reflex.fixture)', timeout_ms: 15000 }
+        - { ax_focus: { identifier: search }, expect: 'focused(id=search)' }
+        - ax_set: { target: { identifier: search }, value: "{line}" }
+          expect: 'value(id=search) contains "{line}"'

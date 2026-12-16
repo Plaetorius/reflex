@@ -238,6 +238,12 @@ fn copy(el: &AXUIElement, attr: &CFString) -> Option<CFRetained<CFType>> {
 /// Puts text into the password field through the accessibility API, so the
 /// test needs no input permission. Only the fixture process is touched.
 fn type_password_through_ax(pid: i32, secret: &str) {
+    set_value_through_ax(pid, ids::PASSWORD, secret);
+}
+
+/// Sets the value of the fixture element with identifier `id` through the
+/// accessibility API. Only the fixture process is touched.
+fn set_value_through_ax(pid: i32, target: &str, value: &str) {
     // SAFETY: AXUIElementCreateApplication follows the Create rule; the
     // element is released by `CFRetained` at the end of this function.
     let root = unsafe { AXUIElement::new_application(pid) };
@@ -247,14 +253,14 @@ fn type_password_through_ax(pid: i32, secret: &str) {
     while let Some(el) = pending.pop() {
         let id =
             copy(&el, &id_attr).and_then(|v| v.downcast_ref::<CFString>().map(|s| s.to_string()));
-        if id.as_deref() == Some(ids::PASSWORD) {
-            let text = CFString::from_str(secret);
+        if id.as_deref() == Some(target) {
+            let text = CFString::from_str(value);
             // SAFETY: `el` and `text` are valid; AXValue of a text field
             // takes a CFString.
             let err = unsafe {
                 el.set_attribute_value(&CFString::from_static_str("AXValue"), text.as_ref())
             };
-            assert_eq!(err, AXError::Success, "could not set the password field");
+            assert_eq!(err, AXError::Success, "could not set the value of {target}");
             return;
         }
         if let Some(children) = copy(&el, &children_attr).and_then(|v| v.downcast::<CFArray>().ok())
@@ -270,7 +276,7 @@ fn type_password_through_ax(pid: i32, secret: &str) {
             );
         }
     }
-    panic!("password field not found through accessibility");
+    panic!("{target} not found through accessibility");
 }
 
 #[test]
@@ -360,6 +366,20 @@ fn snapshot_follows_the_fixture_contract() {
     }
     assert_eq!(targets, 1, "exactly one reaction cell is the target");
 
+    // A menu item's state is its check mark, as 0 or 1.
+    let mut items = 0;
+    tree.root.walk(&mut |n| {
+        if n.role == "MenuItem" {
+            items += 1;
+            assert!(
+                matches!(n.value.as_deref(), Some("0" | "1")),
+                "menu item value {:?}",
+                n.value
+            );
+        }
+    });
+    assert!(items > 0, "no menu item read");
+
     // The Apple menu is the system's: only its title is kept.
     let menu_bar = tree
         .root
@@ -445,7 +465,8 @@ fn events_arrive_with_timestamps() {
 fn checker_passes_after_a_deep_link() {
     let _serial = serial();
     let fx = Fixture::start();
-    let checker = EventChecker::new(fx.ax.clone());
+    // Re-reads off: this measures the event path.
+    let checker = EventChecker::new(fx.ax.clone()).with_rereads(Vec::new());
     let maria: Predicate = "window.title contains Maria".parse().unwrap();
     let (mut response, mut feedback) = (Vec::new(), Vec::new());
     for _ in 0..10 {
@@ -545,8 +566,15 @@ type Case = (&'static str, MacAxConfig, fn(&CutReason) -> bool);
 fn every_limit_marks_the_tree_partial_and_says_where() {
     let _serial = serial();
     let fx = Fixture::start();
+    // Two search results, so the results list has rows to cap.
+    set_value_through_ax(fx.pid, ids::SEARCH, "Jack");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while node(&fx.snapshot(), ids::RESULTS).children.len() < 2 {
+        assert!(Instant::now() < deadline, "the search gave no results");
+        thread::sleep(Duration::from_millis(50));
+    }
     let base = MacAxConfig::default();
-    let cases: [Case; 3] = [
+    let cases: [Case; 4] = [
         (
             "node cap of 5",
             MacAxConfig {
@@ -571,6 +599,14 @@ fn every_limit_marks_the_tree_partial_and_says_where() {
             },
             |r| matches!(r, CutReason::TimeLimit),
         ),
+        (
+            "row cap of 1",
+            MacAxConfig {
+                max_rows: 1,
+                ..base
+            },
+            |r| matches!(r, CutReason::RowLimit),
+        ),
     ];
     for (name, config, expected) in cases {
         let ax = MacAx::with_config(config);
@@ -593,14 +629,34 @@ fn every_limit_marks_the_tree_partial_and_says_where() {
         }
         // The plain snapshot carries the same flag.
         assert!(ax.snapshot(&app_id()).unwrap().partial, "{name}");
-        // A partial tree is unknown: the checker does not pass on it.
-        let outcome = EventChecker::new(Arc::new(ax)).wait_for(
+        // The focused field is read first: present under every limit but
+        // the spent budget and the depth cap above it.
+        if name != "zero budget" && name != "depth cap of 1" {
+            assert_eq!(
+                tree.root
+                    .focused_node()
+                    .and_then(|n| n.identifier.as_deref()),
+                Some(ids::SEARCH),
+                "{name}"
+            );
+        }
+        // A partial tree passes what present nodes prove, and leaves
+        // absence unknown.
+        let checker = EventChecker::new(Arc::new(ax)).with_rereads(Vec::new());
+        let title = checker.wait_for(
             &app_id(),
             &"window.title contains Fixture".parse().unwrap(),
             Duration::from_millis(200),
             &CancelToken::new(),
         );
-        assert_eq!(outcome, CheckOutcome::TimedOut, "{name}");
+        assert!(title.passed(), "{name}: {title:?}");
+        let absent = checker.wait_for(
+            &app_id(),
+            &"!exists(id=nothing-here)".parse().unwrap(),
+            Duration::from_millis(200),
+            &CancelToken::new(),
+        );
+        assert_eq!(absent, CheckOutcome::TimedOut, "{name}");
         println!(
             "{name}: {} nodes kept, cuts {:?}",
             tree.root.size(),
@@ -705,8 +761,11 @@ fn quick_answers_match_a_snapshot_and_feedback_is_measured() {
 
     // Feedback after a deep link, quick path against snapshot path,
     // alternating so both see the same conditions.
-    let plain = EventChecker::new(fx.ax.clone());
-    let quick = EventChecker::new(fx.ax.clone()).with_quick(fx.ax.clone());
+    // Re-reads off: this measures the event path.
+    let plain = EventChecker::new(fx.ax.clone()).with_rereads(Vec::new());
+    let quick = EventChecker::new(fx.ax.clone())
+        .with_quick(fx.ax.clone())
+        .with_rereads(Vec::new());
     let (mut fq, mut fs) = (Vec::new(), Vec::new());
     for round in 0..20 {
         fx.open_url("reflexfixture://reset");
@@ -741,5 +800,71 @@ fn quick_answers_match_a_snapshot_and_feedback_is_measured() {
         fq.iter().max().unwrap(),
         median(fs.clone()),
         fs.iter().max().unwrap()
+    );
+}
+
+/// `MacAx` with a subscription that never delivers: an app that posts no
+/// notification for the change.
+struct Muted {
+    ax: Arc<MacAx>,
+    keep: Mutex<Vec<std::sync::mpsc::Sender<reflex_types::AxEvent>>>,
+}
+
+impl AxSource for Muted {
+    fn trusted(&self) -> bool {
+        self.ax.trusted()
+    }
+    fn frontmost(&self) -> Result<reflex_types::AppId, RxError> {
+        self.ax.frontmost()
+    }
+    fn snapshot(&self, app: &reflex_types::AppId) -> Result<AxTree, RxError> {
+        self.ax.snapshot(app)
+    }
+    fn subscribe(
+        &self,
+        _app: &reflex_types::AppId,
+    ) -> Result<std::sync::mpsc::Receiver<reflex_types::AxEvent>, RxError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.keep.lock().unwrap().push(tx);
+        Ok(rx)
+    }
+}
+
+#[test]
+#[ignore]
+fn without_notifications_a_check_passes_at_a_reread_not_the_timeout() {
+    let _serial = serial();
+    let fx = Fixture::start();
+    let muted = Arc::new(Muted {
+        ax: fx.ax.clone(),
+        keep: Mutex::new(Vec::new()),
+    });
+    let checker = EventChecker::new(muted);
+    let maria: Predicate = "window.title contains Maria".parse().unwrap();
+    let mut passed_at = Vec::new();
+    for _ in 0..5 {
+        fx.open_url("reflexfixture://reset");
+        fx.wait_title_is("Fixture");
+        // The "action": a deep link, sent as the wait starts.
+        let app = fx.app.clone();
+        let link = thread::spawn(move || open_in(&app, "reflexfixture://user?id=U3"));
+        let outcome = checker.wait_for(
+            &app_id(),
+            &maria,
+            Duration::from_secs(20),
+            &CancelToken::new(),
+        );
+        assert!(link.join().unwrap());
+        fx.check_alive();
+        let CheckOutcome::Passed { app_response, .. } = outcome else {
+            panic!("expected a pass, got {outcome:?}");
+        };
+        assert!(app_response < Duration::from_secs(2), "{app_response:?}");
+        passed_at.push(app_response);
+    }
+    println!(
+        "measured on the native fixture on this machine: with no notification delivered, a deep \
+         link's check passed at {:?} (median of 5; re-reads at 150 ms, 400 ms, 1 s; timeout 20 s)",
+        median(passed_at.clone())
     );
 }

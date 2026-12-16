@@ -124,8 +124,6 @@ extern "C" {
 extern "C" {
     pub fn AXIsProcessTrusted() -> Boolean;
     pub fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
-    pub fn AXUIElementCreateSystemWide() -> AXUIElementRef;
-    pub fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXErrorCode;
     pub fn AXUIElementCopyAttributeValue(
         element: AXUIElementRef,
         attribute: CFStringRef,
@@ -138,6 +136,18 @@ extern "C" {
     ) -> AXErrorCode;
     pub fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXErrorCode;
     pub fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, seconds: f32) -> AXErrorCode;
+    /// Deprecated since macOS 10.9 but still the LaunchServices front
+    /// application; see `ax::system_frontmost_pid`.
+    pub fn GetFrontProcess(psn: *mut ProcessSerialNumber) -> i16;
+    pub fn GetProcessPID(psn: *const ProcessSerialNumber, pid: *mut i32) -> i32;
+}
+
+/// A Process Manager process serial number.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ProcessSerialNumber {
+    pub high: u32,
+    pub low: u32,
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]

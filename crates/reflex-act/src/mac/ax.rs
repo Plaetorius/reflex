@@ -1,19 +1,19 @@
 //! Finding and acting on elements of another app through `AXUIElement`.
 //!
-//! The sink resolves an action on a mirror of the tree `reflex_ax::MacAx`
-//! hands the gate: the same root (the application element), the same walk
-//! order and limits (`MacAxConfig`), the same role normalization
-//! (`AXSecureTextField` is a secure `TextField`), the same title rule
-//! (`AXTitle`, else `AXDescription`), and the same skipping of children
-//! that do not answer. Paths into the mirror are therefore paths into the
-//! tree the gate judged, and the node is found with the shared
-//! [`AxNode::find_path`] semantics.
+//! The sink never walks an app on its own. It finds the node in a tree
+//! `reflex_ax::MacAx` read (the tree the gate judged, during a delivery),
+//! with the shared [`AxNode::find_path`] semantics, and then reaches the
+//! live element behind that node with [`element_at`]: down the tree's path,
+//! level by level, checking each element's identity against its node. Role
+//! and title follow `MacAx`'s rules (`AXSecureTextField` is a secure
+//! `TextField`; the title is `AXTitle`, else `AXDescription`).
 //!
-//! Only role, subrole, title, description, identifier and enabled state are
-//! read. A value (`AXValue`) is never read, so a secure field's contents
-//! are never seen.
+//! Only role, subrole, title, description, identifier and the app-level
+//! flags are read here. A value (`AXValue`) is never read, so a secure
+//! field's contents are never seen.
 
 use super::ffi::{self, cf_string, string_of, Owned};
+use crate::resolve::{self, Misaligned};
 use reflex_types::{ActError, AxNode};
 
 /// `kAXErrorAttributeUnsupported`: the element has no such attribute.
@@ -31,6 +31,16 @@ pub struct Identity {
     pub title: Option<String>,
     pub identifier: Option<String>,
     pub secure: bool,
+}
+
+impl Identity {
+    /// Whether this identity is the one `node` was read with.
+    pub fn matches(&self, node: &AxNode) -> bool {
+        self.role == node.role
+            && self.title == node.title
+            && self.identifier == node.identifier
+            && self.secure == node.secure
+    }
 }
 
 impl Element {
@@ -117,6 +127,11 @@ impl Element {
         }
     }
 
+    /// The element's parent (`AXParent`), if it answers with one.
+    fn parent(&self) -> Option<Element> {
+        self.copy_attr("AXParent").ok().flatten().map(Element)
+    }
+
     /// Whether both handles name the same accessibility element.
     fn same_as(&self, other: &Element) -> bool {
         // SAFETY: both are valid CF objects held by their `Owned`.
@@ -176,12 +191,27 @@ impl Element {
 
     /// Sets `AXFrontmost` to true on an application element: the
     /// accessibility server brings the app forward with its key window.
-    /// Unlike `NSRunningApplication activateWithOptions:`, this is not
-    /// subject to the cooperative activation of macOS 14 and later, which
-    /// ignores an activation request from a process that is not active
-    /// itself (a command-line tool or a background agent).
+    /// The fallback of `MacInput`'s activation when LaunchServices did not
+    /// bring the app forward.
     pub fn set_frontmost(&self) -> Result<(), ActError> {
         self.set_true("AXFrontmost")
+    }
+
+    /// On an application element: `AXRaise` on its main window (else its
+    /// first window), and `AXMain` and `AXFocused` set on it. Failures are
+    /// ignored; the caller checks the system's front.
+    pub fn raise_main_window(&self) {
+        let window = self
+            .copy_attr("AXMainWindow")
+            .ok()
+            .flatten()
+            .map(Element)
+            .or_else(|| self.elements("AXWindows").into_iter().next());
+        if let Some(w) = window {
+            let _ = w.perform("AXRaise");
+            let _ = w.set_true("AXMain");
+            let _ = w.set_true("AXFocused");
+        }
     }
 
     /// Sets `AXSelected` to true.
@@ -208,18 +238,6 @@ impl Element {
         let err = unsafe { ffi::AXUIElementSetAttributeValue(self.0.get(), attr.get(), v.get()) };
         check(err, "AXValue")
     }
-
-    /// The node `MacAx` would build for this element, without children.
-    /// `Err` when the element does not answer, as `MacAx` then leaves it out.
-    fn node(&self) -> Result<AxNode, ActError> {
-        let id = self.identity()?;
-        let mut node = AxNode::new(&id.role);
-        node.title = id.title;
-        node.identifier = id.identifier;
-        node.secure = id.secure;
-        node.enabled = self.bool_attr("AXEnabled").unwrap_or(true);
-        Ok(node)
-    }
 }
 
 fn check(err: ffi::AXErrorCode, what: &str) -> Result<(), ActError> {
@@ -237,106 +255,170 @@ fn check(err: ffi::AXErrorCode, what: &str) -> Result<(), ActError> {
     }
 }
 
-/// The app's tree as `MacAx` builds it, with the element behind every node.
-pub struct Mirror {
-    /// The tree, root first: the application element.
-    pub root: AxNode,
-    elements: ElementTree,
-}
+/// Longest chain of parents followed up from the focused element.
+const MAX_CHAIN: usize = 64;
 
-struct ElementTree {
-    element: Element,
-    children: Vec<ElementTree>,
-}
-
-impl Mirror {
-    /// Walks the app's tree with `MacAx`'s limits (`MacAxConfig`): at most
-    /// `max_nodes` nodes, children read only below `max_depth`, and the
-    /// messaging timeout set on every element.
-    pub fn read(app: Element, config: &reflex_ax::MacAxConfig) -> Result<Mirror, ActError> {
-        let mut left = config.max_nodes;
-        let limits = Limits {
-            max_depth: config.max_depth,
-            timeout_s: config.messaging_timeout.as_secs_f32(),
-            deadline: std::time::Instant::now() + config.snapshot_budget,
-        };
-        let (root, elements) = build(app, 0, &mut left, &limits, false)?;
-        Ok(Mirror { root, elements })
-    }
-
-    /// The element behind the node at `path`.
-    pub fn element(&self, path: &[usize]) -> Option<&Element> {
-        path.iter()
-            .try_fold(&self.elements, |t, &i| t.children.get(i))
-            .map(|t| &t.element)
-    }
-}
-
-struct Limits {
-    max_depth: usize,
+/// The live element behind the node at `path` of `root`, a tree
+/// `reflex_ax::MacAx` read from the application element `app`.
+///
+/// The walk down follows the tree level by level. The tree keeps only the
+/// children its walk read, so a tree index is the live index only when no
+/// earlier sibling was left out; each step therefore places the tree's
+/// child among the live children:
+///
+/// 1. the same number of children: the index, if the live child's identity
+///    (role, title, identifier, secure state) matches;
+/// 2. a table, list, outline or grid: the walk reads its first `max_rows`
+///    children, so an index below that is the live index; past it, the walk
+///    read only the row on the way to the focused element, found through
+///    the focused element's parents;
+/// 3. otherwise the in-order matching of [`resolve::align`], refused when
+///    the child cannot be told apart from a sibling the walk left out.
+///
+/// Every element taken is one whose identity matches its tree node, read
+/// now: an element that changed since the walk is refused.
+pub fn element_at(
+    app: Element,
+    root: &AxNode,
+    path: &[usize],
+    max_rows: usize,
     timeout_s: f32,
-    deadline: std::time::Instant,
-}
-
-/// The same walk as `MacAx`'s (reflex-ax `mac.rs`, `Walk::node`): children
-/// in `AXChildren` order, plus at the root every `AXWindows` window left
-/// out of it; the first menu of the menu bar (the Apple menu) is kept
-/// without its subtree; the node limit and the snapshot time budget stop
-/// the walk. Any difference shifts paths, so this must follow that walk.
-fn build(
-    element: Element,
-    depth: usize,
-    left: &mut usize,
-    limits: &Limits,
-    prune: bool,
-) -> Result<(AxNode, ElementTree), ActError> {
-    *left = left.saturating_sub(1);
-    element.set_timeout(limits.timeout_s);
-    let mut node = element.node()?;
-    let mut tree = ElementTree {
-        element,
-        children: Vec::new(),
-    };
-    if depth < limits.max_depth && !prune {
-        let mut children = tree.element.children();
+) -> Result<Element, ActError> {
+    let gone = || ActError::NotFound("the resolved element is gone".into());
+    let mut node = root;
+    let mut cur: Option<Element> = None;
+    for (depth, &k) in path.iter().enumerate() {
+        let want = node.children.get(k).ok_or_else(gone)?;
+        let parent = cur.as_ref().unwrap_or(&app);
+        let mut kids = parent.children();
         if depth == 0 {
-            for w in tree.element.elements("AXWindows") {
-                if !children.iter().any(|c| c.same_as(&w)) {
-                    children.push(w);
+            // As the walk does: every window, even one left out of
+            // `AXChildren`.
+            for w in app.elements("AXWindows") {
+                if !kids.iter().any(|c| c.same_as(&w)) {
+                    kids.push(w);
                 }
             }
         }
-        let menu_bar = node.role == "MenuBar";
-        for (i, child) in children.into_iter().enumerate() {
-            if *left == 0 || std::time::Instant::now() >= limits.deadline {
-                break;
-            }
-            // A child that vanished or did not answer is left out, as in
-            // `MacAx`, so paths stay aligned with the gated tree.
-            if let Ok((n, t)) = build(child, depth + 1, left, limits, menu_bar && i == 0) {
-                node.children.push(n);
-                tree.children.push(t);
+        for kid in &kids {
+            kid.set_timeout(timeout_s);
+        }
+        let i = locate(&app, parent, &kids, node, k, max_rows)?;
+        node = want;
+        cur = Some(kids.swap_remove(i));
+    }
+    match cur {
+        Some(el) => Ok(el),
+        None => {
+            // The path names the application element itself.
+            let now = app.identity()?;
+            if now.matches(root) {
+                Ok(app)
+            } else {
+                Err(changed(root))
             }
         }
     }
-    Ok((node, tree))
 }
 
-/// The pid of the app the accessibility server reports as focused
-/// (`AXFocusedApplication` of the system-wide element), read now. `None`
-/// when it does not answer. Only the app's identity is read.
-pub fn focused_app_pid(timeout_s: f32) -> Option<i32> {
-    // SAFETY: Create rule; the result is owned (+1) or null.
-    let raw = unsafe { ffi::AXUIElementCreateSystemWide() };
-    // SAFETY: `raw` comes from a Create function.
-    let system = Element(unsafe { Owned::from_create(raw) }?);
-    system.set_timeout(timeout_s);
-    let app = system.copy_attr("AXFocusedApplication").ok().flatten()?;
+fn changed(node: &AxNode) -> ActError {
+    ActError::NotFound(format!(
+        "the {} changed after it was resolved; not acting on it",
+        node.role
+    ))
+}
+
+/// Index among `kids`, the live children of `parent`, of child `k` of
+/// `node`. See [`element_at`].
+fn locate(
+    app: &Element,
+    parent: &Element,
+    kids: &[Element],
+    node: &AxNode,
+    k: usize,
+    max_rows: usize,
+) -> Result<usize, ActError> {
+    let tree = &node.children;
+    let want = &tree[k];
+    let mut ids: Vec<Option<Option<Identity>>> = (0..kids.len()).map(|_| None).collect();
+    let mut same = |i: usize, t: &AxNode| -> bool {
+        ids[i]
+            .get_or_insert_with(|| kids[i].identity().ok())
+            .as_ref()
+            .is_some_and(|id| id.matches(t))
+    };
+    if kids.len() == tree.len() && same(k, want) {
+        return Ok(k);
+    }
+    if resolve::has_rows(&node.role) {
+        if k < max_rows {
+            if k < kids.len() && same(k, want) {
+                return Ok(k);
+            }
+        } else if let Some(i) = focused_child(app, parent, kids) {
+            if same(i, want) {
+                return Ok(i);
+            }
+        }
+    }
+    resolve::align(kids.len(), tree.len(), k, |a, t| same(a, &tree[t])).map_err(|e| match e {
+        Misaligned::Changed => changed(want),
+        Misaligned::Ambiguous => ActError::NotFound(format!(
+            "the {} cannot be told apart from a sibling the walk left out; not acting on it",
+            want.role
+        )),
+    })
+}
+
+/// Index among `kids` of the child of `parent` on the way to the app's
+/// focused element, if the focus is under `parent`.
+fn focused_child(app: &Element, parent: &Element, kids: &[Element]) -> Option<usize> {
+    let mut up = app
+        .copy_attr("AXFocusedUIElement")
+        .ok()
+        .flatten()
+        .map(Element)?;
+    for _ in 0..MAX_CHAIN {
+        let p = up.parent()?;
+        if p.same_as(parent) {
+            return kids.iter().position(|c| c.same_as(&up));
+        }
+        up = p;
+    }
+    None
+}
+
+/// The process the system says is frontmost, read now from LaunchServices
+/// (`GetFrontProcess`, the front application `lsappinfo front` reports).
+/// `None` when it cannot be read: a caller that needs the target in front
+/// then treats it as not in front.
+///
+/// Not the app's own `AXFrontmost`, which some apps (Obsidian) report
+/// wrongly. Not `AXFocusedApplication` of the system-wide element nor
+/// `NSWorkspace.frontmostApplication` either: measured in a long-running
+/// test process, both kept naming the process that was in front when they
+/// were first read for seconds after another app came forward, while
+/// `GetFrontProcess` and the window server's window order followed at
+/// once. The read does not message any app, so `_timeout_s` does not
+/// apply; it is kept for callers.
+pub fn system_frontmost_pid(_timeout_s: f32) -> Option<i32> {
+    let mut psn = ffi::ProcessSerialNumber::default();
     let mut pid: i32 = 0;
-    // SAFETY: `app` is a valid AXUIElement held by `app`; `pid` is a valid
-    // out-pointer.
-    let err = unsafe { ffi::AXUIElementGetPid(app.get(), &mut pid) };
-    (err == ffi::kAXErrorSuccess && pid > 0).then_some(pid)
+    // SAFETY: both functions take valid out-pointers to plain values and
+    // write only through them.
+    let ok =
+        unsafe { ffi::GetFrontProcess(&mut psn) == 0 && ffi::GetProcessPID(&psn, &mut pid) == 0 };
+    (ok && pid > 0).then_some(pid)
+}
+
+/// Whether the process's application element has a main window
+/// (`AXMainWindow`). `None` when the app did not answer.
+pub fn has_main_window(pid: i32, timeout_s: f32) -> Option<bool> {
+    let app = Element::application(pid, timeout_s).ok()?;
+    match app.copy_attr("AXMainWindow") {
+        Ok(v) => Some(v.is_some()),
+        Err(_) => None,
+    }
 }
 
 /// `AXHidden` and `AXFrontmost` of a process's application element, read

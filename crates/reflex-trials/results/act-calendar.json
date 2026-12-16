@@ -1,0 +1,82 @@
+{
+  "command": "cargo run -p reflex-trials -- act --apps calendar --runs 3 --real --dump --tag calendar --i-understand-this-drives-real-apps",
+  "machine": "Apple M4 (this development machine)",
+  "measured_unix_ms": 1797379661868,
+  "results": {
+    "summary": [
+      {
+        "app": "calendar",
+        "route": "ui#0 launch",
+        "mode": "drive",
+        "runs": 1,
+        "ok": 0,
+        "time_to_done_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "time_to_first_action_ms": {
+          "n": 1,
+          "p50": 328.0,
+          "p95": 328.0,
+          "min": 328.0,
+          "max": 328.0
+        },
+        "skipped": 0,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "check_failed",
+            1
+          ]
+        ]
+      }
+    ],
+    "runs": [
+      {
+        "app": "calendar",
+        "routine": "trial.calendar.open",
+        "route": "ui#0 launch",
+        "mode": "drive",
+        "run": 1,
+        "status": "check_failed",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": 328,
+        "elapsed_ms": 15398,
+        "steps_run": 1,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "check_failed",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 173.331,
+            "app_response_ms": null,
+            "feedback_ms": null
+          }
+        ],
+        "line_found": "none",
+        "focused_after": "Application",
+        "refused": null,
+        "unexpected": "the app that was frontmost before the trial is in front after the run"
+      }
+    ],
+    "cleanup": [
+      "calendar: launched by the trial, quit done"
+    ],
+    "stopped": "calendar: the app that was frontmost before the trial is in front after the run"
+  }
+}

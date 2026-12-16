@@ -1,0 +1,228 @@
+// Author-written: each line with a term plants one realistic mishearing of it in a request; lines with term null must not change. Not real transcripts.
+{"id": "c001", "raw": "open slag", "term": "Slack", "heard": "slag"}
+{"id": "c002", "raw": "post the summary in slacks", "term": "Slack", "heard": "slacks"}
+{"id": "c003", "raw": "switch to spotty fy", "term": "Spotify", "heard": "spotty fy"}
+{"id": "c004", "raw": "upgrade spot ify to the next major", "term": "Spotify", "heard": "spot ify"}
+{"id": "c005", "raw": "is spotifi running", "term": "Spotify", "heard": "spotifi"}
+{"id": "c006", "raw": "close fig ma", "term": "Figma", "heard": "fig ma"}
+{"id": "c007", "raw": "restart figmah", "term": "Figma", "heard": "figmah"}
+{"id": "c008", "raw": "how do I configure phigma", "term": "Figma", "heard": "phigma"}
+{"id": "c009", "raw": "add one password to the project", "term": "1Password", "heard": "one password"}
+{"id": "c010", "raw": "switch to 1 password", "term": "1Password", "heard": "1 password"}
+{"id": "c011", "raw": "what is the latest version of omni focus", "term": "OmniFocus", "heard": "omni focus"}
+{"id": "c012", "raw": "show me the omnifocus dashboard", "term": "OmniFocus", "heard": "omnifocus"}
+{"id": "c013", "raw": "restart ray cast", "term": "Raycast", "heard": "ray cast"}
+{"id": "c014", "raw": "how do I configure raycaste", "term": "Raycast", "heard": "raycaste"}
+{"id": "c015", "raw": "search the obsidion docs for timeouts", "term": "Obsidian", "heard": "obsidion"}
+{"id": "c016", "raw": "add obsidean to the project", "term": "Obsidian", "heard": "obsidean"}
+{"id": "c017", "raw": "switch to ob sidian", "term": "Obsidian", "heard": "ob sidian"}
+{"id": "c018", "raw": "show me the post man dashboard", "term": "Postman", "heard": "post man"}
+{"id": "c019", "raw": "delete the old postmen config", "term": "Postman", "heard": "postmen"}
+{"id": "c020", "raw": "how do I configure table plus", "term": "TablePlus", "heard": "table plus"}
+{"id": "c021", "raw": "post the summary in eye term", "term": "iTerm", "heard": "eye term"}
+{"id": "c022", "raw": "search the i term docs for timeouts", "term": "iTerm", "heard": "i term"}
+{"id": "c023", "raw": "add itern to the project", "term": "iTerm", "heard": "itern"}
+{"id": "c024", "raw": "what is the latest version of discored", "term": "Discord", "heard": "discored"}
+{"id": "c025", "raw": "show me the dis cord dashboard", "term": "Discord", "heard": "dis cord"}
+{"id": "c026", "raw": "restart whats app", "term": "WhatsApp", "heard": "whats app"}
+{"id": "c027", "raw": "how do I configure what's app", "term": "WhatsApp", "heard": "what's app"}
+{"id": "c028", "raw": "open watts app", "term": "WhatsApp", "heard": "watts app"}
+{"id": "c029", "raw": "switch to tele gram", "term": "Telegram", "heard": "tele gram"}
+{"id": "c030", "raw": "upgrade telagram to the next major", "term": "Telegram", "heard": "telagram"}
+{"id": "c031", "raw": "show me the out look dashboard", "term": "Outlook", "heard": "out look"}
+{"id": "c032", "raw": "close key note", "term": "Keynote", "heard": "key note"}
+{"id": "c033", "raw": "how do I configure x code", "term": "Xcode", "heard": "x code"}
+{"id": "c034", "raw": "open ex code", "term": "Xcode", "heard": "ex code"}
+{"id": "c035", "raw": "add able ton live to the project", "term": "Ableton Live", "heard": "able ton live"}
+{"id": "c036", "raw": "switch to ableton life", "term": "Ableton Live", "heard": "ableton life"}
+{"id": "c037", "raw": "what is the latest version of da vinci resolve", "term": "DaVinci Resolve", "heard": "da vinci resolve"}
+{"id": "c038", "raw": "show me the davinchi resolve dashboard", "term": "DaVinci Resolve", "heard": "davinchi resolve"}
+{"id": "c039", "raw": "restart next js", "term": "NextJS", "heard": "next js"}
+{"id": "c040", "raw": "how do I configure next jay s", "term": "NextJS", "heard": "next jay s"}
+{"id": "c041", "raw": "open next jess", "term": "NextJS", "heard": "next jess"}
+{"id": "c042", "raw": "post the summary in next j s", "term": "NextJS", "heard": "next j s"}
+{"id": "c043", "raw": "is kubernetis running", "term": "Kubernetes", "heard": "kubernetis"}
+{"id": "c044", "raw": "what is the latest version of cooper netties", "term": "Kubernetes", "heard": "cooper netties"}
+{"id": "c045", "raw": "show me the kuber netties dashboard", "term": "Kubernetes", "heard": "kuber netties"}
+{"id": "c046", "raw": "delete the old cube ernetes config", "term": "Kubernetes", "heard": "cube ernetes"}
+{"id": "c047", "raw": "post the summary in kube ctl", "term": "kubectl", "heard": "kube ctl"}
+{"id": "c048", "raw": "search the kubectle docs for timeouts", "term": "kubectl", "heard": "kubectle"}
+{"id": "c049", "raw": "add cube ctl to the project", "term": "kubectl", "heard": "cube ctl"}
+{"id": "c050", "raw": "what is the latest version of post gress", "term": "Postgres", "heard": "post gress"}
+{"id": "c051", "raw": "show me the postgress dashboard", "term": "Postgres", "heard": "postgress"}
+{"id": "c052", "raw": "delete the old post grass config", "term": "Postgres", "heard": "post grass"}
+{"id": "c053", "raw": "open git hub", "term": "GitHub", "heard": "git hub"}
+{"id": "c054", "raw": "post the summary in get hub", "term": "GitHub", "heard": "get hub"}
+{"id": "c055", "raw": "search the githab docs for timeouts", "term": "GitHub", "heard": "githab"}
+{"id": "c056", "raw": "is git lab running", "term": "GitLab", "heard": "git lab"}
+{"id": "c057", "raw": "what is the latest version of get lab", "term": "GitLab", "heard": "get lab"}
+{"id": "c058", "raw": "close versel", "term": "Vercel", "heard": "versel"}
+{"id": "c059", "raw": "restart ver cell", "term": "Vercel", "heard": "ver cell"}
+{"id": "c060", "raw": "how do I configure vercell", "term": "Vercel", "heard": "vercell"}
+{"id": "c061", "raw": "add supa base to the project", "term": "Supabase", "heard": "supa base"}
+{"id": "c062", "raw": "switch to super base", "term": "Supabase", "heard": "super base"}
+{"id": "c063", "raw": "upgrade soupabase to the next major", "term": "Supabase", "heard": "soupabase"}
+{"id": "c064", "raw": "delete the old tail wind config", "term": "Tailwind", "heard": "tail wind"}
+{"id": "c065", "raw": "close tailwinds", "term": "Tailwind", "heard": "tailwinds"}
+{"id": "c066", "raw": "open type script", "term": "TypeScript", "heard": "type script"}
+{"id": "c067", "raw": "post the summary in typescrypt", "term": "TypeScript", "heard": "typescrypt"}
+{"id": "c068", "raw": "switch to reddis", "term": "Redis", "heard": "reddis"}
+{"id": "c069", "raw": "upgrade red is to the next major", "term": "Redis", "heard": "red is"}
+{"id": "c070", "raw": "is readis running", "term": "Redis", "heard": "readis"}
+{"id": "c071", "raw": "close mongo db", "term": "MongoDB", "heard": "mongo db"}
+{"id": "c072", "raw": "restart mango db", "term": "MongoDB", "heard": "mango db"}
+{"id": "c073", "raw": "how do I configure mongo d b", "term": "MongoDB", "heard": "mongo d b"}
+{"id": "c074", "raw": "add graph ql to the project", "term": "GraphQL", "heard": "graph ql"}
+{"id": "c075", "raw": "switch to graph q l", "term": "GraphQL", "heard": "graph q l"}
+{"id": "c076", "raw": "upgrade graphcue l to the next major", "term": "GraphQL", "heard": "graphcue l"}
+{"id": "c077", "raw": "delete the old g rpc config", "term": "gRPC", "heard": "g rpc"}
+{"id": "c078", "raw": "close g r p c", "term": "gRPC", "heard": "g r p c"}
+{"id": "c079", "raw": "restart grpcs", "term": "gRPC", "heard": "grpcs"}
+{"id": "c080", "raw": "search the dokker docs for timeouts", "term": "Docker", "heard": "dokker"}
+{"id": "c081", "raw": "add docker's to the project", "term": "Docker", "heard": "docker's"}
+{"id": "c082", "raw": "is terra form running", "term": "Terraform", "heard": "terra form"}
+{"id": "c083", "raw": "what is the latest version of teraform", "term": "Terraform", "heard": "teraform"}
+{"id": "c084", "raw": "close kafca", "term": "Kafka", "heard": "kafca"}
+{"id": "c085", "raw": "restart cafka", "term": "Kafka", "heard": "cafka"}
+{"id": "c086", "raw": "post the summary in promethius", "term": "Prometheus", "heard": "promethius"}
+{"id": "c087", "raw": "search the prometheous docs for timeouts", "term": "Prometheus", "heard": "prometheous"}
+{"id": "c088", "raw": "upgrade grafanna to the next major", "term": "Grafana", "heard": "grafanna"}
+{"id": "c089", "raw": "is graphana running", "term": "Grafana", "heard": "graphana"}
+{"id": "c090", "raw": "delete the old web pack config", "term": "webpack", "heard": "web pack"}
+{"id": "c091", "raw": "close webpak", "term": "webpack", "heard": "webpak"}
+{"id": "c092", "raw": "open p n p m", "term": "pnpm", "heard": "p n p m"}
+{"id": "c093", "raw": "post the summary in pnp m", "term": "pnpm", "heard": "pnp m"}
+{"id": "c094", "raw": "switch to tokyo", "term": "Tokio", "heard": "tokyo"}
+{"id": "c095", "raw": "upgrade tokeo to the next major", "term": "Tokio", "heard": "tokeo"}
+{"id": "c096", "raw": "show me the sir day dashboard", "term": "serde", "heard": "sir day"}
+{"id": "c097", "raw": "delete the old serdy config", "term": "serde", "heard": "serdy"}
+{"id": "c098", "raw": "close ser de", "term": "serde", "heard": "ser de"}
+{"id": "c099", "raw": "post the summary in axom", "term": "Axum", "heard": "axom"}
+{"id": "c100", "raw": "search the ax um docs for timeouts", "term": "Axum", "heard": "ax um"}
+{"id": "c101", "raw": "upgrade k eight s to the next major", "term": "k8s", "heard": "k eight s"}
+{"id": "c102", "raw": "is k 8 s running", "term": "k8s", "heard": "k 8 s"}
+{"id": "c103", "raw": "what is the latest version of kates", "term": "k8s", "heard": "kates"}
+{"id": "c104", "raw": "restart jeera", "term": "Jira", "heard": "jeera"}
+{"id": "c105", "raw": "how do I configure gyra", "term": "Jira", "heard": "gyra"}
+{"id": "c106", "raw": "open jirah", "term": "Jira", "heard": "jirah"}
+{"id": "c107", "raw": "switch to elastic search", "term": "Elasticsearch", "heard": "elastic search"}
+{"id": "c108", "raw": "upgrade elasticserch to the next major", "term": "Elasticsearch", "heard": "elasticserch"}
+{"id": "c109", "raw": "show me the node js dashboard", "term": "Node.js", "heard": "node js"}
+{"id": "c110", "raw": "delete the old node dot js config", "term": "Node.js", "heard": "node dot js"}
+{"id": "c111", "raw": "close nodejs", "term": "Node.js", "heard": "nodejs"}
+{"id": "c112", "raw": "post the summary in svelt", "term": "Svelte", "heard": "svelt"}
+{"id": "c113", "raw": "search the svelt e docs for timeouts", "term": "Svelte", "heard": "svelt e"}
+{"id": "c114", "raw": "upgrade clipy to the next major", "term": "Clippy", "heard": "clipy"}
+{"id": "c115", "raw": "is clippie running", "term": "Clippy", "heard": "clippie"}
+{"id": "c116", "raw": "delete the old tauree config", "term": "Tauri", "heard": "tauree"}
+{"id": "c117", "raw": "close tow ree", "term": "Tauri", "heard": "tow ree"}
+{"id": "c118", "raw": "open sequel lite", "term": "SQLite", "heard": "sequel lite"}
+{"id": "c119", "raw": "post the summary in sql lite", "term": "SQLite", "heard": "sql lite"}
+{"id": "c120", "raw": "search the s q lite docs for timeouts", "term": "SQLite", "heard": "s q lite"}
+{"id": "c121", "raw": "is candel running", "term": "Candle", "heard": "candel"}
+{"id": "c122", "raw": "show me the llama cpp dashboard", "term": "llama.cpp", "heard": "llama cpp"}
+{"id": "c123", "raw": "delete the old lama cpp config", "term": "llama.cpp", "heard": "lama cpp"}
+{"id": "c124", "raw": "close llama c p p", "term": "llama.cpp", "heard": "llama c p p"}
+{"id": "c125", "raw": "post the summary in whispher", "term": "Whisper", "heard": "whispher"}
+{"id": "c126", "raw": "add onyx to the project", "term": "ONNX", "heard": "onyx"}
+{"id": "c127", "raw": "switch to o n n x", "term": "ONNX", "heard": "o n n x"}
+{"id": "c128", "raw": "pay pria back for lunch", "term": "Priya", "heard": "pria"}
+{"id": "c129", "raw": "pay preya back for lunch", "term": "Priya", "heard": "preya"}
+{"id": "c130", "raw": "pay priyah back for lunch", "term": "Priya", "heard": "priyah"}
+{"id": "c131", "raw": "message shivon about the build", "term": "Siobhan", "heard": "shivon"}
+{"id": "c132", "raw": "message shiv awn about the build", "term": "Siobhan", "heard": "shiv awn"}
+{"id": "c133", "raw": "message siobhan's about the build", "term": "Siobhan", "heard": "siobhan's"}
+{"id": "c134", "raw": "send the report to way chen", "term": "Wei Chen", "heard": "way chen"}
+{"id": "c135", "raw": "send the report to wei chan", "term": "Wei Chen", "heard": "wei chan"}
+{"id": "c136", "raw": "send the report to way chan", "term": "Wei Chen", "heard": "way chan"}
+{"id": "c137", "raw": "post the summary in maria garsia", "term": "Maria Garcia", "heard": "maria garsia"}
+{"id": "c138", "raw": "post the summary in mariah garcia", "term": "Maria Garcia", "heard": "mariah garcia"}
+{"id": "c139", "raw": "send the report to wah keen", "term": "Joaquin", "heard": "wah keen"}
+{"id": "c140", "raw": "send the report to joakin", "term": "Joaquin", "heard": "joakin"}
+{"id": "c141", "raw": "send the report to joaquine", "term": "Joaquin", "heard": "joaquine"}
+{"id": "c142", "raw": "post the summary in neeve", "term": "Niamh", "heard": "neeve"}
+{"id": "c143", "raw": "post the summary in neev", "term": "Niamh", "heard": "neev"}
+{"id": "c144", "raw": "send the report to shiao ming", "term": "Xiaoming", "heard": "shiao ming"}
+{"id": "c145", "raw": "send the report to xiao ming", "term": "Xiaoming", "heard": "xiao ming"}
+{"id": "c146", "raw": "message ee fa about the build", "term": "Aoife", "heard": "ee fa"}
+{"id": "c147", "raw": "message eefa about the build", "term": "Aoife", "heard": "eefa"}
+{"id": "c148", "raw": "pay katerina back for lunch", "term": "Kateryna", "heard": "katerina"}
+{"id": "c149", "raw": "pay katrina back for lunch", "term": "Kateryna", "heard": "katrina"}
+{"id": "c150", "raw": "ask reese for a review", "term": "Rhys", "heard": "reese"}
+{"id": "c151", "raw": "ask rees for a review", "term": "Rhys", "heard": "rees"}
+{"id": "c152", "raw": "post the summary in mateus", "term": "Mateusz", "heard": "mateus"}
+{"id": "c153", "raw": "post the summary in mat eush", "term": "Mateusz", "heard": "mat eush"}
+{"id": "c154", "raw": "send the report to a nook", "term": "Anouk", "heard": "a nook"}
+{"id": "c155", "raw": "send the report to anuk", "term": "Anouk", "heard": "anuk"}
+{"id": "c156", "raw": "message tee bo about the build", "term": "Thibault", "heard": "tee bo"}
+{"id": "c157", "raw": "message tibo about the build", "term": "Thibault", "heard": "tibo"}
+{"id": "c158", "raw": "pay design review back for lunch", "term": "design-review", "heard": "design review"}
+{"id": "c159", "raw": "send the report to eng on call", "term": "eng-oncall", "heard": "eng on call"}
+{"id": "c160", "raw": "send the report to eng oncall", "term": "eng-oncall", "heard": "eng oncall"}
+{"id": "c161", "raw": "message release train about the build", "term": "release-train", "heard": "release train"}
+{"id": "k001", "raw": "open slack", "term": null}
+{"id": "k002", "raw": "open notes", "term": null}
+{"id": "k003", "raw": "open the notes app", "term": null}
+{"id": "k004", "raw": "scroll down", "term": null}
+{"id": "k005", "raw": "scroll up", "term": null}
+{"id": "k006", "raw": "turn wifi off", "term": null}
+{"id": "k007", "raw": "turn the volume up", "term": null}
+{"id": "k008", "raw": "mute the sound", "term": null}
+{"id": "k009", "raw": "play music", "term": null}
+{"id": "k010", "raw": "pause the music", "term": null}
+{"id": "k011", "raw": "next song", "term": null}
+{"id": "k012", "raw": "lock the screen", "term": null}
+{"id": "k013", "raw": "take a screenshot", "term": null}
+{"id": "k014", "raw": "book a flight to tokyo", "term": null}
+{"id": "k015", "raw": "what's the weather tomorrow", "term": null}
+{"id": "k016", "raw": "remind me to call mom at five", "term": null}
+{"id": "k017", "raw": "send the report to john", "term": null}
+{"id": "k018", "raw": "message jack smith about lunch", "term": null}
+{"id": "k019", "raw": "post this in the general channel", "term": null}
+{"id": "k020", "raw": "open the downloads folder", "term": null}
+{"id": "k021", "raw": "show my calendar", "term": null}
+{"id": "k022", "raw": "search the web for pasta recipes", "term": null}
+{"id": "k023", "raw": "find the file called invoice", "term": null}
+{"id": "k024", "raw": "open safari", "term": null}
+{"id": "k025", "raw": "close safari", "term": null}
+{"id": "k026", "raw": "quit finder", "term": null}
+{"id": "k027", "raw": "set my slack status to away", "term": null}
+{"id": "k028", "raw": "turn on do not disturb", "term": null}
+{"id": "k029", "raw": "open a new tab", "term": null}
+{"id": "k030", "raw": "close this tab", "term": null}
+{"id": "k031", "raw": "read messages from maria", "term": null}
+{"id": "k032", "raw": "email john about the contract", "term": null}
+{"id": "k033", "raw": "google best hiking boots", "term": null}
+{"id": "k034", "raw": "put on some jazz", "term": null}
+{"id": "k035", "raw": "resume the music", "term": null}
+{"id": "k036", "raw": "what time is it in london", "term": null}
+{"id": "k037", "raw": "add milk to the shopping list", "term": null}
+{"id": "k038", "raw": "how long is the drive to work", "term": null}
+{"id": "k039", "raw": "open the readme", "term": null}
+{"id": "k040", "raw": "check my email", "term": null}
+{"id": "k041", "raw": "switch to the browser", "term": null}
+{"id": "k042", "raw": "go back", "term": null}
+{"id": "k043", "raw": "copy that", "term": null}
+{"id": "k044", "raw": "paste it here", "term": null}
+{"id": "k045", "raw": "select all", "term": null}
+{"id": "k046", "raw": "save the file", "term": null}
+{"id": "k047", "raw": "undo the last edit in the document", "term": null}
+{"id": "k048", "raw": "delete the draft", "term": null}
+{"id": "k049", "raw": "reply to the last message", "term": null}
+{"id": "k050", "raw": "type hello world", "term": null}
+{"id": "k051", "raw": "set a timer for ten minutes", "term": null}
+{"id": "k052", "raw": "show me the logs", "term": null}
+{"id": "k053", "raw": "run the tests", "term": null}
+{"id": "k054", "raw": "build the project", "term": null}
+{"id": "k055", "raw": "commit the changes", "term": null}
+{"id": "k056", "raw": "push to main", "term": null}
+{"id": "k057", "raw": "open the pull request", "term": null}
+{"id": "k058", "raw": "merge the branch", "term": null}
+{"id": "k059", "raw": "rename the variable", "term": null}
+{"id": "k060", "raw": "format the code", "term": null}
+{"id": "k061", "raw": "start the server", "term": null}
+{"id": "k062", "raw": "stop the server", "term": null}
+{"id": "k063", "raw": "open the terminal", "term": null}
+{"id": "k064", "raw": "clear the console", "term": null}
+{"id": "k065", "raw": "zoom in", "term": null}
+{"id": "k066", "raw": "zoom out", "term": null}

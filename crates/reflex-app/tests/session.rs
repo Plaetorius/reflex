@@ -1,0 +1,527 @@
+//! The session's rules, against the headless fixture world, with fakes for
+//! speech, the fallback model, hidden launches and the confirm prompt. No
+//! test opens a window, registers a hotkey or touches a real app.
+
+use fixture_app::FixtureWorld;
+use reflex_act::{AppControl, ManualKillSwitch, MemoryRecorder};
+use reflex_app::confirm::ChannelConfirmer;
+use reflex_app::setup::fixture_parts;
+use reflex_app::{Input, Parts, Session, Status, UiEvent};
+use reflex_plan::{PlannerConfig, ScriptedProvider, TextPlanner, Turn};
+use reflex_types::{
+    ActError, ActionRecord, AppId, AudioClip, Confirmer, ExecMode, GateDecision, Recorder,
+    RequestRecord, SoundRecord, Tier, Transcriber, TranscriptEvent, TranscriptUpdate,
+    UtteranceSound, VoiceError, WordSound,
+};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Answers every prompt the same way and counts them.
+struct Answer {
+    yes: bool,
+    asked: AtomicUsize,
+}
+
+impl Answer {
+    fn new(yes: bool) -> Arc<Self> {
+        Arc::new(Answer {
+            yes,
+            asked: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl Confirmer for Answer {
+    fn confirm(&self, _description: &str, _decision: &GateDecision) -> bool {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.yes
+    }
+}
+
+/// Records hidden launches instead of launching anything.
+#[derive(Default)]
+struct Apps {
+    launched: Mutex<Vec<AppId>>,
+    quit: Mutex<Vec<AppId>>,
+}
+
+impl AppControl for Apps {
+    fn is_running(&self, _app: &AppId) -> Result<bool, ActError> {
+        Ok(false)
+    }
+    fn launch_hidden(&self, app: &AppId) -> Result<(), ActError> {
+        self.launched.lock().unwrap().push(app.clone());
+        Ok(())
+    }
+    fn quit(&self, app: &AppId) -> Result<(), ActError> {
+        self.quit.lock().unwrap().push(app.clone());
+        Ok(())
+    }
+}
+
+/// A microphone that hears nothing by itself: the test hands the session
+/// the transcript events directly.
+#[derive(Default)]
+struct Mic {
+    open: Mutex<Option<Sender<TranscriptEvent>>>,
+    stops: AtomicUsize,
+    sound: Mutex<Option<UtteranceSound>>,
+}
+
+impl Transcriber for Mic {
+    fn start(&self) -> Result<Receiver<TranscriptEvent>, VoiceError> {
+        let (tx, rx) = mpsc::channel();
+        *self.open.lock().unwrap() = Some(tx);
+        Ok(rx)
+    }
+    fn stop(&self) {
+        self.stops.fetch_add(1, Ordering::SeqCst);
+    }
+    fn last_utterance_audio(&self) -> Option<AudioClip> {
+        None
+    }
+    fn last_utterance_sound(&self) -> Option<UtteranceSound> {
+        self.sound.lock().unwrap().clone()
+    }
+}
+
+/// Keeps request records (through a [`MemoryRecorder`]) and sound records.
+#[derive(Default)]
+struct Sounds {
+    inner: MemoryRecorder,
+    sounds: Mutex<Vec<SoundRecord>>,
+}
+
+impl Recorder for Sounds {
+    fn record(&self, r: &ActionRecord) {
+        self.inner.record(r);
+    }
+    fn record_request(&self, r: &RequestRecord) {
+        self.inner.record_request(r);
+    }
+    fn record_sound(&self, r: &SoundRecord) {
+        self.sounds.lock().unwrap().push(r.clone());
+    }
+}
+
+/// One vector per word: word `i` is `[i, 1]`, 100 ms long.
+fn sound_of(text: &str) -> UtteranceSound {
+    UtteranceSound {
+        encoder: "fake".into(),
+        utterance: vec![0.5, 0.5],
+        words: text
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, w)| WordSound {
+                word: w.into(),
+                start_ms: i as u32 * 100,
+                end_ms: i as u32 * 100 + 100,
+                vector: vec![i as f32, 1.0],
+            })
+            .collect(),
+    }
+}
+
+struct H {
+    session: Session,
+    events: Arc<Mutex<Vec<UiEvent>>>,
+    world: Arc<FixtureWorld>,
+    recorder: Arc<MemoryRecorder>,
+    kill: Arc<ManualKillSwitch>,
+    apps: Arc<Apps>,
+}
+
+fn harness(mode: ExecMode, confirmer: Arc<dyn Confirmer>, tweak: impl FnOnce(&mut Parts)) -> H {
+    let world = Arc::new(FixtureWorld::new());
+    let recorder = Arc::new(MemoryRecorder::new());
+    let kill = Arc::new(ManualKillSwitch::new());
+    let apps = Arc::new(Apps::default());
+    let mut parts = fixture_parts(world.clone(), mode, confirmer, recorder.clone()).unwrap();
+    parts.kill = kill.clone();
+    parts.apps = Some(apps.clone());
+    tweak(&mut parts);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = {
+        let events = events.clone();
+        Arc::new(move |e: UiEvent| events.lock().unwrap().push(e))
+    };
+    let session = Session::new(parts, sink).unwrap();
+    H {
+        session,
+        events,
+        world,
+        recorder,
+        kill,
+        apps,
+    }
+}
+
+impl H {
+    fn events(&self) -> Vec<UiEvent> {
+        self.events.lock().unwrap().clone()
+    }
+    fn last_status(&self) -> Option<Status> {
+        self.events().into_iter().rev().find_map(|e| match e {
+            UiEvent::Status(s) if s.is_final() => Some(s),
+            _ => None,
+        })
+    }
+    fn intended(&self) -> Vec<String> {
+        self.events()
+            .into_iter()
+            .filter_map(|e| match e {
+                UiEvent::Intended(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+    fn heard(&mut self, update: TranscriptUpdate) {
+        self.session.handle(Input::Transcript(TranscriptEvent {
+            at_unix_ms: now(),
+            update,
+        }));
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+const OPEN_MARIA: &str = "open the fixture conversation with maria garcia";
+const SEND: &str = "send hello to maria garcia in fixture";
+
+#[test]
+fn a_typed_request_is_matched_and_executed() {
+    let mut h = harness(ExecMode::Drive, Answer::new(false), |_| {});
+    h.session.handle(Input::Typed(OPEN_MARIA.into()));
+    assert!(
+        matches!(h.last_status(), Some(Status::Done { dry_run: false, .. })),
+        "{:?}",
+        h.events()
+    );
+    assert_eq!(h.world.open_conversation().map(|c| c.id), Some("U3"));
+    assert_eq!(h.intended().len(), 1, "the intended outcome is shown once");
+    let records = h.recorder.requests();
+    assert_eq!(records.len(), 1);
+    let r = &records[0];
+    assert!(r.ok);
+    assert_eq!(r.tier, Tier::Reflex);
+    assert_eq!(
+        r.routine.as_ref().map(|x| x.as_str()),
+        Some("fixture.open_conversation")
+    );
+    assert!(r.route.is_some(), "the route that ran is recorded");
+    assert!(r.time_to_done_ms().is_some(), "time-to-done is measured");
+}
+
+#[test]
+fn dry_run_delivers_nothing() {
+    let mut h = harness(ExecMode::DryRun, Answer::new(true), |_| {});
+    h.session.handle(Input::Typed(OPEN_MARIA.into()));
+    h.session.handle(Input::Typed(SEND.into()));
+    assert!(
+        h.world.action_log().is_empty(),
+        "{:?}",
+        h.world.action_log()
+    );
+    assert!(h.world.sent_messages().is_empty());
+    assert_eq!(h.world.open_conversation(), None);
+    assert!(h
+        .events()
+        .iter()
+        .any(|e| matches!(e, UiEvent::Step(s) if s.starts_with("would"))));
+    assert_eq!(h.recorder.requests().len(), 2);
+}
+
+#[test]
+fn partials_only_prepare_and_the_action_commits_at_end_of_utterance() {
+    let mic = Arc::new(Mic::default());
+    let m = mic.clone();
+    let mut h = harness(ExecMode::Drive, Answer::new(false), move |p| {
+        p.transcriber = Some(m)
+    });
+    h.world.set_frontmost(false);
+    h.session.handle(Input::TalkDown);
+    h.heard(TranscriptUpdate::Partial("open the fixture".into()));
+    h.heard(TranscriptUpdate::Partial(
+        "open the fixture conversation with maria garcia".into(),
+    ));
+    // Nothing visible yet: no input reached the world, only the intended
+    // outcome is on the overlay.
+    assert!(
+        h.world.action_log().is_empty(),
+        "{:?}",
+        h.world.action_log()
+    );
+    assert_eq!(h.world.open_conversation(), None);
+    assert_eq!(h.intended().len(), 1, "{:?}", h.events());
+    assert!(h.recorder.requests().is_empty());
+    h.session.handle(Input::TalkUp);
+    h.heard(TranscriptUpdate::EndOfUtterance);
+    assert_eq!(
+        h.world.open_conversation().map(|c| c.id),
+        Some("U3"),
+        "{:?}",
+        h.events()
+    );
+    h.heard(TranscriptUpdate::Final(OPEN_MARIA.into()));
+    assert_eq!(mic.stops.load(Ordering::SeqCst), 1);
+    assert_eq!(h.recorder.requests().len(), 1, "one record per request");
+    assert!(h.recorder.requests()[0].ok);
+}
+
+#[test]
+fn an_unused_hidden_launch_is_released() {
+    let mic = Arc::new(Mic::default());
+    let m = mic.clone();
+    let mut h = harness(ExecMode::Drive, Answer::new(false), move |p| {
+        p.transcriber = Some(m)
+    });
+    h.session.handle(Input::TalkDown);
+    h.heard(TranscriptUpdate::Partial("open the fixture app".into()));
+    let launched = h.apps.launched.lock().unwrap().clone();
+    assert_eq!(launched, vec![AppId::from("fixture")], "{:?}", h.events());
+    assert!(h.world.action_log().is_empty());
+    // The user dropped it (the talk key was part of a shortcut).
+    h.session.handle(Input::TalkCancel);
+    h.session.handle(Input::TalkUp);
+    h.session.handle(Input::TranscriptClosed(1));
+    assert_eq!(
+        *h.apps.quit.lock().unwrap(),
+        launched,
+        "what was launched hidden is quit"
+    );
+}
+
+#[test]
+fn an_irreversible_request_waits_for_the_final_and_the_prompt() {
+    let mic = Arc::new(Mic::default());
+    let m = mic.clone();
+    let answer = Answer::new(true);
+    let mut h = harness(ExecMode::Drive, answer.clone(), move |p| {
+        p.transcriber = Some(m)
+    });
+    h.session.handle(Input::TalkDown);
+    h.heard(TranscriptUpdate::Partial(SEND.into()));
+    h.session.handle(Input::TalkUp);
+    h.heard(TranscriptUpdate::EndOfUtterance);
+    assert_eq!(
+        answer.asked.load(Ordering::SeqCst),
+        0,
+        "no prompt before the final"
+    );
+    assert!(h.world.sent_messages().is_empty());
+    h.heard(TranscriptUpdate::Final(SEND.into()));
+    assert_eq!(answer.asked.load(Ordering::SeqCst), 1, "{:?}", h.events());
+    assert_eq!(
+        h.world.sent_messages().len(),
+        1,
+        "confirmed, so it was sent"
+    );
+}
+
+#[test]
+fn a_declined_prompt_delivers_nothing() {
+    let answer = Answer::new(false);
+    let mut h = harness(ExecMode::Drive, answer.clone(), |_| {});
+    h.session.handle(Input::Typed(SEND.into()));
+    assert_eq!(answer.asked.load(Ordering::SeqCst), 1);
+    assert!(h.world.sent_messages().is_empty());
+    assert!(matches!(h.last_status(), Some(Status::Failed(_))));
+    assert!(!h.recorder.requests()[0].ok);
+}
+
+#[test]
+fn an_unanswered_prompt_times_out_as_a_no() {
+    let (tx, rx) = mpsc::channel();
+    let confirmer = Arc::new(ChannelConfirmer::new(tx, Duration::from_millis(50)));
+    let mut h = harness(ExecMode::Drive, confirmer, |_| {});
+    // Nobody answers; the question is held so the channel stays open.
+    let held = std::thread::spawn(move || rx.recv().ok());
+    h.session.handle(Input::Typed(SEND.into()));
+    assert!(held.join().unwrap().is_some(), "the prompt was shown");
+    assert!(h.world.sent_messages().is_empty());
+    assert!(matches!(h.last_status(), Some(Status::Failed(_))));
+}
+
+#[test]
+fn unmatched_goes_to_the_fallback_when_one_is_configured() {
+    let provider = ScriptedProvider::new();
+    provider.push_turn(Turn::text(
+        "{\"action\":{\"press\":\"cmd+k\"}}\n{\"done\":true}\n",
+    ));
+    let planner = Arc::new(TextPlanner::new(
+        Arc::new(provider.clone()),
+        PlannerConfig::default(),
+    ));
+    let mut h = harness(ExecMode::DryRun, Answer::new(false), move |p| {
+        p.planner = Some(planner)
+    });
+    h.session
+        .handle(Input::Typed("rearrange the zebra sock drawer".into()));
+    assert!(
+        provider.commits() >= 1,
+        "the fallback was asked: {:?}",
+        h.events()
+    );
+    let records = h.recorder.requests();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].tier, Tier::Plan);
+    assert!(h.world.action_log().is_empty(), "dry run");
+}
+
+#[test]
+fn unmatched_without_a_fallback_says_no_match() {
+    let mut h = harness(ExecMode::Drive, Answer::new(false), |_| {});
+    h.session
+        .handle(Input::Typed("rearrange the zebra sock drawer".into()));
+    assert_eq!(
+        h.last_status(),
+        Some(Status::Failed("no match".into())),
+        "{:?}",
+        h.events()
+    );
+    assert!(h.world.action_log().is_empty());
+    assert_eq!(h.recorder.requests().len(), 1);
+    assert!(!h.recorder.requests()[0].ok);
+}
+
+#[test]
+fn a_missing_slot_is_asked_for_and_nothing_runs() {
+    let answer = Answer::new(true);
+    let mut h = harness(ExecMode::Drive, answer.clone(), |_| {});
+    // The person is heard but not resolved with certainty: the matcher asks
+    // for that one slot instead of guessing.
+    h.session
+        .handle(Input::Typed("message maria garcia hello in fixture".into()));
+    assert_eq!(
+        answer.asked.load(Ordering::SeqCst),
+        0,
+        "nothing reached the prompt"
+    );
+    assert!(h.world.sent_messages().is_empty());
+    assert!(
+        h.events().iter().any(|e| matches!(e, UiEvent::Ask(_))),
+        "{:?}",
+        h.events()
+    );
+    assert!(h.world.action_log().is_empty());
+    assert_eq!(h.recorder.requests().len(), 1);
+}
+
+#[test]
+fn esc_twice_stops_the_request() {
+    let mut h = harness(ExecMode::Drive, Answer::new(false), |_| {});
+    h.world.set_response_delay(Duration::from_millis(1500));
+    let kill = h.kill.clone();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        kill.request_stop();
+    });
+    h.session.handle(Input::Typed(OPEN_MARIA.into()));
+    stopper.join().unwrap();
+    assert_eq!(h.last_status(), Some(Status::Stopped), "{:?}", h.events());
+    let records = h.recorder.requests();
+    assert_eq!(records.len(), 1);
+    assert!(!records[0].ok);
+    // The next request is not stopped by the old Esc.
+    h.world.set_response_delay(Duration::ZERO);
+    h.session
+        .handle(Input::Typed("close the fixture conversation".into()));
+    assert_ne!(h.last_status(), Some(Status::Stopped));
+}
+
+#[test]
+fn every_request_ends_with_exactly_one_record() {
+    let mut h = harness(ExecMode::Drive, Answer::new(false), |_| {});
+    for text in [
+        OPEN_MARIA,
+        SEND,
+        "rearrange the zebra sock drawer",
+        OPEN_MARIA,
+    ] {
+        h.session.handle(Input::Typed(text.into()));
+    }
+    let records = h.recorder.requests();
+    assert_eq!(records.len(), 4, "{records:?}");
+    let ids: std::collections::HashSet<_> = records.iter().map(|r| r.request_id.clone()).collect();
+    assert_eq!(ids.len(), 4, "one record per request id");
+    assert!(records.iter().all(|r| r.tier == Tier::Reflex));
+    assert!(records[0].ok && records[0].route.is_some() && records[0].time_to_done_ms().is_some());
+}
+
+fn spoken(mic: &Arc<Mic>, sounds: &Arc<Sounds>, said: &str) -> H {
+    let (m, r) = (mic.clone(), sounds.clone());
+    let mut h = harness(ExecMode::Drive, Answer::new(false), move |p| {
+        p.transcriber = Some(m);
+        p.recorder = r;
+    });
+    h.session.handle(Input::TalkDown);
+    h.heard(TranscriptUpdate::Partial(said.into()));
+    h.session.handle(Input::TalkUp);
+    h.heard(TranscriptUpdate::EndOfUtterance);
+    h.heard(TranscriptUpdate::Final(said.into()));
+    h
+}
+
+#[test]
+fn a_spoken_request_records_its_sound_with_the_entity_span() {
+    let mic = Arc::new(Mic::default());
+    *mic.sound.lock().unwrap() = Some(sound_of(OPEN_MARIA));
+    let sounds = Arc::new(Sounds::default());
+    let _h = spoken(&mic, &sounds, OPEN_MARIA);
+    let requests = sounds.inner.requests();
+    let recorded = sounds.sounds.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1, "one sound record per spoken request");
+    let s = &recorded[0];
+    assert_eq!(
+        s.request_id, requests[0].request_id,
+        "joined to the request record"
+    );
+    assert_eq!(s.encoder, "fake");
+    assert_eq!(
+        s.routine.as_ref().map(|r| r.as_str()),
+        Some("fixture.open_conversation")
+    );
+    assert!(s.ok);
+    assert_eq!(s.utterance, vec![0.5, 0.5]);
+    assert_eq!(s.entities.len(), 1, "{s:?}");
+    assert_eq!(s.entities[0].entity, "Maria Garcia");
+    // "maria garcia" are words 5 and 6 of the transcript.
+    assert_eq!(s.entities[0].vector, vec![5.5, 1.0]);
+}
+
+#[test]
+fn misaligned_words_keep_only_the_utterance_vector() {
+    let mic = Arc::new(Mic::default());
+    *mic.sound.lock().unwrap() = Some(sound_of("open the fixture conversation with mariagarcia"));
+    let sounds = Arc::new(Sounds::default());
+    let _h = spoken(&mic, &sounds, OPEN_MARIA);
+    let recorded = sounds.sounds.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].utterance, vec![0.5, 0.5]);
+    assert!(recorded[0].entities.is_empty());
+}
+
+#[test]
+fn no_sound_record_without_vectors_or_for_typed_requests() {
+    let mic = Arc::new(Mic::default());
+    let sounds = Arc::new(Sounds::default());
+    let mut h = spoken(&mic, &sounds, OPEN_MARIA);
+    assert!(
+        sounds.sounds.lock().unwrap().is_empty(),
+        "the transcriber had no vectors"
+    );
+    *mic.sound.lock().unwrap() = Some(sound_of(OPEN_MARIA));
+    h.session.handle(Input::Typed(OPEN_MARIA.into()));
+    assert!(
+        sounds.sounds.lock().unwrap().is_empty(),
+        "typed requests have no sound"
+    );
+    assert_eq!(sounds.inner.requests().len(), 2);
+}

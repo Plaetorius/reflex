@@ -1,0 +1,112 @@
+{
+  "command": "cargo run -p reflex-trials -- act --apps notes --runs 3 --real --budget-ms 10000 --max-nodes 20000 --tag notes --i-understand-this-drives-real-apps (trial file before the value(role=TextArea) change)",
+  "machine": "Apple M4 (this development machine)",
+  "measured_unix_ms": 1797379321655,
+  "results": {
+    "summary": [
+      {
+        "app": "notes",
+        "route": "ui#0 press(cmd+n) > type",
+        "mode": "drive",
+        "runs": 1,
+        "ok": 0,
+        "time_to_done_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "time_to_first_action_ms": {
+          "n": 1,
+          "p50": 5496.0,
+          "p95": 5496.0,
+          "min": 5496.0,
+          "max": 5496.0
+        },
+        "skipped": 0,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 1,
+        "statuses": [
+          [
+            "check_failed",
+            1
+          ]
+        ]
+      }
+    ],
+    "runs": [
+      {
+        "app": "notes",
+        "routine": "trial.notes.new_note",
+        "route": "ui#0 press(cmd+n) > type",
+        "mode": "drive",
+        "run": 1,
+        "status": "check_failed",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": 5496,
+        "elapsed_ms": 58614,
+        "steps_run": 3,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 2714.331,
+            "app_response_ms": 0.0,
+            "feedback_ms": 23.573
+          },
+          {
+            "index": 1,
+            "action": "press(cmd+n)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": true,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 64.994,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 2,
+            "action": "type",
+            "status": "check_failed",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 3186.834,
+            "app_response_ms": null,
+            "feedback_ms": null
+          }
+        ],
+        "line_found": "elsewhere",
+        "focused_after": null,
+        "refused": null,
+        "unexpected": "the app that was frontmost before the trial is in front after the run"
+      }
+    ],
+    "cleanup": [
+      "notes: launched by the trial, quit done"
+    ],
+    "stopped": "notes: the app that was frontmost before the trial is in front after the run"
+  }
+}

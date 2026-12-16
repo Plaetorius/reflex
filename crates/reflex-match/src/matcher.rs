@@ -28,6 +28,10 @@ use crate::frames::Frames;
 use crate::normalize::{is_negation, normalize};
 use crate::plan::{cuts, only_opens_app, route_opens_app, sentence};
 use crate::tier1::{PendingSlot, Tier1, Tier1Match, Tier1Outcome, Tier1Result};
+use crate::vocab::{
+    control_request, Context as CorrectionContext, ControlRequest, CorrectConfig, Corrected,
+    Corrector, Vocabulary,
+};
 use crate::EntityResolver;
 use reflex_decide::{confirm_question, intent_question, slot_question, Shortlist, CONFIRM_YES};
 use reflex_types::{
@@ -147,6 +151,9 @@ pub struct Matcher {
     clock: Arc<dyn Clock>,
     frontmost_app: Option<AppId>,
     utt: Utterance,
+    corrector: Option<Corrector>,
+    vocabulary: Arc<Vocabulary>,
+    correction_context: CorrectionContext,
 }
 
 impl std::fmt::Debug for Matcher {
@@ -274,7 +281,89 @@ impl Matcher {
             clock: Arc::new(SystemClock),
             frontmost_app: None,
             utt: Utterance::default(),
+            corrector: None,
+            vocabulary: Arc::new(Vocabulary::default()),
+            correction_context: CorrectionContext::default(),
         })
+    }
+
+    /// Adds vocabulary correction of final transcripts (D35). The corrector
+    /// protects the matcher's trigger words and verb frames. Correction runs
+    /// on the final transcript before matching; every decision made on a
+    /// corrected transcript carries the [`Corrected`] result.
+    pub fn with_correction(mut self, config: CorrectConfig, vocabulary: Arc<Vocabulary>) -> Self {
+        self.corrector = Some(Corrector::for_tier1(config, &self.tier1));
+        self.vocabulary = vocabulary;
+        self
+    }
+
+    /// Replaces the vocabulary, after the terms changed.
+    pub fn set_vocabulary(&mut self, vocabulary: Arc<Vocabulary>) {
+        self.vocabulary = vocabulary;
+    }
+
+    /// Sets what is on screen and in the project, for the next corrections.
+    /// Its `now_unix_ms` is replaced by the final transcript's time.
+    pub fn set_correction_context(&mut self, context: CorrectionContext) {
+        self.correction_context = context;
+    }
+
+    /// Corrects a final transcript as the matcher would, without matching.
+    pub fn correct(&self, raw: &str, at_unix_ms: u64) -> Option<Corrected> {
+        let c = self.corrector.as_ref()?;
+        let ctx = CorrectionContext {
+            now_unix_ms: at_unix_ms,
+            ..self.correction_context.clone()
+        };
+        Some(c.correct(raw, &self.vocabulary, &ctx))
+    }
+
+    fn control(&self, c: ControlRequest, text: &str, at: u64, stage: Stage) -> Decision {
+        let req = Req {
+            text,
+            words: normalize(text),
+            at,
+            start: self.start(at),
+            end: Some(self.utt.end.unwrap_or(at)),
+            stage,
+            shadow: Vec::new(),
+            clause: 0,
+            clauses: 1,
+        };
+        self.decision(
+            &req,
+            Tier::Reflex,
+            Action::Control(c),
+            None,
+            SlotValues::new(),
+            1.0,
+            format!("{text:?} is a control request for the app, not a routine"),
+        )
+    }
+
+    /// A final transcript: control request, or correction then matching.
+    fn on_final_raw(&mut self, raw: &str, at: u64) -> Result<Vec<Decision>, MatchError> {
+        if let Some(c) = control_request(raw) {
+            return Ok(vec![self.control(c, raw, at, Stage::Final)]);
+        }
+        let corrected = self.correct(raw, at).filter(Corrected::changed);
+        let text = corrected
+            .as_ref()
+            .map_or(raw, |c| c.text.as_str())
+            .to_owned();
+        let mut out = self.on_final(&text, at)?;
+        if let Some(c) = corrected {
+            for d in &mut out {
+                let irreversible = d
+                    .routine
+                    .as_ref()
+                    .is_some_and(|r| self.tier1.irreversible(r));
+                d.confirm_correction = !c.confirm.is_empty() || irreversible;
+                d.explanation = format!("corrected {:?} to {:?}; {}", c.raw, c.text, d.explanation);
+                d.correction = Some(c.clone());
+            }
+        }
+        Ok(out)
     }
 
     /// Adds tier 2: the decision model and the embedder of the shortlist.
@@ -339,7 +428,7 @@ impl Matcher {
             TranscriptUpdate::Partial(text) => self.on_partial(text, at),
             TranscriptUpdate::EndOfUtterance => self.on_end(at),
             TranscriptUpdate::Final(text) => {
-                let out = self.on_final(text, at);
+                let out = self.on_final_raw(text, at);
                 self.utt = Utterance::default();
                 out
             }
@@ -356,6 +445,9 @@ impl Matcher {
     /// Handles a typed request: resolved and committed at once, with no
     /// preparation. An utterance in progress is not affected.
     pub fn on_typed(&mut self, text: &str, at_unix_ms: u64) -> Result<Vec<Decision>, MatchError> {
+        if let Some(c) = control_request(text) {
+            return Ok(vec![self.control(c, text, at_unix_ms, Stage::Typed)]);
+        }
         self.resolve_and_route(text, at_unix_ms, at_unix_ms, at_unix_ms, Stage::Typed)
     }
 
@@ -526,7 +618,7 @@ impl Matcher {
 
     fn on_partial(&mut self, text: &str, at: u64) -> Result<Vec<Decision>, MatchError> {
         self.utt.last_partial = text.to_owned();
-        if self.utt.end.is_some() {
+        if self.utt.end.is_some() || control_request(text).is_some() {
             return Ok(Vec::new());
         }
         let words = normalize(text);
@@ -670,6 +762,9 @@ impl Matcher {
         }
         self.utt.end = Some(at);
         let text = self.utt.last_partial.clone();
+        if control_request(&text).is_some() {
+            return Ok(Vec::new());
+        }
         let words = normalize(&text);
         if words.is_empty() {
             return Ok(Vec::new());
@@ -1026,6 +1121,8 @@ impl Matcher {
             explanation,
             would_have_fired: req.shadow.clone(),
             race: None,
+            correction: None,
+            confirm_correction: false,
         }
     }
 

@@ -1,3 +1,4 @@
+use crate::corrections::CorrectionReview;
 use crate::error::Error;
 use crate::time;
 use reflex_types::{RequestRecord, RoutineId, Tier};
@@ -78,6 +79,9 @@ pub struct Record {
     pub hashed: bool,
     /// The label, once the user has given one.
     pub label: Option<Label>,
+    /// The user's review of the transcript corrections of this request,
+    /// given in `label`.
+    pub correction_review: Option<CorrectionReview>,
     /// What the app did, for a request the app handled. Its `request_id`
     /// and `request` are overridden by [`Record::id`] and [`Record::text`]
     /// when written.
@@ -99,6 +103,7 @@ impl Record {
             text: text.into(),
             hashed: false,
             label: None,
+            correction_review: None,
             run: None,
         }
     }
@@ -113,6 +118,7 @@ impl Record {
             text: run.request.clone(),
             hashed: false,
             label: None,
+            correction_review: None,
             run: Some(run.clone()),
         }
     }
@@ -143,6 +149,8 @@ struct CapturedLine {
     text_hashed: bool,
     #[serde(default)]
     label: Option<Label>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    correction_review: Option<CorrectionReview>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -153,6 +161,8 @@ struct RunLine {
     label: Option<Label>,
     #[serde(default, skip_serializing_if = "is_false")]
     request_hashed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    correction_review: Option<CorrectionReview>,
     #[serde(flatten)]
     run: RequestRecord,
 }
@@ -168,6 +178,7 @@ impl Serialize for Record {
                 text: self.text.clone(),
                 text_hashed: self.hashed,
                 label: self.label.clone(),
+                correction_review: self.correction_review.clone(),
             }
             .serialize(s),
             Some(run) => {
@@ -179,6 +190,7 @@ impl Serialize for Record {
                     ts: self.ts.clone(),
                     label: self.label.clone(),
                     request_hashed: self.hashed,
+                    correction_review: self.correction_review.clone(),
                     run,
                 }
                 .serialize(s)
@@ -211,6 +223,7 @@ impl<'de> Deserialize<'de> for Record {
                     text: l.text,
                     hashed: l.text_hashed,
                     label: l.label,
+                    correction_review: l.correction_review,
                     run: None,
                 })
             }
@@ -224,6 +237,7 @@ impl<'de> Deserialize<'de> for Record {
                     text: l.run.request.clone(),
                     hashed: l.request_hashed,
                     label: l.label,
+                    correction_review: l.correction_review,
                     run: Some(l.run),
                 })
             }

@@ -1,0 +1,189 @@
+# App map of Apple Calendar for macOS.
+#
+# Written from the real-app trial of 2026-12-15 (crates/reflex-trials,
+# README "Results", trial file trials/calendar.yaml). Bundle id
+# com.apple.iCal as used by that trial.
+#
+# View changes only: bring Calendar forward, go to today, switch the view.
+# Nothing here writes, edits or deletes an event or invites anyone. There is
+# no new-event routine: Calendar's new-event command creates an event at
+# once rather than opening a sheet that can be cancelled.
+#
+# Menu items are addressed by their developer identifiers
+# (day-view-menu-item, week-view-menu-item, month-view-menu-item,
+# year-view-menu-item, go-to-today-menu-item), which the trial found stable;
+# their titles are localized.
+#
+# What is unverified:
+# - Bring forward failed in its only run (results act-calendar.json): the
+#   launch check did not pass, and the app that was in front before came
+#   back in front.
+# - The view and today steps have no check: the accessibility tree shows no
+#   view state yet (menu items carry no checkmark in AxNode, and the window
+#   was a splash window when observed). Their goal is therefore only
+#   "Calendar is frontmost", which already holds once Calendar is in front,
+#   so under amendment 2 these routines would do nothing until a real view
+#   check exists. They stay shadow.
+#
+# The hand-written `calendar.open` is kept on purpose: it is shadow, and a
+# hand-written launch of com.apple.iCal stops the store from generating an
+# active "open Calendar" routine for a launch that failed in the trial.
+
+app: calendar
+bundle_id: com.apple.iCal
+names: [Calendar, Apple Calendar, iCal]
+url_schemes: []
+entities: []
+
+landmarks:
+  - { name: today, selector: { role: MenuItem, identifier: go-to-today-menu-item }, shortcut: cmd+t }
+  - { name: day_view, selector: { role: MenuItem, identifier: day-view-menu-item }, shortcut: cmd+1 }
+  - { name: week_view, selector: { role: MenuItem, identifier: week-view-menu-item }, shortcut: cmd+2 }
+  - { name: month_view, selector: { role: MenuItem, identifier: month-view-menu-item }, shortcut: cmd+3 }
+  - { name: year_view, selector: { role: MenuItem, identifier: year-view-menu-item }, shortcut: cmd+4 }
+
+routines:
+  - id: calendar.open
+    verb: open
+    triggers:
+      - "open calendar"
+      - "launch apple calendar"
+      - "switch to calendar"
+    negatives:
+      - "add an event to my calendar"
+      - "open my calendar invitations"
+      - "quit calendar"
+    goal: 'frontmost(calendar)'
+    reversible: true
+    # unverified: needs a live check (bring forward failed in its only trial run)
+    status: shadow
+    valid_for: { app: calendar }
+    routes:
+      - via: ui # direct launch by bundle id (link rung)
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+
+  - id: calendar.today
+    verb: show
+    triggers:
+      - "go to today in calendar"
+      - "show today in calendar"
+    negatives:
+      - "add an event today"
+      - "what's on my calendar today"
+    # Closest true statement: no view state is readable yet.
+    goal: 'frontmost(calendar)'
+    reversible: true
+    # unverified: needs a live check (no check on the step; bring forward
+    # failed in the trial)
+    status: shadow
+    valid_for: { app: calendar }
+    routes:
+      - via: ui # menu command by accessibility identifier
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, identifier: go-to-today-menu-item }
+      - via: ui # keyboard
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - { press: cmd+t }
+
+  - id: calendar.view_day
+    verb: show
+    triggers:
+      - "show the day view in calendar"
+      - "calendar day view"
+    negatives:
+      - "add an event this day"
+      - "delete my events this day"
+    # Closest true statement: no view state is readable yet.
+    goal: 'frontmost(calendar)'
+    reversible: true
+    # unverified: needs a live check (no check on the step; bring forward
+    # failed in the trial)
+    status: shadow
+    valid_for: { app: calendar }
+    routes:
+      - via: ui # menu command by accessibility identifier
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, identifier: day-view-menu-item }
+      - via: ui # keyboard
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - { press: cmd+1 }
+
+  - id: calendar.view_week
+    verb: show
+    triggers:
+      - "show the week view in calendar"
+      - "calendar week view"
+    negatives:
+      - "add an event this week"
+      - "delete my events this week"
+    # Closest true statement: no view state is readable yet.
+    goal: 'frontmost(calendar)'
+    reversible: true
+    # unverified: needs a live check (no check on the step; bring forward
+    # failed in the trial)
+    status: shadow
+    valid_for: { app: calendar }
+    routes:
+      - via: ui # menu command by accessibility identifier
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, identifier: week-view-menu-item }
+      - via: ui # keyboard
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - { press: cmd+2 }
+
+  - id: calendar.view_month
+    verb: show
+    triggers:
+      - "show the month view in calendar"
+      - "calendar month view"
+    negatives:
+      - "add an event this month"
+      - "delete my events this month"
+    # Closest true statement: no view state is readable yet.
+    goal: 'frontmost(calendar)'
+    reversible: true
+    # unverified: needs a live check (no check on the step; bring forward
+    # failed in the trial)
+    status: shadow
+    valid_for: { app: calendar }
+    routes:
+      - via: ui # menu command by accessibility identifier
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, identifier: month-view-menu-item }
+      - via: ui # keyboard
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - { press: cmd+3 }
+
+  - id: calendar.view_year
+    verb: show
+    triggers:
+      - "show the year view in calendar"
+      - "calendar year view"
+    negatives:
+      - "add an event this year"
+      - "delete my events this year"
+    # Closest true statement: no view state is readable yet.
+    goal: 'frontmost(calendar)'
+    reversible: true
+    # unverified: needs a live check (no check on the step; bring forward
+    # failed in the trial)
+    status: shadow
+    valid_for: { app: calendar }
+    routes:
+      - via: ui # menu command by accessibility identifier
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, identifier: year-view-menu-item }
+      - via: ui # keyboard
+        steps:
+          - { launch: com.apple.iCal, expect: 'frontmost(calendar)', timeout_ms: 15000 }
+          - { press: cmd+4 }

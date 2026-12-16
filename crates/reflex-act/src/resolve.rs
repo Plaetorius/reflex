@@ -5,7 +5,7 @@
 //! walk order and selector semantics of [`AxNode::find`] /
 //! [`AxNode::find_path`].
 
-use reflex_types::{AxNode, AxTree, KeyChord, Selector, StepAction};
+use reflex_types::{AxNode, AxTree, KeyChord, Predicate, Selector, StepAction};
 
 /// Visits every node in document order with its child-index path.
 pub(crate) fn walk_paths<'a>(root: &'a AxNode, visit: &mut dyn FnMut(&[usize], &'a AxNode)) {
@@ -324,17 +324,20 @@ pub(crate) fn control_char_problem(
 
 /// Roles of a container whose text explains what its buttons do.
 const DIALOG_ROLES: &[&str] = &["Sheet", "Dialog", "Alert", "SystemDialog", "Popover"];
-/// Subroles that make a window or group a dialog, an alert, a floating
-/// panel, or a web dialog (`ApplicationDialog`, `ApplicationAlertDialog`).
+/// Subroles that make any node a dialog: system dialogs, alerts, and web
+/// dialogs (`ApplicationDialog`, `ApplicationAlertDialog`).
 const DIALOG_SUBROLES: &[&str] = &[
-    "Dialog",
     "SystemDialog",
     "Alert",
-    "FloatingWindow",
-    "SystemFloatingWindow",
     "ApplicationDialog",
     "ApplicationAlertDialog",
 ];
+/// Window subroles that may name a dialog or the app's own main window:
+/// Notes and Calendar give their main window subrole `Dialog`. The tree
+/// does not say which window is the main one or which is modal, so such a
+/// window is unknown: no text from it reaches the gate (it may be the
+/// user's content) and the context is `None`, never `Some("")`.
+const AMBIGUOUS_WINDOW_SUBROLES: &[&str] = &["Dialog", "FloatingWindow", "SystemFloatingWindow"];
 /// Roles whose title and (non-secure) value are dialog text.
 const TEXT_ROLES: &[&str] = &["StaticText", "TextArea", "Heading", "Group", "WebArea"];
 /// Longest dialog text handed to the gate, in characters. A dialog with
@@ -342,12 +345,29 @@ const TEXT_ROLES: &[&str] = &["StaticText", "TextArea", "Heading", "Group", "Web
 /// cut would be invisible while the context looked fully known.
 pub(crate) const CONTEXT_CEILING_CHARS: usize = 20_000;
 
+fn subrole_in(node: &AxNode, subroles: &[&str]) -> bool {
+    node.subrole
+        .as_deref()
+        .is_some_and(|s| subroles.contains(&bare_role(s)))
+}
+
+fn is_window(node: &AxNode) -> bool {
+    bare_role(&node.role) == "Window"
+}
+
+/// A container whose text is a dialog's: a sheet, an alert, a system
+/// dialog, a popover, a web dialog, or a non-window node with subrole
+/// `Dialog` (a dialog inside a web area).
 fn is_dialog(node: &AxNode) -> bool {
     role_in(node, DIALOG_ROLES)
-        || node
-            .subrole
-            .as_deref()
-            .is_some_and(|s| DIALOG_SUBROLES.contains(&bare_role(s)))
+        || subrole_in(node, DIALOG_SUBROLES)
+        || (!is_window(node) && subrole_in(node, &["Dialog"]))
+}
+
+/// A window that may be a dialog or the main window (see
+/// [`AMBIGUOUS_WINDOW_SUBROLES`]).
+fn is_ambiguous_window(node: &AxNode) -> bool {
+    is_window(node) && subrole_in(node, AMBIGUOUS_WINDOW_SUBROLES)
 }
 
 fn is_standard_window(node: &AxNode) -> bool {
@@ -363,14 +383,17 @@ fn is_standard_window(node: &AxNode) -> bool {
 /// `Some(text)` the dialog's text). The gate fails closed on `None`, so it
 /// is given whenever the answer is not certain:
 ///
-/// - Nearest enclosing dialog, sheet, alert, popover or web dialog (the
-///   node itself included): its title, then the title and value of every
+/// - Nearest enclosing sheet, alert, system dialog, popover or web dialog
+///   (the node itself included): its title, then the title and value of every
 ///   static text, text area, heading, group and web area inside it, in
 ///   document order, newline-joined. Secure nodes and everything under them
 ///   are left out. No readable text, or more than
 ///   [`CONTEXT_CEILING_CHARS`]: `None`.
 /// - No such container, and the node sits in a standard window (role
 ///   `Window`, subrole `StandardWindow`): `Some("")`.
+/// - A window with subrole `Dialog`, `FloatingWindow` or
+///   `SystemFloatingWindow` nearer than any dialog: `None`. It may be the
+///   app's main window (Notes, Calendar), whose text is the user's.
 /// - Anything else (no target, a window of another kind or none, a tree
 ///   without subroles): `None`. Modality is not in the tree, so a window
 ///   is only trusted when it says it is a standard one.
@@ -382,7 +405,16 @@ pub(crate) fn dialog_context(root: &AxNode, path: Option<&[usize]>) -> Option<St
         node = node.children.get(i)?;
         chain.push(node);
     }
-    let Some(dialog) = chain.iter().rev().find(|n| is_dialog(n)) else {
+    // The nearest container that decides: a dialog gives its text; a
+    // window that may be either a dialog or the main window gives unknown.
+    let decides = chain
+        .iter()
+        .rev()
+        .find(|n| is_dialog(n) || is_ambiguous_window(n));
+    if decides.is_some_and(|n| !is_dialog(n)) {
+        return None;
+    }
+    let Some(dialog) = decides else {
         return chain
             .iter()
             .any(|n| is_standard_window(n))
@@ -412,4 +444,212 @@ pub(crate) fn dialog_context(root: &AxNode, path: Option<&[usize]>) -> Option<St
     }
     let text = parts.join("\n");
     (!text.is_empty() && text.chars().count() <= CONTEXT_CEILING_CHARS).then_some(text)
+}
+
+/// The selector of `sel` with its identifier replaced by `mark` unless
+/// `keep` allows it.
+fn hide_id(sel: &mut Selector, keep: &dyn Fn(&str) -> bool, mark: &str) {
+    if sel.identifier.as_deref().is_some_and(|id| !keep(id)) {
+        sel.identifier = Some(mark.to_owned());
+    }
+}
+
+/// `p` for a record: every selector identifier that `keep` refuses
+/// (`reflex_ax::identifier_is_safe_to_record`) replaced by `mark`. Lookups
+/// keep using the original.
+pub(crate) fn predicate_for_record(
+    p: &Predicate,
+    keep: &dyn Fn(&str) -> bool,
+    mark: &str,
+) -> Predicate {
+    fn go(p: &mut Predicate, keep: &dyn Fn(&str) -> bool, mark: &str) {
+        match p {
+            Predicate::Focused(sel) | Predicate::Exists(sel) => hide_id(sel, keep, mark),
+            Predicate::Value { target, .. }
+            | Predicate::Count { target, .. }
+            | Predicate::ChildCount { target, .. } => hide_id(target, keep, mark),
+            Predicate::All(ps) | Predicate::Any(ps) => {
+                ps.iter_mut().for_each(|p| go(p, keep, mark))
+            }
+            Predicate::Not(inner) => go(inner, keep, mark),
+            Predicate::Frontmost(_)
+            | Predicate::WindowTitle { .. }
+            | Predicate::FocusedValue { .. } => {}
+        }
+    }
+    let mut out = p.clone();
+    go(&mut out, keep, mark);
+    out
+}
+
+/// `action` for a record, its selector identifier hidden as in
+/// [`predicate_for_record`].
+pub(crate) fn action_for_record(
+    action: &StepAction,
+    keep: &dyn Fn(&str) -> bool,
+    mark: &str,
+) -> StepAction {
+    let mut out = action.clone();
+    match &mut out {
+        StepAction::AxPress(sel)
+        | StepAction::AxFocus(sel)
+        | StepAction::Click(sel)
+        | StepAction::AxSet { target: sel, .. } => hide_id(sel, keep, mark),
+        _ => {}
+    }
+    out
+}
+
+/// Roles whose children are rows. `reflex_ax::MacAx` reads only the first
+/// `max_rows` of them, plus the row on the way to the focused element.
+pub(crate) fn has_rows(role: &str) -> bool {
+    matches!(bare_role(role), "Table" | "Outline" | "List" | "Grid")
+}
+
+/// Where child `k` of a tree node sits among the live children of the
+/// element behind that node.
+///
+/// A tree keeps the children its walk read, in document order; a child
+/// whose read failed, or that a limit left unread, is not in it. The tree's
+/// children are therefore an in-order subsequence of the live ones, and the
+/// tree index is the live index only when nothing before it was left out.
+/// `same(live, tree)` says whether live child `live` matches tree child
+/// `tree`. The answer is the live index when every in-order matching puts
+/// child `k` at the same place, found as the leftmost and the rightmost
+/// matching; `Err` otherwise, so an element that cannot be told apart from
+/// a sibling is never guessed.
+pub(crate) fn align(
+    live: usize,
+    tree: usize,
+    k: usize,
+    mut same: impl FnMut(usize, usize) -> bool,
+) -> Result<usize, Misaligned> {
+    if k >= tree || tree > live {
+        return Err(Misaligned::Changed);
+    }
+    let mut left = None;
+    let mut a = 0;
+    for t in 0..=k {
+        while a < live && !same(a, t) {
+            a += 1;
+        }
+        if a == live {
+            return Err(Misaligned::Changed);
+        }
+        if t == k {
+            left = Some(a);
+        }
+        a += 1;
+    }
+    let mut right = None;
+    let mut b = live;
+    for t in (k..tree).rev() {
+        loop {
+            if b == 0 {
+                return Err(Misaligned::Changed);
+            }
+            b -= 1;
+            if same(b, t) {
+                break;
+            }
+        }
+        if t == k {
+            right = Some(b);
+        }
+    }
+    match (left, right) {
+        (Some(l), Some(r)) if l == r => Ok(l),
+        (Some(l), Some(r)) if l > r => Err(Misaligned::Changed),
+        _ => Err(Misaligned::Ambiguous),
+    }
+}
+
+/// Why [`align`] found no single live child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Misaligned {
+    /// The live children no longer contain the tree's children in order.
+    Changed,
+    /// More than one live child could be the one the tree holds.
+    Ambiguous,
+}
+
+#[cfg(test)]
+mod align_tests {
+    use super::{align, Misaligned};
+
+    fn run(live: &str, tree: &str, k: usize) -> Result<usize, Misaligned> {
+        let (l, t): (Vec<char>, Vec<char>) = (live.chars().collect(), tree.chars().collect());
+        align(l.len(), t.len(), k, |a, b| l[a] == t[b])
+    }
+
+    #[test]
+    fn nothing_left_out_keeps_the_index() {
+        assert_eq!(run("abc", "abc", 1), Ok(1));
+    }
+
+    #[test]
+    fn a_child_left_out_before_shifts_the_index() {
+        // The walk could not read "x"; the tree holds a, b, c.
+        assert_eq!(run("axbc", "abc", 1), Ok(2));
+        assert_eq!(run("axbc", "abc", 2), Ok(3));
+    }
+
+    #[test]
+    fn identical_siblings_around_a_gap_are_refused() {
+        // Tree "aa" out of live "aaa": the second "a" may be live 1 or 2.
+        assert_eq!(run("aaa", "aa", 1), Err(Misaligned::Ambiguous));
+        assert_eq!(run("aaa", "aa", 0), Err(Misaligned::Ambiguous));
+        // A distinct neighbour pins it down.
+        assert_eq!(run("aaba", "aab", 1), Ok(1));
+    }
+
+    #[test]
+    fn a_tree_the_live_children_no_longer_hold_is_changed() {
+        assert_eq!(run("abc", "abd", 0), Err(Misaligned::Changed));
+        assert_eq!(run("ab", "abc", 0), Err(Misaligned::Changed));
+        assert_eq!(run("abc", "ab", 5), Err(Misaligned::Changed));
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::{action_for_record, predicate_for_record};
+    use reflex_types::{Predicate, Selector, StepAction};
+
+    fn id(i: &str) -> Selector {
+        Selector {
+            identifier: Some(i.to_owned()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn refused_identifiers_are_hidden_everywhere_in_a_predicate() {
+        let keep = |i: &str| i == "search";
+        let p = Predicate::All(vec![
+            Predicate::Focused(id("search")),
+            Predicate::Not(Box::new(Predicate::Exists(id("cal-Alice")))),
+        ]);
+        let shown = predicate_for_record(&p, &keep, "<redacted>");
+        let text = shown.to_string();
+        assert!(text.contains("search"), "{text}");
+        assert!(!text.contains("Alice"), "{text}");
+        assert!(text.contains("<redacted>"), "{text}");
+    }
+
+    #[test]
+    fn an_action_selector_identifier_is_hidden_and_its_value_kept() {
+        let keep = |_: &str| false;
+        let a = StepAction::AxSet {
+            target: id("cal-Alice"),
+            value: "x".into(),
+        };
+        let StepAction::AxSet { target, value } = action_for_record(&a, &keep, "<redacted>") else {
+            panic!("kind changed");
+        };
+        assert_eq!(target.identifier.as_deref(), Some("<redacted>"));
+        assert_eq!(value, "x");
+        let press = action_for_record(&StepAction::Press("cmd+k".into()), &keep, "<redacted>");
+        assert_eq!(press, StepAction::Press("cmd+k".into()));
+    }
 }

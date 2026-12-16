@@ -153,7 +153,7 @@ fn a_risk_word_far_past_the_old_cap_still_confirms() {
     fn edit(tree: &mut AxTree) {
         dialog_with(
             tree,
-            "AXDialog",
+            "AXSystemDialog",
             vec![
                 text("StaticText", &"x ".repeat(1_000)),
                 text("StaticText", "Delete all messages permanently?"),
@@ -171,7 +171,7 @@ fn a_dialog_over_the_ceiling_is_unknown_and_confirms() {
     fn edit(tree: &mut AxTree) {
         dialog_with(
             tree,
-            "AXDialog",
+            "AXSystemDialog",
             vec![text("StaticText", &"x".repeat(25_000))],
         );
     }
@@ -195,7 +195,7 @@ fn a_dialog_with_no_readable_text_is_unknown_and_confirms() {
         blank(&mut tree.root);
         let mut secure = text("TextField", "zq-hidden-1");
         secure.secure = true;
-        dialog_with(tree, "AXDialog", vec![secure]);
+        dialog_with(tree, "AXSystemDialog", vec![secure]);
     }
     let (input, decision) = press_mute(edit);
     assert_eq!(input.context, None);
@@ -215,7 +215,7 @@ fn heading_text_area_and_group_text_count_and_secure_and_buttons_do_not() {
         button.title = Some("zq-button".into());
         dialog_with(
             tree,
-            "AXDialog",
+            "AXSystemDialog",
             vec![heading, text("TextArea", "zq-area"), group, secure, button],
         );
     }
@@ -541,4 +541,47 @@ fn the_goal_explanation_hides_a_secure_slot_value() {
         panic!("{:?}", out.status);
     };
     assert!(!explanation.contains("zq-code-77"), "{explanation}");
+}
+
+#[test]
+fn a_main_window_with_subrole_dialog_is_unknown_and_its_content_stays_out() {
+    // Notes and Calendar give their main window subrole `Dialog`: its text
+    // is the user's content, not a question about a button.
+    fn notes_like(tree: &mut AxTree) {
+        dialog_with(
+            tree,
+            "AXDialog",
+            vec![text("TextArea", "zq-private-note: delete the old plan")],
+        );
+    }
+    fn floating(tree: &mut AxTree) {
+        dialog_with(
+            tree,
+            "AXFloatingWindow",
+            vec![text("StaticText", "zq-panel")],
+        );
+    }
+    for edit in [notes_like as fn(&mut AxTree), floating] {
+        let (input, _) = press_mute(edit);
+        assert_eq!(input.context, None, "unknown, never the window's text");
+    }
+    // A sheet inside such a window is still a dialog with its text.
+    fn sheet_in_main(tree: &mut AxTree) {
+        dialog_with(tree, "AXDialog", vec![]);
+        fn wrap(n: &mut AxNode) {
+            if n.children
+                .iter()
+                .any(|c| c.identifier.as_deref() == Some(ids::MUTE))
+            {
+                n.role = "Sheet".into();
+                n.children.push(text("StaticText", "Delete this note?"));
+                return;
+            }
+            n.children.iter_mut().for_each(wrap);
+        }
+        wrap(window(tree));
+    }
+    let (input, decision) = press_mute(sheet_in_main);
+    assert!(input.context.unwrap().contains("Delete this note?"));
+    assert_eq!(decision.verdict, Verdict::Confirm);
 }

@@ -181,6 +181,64 @@ fn url_templates(map: &AppMap) -> Vec<(String, String)> {
     out
 }
 
+/// One `# trial-evidence:` line of a routine: a route that passed every run
+/// of a real-app trial.
+struct TrialEvidence {
+    route: String,
+}
+
+/// Reads the `# trial-evidence: <date> route=<key> runs=<n> ok=<n>
+/// results=<path>[,<path>]` lines of a routine's block. Each line must have
+/// an ISO date, at least 3 runs, every run passing, and result files that
+/// exist under `crates/reflex-trials/results/`. A malformed line fails.
+fn trial_evidence(block: &str) -> Vec<TrialEvidence> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    block
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("# trial-evidence:"))
+        .map(|line| {
+            let mut parts = line.split_whitespace();
+            let date = parts.next().unwrap_or_default();
+            let ok_date = date.len() == 10
+                && date.chars().enumerate().all(|(i, c)| {
+                    if i == 4 || i == 7 {
+                        c == '-'
+                    } else {
+                        c.is_ascii_digit()
+                    }
+                });
+            assert!(ok_date, "trial evidence without a date: {line}");
+            let fields: HashMap<&str, &str> = parts.filter_map(|p| p.split_once('=')).collect();
+            let num = |k: &str| -> u32 {
+                fields
+                    .get(k)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(|| panic!("trial evidence without {k}: {line}"))
+            };
+            let (runs, ok) = (num("runs"), num("ok"));
+            assert!(
+                runs >= 3 && ok == runs,
+                "trial evidence is not a clean 3+ runs: {line}"
+            );
+            let results = fields
+                .get("results")
+                .unwrap_or_else(|| panic!("trial evidence without results: {line}"));
+            for path in results.split(',') {
+                assert!(
+                    path.starts_with("crates/reflex-trials/results/") && root.join(path).is_file(),
+                    "trial result {path} not found"
+                );
+            }
+            TrialEvidence {
+                route: fields
+                    .get("route")
+                    .unwrap_or_else(|| panic!("trial evidence without route: {line}"))
+                    .to_string(),
+            }
+        })
+        .collect()
+}
+
 #[test]
 fn every_map_loads_into_a_store_with_no_fatal_issue() {
     let store = SqliteStore::open_in_memory().unwrap();
@@ -338,8 +396,21 @@ fn real_app_routines_that_need_the_ui_are_shadow_and_say_so() {
             continue;
         }
         for r in &map.routines {
-            if depends_on_ui(r) || !r.reversible {
+            if !r.reversible {
                 assert_eq!(r.status, Status::Shadow, "{} must be shadow", r.id);
+            }
+            if depends_on_ui(r) && r.status != Status::Shadow {
+                // The one exception: every route passed a real-app trial,
+                // recorded in the map (see `trial_evidence`).
+                let evidence = trial_evidence(block(&text, r.id.as_str()));
+                for i in 0..r.routes.len() {
+                    let key = r.route_key(i).expect("route exists");
+                    assert!(
+                        evidence.iter().any(|e| e.route == key),
+                        "{} is active with UI route {key} and no trial evidence for it",
+                        r.id
+                    );
+                }
             }
             if r.status == Status::Shadow {
                 assert!(
@@ -423,6 +494,8 @@ fn print_summary_table() {
         let risks: Vec<String> = steps(r).into_iter().filter_map(|s| s.risk).collect();
         let verified = if is_fixture(m) {
             "e2e fixture"
+        } else if r.status == Status::Active && depends_on_ui(r) {
+            "real trial"
         } else if r.status == Status::Active {
             "docs"
         } else {
@@ -481,14 +554,16 @@ fn every_routine_has_a_goal_and_a_verb_frame() {
 }
 
 #[test]
-fn every_map_opens_its_app_by_a_direct_launch() {
+fn every_open_app_routine_is_a_direct_launch() {
+    // A map may leave "open <app>" to the routines the store generates for
+    // installed apps; a hand-written one must be the same direct launch.
+    let mut seen = 0;
     for (_, _, map) in maps() {
         let id = format!("{}.open", map.app);
-        let r = map
-            .routines
-            .iter()
-            .find(|r| r.id.as_str() == id)
-            .unwrap_or_else(|| panic!("{}: no {id} routine", map.app));
+        let Some(r) = map.routines.iter().find(|r| r.id.as_str() == id) else {
+            continue;
+        };
+        seen += 1;
         assert_eq!(r.verb.as_deref(), Some("open"), "{id}");
         assert_eq!(
             r.goal.as_deref(),
@@ -507,6 +582,33 @@ fn every_map_opens_its_app_by_a_direct_launch() {
             map.bundle_id
         );
     }
+    assert!(seen > 0);
+}
+
+#[test]
+fn new_note_steps_are_never_skipped() {
+    // The step that creates a note runs even when its check already holds,
+    // or the typing that follows would land in an existing note.
+    let mut seen = 0;
+    for (_, r) in routines(&maps()) {
+        if !r.id.as_str().contains("new_note") {
+            continue;
+        }
+        for route in &r.routes {
+            let steps = route.steps();
+            let typing = steps
+                .iter()
+                .position(|s| matches!(s.action, StepAction::Type(_)))
+                .unwrap_or_else(|| panic!("{}: a new-note route types nothing", r.id));
+            assert!(
+                typing > 0 && steps[typing - 1].always,
+                "{}: creating step lacks always",
+                r.id
+            );
+            seen += 1;
+        }
+    }
+    assert!(seen > 0);
 }
 
 #[test]

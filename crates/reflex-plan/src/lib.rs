@@ -28,9 +28,11 @@ mod parser;
 pub mod prompt;
 mod realtime;
 mod scripted;
+pub mod spoken;
 mod text;
 mod trace;
 mod validate;
+pub mod vocabulary;
 pub mod wire;
 
 pub use backend::choose_backend;
@@ -50,4 +52,5 @@ pub use trace::{Execution, TraceBuilder, TraceError, REDACTED};
 pub use validate::{
     is_invisible_format, slot_values, url_scheme, Rejection, Validator, DENIED_SCHEMES, WEB_SCHEMES,
 };
+pub use vocabulary::{OnScreenTerms, Vocabulary, VocabularyLimits};
 pub use wire::{line_schema, parse_line, LineError, WireLine};

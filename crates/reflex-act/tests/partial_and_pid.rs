@@ -37,7 +37,7 @@ impl AxSource for Marked {
         tree.pid = Some(self.next_pid.fetch_add(self.pid_step, Ordering::SeqCst));
         if self.dialog {
             let window = &mut tree.root.children[0];
-            window.subrole = Some("AXDialog".into());
+            window.subrole = Some("AXSystemDialog".into());
             let mut text = AxNode::new("StaticText");
             text.value = Some("Delete all messages permanently?".into());
             window.children.push(text);

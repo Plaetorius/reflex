@@ -13,10 +13,123 @@ each utterance. Push-to-talk up calls `stop()`. Partials may only trigger
 reversible actions; irreversible ones wait for the final. Which models sit
 behind the trait is private to this crate.
 
-**Status:** the `Transcriber` implementation and the push-to-talk integration
-are not built yet. The first task was the benchmark that picks the models
-(see [BENCHMARK.md](BENCHMARK.md)); they follow the human's recordings and the
-decision. The candidate models are surveyed in [MODELS.md](MODELS.md).
+**Status:** `LocalTranscriber` implements the trait with push-to-talk and the
+two-model setup (decision D28, provisional): live partials and end of
+utterance from a small streaming model, the final from a larger model run on
+the whole utterance. The benchmark that is meant to confirm the choice on the
+human's voice is in [BENCHMARK.md](BENCHMARK.md); the candidates are in
+[MODELS.md](MODELS.md).
+
+## Using it
+
+```rust,ignore
+use reflex_voice::{LocalTranscriber, Transcriber, TranscriberConfig};
+// At app start: checks the helper and the models, returns at once, loads in the background.
+let voice = LocalTranscriber::new(TranscriberConfig::default())?;
+// Key down / key up:
+let events = voice.start()?;   // mpsc::Receiver<TranscriptEvent>
+voice.stop();
+```
+
+- **Push-to-talk.** The helper process opens the default input device
+  (AVAudioEngine) at `start()` and closes it at `stop()`. If the app process
+  dies, the helper sees its stdin close, closes the microphone and exits.
+- **Key up ends the utterance at once.** `stop()` puts `EndOfUtterance` on the
+  channel before it returns. If the streaming model already ended the
+  utterance, its event is used. The `Final` follows when the large model is
+  done, then the channel closes. While the key is held, a pause the model
+  takes as the end of an utterance ends that utterance, and another may
+  follow. `end_of_utterance_debounce_ms` sets how sure the model must be
+  (default 320 ms).
+- **Warm start.** `new()` returns at once and the models load in the
+  background. `readiness()` and `wait_ready()` report when they are loaded.
+  A `start()` before then already records, and the audio is transcribed when
+  loading ends, so no speech is dropped.
+- **Edge cases.** A tap with no speech gets `EndOfUtterance` and an empty
+  `Final`. A `start()` while the previous press is still being finalized gets
+  its own channel. Its audio is queued behind the earlier press, not lost.
+  A `start()` without a `stop()` ends the earlier press first. If the helper
+  dies, the open presses' channels close and the helper restarts once. If it
+  dies again before it finishes a key press, the transcriber fails:
+  `start()` returns `VoiceError::Runtime`. `take_error()` reports what
+  happened.
+- **Missing pieces are clear errors.** A missing helper or model is a
+  `VoiceError::Unavailable` that names the command to run. Nothing is ever
+  downloaded by the library.
+- **Other audio source.** `Input::Samples` plays 16 kHz samples in real time
+  instead of the microphone. Tests use it, and so does the example with
+  `--wav`.
+
+### Sound vectors (for the deferred sound cache, D34)
+
+After each key press's final, the helper runs the final model's own
+preprocessor and encoder on the held clip. It mean-pools the encoder frames
+(1024 values every 80 ms) over the whole utterance and over each word's time
+span, then sends the vectors.
+
+- **Where the word times come from:** the final model's per-token times
+  (`ASRResult.tokenTimings`), merged into words by FluidAudio's public
+  `buildWordTimings`. A word keeps its punctuation as transcribed, for
+  example `Slack.`.
+- **How to get them:** `last_utterance_sound()` returns them;
+  `wait_utterance_sound(timeout)` waits for them. They are `None` until they
+  arrive, for a tap with no speech, and as soon as the next press starts.
+- **Cost:** they are computed after `done`, so the final is never delayed.
+  They do occupy the helper for about 35 ms, and a key press that follows at
+  once is processed after them.
+- **Encoder name:** `encoder` names the model files at the pinned revision.
+  Update the `ENCODER_ID` constant in `src/transcriber.rs` together with
+  `TDT_REV` in `scripts/download-models.sh`.
+- **Storage:** vectors only, in memory only. No audio is kept beyond the
+  existing clip.
+
+Measured once, on **synthetic speech (macOS `say`), not the human's voice**
+(`cargo test --release -p reflex-voice --test real_models -- --ignored real_sound_vectors`,
+network denied):
+
+- **Timing and size:** the vectors were ready 32 to 37 ms after the final
+  arrived, with dimension 1024.
+- **Utterance-vector cosine, same phrase:** "message Jack on Slack" gave 0.979
+  between Samantha at normal and fast rate, and 0.967 between Samantha and
+  Daniel. "open System Settings" gave 0.962 between Samantha and Daniel.
+- **Utterance-vector cosine, different phrases:** between 0.360 and 0.418.
+- **First-word timing:** in each of the five runs, the first word started at
+  80 ms although speech started at about 300 ms. Treat the first word's start
+  as approximate.
+
+### Where things are found
+
+- The helper (`locate::locate_helper`): `$REFLEX_VOICE_COREML_HELPER`, then
+  next to the running executable (an app bundle ships it in
+  `Contents/MacOS/`), then `Contents/Helpers/`, then the development build at
+  `target/reflex-voice/swift/release/reflex-voice-coreml`. Build it with
+  `crates/reflex-voice/scripts/build-helper.sh`.
+- The models: `$REFLEX_MODELS_DIR`, else `~/Library/Caches/Reflex/models`.
+  Install them with `crates/reflex-voice/scripts/download-models.sh eou tdt`.
+
+### Microphone permission
+
+macOS asks for microphone permission the first time a key press opens the
+microphone. It attributes the permission to the *responsible process*, which
+is the app that launched the helper, not the helper itself:
+
+- **Shipped app:** the permission belongs to Reflex.app. Its `Info.plist`
+  must contain `NSMicrophoneUsageDescription`, a sentence that says why it
+  listens. Apple documents that without the key the process is stopped when it
+  touches the microphone; that case was not tested here. The user
+  answers the prompt once. Afterwards the setting is under System Settings >
+  Privacy & Security > Microphone > Reflex.
+- **Development:** the permission belongs to the terminal or IDE that runs
+  the binary (for example Terminal.app). It needs its own grant. In the runs
+  recorded below, the host app had already been granted it, and the helper
+  reported `authorized`.
+- `mic_permission()` reports `Authorized`, `NotDetermined`, `Denied` or
+  `Restricted`. Once it is `Denied` or `Restricted`, `start()` returns
+  `VoiceError::NotPermitted`. If the user refuses at the first prompt, that
+  press closes with an empty final and the next `start()` returns
+  `NotPermitted`.
+- `reflex-voice-coreml --check-mic` prints the status without prompting and
+  without opening the microphone.
 
 ## Privacy
 
@@ -30,14 +143,25 @@ decision. The candidate models are surveyed in [MODELS.md](MODELS.md).
   `docs/DECISIONS.md`, the caller may pass that clip to tier 3 only inside a
   realtime session the user has turned on. That setting is off by default.
   Tiers 1 and 2 stay local.
-- **Nothing is written to disk by the library.** The benchmark binary writes
-  only to paths you give it: recordings and results, both outside the
-  repository.
+- **Nothing is written to disk by the library.** The utterance clip is kept in
+  memory only and replaced at the next key press. The helper writes nothing
+  either. It cuts FluidAudio's logging to warnings, so no transcript text
+  reaches the system log. The benchmark binary writes only to paths you give
+  it: recordings and results, both outside the repository. (Core ML may keep
+  its own compiled-model cache in the system cache folders. That cache holds
+  no audio and no text.)
 
 ## What is in the crate
 
 | Path | What |
 |---|---|
+| `src/transcriber.rs` | `LocalTranscriber`: helper process, readiness, restart, key presses, real-time sample input |
+| `src/session.rs` | Keeps each key press's events in the promised order (key-up end of utterance, dropped late partials, empty final on a tap). Pure, unit tested. |
+| `src/protocol.rs` | The pipe protocol: frames out, JSON lines in |
+| `src/locate.rs` | Finds the helper and the models |
+| `src/bin/reflex-voice-fake-helper.rs` | A test double that speaks the protocol with no model and no microphone. It can fake slow loading, a denied microphone, crashes and model ends of utterance. |
+| `examples/ptt.rs` | Push-to-talk in the terminal: prints partials, the end-of-utterance mark and the final, with timings |
+| `scripts/build-helper.sh` | Builds the Swift helper in release |
 | `src/score.rs` | Text normalization, word error rate, trigger-phrase exact match, percentiles. Pure, unit tested. |
 | `src/commands.rs`, `bench/commands.txt` | The 100 benchmark commands with their trigger phrases, marked `[like this]` |
 | `src/audio.rs` | WAV input and output, resampling to 16 kHz mono, the start/end-of-speech detector |
@@ -67,7 +191,16 @@ CARGO_TARGET_DIR=target/reflex-voice cargo clippy -p reflex-voice --all-targets 
 cargo fmt -p reflex-voice -- --check
 ```
 
-The tests need no model, audio, Swift or network. They cover:
+The default tests need no model, audio, Swift or network. They cover:
+
+- `LocalTranscriber` against the fake helper (`tests/transcriber.rs`): event
+  order, key-up end of utterance, a tap with no speech, a second press while
+  the first is being finalized, a press before the models are loaded, a model
+  end of utterance while the key is held, helper death (restart once, then an
+  error), a denied or refused microphone, missing models and a missing helper;
+- sound vectors from the fake helper (deterministic, `reflex_voice::fake`),
+  cleared at the next press, and none for a tap with no speech;
+- the session state machine and the protocol;
 
 - scoring: WER with substitutions, deletions, insertions and an empty
   hypothesis; normalization; trigger match; percentiles;
@@ -76,6 +209,31 @@ The tests need no model, audio, Swift or network. They cover:
 - the helper protocol parser;
 - the manifest;
 - an end-to-end runner test on the fake option whose JSON is parsed back.
+
+With the real models and helper (ignored by default; the input is synthetic
+speech from `say`, not the microphone):
+
+```sh
+CARGO_TARGET_DIR=target/reflex-voice cargo test --release -p reflex-voice --test real_models -- --ignored --nocapture
+```
+
+Results from one run, on 10 of the commands. **Synthetic speech (macOS `say`,
+voice Samantha), not the human's voice:**
+
+| Measure | p50 | p95 |
+|---|---|---|
+| first partial, from speech start | 513 ms | 674 ms |
+| first partial, from key down (300 ms of silence before speech) | 813 ms | 974 ms |
+| key up to final | 79 ms | 102 ms |
+| helper load, warm cache | 190 ms | |
+
+WER was 12.5%. The tests ran under `sandbox-exec` with the network denied.
+
+Microphone, run once with `ptt --seconds 6` while `say` played "message Jack
+on Slack" through the speakers. The partials and the final arrived (final
+"Message Jack on Slack.", 78 ms after key up). The clip held 5.70 s of a
+6.01 s press, so about 0.3 s of audio after key down is lost while
+AVAudioEngine starts.
 
 ## Running the benchmark
 

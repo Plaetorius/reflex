@@ -25,12 +25,14 @@
 #![forbid(unsafe_code)]
 
 pub mod cli;
+pub mod corrections;
 mod error;
 pub mod hash;
 pub mod label;
 mod record;
 pub mod recorder;
 pub mod report;
+pub mod sound;
 mod store;
 pub mod tail;
 pub mod time;
@@ -38,6 +40,8 @@ pub mod time;
 pub use error::{Error, Result};
 pub use label::{label_selected, label_session, LabelSummary, Selection};
 pub use record::{tier_from_number, tier_number, Label, Record, Source};
-pub use recorder::{LogOptions, RequestLog};
+pub use recorder::{forget, LogOptions, RequestLog};
 pub use report::{render_text, Report, Verdict};
-pub use store::{CorruptLine, EntryRef, Log, Store, ACTIONS_FILE, REQUESTS_FILE};
+pub use store::{
+    CorruptLine, EntryRef, Log, Store, ACTIONS_FILE, CORRECTIONS_FILE, REQUESTS_FILE, SOUNDS_FILE,
+};

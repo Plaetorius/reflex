@@ -1,13 +1,46 @@
 [package]
 name = "reflex-app"
-description = "Placeholder, owned by a work package. See docs/PLAN.md."
+description = "The reflex binary and the minimal macOS menu-bar app: a UI-free session core, a CLI face, a talk key, an overlay line and a confirm prompt."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "reflex"
+path = "src/main.rs"
+
 [dependencies]
+reflex-types.workspace = true
+reflex-match.workspace = true
+reflex-act.workspace = true
+reflex-ax.workspace = true
+reflex-gate.workspace = true
+reflex-store.workspace = true
+reflex-plan.workspace = true
+reflex-log.workspace = true
+reflex-voice.workspace = true
+# The headless fixture world is a run target (`--target fixture`), not only a
+# test double, so it is a normal dependency. Only its library is used.
+fixture-app.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+serde_yaml_ng = "0.10"
+
+
+[features]
+default = []
+# The Anthropic transport of the fallback planner (network code lives in
+# reflex-plan, not here). Off by default; scripts/bundle.sh turns it on.
+anthropic = ["reflex-plan/anthropic"]
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

@@ -18,7 +18,14 @@
 //!   begins
 //! - `--model-eou-after-words N`: send a model end of utterance and a final
 //!   once N words were recognised, then start a new segment
+//! - `--encoder-id ID`: echoed in sound lines (default `fake-encoder-v1`)
+//!
+//! In live mode each key press ends with a sound line after `done`, with
+//! deterministic vectors of `reflex_voice::fake::DIM` values: a word's vector
+//! depends only on the word (`reflex_voice::fake::word_vector`), and the utterance vector is the mean of
+//! its words' vectors. Each word spans `--ms-per-word` from the start.
 
+use reflex_voice::fake::{word_vector as fake_word_vector, DIM as FAKE_DIM};
 use reflex_voice::protocol::{self, encode_pcm16};
 use serde_json::json;
 use std::io::{BufReader, Read, Write};
@@ -32,6 +39,26 @@ enum Cmd {
     Audio(Vec<f32>),
     End,
     Failed(&'static str, String),
+}
+
+fn sound_line(encoder: &str, words: &[String], ms_per_word: f64) -> serde_json::Value {
+    if words.is_empty() {
+        return json!({"ev": "sound", "encoder": encoder, "compute_ms": 0.0});
+    }
+    let vectors: Vec<Vec<f32>> = words.iter().map(|w| fake_word_vector(w)).collect();
+    let utterance: Vec<f32> = (0..FAKE_DIM)
+        .map(|i| vectors.iter().map(|v| v[i]).sum::<f32>() / vectors.len() as f32)
+        .collect();
+    let list: Vec<serde_json::Value> = words
+        .iter()
+        .zip(&vectors)
+        .enumerate()
+        .map(|(k, (w, v))| {
+            json!({"word": w, "start_ms": (k as f64 * ms_per_word) as u64,
+                   "end_ms": ((k + 1) as f64 * ms_per_word) as u64, "vector": v})
+        })
+        .collect();
+    json!({"ev": "sound", "encoder": encoder, "utterance": utterance, "words": list, "compute_ms": 0.0})
 }
 
 fn now_ms() -> f64 {
@@ -79,6 +106,7 @@ fn main() {
     let eou_after = num("--model-eou-after-words", 0) as usize;
     let mic_status = arg("--mic-status").unwrap_or_else(|| "authorized".into());
     let live = std::env::args().any(|a| a == "--live");
+    let encoder = arg("--encoder-id").unwrap_or_else(|| reflex_voice::fake::ENCODER.into());
 
     let (tx, rx) = mpsc::channel::<Cmd>();
     if live {
@@ -221,10 +249,16 @@ fn main() {
                     );
                 }
                 send(json!({"ev": "done"}));
+                if live {
+                    send(sound_line(&encoder, &script[..shown], ms_per_word));
+                }
             }
             Cmd::Failed(kind, message) => {
                 send(json!({"ev": "error", "kind": kind, "message": message}));
                 send(json!({"ev": "done"}));
+                if live {
+                    send(sound_line(&encoder, &[], ms_per_word));
+                }
             }
         }
     }

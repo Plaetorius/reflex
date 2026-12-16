@@ -171,6 +171,19 @@ impl Executor {
         Ok(self.run_routine(&found, slots, ctx, cancel))
     }
 
+    /// Whether `app` is ready for a committed request: it runs and has a
+    /// main window. A prepared (hidden) launch is not ready while it shows
+    /// only a splash window or none. `None` without an `AppControl` or when
+    /// the app cannot tell; `run_routine` itself waits for a main window
+    /// (at most the check timeout) before the first step.
+    pub fn app_ready(&self, app: &reflex_types::AppId) -> Option<bool> {
+        let apps = self.apps.as_ref()?;
+        if !apps.is_running(app).ok()? {
+            return Some(false);
+        }
+        apps.has_main_window(app).ok().flatten()
+    }
+
     /// Runs one streamed step, for tier 3. `index` is the step's position in
     /// the plan, from zero. The record is sent to the recorder.
     pub fn run_step(

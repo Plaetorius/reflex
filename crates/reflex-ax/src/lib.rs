@@ -15,6 +15,7 @@
 
 mod checker;
 mod eval;
+mod record;
 mod scan;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod walk;
@@ -23,7 +24,8 @@ mod walk;
 mod mac;
 
 pub use checker::{EventChecker, QuickCheck, DEFAULT_SLICE};
-pub use eval::{eval, explain, explain_redacting};
+pub use eval::{eval, explain, explain_redacting, proven};
+pub use record::{identifier_is_safe_to_record, ShownTexts};
 pub use scan::{scan_url_schemes, AppSchemes, ScanReport, SkippedBundle};
 pub use walk::{Cut, CutReason};
 

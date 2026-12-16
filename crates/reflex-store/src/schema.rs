@@ -109,9 +109,37 @@ ALTER TABLE routines ADD COLUMN origin TEXT;
 ALTER TABLE entities ADD COLUMN origin TEXT;
 ";
 
+/// Version 5 (D35): the vocabulary. One `terms` row per (canonical,
+/// source); `spoken_forms` and `projects` (hashes of project directories,
+/// never paths) are JSON lists; `extra_forms` is 1 once a background job
+/// added forms; `stale` is 1 for a term its source no longer has but that
+/// is kept for its learned aliases or use. `term_aliases` maps each heard
+/// string to one canonical. `vocab_version` counts changes.
+const V5: &str = "
+CREATE TABLE terms (
+    canonical    TEXT NOT NULL,
+    source       TEXT NOT NULL,
+    spoken_forms TEXT NOT NULL DEFAULT '[]',
+    extra_forms  INTEGER NOT NULL DEFAULT 0,
+    last_used    INTEGER,
+    stale        INTEGER NOT NULL DEFAULT 0,
+    projects     TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (canonical, source)
+);
+CREATE TABLE term_aliases (
+    heard      TEXT PRIMARY KEY,
+    canonical  TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    origin     TEXT NOT NULL
+);
+CREATE INDEX term_aliases_canonical ON term_aliases (canonical);
+CREATE TABLE vocab_version (version INTEGER NOT NULL);
+INSERT INTO vocab_version (version) VALUES (0);
+";
+
 /// Every migration, in order. Migration `i` takes the schema from version
 /// `i` to `i + 1`.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
 
 /// The schema version this build creates and understands.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;

@@ -7,13 +7,15 @@
 #![cfg(feature = "anthropic")]
 
 use reflex_plan::anthropic::{
-    default_key_source, AnthropicConfig, AnthropicProvider, BudgetLimits, SpendGuard, SpendRecord,
-    TurnUsage, PROVIDER_NAME,
+    default_key_source, generate_spoken_forms, AnthropicConfig, AnthropicProvider, BudgetLimits,
+    SpendGuard, SpendRecord, TurnUsage, PROVIDER_NAME,
 };
+use reflex_plan::spoken::SpokenLimits;
 use reflex_plan::{EnvKeySource, PlannerConfig, TextPlanner};
 use reflex_types::{
     AppId, AxNode, AxTree, CancelToken, Feedback, LlmError, LlmProvider, Observer, PlanBackend,
-    PlanError, PlanEvent, PlanRequest, Planner, SessionConfig, SessionInput, SessionOutput,
+    PlanError, PlanEvent, PlanRequest, Planner, SessionConfig, SessionInput, SessionOutput, Term,
+    TermSource,
 };
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -390,4 +392,88 @@ fn a_stream_cut_before_usage_is_recorded_at_worst_case() {
     assert!(r.month_usd > 1024.0 * 0.50 / 1e6, "{r:?}");
     let t = p.turn_timings();
     assert!(t[0].usage.input_tokens > 0 && t[0].usage.output_tokens == 1024);
+}
+
+fn spoken_terms() -> Vec<Term> {
+    vec![
+        Term::new("NextJS", TermSource::InstalledApp),
+        Term::new("Maria Lopez", TermSource::Entity),
+        Term::new("serde_json", TermSource::Project),
+        Term::new("Quarterly Plan Draft", TermSource::OnScreen),
+        Term::new("myprivateword", TermSource::User),
+    ]
+}
+
+const SPOKEN: &str = "{\"term\": \"NextJS\", \"spoken\": [\"next j s\", \"next js\"]}\n\
+    {\"term\": \"Maria Lopez\", \"spoken\": [\"maria lopez\"]}\n\
+    {\"term\": \"serde_json\", \"spoken\": [\"serde json\", \"Serde!\"]}\n";
+
+#[test]
+fn spoken_forms_send_only_app_and_dependency_names_and_are_recorded() {
+    let (base, log) = fake_api(SPOKEN);
+    let p = provider(&base, SpendGuard::new(BudgetLimits::default(), None));
+    let out = generate_spoken_forms(&spoken_terms(), &p, &SpokenLimits::default());
+    assert_eq!(out.error, None);
+    assert_eq!((out.sent, out.withheld, out.calls), (2, 3, 1));
+    assert_eq!(
+        out.forms,
+        vec![
+            (
+                "NextJS".to_owned(),
+                vec!["next j s".to_owned(), "next js".to_owned()]
+            ),
+            ("serde_json".to_owned(), vec!["serde json".to_owned()]),
+        ]
+    );
+    let seen = log.lock().unwrap().requests.clone();
+    assert_eq!(seen.len(), 1, "one call, no probe");
+    assert_eq!(
+        (seen[0].method.as_str(), seen[0].path.as_str()),
+        ("POST", "/v1/messages")
+    );
+    assert_eq!(seen[0].key.as_deref(), Some(FAKE_KEY));
+    for private in ["Maria Lopez", "Quarterly Plan Draft", "myprivateword"] {
+        assert!(!seen[0].body.contains(private), "{private} was sent");
+    }
+    let r = p.guard().report().unwrap();
+    assert_eq!(r.calls_month, 1);
+    assert!((r.month_usd - out.cost_usd).abs() < 1e-12 && out.cost_usd > 0.0);
+    assert_eq!((out.usage.input_tokens, out.usage.output_tokens), (900, 20));
+}
+
+#[test]
+fn spoken_forms_wait_for_planning_and_respect_their_own_cap() {
+    let (base, log) = fake_api(SPOKEN);
+    let p = provider(&base, SpendGuard::new(BudgetLimits::default(), None));
+    let turn = p.guard().planning_turn();
+    let out = generate_spoken_forms(&spoken_terms(), &p, &SpokenLimits::default());
+    assert!(out.error.unwrap().contains("planning"));
+    drop(turn);
+    // Still inside the quiet window after the turn.
+    assert!(
+        generate_spoken_forms(&spoken_terms(), &p, &SpokenLimits::default())
+            .error
+            .is_some()
+    );
+
+    let p = provider(&base, SpendGuard::new(BudgetLimits::default(), None));
+    let tiny = SpokenLimits {
+        max_cost_per_call_usd: 0.000_01,
+        ..SpokenLimits::default()
+    };
+    let out = generate_spoken_forms(&spoken_terms(), &p, &tiny);
+    assert!(out.error.unwrap().contains("above its limit"));
+    assert!(out.forms.is_empty());
+    assert!(log.lock().unwrap().requests.is_empty(), "nothing was sent");
+    assert_eq!(p.guard().report().unwrap().calls_month, 0);
+}
+
+#[test]
+fn a_cut_spoken_forms_call_adds_nothing_and_is_recorded_at_worst_case() {
+    let (base, _) = fake_api("CUT");
+    let p = provider(&base, SpendGuard::new(BudgetLimits::default(), None));
+    let out = generate_spoken_forms(&spoken_terms(), &p, &SpokenLimits::default());
+    assert!(out.forms.is_empty() && out.error.is_some());
+    assert_eq!(out.usage.output_tokens, 2048);
+    assert_eq!(p.guard().report().unwrap().calls_month, 1);
 }

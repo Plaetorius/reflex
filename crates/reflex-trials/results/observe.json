@@ -1,0 +1,478 @@
+{
+  "command": "cargo run -p reflex-trials -- observe --i-understand-this-drives-real-apps --interval-ms 300 --snapshots 10",
+  "machine": "Apple M4 (this development machine)",
+  "measured_unix_ms": 1797378841217,
+  "results": [
+    {
+      "app": "fixture",
+      "bundle_id": "dev.reflex.fixture",
+      "launched_by_trial": true,
+      "ready_ms": 757,
+      "snapshots": 10,
+      "snapshot_errors": {},
+      "snapshot_ms": {
+        "n": 10,
+        "p50": 8.583082999999998,
+        "p95": 51.941084,
+        "min": 5.07325,
+        "max": 51.941084
+      },
+      "nodes": {
+        "n": 10,
+        "p50": 56.5,
+        "p95": 73.0,
+        "min": 41.0,
+        "max": 73.0
+      },
+      "nodes_seq": [
+        72,
+        73,
+        73,
+        73,
+        73,
+        41,
+        41,
+        41,
+        41,
+        41
+      ],
+      "system_frontmost": false,
+      "last": {
+        "nodes": 41,
+        "max_depth": 6,
+        "roles": {
+          "Application": 1,
+          "Menu": 4,
+          "MenuBar": 1,
+          "MenuBarItem": 3,
+          "MenuItem": 32
+        },
+        "unlabeled": 10,
+        "secure_fields": 0,
+        "web_area": false,
+        "windows": 0,
+        "focused": null,
+        "modal_nodes": 0,
+        "dialog_subrole_windows": 0,
+        "identifiers": [
+          "MenuItem#NSAlternateQuitMenuItem"
+        ],
+        "with_identifier": 27
+      },
+      "unlabeled_share": 0.24390243902439024,
+      "hit_node_cap": false,
+      "hit_depth_cap": false,
+      "hit_time_budget": false,
+      "frontmost": false,
+      "window_title_present": true,
+      "events": {
+        "listened_ms": 3009,
+        "subscribe_ms": 0.706333,
+        "total": 2,
+        "kinds": {
+          "AppActivation": 2
+        },
+        "per_sec": 0.6646655342148469,
+        "error": null
+      },
+      "probes": [
+        {
+          "name": "window",
+          "predicate": "exists(role=Window)",
+          "outcome": false,
+          "eval_us": 8
+        },
+        {
+          "name": "frontmost",
+          "predicate": "frontmost(dev.reflex.fixture)",
+          "outcome": false,
+          "eval_us": 0
+        },
+        {
+          "name": "window_count_ge_1",
+          "predicate": "count(role=Window) >= 1",
+          "outcome": false,
+          "eval_us": 4
+        },
+        {
+          "name": "search",
+          "predicate": "exists(id=search)",
+          "outcome": false,
+          "eval_us": 4
+        },
+        {
+          "name": "focused_search",
+          "predicate": "focused(id=search)",
+          "outcome": false,
+          "eval_us": 1
+        },
+        {
+          "name": "results_list",
+          "predicate": "exists(role=List, id=results)",
+          "outcome": false,
+          "eval_us": 4
+        },
+        {
+          "name": "web_area",
+          "predicate": "exists(role=WebArea)",
+          "outcome": false,
+          "eval_us": 3
+        }
+      ],
+      "notes": [
+        "quit after observing (the trial launched it)"
+      ]
+    },
+    {
+      "app": "notes",
+      "bundle_id": "com.apple.Notes",
+      "launched_by_trial": true,
+      "ready_ms": 2710,
+      "snapshots": 10,
+      "snapshot_errors": {},
+      "snapshot_ms": {
+        "n": 10,
+        "p50": 2002.6781875,
+        "p95": 2005.8705,
+        "min": 2001.2045409999998,
+        "max": 2005.8705
+      },
+      "nodes": {
+        "n": 10,
+        "p50": 1590.0,
+        "p95": 2511.0,
+        "min": 755.0,
+        "max": 2511.0
+      },
+      "nodes_seq": [
+        2511,
+        2458,
+        1413,
+        2022,
+        755,
+        1118,
+        1144,
+        1412,
+        2014,
+        1767
+      ],
+      "system_frontmost": false,
+      "last": {
+        "nodes": 1767,
+        "max_depth": 8,
+        "roles": {
+          "Application": 1,
+          "Cell": 191,
+          "Column": 1,
+          "Image": 507,
+          "Outline": 1,
+          "Row": 359,
+          "ScrollArea": 2,
+          "SplitGroup": 1,
+          "Splitter": 1,
+          "StaticText": 690,
+          "Table": 1,
+          "TextField": 1,
+          "Unknown": 10,
+          "Window": 1
+        },
+        "unlabeled": 382,
+        "secure_fields": 0,
+        "web_area": false,
+        "windows": 1,
+        "focused": {
+          "role": "Window",
+          "subrole": "Dialog",
+          "has_title": true,
+          "title_len": "9-32",
+          "has_value": false,
+          "enabled": true,
+          "focused": true,
+          "secure": false,
+          "children": 1
+        },
+        "modal_nodes": 0,
+        "dialog_subrole_windows": 1,
+        "identifiers": [
+          "Column#AutomaticTableColumnIdentifier.0",
+          "Unknown#ICMFolderListFolderTableCellView"
+        ],
+        "with_identifier": 1378
+      },
+      "unlabeled_share": 0.21618562535370683,
+      "hit_node_cap": false,
+      "hit_depth_cap": false,
+      "hit_time_budget": true,
+      "frontmost": false,
+      "window_title_present": true,
+      "events": {
+        "listened_ms": 3005,
+        "subscribe_ms": 0.844,
+        "total": 1,
+        "kinds": {
+          "ValueChanged": 1
+        },
+        "per_sec": 0.33277661192727115,
+        "error": null
+      },
+      "probes": [
+        {
+          "name": "window",
+          "predicate": "exists(role=Window)",
+          "outcome": true,
+          "eval_us": 233
+        },
+        {
+          "name": "frontmost",
+          "predicate": "frontmost(com.apple.Notes)",
+          "outcome": false,
+          "eval_us": 0
+        },
+        {
+          "name": "window_count_ge_1",
+          "predicate": "count(role=Window) >= 1",
+          "outcome": true,
+          "eval_us": 225
+        },
+        {
+          "name": "text_area",
+          "predicate": "exists(role=TextArea)",
+          "outcome": false,
+          "eval_us": 164
+        },
+        {
+          "name": "one_text_area",
+          "predicate": "count(role=TextArea) == 1",
+          "outcome": false,
+          "eval_us": 156
+        },
+        {
+          "name": "web_area",
+          "predicate": "exists(role=WebArea)",
+          "outcome": false,
+          "eval_us": 249
+        },
+        {
+          "name": "focused_text_area",
+          "predicate": "focused(role=TextArea)",
+          "outcome": false,
+          "eval_us": 107
+        },
+        {
+          "name": "focused_text_field",
+          "predicate": "focused(role=TextField)",
+          "outcome": false,
+          "eval_us": 63
+        },
+        {
+          "name": "menu_new_note",
+          "predicate": "exists(role=MenuItem, title=\"New Note\")",
+          "outcome": false,
+          "eval_us": 158
+        },
+        {
+          "name": "menu_file",
+          "predicate": "exists(role=MenuBarItem, title=\"File\")",
+          "outcome": false,
+          "eval_us": 149
+        },
+        {
+          "name": "rows",
+          "predicate": "count(role=Row) > 0",
+          "outcome": true,
+          "eval_us": 189
+        },
+        {
+          "name": "search_field",
+          "predicate": "exists(role=TextField)",
+          "outcome": true,
+          "eval_us": 175
+        },
+        {
+          "name": "toolbar",
+          "predicate": "exists(role=Toolbar)",
+          "outcome": false,
+          "eval_us": 168
+        }
+      ],
+      "notes": [
+        "1 window(s) with a dialog subrole: reflex-act's dialog context treats every target inside as in a dialog",
+        "quit after observing (the trial launched it)"
+      ]
+    },
+    {
+      "app": "obsidian",
+      "bundle_id": "md.obsidian",
+      "launched_by_trial": true,
+      "ready_ms": 916,
+      "snapshots": 10,
+      "snapshot_errors": {},
+      "snapshot_ms": {
+        "n": 10,
+        "p50": 52.492104,
+        "p95": 129.199791,
+        "min": 12.744667,
+        "max": 129.199791
+      },
+      "nodes": {
+        "n": 10,
+        "p50": 499.0,
+        "p95": 922.0,
+        "min": 159.0,
+        "max": 922.0
+      },
+      "nodes_seq": [
+        159,
+        161,
+        161,
+        161,
+        161,
+        837,
+        841,
+        844,
+        844,
+        922
+      ],
+      "system_frontmost": false,
+      "last": {
+        "nodes": 922,
+        "max_depth": 19,
+        "roles": {
+          "Application": 1,
+          "Button": 6,
+          "Group": 313,
+          "Heading": 10,
+          "Image": 54,
+          "Link": 4,
+          "List": 9,
+          "ListMarker": 30,
+          "Menu": 18,
+          "MenuBar": 1,
+          "MenuBarItem": 9,
+          "MenuItem": 192,
+          "Splitter": 3,
+          "StaticText": 270,
+          "WebArea": 1,
+          "Window": 1
+        },
+        "unlabeled": 417,
+        "secure_fields": 0,
+        "web_area": true,
+        "windows": 1,
+        "focused": {
+          "role": "WebArea",
+          "has_title": true,
+          "title_len": "33+",
+          "has_value": false,
+          "enabled": true,
+          "focused": true,
+          "secure": false,
+          "children": 2
+        },
+        "modal_nodes": 0,
+        "dialog_subrole_windows": 0,
+        "identifiers": [],
+        "with_identifier": 141
+      },
+      "unlabeled_share": 0.4522776572668113,
+      "hit_node_cap": false,
+      "hit_depth_cap": false,
+      "hit_time_budget": false,
+      "frontmost": true,
+      "window_title_present": true,
+      "events": {
+        "listened_ms": 3005,
+        "subscribe_ms": 1.76925,
+        "total": 4,
+        "kinds": {
+          "AppActivation": 4
+        },
+        "per_sec": 1.3311086992841328,
+        "error": null
+      },
+      "probes": [
+        {
+          "name": "window",
+          "predicate": "exists(role=Window)",
+          "outcome": true,
+          "eval_us": 67
+        },
+        {
+          "name": "frontmost",
+          "predicate": "frontmost(md.obsidian)",
+          "outcome": true,
+          "eval_us": 0
+        },
+        {
+          "name": "window_count_ge_1",
+          "predicate": "count(role=Window) >= 1",
+          "outcome": true,
+          "eval_us": 42
+        },
+        {
+          "name": "web_area",
+          "predicate": "exists(role=WebArea)",
+          "outcome": true,
+          "eval_us": 43
+        },
+        {
+          "name": "text_area",
+          "predicate": "exists(role=TextArea)",
+          "outcome": false,
+          "eval_us": 43
+        },
+        {
+          "name": "one_text_area",
+          "predicate": "count(role=TextArea) == 1",
+          "outcome": false,
+          "eval_us": 43
+        },
+        {
+          "name": "text_field",
+          "predicate": "exists(role=TextField)",
+          "outcome": false,
+          "eval_us": 42
+        },
+        {
+          "name": "focused_text_area",
+          "predicate": "focused(role=TextArea)",
+          "outcome": false,
+          "eval_us": 14
+        },
+        {
+          "name": "focused_text_field",
+          "predicate": "focused(role=TextField)",
+          "outcome": false,
+          "eval_us": 12
+        },
+        {
+          "name": "menu_new_note",
+          "predicate": "exists(role=MenuItem, title=\"New note\")",
+          "outcome": true,
+          "eval_us": 102
+        },
+        {
+          "name": "menu_file",
+          "predicate": "exists(role=MenuBarItem, title=\"File\")",
+          "outcome": true,
+          "eval_us": 45
+        },
+        {
+          "name": "buttons",
+          "predicate": "count(role=Button) > 0",
+          "outcome": true,
+          "eval_us": 43
+        },
+        {
+          "name": "groups_gt_50",
+          "predicate": "count(role=Group) > 50",
+          "outcome": true,
+          "eval_us": 57
+        }
+      ],
+      "notes": [
+        "quit after observing (the trial launched it)"
+      ]
+    }
+  ]
+}

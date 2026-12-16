@@ -1,0 +1,369 @@
+//! Building a session for a target: the headless fixture world, or this Mac.
+
+use crate::session::{LoadSummary, Loaded, Parts, StoreLoader};
+use fixture_app::{FixtureWorld, CONTACTS};
+use reflex_act::{ExecConfig, ManualKillSwitch};
+use reflex_ax::EventChecker;
+use reflex_gate::WordGate;
+use reflex_match::{CandidateItem, CandidateSource};
+use reflex_store::{
+    default_app_dirs, InstalledApp, SqliteStore, Startup, StartupReport, UserFiles,
+};
+use reflex_types::{
+    AppId, AxSource, Confirmer, Entity, ExecMode, InputSink, ObjectType, Recorder, ResolvedBy,
+    RoutineId, SlotType, SpeedMode, Store,
+};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Every app bundle in the standard app folders, from their `Info.plist`.
+pub fn installed_apps() -> Vec<InstalledApp> {
+    let mut out: Vec<InstalledApp> = Vec::new();
+    for dir in default_app_dirs() {
+        for a in reflex_ax::scan_url_schemes(&dir).apps {
+            if !out
+                .iter()
+                .any(|o| o.bundle_id.eq_ignore_ascii_case(&a.bundle_id))
+            {
+                out.push(InstalledApp {
+                    name: a.name,
+                    bundle_id: a.bundle_id,
+                    path: a.path,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Installed apps as names the matcher may hear after a verb.
+#[derive(Debug, Clone, Default)]
+pub struct AppCandidates(pub Vec<InstalledApp>);
+
+impl CandidateSource for AppCandidates {
+    fn candidates(&self, object: ObjectType) -> Vec<CandidateItem> {
+        if object != ObjectType::App {
+            return Vec::new();
+        }
+        self.0
+            .iter()
+            .map(|a| CandidateItem::app(&a.name, &a.bundle_id))
+            .collect()
+    }
+}
+
+/// The fixture's contacts as cached entities, so `{person}` slots resolve
+/// on the fixture target.
+pub fn fixture_entities() -> Vec<Entity> {
+    CONTACTS
+        .iter()
+        .map(|c| Entity {
+            name: c.name.to_owned(),
+            app: AppId::from(fixture_app::APP_ID),
+            kind: SlotType::Contact,
+            ids: [("user_id".to_owned(), c.id.to_owned())].into(),
+            resolved_by: ResolvedBy::Api,
+            last_used: None,
+        })
+        .collect()
+}
+
+fn summary_of(store: &SqliteStore, report: &StartupReport, sources: Vec<String>) -> LoadSummary {
+    let mut s = crate::session::summarize(store, sources);
+    s.skipped = report
+        .skipped
+        .iter()
+        .map(|i| {
+            let what = match &i.routine {
+                Some(r) => format!("{} ({r})", i.file.display()),
+                None => i.file.display().to_string(),
+            };
+            (what, i.message.clone())
+        })
+        .collect();
+    s.warnings = report
+        .warnings
+        .iter()
+        .chain(report.overrides.iter())
+        .map(|i| i.to_string())
+        .collect();
+    s
+}
+
+/// Loads the bundled maps (embedded in the build), the user's routes folder
+/// and `entities.yaml`, and an "open" routine for every installed app, with
+/// [`SqliteStore::load_at_start`].
+pub struct DiskLoader {
+    store: Arc<SqliteStore>,
+    startup: Startup,
+}
+
+impl DiskLoader {
+    /// A loader over the database at `db` (in memory when `None`), the
+    /// user's files when given, and the installed apps.
+    pub fn new(
+        db: Option<PathBuf>,
+        user: Option<UserFiles>,
+        apps: Vec<InstalledApp>,
+    ) -> Result<Self, String> {
+        let store = match db {
+            Some(p) => SqliteStore::open(p),
+            None => SqliteStore::open_in_memory(),
+        }
+        .map_err(|e| e.to_string())?;
+        if let Some(u) = &user {
+            // First run: the routes folder and a commented entities file.
+            let _ = u.create_missing();
+        }
+        Ok(DiskLoader {
+            store: Arc::new(store),
+            startup: Startup {
+                user,
+                installed_apps: apps,
+                verbose: false,
+            },
+        })
+    }
+}
+
+impl StoreLoader for DiskLoader {
+    fn load(&self) -> Result<Loaded, String> {
+        // Also syncs the vocabulary terms, with deterministic spoken forms
+        // for new ones.
+        let report = self
+            .store
+            .load_at_start_with_vocabulary(&self.startup, &reflex_match::vocab::spoken_forms)
+            .map_err(|e| e.to_string())?;
+        let mut sources = vec![format!(
+            "bundled maps (built in): {}",
+            report.bundled_maps.len()
+        )];
+        match &self.startup.user {
+            Some(u) => sources.push(format!(
+                "routes folder {}: {} files loaded",
+                u.routes_dir.display(),
+                report.user_files.len()
+            )),
+            None => sources.push("routes folder: not used".into()),
+        }
+        sources.push(format!("entities file: {} entries", report.entities));
+        sources.push(format!(
+            "generated \"open\" routines for installed apps: {}",
+            report.generated
+        ));
+        let summary = summary_of(&self.store, &report, sources);
+        Ok(Loaded {
+            store: self.store.clone(),
+            summary,
+        })
+    }
+
+    fn record_route(&self, routine: &RoutineId, route_key: &str, ok: bool, done_ms: Option<u64>) {
+        // A run that passed without a measured time is not evidence either
+        // way for the route's time-to-done.
+        match (ok, done_ms) {
+            (true, Some(ms)) => {
+                let _ = self.store.record_route_run(routine, route_key, true, ms);
+            }
+            (true, None) => {}
+            (false, _) => {
+                let _ = self.store.record_route_run(routine, route_key, false, 0);
+            }
+        }
+    }
+}
+
+impl DiskLoader {
+    /// The store's vocabulary, for the corrector and for learning.
+    pub fn terms(&self) -> Arc<dyn crate::vocab::TermStore> {
+        Arc::new(SqliteTerms(self.store.clone()))
+    }
+}
+
+/// [`crate::vocab::TermStore`] over the store.
+pub struct SqliteTerms(pub Arc<SqliteStore>);
+
+impl crate::vocab::TermStore for SqliteTerms {
+    fn version(&self) -> Option<u64> {
+        self.0.vocabulary_version().ok()
+    }
+
+    fn vocabulary(&self) -> Vec<reflex_types::Term> {
+        self.0.vocabulary().unwrap_or_default()
+    }
+
+    fn project_terms(&self, dir: &std::path::Path) -> Vec<reflex_types::Term> {
+        let Ok(terms) = reflex_store::project_terms(dir) else {
+            return Vec::new();
+        };
+        let _ = self
+            .0
+            .set_project_terms(dir, &terms, &reflex_match::vocab::spoken_forms);
+        terms
+    }
+
+    fn put_alias(&self, canonical: &str, alias: &reflex_types::Alias) -> bool {
+        match self
+            .0
+            .set_alias_confidence(canonical, &alias.heard, alias.confidence)
+        {
+            Ok(_) => true,
+            Err(reflex_types::StoreError::NotFound(_)) => {
+                matches!(self.0.add_alias(canonical, alias), Ok(None))
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn touch(&self, canonical: &str, now_unix_ms: u64) {
+        let _ = self.0.touch_term(canonical, now_unix_ms);
+    }
+
+    fn lacking_extra_forms(&self) -> Vec<reflex_types::Term> {
+        self.0.terms_without_extra_forms(None).unwrap_or_default()
+    }
+
+    fn add_spoken_forms(&self, canonical: &str, forms: &[String]) {
+        let _ = self.0.add_spoken_forms(canonical, forms);
+    }
+}
+
+/// The fixture target's loader: the bundled maps in an in-memory store,
+/// plus the fixture's contacts as entities. No user file, no installed app.
+pub struct FixtureLoader {
+    store: Arc<SqliteStore>,
+}
+
+impl FixtureLoader {
+    /// A fresh in-memory store.
+    pub fn new() -> Result<Self, String> {
+        Ok(FixtureLoader {
+            store: Arc::new(SqliteStore::open_in_memory().map_err(|e| e.to_string())?),
+        })
+    }
+}
+
+impl StoreLoader for FixtureLoader {
+    fn load(&self) -> Result<Loaded, String> {
+        let report = self
+            .store
+            .load_at_start(&Startup::default())
+            .map_err(|e| e.to_string())?;
+        for e in fixture_entities() {
+            self.store.put_entity(&e).map_err(|e| e.to_string())?;
+        }
+        let summary = summary_of(
+            &self.store,
+            &report,
+            vec![
+                format!("bundled maps (built in): {}", report.bundled_maps.len()),
+                "fixture contacts as entities".into(),
+            ],
+        );
+        Ok(Loaded {
+            store: self.store.clone(),
+            summary,
+        })
+    }
+}
+
+/// The parts of a session against the headless fixture world: nothing
+/// leaves this process. Real mode delivers into the world (drive mode).
+pub fn fixture_parts(
+    world: Arc<FixtureWorld>,
+    mode: ExecMode,
+    confirmer: Arc<dyn Confirmer>,
+    recorder: Arc<dyn Recorder>,
+) -> Result<Parts, String> {
+    let source: Arc<dyn AxSource> = world.clone();
+    let sink: Arc<dyn InputSink> = world;
+    Ok(Parts {
+        loader: Arc::new(FixtureLoader::new()?),
+        sink,
+        checker: Arc::new(EventChecker::new(source.clone())),
+        source,
+        gate: Arc::new(WordGate::new()),
+        confirmer,
+        kill: Arc::new(ManualKillSwitch::new()),
+        apps: None,
+        recorder,
+        transcriber: None,
+        speech_error: None,
+        sound_wait: None,
+        vocab: None,
+        planner: None,
+        candidates: None,
+        mode,
+        speed: SpeedMode::Fast,
+        exec_config: ExecConfig::default(),
+        on_load: None,
+    })
+}
+
+/// A pin of an app id to one process or one bundle copy (docs/PLAN.md rule
+/// 11), from `--pin app=pid` or `--pin-bundle app=path`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pin {
+    /// Only this process counts as the app.
+    Process(String, i32),
+    /// Launches and URL opens for the app use this bundle copy.
+    Bundle(String, PathBuf),
+}
+
+/// The parts of a session on this Mac: accessibility reader, input sink,
+/// kill switch (Esc twice) and app control from `reflex-act` and
+/// `reflex-ax`.
+#[cfg(target_os = "macos")]
+pub fn mac_parts(
+    loader: Arc<dyn StoreLoader>,
+    mode: ExecMode,
+    confirmer: Arc<dyn Confirmer>,
+    recorder: Arc<dyn Recorder>,
+    candidates: Option<Arc<dyn CandidateSource>>,
+    pins: &[Pin],
+) -> Parts {
+    use reflex_act::mac::{MacInput, MacKillSwitch};
+    use reflex_ax::MacAx;
+    let ax = Arc::new(MacAx::new());
+    let input = Arc::new(MacInput::new());
+    for p in pins {
+        match p {
+            Pin::Process(app, pid) => {
+                ax.pin_process(app.as_str(), *pid);
+                input.pin_process(app, *pid);
+            }
+            Pin::Bundle(app, path) => input.pin_bundle(app, path),
+        }
+    }
+    let on_load = {
+        let (ax, input) = (ax.clone(), input.clone());
+        Arc::new(move |store: &dyn Store| {
+            for m in store.app_maps().unwrap_or_default() {
+                ax.register(m.app.clone(), &m.bundle_id);
+                input.register(m.app.as_str(), &m.bundle_id);
+            }
+        })
+    };
+    let source: Arc<dyn AxSource> = ax.clone();
+    Parts {
+        loader,
+        sink: input.clone(),
+        checker: Arc::new(EventChecker::new(source.clone()).with_quick(ax)),
+        source,
+        gate: Arc::new(WordGate::new()),
+        confirmer,
+        kill: Arc::new(MacKillSwitch::start()),
+        apps: Some(input),
+        recorder,
+        transcriber: None,
+        speech_error: None,
+        sound_wait: None,
+        vocab: None,
+        planner: None,
+        candidates,
+        mode,
+        speed: SpeedMode::Balanced,
+        exec_config: ExecConfig::default(),
+        on_load: Some(on_load),
+    }
+}

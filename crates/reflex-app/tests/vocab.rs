@@ -1,0 +1,471 @@
+//! Vocabulary correction (D35) through the session, against the headless
+//! fixture world, with fakes for the stored terms, the screen, the
+//! spoken-forms job and the fallback. The matcher's own corrector does the
+//! correcting.
+
+use fixture_app::FixtureWorld;
+use reflex_act::MemoryRecorder;
+use reflex_app::setup::fixture_parts;
+use reflex_app::vocab::{ScreenTerms, SpokenFormsSource, TermStore, VocabParts, VocabularyPlanner};
+use reflex_app::{Input, Session, Status, UiEvent};
+use reflex_types::{
+    ActionRecord, Alias, AliasOrigin, AudioClip, AxTree, CancelToken, Confirmer, CorrectionRecord,
+    ExecMode, Feedback, GateDecision, GateInput, LlmUsage, Observer, PlanError, PlanEvent,
+    PlanRequest, Recorder, RequestRecord, SafetyGate, Term, TermSource, Tier, Transcriber,
+    TranscriptEvent, TranscriptUpdate, VoiceError,
+};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Stored terms in memory; records what the session persists.
+#[derive(Default)]
+struct Terms {
+    terms: Mutex<Vec<Term>>,
+    version: AtomicUsize,
+    aliases: Mutex<Vec<(String, Alias)>>,
+    touched: Mutex<Vec<String>>,
+    lacking: Mutex<Vec<Term>>,
+    forms_added: Mutex<Vec<String>>,
+}
+
+impl TermStore for Terms {
+    fn version(&self) -> Option<u64> {
+        Some(self.version.load(Ordering::SeqCst) as u64)
+    }
+    fn vocabulary(&self) -> Vec<Term> {
+        self.terms.lock().unwrap().clone()
+    }
+    fn project_terms(&self, _dir: &Path) -> Vec<Term> {
+        Vec::new()
+    }
+    fn put_alias(&self, canonical: &str, alias: &Alias) -> bool {
+        self.aliases
+            .lock()
+            .unwrap()
+            .push((canonical.into(), alias.clone()));
+        true
+    }
+    fn touch(&self, canonical: &str, _now: u64) {
+        self.touched.lock().unwrap().push(canonical.into());
+    }
+    fn lacking_extra_forms(&self) -> Vec<Term> {
+        self.lacking.lock().unwrap().clone()
+    }
+    fn add_spoken_forms(&self, canonical: &str, _forms: &[String]) {
+        self.forms_added.lock().unwrap().push(canonical.into());
+        self.lacking
+            .lock()
+            .unwrap()
+            .retain(|t| t.canonical != canonical);
+    }
+}
+
+/// The screen shows these terms.
+struct Screen(Vec<Term>);
+
+impl ScreenTerms for Screen {
+    fn terms_on_screen(&self, _previous: &[Term], _tree: &AxTree) -> Vec<Term> {
+        self.0.clone()
+    }
+}
+
+/// A gate that allows everything: the correction alone must force the
+/// prompt.
+struct AllowAll;
+
+impl SafetyGate for AllowAll {
+    fn assess(&self, _input: &GateInput) -> GateDecision {
+        GateDecision::allow()
+    }
+}
+
+struct Answer {
+    yes: bool,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Confirmer for Answer {
+    fn confirm(&self, description: &str, _d: &GateDecision) -> bool {
+        self.asked.lock().unwrap().push(description.into());
+        self.yes
+    }
+}
+
+#[derive(Default)]
+struct Mic;
+
+impl Transcriber for Mic {
+    fn start(&self) -> Result<Receiver<TranscriptEvent>, VoiceError> {
+        let (tx, rx) = mpsc::channel();
+        std::mem::forget(tx);
+        Ok(rx)
+    }
+    fn stop(&self) {}
+    fn last_utterance_audio(&self) -> Option<AudioClip> {
+        None
+    }
+}
+
+#[derive(Default)]
+struct Rec {
+    inner: MemoryRecorder,
+    corrections: Mutex<Vec<CorrectionRecord>>,
+}
+
+impl Recorder for Rec {
+    fn record(&self, r: &ActionRecord) {
+        self.inner.record(r);
+    }
+    fn record_request(&self, r: &RequestRecord) {
+        self.inner.record_request(r);
+    }
+    fn record_correction(&self, r: &CorrectionRecord) {
+        self.corrections.lock().unwrap().push(r.clone());
+    }
+}
+
+struct H {
+    session: Session,
+    events: Arc<Mutex<Vec<UiEvent>>>,
+    world: Arc<FixtureWorld>,
+    answer: Arc<Answer>,
+    terms: Arc<Terms>,
+    rec: Arc<Rec>,
+}
+
+fn alias_term(canonical: &str, heard: &str, source: TermSource) -> Term {
+    let mut t = Term::new(canonical, source);
+    t.aliases.push(Alias {
+        heard: heard.into(),
+        confidence: 0.9,
+        learned_from: AliasOrigin::HandWritten,
+    });
+    t
+}
+
+fn harness(
+    mode: ExecMode,
+    yes: bool,
+    stored: Vec<Term>,
+    screen: Vec<Term>,
+    tweak: impl FnOnce(&mut reflex_app::Parts),
+) -> H {
+    let world = Arc::new(FixtureWorld::new());
+    let answer = Arc::new(Answer {
+        yes,
+        asked: Mutex::new(Vec::new()),
+    });
+    let rec = Arc::new(Rec::default());
+    let terms = Arc::new(Terms::default());
+    *terms.terms.lock().unwrap() = stored;
+    let mut parts = fixture_parts(world.clone(), mode, answer.clone(), rec.clone()).unwrap();
+    parts.gate = Arc::new(AllowAll);
+    parts.transcriber = Some(Arc::new(Mic));
+    parts.vocab = Some(VocabParts {
+        terms: Some(terms.clone()),
+        screen: Some(Arc::new(Screen(screen))),
+        ..VocabParts::default()
+    });
+    tweak(&mut parts);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = {
+        let e = events.clone();
+        Arc::new(move |x: UiEvent| e.lock().unwrap().push(x))
+    };
+    H {
+        session: Session::new(parts, sink).unwrap(),
+        events,
+        world,
+        answer,
+        terms,
+        rec,
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+impl H {
+    fn say(&mut self, text: &str) {
+        self.session.handle(Input::TalkDown);
+        // The screen is read in the background at key down.
+        std::thread::sleep(Duration::from_millis(100));
+        let ev = |u| {
+            Input::Transcript(TranscriptEvent {
+                at_unix_ms: now(),
+                update: u,
+            })
+        };
+        self.session
+            .handle(ev(TranscriptUpdate::Partial(text.into())));
+        self.session.handle(Input::TalkUp);
+        self.session.handle(ev(TranscriptUpdate::EndOfUtterance));
+        self.session
+            .handle(ev(TranscriptUpdate::Final(text.into())));
+    }
+    fn events(&self) -> Vec<UiEvent> {
+        self.events.lock().unwrap().clone()
+    }
+    fn corrected(&self) -> bool {
+        self.events()
+            .iter()
+            .any(|e| matches!(e, UiEvent::Corrected(_)))
+    }
+    fn asked(&self) -> Vec<String> {
+        self.answer.asked.lock().unwrap().clone()
+    }
+}
+
+const MISHEARD: &str = "send hello to marie garcia in fixture";
+const RIGHT: &str = "send hello to maria garcia in fixture";
+
+fn maria() -> Vec<Term> {
+    vec![alias_term(
+        "Maria Garcia",
+        "marie garcia",
+        TermSource::Entity,
+    )]
+}
+
+#[test]
+fn a_correction_on_an_irreversible_target_forces_the_prompt_even_when_the_gate_allows() {
+    let mut h = harness(ExecMode::Drive, false, maria(), vec![], |_| {});
+    h.say(MISHEARD);
+    assert!(h.corrected(), "{:?}", h.events());
+    let asked = h.asked();
+    assert_eq!(asked.len(), 1, "{:?}", h.events());
+    assert!(
+        asked[0].contains("Maria Garcia") && asked[0].contains("marie garcia"),
+        "{asked:?}"
+    );
+    assert!(
+        h.world.sent_messages().is_empty(),
+        "declined: nothing delivered"
+    );
+    assert!(h.world.action_log().is_empty());
+    assert_eq!(h.rec.inner.requests().len(), 1);
+    assert!(!h.rec.inner.requests()[0].ok);
+}
+
+#[test]
+fn without_a_correction_the_gate_alone_decides() {
+    let mut h = harness(ExecMode::Drive, false, maria(), vec![], |_| {});
+    h.say(RIGHT);
+    assert!(!h.corrected());
+    assert!(
+        h.asked().is_empty(),
+        "the gate allowed and nothing was corrected"
+    );
+    assert_eq!(h.world.sent_messages().len(), 1);
+}
+
+#[test]
+fn dry_run_shows_the_same_prompt() {
+    let mut h = harness(ExecMode::DryRun, false, maria(), vec![], |_| {});
+    h.say(MISHEARD);
+    assert_eq!(h.asked().len(), 1, "{:?}", h.events());
+    assert!(h.world.action_log().is_empty());
+}
+
+#[test]
+fn a_term_from_the_screen_never_becomes_the_target_of_an_irreversible_action() {
+    // The only way "marie garcia" becomes "Maria Garcia" here is a term
+    // read from the screen.
+    let screen = vec![alias_term(
+        "Maria Garcia",
+        "marie garcia",
+        TermSource::OnScreen,
+    )];
+    let mut h = harness(ExecMode::Drive, true, vec![], screen, |_| {});
+    h.say(MISHEARD);
+    assert!(!h.corrected(), "{:?}", h.events());
+    assert!(h.world.sent_messages().is_empty(), "{:?}", h.events());
+    assert!(h.asked().is_empty());
+    assert!(matches!(
+        h.events().last(),
+        Some(UiEvent::Status(Status::Failed(_)))
+    ));
+    // Control: the same screen term does correct a reversible request, so
+    // the refusal above is the guard, not a term that never arrived.
+    h.say("open the fixture conversation with marie garcia");
+    assert!(h.corrected(), "{:?}", h.events());
+}
+
+#[test]
+fn typed_requests_are_not_corrected() {
+    let mut h = harness(ExecMode::Drive, false, maria(), vec![], |_| {});
+    h.session.handle(Input::Typed(MISHEARD.into()));
+    assert!(!h.corrected());
+    assert!(h.rec.corrections.lock().unwrap().is_empty());
+}
+
+#[test]
+fn each_spoken_request_records_its_correction_and_success_reinforces_the_alias() {
+    let mut h = harness(ExecMode::Drive, true, maria(), vec![], |_| {});
+    h.say(MISHEARD);
+    assert_eq!(h.world.sent_messages().len(), 1, "{:?}", h.events());
+    let recs = h.rec.corrections.lock().unwrap().clone();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].raw, MISHEARD);
+    assert!(recs[0].corrected.contains("Maria Garcia"));
+    assert_eq!(recs[0].request_id, h.rec.inner.requests()[0].request_id);
+    let aliases = h.terms.aliases.lock().unwrap().clone();
+    assert!(
+        aliases
+            .iter()
+            .any(|(c, a)| c == "Maria Garcia" && a.confidence > 0.9),
+        "{aliases:?}"
+    );
+    assert!(h
+        .terms
+        .touched
+        .lock()
+        .unwrap()
+        .contains(&"Maria Garcia".to_string()));
+}
+
+#[test]
+fn undo_after_the_action_ran_reverses_nothing_and_lowers_the_alias() {
+    let mut h = harness(ExecMode::Drive, true, maria(), vec![], |_| {});
+    h.say(MISHEARD);
+    let sent = h.world.sent_messages().len();
+    let requests = h.rec.inner.requests().len();
+    h.say("undo that");
+    assert_eq!(
+        h.world.sent_messages().len(),
+        sent,
+        "nothing is reversed or re-sent"
+    );
+    assert_eq!(
+        h.rec.inner.requests().len(),
+        requests,
+        "an undo is not a request"
+    );
+    let aliases = h.terms.aliases.lock().unwrap().clone();
+    let last = aliases.last().unwrap();
+    assert_eq!(last.0, "Maria Garcia");
+    assert!(last.1.confidence < 0.9, "{aliases:?}");
+    let recs = h.rec.corrections.lock().unwrap().clone();
+    assert!(recs.last().unwrap().undone);
+    assert!(h
+        .events()
+        .iter()
+        .any(|e| matches!(e, UiEvent::Notice(n) if n.contains("not reversed"))));
+}
+
+#[test]
+fn a_typed_edit_of_the_transcript_teaches_a_user_correction() {
+    let mut h = harness(
+        ExecMode::DryRun,
+        true,
+        vec![Term::new("Maria Garcia", TermSource::Entity)],
+        vec![],
+        |_| {},
+    );
+    h.say("open the fixture conversation with mario garcio");
+    h.session.handle(Input::Edit(
+        "open the fixture conversation with Maria Garcia".into(),
+    ));
+    let aliases = h.terms.aliases.lock().unwrap().clone();
+    assert!(
+        aliases
+            .iter()
+            .any(|(c, a)| c == "Maria Garcia" && a.learned_from == AliasOrigin::UserCorrection),
+        "{aliases:?}"
+    );
+}
+
+/// Records the vocabulary it was given.
+#[derive(Default)]
+struct VocabPlanner(Mutex<Vec<Vec<String>>>);
+
+impl VocabularyPlanner for VocabPlanner {
+    fn plan_with_vocabulary(
+        &self,
+        _r: &PlanRequest,
+        _o: &dyn Observer,
+        _c: &CancelToken,
+        _e: &mut dyn FnMut(PlanEvent) -> Feedback,
+        v: &reflex_plan::Vocabulary,
+    ) -> Result<LlmUsage, PlanError> {
+        self.0
+            .lock()
+            .unwrap()
+            .push(v.terms.iter().map(|t| t.canonical.clone()).collect());
+        Ok(LlmUsage::default())
+    }
+}
+
+#[test]
+fn the_fallback_gets_the_vocabulary() {
+    let vp = Arc::new(VocabPlanner::default());
+    let v = vp.clone();
+    let provider = reflex_plan::ScriptedProvider::new();
+    let planner = Arc::new(reflex_plan::TextPlanner::new(
+        Arc::new(provider),
+        reflex_plan::PlannerConfig::default(),
+    ));
+    let mut h = harness(ExecMode::DryRun, false, maria(), vec![], move |p| {
+        p.planner = Some(planner);
+        if let Some(vocab) = p.vocab.as_mut() {
+            vocab.planner = Some(v);
+        }
+    });
+    h.say("rearrange the zebra sock drawer");
+    let seen = vp.0.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{:?}", h.events());
+    assert!(seen[0].contains(&"Maria Garcia".to_string()));
+    assert_eq!(h.rec.inner.requests()[0].tier, Tier::Plan);
+}
+
+/// Records which names it was asked about.
+#[derive(Default)]
+struct Forms(Mutex<Vec<String>>);
+
+impl SpokenFormsSource for Forms {
+    fn extra_forms(&self, terms: &[Term]) -> (Vec<(String, Vec<String>)>, Option<String>) {
+        let mut asked = self.0.lock().unwrap();
+        asked.extend(terms.iter().map(|t| t.canonical.clone()));
+        (
+            terms
+                .iter()
+                .map(|t| (t.canonical.clone(), vec![t.canonical.to_lowercase()]))
+                .collect(),
+            None,
+        )
+    }
+}
+
+#[test]
+fn the_spoken_forms_job_sends_only_public_names() {
+    let forms = Arc::new(Forms::default());
+    let f = forms.clone();
+    let h = harness(ExecMode::DryRun, false, vec![], vec![], move |p| {
+        if let Some(vocab) = p.vocab.as_mut() {
+            vocab.forms = Some(f);
+            vocab.forms_every = Duration::from_millis(20);
+        }
+    });
+    *h.terms.lacking.lock().unwrap() = vec![
+        Term::new("Obsidian", TermSource::InstalledApp),
+        Term::new("Maria Garcia", TermSource::Entity),
+        Term::new("NextJS", TermSource::Project),
+        Term::new("Secret Plan", TermSource::User),
+    ];
+    std::thread::sleep(Duration::from_millis(400));
+    let asked = forms.0.lock().unwrap().clone();
+    assert!(asked.contains(&"Obsidian".to_string()) && asked.contains(&"NextJS".to_string()));
+    assert!(
+        !asked.contains(&"Maria Garcia".to_string()),
+        "a person's name never leaves"
+    );
+    assert!(!asked.contains(&"Secret Plan".to_string()));
+    assert_eq!(h.terms.forms_added.lock().unwrap().len(), 2);
+}

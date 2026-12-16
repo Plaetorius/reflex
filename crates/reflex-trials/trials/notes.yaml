@@ -1,0 +1,39 @@
+# Trial routines for Apple Notes (D29). Loaded by reflex-trials only, with
+# reflex-store's parser. Not an app map and not in maps/.
+#
+# Every route is additive: it creates a NEW note and types one marked line,
+# "Reflex trial <unix ms>", into that note. Nothing that existed before the
+# trial is touched. The new-note check ("an empty text area has focus") is
+# what keeps the typing step off an existing note: the type step only runs
+# once it passed. The runner also refuses to start a run while that check
+# already holds, because amendment 2 would skip the new-note step.
+
+- id: trial.notes.new_note
+  verb: type
+  triggers:
+    - "write a reflex trial note in notes"
+    - "new reflex trial note"
+  negatives:
+    - "delete the reflex trial note"
+    - "read my notes"
+  opposites:
+    - "delete the reflex trial note"
+  slots:
+    line: { type: String, resolve: literal, missing: ask }
+  goal: 'value(role=TextArea) contains "{line}"'
+  reversible: true
+  status: shadow
+  valid_for: { app: com.apple.Notes }
+  routes:
+    - via: ui # keyboard: cmd+n, then typed text
+      steps:
+        - { launch: com.apple.Notes, expect: 'frontmost(com.apple.Notes)', timeout_ms: 15000 }
+        - { press: cmd+n, expect: 'focused(role=TextArea) && !(focused.value contains "Reflex trial")', timeout_ms: 20000 }
+        - { type: "{line}", expect: 'value(role=TextArea) contains "{line}"', timeout_ms: 20000 }
+    - via: ui # accessibility: File > New Note pressed by AX, then typed text
+      steps:
+        - { launch: com.apple.Notes, expect: 'frontmost(com.apple.Notes)', timeout_ms: 15000 }
+        - ax_press: { role: MenuItem, title: "New Note" }
+          expect: 'focused(role=TextArea) && !(focused.value contains "Reflex trial")'
+          timeout_ms: 20000
+        - { type: "{line}", expect: 'value(role=TextArea) contains "{line}"', timeout_ms: 20000 }

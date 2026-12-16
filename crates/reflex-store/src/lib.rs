@@ -33,6 +33,7 @@
 mod schema;
 mod sqlite;
 mod startup;
+mod vocab;
 mod yaml;
 
 pub use schema::SCHEMA_VERSION;
@@ -40,6 +41,9 @@ pub use sqlite::{default_path, AppRouteTimes, SqliteStore, KEPT_DURATIONS, KEPT_
 pub use startup::{
     bundled_map_files, default_app_dirs, open_routines, parse_entities, InstalledApp, Startup,
     StartupReport, UserFiles, ENTITIES_TEMPLATE,
+};
+pub use vocab::{
+    project_key, project_terms, SpokenForms, HAND_WRITTEN_CONFIDENCE, MAX_PROJECT_TERMS,
 };
 pub use yaml::{
     apply_trust, check_doc, parse_yaml, parse_yaml_file, parse_yaml_file_with_trust, FileIssue,

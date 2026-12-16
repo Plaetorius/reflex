@@ -32,12 +32,14 @@ mod budget;
 mod http;
 
 pub use budget::{
-    ledger_line, worst_case_cost, year_month, BudgetLimits, BudgetWarning, Period, SpendGuard,
-    SpendRecord, SpendReport, LEDGER_FILE,
+    ledger_line, worst_case_cost, year_month, BudgetLimits, BudgetWarning, Period, PlanningTurn,
+    SpendGuard, SpendRecord, SpendReport, LEDGER_FILE, PLANNING_QUIET_MS,
 };
 
 #[cfg(feature = "anthropic")]
-pub use http::{default_key_source, AnthropicProvider, AnthropicSession, TurnTiming};
+pub use http::{
+    default_key_source, generate_spoken_forms, AnthropicProvider, AnthropicSession, TurnTiming,
+};
 
 use reflex_types::{LlmError, LlmUsage, SessionConfig};
 use serde_json::{json, Map, Value};

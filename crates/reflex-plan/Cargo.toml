@@ -28,5 +28,9 @@ fixture-app.workspace = true
 name = "ask"
 required-features = ["anthropic"]
 
+[[example]]
+name = "spoken"
+required-features = ["anthropic"]
+
 [lints]
 workspace = true

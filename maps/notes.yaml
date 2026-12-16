@@ -1,0 +1,74 @@
+# App map of Apple Notes for macOS.
+#
+# Written from the real-app trial of 2026-12-15 (crates/reflex-trials,
+# README "Results", trial file trials/notes.yaml). Bundle id com.apple.Notes
+# as used by that trial's launch steps.
+#
+# What is unverified:
+# - Keyboard route (ui#0): 1 pass in 2 runs (results act-notes-1.json,
+#   act-notes-2.json); the second run's check failed after cmd+n.
+# - Menu route (ui#1): never run.
+# - Reading Notes needs raised accessibility limits: under the default
+#   MacAx limits (3000 nodes, 2 s) the editor and the menu bar are never
+#   read, because a note table of about 4000 nodes comes first. The trial
+#   used a 10 s budget and 20000 nodes.
+# - The new-note check now reads "the focused text area is empty"
+#   (focused.value == ""), which the trial could not write; it ran with
+#   "the focused text area lacks the trial mark".
+#
+# No "open Notes" routine here: the store generates "open / launch / switch
+# to Notes" from the installed app (a direct launch by bundle id), and the
+# trial's launch step passed.
+
+app: notes
+bundle_id: com.apple.Notes
+names: [Notes, Apple Notes]
+url_schemes: []
+entities: []
+
+landmarks:
+  - { name: new_note, selector: { role: MenuItem, title: "New Note" }, shortcut: cmd+n }
+
+routines:
+  - id: notes.new_note_with_text
+    verb: type # no "new" or "create" frame exists (see maps/README.md)
+    triggers:
+      - "new apple note saying {text}"
+      - "write {text} in a new apple note"
+      - "make a note in notes that says {text}"
+    negatives:
+      - "delete the apple note"
+      - "read my apple notes"
+      - "search apple notes for {text}"
+    slots:
+      text: { type: String, resolve: literal, missing: ask }
+    # Closest true statement: it cannot say "in a new note", so an open note
+    # already holding the text satisfies it.
+    goal: 'value(role=TextArea) contains "{text}"'
+    reversible: true # an added note; deleting it undoes it
+    # unverified: needs a live check (keyboard route 1 of 2, menu route never
+    # run, default accessibility limits too low for Notes)
+    status: shadow
+    valid_for: { app: notes }
+    routes:
+      - via: ui # ui#0, keyboard
+        steps:
+          - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
+          # always: never skipped, or the typing would land in an existing note
+          - press: cmd+n
+            always: true
+            expect: 'focused(role=TextArea) && focused.value == ""'
+            timeout_ms: 20000
+          - type: "{text}"
+            expect: 'value(role=TextArea) contains "{text}"'
+            timeout_ms: 20000
+      - via: ui # ui#1, File > New Note pressed by accessibility
+        steps:
+          - { launch: com.apple.Notes, expect: 'frontmost(notes)', timeout_ms: 15000 }
+          - ax_press: { role: MenuItem, title: "New Note" }
+            always: true
+            expect: 'focused(role=TextArea) && focused.value == ""'
+            timeout_ms: 20000
+          - type: "{text}"
+            expect: 'value(role=TextArea) contains "{text}"'
+            timeout_ms: 20000

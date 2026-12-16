@@ -1,0 +1,242 @@
+{
+  "command": "cargo run -p reflex-trials -- act --apps obsidian --runs 3 --real --tag obsidian --i-understand-this-drives-real-apps (trial file and guard before the \"lacks the trial mark\" change)",
+  "machine": "Apple M4 (this development machine)",
+  "measured_unix_ms": 1797379050732,
+  "results": {
+    "summary": [
+      {
+        "app": "obsidian",
+        "route": "ui#0 press(cmd+n) > type",
+        "mode": "drive",
+        "runs": 3,
+        "ok": 1,
+        "time_to_done_ms": {
+          "n": 1,
+          "p50": 1496.0,
+          "p95": 1496.0,
+          "min": 1496.0,
+          "max": 1496.0
+        },
+        "time_to_first_action_ms": {
+          "n": 1,
+          "p50": 70.0,
+          "p95": 70.0,
+          "min": 70.0,
+          "max": 70.0
+        },
+        "skipped": 0,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "done",
+            1
+          ],
+          [
+            "guard_holds_new_step_would_be_skipped",
+            2
+          ]
+        ]
+      },
+      {
+        "app": "obsidian",
+        "route": "ui#1 ax_press(MenuItem) > type",
+        "mode": "drive",
+        "runs": 3,
+        "ok": 0,
+        "time_to_done_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "time_to_first_action_ms": {
+          "n": 0,
+          "p50": null,
+          "p95": null,
+          "min": null,
+          "max": null
+        },
+        "skipped": 0,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "guard_holds_new_step_would_be_skipped",
+            3
+          ]
+        ]
+      }
+    ],
+    "runs": [
+      {
+        "app": "obsidian",
+        "routine": "trial.obsidian.new_note",
+        "route": "ui#0 press(cmd+n) > type",
+        "mode": "drive",
+        "run": 1,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 1496,
+        "time_to_first_action_ms": 70,
+        "elapsed_ms": 1495,
+        "steps_run": 3,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 50.091,
+            "app_response_ms": 0.0,
+            "feedback_ms": 117.674
+          },
+          {
+            "index": 1,
+            "action": "press(cmd+n)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 148.983,
+            "app_response_ms": 32.941,
+            "feedback_ms": 177.034
+          },
+          {
+            "index": 2,
+            "action": "type",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 86.984,
+            "app_response_ms": 0.0,
+            "feedback_ms": 66.923
+          }
+        ],
+        "line_found": "focused",
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "obsidian",
+        "routine": "trial.obsidian.new_note",
+        "route": "ui#0 press(cmd+n) > type",
+        "mode": "drive",
+        "run": 2,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "line_found": "-",
+        "refused": "guard_holds_new_step_would_be_skipped",
+        "unexpected": null
+      },
+      {
+        "app": "obsidian",
+        "routine": "trial.obsidian.new_note",
+        "route": "ui#0 press(cmd+n) > type",
+        "mode": "drive",
+        "run": 3,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "line_found": "-",
+        "refused": "guard_holds_new_step_would_be_skipped",
+        "unexpected": null
+      },
+      {
+        "app": "obsidian",
+        "routine": "trial.obsidian.new_note",
+        "route": "ui#1 ax_press(MenuItem) > type",
+        "mode": "drive",
+        "run": 1,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "line_found": "-",
+        "refused": "guard_holds_new_step_would_be_skipped",
+        "unexpected": null
+      },
+      {
+        "app": "obsidian",
+        "routine": "trial.obsidian.new_note",
+        "route": "ui#1 ax_press(MenuItem) > type",
+        "mode": "drive",
+        "run": 2,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "line_found": "-",
+        "refused": "guard_holds_new_step_would_be_skipped",
+        "unexpected": null
+      },
+      {
+        "app": "obsidian",
+        "routine": "trial.obsidian.new_note",
+        "route": "ui#1 ax_press(MenuItem) > type",
+        "mode": "drive",
+        "run": 3,
+        "status": "not_run",
+        "ok": false,
+        "time_to_done_ms": null,
+        "time_to_first_action_ms": null,
+        "elapsed_ms": 0,
+        "steps_run": 0,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [],
+        "line_found": "-",
+        "refused": "guard_holds_new_step_would_be_skipped",
+        "unexpected": null
+      }
+    ],
+    "cleanup": [
+      "obsidian: launched by the trial, quit done",
+      "previous frontmost app brought back: yes"
+    ],
+    "stopped": null
+  }
+}

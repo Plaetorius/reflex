@@ -289,3 +289,52 @@ fn missing_helper_is_a_clear_error() {
     };
     assert!(msg.contains("build-helper.sh"), "{msg}");
 }
+
+#[test]
+fn sound_vectors_follow_the_final_and_are_deterministic() {
+    let t = fake(&[], speech(400));
+    t.wait_ready(WAIT).unwrap();
+    let rx = t.start().unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    t.stop();
+    assert_eq!(finals(&collect(&rx)), vec!["open slack".to_string()]);
+    let sound = t.wait_utterance_sound(WAIT).expect("sound after the final");
+    assert_eq!(t.last_utterance_sound(), Some(sound.clone()));
+    assert_eq!(sound.encoder, reflex_voice::fake::ENCODER);
+    let words: Vec<&str> = sound.words.iter().map(|w| w.word.as_str()).collect();
+    assert_eq!(words, ["open", "slack"]);
+    let open = reflex_voice::fake::word_vector("open");
+    let slack = reflex_voice::fake::word_vector("slack");
+    assert_eq!(sound.words[0].vector, open);
+    assert_eq!(sound.words[1].vector, slack);
+    assert_eq!((sound.words[1].start_ms, sound.words[1].end_ms), (100, 200));
+    let mean: Vec<f32> = open
+        .iter()
+        .zip(&slack)
+        .map(|(a, b)| (a + b) / 2.0)
+        .collect();
+    assert_eq!(sound.utterance, mean);
+    assert_eq!(
+        sound.span(0, 1).map(|v| v.len()),
+        Some(reflex_voice::fake::DIM)
+    );
+
+    // The next key press clears it until its own vectors arrive.
+    let rx = t.start().unwrap();
+    assert_eq!(t.last_utterance_sound(), None);
+    std::thread::sleep(Duration::from_millis(300));
+    t.stop();
+    let _ = collect(&rx);
+    assert!(t.wait_utterance_sound(WAIT).is_some());
+}
+
+#[test]
+fn tap_with_no_speech_has_no_sound_vectors() {
+    let t = fake(&[], silence());
+    t.wait_ready(WAIT).unwrap();
+    let rx = t.start().unwrap();
+    t.stop();
+    let _ = collect(&rx);
+    assert_eq!(t.wait_utterance_sound(WAIT), None);
+    assert_eq!(t.last_utterance_sound(), None);
+}

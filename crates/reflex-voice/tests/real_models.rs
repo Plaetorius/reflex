@@ -143,3 +143,133 @@ fn real_models_on_synthetic_speech() {
         words.wer() * 100.0
     );
 }
+
+fn say_voice(
+    text: &str,
+    voice: &str,
+    rate: Option<u32>,
+    dir: &std::path::Path,
+    name: &str,
+) -> Vec<f32> {
+    let wav = dir.join(format!("{name}.wav"));
+    let mut cmd = Command::new("say");
+    cmd.args([
+        "-v",
+        voice,
+        "--file-format=WAVE",
+        "--data-format=LEI16@16000",
+        "-o",
+    ])
+    .arg(&wav);
+    if let Some(r) = rate {
+        cmd.args(["-r", &r.to_string()]);
+    }
+    assert!(cmd.arg(text).status().expect("say runs").success());
+    let s = reflex_voice::audio::read_wav_16k(&wav).unwrap();
+    let _ = std::fs::remove_file(&wav);
+    let mut v = vec![0.0f32; LEAD_MS * 16];
+    v.extend(s);
+    v
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    let dot: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| f64::from(*x) * f64::from(*y))
+        .sum();
+    let na: f64 = a.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+    let nb: f64 = b.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+    dot / (na * nb)
+}
+
+/// One press over `samples`: the final text, the time from the final's
+/// arrival to the sound vectors being available, and the vectors.
+fn press_with_sound(samples: Vec<f32>) -> (String, f64, reflex_voice::UtteranceSound) {
+    let hold = Duration::from_millis(samples.len() as u64 / 16 + TAIL_MS);
+    let t = LocalTranscriber::new(TranscriberConfig {
+        input: Input::Samples(Arc::from(samples)),
+        ..TranscriberConfig::default()
+    })
+    .expect("models and helper installed");
+    t.wait_ready(Duration::from_secs(600)).unwrap();
+    let rx = t.start().unwrap();
+    std::thread::scope(|s| {
+        let sound = s.spawn(|| {
+            let v = t.wait_utterance_sound(Duration::from_secs(60));
+            (Instant::now(), v)
+        });
+        let finals = s.spawn(move || {
+            rx.into_iter()
+                .filter_map(|e| match e.update {
+                    TranscriptUpdate::Final(f) => Some((Instant::now(), f)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        std::thread::sleep(hold);
+        t.stop();
+        let finals = finals.join().unwrap();
+        let (sound_at, sound) = sound.join().unwrap();
+        let (final_at, _) = finals.last().cloned().expect("a final");
+        let text = finals
+            .into_iter()
+            .map(|(_, f)| f)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let extra = sound_at.saturating_duration_since(final_at).as_secs_f64() * 1000.0;
+        (text, extra, sound.expect("sound vectors"))
+    })
+}
+
+#[test]
+#[ignore = "needs the speech models and the helper"]
+fn real_sound_vectors_on_synthetic_speech() {
+    let dir = std::env::temp_dir().join(format!("reflex-voice-sound-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = "message Jack on Slack";
+    let b = "open System Settings";
+    let clips = [
+        ("A Samantha", say_voice(a, "Samantha", None, &dir, "a1")),
+        (
+            "A Samantha fast",
+            say_voice(a, "Samantha", Some(230), &dir, "a2"),
+        ),
+        ("A Daniel", say_voice(a, "Daniel", None, &dir, "a3")),
+        ("B Samantha", say_voice(b, "Samantha", None, &dir, "b1")),
+        ("B Daniel", say_voice(b, "Daniel", None, &dir, "b3")),
+    ];
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut sounds = Vec::new();
+    for (name, samples) in clips {
+        let (text, extra_ms, sound) = press_with_sound(samples);
+        println!(
+            "{name}: final {text:?}; sound ready {extra_ms:.0} ms after the final; dim {}; words {:?}",
+            sound.utterance.len(),
+            sound
+                .words
+                .iter()
+                .map(|w| format!("{} {}-{} ms", w.word, w.start_ms, w.end_ms))
+                .collect::<Vec<_>>()
+        );
+        assert!(!sound.utterance.is_empty());
+        sounds.push((name, sound));
+    }
+    println!("synthetic speech (macOS say), not the human's voice; utterance vector cosine:");
+    for i in 0..sounds.len() {
+        for j in i + 1..sounds.len() {
+            println!(
+                "  {:<16} vs {:<16} {:.3}",
+                sounds[i].0,
+                sounds[j].0,
+                cosine(&sounds[i].1.utterance, &sounds[j].1.utterance)
+            );
+        }
+    }
+    let same = cosine(&sounds[0].1.utterance, &sounds[1].1.utterance);
+    let different = cosine(&sounds[0].1.utterance, &sounds[3].1.utterance);
+    assert!(
+        same > different,
+        "same phrase {same:.3} vs different {different:.3}"
+    );
+}

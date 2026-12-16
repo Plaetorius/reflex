@@ -14,13 +14,15 @@
 //! was cancelled costs one new connection on the next turn.
 
 use super::{
-    http_error, worst_case_cost, AnthropicConfig, Conversation, SpendGuard, SpendRecord,
-    SseDecoder, StreamFold, StreamItem, TurnUsage, API_VERSION, KEY_ENV_VAR, PROVIDER_NAME,
+    http_error, worst_case_cost, AnthropicConfig, Conversation, PlanningTurn, SpendGuard,
+    SpendRecord, SseDecoder, StreamFold, StreamItem, TurnUsage, API_VERSION, KEY_ENV_VAR,
+    PROVIDER_NAME,
 };
 use crate::keys::{ApiKey, ChainKeySource, EnvKeySource, KeySource};
+use crate::spoken::{self, SpokenForms, SpokenLimits};
 use reflex_types::{
     now_unix_ms, CancelToken, Capabilities, LlmError, LlmProvider, LlmSession, LlmUsage,
-    SessionConfig, SessionInput, SessionOutput,
+    SessionConfig, SessionInput, SessionOutput, Term,
 };
 use std::collections::VecDeque;
 use std::io::Read;
@@ -257,6 +259,8 @@ struct Active {
     /// Input tokens estimated from the body size, for a turn the API never
     /// reported usage for.
     est_input_tokens: u64,
+    /// Marks planning as in flight on the guard while the turn is open.
+    _planning: PlanningTurn,
 }
 
 /// One open session with Claude. History is kept here, so each turn sends
@@ -523,6 +527,7 @@ impl LlmSession for AnthropicSession {
             timing: TurnTiming::default(),
             max_tokens,
             est_input_tokens,
+            _planning: self.guard.planning_turn(),
         });
         Ok(())
     }
@@ -585,6 +590,7 @@ impl LlmSession for AnthropicSession {
             return Err(LlmError::Closed);
         }
         self.request = now_unix_ms();
+        self.guard.note_planning();
         if let Some((at, rtt)) = self.last_probe {
             if at.elapsed() < PROBE_MAX_AGE {
                 return Ok(rtt);
@@ -604,5 +610,193 @@ impl LlmSession for AnthropicSession {
             self.finish(true);
         }
         self.closed = true;
+    }
+}
+
+/// Asks Claude how the names in `terms` are said aloud (D35), off the
+/// request path. See [`crate::spoken`].
+///
+/// - Only names whose source may leave the machine for spoken forms are
+///   sent ([`spoken::eligible_terms`]); everything else is dropped before
+///   any body is built.
+/// - At most `limits.max_terms_per_call` names per call and
+///   `limits.max_calls` calls.
+/// - Each call goes through the provider's spend guard and ledger, the
+///   same as planning, and is refused before anything is sent when its
+///   worst-case cost exceeds `limits.max_cost_per_call_usd` or a guard
+///   limit, or when the model has no listed price.
+/// - Nothing starts while planning is in flight on a session sharing the
+///   guard ([`SpendGuard::planning_busy`]), and the job stops before its
+///   next call if planning starts.
+/// - On any failure the call adds nothing; the result says why. No retry.
+///
+/// It takes the concrete provider: the planner engine holds only a
+/// `dyn LlmProvider` and has no way to call this.
+pub fn generate_spoken_forms(
+    terms: &[Term],
+    provider: &AnthropicProvider,
+    limits: &SpokenLimits,
+) -> SpokenForms {
+    let mut out = SpokenForms::default();
+    let names = spoken::eligible_terms(terms, limits);
+    let room = limits.max_terms_per_call.max(1) * limits.max_calls;
+    let names = &names[..names.len().min(room)];
+    out.withheld = terms.len() - names.len();
+    if names.is_empty() {
+        return out;
+    }
+    let Some(prices) = provider.cfg.prices else {
+        out.error = Some("anthropic: no listed price for this model; nothing sent".into());
+        return out;
+    };
+    let key = match provider.keys.key(PROVIDER_NAME) {
+        Ok(k) => k,
+        Err(e) => {
+            out.error = Some(e.to_string());
+            return out;
+        }
+    };
+    let agent = provider.agent();
+    let guard = &provider.guard;
+    for batch in names.chunks(limits.max_terms_per_call.max(1)) {
+        if guard.planning_busy() {
+            out.error = Some("planning is in flight; spoken forms wait".into());
+            return out;
+        }
+        let body = spoken::request_body(&provider.cfg, batch, limits).to_string();
+        let max_tokens = limits.max_output_tokens;
+        let estimate = worst_case_cost(&prices, body.len(), max_tokens);
+        if estimate > limits.max_cost_per_call_usd {
+            out.error = Some(format!(
+                "spoken forms call could cost up to ${estimate:.4}, above its limit ${:.4}",
+                limits.max_cost_per_call_usd
+            ));
+            return out;
+        }
+        if let Err(e) = guard.check(estimate) {
+            out.error = Some(e.to_string());
+            return out;
+        }
+        let est_input = (body.len() as u64).div_ceil(3);
+        let (text, usage, error) =
+            spoken_call(&agent, &provider.cfg, &key, body, max_tokens, est_input);
+        if usage != TurnUsage::default() {
+            let cost = prices.cost(&usage);
+            let at = now_unix_ms();
+            // A ledger write error is not a reason to lose the answer; the
+            // spend is still counted in memory.
+            let _ = guard.record(SpendRecord {
+                at_unix_ms: at,
+                model: provider.cfg.model.clone(),
+                request: at,
+                usage,
+                cost_usd: cost,
+            });
+            out.calls += 1;
+            out.cost_usd += cost;
+            out.usage.input_tokens += usage.input_tokens;
+            out.usage.cache_creation_input_tokens += usage.cache_creation_input_tokens;
+            out.usage.cache_read_input_tokens += usage.cache_read_input_tokens;
+            out.usage.output_tokens += usage.output_tokens;
+        }
+        if let Some(e) = error {
+            out.error = Some(e.to_string());
+            return out;
+        }
+        out.sent += batch.len();
+        out.forms
+            .extend(spoken::parse_spoken_forms(&text, batch, limits));
+    }
+    out
+}
+
+/// One streamed spoken-forms call, read to the end on this thread.
+/// Returns the text, the usage to record (worst case when the stream was
+/// cut after the request may have reached the API; zero when it provably
+/// did not or the API refused it) and the error, if any.
+fn spoken_call(
+    agent: &ureq::Agent,
+    cfg: &AnthropicConfig,
+    key: &ApiKey,
+    body: String,
+    max_tokens: u32,
+    est_input: u64,
+) -> (String, TurnUsage, Option<LlmError>) {
+    let worst = |reported: TurnUsage| {
+        let mut u = reported;
+        u.output_tokens = u.output_tokens.max(u64::from(max_tokens));
+        if u.prompt_tokens() == 0 {
+            u.input_tokens = est_input;
+        }
+        u
+    };
+    let url = format!("{}/v1/messages", cfg.base());
+    let resp = agent
+        .post(&url)
+        .header("x-api-key", key.expose())
+        .header("anthropic-version", API_VERSION)
+        .header("content-type", "application/json")
+        .header("accept", "text/event-stream")
+        .send(body.as_bytes());
+    let resp = match resp {
+        Ok(r) => r,
+        Err(e) => {
+            let usage = if never_sent(&e) {
+                TurnUsage::default()
+            } else {
+                worst(TurnUsage::default())
+            };
+            return (String::new(), usage, Some(net_error(&e)));
+        }
+    };
+    let status = resp.status().as_u16();
+    if status != 200 {
+        let retry = header(&resp, "retry-after");
+        let b = resp
+            .into_body()
+            .with_config()
+            .limit(64 * 1024)
+            .read_to_vec()
+            .unwrap_or_default();
+        return (
+            String::new(),
+            TurnUsage::default(),
+            Some(http_error(status, &b, retry.as_deref())),
+        );
+    }
+    let bytes = resp
+        .into_body()
+        .with_config()
+        .limit(1024 * 1024)
+        .read_to_vec();
+    let mut decoder = SseDecoder::new();
+    let mut fold = StreamFold::new();
+    let mut text = String::new();
+    let mut error = None;
+    match bytes {
+        Ok(b) => match decoder.push(&b) {
+            Ok(events) => {
+                for ev in &events {
+                    match fold.apply(ev) {
+                        Ok(Some(StreamItem::Text(t))) => text.push_str(&t),
+                        Ok(_) => {}
+                        Err(e) => {
+                            error = Some(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(e) => error = Some(e),
+        },
+        Err(e) => error = Some(net_error(&e)),
+    }
+    if error.is_none() && !fold.is_done() {
+        error = Some(LlmError::Provider("anthropic: stream ended early".into()));
+    }
+    if fold.is_done() {
+        (text, fold.usage(), error)
+    } else {
+        (String::new(), worst(fold.usage()), error)
     }
 }

@@ -20,11 +20,19 @@
 //! see their channel close). No accessibility object crosses a thread
 //! boundary; only [`AxEvent`]s do.
 //!
+//! Besides the application element, the thread registers value, selected
+//! text and title changes on the focused element, and moves that
+//! registration when focus moves (and once when a subscriber joins): some
+//! apps (Notes) report text edits only to an observer of the element.
+//!
 //! # Which process
 //!
 //! An app id resolves to a bundle id, then to one running process, by the
 //! single rule in [`MacAx::resolve_pid`]: a pin wins; one instance is that
-//! instance; several are an error unless exactly one is frontmost. Every
+//! instance; several are an error unless exactly one is frontmost. Which app
+//! is frontmost comes from the system (`AXFocusedApplication` of the
+//! system-wide element), never from the app's own `AXFrontmost`, which
+//! Electron apps set while another app is in front. Every
 //! tree carries the process it was read from in [`AxTree::pid`]. A sink
 //! acting on what a tree showed must act on `tree.pid` and refuse when its
 //! own resolution differs.
@@ -32,16 +40,30 @@
 //! # Partial trees
 //!
 //! [`AxTree::partial`] is set when anything was cut or could not be read: the
-//! node cap, the depth cap, the time budget, or any accessibility error on
-//! an attribute, value, children or windows read other than "no value" and
-//! "attribute unsupported" (an error on the focused element, frontmost flag
-//! or window title included). [`MacAx::snapshot_with_cuts`] also says where:
-//! each [`Cut`] has a path for [`AxNode::at_path`] and a reason.
+//! node cap, the depth cap, the time budget, the row cap of a long table,
+//! list, outline or grid, a web area with no children (not built yet), or
+//! any accessibility error on an attribute, value, children or windows read
+//! other than "no value" and "attribute unsupported" (an error on the
+//! focused element, the focused window or the system's frontmost app
+//! included). [`MacAx::snapshot_with_cuts`] also says where: each [`Cut`]
+//! has a path for [`AxNode::at_path`] and a reason.
+//!
+//! # What the walk reads first
+//!
+//! The limits stop a walk somewhere, so the order of reading decides what a
+//! big app's tree holds: the focused element, its ancestors and its subtree
+//! first; then the app's windows and menu bar, the whole menu bar, the
+//! focused window's direct children and its toolbars; then everything else,
+//! depth first. A table, list, outline or grid gives its first `max_rows`
+//! children, plus the row holding the focused element. The tree returned is
+//! in document order whatever the order of reading.
 //!
 //! # What the walk keeps
 //!
 //! Everything under the application element, in `AXChildren` order, plus any
-//! window an app leaves out of `AXChildren`. Sheets (`Sheet`), dialogs and
+//! window an app leaves out of `AXChildren`. A menu item's value is its check
+//! mark (`AXMenuItemMarkChar`) as `1` or `0`, so a view state such as a
+//! ticked menu item can be checked like a check box. Sheets (`Sheet`), dialogs and
 //! alerts (`Window` with subrole `Dialog`/`SystemDialog`) and their
 //! `StaticText` are kept like any other element, so the text of the dialog
 //! enclosing a node can be read from the tree. The one exception is the
@@ -55,7 +77,7 @@
 //! never requested. The tree is still passed through
 //! [`AxNode::scrub_secure`] before it is returned.
 
-use crate::walk::{fill_value, node_of, walk, Cut, CutReason, Element, Limits, Read};
+use crate::walk::{fill_value, node_of, walk, Cut, CutReason, Element, Focus, Limits, Read};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_application_services::{
     AXCopyMultipleAttributeOptions, AXError, AXIsProcessTrusted, AXObserver, AXUIElement, AXValue,
@@ -70,7 +92,8 @@ use reflex_types::{
     Predicate,
 };
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -95,6 +118,10 @@ pub struct MacAxConfig {
     /// Longest time one snapshot may spend walking. Past it the walk adds no
     /// more elements and the tree returned is partial. Default 2 s.
     pub snapshot_budget: Duration,
+    /// Most children read from one table, list, outline or grid (Notes'
+    /// note list holds thousands of nodes). A row on the way to the focused
+    /// element is read even past it. Default 50.
+    pub max_rows: usize,
 }
 
 impl Default for MacAxConfig {
@@ -104,6 +131,7 @@ impl Default for MacAxConfig {
             max_nodes: 3000,
             messaging_timeout: Duration::from_millis(250),
             snapshot_budget: Duration::from_secs(2),
+            max_rows: 50,
         }
     }
 }
@@ -121,6 +149,9 @@ pub struct MacAx {
     pinned: Mutex<HashMap<String, libc::pid_t>>,
     hubs: Arc<Mutex<HashMap<libc::pid_t, Arc<Hub>>>>,
     threads: Arc<AtomicUsize>,
+    /// Processes already asked to build their full tree (see
+    /// [`MacAx::first_contact`]).
+    contacted: Mutex<HashSet<libc::pid_t>>,
 }
 
 impl Default for MacAx {
@@ -145,6 +176,7 @@ impl MacAx {
             pinned: Mutex::new(HashMap::new()),
             hubs: Arc::new(Mutex::new(HashMap::new())),
             threads: Arc::new(AtomicUsize::new(0)),
+            contacted: Mutex::new(HashSet::new()),
         }
     }
 
@@ -198,8 +230,8 @@ impl MacAx {
     ///    A dead pin is [`RxError::AppNotFound`], never a silent switch.
     /// 2. Otherwise the running instances of the bundle are listed. None is
     ///    `AppNotFound`; exactly one is that one.
-    /// 3. Several: the one that is frontmost, when exactly one is (read
-    ///    through accessibility when trusted, else from `NSRunningApplication`).
+    /// 3. Several: the one that is frontmost, when exactly one is (the
+    ///    system's frontmost process, see [`AxTree::frontmost`]).
     ///    Otherwise the choice would be arbitrary, so it is an error
     ///    ([`RxError::Platform`] starting with `ambiguous:`): pin one.
     ///
@@ -218,18 +250,13 @@ impl MacAx {
         let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(
             &NSString::from_str(&bid),
         );
-        let trusted = self.trusted();
+        let front = system_front_pid(self.timeout_secs());
         let candidates: Vec<(i32, bool)> = running
             .iter()
             .filter(|a| !a.isTerminated() && a.processIdentifier() > 0)
             .map(|a| {
                 let pid = a.processIdentifier();
-                let front = if trusted {
-                    ax_frontmost(pid, self.timeout_secs()).unwrap_or_else(|| a.isActive())
-                } else {
-                    a.isActive()
-                };
-                (pid, front)
+                (pid, front == Some(pid))
             })
             .collect();
         match choose(&candidates) {
@@ -279,6 +306,31 @@ impl MacAx {
             .unwrap_or_else(|| AppId::from(bid))
     }
 
+    /// On the first read of a process, asks it to build its whole
+    /// accessibility tree: `AXManualAccessibility = true`, which Electron and
+    /// Chromium apps honour (they otherwise build it lazily, on demand from a
+    /// screen reader). Apps that do not know the attribute refuse it; the
+    /// error is ignored. `AXEnhancedUserInterface` is deliberately not set:
+    /// it changes how some apps move and animate their windows.
+    fn first_contact(&self, pid: libc::pid_t) {
+        if !lock(&self.contacted).insert(pid) {
+            return;
+        }
+        // SAFETY: Create rule; released by `CFRetained` at the end of this
+        // function.
+        let el = unsafe { AXUIElement::new_application(pid) };
+        set_timeout(&el, self.timeout_secs());
+        // SAFETY: `el` is valid, the attribute name is a CFString and the
+        // value a CFBoolean, the type this attribute takes. The result is
+        // ignored on purpose (see above).
+        let _ = unsafe {
+            el.set_attribute_value(
+                &CFString::from_static_str("AXManualAccessibility"),
+                CFBoolean::new(true),
+            )
+        };
+    }
+
     /// A snapshot and the places where it is incomplete.
     ///
     /// [`AxTree::partial`] is true exactly when the list is not empty. Each
@@ -290,11 +342,19 @@ impl MacAx {
     /// - a node at the depth limit has children ([`CutReason::DepthLimit`]);
     /// - the time budget runs out with elements left to read
     ///   ([`CutReason::TimeLimit`]);
+    /// - a table, list, outline or grid has more than `max_rows` children
+    ///   ([`CutReason::RowLimit`]);
+    /// - a web area has no children, which in a web view usually means not
+    ///   built yet ([`CutReason::EmptyWebArea`]);
     /// - a read fails with an error other than "attribute unsupported" or
     ///   "no value": an element (left out, its parent marked), its children
     ///   list, any of its attributes, its value, the app's window list, or
-    ///   the app's focused element, frontmost flag or window title (marked
-    ///   on the root) ([`CutReason::ReadFailed`]).
+    ///   the app's focused element or focused window, or the system's
+    ///   frontmost app (marked on the root) ([`CutReason::ReadFailed`]).
+    ///
+    /// The walk reads the focused element and its ancestors first, then the
+    /// menu bar and the focused window's toolbars, then the rest (see the
+    /// module documentation), so the limits cut the least useful parts.
     ///
     /// The Apple menu's contents are left out by design and are not a cut.
     /// A failure to read the application element itself is an error, not a
@@ -304,14 +364,15 @@ impl MacAx {
             return Err(RxError::NotTrusted);
         }
         let pid = self.pid(app)?;
+        self.first_contact(pid);
         let names = Names::new();
         let timeout = self.timeout_secs();
         let root = MacEl::application(pid, &names, timeout);
         let mut root_cuts = Vec::new();
-        let mut note = |what: &str, e: AXError| {
+        let mut note = |what: &str, e: &dyn std::fmt::Display| {
             root_cuts.push(Cut {
                 path: Vec::new(),
-                reason: CutReason::ReadFailed(format!("{what}: {}", AxErr(e))),
+                reason: CutReason::ReadFailed(format!("{what}: {e}")),
             });
         };
         let focused = match copy_attr(&root.el, &names.focused_element) {
@@ -320,33 +381,44 @@ impl MacAx {
                 .map(|el| MacEl::new(el, &names, timeout)),
             Err(AXError::APIDisabled) => return Err(RxError::NotTrusted),
             Err(e) => {
-                note("AXFocusedUIElement", e);
+                note("AXFocusedUIElement", &AxErr(e));
                 None
             }
         };
-        let frontmost = match copy_attr(&root.el, &names.frontmost) {
-            Ok(v) => v
-                .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
-                .unwrap_or(false),
-            Err(e) => {
-                note("AXFrontmost", e);
+        let frontmost = match system_front_pid(timeout) {
+            Some(front) => front == pid,
+            None => {
+                note("frontmost app", &"unknown");
                 false
             }
         };
-        let window_title = match window_title(&root.el, &names, timeout) {
-            Ok(t) => t,
+        let window = match focused_window(&root.el, &names) {
+            Ok(w) => w.map(|w| MacEl::new(w, &names, timeout)),
             Err(e) => {
-                note("window title", e);
+                note("focused window", &AxErr(e));
+                None
+            }
+        };
+        let window_title = match window.as_ref().map(|w| copy_attr(&w.el, &names.title)) {
+            None => None,
+            Some(Ok(t)) => t.and_then(|t| t.downcast_ref::<CFString>().map(|s| s.to_string())),
+            Some(Err(e)) => {
+                note("window title", &AxErr(e));
                 None
             }
         };
         let limits = Limits {
             max_depth: self.config.max_depth,
             max_nodes: self.config.max_nodes,
+            max_rows: self.config.max_rows,
             deadline: Instant::now() + self.config.snapshot_budget,
         };
+        let focus = Focus {
+            element: focused.as_ref(),
+            window: window.as_ref(),
+        };
         let (mut root_node, mut cuts) =
-            walk(&root, focused.as_ref(), limits).map_err(|e| platform(app, e.0))?;
+            walk(root, focus, limits).map_err(|e| platform(app, e.0))?;
         root_node.scrub_secure();
         root_cuts.append(&mut cuts);
         let tree = AxTree {
@@ -381,9 +453,11 @@ impl MacAx {
             Ok(pid) => pid,
             Err(e) => return Some(Err(e)),
         };
+        self.first_contact(pid);
         let names = Names::new();
         let root = MacEl::application(pid, &names, self.timeout_secs());
         let mut q = Quick {
+            pid,
             app,
             root: &root,
             names: &names,
@@ -423,29 +497,9 @@ impl AxSource for MacAx {
     }
 
     fn frontmost(&self) -> Result<AppId, RxError> {
-        // When trusted, ask the accessibility server which app has focus:
-        // NSWorkspace only updates its notion of the frontmost app through
-        // the main run loop, which a library cannot count on. Only the
-        // app's identity is read, never its tree.
-        let mut pid = None;
-        if self.trusted() {
-            // SAFETY: the system-wide element is created under the Create
-            // rule and released by `CFRetained` on this thread.
-            let system = unsafe { AXUIElement::new_system_wide() };
-            set_timeout(&system, self.timeout_secs());
-            if let Ok(Some(v)) =
-                copy_attr(&system, &CFString::from_static_str("AXFocusedApplication"))
-            {
-                if let Ok(app) = v.downcast::<AXUIElement>() {
-                    pid = element_pid(&app);
-                }
-            }
-        }
-        let running = match pid {
-            Some(pid) => NSRunningApplication::runningApplicationWithProcessIdentifier(pid),
-            None => NSWorkspace::sharedWorkspace().frontmostApplication(),
-        };
-        let bid = running
+        // Only the app's identity is read, never its tree.
+        let bid = system_front_pid(self.timeout_secs())
+            .and_then(NSRunningApplication::runningApplicationWithProcessIdentifier)
             .and_then(|a| a.bundleIdentifier())
             .map(|s| s.to_string())
             .ok_or_else(|| RxError::Platform("no frontmost app with a bundle identifier".into()))?;
@@ -481,6 +535,7 @@ impl MacAx {
             if st.running {
                 // The app is already observed: joining costs no IPC.
                 st.subs.push(sub);
+                st.refocus = true;
                 return Ok((rx, id, Arc::clone(hub)));
             }
         }
@@ -488,6 +543,7 @@ impl MacAx {
             state: Mutex::new(HubState {
                 subs: vec![sub],
                 running: true,
+                refocus: false,
             }),
         });
         hubs.insert(pid, Arc::clone(&hub));
@@ -659,7 +715,8 @@ struct Names {
     focused_element: CFRetained<CFString>,
     focused_window: CFRetained<CFString>,
     main_window: CFRetained<CFString>,
-    frontmost: CFRetained<CFString>,
+    parent: CFRetained<CFString>,
+    mark: CFRetained<CFString>,
 }
 
 const A_ROLE: usize = 0;
@@ -701,7 +758,8 @@ impl Names {
             focused_element: CFString::from_static_str("AXFocusedUIElement"),
             focused_window: CFString::from_static_str("AXFocusedWindow"),
             main_window: CFString::from_static_str("AXMainWindow"),
-            frontmost: CFString::from_static_str("AXFrontmost"),
+            parent: CFString::from_static_str("AXParent"),
+            mark: CFString::from_static_str("AXMenuItemMarkChar"),
         }
     }
 }
@@ -871,6 +929,13 @@ impl<'a> Element for MacEl<'a> {
     }
 
     fn value(&self, role: &str) -> Result<Option<String>, AxErr> {
+        if role == "MenuItem" {
+            // A menu item's state is its check mark: `1` when it has one
+            // (a tick, a dot or a dash), `0` when not, like a check box.
+            let mark = copy_attr(&self.el, &self.names.mark).map_err(AxErr)?;
+            let on = text(mark.as_ref()).is_some_and(|m| !m.trim().is_empty());
+            return Ok(Some(if on { "1" } else { "0" }.to_owned()));
+        }
         Ok(copy_attr(&self.el, &self.names.value)
             .map_err(AxErr)?
             .and_then(|v| value_text(&v, role)))
@@ -881,32 +946,71 @@ impl<'a> Element for MacEl<'a> {
         Ok(self.wrap(elements(v.as_ref())))
     }
 
+    fn parent(&self) -> Option<Self> {
+        let p = copy_attr(&self.el, &self.names.parent).ok()??;
+        let p = p.downcast::<AXUIElement>().ok()?;
+        Some(MacEl::new(p, self.names, self.timeout))
+    }
+
     fn same(&self, other: &Self) -> bool {
         self.el == other.el
     }
 }
 
-/// Title of the app's focused window, else its main window.
-fn window_title(app: &AXUIElement, names: &Names, timeout: f32) -> Result<Option<String>, AXError> {
+/// The app's focused window, else its main window.
+fn focused_window(
+    app: &AXUIElement,
+    names: &Names,
+) -> Result<Option<CFRetained<AXUIElement>>, AXError> {
     for attr in [&names.focused_window, &names.main_window] {
-        let Some(win) = copy_attr(app, attr)?.and_then(|v| v.downcast::<AXUIElement>().ok()) else {
-            continue;
-        };
-        set_timeout(&win, timeout);
-        return Ok(copy_attr(&win, &names.title)?
-            .and_then(|t| t.downcast_ref::<CFString>().map(|s| s.to_string())));
+        if let Some(win) = copy_attr(app, attr)?.and_then(|v| v.downcast::<AXUIElement>().ok()) {
+            return Ok(Some(win));
+        }
     }
     Ok(None)
 }
 
-/// Whether one process is frontmost, through accessibility.
-fn ax_frontmost(pid: libc::pid_t, timeout: f32) -> Option<bool> {
-    // SAFETY: Create rule; released by `CFRetained` here.
-    let el = unsafe { AXUIElement::new_application(pid) };
-    set_timeout(&el, timeout);
-    copy_attr(&el, &CFString::from_static_str("AXFrontmost"))
-        .ok()?
-        .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
+/// Title of the app's focused window, else its main window.
+fn window_title(app: &AXUIElement, names: &Names, timeout: f32) -> Result<Option<String>, AXError> {
+    let Some(win) = focused_window(app, names)? else {
+        return Ok(None);
+    };
+    set_timeout(&win, timeout);
+    Ok(copy_attr(&win, &names.title)?
+        .and_then(|t| t.downcast_ref::<CFString>().map(|s| s.to_string())))
+}
+
+/// The process the system has in front.
+///
+/// Asked of the system-wide accessibility element (`AXFocusedApplication`),
+/// which the system answers, not the app: an app's own `AXFrontmost` can be
+/// wrong (Electron apps report true while another app is in front). Falls
+/// back to `NSWorkspace`'s frontmost application, which a process without a
+/// running main run loop may see late. Only the process is identified;
+/// nothing of its tree is read.
+fn system_front_pid(timeout: f32) -> Option<libc::pid_t> {
+    // SAFETY: `AXIsProcessTrusted` only reads the permission state and never
+    // prompts.
+    if unsafe { AXIsProcessTrusted() } {
+        // SAFETY: the system-wide element is created under the Create rule
+        // and released by `CFRetained` on this thread.
+        let system = unsafe { AXUIElement::new_system_wide() };
+        set_timeout(&system, timeout);
+        if let Ok(Some(v)) = copy_attr(&system, &CFString::from_static_str("AXFocusedApplication"))
+        {
+            if let Some(pid) = v
+                .downcast::<AXUIElement>()
+                .ok()
+                .and_then(|a| element_pid(&a))
+            {
+                return Some(pid);
+            }
+        }
+    }
+    NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .map(|a| a.processIdentifier())
+        .filter(|pid| *pid > 0)
 }
 
 /// The outcome of choosing among running instances.
@@ -948,6 +1052,7 @@ fn quick_supported(p: &Predicate) -> bool {
 
 /// One quick evaluation: targeted reads, each done at most once.
 struct Quick<'a> {
+    pid: libc::pid_t,
     app: &'a AppId,
     root: &'a MacEl<'a>,
     names: &'a Names,
@@ -987,10 +1092,12 @@ impl Quick<'_> {
                 op.test(title.as_deref().unwrap_or(""), text)
             }
             Predicate::Frontmost(app) => {
-                app.as_str().eq_ignore_ascii_case(self.app.as_str())
-                    && copy_attr(&self.root.el, &self.names.frontmost)?
-                        .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
-                        .unwrap_or(false)
+                if !app.as_str().eq_ignore_ascii_case(self.app.as_str()) {
+                    return Ok(false);
+                }
+                // The same rule as a snapshot's `frontmost`: the system's
+                // frontmost process, never the app's own claim.
+                system_front_pid(self.timeout).ok_or(AXError::CannotComplete)? == self.pid
             }
             Predicate::Focused(sel) => self.focused()?.is_some_and(|n| sel.matches(n)),
             Predicate::FocusedValue { op, text } => self
@@ -1036,6 +1143,12 @@ const NOTIFICATIONS: [&str; 13] = [
     "AXRowCountChanged",
 ];
 
+/// Notifications registered on the focused element as well, and moved with
+/// focus. Some apps (Notes) post value changes of their text views to an
+/// observer of the element but not to one of the application.
+const FOCUS_NOTIFICATIONS: [&str; 3] =
+    ["AXValueChanged", "AXSelectedTextChanged", "AXTitleChanged"];
+
 /// Maps a notification name to an event kind.
 fn kind_of(name: &str) -> AxEventKind {
     match name {
@@ -1065,6 +1178,10 @@ struct HubState {
     /// False once the observer thread stops or is stopping; a stopped hub
     /// takes no new subscriber.
     running: bool,
+    /// Set when a subscriber joins a running observer: the thread re-reads
+    /// the focused element at the end of its current run-loop slice, in case
+    /// focus moved without a notification.
+    refocus: bool,
 }
 
 /// One subscriber of a hub.
@@ -1087,15 +1204,69 @@ struct Observe {
 }
 
 /// State the observer callback reaches through `refcon`. Lives on the
-/// observer thread's stack, which outlives the observer.
+/// observer thread's stack, which outlives the observer. Only that thread
+/// touches it.
 struct Ctx {
     hub: Arc<Hub>,
     stop: Cell<bool>,
+    /// The observer, once created.
+    observer: RefCell<Option<CFRetained<AXObserver>>>,
+    /// The focused element the [`FOCUS_NOTIFICATIONS`] are registered on.
+    focus: RefCell<Option<CFRetained<AXUIElement>>>,
+    /// Messaging timeout for that element.
+    timeout: f32,
+}
+
+impl Ctx {
+    /// Moves the focus registrations to `element` (or removes them when
+    /// `None`). Errors are ignored: an element that refuses them still
+    /// reports through the application registrations.
+    fn watch(&self, element: Option<CFRetained<AXUIElement>>) {
+        let observer = self.observer.borrow();
+        let Some(observer) = observer.as_ref() else {
+            return;
+        };
+        let mut focus = self.focus.borrow_mut();
+        if let (Some(old), Some(new)) = (focus.as_ref(), element.as_ref()) {
+            if old == new {
+                return;
+            }
+        }
+        if let Some(old) = focus.take() {
+            for name in FOCUS_NOTIFICATIONS {
+                // SAFETY: removes a registration made below on the same
+                // observer and element; an unknown one is a harmless error.
+                unsafe {
+                    observer.remove_notification(&old, &CFString::from_static_str(name));
+                }
+            }
+        }
+        if let Some(new) = element {
+            set_timeout(&new, self.timeout);
+            let refcon = ptr::from_ref(self).cast_mut().cast::<c_void>();
+            for name in FOCUS_NOTIFICATIONS {
+                // SAFETY: `refcon` points to this `Ctx`, which outlives every
+                // registration (they are removed before it is dropped).
+                unsafe {
+                    observer.add_notification(&new, &CFString::from_static_str(name), refcon);
+                }
+            }
+            *focus = Some(new);
+        }
+    }
+}
+
+/// The focused element of an application element, if it can be read.
+fn focused_of(app: &AXUIElement) -> Option<CFRetained<AXUIElement>> {
+    copy_attr(app, &CFString::from_static_str("AXFocusedUIElement"))
+        .ok()??
+        .downcast::<AXUIElement>()
+        .ok()
 }
 
 unsafe extern "C-unwind" fn on_notification(
     _observer: NonNull<AXObserver>,
-    _element: NonNull<AXUIElement>,
+    element: NonNull<AXUIElement>,
     name: NonNull<CFString>,
     refcon: *mut c_void,
 ) {
@@ -1111,6 +1282,12 @@ unsafe extern "C-unwind" fn on_notification(
     // SAFETY: the notification name is a CFString valid for the duration of
     // the callback.
     let kind = kind_of(&unsafe { name.as_ref() }.to_string());
+    if kind == AxEventKind::FocusChanged {
+        // The element of this notification is the newly focused one.
+        // SAFETY: valid for the callback; retaining it keeps it past that.
+        let focused = unsafe { CFRetained::retain(element) };
+        ctx.watch(Some(focused));
+    }
     let mut st = lock(&ctx.hub.state);
     st.subs.retain(|sub| {
         sub.tx
@@ -1144,6 +1321,9 @@ impl Observe {
         let ctx = Ctx {
             hub: Arc::clone(&self.hub),
             stop: Cell::new(false),
+            observer: RefCell::new(None),
+            focus: RefCell::new(None),
+            timeout: self.timeout,
         };
         let fail = |e: RxError| {
             let _ = ready.send(Err(e));
@@ -1181,6 +1361,8 @@ impl Observe {
         if added.is_empty() {
             return fail(platform(&self.app, last_err));
         }
+        *ctx.observer.borrow_mut() = Some(observer.clone());
+        ctx.watch(focused_of(&element));
 
         let Some(run_loop) = CFRunLoop::current() else {
             return fail(RxError::Platform(
@@ -1195,18 +1377,26 @@ impl Observe {
         self.threads.fetch_add(1, Ordering::SeqCst);
         let _ = ready.send(Ok(()));
 
-        // Wait for notifications. The quarter-second slices only look at
-        // whether the app quit; they never read the app's tree.
-        // Between slices: stop when the app quit, or when no subscriber is
+        // Wait for notifications. Between slices: stop when the app quit, or when no subscriber is
         // left (a scoped subscription was dropped). Nothing reads the tree.
         while !ctx.stop.get() && alive(self.pid) {
             CFRunLoop::run_in_mode(mode, 0.25, false);
-            let mut st = lock(&self.hub.state);
-            if st.subs.is_empty() {
-                st.running = false;
-                break;
+            let refocus = {
+                let mut st = lock(&self.hub.state);
+                if st.subs.is_empty() {
+                    st.running = false;
+                    break;
+                }
+                std::mem::take(&mut st.refocus)
+            };
+            if refocus {
+                // One read of the focused element, only when a subscriber
+                // joined; this is not a poll.
+                ctx.watch(focused_of(&element));
             }
         }
+        ctx.watch(None);
+        ctx.observer.borrow_mut().take();
 
         for name in &added {
             // SAFETY: removing a registration made above on the same

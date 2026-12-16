@@ -1,0 +1,242 @@
+{
+  "command": "cargo run -p reflex-trials -- act --apps obsidian --routes 1 --runs 3 --real --tag obsidian-3 --i-understand-this-drives-real-apps",
+  "machine": "Apple M4 (this development machine)",
+  "measured_unix_ms": 1797379242204,
+  "results": {
+    "summary": [
+      {
+        "app": "obsidian",
+        "route": "ui#1 ax_press(MenuItem) > type",
+        "mode": "drive",
+        "runs": 3,
+        "ok": 3,
+        "time_to_done_ms": {
+          "n": 3,
+          "p50": 730.0,
+          "p95": 940.0,
+          "min": 668.0,
+          "max": 940.0
+        },
+        "time_to_first_action_ms": {
+          "n": 3,
+          "p50": 212.0,
+          "p95": 218.0,
+          "min": 31.0,
+          "max": 218.0
+        },
+        "skipped": 2,
+        "confirmations": 0,
+        "retries": 0,
+        "passed_late": 0,
+        "statuses": [
+          [
+            "done",
+            3
+          ]
+        ]
+      }
+    ],
+    "runs": [
+      {
+        "app": "obsidian",
+        "routine": "trial.obsidian.new_note",
+        "route": "ui#1 ax_press(MenuItem) > type",
+        "mode": "drive",
+        "run": 1,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 940,
+        "time_to_first_action_ms": 31,
+        "elapsed_ms": 939,
+        "steps_run": 3,
+        "steps_skipped": 0,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 22.283,
+            "app_response_ms": 0.0,
+            "feedback_ms": 41.801
+          },
+          {
+            "index": 1,
+            "action": "ax_press(MenuItem)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 62.461,
+            "app_response_ms": 68.042,
+            "feedback_ms": 84.119
+          },
+          {
+            "index": 2,
+            "action": "type",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 83.245,
+            "app_response_ms": 0.0,
+            "feedback_ms": 44.518
+          }
+        ],
+        "line_found": "focused",
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "obsidian",
+        "routine": "trial.obsidian.new_note",
+        "route": "ui#1 ax_press(MenuItem) > type",
+        "mode": "drive",
+        "run": 2,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 730,
+        "time_to_first_action_ms": 218,
+        "elapsed_ms": 729,
+        "steps_run": 2,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "ax_press(MenuItem)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 103.854,
+            "app_response_ms": 6.518,
+            "feedback_ms": 94.843
+          },
+          {
+            "index": 2,
+            "action": "type",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 53.854,
+            "app_response_ms": 0.0,
+            "feedback_ms": 41.138
+          }
+        ],
+        "line_found": "focused",
+        "refused": null,
+        "unexpected": null
+      },
+      {
+        "app": "obsidian",
+        "routine": "trial.obsidian.new_note",
+        "route": "ui#1 ax_press(MenuItem) > type",
+        "mode": "drive",
+        "run": 3,
+        "status": "done",
+        "ok": true,
+        "time_to_done_ms": 668,
+        "time_to_first_action_ms": 212,
+        "elapsed_ms": 667,
+        "steps_run": 2,
+        "steps_skipped": 1,
+        "confirmations": [],
+        "steps": [
+          {
+            "index": 0,
+            "action": "launch",
+            "status": "skipped",
+            "deliveries": 0,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": null,
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": null,
+            "app_response_ms": null,
+            "feedback_ms": null
+          },
+          {
+            "index": 1,
+            "action": "ax_press(MenuItem)",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 106.246,
+            "app_response_ms": 6.216,
+            "feedback_ms": 86.266
+          },
+          {
+            "index": 2,
+            "action": "type",
+            "status": "done",
+            "deliveries": 1,
+            "retries": 0,
+            "passed_late": false,
+            "regates": 0,
+            "gate": "allow",
+            "gate_reasons": [],
+            "confirmation": null,
+            "dispatch_ms": 42.553,
+            "app_response_ms": 0.0,
+            "feedback_ms": 32.972
+          }
+        ],
+        "line_found": "focused",
+        "refused": null,
+        "unexpected": null
+      }
+    ],
+    "cleanup": [
+      "obsidian: launched by the trial, quit done",
+      "previous frontmost app brought back: yes"
+    ],
+    "stopped": null
+  }
+}

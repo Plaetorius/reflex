@@ -19,10 +19,11 @@ use crate::sqlite::{
     delete_map, delete_table_routine, engine, entity_key, from_json, store_map, store_routines,
     to_json, SqliteStore,
 };
+use crate::vocab::{sync_hand_written, sync_source, SpokenForms};
 use crate::yaml::{collect, parse_text_with_trust, read_limited, FileIssue, Trust, Walk, YamlDoc};
 use reflex_types::{
     AppId, AppMap, Entity, ResolvedBy, Route, Routine, RoutineId, SlotType, Source, Status, Step,
-    StepAction, Store, StoreError, Thresholds, ValidFor,
+    StepAction, Store, StoreError, TermSource, Thresholds, ValidFor,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_yaml_ng::Value;
@@ -249,6 +250,46 @@ impl SqliteStore {
     ///
     /// Everything stored happens in one transaction.
     pub fn load_at_start(&self, startup: &Startup) -> Result<StartupReport, StoreError> {
+        self.load(startup, None)
+    }
+
+    /// [`SqliteStore::load_at_start`] plus the vocabulary's automatic
+    /// sources (D35), in the same transaction: installed app names
+    /// ([`TermSource::InstalledApp`]) and entity names
+    /// ([`TermSource::Entity`]: the entries of `entities.yaml` and the
+    /// names cached at run time), with each entry's `aliases` stored as
+    /// hand-written aliases of its name.
+    ///
+    /// `spoken_forms` generates the forms of a term when it is first added;
+    /// it is never called again for a term already stored. A term gone from
+    /// its source is removed, unless its canonical has learned aliases or it
+    /// has a `last_used`: then it is kept and marked stale (still in
+    /// [`SqliteStore::vocabulary`]; it becomes fresh if it comes back, and
+    /// [`SqliteStore::forget_vocabulary`] removes it).
+    pub fn load_at_start_with_vocabulary(
+        &self,
+        startup: &Startup,
+        spoken_forms: SpokenForms<'_>,
+    ) -> Result<StartupReport, StoreError> {
+        self.load(startup, Some(spoken_forms))
+    }
+
+    /// The same as [`SqliteStore::load_at_start_with_vocabulary`]: a reload
+    /// re-syncs the automatic sources and generates forms only for new
+    /// terms.
+    pub fn reload_with_vocabulary(
+        &self,
+        startup: &Startup,
+        spoken_forms: SpokenForms<'_>,
+    ) -> Result<StartupReport, StoreError> {
+        self.load(startup, Some(spoken_forms))
+    }
+
+    fn load(
+        &self,
+        startup: &Startup,
+        spoken: Option<SpokenForms<'_>>,
+    ) -> Result<StartupReport, StoreError> {
         let mut report = StartupReport::default();
         let verbose = startup.verbose;
 
@@ -406,6 +447,9 @@ impl SqliteStore {
                     .flat_map(|(_, es)| es.clone())
                     .collect::<Vec<_>>(),
             )?;
+            if let Some(spoken) = spoken {
+                sync_vocabulary(c, startup, &entities, spoken, &mut report)?;
+            }
             Ok(())
         })?;
         report.entities = entities.len();
@@ -702,6 +746,54 @@ fn entity_entry(item: &Value) -> Result<Vec<Entity>, String> {
             last_used: None,
         })
         .collect())
+}
+
+/// Syncs the installed-app and entity terms, and the hand-written aliases.
+fn sync_vocabulary(
+    c: &Connection,
+    startup: &Startup,
+    entries: &[(usize, Vec<Entity>)],
+    spoken: SpokenForms<'_>,
+    report: &mut StartupReport,
+) -> Result<(), StoreError> {
+    let apps: Vec<String> = startup
+        .installed_apps
+        .iter()
+        .map(|a| a.name.clone())
+        .collect();
+    sync_source(c, TermSource::InstalledApp, &apps, spoken)?;
+    let mut names: Vec<String> = Vec::new();
+    let mut aliases: Vec<(String, String)> = Vec::new();
+    for (_, es) in entries {
+        let Some((first, rest)) = es.split_first() else {
+            continue;
+        };
+        names.push(first.name.clone());
+        aliases.extend(rest.iter().map(|a| (a.name.clone(), first.name.clone())));
+    }
+    let cached: Vec<String> = {
+        let mut stmt = c
+            .prepare("SELECT body FROM entities WHERE origin IS NULL")
+            .map_err(engine)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(engine)?;
+        let mut out = Vec::new();
+        for body in rows {
+            out.push(from_json::<Entity>(&body.map_err(engine)?)?.name);
+        }
+        out
+    };
+    names.extend(cached);
+    sync_source(c, TermSource::Entity, &names, spoken)?;
+    let file = startup
+        .user
+        .as_ref()
+        .map(|u| u.entities_file.clone())
+        .unwrap_or_default();
+    let warnings = sync_hand_written(c, &aliases, &file)?;
+    report.warnings.extend(warnings);
+    Ok(())
 }
 
 /// Replaces the entries of the entities file in the cache, keeping each

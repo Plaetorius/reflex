@@ -2,6 +2,7 @@
 //! run records (per tier and route: success, time-to-done and
 //! time-to-first-action).
 
+use crate::corrections::{CorrectionLog, CorrectionsReport};
 use crate::record::{tier_number, Source};
 use crate::store::Log;
 use crate::time;
@@ -230,6 +231,8 @@ pub struct Report {
     pub dates: Dates,
     /// What the app did.
     pub runs: Runs,
+    /// Transcript corrections (D35).
+    pub corrections: CorrectionsReport,
 }
 
 /// The tier's name as written in files: `reflex`, `decide` or `plan`.
@@ -261,8 +264,14 @@ impl Acc {
 }
 
 impl Report {
-    /// Computes the report from a loaded log.
+    /// Computes the report from a loaded log, without a correction log.
     pub fn build(log: &Log) -> Report {
+        Self::build_with(log, &CorrectionLog::default())
+    }
+
+    /// Computes the report from a loaded log and the correction log beside
+    /// it.
+    pub fn build_with(log: &Log, corrections: &CorrectionLog) -> Report {
         let mut records = 0;
         let mut labeled = 0;
         let mut sources = SourceCounts::default();
@@ -390,6 +399,7 @@ impl Report {
                     .collect(),
                 slowest: slow,
             },
+            corrections: CorrectionsReport::build(corrections, log),
         }
     }
 
@@ -542,6 +552,7 @@ pub fn render_text(r: &Report) -> String {
     let _ = writeln!(s, "distinct routines  {}", r.distinct_routines);
 
     render_runs(&mut s, &r.runs);
+    r.corrections.render(&mut s);
     s
 }
 

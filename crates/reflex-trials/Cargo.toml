@@ -1,0 +1,25 @@
+[package]
+name = "reflex-trials"
+description = "Real-app trials of Reflex (D29): observe the accessibility trees of Notes and Obsidian, and run marked, additive trial routines through the real executor, gate and checker. Results are shape only."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+reflex-types.workspace = true
+reflex-ax.workspace = true
+reflex-act.workspace = true
+reflex-gate.workspace = true
+reflex-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+fixture-app.workspace = true
+tempfile = "3"
+
+[lints]
+workspace = true

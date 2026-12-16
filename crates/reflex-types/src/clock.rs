@@ -142,6 +142,14 @@ pub trait Recorder: Send + Sync {
 
     /// Stores the summary of one request. Does nothing by default.
     fn record_request(&self, _record: &RequestRecord) {}
+
+    /// Stores how one request sounded: vectors only. Does nothing by
+    /// default.
+    fn record_sound(&self, _record: &crate::SoundRecord) {}
+
+    /// Stores what was corrected in one request's transcript. Does nothing
+    /// by default.
+    fn record_correction(&self, _record: &crate::CorrectionRecord) {}
 }
 
 /// One request from end to end, for the north-star metric (amendment 2).

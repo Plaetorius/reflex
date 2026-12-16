@@ -10,7 +10,8 @@ use reflex_types::LlmError;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Spend limits, in US dollars of estimated cost.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -134,6 +135,28 @@ pub struct SpendGuard {
     clock: Clock,
     on_warning: Option<OnWarning>,
     state: Mutex<State>,
+    /// Planning turns open right now, on any session sharing this guard.
+    planning_turns: AtomicUsize,
+    /// Last time planning was active, in Unix ms (0: never).
+    planning_last_ms: AtomicU64,
+}
+
+/// How long after the last planning activity planning still counts as in
+/// flight for [`SpendGuard::planning_busy`]: a request runs several model
+/// turns with the step's execution between them, and nothing marks its
+/// end, so a quiet gap this long is taken as the end.
+pub const PLANNING_QUIET_MS: u64 = 15_000;
+
+/// Marks one planning turn as open on a guard until dropped.
+/// See [`SpendGuard::planning_turn`].
+#[derive(Debug)]
+pub struct PlanningTurn(Arc<SpendGuard>);
+
+impl Drop for PlanningTurn {
+    fn drop(&mut self) {
+        self.0.note_planning();
+        self.0.planning_turns.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl std::fmt::Debug for SpendGuard {
@@ -158,6 +181,8 @@ impl SpendGuard {
             clock: Box::new(reflex_types::now_unix_ms),
             on_warning: None,
             state: Mutex::new(State::default()),
+            planning_turns: AtomicUsize::new(0),
+            planning_last_ms: AtomicU64::new(0),
         }
     }
 
@@ -198,6 +223,31 @@ impl SpendGuard {
     /// The ledger path, when there is one.
     pub fn ledger_path(&self) -> Option<&Path> {
         self.ledger.as_deref()
+    }
+
+    /// Marks a planning turn as open until the returned value is dropped.
+    /// The Claude session holds one for each turn it streams.
+    pub fn planning_turn(self: &Arc<Self>) -> PlanningTurn {
+        self.planning_turns.fetch_add(1, Ordering::SeqCst);
+        self.note_planning();
+        PlanningTurn(Arc::clone(self))
+    }
+
+    /// Notes planning activity now, such as the start of a request.
+    pub fn note_planning(&self) {
+        self.planning_last_ms
+            .fetch_max((self.clock)(), Ordering::SeqCst);
+    }
+
+    /// True while a planning turn is open on a session sharing this guard,
+    /// or planning was active less than [`PLANNING_QUIET_MS`] ago.
+    /// Background work such as spoken-form generation does not start then.
+    pub fn planning_busy(&self) -> bool {
+        if self.planning_turns.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
+        let last = self.planning_last_ms.load(Ordering::SeqCst);
+        last != 0 && (self.clock)().saturating_sub(last) < PLANNING_QUIET_MS
     }
 
     /// Refuses a call whose worst-case cost `estimate_usd` would break a

@@ -148,9 +148,9 @@ impl Live {
 
     /// Pins the sink and a new tree reader to `pid`.
     fn pinned(input: Arc<MacInput>, pid: i32) -> Live {
-        input.pin_process(FIXTURE, pid);
         let source = MacAx::new();
-        source.pin_process(FIXTURE, pid);
+        // One call pins the reader and the sink to the same process.
+        input.pin_run(&source, FIXTURE, pid);
         Live {
             input,
             source: Arc::new(source),

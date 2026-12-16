@@ -1,0 +1,1794 @@
+//! The session: the UI-free core of Reflex.
+//!
+//! A [`Session`] owns the store, the matcher, the executor and the optional
+//! transcriber and fallback planner. It takes [`Input`]s (a typed request,
+//! the talk key, transcript events) and sends [`UiEvent`]s (status, the live
+//! partial, the intended outcome, a question, steps). Everything is
+//! synchronous: the session runs on one worker thread, the transcriber's
+//! events are forwarded into the same input channel, and a long call takes a
+//! [`CancelToken`].
+//!
+//! The rules it applies (amendment 2 and the MVP brief):
+//!
+//! - On a partial transcript only PREPARE happens, through
+//!   [`Executor::prepare`]: invisible, nothing delivered. A `Fire` decision
+//!   on a partial is refused even if a matcher emitted one.
+//! - The visible action commits at the end-of-utterance signal (the
+//!   `EndOfUtterance` event or the talk key coming up). An irreversible
+//!   routine is never run before the final transcript, and then only
+//!   through the safety gate and the confirmer.
+//! - Apps prepared and not used are released (quit only if Reflex launched
+//!   them) when the request ends.
+//! - The intended outcome is shown as soon as it is known, before any
+//!   action.
+//! - An unmatched request goes to the fallback planner when one is
+//!   configured; otherwise the session says "no match".
+//! - Every request ends with exactly one [`reflex_types::RequestRecord`]
+//!   ([`crate::record`]).
+//! - The kill switch (Esc twice) and [`StopHandle::stop`] stop everything:
+//!   the executor checks both, the planner's token is cancelled, and no
+//!   further decision of the request runs.
+
+use crate::events::{EventSink, Input, Status, UiEvent};
+use crate::record::{merge, Capture, RequestFacts};
+use reflex_act::{AppControl, ExecConfig, Executor, Preparation, PrepareFor, RunContext};
+use reflex_act::{RunOutcome, RunStatus, StepOutcome, StepStatus};
+use reflex_match::vocab::{
+    Context as CorrectionContext, ControlRequest, CorrectConfig, Corrected as MCorrected,
+    Vocabulary,
+};
+use reflex_match::Stage;
+use reflex_match::{Action, CandidateSource, Decision, Frames, MatchConfig, Matcher, Prepare};
+use reflex_types::{
+    now_unix_ms, AppId, AxSource, AxTree, CancelToken, Checker, Clocks, Confirmer, CorrectionRule,
+    Entity, ExecMode, Feedback, Frame, InputSink, KillSwitch, Observer, PlanBackend, PlanEvent,
+    PlanRequest, Planner, Recorder, Routine, RoutineId, SafetyGate, Selector, SlotValue,
+    SlotValues, SpeedMode, StepAction, Store, Term, Tier, Transcriber, TranscriptUpdate, Verdict,
+};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// What a load of the routes found, for `reflex routes` and the menu.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadSummary {
+    /// Where routes came from, one line each.
+    pub sources: Vec<String>,
+    /// App maps loaded.
+    pub maps: usize,
+    /// Routines the matcher sees (maps and routine files).
+    pub routines: usize,
+    /// Of those, active ones (the only ones that act).
+    pub active: usize,
+    /// Entities in the cache.
+    pub entities: usize,
+    /// Files not loaded, and why.
+    pub skipped: Vec<(String, String)>,
+    /// Non-fatal issues.
+    pub warnings: Vec<String>,
+}
+
+/// A loaded store and what the load found.
+pub struct Loaded {
+    /// The store.
+    pub store: Arc<dyn Store>,
+    /// What was loaded.
+    pub summary: LoadSummary,
+}
+
+/// Loads the routes, at start and on "Reload routes".
+pub trait StoreLoader: Send + Sync {
+    /// Loads everything afresh.
+    fn load(&self) -> Result<Loaded, String>;
+
+    /// Records how one route of a routine did, for the time-to-done route
+    /// choice. `done_ms` is `None` when it failed. Does nothing by default.
+    fn record_route(
+        &self,
+        _routine: &RoutineId,
+        _route_key: &str,
+        _ok: bool,
+        _done_ms: Option<u64>,
+    ) {
+    }
+}
+
+/// A [`StoreLoader`] that always returns the same store, for tests.
+pub struct FixedStore(pub Arc<dyn Store>);
+
+impl StoreLoader for FixedStore {
+    fn load(&self) -> Result<Loaded, String> {
+        Ok(Loaded {
+            store: self.0.clone(),
+            summary: summarize(self.0.as_ref(), vec!["fixed store".into()]),
+        })
+    }
+}
+
+/// Counts what a store holds.
+pub fn summarize(store: &dyn Store, sources: Vec<String>) -> LoadSummary {
+    let routines = store.all_routines(None).unwrap_or_default();
+    LoadSummary {
+        sources,
+        maps: store.app_maps().map(|m| m.len()).unwrap_or(0),
+        active: routines
+            .iter()
+            .filter(|r| r.status == reflex_types::Status::Active)
+            .count(),
+        routines: routines.len(),
+        entities: store.entities().map(|e| e.len()).unwrap_or(0),
+        skipped: Vec::new(),
+        warnings: Vec::new(),
+    }
+}
+
+/// Called after every load, with the new store: the platform layer
+/// registers app ids and bundle ids there.
+pub type OnLoad = Arc<dyn Fn(&dyn Store) + Send + Sync>;
+
+/// Reads, and clears, the cause of a failed press of the talk key.
+pub type SpeechError = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// Waits up to a timeout for the vectors of the last utterance.
+pub type SoundWait = Arc<dyn Fn(Duration) -> Option<reflex_types::UtteranceSound> + Send + Sync>;
+
+/// Everything a session is built from.
+pub struct Parts {
+    /// Loads the routes.
+    pub loader: Arc<dyn StoreLoader>,
+    /// Delivers input.
+    pub sink: Arc<dyn InputSink>,
+    /// Reads accessibility trees.
+    pub source: Arc<dyn AxSource>,
+    /// Waits for postconditions.
+    pub checker: Arc<dyn Checker>,
+    /// The safety gate.
+    pub gate: Arc<dyn SafetyGate>,
+    /// Answers the gate.
+    pub confirmer: Arc<dyn Confirmer>,
+    /// Esc twice.
+    pub kill: Arc<dyn KillSwitch>,
+    /// Hidden launches for PREPARE, when the platform has them.
+    pub apps: Option<Arc<dyn AppControl>>,
+    /// The request log.
+    pub recorder: Arc<dyn Recorder>,
+    /// Speech, when it is wired.
+    pub transcriber: Option<Arc<dyn Transcriber>>,
+    /// Why the last press of the talk key produced nothing (microphone
+    /// refused, helper or models missing), read once when its transcript
+    /// channel closes without a final. `LocalTranscriber::take_error`.
+    pub speech_error: Option<SpeechError>,
+    /// Waits for the encoder's vectors of the last utterance
+    /// (`LocalTranscriber::wait_utterance_sound`); without it the session
+    /// reads `Transcriber::last_utterance_sound` at once.
+    pub sound_wait: Option<SoundWait>,
+    /// The fallback model, when one is configured.
+    pub planner: Option<Arc<dyn Planner>>,
+    /// Installed apps and other names for the matcher.
+    pub candidates: Option<Arc<dyn CandidateSource>>,
+    /// Dry run (default) or a live mode.
+    pub mode: ExecMode,
+    /// Speed of the executor.
+    pub speed: SpeedMode,
+    /// Executor durations.
+    pub exec_config: ExecConfig,
+    /// Called after each load.
+    pub on_load: Option<OnLoad>,
+    /// Vocabulary correction (D35), when wired.
+    pub vocab: Option<crate::vocab::VocabParts>,
+}
+
+/// Stops the request in progress from any thread.
+#[derive(Debug, Clone, Default)]
+pub struct StopHandle(Arc<Mutex<CancelToken>>);
+
+impl StopHandle {
+    /// Cancels the request in progress, if any.
+    pub fn stop(&self) {
+        if let Ok(t) = self.0.lock() {
+            t.cancel();
+        }
+    }
+
+    fn fresh(&self) -> CancelToken {
+        let t = CancelToken::new();
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = t.clone();
+        }
+        t
+    }
+}
+
+/// The session could not start.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    /// Loading the routes failed.
+    #[error("loading routes: {0}")]
+    Load(String),
+    /// Building the matcher failed.
+    #[error("building the matcher: {0}")]
+    Matcher(String),
+}
+
+/// One request in progress.
+struct Request {
+    id: String,
+    text: String,
+    voice: bool,
+    /// Number of the utterance, for the transcriber's channel.
+    utterance: u64,
+    end_ms: Option<u64>,
+    prep: Option<Preparation>,
+    cancel: CancelToken,
+    shown: HashSet<String>,
+    /// The tier of the last decision, for a record when nothing ran.
+    tier: Tier,
+    /// Runs and plans started.
+    runs: usize,
+    failure: Option<String>,
+    asked: bool,
+    stopped: bool,
+    /// The talk key was part of a shortcut: run nothing.
+    dropped: bool,
+    /// Entities the matcher resolved for the routines that fired, by slot,
+    /// for the sound record.
+    entities: Vec<(String, Entity)>,
+    /// The final transcript before and after correction.
+    corrected: Option<MCorrected>,
+    /// "Undo that" came instead of a request.
+    undo: bool,
+}
+
+/// The UI-free core. See the module documentation.
+pub struct Session {
+    parts: Parts,
+    events: EventSink,
+    store: Arc<dyn Store>,
+    summary: LoadSummary,
+    matcher: Matcher,
+    exec: Arc<Executor>,
+    capture: Arc<Capture>,
+    mode: ExecMode,
+    input_tx: Option<Sender<Input>>,
+    current: Option<Request>,
+    stop: StopHandle,
+    next_id: u64,
+    utterances: u64,
+    connected: Arc<AtomicBool>,
+    connecting: Option<JoinHandle<()>>,
+    vocab: VocabState,
+}
+
+/// What the session keeps for vocabulary correction.
+#[derive(Default)]
+struct VocabState {
+    /// True when vocabulary correction is wired.
+    on: bool,
+    /// The store's vocabulary version the matcher's index was built from.
+    version: Option<u64>,
+    /// The stored terms (shared with the screen reader thread, which builds
+    /// the next index from them).
+    stored: Arc<Mutex<Vec<Term>>>,
+    /// On-screen and project terms of the current window (memory only).
+    screen: Arc<Mutex<ScreenState>>,
+    /// An index and context built off the request path, applied to the
+    /// matcher before the next final transcript.
+    pending: Arc<Mutex<Option<Built>>>,
+    /// The last spoken request's correction, for "undo that" and edits.
+    last: Option<LastSpoken>,
+    /// True while a request is in progress: the spoken-forms job waits.
+    busy: Arc<AtomicBool>,
+    /// Stops the spoken-forms job when the session ends.
+    stop_job: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct ScreenState {
+    window: Option<(AppId, Option<String>)>,
+    on_screen: Vec<Term>,
+    project: Vec<Term>,
+}
+
+struct LastSpoken {
+    request_id: String,
+    corrected: MCorrected,
+    ran: bool,
+    undone: bool,
+}
+
+/// An index and the corrector's context that go with it.
+type Built = (Arc<Vocabulary>, CorrectionContext);
+
+/// The index over stored, on-screen and project terms, and the
+/// corrector's context for them.
+fn index_of(stored: &[Term], st: &ScreenState) -> Built {
+    let all: Vec<Term> = stored
+        .iter()
+        .chain(&st.on_screen)
+        .chain(&st.project)
+        .cloned()
+        .collect();
+    let names = |t: &[Term]| t.iter().map(|t| t.canonical.clone()).collect();
+    (
+        Arc::new(Vocabulary::build(all)),
+        CorrectionContext {
+            on_screen: names(&st.on_screen),
+            project: names(&st.project),
+            now_unix_ms: 0,
+        },
+    )
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.vocab.stop_job.store(true, Ordering::SeqCst);
+    }
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("mode", &self.mode)
+            .field("summary", &self.summary)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Builds the matcher; with `correction`, it corrects final transcripts
+/// over that index before matching.
+fn build_matcher(
+    store: &Arc<dyn Store>,
+    candidates: Option<&Arc<dyn CandidateSource>>,
+    correction: Option<Arc<Vocabulary>>,
+) -> Result<Matcher, SessionError> {
+    let routines = store
+        .all_routines(None)
+        .map_err(|e| SessionError::Matcher(e.to_string()))?;
+    Matcher::build(
+        routines,
+        Some(store.clone()),
+        candidates.map(|c| c.as_ref() as &dyn CandidateSource),
+        Frames::default(),
+        MatchConfig::default(),
+    )
+    .map(|m| match correction {
+        Some(index) => m.with_correction(CorrectConfig::default(), index),
+        None => m,
+    })
+    .map_err(|e| SessionError::Matcher(e.to_string()))
+}
+
+fn build_executor(parts: &Parts, mode: ExecMode, capture: &Arc<Capture>) -> Arc<Executor> {
+    let mut b = Executor::builder(
+        parts.sink.clone(),
+        parts.source.clone(),
+        parts.checker.clone(),
+        parts.gate.clone(),
+        parts.confirmer.clone(),
+        parts.kill.clone(),
+    )
+    .mode(mode)
+    .speed(parts.speed)
+    .config(parts.exec_config)
+    .recorder(capture.clone());
+    if let Some(apps) = &parts.apps {
+        b = b.apps(apps.clone());
+    }
+    Arc::new(b.build())
+}
+
+impl Session {
+    /// Loads the routes and builds the matcher and the executor.
+    pub fn new(parts: Parts, events: EventSink) -> Result<Session, SessionError> {
+        let loaded = parts.loader.load().map_err(SessionError::Load)?;
+
+        if let Some(on_load) = &parts.on_load {
+            on_load(loaded.store.as_ref());
+        }
+        let correction = parts
+            .vocab
+            .as_ref()
+            .map(|_| Arc::new(Vocabulary::build(Vec::new())));
+        let matcher = build_matcher(&loaded.store, parts.candidates.as_ref(), correction)?;
+        let capture = Arc::new(Capture::new(parts.recorder.clone()));
+        let mode = parts.mode;
+        let exec = build_executor(&parts, mode, &capture);
+        let mut session = Session {
+            parts,
+            events,
+            store: loaded.store,
+            summary: loaded.summary,
+            matcher,
+            exec,
+            capture,
+            mode,
+            input_tx: None,
+            current: None,
+            stop: StopHandle::default(),
+            next_id: 0,
+            utterances: 0,
+            connected: Arc::new(AtomicBool::new(false)),
+            connecting: None,
+            vocab: VocabState::default(),
+        };
+        session.start_vocabulary();
+        Ok(session)
+    }
+
+    /// Gives the session its own input channel, so transcript events can be
+    /// forwarded into it. [`Session::run`] needs it for speech.
+    pub fn attach(&mut self, tx: Sender<Input>) {
+        self.input_tx = Some(tx);
+    }
+
+    /// Handles inputs until [`Input::Shutdown`] or until every sender is
+    /// gone.
+    pub fn run(mut self, rx: Receiver<Input>) {
+        for input in rx {
+            if input == Input::Shutdown {
+                break;
+            }
+            self.handle(input);
+        }
+    }
+
+    /// A handle that stops the request in progress from another thread.
+    pub fn stop_handle(&self) -> StopHandle {
+        self.stop.clone()
+    }
+
+    /// The execution mode.
+    pub fn mode(&self) -> ExecMode {
+        self.mode
+    }
+
+    /// What the last load found.
+    pub fn summary(&self) -> &LoadSummary {
+        &self.summary
+    }
+
+    /// The store in use.
+    pub fn store(&self) -> &Arc<dyn Store> {
+        &self.store
+    }
+
+    /// True when a fallback planner is configured.
+    pub fn has_fallback(&self) -> bool {
+        self.parts.planner.is_some()
+    }
+
+    fn emit(&self, e: UiEvent) {
+        (self.events)(e);
+    }
+
+    /// Handles one input.
+    pub fn handle(&mut self, input: Input) {
+        match input {
+            Input::Typed(text) => self.typed(&text),
+            Input::TalkDown => self.talk_down(),
+            Input::TalkUp => self.talk_up(),
+            Input::TalkCancel => self.talk_cancel(),
+            Input::Transcript(ev) => self.transcript(ev),
+            Input::TranscriptClosed(n) => self.transcript_closed(n),
+            Input::SetMode(mode) => self.set_mode(mode),
+            Input::Reload => self.reload(),
+            Input::Undo => self.undo_correction(),
+            Input::Edit(text) => self.edit(&text),
+            Input::Shutdown => {}
+        }
+    }
+
+    fn set_mode(&mut self, mode: ExecMode) {
+        if self.current.is_some() {
+            self.emit(UiEvent::Notice(
+                "the mode changes when the request in progress ends".into(),
+            ));
+        }
+        self.mode = mode;
+        self.exec = build_executor(&self.parts, mode, &self.capture);
+        self.emit(UiEvent::Mode(mode));
+    }
+
+    fn reload(&mut self) {
+        let loaded = match self.parts.loader.load() {
+            Ok(l) => l,
+            Err(e) => {
+                self.emit(UiEvent::Notice(format!("reload failed: {e}")));
+                return;
+            }
+        };
+        if let Some(on_load) = &self.parts.on_load {
+            on_load(loaded.store.as_ref());
+        }
+        let correction = self
+            .vocab
+            .on
+            .then(|| Arc::new(Vocabulary::build(Vec::new())));
+        match build_matcher(&loaded.store, self.parts.candidates.as_ref(), correction) {
+            Ok(m) => {
+                self.matcher = m;
+                self.vocab.version = None;
+                self.enable_correction();
+                self.store = loaded.store;
+                self.summary = loaded.summary;
+                self.emit(UiEvent::Notice(format!(
+                    "routes reloaded: {} routines ({} active), {} skipped files",
+                    self.summary.routines,
+                    self.summary.active,
+                    self.summary.skipped.len()
+                )));
+            }
+            Err(e) => self.emit(UiEvent::Notice(format!("reload failed: {e}"))),
+        }
+    }
+
+    fn begin(&mut self, text: &str, voice: bool) -> Request {
+        self.next_id += 1;
+        // A stop from an earlier request does not carry over.
+        self.parts.kill.reset();
+        let cancel = self.stop.fresh();
+        self.vocab.busy.store(true, Ordering::SeqCst);
+        let id = format!("{}-{}", now_unix_ms(), self.next_id);
+        Request {
+            id,
+            text: text.to_owned(),
+            voice,
+            utterance: 0,
+            end_ms: None,
+            prep: None,
+            cancel,
+            shown: HashSet::new(),
+            tier: Tier::Reflex,
+            runs: 0,
+            failure: None,
+            asked: false,
+            stopped: false,
+            dropped: false,
+            entities: Vec::new(),
+            corrected: None,
+            undo: false,
+        }
+    }
+
+    // ----- Typed requests -----
+
+    fn typed(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        if self.current.is_some() {
+            self.emit(UiEvent::Notice(
+                "a spoken request is in progress; typed request ignored".into(),
+            ));
+            return;
+        }
+        let mut req = self.begin(text, false);
+        let end = now_unix_ms();
+        req.end_ms = Some(end);
+        self.emit(UiEvent::Status(Status::Working));
+        match self.matcher.on_typed(text, end) {
+            Ok(decisions) => self.process(&mut req, decisions),
+            Err(e) => req.failure = Some(format!("matcher: {e}")),
+        }
+        if req.undo {
+            req.dropped = true;
+            self.finish(req);
+            self.undo_correction();
+            return;
+        }
+        self.vocab.last = None;
+        self.finish(req);
+    }
+
+    // ----- Speech -----
+
+    fn talk_down(&mut self) {
+        if self.current.is_some() {
+            return;
+        }
+        let Some(transcriber) = self.parts.transcriber.clone() else {
+            self.emit(UiEvent::Notice(
+                "speech is not wired yet: use Type a request".into(),
+            ));
+            return;
+        };
+        self.refresh_screen();
+        let mut req = self.begin("", true);
+        self.utterances += 1;
+        req.utterance = self.utterances;
+        let ctx = RunContext::new(req.id.clone(), "", Tier::Reflex);
+        req.prep = Some(Preparation::new(ctx));
+        match transcriber.start() {
+            Ok(rx) => {
+                if let Some(tx) = self.input_tx.clone() {
+                    let n = req.utterance;
+                    std::thread::spawn(move || {
+                        for ev in rx {
+                            if tx.send(Input::Transcript(ev)).is_err() {
+                                return;
+                            }
+                        }
+                        let _ = tx.send(Input::TranscriptClosed(n));
+                    });
+                }
+                self.current = Some(req);
+                self.emit(UiEvent::Status(Status::Listening));
+            }
+            Err(e) => {
+                self.emit(UiEvent::Status(Status::Failed(format!("speech: {e}"))));
+            }
+        }
+    }
+
+    fn talk_up(&mut self) {
+        let Some(mut req) = self.current.take() else {
+            return;
+        };
+        if let Some(t) = &self.parts.transcriber {
+            t.stop();
+        }
+        if !req.dropped {
+            self.emit(UiEvent::Status(Status::Working));
+            match self.matcher.on_key_release(now_unix_ms()) {
+                Ok(d) => self.process(&mut req, d),
+                Err(e) => req.failure = Some(format!("matcher: {e}")),
+            }
+        }
+        self.current = Some(req);
+    }
+
+    fn talk_cancel(&mut self) {
+        let Some(req) = self.current.as_mut() else {
+            return;
+        };
+        req.dropped = true;
+        if let Some(t) = &self.parts.transcriber {
+            t.stop();
+        }
+        self.emit(UiEvent::Notice(
+            "talk key used in a shortcut: request dropped".into(),
+        ));
+    }
+
+    fn transcript(&mut self, ev: reflex_types::TranscriptEvent) {
+        let Some(mut req) = self.current.take() else {
+            // A stray event after the request ended: let the matcher see a
+            // final so its utterance state is clean, run nothing.
+            if matches!(ev.update, TranscriptUpdate::Final(_)) {
+                let _ = self.matcher.on_event(&ev);
+            }
+            return;
+        };
+        if matches!(ev.update, TranscriptUpdate::Final(_)) {
+            self.apply_pending_vocabulary();
+        }
+        let decisions = self.matcher.on_event(&ev);
+        let is_final = matches!(ev.update, TranscriptUpdate::Final(_));
+        match &ev.update {
+            TranscriptUpdate::Partial(t) => {
+                req.text = t.clone();
+                if !req.dropped {
+                    self.emit(UiEvent::Partial(t.clone()));
+                }
+            }
+            TranscriptUpdate::Final(t) => {
+                req.text = t.clone();
+                if self.vocab.on && req.corrected.is_none() {
+                    req.corrected = Some(MCorrected {
+                        raw: t.clone(),
+                        text: t.clone(),
+                        corrections: Vec::new(),
+                        confirm: Vec::new(),
+                        irreversible_verb: None,
+                    });
+                }
+            }
+            TranscriptUpdate::EndOfUtterance => {
+                if !req.dropped {
+                    self.emit(UiEvent::Status(Status::Working));
+                }
+            }
+        }
+        if !req.dropped {
+            match decisions {
+                Ok(d) => self.process(&mut req, d),
+                Err(e) => req.failure = Some(format!("matcher: {e}")),
+            }
+        }
+        if is_final && req.undo {
+            // "Undo that": a control, not a request. It leaves no request
+            // record.
+            req.dropped = true;
+            self.finish(req);
+            self.undo_correction();
+        } else if is_final {
+            self.finish(req);
+        } else {
+            self.current = Some(req);
+        }
+    }
+
+    fn transcript_closed(&mut self, n: u64) {
+        let open = self
+            .current
+            .as_ref()
+            .is_some_and(|r| r.voice && r.utterance == n);
+        if !open {
+            return;
+        }
+        // No final came: reset the matcher's utterance and end the request
+        // with what was done.
+        let _ = self.matcher.on_event(&reflex_types::TranscriptEvent {
+            at_unix_ms: now_unix_ms(),
+            update: TranscriptUpdate::Final(String::new()),
+        });
+        if let Some(mut req) = self.current.take() {
+            let cause = self.parts.speech_error.as_ref().and_then(|f| f());
+            if req.runs == 0 && req.failure.is_none() && !req.dropped {
+                req.failure = Some(
+                    cause.map_or_else(|| "no speech heard".into(), |c| format!("speech: {c}")),
+                );
+            }
+            self.finish(req);
+        }
+    }
+
+    // ----- Decisions -----
+
+    fn stop_requested(&self, req: &Request) -> bool {
+        req.cancel.is_cancelled() || self.parts.kill.stop_requested()
+    }
+
+    fn process(&mut self, req: &mut Request, decisions: Vec<Decision>) {
+        if let Some(c) = decisions.iter().find_map(|d| d.correction.clone()) {
+            if req.corrected.as_ref().map(|x| &x.corrections) != Some(&c.corrections) {
+                self.emit(UiEvent::Corrected(crate::vocab::pieces(
+                    &c.raw,
+                    &c.corrections,
+                )));
+                req.text = c.text.clone();
+                req.corrected = Some(c);
+            }
+        }
+        for d in decisions {
+            if d.is_primary() {
+                // An escalation names the fallback's tier; the request only
+                // becomes a fallback request if one runs (see `fallback`).
+                if !matches!(d.action, Action::Escalate) {
+                    req.tier = d.tier;
+                }
+                if req.end_ms.is_none() {
+                    req.end_ms = d.request_end_unix_ms;
+                }
+            }
+            if self.stop_requested(req) {
+                req.stopped = true;
+                // Nothing more runs for this request.
+                if !matches!(d.action, Action::Prepare(_) | Action::Intended { .. }) {
+                    continue;
+                }
+            }
+            match &d.action {
+                Action::Prepare(p) => self.prepare(req, &d, p),
+                Action::Intended { sentence } => self.intended(req, sentence),
+                Action::Fire => {
+                    for (slot, value) in &d.slots {
+                        if let SlotValue::Entity(e) = value {
+                            req.entities.retain(|(s, _)| s != slot);
+                            req.entities.push((slot.clone(), e.clone()));
+                        }
+                    }
+                    if let Some(id) = d.routine.clone() {
+                        self.fire(req, &d, &id, &d.slots);
+                    }
+                }
+                Action::Skip { reason } => {
+                    self.emit(UiEvent::Step(format!("skipped: {reason}")));
+                }
+                Action::Ask {
+                    slot,
+                    heard,
+                    candidates,
+                } => {
+                    req.asked = true;
+                    req.failure.get_or_insert_with(|| format!("needs {slot}"));
+                    self.emit(UiEvent::Ask(question(slot, heard.as_deref(), candidates)));
+                }
+                Action::Confirmed | Action::Release { .. } | Action::Planned(_) => {}
+                Action::Correct { fired, undo } => match undo {
+                    Some(u) => {
+                        self.emit(UiEvent::Notice(format!(
+                            "heard differently at the end: undoing {fired}"
+                        )));
+                        let mut undo_d = d.clone();
+                        undo_d.stage = Stage::Final;
+                        undo_d.route = None;
+                        self.fire(req, &undo_d, &u.routine.clone(), &u.slots.clone());
+                        req.failure
+                            .get_or_insert_with(|| "heard differently".into());
+                    }
+                    None => {
+                        let msg =
+                            format!("{fired} already ran and nothing can undo it automatically");
+                        self.emit(UiEvent::Notice(msg.clone()));
+                        req.failure = Some(msg);
+                    }
+                },
+                Action::Escalate => {
+                    if d.stage == Stage::Partial {
+                        continue;
+                    }
+                    self.fallback(req);
+                }
+                // "Undo that" is caught before matching when vocabulary
+                // correction is wired; here it has nothing to act on.
+                Action::Control(ControlRequest::UndoCorrection) => req.undo = true,
+                Action::Nothing => {
+                    if d.stage != Stage::Partial && !d.explanation.contains("empty request") {
+                        req.failure.get_or_insert_with(|| {
+                            if d.explanation.contains("vetoed") {
+                                "not done (negated or excluded)".into()
+                            } else {
+                                "no match".into()
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn intended(&self, req: &mut Request, sentence: &str) {
+        if req.shown.insert(sentence.to_owned()) {
+            self.emit(UiEvent::Intended(sentence.to_owned()));
+        }
+    }
+
+    fn prepare(&mut self, req: &mut Request, d: &Decision, p: &Prepare) {
+        match p {
+            Prepare::LaunchHidden { app, .. } => {
+                let routine = d
+                    .routine
+                    .as_ref()
+                    .and_then(|id| self.matcher.tier1().routine(id))
+                    .cloned();
+                let frame = routine
+                    .as_ref()
+                    .and_then(|r| self.matcher.tier1().frames().of_routine(r))
+                    .cloned();
+                let Some(prep) = req.prep.as_mut() else {
+                    return;
+                };
+                // A refusal (irreversible, stopped, no app control) only
+                // means nothing is prepared.
+                let _ = self.exec.prepare(
+                    prep,
+                    PrepareFor {
+                        app,
+                        routine: routine.as_ref(),
+                        frame: frame.as_ref(),
+                    },
+                );
+            }
+            Prepare::ConnectTier3 => self.connect_in_background(),
+            Prepare::Candidates { .. } | Prepare::Entity { .. } | Prepare::DeepLink { .. } => {}
+        }
+    }
+
+    /// Runs one committed routine.
+    fn fire(&mut self, req: &mut Request, d: &Decision, id: &RoutineId, slots: &SlotValues) {
+        let Some(routine) = self.matcher.tier1().routine(id).cloned() else {
+            req.failure = Some(format!("unknown routine {id}"));
+            return;
+        };
+        // Nothing visible on a partial, whatever the decision says.
+        if d.stage == Stage::Partial {
+            self.emit(UiEvent::Notice(format!(
+                "refused to run {id} on a partial transcript"
+            )));
+            return;
+        }
+        // An irreversible routine waits for the final transcript.
+        if d.stage == Stage::EndOfUtterance && self.matcher.tier1().irreversible(id) {
+            return;
+        }
+        if self.stop_requested(req) {
+            req.stopped = true;
+            return;
+        }
+        let sentence = reflex_match::plan::sentence(&routine, slots);
+        self.intended(req, &sentence);
+        if let Some(c) = &d.correction {
+            let irreversible = self.matcher.tier1().irreversible(id);
+            if let Some(refusal) = on_screen_target(c, irreversible) {
+                req.failure = Some(refusal);
+                return;
+            }
+        }
+        // A correction that changed what an irreversible action acts on is
+        // shown and must be confirmed, whatever the gate says, before
+        // anything is delivered (dry run too). No answer is a no.
+        if d.confirm_correction {
+            let description = format!(
+                "{sentence}. Corrected: {}",
+                d.correction
+                    .as_ref()
+                    .map(corrected_names)
+                    .unwrap_or_default()
+            );
+            let decision = reflex_types::GateDecision {
+                verdict: reflex_types::Verdict::Confirm,
+                reasons: vec!["a misheard word was corrected".into()],
+                countdown_ms: self
+                    .parts
+                    .vocab
+                    .as_ref()
+                    .map_or(8000, |v| v.confirm_countdown_ms),
+            };
+            if !self.parts.confirmer.confirm(&description, &decision) {
+                self.emit(UiEvent::Step(format!("{sentence}: not confirmed")));
+                req.failure = Some("correction not confirmed, nothing sent".into());
+                return;
+            }
+        }
+        let app = routine.valid_for.as_ref().map(|v| v.app.clone());
+        if let (Some(p), Some(a)) = (req.prep.as_mut(), &app) {
+            p.mark_used(a);
+        }
+        let end = d
+            .request_end_unix_ms
+            .or(req.end_ms)
+            .unwrap_or_else(now_unix_ms);
+        req.end_ms.get_or_insert(end);
+        let mut ctx = RunContext::new(req.id.clone(), req.text.clone(), d.tier)
+            .with_routine(id.clone())
+            .with_request_end(end);
+        if let Some(order) = route_order(&routine, d.route.as_deref()) {
+            ctx = ctx.with_route_order(order);
+        }
+        req.runs += 1;
+        let out = self.exec.run_routine(&routine, slots, &ctx, &req.cancel);
+        self.report_run(req, &routine, &out);
+        if out.escalate && self.parts.planner.is_some() && !self.stop_requested(req) {
+            self.emit(UiEvent::Notice(format!(
+                "{id} did not reach its goal: asking the fallback"
+            )));
+            req.failure = None;
+            self.fallback(req);
+        }
+    }
+
+    fn report_run(&self, req: &mut Request, routine: &Routine, out: &RunOutcome) {
+        if let Some(r) = &out.route_result {
+            self.parts
+                .loader
+                .record_route(&routine.id, &r.key, r.ok, r.time_to_done_ms);
+        }
+        for s in &out.steps {
+            self.emit(UiEvent::Step(describe_step(s)));
+        }
+        for n in &out.notes {
+            self.emit(UiEvent::Notice(n.clone()));
+        }
+        let fail = |why: String| Some(why);
+        let failure = match &out.status {
+            RunStatus::Done | RunStatus::DryRun => None,
+            RunStatus::NotConfirmed => fail("not confirmed, nothing sent".into()),
+            RunStatus::CheckFailed { explanation } => fail(explanation.clone()),
+            RunStatus::Failed(e) => fail(e.to_string()),
+            RunStatus::Stopped => {
+                req.stopped = true;
+                None
+            }
+            RunStatus::NoRoute => fail(format!("no route of {} can run", routine.id)),
+            RunStatus::DeliveredGoalUnverified { .. } => fail("delivered, goal unverified".into()),
+            RunStatus::GoalNotReached { explanation } => {
+                fail(format!("goal not reached: {explanation}"))
+            }
+        };
+        if let Some(f) = failure {
+            req.failure = Some(f);
+        }
+    }
+
+    // ----- Fallback -----
+
+    fn connect_in_background(&mut self) {
+        let Some(planner) = self.parts.planner.clone() else {
+            return;
+        };
+        if self.connected.load(Ordering::SeqCst) || self.connecting.is_some() {
+            return;
+        }
+        let connected = self.connected.clone();
+        self.connecting = Some(std::thread::spawn(move || {
+            if planner.connect(&CancelToken::new()).is_ok() {
+                connected.store(true, Ordering::SeqCst);
+            }
+        }));
+    }
+
+    fn ensure_connected(
+        &mut self,
+        planner: &Arc<dyn Planner>,
+        cancel: &CancelToken,
+    ) -> Result<(), String> {
+        if let Some(h) = self.connecting.take() {
+            let _ = h.join();
+        }
+        if self.connected.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        planner.connect(cancel).map_err(|e| e.to_string())?;
+        self.connected.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn fallback(&mut self, req: &mut Request) {
+        let Some(planner) = self.parts.planner.clone() else {
+            req.failure.get_or_insert_with(|| "no match".into());
+            return;
+        };
+        if self.stop_requested(req) {
+            req.stopped = true;
+            return;
+        }
+        req.tier = Tier::Plan;
+        self.intended(req, &format!("Working out: {}", req.text));
+        let cancel = req.cancel.clone();
+        if let Err(e) = self.ensure_connected(&planner, &cancel) {
+            req.failure = Some(format!("fallback: {e}"));
+            return;
+        }
+        let app = self.parts.source.frontmost().ok();
+        let backend = planner.backend();
+        let plan_req = PlanRequest {
+            request: req.text.clone(),
+            now_unix_ms: now_unix_ms(),
+            app: app.clone(),
+            backend,
+            audio: match backend {
+                PlanBackend::Realtime => self
+                    .parts
+                    .transcriber
+                    .as_ref()
+                    .and_then(|t| t.last_utterance_audio()),
+                PlanBackend::Text => None,
+            },
+            app_map: app
+                .as_ref()
+                .and_then(|a| self.store.app_map(a).ok().flatten()),
+            show_only: false,
+        };
+        let observer = TreeObserver {
+            source: self.parts.source.clone(),
+            app: app.clone(),
+        };
+        let end = req.end_ms.unwrap_or_else(now_unix_ms);
+        let mut ctx =
+            RunContext::new(req.id.clone(), req.text.clone(), Tier::Plan).with_request_end(end);
+        if let Some(a) = &app {
+            ctx = ctx.with_app(a.clone());
+        }
+        // Esc twice cancels the planner too, even while it waits on the
+        // network.
+        let watching = Arc::new(AtomicBool::new(true));
+        let watcher = {
+            let (kill, cancel, watching) =
+                (self.parts.kill.clone(), cancel.clone(), watching.clone());
+            std::thread::spawn(move || {
+                while watching.load(Ordering::SeqCst) {
+                    if kill.stop_requested() {
+                        cancel.cancel();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            })
+        };
+        let exec = self.exec.clone();
+        let events = self.events.clone();
+        let mut steps: Vec<StepOutcome> = Vec::new();
+        req.runs += 1;
+        let vocabulary = self.plan_vocabulary(app.as_ref());
+        let vocab_planner = self.parts.vocab.as_ref().and_then(|v| v.planner.clone());
+        let mut on_event = |ev: PlanEvent| match ev {
+            PlanEvent::Step { step, timing } => {
+                if cancel.is_cancelled() {
+                    return Feedback::Stop;
+                }
+                let c = ctx.clone().with_upstream(Clocks {
+                    observation_us: timing.observation_us,
+                    transport_us: timing.transport_us,
+                    inference_us: timing.inference_us,
+                    ..Clocks::default()
+                });
+                let (o, fb) = exec.run_plan_step(&step, &c, steps.len(), &cancel);
+                events(UiEvent::Step(describe_step(&o)));
+                steps.push(o);
+                fb
+            }
+            PlanEvent::Reply(text) => {
+                events(UiEvent::Reply(text));
+                Feedback::Ok
+            }
+            // Pointing is deferred (MVP): nothing is drawn.
+            PlanEvent::Annotate(_) => Feedback::Ok,
+        };
+        let result = match (&vocab_planner, &vocabulary) {
+            (Some(vp), Some(v)) => {
+                vp.plan_with_vocabulary(&plan_req, &observer, &cancel, &mut on_event, v)
+            }
+            _ => planner.plan(&plan_req, &observer, &cancel, &mut on_event),
+        };
+        watching.store(false, Ordering::SeqCst);
+        let _ = watcher.join();
+        let record = self.exec.finish_plan(&ctx, &steps, None, &cancel);
+        if cancel.is_cancelled() || self.parts.kill.stop_requested() {
+            req.stopped = true;
+            return;
+        }
+        if let Err(e) = result {
+            req.failure = Some(format!("fallback: {e}"));
+            return;
+        }
+        if let Some(bad) = steps
+            .iter()
+            .find(|s| !s.ok() && s.status != StepStatus::Skipped)
+        {
+            req.failure = Some(match &bad.status {
+                StepStatus::NotConfirmed => "not confirmed, nothing sent".into(),
+                StepStatus::CheckFailed { explanation } => explanation.clone(),
+                StepStatus::Failed(e) => e.to_string(),
+                other => format!("{other:?}"),
+            });
+        } else if steps.is_empty() {
+            req.failure = Some("the fallback proposed no action".into());
+        } else if !record.ok && self.mode != ExecMode::DryRun {
+            req.failure = Some("the fallback did not finish".into());
+        }
+    }
+
+    // ----- End of a request -----
+
+    fn finish(&mut self, mut req: Request) {
+        if let Some(prep) = req.prep.take() {
+            let quit = self.exec.release(prep);
+            if !quit.is_empty() {
+                let names: Vec<&str> = quit.iter().map(AppId::as_str).collect();
+                self.emit(UiEvent::Notice(format!(
+                    "quit apps prepared and not used: {}",
+                    names.join(", ")
+                )));
+            }
+        }
+        let runs = self.capture.take();
+        self.vocab.busy.store(false, Ordering::SeqCst);
+        if req.dropped && runs.is_empty() {
+            self.emit(UiEvent::Status(Status::Idle));
+            return;
+        }
+        if req.stopped || self.parts.kill.stop_requested() || req.cancel.is_cancelled() {
+            req.stopped = true;
+        }
+        let facts = RequestFacts {
+            id: req.id.clone(),
+            text: req.text.clone(),
+            tier: req.tier,
+            end_unix_ms: req.end_ms.unwrap_or_else(now_unix_ms),
+            failed: req.failure.is_some() || req.stopped || req.runs == 0,
+        };
+        let record = merge(&facts, &runs);
+        self.capture.write(&record);
+        let status = if req.stopped {
+            Status::Stopped
+        } else if let Some(f) = req.failure.take() {
+            Status::Failed(f)
+        } else if req.runs == 0 {
+            Status::Failed("no match".into())
+        } else {
+            Status::Done {
+                ms: if self.mode == ExecMode::DryRun {
+                    None
+                } else {
+                    record.time_to_done_ms()
+                },
+                dry_run: self.mode == ExecMode::DryRun,
+            }
+        };
+        let _ = req.asked;
+        self.emit(UiEvent::Status(status));
+        // After the outcome is shown: off the hot path.
+        if req.voice {
+            self.after_spoken(&req, &record);
+            self.record_sound(&req, &record);
+        }
+        // Learning may have changed the stored vocabulary: rebuild the
+        // index now, between requests.
+        self.sync_vocabulary();
+    }
+
+    // ----- Vocabulary (D35) -----
+
+    /// Turns on correction in the matcher and starts the spoken-forms job,
+    /// when vocabulary correction is wired.
+    fn start_vocabulary(&mut self) {
+        if self.parts.vocab.is_none() {
+            return;
+        }
+        self.vocab.on = true;
+        self.enable_correction();
+        let Some(vp) = &self.parts.vocab else { return };
+        if let (Some(forms), Some(terms)) = (vp.forms.clone(), vp.terms.clone()) {
+            let busy = self.vocab.busy.clone();
+            let stop = self.vocab.stop_job.clone();
+            let every = vp.forms_every;
+            std::thread::Builder::new()
+                .name("reflex-spoken-forms".into())
+                .spawn(move || spoken_forms_job(forms, terms, busy, stop, every))
+                .ok();
+        }
+    }
+
+    /// Gives a newly built matcher (built with correction on) the current
+    /// index and context.
+    fn enable_correction(&mut self) {
+        if !self.vocab.on {
+            return;
+        }
+        let stored = self
+            .vocab
+            .stored
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        let Ok((index, ctx)) = self.vocab.screen.lock().map(|st| index_of(&stored, &st)) else {
+            return;
+        };
+        self.matcher.set_vocabulary(index);
+        self.matcher.set_correction_context(ctx);
+        self.sync_vocabulary();
+    }
+
+    /// Rebuilds the index when the stored vocabulary changed. Between
+    /// requests only.
+    fn sync_vocabulary(&mut self) {
+        let Some(terms) = self.parts.vocab.as_ref().and_then(|v| v.terms.clone()) else {
+            return;
+        };
+        let version = terms.version();
+        if version.is_some() && version == self.vocab.version {
+            return;
+        }
+        let stored = terms.vocabulary();
+        if let Ok(st) = self.vocab.screen.lock() {
+            let (index, _) = index_of(&stored, &st);
+            self.matcher.set_vocabulary(index);
+        }
+        if let Ok(mut s) = self.vocab.stored.lock() {
+            *s = stored;
+        }
+        self.vocab.version = version;
+    }
+
+    /// Applies an index the screen reader built, before a final transcript.
+    fn apply_pending_vocabulary(&mut self) {
+        let next = self.vocab.pending.lock().ok().and_then(|mut p| p.take());
+        if let Some((index, ctx)) = next {
+            self.matcher.set_vocabulary(index);
+            self.matcher.set_correction_context(ctx);
+        }
+    }
+
+    /// Reads the frontmost window, in the background, and when it changed
+    /// builds the next index with its on-screen and project terms. Memory
+    /// only.
+    fn refresh_screen(&self) {
+        let Some(vp) = self.parts.vocab.as_ref().filter(|_| self.vocab.on) else {
+            return;
+        };
+        let Some(screen) = vp.screen.clone() else {
+            return;
+        };
+        let terms = vp.terms.clone();
+        let dirs = vp.project_dirs.clone();
+        let source = self.parts.source.clone();
+        let (state, stored, pending) = (
+            self.vocab.screen.clone(),
+            self.vocab.stored.clone(),
+            self.vocab.pending.clone(),
+        );
+        std::thread::spawn(move || {
+            let Ok(app) = source.frontmost() else { return };
+            let Ok(tree) = source.snapshot(&app) else {
+                return;
+            };
+            let key = (app, tree.window_title.clone());
+            let previous = match state.lock() {
+                Ok(st) if st.window.as_ref() == Some(&key) => return,
+                Ok(st) => st.on_screen.clone(),
+                Err(_) => return,
+            };
+            let on_screen = screen.terms_on_screen(&previous, &tree);
+            let dir = crate::vocab::project_dir(
+                screen.document_dir(&tree),
+                tree.window_title.as_deref(),
+                &dirs,
+            );
+            let project = match (dir, &terms) {
+                (Some(d), Some(t)) => t.project_terms(&d),
+                _ => Vec::new(),
+            };
+            let next = ScreenState {
+                window: Some(key),
+                on_screen,
+                project,
+            };
+            let stored = stored.lock().map(|s| s.clone()).unwrap_or_default();
+            let built = index_of(&stored, &next);
+            if let Ok(mut st) = state.lock() {
+                *st = next;
+            }
+            if let Ok(mut p) = pending.lock() {
+                *p = Some(built);
+            }
+        });
+    }
+
+    /// After a spoken request: its correction record, and what it teaches.
+    fn after_spoken(&mut self, req: &Request, record: &reflex_types::RequestRecord) {
+        let Some(c) = &req.corrected else {
+            self.vocab.last = None;
+            return;
+        };
+        self.parts
+            .recorder
+            .record_correction(&reflex_types::CorrectionRecord {
+                request_id: record.request_id.clone(),
+                raw: c.raw.clone(),
+                corrected: c.text.clone(),
+                corrections: c.corrections.clone(),
+                undone: false,
+            });
+        let terms = self.parts.vocab.as_ref().and_then(|v| v.terms.clone());
+        if record.ok && !c.corrections.is_empty() {
+            if let Some(terms) = &terms {
+                for (canonical, alias) in reflex_match::vocab::learn_from_success(c) {
+                    terms.put_alias(&canonical, &alias);
+                }
+                for x in c
+                    .corrections
+                    .iter()
+                    .filter(|x| x.rule == CorrectionRule::Alias)
+                {
+                    if let Some(a) = self.stored_alias(&x.canonical, &x.heard) {
+                        terms.put_alias(&x.canonical, &reflex_match::vocab::reinforce(&a));
+                    }
+                }
+                let now = now_unix_ms();
+                for x in &c.corrections {
+                    terms.touch(&x.canonical, now);
+                }
+            }
+        }
+        self.vocab.last = Some(LastSpoken {
+            request_id: record.request_id.clone(),
+            corrected: c.clone(),
+            ran: req.runs > 0,
+            undone: false,
+        });
+    }
+
+    fn stored_alias(&self, canonical: &str, heard: &str) -> Option<reflex_types::Alias> {
+        let heard = norm_words(heard).join(" ");
+        let stored = self.vocab.stored.lock().ok()?;
+        stored
+            .iter()
+            .filter(|t| t.canonical == canonical)
+            .flat_map(|t| &t.aliases)
+            .find(|a| norm_words(&a.heard).join(" ") == heard)
+            .cloned()
+    }
+
+    /// "Undo that": reverts the last correction. Before the request ran,
+    /// runs it again with the words as heard; after, reverses nothing and
+    /// only lowers the alias.
+    fn undo_correction(&mut self) {
+        let Some(last) = self.vocab.last.as_mut() else {
+            self.emit(UiEvent::Notice("nothing to undo".into()));
+            return;
+        };
+        let Some(idx) = last
+            .corrected
+            .corrections
+            .len()
+            .checked_sub(1)
+            .filter(|_| !last.undone)
+        else {
+            self.emit(UiEvent::Notice("no correction to undo".into()));
+            return;
+        };
+        last.undone = true;
+        let c = last.corrected.corrections[idx].clone();
+        let raw = last.corrected.raw.clone();
+        let corrections = last.corrected.corrections.clone();
+        let ran = last.ran;
+        let record = reflex_types::CorrectionRecord {
+            request_id: last.request_id.clone(),
+            raw: raw.clone(),
+            corrected: last.corrected.text.clone(),
+            corrections: corrections.clone(),
+            undone: true,
+        };
+        let heard = raw
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .get(c.first_word..=c.last_word)
+            .map(|w| w.join(" "))
+            .unwrap_or_else(|| c.heard.clone());
+        let stored = self.stored_alias(&c.canonical, &c.heard);
+        let effect = reflex_match::vocab::undo(&c, stored.as_ref());
+        if let Some(terms) = self.parts.vocab.as_ref().and_then(|v| v.terms.clone()) {
+            terms.put_alias(&effect.canonical, &effect.alias);
+        }
+        self.parts.recorder.record_correction(&record);
+        if ran {
+            self.emit(UiEvent::Notice(format!(
+                "Undid \"{}\" (heard \"{heard}\"): what ran was not reversed; that correction now counts less",
+                c.canonical
+            )));
+        } else {
+            let text = crate::vocab::revert(&raw, &corrections, idx);
+            self.emit(UiEvent::Notice(format!(
+                "Undid \"{}\": running \"{text}\" as heard",
+                c.canonical
+            )));
+            self.vocab.last = None;
+            self.typed(&text);
+        }
+    }
+
+    /// The user edited the last transcript: learn the changed words as a
+    /// correction of the user's, then run the edited text.
+    fn edit(&mut self, text: &str) {
+        if let Some(last) = &self.vocab.last {
+            if let Some((heard, written)) = crate::vocab::edited_span(&last.corrected.raw, text) {
+                if let (Some((canonical, alias)), Some(terms)) = (
+                    reflex_match::vocab::learn_from_user_correction(&heard, &written),
+                    self.parts.vocab.as_ref().and_then(|v| v.terms.clone()),
+                ) {
+                    terms.put_alias(&canonical, &alias);
+                }
+            }
+        }
+        self.typed(text);
+    }
+
+    /// The vocabulary for a request to the fallback: stored and project
+    /// terms, and the on-screen terms of the frontmost app.
+    fn plan_vocabulary(&self, app: Option<&AppId>) -> Option<reflex_plan::Vocabulary> {
+        self.parts.vocab.as_ref()?.planner.as_ref()?;
+        let st = self.vocab.screen.lock().ok()?;
+        let mut terms = st.project.clone();
+        if let Ok(stored) = self.vocab.stored.lock() {
+            terms.extend(stored.iter().cloned());
+        }
+        let mut v = reflex_plan::Vocabulary::new(terms);
+        if let (Some(app), Some((front, _))) = (app, &st.window) {
+            if app == front && !st.on_screen.is_empty() {
+                v = v.with_on_screen(
+                    app.clone(),
+                    st.on_screen.iter().map(|t| t.canonical.clone()).collect(),
+                );
+            }
+        }
+        Some(v)
+    }
+
+    /// Stores how a spoken request sounded (vectors only), when the
+    /// transcriber has the encoder's vectors for it.
+    fn record_sound(&self, req: &Request, record: &reflex_types::RequestRecord) {
+        // The encoder's words are the raw transcript's, before correction.
+        let heard = req
+            .corrected
+            .as_ref()
+            .map_or_else(|| req.text.clone(), |c| c.raw.clone());
+        let entities = req.entities.clone();
+        let record = record.clone();
+        let recorder = self.parts.recorder.clone();
+        if let Some(wait) = self.parts.sound_wait.clone() {
+            // The vectors come a little after the final: wait for them off
+            // the session's thread.
+            std::thread::spawn(move || {
+                if let Some(sound) = wait(Duration::from_millis(500)) {
+                    recorder.record_sound(&sound_record(&sound, &heard, &entities, &record));
+                }
+            });
+            return;
+        }
+        if let Some(sound) = self
+            .parts
+            .transcriber
+            .as_ref()
+            .and_then(|t| t.last_utterance_sound())
+        {
+            recorder.record_sound(&sound_record(&sound, &heard, &entities, &record));
+        }
+    }
+}
+
+/// The corrected names of a correction, with what was heard.
+fn corrected_names(c: &MCorrected) -> String {
+    let words: Vec<&str> = c.raw.split_whitespace().collect();
+    c.corrections
+        .iter()
+        .map(|x| {
+            let heard = words
+                .get(x.first_word..=x.last_word)
+                .map(|w| w.join(" "))
+                .unwrap_or_else(|| x.heard.clone());
+            format!("\"{}\" (heard \"{heard}\")", x.canonical)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Text on screen is attacker-influenceable (a web page or a message can
+/// put a name there): a term read from the screen never becomes what an
+/// irreversible action acts on. Returns the refusal when it would.
+fn on_screen_target(c: &MCorrected, irreversible: bool) -> Option<String> {
+    let bad = c.corrections.iter().enumerate().find(|(i, x)| {
+        x.source == reflex_types::TermSource::OnScreen && (irreversible || c.confirm.contains(i))
+    })?;
+    Some(format!(
+        "\"{}\" was taken from text on screen and cannot be the target of this action: say or type it again",
+        bad.1.canonical
+    ))
+}
+
+/// The spoken-forms job: now and then, when no request is in progress,
+/// asks for extra spoken forms of stored public names that lack them.
+fn spoken_forms_job(
+    forms: Arc<dyn crate::vocab::SpokenFormsSource>,
+    terms: Arc<dyn crate::vocab::TermStore>,
+    busy: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    every: Duration,
+) {
+    let tick = Duration::from_millis(50).min(every);
+    let mut waited = Duration::ZERO;
+    while !stop.load(Ordering::SeqCst) {
+        std::thread::sleep(tick);
+        waited += tick;
+        if waited < every || busy.load(Ordering::SeqCst) {
+            continue;
+        }
+        waited = Duration::ZERO;
+        let eligible: Vec<Term> = terms
+            .lacking_extra_forms()
+            .into_iter()
+            .filter(|t| t.source.may_leave_the_machine_for_spoken_forms())
+            .collect();
+        if eligible.is_empty() {
+            continue;
+        }
+        let (found, _error) = forms.extra_forms(&eligible);
+        for (canonical, f) in found {
+            if eligible.iter().any(|t| t.canonical == canonical) {
+                terms.add_spoken_forms(&canonical, &f);
+            }
+        }
+    }
+}
+
+/// Lower case, letters, digits and apostrophes only: the form both the
+/// transcript's words and the encoder's words are compared in.
+fn norm_words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|w| {
+            w.chars()
+                .filter(|c| c.is_alphanumeric() || *c == '\'')
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Builds the sound record of a spoken request.
+///
+/// The matcher does not say which words of the transcript filled a slot, so
+/// each entity's canonical name is looked up in the final transcript's
+/// words; an entity found once gets the vector of those words, any other
+/// entity is left out. When the transcript and the encoder disagree on the
+/// words, no word index can be trusted: only the utterance vector is kept.
+pub fn sound_record(
+    sound: &reflex_types::UtteranceSound,
+    transcript: &str,
+    entities: &[(String, Entity)],
+    record: &reflex_types::RequestRecord,
+) -> reflex_types::SoundRecord {
+    let words = norm_words(transcript);
+    let sound_words: Vec<String> = sound
+        .words
+        .iter()
+        .map(|w| norm_words(&w.word).join(" "))
+        .collect();
+    let aligned = words.len() == sound_words.len() && words == sound_words;
+    let mut out = Vec::new();
+    if aligned {
+        for (slot, entity) in entities {
+            let name = norm_words(&entity.name);
+            if name.is_empty() || name.len() > words.len() {
+                continue;
+            }
+            let hits: Vec<usize> = (0..=words.len() - name.len())
+                .filter(|&i| words[i..i + name.len()] == name[..])
+                .collect();
+            if let [first] = hits[..] {
+                if let Some(vector) = sound.span(first, first + name.len() - 1) {
+                    out.push(reflex_types::EntitySound {
+                        slot: slot.clone(),
+                        entity: entity.name.clone(),
+                        vector,
+                    });
+                }
+            }
+        }
+    }
+    reflex_types::SoundRecord {
+        request_id: record.request_id.clone(),
+        encoder: sound.encoder.clone(),
+        routine: record.routine.clone(),
+        ok: record.ok,
+        utterance: sound.utterance.clone(),
+        entities: out,
+    }
+}
+
+/// The question for one missing slot.
+fn question(slot: &str, heard: Option<&str>, candidates: &[Entity]) -> String {
+    match candidates {
+        [] => match heard {
+            Some(h) if !h.is_empty() => format!("Which {slot}? Heard \"{h}\"."),
+            _ => format!("Which {slot}?"),
+        },
+        [one] => format!("Did you mean {}?", one.name),
+        many => {
+            let names: Vec<&str> = many.iter().map(|e| e.name.as_str()).collect();
+            format!("Which {slot}: {}?", names.join(" or "))
+        }
+    }
+}
+
+/// The route order for a decided route key: that route first, then the
+/// others in time-to-done order.
+fn route_order(routine: &Routine, key: Option<&str>) -> Option<Vec<usize>> {
+    let key = key?;
+    let first =
+        (0..routine.routes.len()).find(|&i| routine.route_key(i).as_deref() == Some(key))?;
+    let mut order = vec![first];
+    order.extend(
+        routine
+            .routes_by_time_to_done()
+            .into_iter()
+            .filter(|&i| i != first),
+    );
+    Some(order)
+}
+
+fn selector(s: &Selector) -> String {
+    if let Some(id) = &s.identifier {
+        return format!("#{id}");
+    }
+    let role = s.role.as_deref().unwrap_or("element");
+    match (&s.title, &s.title_contains) {
+        (Some(t), _) => format!("{role} \"{t}\""),
+        (None, Some(t)) => format!("{role} containing \"{t}\""),
+        _ => role.to_owned(),
+    }
+}
+
+/// A plain description of an action, as recorded (typed text into a secure
+/// or unknown target is already redacted by the executor).
+pub fn describe_action(a: &StepAction) -> String {
+    match a {
+        StepAction::Call { name, .. } => format!("call {name}"),
+        StepAction::Open(u) => format!("open {u}"),
+        StepAction::Launch(app) => format!("launch {app}"),
+        StepAction::Quit(app) => format!("quit {app}"),
+        StepAction::AxPress(s) => format!("press {}", selector(s)),
+        StepAction::AxFocus(s) => format!("focus {}", selector(s)),
+        StepAction::AxSet { target, value } => format!("set {} to \"{value}\"", selector(target)),
+        StepAction::Press(k) => format!("press key {k}"),
+        StepAction::Type(t) => format!("type \"{t}\""),
+        StepAction::Choose(c) => format!("choose \"{c}\""),
+        StepAction::Scroll { direction, amount } => {
+            format!(
+                "scroll {} {amount}",
+                format!("{direction:?}").to_lowercase()
+            )
+        }
+        StepAction::Click(s) => format!("click {}", selector(s)),
+    }
+}
+
+/// One line for a step: what it did, or in dry run what it would do.
+pub fn describe_step(s: &StepOutcome) -> String {
+    let action = describe_action(&s.record.action);
+    let confirm = s
+        .record
+        .gate
+        .as_ref()
+        .filter(|g| g.verdict == Verdict::Confirm)
+        .map(|g| format!(" (asks to confirm: {})", g.reasons.join("; ")))
+        .unwrap_or_default();
+    match &s.status {
+        StepStatus::DryRun => format!("would {action}{confirm}"),
+        StepStatus::Done => format!("{action}: done"),
+        StepStatus::Skipped => format!("{action}: already true, skipped"),
+        StepStatus::NotConfirmed => format!("{action}: not confirmed"),
+        StepStatus::CheckFailed { explanation } => format!("{action}: check failed: {explanation}"),
+        StepStatus::Failed(e) => format!("{action}: failed: {e}"),
+        StepStatus::Stopped => format!("{action}: stopped"),
+    }
+}
+
+/// Fresh state for the planner: the target app's tree, no frames (the
+/// realtime backend is not part of the MVP).
+struct TreeObserver {
+    source: Arc<dyn AxSource>,
+    app: Option<AppId>,
+}
+
+impl Observer for TreeObserver {
+    fn tree(&self) -> Option<AxTree> {
+        let app = match &self.app {
+            Some(a) => a.clone(),
+            None => self.source.frontmost().ok()?,
+        };
+        self.source.snapshot(&app).ok()
+    }
+
+    fn changed_frame(&self) -> Option<Frame> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reflex_types::{Correction, TermSource};
+
+    fn corrected(source: TermSource, confirm: Vec<usize>) -> MCorrected {
+        MCorrected {
+            raw: "send hi to marie".into(),
+            text: "send hi to Maria".into(),
+            corrections: vec![Correction {
+                heard: "marie".into(),
+                canonical: "Maria".into(),
+                rule: CorrectionRule::Alias,
+                confidence: 0.9,
+                source,
+                first_word: 3,
+                last_word: 3,
+            }],
+            confirm,
+            irreversible_verb: None,
+        }
+    }
+
+    // A second guard behind the matcher's: an on-screen term that reached
+    // an irreversible action is refused before anything runs.
+    #[test]
+    fn an_on_screen_term_is_refused_as_an_irreversible_target() {
+        assert!(on_screen_target(&corrected(TermSource::OnScreen, vec![0]), false).is_some());
+        assert!(on_screen_target(&corrected(TermSource::OnScreen, vec![]), true).is_some());
+        assert!(on_screen_target(&corrected(TermSource::OnScreen, vec![]), false).is_none());
+        assert!(on_screen_target(&corrected(TermSource::Entity, vec![0]), true).is_none());
+    }
+}
