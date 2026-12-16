@@ -417,11 +417,11 @@ fn the_format_menu_is_generated_but_a_format_command_is_not() {
     assert_eq!(triggers, ["bold", "bigger", "smaller"]);
     assert!(matches!(
         skip_of(&m, "Format Disk…"),
-        MenuSkip::Unsafe { word: "format", .. }
+        MenuSkip::Unsafe { .. }
     ));
     assert!(matches!(
         skip_of(&m, "Clear History"),
-        MenuSkip::Unsafe { word: "clear", .. }
+        MenuSkip::Unsafe { .. }
     ));
     // Other words still block at any level.
     assert!(matches!(

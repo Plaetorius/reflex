@@ -178,7 +178,7 @@ fn secure_field_rules_depend_on_action_and_known_state() {
         // (`submit:unknown-effect`, `unknown-target`).
         StepAction::Press("tab".into()),
         StepAction::AxPress(Selector::default().with_title("Next")),
-        StepAction::Open("reflexfixture://reset".into()),
+        StepAction::Open("reflexfixture://home".into()),
     ] {
         assert_eq!(
             WordGate::new().assess(&with_target(action.clone(), None, None)),

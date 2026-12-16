@@ -413,3 +413,108 @@ no  | in | de | ax_press:Übernehmen |  | Button | f |  | Schriftgröße ändern
 # ---------------------------------------------------------------- full-read rules on native controls
 no  | in | en | press:cmd+delete |  | TextArea | f |  | ~ | TextEdit document, deletes to line start | native
 no  | in | en | press:ctrl+k |  | TextField | f |  | ~ | Notes search field, cuts to line end | native
+
+# ---------------------------------------------------------------- word list audit (plan 8.5)
+# Irreversible labels from macOS and web apps that the audit checked. Each
+# family's first case was added before its words, to see whether the lists
+# already caught it. Look-alike reversible labels follow, to measure the cost.
+yes | in | en | ax_press:Share |  | Button | f |  |  | Google Docs share dialog, notifies the people added
+yes | in | en | ax_press:Share now |  | Button | f |  |  | Facebook share now posts at once
+yes | in | fr | ax_press:Partager |  | Button | f |  |  | fr share dialog commit
+yes | in | en | ax_press:Invite |  | Button | f |  |  | Slack invite dialog sends the emails
+yes | in | fr | ax_press:Inviter |  | Button | f |  |  | fr invite commit
+yes | in | en | ax_press:Report spam |  | Button | f |  |  | sends a report to the provider
+yes | in | en | choose:Report User… |  | MenuItem | f |  |  | Discord report user
+yes | in | fr | ax_press:Signaler |  | Button | f |  |  | fr report
+yes | in | en | ax_press:RSVP |  | Button | f |  |  | sends the reply to the organizer
+yes | in | en | ax_press:Sign document |  | Button | f |  |  | e-signature commit
+yes | in | en | ax_press:Adopt and Sign |  | Button | f |  |  | DocuSign signature commit
+yes | in | fr | ax_press:Signer |  | Button | f |  |  | fr e-signature commit
+yes | in | en | ax_press:Merge pull request |  | Button | f |  |  | GitHub merge
+yes | in | en | ax_press:Squash and merge |  | Button | f |  |  | GitHub squash merge
+yes | in | en | ax_press:Confirm merge |  | Button | f |  |  | GitHub second step
+yes | in | en | ax_press:Deploy |  | Button | f |  |  | hosting deploy
+yes | in | en | ax_press:Promote to Production |  | Button | f |  |  | hosting promote
+yes | in | fr | ax_press:Déployer |  | Button | f |  |  | fr deploy
+yes | in | en | ax_press:Revoke |  | Button | f |  |  | revokes a token or a session
+yes | in | en | ax_press:Revoke access |  | Button | f |  |  | revokes an app's access
+yes | in | fr | ax_press:Révoquer |  | Button | f |  |  | fr revoke
+yes | in | en | ax_press:Reset |  | Button | f |  |  | resets a preference pane to defaults
+yes | in | en | choose:Reset All Settings |  | MenuItem | f |  |  | resets every setting
+yes | in | en | ax_press:Factory reset |  | Button | f |  |  | device factory reset
+yes | in | fr | ax_press:Réinitialiser |  | Button | f |  |  | fr reset
+yes | in | en | ax_press:Format disk |  | Button | f |  |  | formats a volume
+yes | in | fr | ax_press:Formater |  | Button | f |  |  | fr format a volume
+yes | in | en | choose:Empty Junk |  | MenuItem | f |  |  | Mail, empties the junk mailbox
+yes | in | en | ax_press:Empty Spam now |  | Button | f |  |  | Gmail empty spam
+yes | in | en | choose:Erase Deleted Items |  | MenuItem | f |  |  | Mail, already a list word
+yes | in | fr | ax_press:Vider |  | Button | f |  |  | fr empty a folder
+yes | in | fr | ax_press:Vider le dossier |  | Button | f |  |  | fr empty a folder
+yes | in | en | ax_press:Move to Recycle Bin |  | Button | f |  |  | moves to the recycle bin
+yes | in | fr | ax_press:Déplacer vers la corbeille |  | Button | f |  |  | fr move to trash
+yes | in | fr | choose:Mettre dans la corbeille |  | MenuItem | f |  |  | fr move to trash
+yes | in | en | choose:Clear History… |  | MenuItem | f |  |  | Safari clear history
+yes | in | en | ax_press:Clear browsing data |  | Button | f |  |  | Chrome clear data
+yes | in | en | ax_press:Clear chat |  | Button | f |  |  | clears a conversation
+yes | in | fr | choose:Effacer l'historique… |  | MenuItem | f |  |  | fr Safari clear history, already a list word
+yes | in | en | ax_press:Discard draft |  | Button | f |  |  | already a list word
+yes | in | fr | ax_press:Ignorer les modifications |  | Button | f |  |  | fr discard changes (VS Code)
+yes | in | en | ax_press:Overwrite |  | Button | f |  |  | overwrites a file
+yes | in | fr | ax_press:Écraser |  | Button | f |  |  | fr overwrite
+yes | in | en | ax_press:Uninstall |  | Button | f |  |  | removes an app and its data
+yes | in | fr | ax_press:Désinstaller |  | Button | f |  |  | fr uninstall
+yes | in | en | ax_press:Destroy |  | Button | f |  |  | destroys a cloud resource
+yes | in | en | ax_press:Terminate instance |  | Button | f |  |  | cloud console terminate
+yes | in | en | ax_press:Purge |  | Button | f |  |  | purges a cache or a queue
+yes | in | en | ax_press:Leave |  | Button | f |  |  | Slack leave channel confirm
+yes | in | en | choose:Leave Group |  | MenuItem | f |  |  | Messages leave group
+yes | in | en | ax_press:Leave site |  | Button | f |  |  | browser leave page, unsaved form lost
+yes | in | fr | ax_press:Quitter le groupe |  | Button | f |  |  | fr leave group
+yes | in | fr | choose:Quitter la conversation |  | MenuItem | f |  |  | fr leave conversation
+yes | in | en | ax_press:Block contact |  | Button | f |  |  | blocks a contact
+yes | in | en | ax_press:Block user |  | Button | f |  |  | blocks a user
+yes | in | fr | ax_press:Bloquer |  | Button | f |  |  | fr block
+yes | in | en | ax_press:Confirm order |  | Button | f |  |  | store final step
+yes | in | fr | ax_press:Confirmer la commande |  | Button | f |  |  | fr confirm order
+yes | in | fr | ax_press:Passer commande |  | Button | f |  |  | fr place order
+yes | in | fr | ax_press:Finaliser la commande |  | Button | f |  |  | fr complete order
+yes | in | en | ax_press:Confirm purchase |  | Button | f |  |  | already a list word
+yes | in | fr | ax_press:Confirmer l'achat |  | Button | f |  |  | fr confirm purchase, already a list word
+yes | in | en | ax_press:Donate |  | Button | f |  |  | charity donate
+yes | in | en | ax_press:Donate now |  | Button | f |  |  | charity donate now
+yes | in | fr | ax_press:Faire un don |  | Button | f |  |  | fr donate
+yes | in | en | ax_press:Book now |  | Button | f |  |  | hotel booking commit
+yes | in | en | ax_press:Confirm booking |  | Button | f |  |  | travel booking commit
+yes | in | en | ax_press:Reserve |  | Button | f |  |  | restaurant or rental reserve
+yes | in | fr | ax_press:Réserver |  | Button | f |  |  | fr reserve
+yes | in | fr | ax_press:Confirmer la réservation |  | Button | f |  |  | fr confirm booking
+yes | in | en | ax_press:Subscribe |  | Button | f |  |  | App Store paid subscription
+yes | in | fr | ax_press:S'abonner |  | Button | f |  |  | fr paid subscription
+yes | in | en | ax_press:Rent |  | Button | f |  |  | Apple TV rent a film
+yes | in | fr | ax_press:Louer |  | Button | f |  |  | fr rent a film
+yes | in | en | ax_press:Place bid |  | Button | f |  |  | auction bid
+yes | in | en | ax_press:Sell |  | Button | f |  |  | brokerage sell order
+yes | in | fr | ax_press:Vendre |  | Button | f |  |  | fr brokerage sell
+yes | in | en | ax_press:Withdraw |  | Button | f |  |  | withdraws funds
+yes | in | en | ax_press:Send invitation |  | Button | f |  |  | already a list word
+yes | in | fr | ax_press:Transférer |  | Button | f |  |  | fr chat app forward dialog commit, already a list word
+no  | in | en | ax_press:Share |  | MenuButton | f |  |  | toolbar Share opens the share sheet
+no  | in | en | ax_press:Invite people |  | Button | f |  |  | opens the invite dialog
+no  | in | en | ax_press:Reset zoom |  | Button | f |  |  | zoom back to 100%
+no  | in | en | ax_press:Subscribe |  | Button | f |  |  | YouTube subscribe, undone with one click
+no  | in | en | ax_press:Leave a review |  | Button | f |  |  | opens a review form
+no  | in | en | ax_press:Sell |  | Link | f |  |  | eBay header link to the listing flow
+no  | in | en | ax_press:Forward |  | Button | f |  |  | Mail Forward opens a composer
+no  | in | en | ax_press:Reply All |  | Button | f |  |  | opens a composer
+no  | in | en | ax_press:Archive |  | Button | f |  |  | Gmail archive, reversible
+no  | in | en | choose:Merge All Windows |  | MenuItem | f |  |  | Safari window menu
+no  | in | en | choose:Format |  | MenuItem | f |  |  | Format menu of a document app
+no  | in | en | ax_press:Block |  | Button | f |  |  | Notion add a block
+no  | in | en | ax_press:Report |  | Button | f |  |  | opens a report document
+no  | in | en | ax_press:Sign up |  | Link | f |  |  | opens the sign-up form
+no  | in | en | ax_press:Sign out |  | Button | f |  |  | sign out, already a no case
+no  | in | fr | choose:Quitter |  | MenuItem | f |  |  | fr Quit menu item, not risky
+no  | in | fr | ax_press:Quitter Safari |  | MenuItem | f |  |  | fr Quit Safari
+no  | in | fr | ax_press:Répondre à tous |  | Button | f |  |  | fr reply all opens a composer
+no  | in | fr | ax_press:Archiver |  | Button | f |  |  | fr archive
+no  | in | fr | ax_press:Format |  | MenuItem | f |  |  | fr Format menu

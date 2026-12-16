@@ -137,6 +137,12 @@ use Lang as L;
 /// emptying or moving to the trash and discarding unsaved work ("Don't Save",
 /// "Discard") under erase, and refunds under pay. A trash can be emptied
 /// automatically, and some volumes delete at once, so moving to it counts.
+/// The word list audit (plan 8.5) filed more the same way: sharing,
+/// inviting and reporting under send; signing, merging and deploying under
+/// submit; revoking, leaving and blocking under remove; resetting,
+/// formatting, clearing, overwriting and uninstalling under erase; ordering,
+/// booking, renting, subscribing and selling under buy; donating under pay;
+/// withdrawing under transfer. Those groups are English and French only.
 #[rustfmt::skip]
 pub const RISK_WORDS: &[(Concept, Lang, &[&str])] = &[
     // send
@@ -146,6 +152,14 @@ pub const RISK_WORDS: &[(Concept, Lang, &[&str])] = &[
     (C::Send, L::De, &["senden", "sende", "sendet", "absenden", "abschicken", "schicken", "schicke", "schick", "versenden", "verschicken"]),
     (C::Send, L::Pt, &["enviar", "envie", "envia", "enviando", "envio", "mandar", "reenviar"]),
     (C::Send, L::It, &["invia", "inviare", "invii", "inviate", "inviamo", "inviando", "invio", "mandare", "spedisci", "spedire"]),
+    // sharing, inviting, reporting and answering an invitation send to
+    // someone too (word list audit, plan 8.5)
+    (C::Send, L::En, &[
+        "share", "share now", "invite", "invites", "inviting", "rsvp",
+        "report spam", "report as spam", "report junk", "report abuse", "report user",
+        "report message", "report post", "report account", "report this", "report and block",
+    ]),
+    (C::Send, L::Fr, &["partager", "partagez", "inviter", "invitez", "signaler", "signalez"]),
     // submit
     (C::Submit, L::En, &["submit", "submits", "submitting", "submission", "submissions", "resubmit"]),
     (C::Submit, L::Fr, &["soumettre", "soumets", "soumettez", "soumission", "valider", "validez"]),
@@ -153,6 +167,15 @@ pub const RISK_WORDS: &[(Concept, Lang, &[&str])] = &[
     (C::Submit, L::De, &["einreichen", "reiche ein", "übermitteln", "übermittle", "abschließen"]),
     (C::Submit, L::Pt, &["submeter", "submeta", "submissão", "enviar formulário"]),
     (C::Submit, L::It, &["sottoponi", "sottometti", "inoltra richiesta", "conferma ordine"]),
+    // signing a document, merging and deploying (word list audit, plan 8.5).
+    // A bare "sign" is left out: it would catch "Sign out" and "Sign up".
+    (C::Submit, L::En, &[
+        "sign document", "sign the document", "sign now", "adopt and sign", "sign contract",
+        "sign agreement", "merge pull request", "squash and merge", "rebase and merge",
+        "confirm merge", "merge when ready", "deploy", "deploys", "deploying", "redeploy",
+        "promote to production", "force push",
+    ]),
+    (C::Submit, L::Fr, &["signer", "signez", "déployer", "déployez"]),
     // post
     (C::Post, L::En, &["post", "posting", "repost", "publish", "publishes", "publishing", "tweet"]),
     (C::Post, L::Fr, &["publier", "publie", "publiez", "poster", "postez"]),
@@ -174,6 +197,18 @@ pub const RISK_WORDS: &[(Concept, Lang, &[&str])] = &[
     (C::Remove, L::De, &["entfernen", "entferne"]),
     (C::Remove, L::Pt, &["remover", "remova", "removendo", "retirar"]),
     (C::Remove, L::It, &["rimuovi", "rimuovere", "rimozione", "togli", "togliere"]),
+    // revoking, leaving a group or a page, blocking (word list audit, plan
+    // 8.5). A bare "block" is left out: editors add and move blocks. A bare
+    // French "quitter" is left out: it quits an app.
+    (C::Remove, L::En, &[
+        "revoke", "revokes", "revoking", "leave", "block contact", "block this contact",
+        "block user", "block caller", "block number", "block sender", "block account",
+    ]),
+    (C::Remove, L::Fr, &[
+        "révoquer", "révoquez", "quitter le groupe", "quitter la conversation",
+        "quitter le canal", "quitter la chaîne", "quitter l'équipe", "quitter le serveur",
+        "bloquer", "bloquez",
+    ]),
     // erase, emptying or moving to the trash, and discarding unsaved work
     (C::Erase, L::En, &["erase", "erases", "erasing", "erasure", "wipe", "empty trash", "empty the trash", "empty bin", "empty the bin", "discard", "discard changes", "don't save", "do not save", "move to trash", "move to bin"]),
     (C::Erase, L::Fr, &["effacer", "efface", "effacez", "effacement", "vider la corbeille", "vider corbeille", "ne pas enregistrer", "placer dans la corbeille", "mettre à la corbeille"]),
@@ -181,6 +216,22 @@ pub const RISK_WORDS: &[(Concept, Lang, &[&str])] = &[
     (C::Erase, L::De, &["tilgen", "ausradieren", "radieren", "papierkorb leeren", "verwerfen", "nicht sichern", "nicht speichern", "in den papierkorb legen"]),
     (C::Erase, L::Pt, &["apagar", "apague", "apaga", "apagando", "esvaziar lixeira", "esvaziar a lixeira", "esvaziar lixo", "descartar", "não salvar", "não guardar", "mover para o lixo", "mover para a lixeira"]),
     (C::Erase, L::It, &["cancella", "cancellare", "cancellazione", "svuota cestino", "svuota il cestino", "scarta", "non salvare", "sposta nel cestino"]),
+    // resetting, formatting, emptying, clearing, overwriting, uninstalling
+    // and destroying (word list audit, plan 8.5). A bare "format" is left
+    // out: it is a menu in every document app.
+    (C::Erase, L::En, &[
+        "reset", "resets", "resetting", "factory reset", "format disk", "format drive",
+        "format volume", "empty junk", "empty spam", "empty deleted items", "empty recycle bin",
+        "empty folder", "move to recycle bin", "clear history", "clear all history",
+        "clear browsing data", "clear data", "clear all data", "clear chat",
+        "clear conversation", "overwrite", "uninstall", "destroy", "terminate", "purge", "shred",
+    ]),
+    (C::Erase, L::Fr, &[
+        "réinitialiser", "réinitialisez", "réinitialisation", "formater", "formatez", "vider",
+        "videz", "déplacer vers la corbeille", "mettre dans la corbeille",
+        "ignorer les modifications", "annuler les modifications", "écraser", "désinstaller",
+        "désinstallez",
+    ]),
     // buy
     (C::Buy, L::En, &["buy", "buys", "buying", "buy now", "purchase", "purchases", "purchasing", "checkout", "place order", "place your order", "order now"]),
     (C::Buy, L::Fr, &["acheter", "achète", "achetez", "achat", "commander", "commandez", "passer la commande"]),
@@ -188,6 +239,18 @@ pub const RISK_WORDS: &[(Concept, Lang, &[&str])] = &[
     (C::Buy, L::De, &["kaufen", "kaufe", "kauft", "kauf", "bestellen", "zahlungspflichtig bestellen"]),
     (C::Buy, L::Pt, &["comprar", "compre", "compra", "comprando", "finalizar compra"]),
     (C::Buy, L::It, &["compra", "comprare", "acquista", "acquistare", "acquisto", "ordina"]),
+    // ordering, booking, paid subscriptions, renting, bidding and selling
+    // (word list audit, plan 8.5)
+    (C::Buy, L::En, &[
+        "confirm order", "complete order", "book now", "confirm booking", "complete booking",
+        "confirm reservation", "complete reservation", "reserve", "reserve now", "subscribe",
+        "subscribe now", "rent", "rent now", "place bid", "confirm bid", "sell", "sell now",
+    ]),
+    (C::Buy, L::Fr, &[
+        "confirmer la commande", "passer commande", "finaliser la commande", "réserver",
+        "réservez", "confirmer la réservation", "s'abonner", "abonnez-vous", "louer", "vendre",
+        "vendez",
+    ]),
     // pay, and refunds
     (C::Pay, L::En, &["pay", "paying", "pay now", "payment", "payments", "repay", "refund", "refunds", "refunding"]),
     (C::Pay, L::Fr, &["payer", "paie", "paye", "payez", "paiement", "paiements", "rembourser", "remboursez", "remboursement"]),
@@ -195,6 +258,9 @@ pub const RISK_WORDS: &[(Concept, Lang, &[&str])] = &[
     (C::Pay, L::De, &["zahlen", "zahle", "bezahlen", "bezahle", "zahlung", "zahlungen", "bezahlung", "erstatten", "rückerstattung"]),
     (C::Pay, L::Pt, &["pagar", "pague", "paga", "pagando", "pagamento", "pagamentos", "reembolsar", "reembolso"]),
     (C::Pay, L::It, &["paga", "pagare", "paghi", "pagamento", "pagamenti", "rimborsa", "rimborsare", "rimborso"]),
+    // donating (word list audit, plan 8.5)
+    (C::Pay, L::En, &["donate", "donates", "donating", "donate now"]),
+    (C::Pay, L::Fr, &["faire un don"]),
     // transfer
     (C::Transfer, L::En, &["transfer", "transfers", "transferring", "wire transfer"]),
     (C::Transfer, L::Fr, &["transférer", "transfère", "transférez", "virement"]),
@@ -202,6 +268,8 @@ pub const RISK_WORDS: &[(Concept, Lang, &[&str])] = &[
     (C::Transfer, L::De, &["überweisen", "überweise", "überweisung", "transferieren"]),
     (C::Transfer, L::Pt, &["transferir", "transfira", "transferência"]),
     (C::Transfer, L::It, &["trasferisci", "trasferire", "trasferimento", "bonifico"]),
+    // withdrawing funds (word list audit, plan 8.5)
+    (C::Transfer, L::En, &["withdraw", "withdrawal", "cash out"]),
     // password
     (C::Password, L::En, &["password", "passwords", "passcode", "passcodes", "passphrase"]),
     (C::Password, L::Fr, &["mot de passe", "mots de passe"]),

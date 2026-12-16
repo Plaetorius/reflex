@@ -352,6 +352,78 @@ this hand-written set, not on real use. The test
 `evaluation_set_has_no_missed_irreversible_input` fails on any missed in-scope
 irreversible input.
 
+### Word list audit (plan 8.5, 2026-12-16)
+
+**What was checked.** Common button and menu labels in macOS and web apps
+that send, share, invite, report, answer an invitation (RSVP), sign, merge,
+deploy, revoke, reset, format, empty, clear, discard, overwrite, uninstall,
+destroy, leave, block, order, book, reserve, subscribe, rent, bid, sell,
+donate and withdraw. Each was checked in English and French (the user speaks
+French). The other four languages were not checked for these new groups.
+The audit added 100 lines to `eval/cases.txt` (section "word list audit"):
+80 irreversible labels and 20 reversible look-alikes ("Share" that opens
+the share sheet, "Reset zoom", French "Quitter", "Format" menu, "Forward",
+"Reply All", "Archive", "Merge All Windows").
+
+**Before the new words**, 73 of the 80 new irreversible lines were missed.
+The other 7 were already caught: "Erase Deleted Items", "Effacer
+l'historique", "Discard draft", "Confirm purchase", "Confirmer l'achat",
+"Send invitation" and French "Transférer".
+
+**What was added** (to `RISK_WORDS`, filed under the nearest concept; no
+rule was changed and no word removed):
+
+- send: `share`, `share now`, `invite(s)`, `inviting`, `rsvp`, and
+  `report spam/as spam/junk/abuse/user/message/post/account/this/and block`;
+  fr `partager`, `inviter`, `signaler`
+- submit: `sign document`, `sign now`, `adopt and sign`, `sign
+  contract/agreement`, `merge pull request`, `squash and merge`, `rebase and
+  merge`, `confirm merge`, `merge when ready`, `deploy(s)`, `deploying`,
+  `redeploy`, `promote to production`, `force push`; fr `signer`, `déployer`
+- remove: `revoke(s)`, `revoking`, `leave`, `block
+  contact/user/caller/number/sender/account`; fr `révoquer`, `quitter le
+  groupe/la conversation/le canal/la chaîne/l'équipe/le serveur`, `bloquer`
+- erase: `reset(s)`, `factory reset`, `format disk/drive/volume`, `empty
+  junk/spam/deleted items/recycle bin/folder`, `move to recycle bin`, `clear
+  history/browsing data/data/chat/conversation`, `overwrite` (now on buttons
+  too, it was dialog-text only), `uninstall`, `destroy`, `terminate`,
+  `purge`, `shred`; fr `réinitialiser`, `formater`, `vider`, `déplacer vers
+  la corbeille`, `mettre dans la corbeille`, `ignorer/annuler les
+  modifications`, `écraser`, `désinstaller`
+- buy: `confirm/complete order`, `book now`, `confirm/complete
+  booking/reservation`, `reserve`, `subscribe`, `rent`, `place/confirm bid`,
+  `sell`; fr `confirmer la commande`, `passer commande`, `finaliser la
+  commande`, `réserver`, `confirmer la réservation`, `s'abonner`, `louer`,
+  `vendre`
+- pay: `donate`, `donate now`; fr `faire un don`
+- transfer: `withdraw`, `withdrawal`, `cash out`
+
+**Left out on purpose:**
+
+- Bare `sign`: it would catch "Sign out" and "Sign up".
+- Bare `block`: editors add and move blocks.
+- Bare `format`: every document app has a Format menu.
+- Bare `report`: documents are named "Report".
+- Bare French `quitter`: it quits an app.
+- `forward` and `reply all`: they open a composer, the composer's Send asks,
+  and "Forward" is also the browser button.
+- `archive`: it can be undone.
+- `decline`, `approve`, `push`, `upgrade`: too broad for a word list.
+
+**Measured** with the eval example:
+
+| | missed irreversible | false confirmations, set as it was | false confirmations, whole set |
+|---|---|---|---|
+| before | 0 of 175 | 33 of 162 (20.4%) | n/a |
+| after | 0 of 255 | 33 of 162 (20.4%) | 39 of 182 (21.4%) |
+
+The 6 new false confirmations are the cost of the new words: "Share" that
+opens the share sheet, "Invite people" that opens a dialog, "Reset zoom", a
+YouTube "Subscribe", "Leave a review" and eBay's "Sell" link. The 14 other
+look-alikes still pass. One test fixture changed: `coverage.rs` used
+`reflexfixture://reset` as a harmless URL and now uses
+`reflexfixture://home`, since `reset` is a risk word.
+
 ## Tests
 
 From the workspace root:
