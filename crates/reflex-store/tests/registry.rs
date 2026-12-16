@@ -140,6 +140,114 @@ fn a_route_verified_live_on_another_version_or_failing_is_shadow() {
         .any(|(id, why)| id.as_str() == SEARCH && matches!(why, Unverified::Failed { .. })));
 }
 
+fn record_without_version(id: &str, result: VerifyResult) -> Verification {
+    Verification {
+        app_version: None,
+        ..record(id, WorldKind::Live, "", result)
+    }
+}
+
+#[test]
+fn a_failed_live_verification_gates_with_no_version_noted() {
+    let s = store();
+    assert!(s.app_version("dev.reflex.fixture").unwrap().is_none());
+    s.record_verification(&record(
+        SEARCH,
+        WorldKind::Live,
+        "1",
+        VerifyResult::Fail("goal does not hold".into()),
+    ))
+    .unwrap();
+    assert_eq!(status_of(&s, SEARCH), Some(Status::Shadow));
+    assert!(s
+        .unverified_routines()
+        .unwrap()
+        .iter()
+        .any(|(id, why)| id.as_str() == SEARCH && matches!(why, Unverified::Failed { .. })));
+    // An unchecked live record is no pass either.
+    s.record_verification(&record(
+        SEARCH,
+        WorldKind::Live,
+        "1",
+        VerifyResult::Unchecked("the world cannot tell".into()),
+    ))
+    .unwrap();
+    assert_eq!(status_of(&s, SEARCH), Some(Status::Shadow));
+}
+
+#[test]
+fn a_live_pass_without_a_version_is_unverified_once_the_version_is_known() {
+    let s = store();
+    s.record_verification(&record_without_version(SEARCH, VerifyResult::Pass))
+        .unwrap();
+    // Neither version known: the pass counts.
+    assert_eq!(status_of(&s, SEARCH), Some(Status::Active));
+    s.note_app_version("dev.reflex.fixture", "2").unwrap();
+    assert_eq!(status_of(&s, SEARCH), Some(Status::Shadow));
+    assert!(s
+        .unverified_routines()
+        .unwrap()
+        .iter()
+        .any(|(id, why)| id.as_str() == SEARCH
+            && *why
+                == Unverified::VersionUnknown {
+                    route_key: "ui#0".into(),
+                    verified: None,
+                    current: Some("2".into()),
+                }));
+}
+
+#[test]
+fn a_live_pass_on_a_version_while_none_is_noted_is_unverified() {
+    let s = store();
+    s.record_verification(&record(SEARCH, WorldKind::Live, "1", VerifyResult::Pass))
+        .unwrap();
+    assert_eq!(status_of(&s, SEARCH), Some(Status::Shadow));
+    assert!(s
+        .unverified_routines()
+        .unwrap()
+        .iter()
+        .any(|(id, why)| id.as_str() == SEARCH
+            && *why
+                == Unverified::VersionUnknown {
+                    route_key: "ui#0".into(),
+                    verified: Some("1".into()),
+                    current: None,
+                }));
+    // Noting the same version lifts it.
+    s.note_app_version("dev.reflex.fixture", "1").unwrap();
+    assert_eq!(status_of(&s, SEARCH), Some(Status::Active));
+}
+
+/// Kept as before, on purpose: routines with no recorded version (the
+/// bundled maps, which have no scan and no live record) are never gated,
+/// noted version or not; and a menu scan is compared only once the app's
+/// version is noted (the app does not note versions yet).
+#[test]
+fn routines_without_a_recorded_version_stay_as_they_are() {
+    let s = store();
+    let active_before: Vec<RoutineId> = s
+        .all_routines(Some(Status::Active))
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert!(active_before.iter().any(|id| id.as_str() == SEARCH));
+    s.note_app_version("dev.reflex.fixture", "9").unwrap();
+    s.note_app_version("com.apple.Notes", "9").unwrap();
+    let active_after: Vec<RoutineId> = s
+        .all_routines(Some(Status::Active))
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(active_before, active_after);
+    // A scan with no noted version for its app: not gated.
+    let scan = menu_routines_with_skipped(&notes(), &[item(&["File", "New Note"], Some("cmd+n"))]);
+    s.add_menu_scan("com.example.Notes", "v1", &scan).unwrap();
+    assert_eq!(status_of(&s, NOTE), Some(Status::Active));
+}
+
 /// A scripted world: the route "runs" by setting the tree it returns.
 struct World {
     kind: WorldKind,

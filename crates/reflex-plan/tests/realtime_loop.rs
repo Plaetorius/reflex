@@ -690,3 +690,157 @@ fn a_session_refuses_what_its_provider_does_not_take_and_survives_a_ping_mid_tur
     s.close();
     assert!(s.commit().is_err());
 }
+
+// ----- Security review: output as context, and spend at close -----
+
+fn calls_and_cost(g: &SpendGuard) -> (u64, f64) {
+    let r = g.report().unwrap();
+    (r.calls_today, r.today_usd)
+}
+
+/// Answers every response with `bytes` of output and the reported usage.
+fn verbose(bytes: usize, reported_out: u64) -> impl FnMut(&ClientEvent) -> Vec<ServerEvent> + Send {
+    move |e| match e {
+        ClientEvent::Respond { turn } => vec![
+            ServerEvent::Text {
+                turn: Some(*turn),
+                bytes: vec![b'a'; bytes],
+            },
+            ServerEvent::TurnDone {
+                turn: Some(*turn),
+                usage: Some(WireUsage {
+                    text_out: reported_out,
+                    ..WireUsage::default()
+                }),
+            },
+        ],
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn the_models_own_output_counts_as_context_so_a_long_session_cannot_pass_the_cap() {
+    // One empty turn costs at worst 1 token of setup at $0.10/M and 100
+    // output tokens at $2/M: about $0.0002. The cap leaves room for that
+    // and for 500 more input tokens ($0.00005), not for 1,000.
+    let limits = BudgetLimits {
+        per_request_usd: 0.00025,
+        ..BudgetLimits::default()
+    };
+    // Output seen as bytes: 3,000 bytes = 1,000 tokens at 3 bytes a token,
+    // though the provider reports a single output token.
+    let adapter = LoopbackAdapter::new(caps(), Some(prices()), verbose(3_000, 1));
+    let mut s = session(&adapter, guard(limits));
+    s.commit().unwrap();
+    assert_eq!(read_turn(&mut s).len(), 3_000);
+    let err = s.commit().unwrap_err();
+    assert!(err.to_string().contains("per-request limit"), "{err}");
+    // Output reported as tokens: 1,000 tokens, though only 3 bytes arrived.
+    let adapter = LoopbackAdapter::new(caps(), Some(prices()), verbose(3, 1_000));
+    let mut s = session(&adapter, guard(limits));
+    s.commit().unwrap();
+    read_turn(&mut s);
+    assert!(s.commit().is_err());
+    // A cancelled turn counts `max_tokens` (100 = 300 bytes) of context.
+    let adapter = LoopbackAdapter::new(caps(), Some(prices()), |_| Vec::new());
+    let mut s = session(
+        &adapter,
+        guard(BudgetLimits {
+            per_request_usd: 0.000205,
+            ..BudgetLimits::default()
+        }),
+    );
+    s.commit().unwrap();
+    s.cancel_turn().unwrap();
+    assert!(s.commit().is_err(), "the cancelled output is context now");
+    // Many short turns: output accumulates until the cap stops the session.
+    let adapter = LoopbackAdapter::new(caps(), Some(prices()), verbose(300, 100));
+    let mut s = session(&adapter, guard(limits));
+    let mut turns = 0;
+    while s.commit().is_ok() {
+        read_turn(&mut s);
+        turns += 1;
+        assert!(turns < 50, "the cap never stopped the session");
+    }
+    assert!(turns >= 1);
+}
+
+#[test]
+fn a_session_closed_or_dropped_mid_turn_is_billed_at_the_worst_case_exactly_once() {
+    // Worst case: 1 setup token at $0.10/M and 100 output tokens at $2/M.
+    let worst = (1.0 * 0.1 + 100.0 * 2.0) / 1_000_000.0;
+    for how in ["close", "drop", "close then drop"] {
+        let adapter = LoopbackAdapter::new(caps(), Some(prices()), |_| Vec::new());
+        let g = guard(BudgetLimits::default());
+        let mut s = session(&adapter, g.clone());
+        s.commit().unwrap();
+        match how {
+            "close" => {
+                s.close();
+                s.close();
+            }
+            "drop" => drop(s),
+            _ => {
+                s.close();
+                drop(s);
+            }
+        }
+        let (calls, cost) = calls_and_cost(&g);
+        assert_eq!(calls, 1, "{how}");
+        assert!((cost - worst).abs() < 1e-12, "{how}: {cost}");
+    }
+    // A session with no turn in flight records nothing when dropped.
+    let adapter = LoopbackAdapter::new(caps(), Some(prices()), answering("ok"));
+    let g = guard(BudgetLimits::default());
+    let mut s = session(&adapter, g.clone());
+    s.commit().unwrap();
+    read_turn(&mut s);
+    drop(s);
+    assert_eq!(calls_and_cost(&g).0, 1);
+}
+
+#[test]
+fn a_turn_end_waiting_in_the_backlog_when_the_connection_closes_is_billed_as_reported() {
+    let reported = WireUsage {
+        text_in: 1_000,
+        text_out: 10,
+        ..WireUsage::default()
+    };
+    let adapter = LoopbackAdapter::new(caps(), Some(prices()), move |e| match e {
+        // The turn ends and the connection closes before the ping's pong.
+        ClientEvent::Respond { turn } => vec![
+            ServerEvent::TurnDone {
+                turn: Some(*turn),
+                usage: Some(reported),
+            },
+            ServerEvent::Closed,
+        ],
+        _ => Vec::new(),
+    });
+    let g = guard(BudgetLimits::default());
+    let mut s = session(&adapter, g.clone());
+    s.commit().unwrap();
+    assert!(matches!(
+        s.round_trip(),
+        Err(reflex_types::LlmError::Closed)
+    ));
+    drop(s);
+    let (calls, cost) = calls_and_cost(&g);
+    assert_eq!(calls, 1);
+    assert!((cost - prices().cost(&reported)).abs() < 1e-12, "{cost}");
+    // The same while closing: the waiting end is read, not guessed.
+    let adapter = LoopbackAdapter::new(caps(), Some(prices()), move |e| match e {
+        ClientEvent::Respond { turn } => vec![ServerEvent::TurnDone {
+            turn: Some(*turn),
+            usage: Some(reported),
+        }],
+        _ => Vec::new(),
+    });
+    let g = guard(BudgetLimits::default());
+    let mut s = session(&adapter, g.clone());
+    s.commit().unwrap();
+    s.close();
+    let (calls, cost) = calls_and_cost(&g);
+    assert_eq!(calls, 1);
+    assert!((cost - prices().cost(&reported)).abs() < 1e-12, "{cost}");
+}

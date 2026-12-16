@@ -5,8 +5,12 @@
 //!   use the same notion of version as for its menu scans). A routine whose
 //!   evidence is from another version is read as `shadow`, never active,
 //!   until it is re-verified: a menu routine whose scan was made on another
-//!   version, and any routine whose last live verification ran on another
-//!   version or failed on this one. Nothing is rewritten: the status is
+//!   version, and any routine whose last live verification failed, ran on
+//!   another version, or cannot be tied to the current version (one of the
+//!   two versions unknown: fail closed). A pass with neither version known
+//!   (a routine with no app) counts. A menu scan is compared only when the
+//!   app's current version was noted: the app does not note versions yet,
+//!   and failing closed there would turn every menu routine off. Nothing is rewritten: the status is
 //!   lowered at read ([`SqliteStore::unverified_routines`] says which and
 //!   why), so a new scan or a passing live verification lifts it.
 //! - **Verifier.** [`verify_route`] runs one route of a routine in a
@@ -89,10 +93,23 @@ pub enum Unverified {
         /// The version the app reports now.
         current: String,
     },
-    /// The last live verification of one of its routes failed.
+    /// The last live verification of one of its routes failed. Gates
+    /// whatever versions are known.
     Failed {
         /// The route.
         route_key: String,
+    },
+    /// The last live verification of one of its routes passed, but one of
+    /// the two versions is unknown: the record has no version while the
+    /// app's current one is known, or the record has one while no current
+    /// version was noted. Fail closed.
+    VersionUnknown {
+        /// The route.
+        route_key: String,
+        /// The version recorded with the verification, if any.
+        verified: Option<String>,
+        /// The version the app reports now, if noted.
+        current: Option<String>,
     },
 }
 
@@ -211,9 +228,6 @@ impl SqliteStore {
         let c = self.conn();
         let versions: HashMap<String, String> =
             pairs(&c, "SELECT bundle_id, version FROM app_versions")?;
-        if versions.is_empty() {
-            return Ok(HashMap::new());
-        }
         let scans: HashMap<String, String> =
             pairs(&c, "SELECT bundle_id, version FROM menu_scans")?;
         let mut st = c
@@ -265,16 +279,25 @@ impl SqliteStore {
                 live.get(r.id.as_str()).into_iter().flatten()
             {
                 let current = bundle.as_ref().and_then(|b| versions.get(b));
-                let why = match (version, current) {
-                    (Some(v), Some(cur)) if v != cur => Some(Unverified::OtherVersion {
-                        route_key: route_key.clone(),
-                        verified: v.clone(),
-                        current: cur.clone(),
-                    }),
-                    _ if result != "pass" => Some(Unverified::Failed {
-                        route_key: route_key.clone(),
-                    }),
-                    _ => None,
+                let route_key = route_key.clone();
+                // Fail closed: a failure always gates; a pass counts only
+                // on the version the app reports now.
+                let why = if result != "pass" {
+                    Some(Unverified::Failed { route_key })
+                } else {
+                    match (version, current) {
+                        (Some(v), Some(cur)) if v != cur => Some(Unverified::OtherVersion {
+                            route_key,
+                            verified: v.clone(),
+                            current: cur.clone(),
+                        }),
+                        (Some(_), Some(_)) | (None, None) => None,
+                        (verified, current) => Some(Unverified::VersionUnknown {
+                            route_key,
+                            verified: verified.clone(),
+                            current: current.cloned(),
+                        }),
+                    }
                 };
                 if let Some(why) = why {
                     out.insert(r.id.clone(), why);

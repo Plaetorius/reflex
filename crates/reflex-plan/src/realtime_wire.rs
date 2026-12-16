@@ -355,6 +355,7 @@ impl LlmProvider for RealtimeProvider {
             backlog: VecDeque::new(),
             usage: LlmUsage::default(),
             ctx_text_bytes: 0,
+            turn_out_bytes: 0,
             ctx_audio_ms: 0,
             ctx_frames: 0,
             next_ping: 1,
@@ -381,18 +382,35 @@ pub struct WireSession {
     /// Events read while waiting for a pong.
     backlog: VecDeque<ServerEvent>,
     usage: LlmUsage,
+    /// Text in the session context, in bytes: what was sent, frame stamps,
+    /// and the model's own output, which later turns are billed for as
+    /// input.
     ctx_text_bytes: usize,
+    /// Output bytes of the current turn already counted in
+    /// `ctx_text_bytes`.
+    turn_out_bytes: usize,
     ctx_audio_ms: u64,
     ctx_frames: u64,
     next_ping: u64,
     closed: bool,
 }
 
+impl Drop for WireSession {
+    /// A dropped session records a turn still in flight, once: `close` is
+    /// idempotent.
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 impl WireSession {
     /// Worst case of the next turn: the whole session context billed as
     /// input at the dearest input price, and `max_tokens` of output at the
     /// dearest output price. Realtime sessions bill the context again on
-    /// every response, so the context is counted in full each time.
+    /// every response, so the context is counted in full each time,
+    /// including the model's earlier output (at the larger of the bytes
+    /// seen and the reported output tokens, and at `max_tokens` for a turn
+    /// that was cancelled, superseded or cut).
     pub fn worst_case_usd(&self) -> f64 {
         let r = self.rates;
         let p = self.prices;
@@ -484,11 +502,49 @@ impl WireSession {
         self.transport.recv(timeout)
     }
 
+    /// Ends the current turn's share of the context: the model's output
+    /// stays in the session context at `tokens` (the reported or assumed
+    /// output) or the bytes seen, whichever is more.
+    fn settle_turn_context(&mut self, tokens: u64) {
+        let target = (tokens as f64 * self.rates.text_bytes_per_token).ceil() as usize;
+        if target > self.turn_out_bytes {
+            self.ctx_text_bytes += target - self.turn_out_bytes;
+        }
+        self.turn_out_bytes = 0;
+    }
+
+    /// The current turn finished with this usage: recorded, and its output
+    /// added to the context (at `max_tokens` when nothing was reported).
+    fn finish_turn(&mut self, usage: Option<WireUsage>) {
+        self.current = None;
+        self.utf8.clear();
+        let out = usage.map_or(u64::from(self.max_tokens), |u| u.tokens_out());
+        self.record(usage);
+        self.settle_turn_context(out);
+    }
+
+    /// Ends a turn that will not report its end (cancelled, superseded,
+    /// cut): recorded at the worst case, with `max_tokens` of output added
+    /// to the context.
     fn end_in_flight(&mut self) {
         if self.current.take().is_some() {
             self.record(None);
+            self.settle_turn_context(u64::from(self.max_tokens));
         }
         self.utf8.clear();
+    }
+
+    /// Records the current turn at its reported usage when its end is
+    /// already waiting in the backlog.
+    fn settle_from_backlog(&mut self) {
+        let Some(pos) = self.backlog.iter().position(
+            |e| matches!(e, ServerEvent::TurnDone { turn, .. } if self.is_current(*turn)),
+        ) else {
+            return;
+        };
+        if let Some(ServerEvent::TurnDone { usage, .. }) = self.backlog.remove(pos) {
+            self.finish_turn(usage);
+        }
     }
 }
 
@@ -574,6 +630,9 @@ impl LlmSession for WireSession {
                     if !self.is_current(turn) {
                         continue; // stale: a cancelled or superseded turn
                     }
+                    // The model's output is context for every later turn.
+                    self.ctx_text_bytes += bytes.len();
+                    self.turn_out_bytes += bytes.len();
                     self.utf8.extend_from_slice(&bytes);
                     let text = self.take_text();
                     if !text.is_empty() {
@@ -584,9 +643,7 @@ impl LlmSession for WireSession {
                     if !self.is_current(turn) {
                         continue; // its cost was recorded at the worst case
                     }
-                    self.current = None;
-                    self.utf8.clear();
-                    self.record(usage);
+                    self.finish_turn(usage);
                     return Ok(SessionOutput::TurnDone);
                 }
                 ServerEvent::Pong { .. } => {}
@@ -640,6 +697,10 @@ impl LlmSession for WireSession {
             match self.transport.recv(limit - started.elapsed())? {
                 Some(ServerEvent::Pong { id: got }) if got == id => return Ok(started.elapsed()),
                 Some(ServerEvent::Closed) => {
+                    // A turn whose end already arrived is billed as
+                    // reported; one still in flight at the worst case.
+                    self.settle_from_backlog();
+                    self.end_in_flight();
                     self.closed = true;
                     return Err(LlmError::Closed);
                 }
@@ -664,8 +725,7 @@ impl LlmSession for WireSession {
                 }
                 match self.next_event(Duration::ZERO) {
                     Ok(Some(ServerEvent::TurnDone { turn, usage })) if self.is_current(turn) => {
-                        self.current = None;
-                        self.record(usage);
+                        self.finish_turn(usage);
                     }
                     Ok(Some(_)) => {}
                     Ok(None) | Err(_) => break,

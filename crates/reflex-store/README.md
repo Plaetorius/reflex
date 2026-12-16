@@ -371,11 +371,17 @@ call from the same table.
   scan's version) and returns a `VersionChange`. At read, an active routine
   is lowered to `shadow` when its evidence is from another version: a menu
   routine (scanned or standard) whose scan was made on another version, or
-  any routine whose last live verification ran on another version or
-  failed. Nothing is rewritten: a scan of the new version or a live pass
-  on it lifts the gate. `unverified_routines` lists which and why. A fake
-  verification never lifts or lowers anything. Routines without a scan or
-  a live record (the bundled maps today) are not gated.
+  any routine whose last live verification failed (whatever versions are
+  known), ran on another version, or cannot be tied to the current one
+  (record without a version while the app's version is known, or with one
+  while none was noted: fail closed). A pass with neither version known (a
+  routine with no app) counts. Nothing is rewritten: a scan of the new
+  version or a live pass on it lifts the gate. `unverified_routines` lists
+  which and why. A fake verification never lifts or lowers anything.
+  Routines without a scan or a live record (the bundled maps today) are
+  not gated. A menu scan is compared only once the app's current version
+  was noted: the app does not note versions yet, and failing closed there
+  would turn every menu routine off.
 - *Verifier.* `VerifyWorld` runs a route and answers predicates;
   `verify_route` runs one route and checks the routine's goal (else the
   route's last postcondition), giving a `Verification` (time, world, app,
