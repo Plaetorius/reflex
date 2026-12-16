@@ -176,3 +176,37 @@ final class ShowCursorSettingTests: XCTestCase {
         XCTAssertNil(o.showCursor)
     }
 }
+
+final class AutomationMessageTests: XCTestCase {
+    func testAutomationAnswerDecodes() throws {
+        let line = #"{"type":"automation","targets":[{"bundle_id":"com.apple.systemevents","name":"System Events","state":"granted"},{"bundle_id":"com.apple.finder","name":"Finder","state":"not_asked"}]}"#
+        XCTAssertEqual(try EngineMessage.decode(line), .automation([
+            AutomationTarget(bundleId: "com.apple.systemevents", name: "System Events", state: .granted),
+            AutomationTarget(bundleId: "com.apple.finder", name: "Finder", state: .notAsked),
+        ]))
+        let other = #"{"type":"automation","targets":[{"bundle_id":"a","name":"A","state":"denied"},{"bundle_id":"b","name":"B","state":"unknown"}]}"#
+        guard case .automation(let ts) = try EngineMessage.decode(other) else { return XCTFail() }
+        XCTAssertEqual(ts.map(\.state), [.denied, .unknown])
+    }
+
+    func testOddTargetsAreLenient() throws {
+        // A state a newer engine adds: unknown. A target without a bundle
+        // id: left out. No name: the bundle id.
+        let line = #"{"type":"automation","targets":[{"bundle_id":"a","name":"A","state":"restricted"},{"name":"B","state":"granted"},{"bundle_id":"c","state":"granted"}]}"#
+        guard case .automation(let ts) = try EngineMessage.decode(line) else { return XCTFail() }
+        XCTAssertEqual(ts, [AutomationTarget(bundleId: "a", name: "A", state: .unknown),
+                            AutomationTarget(bundleId: "c", name: "c", state: .granted)])
+        XCTAssertEqual(try EngineMessage.decode(#"{"type":"automation","targets":[]}"#), .automation([]))
+        XCTAssertThrowsError(try EngineMessage.decode(#"{"type":"automation"}"#))
+    }
+
+    func testShellSendsCheckAndRequest() {
+        XCTAssertEqual(ShellMessage.checkAutomation.encoded(), #"{"type":"check_automation"}"#)
+        XCTAssertEqual(ShellMessage.requestAutomation(bundleId: "com.apple.finder").encoded(),
+                       #"{"bundle_id":"com.apple.finder","type":"request_automation"}"#)
+        XCTAssertTrue(ShellMessage.isAutomationError("unknown message type: request_automation"))
+        // A request refused for lack of consent is a pill line, not this.
+        XCTAssertFalse(ShellMessage.isAutomationError(
+            "Reflex needs permission to control System Events. System Settings > Privacy & Security > Automation"))
+    }
+}

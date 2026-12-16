@@ -72,7 +72,13 @@ final class SettingsModel: ObservableObject {
     /// Preview the yarn ball (shell only: no engine, no app, no input).
     var onPreviewYarn: () -> Void = {}
 
-    init(center: PermissionCenter) { self.center = center }
+    /// The optional Automation row's states.
+    let automation: AutomationModel
+
+    init(center: PermissionCenter, automation: AutomationModel = .shared) {
+        self.center = center
+        self.automation = automation
+    }
 }
 
 final class SettingsWindow: NSObject, NSWindowDelegate {
@@ -197,6 +203,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         model.loginItem = LoginItem.state
         if model.center.refresh() { model.revision += 1 }
     }
+
+    /// The window came to the front: re-read Automation (never prompts).
+    var onFocus: () -> Void = {}
+    func windowDidBecomeKey(_ notification: Notification) { onFocus() }
 
     func windowWillClose(_ notification: Notification) {
         timer?.invalidate()
@@ -362,6 +372,7 @@ struct SettingsView: View {
             ForEach(model.center.rows, id: \.self) { p in
                 PermissionCard(p: p, center: model.center) { model.onPress(p) }
             }
+            AutomationCard(model: model.automation)
         }
     }
 }

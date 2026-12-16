@@ -143,6 +143,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsWindow.onAsk = { [weak self] in self?.send(.getSettings) }
         settingsWindow.onPractice = { [weak self] in self?.openPractice() }
         settingsWindow.onPreviewYarn = { [weak self] in self?.previewYarn() }
+        // Automation (optional): read on window focus, never prompting; the
+        // prompt only on an Allow click.
+        settingsWindow.onFocus = { [weak self] in self?.checkAutomation() }
+        onboarding.onFocus = { [weak self] in self?.checkAutomation() }
+        AutomationModel.shared.onAllow = { [weak self] bundle in
+            guard let self, self.engineUp else { return }
+            self.send(.requestAutomation(bundleId: bundle))
+        }
         practice.send = { [weak self] m in self?.send(m) }
         settingsWindow.onChange = { [weak self] c in self?.send(.setSetting(c)) }
         // The same paths as the menu: Real input is checked for permissions.
@@ -390,6 +398,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func showPill() {
         setPillShown(true)
+    }
+
+    /// Re-reads the Automation targets (never prompts).
+    private func checkAutomation() {
+        guard engineUp else { return }
+        send(.checkAutomation)
     }
 
     // MARK: Yarn ball preview
@@ -670,6 +684,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // The yarn-ball toggle lives on this Mac; the engine reads no
             // target frames while it is off.
             send(.setSetting(MotionPrefs(defaults: .standard).engineSetting))
+            if settingsWindow.isShown || onboarding.isShown { send(.checkAutomation) }
             if let key = h.commandKey {
                 if let spec = HotKeySpec(key) {
                     setCommandKey(spec)
@@ -759,6 +774,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // An engine without settings support refused get_settings or
             // set_setting: the Settings window says so; not a request error.
             settingsWindow.refused()
+        case .error(let message) where ShellMessage.isAutomationError(message):
+            // The engine cannot read or ask here: the row stays neutral.
+            AutomationModel.shared.cannotAsk = true
         case .error(let message) where practice.error(message):
             // An older engine refused practice: its window says so.
             break
@@ -778,6 +796,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             settingsWindow.permissionsChanged()
             refreshPermissionLine()
         case .settings(let s): settingsWindow.received(s)
+        case .automation(let targets):
+            AutomationModel.shared.answer = targets
+            AutomationModel.shared.cannotAsk = false
         case .pointer(let p):
             // The engine's own pointer takes over from a preview.
             stopYarnPreview()

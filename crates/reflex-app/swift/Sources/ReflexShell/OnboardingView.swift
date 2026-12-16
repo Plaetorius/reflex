@@ -29,9 +29,13 @@ final class OnboardingModel: ObservableObject {
     var onTurnOnReal: () -> Void = {}
     var onShowPill: () -> Void = {}
 
-    init(center: PermissionCenter, flow: OnboardingFlow) {
+    /// The optional Automation row's states.
+    let automation: AutomationModel
+
+    init(center: PermissionCenter, flow: OnboardingFlow, automation: AutomationModel = .shared) {
         self.center = center
         self.flow = flow
+        self.automation = automation
     }
 }
 
@@ -299,7 +303,7 @@ struct OnboardingView: View {
             .padding(.top, 34)
             .padding(.bottom, 22)
         }
-        .frame(width: 520, height: 600)
+        .frame(width: 520, height: 650)
     }
 
     // MARK: Background
@@ -378,6 +382,8 @@ struct OnboardingView: View {
                 ForEach(model.center.rows, id: \.self) { p in
                     PermissionCard(p: p, center: model.center) { model.onPress(p) }
                 }
+                // Optional: Continue never waits for it.
+                AutomationCard(model: model.automation)
                 if model.center.engine == nil {
                     Text("States are Reflex's own checks; the engine has not reported yet.")
                         .font(.system(size: 11)).foregroundStyle(.tertiary)

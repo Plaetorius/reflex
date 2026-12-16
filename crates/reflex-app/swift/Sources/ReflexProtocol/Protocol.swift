@@ -305,8 +305,52 @@ public enum EngineMessage: Equatable, Sendable {
     case pointerHide
     /// Voice practice changed (started, a press was heard, skipped, ended).
     case practice(PracticeState)
+    /// The Automation consent of each app the engine sends Apple Events
+    /// to, in answer to `check_automation` and `request_automation`.
+    case automation([AutomationTarget])
     /// A type this shell does not know (a newer engine). Ignored.
     case unknown(String)
+}
+
+/// One app's Automation consent, read by the engine without a prompt.
+public enum AutomationState: String, Equatable, Sendable, Decodable {
+    case granted, denied
+    case notAsked = "not_asked"
+    /// The system does not say (the app is not running, or no probe).
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        // A state a newer engine adds reads as unknown, never an error.
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = AutomationState(rawValue: raw) ?? .unknown
+    }
+}
+
+/// An app Reflex sends Apple Events to (System Events, Finder).
+public struct AutomationTarget: Equatable, Sendable, Decodable {
+    /// What `request_automation` takes.
+    public let bundleId: String
+    /// For the row ("System Events").
+    public let name: String
+    public let state: AutomationState
+
+    public init(bundleId: String, name: String, state: AutomationState) {
+        self.bundleId = bundleId
+        self.name = name
+        self.state = state
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case bundleId = "bundle_id"
+        case name, state
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        bundleId = try c.decode(String.self, forKey: .bundleId)
+        name = (try? c.decode(String.self, forKey: .name)) ?? bundleId
+        state = (try? c.decode(AutomationState.self, forKey: .state)) ?? .unknown
+    }
 }
 
 /// Why a line could not be decoded.
@@ -366,11 +410,13 @@ private struct Raw: Decodable {
     let total: Int?
     let lastHeard: String?
     let lastOk: Bool?
+    /// Lenient per target: a malformed one is left out.
+    let targets: [Lenient<AutomationTarget>]?
 
     enum CodingKeys: String, CodingKey {
         case type, version, mode, overlay, spend, notes, speech, permissions, settings, state, line, ms, reason, text, id
         case x, y, w, h, action, label
-        case active, phrase, index, total
+        case active, phrase, index, total, targets
         case lastHeard = "last_heard"
         case lastOk = "last_ok"
         case description, reasons, confirmed, message, parts
@@ -452,6 +498,9 @@ extension EngineMessage {
                 x: try finite(raw.x, "x"), y: try finite(raw.y, "y"), w: w, h: h,
                 action: try need(raw.action?.value, "action"), label: raw.label))
         case "pointer_hide": return .pointerHide
+        case "automation":
+            // A malformed target is left out; the rest still show.
+            return .automation(try need(raw.targets, "targets").compactMap(\.value))
         case "practice":
             let total = max(raw.total ?? 0, 0)
             return .practice(PracticeState(
@@ -502,6 +551,12 @@ public enum ShellMessage: Equatable, Sendable {
     case practiceStart
     case practiceSkip
     case practiceStop
+    /// Read every Automation target's consent; answered with `automation`.
+    /// Never prompts.
+    case checkAutomation
+    /// Show the system's Automation prompt for one target (only on the
+    /// user's click); answered with `automation`.
+    case requestAutomation(bundleId: String)
     case quit
 
     /// The `app_activated` message for an activation, or nil when it is
@@ -518,6 +573,14 @@ public enum ShellMessage: Equatable, Sendable {
     /// the shell ignores it and stops forwarding activations.
     public static func isAppActivatedError(_ message: String) -> Bool {
         message.contains("app_activated")
+    }
+
+    /// An engine error refusing `check_automation` or `request_automation`
+    /// (an older engine, or one that cannot ask on this Mac yet): the row
+    /// stays neutral, not an error. A request refused for lack of consent
+    /// is not this: it shows on the pill.
+    public static func isAutomationError(_ message: String) -> Bool {
+        message.contains("check_automation") || message.contains("request_automation")
     }
 
     /// An engine error that refuses voice practice (an older engine).
@@ -588,6 +651,8 @@ public enum ShellMessage: Equatable, Sendable {
         case .practiceStart: w = Wire(type: "practice_start")
         case .practiceSkip: w = Wire(type: "practice_skip")
         case .practiceStop: w = Wire(type: "practice_stop")
+        case .checkAutomation: w = Wire(type: "check_automation")
+        case .requestAutomation(let b): w = Wire(type: "request_automation", bundleId: b)
         case .quit: w = Wire(type: "quit")
         }
         let enc = JSONEncoder()

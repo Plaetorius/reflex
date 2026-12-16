@@ -61,7 +61,7 @@ final class OnboardingWindow: NSObject, NSWindowDelegate {
             center: center,
             flow: OnboardingFlow(savedStep: OnboardingStore.step, completed: OnboardingStore.completed))
         window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 600),
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 650),
             styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: true)
         super.init()
         window.title = "Reflex"
@@ -87,7 +87,7 @@ final class OnboardingWindow: NSObject, NSWindowDelegate {
         model.onShowPill = { [weak self] in self?.onShowPill() }
 
         let host = NSHostingView(rootView: OnboardingView(model: model, icon: NSApp.applicationIconImage))
-        host.frame = NSRect(x: 0, y: 0, width: 520, height: 600)
+        host.frame = NSRect(x: 0, y: 0, width: 520, height: 650)
         window.contentView = host
     }
 
@@ -189,6 +189,10 @@ final class OnboardingWindow: NSObject, NSWindowDelegate {
             onChange()
         }
     }
+
+    /// The window came to the front: re-read Automation (never prompts).
+    var onFocus: () -> Void = {}
+    func windowDidBecomeKey(_ notification: Notification) { onFocus() }
 
     func windowWillClose(_ notification: Notification) {
         timer?.invalidate()

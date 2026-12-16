@@ -189,6 +189,32 @@ enum RenderUI {
             let sv = SettingsView(model: settings, toggleLogin: { _ in }, solidBackground: true)
                 .environment(\.colorScheme, scheme)
             if write(swiftUI: sv, to: dir.appendingPathComponent("settings-\(schemeName).png")) { written += 1 }
+            // The Automation row: before the engine says, mixed states, and
+            // when the engine cannot ask.
+            let sys = "com.apple.systemevents", finder = "com.apple.finder"
+            let automationStates: [(String, [AutomationTarget]?, Bool)] = [
+                ("unknown", nil, false),
+                ("not-asked", [AutomationTarget(bundleId: sys, name: "System Events", state: .notAsked),
+                               AutomationTarget(bundleId: finder, name: "Finder", state: .notAsked)], false),
+                ("granted-denied", [AutomationTarget(bundleId: sys, name: "System Events", state: .granted),
+                                    AutomationTarget(bundleId: finder, name: "Finder", state: .denied)], false),
+                ("cannot-ask", [AutomationTarget(bundleId: sys, name: "System Events", state: .unknown),
+                                AutomationTarget(bundleId: finder, name: "Finder", state: .unknown)], true),
+            ]
+            for (label, answer, cannot) in automationStates {
+                let m = AutomationModel()
+                m.answer = answer
+                m.cannotAsk = cannot
+                let card = AutomationCard(model: m)
+                    .frame(width: 456).padding(12)
+                    .background(scheme == .dark ? Color(white: 0.16) : Color(white: 0.96))
+                    .environment(\.colorScheme, scheme)
+                let host = NSHostingView(rootView: card)
+                host.frame = NSRect(origin: .zero, size: host.fittingSize)
+                host.layoutSubtreeIfNeeded()
+                if write(view: host, appearance: appearance, dark: scheme == .dark,
+                         to: dir.appendingPathComponent("automation-\(label)-\(schemeName).png")) { written += 1 }
+            }
             // The yarn ball's row with its Preview button, on and off, as an
             // AppKit hosting view (the switch draws there).
             for on in [true, false] {

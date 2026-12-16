@@ -50,6 +50,9 @@ public struct DiagnosticsLog: Equatable, Sendable {
         case .practiceStart: return "practice_start"
         case .practiceSkip: return "practice_skip"
         case .practiceStop: return "practice_stop"
+        case .checkAutomation: return "check_automation"
+        // An app's bundle id is not user content; kept for support.
+        case .requestAutomation(let b): return "request_automation \(b)"
         default: return "other"
         }
     }
@@ -85,6 +88,8 @@ public struct DiagnosticsLog: Equatable, Sendable {
         case .permissions(let p):
             return "permissions accessibility=\(p.accessibility) input_monitoring=\(p.inputMonitoring)"
         case .settings: return "settings"
+        case .automation(let ts):
+            return "automation " + ts.map { "\($0.bundleId)=\($0.state.rawValue)" }.joined(separator: " ")
         case .bye: return "bye"
         // The action only: a label can be on-screen text.
         case .pointer(let p): return "pointer \(p.action.rawValue)"
