@@ -776,6 +776,9 @@ struct Request {
     /// The run started before the key was released, until the end of the
     /// utterance or the final settles it.
     early: Option<Early>,
+    /// An early run is in progress (see [`Session::start_early`]): nothing
+    /// it does may call a model.
+    in_early: bool,
 }
 
 /// A run started before the key was released (see [`crate::early`]).
@@ -787,6 +790,11 @@ struct Early {
     decision: Decision,
     /// The end of the utterance or the final decided on it.
     settled: bool,
+    /// The run did not reach its goal. It was not escalated (nothing goes
+    /// to a model before the key is released): the end of the utterance
+    /// runs the routine as usual, and escalates from there with the words
+    /// heard by then.
+    failed: bool,
 }
 
 /// How a locate request ended, for its record and its line.
@@ -2331,7 +2339,7 @@ impl Session {
     /// as for no match.
     fn try_pick(&mut self, req: &mut Request, d: &Decision) -> bool {
         use crate::pick::Picked;
-        if req.picked || !matches!(d.stage, Stage::Final | Stage::Typed) {
+        if req.picked || early_hold(req) || !matches!(d.stage, Stage::Final | Stage::Typed) {
             return false;
         }
         let Some(picker) = self.parts.picker.clone() else {
@@ -3452,6 +3460,7 @@ impl Session {
             replaced: false,
             early_seen: None,
             early: None,
+            in_early: false,
         }
     }
 
@@ -4205,11 +4214,14 @@ impl Session {
             undo: c.undo,
             decision: d.clone(),
             settled: false,
+            failed: false,
         });
         self.emit(UiEvent::Step(format!(
             "started before you finished speaking: {id}"
         )));
+        req.in_early = true;
         self.fire(req, &d, &id, &SlotValues::new());
+        req.in_early = false;
     }
 
     /// The first decisions of the end of the utterance (or of the final)
@@ -4238,7 +4250,11 @@ impl Session {
                 && d.slots.is_empty()
         });
         if let Some(i) = same {
-            decisions.remove(i);
+            // Run early and reached its goal: not run again. Failed: it runs
+            // now as usual (and escalates from here, after the key went up).
+            if !early.failed {
+                decisions.remove(i);
+            }
             return decisions;
         }
         let d = decisions[first].clone();
@@ -4595,6 +4611,17 @@ impl Session {
             let ok = matches!(out.status, RunStatus::Done);
             self.count_phrase(req, &routine, slots, ok);
         }
+        if out.escalate && req.in_early {
+            // Started before the key was released: nothing goes to a model
+            // now. The end of the utterance decides again.
+            if let Some(e) = req.early.as_mut() {
+                e.failed = true;
+            }
+            self.emit(UiEvent::Step(format!(
+                "{id} did not reach its goal: waiting for the end of the request"
+            )));
+            return;
+        }
         if out.escalate && self.parts.planner.is_some() && !self.stop_requested(req) {
             self.emit(UiEvent::Notice(format!(
                 "{id} did not reach its goal: asking the fallback"
@@ -4888,6 +4915,14 @@ impl Session {
     }
 
     fn fallback(&mut self, req: &mut Request, d: &Decision) {
+        // Nothing goes to the planner before the end of a spoken request:
+        // not from an early run, not while the key is held before a final.
+        if early_hold(req) {
+            self.emit(UiEvent::Step(
+                "the fallback waits for the end of the request".into(),
+            ));
+            return;
+        }
         let Some(planner) = self.parts.planner.clone() else {
             req.fail_once(crate::outcome::NO_MATCH, || "no match".into());
             return;
@@ -5207,7 +5242,10 @@ impl Session {
     /// or two candidates, runs nothing here. An active learned routine is
     /// never run through this path: only tier 1's confident match fires it.
     fn try_learned(&mut self, req: &mut Request, d: &Decision) -> bool {
-        if !self.parts.learn.enabled || !matches!(d.stage, Stage::Final | Stage::Typed) {
+        if !self.parts.learn.enabled
+            || early_hold(req)
+            || !matches!(d.stage, Stage::Final | Stage::Typed)
+        {
             return false;
         }
         let text = d
@@ -6459,6 +6497,12 @@ fn delivered_something(out: &RunOutcome, not_running: &[String]) -> bool {
     })
 }
 
+/// True while a spoken request may not reach a model: an early run is in
+/// progress, or the key is still held and no final has been decided.
+fn early_hold(req: &Request) -> bool {
+    req.in_early || (req.voice && req.held_ms.is_none() && !req.reached)
+}
+
 /// Whether an undo may run on its own after a misheard request: never one
 /// that launches or quits an app (a launch or quit step, or the verb open
 /// or quit), and never one that is irreversible or declares a risk (the
@@ -7251,5 +7295,99 @@ mod phrase_tests {
         assert!(first[0] > 13, "{first:?}");
         s.handle(Input::Reload);
         assert_eq!(wait(2).len(), 2);
+    }
+}
+
+/// Nothing reaches a model before the end of a spoken request (see
+/// [`crate::early`]).
+#[cfg(test)]
+mod early_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Records each request it is asked to plan; plans nothing.
+    #[derive(Default)]
+    struct Spy(Mutex<Vec<String>>);
+
+    impl Planner for Spy {
+        fn backend(&self) -> PlanBackend {
+            PlanBackend::Text
+        }
+        fn connect(&self, _: &CancelToken) -> Result<Duration, reflex_types::PlanError> {
+            Ok(Duration::ZERO)
+        }
+        fn plan(
+            &self,
+            request: &PlanRequest,
+            _: &dyn Observer,
+            _: &CancelToken,
+            _: &mut dyn FnMut(PlanEvent) -> Feedback,
+        ) -> Result<reflex_types::LlmUsage, reflex_types::PlanError> {
+            self.0.lock().unwrap().push(request.request.clone());
+            Err(reflex_types::PlanError::MissingInput("spy".into()))
+        }
+    }
+
+    struct Yes;
+
+    impl Confirmer for Yes {
+        fn confirm(&self, _: &str, _: &reflex_types::GateDecision) -> bool {
+            true
+        }
+    }
+
+    fn escalation() -> Decision {
+        Decision {
+            tier: Tier::Plan,
+            action: Action::Escalate,
+            routine: None,
+            slots: Default::default(),
+            route: None,
+            clause: 0,
+            clauses: 1,
+            confidence: 0.0,
+            stage: Stage::Final,
+            utterance_start_unix_ms: 0,
+            request_end_unix_ms: None,
+            decided_at_unix_ms: 0,
+            explanation: String::new(),
+            would_have_fired: Vec::new(),
+            race: None,
+            correction: None,
+            confirm_correction: false,
+        }
+    }
+
+    #[test]
+    fn the_fallback_refuses_while_the_key_is_held_or_an_early_run_is_on() {
+        let spy = Arc::new(Spy::default());
+        let mut parts = crate::setup::fixture_parts(
+            Arc::new(fixture_app::FixtureWorld::new()),
+            ExecMode::Drive,
+            Arc::new(Yes),
+            Arc::new(reflex_act::MemoryRecorder::new()),
+        )
+        .unwrap();
+        parts.planner = Some(spy.clone());
+        parts.plan_apps = vec![fixture_app::BUNDLE_ID.to_owned()];
+        let mut s = Session::new(parts, Arc::new(|_| {})).unwrap();
+        let d = escalation();
+        // Spoken, key still held, no final yet.
+        let mut req = s.begin("open the side panel of", true, Vec::new());
+        s.fallback(&mut req, &d);
+        assert!(spy.0.lock().unwrap().is_empty());
+        // Inside an early run, whatever the key.
+        req.held_ms = Some(900);
+        req.in_early = true;
+        s.fallback(&mut req, &d);
+        assert!(spy.0.lock().unwrap().is_empty());
+        // The key released: the request reaches the planner.
+        req.in_early = false;
+        s.fallback(&mut req, &d);
+        assert_eq!(*spy.0.lock().unwrap(), vec!["open the side panel of"]);
+        // A typed request is never held.
+        let mut typed = s.begin("open the side panel", false, Vec::new());
+        s.fallback(&mut typed, &d);
+        assert_eq!(spy.0.lock().unwrap().len(), 2);
     }
 }

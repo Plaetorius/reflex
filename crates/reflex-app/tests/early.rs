@@ -52,6 +52,19 @@ routes:
     steps:
       - { press: "cmd+r" }
 "#,
+    // Its check never holds in the fixture: the run fails and would
+    // escalate.
+    r#"id: early.flip
+triggers: ["flip the fixture side panel"]
+opposites: ["hide the fixture side panel"]
+reversible: true
+source: app_map
+status: active
+routes:
+  - via: ui
+    steps:
+      - { press: "cmd+]", expect: 'value(id=mute) == "1"', timeout_ms: 100 }
+"#,
     // A routine with a declared risk cannot be marked reversible.
     r#"id: early.post
 triggers: ["post the fixture side panel"]
@@ -91,6 +104,32 @@ impl StoreLoader for Loader {
             loaded.store.put_routine(&r).map_err(|e| e.to_string())?;
         }
         Ok(loaded)
+    }
+}
+
+/// Records each request it is asked to plan; plans nothing.
+#[derive(Default)]
+struct Spy(Mutex<Vec<String>>);
+
+impl reflex_types::Planner for Spy {
+    fn backend(&self) -> reflex_types::PlanBackend {
+        reflex_types::PlanBackend::Text
+    }
+    fn connect(
+        &self,
+        _: &reflex_types::CancelToken,
+    ) -> Result<std::time::Duration, reflex_types::PlanError> {
+        Ok(std::time::Duration::ZERO)
+    }
+    fn plan(
+        &self,
+        request: &reflex_types::PlanRequest,
+        _: &dyn reflex_types::Observer,
+        _: &reflex_types::CancelToken,
+        _: &mut dyn FnMut(reflex_types::PlanEvent) -> reflex_types::Feedback,
+    ) -> Result<reflex_types::LlmUsage, reflex_types::PlanError> {
+        self.0.lock().unwrap().push(request.request.clone());
+        Err(reflex_types::PlanError::MissingInput("spy".into()))
     }
 }
 
@@ -369,4 +408,30 @@ fn a_typed_request_never_starts_early() {
     h.session.handle(Input::Typed(SHOW.into()));
     assert_eq!(h.presses(), vec!["cmd+]".to_owned()]);
     assert!(!h.started_early());
+}
+
+#[test]
+fn a_failing_early_run_calls_no_model_before_the_key_is_released() {
+    let spy = Arc::new(Spy::default());
+    let p = spy.clone();
+    let mut h = harness_with(true, move |parts| {
+        parts.planner = Some(p);
+        parts.plan_apps = vec![fixture_app::BUNDLE_ID.to_owned()];
+    });
+    let flip = "flip the fixture side panel";
+    h.session.handle(Input::TalkDown);
+    h.partial(flip, 1000);
+    h.partial(flip, 1400);
+    assert!(h.started_early());
+    assert_eq!(h.presses(), vec!["cmd+]".to_owned()], "ran early");
+    assert!(spy.0.lock().unwrap().is_empty(), "no model while held");
+    h.partial(flip, 1800);
+    assert!(spy.0.lock().unwrap().is_empty(), "no model while held");
+    // After the release the routine runs as usual, and escalates with the
+    // words of the whole request, once at most.
+    h.end(flip);
+    assert_eq!(h.presses().len(), 2, "{:?}", h.presses());
+    let asked = spy.0.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked.iter().all(|t| t == flip), "{asked:?}");
 }

@@ -1135,9 +1135,14 @@ before:
   (`Input::EarlyCheck`); a press checked for low confidence must also be
   held past a short press (1.2 s).
 
-It runs as a commit at the end of the utterance would. The first decision
-of the end of the utterance (or the final) settles it: the same routine is
-not run again; anything else means the meaning changed, and the existing
+It runs as a commit at the end of the utterance would, except that nothing
+it does reaches a model: a run that misses its goal is not escalated
+before the key is released (the fallback, the routine picker and learned
+routines also refuse while a spoken request's key is held with no final).
+The first decision of the end of the utterance (or the final) settles it:
+the same routine is not run again when the early run reached its goal (a
+failed one runs again then, and escalates from there with the words of
+the whole request); anything else means the meaning changed, and the existing
 correction rule undoes the early run with its opposite (outcome
 `heard_differently`) before the new decision is handled. A final that
 contradicts it later gets the matcher's own correction. A talk key used in
