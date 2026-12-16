@@ -71,6 +71,28 @@ struct RunState {
     /// mode, or an activation of its own) and no key has been delivered
     /// since: the next key step first waits for the app to take input.
     activated: std::cell::Cell<bool>,
+    /// A dry run's one read of the target app, shared by the goal check and
+    /// every step: nothing is delivered, so the state does not change, and
+    /// a large tree (Calendar's, near the node limit, ~0.75 s) is read
+    /// once instead of once per step.
+    dry_tree: std::cell::RefCell<Option<(Option<AppId>, Option<AxTree>)>>,
+}
+
+/// [`observe`] for a step or a goal check of a run: in a dry run the
+/// last read of the same app is reused.
+fn observe_in(exec: &Executor, app: Option<&AppId>, run: &RunState) -> Option<AxTree> {
+    if is_live(exec) {
+        return observe(exec, app);
+    }
+    let mut cached = run.dry_tree.borrow_mut();
+    match &*cached {
+        Some((a, tree)) if a.as_ref() == app => tree.clone(),
+        _ => {
+            let tree = observe(exec, app);
+            *cached = Some((app.cloned(), tree.clone()));
+            tree
+        }
+    }
 }
 
 /// A step with its placeholders filled.
@@ -1308,7 +1330,7 @@ fn execute(
     // is skipped: nothing to gate, nothing delivered (amendment 2). A step
     // with a risk label always runs, gated: its effect may not be visible
     // in the predicate (a second message with the same text).
-    let mut state = observe(exec, sc.app);
+    let mut state = observe_in(exec, sc.app, sc.run);
     if let (true, CheckKind::Predicate, Some(predicate), None) = (
         sc.may_skip,
         step.check_kind(),
@@ -2061,7 +2083,7 @@ fn run_routine_inner(
         .iter()
         .any(|r| r.steps().iter().any(|s| s.always));
     if let (Some(goal), false) = (&goal, has_always) {
-        let tree = observe(exec, app.as_ref());
+        let tree = observe_in(exec, app.as_ref(), &run_state);
         // Only a proven goal skips the routine; unknown runs it. A goal
         // that needs no tree (`!running(x)`, the app not running) is judged
         // without one.

@@ -714,3 +714,52 @@ fn a_missing_menu_item_on_the_last_route_still_fails_as_not_found() {
         out.status
     );
 }
+
+#[test]
+fn a_dry_run_reads_the_app_once() {
+    // Calendar's tree is near the node limit (~0.75 s a read): a dry run
+    // changes nothing, so the goal check and every step share one read.
+    let desk = Desk::new(false, Duration::ZERO);
+    let source: Arc<dyn AxSource> = Arc::new(Reader(desk.clone()));
+    let exec = Executor::builder(
+        Arc::new(Sink(desk.clone())),
+        source.clone(),
+        Arc::new(EventChecker::new(source)),
+        Arc::new(WordGate::new()),
+        Arc::new(AutoConfirmer::yes()),
+        Arc::new(ManualKillSwitch::new()),
+    )
+    .mode(ExecMode::DryRun)
+    .apps(Arc::new(Apps(desk.clone())))
+    .quick(Arc::new(Front(desk.clone())))
+    .build();
+    let routine = Routine {
+        id: "calendar.next.week".into(),
+        triggers: vec!["next week".into()],
+        negatives: vec![],
+        opposites: vec![],
+        slots: Default::default(),
+        goal: Some("window.title == \"Week 9\"".into()),
+        verb: None,
+        reversible: true,
+        routes: vec![Route::Ui {
+            steps: vec![launch(), menu_tomorrow(), next_week()],
+        }],
+        stats: Stats::default(),
+        valid_for: Some(ValidFor {
+            app: APP.into(),
+            versions: None,
+        }),
+        source: Source::AppMap,
+        status: Status::Shadow,
+        thresholds: Thresholds::default(),
+        promotion: Promotion::default(),
+    };
+    let ctx = RunContext::new("r1", "next week", Tier::Reflex).with_app(APP);
+    let out = exec.run_routine(&routine, &SlotValues::new(), &ctx, &CancelToken::new());
+    assert!(matches!(out.status, RunStatus::DryRun), "{:?}", out.status);
+    assert_eq!(out.steps.len(), 3);
+    assert_eq!(desk.reads.load(Ordering::SeqCst), 1, "one read for the run");
+    assert_eq!(desk.keys_sent.load(Ordering::SeqCst), 0);
+    assert_eq!(desk.readiness_reads.load(Ordering::SeqCst), 0);
+}

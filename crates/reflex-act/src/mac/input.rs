@@ -125,7 +125,29 @@ fn verified_ok(pin: &Pin, pid: i32, path: Option<&Path>, accept: Accepts<'_>) ->
 /// and verified copy: the first check of a process reads signatures (about
 /// 0.5 s), later ones are a lookup. A pid reused by another process has
 /// another identity, so it is never trusted from the cache.
-type AcceptedCache = Arc<Mutex<HashMap<(ProcessIdentity, PathBuf), bool>>>;
+type AcceptedCache = Arc<Accepted>;
+
+/// The process rule's answers, and the lock one check holds: a lookup that
+/// misses while another thread (the warm-up) checks waits for that answer
+/// instead of paying the same check again.
+#[derive(Debug, Default)]
+struct Accepted {
+    answers: Mutex<HashMap<(ProcessIdentity, PathBuf), bool>>,
+    checking: Mutex<()>,
+    /// Warm-ups running, by bundle and verified copy: a second one for the
+    /// same app (an app registered under two names) is not started.
+    warming: Mutex<std::collections::HashSet<(String, PathBuf)>>,
+}
+
+impl Accepted {
+    fn answer(&self, key: &(ProcessIdentity, PathBuf)) -> Option<bool> {
+        self.answers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .copied()
+    }
+}
 
 /// The process rule for `pid`, cached in `cache` under its identity, read
 /// now by `identity`. A process whose identity cannot be read is refused
@@ -142,11 +164,16 @@ fn accepted_cached(
         return false;
     };
     let key = (id, verified.to_path_buf());
-    if let Some(&ok) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+    if let Some(ok) = cache.answer(&key) {
+        return ok;
+    }
+    let _one_at_a_time = cache.checking.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ok) = cache.answer(&key) {
         return ok;
     }
     let ok = check(id);
     cache
+        .answers
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, ok);
@@ -167,6 +194,15 @@ fn process_accepted(cache: &AcceptedCache, bundle: &str, pid: i32, v: &Path, p: 
 /// step finds the answer cached. Reads signatures only: nothing is
 /// launched, activated or sent.
 fn warm_in_background(cache: AcceptedCache, bundle: String, verified: PathBuf) {
+    let job = (bundle.clone(), verified.clone());
+    if !cache
+        .warming
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(job.clone())
+    {
+        return;
+    }
     let spawned = std::thread::Builder::new()
         .name("reflex-copy-check".into())
         .spawn(move || {
@@ -183,6 +219,11 @@ fn warm_in_background(cache: AcceptedCache, bundle: String, verified: PathBuf) {
                     process_accepted(&cache, &bundle, pid, &verified, &p);
                 }
             }
+            cache
+                .warming
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&job);
         });
     // No thread: the first lookup pays the check instead.
     drop(spawned);
@@ -344,7 +385,7 @@ impl MacInput {
         MacInput {
             bundles: RwLock::new(bundles),
             pins: RwLock::new(HashMap::new()),
-            accepted: Arc::new(Mutex::new(HashMap::new())),
+            accepted: AcceptedCache::default(),
             calls: None,
             ax: MacAxConfig::default(),
             activation_hook: None,
@@ -438,12 +479,14 @@ impl MacInput {
     pub fn register_at(&self, name: &str, bundle_id: &str, path: &Path) {
         self.register(name, bundle_id);
         let path = canonical(path);
-        self.accepted
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        // Answers are kept by verified copy too, so none carries over to a
+        // new location; a reload that registers the same one starts no
+        // warm-up (every load registers every installed app).
+        let new = self.pin(name).verified.as_ref() != Some(&path);
         self.edit_pin(name, |pin| pin.verified = Some(path.clone()));
-        warm_in_background(self.accepted.clone(), bundle_id.to_owned(), path);
+        if new {
+            warm_in_background(self.accepted.clone(), bundle_id.to_owned(), path);
+        }
     }
 
     /// Checks now, off the caller's thread, the signatures of the running
@@ -1544,7 +1587,7 @@ mod tests {
             |_| None,
             |_| panic!("not asked")
         ));
-        assert!(cache.lock().unwrap().is_empty(), "nothing cached");
+        assert!(cache.answers.lock().unwrap().is_empty(), "nothing cached");
     }
 
     #[test]
@@ -1558,5 +1601,45 @@ mod tests {
             counted(&pin, vec![proc(32, DISCORD)], &refuse_all),
             Ok(vec![32])
         );
+    }
+
+    #[test]
+    fn the_exact_path_costs_zero_signature_validations() {
+        let checks = Cell::new(0);
+        let count = |_: i32, _: &Path, _: &Path| -> bool {
+            checks.set(checks.get() + 1);
+            false
+        };
+        let pin = discord();
+        for pid in 40..50 {
+            assert!(verified_ok(&pin, pid, Some(Path::new(DISCORD)), &count));
+            assert_eq!(
+                counted(&pin, vec![proc(pid, DISCORD)], &count),
+                Ok(vec![pid])
+            );
+        }
+        assert_eq!(checks.get(), 0);
+        // The rule is asked only for another path.
+        let _ = counted(&pin, vec![proc(50, OTHER_TEAM)], &count);
+        assert_eq!(checks.get(), 1);
+    }
+
+    #[test]
+    fn a_process_is_checked_once_however_often_it_is_looked_up() {
+        let cache = AcceptedCache::default();
+        let checks = Cell::new(0);
+        for _ in 0..5 {
+            assert!(accepted_cached(
+                &cache,
+                60,
+                Path::new(DISCORD),
+                |p| Some(id(p, 7)),
+                |_| {
+                    checks.set(checks.get() + 1);
+                    true
+                }
+            ));
+        }
+        assert_eq!(checks.get(), 1);
     }
 }
