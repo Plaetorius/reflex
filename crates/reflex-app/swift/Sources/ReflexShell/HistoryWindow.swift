@@ -206,18 +206,13 @@ struct HistoryRowView: View {
                     .lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: 8)
-            if let ms = row.timeToDoneMs {
-                Text(HistoryText.duration(ms))
-                    .font(.system(size: 11.5).monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
             OutcomeTag(text: outcome.text, tone: outcome.tone)
         }
         .padding(.horizontal, 12)
         .frame(minHeight: 48)
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.primary.opacity(0.05)))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.primary.opacity(0.08), lineWidth: 0.75))
-        .help(row.source.map { "Source: \($0)" } ?? "")
+        .help(HistoryText.detail(row))
     }
 }
 

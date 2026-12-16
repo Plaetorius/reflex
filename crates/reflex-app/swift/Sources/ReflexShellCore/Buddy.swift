@@ -104,10 +104,12 @@ public enum Buddy {
         text.trimmingCharacters(in: .whitespaces).hasSuffix("?")
     }
 
-    /// Happy and sorry last a moment, then the face is calm again.
+    /// Sorry lasts a moment, happy only the success cue (SuccessCue), then
+    /// the face is calm again, ready for the next command.
     public static let momentary: Double = 1.6
     public static func current(_ e: BuddyExpression, since: Double) -> BuddyExpression {
-        (e == .happy || e == .sorry) && since >= momentary ? .idle : e
+        if e == .happy { return since >= SuccessCue.cue ? .idle : e }
+        return e == .sorry && since >= momentary ? .idle : e
     }
 
     // MARK: Blink

@@ -365,6 +365,10 @@ public enum EngineMessage: Equatable, Sendable {
     case partial(String)
     /// The final transcript after vocabulary correction, in pieces.
     case corrected(text: String, parts: [CorrectedPart])
+    /// The final transcript of a spoken request, or the typed line, before
+    /// `intended`; `parts` as in `corrected` (may be empty). `corrected`
+    /// may still follow.
+    case heard(text: String, parts: [CorrectedPart])
     case intended(String)
     case ask(String)
     /// An answer to show (and maybe read aloud). From an older engine,
@@ -561,6 +565,7 @@ extension EngineMessage {
         case "partial": return .partial(try need(raw.text, "text"))
         case "corrected":
             return .corrected(text: try need(raw.text, "text"), parts: try need(raw.parts, "parts"))
+        case "heard": return .heard(text: try need(raw.text, "text"), parts: raw.parts ?? [])
         case "intended": return .intended(try need(raw.text, "text"))
         case "ask": return .ask(try need(raw.text, "text"))
         case "reply":

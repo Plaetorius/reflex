@@ -96,7 +96,7 @@ public struct PracticeModel: Equatable, Sendable {
     public func routesToPill(_ m: EngineMessage) -> Bool {
         guard holdsTalkKey else { return true }
         switch m {
-        case .status, .partial, .corrected, .intended, .ask, .reply, .step, .notice: return false
+        case .status, .partial, .corrected, .heard, .intended, .ask, .reply, .step, .notice: return false
         default: return true
         }
     }

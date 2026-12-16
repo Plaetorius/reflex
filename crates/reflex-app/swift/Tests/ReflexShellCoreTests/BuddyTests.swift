@@ -20,8 +20,9 @@ final class BuddyTests: XCTestCase {
     }
 
     func testHappyAndSorryLastAMoment() {
-        XCTAssertEqual(Buddy.current(.happy, since: 0.5), .happy)
-        XCTAssertEqual(Buddy.current(.happy, since: Buddy.momentary), .idle)
+        XCTAssertEqual(Buddy.current(.happy, since: 0.3), .happy)
+        XCTAssertEqual(Buddy.current(.happy, since: SuccessCue.cue), .idle)
+        XCTAssertEqual(Buddy.current(.sorry, since: 1), .sorry)
         XCTAssertEqual(Buddy.current(.sorry, since: 5), .idle)
         XCTAssertEqual(Buddy.current(.thinking, since: 30), .thinking)
     }

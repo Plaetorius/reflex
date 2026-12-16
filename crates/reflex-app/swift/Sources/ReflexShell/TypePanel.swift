@@ -582,6 +582,11 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// A line about a request is shown in the pill.
     private var resultShown = false
     private var resultGeneration = 0
+    /// The line's width holds across a quick run of commands (WidthHold).
+    private var widthHold = WidthHold()
+    private var lineFloor: CGFloat = 0
+    /// Offscreen: show a success line as settled (dimmed, no cue).
+    private var renderSettled = false
     /// The pill is being dragged: no close button meanwhile.
     private var dragging = false
     /// The pill is on its way out: no close button.
@@ -868,6 +873,9 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let mine = resultGeneration
         let wasLine = face == .line && resultShown
         currentLine = line
+        // A new line takes over at once: full strength, no cue left over.
+        resultLabel.layer?.removeAllAnimations()
+        resultLabel.alphaValue = 1
         lineStyle = line.style
         let colour: NSColor
         switch line.style {
@@ -902,6 +910,9 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         if let words, words != lastPartial { wordsAt = CACurrentMediaTime() }
         resultShown = !line.text.isEmpty || shown.said != nil
         if !resultShown { refreshLineText() }
+        if resultShown {
+            lineFloor = widthHold.width(naturalLineWidth, now: renderMode ? 0 : CACurrentMediaTime())
+        }
         flowIn(words, small)
         setSpinner(line.style == .progress, listening: line.style == .listening)
         if line.style != .success { check.isHidden = true }
@@ -929,6 +940,8 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         resultShown = false
         currentLine = nil
         lastPartial = nil
+        // The run's width is remembered (WidthHold), not kept on an idle pill.
+        lineFloor = 0
         flowTimer?.invalidate()
         flowTimer = nil
         setSpinner(false)
@@ -1014,31 +1027,46 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         }
     }
 
-    /// The end of a request: a check and a short green glow, or a shake and
-    /// a short red glow. Visual only; the line is already shown.
+    /// The end of a request. Success is a brief soft green cue (SuccessCue;
+    /// a steady colour under reduced motion), then the action dims and the
+    /// pill is ready again: no check, no "finished" look. Failure is a short
+    /// red glow; nothing shakes, so commands read as one flow. Visual only;
+    /// the line is already shown.
     private func settle(success: Bool) {
-        // The check means it was done: not in dry run, where nothing was.
-        check.isHidden = !(success && mode == .real)
-        layoutViews()
+        check.isHidden = true
         glow.color = success ? .systemGreen : .systemRed
         settleTimer?.invalidate()
         settleTimer = nil
         if renderMode {
-            glow.strength = 0.8
+            glow.strength = success ? (renderSettled ? 0 : SuccessCue.peak) : 0.8
+            if success && renderSettled { resultLabel.alphaValue = SuccessCue.settledAlpha }
             return
         }
         let reduce = reduced
-        if !check.isHidden && !reduce { pop(check) }
-        if !success && !reduce { shake() }
         let began = CACurrentMediaTime()
-        glow.strength = Motion.settle(at: 0)
+        let strength = { (t: Double) -> CGFloat in
+            success ? SuccessCue.glow(at: t, reduced: reduce) : Motion.settle(at: t)
+        }
+        let length = success ? SuccessCue.cue : Motion.settleGlow
+        glow.strength = strength(0)
         settleTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
             guard let self else { return timer.invalidate() }
             let t = CACurrentMediaTime() - began
-            self.glow.strength = Motion.settle(at: t)
-            if t >= Motion.settleGlow {
+            self.glow.strength = strength(t)
+            if t >= length {
                 timer.invalidate()
                 self.settleTimer = nil
+                self.glow.strength = 0
+            }
+        }
+        guard success else { return }
+        // After the cue the action stays readable, dimmed, until it hides.
+        let mine = resultGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + SuccessCue.cue) { [weak self] in
+            guard let self, self.resultGeneration == mine else { return }
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = reduce ? 0 : Motion.fadeIn
+                self.resultLabel.animator().alphaValue = SuccessCue.settledAlpha
             }
         }
     }
@@ -1065,29 +1093,6 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         spring.toValue = CATransform3DIdentity
         spring.duration = Motion.duration(Motion.appear)
         layer.add(spring, forKey: "reflex.spring")
-    }
-
-    /// The check pops in.
-    private func pop(_ view: NSView) {
-        guard let layer = view.layer else { return }
-        let spring = CASpringAnimation(keyPath: "transform")
-        spring.mass = Motion.pop.mass
-        spring.stiffness = Motion.pop.stiffness
-        spring.damping = Motion.pop.damping
-        spring.fromValue = TypePanel.scale(0.4, about: CGPoint(x: view.bounds.midX, y: view.bounds.midY), in: layer)
-        spring.toValue = CATransform3DIdentity
-        spring.duration = Motion.duration(Motion.pop)
-        layer.add(spring, forKey: "reflex.pop")
-    }
-
-    /// The failure shake, side to side, ending at rest.
-    private func shake() {
-        guard let layer = root.layer else { return }
-        let k = CAKeyframeAnimation(keyPath: "transform.translation.x")
-        k.values = Motion.shakeOffsets().map { NSNumber(value: Double($0)) }
-        k.duration = Motion.shakeDuration
-        k.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        layer.add(k, forKey: "reflex.shake")
     }
 
     /// A scale of `s` about point `p` of a layer (whatever its anchor).
@@ -1644,9 +1649,14 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private var pillWidth: CGFloat {
         if face == .reply, let replyLayout { return replyLayout.size.width }
         guard face == .line else { return PillGeometry.pillSize(expanded: expanded, face: faceShown).width }
-        return PillGeometry.lineWidth(forText: resultLabel.attributedStringValue.size().width,
-                                      glyph: lineGlyphShown || faceShown,
-                                      trailing: engineDown ? restartButton.frame.width + 6 : 0, face: faceShown)
+        return max(naturalLineWidth, lineFloor)
+    }
+
+    /// The width the line alone needs.
+    private var naturalLineWidth: CGFloat {
+        PillGeometry.lineWidth(forText: resultLabel.attributedStringValue.size().width,
+                               glyph: lineGlyphShown || faceShown,
+                               trailing: engineDown ? restartButton.frame.width + 6 : 0, face: faceShown)
     }
 
     /// What sits above the pill: the confirm prompt, or nothing.
@@ -1947,7 +1957,8 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                        confirm: (question: String, detail: String, ring: CGFloat)? = nil,
                        engineDown down: Bool = false,
                        face: Bool = false, buddy expression: BuddyExpression? = nil,
-                       watch: CGVector? = nil, reply: String? = nil) {
+                       watch: CGVector? = nil, reply: String? = nil, settled: Bool = false) {
+        renderSettled = settled
         renderWatch = watch
         renderExpanded = expanded
         renderFace = face

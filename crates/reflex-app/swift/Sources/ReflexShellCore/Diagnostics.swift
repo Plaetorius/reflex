@@ -68,6 +68,7 @@ public struct DiagnosticsLog: Equatable, Sendable {
             return s
         case .partial: return "partial"
         case .corrected(_, let parts): return "corrected (\(parts.filter { $0.heard != nil }.count) fixed)"
+        case .heard(_, let parts): return "heard (\(parts.filter { $0.heard != nil }.count) fixed)"
         case .intended: return "intended"
         case .ask: return "ask"
         // Never the text.

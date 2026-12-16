@@ -2,6 +2,7 @@
 // the engine decides what happened; this says it so dry run cannot be
 // mistaken for a refusal.
 
+import Foundation
 import ReflexProtocol
 
 public enum ResultLine {
@@ -25,6 +26,26 @@ public enum ResultLine {
         }
         return "Dry run: nothing was sent. \(turnOn)"
     }
+
+    /// The line without a time to done at its end: "Done in 412 ms" ->
+    /// "Done", "Opened Notes (1.2 s)." -> "Opened Notes.". Nobody needs how
+    /// long it took; the engine still sends it, so it goes here, once.
+    /// Only a trailing duration is taken, so a number inside the sentence
+    /// ("Set a timer for 5 s and start") stays.
+    public static func withoutDuration(_ line: String) -> String {
+        let ns = line as NSString
+        guard let m = durationPattern.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else {
+            return line
+        }
+        let kept = ns.substring(to: m.range.location).trimmingCharacters(in: .whitespaces)
+        guard !kept.isEmpty else { return line }
+        let end = m.range(at: 1).location == NSNotFound ? "" : ns.substring(with: m.range(at: 1))
+        return kept + end
+    }
+
+    private static let durationPattern = try! NSRegularExpression(
+        pattern: #"[\s,:\-\u2013\u2014]*(?:\b(?:in|after|took)\s+)?\(?\s*\d+(?:[.,]\d+)?\s*(?:ms|milliseconds?|s|secs?|seconds?)\s*\)?([.!]?)\s*$"#,
+        options: [.caseInsensitive])
 
     /// The mode badge on the pill.
     public static func badge(_ mode: Mode) -> String {

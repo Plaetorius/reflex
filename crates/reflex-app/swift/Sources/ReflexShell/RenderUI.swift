@@ -72,7 +72,7 @@ enum RenderUI {
                 ("thinking", false, "", line("Thinking…", .progress), false, .real, nil),
                 ("looking", false, "", line("Looking for obsidian…", .progress), false, .real, nil),
                 ("still-working", false, "", line(RequestDisplay.stillWorking, .progress), false, .real, nil),
-                ("done", false, "", line("Done in 12 ms", .success), false, .real, nil),
+                ("done", false, "", line("Open Calendar", .success), false, .real, nil),
                 ("learned", false, "", line("Learned: \u{201C}open my notes\u{201D}", .subtle), false, .real, nil),
                 ("failed", false, "", line("No match for \u{201C}open flurb\u{201D}", .failure), false, .real, nil),
                 ("confirm-attached", false, "", nil, false, .real,
@@ -99,10 +99,10 @@ enum RenderUI {
                 ("heard-corrected-action", line("Open Obsidian", said: correctedSaid), false, .real, false),
                 ("intended", line("Back to Grok", said: Said("switch back")), false, .real, false),
                 ("heard-same", line("Open Safari", said: Said("open safari")), false, .real, false),
-                ("heard-same-done", line("Done in 12 ms", .success, said: Said("open safari")), false, .real, false),
+                ("heard-same-done", line("Open Safari", .success, said: Said("open safari")), false, .real, false),
                 ("heard-long", line("Back to Grok", said: longSaid), false, .real, false),
                 ("heard-long-progress", line("Looking for the chat window…", .progress, said: longSaid), false, .real, false),
-                ("heard-done", line("Done in 40 ms", .success, said: Said("switch back")), false, .real, false),
+                ("heard-done", line("Back to Grok", .success, said: Said("switch back")), false, .real, false),
                 ("heard-dry-run", line("Dry run: would back to Grok. Turn on Real input in the menu to act.", .success,
                                        said: Said("switch back")), false, .dryRun, false),
                 ("heard-failed", line("No match for \u{201C}open flurb\u{201D}", .failure, said: Said("open flurb")),
@@ -111,10 +111,35 @@ enum RenderUI {
                 ("working", line("Working…", .progress), false, .real, false),
                 ("hidden-listening", line(RequestDisplay.listeningText, .listening), false, .real, false),
                 ("listening-dry-run", line("", .listening, said: Said("open my notes in")), false, .dryRun, false),
-                ("hover-line", line("Done in 12 ms", .success), true, .real, false),
+                ("hover-line", line("Open Calendar", .success), true, .real, false),
                 ("hint", line(PillVisibility.hint), false, .real, false),
                 ("engine-down", nil, false, .real, true),
             ]
+            // One flow: the green cue, then the action settled (dimmed,
+            // calm face); and two quick requests on one pill, whose width
+            // holds from one to the next.
+            let success = line("Back to Grok", .success, said: Said("switch back"))
+            for (label, settled) in [("flow-cue", false), ("flow-settled", true)] {
+                let panel = TypePanel(renderMode: true)
+                panel.prepareRender(expanded: false, text: "", result: success, hover: false, mode: .real, face: true,
+                                    buddy: settled ? .idle : nil, settled: settled)
+                if write(view: panel.renderView, appearance: appearance, dark: scheme == .dark,
+                         to: dir.appendingPathComponent("pill-\(label)-\(schemeName).png")) { written += 1 }
+            }
+            let run: [(DisplayLine, Bool)] = [
+                (success, true),
+                (line(RequestDisplay.listeningText, .listening), false),
+                (line("", .listening, said: Said("open my")), false),
+                (line("Open Notes", .normal, said: Said("open my notes")), false),
+                (line("Open Notes", .success, said: Said("open my notes")), false),
+            ]
+            let flow = TypePanel(renderMode: true)
+            for (i, (l, settled)) in run.enumerated() {
+                flow.prepareRender(expanded: false, text: "", result: l, hover: false, mode: .real, face: true,
+                                   buddy: settled ? .idle : nil, settled: settled)
+                if write(view: flow.renderView, appearance: appearance, dark: scheme == .dark,
+                         to: dir.appendingPathComponent("pill-flow-run\(i + 1)-\(schemeName).png")) { written += 1 }
+            }
             for (label, result, hover, mode, down) in merged {
                 // The said-and-done lines also with the face, as the app
                 // shows them by default (the cat speaks for Reflex).
@@ -248,7 +273,7 @@ enum RenderUI {
                 ("hearing", .hearing, line("open my notes in", .listening), .real, false),
                 ("thinking", .thinking, line("Thinking…", .progress), .real, false),
                 ("asking", .asking, line("Several apps match: which one?"), .real, false),
-                ("happy", .happy, line("Done in 12 ms", .success), .real, false),
+                ("happy", .happy, line("Back to Grok", .success, said: Said("switch back")), .real, false),
                 ("sorry", .sorry, line("No match for \u{201C}open flurb\u{201D}", .failure), .real, false),
                 ("asleep", .asleep, nil, .real, true),
                 ("dry-run", .idle, nil, .dryRun, false),

@@ -531,7 +531,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func setState(_ line: String) {
-        stateItem.title = line
+        stateItem.title = ResultLine.withoutDuration(line)
     }
 
     private func setNote(_ text: String, action: LineAction? = nil) {
@@ -796,7 +796,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Live words replace "Listening…" while the key is held.
             lastTranscript = t
             show(display.partial(t))
-        case .corrected(let text, let parts):
+        case .heard(let text, let parts), .corrected(let text, let parts):
             // The final transcript, corrected words marked: it replaces the
             // live words; Reflex's part of the line stays.
             lastTranscript = text

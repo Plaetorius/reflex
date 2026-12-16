@@ -411,8 +411,9 @@ final class SaidAndDoneTests: XCTestCase {
         XCTAssertEqual(l.text, "Open Grok Bot")
         XCTAssertEqual(l.said?.text, "switch back")
         XCTAssertEqual(l.plain, "\u{201C}switch back\u{201D} \u{2192} Open Grok Bot")
+        // Success: no result text, what Reflex did stays.
         let end = d.status(.done, line: "Done in 40 ms", dryRun: false)
-        XCTAssertEqual(end?.text, "Done in 40 ms")
+        XCTAssertEqual(end?.text, "Open Grok Bot")
         XCTAssertEqual(end?.said?.text, "switch back")
     }
 
@@ -455,8 +456,8 @@ final class SaidAndDoneTests: XCTestCase {
         XCTAssertEqual(TwoPartLine.parts(once).action, "")
         XCTAssertEqual(once.plain, "\u{201C}open safari\u{201D}")
         // The result after it is not the same, so both show.
-        let done = DisplayLine(text: "Done in 12 ms", style: .success, hideAfter: nil, said: Said("open safari"))
-        XCTAssertEqual(TwoPartLine.parts(done).action, "Done in 12 ms")
+        let done = DisplayLine(text: "Done", style: .success, hideAfter: nil, said: Said("open safari"))
+        XCTAssertEqual(TwoPartLine.parts(done).action, "Done")
         // Blank words: only Reflex's part.
         let blank = DisplayLine(text: "Working…", style: .progress, hideAfter: nil, said: Said("  "))
         XCTAssertNil(TwoPartLine.parts(blank).said)
@@ -513,5 +514,143 @@ final class SaidAndDoneTests: XCTestCase {
         let l = d.status(.idle, line: "Ready", dryRun: false)
         XCTAssertEqual(l?.said?.text, "switch back")
         XCTAssertEqual(l?.text, "Back to Grok")
+    }
+}
+
+/// The pill never says how long something took.
+final class NoDurationTests: XCTestCase {
+    func testTrailingDurationsGo() {
+        let cases = [
+            ("Done in 412 ms", "Done"),
+            ("Done in 1.2 s", "Done"),
+            ("Opened Notes (412 ms).", "Opened Notes."),
+            ("Opened Notes, 3 s", "Opened Notes"),
+            ("Done after 2 seconds", "Done"),
+            ("Dry run done in 12 ms", "Dry run done"),
+            ("Failed after 30 s: timed out", "Failed after 30 s: timed out"),
+            ("Done", "Done"),
+            ("412 ms", "412 ms"),
+            ("Opened 3 tabs", "Opened 3 tabs"),
+            ("Set a timer for 5 s and start", "Set a timer for 5 s and start"),
+        ]
+        for (line, want) in cases { XCTAssertEqual(ResultLine.withoutDuration(line), want, line) }
+    }
+
+    func testDoneLineHasNoTime() {
+        var d = RequestDisplay()
+        _ = d.status(.working, line: "Working", dryRun: false)
+        XCTAssertEqual(d.status(.done, line: "Done in 412 ms", dryRun: false)?.text, "")
+        _ = d.status(.working, line: "Working", dryRun: false)
+        XCTAssertEqual(d.status(.failed, line: "No match in 80 ms", dryRun: false)?.text, "No match")
+        _ = d.status(.working, line: "Working", dryRun: false)
+        XCTAssertEqual(d.status(.stopped, line: "Stopped after 2 s", dryRun: false)?.text, "Stopped")
+    }
+
+    func testHistoryKeepsTheTimeOnlyInTheDetail() {
+        let row = HistoryLog.parse(#"{"kind":"run","request":"open calendar","request_end_unix_ms":1000,"done_unix_ms":1412,"ok":true,"source":"typed"}"#)
+        XCTAssertEqual(row.map(HistoryText.detail), "Source: typed\nTook 412 ms")
+    }
+}
+
+/// `heard`: the final transcript or the typed line, before `intended`.
+final class HeardMessageTests: XCTestCase {
+    func testDecodes() throws {
+        let m = try EngineMessage.decode(#"{"type":"heard","text":"switch back","parts":[{"text":"switch back"}]}"#)
+        XCTAssertEqual(m, .heard(text: "switch back", parts: [CorrectedPart(text: "switch back", heard: nil)]))
+        XCTAssertEqual(try EngineMessage.decode(#"{"type":"heard","text":"open notes"}"#),
+                       .heard(text: "open notes", parts: []))
+    }
+
+    func testReplacesTheWordsAndKeepsReflexsPart() {
+        var d = RequestDisplay()
+        _ = d.status(.listening, line: "Listening", dryRun: false)
+        _ = d.partial("switch bac")
+        _ = d.status(.working, line: "Working", dryRun: false)
+        XCTAssertEqual(d.heard("switch back").said?.text, "switch back")
+        let l = d.intendedOutcome("Back to Grok")
+        XCTAssertEqual(l.plain, "\u{201C}switch back\u{201D} \u{2192} Back to Grok")
+        // A correction after it: new words, same action.
+        let c = d.heard("switch back", parts: [CorrectedPart(text: "switch back", heard: "which back")])
+        XCTAssertEqual(c.text, "Back to Grok")
+        XCTAssertEqual(c.said?.hasCorrections, true)
+    }
+
+    func testTypedRequestBeforeWorking() {
+        // A typed line: `heard` may come before `working`; the words stay.
+        var d = RequestDisplay()
+        _ = d.heard("open notes")
+        _ = d.status(.working, line: "Working", dryRun: false)
+        XCTAssertEqual(d.intendedOutcome("Open Notes").said?.text, "open notes")
+        XCTAssertEqual(d.status(.done, line: "Done in 9 ms", dryRun: false)?.said?.text, "open notes")
+        // The next request starts without them.
+        _ = d.status(.working, line: "Working", dryRun: false)
+        XCTAssertNil(d.intendedOutcome("Open Mail").said)
+    }
+}
+
+/// A request that worked is part of a flow, not an ending.
+final class FlowTests: XCTestCase {
+    func testSuccessKeepsTheActionAndNoResultText() {
+        var d = RequestDisplay()
+        _ = d.status(.listening, line: "Listening", dryRun: false)
+        _ = d.partial("switch back")
+        _ = d.status(.working, line: "Working", dryRun: false)
+        _ = d.intendedOutcome("Back to Grok")
+        let l = d.status(.done, line: "Done in 40 ms", dryRun: false)
+        XCTAssertEqual(l, DisplayLine(text: "Back to Grok", style: .success, hideAfter: SuccessCue.settledFor,
+                                      said: Said("switch back")))
+        XCTAssertFalse(d.busy)
+        // Same words and action: once.
+        var e = RequestDisplay()
+        _ = e.status(.working, line: "Working", dryRun: false)
+        _ = e.heard("open safari")
+        _ = e.intendedOutcome("Open Safari")
+        XCTAssertEqual(e.status(.done, line: "Done", dryRun: false)?.plain, "\u{201C}open safari\u{201D}")
+    }
+
+    func testOtherEndingsStillSaySo() {
+        var d = RequestDisplay()
+        _ = d.status(.working, line: "Working", dryRun: true)
+        _ = d.intendedOutcome("Open Notes")
+        XCTAssertEqual(d.status(.done, line: "Done", dryRun: true)?.text,
+                       "Dry run: would open Notes. Turn on Real input in the menu to act.")
+        _ = d.status(.working, line: "Working", dryRun: false)
+        XCTAssertEqual(d.status(.failed, line: "No match for \u{201C}open flurb\u{201D}", dryRun: false)?.style, .failure)
+        _ = d.status(.working, line: "Working", dryRun: false)
+        XCTAssertEqual(d.status(.failed, line: "", dryRun: false, reason: "no_speech")?.text, RequestDisplay.noSpeechText)
+    }
+
+    func testNextRequestTakesOverAtOnce() {
+        var d = RequestDisplay()
+        _ = d.status(.working, line: "Working", dryRun: false)
+        _ = d.heard("switch back")
+        _ = d.intendedOutcome("Back to Grok")
+        _ = d.status(.done, line: "Done", dryRun: false)
+        // The talk key goes down during the cue: the new request's line.
+        XCTAssertEqual(d.status(.listening, line: "Listening", dryRun: false)?.text, RequestDisplay.listeningText)
+        XCTAssertNil(d.line?.said)
+    }
+
+    func testCueIsShortAndSoft() {
+        XCTAssertEqual(SuccessCue.glow(at: 0, reduced: false), SuccessCue.peak)
+        XCTAssertLessThan(SuccessCue.glow(at: 0.3, reduced: false), SuccessCue.peak)
+        XCTAssertEqual(SuccessCue.glow(at: SuccessCue.cue, reduced: false), 0)
+        // Reduced motion: a steady colour, then none.
+        XCTAssertEqual(SuccessCue.glow(at: 0.3, reduced: true), SuccessCue.peak)
+        XCTAssertEqual(SuccessCue.glow(at: 0.6, reduced: true), 0)
+        XCTAssertTrue((0.4...0.6).contains(SuccessCue.cue))
+    }
+
+    func testWidthHoldsAcrossAQuickRun() {
+        var h = WidthHold()
+        XCTAssertEqual(h.width(300, now: 0), 300)
+        // The next command's "Listening…" is narrower: the pill keeps its width.
+        XCTAssertEqual(h.width(180, now: 2), 300)
+        XCTAssertEqual(h.width(340, now: 3), 340)
+        XCTAssertEqual(h.width(200, now: 3 + WidthHold.holdFor - 0.1), 340)
+        // After a pause the pill fits its line again.
+        XCTAssertEqual(h.width(200, now: 20), 200)
+        h.reset()
+        XCTAssertEqual(h.width(150, now: 21), 150)
     }
 }

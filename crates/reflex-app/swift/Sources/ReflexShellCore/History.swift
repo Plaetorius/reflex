@@ -199,6 +199,15 @@ public enum HistoryText {
     /// "—" when nothing ran.
     public static func routine(_ r: HistoryRow) -> String { r.routine ?? "—" }
 
+    /// The entry's detail, shown only on hover, never in the row: its
+    /// source, then how long it took (secondary; the row shows no time).
+    public static func detail(_ r: HistoryRow) -> String {
+        var lines: [String] = []
+        if let s = r.source { lines.append("Source: \(s)") }
+        if let ms = r.timeToDoneMs { lines.append("Took \(duration(ms))") }
+        return lines.joined(separator: "\n")
+    }
+
     /// "412 ms", "1.2 s", "1 min 5 s".
     public static func duration(_ ms: UInt64) -> String {
         if ms < 1000 { return "\(ms) ms" }

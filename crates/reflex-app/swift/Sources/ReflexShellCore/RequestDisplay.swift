@@ -241,11 +241,15 @@ public struct RequestDisplay: Equatable, Sendable {
     /// A line shown now: stays while busy, else hides after `after`.
     private func hold(_ after: Double) -> Double? { busy ? nil : after }
 
-    public mutating func status(_ state: EngineState, line text: String, dryRun: Bool,
+    public mutating func status(_ state: EngineState, line engineLine: String, dryRun: Bool,
                                 reason: String? = nil, guidance: String? = nil) -> DisplayLine? {
+        // Never a time to done on the pill.
+        let text = ResultLine.withoutDuration(engineLine)
         switch state {
         case .working:
-            if !busy { intended = nil; asked = nil; said = nil }
+            // Words that came with the request (`heard`) stay; the last
+            // request's were cleared when it ended.
+            if !busy { intended = nil; asked = nil }
             busy = true
             // Released: the mic glyph goes; the words stay as heard.
             if listening, let l = line, l.style == .listening {
@@ -264,6 +268,7 @@ public struct RequestDisplay: Equatable, Sendable {
         case .idle:
             busy = false
             listening = false
+            said = nil
             // Nothing may stay up once the engine is idle.
             if let l = line, l.hideAfter == nil {
                 return show(l.text, l.style == .progress ? .normal : l.style, linger, action: l.action, said: l.said)
@@ -272,6 +277,9 @@ public struct RequestDisplay: Equatable, Sendable {
         case .done, .failed, .stopped:
             busy = false
             listening = false
+            // This line is the request's last with its words.
+            let said = self.said
+            self.said = nil
             if state != .done, MicrophoneLine.saysPermissionMissing(text) {
                 return show(text, .failure, max(linger * 3, 8), action: .openMicrophoneSettings)
             }
@@ -281,6 +289,11 @@ public struct RequestDisplay: Equatable, Sendable {
             }
             if state == .failed, guidance == nil, let asked {
                 return show(asked, .normal, linger * 2.5, said: said)
+            }
+            if state == .done, !dryRun {
+                // No result text: what Reflex did stays (the pill gives a
+                // brief green cue, then dims it), part of one flow.
+                return show(intended ?? "", .success, SuccessCue.settledFor, said: said)
             }
             let t = ResultLine.status(state, line: text, dryRun: dryRun, intended: intended,
                                       reason: reason, guidance: guidance)
@@ -359,6 +372,7 @@ public struct RequestDisplay: Equatable, Sendable {
     /// The engine could not use a line from the shell: nothing runs.
     public mutating func error(_ message: String) -> DisplayLine {
         busy = false
+        said = nil
         return show("Engine: \(message)", .failure, linger * 2)
     }
 
@@ -379,6 +393,7 @@ public struct RequestDisplay: Equatable, Sendable {
     /// The engine stopped: nothing is running any more.
     public mutating func engineGone() {
         busy = false
+        said = nil
         listening = false
         if let l = line, l.hideAfter == nil {
             line = DisplayLine(text: l.text, style: .normal, hideAfter: linger, action: l.action, said: l.said)
