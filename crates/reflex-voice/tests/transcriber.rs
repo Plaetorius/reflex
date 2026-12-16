@@ -560,12 +560,44 @@ fn kept_dir(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     (root, dir)
 }
 
-/// One full press on the fake microphone: held 350 ms, then all events.
+/// Waits (bounded by `WAIT`) until the press on `rx` shows the partial
+/// `want`, returning the events so far. The fake microphone sends a chunk
+/// every 100 ms by the wall clock, so a fixed hold can be too short on a
+/// slow machine; waiting for the words makes the press deterministic.
+fn until_partial(rx: &Receiver<TranscriptEvent>, want: &str) -> Vec<TranscriptUpdate> {
+    let deadline = Instant::now() + WAIT;
+    let mut out = Vec::new();
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(e) => {
+                let done = matches!(&e.update, Partial(p) if p == want);
+                out.push(e.update);
+                if done {
+                    return out;
+                }
+            }
+            Err(e) => panic!("no partial {want:?} ({e:?}); got {out:?}"),
+        }
+    }
+}
+
+/// Holds a press until `want` was heard, then key up and all events.
+fn hold_for(
+    t: &LocalTranscriber,
+    rx: &Receiver<TranscriptEvent>,
+    want: &str,
+) -> Vec<TranscriptUpdate> {
+    let mut out = until_partial(rx, want);
+    t.stop();
+    out.extend(collect(rx));
+    out
+}
+
+/// One full press on the fake microphone: held until "open slack" was
+/// heard, then all events.
 fn mic_press(t: &LocalTranscriber) -> Vec<TranscriptUpdate> {
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(350));
-    t.stop();
-    collect(&rx)
+    hold_for(t, &rx, "open slack")
 }
 
 fn wavs_in(dir: &std::path::Path) -> Vec<String> {
@@ -624,7 +656,7 @@ fn a_cancelled_practice_press_leaves_no_file_and_no_index_line() {
     mic_press(&t);
     t.set_practice_keep(target("close slack"));
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(350));
+    until_partial(&rx, "open slack");
     // The talk key turned out to be part of a shortcut.
     t.cancel();
     collect(&rx);
@@ -639,7 +671,7 @@ fn a_cancelled_practice_press_leaves_no_file_and_no_index_line() {
         label: "open notes".into(),
     }));
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(200));
+    until_partial(&rx, "open");
     t.cancel();
     collect(&rx);
     assert!(!root2.exists());
@@ -654,11 +686,12 @@ fn turning_keep_audio_off_mid_press_does_not_change_the_press_under_way() {
     t.wait_ready(WAIT).unwrap();
     t.set_keep_audio_dir(Some(dir.clone()));
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(150));
+    // The press is under way (its first word was heard) when the setting
+    // goes off.
+    let mut events = until_partial(&rx, "open");
     t.set_keep_audio_dir(None);
-    std::thread::sleep(Duration::from_millis(200));
-    t.stop();
-    assert_eq!(finals(&collect(&rx)), vec!["open slack".to_string()]);
+    events.extend(hold_for(&t, &rx, "open slack"));
+    assert_eq!(finals(&events), vec!["open slack".to_string()]);
     let idx = reflex_voice::keep::read_index(&dir).unwrap();
     assert_eq!(idx.len(), 1, "{idx:?}");
     assert_eq!(idx[0].transcript, "open slack");
@@ -670,11 +703,9 @@ fn turning_keep_audio_off_mid_press_does_not_change_the_press_under_way() {
     assert_eq!(reflex_voice::keep::read_index(&dir).unwrap().len(), 1);
     // A directory set mid-press does not reach the press under way either.
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(150));
+    until_partial(&rx, "open");
     t.set_keep_audio_dir(Some(other.clone()));
-    std::thread::sleep(Duration::from_millis(200));
-    t.stop();
-    collect(&rx);
+    hold_for(&t, &rx, "open slack");
     assert!(!other.exists());
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -700,11 +731,10 @@ fn a_discard_after_the_press_was_written_removes_it() {
     assert_eq!(reflex_voice::keep::read_index(&dir).unwrap().len(), 1);
     // Discarded while held: never written; recognition still ends normally.
     let rx = t.start().unwrap();
-    std::thread::sleep(Duration::from_millis(200));
+    let mut events = until_partial(&rx, "open");
     t.discard_live_keep();
-    std::thread::sleep(Duration::from_millis(150));
-    t.stop();
-    assert_eq!(finals(&collect(&rx)), vec!["open slack".to_string()]);
+    events.extend(hold_for(&t, &rx, "open slack"));
+    assert_eq!(finals(&events), vec!["open slack".to_string()]);
     assert_eq!(reflex_voice::keep::read_index(&dir).unwrap().len(), 1);
     assert_eq!(wavs_in(&dir).len(), 1);
     let _ = std::fs::remove_dir_all(&root);
