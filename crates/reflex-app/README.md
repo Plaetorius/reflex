@@ -44,6 +44,9 @@ $R phrases list                        # learned phrases: routine, successes, fa
 $R phrases forget "pull up my week"    # forget one
 $R phrases export                      # what may ship (D39) and what is held back, and why
 $R phrases export --out phrases.yaml   # also writes the phrase file there (and nowhere else)
+$R menus "Notes"                       # read a running app's menu bar now: routines stored, with a
+                                       # shortcut, skipped items and why, time taken
+$R menus forget "Notes"                # forget the routines read from its menus
 $R confirms list                       # yeses remembered for routine steps (D40)
 $R confirms forget "notes.search"      # that routine asks again
 $R confirms clear                      # every confirmation asks again
@@ -420,6 +423,45 @@ and home folder parts of this Mac. It prints what is kept and what is held
 back with the reason, writes the phrase file only with `--out`, never sends
 anything, and ends by asking you to read the file before committing it.
 
+## Routines read from app menus
+
+No app needs a hand-written map to be usable: Reflex reads an app's menu
+bar (`AxSource::menus`: the menu bar only, no input sent, nothing brought
+forward) and stores one routine per safe item (`reflex-store`: an item
+whose path holds a destroy, send, money, session or similar word, or a
+reserved shortcut, is not generated at all). Each runs through its
+keyboard shortcut first and presses the item by title otherwise, unless a
+route has proven faster. Its goal is only that the app is in front.
+
+When it is read:
+
+- A typed or final request that tier 1 does not match, in an app with no
+  scan (or a scan of another version): the app the request names at its
+  end ("… in Notes", when it runs), else the frontmost app, is read on the
+  spot, its routines are put in use and the request is matched again,
+  once, before the model pick. "Reading Notes's menus…" shows only when it
+  takes more than 300 ms. A request that matched is never held up.
+- In the background, at start and after each request, the frontmost app
+  when it has no scan, so the next request in it is already fast. One at a
+  time, off the request path; the new routines are put in use between
+  requests.
+- Never Reflex itself. An app whose menus could not be read is left alone
+  for a minute.
+
+The version is a hash of the bundle's `Contents/Info.plist` (it changes
+with every update); when that cannot be read, the stored scan stands.
+
+The model pick (D38) is offered the menu routines of that app only: first
+the other routines that share a word with the request, then the app's menu
+routines best first (so "make the text bigger" can reach "Zoom In"), then
+the rest, at most 40. An accepted pick is learned as any other.
+
+A request record names a menu routine by its routine id. A record of a
+press-by-title step shows `<menu item>` instead of the title, in the action
+and in an error.
+
+`reflex routes` counts the menu routines per app (`--all` lists them).
+
 ## Ask once, then remember (D40)
 
 Many everyday routines press Return in a switcher, palette, search or date
@@ -602,6 +644,11 @@ swift test --package-path crates/reflex-app/swift --scratch-path target/reflex-a
 - `tests/serve.rs`: the protocol both ways with a fake shell on two pipes.
 - `tests/pick.rs`: the routine pick with a recording fake picker.
 - `tests/phrases.rs`: `reflex phrases` on the fixture store.
+- `tests/menus.rs`: menu scans with a fake source returning synthetic
+  menus: read on no match then matched and run through the shortcut, not
+  read again, read again for a new version, unsafe items neither run nor
+  offered, the pick list, nothing read for a direct match or for Reflex,
+  the background scan, records, and `reflex menus`.
 - `tests/confirms.rs`: ask once, then remember (D40) with a fake gate, and
   `reflex confirms`.
 - The Swift tests cover message decoding (and the encoding of the shell's

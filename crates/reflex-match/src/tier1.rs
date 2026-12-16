@@ -534,6 +534,8 @@ pub struct Tier1 {
     apps: AppNames,
     /// The frontmost app, which breaks a tie between loose matches.
     frontmost: Option<AppId>,
+    /// Display names (lower case) of the apps with a hand-written app map.
+    mapped: HashSet<String>,
 }
 
 enum Candidate {
@@ -591,7 +593,17 @@ impl Tier1 {
             margin,
             apps,
             frontmost: None,
+            mapped: HashSet::new(),
         }
+    }
+
+    /// Sets the apps with a hand-written app map, by any id or name: they
+    /// win a tie between apps a request names only approximately.
+    pub fn set_mapped_apps(&mut self, apps: &[&str]) {
+        self.mapped = apps
+            .iter()
+            .map(|a| self.apps.display(a).to_lowercase())
+            .collect();
     }
 
     /// Sets the display names of apps: a loose request may name a
@@ -791,7 +803,7 @@ impl Tier1 {
             .filter(|m| m.confidence >= m.accept)
             .collect();
         let outcome = if !active.is_empty() {
-            self.prefer_frontmost(self.rank(active))
+            self.prefer_frontmost(self.break_app_tie(self.rank(active)))
         } else if let Some((routine, rule)) = vetoes.into_iter().next() {
             Tier1Outcome::Vetoed { routine, rule }
         } else {
@@ -834,6 +846,70 @@ impl Tier1 {
                 })
             })
             .map(|d| &d.routine.id)
+    }
+
+    /// A tie between apps that the request names only approximately (the
+    /// start of a name, `cal` for Calendar and Calculator, or a typo):
+    /// the app with a hand-written map wins, then the frontmost app, then
+    /// the app Reflex has opened most often (its routines' run counts).
+    /// Still tied, the tie stands: no guess.
+    fn break_app_tie(&self, outcome: Tier1Outcome) -> Tier1Outcome {
+        let Tier1Outcome::Ambiguous(all) = &outcome else {
+            return outcome;
+        };
+        let approximate = all
+            .iter()
+            .all(|m| !m.fuzzy.is_empty() && m.fuzzy.iter().all(|f| self.vocab.is_app(&f.name)));
+        if !approximate {
+            return outcome;
+        }
+        let app_of = |m: &Tier1Match| {
+            m.app
+                .as_ref()
+                .map(|a| self.apps.display(a.as_str()).to_lowercase())
+                .unwrap_or_default()
+        };
+        let mut apps: Vec<String> = Vec::new();
+        for m in all {
+            let a = app_of(m);
+            if !apps.contains(&a) {
+                apps.push(a);
+            }
+        }
+        let keep = |apps: &mut Vec<String>, f: &dyn Fn(&String) -> bool| {
+            if apps.iter().any(f) {
+                apps.retain(|a| f(a));
+            }
+        };
+        keep(&mut apps, &|a| self.mapped.contains(a));
+        if let Some(front) = &self.frontmost {
+            let front = self.apps.display(front.as_str()).to_lowercase();
+            keep(&mut apps, &|a| *a == front);
+        }
+        if apps.len() > 1 {
+            let runs = |a: &String| -> u64 {
+                all.iter()
+                    .filter(|m| app_of(m) == *a)
+                    .filter_map(|m| self.routine(&m.routine))
+                    .map(|r| r.stats.runs)
+                    .sum()
+            };
+            let most = apps.iter().map(runs).max().unwrap_or(0);
+            if most > 0 {
+                apps.retain(|a| runs(a) == most);
+            }
+        }
+        let [app] = apps.as_slice() else {
+            return outcome;
+        };
+        // The app's best match; a hand-written routine before a generated
+        // one (`open.<bundle id>`).
+        let mut mine: Vec<&Tier1Match> = all.iter().filter(|m| app_of(m) == *app).collect();
+        mine.sort_by_key(|m| m.routine.as_str().starts_with("open."));
+        match mine.first() {
+            Some(m) if m.confidence >= m.accept => Tier1Outcome::Match((*m).clone()),
+            _ => outcome,
+        }
     }
 
     /// Among tied matches, the only one for the frontmost app wins; with
@@ -917,7 +993,7 @@ impl Tier1 {
             .collect();
 
         let outcome = if !active.is_empty() {
-            self.rank(active)
+            self.break_app_tie(self.rank(active))
         } else if let Some((routine, rule)) = vetoes.into_iter().next() {
             Tier1Outcome::Vetoed { routine, rule }
         } else if let Some(v) = self.negated(&words)? {

@@ -33,6 +33,9 @@ struct Desk {
     readiness_reads: AtomicUsize,
     reads: AtomicUsize,
     senders: Mutex<Vec<Sender<AxEvent>>>,
+    /// The menu item reads disabled (and ignores a press) until then: the
+    /// stale menu state an app keeps for a while after a background read.
+    menu_enabled_at: Mutex<Option<Instant>>,
 }
 
 impl Desk {
@@ -47,7 +50,14 @@ impl Desk {
             readiness_reads: AtomicUsize::new(0),
             reads: AtomicUsize::new(0),
             senders: Mutex::new(Vec::new()),
+            menu_enabled_at: Mutex::new(None),
         })
+    }
+    fn menu_enabled(&self) -> bool {
+        self.menu_enabled_at
+            .lock()
+            .unwrap()
+            .is_none_or(|t| Instant::now() >= t)
     }
     fn ready(&self) -> bool {
         self.ready_at
@@ -89,6 +99,14 @@ impl AxSource for Reader {
             enabled: true,
             ..AxNode::default()
         };
+        // The menu item the menu route presses.
+        let tomorrow = AxNode {
+            role: "MenuItem".into(),
+            title: Some("Tomorrow".into()),
+            identifier: Some("tomorrow".into()),
+            enabled: self.0.menu_enabled(),
+            ..AxNode::default()
+        };
         Ok(AxTree {
             app: app.clone(),
             captured_unix_ms: 0,
@@ -105,7 +123,7 @@ impl AxSource for Reader {
                     subrole: Some("AXStandardWindow".into()),
                     title: Some("Calendar".into()),
                     enabled: true,
-                    children: vec![field, clock],
+                    children: vec![field, clock, tomorrow],
                     ..AxNode::default()
                 }],
                 ..AxNode::default()
@@ -140,9 +158,13 @@ impl InputSink for Sink {
         let d = &self.0;
         match action {
             StepAction::Launch(_) => d.come_forward(),
-            StepAction::Press(_) | StepAction::Type(_) => {
+            StepAction::Press(_)
+            | StepAction::Type(_)
+            | StepAction::AxPress(_)
+            | StepAction::Choose(_) => {
                 d.keys_sent.fetch_add(1, Ordering::SeqCst);
-                let dropped = !d.ready() || d.drop_next.swap(false, Ordering::SeqCst);
+                let stale = matches!(action, StepAction::AxPress(_)) && !d.menu_enabled();
+                let dropped = !d.ready() || stale || d.drop_next.swap(false, Ordering::SeqCst);
                 if !dropped {
                     d.weeks.fetch_add(1, Ordering::SeqCst);
                 }
@@ -343,4 +365,100 @@ fn a_key_with_no_activation_before_it_is_not_resent_for_this_reason() {
     ));
     assert_eq!(out.steps[0].deliveries, 1);
     assert!(!resent(&out));
+}
+
+fn menu_tomorrow() -> Step {
+    Step::new(StepAction::AxPress(Selector::id("tomorrow"))).expecting("window.title == \"Week 1\"")
+}
+
+#[test]
+fn a_menu_press_after_an_activation_waits_until_the_app_takes_input() {
+    let desk = Desk::new(false, Duration::from_millis(120));
+    let (out, _) = run(&desk, vec![launch(), menu_tomorrow()], true);
+    let press = &out.steps[1];
+    assert_eq!(press.status, StepStatus::Done, "{:?}", press.notes);
+    assert_eq!(press.deliveries, 1, "not lost");
+    assert!(
+        press.notes.iter().any(|n| n.contains("waited for the app")),
+        "{:?}",
+        press.notes
+    );
+}
+
+#[test]
+fn a_first_menu_press_lost_after_an_activation_is_sent_once_more() {
+    let desk = Desk::new(false, Duration::ZERO);
+    desk.drop_next.store(true, Ordering::SeqCst);
+    let (out, _) = run(&desk, vec![launch(), menu_tomorrow()], true);
+    let press = &out.steps[1];
+    assert_eq!(press.status, StepStatus::Done, "{:?}", press.notes);
+    assert_eq!(press.deliveries, 2);
+    assert!(resent(&out));
+}
+
+#[test]
+fn a_menu_press_is_not_resent_for_an_irreversible_routine_or_an_always_step() {
+    not_resent(vec![launch(), menu_tomorrow()], false);
+    not_resent(vec![launch(), menu_tomorrow().always()], true);
+}
+
+#[test]
+fn a_menu_press_with_no_activation_before_it_is_not_resent_for_this_reason() {
+    let desk = Desk::new(true, Duration::ZERO);
+    desk.drop_next.store(true, Ordering::SeqCst);
+    let (out, _) = run(&desk, vec![menu_tomorrow()], true);
+    assert!(matches!(
+        out.steps[0].status,
+        StepStatus::CheckFailed { .. }
+    ));
+    assert_eq!(out.steps[0].deliveries, 1);
+    assert!(!resent(&out));
+}
+
+#[test]
+fn a_menu_item_still_disabled_after_an_activation_is_pressed_once_it_is_enabled() {
+    let desk = Desk::new(false, Duration::ZERO);
+    *desk.menu_enabled_at.lock().unwrap() = Some(Instant::now() + Duration::from_millis(300));
+    let (out, took) = run(&desk, vec![launch(), menu_tomorrow()], true);
+    let press = &out.steps[1];
+    assert_eq!(press.status, StepStatus::Done, "{:?}", press.notes);
+    assert_eq!(press.deliveries, 1, "pressed once, when enabled");
+    assert_eq!(desk.weeks.load(Ordering::SeqCst), 1);
+    assert!(
+        press
+            .notes
+            .iter()
+            .any(|n| n.contains("for the target to be enabled")),
+        "{:?}",
+        press.notes
+    );
+    assert!(took >= Duration::from_millis(300), "{took:?}");
+    assert!(took < Duration::from_millis(1000), "{took:?}");
+}
+
+#[test]
+fn a_menu_item_that_stays_disabled_is_waited_for_at_most_the_cap() {
+    let desk = Desk::new(false, Duration::ZERO);
+    *desk.menu_enabled_at.lock().unwrap() = Some(Instant::now() + Duration::from_secs(30));
+    let (out, took) = run(&desk, vec![launch(), menu_tomorrow()], true);
+    let press = &out.steps[1];
+    assert!(
+        press.notes.iter().any(|n| n.contains("stayed disabled")),
+        "{:?}",
+        press.notes
+    );
+    assert_ne!(press.status, StepStatus::Done);
+    assert_eq!(desk.weeks.load(Ordering::SeqCst), 0);
+    assert!(took < Duration::from_millis(2500), "{took:?}");
+}
+
+#[test]
+fn an_enabled_menu_item_is_not_waited_for() {
+    let desk = Desk::new(true, Duration::ZERO);
+    let (out, _) = run(&desk, vec![menu_tomorrow()], true);
+    assert_eq!(out.steps[0].status, StepStatus::Done);
+    assert!(!out.steps[0]
+        .notes
+        .iter()
+        .any(|n| n.contains("enabled") || n.contains("disabled")));
 }

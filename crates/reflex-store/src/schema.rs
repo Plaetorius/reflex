@@ -162,9 +162,25 @@ CREATE TABLE learned_phrases (
 CREATE INDEX learned_phrases_routine ON learned_phrases (routine);
 ";
 
+/// Version 8: routines generated from apps' menu bars, by bundle id
+/// (lowercased), and when each app's menus were last read.
+const V8: &str = "
+CREATE TABLE menu_routines (
+    bundle_id TEXT NOT NULL,
+    id        TEXT NOT NULL,
+    body      TEXT NOT NULL,
+    PRIMARY KEY (bundle_id, id)
+);
+CREATE TABLE menu_scans (
+    bundle_id  TEXT PRIMARY KEY NOT NULL,
+    version    TEXT NOT NULL,
+    scanned_ms INTEGER NOT NULL
+);
+";
+
 /// Every migration, in order. Migration `i` takes the schema from version
 /// `i` to `i + 1`.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8];
 
 /// The schema version this build creates and understands.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;

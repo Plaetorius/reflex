@@ -172,6 +172,8 @@ pub struct StartupReport {
     pub generated: usize,
     /// "Quit X" routines generated for installed apps.
     pub generated_quit: usize,
+    /// Menu routines loaded (see [`SqliteStore::add_menu_routines`]).
+    pub generated_menu: usize,
     /// Spoken app names that two installed apps would share: each is used
     /// for neither, or only for the app whose full name it is.
     pub name_collisions: usize,
@@ -211,6 +213,9 @@ impl fmt::Display for StartupReport {
             self.generated,
             self.generated_quit
         )?;
+        if self.generated_menu > 0 {
+            write!(f, "; {} menu routines", self.generated_menu)?;
+        }
         if self.name_collisions > 0 {
             write!(f, "; {} app names shared by two apps", self.name_collisions)?;
         }
@@ -476,9 +481,11 @@ impl SqliteStore {
         generated.clear();
         drop(generated);
         let handwritten = self.all_routines(None)?;
-        let (open, quit) = self.set_generated(startup.installed_apps.clone(), &handwritten);
+        let (open, quit, menu) =
+            self.set_generated(startup.installed_apps.clone(), &handwritten)?;
         report.generated = open;
         report.generated_quit = quit;
+        report.generated_menu = menu;
         let collisions = app_name_variants(&startup.installed_apps).collisions;
         report.name_collisions = collisions.len();
         if verbose {
@@ -487,19 +494,65 @@ impl SqliteStore {
         Ok(report)
     }
 
-    /// Makes the generated routines those of `apps` against `handwritten`
-    /// and keeps `apps`. Returns how many open and quit routines.
-    fn set_generated(&self, apps: Vec<InstalledApp>, handwritten: &[Routine]) -> (usize, usize) {
+    /// Makes the generated routines those of `apps` against `handwritten`,
+    /// plus the stored menu routines, and keeps `apps`. Returns how many
+    /// open, quit and menu routines.
+    ///
+    /// A menu routine loses any trigger that a hand-written, open or quit
+    /// routine has, or that is a negative of one; a menu routine left with
+    /// no trigger, or whose id is taken, is left out.
+    fn set_generated(
+        &self,
+        apps: Vec<InstalledApp>,
+        handwritten: &[Routine],
+    ) -> Result<(usize, usize, usize), StoreError> {
         let templates = crate::phrases::app_templates(&self.bundled_phrases());
         let mut fresh = app_routines(AppVerb::Open, &apps, handwritten, &templates);
         let open = fresh.len();
         let quit = quit_routines(&apps, handwritten);
         let quit_n = quit.len();
         fresh.extend(quit);
+        let taken: HashSet<String> = handwritten
+            .iter()
+            .chain(&fresh)
+            .flat_map(|r| r.triggers.iter().chain(&r.negatives).map(|t| norm(t)))
+            .collect();
+        let ids: HashSet<RoutineId> = handwritten
+            .iter()
+            .chain(&fresh)
+            .map(|r| r.id.clone())
+            .collect();
+        let menus = crate::menus::admit_menu_routines(self.stored_menu_routines()?, &taken, &ids);
+        let menu_n = menus.len();
+        fresh.extend(menus);
         *self.generated.lock().unwrap_or_else(|e| e.into_inner()) =
             fresh.into_iter().map(|r| (r.id.clone(), r)).collect();
         *self.installed.lock().unwrap_or_else(|e| e.into_inner()) = apps;
-        (open, quit_n)
+        Ok((open, quit_n, menu_n))
+    }
+
+    /// Rebuilds the generated routines from the apps already known and the
+    /// stored menu routines, against every routine that is not generated.
+    pub(crate) fn regenerate(&self) -> Result<(), StoreError> {
+        let generated_ids: BTreeSet<RoutineId> = self
+            .generated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        let handwritten: Vec<Routine> = self
+            .all_routines(None)?
+            .into_iter()
+            .filter(|r| !generated_ids.contains(&r.id))
+            .collect();
+        let apps = self
+            .installed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.set_generated(apps, &handwritten)?;
+        Ok(())
     }
 
     /// Adds an app found after start (see [`find_app`](crate::find_app)) to
@@ -580,7 +633,7 @@ impl SqliteStore {
                 ..verified
             });
         }
-        self.set_generated(apps, &handwritten);
+        self.set_generated(apps, &handwritten)?;
         let id = RoutineId::from(format!("open.{key}"));
         if self
             .generated

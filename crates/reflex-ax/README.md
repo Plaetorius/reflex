@@ -115,6 +115,21 @@ The accessibility layer of Reflex and its model-free checker.
     - `AxSource::frontmost` does not name the app for another copy;
     - the location is kept by bundle id, so using the bundle id as the app
       id does not get around it. Without `register_at`, nothing changes.
+  - `read_menus(app)` (also `AxSource::menus`): the leaf commands of the
+    app's menu bar as `MenuItem { path, shortcut, enabled }`, read from
+    `AXMenuBar` alone, never through the window walk. One batched read per
+    element, 100 ms messaging timeout, 2 s cap (what was read is returned;
+    an error only when nothing was). Skipped: the Apple menu, separators
+    and untitled items, the contents of `Open Recent` / `Recent*` and
+    `Services`, items after the last separator in `Window`, `History` and
+    `Bookmarks`, and anything below 4 menus. Shortcuts come from
+    `AXMenuItemCmdChar`, `...Modifiers`, `...Glyph` and `...VirtualKey`,
+    and are kept only when `KeyChord` parses them. English titles only.
+    `enabled` is the state when read; an app in the background may report
+    stale states (AppKit validates menus when they open).
+    Measured (`menus_are_read_from_the_menu_bar_quickly`): Finder 180
+    items, 111 with shortcuts, 60 ms cold / 14 ms warm; fixture 24 items,
+    2 ms.
   - `is_running(app) -> Truth`: true when a process of the app runs (the
     verified copy when one is registered, the pinned process when one is
     pinned), false when none does, unknown when the app id names no bundle

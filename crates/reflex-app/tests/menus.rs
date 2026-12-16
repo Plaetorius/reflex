@@ -1,0 +1,428 @@
+//! Routines read from an app's menu bar, through the session, against the
+//! headless fixture world with a fake source that returns synthetic menus.
+//! No real app is read or touched.
+
+use fixture_app::FixtureWorld;
+use reflex_act::{ManualKillSwitch, MemoryRecorder};
+use reflex_app::menus::{MenuParts, VersionOf};
+use reflex_app::pick::RoutinePicker;
+use reflex_app::setup::{fixture_parts, FixtureLoader};
+use reflex_app::{Input, Session, StoreLoader, UiEvent};
+use reflex_plan::pick::{PickError, RoutineOption, RoutinePick};
+use reflex_types::{
+    AppId, AxError, AxEvent, AxSource, AxTree, CancelToken, Confirmer, ExecMode, GateDecision,
+    MenuItem, StepAction, Tier,
+};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+fn item(path: &[&str], shortcut: Option<&str>) -> MenuItem {
+    MenuItem {
+        path: path.iter().map(|s| s.to_string()).collect(),
+        shortcut: shortcut.map(str::to_owned),
+        enabled: true,
+    }
+}
+
+/// The fixture's synthetic menu bar.
+fn fixture_menus() -> Vec<MenuItem> {
+    vec![
+        // cmd+k focuses the fixture's search field.
+        item(&["Edit", "Focus Search Field"], Some("cmd+k")),
+        item(&["Edit", "Delete Contact"], Some("cmd+backspace")),
+        item(&["Edit", "Erase Everything"], Some("cmd+e")),
+        item(&["View", "Zoom In"], Some("cmd+=")),
+        // No shortcut: pressed by title, which the fixture cannot resolve.
+        item(&["View", "Toggle Hidden Panel"], None),
+    ]
+}
+
+/// The fixture world, with menus and a frontmost app the test sets.
+struct Menus {
+    world: Arc<FixtureWorld>,
+    items: Mutex<Vec<MenuItem>>,
+    reads: AtomicUsize,
+    front: Mutex<Option<AppId>>,
+    delay: Mutex<Duration>,
+}
+
+impl AxSource for Menus {
+    fn trusted(&self) -> bool {
+        self.world.trusted()
+    }
+    fn frontmost(&self) -> Result<AppId, AxError> {
+        match self.front.lock().unwrap().clone() {
+            Some(a) => Ok(a),
+            None => self.world.frontmost(),
+        }
+    }
+    fn snapshot(&self, app: &AppId) -> Result<AxTree, AxError> {
+        self.world.snapshot(app)
+    }
+    fn subscribe(&self, app: &AppId) -> Result<Receiver<AxEvent>, AxError> {
+        self.world.subscribe(app)
+    }
+    fn running(&self, app: &AppId) -> Result<bool, AxError> {
+        self.world.running(app)
+    }
+    fn menus(&self, _app: &AppId) -> Result<Vec<MenuItem>, AxError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(*self.delay.lock().unwrap());
+        Ok(self.items.lock().unwrap().clone())
+    }
+}
+
+/// Says yes and counts.
+struct Yes(AtomicUsize);
+
+impl Confirmer for Yes {
+    fn confirm(&self, _d: &str, _g: &GateDecision) -> bool {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+}
+
+/// Picks nothing and keeps the options it was given.
+#[derive(Default)]
+struct Seen(Mutex<Vec<Vec<RoutineOption>>>);
+
+impl RoutinePicker for Seen {
+    fn pick(
+        &self,
+        _request: &str,
+        options: &[RoutineOption],
+        _cancel: &CancelToken,
+    ) -> Result<RoutinePick, PickError> {
+        self.0.lock().unwrap().push(options.to_vec());
+        Ok(RoutinePick::default())
+    }
+}
+
+struct H {
+    session: Session,
+    events: Arc<Mutex<Vec<UiEvent>>>,
+    world: Arc<FixtureWorld>,
+    recorder: Arc<MemoryRecorder>,
+    source: Arc<Menus>,
+    loader: Arc<FixtureLoader>,
+    version: Arc<Mutex<String>>,
+    seen: Arc<Seen>,
+}
+
+fn harness(tweak: impl FnOnce(&mut reflex_app::Parts)) -> H {
+    let world = Arc::new(FixtureWorld::new());
+    let recorder = Arc::new(MemoryRecorder::new());
+    let confirmer = Arc::new(Yes(AtomicUsize::new(0)));
+    let mut parts =
+        fixture_parts(world.clone(), ExecMode::Drive, confirmer, recorder.clone()).unwrap();
+    let source = Arc::new(Menus {
+        world: world.clone(),
+        items: Mutex::new(fixture_menus()),
+        reads: AtomicUsize::new(0),
+        front: Mutex::new(None),
+        delay: Mutex::new(Duration::ZERO),
+    });
+    let loader = Arc::new(FixtureLoader::new().unwrap());
+    let version = Arc::new(Mutex::new("1.0".to_string()));
+    let v = version.clone();
+    let version_of: VersionOf = Arc::new(move |_| Some(v.lock().unwrap().clone()));
+    let seen = Arc::new(Seen::default());
+    parts.loader = loader.clone();
+    parts.source = source.clone();
+    parts.kill = Arc::new(ManualKillSwitch::new());
+    parts.picker = Some(seen.clone());
+    parts.menus = MenuParts {
+        background: false,
+        version: Some(version_of),
+    };
+    tweak(&mut parts);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = {
+        let e = events.clone();
+        Arc::new(move |x: UiEvent| e.lock().unwrap().push(x))
+    };
+    H {
+        session: Session::new(parts, sink).unwrap(),
+        events,
+        world,
+        recorder,
+        source,
+        loader,
+        version,
+        seen,
+    }
+}
+
+impl H {
+    fn typed(&mut self, text: &str) {
+        self.session.handle(Input::Typed(text.into()));
+    }
+    fn reads(&self) -> usize {
+        self.source.reads.load(Ordering::SeqCst)
+    }
+    fn pressed(&self) -> Vec<String> {
+        self.world
+            .action_log()
+            .into_iter()
+            .filter_map(|e| match e.action {
+                StepAction::Press(c) => Some(c),
+                _ => None,
+            })
+            .collect()
+    }
+    fn last_request(&self) -> reflex_types::RequestRecord {
+        self.recorder.requests().last().cloned().expect("a record")
+    }
+    fn offered(&self) -> Vec<String> {
+        self.seen
+            .0
+            .lock()
+            .unwrap()
+            .last()
+            .map(|o| o.iter().map(|x| x.id.as_str().to_owned()).collect())
+            .unwrap_or_default()
+    }
+}
+
+const FOCUS: &str = "focus search field";
+const FOCUS_ID: &str = "menu.fixture.edit.focus_search_field";
+
+#[test]
+fn no_match_reads_the_menus_matches_again_and_runs_the_shortcut() {
+    let mut h = harness(|_| {});
+    h.typed(FOCUS);
+    assert_eq!(h.reads(), 1, "{:?}", h.events.lock().unwrap());
+    assert_eq!(h.pressed(), vec!["cmd+k".to_string()]);
+    let r = h.last_request();
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.tier, Tier::Reflex, "matched at tier 1 the second time");
+    assert_eq!(r.routine.as_ref().map(|x| x.as_str()), Some(FOCUS_ID));
+    assert_eq!(r.route.as_deref(), Some("ui#0"), "the shortcut route");
+    assert!(h.seen.0.lock().unwrap().is_empty(), "no model pick");
+    // A quick scan says nothing.
+    assert!(!h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| matches!(e, UiEvent::Notice(n) if n.contains("menus"))));
+}
+
+#[test]
+fn a_slow_read_says_so() {
+    let mut h = harness(|_| {});
+    *h.source.delay.lock().unwrap() = Duration::from_millis(450);
+    h.typed(FOCUS);
+    assert!(h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| matches!(e, UiEvent::Notice(n) if n == "Reading Fixture's menus\u{2026}")));
+    assert_eq!(h.pressed(), vec!["cmd+k".to_string()]);
+}
+
+#[test]
+fn the_second_request_reads_nothing() {
+    let mut h = harness(|_| {});
+    h.typed(FOCUS);
+    h.typed(FOCUS);
+    h.typed("do a barrel roll");
+    assert_eq!(h.reads(), 1);
+    assert_eq!(h.pressed().len(), 2);
+}
+
+#[test]
+fn a_new_version_is_read_again() {
+    let mut h = harness(|_| {});
+    h.typed(FOCUS);
+    assert_eq!(h.reads(), 1);
+    *h.version.lock().unwrap() = "2.0".into();
+    // The app's menus changed with the update.
+    h.source
+        .items
+        .lock()
+        .unwrap()
+        .push(item(&["View", "Show Ruler"], Some("cmd+r")));
+    h.typed("show ruler");
+    assert_eq!(h.reads(), 2, "rescanned");
+    assert_eq!(h.pressed().last().map(String::as_str), Some("cmd+r"));
+    assert_eq!(
+        h.loader.menu_scan_state("fixture").unwrap().unwrap().0,
+        "2.0"
+    );
+}
+
+#[test]
+fn unsafe_items_never_run_and_are_never_offered() {
+    let mut h = harness(|_| {});
+    h.typed("delete contact");
+    h.typed("erase everything");
+    assert_eq!(h.reads(), 1);
+    assert!(h.pressed().is_empty(), "{:?}", h.pressed());
+    let store = h.loader.load().unwrap().store;
+    let all = store.all_routines(None).unwrap();
+    assert!(all.iter().any(|r| r.id.as_str() == FOCUS_ID));
+    for r in all.iter().filter(|r| r.id.as_str().starts_with("menu.")) {
+        assert!(
+            !r.id.as_str().contains("delete") && !r.id.as_str().contains("erase"),
+            "{}",
+            r.id
+        );
+    }
+    let offered = h.offered();
+    assert!(!offered.is_empty());
+    assert!(
+        offered
+            .iter()
+            .filter(|id| id.starts_with("menu."))
+            .all(|id| !id.contains("delete") && !id.contains("erase")),
+        "{offered:?}"
+    );
+}
+
+#[test]
+fn the_pick_list_holds_this_apps_menu_routines_only() {
+    let mut h = harness(|_| {});
+    // Another app's menu routines are in the store too.
+    let other = reflex_store::InstalledApp {
+        name: "Other".into(),
+        bundle_id: "com.example.other".into(),
+        path: Default::default(),
+    };
+    let made = reflex_store::menu_routines(&other, &[item(&["View", "Zoom Out"], Some("cmd+-"))]);
+    h.loader
+        .add_menu_routines("com.example.other", "1", &made)
+        .unwrap();
+    h.typed("make the text bigger");
+    assert_eq!(h.reads(), 1);
+    let offered = h.offered();
+    assert!(offered.len() <= reflex_app::pick::MAX_ROUTINE_OPTIONS);
+    assert!(
+        offered.iter().any(|id| id == "menu.fixture.view.zoom_in"),
+        "{offered:?}"
+    );
+    assert!(
+        !offered
+            .iter()
+            .any(|id| id.starts_with("menu.com.example.other")),
+        "{offered:?}"
+    );
+    // Hand-written routines that share a word come first.
+    let first_menu = offered.iter().position(|id| id.starts_with("menu."));
+    assert!(first_menu.is_some());
+}
+
+#[test]
+fn nothing_is_read_when_the_request_matched_directly() {
+    let mut h = harness(|_| {});
+    h.typed("mute fixture");
+    assert!(h.last_request().ok);
+    assert_eq!(h.reads(), 0);
+}
+
+#[test]
+fn reflex_itself_is_never_read() {
+    let mut h = harness(|_| {});
+    *h.source.front.lock().unwrap() = Some(AppId::from("dev.reflex.app"));
+    h.typed(FOCUS);
+    assert_eq!(h.reads(), 0);
+    assert!(h.pressed().is_empty());
+}
+
+#[test]
+fn a_dry_run_reads_and_shows_but_sends_nothing() {
+    let mut h = harness(|p| p.mode = ExecMode::DryRun);
+    h.typed(FOCUS);
+    assert_eq!(h.reads(), 1);
+    assert!(h.world.action_log().is_empty());
+    assert_eq!(
+        h.last_request().routine.as_ref().map(|x| x.as_str()),
+        Some(FOCUS_ID)
+    );
+}
+
+#[test]
+fn the_frontmost_app_is_read_in_the_background_at_start() {
+    let mut h = harness(|p| p.menus.background = true);
+    let until = Instant::now() + Duration::from_secs(5);
+    while h.loader.menu_scan_state("fixture").unwrap().is_none() {
+        assert!(Instant::now() < until, "no background scan");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(h.reads(), 1);
+    h.typed(FOCUS);
+    assert_eq!(h.reads(), 1, "already read: nothing on the request path");
+    assert_eq!(h.pressed(), vec!["cmd+k".to_string()]);
+}
+
+#[test]
+fn a_menu_records_names_its_item_by_the_routine_id_only() {
+    let mut h = harness(|_| {});
+    h.typed("toggle hidden panel");
+    let r = h.last_request();
+    assert_eq!(
+        r.routine.as_ref().map(|x| x.as_str()),
+        Some("menu.fixture.view.toggle_hidden_panel")
+    );
+    let actions = h.recorder.records();
+    assert!(!actions.is_empty());
+    for a in &actions {
+        let json = serde_json::to_string(a).unwrap();
+        assert!(!json.contains("Toggle Hidden Panel"), "{json}");
+    }
+    assert!(actions.iter().any(|a| matches!(
+        &a.action,
+        StepAction::AxPress(s) if s.title.as_deref() == Some(reflex_app::record::MENU_ITEM_MARK)
+    )));
+}
+
+#[test]
+fn the_menus_command_reads_and_forgets() {
+    let world = Arc::new(FixtureWorld::new());
+    let source = Arc::new(Menus {
+        world,
+        items: Mutex::new(fixture_menus()),
+        reads: AtomicUsize::new(0),
+        front: Mutex::new(None),
+        delay: Mutex::new(Duration::ZERO),
+    });
+    let loader = Arc::new(FixtureLoader::new().unwrap());
+    loader.load().unwrap();
+    let scanner = reflex_app::menus::MenuScanner::new(loader.clone(), source.clone(), None);
+    let installed = vec![reflex_store::InstalledApp {
+        name: "Fixture".into(),
+        bundle_id: "fixture".into(),
+        path: Default::default(),
+    }];
+    let run = |args: &[&str]| {
+        let mut out = Vec::new();
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        reflex_app::cli::menus_command(&scanner, &installed, source.as_ref(), &args, &mut out)
+            .map(|()| String::from_utf8(out).unwrap())
+    };
+    let out = run(&["Fixture"]).unwrap();
+    assert!(
+        out.starts_with("Fixture: 5 menu items read, 3 routines stored (2 with a shortcut) in "),
+        "{out}"
+    );
+    assert!(out.contains("Edit > Delete Contact: "), "{out}");
+    assert!(out.contains("unsafe (destroy: erase)"), "{out}");
+    let routines = loader.load().unwrap().store.all_routines(None).unwrap();
+    assert_eq!(
+        reflex_app::cli::menu_counts(&routines),
+        vec![("fixture".to_string(), 3)]
+    );
+    assert_eq!(
+        run(&["forget", "fixture"]).unwrap(),
+        "Forgot the menu routines of Fixture\n"
+    );
+    assert!(run(&["forget", "fixture"]).is_err());
+    assert!(run(&["Nothing Like It"]).is_err());
+    assert!(run(&["dev.reflex.app"]).is_err());
+    let routines = loader.load().unwrap().store.all_routines(None).unwrap();
+    assert!(reflex_app::cli::menu_counts(&routines).is_empty());
+}

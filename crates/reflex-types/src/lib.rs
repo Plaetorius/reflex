@@ -26,6 +26,7 @@ mod ids;
 mod keys;
 mod learn;
 mod llm;
+mod menu;
 pub mod outcome;
 mod predicate;
 mod risk;
@@ -59,6 +60,7 @@ pub use llm::{
     LlmUsage, Observer, PlanBackend, PlanError, PlanEvent, PlanRequest, PlanStep, PlanTiming,
     Planner, SessionConfig, SessionInput, SessionOutput,
 };
+pub use menu::MenuItem;
 pub use predicate::{CmpOp, ParseError, Predicate, TextOp};
 pub use risk::{ConfirmAt, Confirmer, GateDecision, GateInput, SafetyGate, Verdict};
 pub use routine::{

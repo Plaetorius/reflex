@@ -275,6 +275,25 @@ generated routine still launches by bundle id, which the system resolves
 again when it runs. Nothing is logged and paths are not recorded.
 `OPEN_PHRASINGS` lists the open phrasings.
 
+**Menu routines.** `menu_routines(app, items)` (pure) makes one routine per
+usable menu item: id `menu.<bundle id>.<path slug>`, trigger the title
+lowered without ellipsis or trailing punctuation ("<parent menu> <title>"
+when two items share a title), verb the frame the title starts with (else
+`open`), route `ui#0` bring the app forward then press the shortcut, route
+`ui#1` bring it forward then press the menu item by role and exact title
+(only when the title is unique). Goal and checks `frontmost("<bundle id>")`
+(weak but honest), command steps `always`, reversible, active. Never
+generated: any item with a word of `MENU_UNSAFE_WORDS` (destroy, send,
+leave the machine, money, session, software, move, record) in any element of
+its path, a reserved shortcut (`cmd+q`, `cmd+shift/option+w`,
+`cmd+delete`), the Apple menu, Services and recent-item lists;
+`menu_routines_with_skipped` gives the reasons. Disabled items are kept.
+`add_menu_routines(bundle, version, routines)` stores them (schema 8,
+replacing the app's earlier rows; only well-formed menu routines),
+`menu_scan_state`, `forget_menu_routines`; they load with the generated
+routines at every start, after hand-written, open and quit routines, which
+keep any trigger a menu routine also has.
+
 **Learned phrases (D38).** `learn_phrase` stores a wording for an existing
 routine (table `learned_phrases`, schema 7, keyed by the normalized
 phrase). Refused: a bundled origin; an empty phrase, over 120 characters or

@@ -1150,9 +1150,15 @@ fn is_keys(action: &StepAction) -> bool {
     matches!(action, StepAction::Press(_) | StepAction::Type(_))
 }
 
-/// Key input in drive mode, where the app must be in front to take it.
-fn live_keys(exec: &Executor, action: &StepAction) -> bool {
-    exec.mode == ExecMode::Drive && is_keys(action)
+/// Input in drive mode that an app just brought forward may drop before
+/// it is ready: keys, and accessibility presses (a button, a menu item).
+fn needs_ready(exec: &Executor, action: &StepAction) -> bool {
+    exec.mode == ExecMode::Drive && (is_keys(action) || is_press(action))
+}
+
+/// An accessibility press: a button or a menu item.
+fn is_press(action: &StepAction) -> bool {
+    matches!(action, StepAction::AxPress(_) | StepAction::Choose(_))
 }
 
 /// Whether `app` has a main or key window to receive input: the app
@@ -1191,7 +1197,39 @@ fn wait_ready(exec: &Executor, app: &AppId, cancel: &CancelToken, d: &mut Draft<
         }
         if start.elapsed() >= READY_CAP {
             d.notes.push(format!(
-                "the app was not seen ready for input within {} ms after it was brought                  forward: went on",
+                "the app was not seen ready for input within {} ms after it was brought \
+                 forward: went on",
+                READY_CAP.as_millis()
+            ));
+            break;
+        }
+        thread::sleep(READY_POLL);
+    }
+    d.extra_observation += start.elapsed();
+}
+
+/// Polls a fresh tree until the element the press lands on is enabled,
+/// every [`READY_POLL`] up to [`READY_CAP`], then goes on (the press is
+/// then judged and sent as before). Time goes to the observation clock.
+fn wait_enabled(exec: &Executor, app: &AppId, cancel: &CancelToken, d: &mut Draft<'_>) {
+    let start = Instant::now();
+    loop {
+        let enabled = exec.source.snapshot(app).ok().and_then(|t| {
+            landing_path(&t.root, &d.action).and_then(|p| t.root.at_path(&p).map(|n| n.enabled))
+        });
+        if enabled == Some(true) {
+            d.notes.push(format!(
+                "waited {} ms for the target to be enabled",
+                start.elapsed().as_millis()
+            ));
+            break;
+        }
+        if stop_requested(exec, cancel) {
+            break;
+        }
+        if start.elapsed() >= READY_CAP {
+            d.notes.push(format!(
+                "the target stayed disabled for {} ms: went on",
                 READY_CAP.as_millis()
             ));
             break;
@@ -1362,10 +1400,17 @@ fn execute(
     // The first key since the engine brought the app forward waits until
     // the app takes input; the state is then read again below before
     // anything leaves.
-    let keys_now = live_keys(exec, &d.action);
+    let keys_now = needs_ready(exec, &d.action);
     if keys_now && sc.run.activated.get() {
         wait_ready(exec, app, cancel, &mut d);
         d.first_after_activation = true;
+    }
+    // A press on an element the app shows disabled does nothing. An app
+    // just brought forward (by this run or the one before) keeps its menu
+    // items disabled until it has updated its menus: wait for the target
+    // to be enabled; the loop below then sees the change and gates again.
+    if is_live(exec) && is_press(&d.action) && gated.node.as_ref().is_some_and(|n| !n.enabled) {
+        wait_enabled(exec, app, cancel, &mut d);
     }
     loop {
         if let Some(status) = before_delivery(exec, cancel, &mut d) {
@@ -1591,15 +1636,16 @@ fn check_and_recover(
 
         let reversible =
             d.retries == 0 && delivery.allowed && d.confirmation.is_none() && step.risk.is_none();
-        // A key press right after the engine brought the app forward may
-        // have been dropped while the app was not ready, even when other
-        // parts of the screen moved: sent once more, only for a key press
-        // (never typed text) of a reversible routine, never `always`.
+        // A key press or an accessibility press (a menu item) right after
+        // the engine brought the app forward may have been dropped while
+        // the app was not ready, even when other parts of the screen moved:
+        // sent once more, only for a press (never typed text) of a
+        // reversible routine, never `always`.
         let first_key_lost = timed_out
             && d.first_after_activation
             && d.sc.reversible
             && !step.always
-            && matches!(delivery.action, StepAction::Press(_));
+            && (matches!(delivery.action, StepAction::Press(_)) || is_press(delivery.action));
         let unchanged = same_state(d.before.as_ref(), fresh_tree);
         if reversible && (unchanged || first_key_lost) {
             d.retries = 1;
@@ -1607,7 +1653,8 @@ fn check_and_recover(
                 format!("{failure} and the state did not change: retrying once")
             } else {
                 format!(
-                    "{failure}; the first key after the app was brought forward may have been                      dropped: sending it once more"
+                    "{failure}; the first input after the app was brought forward may have been dropped: \
+                     sending it once more"
                 )
             });
             if let Some(status) = before_delivery(exec, cancel, d) {

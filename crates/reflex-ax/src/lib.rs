@@ -19,6 +19,8 @@ mod eval;
 mod fake;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod locate;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod menus;
 mod record;
 mod scan;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]

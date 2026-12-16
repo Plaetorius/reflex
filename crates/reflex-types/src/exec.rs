@@ -132,6 +132,14 @@ pub trait AxSource: Send + Sync {
     /// receiver until it is dropped. There is no polling behind this.
     fn subscribe(&self, app: &AppId) -> Result<Receiver<AxEvent>, AxError>;
 
+    /// The leaf items of the app's menu bar, read from the menu bar alone
+    /// (never the window tree), so it is quick and independent of how large
+    /// the app's windows are. The app must be running. Sources that cannot
+    /// read menus keep this default.
+    fn menus(&self, _app: &AppId) -> Result<Vec<crate::MenuItem>, AxError> {
+        Err(AxError::Platform("this source cannot read menus".into()))
+    }
+
     /// Whether a process of the app is running, read from the process list
     /// and never from a tree. An error means "not known": a caller must not
     /// treat it as either answer. Sources that cannot tell keep this default.

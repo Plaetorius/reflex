@@ -457,7 +457,13 @@ risk-labelled step was delivered, no end escalates.
   a window (one on another Space or minimised is not listed; an unread
   tree shows none): otherwise nothing is sent (`ExecError::NoWindow`, kind
   `no_window`). Shortcuts with `cmd`/`ctrl` need no window. Neither
-  failure, nor `not_frontmost`, is escalated to another route or tier. The sink checks the system's
+  failure, nor `not_frontmost`, is escalated to another route or tier.
+  An `ax_press` or `choose` whose target reads disabled when gated is held
+  back in drive mode: the target is read again every 25 ms, for at most
+  1 s, until it reads enabled, then the gate runs again on what changed.
+  An app keeps the disabled state of its menu items for about a second
+  after they were read while it was in the background, even once it is in
+  front, and it ignores a press on them during that time. The sink checks the system's
   front process (`reflex_ax::front_pid`) again right before every event.
   Scroll in drive mode goes to the HID level, with the same check. The
   target process is the one the gated tree came from; a delivery is

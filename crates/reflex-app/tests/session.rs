@@ -933,10 +933,10 @@ fn an_app_known_under_a_longer_name_is_opened_without_found() {
     h.session.handle(Input::Typed("open zorblax beta".into()));
     assert_eq!(finder.calls.load(Ordering::SeqCst), 1);
     let before = h.events().len();
-    // Known now, but "zorb" is not one of its names: looked up again, and
-    // only the sentence says what runs.
+    // Known now: "zorb" is not one of its names, but tier 1 takes a prefix
+    // of a known app name, so no lookup; only the sentence says what runs.
     h.session.handle(Input::Typed("open zorb".into()));
-    assert_eq!(finder.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(finder.calls.load(Ordering::SeqCst), 1);
     let later = &h.events()[before..];
     assert!(
         !later

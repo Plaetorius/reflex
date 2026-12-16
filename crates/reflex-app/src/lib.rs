@@ -21,6 +21,7 @@ pub mod doctor;
 pub mod events;
 pub mod fallback;
 pub mod lookup;
+pub mod menus;
 pub mod outcome;
 pub mod paths;
 pub mod pick;

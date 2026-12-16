@@ -259,9 +259,11 @@ impl Matcher {
                 }
             }
         }
+        let mut mapped_apps: Vec<String> = Vec::new();
         let resolver = match &store {
             Some(s) => {
                 for map in s.app_maps()? {
+                    mapped_apps.push(map.bundle_id.clone());
                     let display = map.names.first().map_or(map.app.as_str(), String::as_str);
                     let mut keys: Vec<&str> = vec![&map.bundle_id, map.app.as_str()];
                     keys.extend(map.names.iter().map(String::as_str));
@@ -290,6 +292,8 @@ impl Matcher {
         }
         let mut tier1 = Tier1::new(routines, &names, resolver, frames, config.ambiguity_margin);
         tier1.set_app_names(app_names.clone());
+        let mapped: Vec<&str> = mapped_apps.iter().map(String::as_str).collect();
+        tier1.set_mapped_apps(&mapped);
         Ok(Matcher {
             tier1,
             config,

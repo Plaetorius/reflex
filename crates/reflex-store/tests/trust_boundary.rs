@@ -381,6 +381,7 @@ fn migration_marks_existing_maps_external() {
          DROP TABLE terms;
          DROP TABLE term_aliases;
          DROP TABLE vocab_version;
+         DROP TABLE menu_routines; DROP TABLE menu_scans;
          DROP TABLE learned_phrases;
          UPDATE schema_version SET version = 1;
          INSERT INTO app_maps (app, bundle_id, body) VALUES ('old', 'com.example.old',
@@ -390,7 +391,7 @@ fn migration_marks_existing_maps_external() {
     drop(conn);
     let store = SqliteStore::open(&path).unwrap();
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 7);
+    assert_eq!(SCHEMA_VERSION, 8);
     assert_eq!(
         store.app_map_provenance(&app("old")).unwrap(),
         Some(Trust::External)

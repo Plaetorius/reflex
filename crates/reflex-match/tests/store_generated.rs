@@ -559,3 +559,84 @@ fn every_request_reaches_its_own_routine_never_a_free_text_slot() {
         }
     }
 }
+
+/// A store and matcher over the bundled maps with these installed apps.
+fn with_apps(apps: &[(&str, &str)]) -> Matcher {
+    let list: Vec<InstalledApp> = apps.iter().map(|(n, b)| app(n, b)).collect();
+    let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    store
+        .load_at_start(&Startup {
+            user: None,
+            installed_apps: list.clone(),
+            verbose: false,
+        })
+        .expect("load");
+    let routines = store.all_routines(None).expect("routines");
+    let cands = StaticCandidates(
+        list.iter()
+            .map(|a| CandidateItem::app(&a.name, &a.bundle_id))
+            .collect(),
+    );
+    let store: Arc<dyn Store> = store;
+    Matcher::build(
+        routines,
+        Some(store),
+        Some(&cands),
+        Frames::default(),
+        MatchConfig::default(),
+    )
+    .expect("matcher")
+}
+
+#[test]
+fn app_names_prefer_exact_then_a_prefix_then_a_long_typo() {
+    let mut m = with_apps(&[
+        ("Cap", "so.cap.desktop"),
+        ("Calendar", "com.apple.iCal"),
+        ("Calculator", "com.apple.calculator"),
+        ("Obsidian", "md.obsidian"),
+    ]);
+    for (text, app, shown) in [
+        // `cal` starts Calendar and Calculator, never a typo of Cap;
+        // Calendar has a hand-written map.
+        ("open cal", "calendar", "Open Calendar"),
+        ("open cap", "so.cap.desktop", "Open Cap"),
+        ("open calc", "com.apple.calculator", "Open Calculator"),
+        ("open calen", "calendar", "Open Calendar"),
+        ("open obsidain", "md.obsidian", "Open Obsidian"),
+        ("open obs", "md.obsidian", "Open Obsidian"),
+    ] {
+        let ds = say(&mut m, text);
+        let f: Vec<_> = ds.iter().filter(|d| d.fires()).collect();
+        assert_eq!(f.len(), 1, "{text}:\n{}", dump(&ds));
+        let id = f[0].routine.as_ref().unwrap();
+        let r = m.tier1().routine(id).unwrap();
+        assert_eq!(
+            r.valid_for.as_ref().unwrap().app.as_str().to_lowercase(),
+            app.to_lowercase(),
+            "{text}: {id}"
+        );
+        assert!(
+            sentences(&ds).iter().all(|s| s == shown),
+            "{text}: {:?}",
+            sentences(&ds)
+        );
+    }
+    // Two letters is no prefix, and a short name takes no typo.
+    for text in ["open ca", "open cav"] {
+        assert!(fired(&say(&mut m, text)).is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn a_prefix_tie_without_a_map_is_no_guess_unless_one_app_is_in_front() {
+    let mut m = with_apps(&[
+        ("Calculator", "com.apple.calculator"),
+        ("Calcium", "com.example.calcium"),
+    ]);
+    let ds = say(&mut m, "open calc");
+    assert!(fired(&ds).is_empty(), "{}", dump(&ds));
+    m.set_frontmost_app(Some("com.example.calcium".into()));
+    let ds = say(&mut m, "open calc");
+    assert_eq!(fired(&ds), ["open.com.example.calcium"], "{}", dump(&ds));
+}

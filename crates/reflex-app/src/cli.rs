@@ -7,7 +7,7 @@ use crate::session::{describe_action, Parts, Session, StoreLoader};
 use crate::setup::{self, DiskLoader, FixtureLoader, Pin};
 use crate::{doctor, fallback, paths};
 use fixture_app::FixtureWorld;
-use reflex_types::{ActionRecord, ExecMode, Recorder, RequestRecord};
+use reflex_types::{ActionRecord, AppId, ExecMode, Recorder, RequestRecord};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -42,6 +42,10 @@ Commands:
   phrases export [--out <path>]
                     the phrases that may ship (D39), and the ones held back
                     and why; writes the file only with --out, sends nothing
+  menus <app>       read the app's menu bar now and store its routines: counts,
+                    skipped items and why, time taken (the app must run)
+  menus forget <app>
+                    forget the routines read from the app's menus
   serve             the engine for the menu-bar app: JSON lines on stdin and
                     stdout (see the README). Reflex.app starts it
   help              this text
@@ -53,7 +57,8 @@ Options:
                          world in memory (no real app is touched)
   --pin APP=PID          only this process counts as APP (live tests, rule 11)
   --pin-bundle APP=PATH  launches and links for APP use this .app copy
-  --all                  with `routes`: also list generated \"open\" routines
+  --all                  with `routes`: also list generated \"open\" and menu
+                         routines
   --out PATH             with `phrases export`: write the phrase file there
   --text                 with `log`: also show the request texts (local only)
 ";
@@ -442,6 +447,7 @@ pub fn main(args: &[String]) -> i32 {
         }
         "serve" => serve_command(&o),
         "phrases" => phrases(&o),
+        "menus" => menus(&o),
         "confirms" => {
             let Some(path) = crate::confirms::ConfirmMemory::default_location() else {
                 eprintln!("reflex confirms: no support folder (HOME is not set)");
@@ -655,6 +661,120 @@ fn serve_command(o: &Options) -> i32 {
             1
         }
     }
+}
+
+fn menus(o: &Options) -> i32 {
+    let loader = match loader_for(o.target).and_then(|l| l.load().map(|_| l)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("reflex menus: {e}");
+            return 1;
+        }
+    };
+    let source: Arc<dyn reflex_types::AxSource> = match o.target {
+        Target::Fixture => Arc::new(FixtureWorld::new()),
+        Target::Mac => {
+            #[cfg(target_os = "macos")]
+            {
+                Arc::new(reflex_ax::MacAx::new())
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                eprintln!("reflex menus: --target mac needs macOS");
+                return 1;
+            }
+        }
+    };
+    let scanner = crate::menus::MenuScanner::new(loader.clone(), source.clone(), None);
+    let installed = loader.installed_apps();
+    let mut out = std::io::stdout().lock();
+    match menus_command(
+        &scanner,
+        &installed,
+        source.as_ref(),
+        &o.command[1..],
+        &mut out,
+    ) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("reflex menus: {e}");
+            1
+        }
+    }
+}
+
+/// The app a command names: an installed app by display name or bundle
+/// id (case ignored), else the text itself when it reads as a bundle id.
+pub fn app_named(name: &str, installed: &[reflex_store::InstalledApp]) -> Option<(String, AppId)> {
+    let n = name.trim();
+    if n.is_empty() {
+        return None;
+    }
+    installed
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(n) || a.bundle_id.eq_ignore_ascii_case(n))
+        .map(|a| (a.name.clone(), AppId::from(a.bundle_id.clone())))
+        .or_else(|| {
+            (n.contains('.') && !n.contains(char::is_whitespace))
+                .then(|| (n.to_owned(), AppId::from(n.to_owned())))
+        })
+}
+
+/// `reflex menus <app>` (read the app's menus now and store its routines)
+/// and `reflex menus forget <app>`.
+pub fn menus_command(
+    scanner: &crate::menus::MenuScanner,
+    installed: &[reflex_store::InstalledApp],
+    source: &dyn reflex_types::AxSource,
+    args: &[String],
+    w: &mut dyn Write,
+) -> Result<(), String> {
+    let io = |e: std::io::Error| e.to_string();
+    let (forget, name) = match args.first().map(String::as_str) {
+        Some("forget") => (true, args[1..].join(" ")),
+        _ => (false, args.join(" ")),
+    };
+    if name.trim().is_empty() {
+        return Err("give the app's name or bundle id, as `reflex apps` shows it".into());
+    }
+    let Some((display, app)) = app_named(&name, installed) else {
+        return Err(format!("no installed app is called {:?}", name.trim()));
+    };
+    if forget {
+        return if scanner.forget(&app)? {
+            writeln!(w, "Forgot the menu routines of {display}").map_err(io)
+        } else {
+            Err(format!("no menu routines of {display}"))
+        };
+    }
+    if crate::menus::is_reflex(&app) {
+        return Err("Reflex's own menus are never read".into());
+    }
+    if matches!(source.running(&app), Ok(false)) {
+        return Err(format!("{display} is not running: open it first"));
+    }
+    let scan = scanner.scan(&app)?;
+    writeln!(
+        w,
+        "{display}: {} menu items read, {} routines stored ({} with a shortcut) in {} ms",
+        scan.items, scan.stored, scan.with_shortcut, scan.elapsed_ms
+    )
+    .map_err(io)?;
+    if scan.skipped.is_empty() {
+        writeln!(w, "skipped: none").map_err(io)?;
+    } else {
+        writeln!(w, "skipped {}:", scan.skipped.len()).map_err(io)?;
+        for (path, why) in &scan.skipped {
+            writeln!(
+                w,
+                "  {}: {}",
+                path.join(" > "),
+                crate::menus::skip_reason(why)
+            )
+            .map_err(io)?;
+        }
+    }
+    Ok(())
 }
 
 /// `reflex confirms list | forget <routine id> | clear` (D40).
@@ -958,11 +1078,25 @@ fn routes(o: &Options) -> i32 {
         }
     }
     let routines = loaded.store.all_routines(None).unwrap_or_default();
+    let menu_counts = menu_counts(&routines);
+    if menu_counts.is_empty() {
+        println!("menu routines: none (`reflex menus <app>` reads an app's menus)");
+    } else {
+        println!("menu routines:");
+        for (app, n) in &menu_counts {
+            println!("  {app}: {n}");
+        }
+    }
     let mut hidden = 0;
+    let mut hidden_menus = 0;
     println!("routines:");
     for r in &routines {
         if !o.all && r.id.as_str().starts_with("open.") {
             hidden += 1;
+            continue;
+        }
+        if !o.all && crate::menus::is_menu_routine(r) {
+            hidden_menus += 1;
             continue;
         }
         let first = r
@@ -981,7 +1115,23 @@ fn routes(o: &Options) -> i32 {
     if hidden > 0 {
         println!("  ... and {hidden} generated \"open\" routines (--all lists them)");
     }
+    if hidden_menus > 0 {
+        println!("  ... and {hidden_menus} menu routines (--all lists them)");
+    }
     0
+}
+
+/// Menu routines per app (bundle id), sorted by app.
+pub fn menu_counts(routines: &[reflex_types::Routine]) -> Vec<(String, usize)> {
+    let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+    for r in routines.iter().filter(|r| crate::menus::is_menu_routine(r)) {
+        let app = r
+            .valid_for
+            .as_ref()
+            .map_or_else(|| "?".to_owned(), |v| v.app.as_str().to_owned());
+        *counts.entry(app).or_default() += 1;
+    }
+    counts.into_iter().collect()
 }
 
 #[cfg(test)]

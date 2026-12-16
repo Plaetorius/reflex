@@ -1086,3 +1086,46 @@ fn a_verified_location_admits_only_that_copy() {
     assert_eq!(fresh.running(&app).ok(), Some(true));
     fx.check_alive();
 }
+
+#[test]
+#[ignore]
+fn menus_are_read_from_the_menu_bar_quickly() {
+    let _serial = serial();
+    let fx = Fixture::start();
+    // Finder: read only, no input sent. Our own fixture copy, pinned.
+    let finder = MacAx::new();
+    let targets: [(&str, &MacAx, reflex_types::AppId); 2] = [
+        (
+            "finder",
+            &finder,
+            reflex_types::AppId::from("com.apple.finder"),
+        ),
+        ("fixture", &fx.ax, app_id()),
+    ];
+    for (name, ax, app) in targets {
+        // First read (cold), then a second one (warm).
+        for round in ["cold", "warm"] {
+            let t = Instant::now();
+            let items = ax.menus(&app).expect(name);
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            let shortcuts = items.iter().filter(|m| m.shortcut.is_some()).count();
+            let disabled = items.iter().filter(|m| !m.enabled).count();
+            let deepest = items.iter().map(|m| m.path.len()).max().unwrap_or(0);
+            println!(
+                "measured on this machine: {name} menus ({round}): {} items, {shortcuts} with \
+                 shortcuts, {disabled} disabled, deepest path {deepest}, {ms:.1} ms",
+                items.len()
+            );
+            assert!(!items.is_empty(), "{name}");
+            assert!(items
+                .iter()
+                .all(|m| !m.path.is_empty() && m.path.len() <= 4));
+            for m in &items {
+                if let Some(s) = &m.shortcut {
+                    assert!(s.parse::<reflex_types::KeyChord>().is_ok(), "{name}");
+                }
+            }
+        }
+    }
+    fx.check_alive();
+}

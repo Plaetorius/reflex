@@ -86,8 +86,52 @@ fn words(text: &str) -> Vec<String> {
 /// triggers and sentence; ties by id), each with its sentence, up to three
 /// triggers (placeholders as written) and its slot names.
 pub fn options(request: &str, routines: &[Routine], apps: &AppNames) -> Vec<RoutineOption> {
+    let mut scored = scored(request, routines, apps);
+    scored.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.id.cmp(&y.id)));
+    scored
+        .into_iter()
+        .take(MAX_ROUTINE_OPTIONS)
+        .map(|(_, o)| o)
+        .collect()
+}
+
+/// The options for one request when the app in question has menu routines
+/// ([`crate::menus`]): at most [`MAX_ROUTINE_OPTIONS`]. First the other
+/// routines (hand-written, learned, generated open routines) that share a
+/// word with the request, best first; then the app's menu routines, best
+/// first (a wording that shares no word with a menu title, "make the text
+/// bigger" for "Zoom In", still gets them); then the other routines that
+/// share no word. Ties by id. Menu routines of other apps are never
+/// offered: the caller passes only the app's.
+pub fn options_with_menus(
+    request: &str,
+    routines: &[Routine],
+    menus: &[Routine],
+    apps: &AppNames,
+) -> Vec<RoutineOption> {
+    let order = |v: &mut Vec<(usize, RoutineOption)>| {
+        v.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.id.cmp(&y.id)));
+    };
+    let (mut hit, mut rest): (Vec<_>, Vec<_>) = scored(request, routines, apps)
+        .into_iter()
+        .partition(|(score, _)| *score > 0);
+    let mut menu = scored(request, menus, apps);
+    order(&mut hit);
+    order(&mut menu);
+    order(&mut rest);
+    hit.into_iter()
+        .chain(menu)
+        .chain(rest)
+        .take(MAX_ROUTINE_OPTIONS)
+        .map(|(_, o)| o)
+        .collect()
+}
+
+/// Each routine as an option, with how many of the request's words occur
+/// in its triggers and sentence.
+fn scored(request: &str, routines: &[Routine], apps: &AppNames) -> Vec<(usize, RoutineOption)> {
     let asked: Vec<String> = words(request);
-    let mut scored: Vec<(usize, RoutineOption)> = routines
+    routines
         .iter()
         .map(|r| {
             let sentence = reflex_match::plan::sentence(r, &SlotValues::new(), apps);
@@ -104,12 +148,6 @@ pub fn options(request: &str, routines: &[Routine], apps: &AppNames) -> Vec<Rout
             };
             (score, option)
         })
-        .collect();
-    scored.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.id.cmp(&y.id)));
-    scored
-        .into_iter()
-        .take(MAX_ROUTINE_OPTIONS)
-        .map(|(_, o)| o)
         .collect()
 }
 

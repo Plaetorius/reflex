@@ -99,6 +99,10 @@ impl Recorder for Capture {
         if let Some(text) = self.text.lock().ok().and_then(|t| t.clone()) {
             r.request = text;
         }
+        let rendering = self.rendering.lock().ok().and_then(|x| x.clone());
+        if let Some((routine, _)) = &rendering {
+            hide_menu_titles(&mut r, routine);
+        }
         let hidden = self.hidden.lock().map(|h| h.clone()).unwrap_or_default();
         if !hidden.is_empty() {
             if let Some((routine, slots)) = self.rendering.lock().ok().and_then(|x| x.clone()) {
@@ -112,6 +116,38 @@ impl Recorder for Capture {
     fn record_request(&self, record: &RequestRecord) {
         if let Ok(mut v) = self.requests.lock() {
             v.push(record.clone());
+        }
+    }
+}
+
+/// What a menu item's title becomes in a record.
+pub const MENU_ITEM_MARK: &str = "<menu item>";
+
+/// A record of a menu routine ([`crate::menus`]) names its item by the
+/// routine id only: the title in a press-by-title step, and in an error, is
+/// replaced by [`MENU_ITEM_MARK`].
+fn hide_menu_titles(r: &mut ActionRecord, routine: &Routine) {
+    if !crate::menus::is_menu_routine(routine) || r.routine.as_ref() != Some(&routine.id) {
+        return;
+    }
+    let titles: Vec<String> = routine
+        .routes
+        .iter()
+        .flat_map(|route| route.steps())
+        .filter_map(|s| match &s.action {
+            reflex_types::StepAction::AxPress(sel) => sel.title.clone(),
+            _ => None,
+        })
+        .filter(|t| !t.trim().is_empty())
+        .collect();
+    if let reflex_types::StepAction::AxPress(sel) = &mut r.action {
+        if sel.title.is_some() {
+            sel.title = Some(MENU_ITEM_MARK.to_owned());
+        }
+    }
+    if let Some(e) = r.error.as_mut() {
+        for t in &titles {
+            *e = e.replace(t.as_str(), MENU_ITEM_MARK);
         }
     }
 }

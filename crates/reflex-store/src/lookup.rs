@@ -272,7 +272,9 @@ pub fn find_app(query: &str) -> AppLookup {
 /// (lower case, punctuation a word break, bracketed and trailing
 /// qualifiers such as "(Beta)" also taken off). Tiers, best first, and
 /// only the best tier found is kept: a name equal to the query; every word
-/// of the query in a name, in order; a name starting with the query. One
+/// of the query in a name, in order; a name or one of its words starting
+/// with the query, when the query has three letters or more. No typo is
+/// matched. One
 /// app gives [`AppLookup::One`]; several give [`AppLookup::Many`], ranked by
 /// tier, then apps in `/Applications` first, then most recently used.
 pub fn find_app_in(query: &str, index: &dyn AppIndex, places: &AppPlaces) -> AppLookup {
@@ -321,7 +323,14 @@ pub fn find_app_in(query: &str, index: &dyn AppIndex, places: &AppPlaces) -> App
             0
         } else if names.iter().any(|n| in_order(&q_words, n)) {
             1
-        } else if names.iter().any(|n| n.starts_with(&q)) {
+        } else if q.chars().count() >= 3
+            && names
+                .iter()
+                .any(|n| n.starts_with(&q) || n.split(' ').any(|w| w.starts_with(&q)))
+        {
+            // The start of a name or of one of its words, three letters at
+            // least (`cal` for Calendar). There is no typo tier: a typo
+            // never stands in for a name here.
             2
         } else {
             continue;

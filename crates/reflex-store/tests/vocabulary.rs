@@ -66,6 +66,7 @@ fn migration_adds_the_vocabulary_tables() {
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
         "DROP TABLE terms; DROP TABLE term_aliases; DROP TABLE vocab_version;
+         DROP TABLE menu_routines; DROP TABLE menu_scans;
          DROP TABLE learned_phrases;
          UPDATE schema_version SET version = 4;",
     )
@@ -542,6 +543,7 @@ fn migration_six_reads_old_project_rows_as_private() {
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
         "INSERT INTO terms (canonical, source) VALUES ('my-project', 'project');
+         DROP TABLE menu_routines; DROP TABLE menu_scans;
          DROP TABLE learned_phrases;
          UPDATE schema_version SET version = 5;",
     )

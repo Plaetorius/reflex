@@ -31,6 +31,7 @@
 #![forbid(unsafe_code)]
 
 mod lookup;
+mod menus;
 mod phrases;
 mod schema;
 mod sqlite;
@@ -41,6 +42,10 @@ mod yaml;
 pub use lookup::{
     find_app, find_app_in, AppIndex, AppLookup, AppPlaces, FoundAppAdded, IndexedApp,
     SpotlightIndex, MAX_LOOKUP_RESULTS,
+};
+pub use menus::{
+    menu_routines, menu_routines_with_skipped, MenuRoutines, MenuSkip, MENU_TITLE_ONLY_WORDS,
+    MENU_UNSAFE_WORDS,
 };
 pub use phrases::{
     parse_phrase_file, templated, write_phrase_file, ExportContext, ExportedPhrase, HeldBack,

@@ -79,6 +79,7 @@
 
 use crate::eval::{judge_with, Facts, RunningFacts, Truth};
 use crate::locate::{locate, Cuts, Identity, Refusal};
+use crate::menus::{leaves, skips_contents, Keys, RawItem, RawMenu, MAX_DEPTH};
 use crate::walk::{
     cut_paths, fill_value, node_of, walk, Cut, CutReason, Element, Focus, Limits, Read,
 };
@@ -93,7 +94,7 @@ use objc2_core_foundation::{
 use objc2_foundation::NSString;
 use reflex_types::{
     now_unix_ms, AppId, AxError as RxError, AxEvent, AxEventKind, AxNode, AxSource, AxTree,
-    Predicate,
+    MenuItem, Predicate,
 };
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -261,6 +262,37 @@ impl MacAx {
             None => running_of(&bid, verified.is_some()),
         };
         running_truth(Some(&procs), verified.as_deref())
+    }
+
+    /// The leaf commands of `app`'s menu bar (see [`crate::menus`] for what
+    /// is skipped), read from `AXMenuBar` of the application element
+    /// alone: never through the window walk or its node limits, so a large
+    /// window tree does not matter. Each element is read in one batched
+    /// call with a 100 ms messaging timeout; the whole read stops after
+    /// 2 s and returns what it has. An error only when nothing was read.
+    /// The app is resolved as for every read ([`MacAx::resolve_pid`],
+    /// verified copy included). Titles are never logged.
+    pub fn read_menus(&self, app: &AppId) -> Result<Vec<MenuItem>, RxError> {
+        if !self.trusted() {
+            return Err(RxError::NotTrusted);
+        }
+        let pid = self.pid(app)?;
+        // SAFETY: Create rule; released by `CFRetained`.
+        let root = unsafe { AXUIElement::new_application(pid) };
+        let reader = MenuReader::new(Instant::now() + MENU_BUDGET);
+        set_timeout(&root, MENU_TIMEOUT);
+        let bar = copy_attr(&root, &CFString::from_static_str("AXMenuBar"))
+            .map_err(|e| platform(app, e))?
+            .and_then(|v| v.downcast::<AXUIElement>().ok())
+            .ok_or_else(|| RxError::Platform(format!("{app} has no menu bar")))?;
+        let menus = reader.bar(&bar);
+        let items = leaves(&menus);
+        if items.is_empty() {
+            return Err(RxError::Platform(format!(
+                "no menu item of {app} could be read"
+            )));
+        }
+        Ok(items)
     }
 
     /// Number of subscriptions whose receivers were alive at the last
@@ -667,6 +699,11 @@ impl AxSource for MacAx {
 
     fn snapshot(&self, app: &AppId) -> Result<AxTree, RxError> {
         self.snapshot_with_cuts(app).map(|(tree, _)| tree)
+    }
+
+    /// [`MacAx::read_menus`].
+    fn menus(&self, app: &AppId) -> Result<Vec<MenuItem>, RxError> {
+        self.read_menus(app)
     }
 
     /// [`MacAx::is_running`]: unknown is an error, never an answer.
@@ -1487,6 +1524,123 @@ fn running_truth(procs: Option<&[Proc]>, verified: Option<&Path>) -> Truth {
         Some(v) if procs.iter().any(|(_, p)| p.as_deref() == Some(v)) => Truth::True,
         Some(_) if procs.iter().any(|(_, p)| p.is_none()) => Truth::Unknown,
         Some(_) => Truth::False,
+    }
+}
+
+/// Per-message timeout for menu reads: a menu answers in well under 1 ms.
+const MENU_TIMEOUT: f32 = 0.1;
+/// Longest a whole menu bar read may take.
+const MENU_BUDGET: Duration = Duration::from_secs(2);
+/// Read per menu item, in one call (see the `M_*` indexes).
+const MENU_ATTRS: [&str; 7] = [
+    "AXTitle",
+    "AXEnabled",
+    "AXChildren",
+    "AXMenuItemCmdChar",
+    "AXMenuItemCmdModifiers",
+    "AXMenuItemCmdVirtualKey",
+    "AXMenuItemCmdGlyph",
+];
+const M_TITLE: usize = 0;
+const M_ENABLED: usize = 1;
+const M_CHILDREN: usize = 2;
+const M_CHAR: usize = 3;
+const M_MODIFIERS: usize = 4;
+const M_VKEY: usize = 5;
+const M_GLYPH: usize = 6;
+
+/// Reads a menu bar into [`RawItem`]s until its deadline.
+struct MenuReader {
+    attrs: CFRetained<CFArray>,
+    deadline: Instant,
+}
+
+impl MenuReader {
+    fn new(deadline: Instant) -> Self {
+        let names: Vec<CFRetained<CFString>> = MENU_ATTRS
+            .iter()
+            .map(|n| CFString::from_static_str(n))
+            .collect();
+        let attrs = CFArray::from_retained_objects(&names);
+        // SAFETY: erasing the element type of an array of CFStrings; the
+        // accessibility call reads it as an untyped CFArray of CFStrings.
+        let attrs: CFRetained<CFArray> = unsafe { CFRetained::cast_unchecked(attrs) };
+        MenuReader { attrs, deadline }
+    }
+
+    /// One element's menu attributes, `None` past the deadline or when the
+    /// read fails.
+    fn read(&self, el: &AXUIElement) -> Option<Vec<CFRetained<CFType>>> {
+        if Instant::now() >= self.deadline {
+            return None;
+        }
+        set_timeout(el, MENU_TIMEOUT);
+        copy_attrs(el, &self.attrs).ok()
+    }
+
+    /// The top-level menus. The first (the Apple menu) is listed by title
+    /// only: its contents are skipped and not read.
+    fn bar(&self, bar: &AXUIElement) -> Vec<RawMenu> {
+        set_timeout(bar, MENU_TIMEOUT);
+        let tops = match copy_attr(bar, &CFString::from_static_str("AXChildren")) {
+            Ok(v) => elements(v.as_ref()),
+            Err(_) => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        for (i, top) in tops.iter().enumerate() {
+            let Some(attrs) = self.read(top) else {
+                break;
+            };
+            let title = text(attrs.get(M_TITLE)).unwrap_or_default();
+            let items = match elements(attrs.get(M_CHILDREN)).first() {
+                Some(menu) if i > 0 => self.items(menu, 1),
+                _ => Vec::new(),
+            };
+            out.push((title, items));
+        }
+        out
+    }
+
+    /// The items of the menu `menu`, at `depth` menus from the bar.
+    fn items(&self, menu: &AXUIElement, depth: usize) -> Vec<RawItem> {
+        let Some(attrs) = self.read(menu) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for el in elements(attrs.get(M_CHILDREN)) {
+            let Some(a) = self.read(&el) else {
+                break;
+            };
+            let title = text(a.get(M_TITLE));
+            let number = |i: usize| {
+                a.get(i)
+                    .and_then(|v| v.downcast_ref::<CFNumber>())
+                    .and_then(CFNumber::as_i64)
+            };
+            let keys = Keys {
+                char: text(a.get(M_CHAR)).and_then(|s| s.chars().next()),
+                modifiers: number(M_MODIFIERS),
+                virtual_key: number(M_VKEY),
+                glyph: number(M_GLYPH),
+            };
+            let submenu = elements(a.get(M_CHILDREN)).first().map(|sub| {
+                let t = title.as_deref().unwrap_or("");
+                // Recent documents and services are skipped by
+                // `leaves`; not reading them saves time.
+                if skips_contents(t) || depth >= MAX_DEPTH {
+                    Vec::new()
+                } else {
+                    self.items(sub, depth + 1)
+                }
+            });
+            out.push(RawItem {
+                title,
+                enabled: flag(a.get(M_ENABLED)).unwrap_or(true),
+                keys,
+                submenu,
+            });
+        }
+        out
     }
 }
 

@@ -164,6 +164,14 @@ pub(crate) enum Typos {
     Veto,
 }
 
+/// Score of an app name word heard as its start (`cal` for `calendar`):
+/// below an exact name, above any typo of a name (at most 0.94).
+pub(crate) const PREFIX_SCORE: f32 = 0.95;
+
+/// App name words shorter than this are never matched with a typo: `cal`
+/// is not `cap`.
+pub(crate) const MIN_TYPO_APP_NAME: usize = 5;
+
 /// Score of a literal word heard with a one-letter typo.
 pub(crate) const TYPO_SCORE: f32 = 0.94;
 
@@ -233,6 +241,7 @@ impl Vocabulary {
             && content(heard)
             && !self.known.contains(heard)
             && !self.names.contains_key(heard)
+            && !(self.is_app(literal) && literal.chars().count() < MIN_TYPO_APP_NAME)
             && (veto || heard.chars().next() == literal.chars().next())
             && one_edit(heard, literal);
         ok.then_some(TYPO_SCORE)
@@ -266,6 +275,23 @@ impl Vocabulary {
         // negation or a word that is itself another known name.
         let kinds = self.names.get(literal)?;
         if is_protected(heard) || self.contains(heard) {
+            return None;
+        }
+        let app = kinds.contains(&ObjectType::App);
+        // The start of an app name word, three letters or more, that is no
+        // word of the catalog: `cal` for `calendar`, `obs` for `obsidian`.
+        // It beats every typo.
+        if app
+            && heard.chars().count() >= 3
+            && literal.starts_with(heard)
+            && !self.known.contains(heard)
+            && !is_function_word(heard)
+            && allowed.is_none_or(|a| a.contains(&ObjectType::App))
+        {
+            return Some(PREFIX_SCORE);
+        }
+        // No typo of a short app name word.
+        if app && literal.chars().count() < MIN_TYPO_APP_NAME {
             return None;
         }
         // Under a verb frame, only names of the frame's object types.

@@ -212,6 +212,29 @@ impl StoreLoader for DiskLoader {
         Ok(added)
     }
 
+    fn menu_scan_state(&self, bundle_id: &str) -> Result<Option<(String, u64)>, String> {
+        self.store
+            .menu_scan_state(bundle_id)
+            .map_err(|e| e.to_string())
+    }
+
+    fn add_menu_routines(
+        &self,
+        bundle_id: &str,
+        version: &str,
+        routines: &[reflex_types::Routine],
+    ) -> Result<usize, String> {
+        self.store
+            .add_menu_routines(bundle_id, version, routines)
+            .map_err(|e| e.to_string())
+    }
+
+    fn forget_menu_routines(&self, bundle_id: &str) -> Result<bool, String> {
+        self.store
+            .forget_menu_routines(bundle_id)
+            .map_err(|e| e.to_string())
+    }
+
     fn installed_apps(&self) -> Vec<InstalledApp> {
         self.found.with(&self.startup.installed_apps)
     }
@@ -381,6 +404,29 @@ impl StoreLoader for FixtureLoader {
         Ok(added)
     }
 
+    fn menu_scan_state(&self, bundle_id: &str) -> Result<Option<(String, u64)>, String> {
+        self.store
+            .menu_scan_state(bundle_id)
+            .map_err(|e| e.to_string())
+    }
+
+    fn add_menu_routines(
+        &self,
+        bundle_id: &str,
+        version: &str,
+        routines: &[reflex_types::Routine],
+    ) -> Result<usize, String> {
+        self.store
+            .add_menu_routines(bundle_id, version, routines)
+            .map_err(|e| e.to_string())
+    }
+
+    fn forget_menu_routines(&self, bundle_id: &str) -> Result<bool, String> {
+        self.store
+            .forget_menu_routines(bundle_id)
+            .map_err(|e| e.to_string())
+    }
+
     fn installed_apps(&self) -> Vec<InstalledApp> {
         self.found.with(&[])
     }
@@ -452,6 +498,7 @@ pub fn fixture_parts(
         app_finder: None,
         picker: None,
         confirm_memory: None,
+        menus: crate::menus::MenuParts::default(),
     })
 }
 
@@ -585,6 +632,10 @@ pub fn mac_parts(
         picker: None,
         confirm_memory: crate::confirms::ConfirmMemory::default_location()
             .map(|p| Arc::new(crate::confirms::ConfirmMemory::at(p))),
+        menus: crate::menus::MenuParts {
+            background: true,
+            version: None,
+        },
     }
 }
 

@@ -29,6 +29,9 @@ pub enum Input {
     /// The user edited the last transcript into this text: learn the
     /// change as a correction, then run it.
     Edit(String),
+    /// An app's menus were read in the background: put their routines in
+    /// use, between requests.
+    MenusScanned,
     /// Stop the session loop.
     Shutdown,
 }

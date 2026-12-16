@@ -141,6 +141,30 @@ pub trait StoreLoader: Send + Sync {
         Vec::new()
     }
 
+    /// The version and time (Unix ms) of the last menu scan of an app
+    /// (`SqliteStore::menu_scan_state`). By default no app has one.
+    fn menu_scan_state(&self, _bundle_id: &str) -> Result<Option<(String, u64)>, String> {
+        Ok(None)
+    }
+
+    /// Stores an app's menu routines, replacing its earlier ones, with the
+    /// version they were read from (`SqliteStore::add_menu_routines`);
+    /// they are in the store at once. How many were stored. By default
+    /// this loader keeps none.
+    fn add_menu_routines(
+        &self,
+        _bundle_id: &str,
+        _version: &str,
+        _routines: &[Routine],
+    ) -> Result<usize, String> {
+        Ok(0)
+    }
+
+    /// Forgets an app's menu routines and scan. True when there were any.
+    fn forget_menu_routines(&self, _bundle_id: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// Every learned phrase.
     fn learned_phrases(&self) -> Result<Vec<reflex_types::LearnedPhrase>, String> {
         Ok(Vec::new())
@@ -256,6 +280,8 @@ pub struct Parts {
     pub picker: Option<Arc<dyn crate::pick::RoutinePicker>>,
     /// Vocabulary correction (D35), when wired.
     pub vocab: Option<crate::vocab::VocabParts>,
+    /// Routines read from app menus (see [`crate::menus`]).
+    pub menus: crate::menus::MenuParts,
 }
 
 /// Stops the request in progress from any thread.
@@ -315,6 +341,9 @@ struct Request {
     looked_up: bool,
     /// The routine picker ran for this request (at most once).
     picked: bool,
+    /// The menus of the app in question were considered for this request
+    /// (at most once).
+    menus_tried: bool,
     /// The learned phrase this request learned or ran through, for "undo
     /// that" right after.
     phrase: Option<String>,
@@ -377,6 +406,12 @@ pub struct Session {
     /// The phrase the last request learned or ran through, for "undo
     /// that".
     last_phrase: Option<String>,
+    /// Reads and stores menu routines.
+    menu_scanner: Arc<crate::menus::MenuScanner>,
+    /// A background scan stored routines the matcher does not have yet.
+    menus_pending: Arc<AtomicBool>,
+    /// A background scan is running.
+    menus_scanning: Arc<AtomicBool>,
 }
 
 /// What the session keeps for vocabulary correction.
@@ -541,6 +576,11 @@ impl Session {
         let mode = parts.mode;
         let scope = crate::confirms::Scope::default();
         let exec = build_executor(&parts, mode, &capture, &scope);
+        let menu_scanner = Arc::new(crate::menus::MenuScanner::new(
+            parts.loader.clone(),
+            parts.source.clone(),
+            parts.menus.version.clone(),
+        ));
         let mut session = Session {
             parts,
             events,
@@ -564,9 +604,13 @@ impl Session {
             learned: HashMap::new(),
             declined: HashSet::new(),
             last_phrase: None,
+            menu_scanner,
+            menus_pending: Arc::new(AtomicBool::new(false)),
+            menus_scanning: Arc::new(AtomicBool::new(false)),
         };
         session.refresh_learned();
         session.start_vocabulary();
+        session.scan_in_background();
         Ok(session)
     }
 
@@ -629,6 +673,11 @@ impl Session {
             Input::Reload => self.reload(),
             Input::Undo => self.undo_correction(),
             Input::Edit(text) => self.edit(&text),
+            Input::MenusScanned => {
+                if self.current.is_none() {
+                    self.apply_menus();
+                }
+            }
             Input::Shutdown => {}
         }
     }
@@ -929,7 +978,21 @@ impl Session {
         if routines.is_empty() {
             return false;
         }
-        let options = crate::pick::options(&sent, &routines, self.matcher.app_names());
+        // Menu routines: only those of the app in question, after the
+        // other routines that share a word with the request.
+        let app = self.named_app(&req.text).or_else(|| self.frontmost());
+        let (menus, routines): (Vec<Routine>, Vec<Routine>) = routines
+            .into_iter()
+            .partition(crate::menus::is_menu_routine);
+        let menus: Vec<Routine> = match &app {
+            Some(app) => menus
+                .into_iter()
+                .filter(|r| crate::menus::is_menu_routine_of(r, app.as_str()))
+                .collect(),
+            None => Vec::new(),
+        };
+        let options =
+            crate::pick::options_with_menus(&sent, &routines, &menus, self.matcher.app_names());
         self.emit(UiEvent::Notice("Thinking…".into()));
         // Off the session's thread: Esc twice and cancel still count while
         // the model answers.
@@ -1100,6 +1163,143 @@ impl Session {
         }
     }
 
+    /// A request tier 1 did not match, in an app whose menus were never
+    /// read (or were read for another version): reads them now, puts the
+    /// routines in use and matches the request again, once, before the
+    /// model pick. The app is the one the request names ("… in <app>"),
+    /// when it runs, else the frontmost app; never Reflex. "Reading <App>'s
+    /// menus…" shows only when the scan takes more than
+    /// [`crate::menus::NOTICE_AFTER`]. `false`: nothing was scanned (or the
+    /// scan failed), and the caller goes on.
+    fn try_menus(&mut self, req: &mut Request, d: &Decision) -> bool {
+        if req.menus_tried || !matches!(d.stage, Stage::Final | Stage::Typed) {
+            return false;
+        }
+        req.menus_tried = true;
+        let app = match self.named_app(&req.text) {
+            Some(app) => {
+                if !matches!(self.parts.source.running(&app), Ok(true)) {
+                    return false;
+                }
+                app
+            }
+            None => match self.frontmost() {
+                Some(app) => app,
+                None => return false,
+            },
+        };
+        let scanner = self.menu_scanner.clone();
+        if !scanner.needs_scan(&app) {
+            return false;
+        }
+        // Off the session's thread, so Esc twice and cancel still count.
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(scanner.scan_if_needed(&app));
+            });
+        }
+        let started = std::time::Instant::now();
+        let mut told = false;
+        let scanned = loop {
+            if self.stop_requested(req) {
+                req.stopped = true;
+                return true;
+            }
+            if !told && started.elapsed() >= crate::menus::NOTICE_AFTER {
+                told = true;
+                let name = self.menu_scanner.installed(&app).name;
+                self.emit(UiEvent::Notice(format!("Reading {name}'s menus\u{2026}")));
+            }
+            match rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(s) => break s,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
+            }
+        };
+        if matches!(scanned, Some(Err(_))) {
+            return false;
+        }
+        self.menus_pending.store(false, Ordering::SeqCst);
+        if self.install(self.store.clone()).is_err() {
+            return false;
+        }
+        let end = req.end_ms.unwrap_or_else(now_unix_ms);
+        match self.matcher.on_typed(&req.text.clone(), end) {
+            Ok(decisions) => {
+                self.process(req, decisions);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// The frontmost app, when it can be told.
+    fn frontmost(&self) -> Option<AppId> {
+        self.parts.source.frontmost().ok()
+    }
+
+    /// The app a request names at its end ("… in <app>"), by an installed
+    /// or found app's name or bundle id.
+    fn named_app(&self, text: &str) -> Option<AppId> {
+        let lower = text.trim().to_lowercase();
+        let mut apps: Vec<(String, String)> = self
+            .parts
+            .loader
+            .installed_apps()
+            .into_iter()
+            .map(|a| (a.name, a.bundle_id))
+            .collect();
+        apps.extend(self.found_names.iter().cloned());
+        // Every " in ", overlapping ones too ("zoom in in notes").
+        let starts = (0..lower.len())
+            .filter(|&i| lower.is_char_boundary(i) && lower[i..].starts_with(" in "));
+        starts.into_iter().find_map(|i| {
+            let named = lower[i + 4..]
+                .trim()
+                .trim_end_matches(['.', '!', '?', ','])
+                .trim();
+            apps.iter()
+                .find(|(name, bundle)| {
+                    name.trim().eq_ignore_ascii_case(named) || bundle.eq_ignore_ascii_case(named)
+                })
+                .map(|(_, bundle)| AppId::from(bundle.clone()))
+        })
+    }
+
+    /// Puts menu routines stored by a background scan in use.
+    fn apply_menus(&mut self) {
+        if self.menus_pending.swap(false, Ordering::SeqCst) {
+            let _ = self.install(self.store.clone());
+        }
+    }
+
+    /// Reads the frontmost app's menus off the request path when it has no
+    /// scan, so the next request in it is already fast (when
+    /// [`crate::menus::MenuParts::background`] is on). One at a time.
+    fn scan_in_background(&self) {
+        if !self.parts.menus.background || self.menus_scanning.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let scanner = self.menu_scanner.clone();
+        let source = self.parts.source.clone();
+        let pending = self.menus_pending.clone();
+        let scanning = self.menus_scanning.clone();
+        let tx = self.input_tx.clone();
+        std::thread::spawn(move || {
+            if let Ok(app) = source.frontmost() {
+                if let Some(Ok(_)) = scanner.scan_if_needed(&app) {
+                    pending.store(true, Ordering::SeqCst);
+                    if let Some(tx) = tx {
+                        let _ = tx.send(Input::MenusScanned);
+                    }
+                }
+            }
+            scanning.store(false, Ordering::SeqCst);
+        });
+    }
+
     /// Runs the routine that opens a found app, as if tier 1 had matched it
     /// without slots: the same fire path (sentence, gate, confirmations,
     /// dry run, records), tier 1.
@@ -1143,6 +1343,7 @@ impl Session {
             already: false,
             looked_up: false,
             picked: false,
+            menus_tried: false,
             phrase: None,
             asked: false,
             stopped: false,
@@ -1169,6 +1370,7 @@ impl Session {
             ));
             return;
         }
+        self.apply_menus();
         let mut req = self.begin(text, false, inherit);
         let end = now_unix_ms();
         req.end_ms = Some(end);
@@ -1200,6 +1402,7 @@ impl Session {
             ));
             return;
         };
+        self.apply_menus();
         self.refresh_screen();
         let mut req = self.begin("", true, Vec::new());
         self.utterances += 1;
@@ -1458,6 +1661,7 @@ impl Session {
                 Action::Escalate => {
                     if d.stage == Stage::Partial
                         || self.try_lookup(req, &d)
+                        || self.try_menus(req, &d)
                         || self.try_pick(req, &d)
                     {
                         continue;
@@ -1472,7 +1676,7 @@ impl Session {
                     if d.stage != Stage::Partial
                         && !d.explanation.contains("empty request")
                         && !self.try_lookup(req, &d)
-                        && (vetoed || !self.try_pick(req, &d))
+                        && (vetoed || (!self.try_menus(req, &d) && !self.try_pick(req, &d)))
                     {
                         req.fail_once(crate::outcome::NO_MATCH, || {
                             if d.explanation.contains("vetoed") {
@@ -1652,7 +1856,11 @@ impl Session {
         let mut ctx = RunContext::new(req.id.clone(), req.text.clone(), d.tier)
             .with_routine(id.clone())
             .with_request_end(end);
-        if let Some(order) = route_order(&routine, d.route.as_deref()) {
+        // A menu routine: the shortcut before the menu item, unless a route
+        // proved faster (the matcher's ladder would put the item first).
+        if let Some(order) = crate::menus::shortcut_first(&routine)
+            .or_else(|| route_order(&routine, d.route.as_deref()))
+        {
             ctx = ctx.with_route_order(order);
         }
         req.runs += 1;
@@ -2034,6 +2242,8 @@ impl Session {
         // Learning may have changed the stored vocabulary: rebuild the
         // index now, between requests.
         self.sync_vocabulary();
+        // So the next request in this app is already fast.
+        self.scan_in_background();
     }
 
     // ----- Vocabulary (D35) -----
