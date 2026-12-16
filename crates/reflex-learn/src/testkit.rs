@@ -1,6 +1,6 @@
 //! Test doubles and builders shared by the unit tests.
 
-use crate::TraceRecorder;
+use crate::{TraceRecorder, TraceSecrets};
 use reflex_types::{
     AppId, AppMap, AxError, AxEvent, AxNode, AxSource, AxTree, CheckKind, CheckRecord, Clocks,
     Entity, GateDecision, GateInput, LlmUsage, PlanBackend, PlanStep, PlanTiming, Promotion,
@@ -140,13 +140,13 @@ fn passed(expect: &Option<String>) -> Option<CheckRecord> {
 }
 
 /// A trace where every step passed, built through the recorder (so it is
-/// redacted as a real one is), with no trees.
-pub fn verified_trace(request: &str, steps: Vec<PlanStep>) -> Trace {
+/// redacted as a real one is), with no trees, and the run's real values.
+pub fn verified_trace(request: &str, steps: Vec<PlanStep>) -> (Trace, TraceSecrets) {
     traced(request, steps.into_iter().map(|s| (s, None)).collect())
 }
 
 /// Like [`verified_trace`], each step with the state before it.
-pub fn traced(request: &str, steps: Vec<(PlanStep, Option<AxTree>)>) -> Trace {
+pub fn traced(request: &str, steps: Vec<(PlanStep, Option<AxTree>)>) -> (Trace, TraceSecrets) {
     let rec = TraceRecorder::new(
         "req",
         request,
@@ -180,7 +180,12 @@ pub const REQUEST: &str = "message maria garcia saying hello there";
 
 /// The trace tier 3 would leave for [`REQUEST`] on the fixture: search,
 /// type the name, pick the row, type the message, press Send.
-pub fn message_trace(send_risk: Option<&str>) -> Trace {
+pub fn message_trace(send_risk: Option<&str>) -> (Trace, TraceSecrets) {
+    traced(REQUEST, message_steps(send_risk))
+}
+
+/// The steps of [`message_trace`], each with the state before it.
+pub fn message_steps(send_risk: Option<&str>) -> Vec<(PlanStep, Option<AxTree>)> {
     let with = |mut s: PlanStep, k: &str, v: &str| {
         s.slots.insert(k.into(), v.into());
         s
@@ -190,51 +195,46 @@ pub fn message_trace(send_risk: Option<&str>) -> Trace {
         "children(id=transcript) > 0",
     );
     send.risk = send_risk.map(Into::into);
-    traced(
-        REQUEST,
-        vec![
-            (
-                plan_step(press("cmd+k"), "focused(id=search)"),
-                Some(fixture_tree(None)),
-            ),
-            (
-                with(
-                    plan_step(
-                        StepAction::Type("{person}".into()),
-                        "value(id=search) == \"{person}\"",
-                    ),
-                    "person",
-                    "Maria Garcia",
+    vec![
+        (
+            plan_step(press("cmd+k"), "focused(id=search)"),
+            Some(fixture_tree(None)),
+        ),
+        (
+            with(
+                plan_step(
+                    StepAction::Type("{person}".into()),
+                    "value(id=search) == \"{person}\"",
                 ),
-                Some(fixture_tree(Some("search"))),
+                "person",
+                "Maria Garcia",
             ),
-            (
-                with(
-                    plan_step(
-                        StepAction::AxPress(
-                            reflex_types::Selector::role("Row").with_title("{person}"),
-                        ),
-                        "window.title contains \"{person}\"",
-                    ),
-                    "person",
-                    "Maria Garcia",
+            Some(fixture_tree(Some("search"))),
+        ),
+        (
+            with(
+                plan_step(
+                    StepAction::AxPress(reflex_types::Selector::role("Row").with_title("{person}")),
+                    "window.title contains \"{person}\"",
                 ),
-                Some(fixture_tree(Some("search"))),
+                "person",
+                "Maria Garcia",
             ),
-            (
-                with(
-                    plan_step(
-                        StepAction::Type("{text}".into()),
-                        "focused.value == \"{text}\"",
-                    ),
-                    "text",
-                    "hello there",
+            Some(fixture_tree(Some("search"))),
+        ),
+        (
+            with(
+                plan_step(
+                    StepAction::Type("{text}".into()),
+                    "focused.value == \"{text}\"",
                 ),
-                Some(fixture_tree(Some("message"))),
+                "text",
+                "hello there",
             ),
-            (send, Some(fixture_tree(Some("message")))),
-        ],
-    )
+            Some(fixture_tree(Some("message"))),
+        ),
+        (send, Some(fixture_tree(Some("message")))),
+    ]
 }
 
 /// A correct answer for [`message_trace`], as JSON.

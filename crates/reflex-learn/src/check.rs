@@ -31,10 +31,12 @@
 //! they hold, so they are safe to log.
 
 use crate::promote::SlotFingerprint;
-use reflex_plan::{slot_values, REDACTED};
+use crate::recorder::TraceSecrets;
+use reflex_plan::slot_values;
 use reflex_types::{
     placeholders, render, tokens, CheckKind, Predicate, Promotion, Route, Routine, RoutineId,
-    SlotValue, SlotValues, Source, Stats, Status, StepAction, Thresholds, Token, Trace, ValidFor,
+    Selector, SlotValue, SlotValues, Source, Stats, Status, StepAction, Thresholds, Token, Trace,
+    ValidFor,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -112,31 +114,154 @@ fn placeholder_only(template: &str) -> Option<Vec<String>> {
     all_slots.then(|| placeholders(template).unwrap_or_default())
 }
 
-/// Every string leaf of a JSON value, lowercased and trimmed, so two
-/// actions compare the way selectors match: without regard to case.
-fn folded(v: serde_json::Value) -> serde_json::Value {
-    use serde_json::Value;
-    match v {
-        Value::String(s) => Value::String(s.trim().to_lowercase()),
-        Value::Array(a) => Value::Array(a.into_iter().map(folded).collect()),
-        Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (k, folded(v))).collect()),
-        other => other,
-    }
+/// A role as selectors compare it: case ignored, a leading `AX` dropped.
+fn bare_role(r: &str) -> String {
+    r.strip_prefix("AX").unwrap_or(r).to_lowercase()
 }
 
-fn same_action(a: &StepAction, b: &StepAction) -> bool {
-    match (serde_json::to_value(a), serde_json::to_value(b)) {
-        (Ok(a), Ok(b)) => folded(a) == folded(b),
+/// Text as the runtime compares titles and check operands: case and
+/// surrounding whitespace ignored ([`Selector::matches`], `TextOp::test`).
+fn loose(t: &str) -> String {
+    t.trim().to_lowercase()
+}
+
+/// Two selectors that match the same elements: role and titles without
+/// regard to case (as [`Selector::matches`] does), identifier and index
+/// exactly.
+fn sel_eq(a: &Selector, b: &Selector) -> bool {
+    a.role.as_deref().map(bare_role) == b.role.as_deref().map(bare_role)
+        && a.title.as_deref().map(loose) == b.title.as_deref().map(loose)
+        && a.title_contains.as_deref().map(loose) == b.title_contains.as_deref().map(loose)
+        && a.identifier == b.identifier
+        && a.index == b.index
+}
+
+/// Two rendered actions that do the same thing. Only selector fields that
+/// match without regard to case at run time are folded; URLs, call names
+/// and arguments, app names, key chords and written text compare exactly.
+fn action_eq(a: &StepAction, b: &StepAction) -> bool {
+    use StepAction as A;
+    match (a, b) {
+        (A::Call { name: n1, args: a1 }, A::Call { name: n2, args: a2 }) => n1 == n2 && a1 == a2,
+        (A::Open(x), A::Open(y))
+        | (A::Launch(x), A::Launch(y))
+        | (A::Quit(x), A::Quit(y))
+        | (A::Press(x), A::Press(y))
+        | (A::Type(x), A::Type(y))
+        | (A::Choose(x), A::Choose(y)) => x == y,
+        (A::AxPress(x), A::AxPress(y))
+        | (A::AxFocus(x), A::AxFocus(y))
+        | (A::Click(x), A::Click(y)) => sel_eq(x, y),
+        (
+            A::AxSet {
+                target: t1,
+                value: v1,
+            },
+            A::AxSet {
+                target: t2,
+                value: v2,
+            },
+        ) => sel_eq(t1, t2) && v1 == v2,
+        (
+            A::Scroll {
+                direction: d1,
+                amount: m1,
+            },
+            A::Scroll {
+                direction: d2,
+                amount: m2,
+            },
+        ) => d1 == d2 && m1 == m2,
         _ => false,
     }
 }
 
-fn same_predicate(a: &Predicate, b: &Predicate) -> bool {
-    normalize_ws(&a.to_string().to_lowercase()) == normalize_ws(&b.to_string().to_lowercase())
+/// Two rendered predicates that decide the same way: text operands and
+/// selector titles without regard to case (as the checker compares them),
+/// everything else exactly.
+fn pred_eq(a: &Predicate, b: &Predicate) -> bool {
+    use Predicate as P;
+    match (a, b) {
+        (P::Focused(x), P::Focused(y)) | (P::Exists(x), P::Exists(y)) => sel_eq(x, y),
+        (P::Frontmost(x), P::Frontmost(y)) | (P::Running(x), P::Running(y)) => x == y,
+        (P::WindowTitle { op: o1, text: t1 }, P::WindowTitle { op: o2, text: t2 })
+        | (P::FocusedValue { op: o1, text: t1 }, P::FocusedValue { op: o2, text: t2 }) => {
+            o1 == o2 && loose(t1) == loose(t2)
+        }
+        (
+            P::Value {
+                target: s1,
+                op: o1,
+                text: t1,
+            },
+            P::Value {
+                target: s2,
+                op: o2,
+                text: t2,
+            },
+        ) => sel_eq(s1, s2) && o1 == o2 && loose(t1) == loose(t2),
+        (
+            P::Count {
+                target: s1,
+                op: o1,
+                n: n1,
+            },
+            P::Count {
+                target: s2,
+                op: o2,
+                n: n2,
+            },
+        )
+        | (
+            P::ChildCount {
+                target: s1,
+                op: o1,
+                n: n1,
+            },
+            P::ChildCount {
+                target: s2,
+                op: o2,
+                n: n2,
+            },
+        ) => sel_eq(s1, s2) && o1 == o2 && n1 == n2,
+        (P::All(x), P::All(y)) | (P::Any(x), P::Any(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(a, b)| pred_eq(a, b))
+        }
+        (P::Not(x), P::Not(y)) => pred_eq(x, y),
+        _ => false,
+    }
 }
 
-fn normalize_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+/// Records that routine slot `r` stands for trace slot `t`. False when it
+/// contradicts an earlier pairing in either direction.
+fn pair(
+    r: &str,
+    t: &str,
+    r2t: &mut BTreeMap<String, String>,
+    t2r: &mut BTreeMap<String, String>,
+) -> bool {
+    let ok_r = r2t.get(r).is_none_or(|x| x == t);
+    let ok_t = t2r.get(t).is_none_or(|x| x == r);
+    r2t.insert(r.to_owned(), t.to_owned());
+    t2r.insert(t.to_owned(), r.to_owned());
+    ok_r && ok_t
+}
+
+/// Pairs the placeholders of two templates that are placeholders only, in
+/// order. True when nothing contradicts the pairings so far.
+fn pair_templates(
+    routine_tpl: &str,
+    trace_tpl: &str,
+    r2t: &mut BTreeMap<String, String>,
+    t2r: &mut BTreeMap<String, String>,
+) -> bool {
+    let (Ok(rs), Ok(ts)) = (placeholders(routine_tpl), placeholders(trace_tpl)) else {
+        return true;
+    };
+    if rs.len() != ts.len() || ts.is_empty() {
+        return true;
+    }
+    rs.iter().zip(&ts).all(|(r, t)| pair(r, t, r2t, t2r))
 }
 
 /// Text written by a step: typed text or a value set.
@@ -167,16 +292,6 @@ fn control_literals(action: &StepAction) -> Vec<String> {
     }
 }
 
-/// The expected check of a trace step, as text.
-fn trace_expect(ts: &reflex_types::TraceStep) -> Option<String> {
-    ts.step.expect.clone().or_else(|| {
-        ts.check
-            .as_ref()
-            .map(|c| c.predicate.clone())
-            .filter(|p| !p.trim().is_empty())
-    })
-}
-
 /// Parses and renders predicate text.
 fn rendered_predicate(text: &str, values: &SlotValues) -> Option<Predicate> {
     text.parse::<Predicate>().ok()?.render(values).ok()
@@ -187,6 +302,7 @@ fn rendered_predicate(text: &str, values: &SlotValues) -> Option<Predicate> {
 /// or every reason it was rejected.
 pub fn check_lifted(
     trace: &Trace,
+    secrets: &TraceSecrets,
     risks: &[Option<String>],
     out: LiftOutput,
 ) -> Result<Checked, Vec<String>> {
@@ -195,6 +311,17 @@ pub fn check_lifted(
     }
     if risks.len() != trace.steps.len() {
         return Err(vec!["risks do not match the trace".into()]);
+    }
+    // The run's real values prove what was typed and which slot is which.
+    // Without them nothing can be proven: refuse.
+    let same_kind = |i: usize| {
+        secrets.step(i).is_some_and(|real| {
+            std::mem::discriminant(&real.action)
+                == std::mem::discriminant(&trace.steps[i].step.action)
+        })
+    };
+    if secrets.len() != trace.steps.len() || !(0..trace.steps.len()).all(same_kind) {
+        return Err(vec!["the run's values cannot be verified".into()]);
     }
     let LiftOutput {
         mut routine,
@@ -262,34 +389,51 @@ pub fn check_lifted(
         })
         .collect();
 
-    // Each step is the step the trace performed, with its check and risk.
+    // Each step is the step the run performed, proven on the run's real
+    // values, with its check and risk.
     let mut step_checks: Vec<Predicate> = Vec::new();
+    let (mut r2t, mut t2r) = (BTreeMap::new(), BTreeMap::new());
+    let mut one_to_one = true;
     for (i, (rs, ts)) in steps.iter().zip(&trace.steps).enumerate() {
-        let trace_values = slot_values(&ts.step);
-        // Written text: placeholders only. Where the trace holds it
-        // redacted, those slots compare as redacted in this step.
-        let mut compare = bound.clone();
+        let Some(real) = secrets.step(i) else {
+            return Err(vec!["the run's values cannot be verified".into()]);
+        };
+        let real_values = slot_values(real);
+        // Written text: one placeholder, and it must type exactly what was
+        // typed.
         if let Some(text) = written(&rs.action) {
-            match placeholder_only(text) {
-                None => errs.push(format!(
+            if placeholder_only(text).is_none() {
+                errs.push(format!(
                     "step {i} writes text that is not a slot placeholder"
-                )),
-                Some(names) => {
-                    let trace_text = written(&ts.step.action)
-                        .map(|t| render(t, &trace_values).unwrap_or_else(|_| t.into()));
-                    if trace_text.is_some_and(|t| t.contains(REDACTED)) {
-                        for name in names {
-                            compare.insert(name, SlotValue::Text(REDACTED.into()));
-                        }
+                ));
+            } else {
+                let ours = render(text, &bound).ok();
+                let typed = written(&real.action).map(|t| render(t, &real_values));
+                match typed {
+                    Some(Ok(typed)) if ours.as_deref() == Some(typed.as_str()) => {}
+                    Some(Ok(_)) => errs.push(format!(
+                        "step {i} would type something other than what was typed"
+                    )),
+                    _ => {
+                        return Err(vec![format!(
+                            "step {i}: the typed value cannot be verified"
+                        )])
                     }
                 }
             }
         }
-        match (
-            rs.action.render(&compare),
-            ts.step.action.render(&trace_values),
-        ) {
-            (Ok(a), Ok(b)) if same_action(&a, &b) => {}
+        // Which routine slot stands for which slot of the run.
+        let (rt, tt) = (rs.action.templates(), real.action.templates());
+        if rt.len() == tt.len() {
+            for (r, t) in rt.iter().zip(&tt) {
+                one_to_one &= pair_templates(r, t, &mut r2t, &mut t2r);
+            }
+        }
+        if let (Some(r), Some(t)) = (&rs.expect, &real.expect) {
+            one_to_one &= pair_templates(r, t, &mut r2t, &mut t2r);
+        }
+        match (rs.action.render(&bound), real.action.render(&real_values)) {
+            (Ok(a), Ok(b)) if action_eq(&a, &b) => {}
             (Err(_), _) => errs.push(format!("step {i} does not render with the bindings")),
             _ => errs.push(format!("step {i} is not the step the trace performed")),
         }
@@ -307,10 +451,13 @@ pub fn check_lifted(
             let ours = rs
                 .expect
                 .as_deref()
-                .and_then(|e| rendered_predicate(e, &compare));
-            let theirs = trace_expect(ts).and_then(|e| rendered_predicate(&e, &trace_values));
+                .and_then(|e| rendered_predicate(e, &bound));
+            let theirs = real
+                .expect
+                .as_deref()
+                .and_then(|e| rendered_predicate(e, &real_values));
             match (ours, theirs) {
-                (Some(a), Some(b)) if same_predicate(&a, &b) => {}
+                (Some(a), Some(b)) if pred_eq(&a, &b) => {}
                 (_, None) => errs.push(format!("step {i}: the check that passed cannot be read")),
                 _ => errs.push(format!("step {i} changes the check that passed")),
             }
@@ -326,6 +473,22 @@ pub fn check_lifted(
             if !kept {
                 errs.push(format!("step {i} drops its risk label"));
             }
+        }
+    }
+    if !one_to_one {
+        errs.push("the slot mapping between the routine and the run is not one-to-one".into());
+    }
+    // Each paired slot's claimed value is the run's value for that slot.
+    for (r, t) in &r2t {
+        let real = secrets
+            .steps_values()
+            .filter_map(|vals| vals.get(t))
+            .map(|v| normalize(v))
+            .collect::<BTreeSet<_>>();
+        let claimed = bindings.get(r).map(|v| normalize(v));
+        if real.len() != 1 || claimed.as_ref() != real.iter().next() {
+            errs.push("a slot's binding is not the run's value for that slot".into());
+            break;
         }
     }
 
@@ -367,13 +530,13 @@ pub fn check_lifted(
     }
 
     // No user or screen value outside a placeholder.
-    for what in leaks(trace, &bindings, &routine) {
+    for what in leaks(trace, secrets, &bindings, &routine) {
         errs.push(format!("{what} holds a value of the request or the screen"));
     }
 
-    // Risky steps make the routine irreversible.
-    let risky = steps.iter().any(|s| s.risk.is_some());
-    routine.reversible = routine.reversible && !risky;
+    // Never reversible on the model's word: nothing here proves that a
+    // learned routine can be undone at no cost.
+    routine.reversible = false;
     routine.id = learned_id(trace, reproducing.as_deref().unwrap_or("routine"));
 
     if errs.is_empty() {
@@ -383,7 +546,7 @@ pub fn check_lifted(
         if errs.is_empty() {
             return Ok(Checked {
                 routine,
-                fingerprint: SlotFingerprint::of_texts(&bindings),
+                fingerprint: SlotFingerprint::of_bindings(&bindings, &trace.entities),
                 warnings: warnings.into_iter().map(|i| i.message).collect(),
             });
         }
@@ -392,7 +555,12 @@ pub fn check_lifted(
 }
 
 /// The fields of `routine` that hold a value that must be a placeholder.
-fn leaks(trace: &Trace, bindings: &BTreeMap<String, String>, routine: &Routine) -> Vec<String> {
+fn leaks(
+    trace: &Trace,
+    secrets: &TraceSecrets,
+    bindings: &BTreeMap<String, String>,
+    routine: &Routine,
+) -> Vec<String> {
     let mut exempt: BTreeSet<String> = trace
         .steps
         .iter()
@@ -401,23 +569,27 @@ fn leaks(trace: &Trace, bindings: &BTreeMap<String, String>, routine: &Routine) 
     if let Some(app) = &trace.app {
         exempt.insert(normalize(app.as_str()));
     }
-    let mut secrets: BTreeSet<String> = BTreeSet::new();
-    for s in &trace.steps {
-        for v in s.step.slots.values().filter(|v| v.as_str() != REDACTED) {
+    let mut values: BTreeSet<String> = BTreeSet::new();
+    // The run's real slot values (not the model's claims).
+    for vals in secrets.steps_values() {
+        for v in vals.values() {
             let n = normalize(v);
             if !exempt.contains(&n) {
-                secrets.insert(n);
+                values.insert(n);
             }
         }
     }
-    // Never exempt: what the model says came from the request, and the
-    // names and identifiers of people and places resolved in the run.
-    secrets.extend(bindings.values().map(|v| normalize(v)));
+    let mut secrets_set = values;
+    // Never exempt: what was really typed, what the model says came from
+    // the request, and the names and identifiers of people and places
+    // resolved in the run.
+    secrets_set.extend(secrets.written_texts().map(|t| normalize(&t)));
+    secrets_set.extend(bindings.values().map(|v| normalize(v)));
     for e in &trace.entities {
-        secrets.insert(normalize(&e.name));
-        secrets.extend(e.ids.values().map(|v| normalize(v)));
+        secrets_set.insert(normalize(&e.name));
+        secrets_set.extend(e.ids.values().map(|v| normalize(v)));
     }
-    secrets.retain(|s| !s.is_empty());
+    secrets_set.retain(|s| !s.is_empty());
 
     let mut fields: Vec<(String, String)> = Vec::new();
     let mut add = |what: String, text: &str| fields.push((what, normalize(&literal_text(text))));
@@ -463,7 +635,7 @@ fn leaks(trace: &Trace, bindings: &BTreeMap<String, String>, routine: &Routine) 
     }
     let mut out: Vec<String> = Vec::new();
     for (what, text) in fields {
-        if secrets.iter().any(|s| contains_words(&text, s)) && !out.contains(&what) {
+        if secrets_set.iter().any(|s| contains_words(&text, s)) && !out.contains(&what) {
             out.push(what);
         }
     }

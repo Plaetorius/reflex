@@ -20,6 +20,12 @@
 //! every target as possibly secure. Secure values are scrubbed from every
 //! tree, and the trees never leave the machine (the lifter does not send
 //! them).
+//!
+//! The real values (the steps as tier 3 produced them, typed text and slot
+//! values included) are kept beside the trace in a [`TraceSecrets`], in
+//! memory only: it cannot be serialised, its `Debug` prints no value, and
+//! the lifter never sends it. The checks use it to prove that a lifted
+//! routine types exactly what was typed and leaks none of it.
 
 use reflex_plan::{Execution, TraceBuilder};
 use reflex_types::{
@@ -34,6 +40,66 @@ struct State {
     before: Vec<Option<AxTree>>,
     /// The step handed to the executor whose record has not arrived yet.
     open: Option<usize>,
+    /// The steps as produced, unredacted, by index.
+    originals: Vec<PlanStep>,
+}
+
+/// The real values of a recorded run: each step as tier 3 produced it,
+/// before redaction. In memory only: not serialisable, and its `Debug`
+/// shows no value. Never logged, stored or sent to a model.
+#[derive(Clone, Default, PartialEq)]
+pub struct TraceSecrets {
+    steps: Vec<PlanStep>,
+}
+
+impl TraceSecrets {
+    /// The unredacted step at `index`.
+    pub(crate) fn step(&self, index: usize) -> Option<&PlanStep> {
+        self.steps.get(index)
+    }
+
+    /// The real slot values of each step.
+    pub(crate) fn steps_values(
+        &self,
+    ) -> impl Iterator<Item = &std::collections::BTreeMap<String, String>> {
+        self.steps.iter().map(|s| &s.slots)
+    }
+
+    /// The text each step really wrote (typed or set), rendered with its
+    /// slot values; the template as written when it does not render.
+    pub(crate) fn written_texts(&self) -> impl Iterator<Item = String> + '_ {
+        self.steps.iter().filter_map(|s| {
+            let t = match &s.action {
+                reflex_types::StepAction::Type(t) => t,
+                reflex_types::StepAction::AxSet { value, .. } => value,
+                _ => return None,
+            };
+            Some(
+                reflex_types::render(t, &reflex_plan::slot_values(s)).unwrap_or_else(|_| t.clone()),
+            )
+        })
+    }
+
+    /// Number of steps held.
+    pub fn len(&self) -> usize {
+        self.steps.len()
+    }
+
+    /// True when no step is held.
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn steps_mut(&mut self) -> &mut Vec<PlanStep> {
+        &mut self.steps
+    }
+}
+
+impl std::fmt::Debug for TraceSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TraceSecrets({} steps, values hidden)", self.steps.len())
+    }
 }
 
 /// Collects one tier 3 run. See the module documentation for the wiring.
@@ -72,6 +138,7 @@ impl TraceRecorder {
                 builder: Some(TraceBuilder::new(request, app, backend)),
                 before: Vec::new(),
                 open: None,
+                originals: Vec::new(),
             }),
         }
     }
@@ -104,7 +171,9 @@ impl TraceRecorder {
     ) -> Option<usize> {
         let mut st = self.lock();
         let builder = st.builder.as_mut()?;
+        let original = step.clone();
         let index = builder.push_step(step, timing);
+        st.originals.push(original);
         let mut before = before;
         if let Some(t) = before.as_mut() {
             t.root.scrub_secure();
@@ -156,13 +225,15 @@ impl TraceRecorder {
         }
     }
 
-    /// The trace, with the run's usage. `None` when already finished. A
-    /// step that was never closed has no check, so the trace is not
-    /// verified and cannot be learned.
-    pub fn finish(&self, usage: LlmUsage) -> Option<Trace> {
+    /// The trace, with the run's usage, and the run's real values for the
+    /// learner. `None` when already finished. A step that was never closed
+    /// has no check, so the trace is not verified and cannot be learned.
+    pub fn finish(&self, usage: LlmUsage) -> Option<(Trace, TraceSecrets)> {
         let mut st = self.lock();
         st.open = None;
-        st.builder.take().map(|b| b.finish(usage))
+        let trace = st.builder.take()?.finish(usage);
+        let steps = std::mem::take(&mut st.originals);
+        Some((trace, TraceSecrets { steps }))
     }
 }
 
@@ -246,8 +317,9 @@ mod tests {
         rec.record(&record("other", Tier::Plan, true, 0));
         rec.record(&record("r1", Tier::Reflex, true, 0));
         rec.record(&record("r1", Tier::Plan, true, 1));
-        let trace = rec.finish(LlmUsage::default()).unwrap();
+        let (trace, secrets) = rec.finish(LlmUsage::default()).unwrap();
         assert!(trace.verified());
+        assert_eq!(secrets.len(), 1);
         let s = &trace.steps[0];
         assert!(s.retried);
         assert_eq!(s.clocks.dispatch_us, Some(7));
@@ -265,14 +337,14 @@ mod tests {
             PlanTiming::default(),
         );
         rec.record(&record("r", Tier::Plan, false, 0));
-        assert!(!rec.finish(LlmUsage::default()).unwrap().verified());
+        assert!(!rec.finish(LlmUsage::default()).unwrap().0.verified());
 
         let rec = TraceRecorder::new("r", "x", None, PlanBackend::Text, None);
         rec.begin_step(
             plan_step(press("cmd+k"), "focused(id=search)"),
             PlanTiming::default(),
         );
-        assert!(!rec.finish(LlmUsage::default()).unwrap().verified());
+        assert!(!rec.finish(LlmUsage::default()).unwrap().0.verified());
     }
 
     #[test]
@@ -304,9 +376,14 @@ mod tests {
             false,
             Clocks::default(),
         );
-        let trace = rec.finish(LlmUsage::default()).unwrap();
+        let (trace, secrets) = rec.finish(LlmUsage::default()).unwrap();
         let json = serde_json::to_string(&trace).unwrap();
         assert!(!json.contains("hello there"), "{json}");
         assert!(!json.contains("hunter2"), "{json}");
+        // The real value is kept for the checks, and never printed.
+        assert!(
+            matches!(&secrets.step(0).unwrap().action, StepAction::Type(t) if t == "hello there")
+        );
+        assert!(!format!("{secrets:?}").contains("hello"));
     }
 }

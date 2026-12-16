@@ -22,6 +22,17 @@ pub fn step_risks(trace: &Trace, gate: &dyn SafetyGate) -> Vec<Option<String>> {
     trace.steps.iter().map(|s| step_risk(s, gate)).collect()
 }
 
+/// HOOK (pending a `reflex-types` change): the gate decision the executor
+/// recorded for this step during the live run. The orchestrator will add it
+/// to `TraceStep`; until then nothing is recorded and this returns `None`.
+/// When it returns `Some(true)` (the live gate confirmed), the step must
+/// carry a risk label whatever the gate says now.
+fn recorded_gate_confirmed(_ts: &TraceStep) -> Option<bool> {
+    // HOOK: return Some(ts.gate.verdict == Verdict::Confirm) once
+    // `TraceStep` carries the executor's `GateDecision`.
+    None
+}
+
 fn step_risk(ts: &TraceStep, gate: &dyn SafetyGate) -> Option<String> {
     let declared = ts
         .step
@@ -30,10 +41,12 @@ fn step_risk(ts: &TraceStep, gate: &dyn SafetyGate) -> Option<String> {
         .map(str::trim)
         .filter(|r| !r.is_empty())
         .map(sanitize);
-    let decision = gate.assess(&gate_input(ts, declared.clone()));
-    match (declared, decision.verdict) {
-        (Some(label), _) => Some(label),
-        (None, Verdict::Confirm) => Some(
+    if let Some(label) = declared.clone() {
+        return Some(label);
+    }
+    let decision = gate.assess(&gate_input(ts, declared));
+    match decision.verdict {
+        Verdict::Confirm => Some(
             decision
                 .reasons
                 .first()
@@ -41,7 +54,10 @@ fn step_risk(ts: &TraceStep, gate: &dyn SafetyGate) -> Option<String> {
                 .filter(|l| !l.is_empty())
                 .unwrap_or_else(|| "confirm".to_owned()),
         ),
-        (None, Verdict::Allow) => None,
+        Verdict::Allow if recorded_gate_confirmed(ts) == Some(true) => {
+            Some("gate:confirmed".to_owned())
+        }
+        Verdict::Allow => None,
     }
 }
 
@@ -83,6 +99,12 @@ fn gate_input(ts: &TraceStep, declared: Option<String>) -> GateInput {
         input.target_label = s.title.clone().or_else(|| s.title_contains.clone());
         input.target_role = s.role.clone();
     }
+    // `context` stays `None` (unknown): the executor's `dialog_context` is
+    // crate-private in `reflex-act`, which this crate may not depend on.
+    // Unknown is the gate's fail-closed value (a bare "OK" confirms).
+    // HOOK: set it from `ts.before` (complete trees only) once that
+    // function is reachable from here.
+    input.context = None;
     let node = ts.before.as_ref().and_then(|t| target_node(t, &action));
     if let Some(n) = node {
         input.target_label = n.title.clone().or(input.target_label);
@@ -110,6 +132,18 @@ mod tests {
     use reflex_gate::WordGate;
 
     #[test]
+    fn a_bare_ok_is_judged_without_known_context_so_it_confirms() {
+        // With no dialog context the gate must treat "OK" as unknown and
+        // confirm: the learner never passes `Some("")` (no dialog) unproven.
+        let ok = plan_step(
+            StepAction::AxPress(Selector::role("Button").with_title("OK")),
+            "exists(role=Window)",
+        );
+        let (trace, _) = verified_trace("x", vec![ok]);
+        assert!(step_risks(&trace, &WordGate::new())[0].is_some());
+    }
+
+    #[test]
     fn declared_risk_is_kept_and_the_gate_adds_risk_it_finds() {
         let gate = WordGate::new();
         let mut send = plan_step(
@@ -117,13 +151,13 @@ mod tests {
             "exists(id=transcript)",
         );
         let search = plan_step(press("cmd+k"), "focused(id=search)");
-        let trace = verified_trace("x", vec![search.clone(), send.clone()]);
+        let (trace, _) = verified_trace("x", vec![search.clone(), send.clone()]);
         let risks = step_risks(&trace, &gate);
         assert_eq!(risks[0], None);
         assert!(risks[1].as_deref().unwrap().contains("send"), "{risks:?}");
 
         send.risk = Some("Send".into());
-        let trace = verified_trace("x", vec![search, send]);
+        let (trace, _) = verified_trace("x", vec![search, send]);
         assert_eq!(step_risks(&trace, &gate)[1].as_deref(), Some("send"));
     }
 
@@ -131,7 +165,7 @@ mod tests {
     fn a_gate_that_allows_everything_cannot_remove_a_declared_risk() {
         let mut step = plan_step(press("return"), "exists(id=transcript)");
         step.risk = Some("post".into());
-        let trace = verified_trace("x", vec![step]);
+        let (trace, _) = verified_trace("x", vec![step]);
         assert_eq!(step_risks(&trace, &AllowAll)[0].as_deref(), Some("post"));
     }
 

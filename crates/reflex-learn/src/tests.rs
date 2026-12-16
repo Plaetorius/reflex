@@ -5,7 +5,9 @@ use crate::testkit::*;
 use crate::*;
 use reflex_gate::WordGate;
 use reflex_plan::{ScriptedProvider, Turn};
-use reflex_types::{CancelToken, LlmError, Source, Status, StepAction, Store, Trace};
+use reflex_types::{
+    CancelToken, Entity, LlmError, SlotValue, SlotValues, Source, Status, StepAction, Store, Trace,
+};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -17,10 +19,13 @@ fn lifter(provider: &ScriptedProvider) -> Lifter {
     )
 }
 
-fn lift_answer(trace: &Trace, answer: &str) -> (Result<Lifted, LiftError>, ScriptedProvider) {
+fn lift_answer(
+    run: &(Trace, TraceSecrets),
+    answer: &str,
+) -> (Result<Lifted, LiftError>, ScriptedProvider) {
     let provider = ScriptedProvider::new();
     provider.push_turn(Turn::chunked(answer, 17));
-    let out = lifter(&provider).lift(trace, &CancelToken::new());
+    let out = lifter(&provider).lift(&run.0, &run.1, &CancelToken::new());
     (out, provider)
 }
 
@@ -72,7 +77,7 @@ fn whatever_the_model_says_about_status_and_promotion_is_replaced() {
     assert_eq!(r.source, Source::Learned);
     assert!(!r.promotion.earned());
     assert_eq!(r.stats.runs, 0);
-    // A risky step makes the routine irreversible whatever the model says.
+    // Never reversible on the model's word.
     assert!(!r.reversible);
 }
 
@@ -132,7 +137,7 @@ fn a_risky_step_with_its_risk_removed_or_changed_is_rejected() {
 fn the_gate_marks_an_undeclared_irreversible_step_and_the_model_must_keep_it() {
     // Tier 3 forgot the risk label on Send; the gate still sees it.
     let trace = message_trace(None);
-    let risks = step_risks(&trace, &WordGate::new());
+    let risks = step_risks(&trace.0, &WordGate::new());
     let label = risks[4].clone().expect("the gate flags Send");
     assert!(risks[..4].iter().all(Option::is_none), "{risks:?}");
 
@@ -232,7 +237,7 @@ fn malformed_answers_are_refused() {
 #[test]
 fn an_unverified_trace_is_never_sent() {
     let mut trace = message_trace(Some("send"));
-    trace.steps[2].check_passed = false;
+    trace.0.steps[2].check_passed = false;
     let (r, provider) = lift_answer(&trace, &good_answer().to_string());
     assert_eq!(r, Err(LiftError::NotVerified));
     assert_eq!(provider.connect_attempts(), 0);
@@ -253,7 +258,8 @@ fn the_model_is_never_sent_screen_content_or_secure_values() {
 fn provider_failures_are_reported() {
     let provider = ScriptedProvider::new();
     provider.fail_next_connect(LlmError::NoKey("x".into()));
-    let r = lifter(&provider).lift(&message_trace(Some("send")), &CancelToken::new());
+    let (t, sec) = message_trace(Some("send"));
+    let r = lifter(&provider).lift(&t, &sec, &CancelToken::new());
     assert!(
         matches!(r, Err(LiftError::Llm(LlmError::NoKey(_)))),
         "{r:?}"
@@ -263,7 +269,7 @@ fn provider_failures_are_reported() {
     provider.push_turn(Turn::text("{"));
     let cancel = CancelToken::new();
     cancel.cancel();
-    let r = lifter(&provider).lift(&message_trace(Some("send")), &cancel);
+    let r = lifter(&provider).lift(&t, &sec, &cancel);
     assert!(matches!(r, Err(LiftError::Llm(_))), "{r:?}");
 }
 
@@ -274,15 +280,19 @@ fn the_learner_stores_in_shadow_writes_entities_and_keeps_ids_unique() {
     provider.push_turn(Turn::text(&good_answer().to_string()));
     provider.push_turn(Turn::text(&good_answer().to_string()));
     let learner = Learner::new(lifter(&provider), store.clone());
-    let trace = message_trace(Some("send"));
+    let (trace, secrets) = message_trace(Some("send"));
 
-    let first = learner.learn(&trace, &CancelToken::new()).unwrap();
+    let first = learner
+        .learn(&trace, &secrets, &CancelToken::new())
+        .unwrap();
     assert_eq!(first.entities_written, 1);
     assert_eq!(store.entities().unwrap()[0].ids["user_id"], "U3");
     let stored = store.routine(&first.routine).unwrap().unwrap();
     assert_eq!(stored.status, Status::Shadow);
 
-    let second = learner.learn(&trace, &CancelToken::new()).unwrap();
+    let second = learner
+        .learn(&trace, &secrets, &CancelToken::new())
+        .unwrap();
     assert_eq!(
         second.routine.as_str(),
         "learned.fixture.message-person-saying-text-2"
@@ -300,7 +310,8 @@ fn a_rejected_answer_stores_no_routine_and_an_unverified_trace_writes_nothing() 
     steps(&mut a)[3]["type"] = json!("hello there");
     provider.push_turn(Turn::text(&a.to_string()));
     let learner = Learner::new(lifter(&provider), store.clone());
-    let r = learner.learn(&message_trace(Some("send")), &CancelToken::new());
+    let (t, sec) = message_trace(Some("send"));
+    let r = learner.learn(&t, &sec, &CancelToken::new());
     assert!(
         matches!(r, Err(LearnError::Lift(LiftError::Rejected(_)))),
         "{r:?}"
@@ -311,10 +322,27 @@ fn a_rejected_answer_stores_no_routine_and_an_unverified_trace_writes_nothing() 
 
     let store = Arc::new(MemStore::default());
     let learner = Learner::new(lifter(&ScriptedProvider::new()), store.clone());
-    let mut trace = message_trace(Some("send"));
+    let (mut trace, sec) = message_trace(Some("send"));
     trace.steps[0].check_passed = false;
-    assert!(learner.learn(&trace, &CancelToken::new()).is_err());
+    assert!(learner.learn(&trace, &sec, &CancelToken::new()).is_err());
     assert!(store.entities().unwrap().is_empty());
+}
+
+fn words(v: &str) -> SlotFingerprint {
+    SlotFingerprint::of_values(&SlotValues::from([(
+        "person".to_owned(),
+        SlotValue::Text(v.into()),
+    )]))
+}
+
+fn contact(name: &str, id: &str) -> SlotFingerprint {
+    let mut e: Entity = maria();
+    e.name = name.into();
+    e.ids.insert("user_id".into(), id.into());
+    SlotFingerprint::of_values(&SlotValues::from([(
+        "person".to_owned(),
+        SlotValue::Entity(e),
+    )]))
 }
 
 #[test]
@@ -322,27 +350,27 @@ fn a_learned_routine_is_promoted_by_runs_and_demoted_by_a_failed_check() {
     let store = Arc::new(MemStore::default());
     let provider = ScriptedProvider::new();
     provider.push_turn(Turn::text(&good_answer().to_string()));
+    let (t, sec) = message_trace(Some("send"));
     let learned = Learner::new(lifter(&provider), store.clone())
-        .learn(&message_trace(Some("send")), &CancelToken::new())
+        .learn(&t, &sec, &CancelToken::new())
         .unwrap();
     let id = &learned.routine;
-    let other = SlotFingerprint(learned.learned_from.0 ^ 1);
+    let from = &learned.learned_from;
     let clean = |slots| Run {
         result: RunResult::Clean,
         slots,
     };
 
-    let t = record_run(
-        store.as_ref(),
-        id,
-        learned.learned_from,
-        clean(learned.learned_from),
-    )
-    .unwrap();
-    assert_eq!(t.reason, Reason::SameSlotsBeforeReplay);
-    record_run(store.as_ref(), id, learned.learned_from, clean(other)).unwrap();
-    record_run(store.as_ref(), id, learned.learned_from, clean(other)).unwrap();
-    let t = record_run(store.as_ref(), id, learned.learned_from, clean(other)).unwrap();
+    // The same person, at run time an entity under another display name,
+    // or as plain words: not a different value, no credit.
+    for same in [contact("Maria G.", "U3"), words("Maria Garcia")] {
+        let t = record_run(store.as_ref(), id, from, &clean(same)).unwrap();
+        assert_eq!(t.reason, Reason::SameSlotsBeforeReplay);
+    }
+    let other = contact("Wei Chen", "U4");
+    record_run(store.as_ref(), id, from, &clean(other.clone())).unwrap();
+    record_run(store.as_ref(), id, from, &clean(other.clone())).unwrap();
+    let t = record_run(store.as_ref(), id, from, &clean(other.clone())).unwrap();
     assert_eq!(t.status, Status::Active);
     let active = store.routine(id).unwrap().unwrap();
     assert_eq!(active.status, Status::Active);
@@ -356,7 +384,7 @@ fn a_learned_routine_is_promoted_by_runs_and_demoted_by_a_failed_check() {
         result: RunResult::CheckFailed,
         slots: other,
     };
-    let t = record_run(store.as_ref(), id, learned.learned_from, failed).unwrap();
+    let t = record_run(store.as_ref(), id, from, &failed).unwrap();
     assert_eq!(t.status, Status::Demoted);
     let demoted = store.routine(id).unwrap().unwrap();
     assert_eq!(demoted.status, Status::Demoted);
@@ -364,13 +392,137 @@ fn a_learned_routine_is_promoted_by_runs_and_demoted_by_a_failed_check() {
 }
 
 #[test]
-fn a_typed_literal_in_the_trace_still_lifts_to_a_placeholder() {
+fn a_typed_literal_in_the_run_still_lifts_to_a_placeholder() {
     // Tier 3 typed the name as literal text, with no slot: the trace holds
-    // it redacted, and the routine must use a placeholder there.
-    let mut trace = message_trace(Some("send"));
-    trace.steps[1].step.action = StepAction::Type(reflex_plan::REDACTED.into());
-    trace.steps[1].step.slots.clear();
-    trace.steps[1].step.expect = Some("value(id=search) == \"<redacted>\"".into());
-    let (r, _) = lift_answer(&trace, &good_answer().to_string());
-    r.unwrap();
+    // it redacted, the real value proves the placeholder's binding.
+    let mut steps = message_steps(Some("send"));
+    steps[1].0.action = StepAction::Type("Maria Garcia".into());
+    steps[1].0.slots.clear();
+    steps[1].0.expect = Some("value(id=search) == \"Maria Garcia\"".into());
+    let run = traced(REQUEST, steps);
+    assert!(!serde_json::to_string(&run.0)
+        .unwrap()
+        .contains("Maria Garcia\\\""));
+    lift_answer(&run, &good_answer().to_string()).0.unwrap();
+}
+
+// Review fix 1: claimed bindings cannot hide what was really typed.
+#[test]
+fn bindings_must_be_what_was_really_typed() {
+    let mut a = good_answer();
+    a["routine"]["triggers"] = json!(["message {person} saying hello {text}"]);
+    a["bindings"]["text"] = json!("there");
+    rejected(
+        lift(a),
+        "step 3 would type something other than what was typed",
+    );
+}
+
+#[test]
+fn without_the_runs_real_values_nothing_is_lifted() {
+    let (trace, _) = message_trace(Some("send"));
+    let (r, provider) = lift_answer(
+        &(trace.clone(), TraceSecrets::default()),
+        &good_answer().to_string(),
+    );
+    rejected(r, "cannot be verified");
+    assert_eq!(provider.connect_attempts(), 0);
+
+    // Values of another run (a different action at a step) prove nothing.
+    let (_, mut wrong) = message_trace(Some("send"));
+    wrong.steps_mut()[3].action = StepAction::Press("return".into());
+    rejected(
+        lift_answer(&(trace, wrong), &good_answer().to_string()).0,
+        "cannot be verified",
+    );
+}
+
+#[test]
+fn the_real_typed_text_is_a_secret_even_if_never_claimed() {
+    let mut a = good_answer();
+    a["routine"]["opposites"] = json!(["unsend hello there to {person}"]);
+    rejected(lift(a), "opposite 0 holds a value");
+}
+
+// Review fix 2: slots cannot be remapped between steps.
+#[test]
+fn slots_cannot_be_swapped_between_steps() {
+    let mut a = good_answer();
+    steps(&mut a)[1]["type"] = json!("{text}");
+    steps(&mut a)[1]["expect"] = json!("value(id=search) == \"{text}\"");
+    steps(&mut a)[3]["type"] = json!("{person}");
+    steps(&mut a)[3]["expect"] = json!("focused.value == \"{person}\"");
+    rejected(
+        lift(a),
+        "step 1 would type something other than what was typed",
+    );
+}
+
+#[test]
+fn two_routine_slots_for_one_run_slot_are_rejected() {
+    let mut a = good_answer();
+    a["routine"]["slots"]["who"] = json!({"type": "Contact", "resolve": "entity_cache"});
+    a["bindings"]["who"] = json!("maria garcia");
+    steps(&mut a)[2]["ax_press"]["title"] = json!("{who}");
+    steps(&mut a)[2]["expect"] = json!("window.title contains \"{who}\"");
+    rejected(lift(a), "not one-to-one");
+}
+
+// Review fix 3: only selector titles and roles fold case.
+fn open_run() -> (Trace, TraceSecrets) {
+    let open = plan_step(
+        StepAction::Open("reflexfixture://user?id=U3".into()),
+        "exists(id=message)",
+    );
+    let shortcut = plan_step(press("cmd+k"), "focused(id=search)");
+    traced(
+        "open maria garcia",
+        vec![
+            (open, Some(fixture_tree(None))),
+            (shortcut, Some(fixture_tree(None))),
+        ],
+    )
+}
+
+fn open_answer(url: &str, chord: &str) -> Value {
+    json!({
+        "routine": {
+            "id": "learned", "triggers": ["open {person}"], "reversible": true,
+            "slots": {"person": {"type": "Contact", "resolve": "entity_cache"}},
+            "goal": "exists(id=message)",
+            "routes": [{"via": "ui", "steps": [
+                {"open": url, "expect": "exists(id=message)"},
+                {"press": chord, "expect": "focused(id=search)"}
+            ]}]
+        },
+        "bindings": {"person": "maria garcia"}
+    })
+}
+
+#[test]
+fn urls_and_chords_compare_exactly_titles_do_not() {
+    let ok = open_answer("reflexfixture://user?id={person.user_id}", "cmd+k");
+    let r = lift_answer(&open_run(), &ok.to_string()).0.unwrap();
+    // Review fix 4: never reversible on the model's word.
+    assert!(!r.checked.routine.reversible);
+
+    let upper = open_answer("REFLEXFIXTURE://user?id={person.user_id}", "cmd+k");
+    rejected(
+        lift_answer(&open_run(), &upper.to_string()).0,
+        "step 0 is not the step",
+    );
+    let chord = open_answer("reflexfixture://user?id={person.user_id}", "cmd+K");
+    rejected(
+        lift_answer(&open_run(), &chord.to_string()).0,
+        "step 1 is not the step",
+    );
+
+    // A control title matches without regard to case at run time.
+    let mut a = good_answer();
+    steps(&mut a)[4]["ax_press"]["title"] = json!("SEND");
+    lift(a).unwrap();
+    // An identifier does not.
+    let mut a = good_answer();
+    steps(&mut a)[4]["ax_press"]["identifier"] = json!("SEND");
+    rejected(lift(a), "step 4 is not the step");
 }

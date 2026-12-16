@@ -14,48 +14,118 @@
 //! every run.
 
 use crate::check::normalize;
-use reflex_types::{Promotion, RoutineId, SlotValues, Status, Store, StoreError};
+use reflex_types::{
+    Entity, Promotion, RoutineId, SlotValue, SlotValues, Status, Store, StoreError,
+};
 use std::collections::BTreeMap;
 
-/// A one-way fingerprint of a request's slot values (64-bit FNV-1a of the
-/// normalized names and values, sorted by name). Two runs with the same
-/// values have the same fingerprint. It lets the promotion rule tell "a
-/// different slot value" without keeping the values.
+/// The canonical key of one slot value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SlotFingerprint(pub u64);
+enum SlotKey {
+    /// An entity, by its app and its identifiers (never its name).
+    Entity(u64),
+    /// Literal text, by its normalized words.
+    Words(u64),
+    /// Cannot be told apart from another value with certainty.
+    Unknown,
+}
+
+fn fnv(parts: &[&str]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for b in part.bytes().chain([0xff]) {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+fn entity_key(e: &Entity) -> SlotKey {
+    if e.ids.is_empty() || e.ids.values().any(|v| v.trim().is_empty()) {
+        return SlotKey::Unknown;
+    }
+    let mut parts: Vec<&str> = vec!["entity", e.app.as_str()];
+    for (k, v) in &e.ids {
+        parts.push(k);
+        parts.push(v);
+    }
+    SlotKey::Entity(fnv(&parts))
+}
+
+fn words_key(text: &str) -> SlotKey {
+    let n = normalize(text);
+    if n.is_empty() {
+        SlotKey::Unknown
+    } else {
+        SlotKey::Words(fnv(&["words", &n]))
+    }
+}
+
+/// A one-way fingerprint of a request's slot values, per slot: an entity
+/// by its app and identifiers, literal text by its normalized words (64-bit
+/// FNV-1a). It lets the promotion rule tell "a different slot value"
+/// without keeping the values. Both sides use the same canonical form, and
+/// any comparison that is not certain counts as the same value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlotFingerprint {
+    slots: BTreeMap<String, SlotKey>,
+}
 
 impl SlotFingerprint {
-    fn of_pairs<'a>(pairs: impl Iterator<Item = (&'a str, String)>) -> Self {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut eat = |bytes: &[u8]| {
-            for b in bytes {
-                h ^= u64::from(*b);
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        };
-        for (name, value) in pairs {
-            eat(name.as_bytes());
-            eat(&[0]);
-            eat(value.as_bytes());
-            eat(&[0xff]);
-        }
-        SlotFingerprint(h)
-    }
-
-    /// The fingerprint of text values by slot name.
-    pub fn of_texts(values: &BTreeMap<String, String>) -> Self {
-        Self::of_pairs(values.iter().map(|(k, v)| (k.as_str(), normalize(v))))
+    /// The fingerprint of the values a lifted routine was learned with:
+    /// each binding is an entity when it names exactly the entities of
+    /// one key among those the run resolved, literal words when it names
+    /// none, and unknown when it names entities with different keys.
+    pub fn of_bindings(bindings: &BTreeMap<String, String>, entities: &[Entity]) -> Self {
+        let slots = bindings
+            .iter()
+            .map(|(name, value)| {
+                let n = normalize(value);
+                let keys: Vec<SlotKey> = entities
+                    .iter()
+                    .filter(|e| normalize(&e.name) == n)
+                    .map(entity_key)
+                    .collect();
+                let key = match keys.first() {
+                    None => words_key(value),
+                    Some(first) if keys.iter().all(|k| k == first) => *first,
+                    Some(_) => SlotKey::Unknown,
+                };
+                (name.clone(), key)
+            })
+            .collect();
+        SlotFingerprint { slots }
     }
 
     /// The fingerprint of resolved slot values, as a run of the routine
-    /// has them. An entity counts by its name, so it matches the words of
-    /// the request it was learned from.
+    /// has them.
     pub fn of_values(values: &SlotValues) -> Self {
-        Self::of_pairs(
-            values
-                .iter()
-                .map(|(k, v)| (k.as_str(), normalize(v.display()))),
-        )
+        let slots = values
+            .iter()
+            .map(|(name, v)| {
+                let key = match v {
+                    SlotValue::Entity(e) => entity_key(e),
+                    SlotValue::Text(t) => words_key(t),
+                };
+                (name.clone(), key)
+            })
+            .collect();
+        SlotFingerprint { slots }
+    }
+
+    /// True only when some slot certainly holds a different value: both
+    /// sides know it, in the same form (entity against entity, words
+    /// against words), and the keys differ. An entity against words, an
+    /// unknown key or a missing slot proves nothing.
+    pub fn differs_from(&self, other: &SlotFingerprint) -> bool {
+        self.slots
+            .iter()
+            .any(|(name, a)| match (a, other.slots.get(name)) {
+                (SlotKey::Entity(x), Some(SlotKey::Entity(y))) => x != y,
+                (SlotKey::Words(x), Some(SlotKey::Words(y))) => x != y,
+                _ => false,
+            })
     }
 }
 
@@ -72,7 +142,7 @@ pub enum RunResult {
 }
 
 /// One run of a routine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
     /// How it ended.
     pub result: RunResult,
@@ -87,8 +157,8 @@ pub enum Reason {
     NotRun,
     /// A check failed: demoted, progress cleared.
     Demoted,
-    /// A clean run with the trace's own slot values before the replay:
-    /// does not count.
+    /// A clean run before the replay whose slot values are not certainly
+    /// different from the trace's: does not count.
     SameSlotsBeforeReplay,
     /// The replay with a different slot value passed.
     ReplayPassed,
@@ -124,8 +194,8 @@ impl Transition {
 pub fn next_state(
     status: Status,
     promotion: &Promotion,
-    learned_from: SlotFingerprint,
-    run: Run,
+    learned_from: &SlotFingerprint,
+    run: &Run,
 ) -> Transition {
     let keep = |reason| Transition {
         status,
@@ -143,7 +213,7 @@ pub fn next_state(
         RunResult::Clean => {
             let mut p = promotion.clone();
             let reason = if !p.replay_ok {
-                if run.slots == learned_from {
+                if !run.slots.differs_from(learned_from) {
                     return keep(Reason::SameSlotsBeforeReplay);
                 }
                 p.replay_ok = true;
@@ -176,8 +246,8 @@ pub fn next_state(
 pub fn record_run(
     store: &dyn Store,
     id: &RoutineId,
-    learned_from: SlotFingerprint,
-    run: Run,
+    learned_from: &SlotFingerprint,
+    run: &Run,
 ) -> Result<Transition, StoreError> {
     let routine = store
         .routine(id)?
@@ -195,10 +265,22 @@ pub fn record_run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reflex_types::SlotValue;
+    use reflex_types::{AppId, ResolvedBy, SlotType};
 
-    const ORIGINAL: SlotFingerprint = SlotFingerprint(1);
-    const OTHER: SlotFingerprint = SlotFingerprint(2);
+    fn words(v: &str) -> SlotFingerprint {
+        SlotFingerprint::of_values(&SlotValues::from([(
+            "person".to_owned(),
+            SlotValue::Text(v.into()),
+        )]))
+    }
+
+    fn original() -> SlotFingerprint {
+        words("maria")
+    }
+
+    fn other() -> SlotFingerprint {
+        words("wei")
+    }
 
     fn run(result: RunResult, slots: SlotFingerprint) -> Run {
         Run { result, slots }
@@ -207,33 +289,45 @@ mod tests {
     fn drive(runs: &[Run]) -> (Status, Promotion) {
         let (mut s, mut p) = (Status::Shadow, Promotion::default());
         for r in runs {
-            let t = next_state(s, &p, ORIGINAL, *r);
+            let t = next_state(s, &p, &original(), r);
             s = t.status;
             p = t.promotion;
         }
         (s, p)
     }
 
+    fn entity(name: &str, id: &str) -> Entity {
+        Entity {
+            name: name.into(),
+            app: AppId::from("fixture"),
+            kind: SlotType::Contact,
+            ids: BTreeMap::from([("user_id".to_owned(), id.to_owned())]),
+            resolved_by: ResolvedBy::Tier1,
+            last_used: None,
+        }
+    }
+
     #[test]
     fn promotion_needs_a_replay_with_other_slots_then_two_clean_runs() {
         use RunResult::*;
         // Clean runs with the trace's own values do not count.
-        assert_eq!(
-            drive(&[
-                run(Clean, ORIGINAL),
-                run(Clean, ORIGINAL),
-                run(Clean, ORIGINAL)
-            ])
-            .0,
-            Status::Shadow
-        );
+        let same = [
+            run(Clean, original()),
+            run(Clean, original()),
+            run(Clean, original()),
+        ];
+        assert_eq!(drive(&same).0, Status::Shadow);
         // Replay, then one clean run: not yet.
         assert_eq!(
-            drive(&[run(Clean, OTHER), run(Clean, ORIGINAL)]).0,
+            drive(&[run(Clean, other()), run(Clean, original())]).0,
             Status::Shadow
         );
         // Replay, then two clean runs (any values): active.
-        let (s, p) = drive(&[run(Clean, OTHER), run(Clean, ORIGINAL), run(Clean, OTHER)]);
+        let (s, p) = drive(&[
+            run(Clean, other()),
+            run(Clean, original()),
+            run(Clean, other()),
+        ]);
         assert_eq!(s, Status::Active);
         assert!(p.earned());
     }
@@ -241,7 +335,11 @@ mod tests {
     #[test]
     fn runs_that_prove_nothing_change_nothing() {
         use RunResult::*;
-        let (s, p) = drive(&[run(Clean, OTHER), run(NotRun, OTHER), run(NotRun, OTHER)]);
+        let (s, p) = drive(&[
+            run(Clean, other()),
+            run(NotRun, other()),
+            run(NotRun, other()),
+        ]);
         assert_eq!(s, Status::Shadow);
         assert_eq!(p.clean_runs, 0);
         assert!(p.replay_ok);
@@ -255,26 +353,25 @@ mod tests {
                 replay_ok: true,
                 clean_runs: 5,
             };
-            let t = next_state(start, &p, ORIGINAL, run(CheckFailed, OTHER));
+            let t = next_state(start, &p, &original(), &run(CheckFailed, other()));
             assert_eq!(t.status, Status::Demoted);
             assert_eq!(t.promotion, Promotion::default());
             assert_eq!(t.reason, Reason::Demoted);
         }
-        // Promoted, then a failure, then earned again from scratch.
-        let (s, _) = drive(&[
-            run(Clean, OTHER),
-            run(Clean, OTHER),
-            run(Clean, OTHER),
-            run(CheckFailed, OTHER),
-        ]);
-        assert_eq!(s, Status::Demoted);
-        let (s, _) = drive(&[
-            run(CheckFailed, OTHER),
-            run(Clean, OTHER),
-            run(Clean, OTHER),
-            run(Clean, OTHER),
-        ]);
-        assert_eq!(s, Status::Active);
+        let promoted_then_failed = [
+            run(Clean, other()),
+            run(Clean, other()),
+            run(Clean, other()),
+            run(CheckFailed, other()),
+        ];
+        assert_eq!(drive(&promoted_then_failed).0, Status::Demoted);
+        let failed_then_earned = [
+            run(CheckFailed, other()),
+            run(Clean, other()),
+            run(Clean, other()),
+            run(Clean, other()),
+        ];
+        assert_eq!(drive(&failed_then_earned).0, Status::Active);
     }
 
     #[test]
@@ -283,32 +380,50 @@ mod tests {
             replay_ok: true,
             clean_runs: 1,
         };
-        let a = next_state(Status::Shadow, &p, ORIGINAL, run(RunResult::Clean, OTHER));
-        let b = next_state(Status::Shadow, &p, ORIGINAL, run(RunResult::Clean, OTHER));
+        let r = run(RunResult::Clean, other());
+        let a = next_state(Status::Shadow, &p, &original(), &r);
+        let b = next_state(Status::Shadow, &p, &original(), &r);
         assert_eq!(a, b);
         assert_eq!(a.reason, Reason::Promoted);
     }
 
     #[test]
-    fn fingerprints_ignore_case_and_count_entities_by_name() {
-        let texts = BTreeMap::from([("person".to_owned(), "maria garcia".to_owned())]);
-        let entity = reflex_types::Entity {
-            name: "Maria Garcia".into(),
-            app: "fixture".into(),
-            kind: reflex_types::SlotType::Contact,
-            ids: Default::default(),
-            resolved_by: reflex_types::ResolvedBy::Tier1,
-            last_used: None,
+    fn the_same_value_in_another_form_is_never_a_different_value() {
+        let maria = entity("Maria Garcia", "U3");
+        let learned = SlotFingerprint::of_bindings(
+            &BTreeMap::from([("person".to_owned(), "maria garcia".to_owned())]),
+            std::slice::from_ref(&maria),
+        );
+        let as_entity = |e: Entity| {
+            SlotFingerprint::of_values(&SlotValues::from([(
+                "person".to_owned(),
+                SlotValue::Entity(e),
+            )]))
         };
-        let values = SlotValues::from([("person".to_owned(), SlotValue::Entity(entity))]);
-        assert_eq!(
-            SlotFingerprint::of_texts(&texts),
-            SlotFingerprint::of_values(&values)
+        // Same entity under another display name: same ids, same value.
+        assert!(!as_entity(entity("Maria Garcia (work)", "U3")).differs_from(&learned));
+        // The same person as literal text: entity against words, unknown.
+        assert!(!words("Maria Garcia").differs_from(&learned));
+        assert!(!words("someone else").differs_from(&learned));
+        // An entity with no identifiers proves nothing.
+        let mut bare = entity("Wei Chen", "x");
+        bare.ids.clear();
+        assert!(!as_entity(bare).differs_from(&learned));
+        // A binding naming two entities with different ids is unknown.
+        let twins = SlotFingerprint::of_bindings(
+            &BTreeMap::from([("person".to_owned(), "maria garcia".to_owned())]),
+            &[maria.clone(), entity("Maria Garcia", "U9")],
         );
-        let other = BTreeMap::from([("person".to_owned(), "wei chen".to_owned())]);
-        assert_ne!(
-            SlotFingerprint::of_texts(&texts),
-            SlotFingerprint::of_texts(&other)
+        assert!(!as_entity(entity("Wei Chen", "U4")).differs_from(&twins));
+        // Another entity, certainly: credit.
+        assert!(as_entity(entity("Wei Chen", "U4")).differs_from(&learned));
+        // A replay in the ambiguous form earns nothing.
+        let t = next_state(
+            Status::Shadow,
+            &Promotion::default(),
+            &learned,
+            &run(RunResult::Clean, words("someone else")),
         );
+        assert_eq!(t.reason, Reason::SameSlotsBeforeReplay);
     }
 }

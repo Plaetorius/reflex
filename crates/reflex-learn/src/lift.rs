@@ -11,6 +11,7 @@
 //! any failure.
 
 use crate::check::{check_lifted, Checked, LiftOutput};
+use crate::recorder::TraceSecrets;
 use crate::risk::step_risks;
 use reflex_types::{
     now_unix_ms, CancelToken, LlmError, LlmProvider, LlmUsage, SafetyGate, SessionConfig,
@@ -179,15 +180,27 @@ impl Lifter {
         }
     }
 
-    /// Lifts `trace`. Makes no call when the trace is not verified.
-    pub fn lift(&self, trace: &Trace, cancel: &CancelToken) -> Result<Lifted, LiftError> {
+    /// Lifts `trace`, proving the answer against the run's real values
+    /// `secrets` (never sent). Makes no call when the trace is not
+    /// verified, or when `secrets` does not belong to it.
+    pub fn lift(
+        &self,
+        trace: &Trace,
+        secrets: &TraceSecrets,
+        cancel: &CancelToken,
+    ) -> Result<Lifted, LiftError> {
         if !trace.verified() {
             return Err(LiftError::NotVerified);
+        }
+        if secrets.len() != trace.steps.len() {
+            return Err(LiftError::Rejected(vec![
+                "the run's values cannot be verified".into(),
+            ]));
         }
         let risks = step_risks(trace, self.gate.as_ref());
         let (answer, usage) = self.ask(&lift_input(trace, &risks), cancel)?;
         let output = parse_output(&answer).map_err(LiftError::Malformed)?;
-        let checked = check_lifted(trace, &risks, output).map_err(LiftError::Rejected)?;
+        let checked = check_lifted(trace, secrets, &risks, output).map_err(LiftError::Rejected)?;
         Ok(Lifted { checked, usage })
     }
 

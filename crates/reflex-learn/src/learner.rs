@@ -2,6 +2,7 @@
 
 use crate::lift::{LiftError, Lifter};
 use crate::promote::SlotFingerprint;
+use crate::recorder::TraceSecrets;
 use reflex_plan::REDACTED;
 use reflex_types::{
     CancelToken, Entity, LlmUsage, Routine, RoutineId, Status, Store, StoreError, Trace,
@@ -88,12 +89,17 @@ impl Learner {
     /// lifts it with one model call, and stores the checked routine in
     /// shadow under a fresh id. A trace that is not verified is refused
     /// before anything is written or sent.
-    pub fn learn(&self, trace: &Trace, cancel: &CancelToken) -> Result<Learned, LearnError> {
+    pub fn learn(
+        &self,
+        trace: &Trace,
+        secrets: &TraceSecrets,
+        cancel: &CancelToken,
+    ) -> Result<Learned, LearnError> {
         if !trace.verified() {
             return Err(LiftError::NotVerified.into());
         }
         let entities_written = write_entities(self.store.as_ref(), trace)?;
-        let lifted = self.lifter.lift(trace, cancel)?;
+        let lifted = self.lifter.lift(trace, secrets, cancel)?;
         let mut routine = lifted.checked.routine;
         routine.id = self.free_id(&routine.id)?;
         debug_assert_eq!(routine.status, Status::Shadow);

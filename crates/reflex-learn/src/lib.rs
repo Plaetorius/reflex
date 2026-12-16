@@ -33,7 +33,7 @@ pub use check::{check_lifted, Checked, LiftOutput};
 pub use learner::{write_entities, LearnError, Learned, Learner};
 pub use lift::{lift_input, parse_output, system_prompt, LiftConfig, LiftError, Lifted, Lifter};
 pub use promote::{next_state, record_run, Reason, Run, RunResult, SlotFingerprint, Transition};
-pub use recorder::TraceRecorder;
+pub use recorder::{TraceRecorder, TraceSecrets};
 pub use risk::step_risks;
 
 #[cfg(test)]

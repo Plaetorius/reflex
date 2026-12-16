@@ -23,9 +23,15 @@ Safety rules enforced:
 - Every step of the routine is a step the trace performed, in order, with the
   check that passed (same predicate once rendered). No step added, dropped or
   changed; no unchecked or model-checked step.
-- A risky step keeps its risk label (`menu` cannot replace it). A routine with
-  a risky step is never `reversible`, and promotion never touches steps, so an
+- A risky step keeps its risk label (`menu` cannot replace it). A learned
+  routine is never `reversible`, and promotion never touches steps, so an
   active routine still confirms that step on every run.
+- Steps, typed text and the slot mapping are proven against the run's real
+  values (`TraceSecrets`, in memory only, never sent or stored); without them
+  nothing is lifted. Only selector roles and titles compare without regard to
+  case; URLs, chords, call names, identifiers and typed text compare exactly.
+- Promotion compares slot values in one canonical form (entity: app and ids;
+  text: normalized words); an uncertain comparison counts as the same value.
 - No typed text, window content or secure value is stored: typed text is a
   slot placeholder only; no routine text may hold a request slot value, a trace
   slot value or an entity name or identifier outside a placeholder; the goal
