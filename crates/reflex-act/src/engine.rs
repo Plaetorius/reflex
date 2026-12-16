@@ -80,6 +80,15 @@ struct RunState {
     tree_before_input: std::cell::RefCell<Option<(Option<AppId>, Option<AxTree>)>>,
     /// Something was delivered in this run: a tree read before is stale.
     delivered: std::cell::Cell<bool>,
+    /// The actions of the route's steps after the one running, unrendered;
+    /// `None` when they are not known (a streamed plan step). Decides
+    /// whether a late copy of a re-sent input could undo a later step
+    /// ([`resend_is_safe`]).
+    later: std::cell::RefCell<Option<Vec<StepAction>>>,
+    /// A step's first check timed out in this run: an input may have been
+    /// applied late, so a goal that passed is read once more after a
+    /// settle before the run reports success.
+    timed_out: std::cell::Cell<bool>,
 }
 
 impl RunState {
@@ -2110,6 +2119,9 @@ fn check_and_recover(
         passed,
     };
     let mut outcome = wait_check(exec, app, predicate, timeout, cancel);
+    if matches!(outcome, CheckOutcome::TimedOut) {
+        d.sc.run.timed_out.set(true);
+    }
     let mut late_rechecked = false;
     loop {
         d.unreadable = false;
@@ -2167,7 +2179,7 @@ fn check_and_recover(
         // timeout cannot tell a lost input from one the app has not applied
         // yet. Only an action whose second delivery equals the first is
         // sent again ([`resend_is_idempotent`]).
-        let idempotent = resend_is_idempotent(delivery.action);
+        let idempotent = resend_is_safe(&step.action, d.sc.run.later.borrow().as_deref());
         // The first input right after the engine brought the app forward
         // may have been dropped while the app was not ready, even when
         // other parts of the screen moved: sent once more under the same
@@ -2276,20 +2288,30 @@ fn check_and_recover(
     }
 }
 
-/// True when delivering `action` a second time leaves the same state as
-/// delivering it once, also when the first delivery lands late: opening or
-/// launching (the app or the URL is there once), focusing an element, and
-/// setting a value. Typed text, key presses (a toggle, `delete`,
-/// `shift+tab`, arrows), accessibility presses, menu choices, scrolls,
-/// clicks, quits and calls are never sent twice by the retry rule.
-pub(crate) fn resend_is_idempotent(action: &StepAction) -> bool {
-    matches!(
-        action,
-        StepAction::Open(_)
-            | StepAction::Launch(_)
-            | StepAction::AxFocus(_)
-            | StepAction::AxSet { .. }
-    )
+/// True when `action` may be delivered a second time after its check
+/// timed out on an unchanged state: a late copy of the first delivery,
+/// landing at any later point of the run, cannot change the end state.
+/// `later` holds the actions of the route's steps after this one (`None`:
+/// not known, as for a streamed plan step).
+///
+/// - `launch`: a running app launched again stays as it is.
+/// - `ax_focus`: only when every later step is typed text, which leaves
+///   the focus where it is (a late focus then moves nothing).
+/// - `ax_set`: only as the route's last step (a late copy sets the same
+///   value; before a later step it could undo that step).
+///
+/// Never: `open` (a link can have effects of its own, and a late reset
+/// undoes the steps after it), typed text, key presses, accessibility
+/// presses, menu choices, scrolls, clicks, quits and calls.
+pub(crate) fn resend_is_safe(action: &StepAction, later: Option<&[StepAction]>) -> bool {
+    match action {
+        StepAction::Launch(_) => true,
+        StepAction::AxFocus(_) => {
+            later.is_some_and(|l| l.iter().all(|a| matches!(a, StepAction::Type(_))))
+        }
+        StepAction::AxSet { .. } => later.is_some_and(<[StepAction]>::is_empty),
+        _ => false,
+    }
 }
 
 /// A short name of the action's kind, for a note. Holds no text.
@@ -2735,6 +2757,8 @@ fn run_routine_inner(
                 reversible: routine.reversible,
                 route: Some(index),
             };
+            *run_state.later.borrow_mut() =
+                Some(steps[i + 1..].iter().map(|s| s.action.clone()).collect());
             let outcome = execute(exec, step, slots, &sc, cancel);
             if outcome.deliveries > 0 {
                 run_state.delivered();
@@ -2816,6 +2840,19 @@ fn run_routine_inner(
             (Some(goal), Some(app)) => {
                 let timeout = exec.config.check_timeout;
                 match wait_check(exec, app, goal, timeout, cancel) {
+                    CheckOutcome::Passed { .. } if run_state.timed_out.get() => {
+                        let done = reflex_types::now_unix_ms();
+                        match settled_goal(exec, app, goal, cancel, &mut out.notes) {
+                            Ok(()) => {
+                                facts.done_unix_ms = Some(done);
+                                RunStatus::Done
+                            }
+                            Err(explanation) if facts.risky_delivered => {
+                                RunStatus::DeliveredGoalUnverified { explanation }
+                            }
+                            Err(explanation) => RunStatus::GoalNotReached { explanation },
+                        }
+                    }
                     CheckOutcome::Passed { .. } => {
                         facts.done_unix_ms = Some(reflex_types::now_unix_ms());
                         RunStatus::Done
@@ -2879,6 +2916,45 @@ fn run_routine_inner(
         return (finish_run(out, end, start), facts);
     }
     (finish_run(out, RunStatus::NoRoute, start), facts)
+}
+
+/// The longest settle before a goal is read once more ([`settled_goal`]).
+pub(crate) const SETTLE_CAP: Duration = Duration::from_millis(500);
+
+/// After a run in which a step's first check timed out, the goal that
+/// passed is read once more after a settle (the check timeout, at most
+/// [`SETTLE_CAP`]): an input applied late may land after a later step and
+/// undo it. `Err` with an explanation when the goal is not proven then.
+fn settled_goal(
+    exec: &Executor,
+    app: &AppId,
+    goal: &Predicate,
+    cancel: &CancelToken,
+    notes: &mut Vec<String>,
+) -> Result<(), String> {
+    let settle = exec.config.check_timeout.min(SETTLE_CAP);
+    let started = Instant::now();
+    while started.elapsed() < settle {
+        if cancel.is_cancelled() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10).min(settle));
+    }
+    let truth = truth_now(exec, Some(app), goal);
+    notes.push(format!(
+        "a check timed out in this run: the goal was read again after {} ms: {}",
+        settle.as_millis(),
+        truth_word(Some(truth))
+    ));
+    if truth == Truth::True {
+        Ok(())
+    } else {
+        Err(format!(
+            "the goal held, but after a settle of {} ms it is {}: an input may have been applied late",
+            settle.as_millis(),
+            truth_word(Some(truth))
+        ))
+    }
 }
 
 /// A running app that shows no main window yet (a hidden launch by

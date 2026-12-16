@@ -8,20 +8,16 @@ use reflex_match::{Action, Decision, Frames, MatchConfig, Matcher};
 use reflex_types::{Routine, RoutineId};
 
 /// The user's apps.
+/// A matcher with the corpus's installed apps: `data/misheard_apps.json`,
+/// also read by the bench.
 fn apps() -> Matcher {
-    with_apps(&[
-        ("Slack", "com.tinyspeck.slackmacgap"),
-        ("iTerm", "com.googlecode.iterm2"),
-        ("Calendar", "com.apple.iCal"),
-        ("Brave Browser", "com.brave.Browser"),
-        ("T3 Code", "com.t3tools.t3code"),
-        ("Music", "com.apple.Music"),
-        ("Obsidian", "md.obsidian"),
-        ("UTM", "com.utmapp.UTM"),
-        ("Activity Monitor", "com.apple.ActivityMonitor"),
-        ("Cap", "so.cap.desktop"),
-        ("Notes", "com.apple.Notes"),
-    ])
+    let list = reflex_match::bench::parse_misheard_apps(reflex_match::bench::MISHEARD_APPS)
+        .expect("misheard apps");
+    let pairs: Vec<(&str, &str)> = list
+        .iter()
+        .map(|a| (a.name.as_str(), a.bundle_id.as_str()))
+        .collect();
+    with_apps(&pairs)
 }
 
 const DAY: &str = "calendar.view_day";

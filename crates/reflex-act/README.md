@@ -477,30 +477,37 @@ When the check times out or errors:
 
 1. Re-read fresh state. If the postcondition holds on it, the step passed
    late (`passed_late`, no retry).
-2. Otherwise retry the step once, only if sending it twice equals sending
-   it once (D17 as amended after H10): `open`, `launch`, `ax_focus` and
-   `ax_set` (`engine::resend_is_idempotent`). A state unchanged at the
-   timeout cannot tell a lost input from one the app has not applied yet;
-   a retried input that then lands late too must leave the same state.
-   Also required: the step is reversible (the gate said `Allow`, no
+2. Otherwise retry the step once, only if a late copy of the first
+   delivery, landing at any later point of the run, cannot change the end
+   state (D17 as amended after H10; `engine::resend_is_safe`). A state
+   unchanged at the timeout cannot tell a lost input from one the app has
+   not applied yet, and a late copy may land after a later step:
+   - `launch`: always (a running app launched again stays as it is);
+   - `ax_focus`: only when every later step of the route is typed text
+     (a late focus then moves nothing);
+   - `ax_set`: only as the route's last step (a late copy sets the same
+     value; before a later step it could undo that step).
+   Unknown later steps (a streamed plan step) allow only `launch`. Also
+   required: the step is reversible (the gate said `Allow`, no
    confirmation was shown, the step declares no risk) and the precondition
    still holds: the fresh tree equals the tree read just before delivery,
-   ignoring the capture time, so the action visibly had no effect. Before
-   the retry the target is resolved again and must have the identity that
-   was gated. The record shows `retries: 1` and the outcome a note.
-3. Any other action on an unchanged state is never sent twice: typed text,
-   key presses (toggles, `delete`, `shift+tab`, arrows, `return`),
-   accessibility presses (a toggle, a button, a row), `choose`, `scroll`,
-   `click`, `quit` and calls. Instead the check is waited for once more
-   (one more check timeout, what a retry's check would have taken; note
-   "... is not sent twice (a late input would apply twice): waiting once
-   more"). A late input that lands then passes the step with one delivery.
-   A plain press of a non-toggle control is not retried either: whether
-   pressing it twice is harmless cannot be told from the tree.
+   ignoring the capture time. Before the retry the target is resolved
+   again and must have the identity that was gated. The record shows
+   `retries: 1` and the outcome a note.
+3. Any other step on an unchanged state is never sent twice: `open` (a
+   link can have effects of its own, and a late reset undoes the steps
+   after it), typed text, key presses (toggles, `delete`, `shift+tab`,
+   arrows, `return`), accessibility presses (a toggle, a button, a row),
+   `choose`, `scroll`, `click`, `quit`, calls, and a set or focus that
+   later steps could be undone by. Instead the check is waited for once
+   more (one more check timeout, what a retry's check would have taken;
+   note "... is not sent twice (a late input would apply twice): waiting
+   once more"). A late input that lands then passes the step with one
+   delivery. A plain press of a non-toggle control is not retried either:
+   whether pressing it twice is harmless cannot be told from the tree.
 4. The resend of the first input after the engine brought the app forward
-   (`first_key_lost`) follows the same rule: only an idempotent action is
-   sent again, so a key press or a menu press lost while the app was not
-   ready now fails its check instead of being resent.
+   (`first_key_lost`) follows the same rule, so a key press or a menu
+   press lost while the app was not ready fails its check.
 5. If that also fails: `CheckFailed` with an explanation of expected versus
    seen (from `reflex_ax::explain`; after writing into a secure or unknown
    target only the redacted predicate is shown, not the values on screen,
@@ -508,12 +515,17 @@ When the check times out or errors:
    layer). The routine stops with `escalate` and `demote`
    set.
 
+**Settle.** When any step's first check timed out in a run, a goal that
+passed is read once more after a settle (the check timeout, at most
+`SETTLE_CAP`, 500 ms) before the run reports success: an input applied
+late may land after a later step. Not proven then: `GoalNotReached` (or
+`DeliveredGoalUnverified` after a risky step), explanation naming the
+settle. A routine without a goal is not settled.
+
 Never retried: a step that showed a confirmation, a step with a risk label,
-a step after which the state changed, and any action that is not
-idempotent. Known gap: an idempotent action that lands late after the
-*next* step ran can still undo it (bench `inject --fault late:300`:
-`c-reset-and-open-wei`, where a late `open reset` lands after `open user`).
-Tests: tests/late_input.rs.
+a step after which the state changed, and any step a late copy of which
+could change the end state. Tests: tests/late_input.rs (each class, the
+bench's interleaved `c-reset-and-open-wei` case, the settle).
 
 `RunOutcome` flags: `CheckFailed` and `GoalNotReached` escalate and demote.
 `DeliveredGoalUnverified` demotes and never escalates. `NoRoute` and a

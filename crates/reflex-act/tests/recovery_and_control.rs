@@ -374,13 +374,22 @@ fn late_pass_recovery_and_retry_rules_are_observable() {
         if drops == 1 && expected_calls == 1 {
             action = action.with_risk("send");
         }
-        let result = executor.run_step(
-            &action,
+        // A set is re-sent only as a route's last step (a late copy cannot
+        // undo a later step), so it runs as a one-step routine.
+        let routine = Routine {
+            reversible: action.risk.is_none(),
+            routes: vec![Route::Ui {
+                steps: vec![action],
+            }],
+            ..link_routine()
+        };
+        let run = executor.run_routine(
+            &routine,
             &SlotValues::new(),
             &context(),
-            0,
             &CancelToken::new(),
         );
+        let result = run.steps.last().unwrap().clone();
         assert_eq!(result.status == StepStatus::Done, expected);
         assert_eq!(wrapper.calls.load(Ordering::SeqCst), expected_calls);
         assert_eq!(result.record.retries, u32::from(expected_calls == 2));

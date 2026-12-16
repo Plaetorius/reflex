@@ -25,6 +25,9 @@ pub const UTTERANCES: &str = include_str!("../data/utterances.jsonl");
 /// Short commands the speech model misheard in real use, with what was
 /// meant ([`parse_misheard`]).
 pub const MISHEARD: &str = include_str!("../data/misheard.jsonl");
+/// The installed apps the misheard corpus's matcher knows:
+/// `data/misheard_apps.json`, read with [`parse_misheard_apps`].
+pub const MISHEARD_APPS: &str = include_str!("../data/misheard_apps.json");
 
 /// The benchmark data could not be read.
 #[derive(Debug, Error)]
@@ -152,6 +155,36 @@ pub fn parse_misheard(jsonl: &str) -> Result<Vec<MisheardLine>, BenchError> {
             })
         })
         .collect()
+}
+
+/// One installed app of the misheard corpus.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MisheardApp {
+    /// Display name, as the system lists it.
+    pub name: String,
+    /// Bundle identifier.
+    pub bundle_id: String,
+}
+
+#[derive(Deserialize)]
+struct MisheardApps {
+    apps: Vec<MisheardApp>,
+}
+
+/// Parses `misheard_apps.json`: an object with a `note` and an `apps`
+/// array. An empty list is an error.
+pub fn parse_misheard_apps(json: &str) -> Result<Vec<MisheardApp>, BenchError> {
+    let parsed: MisheardApps = serde_json::from_str(json).map_err(|source| BenchError::Json {
+        what: "misheard apps".into(),
+        source,
+    })?;
+    if parsed.apps.is_empty() {
+        return Err(BenchError::Json {
+            what: "misheard apps".into(),
+            source: serde::de::Error::custom("the list is empty"),
+        });
+    }
+    Ok(parsed.apps)
 }
 
 /// The transcript events of a spoken utterance, simulated: one partial per
@@ -507,6 +540,15 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn misheard_apps_parse_and_an_empty_list_is_refused() {
+        let apps = parse_misheard_apps(MISHEARD_APPS).unwrap();
+        assert_eq!(apps.len(), 11);
+        assert!(apps.iter().any(|a| a.bundle_id == "com.googlecode.iterm2"));
+        assert!(parse_misheard_apps(r#"{"note": "", "apps": []}"#).is_err());
+        assert!(parse_misheard_apps(r#"{"apps": [{"name": "x"}]}"#).is_err());
+    }
 
     #[test]
     fn shipped_data_parses() {

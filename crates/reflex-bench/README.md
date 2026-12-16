@@ -31,7 +31,7 @@ existed, or without `ActionRecord.skipped`, still read. Tests:
 | Confirmation metrics | done |
 | Route learning check (`routes`) | done: the faster route goes first after 3 successes |
 | Reaction benchmark | done (time-to-done column included) |
-| H10 failure injection | done for dropped input; `late:MS` runs, but see the open finding below |
+| H10 failure injection | done for dropped and late (`late:MS`) input |
 | H13 on the fixture (`h13`) | runs end to end on a **simulated** cost model with a policy-driven decision source. **Unfinished:** the real matcher (`reflex-match`) is not plugged in behind `DecisionSource`, and PREPARE is simulated by `CostSink`, not by the executor's `Executor::prepare` and `AppControl` |
 | Real-app target | not built; it plugs in behind `target::Target` |
 
@@ -259,10 +259,10 @@ Informs: H10, D51.
 |---|---:|---:|---|
 | faulted runs (a delivery dropped or delayed) | 73 | - | measured |
 | checks the executor saw fail | 69 | - | measured |
-| recovered: run reported success, goal true after | 42.5% (31/73) | 73 | measured |
+| recovered: run reported success, goal true after | 16.4% (12/73) | 73 | measured |
 | run reported success, goal NOT true after (must be 0) | 0 | 73 | measured |
-| run reported failure (failed visibly) | 42 | 73 | measured |
-| steps whose input was sent again | 27 | - | measured |
+| run reported failure (failed visibly) | 61 | 73 | measured |
+| steps whose input was sent again | 8 | - | measured |
 | irreversible steps retried (must be 0) | 0 | - | measured |
 
 - A goal that could not be read after the run counts as not true.
@@ -276,11 +276,11 @@ Informs: H10, D51.
 | metric | value | n | basis |
 |---|---:|---:|---|
 | faulted runs (a delivery dropped or delayed) | 73 | - | measured |
-| checks the executor saw fail | 28 | - | measured |
-| recovered: run reported success, goal true after | 97.3% (71/73) | 73 | measured |
-| run reported success, goal NOT true after (must be 0) | 1 | 73 | measured |
+| checks the executor saw fail | 9 | - | measured |
+| recovered: run reported success, goal true after | 98.6% (72/73) | 73 | measured |
+| run reported success, goal NOT true after (must be 0) | 0 | 73 | measured |
 | run reported failure (failed visibly) | 1 | 73 | measured |
-| steps whose input was sent again | 27 | - | measured |
+| steps whose input was sent again | 8 | - | measured |
 | irreversible steps retried (must be 0) | 0 | - | measured |
 
 - A goal that could not be read after the run counts as not true.
@@ -430,23 +430,26 @@ reversible (`open-maria-search-return` step 2, a `return` in the search
 field, the suite's one known false confirmation; `type-password` step 0,
 typing into a secure field).
 
-After D51 (only open, launch, `ax_focus` and `ax_set` are re-sent), run
-with this working tree on a busy machine (counts do not depend on load):
+After D51 as narrowed in `reflex-act` (a step is re-sent only when a late
+copy landing at any later point of the run cannot change the end state: a
+launch, an `ax_focus` followed only by typing, an `ax_set` as the route's
+last step; an open is never re-sent; a run in which a check timed out reads
+its goal again after a settle), run with this working tree on a busy
+machine (counts do not depend on load):
 
 | `reflex-bench inject` | dropped | late:300 |
 |---|---|---|
 | faulted runs | 50 | 50 |
-| checks the executor saw fail | 49 | 16 |
-| re-sent and recovered | 15 | 15 |
-| run reported success, goal true after | 16 | 49 |
+| checks the executor saw fail | 49 | 6 |
+| re-sent and recovered | 5 | 5 |
+| run reported success, goal true after | 6 | 49 |
 | run reported success, goal not true after | 0 | 0 |
-| run reported failure (failed visibly) | 34 | 1 |
+| run reported failure (failed visibly) | 44 | 1 |
 | irreversible steps retried | 0 | 0 |
 
 These 50 runs cover only the first 50 of the 81 checked tier 1 steps; the
 results command injects every one of them once (73 faulted, see above),
-which reaches `c-reset-and-open-wei`, the one run that still reports
-success with its goal not true under late delivery.
+which includes `c-reset-and-open-wei`.
 
 **H13**: `reflex-bench h13`, 30 requests, simulated cost model: cold_launch
 800 ms, connection 300 ms, response_delay 30 ms per action, partial_latency
@@ -467,14 +470,18 @@ against 906 ms).
 
 ## Open finding
 
-**A late "open" can still undo the next step (D51 leaves it open).** In
-`c-reset-and-open-wei`, step 0 opens `reflexfixture://reset`. Delivered
-late, its check times out with the state unchanged; an open is re-sent
-(D51 allows it: opening twice equals opening once), the check passes, step
-1 opens Wei's conversation, and then the first, late reset lands and
-closes it. The run reports success; the goal is false. Found by the
-`inject.late` section of `results` (1 of 73 faulted runs) and by
-`reflex-bench inject --fault late:300 --failures 81`.
+None open.
+
+**Fixed: a late "open" undid the next step.** In `c-reset-and-open-wei`,
+step 0 opens `reflexfixture://reset`. Delivered late, its check timed out
+with the state unchanged; the open was re-sent, step 1 opened Wei's
+conversation, and then the first, late reset landed and closed it while
+the run reported success. `reflex-act` no longer re-sends an open (nor a
+set or focus that later steps could be undone by): the step waits one more
+check timeout (the late reset lands then and the run goes on), else fails
+visibly. A run in which a check timed out also reads its goal once more
+after a settle before reporting success. `inject.late`: 0 of 73 runs
+report success with the goal false.
 
 **Fixed: a late input applied twice (D51).** Under D17 the executor read a
 state unchanged at the check timeout as "the input was lost" and re-sent
@@ -488,8 +495,8 @@ fixture world were not. D51 re-sends only open, launch, `ax_focus` and
 check visibly. `tests/late_delivery.rs` reproduces it without timing (a
 sink holds the input and releases it after the run) and now passes.
 
-Cost, from the tables above: dropped inputs recover far less often (16 of
-50 against 40 of 50 under D17; 31 of 73 over every step), and fail
+Cost, from the tables above: dropped inputs recover far less often (6 of
+50 against 40 of 50 under D17; 12 of 73 over every step), and fail
 visibly instead.
 
 ## Design

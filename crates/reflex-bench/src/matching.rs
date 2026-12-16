@@ -12,8 +12,8 @@
 //!   [`reflex_match::bench::report`]. Scored twice: no app in front (a typed
 //!   request) and the expected routine's app in front.
 //! - **Misheard corpus**: `reflex_match::bench::MISHEARD` (short commands
-//!   the speech model misheard, with what was meant), with the installed
-//!   apps of the `reflex-match` misheard test ([`misheard_apps`]). Scored as
+//!   the speech model misheard, with what was meant), with its installed
+//!   apps, `reflex_match::bench::MISHEARD_APPS` ([`misheard_apps`]). Scored as
 //!   the test does: with Calendar in front, then with no app in front.
 //!
 //! Time to decision is the wall time of one `Matcher::on_event` call, on
@@ -27,10 +27,6 @@ use reflex_types::{AppId, Routine, Store, TranscriptUpdate};
 use serde::Serialize;
 use std::sync::Arc;
 use std::time::Instant;
-
-/// The misheard test file of `reflex-match`, read only for its list of
-/// installed apps ([`misheard_apps`]).
-pub const MISHEARD_SOURCE: &str = include_str!("../../reflex-match/tests/misheard.rs");
 
 /// Start of the first simulated utterance, Unix milliseconds.
 const T0: u64 = 1_765_800_000_000;
@@ -167,49 +163,19 @@ pub fn misheard() -> Result<Misheard, String> {
         .map(|l| (l.heard, l.meant))
         .collect();
     Ok(Misheard {
-        apps: misheard_apps(MISHEARD_SOURCE)?,
+        apps: misheard_apps()?,
         lines,
     })
 }
 
-/// The first string literal in `s` and the rest after it. No escapes are
-/// handled: the list's literals have none, and one with a backslash is
-/// refused.
-fn literal(s: &str) -> Option<(&str, &str)> {
-    let start = s.find('"')? + 1;
-    let end = s[start..].find('"')? + start;
-    let lit = &s[start..end];
-    (!lit.contains('\\')).then_some((lit, &s[end + 1..]))
-}
-
-/// The installed apps of the misheard test's matcher: the
-/// `with_apps(&[...])` list in `fn apps()` of the test file.
-///
-/// Fallback: `reflex-match` exports the corpus lines (`bench::MISHEARD`)
-/// but not this list, which the lines' routines depend on (the generated
-/// "open X" and "quit X" routines and the app names heard). It is read
-/// from the test's source until `reflex-match` exports it. Any line of the
-/// block that is not a comment and not a `("name", "bundle id")` entry is
-/// an error, so a change of the file's shape fails loudly.
-pub fn misheard_apps(source: &str) -> Result<Vec<(String, String)>, String> {
-    let mut lines = source.lines().skip_while(|l| !l.contains("fn apps()"));
-    if lines.next().is_none() {
-        return Err("misheard apps: `fn apps()` not found in the test file".into());
-    }
-    let mut apps = Vec::new();
-    for l in lines.take_while(|l| l.trim() != "])").map(str::trim) {
-        if l.is_empty() || l.starts_with("//") || l.starts_with("with_apps(&[") {
-            continue;
-        }
-        let bad = || format!("misheard apps: bad line {l:?}");
-        let (name, rest) = literal(l).ok_or_else(bad)?;
-        let (bundle, _) = literal(rest).ok_or_else(bad)?;
-        apps.push((name.to_owned(), bundle.to_owned()));
-    }
-    if apps.is_empty() {
-        return Err("misheard apps: the list is empty".into());
-    }
-    Ok(apps)
+/// The installed apps of the misheard corpus's matcher:
+/// `reflex_match::bench::MISHEARD_APPS`, as `(name, bundle id)`.
+pub fn misheard_apps() -> Result<Vec<(String, String)>, String> {
+    Ok(bench::parse_misheard_apps(bench::MISHEARD_APPS)
+        .map_err(|e| format!("misheard apps: {e}"))?
+        .into_iter()
+        .map(|a| (a.name, a.bundle_id))
+        .collect())
 }
 
 /// How the misheard lines ended with one app in front.
@@ -317,14 +283,9 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_app_list_fails_loudly() {
-        let src = "fn apps() -> Matcher {\n    with_apps(&[\n        (\"N\", \"b.id\"),\n        other(),\n    ])\n}\n";
-        assert!(misheard_apps(src).unwrap_err().contains("bad line"));
-        let ok = src.replace("        other(),\n", "");
-        assert_eq!(
-            misheard_apps(&ok).unwrap(),
-            vec![("N".into(), "b.id".into())]
-        );
-        assert!(misheard_apps("fn other() {}").is_err());
+    fn the_misheard_apps_come_from_reflex_match() {
+        let apps = misheard_apps().unwrap();
+        assert!(!apps.is_empty());
+        assert!(apps.iter().any(|(n, _)| n == "Calendar"));
     }
 }

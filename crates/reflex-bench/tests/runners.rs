@@ -442,7 +442,8 @@ fn injection_counts_add_up_and_irreversible_steps_are_never_retried() {
         assert_eq!(row.retries, 0);
         assert_eq!(row.deliveries, 1);
     }
-    // A dropped reversible step with unchanged state is retried and recovers.
+    // A dropped open is not sent again (D17 amended: a late copy could
+    // land after a later step), so it escalates with one delivery.
     let open: Vec<_> = r
         .rows
         .iter()
@@ -450,7 +451,7 @@ fn injection_counts_add_up_and_irreversible_steps_are_never_retried() {
         .collect();
     assert!(open
         .iter()
-        .all(|row| row.outcome == InjectOutcome::Recovered && row.retries == 1));
+        .all(|row| row.outcome == InjectOutcome::EscalatedNoRetry && row.retries == 0));
     assert_eq!(r.irreversible_retried, 0);
     // The same, read back from the records.
     let log = read_logs(&[&path]).unwrap();
@@ -461,7 +462,11 @@ fn injection_counts_add_up_and_irreversible_steps_are_never_retried() {
         0
     );
     assert_eq!(log.actions().filter(|a| a.injected).count(), r.rows.len());
-    assert!(r.recovered_by_retry > 0 && r.escalated > 0);
+    // The small corpus holds no step safe to send again (a launch, a focus
+    // before typing only, a set as the last step), so nothing recovers by
+    // a retry; everything that failed is visible.
+    assert_eq!(r.recovered_by_retry, 0);
+    assert!(r.escalated > 0);
 }
 
 #[test]

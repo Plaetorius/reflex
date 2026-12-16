@@ -174,7 +174,9 @@ routine asks. `NEGATIONS` is unchanged.
     confirmation.
   - Corpus of real misheard commands: `data/misheard.jsonl`, one
     `{"heard", "meant"}` per line (`meant` null: nothing may fire), exposed
-    as `bench::MISHEARD` and read with `bench::parse_misheard`. The test
+    as `bench::MISHEARD` and read with `bench::parse_misheard`. Its
+    matcher's installed apps: `data/misheard_apps.json`, as
+    `bench::MISHEARD_APPS`, read with `bench::parse_misheard_apps`. The test
     `tests/misheard.rs` runs it
     (`cargo test -p reflex-match --test misheard -- --nocapture` prints the
     table).
