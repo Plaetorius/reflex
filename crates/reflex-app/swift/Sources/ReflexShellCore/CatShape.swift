@@ -28,10 +28,12 @@ public enum CatShape {
             // stay inside the head, so the ear never comes away from it.
             let pivot = CGPoint(x: side * 5.5, y: 4.6)
             let deg = max(-30, min(60, angle))
-            let a = -side * deg * .pi / 180
+            // A fold turns the tip less than the pose asks, so a flattened ear
+            // still shows above the head.
+            let a = -side * (deg > 0 ? deg * 0.6 : deg) * .pi / 180
             // A folded ear also lies lower, so its tip stays over the head
             // and never sticks out as a spike beside it.
-            let fold = 1 - 0.4 * max(0, deg) / 45
+            let fold = 1 - 0.25 * max(0, deg) / 45
             let dx = side * 2.1 * fold, dy = h * fold
             let tip = CGPoint(x: pivot.x + dx * cos(a) - dy * sin(a), y: pivot.y + dx * sin(a) + dy * cos(a))
             let tri = CGMutablePath()

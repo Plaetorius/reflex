@@ -234,8 +234,8 @@ public enum Buddy {
             p.eyeScale = 0.8
             p.look = CGVector(dx: 0, dy: -1.2)
             p.tilt = reduced ? 0 : -5
-            p.earLeft = 42
-            p.earRight = 42
+            p.earLeft = 32
+            p.earRight = 32
         case .asleep:
             p.eyes = .closed
             p.sleepZ = true

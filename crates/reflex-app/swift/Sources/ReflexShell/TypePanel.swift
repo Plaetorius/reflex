@@ -911,6 +911,10 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         resultShown = !line.text.isEmpty || shown.said != nil
         if !resultShown { refreshLineText() }
         if resultShown {
+            // The width is held only while words are still arriving or the
+            // engine works, so the pill does not jitter. A result fits its
+            // own text: an earlier, longer line never leaves it stretched.
+            if line.style != .listening && line.style != .progress { widthHold.reset() }
             lineFloor = widthHold.width(naturalLineWidth, now: renderMode ? 0 : CACurrentMediaTime())
         }
         flowIn(words, small)
