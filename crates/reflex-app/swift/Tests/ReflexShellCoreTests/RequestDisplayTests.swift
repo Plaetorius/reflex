@@ -394,3 +394,124 @@ final class MicrophoneLineTests: XCTestCase {
         XCTAssertNil(d.status(.failed, line: "No match", dryRun: true)?.action)
     }
 }
+
+/// What the user said and what Reflex does are two parts of the line,
+/// never one: the words stay the user's from the first partial to the end.
+final class SaidAndDoneTests: XCTestCase {
+    private func spoken(_ d: inout RequestDisplay, _ words: [String]) {
+        _ = d.status(.listening, line: "Listening", dryRun: false)
+        for w in words { _ = d.partial(w) }
+        _ = d.status(.working, line: "Working", dryRun: false)
+    }
+
+    func testIntendedKeepsTheWordsApart() {
+        var d = RequestDisplay()
+        spoken(&d, ["switch", "switch back"])
+        let l = d.intendedOutcome("Open Grok Bot")
+        XCTAssertEqual(l.text, "Open Grok Bot")
+        XCTAssertEqual(l.said?.text, "switch back")
+        XCTAssertEqual(l.plain, "\u{201C}switch back\u{201D} \u{2192} Open Grok Bot")
+        let end = d.status(.done, line: "Done in 40 ms", dryRun: false)
+        XCTAssertEqual(end?.text, "Done in 40 ms")
+        XCTAssertEqual(end?.said?.text, "switch back")
+    }
+
+    func testIntendedBeforeTheFinalTranscript() {
+        // The engine may decide on a partial: the final words still replace
+        // the partial ones, and Reflex's part stays.
+        var d = RequestDisplay()
+        spoken(&d, ["open my"])
+        _ = d.intendedOutcome("Open Notes")
+        let l = d.heard("open my notes")
+        XCTAssertEqual(l.text, "Open Notes")
+        XCTAssertEqual(l.said?.text, "open my notes")
+    }
+
+    func testCorrectionStaysMarked() {
+        var d = RequestDisplay()
+        spoken(&d, ["open my notes in obsidion"])
+        let l = d.heard("open my notes in Obsidian",
+                        parts: [CorrectedPart(text: "open my notes in ", heard: nil),
+                                CorrectedPart(text: "Obsidian", heard: "obsidion")])
+        XCTAssertEqual(l.said?.parts, [SaidPart("open my notes in "), SaidPart("Obsidian", corrected: true)])
+        XCTAssertEqual(l.text, "")
+        XCTAssertEqual(d.intendedOutcome("Open Obsidian").said?.hasCorrections, true)
+    }
+
+    func testTypedRequestHasNoWordsFromTheLastOne() {
+        var d = RequestDisplay()
+        spoken(&d, ["switch back"])
+        _ = d.status(.done, line: "Done", dryRun: false)
+        _ = d.status(.working, line: "Working", dryRun: false)
+        XCTAssertNil(d.intendedOutcome("Open Notes").said)
+    }
+
+    func testSameSentenceShowsOnce() {
+        XCTAssertTrue(TwoPartLine.same("open safari", "Open Safari."))
+        XCTAssertTrue(TwoPartLine.same("Open  Safari!", "open safari"))
+        XCTAssertFalse(TwoPartLine.same("switch back", "Back to Grok"))
+        XCTAssertFalse(TwoPartLine.same("", ""))
+        let once = DisplayLine(text: "Open Safari", style: .normal, hideAfter: nil, said: Said("open safari"))
+        XCTAssertEqual(TwoPartLine.parts(once).action, "")
+        XCTAssertEqual(once.plain, "\u{201C}open safari\u{201D}")
+        // The result after it is not the same, so both show.
+        let done = DisplayLine(text: "Done in 12 ms", style: .success, hideAfter: nil, said: Said("open safari"))
+        XCTAssertEqual(TwoPartLine.parts(done).action, "Done in 12 ms")
+        // Blank words: only Reflex's part.
+        let blank = DisplayLine(text: "Working…", style: .progress, hideAfter: nil, said: Said("  "))
+        XCTAssertNil(TwoPartLine.parts(blank).said)
+        XCTAssertEqual(blank.plain, "Working…")
+    }
+
+    func testHeardPartIsCutFirst() {
+        // A fake measure: one point a character, action of 12, room for 30.
+        let action = 12
+        let room = 30
+        func fits(_ n: Int, of count: Int) -> Bool {
+            let heard = n < count ? n + 1 : n
+            return 2 + heard + 3 + action <= room
+        }
+        // Short words: all kept.
+        XCTAssertEqual(TwoPartLine.heardKept(count: 10) { fits($0, of: 10) }, 10)
+        // Long words: cut to what fits, the action whole.
+        let kept = TwoPartLine.heardKept(count: 80) { fits($0, of: 80) }
+        XCTAssertEqual(kept, 12)
+        // Not even a few words fit: the heard part goes.
+        XCTAssertEqual(TwoPartLine.heardKept(count: 80) { _ in false }, 0)
+        XCTAssertEqual(TwoPartLine.heardKept(count: 0) { _ in true }, 0)
+    }
+
+    func testCutWordsEndWithEllipsis() {
+        let s = Said(parts: [SaidPart("open my "), SaidPart("Obsidian", corrected: true)])
+        XCTAssertEqual(s.prefix(8).parts, [SaidPart("open my"), SaidPart("…")])
+        XCTAssertEqual(s.prefix(10).parts, [SaidPart("open my "), SaidPart("Ob", corrected: true), SaidPart("…")])
+        XCTAssertEqual(s.prefix(99), s)
+    }
+
+    func testNoSpeechIsNeutral() {
+        var d = RequestDisplay()
+        spoken(&d, [])
+        let l = d.status(.failed, line: "Didn't hear anything", dryRun: false)
+        XCTAssertEqual(l?.style, .normal)
+        XCTAssertNil(l?.said)
+        XCTAssertEqual(Buddy.expression(lineStyle: l?.style, engineDown: false), .idle)
+        // By outcome kind, whatever the line says.
+        var e = RequestDisplay()
+        spoken(&e, [])
+        let k = e.status(.failed, line: "", dryRun: false, reason: "no_speech")
+        XCTAssertEqual(k?.text, RequestDisplay.noSpeechText)
+        XCTAssertEqual(k?.style, .normal)
+        XCTAssertNotNil(k?.hideAfter)
+        XCTAssertTrue(RequestDisplay.isNoSpeech(reason: nil, line: "Didn\u{2019}t hear anything."))
+        XCTAssertFalse(RequestDisplay.isNoSpeech(reason: "no_match", line: "No match"))
+    }
+
+    func testIdleKeepsTheWords() {
+        var d = RequestDisplay()
+        spoken(&d, ["switch back"])
+        _ = d.intendedOutcome("Back to Grok")
+        let l = d.status(.idle, line: "Ready", dryRun: false)
+        XCTAssertEqual(l?.said?.text, "switch back")
+        XCTAssertEqual(l?.text, "Back to Grok")
+    }
+}

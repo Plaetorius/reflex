@@ -110,14 +110,19 @@ final class VoiceDisplayTests: XCTestCase {
         var d = RequestDisplay()
         XCTAssertEqual(d.status(.listening, line: "Listening", dryRun: false),
                        DisplayLine(text: "Listening…", style: .listening, hideAfter: nil))
-        XCTAssertEqual(d.partial("open my"), DisplayLine(text: "open my", style: .listening, hideAfter: nil))
-        XCTAssertEqual(d.partial("open my notes"), DisplayLine(text: "open my notes", style: .listening, hideAfter: nil))
+        // The words are the user's, apart from Reflex's part (none yet).
+        XCTAssertEqual(d.partial("open my"),
+                       DisplayLine(text: "", style: .listening, hideAfter: nil, said: Said("open my")))
+        XCTAssertEqual(d.partial("open my notes"),
+                       DisplayLine(text: "", style: .listening, hideAfter: nil, said: Said("open my notes")))
         // Released: the words stay without the mic.
         XCTAssertEqual(d.status(.working, line: "Working", dryRun: false),
-                       DisplayLine(text: "open my notes", style: .normal, hideAfter: nil))
+                       DisplayLine(text: "", style: .normal, hideAfter: nil, said: Said("open my notes")))
         XCTAssertFalse(d.listening)
-        XCTAssertEqual(d.heard("open my notes").text, "Heard: open my notes")
-        XCTAssertEqual(d.intendedOutcome("Open Notes").text, "Open Notes")
+        XCTAssertEqual(d.heard("open my notes").said, Said("open my notes"))
+        let intended = d.intendedOutcome("Open Notes")
+        XCTAssertEqual(intended.text, "Open Notes")
+        XCTAssertEqual(intended.said, Said("open my notes"))
         let end = d.status(.done, line: "Done in 300 ms", dryRun: true)
         XCTAssertEqual(end?.text, "Dry run: would open Notes. Turn on Real input in the menu to act.")
         XCTAssertNotNil(end?.hideAfter)

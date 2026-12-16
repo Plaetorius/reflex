@@ -12,8 +12,8 @@
 //   menu (the menu bar's REAL indicator stays).
 //   There is one pill and everything about a request shows in it (PillFace):
 //   while the talk key is held a pulsing microphone and "Listening…", then
-//   the live words, "Heard: …" with corrected words marked, the intended
-//   outcome, a spinner while the engine works ("Looking for …",
+//   the user's words (quoted, dimmer; corrected words marked), then an
+//   arrow and what Reflex does, "“switch back” → Back to Grok", a spinner while the engine works ("Looking for …",
 //   "Thinking…"), then done or failed and notices. The pill widens to fit
 //   the line (PillGeometry.lineWidth) and narrows back when it hides;
 //   RequestDisplay decides the text and how long it stays, and nothing
@@ -859,10 +859,11 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// A line about a request, shown in the pill itself (a hidden pill
     /// comes back for it: PillPresence.transient). `line.hideAfter` says
     /// when it hides (nil: it stays, only while a request is busy); a
-    /// progress line shows a spinner. `attributed` overrides the text's
-    /// look (a corrected transcript). The text is set at once; only then
-    /// does anything move.
-    func showLine(_ line: DisplayLine, attributed: NSAttributedString? = nil) {
+    /// progress line shows a spinner. The user's words (`line.said`) show
+    /// dimmer and quoted, then an arrow and Reflex's part; the words are cut
+    /// first when the line is too long (TwoPartLine). The text is set at
+    /// once; only then does anything move.
+    func showLine(_ line: DisplayLine) {
         resultGeneration += 1
         let mine = resultGeneration
         let wasLine = face == .line && resultShown
@@ -874,25 +875,34 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         case .failure: colour = NSColor.systemRed.blended(withFraction: 0.15, of: .labelColor) ?? .systemRed
         default: colour = .labelColor
         }
-        let text = NSMutableAttributedString(
-            attributedString: attributed ?? NSAttributedString(string: line.text, attributes: [.foregroundColor: colour]))
+        let shown = TwoPartLine.parts(line)
+        let actionText = NSMutableAttributedString(string: shown.action, attributes: [.foregroundColor: colour])
         if line.action != nil {
-            // Says the line can be clicked (it opens Microphone settings).
-            text.append(NSAttributedString(string: "   "))
-            text.append(NSAttributedString(string: "Open Settings ›", attributes: [
+            // Says the line can be clicked (it opens Settings).
+            actionText.append(NSAttributedString(string: "   "))
+            actionText.append(NSAttributedString(string: "Open Settings ›", attributes: [
                 .foregroundColor: NSColor.controlAccentColor, .underlineStyle: NSUnderlineStyle.single.rawValue]))
         }
-        // The text is set now, in full; only the new words' alpha moves.
-        let small = TypePanel.lineText(text)
-        resultLabel.attributedStringValue = small
-        resultLabel.toolTip = line.action.map { line.text + "\n" + $0.hint } ?? line.text
-        if line.style == .listening, line.text != RequestDisplay.listeningText, line.text != lastPartial {
-            wordsAt = CACurrentMediaTime()
+        // The widest the label gets: the pill at its widest.
+        let room = PillGeometry.maxLineWidth - 2 * PillGeometry.lineInset - PillGeometry.lineGlyph
+            - (engineDown ? restartButton.frame.width + 6 : 0)
+        let small: NSAttributedString
+        if let said = shown.said {
+            let kept = TwoPartLine.heardKept(count: said.count) { n in
+                TypePanel.lineText(TypePanel.twoPart(said.prefix(n), action: actionText)).size().width <= room
+            }
+            small = TypePanel.lineText(kept > 0 ? TypePanel.twoPart(said.prefix(kept), action: actionText) : actionText)
+        } else {
+            small = TypePanel.lineText(actionText)
         }
-        resultShown = !line.text.isEmpty
+        // The text is set now, in full; only the new words' alpha moves.
+        resultLabel.attributedStringValue = small
+        resultLabel.toolTip = line.action.map { line.plain + "\n" + $0.hint } ?? line.plain
+        let words = line.style == .listening ? line.said?.text : nil
+        if let words, words != lastPartial { wordsAt = CACurrentMediaTime() }
+        resultShown = !line.text.isEmpty || shown.said != nil
         if !resultShown { refreshLineText() }
-        flowIn(line, small, partial: attributed == nil && line.style == .listening
-               && line.text != RequestDisplay.listeningText)
+        flowIn(words, small)
         setSpinner(line.style == .progress, listening: line.style == .listening)
         if line.style != .success { check.isHidden = true }
         place(animated: wasLine)
@@ -937,22 +947,25 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     }
 
     /// New words of a live transcript fade up from faint (WordFlow); the
-    /// words already shown stay as they are.
-    private func flowIn(_ line: DisplayLine, _ full: NSAttributedString, partial: Bool) {
+    /// words already shown stay as they are. `words` is the live
+    /// transcript (nil for any other line); it sits after the open quote.
+    private func flowIn(_ words: String?, _ full: NSAttributedString) {
         flowTimer?.invalidate()
         flowTimer = nil
-        defer { lastPartial = partial ? line.text : nil }
-        guard partial, !renderMode, !reduced,
-              let start = WordFlow.newTextStart(previous: lastPartial ?? "", current: line.text),
+        defer { lastPartial = words }
+        guard let words, !renderMode, !reduced,
+              let start = WordFlow.newTextStart(previous: lastPartial ?? "", current: words),
               start < full.length else { return }
-        let range = NSRange(location: start, length: (line.text as NSString).length - start)
+        let open = (TwoPartLine.quoted("") as NSString).length / 2
+        let range = NSRange(location: open + start, length: (words as NSString).length - start)
         guard NSMaxRange(range) <= full.length else { return }
         let began = CACurrentMediaTime()
         let paint = { [weak self] in
             guard let self else { return }
             let t = CACurrentMediaTime() - began
             let s = NSMutableAttributedString(attributedString: full)
-            s.addAttribute(.foregroundColor, value: NSColor.labelColor.withAlphaComponent(WordFlow.alpha(at: t)), range: range)
+            s.addAttribute(.foregroundColor, value: TypePanel.heardColour.withAlphaComponent(WordFlow.alpha(at: t)),
+                           range: range)
             self.resultLabel.attributedStringValue = s
             if t >= WordFlow.duration {
                 self.flowTimer?.invalidate()
@@ -1653,19 +1666,34 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         return s
     }
 
-    /// A corrected transcript as one line: corrected words underlined in
-    /// `mark`, so they can be told apart from what was heard as said.
-    static func corrected(_ parts: [(text: String, corrected: Bool)], base: NSColor = .labelColor,
-                          mark: NSColor = .systemOrange) -> NSAttributedString {
+    /// The user's words: dimmer than Reflex's part.
+    static let heardColour = NSColor.secondaryLabelColor
+
+    /// The user's words, quoted, in the heard colour; corrected words
+    /// underlined in `mark`, so they can be told apart from what was heard
+    /// as said.
+    static func heard(_ said: Said, mark: NSColor = .systemOrange) -> NSAttributedString {
         let line = NSMutableAttributedString()
-        for p in parts {
-            var attrs: [NSAttributedString.Key: Any] = [.foregroundColor: base]
+        let plain: [NSAttributedString.Key: Any] = [.foregroundColor: heardColour]
+        line.append(NSAttributedString(string: TwoPartLine.quoted(""), attributes: plain))
+        let close = line.length / 2
+        for p in said.parts {
+            var attrs = plain
             if p.corrected {
                 attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
                 attrs[.foregroundColor] = mark
             }
-            line.append(NSAttributedString(string: p.text, attributes: attrs))
+            line.insert(NSAttributedString(string: p.text, attributes: attrs), at: line.length - close)
         }
+        return line
+    }
+
+    /// “What was said” → what Reflex does (no arrow when Reflex has no part).
+    static func twoPart(_ said: Said, action: NSAttributedString) -> NSAttributedString {
+        let line = NSMutableAttributedString(attributedString: heard(said))
+        guard action.length > 0 else { return line }
+        line.append(NSAttributedString(string: TwoPartLine.arrow, attributes: [.foregroundColor: NSColor.tertiaryLabelColor]))
+        line.append(action)
         return line
     }
 
@@ -1775,7 +1803,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let line = face == .line && resultShown ? currentLine : nil
         return Buddy.expression(
             lineStyle: line?.style,
-            words: line.map { $0.style == .listening && $0.text != RequestDisplay.listeningText } ?? false,
+            words: line.map { $0.style == .listening && $0.said != nil } ?? false,
             question: line.map { Buddy.isQuestion($0.text) } ?? false,
             confirm: confirmModel.isOpen || confirmShown, reply: face == .reply, engineDown: engineDown)
     }
@@ -1917,7 +1945,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// Sets a look for an offscreen render: nothing is shown or focused.
     func prepareRender(expanded: Bool, text: String, result: DisplayLine?, hover: Bool, mode: Mode,
                        confirm: (question: String, detail: String, ring: CGFloat)? = nil,
-                       corrected: [(text: String, corrected: Bool)]? = nil, engineDown down: Bool = false,
+                       engineDown down: Bool = false,
                        face: Bool = false, buddy expression: BuddyExpression? = nil,
                        watch: CGVector? = nil, reply: String? = nil) {
         renderWatch = watch
@@ -1931,8 +1959,8 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         resultShown = false
         refreshLineText()
         if let result {
-            showLine(DisplayLine(text: result.text, style: result.style, hideAfter: nil, action: result.action),
-                     attributed: corrected.map { TypePanel.corrected($0) })
+            showLine(DisplayLine(text: result.text, style: result.style, hideAfter: nil, action: result.action,
+                                 said: result.said))
         }
         replyCard = ReplyCard()
         replyLayout = nil

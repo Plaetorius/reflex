@@ -602,12 +602,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// One line from RequestDisplay, in the pill (a hidden pill comes back
     /// for the request and leaves again). A progress line that is still the latest after
     /// 10 s, with no end of the request, becomes "Still working…".
-    private func show(_ line: DisplayLine?, corrected parts: [(text: String, corrected: Bool)]? = nil) {
+    private func show(_ line: DisplayLine?) {
         guard let line else { return }
         lineGeneration += 1
         let mine = lineGeneration
-        onboarding.showResult(line.text)
-        typePanel.showLine(line, attributed: parts.map { TypePanel.corrected($0) })
+        onboarding.showResult(line.plain)
+        typePanel.showLine(line)
         // A click on the line opens it; the action is also on the menu's
         // note line, which outlasts the line.
         if let a = line.action, a == .openMicrophoneSettings { setNote(line.text + " (click to open Settings)", action: a) }
@@ -797,10 +797,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lastTranscript = t
             show(display.partial(t))
         case .corrected(let text, let parts):
-            // The final transcript: "Heard: …", corrected words marked.
+            // The final transcript, corrected words marked: it replaces the
+            // live words; Reflex's part of the line stays.
             lastTranscript = text
-            show(display.heard(text),
-                 corrected: [(RequestDisplay.heardPrefix, false)] + parts.map { ($0.text, $0.heard != nil) })
+            show(display.heard(text, parts: parts))
         case .intended(let t): show(display.intendedOutcome(t))
         case .ask(let t): show(display.ask(t))
         case .reply(let r):

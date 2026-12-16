@@ -18,6 +18,7 @@
 //   the failed status that follows it does not replace it.
 
 import CoreGraphics
+import Foundation
 import ReflexProtocol
 
 public enum LineStyle: Equatable, Sendable {
@@ -56,19 +57,126 @@ public enum LineAction: Equatable, Sendable {
     }
 }
 
+/// One piece of what the user said; `corrected` marks a word the engine's
+/// vocabulary correction changed.
+public struct SaidPart: Equatable, Sendable {
+    public let text: String
+    public let corrected: Bool
+    public init(_ text: String, corrected: Bool = false) {
+        self.text = text
+        self.corrected = corrected
+    }
+}
+
+/// The user's own words for a request (the live or final transcript),
+/// kept apart from what Reflex says it does, so the two are never shown
+/// as one.
+public struct Said: Equatable, Sendable {
+    public let parts: [SaidPart]
+    public init(_ text: String) { parts = [SaidPart(text)] }
+    public init(parts: [SaidPart]) { self.parts = parts }
+    public init(_ text: String, corrected: [CorrectedPart]) {
+        parts = corrected.isEmpty ? [SaidPart(text)] : corrected.map { SaidPart($0.text, corrected: $0.heard != nil) }
+    }
+
+    public var text: String { parts.map(\.text).joined() }
+    public var count: Int { text.count }
+    public var hasCorrections: Bool { parts.contains { $0.corrected } }
+
+    /// The first `n` characters, cut with "…" when shorter than the whole
+    /// (trailing spaces before the "…" dropped).
+    public func prefix(_ n: Int) -> Said {
+        guard n < count else { return self }
+        var left = max(0, n)
+        var out: [SaidPart] = []
+        for p in parts where left > 0 {
+            let t = String(p.text.prefix(left))
+            left -= t.count
+            out.append(SaidPart(t, corrected: p.corrected))
+        }
+        while let last = out.last, last.text.last == " " {
+            out[out.count - 1] = SaidPart(String(last.text.dropLast()), corrected: last.corrected)
+            if out[out.count - 1].text.isEmpty { out.removeLast() }
+        }
+        out.append(SaidPart("…"))
+        return Said(parts: out)
+    }
+}
+
 public struct DisplayLine: Equatable, Sendable {
+    /// Reflex's part: what it does, its progress or its result ("" when the
+    /// line is only the user's words).
     public let text: String
     public let style: LineStyle
     /// Seconds until it hides; nil while it stays (only while busy).
     public let hideAfter: Double?
     /// A click on the line does this (nil: nothing).
     public let action: LineAction?
+    /// What the user said, shown as their words before Reflex's part.
+    public let said: Said?
 
-    public init(text: String, style: LineStyle, hideAfter: Double?, action: LineAction? = nil) {
+    public init(text: String, style: LineStyle, hideAfter: Double?, action: LineAction? = nil, said: Said? = nil) {
         self.text = text
         self.style = style
         self.hideAfter = hideAfter
         self.action = action
+        self.said = said
+    }
+
+    /// The whole line as plain text (tooltips, onboarding):
+    /// “Switch back” → Back to Grok.
+    public var plain: String {
+        let shown = TwoPartLine.parts(self)
+        switch (shown.said, shown.action.isEmpty) {
+        case (nil, _): return text
+        case (let s?, true): return TwoPartLine.quoted(s.text)
+        case (let s?, false): return TwoPartLine.quoted(s.text) + TwoPartLine.arrow + shown.action
+        }
+    }
+}
+
+/// The compact pill's two-part line: the user's words, dimmer and quoted,
+/// then an arrow and what Reflex does. The heard part is cut first when the
+/// line is too long; an action that only repeats the words shows once.
+public enum TwoPartLine {
+    public static let arrow = " \u{2192} "
+    /// Fewer heard characters than this are not worth showing.
+    public static let minHeard = 6
+
+    public static func quoted(_ s: String) -> String { "\u{201C}" + s + "\u{201D}" }
+
+    /// Lower case, letters and digits only, single spaces.
+    public static func normalized(_ s: String) -> String {
+        let kept = s.lowercased().unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? Character($0) : " " }
+        return String(kept).split(separator: " ").joined(separator: " ")
+    }
+
+    /// The action says the same as the words (case and punctuation aside).
+    public static func same(_ said: String, _ action: String) -> Bool {
+        let a = normalized(said)
+        return !a.isEmpty && a == normalized(action)
+    }
+
+    /// What the line shows: the words (nil when none) and Reflex's part
+    /// ("" when it only repeats the words, or there is none).
+    public static func parts(_ line: DisplayLine) -> (said: Said?, action: String) {
+        guard let s = line.said, !s.text.trimmingCharacters(in: .whitespaces).isEmpty else { return (nil, line.text) }
+        return (s, same(s.text, line.text) ? "" : line.text)
+    }
+
+    /// How many characters of the heard words to keep so the line fits:
+    /// `count` keeps them all, 0 drops them (then only Reflex's part shows,
+    /// cut at its end if it must be). `fits(n)` says whether the line with
+    /// the first n characters (cut with "…") fits.
+    public static func heardKept(count: Int, fits: (Int) -> Bool) -> Int {
+        if count <= 0 || fits(count) { return max(0, count) }
+        var lo = min(minHeard, count), hi = count - 1
+        guard fits(lo) else { return 0 }
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            if fits(mid) { lo = mid } else { hi = mid - 1 }
+        }
+        return lo
     }
 }
 
@@ -102,11 +210,16 @@ public struct RequestDisplay: Equatable, Sendable {
     public private(set) var intended: String?
     /// A slot question asked during the current request.
     private var asked: String?
+    /// The user's words for the current request: the latest partial, then
+    /// the final transcript when the engine sends it.
+    public private(set) var said: Said?
     /// The talk key is held (from `listening` until `working` or the end).
     public private(set) var listening = false
     public static let listeningText = "Listening…"
     public static let speechLoadingText = "Speech is loading…"
-    public static let heardPrefix = "Heard: "
+    /// The engine heard no speech: a neutral line, not a failure.
+    public static let noSpeechText = "Didn't hear anything"
+    public static let noSpeechReason = "no_speech"
     /// Seconds a result stays.
     public var linger: Double
 
@@ -119,8 +232,8 @@ public struct RequestDisplay: Equatable, Sendable {
     }
 
     private mutating func show(_ text: String, _ style: LineStyle, _ hideAfter: Double?,
-                               action: LineAction? = nil) -> DisplayLine {
-        let l = DisplayLine(text: text, style: style, hideAfter: hideAfter, action: action)
+                               action: LineAction? = nil, said: Said? = nil) -> DisplayLine {
+        let l = DisplayLine(text: text, style: style, hideAfter: hideAfter, action: action, said: said)
         line = l
         return l
     }
@@ -132,13 +245,12 @@ public struct RequestDisplay: Equatable, Sendable {
                                 reason: String? = nil, guidance: String? = nil) -> DisplayLine? {
         switch state {
         case .working:
-            if !busy { intended = nil; asked = nil }
+            if !busy { intended = nil; asked = nil; said = nil }
             busy = true
-            // Released: the mic glyph goes; the heard line follows.
+            // Released: the mic glyph goes; the words stay as heard.
             if listening, let l = line, l.style == .listening {
                 listening = false
-                return show(l.text == RequestDisplay.listeningText ? "Working…" : l.text,
-                            l.text == RequestDisplay.listeningText ? .progress : .normal, nil)
+                return l.said == nil ? show("Working…", .progress, nil) : show("", .normal, nil, said: l.said)
             }
             listening = false
             return nil
@@ -147,12 +259,15 @@ public struct RequestDisplay: Equatable, Sendable {
             listening = true
             intended = nil
             asked = nil
+            said = nil
             return show(RequestDisplay.listeningText, .listening, nil)
         case .idle:
             busy = false
             listening = false
             // Nothing may stay up once the engine is idle.
-            if let l = line, l.hideAfter == nil { return show(l.text, l.style == .progress ? .normal : l.style, linger) }
+            if let l = line, l.hideAfter == nil {
+                return show(l.text, l.style == .progress ? .normal : l.style, linger, action: l.action, said: l.said)
+            }
             return nil
         case .done, .failed, .stopped:
             busy = false
@@ -160,22 +275,35 @@ public struct RequestDisplay: Equatable, Sendable {
             if state != .done, MicrophoneLine.saysPermissionMissing(text) {
                 return show(text, .failure, max(linger * 3, 8), action: .openMicrophoneSettings)
             }
+            if RequestDisplay.isNoSpeech(reason: reason, line: text) {
+                // Neutral: nothing went wrong, nothing was said.
+                return show(text.isEmpty ? RequestDisplay.noSpeechText : text, .normal, linger * 1.6)
+            }
             if state == .failed, guidance == nil, let asked {
-                return show(asked, .normal, linger * 2.5)
+                return show(asked, .normal, linger * 2.5, said: said)
             }
             let t = ResultLine.status(state, line: text, dryRun: dryRun, intended: intended,
                                       reason: reason, guidance: guidance)
             let isGuidance = t != text && state == .failed
             let style: LineStyle = state == .done ? .success : (state == .failed ? .failure : .normal)
-            return show(t, style, isGuidance ? max(linger * 3, 8) : (state == .failed ? linger * 1.6 : linger))
+            return show(t, style, isGuidance ? max(linger * 3, 8) : (state == .failed ? linger * 1.6 : linger),
+                        said: isGuidance ? nil : said)
         }
+    }
+
+    /// The request ended with no speech heard (outcome `no_speech`, or the
+    /// engine's line says so).
+    public static func isNoSpeech(reason: String?, line: String) -> Bool {
+        reason == noSpeechReason
+            || line.trimmingCharacters(in: CharacterSet(charactersIn: " .")) == noSpeechText
+            || line.trimmingCharacters(in: CharacterSet(charactersIn: " .")) == "Didn\u{2019}t hear anything"
     }
 
     public mutating func notice(_ text: String) -> DisplayLine {
         switch NoticeKind.of(text) {
-        case .progress where busy: return show(text, .progress, nil)
+        case .progress where busy: return show(text, .progress, nil, said: said)
         case .learned: return show(text, .subtle, RequestDisplay.learnedTime)
-        default: return show(text, .normal, hold(linger))
+        default: return show(text, .normal, hold(linger), said: busy ? said : nil)
         }
     }
 
@@ -183,32 +311,38 @@ public struct RequestDisplay: Equatable, Sendable {
     /// spinner. Nil when there is nothing to change.
     public mutating func progressTimedOut() -> DisplayLine? {
         guard busy, let l = line, l.style == .progress else { return nil }
-        return show(RequestDisplay.stillWorking, .progress, nil)
+        return show(RequestDisplay.stillWorking, .progress, nil, said: l.said)
     }
 
     public mutating func intendedOutcome(_ text: String) -> DisplayLine {
         intended = text
-        return show(text, .normal, hold(linger))
+        return show(text, .normal, hold(linger), said: said)
     }
 
     public mutating func ask(_ text: String) -> DisplayLine {
         asked = text
-        return show(text, .normal, hold(linger * 2.5))
+        return show(text, .normal, hold(linger * 2.5), said: said)
     }
 
     public mutating func reply(_ text: String) -> DisplayLine {
         show(text, .normal, hold(linger * 2.5))
     }
 
-    /// A live partial transcript: replaces "Listening…" while the key is
-    /// held (the mic glyph stays), stays while busy.
+    /// A live partial transcript: the user's words replace "Listening…"
+    /// while the key is held (the mic glyph stays), stay while busy.
     public mutating func partial(_ text: String) -> DisplayLine {
-        show(text, listening ? .listening : .normal, hold(linger))
+        said = Said(text)
+        return show("", listening ? .listening : .normal, hold(linger), said: said)
     }
 
-    /// The final transcript, after release: "Heard: …".
-    public mutating func heard(_ text: String) -> DisplayLine {
-        show(RequestDisplay.heardPrefix + text, .normal, hold(linger * 2))
+    /// The final transcript (with any corrected words marked). It replaces
+    /// the words on the line shown; Reflex's part stays as it is.
+    public mutating func heard(_ text: String, parts: [CorrectedPart] = []) -> DisplayLine {
+        said = Said(text, corrected: parts)
+        if let l = line, !l.text.isEmpty, l.style != .listening, l.text != RequestDisplay.listeningText {
+            return show(l.text, l.style, l.hideAfter, action: l.action, said: said)
+        }
+        return show("", .normal, hold(linger * 2), said: said)
     }
 
     /// A transcript the user edits (kept for the old path).
@@ -246,7 +380,9 @@ public struct RequestDisplay: Equatable, Sendable {
     public mutating func engineGone() {
         busy = false
         listening = false
-        if let l = line, l.hideAfter == nil { line = DisplayLine(text: l.text, style: .normal, hideAfter: linger) }
+        if let l = line, l.hideAfter == nil {
+            line = DisplayLine(text: l.text, style: .normal, hideAfter: linger, action: l.action, said: l.said)
+        }
     }
 
     /// The line hid (its time ran out).

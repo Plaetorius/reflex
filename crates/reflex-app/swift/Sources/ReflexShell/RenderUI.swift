@@ -56,8 +56,9 @@ enum RenderUI {
             }
             let appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)!
             typealias Confirm = (question: String, detail: String, ring: CGFloat)
-            typealias Parts = [(text: String, corrected: Bool)]
-            func line(_ t: String, _ st: LineStyle = .normal) -> DisplayLine { DisplayLine(text: t, style: st, hideAfter: nil) }
+            func line(_ t: String, _ st: LineStyle = .normal, said: Said? = nil) -> DisplayLine {
+                DisplayLine(text: t, style: st, hideAfter: nil, said: said)
+            }
             let pills: [(String, Bool, String, DisplayLine?, Bool, Mode, Confirm?)] = [
                 ("idle", false, "", nil, false, .real, nil),
                 ("hover", false, "", nil, true, .real, nil),
@@ -79,8 +80,8 @@ enum RenderUI {
                 ("confirm-reasons", false, "", nil, false, .real,
                  ("Quit Safari?", "Asks because: closes windows", 0.2)),
                 ("listening", false, "", line(RequestDisplay.listeningText, .listening), false, .real, nil),
-                ("listening-partial", false, "", line("open my notes in", .listening), false, .real, nil),
-                ("heard", false, "", line(RequestDisplay.heardPrefix + "open my notes in Obsidian"), false, .real, nil),
+                ("listening-partial", false, "", line("", .listening, said: Said("switch")), false, .real, nil),
+                ("heard", false, "", line("", said: Said("switch back")), false, .real, nil),
                 ("speech-loading", false, "", line(RequestDisplay.speechLoadingText, .progress), false, .real, nil),
                 ("confirm-long", false, "", nil, false, .real,
                  ("Send the message \u{201C}Running ten minutes late, start without me and I will catch up\u{201D} to Alex in Messages?",
@@ -91,23 +92,41 @@ enum RenderUI {
             ]
             // Everything about a request shows in the one pill; these are
             // the states the old separate line showed.
-            let heardParts: Parts = [(RequestDisplay.heardPrefix, false), ("open my notes in ", false), ("Obsidian", true)]
-            let merged: [(String, DisplayLine?, Bool, Mode, Parts?, Bool)] = [
-                ("heard-corrected", line(RequestDisplay.heardPrefix + "open my notes in Obsidian"), false, .real, heardParts, false),
-                ("intended", line("Open Obsidian"), false, .real, nil, false),
-                ("working", line("Working…", .progress), false, .real, nil, false),
-                ("hidden-listening", line(RequestDisplay.listeningText, .listening), false, .real, nil, false),
-                ("listening-dry-run", line("open my notes in", .listening), false, .dryRun, nil, false),
-                ("hover-line", line("Done in 12 ms", .success), true, .real, nil, false),
-                ("hint", line(PillVisibility.hint), false, .real, nil, false),
-                ("engine-down", nil, false, .real, nil, true),
+            let correctedSaid = Said(parts: [SaidPart("open my notes in "), SaidPart("Obsidian", corrected: true)])
+            let longSaid = Said("okay so could you please switch me back to the chat window I had open a minute ago")
+            let merged: [(String, DisplayLine?, Bool, Mode, Bool)] = [
+                ("heard-corrected", line("", said: correctedSaid), false, .real, false),
+                ("heard-corrected-action", line("Open Obsidian", said: correctedSaid), false, .real, false),
+                ("intended", line("Back to Grok", said: Said("switch back")), false, .real, false),
+                ("heard-same", line("Open Safari", said: Said("open safari")), false, .real, false),
+                ("heard-same-done", line("Done in 12 ms", .success, said: Said("open safari")), false, .real, false),
+                ("heard-long", line("Back to Grok", said: longSaid), false, .real, false),
+                ("heard-long-progress", line("Looking for the chat window…", .progress, said: longSaid), false, .real, false),
+                ("heard-done", line("Done in 40 ms", .success, said: Said("switch back")), false, .real, false),
+                ("heard-dry-run", line("Dry run: would back to Grok. Turn on Real input in the menu to act.", .success,
+                                       said: Said("switch back")), false, .dryRun, false),
+                ("heard-failed", line("No match for \u{201C}open flurb\u{201D}", .failure, said: Said("open flurb")),
+                 false, .real, false),
+                ("no-speech", line(RequestDisplay.noSpeechText), false, .real, false),
+                ("working", line("Working…", .progress), false, .real, false),
+                ("hidden-listening", line(RequestDisplay.listeningText, .listening), false, .real, false),
+                ("listening-dry-run", line("", .listening, said: Said("open my notes in")), false, .dryRun, false),
+                ("hover-line", line("Done in 12 ms", .success), true, .real, false),
+                ("hint", line(PillVisibility.hint), false, .real, false),
+                ("engine-down", nil, false, .real, true),
             ]
-            for (label, result, hover, mode, parts, down) in merged {
-                let panel = TypePanel(renderMode: true)
-                panel.prepareRender(expanded: false, text: "", result: result, hover: hover, mode: mode,
-                                    corrected: parts, engineDown: down)
-                if write(view: panel.renderView, appearance: appearance, dark: scheme == .dark,
-                         to: dir.appendingPathComponent("pill-\(label)-\(schemeName).png")) { written += 1 }
+            for (label, result, hover, mode, down) in merged {
+                // The said-and-done lines also with the face, as the app
+                // shows them by default (the cat speaks for Reflex).
+                let faces = label.hasPrefix("heard") || label == "intended" || label == "no-speech" ? [false, true] : [false]
+                for face in faces {
+                    let panel = TypePanel(renderMode: true)
+                    panel.prepareRender(expanded: false, text: "", result: result, hover: hover, mode: mode,
+                                        engineDown: down, face: face)
+                    let name = "pill-\(label)\(face ? "-face" : "")-\(schemeName).png"
+                    if write(view: panel.renderView, appearance: appearance, dark: scheme == .dark,
+                             to: dir.appendingPathComponent(name)) { written += 1 }
+                }
             }
             for (label, expanded, text, result, hover, mode, confirmRow) in pills {
                 let panel = TypePanel(renderMode: true)
