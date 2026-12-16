@@ -338,3 +338,10 @@ The human's second amendment (2026-12-15). It wins over the specification and am
 - **Route:** keyboard: quick switcher, name, Return, text, Return. No ids, no API.
 - **Checks:** the switcher field has focus before the name is typed; the window title equals the name exactly before any text; the message box is empty before and holds exactly the text after; the send step has risk `send`, so the gate always asks.
 - **State:** `shadow` in the repo until one supervised run. The human fears a bot ban: no trial loops, one supervised run per change, workers never run against Discord.
+
+## D48. Past the MVP list: build the product (the human, 2026-12-16)
+
+- **Why:** every item of the MVP list in `docs/PLAN.md` exists. The human asked to move on to the real app.
+- **Still owed from the MVP:** four pieces have run only in dry runs or tests: the phrase preference on real speech, the spoken yes, a menu command on a real app, the Discord message. They wait for the human at the Mac and block nothing else.
+- **Now in work:** the learner (WP10, so a request the cloud model solved once runs locally the next time), a Settings and a History window, everyday commands not tied to one app, recovery of misheard short commands, menu presses without a full window read.
+- **Still switched off:** the local decision model (tier 2) needs the human's approval to download weights; realtime tier 3 needs approval before screen frames are streamed.
