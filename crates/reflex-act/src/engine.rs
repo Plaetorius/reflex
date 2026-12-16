@@ -272,11 +272,8 @@ fn gate_input(
         target_role: node.map(|n| n.role.clone()),
         target_secure: node.map(|n| n.secure),
         // A call that can lose work or cannot be undone carries its own
-        // risk when the step declares none (`system::call_risk`).
-        declared_risk: step
-            .risk
-            .clone()
-            .or_else(|| crate::system::action_risk(action).map(str::to_owned)),
+        // risk, whatever the step declares (`effective_risk`).
+        declared_risk: effective_risk(step.risk.as_deref(), action),
         advisory_score: None,
         // The dialog around the target, so "OK" in "Delete everything?"
         // is judged with its question.
@@ -1535,11 +1532,18 @@ fn reobserve(
 /// changed.
 fn with_call_risk(mut steps: Vec<Step>) -> Vec<Step> {
     for s in &mut steps {
-        if s.risk.is_none() {
-            s.risk = crate::system::action_risk(&s.action).map(str::to_owned);
-        }
+        s.risk = effective_risk(s.risk.as_deref(), &s.action);
     }
     steps
+}
+
+/// The risk a step is judged with. A call's built-in risk is a floor: a
+/// routine or plan step can add a risk label but never replace or blank
+/// the one the call carries. A blank label counts as none.
+fn effective_risk(declared: Option<&str>, action: &StepAction) -> Option<String> {
+    crate::system::action_risk(action)
+        .or_else(|| declared.map(str::trim).filter(|r| !r.is_empty()))
+        .map(str::to_owned)
 }
 
 /// Runs one step through the whole engine. Does not record: the caller
@@ -2952,4 +2956,41 @@ pub(crate) fn finish_plan(
         r.record_request(&request);
     }
     request
+}
+
+#[cfg(test)]
+mod effective_risk_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn call(name: &str) -> StepAction {
+        StepAction::Call {
+            name: name.to_owned(),
+            args: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_blank_or_weaker_label_never_replaces_a_calls_own_risk() {
+        for name in ["window.close", "system.sleep"] {
+            let own = crate::system::action_risk(&call(name)).expect("risky call");
+            for declared in [None, Some(""), Some("  "), Some("menu")] {
+                assert_eq!(
+                    effective_risk(declared, &call(name)).as_deref(),
+                    Some(own),
+                    "{name} {declared:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_blank_label_on_a_plain_step_is_no_label() {
+        let press = StepAction::Press("cmd+w".to_owned());
+        assert_eq!(effective_risk(Some(" "), &press), None);
+        assert_eq!(
+            effective_risk(Some("send"), &press).as_deref(),
+            Some("send")
+        );
+    }
 }
