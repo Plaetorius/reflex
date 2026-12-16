@@ -37,9 +37,12 @@ fn forbidden() -> Vec<String> {
     v.push(std::env::temp_dir().to_string_lossy().into_owned());
     for var in ["USER", "LOGNAME"] {
         if let Ok(u) = std::env::var(var) {
-            // A one- or two-letter name would match ordinary words.
-            if u.len() > 2 {
-                v.push(u);
+            // The name is looked for as a path component, not as a bare
+            // word: a login such as "runner" is also an ordinary word of
+            // this crate's own text, and a name can only leak through a
+            // path.
+            if !u.is_empty() {
+                v.push(format!("/{u}/"));
             }
         }
     }
