@@ -194,7 +194,7 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
         let mut tree = None;
         let first = if keep {
             self.source.snapshot(app).map(|t| {
-                let pass = self.proves(predicate, &t);
+                let pass = self.proves(app, predicate, &t);
                 tree = Some(t);
                 pass
             })
@@ -311,15 +311,16 @@ impl<S: AxSource + ?Sized> EventChecker<S> {
             Some(Err(_)) | None => {}
         }
         let fresh = self.source.snapshot(app)?;
-        let pass = self.proves(predicate, &fresh);
+        let pass = self.proves(app, predicate, &fresh);
         *tree = Some(fresh);
         Ok(if pass { Judged::TreePass } else { Judged::Fail })
     }
 
-    /// [`crate::proven`], with any `running(..)` answered by the source
-    /// at this moment ([`RunningFacts::ask`]).
-    fn proves(&self, predicate: &Predicate, tree: &AxTree) -> bool {
-        let running = RunningFacts::ask(predicate, self.source.as_ref());
+    /// [`crate::proven`], with any `running(..)`, `hidden(..)` and window
+    /// flag answered by the source at this moment
+    /// ([`RunningFacts::ask_about`] for `app`).
+    fn proves(&self, app: &AppId, predicate: &Predicate, tree: &AxTree) -> bool {
+        let running = RunningFacts::ask_about(app, predicate, self.source.as_ref());
         proven_knowing(predicate, tree, &running)
     }
 

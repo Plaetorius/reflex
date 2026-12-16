@@ -17,8 +17,8 @@
 //! - `keep_audio`: the transcriber's keep folder, from the next press that
 //!   ends.
 //! - `confirm_countdown_ms`: the next prompt.
-//! - `menus_enabled` and `fallback_enabled`: the session, between requests
-//!   (a change during a request waits for its end).
+//! - `menus_enabled`, `fallback_enabled` and `learn_enabled`: the session,
+//!   between requests (a change during a request waits for its end).
 //!
 //! Turning the fallback on builds it exactly as at start
 //! ([`crate::fallback::build`]): the stored key and the spend guard apply.
@@ -49,6 +49,34 @@ pub enum Change {
     ConfirmCountdownMs(u64),
     /// `show_cursor`.
     ShowCursor(bool),
+    /// `learn.enabled`.
+    LearnEnabled(bool),
+    /// `speed_mode`.
+    SpeedMode(reflex_types::SpeedMode),
+    /// `background_mode`.
+    BackgroundMode(bool),
+}
+
+/// The words of a speed mode, as in `config.yaml` and `settings`.
+pub fn speed_name(s: reflex_types::SpeedMode) -> &'static str {
+    match s {
+        reflex_types::SpeedMode::Deliberate => "deliberate",
+        reflex_types::SpeedMode::Balanced => "balanced",
+        reflex_types::SpeedMode::Fast => "fast",
+    }
+}
+
+/// One line on what a speed mode does, for the Settings window.
+pub fn speed_line(s: reflex_types::SpeedMode) -> &'static str {
+    match s {
+        reflex_types::SpeedMode::Deliberate => {
+            "Pauses 0.6 s after each step, so you can follow it. Checks are the same."
+        }
+        reflex_types::SpeedMode::Balanced => "Pauses 0.15 s after each step. Checks are the same.",
+        reflex_types::SpeedMode::Fast => {
+            "No pause between steps; each step still waits for its check."
+        }
+    }
 }
 
 impl Change {
@@ -66,6 +94,18 @@ impl Change {
             "menus_enabled" => Change::MenusEnabled(flag()?),
             "fallback_enabled" => Change::FallbackEnabled(flag()?),
             "show_cursor" => Change::ShowCursor(flag()?),
+            "learn_enabled" => Change::LearnEnabled(flag()?),
+            "background_mode" => Change::BackgroundMode(flag()?),
+            "speed_mode" => Change::SpeedMode(match value.as_str() {
+                Some("deliberate") => reflex_types::SpeedMode::Deliberate,
+                Some("balanced") => reflex_types::SpeedMode::Balanced,
+                Some("fast") => reflex_types::SpeedMode::Fast,
+                _ => {
+                    return Err(format!(
+                        "set_setting: speed_mode takes deliberate, balanced or fast, not {value}"
+                    ))
+                }
+            }),
             "confirm_countdown_ms" => {
                 let ms = value.as_u64().ok_or_else(|| {
                     format!("set_setting: confirm_countdown_ms takes a whole number, not {value}")
@@ -95,6 +135,9 @@ impl Change {
             ),
             Change::ConfirmCountdownMs(v) => (&["confirm_countdown_ms"], v.to_string()),
             Change::ShowCursor(v) => (&["show_cursor"], v.to_string()),
+            Change::LearnEnabled(v) => (&["learn", "enabled"], v.to_string()),
+            Change::SpeedMode(v) => (&["speed_mode"], speed_name(v).to_owned()),
+            Change::BackgroundMode(v) => (&["background_mode"], v.to_string()),
         }
     }
 
@@ -112,11 +155,14 @@ impl Change {
             }
             Change::ConfirmCountdownMs(v) => c.confirm_countdown_ms = v,
             Change::ShowCursor(v) => c.show_cursor = v,
+            Change::LearnEnabled(v) => c.learn.enabled = v,
+            Change::SpeedMode(v) => c.speed_mode = v,
+            Change::BackgroundMode(v) => c.background_mode = v,
         }
     }
 }
 
-/// The five values the shell can change, as in effect.
+/// The values the shell can change, as in effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Values {
     /// `keep_audio`.
@@ -131,6 +177,12 @@ pub struct Values {
     pub confirm_countdown_ms: u64,
     /// `show_cursor`.
     pub show_cursor: bool,
+    /// `learn.enabled`.
+    pub learn_enabled: bool,
+    /// `speed_mode`.
+    pub speed_mode: reflex_types::SpeedMode,
+    /// `background_mode`.
+    pub background_mode: bool,
 }
 
 impl From<&Config> for Values {
@@ -142,6 +194,9 @@ impl From<&Config> for Values {
             fallback_enabled: c.fallback.provider != FallbackProvider::None,
             confirm_countdown_ms: c.confirm_countdown_ms,
             show_cursor: c.show_cursor,
+            learn_enabled: c.learn.enabled,
+            speed_mode: c.speed_mode,
+            background_mode: c.background_mode,
         }
     }
 }
@@ -402,6 +457,8 @@ pub struct FallbackSwap {
     pub plan_apps: Vec<String>,
     /// The step planner's stats.
     pub plan_stats: Option<crate::fallback::PlanStatsSource>,
+    /// The provider learning calls (see [`crate::learn`]).
+    pub learn: Option<crate::learn::LearnSource>,
 }
 
 impl FallbackSwap {
@@ -414,6 +471,7 @@ impl FallbackSwap {
             forms: fb.forms.clone(),
             plan_apps: cfg.plan_apps.clone(),
             plan_stats: fb.step_stats(cfg),
+            learn: fb.learn.clone(),
         }
     }
 }
@@ -442,6 +500,10 @@ impl PartialEq for FallbackSwap {
             && same(&self.vocab_planner, &o.vocab_planner)
             && same(&self.forms, &o.forms)
             && same(&self.plan_stats, &o.plan_stats)
+            && same(
+                &self.learn.as_ref().map(|l| l.provider.clone()),
+                &o.learn.as_ref().map(|l| l.provider.clone()),
+            )
             && self.plan_apps == o.plan_apps
     }
 }
@@ -460,6 +522,13 @@ pub enum SessionSetting {
     /// Send the drawn cursor's positions or not (see
     /// [`crate::session::PointerParts`]).
     ShowCursor(bool),
+    /// Learn routines from step-planned requests or not (see
+    /// [`crate::learn`]).
+    Learn(bool),
+    /// The pause after each step of a live run.
+    Speed(reflex_types::SpeedMode),
+    /// Real input inside the app (pointer left alone) or driving.
+    Background(bool),
 }
 
 /// Builds the fallback when it is turned on, and its note.
@@ -512,6 +581,9 @@ impl SettingsHost {
             fallback_enabled: v.fallback_enabled,
             confirm_countdown_ms: v.confirm_countdown_ms,
             show_cursor: v.show_cursor,
+            learn_enabled: v.learn_enabled,
+            speed_mode: Some(speed_name(v.speed_mode).to_owned()),
+            background_mode: Some(v.background_mode),
             recordings: (self.recordings)(),
             spend_today_usd: spend.map(|s| s.0),
             spend_month_usd: spend.map(|s| s.1),
@@ -557,6 +629,22 @@ impl SettingsHost {
             Change::ShowCursor(on) => {
                 self.values.show_cursor = on;
                 applied.session = Some(Input::Setting(SessionSetting::ShowCursor(on)));
+            }
+            Change::SpeedMode(m) => {
+                self.values.speed_mode = m;
+                applied.session = Some(Input::Setting(SessionSetting::Speed(m)));
+            }
+            Change::BackgroundMode(on) => {
+                self.values.background_mode = on;
+                applied.session = Some(Input::Setting(SessionSetting::Background(on)));
+            }
+            Change::LearnEnabled(on) => {
+                self.values.learn_enabled = on;
+                applied.session = Some(Input::Setting(SessionSetting::Learn(on)));
+                if on && !self.values.fallback_enabled {
+                    applied.notice =
+                        Some("learning is on, but needs the fallback on to learn anything".into());
+                }
             }
             Change::MenusEnabled(on) => {
                 self.values.menus_enabled = on;
@@ -651,6 +739,9 @@ mod tests {
             ("fallback_enabled", serde_json::json!(true)),
             ("confirm_countdown_ms", serde_json::json!(30000)),
             ("show_cursor", serde_json::json!(false)),
+            ("learn_enabled", serde_json::json!(true)),
+            ("speed_mode", serde_json::json!("fast")),
+            ("background_mode", serde_json::json!(true)),
         ] {
             let change = Change::parse(key, &value).unwrap();
             let (path, v) = change.yaml();
@@ -689,6 +780,12 @@ mod tests {
             Change::parse("confirm_countdown_ms", &j(3000)),
             Ok(Change::ConfirmCountdownMs(3000))
         );
+        assert_eq!(
+            Change::parse("speed_mode", &j("deliberate")),
+            Ok(Change::SpeedMode(reflex_types::SpeedMode::Deliberate))
+        );
+        assert!(Change::parse("speed_mode", &j("slow")).is_err());
+        assert!(Change::parse("background_mode", &j("yes")).is_err());
         assert!(Change::parse("x", &j(true))
             .unwrap_err()
             .contains("set_setting"));

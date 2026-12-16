@@ -22,6 +22,9 @@ pub const ROUTINES: &str = include_str!("../data/routines.json");
 pub const ENTITIES: &str = include_str!("../data/entities.json");
 /// The labeled utterances shipped with the crate.
 pub const UTTERANCES: &str = include_str!("../data/utterances.jsonl");
+/// Short commands the speech model misheard in real use, with what was
+/// meant ([`parse_misheard`]).
+pub const MISHEARD: &str = include_str!("../data/misheard.jsonl");
 
 /// The benchmark data could not be read.
 #[derive(Debug, Error)]
@@ -120,6 +123,31 @@ pub fn parse_utterances(jsonl: &str) -> Result<Vec<LabeledUtterance>, BenchError
         .map(|(i, l)| {
             serde_json::from_str(l).map_err(|source| BenchError::Json {
                 what: format!("utterance line {}", i + 1),
+                source,
+            })
+        })
+        .collect()
+}
+
+/// One line of the misheard corpus.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MisheardLine {
+    /// What the speech model wrote.
+    pub heard: String,
+    /// The routine meant, or `None` when the line must match nothing.
+    pub meant: Option<String>,
+}
+
+/// Parses `misheard.jsonl`. Blank lines and lines starting with `//` are
+/// skipped.
+pub fn parse_misheard(jsonl: &str) -> Result<Vec<MisheardLine>, BenchError> {
+    jsonl
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with("//"))
+        .map(|(i, l)| {
+            serde_json::from_str(l).map_err(|source| BenchError::Json {
+                what: format!("misheard line {}", i + 1),
                 source,
             })
         })

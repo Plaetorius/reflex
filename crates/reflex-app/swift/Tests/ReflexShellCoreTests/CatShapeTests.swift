@@ -60,3 +60,27 @@ final class YarnWindowAreaTests: XCTestCase {
         XCTAssertEqual(menuBar.maxY, 900)
     }
 }
+
+final class MenuBarClickTests: XCTestCase {
+    func testMenuGoesJustUnderTheButton() {
+        XCTAssertEqual(MenuBarClick.menuOrigin(buttonHeight: 22, flipped: true), CGPoint(x: 0, y: 27))
+        XCTAssertEqual(MenuBarClick.menuOrigin(buttonHeight: 22, flipped: false), CGPoint(x: 0, y: -5))
+    }
+
+    func testLogLinesCarryNoContent() {
+        XCTAssertEqual(MenuBarClick.clickLine, "menu: click")
+        XCTAssertEqual(MenuBarClick.openLine, "menu: opening")
+    }
+}
+
+final class ReopenLineTests: XCTestCase {
+    func testReopeningOffersSettingsOnTheLine() {
+        var d = RequestDisplay()
+        let l = d.reopened(shortcut: "⌥Space")
+        XCTAssertEqual(l.text, "Reflex is running. ⌥Space to type.")
+        XCTAssertEqual(l.action, .openReflexSettings)
+        XCTAssertNotNil(l.hideAfter, "it still hides")
+        XCTAssertEqual(LineAction.openReflexSettings.url, "")
+        XCTAssertEqual(LineAction.openReflexSettings.hint, "Click to open Reflex Settings.")
+    }
+}

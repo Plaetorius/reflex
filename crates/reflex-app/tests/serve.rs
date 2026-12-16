@@ -96,6 +96,7 @@ fn info() -> ServeInfo {
         speech: None,
         permissions: None,
         settings: None,
+        automation: None,
     }
 }
 
@@ -1288,7 +1289,7 @@ fn settings_are_read_changed_kept_and_applied_to_the_next_prompt() {
     let line = encode(seen.last().unwrap());
     assert_eq!(
         line,
-        r#"{"type":"settings","settings":{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":false,"confirm_countdown_ms":15000,"show_cursor":true,"recordings":2,"spend_today_usd":0.0,"spend_month_usd":0.5}}"#
+        r#"{"type":"settings","settings":{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":false,"confirm_countdown_ms":15000,"show_cursor":true,"learn_enabled":false,"speed_mode":"balanced","background_mode":false,"recordings":2,"spend_today_usd":0.0,"spend_month_usd":0.5}}"#
     );
     let t0 = std::time::Instant::now();
     p.raw(r#"{"key":"confirm_countdown_ms","type":"set_setting","value":3000}"#);
@@ -1337,6 +1338,37 @@ fn an_engine_without_settings_answers_with_an_error_the_shell_recognizes() {
     assert!(
         matches!(seen.last(), Some(Out::Error { message }) if message.contains("get_settings"))
     );
+    p.quit();
+}
+
+#[test]
+fn automation_is_read_without_a_prompt_and_asked_only_on_request() {
+    use reflex_app::automation::{AutomationState as A, FakeAutomation, FINDER, SYSTEM_EVENTS};
+    let fake = Arc::new(FakeAutomation::new());
+    fake.set(SYSTEM_EVENTS, A::Denied);
+    fake.set(FINDER, A::NotAsked);
+    let mut i = info();
+    i.automation = Some(fake.clone());
+    let mut p = start_with(ExecMode::DryRun, i);
+    p.until("hello", |_| true);
+    p.raw(r#"{"type":"check_automation"}"#);
+    let seen = p.until("automation", |m| matches!(m, Out::Automation { .. }));
+    let line = encode(seen.last().unwrap());
+    assert_eq!(
+        line,
+        r#"{"type":"automation","targets":[{"bundle_id":"com.apple.systemevents","name":"System Events","state":"denied"},{"bundle_id":"com.apple.finder","name":"Finder","state":"not_asked"}]}"#
+    );
+    assert!(fake.requests().is_empty(), "reading asked nothing");
+    p.raw(r#"{"type":"request_automation","bundle_id":"com.apple.finder"}"#);
+    let seen = p.until("automation", |m| matches!(m, Out::Automation { .. }));
+    match seen.last().unwrap() {
+        Out::Automation { targets } => assert_eq!(targets[1].state, A::Granted),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(fake.requests(), vec![FINDER.to_owned()]);
+    p.raw(r#"{"type":"request_automation","bundle_id":"com.example.other"}"#);
+    p.until("error", |m| matches!(m, Out::Error { .. }));
+    assert_eq!(fake.requests().len(), 1);
     p.quit();
 }
 

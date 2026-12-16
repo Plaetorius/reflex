@@ -12,6 +12,8 @@ reflex-types.workspace = true
 # TraceBuilder (trace assembly and redaction) and slot helpers. Default
 # features only: no network code.
 reflex-plan.workspace = true
+# `dialog_context`: the same dialog text the executor gives the gate.
+reflex-ax.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

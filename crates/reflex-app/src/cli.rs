@@ -385,6 +385,10 @@ fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Bui
     parts.plan_apps = config.fallback.plan_apps.clone();
     parts.picker = fb.picker.clone();
     parts.menus.enabled = config.menus.enabled;
+    parts.learn.enabled = config.learn.enabled;
+    parts.learn.source = fb.learn.clone();
+    parts.speed = config.speed_mode;
+    parts.background_mode = config.background_mode;
     let session = Session::new(parts, sink).map_err(|e| e.to_string())?;
     Ok(Built {
         session,
@@ -846,6 +850,11 @@ fn serve_command(o: &Options) -> i32 {
         speech_ready,
         speech: speech_status,
         permissions: Some(Arc::new(crate::doctor::ProcessPermissions)),
+        // Reads never prompt; the prompt only on the user's click.
+        #[cfg(target_os = "macos")]
+        automation: Some(Arc::new(crate::automation::MacProbe)),
+        #[cfg(not(target_os = "macos"))]
+        automation: None,
         settings: Some(crate::settings::SettingsHost {
             config_path: paths::config_file(),
             values: (&config).into(),
@@ -870,10 +879,16 @@ fn serve_command(o: &Options) -> i32 {
     let plan_stats = fb.step_stats(&config.fallback);
     let plan_apps = config.fallback.plan_apps.clone();
     let picker = fb.picker.clone();
+    let learn = crate::learn::LearnParts {
+        enabled: config.learn.enabled,
+        source: fb.learn.clone(),
+        ..Default::default()
+    };
     let (vocab_planner, forms) = (fb.vocab_planner, fb.forms);
     let project_dirs = config.project_paths();
     let menus_enabled = config.menus.enabled;
     let countdown_ms = config.confirm_countdown_ms;
+    let (speed_mode, background_mode) = (config.speed_mode, config.background_mode);
     // Phrases misheard before, for practice: read from this Mac's request
     // log only while it holds request text. Nothing is sent anywhere.
     let practice_misheard: crate::practice::MisheardSource = {
@@ -953,6 +968,9 @@ fn serve_command(o: &Options) -> i32 {
         parts.plan_apps = plan_apps;
         parts.picker = picker;
         parts.menus.enabled = menus_enabled;
+        parts.learn = learn;
+        parts.speed = speed_mode;
+        parts.background_mode = background_mode;
         Ok(parts)
     });
     match result {

@@ -33,48 +33,13 @@ const QUIT_SLACK: &str = "quit.com.tinyspeck.slackmacgap";
 const OPEN_T3: &str = "open.com.t3tools.t3code";
 const QUIT_CALENDAR: &str = "quit.com.apple.ical";
 
-/// What was heard, and the routine meant (`None`: must match nothing).
-const CORPUS: &[(&str, Option<&str>)] = &[
-    ("thay view", Some(DAY)),
-    ("dove you", Some(DAY)),
-    ("thay use", Some(DAY)),
-    ("yore view", Some(DAY)),
-    ("weak v", Some(WEEK)),
-    ("week", Some(WEEK)),
-    ("month", Some(MONTH)),
-    ("close eye teem", Some(QUIT_ITERM)),
-    ("close iced", Some(QUIT_ITERM)),
-    ("close slog", Some(QUIT_SLACK)),
-    ("clue slog", Some(QUIT_SLACK)),
-    ("glue slog", Some(QUIT_SLACK)),
-    ("close lark", Some(QUIT_SLACK)),
-    ("close lyke", Some(QUIT_SLACK)),
-    ("go back to t tree", Some(OPEN_T3)),
-    ("open d3", Some(OPEN_T3)),
-    ("go back to v3", Some(OPEN_T3)),
-    ("won t three", Some(OPEN_T3)),
-    ("upon itim", Some(OPEN_ITERM)),
-    ("open item", Some(OPEN_ITERM)),
-    ("open eid", Some(OPEN_ITERM)),
-    ("close gundar", Some(QUIT_CALENDAR)),
-    ("close gun and air", Some(QUIT_CALENDAR)),
-    // The verb is unclear: never fire.
-    ("loose slick", None),
-    ("oh slick", None),
-    ("were slick", None),
-    ("unbrove", None),
-    ("it was brove", None),
-    ("uh its not close brove", None),
-    ("with them", None),
-    ("they", None),
-    ("we", None),
-    ("luck", None),
-    ("sorry", None),
-    ("uh", None),
-    ("yeah", None),
-    ("and then", None),
-    ("clue", None),
-];
+/// What was heard, and the routine meant (`None`: must match nothing):
+/// `data/misheard.jsonl`, also read by the bench.
+fn corpus() -> Vec<reflex_match::bench::MisheardLine> {
+    let lines = reflex_match::bench::parse_misheard(reflex_match::bench::MISHEARD).expect("corpus");
+    assert!(lines.len() >= 38, "{}", lines.len());
+    lines
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Verdict {
@@ -127,8 +92,9 @@ fn misheard_corpus_never_fires_a_wrong_routine() {
         m.set_frontmost_app(front.map(reflex_types::AppId::from));
         let mut counts = [0usize; 3];
         let mut table = String::from("| heard | meant | verdict | detail |\n|---|---|---|---|\n");
-        for (text, meant) in CORPUS {
-            let (v, note) = verdict(&mut m, text, *meant);
+        for line in corpus() {
+            let (text, meant) = (line.heard.as_str(), line.meant.as_deref());
+            let (v, note) = verdict(&mut m, text, meant);
             counts[v as usize] += 1;
             table.push_str(&format!(
                 "| {text} | {} | {v:?} | {note} |\n",

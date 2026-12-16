@@ -67,6 +67,11 @@ pub const BRIGHTNESS_DOWN: &str = "system.brightness_down";
 /// it; the system saves it where the user's settings say. Nothing is
 /// captured by Reflex.
 pub const SCREENSHOT_SELECTION: &str = "system.screenshot_selection";
+/// Capture the whole screen to the user's default screenshot location,
+/// through the system's own "Save picture of screen as a file" shortcut
+/// (the user's binding). Reflex reads no pixels. Captures what is on
+/// screen: always confirmed ([`call_risk`]).
+pub const SCREENSHOT_FULL: &str = "system.screenshot_full";
 /// Empty the Finder's trash. Irreversible: always confirmed
 /// ([`call_risk`]).
 pub const EMPTY_TRASH: &str = "finder.empty_trash";
@@ -101,6 +106,7 @@ pub const SYSTEM_CALL_NAMES: &[&str] = &[
     BRIGHTNESS_UP,
     BRIGHTNESS_DOWN,
     SCREENSHOT_SELECTION,
+    SCREENSHOT_FULL,
     EMPTY_TRASH,
     LOG_OUT,
     RESTART,
@@ -122,6 +128,10 @@ pub const WINDOW_CLOSE: &str = "window.close";
 pub const WINDOW_RAISE: &str = "window.raise";
 /// Hide the target app.
 pub const APP_HIDE: &str = "app.hide";
+/// Open a new window of the target app: its "New Window" menu item through
+/// accessibility when the menu bar has one, else `cmd+n` translated
+/// through the active keyboard layout. Always confirmed ([`call_risk`]).
+pub const WINDOW_NEW: &str = "window.new";
 
 /// Every call [`WindowCalls`] carries out. Each acts on the step's target
 /// app.
@@ -133,6 +143,7 @@ pub const WINDOW_CALL_NAMES: &[&str] = &[
     WINDOW_CLOSE,
     WINDOW_RAISE,
     APP_HIDE,
+    WINDOW_NEW,
 ];
 
 /// The risk a call carries whatever its routine declares, or `None`.
@@ -142,7 +153,8 @@ pub const WINDOW_CALL_NAMES: &[&str] = &[
 /// never skipped because its check already holds, never retried, and no
 /// step before it in its route is skipped. The labels match the store's
 /// own: `lock`, `sleep`, `erase` (emptying the trash), `close` (a
-/// window's unsaved work) and `system` (log out, restart, shut down).
+/// window's unsaved work), `system` (log out, restart, shut down),
+/// `capture` (a full-screen screenshot saved to disk) and `new_window`.
 pub fn call_risk(name: &str) -> Option<&'static str> {
     match name {
         LOCK_SCREEN => Some("lock"),
@@ -150,6 +162,8 @@ pub fn call_risk(name: &str) -> Option<&'static str> {
         EMPTY_TRASH => Some("erase"),
         WINDOW_CLOSE => Some("close"),
         LOG_OUT | RESTART | SHUT_DOWN => Some("system"),
+        SCREENSHOT_FULL => Some("capture"),
+        WINDOW_NEW => Some("new_window"),
         _ => None,
     }
 }
@@ -221,6 +235,9 @@ pub enum SystemShortcut {
     /// "Save picture of selected area as a file" (id 30; default
     /// shift-command-4).
     ScreenshotSelection,
+    /// "Save picture of screen as a file" (id 28; default
+    /// shift-command-3).
+    ScreenshotFull,
 }
 
 /// Modifier bits a binding may hold, as the preference stores them (the
@@ -243,6 +260,7 @@ impl SystemShortcut {
             SystemShortcut::ShowDesktop => 36,
             SystemShortcut::Spotlight => 64,
             SystemShortcut::ScreenshotSelection => 30,
+            SystemShortcut::ScreenshotFull => 28,
         }
     }
 
@@ -261,6 +279,8 @@ impl SystemShortcut {
             SystemShortcut::Spotlight => (49, 0x0010_0000),
             // kVK_ANSI_4; shift and command.
             SystemShortcut::ScreenshotSelection => (21, 0x0002_0000 | 0x0010_0000),
+            // kVK_ANSI_3; shift and command.
+            SystemShortcut::ScreenshotFull => (20, 0x0002_0000 | 0x0010_0000),
         };
         Hotkey { keycode, flags }
     }
@@ -272,6 +292,7 @@ impl SystemShortcut {
             SystemShortcut::ShowDesktop => "Show Desktop",
             SystemShortcut::Spotlight => "Show Spotlight search",
             SystemShortcut::ScreenshotSelection => "Save picture of selected area as a file",
+            SystemShortcut::ScreenshotFull => "Save picture of screen as a file",
         }
     }
 }
@@ -494,6 +515,7 @@ impl<C: SystemControl> SystemCalls<C> {
             SHOW_DESKTOP => self.shortcut(SystemShortcut::ShowDesktop),
             SPOTLIGHT => self.shortcut(SystemShortcut::Spotlight),
             SCREENSHOT_SELECTION => self.shortcut(SystemShortcut::ScreenshotSelection),
+            SCREENSHOT_FULL => self.shortcut(SystemShortcut::ScreenshotFull),
             EMPTY_TRASH => c.empty_trash(),
             LOG_OUT => c.end_session(SessionEnd::LogOut),
             RESTART => c.end_session(SessionEnd::Restart),
@@ -572,6 +594,125 @@ pub fn step_volume(now: f32, dir: i32) -> f32 {
     (next / steps).clamp(0.0, 1.0)
 }
 
+/// Whether this process may send Apple Events to an app (macOS
+/// Automation permission, System Settings > Privacy & Security >
+/// Automation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutomationConsent {
+    /// Allowed.
+    Granted,
+    /// The user refused it.
+    Denied,
+    /// Never asked yet: sending would show the system's prompt.
+    NotAsked,
+    /// The target app is not running, so the system cannot say.
+    NotRunning,
+}
+
+/// `AEDeterminePermissionToAutomateTarget`'s answers.
+const AE_GRANTED: i32 = 0;
+const AE_NOT_PERMITTED: i32 = -1743;
+const AE_NEEDS_CONSENT: i32 = -1744;
+const PROC_NOT_FOUND: i32 = -600;
+
+/// The consent an `AEDeterminePermissionToAutomateTarget` status means;
+/// any other status is an error.
+pub fn consent_of_status(status: i32) -> Result<AutomationConsent, ActError> {
+    match status {
+        AE_GRANTED => Ok(AutomationConsent::Granted),
+        AE_NOT_PERMITTED => Ok(AutomationConsent::Denied),
+        AE_NEEDS_CONSENT => Ok(AutomationConsent::NotAsked),
+        PROC_NOT_FOUND => Ok(AutomationConsent::NotRunning),
+        other => Err(ActError::Platform(format!(
+            "the Automation permission could not be read (status {other})"
+        ))),
+    }
+}
+
+/// The platform's means to read and ask the Automation permission:
+/// `mac::MacAutomation` on macOS, a fake in tests.
+pub trait AutomationProbe {
+    /// `AEDeterminePermissionToAutomateTarget` for `bundle_id`, with
+    /// `ask` as `askUserIfNeeded`: with `ask` false it never shows a
+    /// prompt; with `ask` true it may, and blocks until the user answers.
+    fn permission(&self, bundle_id: &str, ask: bool) -> Result<i32, ActError>;
+    /// Starts the app hidden, without activating it, and returns at once.
+    fn start_hidden(&self, bundle_id: &str) -> Result<(), ActError>;
+}
+
+/// How often a started target is asked again while it comes up.
+const AUTOMATION_POLL: Duration = Duration::from_millis(100);
+
+/// The Automation permission for `bundle_id`, read without a prompt and
+/// without starting anything: a target that is not running is
+/// [`AutomationConsent::NotRunning`].
+pub fn automation_consent(
+    probe: &impl AutomationProbe,
+    bundle_id: &str,
+) -> Result<AutomationConsent, ActError> {
+    consent_of_status(probe.permission(bundle_id, false)?)
+}
+
+/// The status once the target runs: starts it hidden when it does not,
+/// and asks again (without a prompt) every 100 ms for up to `wait`.
+fn status_running(
+    probe: &impl AutomationProbe,
+    bundle_id: &str,
+    wait: Duration,
+) -> Result<AutomationConsent, ActError> {
+    let mut consent = automation_consent(probe, bundle_id)?;
+    if consent == AutomationConsent::NotRunning {
+        probe.start_hidden(bundle_id)?;
+        let start = Instant::now();
+        while consent == AutomationConsent::NotRunning && start.elapsed() < wait {
+            std::thread::sleep(AUTOMATION_POLL.min(wait));
+            consent = automation_consent(probe, bundle_id)?;
+        }
+    }
+    Ok(consent)
+}
+
+/// Shows the system's Automation prompt for `bundle_id` when it was never
+/// asked, and returns the answer. A target that is not running is started
+/// hidden first (and waited for up to `wait`); one already granted or
+/// denied is not asked again (the system shows no prompt then). Blocks
+/// while the prompt is up: call it off the main thread, and only on the
+/// user's click.
+pub fn request_automation(
+    probe: &impl AutomationProbe,
+    bundle_id: &str,
+    wait: Duration,
+) -> Result<AutomationConsent, ActError> {
+    match status_running(probe, bundle_id, wait)? {
+        AutomationConsent::NotAsked => consent_of_status(probe.permission(bundle_id, true)?),
+        other => Ok(other),
+    }
+}
+
+/// `Ok` only when Apple Events to `bundle_id` are already allowed. Starts a
+/// target that is not running hidden (System Events starts on demand),
+/// never shows a prompt. Otherwise `Unsupported`, nothing sent.
+pub fn automation_ready(
+    probe: &impl AutomationProbe,
+    bundle_id: &str,
+    wait: Duration,
+) -> Result<(), ActError> {
+    match status_running(probe, bundle_id, wait)? {
+        AutomationConsent::Granted => Ok(()),
+        AutomationConsent::Denied => Err(ActError::Unsupported(format!(
+            "Automation of {bundle_id} was refused in System Settings > Privacy & Security > \
+             Automation; nothing was sent"
+        ))),
+        AutomationConsent::NotAsked => Err(ActError::Unsupported(format!(
+            "Reflex has not been allowed to control {bundle_id} yet (Automation permission); \
+             nothing was sent"
+        ))),
+        AutomationConsent::NotRunning => Err(ActError::Platform(format!(
+            "{bundle_id} did not start, so its Automation permission could not be read"
+        ))),
+    }
+}
+
 /// The platform's direct window and app actions, each one subscribed to
 /// the app's notifications before it acts and waited for (see
 /// [`reflex_ax::perform`]): `reflex_ax::MacAx` on macOS,
@@ -588,7 +729,27 @@ pub trait WindowRoutes {
     ) -> Result<Performed<WindowState>, WindowError>;
     /// Hides `app` and waits up to `timeout` until it reads hidden.
     fn hide(&self, app: &AppId, timeout: Duration) -> Result<Performed<bool>, WindowError>;
+    /// Presses the menu-bar item titled `title` of `app` through
+    /// accessibility (no pointer, menu not opened). `Ok(false)` when the
+    /// menu bar has no such item; nothing was done then. An item that is
+    /// there but disabled is an error, not `Ok(false)`. The default has no
+    /// menu access.
+    fn press_menu_item(&self, app: &AppId, title: &str) -> Result<bool, ActError> {
+        let _ = (app, title);
+        Ok(false)
+    }
+    /// Posts the key chord `chord` (`cmd+n`) to `app`'s process, its key
+    /// translated through the active keyboard layout. The default cannot.
+    fn press_shortcut(&self, app: &AppId, chord: &str) -> Result<(), ActError> {
+        let _ = chord;
+        Err(ActError::Unsupported(format!("no keyboard route to {app}")))
+    }
 }
+
+/// The title of the menu item `window.new` presses.
+pub const NEW_WINDOW_ITEM: &str = "New Window";
+/// The chord `window.new` posts when the menu bar has no such item.
+pub const NEW_WINDOW_CHORD: &str = "cmd+n";
 
 impl WindowRoutes for FakeWindows {
     fn window(
@@ -646,8 +807,8 @@ impl<W: WindowRoutes> WindowCalls<W> {
         WINDOW_CALL_NAMES.contains(&name)
     }
 
-    /// The window action a call name stands for; `None` for `app.hide` and
-    /// for names that are not window calls.
+    /// The window action a call name stands for; `None` for `app.hide`,
+    /// `window.new` and for names that are not window calls.
     pub fn action_of(name: &str) -> Option<WindowAction> {
         Some(match name {
             WINDOW_MINIMIZE => WindowAction::Minimize,
@@ -678,6 +839,14 @@ impl<W: WindowRoutes> WindowCalls<W> {
             return Err(ActError::Invalid(format!("{name} takes no arguments")));
         }
         let app = app.ok_or_else(|| ActError::Invalid(format!("{name} needs a target app")))?;
+        if name == WINDOW_NEW {
+            // The menu item first (a direct route by accessibility); the
+            // shortcut only when the menu bar has none.
+            if self.routes.press_menu_item(app, NEW_WINDOW_ITEM)? {
+                return Ok(());
+            }
+            return self.routes.press_shortcut(app, NEW_WINDOW_CHORD);
+        }
         let done = match Self::action_of(name) {
             Some(action) => self.routes.window(app, action, self.timeout).map(|_| ()),
             None => self.routes.hide(app, self.timeout).map(|_| ()),
@@ -992,12 +1161,14 @@ mod tests {
         c.call(SPOTLIGHT, &none()).unwrap();
         c.call(SHOW_DESKTOP, &none()).unwrap();
         c.call(SCREENSHOT_SELECTION, &none()).unwrap();
+        c.call(SCREENSHOT_FULL, &none()).unwrap();
         assert_eq!(
             log(&c),
             vec![
                 "hotkey 49 0x40000",
                 "hotkey 103 0x800000",
-                "hotkey 21 0x120000"
+                "hotkey 21 0x120000",
+                "hotkey 20 0x120000"
             ]
         );
     }
@@ -1029,6 +1200,17 @@ mod tests {
             Err(ActError::Platform(_))
         ));
         // A preference that cannot be read is not taken for the defaults.
+        let mut off = BTreeMap::new();
+        off.insert(28, entry(false, Some([51, 20, 0x120000])));
+        let c2 = SystemCalls::new(Fake {
+            hotkeys: Some(off),
+            ..Fake::default()
+        });
+        assert!(matches!(
+            c2.call(SCREENSHOT_FULL, &none()),
+            Err(ActError::Unsupported(_))
+        ));
+        assert!(log(&c2).is_empty());
         let blind = SystemCalls::new(Fake::default());
         assert!(matches!(
             blind.call(SPOTLIGHT, &none()),
@@ -1067,6 +1249,8 @@ mod tests {
             (LOG_OUT, "system"),
             (RESTART, "system"),
             (SHUT_DOWN, "system"),
+            (SCREENSHOT_FULL, "capture"),
+            (WINDOW_NEW, "new_window"),
         ] {
             assert_eq!(call_risk(name), Some(risk));
         }
@@ -1158,5 +1342,210 @@ mod tests {
             none_open.call(WINDOW_MINIMIZE, Some(&AppId::from("x")), &none()),
             Err(ActError::NotFound(_))
         ));
+    }
+
+    /// Windows plus a menu bar and a keyboard, recorded.
+    struct MenuKeys {
+        windows: FakeWindows,
+        /// Titles in the menu bar, with whether each is enabled.
+        menu: Vec<(&'static str, bool)>,
+        log: Mutex<Vec<String>>,
+    }
+
+    impl WindowRoutes for MenuKeys {
+        fn window(
+            &self,
+            app: &AppId,
+            action: WindowAction,
+            timeout: Duration,
+        ) -> Result<Performed<WindowState>, WindowError> {
+            WindowRoutes::window(&self.windows, app, action, timeout)
+        }
+        fn hide(&self, app: &AppId, timeout: Duration) -> Result<Performed<bool>, WindowError> {
+            WindowRoutes::hide(&self.windows, app, timeout)
+        }
+        fn press_menu_item(&self, app: &AppId, title: &str) -> Result<bool, ActError> {
+            match self.menu.iter().find(|(t, _)| *t == title) {
+                None => Ok(false),
+                Some((_, false)) => Err(ActError::Platform(format!("{title} is disabled"))),
+                Some(_) => {
+                    self.log.lock().unwrap().push(format!("{app} menu {title}"));
+                    Ok(true)
+                }
+            }
+        }
+        fn press_shortcut(&self, app: &AppId, chord: &str) -> Result<(), ActError> {
+            self.log.lock().unwrap().push(format!("{app} keys {chord}"));
+            Ok(())
+        }
+    }
+
+    fn new_window(
+        menu: Vec<(&'static str, bool)>,
+    ) -> (WindowCalls<MenuKeys>, Result<(), ActError>) {
+        let c = WindowCalls::new(MenuKeys {
+            windows: FakeWindows::new(),
+            menu,
+            log: Mutex::new(Vec::new()),
+        });
+        let r = c.call(WINDOW_NEW, Some(&notes()), &none());
+        (c, r)
+    }
+
+    #[test]
+    fn new_window_presses_the_menu_item_and_keys_only_without_one() {
+        let (c, r) = new_window(vec![("New Note", true), ("New Window", true)]);
+        r.unwrap();
+        assert_eq!(
+            *c.routes().log.lock().unwrap(),
+            vec!["notes menu New Window"]
+        );
+        let (c, r) = new_window(vec![("New Note", true)]);
+        r.unwrap();
+        assert_eq!(*c.routes().log.lock().unwrap(), vec!["notes keys cmd+n"]);
+        // Present but disabled: no window can be made now; the keys are
+        // not tried as a way around it.
+        let (c, r) = new_window(vec![("New Window", false)]);
+        assert!(matches!(r, Err(ActError::Platform(_))));
+        assert!(c.routes().log.lock().unwrap().is_empty());
+        // Routes with no menu or keys (the fake windows alone): the call
+        // does not exist there.
+        let plain = WindowCalls::new(FakeWindows::new().with_app("notes", vec![]));
+        assert!(matches!(
+            plain.call(WINDOW_NEW, Some(&notes()), &none()),
+            Err(ActError::Unsupported(_))
+        ));
+        assert!(matches!(
+            plain.call(WINDOW_NEW, None, &none()),
+            Err(ActError::Invalid(_))
+        ));
+    }
+
+    /// An Automation fake: a status per call, prompts and starts counted.
+    #[derive(Default)]
+    struct Probe {
+        /// Running after this many reads (`None`: already running).
+        starts_after: Option<usize>,
+        /// The answer while running and not asked.
+        stored: i32,
+        /// What the user answers at the prompt.
+        answer: i32,
+        reads: Mutex<usize>,
+        prompts: Mutex<usize>,
+        started: Mutex<usize>,
+    }
+
+    impl AutomationProbe for Probe {
+        fn permission(&self, _: &str, ask: bool) -> Result<i32, ActError> {
+            let mut reads = self.reads.lock().unwrap();
+            *reads += 1;
+            let started = *self.started.lock().unwrap() > 0;
+            if let Some(n) = self.starts_after {
+                if !started || *reads <= n {
+                    return Ok(PROC_NOT_FOUND);
+                }
+            }
+            if ask && self.stored == AE_NEEDS_CONSENT {
+                *self.prompts.lock().unwrap() += 1;
+                return Ok(self.answer);
+            }
+            Ok(self.stored)
+        }
+        fn start_hidden(&self, _: &str) -> Result<(), ActError> {
+            *self.started.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    const BUNDLE: &str = "com.apple.systemevents";
+    const WAIT: Duration = Duration::from_millis(500);
+
+    #[test]
+    fn the_status_read_never_prompts_and_never_starts_the_target() {
+        for (stored, want) in [
+            (AE_GRANTED, AutomationConsent::Granted),
+            (AE_NOT_PERMITTED, AutomationConsent::Denied),
+            (AE_NEEDS_CONSENT, AutomationConsent::NotAsked),
+        ] {
+            let p = Probe {
+                stored,
+                ..Probe::default()
+            };
+            assert_eq!(automation_consent(&p, BUNDLE), Ok(want));
+            assert_eq!(*p.prompts.lock().unwrap(), 0);
+        }
+        let off = Probe {
+            starts_after: Some(0),
+            ..Probe::default()
+        };
+        assert_eq!(
+            automation_consent(&off, BUNDLE),
+            Ok(AutomationConsent::NotRunning)
+        );
+        assert_eq!(*off.started.lock().unwrap(), 0);
+        assert!(consent_of_status(-50).is_err());
+    }
+
+    #[test]
+    fn a_request_starts_the_target_hidden_and_prompts_once() {
+        let p = Probe {
+            starts_after: Some(2),
+            stored: AE_NEEDS_CONSENT,
+            answer: AE_GRANTED,
+            ..Probe::default()
+        };
+        assert_eq!(
+            request_automation(&p, BUNDLE, WAIT),
+            Ok(AutomationConsent::Granted)
+        );
+        assert_eq!(*p.started.lock().unwrap(), 1);
+        assert_eq!(*p.prompts.lock().unwrap(), 1);
+        // Already answered: no prompt.
+        let denied = Probe {
+            stored: AE_NOT_PERMITTED,
+            ..Probe::default()
+        };
+        assert_eq!(
+            request_automation(&denied, BUNDLE, WAIT),
+            Ok(AutomationConsent::Denied)
+        );
+        assert_eq!(*denied.prompts.lock().unwrap(), 0);
+        // The user says no at the prompt.
+        let no = Probe {
+            stored: AE_NEEDS_CONSENT,
+            answer: AE_NOT_PERMITTED,
+            ..Probe::default()
+        };
+        assert_eq!(
+            request_automation(&no, BUNDLE, WAIT),
+            Ok(AutomationConsent::Denied)
+        );
+    }
+
+    #[test]
+    fn calls_send_nothing_without_consent_and_never_prompt() {
+        let asked_never = Probe {
+            stored: AE_NEEDS_CONSENT,
+            ..Probe::default()
+        };
+        assert!(matches!(
+            automation_ready(&asked_never, BUNDLE, WAIT),
+            Err(ActError::Unsupported(_))
+        ));
+        assert_eq!(*asked_never.prompts.lock().unwrap(), 0);
+        let never_starts = Probe {
+            starts_after: Some(usize::MAX),
+            stored: AE_GRANTED,
+            ..Probe::default()
+        };
+        assert!(matches!(
+            automation_ready(&never_starts, BUNDLE, Duration::from_millis(150)),
+            Err(ActError::Platform(_))
+        ));
+        let ok = Probe {
+            stored: AE_GRANTED,
+            ..Probe::default()
+        };
+        assert_eq!(automation_ready(&ok, BUNDLE, WAIT), Ok(()));
     }
 }

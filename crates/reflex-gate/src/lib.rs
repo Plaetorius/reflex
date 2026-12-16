@@ -38,6 +38,7 @@
 pub mod eval;
 mod gate;
 mod normalize;
+mod surface;
 mod words;
 
 pub use gate::{
@@ -45,7 +46,9 @@ pub use gate::{
     DEFAULT_ADVISORY_THRESHOLD, DEFAULT_COUNTDOWN_MS, TEXT_INPUT_ROLES,
 };
 pub use normalize::{normalize, normalize_joined};
+pub use surface::{Surface, WEB_AREA_ROLES, WEB_BUNDLE_IDS};
 pub use words::{
-    Concept, Lang, AFFIRMATIVE_WORDS, BACK_OUT_WORDS, CONTEXT_WORDS, FREE_TEXT_KEYS, RISKY_CHORDS,
-    RISK_WORDS, SAFE_CTRL_CHORDS,
+    Concept, Lang, AFFIRMATIVE_WORDS, BACK_OUT_WORDS, COLUMN_HEADER_ROLES, CONTEXT_WORDS,
+    FREE_TEXT_KEYS, NAVIGATION_ROLES, REVERSIBLE_PHRASES, RISKY_CHORDS, RISK_WORDS,
+    SAFE_CTRL_CHORDS, SECTION_NOUNS, TEXT_EDIT_CHORDS,
 };

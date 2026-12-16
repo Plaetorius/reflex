@@ -232,11 +232,14 @@ fn a_reconnected_session_gets_the_current_frame_once() {
     };
     let config = PlannerConfig {
         allow_frames: true,
+        frame_apps: vec!["fixture".into()],
         ..PlannerConfig::default()
     };
+    // A frame goes only with a readable tree of a listed app holding no
+    // secure field.
     let observer = || GatedObserver {
         gate: ChangeGate::new(StaticScreen, None),
-        tree: || None,
+        tree: || Screen.tree(),
     };
 
     // Unchanged screen, no drop: one frame for three steps.

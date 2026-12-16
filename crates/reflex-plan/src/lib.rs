@@ -28,6 +28,7 @@ mod parser;
 pub mod pick;
 pub mod prompt;
 mod realtime;
+pub mod realtime_wire;
 mod scripted;
 pub mod spoken;
 mod text;
@@ -36,8 +37,10 @@ mod validate;
 pub mod vocabulary;
 pub mod wire;
 
-pub use backend::choose_backend;
-pub use engine::{session_config, usage_diff, FrameSent, PlanStats, PlannerConfig};
+pub use backend::{choose_backend, plan_allowed};
+pub use engine::{
+    has_secure_field, session_config, usage_diff, FrameRefusal, FrameSent, PlanStats, PlannerConfig,
+};
 pub use frames::{fingerprint, ChangeGate, GatedObserver, DEFAULT_MAX_SIDE};
 #[cfg(target_os = "macos")]
 pub use keys::KeychainKeySource;

@@ -90,6 +90,28 @@ impl GateDecision {
 pub trait SafetyGate: Send + Sync {
     /// Decides whether one action needs a confirmation.
     fn assess(&self, input: &GateInput) -> GateDecision;
+
+    /// [`SafetyGate::assess`] with where the target lives. A gate may use
+    /// `context` to apply rules that hold only on native controls; it must
+    /// never be more lenient than `assess` when a context field is `None`.
+    /// The default ignores `context`, so a gate (or a wrapper) that does not
+    /// implement this judges as if nothing were known: the strict answer.
+    fn assess_in(&self, input: &GateInput, context: &GateContext) -> GateDecision {
+        let _ = context;
+        self.assess(input)
+    }
+}
+
+/// Facts about where the gated target lives, read by the executor from the
+/// accessibility tree. `None` is not known; unknown never relaxes a verdict.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GateContext {
+    /// Bundle identifier of the app the target belongs to, when proven.
+    pub bundle_id: Option<String>,
+    /// Whether the target has a web-area ancestor: `Some(true)` when one
+    /// was seen, `Some(false)` only when the whole path to the target was
+    /// read and none is a web area, `None` otherwise.
+    pub in_web_area: Option<bool>,
 }
 
 /// Asks the user to confirm a risky action.

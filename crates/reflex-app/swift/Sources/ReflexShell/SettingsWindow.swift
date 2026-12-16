@@ -347,6 +347,16 @@ struct SettingsView: View {
                         ].compactMap { $0 }.joined(separator: " ")) {
                 toggle(s?.fallbackEnabled) { .fallbackEnabled($0) }
             }
+            SettingsRow(symbol: "graduationcap", tint: Color(red: 0.55, green: 0.42, blue: 0.95),
+                        title: "Learn new commands from what I ask (uses the cloud model)",
+                        detail: SettingsText.learnDetail) {
+                toggle(s?.learnEnabled) { .learnEnabled($0) }
+            }
+            SettingsRow(symbol: "cpu", tint: Color(red: 0.35, green: 0.60, blue: 0.55),
+                        title: "Local decision model",
+                        detail: SettingsText.tier2Detail) {
+                toggle(s?.tier2Enabled) { .tier2Enabled($0) }
+            }
             SettingsRow(symbol: "timer", tint: Color(red: 0.90, green: 0.62, blue: 0.20),
                         title: "Confirm countdown",
                         detail: "The shortest wait of a confirmation. Running out cancels.") {

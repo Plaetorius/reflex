@@ -23,9 +23,20 @@ reflex-ax.workspace = true
 reflex-gate.workspace = true
 reflex-plan.workspace = true
 reflex-store.workspace = true
+# The real matcher and its labeled corpus (`reflex_match::bench`), for the
+# request resolution numbers of `reflex-bench results`. Tier 1 only: no
+# decision model is built.
+reflex-match.workspace = true
 fixture-app.workspace = true
+# Reads the `vm.loadavg` sysctl (the load average, for `results`); read
+# only, no input of any kind.
+sysctl = "0.6"
 serde.workspace = true
-serde_json.workspace = true
+# `float_roundtrip`: a results file read back gives the very f64 that was
+# written (the default parser can be off by one unit in the last place,
+# 100.291 read as 100.29100000000001), so `compare` and the round-trip test
+# see exact values.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
 
 [lints]

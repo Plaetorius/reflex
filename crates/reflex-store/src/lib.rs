@@ -34,6 +34,7 @@ mod everyday;
 mod lookup;
 mod menus;
 mod phrases;
+mod registry;
 mod schema;
 mod sqlite;
 mod startup;
@@ -43,8 +44,8 @@ mod yaml;
 pub use everyday::{
     direct_call_names, direct_routines, everyday_routines, standard_commands_of,
     standard_window_routines, system_routine_ids, system_routines, ItemTrust, ScannedShortcut,
-    CLOSE_RISK, EMPTY_TRASH_RISK, LOCK_RISK, SLEEP_RISK, STANDARD_SEGMENT, SWITCH_BACK_ID,
-    SWITCH_BACK_TRIGGERS, WEB_SEARCH_ID, WEB_SEARCH_URL,
+    CLOSE_RISK, EMPTY_TRASH_RISK, LOCK_RISK, SESSION_RISK, SLEEP_RISK, STANDARD_SEGMENT,
+    SWITCH_BACK_ID, SWITCH_BACK_TRIGGERS, WEB_SEARCH_ID, WEB_SEARCH_URL,
 };
 pub use lookup::{
     find_app, find_app_in, AppIndex, AppLookup, AppPlaces, FoundAppAdded, IndexedApp,
@@ -58,6 +59,11 @@ pub use phrases::{
     parse_phrase_file, templated, write_phrase_file, ExportContext, ExportedPhrase, HeldBack,
     HoldReason, Learned, PhraseExport, PhraseRefusal, PhraseResult, APP_PATTERN, APP_PLACEHOLDER,
     MAX_PHRASE_CHARS, MAX_PHRASE_WORDS, MIN_EXPORT_SUCCESSES,
+};
+pub use registry::{
+    mine_landmarks, mine_url_schemes, verify_route, Mined, MinedKind, Unverified, Verification,
+    VerifierSwitch, VerifyError, VerifyResult, VerifyWorld, VersionChange, WorldKind,
+    MAX_LANDMARK_CHARS, MAX_LANDMARK_WORDS, MINED_RISK, SHARED_SCHEMES,
 };
 pub use schema::SCHEMA_VERSION;
 pub use sqlite::{default_path, AppRouteTimes, SqliteStore, KEPT_DURATIONS, KEPT_ROUTE_TIMES};

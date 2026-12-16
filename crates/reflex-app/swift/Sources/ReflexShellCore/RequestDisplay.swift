@@ -36,10 +36,22 @@ public enum LineStyle: Equatable, Sendable {
 public enum LineAction: Equatable, Sendable {
     /// System Settings, Privacy & Security, Microphone.
     case openMicrophoneSettings
+    /// Reflex's own Settings window (no URL: the shell opens it).
+    case openReflexSettings
 
+    /// The System Settings page to open; empty for Reflex's own Settings.
     public var url: String {
         switch self {
         case .openMicrophoneSettings: return "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+        case .openReflexSettings: return ""
+        }
+    }
+
+    /// The line's tooltip after its text.
+    public var hint: String {
+        switch self {
+        case .openMicrophoneSettings: return "Click to open Microphone settings."
+        case .openReflexSettings: return "Click to open Reflex Settings."
         }
     }
 }
@@ -219,6 +231,15 @@ public struct RequestDisplay: Equatable, Sendable {
     /// A shell-side line (permission guidance, engine stopped).
     public mutating func say(_ text: String, stays: Bool = false) -> DisplayLine {
         show(text, .normal, stays ? max(linger * 3, 8) : linger)
+    }
+
+    /// Reflex was opened again while running (Finder, Dock, Spotlight):
+    /// the pill says it is here and offers Settings on a click.
+    public static func reopenedText(shortcut: String) -> String {
+        "Reflex is running. \(shortcut) to type."
+    }
+    public mutating func reopened(shortcut: String) -> DisplayLine {
+        show(RequestDisplay.reopenedText(shortcut: shortcut), .normal, max(linger * 3, 8), action: .openReflexSettings)
     }
 
     /// The engine stopped: nothing is running any more.

@@ -41,6 +41,10 @@ pub enum Input {
     PracticeSkip,
     /// Stop practice mode; normal behaviour resumes.
     PracticeStop,
+    /// Reflex's own voice is playing (`true`) or has stopped: while it
+    /// plays the microphone stays closed, so Reflex never transcribes
+    /// itself. A press still being heard is dropped.
+    Speaking(bool),
     /// Stop the session loop.
     Shutdown,
 }

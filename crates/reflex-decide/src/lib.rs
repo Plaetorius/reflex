@@ -75,7 +75,7 @@ pub use load::{
 };
 pub use logit::{
     softmax, tokenize_segments, FakeLogitBackend, LogitBackend, LogitDecider, PromptTemplate,
-    Segment, LABELS, MAX_OPTIONS, MIN_OPTIONS,
+    Segment, SegmentKind, LABELS, MAX_OPTIONS, MIN_OPTIONS,
 };
 pub use manifest::{find as find_model, ModelSpec, DEFAULT_MODEL_ID, MANIFEST};
 pub use question::{

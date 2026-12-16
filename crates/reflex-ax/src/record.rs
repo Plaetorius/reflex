@@ -159,6 +159,9 @@ pub fn hide_unsafe_identifiers(predicate: &Predicate, shown: &ShownTexts) -> Pre
         Predicate::Not(inner) => Predicate::Not(Box::new(hide_unsafe_identifiers(inner, shown))),
         Predicate::Frontmost(_)
         | Predicate::Running(_)
+        | Predicate::Hidden(_)
+        | Predicate::WindowMinimized
+        | Predicate::WindowFullScreen
         | Predicate::WindowTitle { .. }
         | Predicate::FocusedValue { .. } => predicate.clone(),
     }

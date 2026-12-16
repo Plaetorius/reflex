@@ -102,8 +102,9 @@ public struct YarnLine: Equatable, Sendable {
 
     /// One step of `dt` seconds with the ends at `anchor` (the cat) and
     /// `ball`. The ends are always exactly there afterwards. Safe for any
-    /// dt; a fast end is followed in substeps.
-    public mutating func step(anchor: CGPoint, ball: CGPoint, dt: Double) {
+    /// dt; a fast end is followed in substeps. `avoid` (the pill) is kept
+    /// clear: a point that would sag into it rests on its edge instead.
+    public mutating func step(anchor: CGPoint, ball: CGPoint, dt: Double, avoid: CGRect? = nil) {
         guard anchor.x.isFinite, anchor.y.isFinite, ball.x.isFinite, ball.y.isFinite else { return }
         let n = points.count
         let a0 = points[0], b0 = points[n - 1]
@@ -119,7 +120,7 @@ public struct YarnLine: Equatable, Sendable {
             let f = CGFloat(k) / CGFloat(subs)
             let a = CGPoint(x: a0.x + (anchor.x - a0.x) * f, y: a0.y + (anchor.y - a0.y) * f)
             let b = CGPoint(x: b0.x + (ball.x - b0.x) * f, y: b0.y + (ball.y - b0.y) * f)
-            maxMove = substep(anchor: a, ball: b, h: CGFloat(h / Double(subs)))
+            maxMove = substep(anchor: a, ball: b, h: CGFloat(h / Double(subs)), avoid: avoid)
         }
         if h > 0 && !moved && maxMove < 0.03 {
             quiet += 1
@@ -132,7 +133,7 @@ public struct YarnLine: Equatable, Sendable {
         }
     }
 
-    private mutating func substep(anchor: CGPoint, ball: CGPoint, h: CGFloat) -> CGFloat {
+    private mutating func substep(anchor: CGPoint, ball: CGPoint, h: CGFloat, avoid: CGRect?) -> CGFloat {
         let n = points.count
         let keep = pow(damping, h * 60)
         points[0] = anchor
@@ -151,6 +152,7 @@ public struct YarnLine: Equatable, Sendable {
         for _ in 0..<2 {
             YarnLine.reach(&points, from: 0, to: n - 1, root: anchor, segment: seg)
             YarnLine.reach(&points, from: n - 1, to: 0, root: ball, segment: seg)
+            if let avoid { for i in 1..<(n - 1) { points[i] = YarnTie.pushOut(points[i], of: avoid) } }
         }
         points[0] = anchor
         points[n - 1] = ball
@@ -179,6 +181,59 @@ public struct YarnLine: Equatable, Sendable {
             pts[i] = CGPoint(x: a.x + dx * segment, y: a.y + dy * segment)
             i += dir
         }
+    }
+}
+
+/// Where the string leaves the pill: on the pill's edge next to the cat,
+/// the edge facing the target, so it never runs over the pill's text or
+/// buttons. The cat sits at the pill's leading (left) edge, so:
+/// - a target to the left (more sideways than up or down): the left edge,
+///   at mid-height;
+/// - a target clearly above the pill (up, up-left, up-right): the top
+///   edge, just above the cat;
+/// - anything else (level to the right, or below): the bottom edge, just
+///   below the cat, where the sag pulls the string away from the pill.
+/// The string's points are kept out of the pill (`pushOut`), and the window
+/// draws any part still over it under the pill.
+public struct YarnTie: Equatable, Sendable {
+    /// The string's end, just outside the pill.
+    public let point: CGPoint
+    /// The pill's frame, kept clear of the string.
+    public let pill: CGRect
+
+    public init(point: CGPoint, pill: CGRect) {
+        self.point = point
+        self.pill = pill
+    }
+
+    /// How far outside the edge the string starts.
+    public static let gap: CGFloat = 1.5
+
+    /// The tie for a target: `cat` is the cat's centre (all in the same
+    /// space, y up).
+    public static func toward(_ target: CGPoint, pill: CGRect, cat: CGPoint) -> YarnTie {
+        YarnTie(point: exit(pill: pill, cat: cat, toward: target), pill: pill)
+    }
+
+    public static func exit(pill: CGRect, cat: CGPoint, toward t: CGPoint) -> CGPoint {
+        let cx = min(max(cat.x, pill.minX + 4), pill.maxX - 4)
+        let dx = t.x - cat.x, dy = t.y - cat.y
+        if t.x < pill.minX && abs(dy) <= abs(dx) { return CGPoint(x: pill.minX - gap, y: pill.midY) }
+        // Only a target clearly above the pill lifts the string off its top
+        // edge; a level one would lie along it, so it hangs from the bottom.
+        if dy >= pill.height { return CGPoint(x: cx, y: pill.maxY + gap) }
+        return CGPoint(x: cx, y: pill.minY - gap)
+    }
+
+    /// `p` moved out of `r` to its nearest edge (unchanged when outside).
+    public static func pushOut(_ p: CGPoint, of r: CGRect) -> CGPoint {
+        guard r.contains(p) else { return p }
+        let up = r.maxY - p.y, down = p.y - r.minY, left = p.x - r.minX, right = r.maxX - p.x
+        let m = min(up, down, left, right)
+        if m == up { return CGPoint(x: p.x, y: r.maxY + 0.5) }
+        if m == down { return CGPoint(x: p.x, y: r.minY - 0.5) }
+        if m == left { return CGPoint(x: r.minX - 0.5, y: p.y) }
+        return CGPoint(x: r.maxX + 0.5, y: p.y)
     }
 }
 

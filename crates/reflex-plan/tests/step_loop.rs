@@ -361,7 +361,15 @@ fn steps_without_expect_with_a_model_check_or_before_the_goal_are_refused() {
     assert!(all.contains("second goal"));
     assert!(all.contains("literal values"));
     // The goal never held: the request fails rather than claiming success.
-    assert!(r.result.is_err());
+    assert!(
+        matches!(r.result, Err(PlanError::GoalNotReached { steps: 0, .. })),
+        "{:?}",
+        r.result
+    );
+    assert_eq!(
+        r.result.unwrap_err().outcome(),
+        reflex_types::outcome::CHECK_FAILED
+    );
 }
 
 #[test]
@@ -683,4 +691,67 @@ fn turn_sizes_for_a_200_element_tree() {
     for text in [&old_turn, &new_turn, &failed_old, &failed_new] {
         assert!(!text.contains("hunter2"));
     }
+}
+
+#[test]
+fn a_goal_only_the_source_can_answer_is_refused() {
+    let p = ScriptedProvider::new();
+    p.push_turn(turn(&[
+        r#"{"goal": "window.minimized"}"#,
+        r#"{"goal": "!hidden(fixture) && exists(id=search)"}"#,
+        GOAL_MARIA,
+        FOCUS,
+        TYPE_MARIA,
+        OPEN_ROW,
+        DONE,
+    ]));
+    let config = PlannerConfig {
+        max_invalid_lines: 100,
+        ..PlannerConfig::step_loop()
+    };
+    let r = run(&p, config, world(), false, "open Maria");
+    r.result.expect("the tree-checkable goal is reached");
+    let stats = r.planner.last_stats();
+    assert_eq!(stats.invalid_lines, 2, "{:?}", stats.rejections);
+    assert!(stats.rejections[0].contains("checkable on the app's tree"));
+    assert_eq!(stats.goal_reached, Some(true));
+}
+
+#[test]
+fn an_app_off_the_plan_list_is_refused_before_anything_is_sent() {
+    let p = ScriptedProvider::new();
+    p.push_turn(turn(&[GOAL_MARIA, FOCUS, DONE]));
+    let config = PlannerConfig {
+        plan_apps: Some(vec!["some.other.app".into()]),
+        ..PlannerConfig::step_loop()
+    };
+    let w = world();
+    let planner = TextPlanner::new(Arc::new(p.clone()), config);
+    planner.connect(&CancelToken::new()).expect("connect");
+    let sent_before = p.log().len();
+    let r = planner.plan(
+        &request("open Maria"),
+        &Screen(w.clone()),
+        &CancelToken::new(),
+        &mut |_| Feedback::Ok,
+    );
+    let err = r.expect_err("refused");
+    assert_eq!(
+        err,
+        PlanError::NotAllowed {
+            app: Some(fixture_app::app_id())
+        }
+    );
+    assert_eq!(err.outcome(), reflex_types::outcome::PLAN_NOT_ALLOWED);
+    assert_eq!(p.log().len(), sent_before, "nothing was sent");
+    assert_eq!(p.commits(), 0);
+    assert!(w.action_log().is_empty());
+
+    // On the list (case ignored), the same request runs.
+    let config = PlannerConfig {
+        plan_apps: Some(vec![fixture_app::app_id().as_str().to_uppercase()]),
+        ..PlannerConfig::step_loop()
+    };
+    let r = run(&p, config, w, false, "open Maria");
+    assert!(!matches!(r.result, Err(PlanError::NotAllowed { .. })));
 }

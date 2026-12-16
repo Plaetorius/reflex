@@ -1,0 +1,39 @@
+// Short spoken commands the speech model misheard in real use, with the routine meant (null: must match nothing). Read by reflex_match::bench::parse_misheard(MISHEARD).
+{"heard": "thay view", "meant": "calendar.view_day"}
+{"heard": "dove you", "meant": "calendar.view_day"}
+{"heard": "thay use", "meant": "calendar.view_day"}
+{"heard": "yore view", "meant": "calendar.view_day"}
+{"heard": "weak v", "meant": "calendar.view_week"}
+{"heard": "week", "meant": "calendar.view_week"}
+{"heard": "month", "meant": "calendar.view_month"}
+{"heard": "close eye teem", "meant": "quit.com.googlecode.iterm2"}
+{"heard": "close iced", "meant": "quit.com.googlecode.iterm2"}
+{"heard": "close slog", "meant": "quit.com.tinyspeck.slackmacgap"}
+{"heard": "clue slog", "meant": "quit.com.tinyspeck.slackmacgap"}
+{"heard": "glue slog", "meant": "quit.com.tinyspeck.slackmacgap"}
+{"heard": "close lark", "meant": "quit.com.tinyspeck.slackmacgap"}
+{"heard": "close lyke", "meant": "quit.com.tinyspeck.slackmacgap"}
+{"heard": "go back to t tree", "meant": "open.com.t3tools.t3code"}
+{"heard": "open d3", "meant": "open.com.t3tools.t3code"}
+{"heard": "go back to v3", "meant": "open.com.t3tools.t3code"}
+{"heard": "won t three", "meant": "open.com.t3tools.t3code"}
+{"heard": "upon itim", "meant": "open.com.googlecode.iterm2"}
+{"heard": "open itim", "meant": "open.com.googlecode.iterm2"}
+{"heard": "open eid", "meant": "open.com.googlecode.iterm2"}
+{"heard": "close gundar", "meant": "quit.com.apple.ical"}
+{"heard": "close gun and air", "meant": "quit.com.apple.ical"}
+{"heard": "loose slick", "meant": null}
+{"heard": "oh slick", "meant": null}
+{"heard": "were slick", "meant": null}
+{"heard": "unbrove", "meant": null}
+{"heard": "it was brove", "meant": null}
+{"heard": "uh its not close brove", "meant": null}
+{"heard": "with them", "meant": null}
+{"heard": "they", "meant": null}
+{"heard": "we", "meant": null}
+{"heard": "luck", "meant": null}
+{"heard": "sorry", "meant": null}
+{"heard": "uh", "meant": null}
+{"heard": "yeah", "meant": null}
+{"heard": "and then", "meant": null}
+{"heard": "clue", "meant": null}

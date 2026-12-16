@@ -1913,6 +1913,7 @@ dependencies = [
  "reflex-act",
  "reflex-ax",
  "reflex-gate",
+ "reflex-learn",
  "reflex-log",
  "reflex-match",
  "reflex-plan",
@@ -1952,11 +1953,13 @@ dependencies = [
  "reflex-act",
  "reflex-ax",
  "reflex-gate",
+ "reflex-match",
  "reflex-plan",
  "reflex-store",
  "reflex-types",
  "serde",
  "serde_json",
+ "sysctl",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -1987,6 +1990,7 @@ dependencies = [
 name = "reflex-learn"
 version = "0.1.0"
 dependencies = [
+ "reflex-ax",
  "reflex-gate",
  "reflex-plan",
  "reflex-types",

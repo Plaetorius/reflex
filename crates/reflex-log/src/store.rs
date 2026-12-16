@@ -20,6 +20,10 @@ pub const SOUNDS_FILE: &str = "sounds.jsonl";
 /// File name of the transcript correction log, beside the request log.
 pub const CORRECTIONS_FILE: &str = "corrections.jsonl";
 
+/// File name of the resolution log (intents, slots, retries), beside the
+/// request log.
+pub const RESOLUTIONS_FILE: &str = "resolutions.jsonl";
+
 /// The JSONL file that holds the log.
 #[derive(Debug, Clone)]
 pub struct Store {

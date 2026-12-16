@@ -2,7 +2,7 @@
 //! [`AxTree`] to a verdict, with no I/O and no model.
 
 use crate::record::{hide_unsafe_identifiers, identifier_is_safe_to_record, ShownTexts};
-use reflex_types::{AppId, AxNode, AxSource, AxTree, Predicate, Selector};
+use reflex_types::{AppId, AxNode, AxSource, AxTree, Predicate, Selector, WindowFlags};
 
 /// Longest piece of on-screen text quoted in an [`explain`] message, in
 /// characters. Longer text is cut and ends with `...`.
@@ -35,6 +35,10 @@ const MAX_QUOTE: usize = 80;
 ///   false when there is no list.
 /// - `All` is true when every part is (an empty `All` is true), `Any` when
 ///   one part is (an empty `Any` is false), `Not` negates.
+/// - `running(app)`: true for the tree's own app only.
+/// - `hidden(..)`, `window.minimized`, `window.full_screen`: **false**. A
+///   tree cannot tell; only the source can ([`judge_knowing`] with
+///   [`RunningFacts::ask_about`]).
 ///
 /// A node with no value compares as empty text. Text comparisons follow
 /// [`reflex_types::TextOp::test`], so an empty right side never satisfies
@@ -65,6 +69,8 @@ pub fn eval(predicate: &Predicate, tree: &AxTree) -> bool {
         },
         // A tree says only that its own app runs.
         Predicate::Running(app) => same_app(tree, app),
+        // Answered by the source only (see `judge_knowing`).
+        Predicate::Hidden(_) | Predicate::WindowMinimized | Predicate::WindowFullScreen => false,
         Predicate::All(parts) => parts.iter().all(|p| eval(p, tree)),
         Predicate::Any(parts) => parts.iter().any(|p| eval(p, tree)),
         Predicate::Not(inner) => !eval(inner, tree),
@@ -76,63 +82,159 @@ fn same_app(tree: &AxTree, app: &AppId) -> bool {
     tree.app.as_str().eq_ignore_ascii_case(app.as_str())
 }
 
-/// Whether the apps a predicate's `running(..)` parts name are running, as
-/// a source answered ([`AxSource::running`]). An app with no answer, or
-/// whose answer was an error, is unknown.
+/// What a source answered outside any tree, for the atoms a tree cannot
+/// prove: which apps run ([`AxSource::running`]), which are hidden
+/// ([`AxSource::hidden`]), and the flags of one app's front window
+/// ([`AxSource::window_flags`]). An app with no answer, or whose answer was
+/// an error, is unknown.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunningFacts {
     answers: Vec<(AppId, bool)>,
+    hidden: Vec<(AppId, bool)>,
+    /// The app asked about and its front window: `None` inside when it
+    /// has no window.
+    window: Option<(AppId, Option<WindowFlags>)>,
+}
+
+/// Each app named by `pick` in `predicate`, once, case ignored.
+fn named<'p>(
+    predicate: &'p Predicate,
+    pick: fn(&Predicate) -> Option<&AppId>,
+    out: &mut Vec<&'p AppId>,
+) {
+    match predicate {
+        Predicate::All(ps) | Predicate::Any(ps) => ps.iter().for_each(|p| named(p, pick, out)),
+        Predicate::Not(inner) => named(inner, pick, out),
+        p => {
+            if let Some(app) = pick(p) {
+                if !out
+                    .iter()
+                    .any(|a| a.as_str().eq_ignore_ascii_case(app.as_str()))
+                {
+                    out.push(app);
+                }
+            }
+        }
+    }
+}
+
+/// True when `predicate` has a `window.minimized` or `window.full_screen`.
+fn mentions_window(predicate: &Predicate) -> bool {
+    match predicate {
+        Predicate::WindowMinimized | Predicate::WindowFullScreen => true,
+        Predicate::All(ps) | Predicate::Any(ps) => ps.iter().any(mentions_window),
+        Predicate::Not(inner) => mentions_window(inner),
+        _ => false,
+    }
+}
+
+fn find(list: &[(AppId, bool)], app: &AppId) -> Option<bool> {
+    list.iter()
+        .find(|(a, _)| a.as_str().eq_ignore_ascii_case(app.as_str()))
+        .map(|(_, b)| *b)
+}
+
+fn put(list: &mut Vec<(AppId, bool)>, app: AppId, value: bool) {
+    list.retain(|(a, _)| !a.as_str().eq_ignore_ascii_case(app.as_str()));
+    list.push((app, value));
 }
 
 impl RunningFacts {
-    /// Asks `source` once for every app a `running(..)` in `predicate`
-    /// names (each app once, case ignored). Reads the process list only;
-    /// no tree. Empty when the predicate has no `running(..)`.
+    /// Asks `source` once for every app a `running(..)` or `hidden(..)` in
+    /// `predicate` names (each app once, case ignored). Reads the process
+    /// list and the apps' own flags only; no tree. Empty when the
+    /// predicate names no app that way. Window flags are not asked: they
+    /// need the checked app ([`RunningFacts::ask_about`]).
     pub fn ask<S: AxSource + ?Sized>(predicate: &Predicate, source: &S) -> RunningFacts {
-        fn apps<'p>(p: &'p Predicate, out: &mut Vec<&'p AppId>) {
-            match p {
-                Predicate::Running(app) => {
-                    if !out
-                        .iter()
-                        .any(|a| a.as_str().eq_ignore_ascii_case(app.as_str()))
-                    {
-                        out.push(app);
-                    }
-                }
-                Predicate::All(ps) | Predicate::Any(ps) => ps.iter().for_each(|p| apps(p, out)),
-                Predicate::Not(inner) => apps(inner, out),
-                _ => {}
-            }
-        }
-        let mut names = Vec::new();
-        apps(predicate, &mut names);
+        let mut running = Vec::new();
+        named(
+            predicate,
+            |p| match p {
+                Predicate::Running(a) => Some(a),
+                _ => None,
+            },
+            &mut running,
+        );
+        let mut hidden = Vec::new();
+        named(
+            predicate,
+            |p| match p {
+                Predicate::Hidden(a) => Some(a),
+                _ => None,
+            },
+            &mut hidden,
+        );
         RunningFacts {
-            answers: names
+            answers: running
                 .into_iter()
                 .filter_map(|app| source.running(app).ok().map(|b| (app.clone(), b)))
                 .collect(),
+            hidden: hidden
+                .into_iter()
+                .filter_map(|app| source.hidden(app).ok().map(|b| (app.clone(), b)))
+                .collect(),
+            window: None,
         }
     }
 
-    /// Records an answer for `app`, replacing an earlier one.
-    pub fn insert(&mut self, app: AppId, running: bool) {
-        self.answers
-            .retain(|(a, _)| !a.as_str().eq_ignore_ascii_case(app.as_str()));
-        self.answers.push((app, running));
+    /// [`RunningFacts::ask`], and when `predicate` has `window.minimized`
+    /// or `window.full_screen`, the flags of `app`'s front window, read
+    /// once. `app` is the app the predicate is checked for.
+    pub fn ask_about<S: AxSource + ?Sized>(
+        app: &AppId,
+        predicate: &Predicate,
+        source: &S,
+    ) -> RunningFacts {
+        let mut facts = RunningFacts::ask(predicate, source);
+        if mentions_window(predicate) {
+            if let Ok(flags) = source.window_flags(app) {
+                facts.set_window(app.clone(), flags);
+            }
+        }
+        facts
     }
 
-    /// The answer for `app`, `None` when unknown.
+    /// Records whether `app` runs, replacing an earlier answer.
+    pub fn insert(&mut self, app: AppId, running: bool) {
+        put(&mut self.answers, app, running);
+    }
+
+    /// Whether `app` runs, `None` when unknown.
     pub fn get(&self, app: &AppId) -> Option<bool> {
-        self.answers
-            .iter()
-            .find(|(a, _)| a.as_str().eq_ignore_ascii_case(app.as_str()))
-            .map(|(_, b)| *b)
+        find(&self.answers, app)
+    }
+
+    /// Records whether `app` is hidden, replacing an earlier answer.
+    pub fn insert_hidden(&mut self, app: AppId, hidden: bool) {
+        put(&mut self.hidden, app, hidden);
+    }
+
+    /// Whether `app` is hidden, `None` when unknown.
+    pub fn hidden(&self, app: &AppId) -> Option<bool> {
+        find(&self.hidden, app)
+    }
+
+    /// Records the front window of `app` (`None`: it has no window),
+    /// replacing the window recorded before, of any app.
+    pub fn set_window(&mut self, app: AppId, flags: Option<WindowFlags>) {
+        self.window = Some((app, flags));
+    }
+
+    /// The front window of `app` as recorded: `None` when unknown,
+    /// `Some(None)` when the app has no window.
+    pub fn window(&self, app: &AppId) -> Option<Option<WindowFlags>> {
+        self.window
+            .as_ref()
+            .filter(|(a, _)| a.as_str().eq_ignore_ascii_case(app.as_str()))
+            .map(|(_, w)| *w)
     }
 }
 
 /// No answers: every `running(..)` but the tree's own app is unknown.
 pub(crate) static NO_RUNNING: RunningFacts = RunningFacts {
     answers: Vec::new(),
+    hidden: Vec::new(),
+    window: None,
 };
 
 /// The verdict of a predicate on a tree that may be partial.
@@ -182,8 +284,11 @@ pub(crate) struct Facts<'a> {
     /// The focused element was read and, when there is one, is in the tree:
     /// no focused node means nothing has focus.
     pub focus_read: bool,
-    /// Answers to `running(..)`, read from the process list.
+    /// Answers to `running(..)` and `hidden(..)`, read from the source.
     pub running: &'a RunningFacts,
+    /// The checked app's front window, read from the source: `None` when
+    /// not read, `Some(None)` when it has no window.
+    pub window: Option<Option<WindowFlags>>,
 }
 
 impl Facts<'static> {
@@ -196,6 +301,7 @@ impl Facts<'static> {
             title_read: all,
             focus_read: all,
             running: &NO_RUNNING,
+            window: None,
         }
     }
 }
@@ -242,16 +348,22 @@ pub fn proven(predicate: &Predicate, tree: &AxTree) -> bool {
     judge(predicate, tree) == Truth::True
 }
 
-/// [`judge`], with `running(..)` answered from `running` (see
-/// [`RunningFacts::ask`]): true or false as the source answered, and for an
-/// app with no answer, true when it is the tree's own app and unknown
-/// otherwise.
+/// [`judge`], with the atoms a tree cannot prove answered from `running`
+/// (see [`RunningFacts::ask_about`]):
+///
+/// - `running(app)`: as the source answered; with no answer, true when it
+///   is the tree's own app and unknown otherwise;
+/// - `hidden(app)`: as the source answered; unknown with no answer;
+/// - `window.minimized`, `window.full_screen`: the flag of the front window
+///   of the tree's app as the source read it; false when the app has no
+///   window; unknown when the flag, or the window, was not read.
 pub fn judge_knowing(predicate: &Predicate, tree: &AxTree, running: &RunningFacts) -> Truth {
     judge_with(
         predicate,
         tree,
         Facts {
             running,
+            window: running.window(&tree.app),
             ..Facts::of(tree)
         },
     )
@@ -311,6 +423,19 @@ pub(crate) fn judge_with(predicate: &Predicate, tree: &AxTree, facts: Facts) -> 
             None => Unknown,
         };
     }
+    // Read from the source only. A failed read is unknown, never absent.
+    let flag = |pick: fn(&WindowFlags) -> Option<bool>| match facts.window {
+        Some(Some(w)) => pick(&w).map_or(Unknown, Truth::of),
+        // No window: none is minimized or in full screen.
+        Some(None) => Truth::False,
+        None => Unknown,
+    };
+    match predicate {
+        Predicate::Hidden(app) => return facts.running.hidden(app).map_or(Unknown, Truth::of),
+        Predicate::WindowMinimized => return flag(|w| w.minimized),
+        Predicate::WindowFullScreen => return flag(|w| w.full_screen),
+        _ => {}
+    }
     if !tree.partial {
         return Truth::of(eval(predicate, tree));
     }
@@ -368,9 +493,13 @@ pub(crate) fn judge_with(predicate: &Predicate, tree: &AxTree, facts: Facts) -> 
             None => Unknown,
         },
         // Handled above.
-        Predicate::Not(_) | Predicate::All(_) | Predicate::Any(_) | Predicate::Running(_) => {
-            Unknown
-        }
+        Predicate::Not(_)
+        | Predicate::All(_)
+        | Predicate::Any(_)
+        | Predicate::Running(_)
+        | Predicate::Hidden(_)
+        | Predicate::WindowMinimized
+        | Predicate::WindowFullScreen => Unknown,
     }
 }
 
@@ -558,6 +687,21 @@ impl Explainer<'_> {
                 "expected {app} to be running, but a tree of {} cannot tell (only the process \
                  list can)",
                 tree.app
+            ),
+            (Predicate::Hidden(app), _) => format!(
+                "expected {app} to be hidden, but a tree of {} cannot tell (only the app's own \
+                 flag can)",
+                tree.app
+            ),
+            (Predicate::WindowMinimized | Predicate::WindowFullScreen, _) => format!(
+                "expected the front window of {} to be {}, but a tree cannot tell (only the \
+                 window's own flag can)",
+                tree.app,
+                if *orig == Predicate::WindowMinimized {
+                    "minimized"
+                } else {
+                    "in full screen"
+                }
             ),
             (Predicate::WindowTitle { .. }, Predicate::WindowTitle { op, text }) => {
                 let expected = format!(

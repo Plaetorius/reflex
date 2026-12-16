@@ -31,6 +31,31 @@ The two share a few things:
 - `PlanStats::frames` gives capture-to-sent time per frame. Compare it with the 30 ms target; this crate has not measured it on a real screen.
 - If the session drops, the planner reconnects once per request. The reconnect time is reported as connection time again. After the reconnect the planner calls `Observer::forget_frames`, so the new session gets the current frame even on an unchanged screen. `GatedObserver` forwards that call to `ChangeGate::reset`.
 
+- **Frames per app, never of a password window.** `PlannerConfig::frame_apps` lists the apps whose window may be sent (empty by default, so `allow_frames` alone sends nothing). Before each capture and again after it, the planner reads the target app's tree and refuses the frame (`PlanStats::frames_refused`, a `FrameRefusal`) when the app is not listed, the tree cannot be read, is partial, belongs to another app, or holds a secure field (flag or `SecureTextField` subrole). An unlisted app is never even captured. The fixture app always shows a password field, so no fixture frame is ever sent.
+- **Same rules as the text step loop.** `PlannerConfig::realtime_loop(frame_apps)` is `step_loop()` plus frames for those apps: goal line first, checked by the planner on a fresh tree with the model-free evaluator; `expect` on every step; no model check; the same caps.
+- **Prepare time.** `RealtimePlanner::prepare` opens the session on a partial transcript. It sends the fixed session setup only: no text, audio, tree or frame of the request.
+
+### The realtime wire layer (`realtime_wire`)
+
+A real realtime provider is one adapter file: implement `RealtimeAdapter` (provider name, model, capabilities, listed prices, worst-case token rates, `open` with the `SessionSetup`) and `Transport` (encode `ClientEvent`, decode `ServerEvent`). `RealtimeProvider` turns any adapter into an `LlmProvider` and does the rest once:
+
+- numbered turns; output and ends of cancelled or superseded turns are dropped;
+- UTF-8 reassembly of byte deltas;
+- a text line with the capture time before every image; audio keeps its start time;
+- the D31 guard: connect is refused when one minimal turn does not fit; each turn is checked before it is sent on the worst case of the whole session context (realtime sessions bill the context on every response) plus `max_tokens`; reported usage is priced and written to the shared ledger; a cancelled, cut or failed turn is recorded at the worst case; a model without a listed price is refused;
+- the key is read from a `KeySource` at connect, handed to `open`, and dropped; it is in no event, log or error;
+- ping/pong round trip, keeping events that arrive meanwhile.
+
+`LoopbackAdapter` is the in-memory test double. No real adapter exists and nothing here touches the network.
+
+Candidates for the first adapter. **Unverified:** written from memory, not checked against current documentation offline; verify each before building.
+
+| Provider | What the adapter would need |
+|---|---|
+| OpenAI Realtime API (a `gpt-realtime` model) | WebSocket client (a new dependency, for example `tungstenite` with rustls); `session.update` with instructions and text-only output; `conversation.item.create` for text and images; `input_audio_buffer.append` with base64 PCM16, likely at 24 kHz (resample from 16 kHz); `response.create` / `response.cancel`; decode `response.output_text.delta`, `response.done` with usage split by text, audio and image tokens; key in a bearer header. |
+| Google Gemini Live API | WebSocket client; a `setup` message with the model, system instruction and text response modality; `realtimeInput` with PCM16 audio at 16 kHz and JPEG frames (rate-limited, about 1 per second); `clientContent` with `turnComplete` to ask for a turn; decode `serverContent` parts, `turnComplete`, `usageMetadata`; no per-turn id, so the layer's turn numbering applies; key as a query parameter or header. |
+| Claude Messages API with images (no audio) | Reuses the existing HTTP code: each turn is a Messages call with image blocks; audio is refused (capability off), so the request goes as its transcript. Not a live session: it trades the realtime latency for a provider already wired and priced. |
+
 ### Validation
 
 Model output is untrusted. Before a step is handed over, it must pass these checks:
@@ -74,7 +99,8 @@ The step loop is tier 3 planning new steps over the accessibility tree: observe 
 
 What `step_loop()` enforces:
 
-- **A goal first.** The model writes `{"goal": PREDICATE}` before its first step (literal values, no `{slot}`); a step before it is refused. The planner evaluates the goal with `reflex_ax::proven` on a fresh tree of the target app when the model writes `done`, and when a turn ends with steps but no `done`. A `done` while the goal is false is answered `goal_not_reached` with the evaluator's explanation and a fresh tree (counted as a re-plan). A plan that ends with the goal false fails with `PlanError::Malformed("the goal did not hold ...")`. In a dry run (`not_run`) the goal cannot be checked: `PlanStats::goal_reached` is `None`. `PlanStats::goal` holds the goal text for the executor's end-of-plan wait.
+- **A goal first.** The model writes `{"goal": PREDICATE}` before its first step (literal values, no `{slot}`); a step before it is refused. The planner evaluates the goal with `reflex_ax::proven` on a fresh tree of the target app when the model writes `done`, and when a turn ends with steps but no `done`. A `done` while the goal is false is answered `goal_not_reached` with the evaluator's explanation and a fresh tree (counted as a re-plan). A plan that ends with the goal false fails with `PlanError::GoalNotReached { steps, replans }` (outcome kind `check_failed`, `PlanError::outcome`). A goal with `hidden(..)`, `window.minimized` or `window.full_screen` is refused as an invalid line: the planner checks the goal on a tree alone, which cannot answer them. In a dry run (`not_run`) the goal cannot be checked: `PlanStats::goal_reached` is `None`. `PlanStats::goal` holds the goal text for the executor's end-of-plan wait.
+- **Only allowed apps.** With `PlannerConfig::plan_apps` set, a request whose app (or its map's bundle id) is not on the list fails with `PlanError::NotAllowed` (outcome kind `plan_not_allowed`) before anything is asked, connected or sent. `plan_allowed` is the rule. `None` (the default) leaves the decision to the caller.
 - **No model decides success or safety.** Every step needs `expect`; `check: model` or `unchecked` and `choose` `via: decide` are refused (`Validator::strict`). `risk` from the model can only add a confirmation; the gate never asks the model.
 - **Strict parsing.** Unknown keys, unknown actions, prose and code fences never reach the caller; after 2 invalid lines the request fails.
 - **Hard caps.** 12 steps, 6 model turns, 2 re-plans, 1,024 output tokens per turn, $0.02 per request. The spend check runs before every turn and refuses the turn when the cost so far plus the dearest turn so far would pass the cap.

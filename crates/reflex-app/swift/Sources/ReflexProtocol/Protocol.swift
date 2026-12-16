@@ -120,6 +120,12 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
     /// Act in the background when possible (`background_mode`); nil from
     /// an engine that does not say.
     public var backgroundMode: Bool?
+    /// Learn new commands from requests (`learn_enabled`, uses the cloud
+    /// model); nil from an engine that does not say.
+    public var learnEnabled: Bool?
+    /// The local decision model (`tier2_enabled`); nil from an engine that
+    /// does not say.
+    public var tier2Enabled: Bool?
     /// How many voice recordings are kept on this Mac.
     public var recordings: UInt64?
     public var spendTodayUsd: Double?
@@ -134,6 +140,8 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         case showCursor = "show_cursor"
         case speedMode = "speed_mode"
         case backgroundMode = "background_mode"
+        case learnEnabled = "learn_enabled"
+        case tier2Enabled = "tier2_enabled"
         case recordings
         case spendTodayUsd = "spend_today_usd"
         case spendMonthUsd = "spend_month_usd"
@@ -141,11 +149,14 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
 
     public init(keepAudio: Bool, logText: Bool, menusEnabled: Bool, fallbackEnabled: Bool,
                 confirmCountdownMs: UInt64, showCursor: Bool? = nil, speedMode: SpeedMode? = nil,
-                backgroundMode: Bool? = nil, recordings: UInt64? = nil,
+                backgroundMode: Bool? = nil, learnEnabled: Bool? = nil, tier2Enabled: Bool? = nil,
+                recordings: UInt64? = nil,
                 spendTodayUsd: Double? = nil, spendMonthUsd: Double? = nil) {
         self.showCursor = showCursor
         self.speedMode = speedMode
         self.backgroundMode = backgroundMode
+        self.learnEnabled = learnEnabled
+        self.tier2Enabled = tier2Enabled
         self.keepAudio = keepAudio
         self.logText = logText
         self.menusEnabled = menusEnabled
@@ -174,6 +185,8 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         showCursor = try? c.decodeIfPresent(Bool.self, forKey: .showCursor)
         speedMode = (try? c.decodeIfPresent(String.self, forKey: .speedMode)).flatMap { $0.flatMap(SpeedMode.init(rawValue:)) }
         backgroundMode = try? c.decodeIfPresent(Bool.self, forKey: .backgroundMode)
+        learnEnabled = try? c.decodeIfPresent(Bool.self, forKey: .learnEnabled)
+        tier2Enabled = try? c.decodeIfPresent(Bool.self, forKey: .tier2Enabled)
         recordings = try? count(.recordings)
         spendTodayUsd = try? c.decodeIfPresent(Double.self, forKey: .spendTodayUsd)
         spendMonthUsd = try? c.decodeIfPresent(Double.self, forKey: .spendMonthUsd)
@@ -192,6 +205,8 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         case .showCursor(let v): s.showCursor = v
         case .speedMode(let v): s.speedMode = v
         case .backgroundMode(let v): s.backgroundMode = v
+        case .learnEnabled(let v): s.learnEnabled = v
+        case .tier2Enabled(let v): s.tier2Enabled = v
         }
         return s
     }
@@ -211,6 +226,10 @@ public enum SettingChange: Equatable, Sendable {
     case speedMode(SpeedMode)
     /// Settings, "Act in the background when possible".
     case backgroundMode(Bool)
+    /// Settings, "Learn new commands from what I ask".
+    case learnEnabled(Bool)
+    /// Settings, "Local decision model".
+    case tier2Enabled(Bool)
 
     /// The `key` on the wire.
     public var key: String {
@@ -223,6 +242,8 @@ public enum SettingChange: Equatable, Sendable {
         case .showCursor: return "show_cursor"
         case .speedMode: return "speed_mode"
         case .backgroundMode: return "background_mode"
+        case .learnEnabled: return "learn_enabled"
+        case .tier2Enabled: return "tier2_enabled"
         }
     }
 }
@@ -741,7 +762,7 @@ public enum ShellMessage: Equatable, Sendable {
             let v: Value
             switch c {
             case .keepAudio(let b), .logText(let b), .menusEnabled(let b), .fallbackEnabled(let b), .showCursor(let b),
-                 .backgroundMode(let b):
+                 .backgroundMode(let b), .learnEnabled(let b), .tier2Enabled(let b):
                 v = .bool(b)
             case .confirmCountdownMs(let n): v = .number(n)
             case .speedMode(let m): v = .string(m.rawValue)

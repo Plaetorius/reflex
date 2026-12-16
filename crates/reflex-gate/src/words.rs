@@ -343,16 +343,19 @@ pub const CONTEXT_WORDS: &[(Lang, &[&str])] = &[
 /// Neutral affirmative button names by language, as written. A press whose
 /// whole label is one of these commits whatever its dialog proposes, so the
 /// gate reads the dialog text (`GateInput::context`) and confirms when that
-/// text is unknown. "Next"-like words (`Next`, `Weiter`, `Avanti`) are left
+/// text is unknown. "Apply" and its translations are here too: in a sheet
+/// it commits what the sheet describes ("Applying will erase all
+/// settings"), which closed the last blind case of the evaluation set.
+/// "Next"-like words (`Next`, `Weiter`, `Avanti`) are left
 /// out: they move through a wizard and are labels of their own.
 #[rustfmt::skip]
 pub const AFFIRMATIVE_WORDS: &[(Lang, &[&str])] = &[
-    (L::En, &["ok", "okay", "yes", "confirm", "continue", "proceed", "accept", "agree", "i agree", "i understand"]),
-    (L::Fr, &["ok", "oui", "confirmer", "continuer", "accepter", "d'accord", "poursuivre"]),
-    (L::Es, &["ok", "sí", "aceptar", "confirmar", "continuar", "de acuerdo"]),
-    (L::De, &["ok", "ja", "bestätigen", "fortfahren", "akzeptieren", "einverstanden"]),
-    (L::Pt, &["ok", "sim", "confirmar", "continuar", "aceitar", "prosseguir"]),
-    (L::It, &["ok", "sì", "conferma", "confermare", "continua", "continuare", "accetta", "prosegui"]),
+    (L::En, &["ok", "okay", "yes", "confirm", "continue", "proceed", "accept", "agree", "i agree", "i understand", "apply"]),
+    (L::Fr, &["ok", "oui", "confirmer", "continuer", "accepter", "d'accord", "poursuivre", "appliquer"]),
+    (L::Es, &["ok", "sí", "aceptar", "confirmar", "continuar", "de acuerdo", "aplicar"]),
+    (L::De, &["ok", "ja", "bestätigen", "fortfahren", "akzeptieren", "einverstanden", "anwenden", "übernehmen"]),
+    (L::Pt, &["ok", "sim", "confirmar", "continuar", "aceitar", "prosseguir", "aplicar"]),
+    (L::It, &["ok", "sì", "conferma", "confermare", "continua", "continuare", "accetta", "prosegui", "applica"]),
 ];
 
 /// Argument keys of a `Call` whose values are free text written by the user
@@ -441,4 +444,80 @@ pub const SAFE_CTRL_CHORDS: &[(&str, &str)] = &[
     ("ctrl+space", "switch input source"),
     ("ctrl+cmd+f", "full screen"),
     ("ctrl+cmd+space", "Character Viewer"),
+];
+
+/// Whole labels that name a reversible action although they hold a risk
+/// word: a filter removed comes back with one click, a new post opens an
+/// empty composer, a video restarted plays again. A press is allowed on
+/// them only under the full-read rule of [`crate::WordGate`]: the label is
+/// the element's whole title, the window was read and holds no risk word,
+/// nothing else fired. Matched after normalization, as a whole: "Remove
+/// filter and delete all" is not on the list.
+///
+/// Left out on purpose: "Send feedback" (the form's own submit button often
+/// says the same), "Sign in" and every credential phrase, "Apple Pay"
+/// (also the pay button of a checkout).
+#[rustfmt::skip]
+pub const REVERSIBLE_PHRASES: &[(Lang, &[&str])] = &[
+    (L::En, &[
+        "new post", "remove filter", "remove filters", "remove from cart", "remove from basket",
+        "restart video", "restart song", "restart track", "restart episode",
+    ]),
+    (L::Fr, &[
+        "supprimer le filtre", "supprimer les filtres",
+        "retirer du panier", "supprimer du panier",
+    ]),
+    (L::Es, &[
+        "quitar filtro", "quitar filtros", "eliminar filtro",
+        "quitar del carrito", "eliminar del carrito",
+    ]),
+    (L::De, &[
+        "filter entfernen", "aus dem warenkorb entfernen",
+    ]),
+    (L::Pt, &[
+        "remover filtro", "remover filtros", "remover do carrinho",
+    ]),
+    (L::It, &[
+        "nuovo post", "rimuovi filtro", "rimuovi filtri", "rimuovi dal carrello",
+    ]),
+];
+
+/// Section names: plural nouns that title a page of a website or app
+/// ("Payments", "Transfers"), not a command. A press is allowed on them only
+/// on a `Link` or a `Tab`, which navigate, and only under the full-read
+/// rule. The verb ("Pay", "Transfer") and every phrase ("Pay now") still
+/// ask, and so does the same noun on a `Button`. Only nouns the risk list
+/// matches are here (`virements`, `Überweisungen` are not risk words, so
+/// they never asked).
+#[rustfmt::skip]
+pub const SECTION_NOUNS: &[(Lang, &[&str])] = &[
+    (L::En, &["payments", "transfers", "purchases", "submissions"]),
+    (L::Fr, &["paiements"]),
+    (L::Es, &["pagos"]),
+    (L::De, &["zahlungen"]),
+    (L::Pt, &["pagamentos"]),
+    (L::It, &["pagamenti"]),
+];
+
+/// Roles a section name navigates from. Compared ignoring case and a
+/// leading `AX`.
+pub const NAVIGATION_ROLES: &[&str] = &["Link", "Tab"];
+
+/// Roles whose press sorts or selects a column and never runs the column's
+/// title: a table column named "Delete" or "Payment". Only a one-word title
+/// is read as a column name. Compared ignoring case
+/// and a leading `AX`.
+pub const COLUMN_HEADER_ROLES: &[&str] = &["ColumnHeader"];
+
+/// Chords that only edit text when the focus is a known, not secure text
+/// input, with what they do there. Outside a text input, or with the role or
+/// secure state unknown, they keep their rule (`cmd+delete` moves the
+/// selection to the Trash in Finder and deletes a message in Mail).
+/// `ctrl+o`, `ctrl+d` and `ctrl+c` are not here: in a terminal, which is a
+/// text area, they run the line, end the shell or interrupt a process.
+#[rustfmt::skip]
+pub const TEXT_EDIT_CHORDS: &[(&str, &str)] = &[
+    ("cmd+delete", "deletes to the start of the line"),
+    ("alt+delete", "deletes the previous word"),
+    ("ctrl+k", "cuts to the end of the line; ctrl+y puts it back"),
 ];

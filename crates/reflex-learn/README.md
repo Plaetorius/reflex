@@ -10,7 +10,7 @@ into a routine tier 1 can run, so the second time is fast.
 | Part | Item | Role |
 |---|---|---|
 | Trace recorder | `TraceRecorder` | Collects one tier 3 run: each step, the accessibility state before and after it (from an `AxSource`), each check outcome (from the executor's `ActionRecord`, through the `Recorder` trait). Assembly and redaction are `reflex_plan::TraceBuilder`'s. Typed text is always redacted; secure values are scrubbed. |
-| Risk | `step_risks` | Per step: tier 3's risk label, or a label from the `SafetyGate` when it would confirm the step. Deterministic. |
+| Risk | `step_risks`, `UNRECORDED` | Per step: tier 3's risk label; the live gate decision recorded by the executor when it confirmed; `gate:unrecorded` when none was recorded; or a label from the `SafetyGate` asked again with the dialog context (`reflex_ax::dialog_context`, complete trees only). Raise only, deterministic. |
 | Lifting | `Lifter`, `system_prompt`, `lift_input`, `parse_output` | One model call through `LlmProvider`. Sends the request and the steps, never a tree. |
 | Checks | `check_lifted`, `LiftOutput`, `Checked` | Accepts the model's routine only if it is exactly the trace, generalized. Rules are listed in `src/check.rs`. |
 | Learner | `Learner`, `write_entities` | Writes the run's entities to the entity cache, lifts, stores the routine in `shadow` under a unique `learned.<app>.<trigger>` id. |

@@ -5,6 +5,7 @@
 use crate::corrections::{CorrectionLog, CorrectionsReport};
 use crate::outcomes::OutcomeReport;
 use crate::record::{tier_number, Source};
+use crate::resolutions::{ResolutionLog, ResolutionsReport};
 use crate::store::Log;
 use crate::time;
 use reflex_types::Tier;
@@ -264,6 +265,9 @@ pub struct Report {
     pub outcomes: OutcomeReport,
     /// Transcript corrections (D35).
     pub corrections: CorrectionsReport,
+    /// Resolved intents, slot names and retries (v2 section 12). Counts and
+    /// names only, never a slot value.
+    pub resolutions: ResolutionsReport,
 }
 
 /// The tier's name as written in files: `reflex`, `decide` or `plan`.
@@ -303,6 +307,16 @@ impl Report {
     /// Computes the report from a loaded log and the correction log beside
     /// it.
     pub fn build_with(log: &Log, corrections: &CorrectionLog) -> Report {
+        Self::build_full(log, corrections, &ResolutionLog::default())
+    }
+
+    /// Computes the report from a loaded log and the correction and
+    /// resolution logs beside it.
+    pub fn build_full(
+        log: &Log,
+        corrections: &CorrectionLog,
+        resolutions: &ResolutionLog,
+    ) -> Report {
         let mut records = 0;
         let mut labeled = 0;
         let mut sources = SourceCounts::default();
@@ -467,6 +481,7 @@ impl Report {
             },
             outcomes: OutcomeReport::build(log),
             corrections: CorrectionsReport::build(corrections, log),
+            resolutions: ResolutionsReport::build(resolutions),
         }
     }
 
@@ -621,6 +636,7 @@ pub fn render_text(r: &Report) -> String {
     render_runs(&mut s, &r.runs);
     r.outcomes.render(&mut s);
     r.corrections.render(&mut s);
+    r.resolutions.render(&mut s);
     s
 }
 

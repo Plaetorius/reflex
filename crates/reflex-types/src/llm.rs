@@ -354,6 +354,49 @@ pub enum PlanError {
     /// No session is open. Call [`Planner::connect`] first.
     #[error("no open session")]
     NotConnected,
+    /// The plan ended and the goal the model declared did not hold on a
+    /// fresh tree, after the re-plans allowed.
+    #[error("the goal did not hold when the plan ended ({steps} step(s), {replans} re-plan(s))")]
+    GoalNotReached {
+        /// Steps handed to the caller.
+        steps: usize,
+        /// Re-plans made.
+        replans: usize,
+    },
+    /// Planning is not allowed for this app: nothing was asked, connected
+    /// or sent. `None` when no app was given.
+    #[error("{}", not_allowed_text(.app.as_ref()))]
+    NotAllowed {
+        /// The app refused.
+        app: Option<AppId>,
+    },
+}
+
+fn not_allowed_text(app: Option<&AppId>) -> String {
+    match app {
+        Some(a) => format!("planning is not allowed in {a}"),
+        None => "planning needs a target app".to_owned(),
+    }
+}
+
+impl PlanError {
+    /// The request outcome kind ([`crate::outcome`]) this error ends a
+    /// request with: [`crate::outcome::CHECK_FAILED`] for a goal not
+    /// reached, [`crate::outcome::PLAN_NOT_ALLOWED`] for a refused app,
+    /// [`crate::outcome::STOPPED`] for a cancel, and
+    /// [`crate::outcome::PLANNER_FAILED`] for anything else.
+    pub fn outcome(&self) -> &'static str {
+        use crate::outcome;
+        match self {
+            PlanError::GoalNotReached { .. } => outcome::CHECK_FAILED,
+            PlanError::NotAllowed { .. } => outcome::PLAN_NOT_ALLOWED,
+            PlanError::Llm(LlmError::Cancelled) => outcome::STOPPED,
+            PlanError::Llm(_)
+            | PlanError::Malformed(_)
+            | PlanError::MissingInput(_)
+            | PlanError::NotConnected => outcome::PLANNER_FAILED,
+        }
+    }
 }
 
 /// Tier 3: turns a request into actions with a cloud model.
@@ -381,4 +424,53 @@ pub trait Planner: Send + Sync {
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(PlanEvent) -> Feedback,
     ) -> Result<LlmUsage, PlanError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outcome;
+
+    #[test]
+    fn plan_errors_end_requests_with_a_known_kind() {
+        let cases = [
+            (
+                PlanError::GoalNotReached {
+                    steps: 2,
+                    replans: 1,
+                },
+                outcome::CHECK_FAILED,
+            ),
+            (
+                PlanError::NotAllowed {
+                    app: Some(AppId::from("notes")),
+                },
+                outcome::PLAN_NOT_ALLOWED,
+            ),
+            (
+                PlanError::NotAllowed { app: None },
+                outcome::PLAN_NOT_ALLOWED,
+            ),
+            (PlanError::Llm(LlmError::Cancelled), outcome::STOPPED),
+            (PlanError::Malformed("x".into()), outcome::PLANNER_FAILED),
+            (PlanError::NotConnected, outcome::PLANNER_FAILED),
+        ];
+        for (e, kind) in cases {
+            assert_eq!(e.outcome(), kind, "{e}");
+            assert!(outcome::ALL.contains(&kind));
+        }
+        assert_eq!(
+            PlanError::NotAllowed {
+                app: Some(AppId::from("notes"))
+            }
+            .to_string(),
+            "planning is not allowed in notes"
+        );
+        assert!(PlanError::GoalNotReached {
+            steps: 2,
+            replans: 1
+        }
+        .to_string()
+        .contains("2 step(s), 1 re-plan(s)"));
+    }
 }

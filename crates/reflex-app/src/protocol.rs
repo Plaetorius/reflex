@@ -172,6 +172,15 @@ pub struct SettingsInfo {
     /// The engine sends where a live step acts (`pointer`).
     #[serde(default = "default_true")]
     pub show_cursor: bool,
+    /// Routines are learned from step-planned requests (`learn.enabled`).
+    #[serde(default)]
+    pub learn_enabled: bool,
+    /// The pause after each step: `deliberate`, `balanced` or `fast`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_mode: Option<String>,
+    /// Real input acts inside the app, the pointer left alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_mode: Option<bool>,
     /// How many presses are kept. Absent when the folder cannot be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recordings: Option<u64>,
@@ -369,6 +378,14 @@ pub enum Out {
     },
     /// The request ended: hide the drawn cursor.
     PointerHide,
+    /// The Automation consent of each app Reflex sends Apple Events to,
+    /// read without a prompt: after `check_automation` and after
+    /// `request_automation`. For setup's row "Automation: System Events,
+    /// Finder".
+    Automation {
+        /// One per target app, in a fixed order.
+        targets: Vec<crate::automation::TargetState>,
+    },
     /// Practice mode's state: after `practice_start`, `practice_skip`,
     /// `practice_stop` and after every press during practice.
     Practice {
@@ -424,6 +441,12 @@ pub enum In {
     TalkUp,
     /// The talk key was part of a shortcut: drop the utterance.
     TalkCancel,
+    /// The shell's speech of a reply started (`on`) or ended. While on,
+    /// the microphone stays closed: a talk-key press opens nothing.
+    Speaking {
+        /// True while Reflex's voice plays.
+        on: bool,
+    },
     /// The answer to [`Out::Confirm`].
     Confirm {
         /// The prompt's id.
@@ -464,14 +487,25 @@ pub enum In {
     /// Ask the engine to read its own permissions again; answered with
     /// [`Out::Permissions`] in any state. Never prompts. Added in version 1.
     CheckPermissions,
+    /// Read the Automation consent of every target app; answered with
+    /// [`Out::Automation`]. Never prompts.
+    CheckAutomation,
+    /// Show the system's Automation prompt for one target app (setup's
+    /// button, on the user's click only); answered with [`Out::Automation`]
+    /// once the user answered. An app Reflex does not automate is an
+    /// [`Out::Error`].
+    RequestAutomation {
+        /// The target's bundle id, as [`Out::Automation`] gave it.
+        bundle_id: String,
+    },
     /// Ask for the settings; answered with [`Out::Settings`] in any state.
     /// Added in version 1.
     GetSettings,
     /// Change one setting and keep it in `config.yaml`; answered with
     /// [`Out::Settings`] (after an [`Out::Error`] for an unknown key, a
     /// wrong type or a value out of range, which change nothing). Keys:
-    /// `keep_audio`, `log_text`, `menus_enabled`, `fallback_enabled`
-    /// (booleans) and `confirm_countdown_ms` (3000 to 60000). Added in
+    /// `keep_audio`, `log_text`, `menus_enabled`, `fallback_enabled`,
+    /// `show_cursor` (booleans) and `confirm_countdown_ms` (3000 to 60000). Added in
     /// version 1.
     SetSetting {
         /// The setting.
@@ -683,6 +717,10 @@ mod tests {
         );
         assert_eq!(decode(r#"{"type":"talk_down"}"#), Ok(In::TalkDown));
         assert_eq!(
+            decode(r#"{"on":true,"type":"speaking"}"#),
+            Ok(In::Speaking { on: true })
+        );
+        assert_eq!(
             decode(r#"{"type":"confirm_shown","id":2,"fully":true}"#),
             Ok(In::ConfirmShown { id: 2, fully: true })
         );
@@ -716,13 +754,16 @@ mod tests {
             fallback_enabled: true,
             confirm_countdown_ms: 15000,
             show_cursor: true,
+            learn_enabled: false,
+            speed_mode: Some("balanced".into()),
+            background_mode: Some(false),
             recordings: Some(12),
             spend_today_usd: Some(0.04),
             spend_month_usd: Some(1.2),
         };
         assert_eq!(
             encode(&Out::Settings { settings: s }),
-            r#"{"type":"settings","settings":{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":true,"confirm_countdown_ms":15000,"show_cursor":true,"recordings":12,"spend_today_usd":0.04,"spend_month_usd":1.2}}"#
+            r#"{"type":"settings","settings":{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":true,"confirm_countdown_ms":15000,"show_cursor":true,"learn_enabled":false,"speed_mode":"balanced","background_mode":false,"recordings":12,"spend_today_usd":0.04,"spend_month_usd":1.2}}"#
         );
     }
 
@@ -815,6 +856,9 @@ mod tests {
                     fallback_enabled: false,
                     confirm_countdown_ms: 8000,
                     show_cursor: false,
+                    learn_enabled: true,
+                    speed_mode: Some("fast".into()),
+                    background_mode: None,
                     recordings: None,
                     spend_today_usd: Some(0.02),
                     spend_month_usd: None,

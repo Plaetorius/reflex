@@ -186,9 +186,46 @@ const V9: &str = "
 ALTER TABLE menu_scans ADD COLUMN shortcuts TEXT;
 ";
 
+/// Version 10 (plan v2, 14: the route registry, offline parts). The
+/// version of each app as last reported (`app_versions`, opaque text, the
+/// same notion as `menu_scans.version`); the last verification of each
+/// route per world (`route_verifications`: `fake` or `live`, `pass`,
+/// `fail` or `unchecked`, the app and version it ran against); and
+/// routines mined from an app's declared URL schemes or accessibility
+/// landmarks (`mined_routines`, `community`/`shadow`, never matched).
+const V10: &str = "
+CREATE TABLE app_versions (
+    bundle_id TEXT PRIMARY KEY NOT NULL,
+    version   TEXT NOT NULL,
+    seen_ms   INTEGER NOT NULL
+);
+CREATE TABLE route_verifications (
+    routine_id  TEXT NOT NULL,
+    route_key   TEXT NOT NULL,
+    world       TEXT NOT NULL,
+    bundle_id   TEXT,
+    app_version TEXT,
+    result      TEXT NOT NULL,
+    detail      TEXT,
+    verified_ms INTEGER NOT NULL,
+    done_ms     INTEGER,
+    PRIMARY KEY (routine_id, route_key, world)
+);
+CREATE INDEX route_verifications_bundle ON route_verifications (bundle_id);
+CREATE TABLE mined_routines (
+    bundle_id   TEXT NOT NULL,
+    id          TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    app_version TEXT,
+    mined_ms    INTEGER NOT NULL,
+    body        TEXT NOT NULL,
+    PRIMARY KEY (bundle_id, id)
+);
+";
+
 /// Every migration, in order. Migration `i` takes the schema from version
 /// `i` to `i + 1`.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10];
 
 /// The schema version this build creates and understands.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;

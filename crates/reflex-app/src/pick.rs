@@ -177,22 +177,27 @@ pub enum Picked {
     Failed(String),
 }
 
+/// The fixed line for a refusal of the spend guard.
+pub fn budget_line(b: &reflex_plan::anthropic::BudgetRefusal) -> &'static str {
+    use reflex_plan::anthropic::BudgetRefusal;
+    match b {
+        BudgetRefusal::Daily { .. } => "Daily budget reached",
+        BudgetRefusal::Monthly { .. } => "Monthly budget reached",
+        BudgetRefusal::PerRequest { .. } => "Request over the per-request budget",
+        BudgetRefusal::LedgerUnreadable | BudgetRefusal::LedgerDamaged { .. } => {
+            "Spend ledger cannot be read"
+        }
+    }
+}
+
 /// Sorts a picker's answer.
 pub fn classify(r: Result<RoutinePick, PickError>) -> Picked {
-    use reflex_plan::anthropic::BudgetRefusal;
     match r {
         Ok(p) if p.routine.is_some() && p.rejected.is_none() => Picked::Routine(p),
         Ok(_) => Picked::Nothing,
         Err(PickError::Llm(LlmError::Cancelled)) => Picked::Cancelled,
         // Refused by the spend guard before anything was sent.
-        Err(PickError::Budget(b)) => Picked::Budget(match b {
-            BudgetRefusal::Daily { .. } => "Daily budget reached",
-            BudgetRefusal::Monthly { .. } => "Monthly budget reached",
-            BudgetRefusal::PerRequest { .. } => "Request over the per-request budget",
-            BudgetRefusal::LedgerUnreadable | BudgetRefusal::LedgerDamaged { .. } => {
-                "Spend ledger cannot be read"
-            }
-        }),
+        Err(PickError::Budget(b)) => Picked::Budget(budget_line(&b)),
         Err(e @ (PickError::Input(_) | PickError::Llm(_))) => Picked::Failed(e.to_string()),
     }
 }

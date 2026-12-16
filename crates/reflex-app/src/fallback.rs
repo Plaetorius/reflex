@@ -39,14 +39,8 @@ pub fn stats_of(planner: &Arc<TextPlanner>) -> PlanStatsSource {
 /// in `plan_apps` (compared without regard to case). No app, or an empty
 /// list: never.
 pub fn plan_allowed(plan_apps: &[String], app: Option<&AppId>, map_bundle: Option<&str>) -> bool {
-    let Some(app) = app else {
-        return false;
-    };
-    plan_apps.iter().map(|a| a.trim()).any(|allowed| {
-        !allowed.is_empty()
-            && (allowed.eq_ignore_ascii_case(app.as_str())
-                || map_bundle.is_some_and(|b| allowed.eq_ignore_ascii_case(b.trim())))
-    })
+    // The planner's own rule, so the app and the planner never disagree.
+    reflex_plan::plan_allowed(plan_apps, app, map_bundle)
 }
 
 /// One line of a step plan's stats, for the engine's log (stderr): counts
@@ -80,6 +74,8 @@ pub struct Fallback {
     pub picker: Option<Arc<dyn crate::pick::RoutinePicker>>,
     /// The step planner's stats, read after each plan.
     pub plan_stats: Option<PlanStatsSource>,
+    /// The provider and spend guard learning uses (see [`crate::learn`]).
+    pub learn: Option<crate::learn::LearnSource>,
 }
 
 impl std::fmt::Debug for Fallback {
@@ -146,6 +142,7 @@ pub fn build_with_store(cfg: &FallbackConfig, store: Option<Arc<dyn Store>>) -> 
             forms: None,
             picker: None,
             plan_stats: None,
+            learn: None,
         },
         FallbackProvider::Anthropic => anthropic(cfg, store),
     }
@@ -176,11 +173,22 @@ fn anthropic(cfg: &FallbackConfig, store: Option<Arc<dyn Store>>) -> Fallback {
                     forms: None,
                     picker: None,
                     plan_stats: None,
+                    learn: None,
                 }
             }
         };
     let provider = Arc::new(provider);
     let planner = step_loop_planner(provider.clone(), store);
+    let guard = provider.guard().clone();
+    let learn = crate::learn::LearnSource {
+        provider: provider.clone(),
+        // Over the day's or the month's cap already: nothing is asked.
+        budget: Some(Arc::new(move || {
+            guard
+                .check(0.0)
+                .map_err(|r| crate::pick::budget_line(&r).to_owned())
+        })),
+    };
     Fallback {
         planner: Some(planner.clone()),
         note: format!("fallback: {PROVIDER_NAME}/{model}: {}", steps_note(cfg)),
@@ -188,6 +196,7 @@ fn anthropic(cfg: &FallbackConfig, store: Option<Arc<dyn Store>>) -> Fallback {
         vocab_planner: Some(planner),
         picker: Some(Arc::new(crate::pick::AnthropicPicker(provider.clone()))),
         forms: Some(Arc::new(AnthropicForms(provider))),
+        learn: Some(learn),
     }
 }
 
@@ -219,6 +228,7 @@ fn anthropic(cfg: &FallbackConfig, _store: Option<Arc<dyn Store>>) -> Fallback {
         forms: None,
         picker: None,
         plan_stats: None,
+        learn: None,
         note: format!(
             "fallback {PROVIDER_NAME}/{} is configured but this build has no network \
              transport: rebuild with --features anthropic",

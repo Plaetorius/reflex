@@ -11,14 +11,15 @@
 //!   next and previous track (active), lock screen and the screenshot
 //!   toolbar (shadow). Each is one `call` step (`system.*` and `media.*`,
 //!   carried out by `reflex_act::system`), because a key press goes to one
-//!   app's process and cannot reach the system. No `valid_for`. A trigger
-//!   that a scanned menu command also has is dropped: the app's own
-//!   command wins (see [`system_routines`]).
+//!   app's process and cannot reach the system. No `valid_for`. A menu
+//!   command of the same words is kept beside them: the matcher ranks the
+//!   front app's own routine first (see [`system_routines`]).
 //! - [`direct_routines`] (plan v2, section 9.4): the window commands of
 //!   the frontmost app (minimize, restore, full screen, exit full screen,
 //!   close window, hide) and the system commands that need a newer call
-//!   (sleep, dark mode, Do Not Disturb, Spotlight, Mission Control, show
-//!   desktop, brightness, selection screenshot, empty trash). One `call`
+//!   (sleep, dark mode, Spotlight, Mission Control, show desktop,
+//!   brightness, selection screenshot, empty trash, log out, restart, shut
+//!   down). One `call`
 //!   each from the `DIRECT` table, no `valid_for`: they exist without a
 //!   menu scan and target whatever app is in front. No keyboard fallback:
 //!   which item the frontmost app binds a chord to is not known at load,
@@ -329,8 +330,13 @@ pub fn system_routine_ids() -> Vec<&'static str> {
 pub const SLEEP_RISK: &str = "sleep";
 
 /// The declared risk of emptying the Trash: the files are gone for good,
-/// so the gate asks every time.
-pub const EMPTY_TRASH_RISK: &str = "empty_trash";
+/// so the gate asks every time. The executor's own label for the call.
+pub const EMPTY_TRASH_RISK: &str = "erase";
+
+/// The declared risk of logging out, restarting and shutting down: the
+/// session ends and open work may be lost, so the gate asks every time.
+/// The executor's own label for these calls.
+pub const SESSION_RISK: &str = "system";
 
 /// The commands with a direct route whose `call` handlers are newer than
 /// [`SYSTEM`]'s. Every routine that uses one of these calls, the standard
@@ -340,11 +346,11 @@ pub const EMPTY_TRASH_RISK: &str = "empty_trash";
 /// Window commands act on the frontmost app's focused window through
 /// accessibility, `app.hide` hides the frontmost app. Active: the
 /// reversible ones that lose nothing (minimize, restore, full screen, exit
-/// full screen, hide, the toggles, Spotlight, Mission Control, show
+/// full screen, hide, dark mode, Spotlight, Mission Control, show
 /// desktop, brightness). Shadow: close window ([`CLOSE_RISK`], may drop
 /// unsaved work), sleep ([`SLEEP_RISK`]), empty trash ([`EMPTY_TRASH_RISK`],
-/// irreversible) and the selection screenshot (like the toolbar, never
-/// run). The toggles' triggers say "toggle": "turn on dark mode" cannot be
+/// irreversible), log out, restart and shut down ([`SESSION_RISK`]) and
+/// the selection screenshot (like the toolbar, never run). The toggles' triggers say "toggle": "turn on dark mode" cannot be
 /// promised by a toggle, so it is a negative. No routine for
 /// `window.raise`: raising the focused window of the front app changes
 /// nothing, and naming a window needs a slot.
@@ -546,6 +552,38 @@ const DIRECT: &[System] = &[
         risk: Some(EMPTY_TRASH_RISK),
         status: Status::Shadow,
     },
+    System {
+        id: "system.log_out",
+        triggers: &["log out", "log me out", "log out of my mac"],
+        negatives: &["log out of slack", "log out of this website", "log in"],
+        opposites: &[],
+        verb: "close",
+        risk: Some(SESSION_RISK),
+        status: Status::Shadow,
+    },
+    System {
+        id: "system.restart",
+        triggers: &["restart the computer", "restart my mac", "reboot"],
+        negatives: &["restart the app", "restart the video", "restart slack"],
+        opposites: &[],
+        verb: "close",
+        risk: Some(SESSION_RISK),
+        status: Status::Shadow,
+    },
+    System {
+        id: "system.shut_down",
+        triggers: &[
+            "shut down",
+            "shut down the computer",
+            "shut down my mac",
+            "turn off the computer",
+        ],
+        negatives: &["shut down the app", "turn off the screen", "turn off wi-fi"],
+        opposites: &[],
+        verb: "close",
+        risk: Some(SESSION_RISK),
+        status: Status::Shadow,
+    },
 ];
 
 /// The call names [`direct_routines`] uses (the rows of `DIRECT`), for
@@ -566,16 +604,11 @@ fn direct_call(call: &str) -> Option<&'static str> {
 /// source `app_map`, the row's risk on the step and `reversible` only
 /// without one.
 ///
-/// `scanned_triggers` must be the triggers of the menu routines read from
-/// a scan, not of the standard ones: a scanned command of the same words
-/// wins, and dropping the words of every app's standard "minimize" would
-/// leave no global "minimize" once any app is scanned.
-pub fn direct_routines(
-    taken: &HashSet<String>,
-    ids: &HashSet<RoutineId>,
-    scanned_triggers: &HashSet<String>,
-) -> Vec<Routine> {
-    call_routines(DIRECT, taken, ids, scanned_triggers)
+/// A trigger a hand-written routine has (`taken`) is dropped; a menu
+/// command of the same words is not: both are kept, and the matcher ranks
+/// the front app's own routine first.
+pub fn direct_routines(taken: &HashSet<String>, ids: &HashSet<RoutineId>) -> Vec<Routine> {
+    call_routines(DIRECT, taken, ids)
 }
 
 /// The system routines: one `call` step each (the call name is the id), no
@@ -583,20 +616,20 @@ pub fn direct_routines(
 /// and the toolbar have nothing to read), no goal, no `valid_for`, source
 /// `app_map`.
 ///
-/// A trigger is dropped when `taken` (hand-written triggers) or
-/// `menu_triggers` (the triggers of every admitted menu routine, scanned
-/// or standard) holds it, normalized; a routine whose id `ids` holds or
-/// that has no trigger left is left out. Dropping a menu command's words
-/// everywhere is the narrow way to let the app's own command win: the
-/// matcher ranks a routine that is not generated from a menu above a menu
-/// routine of the same words, so a system "play" kept beside a scanned
-/// "Play" would beat the app's own command even with that app in front.
+/// A trigger is dropped when `taken` (hand-written triggers) holds it,
+/// normalized; a routine whose id `ids` holds or that has no trigger left
+/// is left out. A menu command of the same words ("Play" in a music app)
+/// no longer takes the words: both are kept, and the matcher ranks the
+/// front app's own routine above a system routine of the same words.
+///
+/// `_menu_triggers` is ignored. It stays so that callers of the earlier
+/// signature build; drop it when they have moved.
 pub fn system_routines(
     taken: &HashSet<String>,
     ids: &HashSet<RoutineId>,
-    menu_triggers: &HashSet<String>,
+    _menu_triggers: &HashSet<String>,
 ) -> Vec<Routine> {
-    call_routines(SYSTEM, taken, ids, menu_triggers)
+    call_routines(SYSTEM, taken, ids)
 }
 
 /// One routine per row of `table`, for [`system_routines`] and
@@ -605,7 +638,6 @@ fn call_routines(
     table: &[System],
     taken: &HashSet<String>,
     ids: &HashSet<RoutineId>,
-    menu_triggers: &HashSet<String>,
 ) -> Vec<Routine> {
     table
         .iter()
@@ -614,10 +646,7 @@ fn call_routines(
             let triggers: Vec<String> = s
                 .triggers
                 .iter()
-                .filter(|t| {
-                    let n = norm(t);
-                    !taken.contains(&n) && !menu_triggers.contains(&n)
-                })
+                .filter(|t| !taken.contains(&norm(t)))
                 .map(|t| (*t).to_owned())
                 .collect();
             if triggers.is_empty() {
@@ -1125,9 +1154,8 @@ mod tests {
         assert_eq!(presses(hide), vec!["cmd+h"]);
     }
 
-    fn direct(scanned: &[&str]) -> Vec<Routine> {
-        let m: HashSet<String> = scanned.iter().map(|t| norm(t)).collect();
-        direct_routines(&HashSet::new(), &HashSet::new(), &m)
+    fn direct() -> Vec<Routine> {
+        direct_routines(&HashSet::new(), &HashSet::new())
     }
 
     fn find<'a>(rs: &'a [Routine], id: &str) -> &'a Routine {
@@ -1139,11 +1167,14 @@ mod tests {
         ("window.close", CLOSE_RISK),
         ("system.sleep", SLEEP_RISK),
         ("finder.empty_trash", EMPTY_TRASH_RISK),
+        ("system.log_out", SESSION_RISK),
+        ("system.restart", SESSION_RISK),
+        ("system.shut_down", SESSION_RISK),
     ];
 
     #[test]
     fn direct_routines_are_one_global_call_each_and_the_risky_ones_ask() {
-        let rs = direct(&[]);
+        let rs = direct();
         assert_eq!(rs.len(), DIRECT.len());
         assert_eq!(direct_call_names().len(), DIRECT.len());
         for r in &rs {
@@ -1192,14 +1223,21 @@ mod tests {
             "system.brightness_down",
             "system.screenshot_selection",
             "finder.empty_trash",
+            "system.log_out",
+            "system.restart",
+            "system.shut_down",
         ] {
             assert!(direct_call_names().contains(&name), "{name}");
+        }
+        // Left out on purpose.
+        for name in ["system.do_not_disturb_toggle", "window.raise"] {
+            assert!(!direct_call_names().contains(&name), "{name}");
         }
     }
 
     #[test]
     fn every_trigger_belongs_to_one_global_routine_only() {
-        let all: Vec<Routine> = direct(&[])
+        let all: Vec<Routine> = direct()
             .into_iter()
             .chain(system(&[]))
             .chain(everyday_routines(&HashSet::new(), &HashSet::new()))
@@ -1212,7 +1250,7 @@ mod tests {
         }
         // A negative of one routine is never another's trigger it must
         // reach, except where the words truly differ in meaning.
-        let rs = direct(&[]);
+        let rs = direct();
         let pairs = [
             ("system.dark_mode_toggle", "turn on dark mode"),
             ("system.show_desktop", "open my desktop folder"),
@@ -1222,6 +1260,9 @@ mod tests {
             ("window.close", "close tab"),
             ("system.mission_control", "close all windows"),
             ("system.screenshot_selection", "copy the selection"),
+            ("system.log_out", "log out of slack"),
+            ("system.restart", "restart the app"),
+            ("system.shut_down", "shut down the app"),
         ];
         for (id, negative) in pairs {
             let r = find(&rs, id);
@@ -1235,19 +1276,14 @@ mod tests {
     }
 
     #[test]
-    fn a_scanned_command_or_a_hand_written_one_takes_the_words() {
-        // An app's scanned "Enter Full Screen": the global keeps the rest.
-        let rs = direct(&["Enter Full Screen"]);
-        let fs = find(&rs, "window.full_screen");
-        assert!(!fs.triggers.contains(&"enter full screen".to_owned()));
-        assert!(fs.triggers.contains(&"full screen".to_owned()));
+    fn only_a_hand_written_routine_takes_the_words() {
         // A hand-written routine with the id, or every trigger: left out.
         let ids = HashSet::from([RoutineId::from("finder.empty_trash")]);
         let taken: HashSet<String> = ["show desktop", "show the desktop"]
             .iter()
             .map(|t| norm(t))
             .collect();
-        let rs = direct_routines(&taken, &ids, &HashSet::new());
+        let rs = direct_routines(&taken, &ids);
         assert!(rs.iter().all(|r| r.id.as_str() != "finder.empty_trash"));
         assert!(rs.iter().all(|r| r.id.as_str() != "system.show_desktop"));
         assert_eq!(rs.len(), DIRECT.len() - 2);
@@ -1384,6 +1420,12 @@ mod tests {
         system_routines(&HashSet::new(), &HashSet::new(), &m)
     }
 
+    fn triggers_of(rs: &[Routine]) -> Vec<(String, Vec<String>)> {
+        rs.iter()
+            .map(|r| (r.id.to_string(), r.triggers.clone()))
+            .collect()
+    }
+
     #[test]
     fn system_routines_are_one_call_each_and_only_lock_asks() {
         let rs = system(&[]);
@@ -1442,17 +1484,15 @@ mod tests {
     }
 
     #[test]
-    fn a_menu_command_or_a_hand_written_trigger_takes_the_words() {
-        // An app's scanned "Play" and "Mute": the app's own commands win.
-        let rs = system(&["Play", "mute"]);
-        let play = rs
-            .iter()
-            .find(|r| r.id.as_str() == "media.play_pause")
-            .unwrap();
-        assert!(!play.triggers.contains(&"play".to_owned()));
-        assert!(play.triggers.contains(&"pause".to_owned()));
-        let mute = rs.iter().find(|r| r.id.as_str() == "system.mute").unwrap();
-        assert!(!mute.triggers.contains(&"mute".to_owned()));
+    fn a_menu_command_keeps_the_words_and_a_hand_written_trigger_takes_them() {
+        // An app's scanned "Play" and "Mute": the system routines keep the
+        // words; the matcher ranks the front app's own command first.
+        assert_eq!(
+            triggers_of(&system(&["Play", "mute"])),
+            triggers_of(&system(&[]))
+        );
+        let play = find(&system(&["Play"]), "media.play_pause").clone();
+        assert!(play.triggers.contains(&"play".to_owned()));
         // Every trigger taken: the routine is left out.
         let taken: HashSet<String> = ["next track", "next song", "skip this song", "skip song"]
             .iter()

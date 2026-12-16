@@ -727,12 +727,18 @@ impl MacInput {
         app: Option<&AppId>,
         name: &str,
         args: &BTreeMap<String, String>,
+        background: bool,
     ) -> Result<(), ActError> {
         let app = app.ok_or_else(|| ActError::Invalid(format!("{name} needs a target app")))?;
         let pid = self.target_pid(app.as_str())?;
         let reader = reflex_ax::MacAx::with_config(self.ax);
         reader.pin_process(app.clone(), pid);
-        crate::system::WindowCalls::new(reader).call(name, Some(app), args)
+        let routes = MacWindowRoutes {
+            input: self,
+            reader,
+            background,
+        };
+        crate::system::WindowCalls::new(routes).call(name, Some(app), args)
     }
 
     fn by_selector(
@@ -1045,6 +1051,61 @@ impl MacInput {
     }
 }
 
+/// The window routes of one window or app call on macOS: window actions
+/// and hiding through a reader pinned to the judged process, the menu
+/// item through the tree read for this delivery (`element_at` checks the
+/// process and identity at every level), keys through the sink's own
+/// keyboard path (posted to that process; in drive mode only while it is
+/// in front).
+struct MacWindowRoutes<'a> {
+    input: &'a MacInput,
+    reader: reflex_ax::MacAx,
+    background: bool,
+}
+
+impl crate::system::WindowRoutes for MacWindowRoutes<'_> {
+    fn window(
+        &self,
+        app: &AppId,
+        action: reflex_ax::WindowAction,
+        timeout: Duration,
+    ) -> Result<reflex_ax::Performed<reflex_ax::WindowState>, reflex_ax::WindowError> {
+        self.reader.window_action(app, action, timeout)
+    }
+
+    fn hide(
+        &self,
+        app: &AppId,
+        timeout: Duration,
+    ) -> Result<reflex_ax::Performed<bool>, reflex_ax::WindowError> {
+        self.reader.hide_app(app, true, timeout)
+    }
+
+    fn press_menu_item(&self, app: &AppId, title: &str) -> Result<bool, ActError> {
+        let (reader, tree) = self.input.tree_for(Some(app))?;
+        let Some(path) = resolve::menu_item_titled(&tree.root, title) else {
+            return Ok(false);
+        };
+        if tree.root.at_path(&path).is_some_and(|n| !n.enabled) {
+            return Err(ActError::Platform(format!("{title} is disabled in {app}")));
+        }
+        let item = reader
+            .element_at(&tree, &path)
+            .map_err(|e| locate_failure(&tree.app, e))?;
+        acted(Some(app), item.press()).map(|_| true)
+    }
+
+    fn press_shortcut(&self, app: &AppId, chord: &str) -> Result<(), ActError> {
+        let chord: KeyChord = chord
+            .parse()
+            .map_err(|e| ActError::Invalid(format!("{e}")))?;
+        let mut events = Events::new()?;
+        events.chord(&chord)?;
+        self.input
+            .keyboard(Some(app), self.background, true, &events.list)
+    }
+}
+
 fn run(mut cmd: Command, unsupported: impl FnOnce() -> ActError) -> Result<(), ActError> {
     let out = cmd
         .output()
@@ -1223,7 +1284,7 @@ impl InputSink for MacInput {
             StepAction::Call { name, args }
                 if self.system && crate::system::WindowCalls::<reflex_ax::MacAx>::handles(name) =>
             {
-                self.window_call(app, name, args)
+                self.window_call(app, name, args, background)
             }
             StepAction::Call { name, args } => match &self.calls {
                 Some(h) => h.call(name, args),

@@ -68,6 +68,8 @@ fn migration_adds_the_vocabulary_tables() {
         "DROP TABLE terms; DROP TABLE term_aliases; DROP TABLE vocab_version;
          DROP TABLE menu_routines; DROP TABLE menu_scans;
          DROP TABLE learned_phrases;
+         DROP TABLE app_versions; DROP TABLE route_verifications;
+         DROP TABLE mined_routines;
          UPDATE schema_version SET version = 4;",
     )
     .unwrap();
@@ -545,6 +547,8 @@ fn migration_six_reads_old_project_rows_as_private() {
         "INSERT INTO terms (canonical, source) VALUES ('my-project', 'project');
          DROP TABLE menu_routines; DROP TABLE menu_scans;
          DROP TABLE learned_phrases;
+         DROP TABLE app_versions; DROP TABLE route_verifications;
+         DROP TABLE mined_routines;
          UPDATE schema_version SET version = 5;",
     )
     .unwrap();

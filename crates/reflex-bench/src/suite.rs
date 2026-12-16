@@ -245,8 +245,11 @@ impl ScriptedTier3 {
                 }
             })
         });
+        // Frames only of the fixture: they are synthetic (a hash of its
+        // tree, `TreeFrames`) and only ever reach the scripted provider.
         let config = PlannerConfig {
             allow_frames: backend == PlanBackend::Realtime,
+            frame_apps: vec![fixture_app::APP_ID.to_owned()],
             ..PlannerConfig::default()
         };
         let shared: Arc<dyn reflex_types::LlmProvider> = Arc::new(provider.clone());

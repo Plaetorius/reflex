@@ -72,6 +72,10 @@ pub struct ServeInfo {
     /// Answers `get_settings` and `set_setting`. `None`: both are answered
     /// with an error.
     pub settings: Option<crate::settings::SettingsHost>,
+    /// Reads and asks for the Automation consent (see
+    /// [`crate::automation`]). `None`: every target is `unknown` and
+    /// `request_automation` is an error.
+    pub automation: Option<Arc<dyn crate::automation::AutomationProbe>>,
 }
 
 /// An open prompt: its waiting confirmer, and what the shell said about
@@ -513,6 +517,8 @@ where
     // A talk-key press that began while a prompt was open: its key up and
     // cancel are this loop's too, even if the prompt closed meanwhile.
     let mut answering: Option<AnswerPress> = None;
+    // Reflex's own voice is playing (`speaking`): no press opens the mic.
+    let mut speaking = false;
     for line in reader.lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -567,6 +573,41 @@ where
             }
             // Answered here, on the reader's thread, so it works in any
             // state, a request in progress included. Read afresh each time.
+            In::CheckAutomation => {
+                let targets = match &info.automation {
+                    Some(p) => crate::automation::read_all(p.as_ref()),
+                    None => crate::automation::read_all(&crate::automation::FakeAutomation::new()),
+                };
+                let _ = out_tx.send(Out::Automation { targets });
+                continue;
+            }
+            In::RequestAutomation { bundle_id } => {
+                match (&info.automation, crate::automation::target_name(&bundle_id)) {
+                    (Some(p), Some(_)) => {
+                        // The prompt waits for the user: off the reader's
+                        // thread, so the shell is never left unanswered.
+                        let (p, out) = (p.clone(), out_tx.clone());
+                        std::thread::spawn(move || {
+                            p.request(&bundle_id);
+                            let targets = crate::automation::read_all(p.as_ref());
+                            let _ = out.send(Out::Automation { targets });
+                        });
+                    }
+                    (None, _) => {
+                        let _ = out_tx.send(Out::Error {
+                            message: "this engine cannot ask for the Automation permission".into(),
+                        });
+                    }
+                    (_, None) => {
+                        let _ = out_tx.send(Out::Error {
+                            message: format!(
+                                "request_automation: Reflex does not automate {bundle_id:?}"
+                            ),
+                        });
+                    }
+                }
+                continue;
+            }
             In::CheckPermissions => {
                 let _ = out_tx.send(match &info.permissions {
                     Some(p) => Out::Permissions {
@@ -646,6 +687,16 @@ where
             }
             In::Quit => break,
             In::Typed { text } => Input::Typed(text),
+            In::Speaking { on } => {
+                speaking = on;
+                // A prompt's answer being heard by voice is dropped too.
+                if on && answering.is_some() {
+                    end_answer(answering.take(), &transcriber, &discard, true);
+                }
+                Input::Speaking(on)
+            }
+            // Reflex's own voice is playing: the microphone stays closed.
+            In::TalkDown if speaking => continue,
             In::TalkDown if answering.is_some() => continue,
             In::TalkDown if pending.lock().is_ok_and(|p| !p.is_empty()) => {
                 // The session waits for this prompt's answer: the press is

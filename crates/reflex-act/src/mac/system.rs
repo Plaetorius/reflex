@@ -41,13 +41,16 @@
 
 use super::ffi;
 use super::REFLEX_EVENT_TAG;
-use crate::system::{Hotkey, HotkeyEntry, MediaKey, SessionEnd, ShortcutError, SystemControl};
+use crate::system::{
+    AutomationConsent, AutomationProbe, Hotkey, HotkeyEntry, MediaKey, SessionEnd, ShortcutError,
+    SystemControl,
+};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSWorkspace};
 use objc2_foundation::{NSPoint, NSString};
 use reflex_types::ActError;
 use std::ffi::c_void;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 type AudioObjectId = u32;
 type OsStatus = i32;
@@ -351,7 +354,7 @@ impl SystemControl for MacSystem {
     }
 
     fn toggle_dark_mode(&self) -> Result<(bool, bool), ActError> {
-        automation_allowed(SYSTEM_EVENTS)?;
+        automation_allowed(SYSTEM_EVENTS_BUNDLE)?;
         let out = osascript(TOGGLE_DARK)?;
         let mut words = out.split_whitespace().map(parse_bool);
         match (words.next(), words.next()) {
@@ -363,7 +366,7 @@ impl SystemControl for MacSystem {
     }
 
     fn dark_mode(&self) -> Result<bool, ActError> {
-        automation_allowed(SYSTEM_EVENTS)?;
+        automation_allowed(SYSTEM_EVENTS_BUNDLE)?;
         parse_bool(osascript(READ_DARK)?.trim())
             .ok_or_else(|| ActError::Platform("the appearance could not be read".into()))
     }
@@ -420,12 +423,12 @@ impl SystemControl for MacSystem {
     }
 
     fn empty_trash(&self) -> Result<(), ActError> {
-        automation_allowed(FINDER)?;
+        automation_allowed(FINDER_BUNDLE)?;
         osascript(EMPTY_TRASH_SCRIPT).map(|_| ())
     }
 
     fn end_session(&self, how: SessionEnd) -> Result<(), ActError> {
-        automation_allowed(SYSTEM_EVENTS)?;
+        automation_allowed(SYSTEM_EVENTS_BUNDLE)?;
         let script = match how {
             SessionEnd::LogOut => "tell application \"System Events\" to log out",
             SessionEnd::Restart => "tell application \"System Events\" to restart",
@@ -471,11 +474,11 @@ fn open_app(bundle_id: &str, activates: bool) -> Result<(), ActError> {
     Ok(())
 }
 
-/// The bundle id of System Events, the target of appearance and session
-/// scripts.
-const SYSTEM_EVENTS: &str = "com.apple.systemevents";
-/// The bundle id of the Finder.
-const FINDER: &str = "com.apple.finder";
+/// The bundle id of System Events, the target of the appearance and
+/// session scripts (dark mode, log out, restart, shut down).
+pub const SYSTEM_EVENTS_BUNDLE: &str = "com.apple.systemevents";
+/// The bundle id of the Finder, the target of `finder.empty_trash`.
+pub const FINDER_BUNDLE: &str = "com.apple.finder";
 
 /// Switches the appearance; prints whether it was dark and whether it is.
 const TOGGLE_DARK: &str = "tell application \"System Events\" to tell appearance preferences
@@ -524,13 +527,6 @@ struct AeDesc {
 const TYPE_BUNDLE_ID: u32 = four(b"bund");
 /// `typeWildCard`.
 const TYPE_WILDCARD: u32 = four(b"****");
-/// `errAEEventNotPermitted`: the user said no.
-const AE_NOT_PERMITTED: i32 = -1743;
-/// `errAEEventWouldRequireUserConsent`: never asked yet.
-const AE_NEEDS_CONSENT: i32 = -1744;
-/// `procNotFound`: the target is not running.
-const PROC_NOT_FOUND: i32 = -600;
-
 #[link(name = "CoreServices", kind = "framework")]
 extern "C" {
     fn AECreateDesc(type_code: u32, data: *const c_void, size: isize, result: *mut AeDesc) -> i16;
@@ -543,66 +539,76 @@ extern "C" {
     ) -> i32;
 }
 
-/// The Automation permission for `bundle_id`, asked without a prompt.
-fn automation_status(bundle_id: &str) -> Result<i32, ActError> {
-    let mut desc = AeDesc {
-        descriptor_type: 0,
-        data_handle: std::ptr::null_mut(),
-    };
-    // SAFETY: the pointer and length describe the bytes of `bundle_id`,
-    // which outlive the call (the descriptor copies them); `desc` is a
-    // live local the call fills.
-    let err = unsafe {
-        AECreateDesc(
-            TYPE_BUNDLE_ID,
-            bundle_id.as_ptr().cast(),
-            bundle_id.len() as isize,
-            &mut desc,
-        )
-    };
-    if err != 0 {
-        return Err(ActError::Platform(format!(
-            "cannot address {bundle_id} (error {err})"
-        )));
+/// The macOS [`AutomationProbe`]: `AEDeterminePermissionToAutomateTarget`
+/// on a bundle id descriptor, and a hidden LaunchServices start.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MacAutomation;
+
+impl AutomationProbe for MacAutomation {
+    fn permission(&self, bundle_id: &str, ask: bool) -> Result<i32, ActError> {
+        let mut desc = AeDesc {
+            descriptor_type: 0,
+            data_handle: std::ptr::null_mut(),
+        };
+        // SAFETY: the pointer and length describe the bytes of `bundle_id`,
+        // which outlive the call (the descriptor copies them); `desc` is a
+        // live local the call fills.
+        let err = unsafe {
+            AECreateDesc(
+                TYPE_BUNDLE_ID,
+                bundle_id.as_ptr().cast(),
+                bundle_id.len() as isize,
+                &mut desc,
+            )
+        };
+        if err != 0 {
+            return Err(ActError::Platform(format!(
+                "cannot address {bundle_id} (error {err})"
+            )));
+        }
+        // SAFETY: `desc` was created above and is disposed once, after the
+        // call. With `ask` false no prompt is shown.
+        let status = unsafe {
+            let s = AEDeterminePermissionToAutomateTarget(
+                &desc,
+                TYPE_WILDCARD,
+                TYPE_WILDCARD,
+                u8::from(ask),
+            );
+            AEDisposeDesc(&mut desc);
+            s
+        };
+        Ok(status)
     }
-    // SAFETY: `desc` was created above; `askUserIfNeeded` is false, so no
-    // prompt is shown. The descriptor is disposed once, after the call.
-    let status = unsafe {
-        let s = AEDeterminePermissionToAutomateTarget(&desc, TYPE_WILDCARD, TYPE_WILDCARD, 0);
-        AEDisposeDesc(&mut desc);
-        s
-    };
-    Ok(status)
+
+    fn start_hidden(&self, bundle_id: &str) -> Result<(), ActError> {
+        open_app(bundle_id, false)
+    }
+}
+
+/// How long a target started for an Automation check has to come up.
+const AUTOMATION_START_WAIT: Duration = Duration::from_secs(2);
+
+/// The Automation permission of this process for `bundle_id`
+/// ([`SYSTEM_EVENTS_BUNDLE`], [`FINDER_BUNDLE`]), read now. Never shows
+/// the macOS prompt and starts nothing: a target that is not running is
+/// `NotRunning`.
+pub fn automation_consent(bundle_id: &str) -> Result<AutomationConsent, ActError> {
+    crate::system::automation_consent(&MacAutomation, bundle_id)
+}
+
+/// Shows the macOS Automation prompt for `bundle_id` when it was never
+/// asked, starting the target hidden first when it is not running, and
+/// returns the answer. Only on the user's click; blocks while the prompt
+/// is up, so call it off the main thread.
+pub fn request_automation(bundle_id: &str) -> Result<AutomationConsent, ActError> {
+    crate::system::request_automation(&MacAutomation, bundle_id, AUTOMATION_START_WAIT)
 }
 
 /// Refuses (`Unsupported`, nothing sent) unless this process may already
-/// send Apple Events to `bundle_id`. A target that is not running (System
-/// Events starts on demand) is started hidden, and asked again for up to
-/// 2 s.
+/// send Apple Events to `bundle_id`; never prompts.
 fn automation_allowed(bundle_id: &str) -> Result<(), ActError> {
-    let mut status = automation_status(bundle_id)?;
-    if status == PROC_NOT_FOUND {
-        open_app(bundle_id, false)?;
-        let start = Instant::now();
-        while status == PROC_NOT_FOUND && start.elapsed() < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(100));
-            status = automation_status(bundle_id)?;
-        }
-    }
-    match status {
-        0 => Ok(()),
-        AE_NOT_PERMITTED => Err(ActError::Unsupported(format!(
-            "Automation of {bundle_id} was refused in System Settings > Privacy & Security > \
-             Automation; nothing was sent"
-        ))),
-        AE_NEEDS_CONSENT => Err(ActError::Unsupported(format!(
-            "Reflex has not been allowed to control {bundle_id} yet (Automation permission); \
-             nothing was sent"
-        ))),
-        other => Err(ActError::Platform(format!(
-            "the Automation permission for {bundle_id} could not be read (status {other})"
-        ))),
-    }
+    crate::system::automation_ready(&MacAutomation, bundle_id, AUTOMATION_START_WAIT)
 }
 
 /// The symbolic hotkeys preference's domain and key.

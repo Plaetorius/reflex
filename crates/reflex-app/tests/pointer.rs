@@ -35,6 +35,7 @@ struct H {
     events: Arc<Mutex<Vec<UiEvent>>>,
     frames: Arc<FakeFrames>,
     recorder: Arc<MemoryRecorder>,
+    world: Arc<FixtureWorld>,
 }
 
 fn harness(mode: ExecMode, enabled: bool, with_frame: bool) -> H {
@@ -50,7 +51,7 @@ fn harness(mode: ExecMode, enabled: bool, with_frame: bool) -> H {
         frames.set_path(&path, FRAME);
     }
     let recorder = Arc::new(MemoryRecorder::new());
-    let mut parts = fixture_parts(world, mode, Arc::new(Yes), recorder.clone()).unwrap();
+    let mut parts = fixture_parts(world.clone(), mode, Arc::new(Yes), recorder.clone()).unwrap();
     parts.pointer = PointerParts {
         enabled,
         frames: Some(frames.clone()),
@@ -62,6 +63,7 @@ fn harness(mode: ExecMode, enabled: bool, with_frame: bool) -> H {
         events,
         frames,
         recorder,
+        world,
     }
 }
 
@@ -163,4 +165,35 @@ fn a_secure_target_has_no_label_and_no_frame_means_no_pointer() {
     let secure = PointerTarget::of(&hint(true, Some(FRAME))).unwrap();
     assert_eq!(secure.label, None);
     assert!(PointerTarget::of(&hint(false, None)).is_none());
+}
+
+#[test]
+fn a_live_press_sends_one_pointer_then_the_end_hides_it() {
+    let mut h = harness(ExecMode::Background, true, false);
+    h.session.handle(Input::Typed(
+        "open the fixture conversation with maria garcia".into(),
+    ));
+    assert!(h.pointers().is_empty(), "a link has no pointer");
+    let path = h
+        .world
+        .snapshot(&AppId::from(APP_ID))
+        .unwrap()
+        .root
+        .find_path(&Selector::id(ids::CANCEL))
+        .unwrap();
+    h.frames.set_path(&path, FRAME);
+    h.session
+        .handle(Input::Typed("close the fixture conversation".into()));
+    let seen = h.pointers();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    match &seen[0] {
+        UiEvent::Pointer(p) => {
+            assert_eq!((p.x, p.y, p.w, p.h), (FRAME.x, FRAME.y, FRAME.w, FRAME.h));
+            assert_eq!(p.action, PointerAction::Press);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(seen[1], UiEvent::PointerHide);
+    let all = format!("{:?}{:?}", h.recorder.records(), h.recorder.requests());
+    assert!(!all.contains("7123") && !all.contains("8231"), "{all}");
 }

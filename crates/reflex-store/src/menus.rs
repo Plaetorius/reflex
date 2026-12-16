@@ -398,7 +398,7 @@ const VERB_FRAMES: &[(&str, &str)] = &[
 /// The step timeout of the step that brings the app forward first.
 const FRONT_TIMEOUT_MS: u64 = 15_000;
 
-fn words(s: &str) -> Vec<String> {
+pub(crate) fn words(s: &str) -> Vec<String> {
     let f = fold_name(s);
     if f.is_empty() {
         Vec::new()
@@ -476,7 +476,7 @@ fn reserved_chord(chord: &str) -> bool {
 
 /// The spoken trigger of a title: lower case, no ellipsis, no trailing
 /// punctuation, no braces.
-fn title_trigger(title: &str) -> String {
+pub(crate) fn title_trigger(title: &str) -> String {
     let t = title.replace(['…', '{', '}'], " ").replace("...", " ");
     let t = norm(&t);
     norm(t.trim_end_matches(['.', ':', '!', '?', ';', ',']))
@@ -780,7 +780,7 @@ pub(crate) fn admit_menu_routines(
         .collect()
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))

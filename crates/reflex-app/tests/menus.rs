@@ -46,6 +46,8 @@ struct Menus {
     reads: AtomicUsize,
     front: Mutex<Option<AppId>>,
     delay: Mutex<Duration>,
+    /// Menus cannot be read while set.
+    unreadable: std::sync::atomic::AtomicBool,
 }
 
 impl AxSource for Menus {
@@ -69,6 +71,9 @@ impl AxSource for Menus {
     }
     fn menus(&self, _app: &AppId) -> Result<Vec<MenuItem>, AxError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.unreadable.load(Ordering::SeqCst) {
+            return Err(AxError::Platform("menus".into()));
+        }
         std::thread::sleep(*self.delay.lock().unwrap());
         Ok(self.items.lock().unwrap().clone())
     }
@@ -138,6 +143,7 @@ fn harness(tweak: impl FnOnce(&mut reflex_app::Parts)) -> H {
         reads: AtomicUsize::new(0),
         front: Mutex::new(None),
         delay: Mutex::new(Duration::ZERO),
+        unreadable: std::sync::atomic::AtomicBool::new(false),
     });
     let loader = Arc::new(FixtureLoader::new().unwrap());
     let version = Arc::new(Mutex::new("1.0".to_string()));
@@ -412,6 +418,7 @@ fn the_menus_command_reads_and_forgets() {
         reads: AtomicUsize::new(0),
         front: Mutex::new(None),
         delay: Mutex::new(Duration::ZERO),
+        unreadable: std::sync::atomic::AtomicBool::new(false),
     });
     let loader = Arc::new(FixtureLoader::new().unwrap());
     loader.load().unwrap();
@@ -531,6 +538,7 @@ fn a_no_to_a_menu_item_is_not_remembered() {
         reads: AtomicUsize::new(0),
         front: Mutex::new(None),
         delay: Mutex::new(Duration::ZERO),
+        unreadable: std::sync::atomic::AtomicBool::new(false),
     });
     parts.loader = Arc::new(FixtureLoader::new().unwrap());
     parts.confirm_memory = Some(m);
@@ -615,4 +623,26 @@ fn a_menu_command_naming_its_app_matches_from_anywhere() {
         "{r:?}"
     );
     assert_eq!(h.pressed().len(), 2);
+}
+
+#[test]
+fn an_updated_app_holds_its_commands_back_until_checked_again() {
+    let mut h = harness(|_| {});
+    h.typed(FOCUS);
+    assert_eq!(h.pressed(), vec!["cmd+k".to_string()]);
+    // The app is updated and its menus cannot be read just now: the
+    // command scanned on the old version does not run, and says why.
+    *h.version.lock().unwrap() = "2.0".into();
+    h.source.unreadable.store(true, Ordering::SeqCst);
+    h.events.lock().unwrap().clear();
+    h.typed(FOCUS);
+    assert_eq!(h.pressed().len(), 1, "not run again");
+    let failed = h.events.lock().unwrap().iter().rev().find_map(|e| match e {
+        UiEvent::Status(reflex_app::Status::Failed(f)) => Some(f.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        failed.as_deref(),
+        Some("Fixture was updated; checking this command again")
+    );
 }

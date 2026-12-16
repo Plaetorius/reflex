@@ -128,6 +128,18 @@ public enum SettingsText {
         UInt64(min(max(seconds, countdownRange.lowerBound), countdownRange.upperBound)) * 1000
     }
 
+    /// Under "Learn new commands from what I ask".
+    public static let learnDetail =
+        "When Reflex does not know a request, the cloud model works out the steps and Reflex keeps them "
+        + "as a command. Needs the cloud fallback on. Off by default."
+
+    /// Under "Local decision model". The sizes are the model files'
+    /// download sizes (reflex-decide MODELS.md); its memory use while
+    /// running was not measured.
+    public static let tier2Detail =
+        "Picks between close matches on this Mac. Uses memory: it loads a model of about 1.4 to 3.1 GB "
+        + "(file size). Off by default."
+
     /// "15 s".
     public static func countdown(_ ms: UInt64) -> String { "\(countdownSeconds(ms)) s" }
 

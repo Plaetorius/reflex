@@ -73,7 +73,16 @@ optional `Recorder`). It is `Send + Sync`. The macOS parts (`mac::MacInput`,
      frontmost. The engine never activates the app on its own: activation
      is an action with effects of its own and must be an earlier, gated
      step.
-5. **Gate.** `SafetyGate::assess`. On `Confirm` in a live mode the
+5. **Gate.** `SafetyGate::assess_in(input, &GateContext)`, with where the
+   target lives, from the same path walk as the dialog text:
+   `in_web_area` is `Some(true)` when the target or an ancestor has a
+   `WebArea` role, `Some(false)` only when the target was found in a tree
+   read whole, else `None`; `bundle_id` is the tree's app when it reads as
+   a bundle identifier (a short name gives `None`). A gate that does not
+   implement `assess_in` falls back to `assess`; `WordGate` classifies the
+   surface (`Surface::classify`), and its native-only rules (full read,
+   text edit) apply only when both facts are known and native. Unknown
+   asks (tests/gate_context.rs). On `Confirm` in a live mode the
    `Confirmer` is asked with a short sentence; written text, and a key press
    that types a character, is redacted when the target is secure or
    unknown. No means `NotConfirmed`: nothing is delivered, the routine
@@ -316,6 +325,14 @@ has no tree left, and an app not running before a quit routine is a goal
 already true. A process list that does not answer is unknown, which
 never passes, negated or not: the check or goal fails at its timeout.
 
+**Window and hidden facts.** When the app is known, every check, goal,
+skip and late pass asks `reflex_ax::RunningFacts::ask_about(app, predicate,
+source)`, so `hidden(app)`, `window.minimized` and `window.full_screen`
+are answered from the source (`AxSource::hidden`, `AxSource::window_flags`)
+at that moment. A flag the source cannot read stays unknown: a routine
+whose goal is `window.full_screen` is skipped only when the flag is read
+and true (tests/window_goal.rs).
+
 **Full reads.** A full snapshot of a large app is slow (Calendar's tree
 reaches the 3000-node limit, 2601 nodes of them its menu bar: ~0.75 s), so
 the engine reads one only when nothing cheaper settles the question, and
@@ -441,20 +458,50 @@ monitor the stop key (`ExecError::Act(ActError::NoKillSwitch)`) or the
 accessibility source is not trusted (`ExecError::Ax(AxError::NotTrusted)`).
 Showing a visible indicator for live mode is the app's job (WP12).
 
+**Setting mode and speed from the app's settings.** Both are fixed per
+`Executor` and chosen on the builder:
+`Executor::builder(..).mode(ExecMode::DryRun | ExecMode::Background |
+ExecMode::Drive).speed(SpeedMode::Deliberate | SpeedMode::Balanced |
+SpeedMode::Fast)`; `Executor::mode()` and `Executor::speed()` read them
+back, and `ExecutorBuilder::config(ExecConfig { pauses, .. })` sets the
+pause of each speed. To change either at runtime, build a new executor
+from the same parts with the new values and swap it in (the app's
+`set_mode` already does this for the mode); a request in progress keeps
+the executor it started with, so a change never applies halfway through a
+routine. Building is cheap: the parts are shared `Arc`s, and only
+`on_target` starts a thread (one per executor).
+
 ## Recovery rule (amendment 1 change 5, decision D17)
 
 When the check times out or errors:
 
 1. Re-read fresh state. If the postcondition holds on it, the step passed
    late (`passed_late`, no retry).
-2. Otherwise retry the step once, only if it is reversible (the gate said
-   `Allow`, no confirmation was shown, the step declares no risk) and the
-   precondition still holds: the fresh tree equals the tree read just before
-   delivery, ignoring the capture time, so the action visibly had no
-   effect. Before the retry the target is resolved again and must have the
-   identity that was gated. The record shows `retries: 1` and the outcome a
-   note.
-3. If that also fails: `CheckFailed` with an explanation of expected versus
+2. Otherwise retry the step once, only if sending it twice equals sending
+   it once (D17 as amended after H10): `open`, `launch`, `ax_focus` and
+   `ax_set` (`engine::resend_is_idempotent`). A state unchanged at the
+   timeout cannot tell a lost input from one the app has not applied yet;
+   a retried input that then lands late too must leave the same state.
+   Also required: the step is reversible (the gate said `Allow`, no
+   confirmation was shown, the step declares no risk) and the precondition
+   still holds: the fresh tree equals the tree read just before delivery,
+   ignoring the capture time, so the action visibly had no effect. Before
+   the retry the target is resolved again and must have the identity that
+   was gated. The record shows `retries: 1` and the outcome a note.
+3. Any other action on an unchanged state is never sent twice: typed text,
+   key presses (toggles, `delete`, `shift+tab`, arrows, `return`),
+   accessibility presses (a toggle, a button, a row), `choose`, `scroll`,
+   `click`, `quit` and calls. Instead the check is waited for once more
+   (one more check timeout, what a retry's check would have taken; note
+   "... is not sent twice (a late input would apply twice): waiting once
+   more"). A late input that lands then passes the step with one delivery.
+   A plain press of a non-toggle control is not retried either: whether
+   pressing it twice is harmless cannot be told from the tree.
+4. The resend of the first input after the engine brought the app forward
+   (`first_key_lost`) follows the same rule: only an idempotent action is
+   sent again, so a key press or a menu press lost while the app was not
+   ready now fails its check instead of being resent.
+5. If that also fails: `CheckFailed` with an explanation of expected versus
    seen (from `reflex_ax::explain`; after writing into a secure or unknown
    target only the redacted predicate is shown, not the values on screen,
    and error text is scrubbed of the secrets, raw and escaped, as a second
@@ -462,7 +509,11 @@ When the check times out or errors:
    set.
 
 Never retried: a step that showed a confirmation, a step with a risk label,
-or a step after which the state changed.
+a step after which the state changed, and any action that is not
+idempotent. Known gap: an idempotent action that lands late after the
+*next* step ran can still undo it (bench `inject --fault late:300`:
+`c-reset-and-open-wei`, where a late `open reset` lands after `open user`).
+Tests: tests/late_input.rs.
 
 `RunOutcome` flags: `CheckFailed` and `GoalNotReached` escalate and demote.
 `DeliveredGoalUnverified` demotes and never escalates. `NoRoute` and a
@@ -480,7 +531,7 @@ first), `system.mute`, `system.unmute`, `media.play_pause`, `media.next`,
 `system.lock_screen`, `system.screenshot`, `system.sleep`,
 `system.dark_mode_toggle`, `system.mission_control`,
 `system.show_desktop`, `system.spotlight`, `system.screenshot_selection`,
-`finder.empty_trash`, `system.log_out`, `system.restart`,
+`system.screenshot_full`, `finder.empty_trash`, `system.log_out`, `system.restart`,
 `system.shut_down`. A key press cannot do these: `MacInput` posts keys to
 one app's process. They take no arguments (any argument is `Invalid`).
 `SystemCalls` holds the logic over a `SystemControl`; volume, mute and the
@@ -497,7 +548,7 @@ On macOS, `mac::MacSystem`, public APIs and documented mechanisms only:
 | screenshot toolbar | Screenshot.app (`com.apple.screenshot.launcher`) through LaunchServices |
 | sleep | `/usr/bin/pmset sleepnow` |
 | Mission Control | Mission Control.app (`com.apple.exposelauncher`) through LaunchServices; the user's Mission Control shortcut only when the app is missing |
-| show desktop, Spotlight, selection screenshot | the user's own binding from the symbolic hotkeys preference (ids 36, 64, 30), posted at the HID level |
+| show desktop, Spotlight, selection screenshot, full-screen screenshot | the user's own binding from the symbolic hotkeys preference (ids 36, 64, 30, 28), posted at the HID level; the system's screenshot facility saves the full-screen capture to the user's default location, Reflex reads no pixels |
 | dark mode, empty trash, log out, restart, shut down | Apple Events through `/usr/bin/osascript` with fixed scripts (System Events, Finder) |
 
 **Shortcut bindings.** A call that relies on a system shortcut reads
@@ -509,14 +560,35 @@ too. Apple's default binding is used only when the preference was read and
 has no entry for that shortcut. The recorded key code is posted as is.
 
 **Automation.** Before any Apple Event, the permission is checked with
-`AEDeterminePermissionToAutomateTarget(askUserIfNeeded: false)`: nothing
-here shows the consent prompt. Not granted yet, or refused: `Unsupported`,
-nothing sent. Granting it needs a setup step in the app that asks once.
-System Events is started hidden when it is not running.
+`AEDeterminePermissionToAutomateTarget(askUserIfNeeded: false)`: no call
+shows the consent prompt. Not granted yet, or refused: `Unsupported`,
+nothing sent. System Events is started hidden when it is not running.
+
+For the app (its permission probe and setup step), on macOS:
+
+- `reflex_act::mac::automation_consent(bundle_id) ->
+  Result<system::AutomationConsent, ActError>`: `Granted`, `Denied`,
+  `NotAsked` or `NotRunning`, read now. Never shows the prompt and starts
+  nothing (a target that is not running is `NotRunning`).
+- `reflex_act::mac::request_automation(bundle_id) ->
+  Result<AutomationConsent, ActError>`: when never asked, shows the macOS
+  prompt for that one target and returns the answer; starts the target
+  hidden first when it is not running (waits up to 2 s for it). Already
+  granted or denied: no prompt, the stored answer. Blocks while the
+  prompt is up: call it off the main thread, and only on the user's click.
+- Targets: `mac::SYSTEM_EVENTS_BUNDLE` (dark mode, log out, restart, shut
+  down) and `mac::FINDER_BUNDLE` (empty trash).
+
+The logic is platform-neutral (`system::automation_consent`,
+`system::request_automation`, `system::automation_ready` over an
+`AutomationProbe`; `mac::MacAutomation` is the macOS probe) and tested
+against a fake.
 
 **Risk.** `system::call_risk` gives `system.lock_screen` (`lock`),
 `system.sleep` (`sleep`), `finder.empty_trash` (`erase`), `window.close`
-(`close`), and log out, restart, shut down (`system`) a risk of their own.
+(`close`), log out, restart, shut down (`system`),
+`system.screenshot_full` (`capture`) and `window.new` (`new_window`) a
+risk of their own.
 The engine declares it on any step calling them that declares none
 (routine steps, plan steps, the "goal already true" listing), so the gate
 always asks, also on the light path that reads no tree; such a step is
@@ -529,8 +601,14 @@ symbolic hotkeys preference. It answers `Unsupported`.
 
 **Window and app calls.** `system::WINDOW_CALL_NAMES`: `window.minimize`,
 `window.restore`, `window.full_screen`, `window.exit_full_screen`,
-`window.close`, `window.raise`, `app.hide`, on the step's target app's
-focused (else main) window; restore acts on its first minimized window.
+`window.close`, `window.raise`, `app.hide`, `window.new`, on the step's
+target app's focused (else main) window; restore acts on its first
+minimized window. `window.new` presses the first menu-bar item titled
+"New Window" (English titles) through accessibility, located with
+`element_at` in the tree read for the delivery; a disabled one fails
+(`Platform`, no keys sent); with none in the menu bar it posts `cmd+n`
+through the active layout, by the sink's keyboard path (to the judged
+process; in drive mode only while it is in front).
 `WindowCalls` runs them over `WindowRoutes`: `reflex_ax::MacAx`
 (`window_action`, `hide_app`: subscribe, skip when the goal holds, act,
 wait for the post-state up to 2 s) on macOS, `reflex_ax::FakeWindows` in
@@ -583,6 +661,26 @@ Click, `type`/`ax_set`/a key `press` with a focused element → Type,
   a slow callback never delays delivery and a panic in it is caught.
 - No observer: nothing is read or spawned. The frame never reaches a
   record, a trace or a log (`tests/target_hint.rs`).
+
+## Route verification (`ExecutorWorld`)
+
+`ExecutorWorld` implements `reflex_store::VerifyWorld` over an `Executor`,
+so `reflex_store::verify_route` (and `SqliteStore::verify_route`) runs a
+route through the real step engine:
+
+- `ExecutorWorld::fake(executor)`: `WorldKind::Fake`, for an executor built
+  over the fixture world or another fake source and sink.
+- `ExecutorWorld::live(executor)`: `WorldKind::Live`. The store refuses it
+  (`VerifyError::LiveNotAllowed`) before anything runs unless the caller
+  passes `VerifierSwitch { live: true }`; nothing in this crate sets it.
+- `.with_versions(Arc<dyn Fn(&str) -> Option<String>>)`: reads the app
+  version recorded with the result (none without it).
+
+`run_route` runs only the chosen route, with the routine's goal left out
+so a goal that already holds cannot skip the route and pass it unrun; the
+executor's gate, confirmer and mode apply unchanged. `holds` judges the
+goal on a fresh full read of the app (tree-free facts when it cannot be
+read); unknown is `None`. Tests: tests/verify_world.rs.
 
 ## macOS (`mac` module)
 

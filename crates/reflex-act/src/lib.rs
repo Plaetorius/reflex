@@ -77,6 +77,7 @@ mod resolve;
 mod results;
 pub mod system;
 mod target;
+mod verify;
 
 #[cfg(target_os = "macos")]
 pub mod mac;
@@ -101,3 +102,4 @@ pub use results::{
     StepStatus, StepSummary,
 };
 pub use target::{Frame, TargetAction, TargetCallback, TargetHint, TARGET_FRAME_BOUND};
+pub use verify::{ExecutorWorld, VersionReader};

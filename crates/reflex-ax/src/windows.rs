@@ -18,10 +18,10 @@
 
 use crate::checker::DEFAULT_REREADS;
 use crate::eval::Truth;
-use reflex_types::{AppId, AxError as RxError, AxEvent};
+use reflex_types::{AppId, AxError as RxError, AxEvent, AxSource, AxTree, MenuItem, WindowFlags};
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// An action on one window.
@@ -420,6 +420,33 @@ impl FakeWindows {
         lock(&self.state).calls.clone()
     }
 
+    /// The flags of `app`'s front window, by the rule of
+    /// [`AxSource::window_flags`]: the first window that exists and is not
+    /// minimized (the fake's focused window), else the first that exists.
+    /// `Ok(None)` when the app has no window.
+    pub fn front_window_flags(&self, app: &AppId) -> Result<Option<WindowFlags>, RxError> {
+        let st = lock(&self.state);
+        let a = st
+            .apps
+            .get(app)
+            .ok_or_else(|| RxError::AppNotFound(app.clone()))?;
+        let live = || a.windows.iter().filter(|w| w.exists);
+        Ok(live()
+            .find(|w| w.minimized != Some(true))
+            .or_else(|| live().next())
+            .map(|w| WindowFlags {
+                minimized: w.minimized,
+                full_screen: w.full_screen,
+            }))
+    }
+
+    /// Sets whether `app` reports `AXHidden`: `None` makes the read fail.
+    pub fn set_hidden_flag(&self, app: &AppId, hidden: Option<bool>) {
+        if let Some(a) = lock(&self.state).apps.get_mut(app) {
+            a.hidden = hidden;
+        }
+    }
+
     fn with_window<T>(
         &self,
         w: &FakeWindowRef,
@@ -535,6 +562,65 @@ impl WindowControl for FakeWindows {
             .ok_or_else(|| WindowError::Source(RxError::AppNotFound(app.clone())))?
             .hidden
             .ok_or(WindowError::Unsupported("AXHidden"))
+    }
+}
+
+/// An [`AxSource`] for tests: trees, events, menus and the process list
+/// from `inner`, and `hidden(..)` and the window flags from a
+/// [`FakeWindows`], so `hidden(app)`, `window.minimized` and
+/// `window.full_screen` can be checked against a fake world.
+#[derive(Debug)]
+pub struct WithWindows<S: ?Sized> {
+    /// Windows and hidden flags.
+    pub windows: Arc<FakeWindows>,
+    /// Everything else.
+    pub inner: Arc<S>,
+}
+
+impl<S: AxSource + ?Sized> WithWindows<S> {
+    /// `inner`, with windows and hidden flags from `windows`.
+    pub fn new(inner: Arc<S>, windows: Arc<FakeWindows>) -> Self {
+        WithWindows { windows, inner }
+    }
+}
+
+impl<S: AxSource + ?Sized> AxSource for WithWindows<S> {
+    fn trusted(&self) -> bool {
+        self.inner.trusted()
+    }
+
+    fn frontmost(&self) -> Result<AppId, RxError> {
+        self.inner.frontmost()
+    }
+
+    fn snapshot(&self, app: &AppId) -> Result<AxTree, RxError> {
+        self.inner.snapshot(app)
+    }
+
+    fn subscribe(&self, app: &AppId) -> Result<Receiver<AxEvent>, RxError> {
+        self.inner.subscribe(app)
+    }
+
+    fn menus(&self, app: &AppId) -> Result<Vec<MenuItem>, RxError> {
+        self.inner.menus(app)
+    }
+
+    fn running(&self, app: &AppId) -> Result<bool, RxError> {
+        self.inner.running(app)
+    }
+
+    /// From the fake: an app it does not know, or that does not report
+    /// `AXHidden`, is an error (unknown).
+    fn hidden(&self, app: &AppId) -> Result<bool, RxError> {
+        self.windows.is_hidden(app).map_err(|e| match e {
+            WindowError::Source(e) => e,
+            other => RxError::Platform(other.to_string()),
+        })
+    }
+
+    /// [`FakeWindows::front_window_flags`].
+    fn window_flags(&self, app: &AppId) -> Result<Option<WindowFlags>, RxError> {
+        self.windows.front_window_flags(app)
     }
 }
 

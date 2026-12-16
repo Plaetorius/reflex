@@ -15,7 +15,14 @@ use std::time::Duration;
 ///
 /// - It refuses to plan unless [`PlannerConfig::allow_frames`] is true
 ///   ([`PlanError::MissingInput`] naming the flag), before anything is sent.
-///   Frames never leave the machine by default.
+///   Frames never leave the machine by default. Even then a frame is sent
+///   only for an app in [`PlannerConfig::frame_apps`], and never of a
+///   window that holds a secure field or could not be read in full
+///   (checked before and after each capture; see
+///   [`crate::FrameRefusal`]).
+/// - With [`PlannerConfig::realtime_loop`] it follows exactly the text
+///   backend's step-loop rules: goal line first, checked by the planner
+///   with the model-free evaluator, `expect` on every step, the same caps.
 /// - It needs a provider whose sessions take frames, and audio when the
 ///   request carries audio; otherwise `PlanError::Llm(Unsupported)`.
 /// - Per request it sends the request audio (the held utterance, once, and
@@ -51,6 +58,15 @@ impl RealtimePlanner {
     pub fn with_store(mut self, store: Arc<dyn Store>) -> Self {
         self.core.store = Some(store);
         self
+    }
+
+    /// Opens the warm session at PREPARE time, on a partial transcript,
+    /// before the request is known. It sends the fixed session setup (the
+    /// system prompt) and nothing of the request: no text, audio, tree or
+    /// frame leaves the machine before `plan`. The same as
+    /// [`Planner::connect`]; zero when a session is already open.
+    pub fn prepare(&self, cancel: &CancelToken) -> Result<Duration, PlanError> {
+        Planner::connect(self, cancel)
     }
 
     /// What happened during the last `plan` call.

@@ -319,17 +319,33 @@ fn another_app_in_front_after_the_launch_gets_no_keys() {
 fn the_retry_sends_no_keys_once_another_app_is_in_front() {
     let desk = Desk::new();
     desk.steal_after_press.store(true, Ordering::SeqCst);
-    // Never true: the check times out, the state is unchanged, the step
-    // is retried once; by then another app is in front.
+    // Never true: the check times out with the state unchanged. A key
+    // press is never sent twice (D17 amended: a late press would apply
+    // twice), so no second key goes anywhere, to the app or another.
     let out = launch_then_press(&desk, "window.title == Never");
-    wrong_app(&out);
+    let press = &out.steps[1];
+    assert!(
+        matches!(press.status, StepStatus::CheckFailed { .. }),
+        "{:?} {:?}",
+        press.status,
+        press.notes
+    );
+    assert!(
+        press.notes.iter().any(|n| n.contains("not sent twice")),
+        "{:?}",
+        press.notes
+    );
     assert_eq!(
         desk.keys_sent(),
         vec![APP.to_owned()],
         "only the first press, to the app"
     );
-    assert_eq!(out.steps[1].deliveries, 1);
-    assert_eq!(desk.activations.load(Ordering::SeqCst), 1);
+    assert_eq!(press.deliveries, 1);
+    assert_eq!(
+        desk.activations.load(Ordering::SeqCst),
+        0,
+        "no retry, so no activation for one"
+    );
 }
 
 #[test]
@@ -432,7 +448,7 @@ fn a_retry_after_an_activation_that_moved_focus_is_not_sent() {
     );
     assert_eq!(press.deliveries, 1);
     assert!(
-        press.notes.iter().any(|n| n.contains("not retried")),
+        press.notes.iter().any(|n| n.contains("not sent twice")),
         "{:?}",
         press.notes
     );

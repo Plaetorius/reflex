@@ -63,6 +63,9 @@ fn frame(data: u8, ts: u64) -> Frame {
         format: "png".into(),
     }
 }
+fn plain_tree() -> AxTree {
+    Trees(AtomicUsize::new(0)).tree().unwrap()
+}
 fn observer() -> Trees {
     Trees(AtomicUsize::new(0))
 }
@@ -114,6 +117,7 @@ fn frames_are_opt_in_and_capabilities_are_checked() {
         &p,
         PlannerConfig {
             allow_frames: true,
+            frame_apps: vec!["fixture".into()],
             ..Default::default()
         },
     );
@@ -130,6 +134,7 @@ fn frames_are_opt_in_and_capabilities_are_checked() {
         &p,
         PlannerConfig {
             allow_frames: true,
+            frame_apps: vec!["fixture".into()],
             ..Default::default()
         },
     );
@@ -162,6 +167,7 @@ fn audio_and_changed_frames_are_sent_with_capture_timestamps() {
         &p,
         PlannerConfig {
             allow_frames: true,
+            frame_apps: vec!["fixture".into()],
             ..Default::default()
         },
     );
@@ -177,7 +183,9 @@ fn audio_and_changed_frames_are_sent_with_capture_timestamps() {
     };
     let gated = GatedObserver {
         gate: ChangeGate::new(source, None),
-        tree: || None,
+        // A frame goes only with a readable tree of the target app
+        // holding no secure field.
+        tree: || Some(plain_tree()),
     };
     run(&p, &x, &request(Some(clip.clone())), &gated).unwrap();
     let inputs = p.inputs();
@@ -221,6 +229,7 @@ fn audio_and_changed_frames_are_sent_with_capture_timestamps() {
         &p,
         PlannerConfig {
             allow_frames: true,
+            frame_apps: vec!["fixture".into()],
             ..Default::default()
         },
     );
@@ -236,7 +245,9 @@ fn audio_and_changed_frames_are_sent_with_capture_timestamps() {
         &request(None),
         &GatedObserver {
             gate: ChangeGate::new(same, None),
-            tree: || None,
+            // A frame goes only with a readable tree of the target app
+            // holding no secure field.
+            tree: || Some(plain_tree()),
         },
     )
     .unwrap();
@@ -262,6 +273,7 @@ fn warm_session_reconnects_once_and_reports_closed_on_second_drop() {
         &p,
         PlannerConfig {
             allow_frames: true,
+            frame_apps: vec!["fixture".into()],
             ..Default::default()
         },
     );
@@ -281,6 +293,7 @@ fn warm_session_reconnects_once_and_reports_closed_on_second_drop() {
         &p,
         PlannerConfig {
             allow_frames: true,
+            frame_apps: vec!["fixture".into()],
             ..Default::default()
         },
     );
@@ -316,6 +329,7 @@ fn warm_session_reconnects_once_and_reports_closed_on_second_drop() {
         &p,
         PlannerConfig {
             allow_frames: true,
+            frame_apps: vec!["fixture".into()],
             ..Default::default()
         },
     );

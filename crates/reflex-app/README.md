@@ -595,6 +595,14 @@ dry run too. A decline or a timeout means nothing runs. A term read from
 the screen never becomes the target of an irreversible action. The matcher
 already refuses that, and the session refuses again before anything runs.
 
+**Self-corrections.** The matcher records a restart ("okay quick quit
+chrome", "open, I mean quit chrome") as entries with an empty canonical
+covering only the dropped words. The "heard X, doing Y" line shows them as
+parts with `heard` and empty `text`, with no stray space ("quit chrome").
+For the fallback, the request's own on-screen corrections are put back as
+heard; when a name read on the screen is still in the text after that
+(written by another entry), the request stays flagged and asks first.
+
 **Undo.** "Undo that" (spoken or typed, or Undo last correction in the
 menu) reverts the last correction:
 
@@ -635,8 +643,13 @@ confirm_countdown_ms: 8000    # when the gate gives no countdown
 project_dirs: []              # e.g. ["~/code/myapp"]: project terms when the window title names one
 log_text: true                # false: logs keep routine, outcome and timings, never the request text
 keep_audio: false             # true: keep each talk-key press (WAV + transcript) in recordings/, this Mac only
+show_cursor: true             # false: no element position is read, no `pointer` is sent
+speed_mode: balanced          # pause after each passed step: deliberate 0.6 s | balanced 0.15 s | fast none; checks unchanged
+background_mode: false        # true: real input acts inside the app (pointer and front app left alone) where it can
 menus:
   enabled: false              # true: read app menus and use their routines (off until it has run on real apps)
+learn:
+  enabled: false              # true: learn a routine from a verified step-planned request (needs the fallback)
 ```
 
 With `keep_audio: true` each press is saved in the support folder's
@@ -654,6 +667,22 @@ second), then learned phrases; deduplicated, at most 500. Only the count is
 logged. Without `RNNTJoint.mlmodelc` (`download-models.sh tdt`) recognition
 runs as before and `doctor` says how to fetch it.
 
+**Front-app phrases** (`src/front.rs`). The recognizer also gets the
+commands about the app in front (`set_front_phrases`), so "quit slack" is
+easier to hear while Slack is in front. Best first, at most 64 (the
+recognizer's own limit): the app's generated quit, close, switch to and
+open phrasings with every name variant, then its hand-written triggers,
+then its menu routines' triggers (scanned, or standard such as "hide this
+app"), then its learned phrases; only active routines without a slot,
+through the same grouping as the global list. "hide <name>" is not added
+(no routine has it). The table is built after every load, reload, menu
+scan and learned phrase; the app in front comes from the shell's
+`app_activated` and from the session's own reading at each request and
+after each run. A change only looks the app up and queues the list for one
+background thread, so a press never waits on the recognizer. The list is
+empty when no app is known to be in front, for an app with no phrases, and
+for the whole of practice mode; Reflex's own windows change nothing.
+
 `REFLEX_HOME` moves the whole support folder (config, routes, entities,
 store, log). The tests use it.
 
@@ -667,6 +696,21 @@ gate's decision, the confirmation and retries. `reflex-log` never writes
 typed text, an `AxSet` value or a free-text call argument there, and keeps
 every file at mode 0600. With `log_text: false` no request text reaches
 any log file either (`tests/log_text.rs` checks every file of a real log).
+With hashed requests (`REFLEX_LOG_HASH=1`) the action records go through
+the same text-free path (`record::for_request_log`): URLs, titles, chosen
+values, check predicates and errors are dropped, the clocks stay
+(`tests/log.rs` checks that no query or contact name reaches any file).
+
+Each request also writes one resolution record (`record_resolution`):
+the intents it resolved into (routine, verb, app, slots by name and type,
+skipped when the goal already held; a step plan as one intent with no
+routine and its slot names only) and `retries`, the sum of its action
+records' retries. A slot value is kept only where the log keeps request
+text: never for a secure slot or a plan's slot, none at all with
+`log_text: false` or hashed requests (`without_values`), none when a
+correction came from the screen, and a screen name put back as heard
+otherwise. Every wrapper (`Capture`, `TextFree`, `LogTextSwitch`, the
+hashed path) passes it on (`tests/resolution.rs`).
 
 ## Step planning, for allowed apps only
 
@@ -677,15 +721,71 @@ every step, at most 12 steps, 6 turns, 2 re-plans and $0.02 per request)
 and the store. It runs only when the app in front is listed in
 `fallback.plan_apps` (bundle ids, compared with the app id and its map's
 bundle id), checked before anything is asked, connected or sent; otherwise
-the request says "no match" and a notice names the app. The list is empty
+the request ends `plan_not_allowed` and a notice names the app. The list is empty
 by default: sending a real app's tree to the provider needs the human's
 go-ahead per app, so the only id used in tests and here is the fixture's,
 `dev.reflex.fixture`. The planner's goal is passed to the executor's
-end-of-plan wait; a goal that did not hold, or could not be read, fails
-the request. Each plan writes one stats line to stderr (counts and whether
-the goal held, never its text).
+end-of-plan wait; a goal that did not hold fails the request as
+`check_failed`, one that could not be read as `planner_failed` (the
+planner's errors map through `PlanError::outcome`). Each plan writes one stats line to stderr (counts and whether
+the goal held, never its text). The pill says "Step planning is off for
+this app" (or "Step planning needs an app in front"). The allowlist rule
+is `reflex_plan::plan_allowed`, the planner's own.
 
-## A question and its answer
+## Learning routines (`learn.enabled`, off by default)
+
+With learning on and the fallback on (`src/learn.rs`, `reflex-learn`):
+
+1. A step-planned request in an app on `fallback.plan_apps` is traced
+   (`TraceRecorder`): each step as planned, the tree before and after it,
+   and the executor's record of it (check, retries, clocks, gate decision),
+   through the session's capture after redaction. Not traced: a dry run, or
+   a request with a restart correction or a word corrected from the screen
+   (own or inherited).
+2. When the request ended well and every step passed a deterministic check
+   (`Trace::verified`), a background thread asks the fallback's provider,
+   once, to lift it into a routine (the same spend guard counts the call;
+   with the day's or month's cap reached nothing is asked: "Not learned:
+   Daily budget reached"). `reflex-learn` checks the answer against the run
+   and stores it in `shadow`; a notice says "Learned a routine from this
+   request: it asks before it runs". The run's real values
+   (`TraceSecrets`) stay in memory: never logged, stored or sent. Only the
+   request and its steps are sent, never a tree.
+3. A shadow or demoted learned routine is run only through the learned
+   path: the request, matched again, must give exactly one such routine,
+   at or above its `accept` threshold, with every slot filled; two
+   candidates, an ambiguous or unresolved slot, or an active routine
+   (which goes through tier 1's confident match only) run nothing there.
+   It always asks "I learned this from last time: <sentence>. Run it?"
+   first; no is `not_confirmed`, nothing sent. A learned routine with a
+   risky step asks that question even when active, and the gate still
+   confirms the step.
+4. After each live run of a learned routine its promotion is updated
+   (`record_run`): clean (every step delivered or skipped on a check that
+   held, at least one delivered, goal held) counts, a failed check or goal
+   demotes it, anything else (dry run, declined, goal already true) changes
+   nothing. Active after a replay with another value and two clean runs;
+   the notices say when it is promoted or demoted.
+
+The fingerprint of the values a routine was learned with is kept in
+memory only (`Promotion` has no field for it): after a restart a learned
+routine can still be demoted, not promoted. `set_setting learn_enabled`
+turns it on or off between requests (`tests/learn.rs`).
+
+## Updated apps (route registry)
+
+When an app comes to the front (each request's front app, and the app in
+front at start), the session notes its version with the store
+(`note_app_version`), in the menu scans' form (`plist:<hash>` of its
+`Info.plist`), only when it changed; a menu scan notes its version too. A
+routine scanned or verified on another version is then read as `shadow`,
+and the matcher is rebuilt before anything is matched. Nothing is shown
+unless a request names such a command and nothing else runs it (a fresh
+menu scan lifts a menu routine at once): the pill then says "<App> was
+updated; checking this command again", and the request is not sent to the
+fallback.
+
+## A question and its answer (follow-up answers)
 
 When a request ends asking for one slot (plan v2 7.1), the question names
 what is missing in the user's words: "Quit which app?", "Open which app?",
@@ -728,9 +828,16 @@ for the same routines. Nothing is sent anywhere.
 While practice is on, a talk-key press is transcribed and **nothing** is
 matched, prepared, executed or sent to the fallback; no request record is
 written. Each press is kept in the `recordings` folder with the phrase as
-its label (`reflex-voice`'s `set_keep_label`), **whatever `keep_audio`
-says: starting practice is the consent**. When practice ends, keeping goes
-back to the `keep_audio` setting. Each phrase gets one take: after a press
+its label, **whatever `keep_audio` says: starting practice is the
+consent**. Keeping is decided per press: before each practice press the
+session hands the recognizer a one-press target (`set_practice_keep`,
+used up by that press even if it fails to start); the standing
+`keep_audio` folder is never changed, so nothing outside practice is kept
+because of it, and leaving practice leaves no keep state behind. A take
+cut short (the talk key used in a shortcut, or practice stopped during a
+press) is discarded (`discard_live_keep`); so is any normal press dropped
+as part of a shortcut, and a dropped spoken answer to a prompt. The
+front-app phrases are off during practice. Each phrase gets one take: after a press
 the list moves on, heard right or not (`last_ok`: the final transcript
 equals the phrase after the matcher's normalisation); `practice_skip`
 moves on without a take, and a skipped phrase is not kept. Practice ends on
@@ -747,8 +854,10 @@ network. The reference is `src/protocol.rs`, and the shell's copy is
 The engine speaks first, and its hello carries the protocol version (now
 `1`). A shell that does not know the version stops the child. Fields and
 messages marked as added in version 1 (`command_key`, `permissions`,
-`speech`, `check_permissions`, `get_settings`, `set_setting`, `settings`)
-are backward compatible: optional in the
+`speech`, `check_permissions`, `get_settings`, `set_setting`, `settings`,
+and since then `pointer`, `pointer_hide`, `automation`,
+`check_automation`, `request_automation`, `show_cursor`) are backward
+compatible: optional in the
 hello, and an older shell ignores unknown fields and message types, so the
 version stays `1`.
 
@@ -772,12 +881,13 @@ Engine to shell:
 | `permissions` | `permissions` {`accessibility`, `input_monitoring`} | answer to `check_permissions`: the engine process's own permissions, read at that moment |
 | `speech` | `state`, `line` | the speech status changed (models loaded or failed); a `notice` with the same line is sent too. Speech is optional: typed requests work in every state |
 | `practice` | `active`, `phrase` (or null), `index` (from 0), `total`, `last_heard` (or null), `last_ok` (or null) | after `practice_start`, `practice_skip`, `practice_stop` and every press during practice; `active: false` with `phrase: null` when finished or stopped |
-| `pointer` | `x`, `y`, `w`, `h` (global screen points, origin top left of the main display), `action` (`press`/`click`/`type`/`focus`), `label` (role or title, or null) | defined, **not sent yet**: the executor does not report a target's frame (see Known gaps) |
-| `pointer_hide` | | defined, not sent yet |
-| `settings` | `settings` {`keep_audio`, `log_text`, `menus_enabled`, `fallback_enabled`, `confirm_countdown_ms`, `recordings`?, `spend_today_usd`?, `spend_month_usd`?} | answer to `get_settings` and to every `set_setting`, applied or not: always the full state. `recordings` is the count of kept presses, the spend figures come from the spend guard's ledger; each is absent when it cannot be read |
+| `pointer` | `x`, `y`, `w`, `h` (global screen points, origin top left of the main display), `action` (`press`/`click`), `label` (the control's title, or null) | a live step is about to press or click an on-screen control (see "The drawn cursor") |
+| `pointer_hide` | | the request that sent a `pointer` ended, whatever its outcome |
+| `automation` | `targets` [{`bundle_id`, `name`, `state` (`granted`/`denied`/`not_asked`/`unknown`)}] | answer to `check_automation` and `request_automation` (see "Automation") |
+| `settings` | `settings` {`keep_audio`, `log_text`, `menus_enabled`, `fallback_enabled`, `confirm_countdown_ms`, `show_cursor`, `learn_enabled`, `speed_mode`?, `background_mode`?, `recordings`?, `spend_today_usd`?, `spend_month_usd`?} | answer to `get_settings` and to every `set_setting`, applied or not: always the full state. `recordings` is the count of kept presses, the spend figures come from the spend guard's ledger; each is absent when it cannot be read |
 
 Shell to engine: `hello` {`protocol`} (optional), `typed` {`text`},
-`talk_down`, `talk_up`, `talk_cancel`, `confirm` {`id`, `yes`},
+`talk_down`, `talk_up`, `talk_cancel`, `speaking` {`on`} (see "Reflex's own voice"), `confirm` {`id`, `yes`},
 `confirm_shown` {`id`, `fully`} (the prompt is on screen; `fully` when no
 text is cut: a spoken yes needs it), `cancel`
 (stop the request and decline any open prompt), `set_mode` {`mode`},
@@ -787,7 +897,12 @@ corrected the last transcript: learned as a user correction, then run),
 mid-request included, read afresh and never prompting), `get_settings`,
 `set_setting` {`key`, `value`}, `app_activated` {`bundle_id`, `pid`} (an
 app became frontmost, as the shell observed it: feeds the history "switch
-back" uses; Reflex's own bundle ids are ignored; never answered),
+back" uses and the front-app phrases; Reflex's own bundle ids are
+ignored; an empty bundle id means the front app is unknown; never
+answered), `check_automation` (answered with `automation`, never
+prompting), `request_automation` {`bundle_id`} (setup's button: shows the
+system prompt for that app, answered with `automation` once the user
+answered),
 `practice_start`, `practice_skip`, `practice_stop`, `quit`. Closing stdin
 is the same as `quit`.
 
@@ -795,7 +910,8 @@ is the same as `quit`.
 
 `get_settings` and `set_setting` are answered at once, in any state, with
 `settings`. Keys: `keep_audio`, `log_text`, `menus_enabled`,
-`fallback_enabled` (booleans) and `confirm_countdown_ms` (a whole number,
+`fallback_enabled`, `show_cursor`, `learn_enabled`, `background_mode`
+(booleans), `speed_mode` (`deliberate`, `balanced` or `fast`) and `confirm_countdown_ms` (a whole number,
 3000 to 60000). An unknown key, a wrong type or a value out of range is
 answered with an `error` (its message names `set_setting`, which the shell
 treats as a refused change, not a request error), then `settings`;
@@ -815,6 +931,18 @@ no audio kept). Only then is the change applied, without a restart:
 - `keep_audio`: from the next talk-key press that ends (Mac target; the
   fixture target has no microphone).
 - `confirm_countdown_ms`: from the next prompt.
+- `show_cursor`: between requests, the executor is rebuilt with or without
+  the target observer.
+- `speed_mode`, `background_mode`: between requests, the executor is
+  rebuilt with the new speed or live mode (`Background` instead of
+  `Drive`; a dry run stays a dry run). A speed changes only the pause
+  after each passed step (`settings::speed_line` has the shell's text:
+  deliberate "Pauses 0.6 s after each step, so you can follow it. Checks
+  are the same.", balanced "Pauses 0.15 s after each step. Checks are the
+  same.", fast "No pause between steps; each step still waits for its
+  check.").
+- `learn_enabled` (`learn.enabled`): between requests; a notice says when
+  the fallback is off, as nothing is learned then.
 - `menus_enabled`, `fallback_enabled`: the session takes them between
   requests (a change during one waits for its end). Turning the fallback on
   builds it exactly as at start: the key must be stored (Keychain or
@@ -823,6 +951,52 @@ no audio kept). Only then is the change applied, without a restart:
 
 Privacy settings (`log_text`, `keep_audio`) change only through an
 explicit `set_setting`; nothing else writes them.
+
+### Reflex's own voice
+
+`speaking` {`on`} from the shell: while on, the microphone stays closed. A
+talk-key press is dropped by the reader (and by the session), a press
+still being heard (no final yet) or a spoken answer to a prompt is dropped
+and the microphone stopped, so Reflex never transcribes its own voice.
+The next press after `speaking` off opens it as usual
+(`tests/speaking.rs`).
+
+### The drawn cursor
+
+With `show_cursor` on (`reflex serve` only), the executor gets a target
+observer and the Mac's frame reader. Just before a live step presses or
+clicks an on-screen control (a frame with a size), the session queues one
+`pointer` on the event channel, from the executor's own hint thread,
+never on the delivery path. Typing, focus, a hint with no frame and a
+control with no size send nothing; a position is never made up. `label`
+is the control's title, never for a secure field, never a value or typed
+text. When the request ends (any outcome) a `pointer_hide` follows if a
+pointer was sent; one lock orders a late hint against that end, so no
+pointer follows the hide. Dry runs send nothing and read no frame (the
+executor fires no hint). With `show_cursor` off no observer is set and no
+frame is read. No frame reaches a record or a log.
+
+### Automation
+
+The Apple Event calls need macOS Automation consent per target app: System
+Events for the appearance (dark mode) and log out, restart, shut down; the
+Finder for emptying the trash (`src/automation.rs`). `check_automation`
+answers `automation` with each target's state, read without a prompt:
+`granted`, `denied`, `not_asked`, or `unknown` where the system does not
+say (the target is not running). On a Mac the probe is
+`automation::MacProbe`, over `reflex_act::mac::automation_consent` and
+`request_automation`.
+`request_automation` {`bundle_id`} shows the system prompt for one target,
+on the user's click only, off the reader's thread, then answers
+`automation`. A call that did not run for lack of consent (the executor's
+own check refuses before sending) ends with a plain line on the pill:
+"Reflex needs permission to control System Events." and how to grant it
+(setup's Allow button, or System Settings > Privacy & Security >
+Automation when it was refused). A failure never prompts.
+
+The shell should show a setup row "Automation: System Events, Finder" from
+`check_automation`, with a button per target that sends
+`request_automation`.
 
 ### The Settings and History windows
 
@@ -883,14 +1057,42 @@ swift test --package-path crates/reflex-app/swift --scratch-path target/reflex-a
   menus: read on no match then matched and run through the shortcut, not
   read again, read again for a new version, unsafe items neither run nor
   offered, the pick list, nothing read for a direct match or for Reflex,
-  the background scan, records, and `reflex menus`.
+  the background scan, records, `reflex menus`, and an updated app whose
+  menus cannot be read again saying "<App> was updated; checking this
+  command again".
 - `tests/step_plan.rs`: step planning on the scripted provider: allowed for
   the fixture, refused with nothing sent for an empty list or another app,
   a risky step stops for confirmation, a goal that never holds fails, the
   per-request spend cap.
+- `tests/learn.rs`: learning on the scripted provider: learned in shadow
+  after a verified run; nothing learned when off, unverified or over the
+  cap; the question before a shadow run and nothing on no; promotion after
+  a replay and two clean runs; demotion on a failed check; an active
+  learned routine, two candidates or an unresolved slot never run through
+  the learned path; no run value in the store, the log or a notice.
+- `tests/speaking.rs`: the microphone stays closed while Reflex speaks
+  and a press being heard is dropped; `background_mode` and `speed_mode`
+  rebuild the executor.
+- `tests/resolution.rs`: one resolution record per request, values kept
+  or dropped with the log's text setting, a plan's slots by name only.
 - `tests/practice.rs`: practice mode with a fake transcriber: nothing
   matched or run, each take labeled, the list advances, skip and stop,
-  normal behaviour after.
+  normal behaviour after; with a fake of the recognizer's per-press
+  keeping: a cancelled take keeps nothing, practice with `keep_audio` off
+  keeps only its takes, a press dropped as a shortcut is not kept.
+- `tests/front.rs`: the front-app phrases with a recording fake
+  recognizer: the right list on activation, from the request's front app,
+  cleared when unknown, off during practice, a recognizer that never
+  returns blocks no press.
+- `tests/pointer.rs`: the drawn cursor with `FakeFrames`: one `pointer`
+  then `pointer_hide` for a live press, nothing for a value set, a dry
+  run, the setting off or a hint without a frame; no label for a secure
+  target; no coordinate in any record.
+- `tests/automation.rs`: a call refused for lack of consent gets the plain
+  line, with a fake probe and without one; consent granted keeps the
+  call's own failure; a failure never prompts.
+- `tests/log.rs`: `reflex log` on a real log, and hashed requests with
+  action records holding no request text.
 - `tests/slot_answer.rs`: a question and its answer ("quit" then "chrome",
   "open" then "chrome", "message" then a person then the text), spoken and
   typed, new commands, misses, never mind, mode change, practice, Esc.
@@ -907,8 +1109,7 @@ No test opens a window, registers a hotkey, or touches a real app.
 
 ## Not built (deferred)
 
-Overlay pointing and annotations, show-me mode, spoken replies, tier 2, the learner beyond phrases for
-existing routines (D38), the sound cache's
+Overlay pointing and annotations, show-me mode, spoken replies, tier 2, the sound cache's
 matching (only sound records are written), anything specific to people,
 channels or messaging beyond what the matcher passes through.
 
@@ -940,11 +1141,13 @@ again."
   so an entity said under another name gets no vector.
 - In real mode, the executor waits for 500 ms of user idle before driving,
   which adds latency right after the key is released.
-- The drawn cursor's `pointer` message is defined but not sent: the
-  executor reports a step only after it ran, and no type carries an
-  element's frame (`AxNode` has none; `reflex-ax` reads no `AXPosition` or
-  `AXSize`). Needed: a frame on the resolved target and a hook called just
-  before delivery.
+- A learned routine's slot fingerprint is in memory only; persisting it
+  needs a field on `reflex_types::Promotion` (see "Learning routines").
+- The shell's settings need a "Learn from planned requests" toggle
+  (`set_setting learn_enabled`) and show the learned question in the
+  confirm prompt as is.
+- `show_cursor` lives in `config.yaml`; the shell's own toggle must send
+  `set_setting show_cursor` for the engine to stop reading frames.
 - An app slot of a known routine (not a bare verb) is filled by exact name
   or unique prefix of an installed app only, not the matcher's typo and
   sound-alike rules.

@@ -141,6 +141,29 @@ fn every_file_the_runners_write_is_free_of_paths_and_names() {
 }
 
 #[test]
+fn the_results_files_are_free_of_paths_and_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = reflex_bench::measure::MeasureConfig::new(dir.path().join("out"));
+    config.tasks.truncate(4);
+    config.runs = 1;
+    config.failures = 1;
+    config.machine_label = Some("test machine".into());
+    reflex_bench::measure::run(&config).unwrap();
+    let mut seen = 0;
+    for entry in std::fs::read_dir(dir.path().join("out")).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.is_empty(), "{} is empty", path.display());
+        assert_clean(&path.file_name().unwrap().to_string_lossy(), &text);
+        seen += 1;
+    }
+    assert_eq!(
+        seen, 5,
+        "results.json, results.md, suite.jsonl, inject.jsonl, inject-late.jsonl"
+    );
+}
+
+#[test]
 fn printed_paths_are_never_absolute() {
     let tmp = std::env::temp_dir().join("reflex-bench").join("x.jsonl");
     assert_eq!(shown_path(&tmp), "$TMPDIR/reflex-bench/x.jsonl");

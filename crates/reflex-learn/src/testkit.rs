@@ -66,9 +66,14 @@ fn node(role: &str, id: &str, title: Option<&str>) -> AxNode {
     n
 }
 
+/// An app whose one standard window holds `children`.
 pub fn tree(children: Vec<AxNode>) -> AxTree {
+    let mut window = AxNode::new("Window");
+    window.subrole = Some("StandardWindow".into());
+    window.title = Some("Fixture".into());
+    window.children = children;
     let mut root = AxNode::new("Application");
-    root.children = children;
+    root.children = vec![window];
     AxTree {
         app: AppId::from("fixture"),
         captured_unix_ms: 0,
@@ -159,7 +164,13 @@ pub fn traced(request: &str, steps: Vec<(PlanStep, Option<AxTree>)>) -> (Trace, 
         let i = rec
             .begin_step_with_tree(step, PlanTiming::default(), before)
             .unwrap();
-        rec.end_step(i, check, false, Clocks::default());
+        rec.end_step(
+            i,
+            check,
+            false,
+            Clocks::default(),
+            Some(GateDecision::allow()),
+        );
     }
     rec.add_entity(maria());
     rec.finish(LlmUsage::default()).unwrap()

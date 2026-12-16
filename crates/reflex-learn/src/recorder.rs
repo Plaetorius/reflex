@@ -29,8 +29,8 @@
 
 use reflex_plan::{Execution, TraceBuilder};
 use reflex_types::{
-    ActionRecord, AppId, AxSource, AxTree, CheckRecord, Clocks, Entity, LlmUsage, PlanBackend,
-    PlanStep, PlanTiming, Recorder, Tier, Trace,
+    ActionRecord, AppId, AxSource, AxTree, CheckRecord, Clocks, Entity, GateDecision, LlmUsage,
+    PlanBackend, PlanStep, PlanTiming, Recorder, Tier, Trace,
 };
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -189,7 +189,9 @@ impl TraceRecorder {
         Some(index)
     }
 
-    /// Closes step `index` with its check outcome, reading the state after.
+    /// Closes step `index` with its check outcome and the gate's decision
+    /// as the executor recorded it (`None` when not seen: the learner then
+    /// treats the step as risky), reading the state after.
     /// A second call for the same step replaces the first. Ignored after
     /// [`TraceRecorder::finish`] or for an unknown index.
     pub fn end_step(
@@ -198,6 +200,7 @@ impl TraceRecorder {
         check: Option<CheckRecord>,
         retried: bool,
         clocks: Clocks,
+        gate: Option<GateDecision>,
     ) {
         let after = self.snapshot();
         let mut st = self.lock();
@@ -218,7 +221,7 @@ impl TraceRecorder {
                     clocks,
                     // Never `Some(false)`: typed text is always redacted.
                     target_secure: None,
-                    gate: None,
+                    gate,
                 },
             );
         }
@@ -257,6 +260,7 @@ impl Recorder for TraceRecorder {
                 record.check.clone(),
                 record.retries > 0,
                 record.clocks,
+                record.gate.clone(),
             );
         }
     }
@@ -322,15 +326,23 @@ mod tests {
         // A record of another request or tier does not close the step.
         rec.record(&record("other", Tier::Plan, true, 0));
         rec.record(&record("r1", Tier::Reflex, true, 0));
-        rec.record(&record("r1", Tier::Plan, true, 1));
+        let mut confirmed = record("r1", Tier::Plan, true, 1);
+        confirmed.gate = Some(GateDecision {
+            verdict: reflex_types::Verdict::Confirm,
+            reasons: vec!["word:send".into()],
+            countdown_ms: 3000,
+        });
+        rec.record(&confirmed);
         let (trace, secrets) = rec.finish(LlmUsage::default()).unwrap();
         assert!(trace.verified());
         assert_eq!(secrets.len(), 1);
         let s = &trace.steps[0];
         assert!(s.retried);
+        // The executor's gate decision is carried into the trace.
+        assert_eq!(s.gate.as_ref().unwrap().reasons, ["word:send"]);
         assert_eq!(s.clocks.dispatch_us, Some(7));
-        assert!(!s.before.as_ref().unwrap().root.children[0].focused);
-        assert!(s.after.as_ref().unwrap().root.children[0].focused);
+        assert!(!s.before.as_ref().unwrap().root.children[0].children[0].focused);
+        assert!(s.after.as_ref().unwrap().root.children[0].children[0].focused);
         assert_eq!(ax.snapshots(), 2);
         assert!(rec.finish(LlmUsage::default()).is_none());
     }
@@ -381,6 +393,7 @@ mod tests {
             }),
             false,
             Clocks::default(),
+            None,
         );
         let (trace, secrets) = rec.finish(LlmUsage::default()).unwrap();
         let json = serde_json::to_string(&trace).unwrap();

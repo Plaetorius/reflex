@@ -66,6 +66,20 @@ final class GhostCursorView: NSView {
     var thin = false
     /// Show-me: the element's frame in this view's space, ringed (nil: none).
     var ring: CGRect?
+    /// The pill in this view's space: the string is drawn under it (any
+    /// part over the pill is left out), never over its text.
+    var occluder: CGRect?
+
+    /// Clips the string's drawing to outside the pill.
+    private func clipOutPill(_ ctx: CGContext) {
+        guard let o = occluder else { return }
+        let p = CGMutablePath()
+        p.addRect(bounds.union(o).insetBy(dx: -2, dy: -2))
+        let r = min(o.height / 2, 15)
+        p.addRoundedRect(in: o, cornerWidth: r, cornerHeight: r)
+        ctx.addPath(p)
+        ctx.clip(using: .evenOdd)
+    }
 
     /// The ring's shape: a little outside the element, rounded.
     private func ringPath() -> CGPath? {
@@ -151,12 +165,15 @@ final class GhostCursorView: NSView {
             }
             path.addLine(to: strand[strand.count - 1])
             strandPath = path
+            ctx.saveGState()
+            clipOutPill(ctx)
             ctx.setLineCap(.round)
             ctx.setLineJoin(.round)
             ctx.addPath(path)
             ctx.setLineWidth(width + 2.4)
             ctx.setStrokeColor(edge)
             ctx.strokePath()
+            ctx.restoreGState()
         }
         func ballSpace() {
             ctx.translateBy(x: c.x, y: c.y - r * ballScale)
@@ -170,10 +187,15 @@ final class GhostCursorView: NSView {
         ctx.fillEllipse(in: CGRect(x: -r - 1.2, y: -r - 1.2, width: 2 * r + 2.4, height: 2 * r + 2.4))
         ctx.restoreGState()
         if let strandPath {
+            ctx.saveGState()
+            clipOutPill(ctx)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
             ctx.addPath(strandPath)
             ctx.setLineWidth(width)
             ctx.setStrokeColor(YarnTint.fill.cgColor)
             ctx.strokePath()
+            ctx.restoreGState()
         }
 
         // The ball: squashed about its bottom, tilted, rolled.
@@ -252,11 +274,11 @@ final class GhostCursorWindow {
     /// Show-me's element frame (screen space), ringed; nil when acting.
     private var ringFrame: CGRect?
 
-    /// Where the cat holds the string (screen space), by the paw on `side`
-    /// (-1 left, +1 right); nil while the pill is not on screen.
-    var anchor: ((CGFloat) -> CGPoint?)?
-    /// The paw for this run's target: the side it is on, from the cat.
-    private var side: CGFloat = 1
+    /// Where the string leaves the pill for a target, and the pill's frame
+    /// (screen space; YarnTie); nil while the pill is not on screen.
+    var tie: ((CGPoint) -> YarnTie?)?
+    /// The run's latest target: the tie faces it.
+    private var aim: CGPoint = .zero
 
     /// The free tail at rest with motion reduced, as offsets from the ball.
     private static let stillTail: [CGPoint] = {
@@ -327,8 +349,8 @@ final class GhostCursorWindow {
             run = YarnPointer()
         }
         let was = run.showing
-        if let chin = anchor?(0) { side = to.x >= chin.x ? 1 : -1 }
-        let a = anchor?(side)
+        aim = to
+        let a = tie?(to)?.point
         run.point(to: to, action: action, anchor: a, pointer: NSEvent.mouseLocation, screens: frames,
                   reduced: reduced, now: t, hold: hold, pace: pace)
         ringFrame = ring
@@ -372,14 +394,16 @@ final class GhostCursorWindow {
         guard panel.isVisible else { return }
         // The ring goes at once; the ball reels back.
         ringFrame = nil
-        run.hide(anchor: anchor?(side), now: now)
+        run.hide(anchor: tie?(aim)?.point, now: now)
         startTimer()
     }
 
     /// The display the ball would use now: the pill's when it is shown,
     /// else the one under the pointer.
     var previewScreen: NSScreen? {
-        if let a = anchor?(0), let s = NSScreen.screens.first(where: { $0.frame.contains(a) }) { return s }
+        if let p = tie?(.zero)?.pill, let s = NSScreen.screens.first(where: { $0.frame.contains(CGPoint(x: p.midX, y: p.midY)) }) {
+            return s
+        }
         let m = NSEvent.mouseLocation
         return NSScreen.screens.first { $0.frame.contains(m) } ?? NSScreen.main
     }
@@ -411,6 +435,7 @@ final class GhostCursorWindow {
         targets = []
         ringFrame = nil
         view.ring = nil
+        view.occluder = nil
     }
 
     /// Sizes the window to cover `points` with room for the sag, the ball
@@ -435,7 +460,11 @@ final class GhostCursorWindow {
         let t = now
         let dt = t - lastTick
         lastTick = t
-        let a = anchor?(side)
+        let t0 = tie?(aim)
+        let a = t0?.point
+        // The string keeps out of the pill (just inside its edge, so the
+        // tie point itself is outside).
+        let avoid = t0?.pill.insetBy(dx: -0.5, dy: -0.5)
         let wasTethered = run.mode == .tethered
         let f = run.tick(now: t, anchor: a)
         if f.gone { return stop() }
@@ -453,7 +482,7 @@ final class GhostCursorWindow {
                 if line == nil {
                     line = YarnLine(anchor: a, ball: ball, count: YarnLine.pointCount(distance: hypot(ball.x - a.x, ball.y - a.y)))
                 }
-                line!.step(anchor: a, ball: ball, dt: dt)
+                line!.step(anchor: a, ball: ball, dt: dt, avoid: avoid)
                 settling = !line!.atRest
                 buffer.append(contentsOf: line!.points)
             }
@@ -487,6 +516,7 @@ final class GhostCursorWindow {
         view.strand.removeAll(keepingCapacity: true)
         for p in buffer { view.strand.append(CGPoint(x: p.x - o.x, y: p.y - o.y)) }
         view.ring = ringFrame.map { $0.offsetBy(dx: -o.x, dy: -o.y) }
+        view.occluder = run.mode == .tethered ? t0?.pill.offsetBy(dx: -o.x, dy: -o.y) : nil
         let dirty = view.drawnBounds()
         view.setNeedsDisplay(lastDirty.isNull ? dirty : dirty.union(lastDirty))
         lastDirty = dirty

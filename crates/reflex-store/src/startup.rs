@@ -573,30 +573,16 @@ impl SqliteStore {
         let standard_ids: HashSet<RoutineId> = standard.iter().map(|r| r.id.clone()).collect();
         menus.extend(standard);
         let menus = crate::menus::admit_menu_routines(menus, &taken, &ids, &names);
-        // System commands (volume, media keys, lock, screenshot): hand-written
-        // triggers win, and so does any menu command of the same words.
-        let menu_triggers: HashSet<String> = menus
-            .iter()
-            .flat_map(|r| r.triggers.iter().map(|t| norm(t)))
-            .collect();
+        // System commands, and the window and newer system commands (plan
+        // v2, 9.4): hand-written triggers win. A menu command of the same
+        // words keeps them too: the matcher ranks the front app's own
+        // routine first.
         fresh.extend(crate::everyday::system_routines(
             &hand_triggers,
             &ids,
-            &menu_triggers,
+            &HashSet::new(),
         ));
-        // Window and newer system commands (plan v2, 9.4), global: only a
-        // command read from a scan takes their words, never a standard
-        // one, which every scanned app has.
-        let scanned_triggers: HashSet<String> = menus
-            .iter()
-            .filter(|r| !standard_ids.contains(&r.id))
-            .flat_map(|r| r.triggers.iter().map(|t| norm(t)))
-            .collect();
-        fresh.extend(crate::everyday::direct_routines(
-            &hand_triggers,
-            &ids,
-            &scanned_triggers,
-        ));
+        fresh.extend(crate::everyday::direct_routines(&hand_triggers, &ids));
         // Counted: the routines read from menus, not the standard ones.
         let menu_n = menus
             .iter()

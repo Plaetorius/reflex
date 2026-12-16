@@ -20,6 +20,12 @@
 //! - [`request`]: time-to-done per request (amendment 2), the route chooser
 //!   and route learning; [`learn`]: the route learning check.
 //! - [`h13`], [`cost`]: the H13 policy harness on a simulated cost model.
+//! - [`measure`]: `reflex-bench results`, the one command that produces
+//!   the measured numbers for the docs; [`matching`] runs the real matcher
+//!   on the matcher and misheard corpora of `reflex-match`; [`results`]
+//!   writes the JSON and Markdown files and compares two of them;
+//!   [`provenance`] records the commit and the machine; [`pending`] lists
+//!   what is specified but needs real apps, recordings or Freefall.
 //!
 //! Nothing in this crate posts real input: the only input sink it ever
 //! builds is the fixture's in-memory world, wrapped at most by the
@@ -33,9 +39,14 @@ pub mod h13;
 pub mod inject;
 pub mod learn;
 pub mod log;
+pub mod matching;
+pub mod measure;
+pub mod pending;
+pub mod provenance;
 pub mod reaction;
 pub mod replay;
 pub mod request;
+pub mod results;
 pub mod sinks;
 pub mod stats;
 pub mod suite;

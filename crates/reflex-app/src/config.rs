@@ -356,6 +356,17 @@ pub struct Menus {
     pub enabled: bool,
 }
 
+/// Learning routines from step-planned requests (see [`crate::learn`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Learn {
+    /// After a step-planned request whose every step passed its check,
+    /// ask the fallback's provider to turn it into a routine, kept in
+    /// shadow: it runs only after you confirm it, until it has proven
+    /// itself. Needs the fallback on. Off by default.
+    pub enabled: bool,
+}
+
 /// Everything in `config.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -379,6 +390,8 @@ pub struct Config {
     pub project_dirs: Vec<String>,
     /// Routines read from app menus.
     pub menus: Menus,
+    /// Learning routines from step-planned requests.
+    pub learn: Learn,
     /// Keep the request text in the logs (`logs/requests.jsonl` and the
     /// files beside it). When false every record is written with its
     /// request text empty (routine, outcome and timings kept), typed text
@@ -392,6 +405,14 @@ pub struct Config {
     /// Show Reflex's own cursor where a live step acts (`reflex serve`
     /// only). When false no element's position is read at all.
     pub show_cursor: bool,
+    /// The pause after each passed step of a live run: `deliberate`
+    /// (600 ms), `balanced` (150 ms, the default) or `fast` (none). It
+    /// never changes a check, a timeout or the gate.
+    pub speed_mode: reflex_types::SpeedMode,
+    /// Real input acts inside the target app and leaves the pointer and
+    /// the app in front where they are, where the app allows it. Off by
+    /// default: real input drives the pointer and the keyboard.
+    pub background_mode: bool,
 }
 
 impl Config {
@@ -420,9 +441,12 @@ impl Default for Config {
             confirm_countdown_ms: 15000,
             project_dirs: Vec::new(),
             menus: Menus::default(),
+            learn: Learn::default(),
             log_text: true,
             keep_audio: false,
             show_cursor: true,
+            speed_mode: reflex_types::SpeedMode::Balanced,
+            background_mode: false,
         }
     }
 }
@@ -495,11 +519,30 @@ keep_audio: false
 # no element's position is read.
 show_cursor: true
 
+# The pause after each step of a real run: deliberate (0.6 s, to follow it
+# by eye), balanced (0.15 s) or fast (none). Checks are the same in every
+# mode.
+speed_mode: balanced
+
+# true: real input acts inside the app without moving the pointer or
+# bringing the app forward, where the app allows it.
+background_mode: false
+
 # Routines read from each app's menu bar, so a request works in an app with
 # no hand-written map. Off until it has run on real apps: when false, no
 # menu is read and menu routines already stored are not used.
 # `reflex menus <app>` reads one app's menus either way.
 menus:
+  enabled: false
+
+# Learn a routine from a request the model planned step by step, when every
+# step passed its check, so the next time is fast. Needs the fallback with
+# plan_steps. One more model call per learned request, under the same
+# budgets; only the request and its steps are sent, never a screen. A
+# learned routine asks \"I learned this from last time: ... Run it?\" until
+# it has worked with another value and twice more; a failed check puts it
+# back to asking.
+learn:
   enabled: false
 ";
 

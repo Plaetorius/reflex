@@ -23,6 +23,7 @@ mod entity;
 mod exec;
 mod frame;
 mod ids;
+mod input;
 mod keys;
 mod learn;
 mod llm;
@@ -41,7 +42,8 @@ mod voice;
 
 pub use cancel::CancelToken;
 pub use clock::{
-    ActionRecord, CheckRecord, Clocks, ConfirmationRecord, Recorder, RequestRecord, RequestSource,
+    ActionRecord, CheckRecord, Clocks, ConfirmationRecord, IntentRecord, Recorder, RequestRecord,
+    RequestSource, ResolutionRecord, SlotRecord,
 };
 pub use decide::{
     DecideAnswer, DecideContext, DecideError, DecideKind, DecideQuestion, DecisionModel, Embedder,
@@ -49,10 +51,14 @@ pub use decide::{
 pub use entity::{AppMap, Entity, Landmark, LinkTemplate, ResolvedBy, StateDef};
 pub use exec::{
     ActError, AxError, AxEvent, AxEventKind, AxSource, CheckOutcome, Checker, ExecMode, Frame,
-    FrameSource, InputSink, KillSwitch, SpeedMode,
+    FrameSource, InputSink, KillSwitch, SpeedMode, WindowFlags,
 };
 pub use frame::{ObjectType, RiskClass, VerbFrame};
 pub use ids::{now_unix_ms, AppId, RoutineId, Tier};
+pub use input::{
+    CandidateEvent, CandidateUpdate, InputError, IntentCandidate, IntentSource,
+    ScriptedIntentSource,
+};
 pub use keys::{KeyChord, KeyError, Modifiers};
 pub use learn::{LearnedPhrase, PhraseOrigin};
 pub use llm::{
@@ -62,7 +68,7 @@ pub use llm::{
 };
 pub use menu::MenuItem;
 pub use predicate::{CmpOp, ParseError, Predicate, TextOp};
-pub use risk::{ConfirmAt, Confirmer, GateDecision, GateInput, SafetyGate, Verdict};
+pub use risk::{ConfirmAt, Confirmer, GateContext, GateDecision, GateInput, SafetyGate, Verdict};
 pub use routine::{
     CheckKind, ChooseVia, Debt, Direction, Promotion, Route, RouteStats, Routine, Rung, Source,
     Stats, Status, Step, StepAction, Thresholds, ValidFor, ValidationIssue,

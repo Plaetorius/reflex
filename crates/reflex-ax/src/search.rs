@@ -343,6 +343,7 @@ mod tests {
             title_read: false,
             focus_read: false,
             running: &NO_RUNNING,
+            window: None,
         };
         (judge_with(p, &tree, facts), reads() - before)
     }
@@ -593,6 +594,7 @@ mod tests {
                 title_read: false,
                 focus_read: false,
                 running: &NO_RUNNING,
+                window: None,
             };
             judge_with(p, &tree, facts)
         };

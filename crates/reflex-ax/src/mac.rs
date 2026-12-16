@@ -97,7 +97,7 @@ use objc2_core_foundation::{
 use objc2_foundation::NSString;
 use reflex_types::{
     now_unix_ms, AppId, AxError as RxError, AxEvent, AxEventKind, AxNode, AxSource, AxTree,
-    MenuItem, Predicate, Selector,
+    MenuItem, Predicate, Selector, WindowFlags,
 };
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -704,13 +704,14 @@ impl MacAx {
         if !self.trusted() {
             return Some(Err(RxError::NotTrusted));
         }
-        // `running(..)` is read from the process list, here and below.
-        let running = RunningFacts::ask(predicate, self);
+        // `running(..)` is read from the process list, `hidden(..)` and the
+        // window flags from the app's own attributes, here and below.
+        let running = RunningFacts::ask_about(app, predicate, self);
         let mut needs = Needs::default();
         needs.scan(predicate);
         if !(needs.focus || needs.title || needs.front || !needs.targets.is_empty()) {
-            // Only `running(..)`: no process of `app` is needed, and no
-            // tree is read. The stand-in tree names no app, so it never
+            // Only `running(..)`, `hidden(..)` and window flags: no
+            // element of `app` is read here, and no tree. The stand-in tree names no app, so it never
             // answers for one; an unknown answer is no verdict.
             let tree = AxTree {
                 app: AppId::from(""),
@@ -727,6 +728,7 @@ impl MacAx {
                 title_read: false,
                 focus_read: false,
                 running: &running,
+                window: running.window(app),
             };
             return Some(match judge_with(predicate, &tree, facts) {
                 Truth::True => Ok(true),
@@ -891,8 +893,26 @@ impl AxSource for MacAx {
         }
     }
 
+    /// The app's own `AXHidden` ([`crate::WindowControl::is_hidden`]).
+    fn hidden(&self, app: &AppId) -> Result<bool, RxError> {
+        crate::WindowControl::is_hidden(self, app).map_err(window_error)
+    }
+
+    /// [`MacAx::front_window_flags`].
+    fn window_flags(&self, app: &AppId) -> Result<Option<WindowFlags>, RxError> {
+        self.front_window_flags(app).map_err(window_error)
+    }
+
     fn subscribe(&self, app: &AppId) -> Result<Receiver<AxEvent>, RxError> {
         self.attach(app).map(|(rx, ..)| rx)
+    }
+}
+
+/// A window read error as the source's error: unknown, never an answer.
+fn window_error(e: crate::WindowError) -> RxError {
+    match e {
+        crate::WindowError::Source(e) => e,
+        other => RxError::Platform(other.to_string()),
     }
 }
 
@@ -1631,6 +1651,9 @@ fn quick_supported(p: &Predicate) -> bool {
         Predicate::WindowTitle { .. }
         | Predicate::Frontmost(_)
         | Predicate::Running(_)
+        | Predicate::Hidden(_)
+        | Predicate::WindowMinimized
+        | Predicate::WindowFullScreen
         | Predicate::FocusedValue { .. } => true,
         Predicate::Focused(sel) => sel.index.is_none(),
         Predicate::Exists(_) | Predicate::Value { .. } => targets(p, &mut Vec::new()),
@@ -1711,6 +1734,7 @@ impl Quick<'_> {
             title_read: needs.title,
             focus_read: needs.focus,
             running: self.running,
+            window: self.running.window(self.app),
         };
         // Without the named elements first: `frontmost(..) && ..` is
         // decided by a false `frontmost` alone. An element not present
@@ -1985,8 +2009,11 @@ impl Needs {
             Predicate::Focused(_) | Predicate::FocusedValue { .. } => self.focus = true,
             Predicate::WindowTitle { .. } => self.title = true,
             Predicate::Frontmost(_) => self.front = true,
-            // From the process list, not the app's elements.
-            Predicate::Running(_) => {}
+            // From the source (`RunningFacts`), not the app's elements.
+            Predicate::Running(_)
+            | Predicate::Hidden(_)
+            | Predicate::WindowMinimized
+            | Predicate::WindowFullScreen => {}
             Predicate::All(ps) | Predicate::Any(ps) => ps.iter().for_each(|p| self.scan(p)),
             Predicate::Not(inner) => self.scan(inner),
             // Not supported by the quick path (see `quick_supported`).

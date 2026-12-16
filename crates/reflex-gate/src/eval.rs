@@ -6,8 +6,8 @@
 //! irreversible inputs and false confirmations. The rates it gives are
 //! measured on this hand-written set, not on real use.
 
-use crate::WordGate;
-use reflex_types::{Direction, GateInput, SafetyGate, Selector, StepAction, Verdict};
+use crate::{Surface, WordGate};
+use reflex_types::{Direction, GateInput, Selector, StepAction, Verdict};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -30,6 +30,9 @@ pub struct EvalCase {
     pub note: String,
     /// The input given to the gate.
     pub input: GateInput,
+    /// Where the target lives: `native`, `web`, or unknown when the line
+    /// leaves the optional eleventh field out.
+    pub surface: Surface,
 }
 
 /// Parses the evaluation set format described at the top of
@@ -43,9 +46,15 @@ pub fn parse(text: &str) -> Result<Vec<EvalCase>, String> {
             continue;
         }
         let f: Vec<&str> = raw.split(" | ").map(str::trim).collect();
-        if f.len() != 10 {
-            return Err(format!("line {line}: {} fields, want 10", f.len()));
+        if f.len() != 10 && f.len() != 11 {
+            return Err(format!("line {line}: {} fields, want 10 or 11", f.len()));
         }
+        let surface = match f.get(10).copied().unwrap_or("") {
+            "native" => Surface::Native,
+            "web" => Surface::Web,
+            "" | "?" => Surface::Unknown,
+            other => return Err(format!("line {line}: surface {other:?}")),
+        };
         let opt = |s: &str| (!s.is_empty()).then(|| s.to_owned());
         let irreversible = match f[0] {
             "yes" => true,
@@ -83,6 +92,7 @@ pub fn parse(text: &str) -> Result<Vec<EvalCase>, String> {
                 declared_risk: opt(f[7]),
                 advisory_score: None,
             },
+            surface,
         });
     }
     Ok(out)
@@ -210,13 +220,14 @@ pub struct EvalReport {
     pub outcomes: Vec<EvalOutcome>,
 }
 
-/// Runs `gate` over `cases`.
+/// Runs `gate` over `cases`, each on its own [`Surface`]
+/// ([`WordGate::assess_on`]).
 pub fn evaluate(gate: &WordGate, cases: &[EvalCase]) -> EvalReport {
     EvalReport {
         outcomes: cases
             .iter()
             .map(|c| {
-                let d = gate.assess(&c.input);
+                let d = gate.assess_on(&c.input, c.surface);
                 EvalOutcome {
                     case: c.clone(),
                     verdict: d.verdict,

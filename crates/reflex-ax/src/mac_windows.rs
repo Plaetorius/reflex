@@ -15,7 +15,7 @@ use crate::MacAx;
 use objc2_app_kit::NSRunningApplication;
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType};
-use reflex_types::{AppId, AxError as RxError};
+use reflex_types::{AppId, AxError as RxError, WindowFlags};
 use std::ptr::{self, NonNull};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -102,6 +102,49 @@ impl MacAx {
         let closed = mpsc::channel::<reflex_types::AxEvent>().1;
         let events = sub.as_ref().map_or(&closed, |s| &**s);
         perform_hide(self, app, hidden, events, timeout)
+    }
+
+    /// The flags of `app`'s front window, as [`AxSource::window_flags`]
+    /// defines it: `AXFocusedWindow`, else `AXMainWindow`, else the first
+    /// of `AXWindows` (minimized windows are listed there). `Ok(None)` when
+    /// every one of those reads succeeded and found no window. A failed
+    /// read is an error, so the answer is unknown, never "no window".
+    ///
+    /// [`AxSource::window_flags`]: reflex_types::AxSource::window_flags
+    pub fn front_window_flags(&self, app: &AppId) -> Result<Option<WindowFlags>, WindowError> {
+        let (pid, root) = self.application_element(app)?;
+        let mut found = None;
+        for attr in ["AXFocusedWindow", "AXMainWindow"] {
+            let v = copy_attr(&root, &CFString::from_static_str(attr))
+                .map_err(|e| reach(app, attr, e))?;
+            if let Some(w) = element(v) {
+                found = Some(w);
+                break;
+            }
+        }
+        if found.is_none() {
+            let windows = copy_attr(&root, &CFString::from_static_str("AXWindows"))
+                .map_err(|e| reach(app, "AXWindows", e))?;
+            found = elements(windows.as_ref()).into_iter().next();
+        }
+        let Some(el) = found else {
+            return Ok(None);
+        };
+        set_timeout(&el, self.timeout_secs());
+        let window = MacWindow {
+            el,
+            app: app.clone(),
+            pid,
+        };
+        let state = self.window_state(&window)?;
+        if !state.exists {
+            // Gone between the two reads: not known which window is front.
+            return Err(WindowError::Gone);
+        }
+        Ok(Some(WindowFlags {
+            minimized: state.minimized,
+            full_screen: state.full_screen,
+        }))
     }
 
     fn application_element(

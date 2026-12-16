@@ -69,6 +69,66 @@ pub struct PlannerConfig {
     /// a re-plan. Off in `Default`; on in [`PlannerConfig::step_loop`]. A
     /// goal line is checked the same way when this is off.
     pub require_goal: bool,
+    /// The apps (ids or bundle ids, case ignored) whose requests may be
+    /// planned, checked with [`crate::plan_allowed`] on the request's app
+    /// and its map's bundle id before anything is asked, connected or
+    /// sent. A request outside the list fails with
+    /// [`PlanError::NotAllowed`]. `None` (the default): no list here, the
+    /// caller decides; `Some` of an empty list: no app may be planned.
+    pub plan_apps: Option<Vec<String>>,
+    /// Realtime backend only: the apps (ids or bundle ids, case ignored)
+    /// whose window may be sent as a frame. Empty by default: no frame of
+    /// any app, even with [`PlannerConfig::allow_frames`]. Each frame is
+    /// also refused, before capture and again after it, when the target
+    /// app's tree cannot be read, is partial, belongs to another app, or
+    /// holds a secure field ([`FrameRefusal`]).
+    pub frame_apps: Vec<String>,
+}
+
+/// Why a frame was not captured or not sent. Holds no screen text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrameRefusal {
+    /// [`PlannerConfig::allow_frames`] is false.
+    FramesOff,
+    /// The request names no target app.
+    NoTargetApp,
+    /// The target app is not in [`PlannerConfig::frame_apps`].
+    AppNotAllowed,
+    /// The target app's tree could not be read, so a secure field cannot
+    /// be ruled out.
+    TreeUnreadable,
+    /// The tree read belongs to another app than the target.
+    OtherApp,
+    /// The tree was only partly read, so a secure field cannot be ruled
+    /// out.
+    PartialTree,
+    /// The window holds a secure (password) field.
+    SecureField,
+}
+
+impl std::fmt::Display for FrameRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            FrameRefusal::FramesOff => "frames are off",
+            FrameRefusal::NoTargetApp => "no target app",
+            FrameRefusal::AppNotAllowed => "frames are not allowed for this app",
+            FrameRefusal::TreeUnreadable => "the window could not be read",
+            FrameRefusal::OtherApp => "the window belongs to another app",
+            FrameRefusal::PartialTree => "the window was only partly read",
+            FrameRefusal::SecureField => "the window holds a secure field",
+        })
+    }
+}
+
+/// True when the node or any node under it is a secure field, by flag or
+/// by subrole.
+pub fn has_secure_field(node: &reflex_types::AxNode) -> bool {
+    node.secure
+        || node.subrole.as_deref().is_some_and(|s| {
+            s.trim_start_matches("AX")
+                .eq_ignore_ascii_case("SecureTextField")
+        })
+        || node.children.iter().any(has_secure_field)
 }
 
 impl PlannerConfig {
@@ -92,6 +152,18 @@ impl PlannerConfig {
             ..PlannerConfig::default()
         }
     }
+
+    /// The realtime backend with the step loop's rules ([`Self::step_loop`]:
+    /// goal first, `expect` on every step, the same caps) and frames on for
+    /// `frame_apps` only. Frames of any other app, or of a window with a
+    /// secure field, are never sent.
+    pub fn realtime_loop(frame_apps: Vec<String>) -> Self {
+        PlannerConfig {
+            allow_frames: true,
+            frame_apps,
+            ..PlannerConfig::step_loop()
+        }
+    }
 }
 
 impl Default for PlannerConfig {
@@ -111,6 +183,8 @@ impl Default for PlannerConfig {
             allow_frames: false,
             require_expect: false,
             require_goal: false,
+            plan_apps: None,
+            frame_apps: Vec::new(),
         }
     }
 }
@@ -177,6 +251,8 @@ pub struct PlanStats {
     /// Model turns refused because the next one could pass
     /// `max_request_cost_usd` (0 or 1).
     pub budget_stops: usize,
+    /// Frames not captured or not sent, and why, in order (realtime only).
+    pub frames_refused: Vec<FrameRefusal>,
 }
 
 /// The warm session and its state, kept between requests.
@@ -202,6 +278,17 @@ pub fn session_config(backend: PlanBackend, config: &PlannerConfig) -> SessionCo
         system: prompt::system_prompt_styled(backend, style),
         max_tokens: config.max_tokens,
         json_schema: Some(crate::wire::line_schema()),
+    }
+}
+
+/// True when `goal` has an atom a tree cannot answer and only the source
+/// can: `hidden(..)`, `window.minimized`, `window.full_screen`.
+fn source_only(goal: &Predicate) -> bool {
+    match goal {
+        Predicate::Hidden(_) | Predicate::WindowMinimized | Predicate::WindowFullScreen => true,
+        Predicate::All(ps) | Predicate::Any(ps) => ps.iter().any(source_only),
+        Predicate::Not(inner) => source_only(inner),
+        _ => false,
     }
 }
 
@@ -331,6 +418,15 @@ impl Core {
         vocabulary: Option<&Vocabulary>,
     ) -> Result<LlmUsage, PlanError> {
         let _one_at_a_time = lock(&self.run_lock);
+        if let Some(allowed) = &self.config.plan_apps {
+            let map = request.app_map.as_ref().map(|m| m.bundle_id.as_str());
+            if !crate::plan_allowed(allowed, request.app.as_ref(), map) {
+                *lock(&self.stats) = PlanStats::default();
+                return Err(PlanError::NotAllowed {
+                    app: request.app.clone(),
+                });
+            }
+        }
         let (session, needs_drain) = {
             let mut slot = lock(&self.slot);
             let Some(session) = slot.session.take() else {
@@ -639,10 +735,10 @@ impl Run<'_> {
 
     fn goal_failed(&mut self) -> Fail {
         self.stats.goal_reached = Some(false);
-        Fail::Plan(PlanError::Malformed(format!(
-            "the goal did not hold when the plan ended ({} step(s), {} re-plan(s))",
-            self.stats.steps, self.stats.replans
-        )))
+        Fail::Plan(PlanError::GoalNotReached {
+            steps: self.stats.steps,
+            replans: self.stats.replans,
+        })
     }
 
     /// Before a model turn: fails the request when what it has cost, plus
@@ -745,13 +841,58 @@ impl Run<'_> {
     }
 
     /// Realtime only: sends a frame when the observer has a changed one.
+    /// Whether a frame of the target app's window may be sent now. Reads a
+    /// fresh tree: a secure field anywhere in it, or a tree that cannot be
+    /// read in full, refuses the frame.
+    fn frame_permission(&self) -> Result<(), FrameRefusal> {
+        let cfg = self.cfg();
+        if !cfg.allow_frames {
+            return Err(FrameRefusal::FramesOff);
+        }
+        let Some(app) = &self.request.app else {
+            return Err(FrameRefusal::NoTargetApp);
+        };
+        let bundle = self.request.app_map.as_ref().map(|m| m.bundle_id.as_str());
+        if !crate::plan_allowed(&cfg.frame_apps, Some(app), bundle) {
+            return Err(FrameRefusal::AppNotAllowed);
+        }
+        let Some(tree) = self.observer.tree() else {
+            return Err(FrameRefusal::TreeUnreadable);
+        };
+        if tree.app != *app {
+            return Err(FrameRefusal::OtherApp);
+        }
+        if tree.partial {
+            return Err(FrameRefusal::PartialTree);
+        }
+        if has_secure_field(&tree.root) {
+            return Err(FrameRefusal::SecureField);
+        }
+        Ok(())
+    }
+
+    /// Realtime only: sends a frame when the observer has a changed one and
+    /// [`Self::frame_permission`] allows it, checked before the capture and
+    /// again after it, so a secure field that appeared meanwhile still
+    /// stops the frame. A refused frame is counted and nothing is sent.
     fn send_changed_frame(&mut self) -> Result<(), Fail> {
         if !self.realtime() {
+            return Ok(());
+        }
+        if let Err(why) = self.frame_permission() {
+            self.stats.frames_refused.push(why);
             return Ok(());
         }
         let Some(frame) = self.observer.changed_frame() else {
             return Ok(());
         };
+        if let Err(why) = self.frame_permission() {
+            self.stats.frames_refused.push(why);
+            // The gate counted this frame as sent: forget it, so the next
+            // allowed frame goes out even if the screen looks the same.
+            self.observer.forget_frames();
+            return Ok(());
+        }
         let captured = frame.captured_unix_ms;
         self.session()?
             .send(SessionInput::Frame(frame))
@@ -961,6 +1102,14 @@ impl Run<'_> {
                         return self.invalid(m.clone(), m);
                     }
                 };
+                // The planner checks the goal on a tree alone: an atom only
+                // the source can answer would leave it unknown forever.
+                if source_only(&goal) {
+                    let m = "goal must be checkable on the app's tree: hidden(..), \
+                             window.minimized and window.full_screen are not"
+                        .to_owned();
+                    return self.invalid(m.clone(), m);
+                }
                 self.goal = Some(goal);
                 self.stats.goal = Some(text);
                 Ok(None)

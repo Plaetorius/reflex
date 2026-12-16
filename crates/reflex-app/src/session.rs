@@ -173,6 +173,19 @@ pub trait StoreLoader: Send + Sync {
         Ok(false)
     }
 
+    /// Records the version an app reports now
+    /// (`SqliteStore::note_app_version`): routines whose scan or live
+    /// verification was made on another version are then read as
+    /// `shadow` until checked again. By default this loader keeps no
+    /// versions: `None`.
+    fn note_app_version(
+        &self,
+        _bundle_id: &str,
+        _version: &str,
+    ) -> Result<Option<reflex_store::VersionChange>, String> {
+        Ok(None)
+    }
+
     /// Every learned phrase.
     fn learned_phrases(&self) -> Result<Vec<reflex_types::LearnedPhrase>, String> {
         Ok(Vec::new())
@@ -405,6 +418,10 @@ pub struct Parts {
     pub mode: ExecMode,
     /// Speed of the executor.
     pub speed: SpeedMode,
+    /// Real input acts inside the app (`ExecMode::Background`) instead of
+    /// driving the pointer and keyboard (`ExecMode::Drive`): config
+    /// `background_mode`. Dry run is never changed.
+    pub background_mode: bool,
     /// Executor durations.
     pub exec_config: ExecConfig,
     /// Called after each load.
@@ -452,6 +469,10 @@ pub struct Parts {
     pub keep_label: Option<crate::practice::KeepLabel>,
     /// The shell's drawn cursor (see [`PointerParts`]).
     pub pointer: PointerParts,
+    /// Reads the Automation consent, for the line of a call refused for
+    /// lack of it (see [`crate::automation`]). `None`: the line names the
+    /// target with no state.
+    pub automation: Option<Arc<dyn crate::automation::AutomationProbe>>,
     /// Drops the kept copy of the live press (see
     /// [`crate::practice::DiscardPress`]), on a press dropped as part of a
     /// shortcut or a practice take aborted. `None`: nothing is kept.
@@ -459,6 +480,9 @@ pub struct Parts {
     /// Texts misheard before, for the practice list (only when the log
     /// holds request text). `None`: none.
     pub practice_misheard: Option<crate::practice::MisheardSource>,
+    /// Learning routines from step-planned requests (see [`crate::learn`]).
+    /// Off by default.
+    pub learn: crate::learn::LearnParts,
 }
 
 /// The shell's drawn cursor: just before a live step acts on an element,
@@ -575,6 +599,14 @@ struct Request {
     /// The routines this request ran, and whether a run delivered anything
     /// (see [`delivered_something`]): only that can be undone.
     delivered: HashMap<RoutineId, bool>,
+    /// The verified trace of this request's step plan and the run's real
+    /// values, learned from once the request ended well (see
+    /// [`crate::learn`]). In memory only.
+    learn: Option<(reflex_types::Trace, reflex_learn::TraceSecrets)>,
+    /// A learned routine run through `try_learned`: it asks first, always.
+    ask_learned: Option<RoutineId>,
+    /// What the request resolved into, for its resolution record.
+    intents: Vec<reflex_types::IntentRecord>,
 }
 
 /// The UI-free core. See the module documentation.
@@ -641,6 +673,24 @@ pub struct Session {
     settings_pending: Vec<crate::settings::SessionSetting>,
     /// The drawn cursor's state, shared with the executor's hint observer.
     pointer: Arc<Mutex<PointerState>>,
+    /// The values each learned routine was learned with (fingerprints).
+    learned_from: crate::learn::Fingerprints,
+    /// The learning job in progress, off the request path.
+    learning: Option<JoinHandle<()>>,
+    /// Reflex's own voice is playing: no press opens the microphone.
+    speaking: bool,
+    /// The version last noted with the store, per bundle id (lowercase).
+    versions_noted: HashMap<String, String>,
+    /// Routines read as `shadow` because their app was updated since they
+    /// were checked, with their app: a request they would have run says
+    /// so.
+    updated: HashMap<RoutineId, AppId>,
+}
+
+/// The line of a request whose command is held back because its app was
+/// updated since it was checked.
+pub fn updated_line(app_name: &str) -> String {
+    format!("{app_name} was updated; checking this command again")
 }
 
 /// What the session keeps for vocabulary correction.
@@ -814,6 +864,16 @@ fn build_executor(
     Arc::new(b.build())
 }
 
+/// The executor's mode for `mode` with `background_mode`: real input is
+/// `Background` or `Drive`; a dry run stays a dry run.
+pub fn live_mode(mode: ExecMode, background_mode: bool) -> ExecMode {
+    match (mode, background_mode) {
+        (ExecMode::DryRun, _) => ExecMode::DryRun,
+        (_, true) => ExecMode::Background,
+        (_, false) => ExecMode::Drive,
+    }
+}
+
 /// The pill's line when step planning was refused for the app in front
 /// (not on `fallback.plan_apps`). Names no app.
 pub const PLAN_OFF_LINE: &str = "Step planning is off for this app";
@@ -847,7 +907,7 @@ impl Session {
             parts.menus.enabled,
         )?;
         let capture = Arc::new(Capture::new(parts.recorder.clone()));
-        let mode = parts.mode;
+        let mode = live_mode(parts.mode, parts.background_mode);
         let scope = crate::confirms::Scope::default();
         let pointer = Arc::new(Mutex::new(PointerState::default()));
         let exec = build_executor(&parts, mode, &capture, &scope, (&events, &pointer));
@@ -891,8 +951,17 @@ impl Session {
             menus_scanning: Arc::new(AtomicBool::new(false)),
             settings_pending: Vec::new(),
             pointer,
+            learned_from: Default::default(),
+            learning: None,
+            speaking: false,
+            versions_noted: HashMap::new(),
+            updated: HashMap::new(),
         };
         session.refresh_learned();
+        // The version of the app in front at start (see `note_version`).
+        if let Some(app) = session.frontmost() {
+            session.note_version(&app);
+        }
         session.start_vocabulary();
         session.scan_in_background();
         Ok(session)
@@ -956,6 +1025,9 @@ impl Session {
             Input::PracticeStart => self.practice_start(),
             Input::PracticeSkip => self.practice_skip(),
             Input::PracticeStop => self.practice_stop(),
+            Input::Speaking(on) => self.set_speaking(on),
+            // Reflex is speaking: the microphone stays closed.
+            Input::TalkDown if self.speaking => {}
             Input::TalkDown if self.practice.is_some() => self.practice_down(),
             Input::TalkUp if self.practice_press().is_some() => self.practice_up(),
             Input::TalkCancel if self.practice_press().is_some() => self.practice_cancel(),
@@ -1430,6 +1502,37 @@ impl Session {
                     (&self.events, &self.pointer),
                 );
             }
+            SessionSetting::Learn(on) => self.parts.learn.enabled = on,
+            SessionSetting::Speed(speed) => {
+                if self.parts.speed == speed {
+                    return;
+                }
+                self.parts.speed = speed;
+                self.exec = build_executor(
+                    &self.parts,
+                    self.mode,
+                    &self.capture,
+                    &self.scope,
+                    (&self.events, &self.pointer),
+                );
+            }
+            SessionSetting::Background(on) => {
+                if self.parts.background_mode == on {
+                    return;
+                }
+                self.parts.background_mode = on;
+                let mode = live_mode(self.mode, on);
+                if mode != self.mode {
+                    self.mode = mode;
+                    self.exec = build_executor(
+                        &self.parts,
+                        mode,
+                        &self.capture,
+                        &self.scope,
+                        (&self.events, &self.pointer),
+                    );
+                }
+            }
             SessionSetting::Countdown(ms) => {
                 if let Some(v) = self.parts.vocab.as_mut() {
                     v.confirm_countdown_ms = ms;
@@ -1450,6 +1553,7 @@ impl Session {
                 self.parts.picker = f.picker;
                 self.parts.plan_apps = f.plan_apps;
                 self.parts.plan_stats = f.plan_stats;
+                self.parts.learn.source = f.learn;
                 if let Some(v) = self.parts.vocab.as_mut() {
                     v.planner = f.vocab_planner;
                     v.forms = f.forms;
@@ -1472,6 +1576,7 @@ impl Session {
                 "the mode changes when the request in progress ends".into(),
             ));
         }
+        let mode = live_mode(mode, self.parts.background_mode);
         self.mode = mode;
         self.pending_ask = None;
         self.exec = build_executor(
@@ -2112,6 +2217,60 @@ impl Session {
         }
     }
 
+    /// Notes the version of the app in front with the store when it
+    /// differs from the one noted last (one read of its `Info.plist`).
+    /// When the routines it holds back change, the matcher is rebuilt at
+    /// once, before anything is matched: a routine checked on an older
+    /// version never fires.
+    fn note_version(&mut self, app: &AppId) {
+        let Some((bundle, version)) = self.menu_scanner.current_version(app) else {
+            return;
+        };
+        let key = bundle.trim().to_lowercase();
+        if self.versions_noted.get(&key) == Some(&version) {
+            return;
+        }
+        let Some(change) = self.menu_scanner.note_version(&bundle, &version) else {
+            return;
+        };
+        self.versions_noted.insert(key, version);
+        let before: HashSet<RoutineId> = self
+            .updated
+            .iter()
+            .filter(|(_, a)| *a == app)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let now: HashSet<RoutineId> = change.unverified.iter().map(|(id, _)| id.clone()).collect();
+        if before == now {
+            return;
+        }
+        self.updated.retain(|_, a| a != app);
+        for id in now {
+            self.updated.insert(id, app.clone());
+        }
+        let _ = self.install(self.store.clone());
+    }
+
+    /// Ends the request with [`updated_line`] when the command it names is
+    /// held back because its app was updated: it is not sent to the
+    /// fallback either. False otherwise.
+    fn refuse_updated(&mut self, req: &mut Request, d: &Decision) -> bool {
+        let Some(line) = self.updated_line_for(d) else {
+            return false;
+        };
+        req.fail_once(crate::outcome::NO_MATCH, || line);
+        true
+    }
+
+    /// [`updated_line`] when a routine the request would have run is held
+    /// back because its app was updated.
+    fn updated_line_for(&self, d: &Decision) -> Option<String> {
+        d.would_have_fired
+            .iter()
+            .find_map(|h| self.updated.get(&h.routine))
+            .map(|app| updated_line(&self.matcher.app_display_name(app)))
+    }
+
     fn practice_phrases(&self, on: bool) {
         if let Some(f) = &self.parts.front_phrases {
             f.set_practice(on);
@@ -2201,6 +2360,9 @@ impl Session {
         // What is in front now decides which apps' menu commands match
         // without the app's name.
         self.front = self.frontmost();
+        if let Some(app) = self.front.clone() {
+            self.note_version(&app);
+        }
         self.fronts.note(self.front.as_ref());
         self.note_front(self.front.as_ref());
         self.matcher.set_frontmost_app(self.front.clone());
@@ -2220,6 +2382,7 @@ impl Session {
         inherited.retain(|c| !c.corrections.is_empty());
         self.capture.set_text(None);
         self.capture.set_hidden(hidden_of(&inherited));
+        self.capture.take_retries();
         Request {
             id,
             text: text.to_owned(),
@@ -2250,6 +2413,9 @@ impl Session {
             confirmed: Vec::new(),
             reached: false,
             delivered: HashMap::new(),
+            learn: None,
+            ask_learned: None,
+            intents: Vec::new(),
         }
     }
 
@@ -2377,6 +2543,32 @@ impl Session {
             }
         }
         self.current = Some(req);
+    }
+
+    /// Reflex's voice started or stopped. When it starts, a press still
+    /// being heard (no final yet) is dropped and the microphone stopped.
+    fn set_speaking(&mut self, on: bool) {
+        self.speaking = on;
+        if !on {
+            return;
+        }
+        if self.practice_press().is_some() {
+            self.practice_cancel();
+            return;
+        }
+        let listening = self
+            .current
+            .as_ref()
+            .is_some_and(|r| r.voice && !r.reached && !r.dropped);
+        if listening {
+            if let Some(req) = self.current.as_mut() {
+                req.dropped = true;
+            }
+            if let Some(t) = &self.parts.transcriber {
+                t.stop();
+            }
+            self.discard_press();
+        }
     }
 
     fn talk_cancel(&mut self) {
@@ -2628,6 +2820,8 @@ impl Session {
                 Action::Correct { fired, undo } => self.correct(req, &d, fired, undo.as_ref()),
                 Action::Escalate => {
                     if d.stage == Stage::Partial
+                        || self.try_learned(req, &d)
+                        || self.refuse_updated(req, &d)
                         || self.try_lookup(req, &d)
                         || self.try_menus(req, &d)
                         || self.try_pick(req, &d)
@@ -2643,12 +2837,16 @@ impl Session {
                     let vetoed = d.explanation.contains("vetoed");
                     if d.stage != Stage::Partial
                         && !d.explanation.contains("empty request")
+                        && (vetoed || !self.try_learned(req, &d))
                         && !self.try_lookup(req, &d)
                         && (vetoed || (!self.try_menus(req, &d) && !self.try_pick(req, &d)))
                     {
+                        let updated = self.updated_line_for(&d);
                         req.fail_once(crate::outcome::NO_MATCH, || {
                             if d.explanation.contains("vetoed") {
                                 "not done (negated or excluded)".into()
+                            } else if let Some(line) = updated {
+                                line
                             } else {
                                 "no match".into()
                             }
@@ -2890,6 +3088,21 @@ impl Session {
         ) {
             return;
         }
+        // A learned routine that has not proven itself, or with a risky
+        // step, runs only after a yes (the gate still asks for that step).
+        if crate::learn::asks_first(&routine) || req.ask_learned.as_ref() == Some(id) {
+            let question = crate::learn::question(&sentence);
+            let decision = reflex_types::GateDecision {
+                verdict: reflex_types::Verdict::Confirm,
+                reasons: vec!["a routine learned from an earlier request".into()],
+                countdown_ms: self.own_countdown_ms(),
+            };
+            if !self.parts.confirmer.confirm(&question, &decision) {
+                self.emit(UiEvent::Step(format!("{question} not confirmed")));
+                req.fail(crate::outcome::NOT_CONFIRMED, "not confirmed, nothing sent");
+                return;
+            }
+        }
         let app = routine.valid_for.as_ref().map(|v| v.app.clone());
         if let (Some(p), Some(a)) = (req.prep.as_mut(), &app) {
             p.mark_used(a);
@@ -2927,6 +3140,10 @@ impl Session {
         self.set_scope(None);
         self.capture.set_rendering(None);
         self.report_run(req, &routine, &out);
+        req.intents.push(intent_of(&routine, slots, &out));
+        if crate::learn::is_learned(&routine) {
+            self.record_learned_run(&routine, slots, &out);
+        }
         let sent = self.mode != ExecMode::DryRun && delivered_something(&out, &not_running);
         *req.delivered.entry(id.clone()).or_default() |= sent;
         if d.tier == Tier::Reflex && self.mode != ExecMode::DryRun && !self.stop_requested(req) {
@@ -3104,11 +3321,57 @@ impl Session {
                 _ => None,
             }
             .or_else(|| routine.valid_for.as_ref().map(|v| v.app.clone()));
-            let f = self.user_line(kind, app.as_ref()).unwrap_or(f);
+            let f = self
+                .automation_line(routine, out)
+                .or_else(|| self.user_line(kind, app.as_ref()))
+                .unwrap_or(f);
             req.fail(kind, f);
         } else if kind == crate::outcome::GOAL_ALREADY_TRUE {
             req.already = true;
         }
+    }
+
+    /// The line for a run whose Apple Event call did not happen for lack of
+    /// Automation consent: "Reflex needs permission to control System
+    /// Events", and how to grant it. `None` for any other failure, and when
+    /// the probe says the consent is there.
+    fn automation_line(&self, routine: &Routine, out: &RunOutcome) -> Option<String> {
+        use crate::automation::{needs_line, target_name, target_of_call, AutomationState};
+        let call_of = |a: &reflex_types::StepAction| match a {
+            reflex_types::StepAction::Call { name, .. } => target_of_call(name),
+            _ => None,
+        };
+        // The calls that did not happen, with the executor's reason: a
+        // failed step, or a route skipped because the sink refused its
+        // first action (how the Automation check refuses: nothing sent).
+        let mut refused: Vec<(&'static str, String)> = Vec::new();
+        for st in &out.steps {
+            if let (StepStatus::Failed(e), Some(t)) = (&st.status, call_of(&st.record.action)) {
+                refused.push((t, e.to_string()));
+            }
+        }
+        for skip in &out.skipped {
+            let reflex_act::SkipReason::Unsupported(why) = &skip.reason else {
+                continue;
+            };
+            let first = routine
+                .routes
+                .get(skip.index)
+                .and_then(|r| r.steps().into_iter().next().map(|s| s.action));
+            if let Some(t) = first.as_ref().and_then(call_of) {
+                refused.push((t, why.clone()));
+            }
+        }
+        refused.into_iter().find_map(|(target, why)| {
+            let state = match &self.parts.automation {
+                Some(p) => p.status(target),
+                None => AutomationState::Unknown,
+            };
+            let missing = matches!(state, AutomationState::Denied | AutomationState::NotAsked);
+            let said = crate::automation::is_automation_refusal(&why);
+            (missing || (said && state != AutomationState::Granted))
+                .then(|| needs_line(target_name(target).unwrap_or(target), state))
+        })
     }
 
     /// The table's line for a kind about one app ([`crate::outcome::user_line`]),
@@ -3190,9 +3453,7 @@ impl Session {
                 ),
             };
             self.emit(UiEvent::Notice(line));
-            // The outcome kind stays `no_match` (the shared types have no
-            // "plan not allowed" kind); the pill says plainly why.
-            req.fail_once(crate::outcome::NO_MATCH, || short.into());
+            req.fail_once(crate::outcome::PLAN_NOT_ALLOWED, || short.into());
             return;
         }
         // The planner is called only with what the guard admits: corrections
@@ -3253,7 +3514,18 @@ impl Session {
         let exec = self.exec.clone();
         let events = self.events.clone();
         let mut steps: Vec<StepOutcome> = Vec::new();
+        // The plan's slot names, for the resolution record (no value: a
+        // plan's slots have no declaration saying what is secret).
+        let mut plan_slots: std::collections::BTreeSet<String> = Default::default();
         req.runs += 1;
+        // Learning: the run is traced, only in an allowed app (checked
+        // above), never for a request with a restart or a word read on the
+        // screen. The executor's records reach the trace through the
+        // capture, after redaction.
+        let tracer = self.tracer(req, &text, app.clone(), backend);
+        if let Some(t) = &tracer {
+            self.capture.set_tap(Some(t.clone()));
+        }
         let vocabulary = self.plan_vocabulary(app.as_ref());
         let vocab_planner = self.parts.vocab.as_ref().and_then(|v| v.planner.clone());
         let mut on_event = |ev: PlanEvent| match ev {
@@ -3261,6 +3533,10 @@ impl Session {
                 if cancel.is_cancelled() {
                     return Feedback::Stop;
                 }
+                if let Some(t) = &tracer {
+                    t.begin_step(step.clone(), timing);
+                }
+                plan_slots.extend(step.slots.keys().cloned());
                 let c = ctx.clone().with_upstream(Clocks {
                     observation_us: timing.observation_us,
                     transport_us: timing.transport_us,
@@ -3301,12 +3577,30 @@ impl Session {
             goal.as_ref().and_then(|g| g.as_ref().ok()),
             &cancel,
         );
+        self.capture.set_tap(None);
+        req.intents.push(reflex_types::IntentRecord {
+            routine: None,
+            verb: None,
+            app: app.clone(),
+            slots: plan_slots
+                .iter()
+                .map(|n| reflex_types::SlotRecord::undeclared(n))
+                .collect(),
+            skipped: false,
+        });
+        // The trace, kept for the end of the request only when this plan
+        // succeeded below.
+        let traced = tracer
+            .and_then(|t| t.finish(reflex_types::LlmUsage::default()))
+            .filter(|(trace, _)| trace.verified());
         if cancel.is_cancelled() || self.parts.kill.stop_requested() {
             req.stopped = true;
             return;
         }
         if let Err(e) = result {
-            req.fail(crate::outcome::PLANNER_FAILED, format!("fallback: {e}"));
+            // The planner's own kind: a goal that did not hold is a failed
+            // check, a refused app is not allowed, anything else failed.
+            req.fail(e.outcome(), format!("fallback: {e}"));
             return;
         }
         if matches!(goal, Some(Err(_))) {
@@ -3318,7 +3612,7 @@ impl Session {
         }
         if stats.as_ref().and_then(|s| s.goal_reached) == Some(false) {
             req.fail(
-                crate::outcome::PLANNER_FAILED,
+                crate::outcome::CHECK_FAILED,
                 "the fallback did not reach its goal",
             );
             return;
@@ -3350,6 +3644,188 @@ impl Session {
                 crate::outcome::PLANNER_FAILED,
                 "the fallback did not finish",
             );
+        } else if self.mode != ExecMode::DryRun {
+            req.learn = traced;
+        }
+    }
+
+    /// A trace recorder for this step-planned request, when learning is on
+    /// with a provider and no correction of the request (own or inherited)
+    /// is a restart or a word read on the screen.
+    fn tracer(
+        &self,
+        req: &Request,
+        text: &str,
+        app: Option<AppId>,
+        backend: PlanBackend,
+    ) -> Option<Arc<reflex_learn::TraceRecorder>> {
+        if !self.parts.learn.active() || self.mode == ExecMode::DryRun {
+            return None;
+        }
+        let corrections = req
+            .corrected
+            .iter()
+            .chain(req.inherited.iter())
+            .flat_map(|c| c.corrections.iter());
+        if crate::learn::corrections_block(corrections) {
+            return None;
+        }
+        Some(Arc::new(reflex_learn::TraceRecorder::new(
+            &req.id,
+            text,
+            app,
+            backend,
+            Some(self.parts.source.clone()),
+        )))
+    }
+
+    /// Learns from a request's verified trace on a thread of its own: the
+    /// request is over, nothing waits for it. A routine stored is put in
+    /// use before the next request.
+    fn learn_in_background(
+        &mut self,
+        trace: reflex_types::Trace,
+        secrets: reflex_learn::TraceSecrets,
+    ) {
+        let Some(source) = self.parts.learn.source.clone() else {
+            return;
+        };
+        if !self.parts.learn.enabled {
+            return;
+        }
+        // One job at a time: an earlier one is waited for.
+        self.wait_learning();
+        let lift = self.parts.learn.lift;
+        let store = self.store.clone();
+        let fingerprints = self.learned_from.clone();
+        let events = self.events.clone();
+        let pending = self.menus_pending.clone();
+        let tx = self.input_tx.clone();
+        // Cancelled when the fallback is switched or turned off.
+        let cancel = self.connect_cancel.clone();
+        self.learning = Some(std::thread::spawn(move || {
+            let out = crate::learn::learn(
+                &trace,
+                secrets,
+                &source,
+                lift,
+                store,
+                &fingerprints,
+                &cancel,
+            );
+            if matches!(out, crate::learn::Outcome::Learned(_)) {
+                pending.store(true, Ordering::SeqCst);
+                if let Some(tx) = tx {
+                    let _ = tx.send(Input::MenusScanned);
+                }
+            }
+            events(UiEvent::Notice(out.line()));
+        }));
+    }
+
+    /// Waits for the learning job in progress, if any, and puts what it
+    /// stored in use. For tests and the end of a session.
+    pub fn wait_learning(&mut self) {
+        if let Some(h) = self.learning.take() {
+            let _ = h.join();
+        }
+        if self.current.is_none() {
+            self.apply_menus();
+        }
+    }
+
+    /// Runs a learned routine that tier 1 matched but that is not active
+    /// (shadow or demoted): only when learning is on, on a final or typed
+    /// request, and always after the user's yes (forced in `fire`,
+    /// whatever the routine's status). Only when the request, matched
+    /// again, gives exactly one such routine, at or above its `accept`
+    /// threshold, with every slot filled: an ambiguous or unresolved slot,
+    /// or two candidates, runs nothing here. An active learned routine is
+    /// never run through this path: only tier 1's confident match fires it.
+    fn try_learned(&mut self, req: &mut Request, d: &Decision) -> bool {
+        if !self.parts.learn.enabled || !matches!(d.stage, Stage::Final | Stage::Typed) {
+            return false;
+        }
+        let text = d
+            .correction
+            .as_ref()
+            .map_or_else(|| req.text.clone(), |c| c.text.clone());
+        let tier1 = self.matcher.tier1();
+        let Ok(result) = tier1.match_text(&text) else {
+            return false;
+        };
+        let learned_inactive = |id: &RoutineId| {
+            tier1.routine(id).is_some_and(|r| {
+                crate::learn::is_learned(r) && r.status != reflex_types::Status::Active
+            })
+        };
+        let candidates: Vec<&reflex_match::Tier1Match> = result
+            .shadow
+            .iter()
+            .filter(|m| learned_inactive(&m.routine))
+            .collect();
+        let Some(first) = candidates.first() else {
+            return false;
+        };
+        if candidates.iter().any(|m| m.routine != first.routine) {
+            return false;
+        }
+        let Some(m) = candidates
+            .iter()
+            .find(|m| m.complete() && m.confidence >= m.accept)
+        else {
+            return false;
+        };
+        // The decision must have named it too.
+        if !d.would_have_fired.iter().any(|h| h.routine == m.routine) {
+            return false;
+        }
+        let (id, slots) = (m.routine.clone(), m.slots.clone());
+        let mut via = d.clone();
+        via.tier = Tier::Reflex;
+        via.action = Action::Fire;
+        via.routine = Some(id.clone());
+        via.slots = slots.clone();
+        via.route = None;
+        via.explanation = "a learned routine, not proven yet".into();
+        req.tier = Tier::Reflex;
+        req.ask_learned = Some(id.clone());
+        self.fire(req, &via, &id, &slots);
+        req.ask_learned = None;
+        true
+    }
+
+    /// Updates a learned routine's promotion after a run of it: a clean
+    /// run counts, a failed check demotes it, anything else changes
+    /// nothing. A change is put in use before the next request.
+    fn record_learned_run(&mut self, routine: &Routine, slots: &SlotValues, out: &RunOutcome) {
+        if self.mode == ExecMode::DryRun {
+            return;
+        }
+        let run = reflex_learn::Run {
+            result: crate::learn::run_result(out),
+            slots: reflex_learn::SlotFingerprint::of_values(slots),
+        };
+        let from = self.learned_from.get(&routine.id);
+        match reflex_learn::record_run(self.store.as_ref(), &routine.id, &from, &run) {
+            Ok(t) if t.changed(routine.status, &routine.promotion) => {
+                use reflex_learn::Reason;
+                let line = match t.reason {
+                    Reason::Promoted => {
+                        Some("A learned routine has proven itself: it now runs without asking")
+                    }
+                    Reason::Demoted => {
+                        Some("A learned routine failed its check: it asks again before it runs")
+                    }
+                    _ => None,
+                };
+                if let Some(line) = line {
+                    self.emit(UiEvent::Notice(line.into()));
+                }
+                self.menus_pending.store(true, Ordering::SeqCst);
+            }
+            Ok(_) => {}
+            Err(e) => self.emit(UiEvent::Notice(format!("learned routine: {e}"))),
         }
     }
 
@@ -3434,6 +3910,8 @@ impl Session {
         };
         let record = merge(&facts, &runs);
         self.capture.write(&record);
+        self.capture
+            .write_resolution(&resolution_of(&req, self.capture.take_retries()));
         let status = if req.stopped {
             Status::Stopped
         } else if let Some(f) = req.failure.take() {
@@ -3451,7 +3929,15 @@ impl Session {
             }
         };
         let _ = req.asked;
+        let ended_well = matches!(status, Status::Done { dry_run: false, .. }) && !facts.failed;
         self.emit(UiEvent::Status(status));
+        // Learning, after the outcome is shown and the record written: a
+        // request that ended well, with a verified trace.
+        if let Some((trace, secrets)) = req.learn.take() {
+            if ended_well {
+                self.learn_in_background(trace, secrets);
+            }
+        }
         // After the outcome is shown: off the hot path.
         if req.voice {
             self.after_spoken(&req, &record);
@@ -3891,6 +4377,63 @@ fn storable_text(req: &Request) -> Option<String> {
         .filter(|c| !c.corrections.is_empty())
         .map_or_else(|| req.text.clone(), |c| crate::vocab::scrub(c).record.text);
     Some(crate::vocab::redact(&text, &hidden_of(&req.inherited)))
+}
+
+/// One run of a routine as its resolution record keeps it: the routine,
+/// its verb, its app and its declared slots (a secure slot without its
+/// value); skipped when its goal already held.
+fn intent_of(
+    routine: &Routine,
+    slots: &SlotValues,
+    out: &RunOutcome,
+) -> reflex_types::IntentRecord {
+    reflex_types::IntentRecord {
+        routine: Some(routine.id.clone()),
+        verb: routine
+            .verb
+            .as_ref()
+            .map(|v| v.trim().to_lowercase())
+            .filter(|v| !v.is_empty()),
+        app: routine.valid_for.as_ref().map(|v| v.app.clone()),
+        slots: routine
+            .slots
+            .iter()
+            .map(|(name, spec)| reflex_types::SlotRecord::declared(name, spec, slots.get(name)))
+            .collect(),
+        skipped: crate::outcome::of_run(out) == crate::outcome::GOAL_ALREADY_TRUE,
+    }
+}
+
+/// The request's resolution record, as it may be stored: no slot value
+/// at all when a correction of the request came from a source that may
+/// not be stored (the screen), else each name read on the screen put back
+/// as heard. The log's own text setting applies after this.
+fn resolution_of(req: &Request, retries: u32) -> reflex_types::ResolutionRecord {
+    let rec = reflex_types::ResolutionRecord {
+        request_id: req.id.clone(),
+        intents: req.intents.clone(),
+        retries,
+    };
+    if storable_text(req).is_none() {
+        return rec.without_values();
+    }
+    let all: Vec<MCorrected> = req
+        .corrected
+        .iter()
+        .chain(req.inherited.iter())
+        .cloned()
+        .collect();
+    let hidden = hidden_of(&all);
+    if hidden.is_empty() {
+        return rec;
+    }
+    let mut rec = rec;
+    for slot in rec.intents.iter_mut().flat_map(|i| i.slots.iter_mut()) {
+        if let Some(v) = slot.value.as_mut() {
+            *v = crate::vocab::redact_all(v, &hidden);
+        }
+    }
+    rec
 }
 
 /// A wording as phrases are stored: lower case, single spaces, without

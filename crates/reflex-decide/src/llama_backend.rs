@@ -193,32 +193,46 @@ impl Drop for LlamaCppBackend {
     }
 }
 
-/// Tokenizes the prompt segment by segment: special-token parsing is on
-/// only for the template's own trusted pieces. llama.cpp still matches
-/// user-defined added tokens (Qwen's `<think>`, `<tool_call>`, ...) with
-/// parsing off, so an untrusted segment that yields a control or
-/// user-defined token is refused. `question` neutralizes such text before
-/// it gets here, so this is the second layer.
+/// Tokenizes the prompt segment by segment. Every text segment, template
+/// text and untrusted text alike, is tokenized with special-token parsing
+/// off. llama.cpp still matches user-defined added tokens (Qwen's `<think>`,
+/// `<tool_call>`, ...) with parsing off, so a text segment that yields a
+/// control or user-defined token is refused. A control marker of the
+/// template is resolved on its own to exactly one control or user-defined
+/// token id, and is the only way such a token enters the prompt.
+/// `question` neutralizes markup before it gets here, so the refusal is the
+/// second layer.
 fn prompt_tokens(model: &LlamaModel, segments: &[Segment]) -> Result<Vec<LlamaToken>, DecideError> {
     let vocab = model.vocab();
-    tokenize_segments(segments, |text, first, trusted| {
-        let tokens = vocab.tokenize(text.as_bytes(), first && vocab.should_add_bos(), trusted);
-        if !trusted {
-            let bos = (first && vocab.should_add_bos()).then(|| vocab.bos());
-            if let Some(t) = tokens.iter().find(|&&t| {
-                Some(t) != bos
-                    && vocab
-                        .attr(t)
-                        .intersects(LlamaTokenAttr::Control | LlamaTokenAttr::UserDefined)
-            }) {
+    let special = |t: &LlamaToken| {
+        vocab
+            .attr(*t)
+            .intersects(LlamaTokenAttr::Control | LlamaTokenAttr::UserDefined)
+    };
+    let mut tokens = Vec::new();
+    if vocab.should_add_bos() {
+        tokens.push(vocab.bos());
+    }
+    tokens.extend(tokenize_segments(
+        segments,
+        |marker| match vocab.tokenize(marker.as_bytes(), false, true).as_slice() {
+            [t] if special(t) => Ok(*t),
+            _ => Err(DecideError::Runtime(format!(
+                "the template marker {marker:?} is not one control token of this model"
+            ))),
+        },
+        |text, kind| {
+            let tokens = vocab.tokenize(text.as_bytes(), false, false);
+            if let Some(t) = tokens.iter().find(|t| special(t)) {
                 return Err(DecideError::Runtime(format!(
-                    "untrusted text produced the control token {}",
+                    "{kind:?} text produced the control token {}",
                     t.0
                 )));
             }
-        }
-        Ok(tokens)
-    })
+            Ok(tokens)
+        },
+    )?);
+    Ok(tokens)
 }
 
 fn worker(

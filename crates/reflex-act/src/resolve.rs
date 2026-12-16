@@ -125,6 +125,26 @@ pub(crate) fn menu_path(root: &AxNode, command: &str) -> Option<Vec<usize>> {
     }
 }
 
+/// The path of the first `MenuItem` titled `title` anywhere in `root`'s
+/// menu bar, in document order (the File menu before the Window menu);
+/// `None` when there is none. Titles compare without regard to case or
+/// surrounding spaces.
+pub(crate) fn menu_item_titled(root: &AxNode, title: &str) -> Option<Vec<usize>> {
+    let bar = root
+        .children
+        .iter()
+        .position(|c| role_in(c, &["MenuBar"]))?;
+    let mut found: Option<Vec<usize>> = None;
+    walk_paths(&root.children[bar], &mut |path, node| {
+        if found.is_none() && is_titled(node, title, &["MenuItem"]) {
+            let mut full = vec![bar];
+            full.extend_from_slice(path);
+            found = Some(full);
+        }
+    });
+    found
+}
+
 fn is_titled(node: &AxNode, title: &str, roles: &[&str]) -> bool {
     role_in(node, roles) && node.title.as_deref().is_some_and(|t| same_text(t, title))
 }
@@ -411,5 +431,59 @@ mod record_tests {
         assert_eq!(kept, StepAction::AxPress(Selector::id("mute")));
         let press = StepAction::Press("cmd+k".into());
         assert_eq!(action_for_record(&press, &ShownTexts::none()), press);
+    }
+}
+
+#[cfg(test)]
+mod menu_item_tests {
+    use super::*;
+
+    fn titled(role: &str, title: &str, children: Vec<AxNode>) -> AxNode {
+        AxNode {
+            title: Some(title.into()),
+            children,
+            ..AxNode::new(role)
+        }
+    }
+
+    #[test]
+    fn the_first_menu_item_with_the_title_in_the_menu_bar_only() {
+        let root = AxNode {
+            children: vec![
+                titled("Window", "New Window", vec![]),
+                AxNode {
+                    children: vec![
+                        titled(
+                            "MenuBarItem",
+                            "File",
+                            vec![titled(
+                                "Menu",
+                                "File",
+                                vec![
+                                    titled("MenuItem", "New Private Window", vec![]),
+                                    titled("MenuItem", "New Window", vec![]),
+                                ],
+                            )],
+                        ),
+                        titled(
+                            "MenuBarItem",
+                            "Window",
+                            vec![titled(
+                                "Menu",
+                                "Window",
+                                vec![titled("MenuItem", "new window ", vec![])],
+                            )],
+                        ),
+                    ],
+                    ..AxNode::new("MenuBar")
+                },
+            ],
+            ..AxNode::new("Application")
+        };
+        assert_eq!(
+            menu_item_titled(&root, "New Window"),
+            Some(vec![1, 0, 0, 1])
+        );
+        assert_eq!(menu_item_titled(&root, "Close Window"), None);
     }
 }

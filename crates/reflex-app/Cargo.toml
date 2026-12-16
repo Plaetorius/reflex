@@ -24,6 +24,8 @@ reflex-store.workspace = true
 reflex-plan.workspace = true
 reflex-log.workspace = true
 reflex-voice.workspace = true
+# The learner (WP10): wired behind `learn.enabled`, off by default.
+reflex-learn.workspace = true
 # The headless fixture world is a run target (`--target fixture`), not only a
 # test double, so it is a normal dependency. Only its library is used.
 fixture-app.workspace = true

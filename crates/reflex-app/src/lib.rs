@@ -14,6 +14,7 @@
 //! the fallback planner crate owns that. No telemetry.
 
 pub mod ask;
+pub mod automation;
 pub mod cli;
 pub mod config;
 pub mod confirm;
@@ -23,6 +24,7 @@ pub mod events;
 pub mod everyday;
 pub mod fallback;
 pub mod front;
+pub mod learn;
 pub mod lookup;
 pub mod menus;
 pub mod outcome;

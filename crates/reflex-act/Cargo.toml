@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 reflex-types.workspace = true
 reflex-ax.workspace = true
+reflex-store.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -21,7 +22,6 @@ plist = "1"
 
 [dev-dependencies]
 reflex-gate.workspace = true
-reflex-store.workspace = true
 fixture-app.workspace = true
 serde_json.workspace = true
 

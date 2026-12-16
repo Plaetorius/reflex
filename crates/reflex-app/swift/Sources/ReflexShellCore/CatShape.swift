@@ -180,3 +180,19 @@ public enum AppIconArt {
         ctx.restoreGState()
     }
 }
+
+/// The menu-bar cat's click, handled by the shell itself (not through the
+/// status item's own menu, which stayed dead on one machine): the menu pops
+/// up just under the button, and one line without content goes to stderr
+/// for the click and one when the menu opens, so a dead click can be told
+/// from a menu that opened.
+public enum MenuBarClick {
+    public static let clickLine = "menu: click"
+    public static let openLine = "menu: opening"
+
+    /// The menu's top-left in the button's own space: under its left edge,
+    /// `gap` below it.
+    public static func menuOrigin(buttonHeight: CGFloat, flipped: Bool, gap: CGFloat = 5) -> CGPoint {
+        CGPoint(x: 0, y: flipped ? buttonHeight + gap : -gap)
+    }
+}

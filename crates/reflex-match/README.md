@@ -172,7 +172,10 @@ routine asks. `NEGATIONS` is unchanged.
     candidate, every other at least `SOUND_MARGIN` further. The decision
     carries the correction ("heard X, doing Y"); a quit asks for
     confirmation.
-  - Corpus of real misheard commands: `tests/misheard.rs`
+  - Corpus of real misheard commands: `data/misheard.jsonl`, one
+    `{"heard", "meant"}` per line (`meant` null: nothing may fire), exposed
+    as `bench::MISHEARD` and read with `bench::parse_misheard`. The test
+    `tests/misheard.rs` runs it
     (`cargo test -p reflex-match --test misheard -- --nocapture` prints the
     table).
 - Slot values taken literally (resolve `literal` or `decide`, any type but
@@ -207,6 +210,20 @@ routine asks. `NEGATIONS` is unchanged.
   - in between, tier 3 starts in parallel with a `confirm_question`. The
     first confident answer wins, and the loser's `CancelToken` is cancelled.
     `Decision::race` reports both.
+- Answers are read strictly (`reflex_decide::read_intent`, `read_slot`,
+  `read_confirm`): an offered option, no tie for first, a valid answer
+  (probabilities summing to one). Anything else abstains, and an
+  abstention goes to tier 3. The thresholds above apply on top.
+- Screen text (`Matcher::set_screen_tree`, read only with a decision model
+  set): the front window through `reflex_decide::screen_text` (secure
+  values cleared, secrets redacted, at most `SCREEN_NODES` nodes). It is
+  untrusted, so it goes into intent questions only, never slot or
+  confirmation questions; it can only narrow among the routines the
+  request shortlisted; a risky pick (`Matcher::risky`: irreversible, a
+  close, quit or hide, or a step with a risk) made with it is put again
+  without it, so the outcome for a risky routine is the screen-free one.
+  It is dropped when the request ends (the final or a typed request) and
+  never logged (`Debug` shows only whether it is set).
 - A deterministic guard vetoes the tier 2 pick, whatever the model says,
   when the request:
   - has a negation that is not part of a trigger;

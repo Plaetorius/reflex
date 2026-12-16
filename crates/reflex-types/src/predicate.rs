@@ -125,6 +125,20 @@ impl CmpOp {
 /// Examples: `focused(role=TextField)`, `window.title contains {person.name}`,
 /// `list.count > 0`.
 ///
+/// Four more atoms are answered by the source ([`crate::AxSource`]), never
+/// by a tree, so a check that has only a tree cannot prove them. They are
+/// left out of the grammar block above, which is what a tier 3 model is
+/// shown:
+///
+/// - `running(app)`: a process of the app runs ([`crate::AxSource::running`]);
+/// - `hidden(app)`: the app is hidden ([`crate::AxSource::hidden`]);
+/// - `window.minimized`: the checked app's front window is minimized
+///   ([`crate::AxSource::window_flags`]); false when the app has no window;
+/// - `window.full_screen`: that window is in full screen; false when the
+///   app has no window.
+///
+/// A flag the source could not read is unknown, never false.
+///
 /// Text may hold `{slot}` placeholders. [`Predicate::render`] fills them after
 /// parsing, so a slot value can never add or change structure.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -139,6 +153,15 @@ pub enum Predicate {
     /// A process of the app is running. A tree cannot answer this for
     /// another app: the checker asks the source ([`crate::AxSource::running`]).
     Running(AppId),
+    /// The app is hidden. A tree cannot answer this: the checker asks the
+    /// source ([`crate::AxSource::hidden`]).
+    Hidden(AppId),
+    /// The checked app's front window is minimized. A tree cannot answer
+    /// this: the checker asks the source ([`crate::AxSource::window_flags`]).
+    WindowMinimized,
+    /// The checked app's front window is in full screen. Read like
+    /// [`Predicate::WindowMinimized`].
+    WindowFullScreen,
     /// The focused window's title compares true against the text.
     WindowTitle {
         /// Comparison.
@@ -414,6 +437,14 @@ impl<'a> Parser<'a> {
                 self.expect(")")?;
                 Predicate::Running(AppId(app))
             }
+            "hidden" => {
+                self.expect("(")?;
+                let app = self.text()?;
+                self.expect(")")?;
+                Predicate::Hidden(AppId(app))
+            }
+            "window.minimized" => Predicate::WindowMinimized,
+            "window.full_screen" => Predicate::WindowFullScreen,
             "window.title" => Predicate::WindowTitle {
                 op: self.text_op()?,
                 text: self.text()?,
@@ -567,6 +598,9 @@ impl fmt::Display for Predicate {
             Predicate::Exists(s) => write!(f, "exists({s})"),
             Predicate::Frontmost(a) => write!(f, "frontmost({:?})", a.as_str()),
             Predicate::Running(a) => write!(f, "running({:?})", a.as_str()),
+            Predicate::Hidden(a) => write!(f, "hidden({:?})", a.as_str()),
+            Predicate::WindowMinimized => write!(f, "window.minimized"),
+            Predicate::WindowFullScreen => write!(f, "window.full_screen"),
             Predicate::WindowTitle { op, text } => write!(f, "window.title {} {text:?}", op.word()),
             Predicate::FocusedValue { op, text } => {
                 write!(f, "focused.value {} {text:?}", op.word())
@@ -706,6 +740,9 @@ impl Predicate {
             Predicate::Not(p) => Predicate::Not(Box::new(p.redacted_of(secrets))),
             other @ (Predicate::Frontmost(_)
             | Predicate::Running(_)
+            | Predicate::Hidden(_)
+            | Predicate::WindowMinimized
+            | Predicate::WindowFullScreen
             | Predicate::FocusedValue { .. }) => other,
         }
     }
@@ -724,6 +761,9 @@ impl Predicate {
             Predicate::Exists(s) => Predicate::Exists(s.render(slots)?),
             Predicate::Frontmost(a) => Predicate::Frontmost(AppId(operand(a.as_str(), slots)?)),
             Predicate::Running(a) => Predicate::Running(AppId(operand(a.as_str(), slots)?)),
+            Predicate::Hidden(a) => Predicate::Hidden(AppId(operand(a.as_str(), slots)?)),
+            Predicate::WindowMinimized => Predicate::WindowMinimized,
+            Predicate::WindowFullScreen => Predicate::WindowFullScreen,
             Predicate::WindowTitle { op, text } => Predicate::WindowTitle {
                 op: *op,
                 text: compared(*op, text, slots)?,
@@ -1036,6 +1076,55 @@ mod tests {
         assert!(TextOp::Equals.test(" Jack ", "jack"));
         assert!(!TextOp::StartsWith.test("Jack", "ack"));
         assert!(CmpOp::Gt.test(1, 0) && !CmpOp::Gt.test(0, 0));
+    }
+
+    #[test]
+    fn window_and_hidden_atoms_parse_render_and_round_trip() {
+        assert_eq!(p("window.minimized"), Predicate::WindowMinimized);
+        assert_eq!(p("window.full_screen"), Predicate::WindowFullScreen);
+        assert_eq!(p("hidden(slack)"), Predicate::Hidden("slack".into()));
+        assert_eq!(
+            p("!window.minimized && (window.full_screen || hidden(\"a b\"))"),
+            Predicate::All(vec![
+                Predicate::Not(Box::new(Predicate::WindowMinimized)),
+                Predicate::Any(vec![
+                    Predicate::WindowFullScreen,
+                    Predicate::Hidden("a b".into()),
+                ]),
+            ])
+        );
+        for text in [
+            "window.minimized",
+            "!(window.full_screen)",
+            "hidden(\"slack\") && !(window.minimized)",
+        ] {
+            let once = p(text);
+            assert_eq!(p(&once.to_string()), once, "{text}");
+        }
+        let slots = SlotValues::from([("app".to_owned(), SlotValue::Text("notes".to_owned()))]);
+        assert_eq!(
+            p("hidden({app})").render(&slots).unwrap(),
+            Predicate::Hidden("notes".into())
+        );
+        let empty = SlotValues::from([("app".to_owned(), SlotValue::Text(" ".to_owned()))]);
+        assert!(p("hidden({app})").render(&empty).is_err());
+        for bad in ["window.minimized == 1", "hidden()", "window.minimised"] {
+            assert!(
+                bad.parse::<Predicate>().is_err(),
+                "{bad:?} should not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn source_atoms_stay_out_of_the_grammar_block() {
+        // The block between the fences is what a tier 3 model is shown.
+        let src = include_str!("predicate.rs");
+        let start = src.find("/// ```text").unwrap();
+        let end = start + src[start + 10..].find("/// ```").unwrap();
+        let block = &src[start..end];
+        assert!(block.contains("window.title"));
+        assert!(!block.contains("window.minimized") && !block.contains("hidden("));
     }
 
     #[test]

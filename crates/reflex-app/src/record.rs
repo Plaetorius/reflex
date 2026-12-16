@@ -26,6 +26,13 @@ pub struct Capture {
     /// The routine running and its slot values, so a record's action and
     /// check can be rendered again from redacted values.
     rendering: Mutex<Option<(Routine, SlotValues)>>,
+    /// Also gets every action record, after redaction, while set: the
+    /// learner's trace of a step-planned request (see [`crate::learn`]).
+    /// In memory only.
+    tap: Mutex<Option<Arc<dyn Recorder>>>,
+    /// The sum of the action records' retries since the last
+    /// [`Capture::take_retries`], for the request's resolution record.
+    retries: std::sync::atomic::AtomicU32,
 }
 
 impl std::fmt::Debug for Capture {
@@ -43,6 +50,25 @@ impl Capture {
             text: Mutex::new(None),
             hidden: Mutex::new(Vec::new()),
             rendering: Mutex::new(None),
+            tap: Mutex::new(None),
+            retries: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// The retries counted since the last call, and a fresh count.
+    pub fn take_retries(&self) -> u32 {
+        self.retries.swap(0, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Writes the resolution record of a request to the real recorder.
+    pub fn write_resolution(&self, record: &reflex_types::ResolutionRecord) {
+        self.inner.record_resolution(record);
+    }
+
+    /// Sets (or clears) the recorder that also gets each action record.
+    pub fn set_tap(&self, tap: Option<Arc<dyn Recorder>>) {
+        if let Ok(mut t) = self.tap.lock() {
+            *t = tap;
         }
     }
 
@@ -95,6 +121,8 @@ impl Capture {
 
 impl Recorder for Capture {
     fn record(&self, record: &ActionRecord) {
+        self.retries
+            .fetch_add(record.retries, std::sync::atomic::Ordering::SeqCst);
         let mut r = record.clone();
         if let Some(text) = self.text.lock().ok().and_then(|t| t.clone()) {
             r.request = text;
@@ -110,6 +138,9 @@ impl Recorder for Capture {
             }
             r = redact_record(&r, &hidden);
         }
+        if let Some(tap) = self.tap.lock().ok().and_then(|t| t.clone()) {
+            tap.record(&r);
+        }
         self.inner.record(&r);
     }
 
@@ -117,6 +148,11 @@ impl Recorder for Capture {
         if let Ok(mut v) = self.requests.lock() {
             v.push(record.clone());
         }
+    }
+
+    /// Passed on as is: the session redacts it before.
+    fn record_resolution(&self, record: &reflex_types::ResolutionRecord) {
+        self.inner.record_resolution(record);
     }
 }
 
@@ -389,6 +425,11 @@ impl Recorder for TextFree {
     }
 
     fn record_correction(&self, _record: &reflex_types::CorrectionRecord) {}
+
+    /// Slot names and types only, no value.
+    fn record_resolution(&self, record: &reflex_types::ResolutionRecord) {
+        self.0.record_resolution(&record.without_values());
+    }
 }
 
 /// What replaces a text in a record written without text.
@@ -462,6 +503,12 @@ impl Recorder for HashedLog {
     fn record_correction(&self, record: &reflex_types::CorrectionRecord) {
         self.0 .0.record_correction(record);
     }
+
+    /// Slot values are text that is not the request: dropped, as for an
+    /// action record.
+    fn record_resolution(&self, record: &reflex_types::ResolutionRecord) {
+        self.0.record_resolution(record);
+    }
 }
 
 /// The recorder for the logs: as is, or [`TextFree`] when `log_text` is
@@ -527,11 +574,70 @@ impl Recorder for LogTextSwitch {
             false => self.free.record_correction(record),
         }
     }
+
+    fn record_resolution(&self, record: &reflex_types::ResolutionRecord) {
+        match self.on() {
+            true => self.plain.record_resolution(record),
+            false => self.free.record_resolution(record),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keeps resolution records.
+    #[derive(Default)]
+    struct Resolutions(Mutex<Vec<reflex_types::ResolutionRecord>>);
+
+    impl Recorder for Resolutions {
+        fn record(&self, _: &ActionRecord) {}
+        fn record_resolution(&self, r: &reflex_types::ResolutionRecord) {
+            self.0.lock().unwrap().push(r.clone());
+        }
+    }
+
+    fn resolution() -> reflex_types::ResolutionRecord {
+        reflex_types::ResolutionRecord {
+            request_id: "r-1".into(),
+            intents: vec![reflex_types::IntentRecord {
+                routine: Some(reflex_types::RoutineId("fixture.open_conversation".into())),
+                slots: vec![reflex_types::SlotRecord {
+                    name: "person".into(),
+                    ty: Some(reflex_types::SlotType::Contact),
+                    value: Some("Maria Garcia".into()),
+                }],
+                ..Default::default()
+            }],
+            retries: 2,
+        }
+    }
+
+    #[test]
+    fn every_wrapper_passes_resolutions_on_without_values_when_text_is_off() {
+        let r = resolution();
+        let seen = |rec: &dyn Recorder, inner: &Resolutions| {
+            rec.record_resolution(&r);
+            inner.0.lock().unwrap().pop().expect("passed on")
+        };
+        let inner = Arc::new(Resolutions::default());
+        assert_eq!(seen(&*for_request_log(inner.clone(), false), &inner), r);
+        assert_eq!(
+            seen(&*for_request_log(inner.clone(), true), &inner),
+            r.without_values(),
+            "hashed: no value"
+        );
+        assert_eq!(seen(&TextFree(inner.clone()), &inner), r.without_values());
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let switch = LogTextSwitch::new(inner.clone(), flag.clone());
+        assert_eq!(seen(&switch, &inner), r);
+        flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(seen(&switch, &inner), r.without_values());
+        let capture = Capture::new(inner.clone());
+        assert_eq!(seen(&capture, &inner), r);
+        assert_eq!(r.without_values().retries, 2, "retries kept");
+    }
 
     /// An action record as the executor writes it for "open the fixture
     /// conversation with Maria Garcia": the name is in the check predicate.

@@ -1,4 +1,7 @@
-use crate::{AppId, ExecMode, GateDecision, LlmUsage, RoutineId, Rung, StepAction, Tier};
+use crate::{
+    AppId, ExecMode, GateDecision, LlmUsage, RoutineId, Rung, SlotSpec, SlotType, SlotValue,
+    StepAction, Tier,
+};
 use serde::{Deserialize, Serialize};
 
 /// The seven clocks of one action, in microseconds. A clock that did not run
@@ -150,6 +153,109 @@ pub trait Recorder: Send + Sync {
     /// Stores what was corrected in one request's transcript. Does nothing
     /// by default.
     fn record_correction(&self, _record: &crate::CorrectionRecord) {}
+
+    /// Stores what one request resolved into and how often its steps were
+    /// retried. Does nothing by default.
+    fn record_resolution(&self, _record: &ResolutionRecord) {}
+}
+
+/// What one request resolved into (v2 section 12: "resolved intents with
+/// slots", "retries"), joined to its [`RequestRecord`] by `request_id`.
+///
+/// A companion record rather than fields of [`RequestRecord`], so every
+/// existing builder of a request record keeps compiling. Local only; never
+/// part of a tier 3 request.
+///
+/// Redaction: slot names and types are always kept. A value is kept only
+/// where [`RequestRecord::request`] may hold text: never for a secure slot,
+/// never for a slot whose declaration is unknown, and none at all when the
+/// log holds no request text ([`ResolutionRecord::without_values`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolutionRecord {
+    /// Joins this record to the request record.
+    pub request_id: String,
+    /// The resolved intents, in the order they were to run. Intents skipped
+    /// because their goal held, or dropped as redundant, are kept with
+    /// [`IntentRecord::skipped`] set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intents: Vec<IntentRecord>,
+    /// Times a step of the request was retried on fresh state after a
+    /// failed check: the sum of [`ActionRecord::retries`] over the
+    /// request's actions. Re-plans of tier 3 are not counted.
+    #[serde(default)]
+    pub retries: u32,
+}
+
+impl ResolutionRecord {
+    /// The record with every slot value removed, names and types kept: for
+    /// a log that stores no request text.
+    pub fn without_values(&self) -> ResolutionRecord {
+        let mut out = self.clone();
+        for slot in out.intents.iter_mut().flat_map(|i| i.slots.iter_mut()) {
+            slot.value = None;
+        }
+        out
+    }
+}
+
+/// One resolved intent: what it runs and with which slots.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntentRecord {
+    /// The routine it resolved to, when it resolved to one. `None` for an
+    /// intent tier 3 handled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine: Option<RoutineId>,
+    /// The leading verb of its frame, lowercase, when one was found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verb: Option<String>,
+    /// The app it acts on, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<AppId>,
+    /// Its slots, in name order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<SlotRecord>,
+    /// True when it did not run: its goal already held, or a later
+    /// intent's route made it redundant.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
+}
+
+/// One slot of a resolved intent, as the log keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotRecord {
+    /// The slot's name.
+    pub name: String,
+    /// What the slot holds, when its declaration is known.
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub ty: Option<SlotType>,
+    /// The value as text (an entity's name), only where the record may hold
+    /// text; see [`ResolutionRecord`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+impl SlotRecord {
+    /// A slot declared by `spec`. The value is kept as its display text
+    /// ([`SlotValue::display`]) unless the slot is secure.
+    pub fn declared(name: &str, spec: &SlotSpec, value: Option<&SlotValue>) -> SlotRecord {
+        SlotRecord {
+            name: name.to_owned(),
+            ty: Some(spec.ty),
+            value: value
+                .filter(|_| !spec.secure)
+                .map(|v| v.display().to_owned()),
+        }
+    }
+
+    /// A slot with no declaration (a tier 3 plan's slots): its name only,
+    /// since nothing says whether its value is a secret.
+    pub fn undeclared(name: &str) -> SlotRecord {
+        SlotRecord {
+            name: name.to_owned(),
+            ty: None,
+            value: None,
+        }
+    }
 }
 
 /// One request from end to end, for the north-star metric (amendment 2).
@@ -252,5 +358,46 @@ mod tests {
         };
         assert_eq!(c.before_app_us(), Some(150));
         assert_eq!(Clocks::default().before_app_us(), None);
+    }
+
+    #[test]
+    fn a_resolution_keeps_names_and_types_and_never_a_secret() {
+        let mut secret = SlotSpec::new(SlotType::String);
+        secret.secure = true;
+        let text = |t: &str| SlotValue::Text(t.to_owned());
+        let rec = ResolutionRecord {
+            request_id: "r1".into(),
+            intents: vec![IntentRecord {
+                routine: Some(RoutineId::from("fixture.send")),
+                verb: Some("send".into()),
+                slots: vec![
+                    SlotRecord::declared(
+                        "person",
+                        &SlotSpec::new(SlotType::Contact),
+                        Some(&text("Maria")),
+                    ),
+                    SlotRecord::declared("code", &secret, Some(&text("hunter2"))),
+                    SlotRecord::undeclared("text"),
+                ],
+                ..Default::default()
+            }],
+            retries: 1,
+        };
+        let json = serde_json::to_string(&rec).unwrap();
+        assert!(!json.contains("hunter2"), "{json}");
+        assert!(
+            json.contains("\"type\":\"Contact\"") && json.contains("Maria"),
+            "{json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<ResolutionRecord>(&json).unwrap(),
+            rec
+        );
+        let bare = rec.without_values();
+        assert!(bare.intents[0].slots.iter().all(|s| s.value.is_none()));
+        assert_eq!(bare.intents[0].slots[0].ty, Some(SlotType::Contact));
+        // Older lines without the new fields still read.
+        let old: ResolutionRecord = serde_json::from_str(r#"{"request_id":"r"}"#).unwrap();
+        assert_eq!(old.retries, 0);
     }
 }

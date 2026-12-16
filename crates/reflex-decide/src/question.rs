@@ -65,14 +65,23 @@ impl IntentQuestion {
 ///   `<tool_call>`, `<tool_response>`, `<tools>`, `<function=...>`,
 ///   `<parameter=...>`), which their tokenizers match even in plain text.
 ///
+/// Square brackets become parentheses, so `[INST]`, `[/INST]` and the
+/// like cannot form either; `<s>`, `</s>`, `<<SYS>>` and `<start_of_turn>`
+/// are broken by the tag rule. Full-width `｜`, `＜`, `＞` are mapped to
+/// their ASCII forms first, so `<｜...｜>` markers are broken too.
+///
 /// A space is inserted after the `<` or before the `>`; the text stays
 /// readable.
-fn neutralize(text: &str, keep_newlines: bool) -> String {
+pub(crate) fn neutralize(text: &str, keep_newlines: bool) -> String {
     let mapped: Vec<char> = text
         .chars()
         .map(|c| match c {
             '[' | '\u{FF3B}' => '(',
             ']' | '\u{FF3D}' => ')',
+            // Full-width look-alikes of template markup (`<｜...｜>`).
+            '\u{FF5C}' => '|',
+            '\u{FF1C}' => '<',
+            '\u{FF1E}' => '>',
             '\n' if keep_newlines => '\n',
             '\t' => ' ',
             c if c.is_control() => ' ',

@@ -285,3 +285,26 @@ final class SpeedSettingTests: XCTestCase {
         XCTAssertEqual(o.applying(.backgroundMode(false)).backgroundMode, false)
     }
 }
+
+final class LearnAndTier2SettingTests: XCTestCase {
+    func testSentAsBooleans() {
+        XCTAssertEqual(ShellMessage.setSetting(.learnEnabled(true)).encoded(),
+                       #"{"key":"learn_enabled","type":"set_setting","value":true}"#)
+        XCTAssertEqual(ShellMessage.setSetting(.tier2Enabled(false)).encoded(),
+                       #"{"key":"tier2_enabled","type":"set_setting","value":false}"#)
+    }
+
+    func testReadBackAndAbsentUntilTheEngineSays() throws {
+        let base = #""keep_audio":true,"log_text":true,"menus_enabled":true,"fallback_enabled":true,"confirm_countdown_ms":3000"#
+        guard case .settings(let s) = try EngineMessage.decode(#"{"type":"settings","settings":{"# + base
+            + #","learn_enabled":true,"tier2_enabled":false}}"#) else { return XCTFail() }
+        XCTAssertEqual(s.learnEnabled, true)
+        XCTAssertEqual(s.tier2Enabled, false)
+        guard case .settings(let o) = try EngineMessage.decode(#"{"type":"settings","settings":{"# + base + "}}")
+        else { return XCTFail() }
+        // Nil: the row stays disabled.
+        XCTAssertNil(o.learnEnabled)
+        XCTAssertNil(o.tier2Enabled)
+        XCTAssertEqual(o.applying(.tier2Enabled(true)).tier2Enabled, true)
+    }
+}

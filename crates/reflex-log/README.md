@@ -91,6 +91,13 @@ let log = RequestLog::open_default(LogOptions::from_env())?;
   the request log (see "The sound log" below).
 - `record_correction` appends one line per request to `corrections.jsonl`
   beside the request log (see "The correction log" below).
+- `record_resolution` appends one line per request to `resolutions.jsonl`
+  beside the request log (see "The resolution log" below).
+- `set_text_logging(false)` (or `with_text_logging(false)`) keeps the log on
+  but writes no request text and no slot value, from the next record on:
+  requests get an empty text, corrections are not written, sounds lose
+  their entity names, actions lose every text but roles and identifiers
+  (and their predicate and error), resolutions lose their slot values.
 - `RequestLog::off()` is the log switched off. It writes nothing (requests,
   sounds, corrections, actions) and creates no file.
 - `Recorder` methods cannot return errors. Failed appends are counted in
@@ -154,6 +161,29 @@ only when you ask, never by itself.
   - Compared with the 609 MB of a full year at 100 requests a day, a prune at
     the end of that year brings the file to 170 MB or less. Samples count in
     several groups at once, so the real figure is usually lower.
+
+## The resolution log
+
+What each request resolved into (v2 section 12: resolved intents with
+slots, retries) is `resolutions.jsonl` beside the request log. Each line is
+one request's `ResolutionRecord` from `reflex-types`, joined to the request
+log by `request_id`: its intents (routine, verb, app, slots, skipped) and the
+retries of its steps. A later line for the same request replaces an earlier
+one.
+
+- **Slot values follow the request text.** Slot names and types are always
+  kept. In hashed mode, or with text logging off, every value is dropped
+  (`ResolutionRecord::without_values`). The record itself never holds the
+  value of a secure slot or of an undeclared one.
+- **Same file discipline** as the other logs (lock per append, mode 0600).
+- **Follows** `RequestLog::off()`. **Deleted by** `forget`.
+- **Report:** requests with a record, intents (per request, skipped,
+  multi-intent requests), intents per routine (`(none)` for tier 3), how
+  often each slot name was filled, retries and requests retried. Never a
+  slot value.
+
+In hashed mode the action log also drops every text of the action but roles
+and identifiers, and its predicate and error: they can hold slot values.
 
 ## The correction log
 
@@ -233,7 +263,7 @@ It does not know what you meant. So:
   request, and are deleted with the log (`reflex-log forget`).
 - **Deleting everything:** `reflex-log forget` deletes `requests.jsonl` and
   everything kept beside it: `sounds.jsonl`, `corrections.jsonl`,
-  `actions.jsonl` and the hash salt. It asks for `yes` first, or takes `--yes`. Writers that append later
+  `resolutions.jsonl`, `actions.jsonl` and the hash salt. It asks for `yes` first, or takes `--yes`. Writers that append later
   start new, empty files.
 - **Hashed mode** (off by default): set `REFLEX_LOG_HASH=1` (read by
   `LogOptions::from_env()` and by `add` and `capture`), or set
@@ -265,7 +295,7 @@ Build with `cargo build -p reflex-log --release`. The binary is
 | `failures [-n N] [--text]` | The last N failed requests (default 20), newest first: time, tier, routine, outcome, id (the JSON form of `recent_failures` also carries the route). Real runs only: dry runs and successes never appear. No request text unless `--text`. |
 | `tail [-n N] [--no-follow]` | Prints the last N requests (default 10), then each new one as it arrives, until Ctrl-C. |
 | `sounds [--prune [--keep N]]` | Counts of the sound log: samples, successful samples, per routine and per entity, and how many reach 10 successful samples. Never prints vectors. `--prune` keeps the newest N (default 200) per routine and per entity. |
-| `forget [--yes]` | Deletes the request log, `sounds.jsonl`, `corrections.jsonl`, `actions.jsonl` and the hash salt. Asks first without `--yes`. |
+| `forget [--yes]` | Deletes the request log, `sounds.jsonl`, `corrections.jsonl`, `resolutions.jsonl`, `actions.jsonl` and the hash salt. Asks first without `--yes`. |
 | `export` | All records as JSONL on stdout. |
 | `help` | Usage. |
 

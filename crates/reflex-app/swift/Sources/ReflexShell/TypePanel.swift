@@ -605,6 +605,8 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     var onHide: () -> Void = {}
     /// Permissions… in the pill's menu.
     var onPermissions: () -> Void = {}
+    /// Settings… in the pill's right-click menu.
+    var onSettings: () -> Void = {}
     /// The line was clicked and has an action (open Microphone settings).
     var onLineAction: (LineAction) -> Void = { _ in }
     /// A line hid after its time (RequestDisplay forgets it).
@@ -883,7 +885,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         // The text is set now, in full; only the new words' alpha moves.
         let small = TypePanel.lineText(text)
         resultLabel.attributedStringValue = small
-        resultLabel.toolTip = line.action == nil ? line.text : line.text + "\nClick to open Microphone settings."
+        resultLabel.toolTip = line.action.map { line.text + "\n" + $0.hint } ?? line.text
         if line.style == .listening, line.text != RequestDisplay.listeningText, line.text != lastPartial {
             wordsAt = CACurrentMediaTime()
         }
@@ -1412,7 +1414,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private func showMenu(_ event: NSEvent, in view: NSView) {
         let menu = NSMenu()
         for (title, sel) in [("Hide pill", #selector(menuHide)), ("Reset position", #selector(menuReset)),
-                             ("Permissions…", #selector(menuPermissions))] {
+                             ("Permissions…", #selector(menuPermissions)), ("Settings…", #selector(menuSettings))] {
             let i = NSMenuItem(title: title, action: sel, keyEquivalent: "")
             i.target = self
             menu.addItem(i)
@@ -1422,6 +1424,7 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     @objc private func menuHide() { onHide() }
     @objc private func menuPermissions() { onPermissions() }
+    @objc private func menuSettings() { onSettings() }
     @objc private func menuReset() {
         UserDefaults.standard.removeObject(forKey: TypePanel.anchorKey)
         place(animated: false)
@@ -1876,22 +1879,28 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     // MARK: Yarn
 
-    /// Where the cat holds the string, in the face's own space: by its
-    /// paw, just beside the bottom of its head on the target's side
-    /// (`side` -1 left, +1 right), so the string never crosses its face.
-    private func paw(side: CGFloat) -> CGPoint {
-        CGPoint(x: buddy.bounds.midX + (side < 0 ? -10 : side > 0 ? 10 : 0), y: buddy.bounds.midY - 8)
+    /// The cat's centre and the pill's frame in the root view's space.
+    private var catAndPill: (cat: CGPoint, pill: CGRect) {
+        let cat = buddy.convert(NSPoint(x: buddy.bounds.midX, y: buddy.bounds.midY), to: root)
+        return (cat, pill.frame)
     }
 
-    /// Where the cat holds the yarn ball's string, in screen space; nil
+    /// Where the yarn ball's string leaves the pill for a target (screen
+    /// space): the pill's edge next to the cat that faces it (YarnTie); nil
     /// while the pill is not on screen.
-    func yarnAnchor(side: CGFloat) -> CGPoint? {
+    func yarnTie(toward target: CGPoint) -> YarnTie? {
         guard panel.isVisible, !renderMode, panel.occlusionState.contains(.visible) else { return nil }
-        return panel.convertPoint(toScreen: buddy.convert(paw(side: side), to: nil))
+        let (cat, frame) = catAndPill
+        let o = panel.frame.origin
+        let shift = { (p: CGPoint) in CGPoint(x: p.x + o.x, y: p.y + o.y) }
+        return YarnTie.toward(target, pill: frame.offsetBy(dx: o.x, dy: o.y), cat: shift(cat))
     }
 
-    /// For renders: the same point in the root view's space.
-    func yarnAnchorInRoot(side: CGFloat) -> CGPoint { buddy.convert(paw(side: side), to: root) }
+    /// For renders: the same in the root view's space, for a target there.
+    func yarnTieInRoot(toward target: CGPoint) -> YarnTie {
+        let (cat, frame) = catAndPill
+        return YarnTie.toward(target, pill: frame, cat: cat)
+    }
 
     private func watchYarnAnchor() {
         let names: [Notification.Name] = [NSWindow.didMoveNotification, NSWindow.didResizeNotification,

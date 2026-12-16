@@ -23,9 +23,9 @@ use reflex_ax::{dialog_context, Truth};
 use reflex_types::Selector;
 use reflex_types::{
     ActError, ActionRecord, AppId, AxError, AxNode, AxTree, CancelToken, CheckKind, CheckOutcome,
-    CheckRecord, Clocks, ConfirmAt, ConfirmationRecord, ExecMode, GateDecision, GateInput,
-    Predicate, RequestRecord, Routine, Rung, SlotType, SlotValue, SlotValues, Step, StepAction,
-    TemplateError, Verdict,
+    CheckRecord, Clocks, ConfirmAt, ConfirmationRecord, ExecMode, GateContext, GateDecision,
+    GateInput, Predicate, RequestRecord, Routine, Rung, SlotType, SlotValue, SlotValues, Step,
+    StepAction, TemplateError, Verdict,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -281,6 +281,58 @@ fn gate_input(
     }
 }
 
+/// Roles that hold web content, compared ignoring case and a leading `AX`
+/// (the gate's `WEB_AREA_ROLES`).
+const WEB_AREA_ROLE: &str = "WebArea";
+
+fn is_web_area(role: &str) -> bool {
+    let r = role.trim();
+    let r = r.strip_prefix("AX").unwrap_or(r);
+    r.eq_ignore_ascii_case(WEB_AREA_ROLE)
+}
+
+/// Where the gated target lives, for [`reflex_types::SafetyGate::assess_in`]: read from
+/// the same path walk as the dialog text.
+///
+/// - `in_web_area`: `Some(true)` when the target or any ancestor on its
+///   path has a web-area role; `Some(false)` only when the target was found
+///   in a tree read whole (not partial) and no node on its path is one;
+///   `None` otherwise (no tree, no target, or a partial read).
+/// - `bundle_id`: the tree's app when it reads as a bundle identifier
+///   (reverse-DNS: a dot, no whitespace). A short name proves nothing about
+///   the app's kind and stays `None`. The tree was read from the app's
+///   pinned process, so this is the target's app.
+///
+/// Anything `None` makes the gate judge the surface as unknown, which
+/// clears nothing.
+pub(crate) fn gate_context(tree: Option<&AxTree>, path: Option<&[usize]>) -> GateContext {
+    let Some(tree) = tree else {
+        return GateContext::default();
+    };
+    let app = tree.app.as_str().trim();
+    let bundle_id =
+        (app.contains('.') && !app.chars().any(char::is_whitespace)).then(|| app.to_owned());
+    let in_web_area = path.and_then(|path| {
+        let mut node = &tree.root;
+        let mut web = is_web_area(&node.role);
+        for &i in path {
+            node = node.children.get(i)?;
+            web |= is_web_area(&node.role);
+        }
+        if web {
+            Some(true)
+        } else if tree.partial {
+            None
+        } else {
+            Some(false)
+        }
+    });
+    GateContext {
+        bundle_id,
+        in_web_area,
+    }
+}
+
 fn describe_target(action: &StepAction) -> String {
     match (action, selector_of(action)) {
         (StepAction::Choose(label), _) => format!("no item titled {label:?}"),
@@ -341,7 +393,8 @@ fn assess(
         .filter(|t| !t.partial)
         .and_then(|t| dialog_context(&t.root, path.as_deref()));
     let input = gate_input(step, action, node.as_ref(), context);
-    let decision = exec.gate.assess(&input);
+    let surface = gate_context(tree, path.as_deref());
+    let decision = exec.gate.assess_in(&input, &surface);
     let identity = Identity {
         frontmost: frontmost_matters.then_some(front),
         path: path.clone().filter(|_| kind != TargetKind::None),
@@ -551,9 +604,41 @@ fn free_truth_for(exec: &Executor, app: Option<&AppId>, predicate: &Predicate) -
     if !free_only(predicate) {
         return Truth::Unknown;
     }
-    let running = reflex_ax::RunningFacts::ask(predicate, exec.source.as_ref());
+    let running = running_facts(exec, app, predicate);
     let front = std::cell::OnceCell::new();
     free_truth(exec, predicate, app, &running, &front)
+}
+
+/// Judges `predicate` now: on a fresh full read of `app` when it can be
+/// read, else from tree-free facts only. Unknown stays unknown.
+pub(crate) fn truth_now(exec: &Executor, app: Option<&AppId>, predicate: &Predicate) -> Truth {
+    if let Some(app) = app {
+        if let Ok(tree) = exec.source.snapshot(app) {
+            return reflex_ax::judge_knowing(
+                predicate,
+                &tree,
+                &running_facts(exec, Some(app), predicate),
+            );
+        }
+    }
+    free_truth_for(exec, app, predicate)
+}
+
+/// What is known outside the node tree for judging `predicate`, asked fresh
+/// now: which apps run and are hidden ([`reflex_ax::RunningFacts::ask`])
+/// and, when the app is known, its front window's minimized and full-screen
+/// flags ([`reflex_ax::RunningFacts::ask_about`]). A flag the source cannot
+/// read stays unknown, so a window predicate never skips a step or a
+/// routine on a guess.
+fn running_facts(
+    exec: &Executor,
+    app: Option<&AppId>,
+    predicate: &Predicate,
+) -> reflex_ax::RunningFacts {
+    match app {
+        Some(app) => reflex_ax::RunningFacts::ask_about(app, predicate, exec.source.as_ref()),
+        None => reflex_ax::RunningFacts::ask(predicate, exec.source.as_ref()),
+    }
 }
 
 /// True when `predicate` needs nothing but which app is in front and which
@@ -644,11 +729,7 @@ fn proven_now(
     tree: Option<&AxTree>,
 ) -> bool {
     match tree {
-        Some(t) => reflex_ax::proven_knowing(
-            predicate,
-            t,
-            &reflex_ax::RunningFacts::ask(predicate, exec.source.as_ref()),
-        ),
+        Some(t) => reflex_ax::proven_knowing(predicate, t, &running_facts(exec, app, predicate)),
         None => free_truth_for(exec, app, predicate) == Truth::True,
     }
 }
@@ -1647,11 +1728,7 @@ fn execute(
         let mut targeted_truth = None;
         if d.targeted && !step.always {
             let on_menu = state.as_ref().map(|t| {
-                reflex_ax::judge_knowing(
-                    predicate,
-                    t,
-                    &reflex_ax::RunningFacts::ask(predicate, exec.source.as_ref()),
-                )
+                reflex_ax::judge_knowing(predicate, t, &running_facts(exec, sc.app, predicate))
             });
             targeted_truth = on_menu
                 .filter(|t| *t != Truth::Unknown)
@@ -2033,6 +2110,7 @@ fn check_and_recover(
         passed,
     };
     let mut outcome = wait_check(exec, app, predicate, timeout, cancel);
+    let mut late_rechecked = false;
     loop {
         d.unreadable = false;
         let timed_out = matches!(outcome, CheckOutcome::TimedOut);
@@ -2068,11 +2146,7 @@ fn check_and_recover(
         let fresh = exec.source.snapshot(app);
         let fresh_tree = fresh.as_ref().ok();
         let truth = fresh_tree.map(|t| {
-            reflex_ax::judge_knowing(
-                predicate,
-                t,
-                &reflex_ax::RunningFacts::ask(predicate, exec.source.as_ref()),
-            )
+            reflex_ax::judge_knowing(predicate, t, &running_facts(exec, Some(app), predicate))
         });
         // Unread, a front-only check is still judged without the tree.
         let free = fresh_tree.is_none() && tree_free(exec, app, predicate) == Truth::True;
@@ -2088,18 +2162,32 @@ fn check_and_recover(
 
         let reversible =
             d.retries == 0 && delivery.allowed && d.confirmation.is_none() && step.risk.is_none();
-        // A key press or an accessibility press (a menu item) right after
-        // the engine brought the app forward may have been dropped while
-        // the app was not ready, even when other parts of the screen moved:
-        // sent once more, only for a press (never typed text) of a
-        // reversible routine, never `always`.
-        let first_key_lost = timed_out
-            && d.first_after_activation
-            && d.sc.reversible
-            && !step.always
-            && (matches!(delivery.action, StepAction::Press(_)) || is_press(delivery.action));
+        // An input sent again must not change anything when the first one
+        // was only late (decision D17, amended): a state unchanged at the
+        // timeout cannot tell a lost input from one the app has not applied
+        // yet. Only an action whose second delivery equals the first is
+        // sent again ([`resend_is_idempotent`]).
+        let idempotent = resend_is_idempotent(delivery.action);
+        // The first input right after the engine brought the app forward
+        // may have been dropped while the app was not ready, even when
+        // other parts of the screen moved: sent once more under the same
+        // rule, for a reversible routine, never `always`.
+        let first_key_lost =
+            timed_out && d.first_after_activation && d.sc.reversible && !step.always && idempotent;
         let unchanged = same_state(d.before.as_ref(), fresh_tree);
-        if reversible && (unchanged || first_key_lost) {
+        // Not sent again: the input may still land. One more wait for the
+        // check, no longer than a retry's would have been, before failing.
+        if timed_out && unchanged && !idempotent && !late_rechecked {
+            late_rechecked = true;
+            d.notes.push(format!(
+                "{failure} and the state did not change; {} is not sent twice \
+                 (a late input would apply twice): waiting once more",
+                action_kind(delivery.action)
+            ));
+            outcome = wait_check(exec, app, predicate, timeout, cancel);
+            continue;
+        }
+        if reversible && idempotent && (unchanged || first_key_lost) {
             d.retries = 1;
             d.notes.push(if unchanged {
                 format!("{failure} and the state did not change: retrying once")
@@ -2185,6 +2273,40 @@ fn check_and_recover(
         d.check = Some(record(d, false));
         d.after = fresh.ok();
         return StepStatus::CheckFailed { explanation };
+    }
+}
+
+/// True when delivering `action` a second time leaves the same state as
+/// delivering it once, also when the first delivery lands late: opening or
+/// launching (the app or the URL is there once), focusing an element, and
+/// setting a value. Typed text, key presses (a toggle, `delete`,
+/// `shift+tab`, arrows), accessibility presses, menu choices, scrolls,
+/// clicks, quits and calls are never sent twice by the retry rule.
+pub(crate) fn resend_is_idempotent(action: &StepAction) -> bool {
+    matches!(
+        action,
+        StepAction::Open(_)
+            | StepAction::Launch(_)
+            | StepAction::AxFocus(_)
+            | StepAction::AxSet { .. }
+    )
+}
+
+/// A short name of the action's kind, for a note. Holds no text.
+fn action_kind(action: &StepAction) -> &'static str {
+    match action {
+        StepAction::Call { .. } => "a call",
+        StepAction::Open(_) => "an open",
+        StepAction::Launch(_) => "a launch",
+        StepAction::Quit(_) => "a quit",
+        StepAction::AxPress(_) => "a press",
+        StepAction::AxFocus(_) => "a focus",
+        StepAction::AxSet { .. } => "a set",
+        StepAction::Press(_) => "a key press",
+        StepAction::Type(_) => "typed text",
+        StepAction::Choose(_) => "a menu choice",
+        StepAction::Scroll { .. } => "a scroll",
+        StepAction::Click(_) => "a click",
     }
 }
 
@@ -2706,11 +2828,7 @@ fn run_routine_inner(
                         );
                         let fresh = exec.source.snapshot(app);
                         let truth = fresh.as_ref().ok().map(|t| {
-                            reflex_ax::judge_knowing(
-                                goal,
-                                t,
-                                &reflex_ax::RunningFacts::ask(goal, exec.source.as_ref()),
-                            )
+                            reflex_ax::judge_knowing(goal, t, &running_facts(exec, Some(app), goal))
                         });
                         // Unread, a front-only goal is still judged
                         // without the tree.

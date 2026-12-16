@@ -1173,6 +1173,9 @@ impl SqliteStore {
         if phrases {
             self.overlay_phrases(&mut all)?;
         }
+        // Evidence from another app version, or a failed live
+        // verification: read as shadow (plan v2, 14.4).
+        self.apply_version_gate(&mut all)?;
         Ok(all
             .into_iter()
             .filter(|r| status.is_none_or(|s| r.status == s))
@@ -1251,6 +1254,8 @@ impl Store for SqliteStore {
             return Ok(None);
         };
         overlay_routes(&mut r, &all_route_stats(&conn)?);
+        drop(conn);
+        self.apply_version_gate(std::slice::from_mut(&mut r))?;
         Ok(Some(r))
     }
 

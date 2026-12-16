@@ -64,6 +64,10 @@ pub const NO_SPEECH: &str = "no_speech";
 /// The microphone may not be used: the permission was refused or never
 /// given. Nothing was heard.
 pub const MIC_NOT_PERMITTED: &str = "mic_not_permitted";
+/// Step planning is not allowed for the app in front (it is not on the
+/// user's list of apps whose tree may be sent), or no app was in front:
+/// nothing was asked, connected or sent.
+pub const PLAN_NOT_ALLOWED: &str = "plan_not_allowed";
 /// The model suggested a routine and the user declined "Did you mean …?"
 /// (or let it time out): nothing ran, nothing was learned (D38).
 pub const PICK_DECLINED: &str = "pick_declined";
@@ -113,6 +117,7 @@ pub const ALL: &[&str] = &[
     NO_SPEECH,
     MIC_NOT_PERMITTED,
     PICK_DECLINED,
+    PLAN_NOT_ALLOWED,
 ];
 
 #[cfg(test)]

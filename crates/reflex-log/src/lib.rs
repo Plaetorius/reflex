@@ -33,6 +33,7 @@ pub mod outcomes;
 mod record;
 pub mod recorder;
 pub mod report;
+pub mod resolutions;
 pub mod sound;
 mod store;
 pub mod tail;
@@ -44,5 +45,6 @@ pub use record::{tier_from_number, tier_number, Label, Record, Source};
 pub use recorder::{forget, redact_typed, LogOptions, RequestLog, REDACTED};
 pub use report::{render_text, Confirmations, Report, Verdict};
 pub use store::{
-    CorruptLine, EntryRef, Log, Store, ACTIONS_FILE, CORRECTIONS_FILE, REQUESTS_FILE, SOUNDS_FILE,
+    CorruptLine, EntryRef, Log, Store, ACTIONS_FILE, CORRECTIONS_FILE, REQUESTS_FILE,
+    RESOLUTIONS_FILE, SOUNDS_FILE,
 };

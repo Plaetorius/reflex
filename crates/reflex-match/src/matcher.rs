@@ -33,7 +33,10 @@ use crate::vocab::{
     Corrector, Vocabulary,
 };
 use crate::EntityResolver;
-use reflex_decide::{confirm_question, intent_question, slot_question, Shortlist, CONFIRM_YES};
+use reflex_decide::{
+    confirm_question, intent_question, read_confirm, read_intent, read_slot, screen_text,
+    slot_question, Abstain, ConfirmChoice, IntentChoice, Shortlist, SlotChoice, CONFIRM_YES,
+};
 use reflex_types::{
     render_url, AppId, CancelToken, DecideAnswer, DecideContext, DecideError, DecisionModel,
     Embedder, Entity, ObjectType, Resolve, RiskClass, Route, Routine, RoutineId, SlotValue,
@@ -156,6 +159,9 @@ pub struct Matcher {
     escalator: Option<Arc<dyn Escalator>>,
     clock: Arc<dyn Clock>,
     frontmost_app: Option<AppId>,
+    /// The front window as tier 2 reads it ([`screen_text`]: secure values
+    /// cleared, secrets redacted). Only put into decision questions.
+    screen: Option<String>,
     utt: Utterance,
     corrector: Option<Corrector>,
     vocabulary: Arc<Vocabulary>,
@@ -171,7 +177,25 @@ impl std::fmt::Debug for Matcher {
                 &self.decider.as_ref().map(|d| d.name().to_owned()),
             )
             .field("escalator", &self.escalator.is_some())
+            .field("screen", &self.screen.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+/// Most nodes of the front window put into a tier 2 question. A cap on
+/// prompt length, not a measured optimum.
+pub const SCREEN_NODES: usize = 60;
+
+/// Why tier 2 abstained, for the explanation.
+fn abstain_reason(a: &Abstain) -> String {
+    match a {
+        Abstain::NoneOfThese { prob } => format!("none of these ({prob:.2})"),
+        Abstain::BelowFloor { prob, floor, .. } => {
+            format!("best option {prob:.2} below {floor:.2}")
+        }
+        Abstain::Tie { prob } => format!("two options tie at {prob:.2}"),
+        Abstain::Invalid(e) => format!("invalid answer: {e}"),
+        Abstain::Failed(e) => format!("failed: {e}"),
     }
 }
 
@@ -309,6 +333,7 @@ impl Matcher {
             escalator: None,
             clock: Arc::new(SystemClock),
             frontmost_app: None,
+            screen: None,
             utt: Utterance::default(),
             corrector: None,
             vocabulary: Arc::new(Vocabulary::default()),
@@ -488,6 +513,17 @@ impl Matcher {
         self.frontmost_app = app;
     }
 
+    /// Sets the front window's tree for tier 2 questions, or clears it
+    /// with `None`. Only its redacted text is kept ([`screen_text`], at most
+    /// [`SCREEN_NODES`] nodes), and only with a decision model set: without
+    /// one nothing is read. Tier 1 never looks at it.
+    pub fn set_screen_tree(&mut self, tree: Option<&reflex_types::AxTree>) {
+        self.screen = match (tree, &self.decider) {
+            (Some(t), Some(_)) => Some(screen_text(t, SCREEN_NODES)),
+            _ => None,
+        };
+    }
+
     /// How an app is shown to the user: its display name from the installed
     /// apps or the app maps, else a readable form of its id.
     pub fn app_display_name(&self, app: &AppId) -> String {
@@ -542,6 +578,8 @@ impl Matcher {
             TranscriptUpdate::Final(text) => {
                 let out = self.on_final_raw(text, at);
                 self.utt = Utterance::default();
+                // The screen text belongs to this request only.
+                self.screen = None;
                 out
             }
         }
@@ -557,10 +595,13 @@ impl Matcher {
     /// Handles a typed request: resolved and committed at once, with no
     /// preparation. An utterance in progress is not affected.
     pub fn on_typed(&mut self, text: &str, at_unix_ms: u64) -> Result<Vec<Decision>, MatchError> {
-        if let Some(c) = control_request(text) {
-            return Ok(vec![self.control(c, text, at_unix_ms, Stage::Typed)]);
-        }
-        self.resolve_and_route(text, at_unix_ms, at_unix_ms, at_unix_ms, Stage::Typed)
+        let out = match control_request(text) {
+            Some(c) => Ok(vec![self.control(c, text, at_unix_ms, Stage::Typed)]),
+            None => self.resolve_and_route(text, at_unix_ms, at_unix_ms, at_unix_ms, Stage::Typed),
+        };
+        // The screen text belongs to this request only.
+        self.screen = None;
+        out
     }
 
     /// Reads events until the channel closes and sends every decision.
@@ -1586,6 +1627,18 @@ impl Matcher {
         }
     }
 
+    /// The context of an intent question: [`Matcher::context`] with the
+    /// front window's text. Only intent questions carry it: screen text is
+    /// untrusted, so it may only narrow among the routines the request
+    /// itself shortlisted, never fill or pick a slot value, never confirm a
+    /// shaky pick, and never decide a risky routine ([`Matcher::tier2`]).
+    fn intent_context(&self, req: &Req<'_>) -> DecideContext {
+        DecideContext {
+            tree_text: self.screen.clone(),
+            ..self.context(req)
+        }
+    }
+
     /// Turns a known routine with its slots into a decision: fire when every
     /// slot is filled, otherwise settle the first open slot (a slot question
     /// for several entities, tier 3 for an unknown one, the user for a
@@ -1699,8 +1752,14 @@ impl Matcher {
         }
         let labels: Vec<String> = candidates.iter().map(entity_label).collect();
         let q = slot_question(req.text, slot, &labels, &self.context(req));
-        let (i, p) = decider.decide(&q, &CancelToken::new()).ok()?.best()?;
-        (p >= accept && i < candidates.len()).then_some((i, p))
+        let answer = decider.decide(&q, &CancelToken::new());
+        // Strict: a candidate offered, no tie, at or above `accept`.
+        match read_slot(&q, answer.as_ref(), accept) {
+            SlotChoice::Candidate { index, prob } if index < candidates.len() => {
+                Some((index, prob))
+            }
+            _ => None,
+        }
     }
 
     /// Tier 3, through the escalator when there is one.
@@ -1802,12 +1861,11 @@ impl Matcher {
         let ids = self.shortlist_for(text, Vec::new(), restrict)?;
         let routines: Vec<&Routine> = ids.iter().filter_map(|id| self.tier1.routine(id)).collect();
         let iq = intent_question(text, &routines, &DecideContext::default());
-        let Ok(answer) = decider.decide(&iq.question, &CancelToken::new()) else {
-            return Ok(None);
-        };
-        Ok(answer
-            .best()
-            .and_then(|(i, p)| iq.routine_at(i).cloned().map(|id| (id, p))))
+        let answer = decider.decide(&iq.question, &CancelToken::new());
+        Ok(match read_intent(&iq, answer.as_ref(), 0.0) {
+            IntentChoice::Routine { id, prob } => Some((id, prob)),
+            IntentChoice::Abstain(_) => None,
+        })
     }
 
     /// Tier 2: shortlist, intent question, thresholds.
@@ -1831,21 +1889,38 @@ impl Matcher {
             .filter_map(|id| self.tier1.routine(id))
             .filter(|r| r.status == Status::Active)
             .collect();
-        let iq = intent_question(req.text, &routines, &self.context(req));
-        let answer = match decider.decide(&iq.question, &CancelToken::new()) {
-            Ok(a) => a,
-            Err(e) => {
-                why.push_str(&format!("; tier 2 failed: {e}"));
+        // The strict reading: a routine of the shortlist, no tie for first,
+        // a valid answer. Anything else abstains, and an abstention is tier
+        // 3. The per-routine thresholds below come on top of it.
+        let ask = |ctx: &DecideContext| {
+            let iq = intent_question(req.text, &routines, ctx);
+            read_intent(
+                &iq,
+                decider.decide(&iq.question, &CancelToken::new()).as_ref(),
+                0.0,
+            )
+        };
+        let mut choice = ask(&self.intent_context(req));
+        // Screen text only narrows among reversible routines. A risky pick
+        // made with it is put again without it, so the screen never decides
+        // a risky routine: the outcome is the one without a screen, with
+        // its normal confirmations.
+        if self.screen.is_some() {
+            if let IntentChoice::Routine { id, .. } = &choice {
+                if self.risky(id) {
+                    why.push_str(&format!(
+                        "; tier 2 picked risky {id} with screen text: decided again without it"
+                    ));
+                    choice = ask(&self.context(req));
+                }
+            }
+        }
+        let (id, p) = match choice {
+            IntentChoice::Routine { id, prob } => (id, prob),
+            IntentChoice::Abstain(a) => {
+                why.push_str(&format!("; tier 2 abstained: {}", abstain_reason(&a)));
                 return Ok(self.escalate(req, None, 0.0, why, None));
             }
-        };
-        let Some((idx, p)) = answer.best() else {
-            why.push_str("; tier 2 gave no answer");
-            return Ok(self.escalate(req, None, 0.0, why, None));
-        };
-        let Some(id) = iq.routine_at(idx).cloned() else {
-            why.push_str(&format!("; tier 2: none of these ({p:.2})"));
-            return Ok(self.escalate(req, None, 0.0, why, None));
         };
         if let Some(reason) = self.tier1.guard_blocks(&id, &req.words) {
             why.push_str(&format!(
@@ -2080,8 +2155,13 @@ impl Matcher {
                 match msg {
                     Msg::T2(r) => {
                         t2_done = true;
-                        yes = r.ok().and_then(|a| a.probs.get(CONFIRM_YES).copied());
-                        if yes.is_some_and(|y| y >= accept) {
+                        // Strict: only a sure yes with no tie confirms.
+                        let choice = read_confirm(&q, r.as_ref(), accept);
+                        yes = match &choice {
+                            ConfirmChoice::Yes { prob } => Some(*prob),
+                            _ => r.ok().and_then(|a| a.probs.get(CONFIRM_YES).copied()),
+                        };
+                        if choice.is_yes() {
                             winner = Some(Tier::Decide);
                             c3.cancel();
                             break;

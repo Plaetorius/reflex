@@ -359,15 +359,17 @@ fn tier3_reaction_loops_run_on_both_backends_and_are_synthetic() {
         assert!(r.synthetic);
         // The scripted model only ever saw what the planner sent.
         assert_eq!(t3.provider.sessions(), 1);
-        if backend == PlanBackend::Realtime {
-            let frames = t3
-                .provider
-                .inputs()
-                .into_iter()
-                .filter(|i| matches!(i, reflex_types::SessionInput::Frame(_)))
-                .count();
-            assert!(frames >= 10, "{frames}");
-        }
+        // No frame ever reaches the provider: the fixture window holds a
+        // secure (password) field, and the planner refuses a frame of a
+        // window with one (`reflex_plan::FrameRefusal::SecureField`), even
+        // with frames allowed for the fixture.
+        let frames = t3
+            .provider
+            .inputs()
+            .into_iter()
+            .filter(|i| matches!(i, reflex_types::SessionInput::Frame(_)))
+            .count();
+        assert_eq!(frames, 0, "{backend:?}");
     }
     let log = read_logs(&[&path]).unwrap();
     let t3: Vec<_> = log.actions().collect();

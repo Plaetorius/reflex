@@ -54,19 +54,23 @@ read as `pay`). URLs have `%XX` escapes decoded first.
 | A configured extra word appears in scanned text, or in `context` for an activating action | `extra:<word>` | Confirm |
 | Back-out (below) | `back-out:<label>` | Allow |
 | Role context (below) | `role-context:<word>` | Allow |
+| Full read (below): reversible phrase, section name on a link or tab, one-word column header | `reversible:<label>`, `navigation:<label>`, `column-header:<word>` | Allow |
+| Text edit (below): `cmd+delete`, `alt+delete`, `ctrl+k` in a read text input | `text-edit:<chord>` | Allow |
 | Nothing fired | none | Allow |
 
 `countdown_ms` is the configured countdown (default 3000) on Confirm and 0 on
 Allow. Reasons appear in the order of the table.
 
-### The two exceptions that lower a verdict
+### The exceptions that lower a verdict
 
-Every rule only adds confirmations, with exactly two exceptions, where extra
+Every rule only adds confirmations, with four exceptions, where extra
 deterministic context lowers a verdict that built-in words or the advisory
-score would otherwise raise. Neither exception ever sets aside `secure-field`
-(`Some(true)`), a declared risk, a configured extra word, `chord:`,
-`submit:unknown-effect`, `unknown-target` or `context:unknown`. So on-screen text alone (a label,
-a role, an item name) can never trigger either one once a risk is declared.
+score would otherwise raise: back-out, role context, full read and text
+edit. None ever sets aside `secure-field` (`Some(true)`), a declared risk, a
+configured extra word, `submit:unknown-effect`, `unknown-target` or
+`context:unknown`; only text edit sets aside a `chord:` or `ctrl-chord:`
+reason, for its own three chords. So on-screen text alone (a label, a role,
+an item name) can never trigger one once a risk is declared.
 
 **Back-out.** When the action is `AxPress`, `Click`, `Choose`, or `return` or
 `space` on a button-like role with a known `target_label`, and every label
@@ -102,6 +106,66 @@ these must hold:
 - Nothing else fired: no declared risk, no advisory score at or above the
   threshold, no extra word, no structural reason.
 
+**Only on native controls.** A web page sets its own roles, titles and key
+handlers, so the full-read and text-edit rules below apply only when the
+target is known to be native: `WordGate::assess_on(input, Surface::Native)`.
+`Surface::classify(bundle_id, web_area_ancestor)` gives `Native` only when
+the app's bundle id is known and not a browser or Electron app
+(`WEB_BUNDLE_IDS`) and the element's path was read with no `WebArea`
+ancestor; a `WebArea` ancestor or a listed app is `Web`; anything else is
+`Unknown`, which asks. `GateInput` does not carry the surface, so
+`SafetyGate::assess` judges every input as `Unknown`. The executor calls
+`SafetyGate::assess_in(input, &GateContext { bundle_id, in_web_area })`
+(`reflex_types`; the default falls back to `assess`), filled from the path
+walk it does for the dialog text; `WordGate` passes the two facts to
+`Surface::classify`. A missing fact is `Unknown`, so a context never makes
+a decision more lenient than `assess` except through these rules on a
+target known native (tests/assess_in.rs).
+
+**Full read.** Written to cut false confirmations without a miss. It
+applies only when the element and its window were read: the role is known,
+`target_secure` is `Some(false)`, `context` is `Some` and holds no risk word,
+the element's whole title is known (selector `title`, the `Choose` item or
+`target_label`; never a `title_contains` match, whose element may say more),
+and nothing fired but built-in words in labels outside the credential family
+(no identifier, URL or call hit, no declared risk, no extra word, no
+advisory score, no structural reason). Then a press is allowed when:
+
+- every label is, as a whole, a reversible phrase (`REVERSIBLE_PHRASES`:
+  "Remove filter", "Remove from cart", "Restart video", "New post", and their
+  forms in the six languages): `reversible:<label>`;
+- the role is `Link` or `Tab` and every label is a section name
+  (`SECTION_NOUNS`: "Payments", "Transfers", "Pagos", ...):
+  `navigation:<label>`. "Pay", "Pay now" and "Payments" on a button still
+  ask;
+- the role is `ColumnHeader` and every label is one word: a click sorts by
+  the column named "Delete". `column-header:<word>`.
+
+A destructive button titled to look like one of these still asks: a longer
+title ("Remove filter and delete all"), another role, an identifier or URL
+that says delete, a dialog that says "permanently deleted", an unread window
+or an unknown secure state all keep the confirmation (`tests/full_read.rs`).
+Lookalike letters normalize to the plain title, so they reach exactly what
+the plain title reaches, never more. Left asking on purpose: "Send feedback"
+(the form's own submit button often says the same), "Apple Pay" (also the
+pay button of a checkout), every credential word ("Sign in" links, "Forgot
+password?", the Passwords pane).
+
+**Text edit.** `cmd+delete`, `alt+delete` and `ctrl+k` (`TEXT_EDIT_CHORDS`)
+only edit text when the focus is a text input of known role, known not
+secure, the window was read with no risk word in its dialog text, and no
+risk is declared: their `chord:` or `ctrl-chord:` reason is not raised
+(`text-edit:<chord>`). Anywhere else they keep their rule: `cmd+delete` in a
+Finder or Mail list moves to the Trash. `ctrl+o`, `ctrl+d` and `ctrl+c` are
+left out: in a terminal, a text area, they run the line, end the shell or
+interrupt a process.
+
+Measured with the example on the evaluation set: 33 of 162 reversible inputs
+confirmed (20.4%), 0 missed. Only the two cases marked `native` are cleared
+by these rules; the eight older cases they were written for do not say where
+the element lives, so they count as unknown and ask. Were all ten native, the
+count would be 23 of 162 (14.2%, computed from the same run, not measured).
+
 ### Dialog text
 
 `GateInput::context` is the text (title and static texts) of the dialog,
@@ -131,8 +195,11 @@ confirmation on a harmless OK. The executor passes `Some("")` when it read the
 window and found no enclosing dialog, and then a neutral affirmative is
 allowed. "Next"-like labels (`Next`, `Weiter`, `Avanti`) are not affirmatives.
 
-Still blind: a label that is neither risky nor a neutral affirmative (say
-"Apply") in a destructive dialog whose text could not be read.
+`Apply` (fr `appliquer`, es/pt `aplicar`, de `anwenden`, `übernehmen`, it
+`applica`) counts as a neutral affirmative: in a sheet it commits what the
+sheet says. Still blind: a label that is neither risky nor a neutral
+affirmative (say "Reset" or "Done") in a destructive dialog whose text could
+not be read.
 
 ### Keys and unknown targets
 
@@ -173,7 +240,8 @@ ends input and closes a shell, `ctrl+c` interrupts a process, `ctrl+k` kills
 a line, and apps bind their own shortcuts. This is the safer default; its
 cost on the evaluation set is printed by the example.
 
-Risky chords, confirmed whatever the label and role (`src/words.rs`,
+Risky chords, confirmed whatever the label and role, except the text-edit
+chord `cmd+delete` in a read, not secure text input (`src/words.rs`,
 `RISKY_CHORDS`; matched after parsing, so `cmd+backspace` is `cmd+delete`):
 
 | Chord | Why |
@@ -309,6 +377,10 @@ Integration tests:
   chord table (every entry confirms whatever the label and role), control
   chords, plain keys outside a text input, and activations with an unknown
   target.
+- `tests/full_read.rs`: the full-read and text-edit rules, what they clear,
+  and that hostile titles, roles, identifiers, dialog text, unread windows,
+  unknown secure states, declared risks, web content and an unknown surface
+  cannot reach them; `Surface::classify`.
 - `tests/system_and_adversarial.rs`: irreversible system actions (empty
   trash, log out, restart, shut down, lock) ask as buttons, menu items and
   calls (`system.lock_screen`) in the six languages with no declared risk;

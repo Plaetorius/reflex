@@ -1,11 +1,15 @@
 //! The gate itself.
 
 use crate::normalize::{normalize, normalize_joined, percent_decode, split_identifier};
+use crate::surface::Surface;
 use crate::words::{
-    AFFIRMATIVE_WORDS, BACK_OUT_WORDS, CONTEXT_WORDS, FREE_TEXT_KEYS, RISKY_CHORDS, RISK_WORDS,
-    SAFE_CTRL_CHORDS,
+    AFFIRMATIVE_WORDS, BACK_OUT_WORDS, COLUMN_HEADER_ROLES, CONTEXT_WORDS, FREE_TEXT_KEYS,
+    NAVIGATION_ROLES, REVERSIBLE_PHRASES, RISKY_CHORDS, RISK_WORDS, SAFE_CTRL_CHORDS,
+    SECTION_NOUNS, TEXT_EDIT_CHORDS,
 };
-use reflex_types::{GateDecision, GateInput, KeyChord, SafetyGate, Selector, StepAction, Verdict};
+use reflex_types::{
+    GateContext, GateDecision, GateInput, KeyChord, SafetyGate, Selector, StepAction, Verdict,
+};
 use std::collections::{HashMap, HashSet};
 
 /// Countdown of a confirmation when none is configured, in milliseconds.
@@ -100,11 +104,15 @@ enum Kind {
 /// | A configured extra word appears in scanned text or, for an activating action, in `context` | `extra:<word>` | Confirm |
 /// | Back-out: a press, click or choose whose every label is wholly a back-out word | `back-out:<label>` | Allow, unless `secure-field`, `declared` or `extra` fired |
 /// | Role context: built-in words found only in the label of a known-not-secure text input that is focused, typed or set | `role-context:<word>` | Allow, unless anything else fired |
+/// | Full read, reversible phrase: the whole label is in [`REVERSIBLE_PHRASES`] | `reversible:<label>` | Allow, unless anything else fired |
+/// | Full read, section name: the whole label is in [`SECTION_NOUNS`] and the role is a `Link` or `Tab` | `navigation:<label>` | Allow, unless anything else fired |
+/// | Full read, column header: the role is `ColumnHeader` and the title one word | `column-header:<word>` | Allow, unless anything else fired |
+/// | Full read, text edit: a chord of [`TEXT_EDIT_CHORDS`] in a known, not secure text input | `text-edit:<chord>` | Allow, unless anything else fired |
 ///
-/// Every rule only adds confirmations, with exactly two exceptions where
-/// extra context lowers a verdict, both described on
-/// [`SafetyGate::assess`]: back-out buttons and role context. Neither can
-/// lower a verdict when a risk is declared, when the target is a known
+/// Every rule only adds confirmations, with the exceptions described on
+/// [`SafetyGate::assess`] where extra deterministic context lowers a
+/// verdict: back-out buttons, role context, and the full-read rules. None
+/// can lower a verdict when a risk is declared, when the target is a known
 /// secure field, or when a configured extra word matched.
 #[derive(Debug, Clone)]
 pub struct WordGate {
@@ -120,6 +128,12 @@ pub struct WordGate {
     chords: Vec<(KeyChord, &'static str)>,
     /// Parsed [`SAFE_CTRL_CHORDS`].
     safe_ctrl: Vec<KeyChord>,
+    /// Normalized [`REVERSIBLE_PHRASES`].
+    reversible: HashSet<String>,
+    /// Normalized [`SECTION_NOUNS`].
+    sections: HashSet<String>,
+    /// Parsed [`TEXT_EDIT_CHORDS`], with the chord as written.
+    text_edit: Vec<(KeyChord, &'static str)>,
     countdown_ms: u64,
     threshold: f32,
 }
@@ -157,6 +171,12 @@ impl WordGate {
             safe_ctrl: SAFE_CTRL_CHORDS
                 .iter()
                 .map(|(c, _)| c.parse().expect("SAFE_CTRL_CHORDS entries parse"))
+                .collect(),
+            reversible: normalized(REVERSIBLE_PHRASES),
+            sections: normalized(SECTION_NOUNS),
+            text_edit: TEXT_EDIT_CHORDS
+                .iter()
+                .map(|(c, _)| (c.parse().expect("TEXT_EDIT_CHORDS entries parse"), *c))
                 .collect(),
             countdown_ms: DEFAULT_COUNTDOWN_MS,
             threshold: DEFAULT_ADVISORY_THRESHOLD,
@@ -340,7 +360,7 @@ impl WordGate {
     /// Reasons that come from the shape of the action rather than its words:
     /// a risky chord, a `return` whose effect is unknown, an activation with
     /// nothing to read. None of the lowering exceptions sets these aside.
-    fn structural_reasons(&self, input: &GateInput) -> Vec<String> {
+    fn structural_reasons(&self, input: &GateInput, surface: Surface) -> Vec<String> {
         let mut out = Vec::new();
         let role = input.target_role.as_deref();
         let label_known = known(input.target_label.as_deref());
@@ -350,7 +370,16 @@ impl WordGate {
                     out.push("chord:unparsed".to_owned());
                     return out;
                 };
-                if let Some((_, name)) = self.chords.iter().find(|(c, _)| *c == k) {
+                // A text-editing chord in a fully read, not secure text
+                // input only edits text: neither its chord rule nor the
+                // control-chord rule applies (see `text_edit_chord`).
+                let editing = self.text_edit_chord(input, surface).is_some();
+                if let Some((_, name)) = self
+                    .chords
+                    .iter()
+                    .find(|(c, _)| *c == k)
+                    .filter(|_| !editing)
+                {
                     out.push(format!("chord:{name}"));
                 }
                 if is_return_like(&k) {
@@ -384,6 +413,7 @@ impl WordGate {
                 // end of input, interrupt, kill line, app shortcuts. Only
                 // the listed cursor-moving and window chords pass.
                 if k.mods.ctrl
+                    && !editing
                     && !is_return_like(&k)
                     && !self.chords.iter().any(|(c, _)| *c == k)
                     && !self.safe_ctrl.contains(&k)
@@ -440,6 +470,82 @@ impl WordGate {
         (!labels.is_empty()).then_some(labels)
     }
 
+    /// The labels of a press of one fully read element: as
+    /// [`Self::pressed_labels`], but `None` when a selector matches by
+    /// `title_contains` (the element's whole title may say more), when
+    /// neither the selector `title`, the chosen item nor `target_label`
+    /// gives the whole title, or when the role is unknown.
+    fn full_labels(input: &GateInput) -> Option<Vec<String>> {
+        input.target_role.as_deref().filter(|r| known(Some(r)))?;
+        let whole_title = match &input.action {
+            StepAction::AxPress(sel) | StepAction::Click(sel) => {
+                if sel.title_contains.is_some() {
+                    return None;
+                }
+                known(sel.title.as_deref())
+            }
+            StepAction::Choose(item) => known(Some(item)),
+            _ => false,
+        };
+        if !whole_title && !known(input.target_label.as_deref()) {
+            return None;
+        }
+        Self::pressed_labels(input)
+    }
+
+    /// The full-read rule that clears a press, with its reason: a
+    /// reversible phrase, a section name on a navigation role, or a column
+    /// header. The caller checks that nothing else fired, that the window
+    /// was read and that the target is known not secure.
+    fn full_read_clearing(&self, input: &GateInput, words: &[String]) -> Option<Vec<String>> {
+        let labels = Self::full_labels(input)?;
+        let role = input.target_role.as_deref()?;
+        if labels.iter().all(|l| self.reversible.contains(l)) {
+            return Some(vec![format!("reversible:{}", labels[0])]);
+        }
+        if role_in(role, NAVIGATION_ROLES) && labels.iter().all(|l| self.sections.contains(l)) {
+            return Some(vec![format!("navigation:{}", labels[0])]);
+        }
+        // A column header sorts; its title names the column. Only a one-word
+        // title is read as a column name: a header that says more is not
+        // relaxed.
+        if role_in(role, COLUMN_HEADER_ROLES) && labels.iter().all(|l| !l.contains(' ')) {
+            return Some(words.iter().map(|w| format!("column-header:{w}")).collect());
+        }
+        None
+    }
+
+    /// The chord of [`TEXT_EDIT_CHORDS`] this input presses, when the rule
+    /// applies: the target is known native ([`Surface::Native`]: a web page
+    /// binds its own keys), the focus is a text input of known role, known
+    /// not secure,
+    /// the window was read (`context` is `Some`) and its dialog text holds
+    /// no risk word (in a "will be permanently deleted" sheet nothing is
+    /// relaxed), and no risk is declared.
+    fn text_edit_chord(&self, input: &GateInput, surface: Surface) -> Option<&'static str> {
+        if surface != Surface::Native {
+            return None;
+        }
+        let StepAction::Press(chord) = &input.action else {
+            return None;
+        };
+        let k = chord.parse::<KeyChord>().ok()?;
+        let name = self.text_edit.iter().find(|(c, _)| *c == k)?.1;
+        let declared = input
+            .declared_risk
+            .as_deref()
+            .is_some_and(|d| !d.is_empty());
+        if declared
+            || input.target_secure != Some(false)
+            || !input.target_role.as_deref().is_some_and(is_text_input_role)
+        {
+            return None;
+        }
+        let mut dialog = Hits::default();
+        self.scan(input.context.as_deref()?, Kind::Context, &mut dialog);
+        (dialog.builtin.is_empty() && dialog.extra.is_empty()).then_some(name)
+    }
+
     /// The back-out label of a press of one known element, when every label
     /// it carries is a whole back-out word.
     fn back_out_label(&self, input: &GateInput) -> Option<String> {
@@ -494,6 +600,16 @@ pub fn is_text_input_role(role: &str) -> bool {
 /// ([`BUTTON_LIKE_ROLES`]), ignoring case and a leading `AX`.
 pub fn is_button_like_role(role: &str) -> bool {
     role_in(role, BUTTON_LIKE_ROLES)
+}
+
+/// Every entry of a per-language list, normalized.
+fn normalized(lists: &[(crate::words::Lang, &[&str])]) -> HashSet<String> {
+    lists
+        .iter()
+        .flat_map(|(_, words)| words.iter())
+        .map(|w| normalize(w))
+        .filter(|w| !w.is_empty())
+        .collect()
 }
 
 /// True when the text normalizes to something.
@@ -572,9 +688,9 @@ impl Hits {
 impl SafetyGate for WordGate {
     /// Decides whether one action needs a confirmation.
     ///
-    /// Every rule only adds a confirmation, except these two, where extra
-    /// deterministic context lowers a verdict that built-in words or the
-    /// advisory score would otherwise raise:
+    /// Every rule only adds a confirmation, except these four, where extra
+    /// deterministic context lowers a verdict that built-in words, a chord
+    /// rule or the advisory score would otherwise raise:
     ///
     /// 1. Back-out. When the action is `AxPress`, `Click` or `Choose` and
     ///    every label it carries (selector title, `title_contains`, the chosen
@@ -596,14 +712,57 @@ impl SafetyGate for WordGate {
     ///    identifier, a URL, a call name or a call argument. An unknown role
     ///    relaxes nothing.
     ///
-    /// Neither exception ever sets aside `chord:`, `submit:unknown-effect` or
-    /// `unknown-target`.
+    /// 3. Full read. Only when the element and its window were read: the
+    ///    role is known, `target_secure` is `Some(false)`, `context` is
+    ///    `Some` and holds no risk word, the element's whole title is known
+    ///    (a selector `title`, the chosen item or `target_label`; never a
+    ///    `title_contains` match), and nothing fired but built-in words in
+    ///    labels outside the credential family. Then a press is allowed when
+    ///    every label is wholly a reversible phrase ("Remove filter",
+    ///    "Restart video": `reversible:<label>`), a section name on a `Link`
+    ///    or `Tab` ("Payments": `navigation:<label>`), or a one-word title
+    ///    on a `ColumnHeader`, which sorts (`column-header:<word>`). Only
+    ///    on a target known native: see [`WordGate::assess_on`].
+    /// 4. Text edit. A chord of [`TEXT_EDIT_CHORDS`] (`cmd+delete`,
+    ///    `alt+delete`, `ctrl+k`) in a text input of known role, known not
+    ///    secure, with the window read and its dialog text free of risk
+    ///    words and no declared risk, only edits text: its `chord:` or
+    ///    `ctrl-chord:` reason is not raised, reason `text-edit:<chord>`.
+    ///    Only on a target known native.
     ///
-    /// Neither exception can lower a verdict when a risk is declared, when
+    /// Apart from rule 4 for its own chords, no exception ever sets aside
+    /// `chord:`, `submit:unknown-effect` or `unknown-target`.
+    ///
+    /// No exception can lower a verdict when a risk is declared, when
     /// `target_secure` is `Some(true)`, or when a configured extra word
     /// matched: a label or a role read from the screen is untrusted and must
     /// not suppress a risk the routine, the app map or the user declared.
+    ///
+    /// The full-read and text-edit rules apply only to a target known to be
+    /// native. `GateInput` does not say where the target lives, so this
+    /// judges every input as [`Surface::Unknown`] and those two rules never
+    /// apply here; [`SafetyGate::assess_in`] and [`WordGate::assess_on`] take it.
     fn assess(&self, input: &GateInput) -> GateDecision {
+        self.assess_on(input, Surface::Unknown)
+    }
+
+    /// [`WordGate::assess_on`] with the surface from
+    /// [`Surface::classify`]`(context.bundle_id, context.in_web_area)`:
+    /// native only when both are known (a bundle id not on
+    /// [`crate::WEB_BUNDLE_IDS`] and no web-area ancestor on a fully read
+    /// path); anything unknown is [`Surface::Unknown`], as in `assess`.
+    fn assess_in(&self, input: &GateInput, context: &GateContext) -> GateDecision {
+        let surface = Surface::classify(context.bundle_id.as_deref(), context.in_web_area);
+        self.assess_on(input, surface)
+    }
+}
+
+impl WordGate {
+    /// [`SafetyGate::assess`] with the target's [`Surface`] known. The
+    /// full-read rules (reversible phrase, section name, column header) and
+    /// the text-edit rule apply only on [`Surface::Native`]: inside web
+    /// content, or when it is not known, they clear nothing.
+    pub fn assess_on(&self, input: &GateInput, surface: Surface) -> GateDecision {
         // Firm reasons: no exception sets them aside.
         let mut firm: Vec<String> = Vec::new();
         if input.target_secure == Some(true) {
@@ -617,7 +776,7 @@ impl SafetyGate for WordGate {
                 format!("declared:{n}")
             });
         }
-        firm.extend(self.structural_reasons(input));
+        firm.extend(self.structural_reasons(input, surface));
 
         // The enclosing dialog. Read for activations only, and only ever to
         // add reasons. A neutral affirmative with no dialog text known could
@@ -694,6 +853,24 @@ impl SafetyGate for WordGate {
             };
         }
 
+        // The full-read rules: the target is known native (a web page sets
+        // its own roles and titles), the element and its window were read
+        // (`context` is `Some`), the target is known not secure, and only
+        // built-in label words fired.
+        if surface == Surface::Native
+            && only_label_words
+            && input.context.is_some()
+            && input.target_secure == Some(false)
+        {
+            if let Some(reasons) = self.full_read_clearing(input, &hits.builtin) {
+                return GateDecision {
+                    verdict: Verdict::Allow,
+                    reasons,
+                    countdown_ms: 0,
+                };
+            }
+        }
+
         let reasons: Vec<String> = firm
             .into_iter()
             .chain(soft)
@@ -702,7 +879,14 @@ impl SafetyGate for WordGate {
             .chain(extra)
             .collect();
         if reasons.is_empty() {
-            GateDecision::allow()
+            match self.text_edit_chord(input, surface) {
+                Some(chord) => GateDecision {
+                    verdict: Verdict::Allow,
+                    reasons: vec![format!("text-edit:{chord}")],
+                    countdown_ms: 0,
+                },
+                None => GateDecision::allow(),
+            }
         } else {
             self.confirm(reasons)
         }

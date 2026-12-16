@@ -148,6 +148,46 @@ pub trait AxSource: Send + Sync {
             "this source cannot tell whether an app is running".into(),
         ))
     }
+
+    /// Whether the app is hidden, read from the app itself and never from
+    /// a tree. Answers `hidden(app)`. An error means "not known" (the read
+    /// failed, the app does not report it, the app is not running): a
+    /// caller must not treat it as either answer. Sources that cannot tell
+    /// keep this default.
+    fn hidden(&self, _app: &AppId) -> Result<bool, AxError> {
+        Err(AxError::Platform(
+            "this source cannot tell whether an app is hidden".into(),
+        ))
+    }
+
+    /// The flags of the app's front window: its focused window, else its
+    /// main window, else the first window of its window list (a minimized
+    /// window included, so a window just minimized still answers). Answers
+    /// `window.minimized` and `window.full_screen`.
+    ///
+    /// `Ok(None)` when the app has no window at all, read as such. An error
+    /// means "not known". With several windows, minimizing the front one
+    /// moves focus to the next, which is then the one read: a step that
+    /// must follow one window uses a direct window action instead. Sources
+    /// that cannot tell keep this default.
+    fn window_flags(&self, _app: &AppId) -> Result<Option<WindowFlags>, AxError> {
+        Err(AxError::Platform(
+            "this source cannot read window flags".into(),
+        ))
+    }
+}
+
+/// The state flags of one window, as [`AxSource::window_flags`] reads them.
+/// No position and no size. `None` in a flag: the window does not report
+/// it or the read failed, which is unknown, never false.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WindowFlags {
+    /// The window is minimized to the Dock.
+    #[serde(default)]
+    pub minimized: Option<bool>,
+    /// The window is in full screen.
+    #[serde(default)]
+    pub full_screen: Option<bool>,
 }
 
 /// The executor could not perform an action.

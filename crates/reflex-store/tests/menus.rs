@@ -732,8 +732,9 @@ fn a_chord_of_a_skipped_risky_item_is_never_pressed_as_a_standard_command() {
 }
 
 /// The window and system commands of plan v2, 9.4: loaded with no menu
-/// scan, global, and a scan of an app never takes their words through its
-/// standard commands, only through a command read from its menus.
+/// scan, global, and a scan of an app never takes their words: a read
+/// "Enter Full Screen" and the standard "minimize" both exist beside the
+/// global routines of the same words.
 #[test]
 fn direct_window_and_system_commands_load_without_a_scan_and_keep_their_words() {
     let dir = tempfile::tempdir().unwrap();
@@ -762,8 +763,8 @@ fn direct_window_and_system_commands_load_without_a_scan_and_keep_their_words() 
             assert_eq!(holders, vec![r.id.as_str()], "{t}");
         }
     }
-    // A scan gives Notes its standard commands, and a read "Enter Full
-    // Screen" takes those words only.
+    // A scan gives Notes its standard commands and a read "Enter Full
+    // Screen"; the global routines keep every word.
     let scan = menu_routines_with_skipped(
         &notes(),
         &[
@@ -777,13 +778,31 @@ fn direct_window_and_system_commands_load_without_a_scan_and_keep_their_words() 
     assert_eq!(after.len(), names.len());
     for r in &after {
         let was = before.iter().find(|b| b.id == r.id).unwrap();
-        if r.id.as_str() == "window.full_screen" {
-            assert!(!r.triggers.contains(&"enter full screen".to_owned()));
-            assert_eq!(r.triggers.len(), was.triggers.len() - 1);
-        } else {
-            assert_eq!(r.triggers, was.triggers, "{}", r.id);
-        }
+        assert_eq!(r.triggers, was.triggers, "{}", r.id);
     }
+    let all = s.all_routines(None).unwrap();
+    let holders = |t: &str| -> Vec<String> {
+        let mut v: Vec<String> = all
+            .iter()
+            .filter(|x| x.triggers.iter().any(|y| y.eq_ignore_ascii_case(t)))
+            .map(|x| x.id.to_string())
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(
+        holders("minimize"),
+        vec![
+            "menu.com.example.notes.standard.minimize",
+            "window.minimize"
+        ]
+    );
+    let read = holders("enter full screen");
+    assert_eq!(read.len(), 2, "{read:?}");
+    assert!(read.contains(&"window.full_screen".to_owned()));
+    assert!(read
+        .iter()
+        .any(|id| id.starts_with("menu.com.example.notes.view.")));
 }
 
 #[test]

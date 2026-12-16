@@ -381,16 +381,12 @@ fn an_app_never_seen_ready_is_waited_for_at_most_the_cap() {
     assert!(took < Duration::from_millis(2500), "{took:?}");
 }
 
+/// D17 amended: a key press is never sent twice, also right after an
+/// activation; a key the app only applies late would apply twice. The
+/// step fails its check instead.
 #[test]
-fn a_first_key_lost_after_an_activation_is_sent_once_more() {
-    let desk = Desk::new(false, Duration::ZERO);
-    desk.drop_next.store(true, Ordering::SeqCst);
-    let (out, _) = run(&desk, vec![launch(), next_week()], true);
-    let press = &out.steps[1];
-    assert_eq!(press.status, StepStatus::Done, "{:?}", press.notes);
-    assert_eq!(press.deliveries, 2);
-    assert_eq!(press.record.retries, 1);
-    assert!(resent(&out));
+fn a_first_key_lost_after_an_activation_is_not_sent_twice() {
+    not_resent(vec![launch(), next_week()], true);
 }
 
 /// The first key after the launch is dropped; the step is not resent.
@@ -456,15 +452,10 @@ fn a_menu_press_after_an_activation_waits_until_the_app_takes_input() {
     );
 }
 
+/// The same for a menu press: never sent twice.
 #[test]
-fn a_first_menu_press_lost_after_an_activation_is_sent_once_more() {
-    let desk = Desk::new(false, Duration::ZERO);
-    desk.drop_next.store(true, Ordering::SeqCst);
-    let (out, _) = run(&desk, vec![launch(), menu_tomorrow()], true);
-    let press = &out.steps[1];
-    assert_eq!(press.status, StepStatus::Done, "{:?}", press.notes);
-    assert_eq!(press.deliveries, 2);
-    assert!(resent(&out));
+fn a_first_menu_press_lost_after_an_activation_is_not_sent_twice() {
+    not_resent(vec![launch(), menu_tomorrow()], true);
 }
 
 #[test]

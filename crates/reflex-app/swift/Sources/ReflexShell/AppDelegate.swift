@@ -107,7 +107,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         buildMenu()
-        statusItem.menu = menu
+        // The click is handled here and the menu popped up explicitly: the
+        // status item's own menu stayed dead on one machine.
+        if let b = statusItem.button {
+            b.target = self
+            b.action = #selector(statusClicked(_:))
+            b.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
         buildMainMenu()
         refreshTitle()
         confirm.onAnswer = { [weak self] id, yes in self?.engine?.send(.confirm(id: id, yes: yes)) }
@@ -124,7 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         typePanel.onRestart = { [weak self] in self?.startEngine() }
         typePanel.ballLocation = { [weak self] in self?.ghost.ballLocation }
         // The yarn ball's string is tied to the cat in the pill.
-        ghost.anchor = { [weak self] side in self?.typePanel.yarnAnchor(side: side) }
+        ghost.tie = { [weak self] target in self?.typePanel.yarnTie(toward: target) }
         typePanel.onYarnAnchorChanged = { [weak self] in self?.ghost.anchorChanged() }
         // The shortcut brings a hidden pill back, then focuses it.
         commandKey.onPress = { [weak self] in
@@ -144,6 +150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.speak(self.replySpeech.finished())
         }
         typePanel.onPermissions = { [weak self] in self?.openPermissions() }
+        typePanel.onSettings = { [weak self] in self?.openSettings() }
         // The shortcut works before the engine is up, so the field can say
         // the engine is not running and offer a restart.
         setCommandKey(HotKeySpec.default)
@@ -320,6 +327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let appItem = NSMenuItem()
         let appMenu = NSMenu(title: "Reflex")
         appMenu.addItem(item("Settings…", #selector(openSettings), ","))
+        appMenu.addItem(item("Show pill", #selector(showPill)))
         appMenu.addItem(item("History…", #selector(openHistory), "y"))
         appMenu.addItem(.separator())
         appMenu.addItem(NSMenuItem(title: "Hide Reflex", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
@@ -358,11 +366,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         // One line on stderr, no content: tells a dead menu-bar click from
         // a menu that opened.
-        FileHandle.standardError.write(Data("menu: opening\n".utf8))
+        FileHandle.standardError.write(Data((MenuBarClick.openLine + "\n").utf8))
         if engineUp { engine?.send(.spend) }
         if engineUp && engineReportsPermissions { engine?.send(.checkPermissions) }
         permissions.refresh()
         refreshPermissionLine()
+    }
+
+    /// The menu-bar cat was clicked (left or right): pop the menu up under
+    /// it. One content-free line on stderr says the click arrived.
+    @objc private func statusClicked(_ sender: NSStatusBarButton) {
+        FileHandle.standardError.write(Data((MenuBarClick.clickLine + "\n").utf8))
+        diagnostics.add(MenuBarClick.clickLine, at: Date())
+        let at = MenuBarClick.menuOrigin(buttonHeight: sender.bounds.height, flipped: sender.isFlipped)
+        sender.highlight(true)
+        menu.popUp(positioning: nil, at: at, in: sender)
+        sender.highlight(false)
     }
 
     private func refreshPermissionLine() {
@@ -552,6 +571,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let a = noteAction { run(a) }
     }
     private func run(_ a: LineAction) {
+        if a == .openReflexSettings { return openSettings() }
         if let url = URL(string: a.url) { NSWorkspace.shared.open(url) }
     }
     @objc private func showOnboarding() { onboarding.showFromStart() }
@@ -590,7 +610,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         typePanel.showLine(line, attributed: parts.map { TypePanel.corrected($0) })
         // A click on the line opens it; the action is also on the menu's
         // note line, which outlasts the line.
-        if let a = line.action { setNote(line.text + " (click to open Settings)", action: a) }
+        if let a = line.action, a == .openMicrophoneSettings { setNote(line.text + " (click to open Settings)", action: a) }
         if line.style == .progress && line.text != RequestDisplay.stillWorking {
             DispatchQueue.main.asyncAfter(deadline: .now() + RequestDisplay.progressTimeout) { [weak self] in
                 guard let self, self.lineGeneration == mine else { return }
@@ -623,11 +643,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         NSApp.terminate(nil)
     }
-    /// A click on the Dock icon: give the front back to the app the user
-    /// was in (requests act on the front app), then focus the request field.
+    /// Reflex opened again while running (a Dock click, Finder, Spotlight):
+    /// give the front back to the app the user was in (requests act on the
+    /// front app), show the pill, and offer Settings on it (a click on the
+    /// line opens them), so there is always a way in even when the
+    /// menu-bar cat is hidden or dead.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         NSApp.deactivate()
-        DispatchQueue.main.async { [weak self] in self?.typeRequest() }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.setPillShown(true)
+            self.show(self.display.reopened(shortcut: self.commandKey.spec?.display ?? HotKeySpec.default.display))
+        }
         return false
     }
     @objc private func typeRequest() {

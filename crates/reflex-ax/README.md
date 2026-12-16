@@ -24,6 +24,18 @@ The accessibility layer of Reflex and its model-free checker.
     answers `running(..)` from `is_running` without a tree (with no other
     part, without resolving the checked app at all). `MacAx` implements
     `AxSource::running` from `is_running` (unknown is an error).
+  - `hidden("<app>")`, `window.minimized` and `window.full_screen` are
+    answered by the source only (`AxSource::hidden`,
+    `AxSource::window_flags`): on a tree alone they are unknown (`eval`:
+    false). `RunningFacts::ask` also asks `hidden(..)`;
+    `RunningFacts::ask_about(app, predicate, source)` adds the flags of
+    `app`'s front window (focused, else main, else first listed, a
+    minimized one included). A flag not read is unknown, plain or negated;
+    an app read as having no window has no minimized or full-screen
+    window. `EventChecker` and `quick_eval` use `ask_about` for the checked
+    app. `MacAx` reads `AXHidden`, and `AXMinimized` / `AXFullScreen` of
+    the front window (`front_window_flags`). `WithWindows` wraps any
+    source with a `FakeWindows` for tests.
   - Otherwise, on a complete tree, `judge` equals `eval`.
   - On a partial tree, only what was read decides:
     - `exists` is true when a match is present and unknown otherwise;

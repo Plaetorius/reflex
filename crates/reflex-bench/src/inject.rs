@@ -18,7 +18,7 @@ use crate::suite::{end_state, executor, micros, run_status_word};
 use crate::table::Table;
 use crate::target::{Env, Target};
 use crate::task::Task;
-use reflex_act::{RunContext, StepStatus};
+use reflex_act::{RunContext, RunStatus, StepStatus};
 use reflex_types::{CancelToken, CheckKind, SpeedMode, Tier};
 use serde::Serialize;
 use std::sync::Arc;
@@ -88,6 +88,34 @@ pub struct InjectRow {
     pub deliveries: u32,
     /// The end-state predicate's verdict after the run.
     pub end_state: Option<bool>,
+    /// The executor reported the whole run done (`RunStatus::Done`).
+    pub run_done: bool,
+    /// A delivery was actually faulted (dropped or delayed). False when
+    /// the step made no call (skipped, its goal already held).
+    pub faulted: bool,
+}
+
+impl InjectRow {
+    /// The delivery was faulted and the run reported success with the
+    /// task's goal true afterwards (every late input landed by then).
+    pub fn recovered(&self) -> bool {
+        self.faulted && self.run_done && self.end_state == Some(true)
+    }
+
+    /// The delivery was faulted and the run reported success, but the
+    /// task's goal was not true afterwards (false, or could not be read): a
+    /// silent wrong result, the outcome that matters most. Counted whether
+    /// or not the executor saw a failed check: a late input that lands
+    /// after a step whose check passed anyway counts too.
+    pub fn wrong_end_reported_success(&self) -> bool {
+        self.faulted && self.run_done && self.end_state != Some(true)
+    }
+
+    /// The delivery was faulted and the run did not report success: the
+    /// failure was shown, whatever the end state.
+    pub fn failed_visibly(&self) -> bool {
+        self.faulted && !self.run_done
+    }
 }
 
 /// The result of an injection run.
@@ -95,7 +123,12 @@ pub struct InjectRow {
 pub struct InjectReport {
     /// Every injected run, in order.
     pub rows: Vec<InjectRow>,
-    /// Checks that failed (rows other than `NoFailure`).
+    /// Runs whose delivery was faulted. The run stops after
+    /// `config.failures` of them.
+    pub faulted_runs: usize,
+    /// Checks the executor saw fail (rows other than `NoFailure`). Under
+    /// late delivery a step that waits once more and then passes (D51)
+    /// shows no failed check.
     pub failed_checks: usize,
     /// Recovered by one retry.
     pub recovered_by_retry: usize,
@@ -119,6 +152,15 @@ pub struct InjectReport {
     /// not lost, first delivery looks like "no effect" when fresh state is
     /// read).
     pub retried_then_end_state_failed: usize,
+    /// Failed checks whose run reported success with the goal true
+    /// afterwards ([`InjectRow::recovered`]), by retry or late pass.
+    pub recovered_end_ok: usize,
+    /// Failed checks whose run reported success with the goal not true
+    /// afterwards ([`InjectRow::wrong_end_reported_success`]). Must be 0.
+    pub wrong_end_reported_success: usize,
+    /// Failed checks whose run did not report success
+    /// ([`InjectRow::failed_visibly`]).
+    pub failed_visibly: usize,
     /// The fault, as text.
     pub fault: String,
 }
@@ -151,15 +193,15 @@ pub fn run_injection(
     }
     let mut rows = Vec::new();
     let mut failed = 0;
+    let mut faulted = 0;
     let mut runs = 0;
-    while failed < config.failures && runs < config.max_runs {
+    while faulted < config.failures && runs < config.max_runs {
         let (task, step) = cands[runs % cands.len()];
         let run = u32::try_from(runs).unwrap_or(u32::MAX);
         runs += 1;
         let row = inject_one(target, task, step, run, config, out)?;
-        if row.outcome != InjectOutcome::NoFailure {
-            failed += 1;
-        }
+        failed += usize::from(row.outcome != InjectOutcome::NoFailure);
+        faulted += usize::from(row.faulted);
         rows.push(row);
     }
     let count = |o: InjectOutcome| rows.iter().filter(|r| r.outcome == o).count();
@@ -175,8 +217,13 @@ pub fn run_injection(
         .iter()
         .filter(|r| r.retries > 0 && r.end_state == Some(false))
         .count();
+    let rows_where = |f: fn(&InjectRow) -> bool| rows.iter().filter(|r| f(r)).count();
     Ok(InjectReport {
+        recovered_end_ok: rows_where(InjectRow::recovered),
+        wrong_end_reported_success: rows_where(InjectRow::wrong_end_reported_success),
+        failed_visibly: rows_where(InjectRow::failed_visibly),
         retried_then_end_state_failed,
+        faulted_runs: faulted,
         failed_checks: failed,
         recovered_by_retry: count(InjectOutcome::Recovered),
         passed_late: count(InjectOutcome::PassedLate),
@@ -290,6 +337,8 @@ fn inject_one(
         retries,
         deliveries,
         end_state: end,
+        run_done: matches!(outcome.status, RunStatus::Done),
+        faulted: flaky.faulted() > 0,
     })
 }
 
@@ -325,7 +374,19 @@ pub fn render(r: &InjectReport) -> String {
             format!("{:.1}%", 100.0 * n as f64 / r.failed_checks as f64)
         }
     };
+    let of_faulted = |n: usize| {
+        if r.faulted_runs == 0 {
+            "-".to_owned()
+        } else {
+            format!("{:.1}% of faulted runs", 100.0 * n as f64 / r.faulted_runs as f64)
+        }
+    };
     let mut s = Table::new(["metric", "count", "share of failed checks"]);
+    s.row([
+        "faulted runs (a delivery dropped or delayed)".to_owned(),
+        r.faulted_runs.to_string(),
+        "-".into(),
+    ]);
     s.row([
         "failed checks".to_owned(),
         r.failed_checks.to_string(),
@@ -366,6 +427,21 @@ pub fn render(r: &InjectReport) -> String {
         "irreversible steps retried (D17: must be 0)".to_owned(),
         r.irreversible_retried.to_string(),
         "-".into(),
+    ]);
+    s.row([
+        "run reported success, goal true after".to_owned(),
+        r.recovered_end_ok.to_string(),
+        of_faulted(r.recovered_end_ok),
+    ]);
+    s.row([
+        "run reported success, goal NOT true after (must be 0)".to_owned(),
+        r.wrong_end_reported_success.to_string(),
+        of_faulted(r.wrong_end_reported_success),
+    ]);
+    s.row([
+        "run reported failure (failed visibly)".to_owned(),
+        r.failed_visibly.to_string(),
+        of_faulted(r.failed_visibly),
     ]);
     s.row([
         "retried, then end state failed (double effect)".to_owned(),

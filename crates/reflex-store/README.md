@@ -341,10 +341,10 @@ carried out by `reflex_act::system`): `system.volume_up` ("volume up",
 track"), all active; `system.lock_screen` ("lock the screen", "lock my
 mac"; risk `lock`, so the gate asks every time) and `system.screenshot`
 ("take a screenshot", opens the system toolbar), shadow. A trigger that a
-hand-written routine or any admitted menu routine also has is dropped: the
-matcher ranks a routine that is not from a menu above a menu routine of the
-same words, so keeping "play" beside an app's scanned "Play" would beat the
-app's own command.
+hand-written routine has is dropped. A menu command of the same words
+("Play") no longer takes the words: both routines exist, and the matcher
+ranks the front app's own routine first. The third argument of
+`system_routines` is ignored and stays only for existing callers.
 
 **Direct routines (plan v2, 9.4).** `direct_routines` adds, the same way,
 one global `call` routine per row of the `DIRECT` table in `everyday.rs`
@@ -354,12 +354,47 @@ one global `call` routine per row of the `DIRECT` table in `everyday.rs`
 `system.spotlight`, `system.mission_control`, `system.show_desktop`,
 `system.brightness_up` and `_down` (active); `window.close` (risk
 `close`), `system.sleep` (risk `sleep`), `finder.empty_trash` (risk
-`empty_trash`) and `system.screenshot_selection` (shadow). They need no
+`erase`), `system.log_out`, `system.restart`, `system.shut_down` (risk
+`system`) and `system.screenshot_selection` (shadow); the labels are the
+executor's own for these calls. They need no
 menu scan and act on the frontmost app. They have no goal and no keyboard
-fallback: the frontmost app cannot be named at load. Only a command read
-from a scan takes their words, never a standard window command. To ship
+fallback: the frontmost app cannot be named at load. Only a hand-written
+routine takes their words; a menu command of the same words is kept beside
+them. To ship
 without a call, delete its row: the standard commands read their direct
 call from the same table.
+
+**Route registry, offline parts (plan v2, 14; `registry.rs`, schema 10).**
+
+- *Re-verification on app update.* `note_app_version(bundle, version)`
+  records the version an app reports (opaque; the same notion as the menu
+  scan's version) and returns a `VersionChange`. At read, an active routine
+  is lowered to `shadow` when its evidence is from another version: a menu
+  routine (scanned or standard) whose scan was made on another version, or
+  any routine whose last live verification ran on another version or
+  failed. Nothing is rewritten: a scan of the new version or a live pass
+  on it lifts the gate. `unverified_routines` lists which and why. A fake
+  verification never lifts or lowers anything. Routines without a scan or
+  a live record (the bundled maps today) are not gated.
+- *Verifier.* `VerifyWorld` runs a route and answers predicates;
+  `verify_route` runs one route and checks the routine's goal (else the
+  route's last postcondition), giving a `Verification` (time, world, app,
+  app version, pass/fail/unchecked, time-to-done on a pass);
+  `SqliteStore::verify_route` stores it next to the route (table
+  `route_verifications`, last record per route and world). A live world is
+  refused before anything runs unless `VerifierSwitch { live: true }`
+  (needs the human's go-ahead), and always for a step whose declared risk
+  is not `menu` or `mined`. A routine with no goal is `unchecked` and
+  nothing runs.
+- *Mining.* `mine_url_schemes` (declared schemes; shared ones such as
+  `https` and malformed names left out) gives `open <scheme>://` with goal
+  the app frontmost; `mine_landmarks` (toolbar buttons of a tree handed in,
+  with a plain, unique developer identifier and a short label free of
+  unsafe words) gives launch, then press by role and identifier with risk
+  `mined` (the gate asks every time). All are `community`/`shadow`, stored
+  by `add_mined_routines` in `mined_routines`, re-checked on read, never
+  loaded with the routines the matcher sees, never added to the URL scheme
+  allowlist. Selectors and goals only, no positions.
 
 **Learned phrases (D38).** `learn_phrase` stores a wording for an existing
 routine (table `learned_phrases`, schema 7, keyed by the normalized

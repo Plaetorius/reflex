@@ -80,7 +80,10 @@ fn the_manifest_has_no_platform_dependency() {
         "reflex-gate",
         "reflex-plan",
         "reflex-store",
+        "reflex-match",
         "fixture-app",
+        // Read-only system information (the load average).
+        "sysctl",
         "serde",
         "serde_json",
         "thiserror",

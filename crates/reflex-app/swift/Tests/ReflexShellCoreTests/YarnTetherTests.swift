@@ -335,3 +335,52 @@ final class YarnPreviewTests: XCTestCase {
         XCTAssertEqual(p.due(now: 22), [.point(YarnPreview.steps(in: visible)[0])])
     }
 }
+
+final class YarnTieTests: XCTestCase {
+    let pill = CGRect(x: 400, y: 300, width: 188, height: 30)
+    var cat: CGPoint { CGPoint(x: pill.minX + 16, y: pill.midY) }
+
+    /// Targets in eight directions, 330 pt sideways and 210 pt up or down.
+    var targets: [(String, CGPoint)] {
+        let c = CGPoint(x: pill.midX, y: pill.midY)
+        return [("n", 0, 1), ("ne", 1, 1), ("e", 1, 0), ("se", 1, -1), ("s", 0, -1), ("sw", -1, -1), ("w", -1, 0),
+                ("nw", -1, 1)].map { ($0.0, CGPoint(x: c.x + CGFloat($0.1) * 330, y: c.y + CGFloat($0.2) * 210)) }
+    }
+
+    func testTheStringLeavesByTheCatsEdgeFacingTheTarget() {
+        let at = Dictionary(uniqueKeysWithValues: targets.map { ($0.0, YarnTie.exit(pill: pill, cat: cat, toward: $0.1)) })
+        // More sideways than up or down to the left: the left edge.
+        for d in ["w", "nw", "sw"] { XCTAssertEqual(at[d]!.x, pill.minX - YarnTie.gap, d) }
+        for d in ["n", "ne"] { XCTAssertGreaterThan(at[d]!.y, pill.maxY, d) }
+        // Level to the right hangs from the bottom, not along the top.
+        for d in ["s", "se", "e"] { XCTAssertLessThan(at[d]!.y, pill.minY, d) }
+        for (d, p) in at {
+            XCTAssertFalse(pill.contains(p), d)
+            // By the cat, never out past the text.
+            XCTAssertLessThan(p.x, pill.minX + 30, d)
+        }
+    }
+
+    func testTheChainNeverCrossesThePill() {
+        for (d, target) in targets {
+            let tie = YarnTie.toward(target, pill: pill, cat: cat)
+            var line = YarnLine(anchor: tie.point, ball: tie.point,
+                                count: YarnLine.pointCount(distance: hypot(target.x - tie.point.x, target.y - tie.point.y)))
+            // Roll out to the target, then settle.
+            for i in 1...240 {
+                let f = min(CGFloat(i) / 30, 1)
+                let b = CGPoint(x: tie.point.x + (target.x - tie.point.x) * f, y: tie.point.y + (target.y - tie.point.y) * f)
+                line.step(anchor: tie.point, ball: b, dt: 1.0 / 120, avoid: pill)
+            }
+            for p in line.points { XCTAssertFalse(pill.insetBy(dx: 0.1, dy: 0.1).contains(p), "\(d): \(p)") }
+        }
+    }
+
+    func testPushOutGoesToTheNearestEdge() {
+        let r = CGRect(x: 0, y: 0, width: 100, height: 30)
+        XCTAssertEqual(YarnTie.pushOut(CGPoint(x: 50, y: 28), of: r).y, 30.5)
+        XCTAssertEqual(YarnTie.pushOut(CGPoint(x: 50, y: 2), of: r).y, -0.5)
+        XCTAssertEqual(YarnTie.pushOut(CGPoint(x: 1, y: 15), of: r).x, -0.5)
+        XCTAssertEqual(YarnTie.pushOut(CGPoint(x: 200, y: 15), of: r), CGPoint(x: 200, y: 15))
+    }
+}

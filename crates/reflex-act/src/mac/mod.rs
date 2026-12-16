@@ -22,7 +22,10 @@ pub use input::{
     DEFAULT_ACTIVATION_TIMEOUT, DEFAULT_LAUNCH_TIMEOUT, REFLEX_EVENT_TAG,
 };
 pub use killswitch::{input_monitoring_permitted, MacKillSwitch, DEFAULT_ESC_INTERVAL};
-pub use system::{MacSystem, SCREENSHOT_BUNDLE};
+pub use system::{
+    automation_consent, request_automation, MacAutomation, MacSystem, FINDER_BUNDLE,
+    SCREENSHOT_BUNDLE, SYSTEM_EVENTS_BUNDLE,
+};
 
 /// True when this process has the Accessibility permission. Never prompts
 /// (`AXIsProcessTrusted`, not `AXIsProcessTrustedWithOptions` with a prompt).

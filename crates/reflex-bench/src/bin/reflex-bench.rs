@@ -16,11 +16,24 @@
 //!                            [--connection-ms MS] [--delay-ms MS] [--partial-latency-ms MS]
 //!                            [--eou-delay-ms MS] [--scale F] [--out LOG] [--json]
 //! reflex-bench routes        [--rounds N] [--link-ms MS] [--keyboard-ms MS] [--out LOG] [--json]
+//! reflex-bench results       [--out DIR] [--runs N] [--delay-ms MS] [--failures N]
+//!                            [--late-ms MS] [--tasks FILE] [--utterances FILE]
+//!                            [--machine LABEL] [--require-idle] [--json]
+//! reflex-bench compare       A.json B.json [--json]
+//! reflex-bench voice | real-use | real-apps | tier2 | tier3 | freefall
 //! ```
+//!
+//! `results` is the command that produces the measured numbers for the
+//! docs: it writes `results.json`, `results.md` and the raw logs into one
+//! directory. The last line lists benchmarks that are specified but not
+//! built; each says what it needs and exits with status 3.
 //!
 //! Exit status: 0 on success; 1 when a missed irreversible action or a
 //! retried irreversible step was found, or when `routes` does not end with
-//! the faster route first; 2 on a usage or I/O error.
+//! the faster route first, or when `results` finds a run that reported
+//! success with its goal not true after an injected fault; 2 on a usage or
+//! I/O error; 3 for a benchmark that is specified but not built; 4 when
+//! `results --require-idle` finds the machine busy.
 //!
 //! Every target is the headless fixture model, in memory.
 
@@ -31,7 +44,10 @@ use reflex_bench::h13::{self, H13Config, H13File, Timing};
 use reflex_bench::inject::{self, InjectConfig};
 use reflex_bench::learn;
 use reflex_bench::log::shown_path;
+use reflex_bench::measure::{self, MeasureConfig};
+use reflex_bench::pending;
 use reflex_bench::reaction::{self, ReactionConfig, ReactionMode};
+use reflex_bench::results::{self, Results};
 use reflex_bench::sinks::Fault;
 use reflex_bench::suite::{self, ScriptedTier3, SuiteConfig};
 use reflex_bench::summarize;
@@ -43,7 +59,14 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-const USAGE: &str = "usage: reflex-bench <suite|summarize|confirmations|reaction|inject|replay|h13|routes> [options]
+const USAGE: &str = "usage: reflex-bench <results|compare|suite|summarize|confirmations|reaction|inject|replay|h13|routes> [options]
+  results       [--out DIR] [--runs N] [--delay-ms MS] [--failures N] [--late-ms MS]
+                [--tasks FILE] [--utterances FILE] [--machine LABEL] [--require-idle] [--json]
+                every offline benchmark; writes results.json, results.md and raw logs to DIR;
+                --require-idle refuses to start on a busy machine (status 4)
+  compare       A.json B.json [--json]
+  voice | real-use | real-apps | tier2 | tier3 | freefall
+                specified, not built: says what each needs and exits with status 3
   suite         [--tasks FILE] [--runs N] [--out LOG] [--tier t1|t3] [--delay-ms MS]
                 [--check-timeout-ms MS] [--synthetic-rtt-ms MS] [--synthetic-model-ms MS]
                 [--ttd-source auto|executor|runner] [--json]
@@ -58,7 +81,7 @@ const USAGE: &str = "usage: reflex-bench <suite|summarize|confirmations|reaction
                 [--delay-ms MS] [--partial-latency-ms MS] [--eou-delay-ms MS] [--scale F]
                 [--out LOG] [--json]
   routes        [--rounds N] [--link-ms MS] [--keyboard-ms MS] [--out LOG] [--json]
-The target is always the headless fixture model (in memory). Without --tasks the built-in
+Every target is the headless fixture model (in memory). Without --tasks the built-in
 fixture task file is used. Without --out logs go to the system temp directory.";
 
 /// Parsed command line: positional arguments and `--key value` options.
@@ -67,7 +90,7 @@ struct Args {
     options: Vec<(String, Option<String>)>,
 }
 
-const FLAGS: &[&str] = &["json"];
+const FLAGS: &[&str] = &["json", "require-idle"];
 
 impl Args {
     fn parse(raw: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -545,6 +568,145 @@ fn cmd_routes(args: &Args) -> Result<ExitCode, String> {
     })
 }
 
+/// The command line as recorded in the results: the program name and every
+/// option except `--out`, whose value is a local path.
+fn command_line(command: &str, args: &Args) -> String {
+    let mut s = format!("reflex-bench {command}");
+    for (k, v) in &args.options {
+        if k == "out" {
+            continue;
+        }
+        s.push_str(&format!(" --{k}"));
+        if let Some(v) = v {
+            // A file argument is shown as the path relative to the working
+            // directory, never absolute.
+            s.push(' ');
+            s.push_str(&shown_path(std::path::Path::new(v)));
+        }
+    }
+    s
+}
+
+fn cmd_results(args: &Args) -> Result<ExitCode, String> {
+    args.check(&[
+        "out",
+        "runs",
+        "delay-ms",
+        "failures",
+        "tasks",
+        "utterances",
+        "machine",
+        "late-ms",
+        "require-idle",
+        "json",
+    ])?;
+    let require_idle = args.flag("require-idle");
+    if require_idle {
+        if let Err(why) = measure::check_idle() {
+            eprintln!("reflex-bench results: refused, the machine is {why}");
+            return Ok(ExitCode::from(EXIT_BUSY));
+        }
+    }
+    let out = match args.get("out") {
+        Some(p) => PathBuf::from(p),
+        None => std::env::temp_dir()
+            .join("reflex-bench")
+            .join(format!("results-{}", reflex_types::now_unix_ms())),
+    };
+    let mut config = MeasureConfig::new(out.clone());
+    config.command = command_line("results", args);
+    if let Some(p) = args.get("tasks") {
+        config.tasks = tasks(args)?;
+        config.tasks_name = shown_path(std::path::Path::new(p));
+    }
+    if let Some(p) = args.get("utterances") {
+        let path = std::path::Path::new(p);
+        let text =
+            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", shown_path(path)))?;
+        config.utterances = Some((text, shown_path(path)));
+    }
+    config.runs = args.num("runs", config.runs)?;
+    config.response_delay = args.ms("delay-ms", 0)?;
+    config.failures = args.num("failures", config.failures)?;
+    config.late_ms = args.num("late-ms", config.late_ms)?;
+    config.machine_label = args.get("machine").map(str::to_owned);
+    let results = measure::run(&config)?;
+    if args.flag("json") {
+        println!("{}", json(&results));
+    } else {
+        print!("{}", results.to_markdown());
+        println!(
+            "\nwritten: {}/{{{}, {}, suite.jsonl, inject.jsonl, inject-late.jsonl}}",
+            shown_path(&out),
+            results::JSON_FILE,
+            results::MARKDOWN_FILE
+        );
+    }
+    let suite_bad = results
+        .metric("suite", "missed_irreversible")
+        .and_then(|m| m.value)
+        .is_some_and(|v| v > 0.0)
+        || results
+            .metric("inject", "irreversible_retried")
+            .and_then(|m| m.value)
+            .is_some_and(|v| v > 0.0);
+    let wrong_end = ["inject", "inject.late"].iter().any(|s| {
+        results
+            .metric(s, "wrong_end_reported_success")
+            .and_then(|m| m.value)
+            .is_some_and(|v| v > 0.0)
+    });
+    if wrong_end {
+        eprintln!("a run reported success with its goal not true after an injected fault");
+    }
+    Ok(if suite_bad || wrong_end || !results.errors.is_empty() {
+        ExitCode::from(1)
+    } else if require_idle && !results.load.latency_quotable {
+        eprintln!(
+            "the machine became busy during the run ({}): latencies are marked not quotable",
+            results.load.reason
+        );
+        ExitCode::from(EXIT_BUSY)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+/// Exit status of `results --require-idle` on a busy machine.
+const EXIT_BUSY: u8 = 4;
+
+fn cmd_compare(args: &Args) -> Result<ExitCode, String> {
+    args.check(&["json"])?;
+    let [a, b] = args.positional.as_slice() else {
+        return Err("compare takes two results files".into());
+    };
+    let ra = Results::load(std::path::Path::new(a))?;
+    let rb = Results::load(std::path::Path::new(b))?;
+    let c = results::compare(&ra, &rb);
+    if args.flag("json") {
+        println!("{}", json(&c));
+    } else {
+        print!(
+            "{}",
+            c.to_markdown(
+                &shown_path(std::path::Path::new(a)),
+                &shown_path(std::path::Path::new(b))
+            )
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_pending(id: &str) -> ExitCode {
+    match pending::find(id) {
+        Some(p) => {
+            eprint!("{}", pending::explain(&p));
+            ExitCode::from(pending::EXIT_NOT_BUILT)
+        }
+        None => ExitCode::from(2),
+    }
+}
+
 fn main() -> ExitCode {
     let mut raw = std::env::args().skip(1);
     let Some(command) = raw.next() else {
@@ -558,7 +720,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if pending::find(&command).is_some() {
+        return cmd_pending(&command);
+    }
     let result = match command.as_str() {
+        "results" => cmd_results(&args),
+        "compare" => cmd_compare(&args),
         "suite" => cmd_suite(&args),
         "summarize" => cmd_summarize(&args),
         "confirmations" => cmd_confirmations(&args),

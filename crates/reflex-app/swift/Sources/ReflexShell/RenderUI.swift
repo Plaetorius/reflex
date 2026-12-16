@@ -166,6 +166,23 @@ enum RenderUI {
             row(BackgroundRow(on: true, set: { _ in }), "background-on")
             row(BackgroundRow(on: nil, set: { _ in }), "background-unknown")
             row(ReadAloudRow(on: .constant(false)), "read-aloud-off")
+            row(SettingsRow(symbol: "graduationcap", tint: Color(red: 0.55, green: 0.42, blue: 0.95),
+                            title: "Learn new commands from what I ask (uses the cloud model)",
+                            detail: SettingsText.learnDetail) {
+                Toggle("", isOn: .constant(false)).toggleStyle(.switch).labelsHidden()
+            }, "learn-off")
+            row(SettingsRow(symbol: "cpu", tint: Color(red: 0.35, green: 0.60, blue: 0.55), title: "Local decision model",
+                            detail: SettingsText.tier2Detail) {
+                Toggle("", isOn: .constant(false)).toggleStyle(.switch).labelsHidden().disabled(true)
+            }, "tier2-unknown")
+            do {
+                var d = RequestDisplay()
+                let panel = TypePanel(renderMode: true)
+                panel.prepareRender(expanded: false, text: "", result: d.reopened(shortcut: "⌥Space"), hover: false,
+                                    mode: .real, face: true)
+                if write(view: panel.renderView, appearance: appearance, dark: scheme == .dark,
+                         to: dir.appendingPathComponent("pill-reopened-\(schemeName).png")) { written += 1 }
+            }
             // Reflex's yarn ball: at rest with its strand, mid-roll, patted
             // (squashed) and hopping, with a label, the still form for
             // reduced motion; on a plain and a busy background, real size
@@ -190,6 +207,20 @@ enum RenderUI {
                     if write(view: box, appearance: appearance, dark: scheme == .dark,
                              to: dir.appendingPathComponent(name), scale: scale) { written += 1 }
                 }
+            }
+            // The string leaving the pill for targets in eight directions
+            // (the pill in the middle of the canvas, the ball arrived).
+            let dirs: [(String, CGFloat, CGFloat)] = [
+                ("n", 0, 1), ("ne", 1, 1), ("e", 1, 0), ("se", 1, -1),
+                ("s", 0, -1), ("sw", -1, -1), ("w", -1, 0), ("nw", -1, 1),
+            ]
+            for (name, dx, dy) in dirs {
+                let canvas = CGSize(width: 860, height: 560)
+                let c = CGPoint(x: canvas.width / 2, y: canvas.height / 2)
+                let target = CGPoint(x: c.x + dx * 330, y: c.y + dy * 210)
+                let v = tetherView(.arrived, canvas: canvas, target: target, pillCentre: c)
+                if write(view: v, appearance: appearance, dark: scheme == .dark,
+                         to: dir.appendingPathComponent("tether-dir-\(name)-\(schemeName).png")) { written += 1 }
             }
             // Reflex's face: every expression, at real size and at 4x.
             let faces: [(String, BuddyExpression, DisplayLine?, Mode, Bool)] = [
@@ -482,17 +513,34 @@ enum RenderUI {
     /// A screen-like canvas with the pill at the bottom centre and the yarn
     /// ball tied to its cat, at a moment of a run simulated as the window
     /// does it (YarnPointer and YarnLine at 120 steps a second).
-    static func tetherView(_ scene: TetherScene) -> NSView {
-        let canvas = CGSize(width: 760, height: 420)
+    /// Where the string leaves the pill for a target, in the canvas.
+    static func tie(_ panel: TypePanel, pill: NSView, toward target: CGPoint) -> YarnTie {
+        let o = pill.frame.origin
+        let local = panel.yarnTieInRoot(toward: CGPoint(x: target.x - o.x, y: target.y - o.y))
+        return YarnTie(point: CGPoint(x: local.point.x + o.x, y: local.point.y + o.y),
+                       pill: local.pill.offsetBy(dx: o.x, dy: o.y))
+    }
+
+    /// `target` and `pillCentre` default to the tether scenes' (a far
+    /// target up and right, the pill at the bottom centre).
+    static func tetherView(_ scene: TetherScene, canvas: CGSize = CGSize(width: 760, height: 420),
+                           target customTarget: CGPoint? = nil, pillCentre: CGPoint? = nil) -> NSView {
         let box = NSView(frame: NSRect(origin: .zero, size: canvas))
         let panel = TypePanel(renderMode: true)
         panel.prepareRender(expanded: false, text: "", result: DisplayLine(text: "Working…", style: .progress, hideAfter: nil),
                             hover: false, mode: .real, face: true, buddy: .thinking)
         let pill = panel.renderView
-        pill.frame.origin = CGPoint(x: ((canvas.width - pill.bounds.width) / 2).rounded(), y: 16)
-        let paw = panel.yarnAnchorInRoot(side: 1)
-        let anchor = CGPoint(x: pill.frame.minX + paw.x, y: pill.frame.minY + paw.y)
-        let target = CGPoint(x: canvas.width - 150, y: canvas.height - 70)
+        func placePill() {
+            if let c = pillCentre {
+                pill.frame.origin = CGPoint(x: (c.x - pill.bounds.width / 2).rounded(), y: (c.y - pill.bounds.height / 2).rounded())
+            } else {
+                pill.frame.origin = CGPoint(x: ((canvas.width - pill.bounds.width) / 2).rounded(), y: 16)
+            }
+        }
+        placePill()
+        let target = customTarget ?? CGPoint(x: canvas.width - 150, y: canvas.height - 70)
+        let tie = tie(panel, pill: pill, toward: target)
+        let anchor = tie.point
         let reduced = scene == .reduced
         var run = YarnPointer()
         let dt = 1.0 / 120
@@ -507,7 +555,7 @@ enum RenderUI {
                 t += dt
                 frame = run.tick(now: t, anchor: anchor)
                 let b = CGPoint(x: frame.position.x + frame.pose.shift, y: frame.position.y + frame.pose.lift)
-                line.step(anchor: anchor, ball: b, dt: dt)
+                line.step(anchor: anchor, ball: b, dt: dt, avoid: tie.pill.insetBy(dx: -0.5, dy: -0.5))
             }
         }
         let glide = GhostCursor.Glide(from: anchor, to: target, reduced: false).duration
@@ -532,11 +580,12 @@ enum RenderUI {
         } else {
             v.strand = line.points
         }
+        v.occluder = tie.pill
         // The cat watches its ball.
         panel.prepareRender(expanded: false, text: "", result: DisplayLine(text: "Working…", style: .progress, hideAfter: nil),
                             hover: false, mode: .real, face: true, buddy: .thinking,
                             watch: reduced ? nil : Buddy.watch(ball: frame.position, face: anchor))
-        pill.frame.origin = CGPoint(x: ((canvas.width - pill.bounds.width) / 2).rounded(), y: 16)
+        placePill()
         box.addSubview(pill)
         box.addSubview(v)
         return box
@@ -556,9 +605,9 @@ enum RenderUI {
         panel.prepareRender(expanded: false, text: "", result: nil, hover: false, mode: .real, face: true, buddy: .idle)
         let pill = panel.renderView
         pill.frame.origin = CGPoint(x: 40, y: 16)
-        let paw = panel.yarnAnchorInRoot(side: 1)
-        let anchor = CGPoint(x: pill.frame.minX + paw.x, y: pill.frame.minY + paw.y)
         let rest = ShowMe.rest(for: send, below: send.minY)
+        let tie = tie(panel, pill: pill, toward: rest)
+        let anchor = tie.point
         var run = YarnPointer()
         run.point(to: rest, action: .focus, anchor: tied ? anchor : nil, pointer: CGPoint(x: 600, y: 60), screens: [],
                   reduced: false, now: 0, hold: true)
@@ -570,7 +619,7 @@ enum RenderUI {
         while t < 2 {
             t += 1.0 / 120
             frame = run.tick(now: t, anchor: tied ? anchor : nil)
-            if tied { line.step(anchor: anchor, ball: frame.position, dt: 1.0 / 120) }
+            if tied { line.step(anchor: anchor, ball: frame.position, dt: 1.0 / 120, avoid: tie.pill) }
             else { tail.step(head: frame.position, dt: 1.0 / 120) }
         }
         let v = GhostCursorView(frame: NSRect(origin: .zero, size: canvas))
@@ -580,6 +629,7 @@ enum RenderUI {
         v.ring = send
         v.label = ShowMe.caption(Annotation(x: 0, y: 0, w: 1, h: 1, label: "Send", step: 1, total: 3))
         v.strand = tied ? line.points : tail.points
+        if tied { v.occluder = tie.pill }
         panel.prepareRender(expanded: false, text: "", result: nil, hover: false, mode: .real, face: true, buddy: .idle,
                             watch: Buddy.watch(ball: frame.position, face: anchor))
         pill.frame.origin = CGPoint(x: 40, y: 16)

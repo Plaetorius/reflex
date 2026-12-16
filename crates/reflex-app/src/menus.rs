@@ -108,9 +108,15 @@ pub struct MenuGate {
     pub scope: crate::confirms::Scope,
 }
 
-impl reflex_types::SafetyGate for MenuGate {
-    fn assess(&self, input: &reflex_types::GateInput) -> reflex_types::GateDecision {
-        let mut d = self.inner.assess(input);
+impl MenuGate {
+    /// The inner gate's decision, made to ask for any step but a launch of
+    /// a menu routine's run. Only ever stricter: a confirm stays a confirm,
+    /// reasons and countdown are kept.
+    fn tighten(
+        &self,
+        input: &reflex_types::GateInput,
+        mut d: reflex_types::GateDecision,
+    ) -> reflex_types::GateDecision {
         let menu = self
             .scope
             .lock()
@@ -124,6 +130,22 @@ impl reflex_types::SafetyGate for MenuGate {
             d.verdict = reflex_types::Verdict::Confirm;
         }
         d
+    }
+}
+
+impl reflex_types::SafetyGate for MenuGate {
+    fn assess(&self, input: &reflex_types::GateInput) -> reflex_types::GateDecision {
+        self.tighten(input, self.inner.assess(input))
+    }
+
+    /// The context goes to the inner gate as is; this gate's own rule
+    /// applies on top.
+    fn assess_in(
+        &self,
+        input: &reflex_types::GateInput,
+        context: &reflex_types::GateContext,
+    ) -> reflex_types::GateDecision {
+        self.tighten(input, self.inner.assess_in(input, context))
     }
 }
 
@@ -305,6 +327,31 @@ impl MenuScanner {
         }
     }
 
+    /// The bundle id and version `app` reports now, in the same form as
+    /// its menu scans (`plist:<hash>` by default). `None` for Reflex
+    /// itself or an app whose version cannot be told.
+    pub fn current_version(&self, app: &AppId) -> Option<(String, String)> {
+        if is_reflex(app) || app.as_str().trim().is_empty() {
+            return None;
+        }
+        let installed = self.installed(app);
+        let version = self.version_of(&installed)?;
+        Some((installed.bundle_id, version))
+    }
+
+    /// Notes `version` for `bundle_id` with the store. `None` when the
+    /// loader keeps no versions or the store refused.
+    pub fn note_version(
+        &self,
+        bundle_id: &str,
+        version: &str,
+    ) -> Option<reflex_store::VersionChange> {
+        self.loader
+            .note_app_version(bundle_id, version)
+            .ok()
+            .flatten()
+    }
+
     fn failed_lately(&self, app: &AppId) -> bool {
         self.failed
             .lock()
@@ -383,6 +430,8 @@ impl MenuScanner {
         let stored = self
             .loader
             .add_menu_scan(&installed.bundle_id, &version, &made)?;
+        // The scan's version is the app's version now.
+        let _ = self.loader.note_app_version(&installed.bundle_id, &version);
         let with_shortcut = made
             .routines
             .iter()
@@ -513,6 +562,64 @@ mod tests {
         fn assess(&self, _i: &reflex_types::GateInput) -> reflex_types::GateDecision {
             reflex_types::GateDecision::allow()
         }
+    }
+
+    /// Allows only with a native, fully read target; keeps the contexts.
+    #[derive(Default)]
+    struct Native(Mutex<Vec<reflex_types::GateContext>>);
+    impl reflex_types::SafetyGate for Native {
+        fn assess(&self, _i: &reflex_types::GateInput) -> reflex_types::GateDecision {
+            reflex_types::GateDecision {
+                verdict: reflex_types::Verdict::Confirm,
+                reasons: vec!["unknown target".into()],
+                countdown_ms: 5000,
+            }
+        }
+        fn assess_in(
+            &self,
+            i: &reflex_types::GateInput,
+            c: &reflex_types::GateContext,
+        ) -> reflex_types::GateDecision {
+            self.0.lock().unwrap().push(c.clone());
+            if c.in_web_area == Some(false) {
+                reflex_types::GateDecision::allow()
+            } else {
+                self.assess(i)
+            }
+        }
+    }
+
+    #[test]
+    fn the_context_reaches_the_inner_gate_and_never_relaxes_it() {
+        use reflex_types::{GateContext, SafetyGate, Verdict};
+        let scope: crate::confirms::Scope = Default::default();
+        let inner = Arc::new(Native::default());
+        let gate = MenuGate {
+            inner: inner.clone(),
+            scope: scope.clone(),
+        };
+        let native = GateContext {
+            bundle_id: Some("dev.reflex.fixture".into()),
+            in_web_area: Some(false),
+        };
+        let press = input(StepAction::Press("cmd+k".into()));
+        // Outside a menu run: the inner gate's own answer, with its context.
+        assert_eq!(gate.assess_in(&press, &native).verdict, Verdict::Allow);
+        assert_eq!(inner.0.lock().unwrap().last(), Some(&native));
+        let unknown = GateContext::default();
+        let d = gate.assess_in(&press, &unknown);
+        assert_eq!(d.verdict, Verdict::Confirm, "never more lenient");
+        assert_eq!(d.countdown_ms, 5000);
+        // In a menu run: asks even where the inner gate allows.
+        *scope.lock().unwrap() = Some(crate::confirms::RunScope {
+            routine: reflex_types::RoutineId::from("menu.x.y"),
+            eligible: false,
+            menu: Some(crate::confirms::MenuPrompt {
+                app: "Fixture".into(),
+                item: "Zoom In".into(),
+            }),
+        });
+        assert_eq!(gate.assess_in(&press, &native).verdict, Verdict::Confirm);
     }
 
     fn input(action: StepAction) -> reflex_types::GateInput {

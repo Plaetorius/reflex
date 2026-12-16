@@ -131,7 +131,7 @@ fn harness_with(activations: Option<Arc<Activations>>) -> H {
             item(&["View", "Go Back"], Some("cmd+[")),
         ],
     );
-    loader.add_menu_scan(BRAVE, "1", &made).unwrap();
+    loader.add_menu_scan(BRAVE, "1.0", &made).unwrap();
     let version_of: VersionOf = Arc::new(|_| Some("1.0".to_string()));
     parts.loader = loader.clone();
     parts.source = source.clone();

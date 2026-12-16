@@ -177,7 +177,10 @@ fn an_empty_list_plans_nowhere_and_sends_nothing() {
     let mut h = harness(ExecMode::Drive, true, &p, &[]);
     let r = h.typed(UNMATCHED);
     assert!(!r.ok);
-    assert_eq!(r.outcome.as_deref(), Some(reflex_app::outcome::NO_MATCH));
+    assert_eq!(
+        r.outcome.as_deref(),
+        Some(reflex_app::outcome::PLAN_NOT_ALLOWED)
+    );
     assert_eq!(p.connect_attempts(), 0, "not even connected");
     assert!(p.texts().is_empty() && p.inputs().is_empty());
     assert!(h.world.action_log().is_empty());
@@ -191,7 +194,10 @@ fn another_app_in_front_is_refused_before_anything_is_sent() {
     *h.source.front.lock().unwrap() = Some(AppId::from(OTHER));
     let r = h.typed(UNMATCHED);
     assert!(!r.ok);
-    assert_eq!(r.outcome.as_deref(), Some(reflex_app::outcome::NO_MATCH));
+    assert_eq!(
+        r.outcome.as_deref(),
+        Some(reflex_app::outcome::PLAN_NOT_ALLOWED)
+    );
     assert_eq!(p.connect_attempts(), 0);
     assert_eq!(p.commits(), 0);
     assert!(
@@ -239,9 +245,10 @@ fn a_goal_that_never_holds_is_a_failure() {
     let mut h = harness(ExecMode::Drive, false, &p, &[FIXTURE_BUNDLE]);
     let r = h.typed(UNMATCHED);
     assert!(!r.ok, "{r:?}");
-    assert!(
-        !reflex_app::outcome::is_success(r.outcome.as_deref().unwrap_or("")),
-        "{r:?}"
+    assert_eq!(
+        r.outcome.as_deref(),
+        Some(reflex_app::outcome::CHECK_FAILED),
+        "the planner's goal error is a failed check: {r:?}"
     );
     assert!(
         matches!(h.last_status(), Some(Status::Failed(why)) if why.contains("goal did not hold")),

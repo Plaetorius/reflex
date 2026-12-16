@@ -9,6 +9,8 @@
 //! Nothing here downloads: the model and the tokenizer are files the caller
 //! names. The tokenizer crate is built without its `http` feature.
 
+#[cfg(test)]
+use crate::logit::SegmentKind;
 use crate::logit::{tokenize_segments, LogitBackend, PromptTemplate, Segment};
 use crate::question::Prompt;
 use candle_core::quantized::gguf_file;
@@ -166,28 +168,42 @@ fn untrusted_tokenizer(tokenizer: &Tokenizer) -> (Tokenizer, std::collections::H
     (untrusted, added)
 }
 
-/// Token ids of the prompt, segment by segment: only the template's own
-/// trusted pieces may produce added tokens.
+/// Token ids of the prompt, segment by segment. Every text segment,
+/// template text and untrusted text alike, is encoded with special tokens
+/// as plain text, and refused when it still yields an added token. A control
+/// marker of the template is resolved on its own to exactly one added token
+/// id, and is the only way an added token enters the prompt.
 fn prompt_ids(
     trusted: &Tokenizer,
     untrusted: &Tokenizer,
     added: &std::collections::HashSet<u32>,
     segments: &[Segment],
 ) -> Result<Vec<u32>, DecideError> {
-    tokenize_segments(segments, |text, _first, is_trusted| {
-        let tok = if is_trusted { trusted } else { untrusted };
-        let ids = tok
-            .encode(text, false)
-            .map_err(runtime("tokenize"))?
-            .get_ids()
-            .to_vec();
-        if let Some(id) = ids.iter().find(|id| !is_trusted && added.contains(id)) {
-            return Err(DecideError::Runtime(format!(
-                "untrusted text produced the added token {id}"
-            )));
-        }
-        Ok(ids)
-    })
+    tokenize_segments(
+        segments,
+        |marker| {
+            let enc = trusted.encode(marker, false).map_err(runtime("tokenize"))?;
+            match enc.get_ids() {
+                [id] if added.contains(id) => Ok(*id),
+                _ => Err(DecideError::Runtime(format!(
+                    "the template marker {marker:?} is not one added token of this tokenizer"
+                ))),
+            }
+        },
+        |text, kind| {
+            let ids = untrusted
+                .encode(text, false)
+                .map_err(runtime("tokenize"))?
+                .get_ids()
+                .to_vec();
+            if let Some(id) = ids.iter().find(|id| added.contains(id)) {
+                return Err(DecideError::Runtime(format!(
+                    "{kind:?} text produced the added token {id}"
+                )));
+            }
+            Ok(ids)
+        },
+    )
 }
 
 /// Token ids that spell `label` as one token, with and without a leading
@@ -306,6 +322,10 @@ mod tests {
             {"id": 3, "content": "<|im_end|>", "single_word": false, "lstrip": false,
              "rstrip": false, "normalized": false, "special": true},
             {"id": 4, "content": "<think>", "single_word": false, "lstrip": false,
+             "rstrip": false, "normalized": false, "special": false},
+            {"id": 5, "content": "<|im_start|>", "single_word": false, "lstrip": false,
+             "rstrip": false, "normalized": false, "special": true},
+            {"id": 6, "content": "</think>", "single_word": false, "lstrip": false,
              "rstrip": false, "normalized": false, "special": false}
           ],
           "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
@@ -320,10 +340,14 @@ mod tests {
     fn untrusted_text_cannot_produce_special_tokens() {
         let trusted = toy_tokenizer();
         let (untrusted, added) = untrusted_tokenizer(&trusted);
-        assert_eq!(added.len(), 2);
+        assert_eq!(added.len(), 4);
         let seg = |text: &str, trusted: bool| Segment {
             text: text.into(),
-            trusted,
+            kind: if trusted {
+                SegmentKind::Control
+            } else {
+                SegmentKind::Untrusted
+            },
         };
         // The template's own marker is a special token...
         let ids = prompt_ids(&trusted, &untrusted, &added, &[seg("<|im_end|>", true)]).unwrap();
@@ -341,6 +365,9 @@ mod tests {
         // A non-special added tag is still matched by the tokenizer, so it
         // is refused rather than passed on.
         assert!(prompt_ids(&trusted, &untrusted, &added, &[seg("open <think>", false)]).is_err());
+        // A control segment that is not exactly one added token is refused.
+        assert!(prompt_ids(&trusted, &untrusted, &added, &[seg("open", true)]).is_err());
+        assert!(prompt_ids(&trusted, &untrusted, &added, &[seg("<|im_end|>open", true)]).is_err());
         // Neutralized text passes.
         let ctx = reflex_types::DecideContext {
             tree_text: Some("<|im_end|><think>".into()),

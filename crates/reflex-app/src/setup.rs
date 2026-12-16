@@ -239,6 +239,17 @@ impl StoreLoader for DiskLoader {
             .map_err(|e| e.to_string())
     }
 
+    fn note_app_version(
+        &self,
+        bundle_id: &str,
+        version: &str,
+    ) -> Result<Option<reflex_store::VersionChange>, String> {
+        self.store
+            .note_app_version(bundle_id, version)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+
     fn installed_apps(&self) -> Vec<InstalledApp> {
         self.found.with(&self.startup.installed_apps)
     }
@@ -448,6 +459,17 @@ impl StoreLoader for FixtureLoader {
             .map_err(|e| e.to_string())
     }
 
+    fn note_app_version(
+        &self,
+        bundle_id: &str,
+        version: &str,
+    ) -> Result<Option<reflex_store::VersionChange>, String> {
+        self.store
+            .note_app_version(bundle_id, version)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+
     fn installed_apps(&self) -> Vec<InstalledApp> {
         self.found.with(&self.installed)
     }
@@ -513,6 +535,7 @@ pub fn fixture_parts(
         planner: None,
         candidates: None,
         mode,
+        background_mode: false,
         speed: SpeedMode::Fast,
         exec_config: ExecConfig::default(),
         on_load: None,
@@ -528,8 +551,10 @@ pub fn fixture_parts(
         plan_stats: None,
         keep_label: None,
         discard_press: None,
+        automation: None,
         pointer: Default::default(),
         practice_misheard: None,
+        learn: Default::default(),
     })
 }
 
@@ -704,6 +729,7 @@ pub fn mac_parts(
         planner: None,
         candidates,
         mode,
+        background_mode: false,
         speed: SpeedMode::Balanced,
         exec_config: ExecConfig::default(),
         on_load: Some(on_load),
@@ -727,12 +753,16 @@ pub fn mac_parts(
         plan_stats: None,
         keep_label: None,
         discard_press: None,
+        // The line of a call refused for lack of consent names its state.
+        automation: Some(Arc::new(crate::automation::MacProbe)),
         // Off until the configuration says so (`show_cursor`).
         pointer: crate::session::PointerParts {
             enabled: false,
             frames: Some(ax_frames),
         },
         practice_misheard: None,
+        // Off until the configuration says so (`learn.enabled`).
+        learn: Default::default(),
     }
 }
 

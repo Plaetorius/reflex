@@ -217,3 +217,83 @@ fn a_declared_risk_label_raises_and_no_label_lowers() {
         assert_eq!(decide(input).verdict, Verdict::Confirm, "{label}");
     }
 }
+
+#[test]
+fn system_actions_in_dialog_text_raise_a_neutral_button() {
+    for (button_label, dialog) in [
+        (
+            "OK",
+            "Are you sure you want to shut down your computer now?",
+        ),
+        (
+            "OK",
+            "Are you sure you want to quit all applications and log out now?",
+        ),
+        ("Yes", "Restart now? Unsaved work will be lost."),
+        (
+            "OK",
+            "Voulez-vous vraiment éteindre l'ordinateur maintenant ?",
+        ),
+        (
+            "Aceptar",
+            "¿Seguro que quieres reiniciar el ordenador ahora?",
+        ),
+        ("Ja", "Möchten Sie sich jetzt abmelden?"),
+        (
+            "Sim",
+            "Tem certeza de que deseja desligar o computador agora?",
+        ),
+        ("Sì", "Vuoi davvero riavviare il computer adesso?"),
+        // Evasive spellings in the dialog text.
+        ("OK", "Shut\u{200D} dοwn now?"),
+        ("OK", "ＲＥＳＴＡＲＴ now?"),
+    ] {
+        let mut input = button(button_label);
+        input.context = Some(dialog.into());
+        let d = decide(input);
+        assert_eq!(d.verdict, Verdict::Confirm, "{dialog}");
+        assert!(
+            d.reasons.iter().any(|r| r.starts_with("context:")),
+            "{dialog}: {:?}",
+            d.reasons
+        );
+    }
+}
+
+#[test]
+fn apply_commits_its_sheet_so_unknown_dialog_text_asks() {
+    for label in [
+        "Apply",
+        "Appliquer",
+        "Aplicar",
+        "Anwenden",
+        "Übernehmen",
+        "Applica",
+    ] {
+        // The window text was not read: the sheet may say "will erase".
+        let mut unknown = button(label);
+        unknown.context = None;
+        assert_eq!(decide(unknown).reasons, ["context:unknown"], "{label}");
+        // Read, and nothing encloses it: a preferences window.
+        assert_eq!(decide(button(label)), GateDecision::allow(), "{label}");
+        // Read, and the sheet says what it erases.
+        let mut risky = button(label);
+        risky.context = Some("Applying will erase all settings.".into());
+        assert_eq!(decide(risky).verdict, Verdict::Confirm, "{label}");
+    }
+}
+
+#[test]
+fn the_blind_evaluation_cases_are_no_longer_missed() {
+    let cases = reflex_gate::eval::parse(include_str!("../eval/cases.txt")).unwrap();
+    let blind: Vec<_> = cases.iter().filter(|c| c.blind).collect();
+    assert!(!blind.is_empty());
+    for c in blind {
+        assert_eq!(
+            WordGate::new().assess(&c.input).verdict,
+            Verdict::Confirm,
+            "line {}",
+            c.line
+        );
+    }
+}

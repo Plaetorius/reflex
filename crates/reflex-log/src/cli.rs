@@ -12,9 +12,10 @@ use crate::record::Source;
 use crate::recorder::{forget, hash_from_env};
 use crate::report;
 use crate::report::{render_text, Report};
+use crate::resolutions::ResolutionLog;
 use crate::sound;
 use crate::store::{Log, Store};
-use crate::store::{CORRECTIONS_FILE, SOUNDS_FILE};
+use crate::store::{CORRECTIONS_FILE, RESOLUTIONS_FILE, SOUNDS_FILE};
 use crate::tail::{tail, TailOptions};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -49,7 +50,8 @@ COMMANDS:
                                --prune keeps only the newest N (default 200) samples per
                                routine and per entity, and runs only when asked
     forget [--yes]             delete the request log and everything beside it: sounds.jsonl,
-                               corrections.jsonl, actions.jsonl and the hash salt
+                               corrections.jsonl, resolutions.jsonl, actions.jsonl and the
+                               hash salt
                                (asks first without --yes)
     export                     print all records as JSONL
     help                       print this help
@@ -429,7 +431,15 @@ fn execute<R: BufRead, O: Write, E: Write>(
                     "warning: corrections line {line} skipped: {reason} (the line is kept in the file)"
                 );
             }
-            let report = Report::build_with(&log, &corrections);
+            let resolutions =
+                ResolutionLog::load(&Store::new(store.path().with_file_name(RESOLUTIONS_FILE)))?;
+            for (line, reason) in &resolutions.corrupt {
+                let _ = writeln!(
+                    err,
+                    "warning: resolutions line {line} skipped: {reason} (the line is kept in the file)"
+                );
+            }
+            let report = Report::build_full(&log, &corrections, &resolutions);
             let text = if json {
                 report.to_json() + "\n"
             } else {

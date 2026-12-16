@@ -14,6 +14,9 @@
 //! - [`WindowControl`] and [`perform`]: direct window actions (minimize,
 //!   full screen, close, raise) and hiding an app, each with a typed error
 //!   that says when to fall back to keys and a post-state to check.
+//!   [`WithWindows`] adds fake windows and hidden flags to any source, so
+//!   `window.minimized`, `window.full_screen` and `hidden(app)` can be
+//!   checked in tests.
 //! - [`FrameReader`]: the on-screen [`Frame`] of one element, read on
 //!   demand and never stored in a tree ([`FakeFrames`] for tests).
 //! - [`dialog_context`]: the dialog text around an element that the safety
@@ -67,7 +70,7 @@ pub use scan::{scan_url_schemes, AppSchemes, ScanReport, SkippedBundle};
 pub use walk::{Cut, CutReason};
 pub use windows::{
     perform, perform_hide, FakeWindow, FakeWindowRef, FakeWindows, Performed, WindowAction,
-    WindowControl, WindowError, WindowState,
+    WindowControl, WindowError, WindowState, WithWindows,
 };
 
 #[cfg(target_os = "macos")]
