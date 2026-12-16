@@ -1064,9 +1064,23 @@ impl Tier1 {
         if stripped.is_empty() || stripped.len() == words.len() {
             return Ok(None);
         }
+        // The words without the negation, and the words after each
+        // negation: `it's not close brave` negates `close brave`.
+        let mut tries: Vec<Vec<String>> = vec![stripped];
+        for (i, w) in words.iter().enumerate() {
+            if is_negation(w) && i + 1 < words.len() {
+                let after = without_negations(&words[i + 1..]);
+                if !after.is_empty() && !tries.contains(&after) {
+                    tries.push(after);
+                }
+            }
+        }
         for c in self.routines.iter().filter(|c| c.active()) {
             for t in &c.triggers {
-                if align(t, &stripped, &self.vocab, false, None).is_some() {
+                if tries
+                    .iter()
+                    .any(|w| align(t, w, &self.vocab, false, None).is_some())
+                {
                     return Ok(Some(Tier1Outcome::Vetoed {
                         routine: c.routine.id.clone(),
                         rule: format!("negation {neg:?} negates trigger {:?}", t.text),

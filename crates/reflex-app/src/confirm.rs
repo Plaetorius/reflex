@@ -15,14 +15,11 @@ use std::time::{Duration, Instant};
 /// last instant still counts. The prompt itself closes at the countdown.
 pub const ANSWER_GRACE: Duration = Duration::from_millis(250);
 
-/// The countdown for a decision: the gate's, or `fallback` when it gives
-/// none.
-pub fn countdown_of(decision: &GateDecision, fallback: Duration) -> Duration {
-    if decision.countdown_ms > 0 {
-        Duration::from_millis(decision.countdown_ms)
-    } else {
-        fallback
-    }
+/// The countdown for a decision: the longer of the gate's and the
+/// configured one. The gate's default (3 s) is too short to read a prompt
+/// and reach for Return after speaking, so the configured value is a floor.
+pub fn countdown_of(decision: &GateDecision, configured: Duration) -> Duration {
+    Duration::from_millis(decision.countdown_ms).max(configured)
 }
 
 /// One confirmation for a user interface to show.
@@ -171,13 +168,19 @@ mod tests {
     #[test]
     fn timeout_is_a_no() {
         let (tx, rx) = mpsc::channel();
-        let c = ChannelConfirmer::new(tx, Duration::from_secs(5));
+        let c = ChannelConfirmer::new(tx, Duration::from_millis(20));
         let started = Instant::now();
         assert!(!c.confirm("send hello", &decision(50)));
         assert!(started.elapsed() < Duration::from_secs(2));
-        // The request reached the interface with the gate's countdown.
+        // The request reached the interface with the gate's countdown,
+        // which is the longer of the two here.
         let req = rx.try_recv().unwrap();
         assert_eq!(req.countdown, Duration::from_millis(50));
+        // The configured countdown is a floor under the gate's.
+        assert_eq!(
+            countdown_of(&decision(50), Duration::from_secs(15)),
+            Duration::from_secs(15)
+        );
         assert_eq!(req.reasons, vec!["word:send".to_owned()]);
     }
 

@@ -396,7 +396,7 @@ impl Default for Config {
             start_mode: StartMode::Dry,
             fallback: Fallback::default(),
             overlay: Overlay::default(),
-            confirm_countdown_ms: 8000,
+            confirm_countdown_ms: 15000,
             project_dirs: Vec::new(),
             menus: Menus::default(),
         }
@@ -442,9 +442,9 @@ overlay:
   position: top        # top or bottom of the main screen
   linger_ms: 2500      # how long a result stays before it fades
 
-# Countdown of the confirm prompt, when the safety gate gives none.
+# Shortest countdown of the confirm prompt (the safety gate may ask for longer).
 # Running out always cancels.
-confirm_countdown_ms: 8000
+confirm_countdown_ms: 15000
 
 # Project folders. When the frontmost window's title names one, its
 # dependency and repository names help correct what you said.

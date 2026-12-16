@@ -117,10 +117,13 @@ fn installed_apps_get_open_routines_and_hand_written_ones_win() {
         .iter()
         .find(|r| r.id.as_str() == "open.dev.example.notes")
         .expect("generated routine in all_routines");
-    assert_eq!(
-        notes.triggers,
-        OPEN_VERBS.map(|v| format!("{v} example notes"))
-    );
+    // "notes" is this app's distinct last word; "example" is shared with
+    // "Example Notes Copy", so it is nobody's.
+    let expected: Vec<String> = ["example notes", "notes"]
+        .iter()
+        .flat_map(|n| OPEN_VERBS.map(|v| format!("{v} {n}")))
+        .collect();
+    assert_eq!(notes.triggers, expected);
     assert_eq!(notes.verb.as_deref(), Some("open"));
     assert_eq!(notes.source, Source::AppMap);
     assert!(notes.validate().iter().all(|i| !i.fatal));
@@ -743,4 +746,50 @@ fn a_hand_written_open_takes_only_its_own_triggers_and_negatives() {
     assert!(!g[0].triggers.contains(&"focus vault".to_owned()));
     assert!(!g[0].triggers.contains(&"open vault".to_owned()));
     assert!(g[0].triggers.contains(&"go to vault".to_owned()));
+}
+
+#[test]
+fn short_names_drop_generic_words_and_use_distinct_words() {
+    let mut code = app("Code", "com.microsoft.VSCode");
+    code.path = PathBuf::from("Visual Studio Code.app");
+    let apps = [
+        app("Brave Browser", "com.brave.Browser"),
+        app("Google Chrome", "com.google.Chrome"),
+        app("Google Drive", "com.google.drivefs"),
+        app("T3 Code (Beta)", "com.t3tools.t3code"),
+        code,
+        app("Obsidian", "md.obsidian"),
+    ];
+    let open = open_routines(&apps, &[]);
+    let quit = quit_routines(&apps, &[]);
+    let owner = |rs: &[reflex_types::Routine], t: &str| -> Vec<String> {
+        rs.iter()
+            .filter(|r| r.triggers.iter().any(|x| x == t))
+            .map(|r| r.id.to_string())
+            .collect()
+    };
+    assert_eq!(owner(&quit, "close brave"), ["quit.com.brave.browser"]);
+    assert_eq!(owner(&open, "open brave"), ["open.com.brave.browser"]);
+    assert_eq!(owner(&quit, "quit chrome"), ["quit.com.google.chrome"]);
+    assert_eq!(owner(&open, "open drive"), ["open.com.google.drivefs"]);
+    assert_eq!(owner(&quit, "close t3 code"), ["quit.com.t3tools.t3code"]);
+    assert_eq!(owner(&open, "open code"), ["open.com.microsoft.vscode"]);
+    assert_eq!(
+        owner(&open, "open visual studio code"),
+        ["open.com.microsoft.vscode"]
+    );
+    // Shared by two apps and the full name of neither: nobody's.
+    assert!(owner(&open, "open google").is_empty());
+    assert!(owner(&quit, "quit google").is_empty());
+    // Too short or generic: never a name alone.
+    assert!(owner(&open, "open t3").is_empty());
+    assert!(owner(&open, "open browser").is_empty());
+    // A hand-written trigger keeps its routine.
+    let mut mine = open_routines(&[app("Brave Browser", "com.brave.Browser")], &[]).remove(0);
+    mine.id = RoutineId::from("mine.brave");
+    mine.triggers = vec!["open brave".into()];
+    mine.routes.clear();
+    let open = open_routines(&apps, &[mine]);
+    assert!(owner(&open, "open brave").is_empty());
+    assert_eq!(owner(&open, "go to brave"), ["open.com.brave.browser"]);
 }

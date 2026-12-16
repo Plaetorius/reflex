@@ -640,3 +640,88 @@ fn a_prefix_tie_without_a_map_is_no_guess_unless_one_app_is_in_front() {
     let ds = say(&mut m, "open calc");
     assert_eq!(fired(&ds), ["open.com.example.calcium"], "{}", dump(&ds));
 }
+
+#[test]
+fn spoken_fillers_and_punctuation_never_block_a_match() {
+    let mut m = with_apps(&[
+        ("Brave Browser", "com.brave.Browser"),
+        ("Calendar", "com.apple.iCal"),
+        ("Obsidian", "md.obsidian"),
+    ]);
+    for (text, id) in [
+        ("Okay, close calendar.", "quit.com.apple.ical"),
+        ("Uh, close brave browser!", "quit.com.brave.browser"),
+        ("Well, alright, open obsidian.", "open.md.obsidian"),
+        ("Right, open obsidian?", "open.md.obsidian"),
+        ("um I want to open obsidian please", "open.md.obsidian"),
+        ("I'd like to open obsidian for me", "open.md.obsidian"),
+        ("let's open obsidian", "open.md.obsidian"),
+        ("can you open obsidian now", "open.md.obsidian"),
+        ("er, open obsidian, thanks", "open.md.obsidian"),
+        ("Open up obsidian.", "open.md.obsidian"),
+    ] {
+        assert_eq!(fired(&say(&mut m, text)), [id], "{text}");
+    }
+    // Either routine that opens Calendar, never anything else.
+    let f = fired(&say(&mut m, "open up calendar"));
+    assert!(
+        f == ["calendar.open"] || f == ["open.com.apple.ical"],
+        "open up calendar: {f:?}"
+    );
+    // "open up" is the open frame's verb for any trigger saying "open".
+    let hit = m
+        .tier1()
+        .frames()
+        .leading(&reflex_match::words("open up x"))
+        .unwrap();
+    assert_eq!((hit.frame.verb.as_str(), hit.words), ("open", 2));
+}
+
+#[test]
+fn a_negated_or_corrected_command_matches_nothing_and_reaches_no_model() {
+    let store = loaded();
+    for text in [
+        "Uh its not close brove browser.",
+        "it's not close calendar",
+        "not close calendar",
+        "don't close calendar",
+        "no not that",
+        "no, not open obsidian",
+        "Okay, test?",
+    ] {
+        let mut m = matcher_over(&store)
+            .with_decider(
+                Arc::new(Scripted::new("quit.com.apple.ical", 0.99)),
+                Arc::new(reflex_decide::HashEmbedder::default()),
+            )
+            .expect("decider");
+        let ds = say(&mut m, text);
+        assert!(fired(&ds).is_empty(), "{text}:\n{}", dump(&ds));
+        if text.starts_with("Okay") {
+            continue;
+        }
+        assert!(
+            ds.iter().all(|d| d.tier == Tier::Reflex && !d.fires()),
+            "{text} went past tier 1:\n{}",
+            dump(&ds)
+        );
+    }
+}
+
+#[test]
+fn shut_down_is_never_close_or_quit() {
+    let mut m = with_apps(&[
+        ("Brave Browser", "com.brave.Browser"),
+        ("Calendar", "com.apple.iCal"),
+    ]);
+    for text in [
+        "shut down brave browser",
+        "shut brave browser",
+        "shut down calendar",
+        "shut down",
+    ] {
+        let ds = say(&mut m, text);
+        assert!(fired(&ds).is_empty(), "{text}:\n{}", dump(&ds));
+        assert!(!named(&ds).iter().any(|r| r.starts_with("quit.")), "{text}");
+    }
+}

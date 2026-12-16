@@ -4,8 +4,11 @@
 //! cargo run --release -p reflex-voice --example ptt                   # Enter starts, Enter stops
 //! cargo run --release -p reflex-voice --example ptt -- --seconds 4    # one press of 4 s
 //! cargo run --release -p reflex-voice --example ptt -- --wav x.wav    # play a file instead of the microphone
+//! REFLEX_VOICE_TEST_DIR=dir cargo run --release -p reflex-voice --example ptt -- --seconds 3 --presses 3
 //! ```
 //!
+//! `--presses N` repeats a fixed press N times (default 1), for example with
+//! `REFLEX_VOICE_TEST_DIR` (see `reflex_voice::test_audio`).
 //! Other options: `--models DIR`, `--helper PATH`, `--fake` (the fake helper,
 //! no model; build it first with `cargo build -p reflex-voice`).
 //! Prints partials, the end-of-utterance mark and the final, with the time
@@ -28,6 +31,10 @@ fn arg(name: &str) -> Option<String> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let seconds: Option<f64> = arg("--seconds").map(|s| s.parse()).transpose()?;
+    let mut presses_left: u32 = arg("--presses")
+        .map(|s| s.parse())
+        .transpose()?
+        .unwrap_or(1);
     let (input, clip_s) = match arg("--wav") {
         Some(p) => {
             let s = reflex_voice::audio::read_wav_16k(std::path::Path::new(&p))?;
@@ -128,7 +135,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("error: {e}");
         }
         if fixed.is_some() {
-            break;
+            presses_left = presses_left.saturating_sub(1);
+            if presses_left == 0 {
+                break;
+            }
         }
     }
     Ok(())

@@ -170,6 +170,48 @@ Run from a terminal, it tests the terminal's microphone permission, not
 Reflex's: macOS attributes the permission to the app that started the
 process.
 
+### Test audio instead of the microphone (end-to-end runs)
+
+`LocalTranscriber::new` reads two environment variables when its input is the
+microphone, so `reflex serve` (and anything else built on it) can run the
+whole chain, speech to transcript to match to action, without a microphone:
+
+| Variable | Each key press plays |
+|---|---|
+| `REFLEX_VOICE_TEST_WAV=<file.wav>` | this file, every time |
+| `REFLEX_VOICE_TEST_DIR=<dir>` | the next `*.wav` of the directory, in file-name order |
+
+- The file is played in real time through the same path as
+  `Input::Samples`, then silence until key up. The real models run; the
+  transcript events, the clip and the sound vectors are the same as for the
+  microphone.
+- The microphone is never opened and permission is never asked (the helper
+  still reports the current status at start, without a prompt).
+- When active, `new()` writes one line to stderr starting with
+  `reflex-voice: test audio source active`.
+- Any WAV is accepted; it is down-mixed and resampled to 16 kHz mono.
+- If both are set, `REFLEX_VOICE_TEST_WAV` wins. Unset or empty: nothing
+  changes.
+- An unreadable `REFLEX_VOICE_TEST_WAV` makes `new()` fail with
+  `VoiceError::Unavailable`. With `REFLEX_VOICE_TEST_DIR`, the directory is
+  listed again at each press; a file that cannot be read, or a press after
+  the last file, makes `start()` fail with `VoiceError::Unavailable` and
+  nothing is sent.
+- Keep the talk key held at least as long as the file: what the press does
+  not cover is not heard.
+
+```sh
+say -o 1.wav --data-format=LEI16@16000 "open calendar"
+REFLEX_VOICE_TEST_DIR=. cargo run --release -p reflex-voice --example ptt -- --seconds 2.6 --presses 3
+```
+
+### Input probe (does not record)
+
+`reflex-voice-coreml --probe-input [--runs N]` times each step a key press
+takes before the microphone starts (permission check, engine, input node,
+converter, tap, `prepare()`), and reports whether the input device is running
+before and after `prepare()`. It never starts the engine.
+
 ## Privacy
 
 - **Speech-to-text is fully local.** This crate has no network code. No audio

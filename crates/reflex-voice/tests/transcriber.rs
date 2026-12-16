@@ -388,3 +388,75 @@ fn tap_with_no_speech_has_no_sound_vectors() {
     assert_eq!(t.wait_utterance_sound(WAIT), None);
     assert_eq!(t.last_utterance_sound(), None);
 }
+
+/// Writes a 16 kHz mono WAV: `ms` of "speech" then 100 ms of silence.
+fn write_wav(path: &std::path::Path, ms: usize) {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 16_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(path, spec).unwrap();
+    for i in 0..(ms + 100) * 16 {
+        w.write_sample(if i < ms * 16 { 16_000i16 } else { 0 })
+            .unwrap();
+    }
+    w.finalize().unwrap();
+}
+
+#[test]
+fn test_dir_plays_the_next_wav_at_each_press_without_the_microphone() {
+    use reflex_voice::test_audio::{TestSource, TestWavs};
+    let dir = std::env::temp_dir().join(format!("reflex-voice-wavs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Name order, not creation order: b (1 word), a (2 words), c (3 words).
+    write_wav(&dir.join("c.wav"), 350);
+    write_wav(&dir.join("a.wav"), 150);
+    write_wav(&dir.join("b.wav"), 250);
+    std::fs::write(dir.join("notes.txt"), "not audio").unwrap();
+    // The microphone is denied: any press that used it would fail.
+    let t = fake(
+        &["--mic-status", "denied", "--script", "one two three"],
+        Input::Wavs(TestWavs::new(TestSource::Dir(dir.clone()))),
+    );
+    t.wait_ready(WAIT).unwrap();
+    let mut got = Vec::new();
+    for _ in 0..3 {
+        let rx = t.start().unwrap();
+        std::thread::sleep(Duration::from_millis(650));
+        t.stop();
+        let ev = collect(&rx);
+        assert_well_formed(&ev);
+        got.extend(finals(&ev));
+    }
+    assert_eq!(got, ["one", "one two", "one two three"]);
+    assert_eq!(t.take_error(), None);
+    // After the last file the press is refused and nothing is sent.
+    match t.start() {
+        Err(VoiceError::Unavailable(m)) => assert!(m.contains("no .wav left"), "{m}"),
+        other => panic!("expected Unavailable, got {:?}", other.map(|_| ())),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_wav_plays_the_same_file_at_every_press() {
+    use reflex_voice::test_audio::{TestSource, TestWavs};
+    let dir = std::env::temp_dir().join(format!("reflex-voice-wav-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("open.wav");
+    write_wav(&file, 250);
+    let t = fake(
+        &["--mic-status", "denied"],
+        Input::Wavs(TestWavs::new(TestSource::File(file))),
+    );
+    t.wait_ready(WAIT).unwrap();
+    for _ in 0..2 {
+        let rx = t.start().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        t.stop();
+        assert_eq!(finals(&collect(&rx)), vec!["open slack".to_string()]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

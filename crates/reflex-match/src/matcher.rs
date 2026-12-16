@@ -25,7 +25,7 @@ use crate::escalate::{
     Clock, EscalateError, Escalation, EscalationRequest, Escalator, SystemClock,
 };
 use crate::frames::Frames;
-use crate::normalize::{is_negation, normalize};
+use crate::normalize::{is_correction, is_negation, normalize};
 use crate::plan::{cuts, only_opens_app, route_opens_app, sentence, AppNames};
 use crate::tier1::{PendingSlot, Tier1, Tier1Match, Tier1Outcome, Tier1Result};
 use crate::vocab::{
@@ -1124,6 +1124,20 @@ impl Matcher {
                         SlotValues::new(),
                         1.0,
                         "empty request".into(),
+                    ));
+                }
+                // A negation or correction that matches no command (`no not
+                // that`, `it's not close brave`) is not a command: it goes
+                // to no model and no plan.
+                if let Some(w) = req.words.iter().find(|w| is_correction(w)) {
+                    return Ok(self.decision(
+                        req,
+                        Tier::Reflex,
+                        Action::Nothing,
+                        None,
+                        SlotValues::new(),
+                        1.0,
+                        format!("tier 1: {w:?} takes the request back; not a command"),
                     ));
                 }
                 self.tier2(

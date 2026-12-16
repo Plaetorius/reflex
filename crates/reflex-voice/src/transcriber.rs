@@ -31,6 +31,10 @@ pub enum Input {
     /// then silence until `stop()`. For tests and for running without a
     /// microphone.
     Samples(Arc<[f32]>),
+    /// WAV files, one per press, played like [`Input::Samples`]. `new` uses
+    /// this instead of the microphone when `REFLEX_VOICE_TEST_WAV` or
+    /// `REFLEX_VOICE_TEST_DIR` is set (see [`crate::test_audio`]).
+    Wavs(crate::test_audio::TestWavs),
 }
 
 /// How to build a [`LocalTranscriber`].
@@ -162,7 +166,17 @@ impl LocalTranscriber {
     /// [`readiness`](Self::readiness)). Missing models are a
     /// [`VoiceError::Unavailable`] that names the download command; nothing is
     /// downloaded.
-    pub fn new(config: TranscriberConfig) -> Result<Self, VoiceError> {
+    pub fn new(mut config: TranscriberConfig) -> Result<Self, VoiceError> {
+        if matches!(config.input, Input::Microphone) {
+            if let Some(t) = crate::test_audio::TestWavs::from_env() {
+                // A single test file must be readable now, not at the first press.
+                if let crate::test_audio::TestSource::File(_) = t.source() {
+                    t.next_press()?;
+                }
+                eprintln!("{}", t.banner());
+                config.input = Input::Wavs(t);
+            }
+        }
         let helper = match config.helper {
             Some(h) if h.is_file() => h,
             Some(h) => {
@@ -608,7 +622,7 @@ impl Inner {
         let Some(p) = st.proc.as_mut() else { return };
         let result = match &self.input {
             Input::Microphone => write_frame(&p.stdin, &protocol::frame(protocol::MIC_STOP, &[])),
-            Input::Samples(_) => {
+            Input::Samples(_) | Input::Wavs(_) => {
                 let mut w = lock(&p.stdin);
                 if let Some(stop) = p.feeder_stop.take() {
                     stop.store(true, Ordering::SeqCst);
@@ -640,19 +654,25 @@ impl Transcriber for LocalTranscriber {
         let Some(p) = st.proc.as_mut() else {
             return Err(VoiceError::Runtime("speech helper is not running".into()));
         };
-        match &inner.input {
-            Input::Microphone => {
+        // The test files are read before anything is sent, so a bad file
+        // fails this press cleanly.
+        let played: Option<Arc<[f32]>> = match &inner.input {
+            Input::Microphone => None,
+            Input::Samples(samples) => Some(Arc::clone(samples)),
+            Input::Wavs(w) => Some(Arc::from(w.next_press()?.1)),
+        };
+        match played {
+            None => {
                 write_frame(&p.stdin, &protocol::frame(protocol::MIC_START, &[]))?;
             }
-            Input::Samples(samples) => {
+            Some(samples) => {
                 write_frame(
                     &p.stdin,
                     &protocol::frame(protocol::BEGIN, &now_ms().to_le_bytes()),
                 )?;
                 let stop = Arc::new(AtomicBool::new(false));
                 p.feeder_stop = Some(Arc::clone(&stop));
-                let (samples, chunk, stdin) =
-                    (Arc::clone(samples), inner.chunk, Arc::clone(&p.stdin));
+                let (chunk, stdin) = (inner.chunk, Arc::clone(&p.stdin));
                 std::thread::spawn(move || feed(samples, chunk, stdin, stop));
             }
         }

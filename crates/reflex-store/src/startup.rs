@@ -677,12 +677,13 @@ impl SqliteStore {
 }
 
 /// At most this many spoken names per app, the full name first.
-pub const MAX_NAME_VARIANTS: usize = 4;
+pub const MAX_NAME_VARIANTS: usize = 6;
 
 /// Trailing words that name a release channel or edition, not the app:
 /// "T3 Code Beta" is also "t3 code".
-const RELEASE_WORDS: [&str; 8] = [
-    "beta", "alpha", "preview", "nightly", "canary", "dev", "insiders", "desktop",
+const RELEASE_WORDS: [&str; 11] = [
+    "beta", "alpha", "preview", "nightly", "canary", "dev", "insiders", "desktop", "browser",
+    "app", "client",
 ];
 
 /// Words too generic to name an app alone: a shortened name that is only
@@ -803,6 +804,27 @@ pub(crate) fn name_variants(app: &InstalledApp) -> (Vec<String>, Vec<String>) {
             }
         }
     }
+    // The first and the last word of a name of several words, at least
+    // three letters and not a generic or release word ("google chrome" is
+    // also "google" and "chrome"). A word two apps would share is dropped
+    // by the collision rule.
+    let mut words_of_names: Vec<String> = Vec::new();
+    for v in &all {
+        let ws: Vec<&str> = v.split(' ').collect();
+        if ws.len() < 2 {
+            continue;
+        }
+        for w in [ws[0], ws[ws.len() - 1]] {
+            let ok = w.chars().count() >= 3
+                && w.chars().all(char::is_alphabetic)
+                && !GENERIC_WORDS.contains(&w)
+                && !RELEASE_WORDS.contains(&w);
+            if ok && !all.iter().any(|x| x == w) && !words_of_names.iter().any(|x| x == w) {
+                words_of_names.push(w.to_owned());
+            }
+        }
+    }
+    all.extend(words_of_names);
     // The full display name stays first.
     if let Some(first) = exact.first() {
         all.retain(|v| v != first);

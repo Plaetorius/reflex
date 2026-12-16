@@ -69,6 +69,10 @@
 //       are never compared.
 //   --check-mic: print the microphone permission status as one mic line and exit.
 //       Never prompts and never opens the microphone.
+//   --probe-input [--runs N]: times what a key press does before the microphone
+//       starts (permission check, engine, input format, converter, tap, prepare)
+//       N times (default 5), and whether the input device is running before and
+//       after prepare(). Never starts the engine: nothing is recorded.
 //   --self-test [--seconds N]: records N s (default 3) from the default input, prints
 //       partials, final, timings, input device and permission, and exits. Writes nothing
 //       to disk. Models from $REFLEX_MODELS_DIR or ~/Library/Caches/Reflex/models.
@@ -648,6 +652,86 @@ final class Mic: @unchecked Sendable {
     }
 }
 
+// MARK: - Input probe
+
+/// Whether any process has the default input device's IO running, and its
+/// IO buffer size in frames.
+func inputDeviceState() -> (running: Bool?, bufferFrames: UInt32?, name: String) {
+    var dev = AudioDeviceID(0)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultInputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev) == noErr,
+        dev != 0
+    else { return (nil, nil, "none") }
+    var running = UInt32(0)
+    size = UInt32(MemoryLayout<UInt32>.size)
+    addr.mSelector = kAudioDevicePropertyDeviceIsRunningSomewhere
+    let r = AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &running) == noErr ? running != 0 : nil
+    var frames = UInt32(0)
+    size = UInt32(MemoryLayout<UInt32>.size)
+    addr.mSelector = kAudioDevicePropertyBufferFrameSize
+    addr.mScope = kAudioDevicePropertyScopeInput
+    let f = AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &frames) == noErr ? frames : nil
+    return (r, f, AVCaptureDevice.default(for: .audio)?.localizedName ?? "unknown")
+}
+
+/// `--probe-input [--runs N]`: the steps of `Mic.start` up to, not including,
+/// `engine.start()`, timed. Exit 0, or 4 without an input device.
+func probeInput() -> Int32 {
+    let runs = max(1, Int(arg("--runs") ?? "") ?? 5)
+    func ms(_ t0: DispatchTime) -> String {
+        String(format: "%.2f", Double(DispatchTime.now().uptimeNanoseconds - t0.uptimeNanoseconds) / 1e6)
+    }
+    let before = inputDeviceState()
+    say("input device: \(before.name), io buffer \(before.bufferFrames.map(String.init) ?? "?") frames, running somewhere: \(before.running.map(String.init) ?? "?")")
+    for run in 1...runs {
+        var line = "run \(run):"
+        var t = DispatchTime.now()
+        let status = micStatus()
+        line += " micStatus \(ms(t)) ms (\(status))"
+        t = DispatchTime.now()
+        let fresh = freshMicStatus()
+        line += ", check-mic subprocess \(ms(t)) ms (\(fresh))"
+        t = DispatchTime.now()
+        let engine = AVAudioEngine()
+        line += ", AVAudioEngine() \(ms(t))"
+        t = DispatchTime.now()
+        let input = engine.inputNode
+        line += ", inputNode \(ms(t))"
+        t = DispatchTime.now()
+        let inFmt = input.outputFormat(forBus: 0)
+        line += ", outputFormat \(ms(t)) (\(Int(inFmt.sampleRate)) Hz x\(inFmt.channelCount))"
+        guard inFmt.sampleRate > 0, inFmt.channelCount > 0,
+            let outFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)
+        else {
+            say(line + ": no input format")
+            return 4
+        }
+        t = DispatchTime.now()
+        let conv = AVAudioConverter(from: inFmt, to: outFmt)
+        line += ", converter \(ms(t))"
+        _ = conv
+        t = DispatchTime.now()
+        input.installTap(onBus: 0, bufferSize: 1600, format: inFmt) { _, _ in }
+        line += ", installTap \(ms(t))"
+        t = DispatchTime.now()
+        engine.prepare()
+        line += ", prepare \(ms(t))"
+        let after = inputDeviceState().running
+        line += "; running after prepare: \(after.map(String.init) ?? "?")"
+        t = DispatchTime.now()
+        input.removeTap(onBus: 0)
+        engine.stop()
+        line += ", teardown \(ms(t)) ms"
+        say(line)
+    }
+    let end = inputDeviceState()
+    say("running somewhere at exit: \(end.running.map(String.init) ?? "?")")
+    return 0
+}
+
 // MARK: - Self-test
 
 /// The outermost app bundle among this process's ancestors (the app that
@@ -846,6 +930,9 @@ struct Main {
         if CommandLine.arguments.contains("--check-mic") {
             out.send(["ev": "mic", "status": micStatus()])
             exit(0)
+        }
+        if CommandLine.arguments.contains("--probe-input") {
+            exit(probeInput())
         }
         if CommandLine.arguments.contains("--self-test") {
             exit(await selfTest())

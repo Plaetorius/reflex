@@ -55,7 +55,26 @@ const LEADING_FILLERS: &[&[&str]] = &[
     &["id", "like", "to"],
     &["go", "ahead", "and"],
     &["lets"],
+    &["let", "us"],
+    &["well"],
+    &["alright"],
+    &["all", "right"],
+    &["right"],
+    &["i", "need", "to"],
 ];
+
+/// Negation words that, said about a command, take it back (`it's not
+/// close brave`, `no not that`): a request holding one that matches no
+/// trigger is no command at all. Narrower than [`NEGATIONS`]: `without`
+/// or `stop` may be part of a real request.
+pub const CORRECTIONS: &[&str] = &[
+    "not", "no", "nope", "dont", "never", "cant", "wont", "isnt", "doesnt", "didnt",
+];
+
+/// True when `word` takes a command back ([`CORRECTIONS`]).
+pub fn is_correction(word: &str) -> bool {
+    CORRECTIONS.contains(&word)
+}
 
 /// Filler phrases dropped at the end of an utterance, repeatedly.
 const TRAILING_FILLERS: &[&[&str]] = &[

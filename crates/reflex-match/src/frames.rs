@@ -38,7 +38,7 @@ pub fn default_frames() -> Vec<VerbFrame> {
     vec![
         frame(
             "open",
-            &["launch", "bring up", "start"],
+            &["launch", "bring up", "start", "open up"],
             &[App, Conversation, Tab, File, Folder, Url, SettingsPane],
             &["object"],
             Reversible,
@@ -59,7 +59,9 @@ pub fn default_frames() -> Vec<VerbFrame> {
         ),
         frame(
             "close",
-            &["shut", "dismiss"],
+            // Not "shut": "shut down" is system shutdown wording, never
+            // closing or quitting an app.
+            &["dismiss"],
             &[App, Window, Tab, File, Conversation],
             &["object"],
             Reversible,
