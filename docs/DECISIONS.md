@@ -474,3 +474,11 @@ The user approved Reflex capturing the screen and recognising text on the Mac wh
 ## D68: planner speed (2026-12-17)
 
 A timing study of the third comparison run found about 2 s of sequential work before Reflex's first planned action. Changes: planner turns run with thinking off by default (`planner_thinking`, switchable so both can be measured); the routine pick and the first planner turn run at the same time, and no planner step is delivered or shown until the pick has answered "none" or been rejected by the existing rules; the provider connection is warmed at start and sends nothing but the connection itself; a complete, fresh tree read is reused as the next observation. Every step's fixed-rule check and the goal check stay. The per-request spend cap covers the pick and the first planner turn together; when it cannot, the old sequential order is used.
+
+## D69: a name held as a value can be selected, with limits (2026-12-17)
+
+Finder holds a file's name as the value of an untitled text field. `title` and `title_contains` now match such a value when the node has no title, is known not to be secure, is not a document or web body, and the value is one line of at most 128 characters. Limits that go with it: the gate takes a value as a label only for a static name holder (static text, or a name field directly inside a row or cell) and sees any other value-matched element as unlabeled, so it asks; a learned routine is refused when a step finds its element only by value, unless the title is a slot; records write such a title as redacted.
+
+## D70: an index is pinned before it leaves the planner (2026-12-17)
+
+The planner shows siblings in reading order and leaves some elements out, while the executor counts `index` in document order over every match. Before a step leaves the planner, an `index` is resolved on the tree that was shown and replaced by the element's identifier or title when that is unique, or rewritten to its document-order position; when the element cannot be determined the line is refused.

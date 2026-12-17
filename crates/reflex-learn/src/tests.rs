@@ -621,3 +621,106 @@ fn a_placeholder_over_literal_text_with_two_candidate_slots_is_rejected() {
     a["bindings"]["who"] = json!("maria garcia");
     rejected(lift_answer(&run, &a.to_string()).0, "ambiguous");
 }
+
+/// A list row whose name is the value of a title-less field, as in a
+/// Finder list.
+fn file_row_tree(name: &str) -> reflex_types::AxTree {
+    let mut field = reflex_types::AxNode::new("TextField");
+    field.value = Some(name.into());
+    let mut cell = reflex_types::AxNode::new("Cell");
+    cell.children.push(field);
+    let mut row = reflex_types::AxNode::new("Row");
+    row.children.push(cell);
+    tree(vec![row])
+}
+
+fn by_value_answer(title: &str, binding: Option<(&str, &str)>) -> Value {
+    let (slots, bindings) = match binding {
+        Some((k, v)) => (json!({ k: {"type": "String"} }), json!({ k: v })),
+        None => (json!({}), json!({})),
+    };
+    let trigger = match binding {
+        Some((k, _)) => format!("press {{{k}}}"),
+        None => "press bench old".to_owned(),
+    };
+    json!({
+        "routine": {
+            "id": "learned",
+            "triggers": [trigger],
+            "slots": slots,
+            "goal": format!("exists(role=TextField, title=\"{title}\")"),
+            "reversible": false,
+            "routes": [{"via": "ui", "steps": [
+                {"ax_press": {"role": "TextField", "title": title},
+                 "expect": format!("exists(role=TextField, title=\"{title}\")")}
+            ]}]
+        },
+        "bindings": bindings
+    })
+}
+
+#[test]
+fn a_step_that_names_its_element_by_the_elements_value_is_never_stored() {
+    let step = plan_step(
+        StepAction::AxPress(reflex_types::Selector::role("TextField").with_title("Bench old")),
+        "exists(role=TextField, title=\"Bench old\")",
+    );
+    let run = traced(
+        "press bench old",
+        vec![(step, Some(file_row_tree("Bench old")))],
+    );
+    let (out, _) = lift_answer(&run, &by_value_answer("Bench old", None).to_string());
+    rejected(out, "step 0 names its element by the element's value");
+    let (out, _) = lift_answer(&run, &by_value_answer("Bench old", None).to_string());
+    rejected(out, "the check of step 0 names an element by its value");
+}
+
+#[test]
+fn a_value_named_element_from_a_slot_placeholder_is_not_refused_for_it() {
+    let mut step = plan_step(
+        StepAction::AxPress(reflex_types::Selector::role("TextField").with_title("{file}")),
+        "exists(role=TextField, title=\"{file}\")",
+    );
+    step.slots.insert("file".into(), "bench old".into());
+    let run = traced(
+        "press bench old",
+        vec![(step, Some(file_row_tree("bench old")))],
+    );
+    let (out, _) = lift_answer(
+        &run,
+        &by_value_answer("{file}", Some(("file", "bench old"))).to_string(),
+    );
+    if let Err(LiftError::Rejected(reasons)) = &out {
+        assert!(
+            !reasons
+                .iter()
+                .any(|r| r.contains("by the element's value") || r.contains("by its value")),
+            "{reasons:?}"
+        );
+    }
+}
+
+#[test]
+fn a_titled_element_is_not_refused_as_named_by_value() {
+    let mut row = reflex_types::AxNode::new("Row");
+    row.title = Some("Bench old".into());
+    let step = plan_step(
+        StepAction::AxPress(reflex_types::Selector::role("Row").with_title("Bench old")),
+        "exists(role=Row, title=\"Bench old\")",
+    );
+    let run = traced("press bench old", vec![(step, Some(tree(vec![row])))]);
+    let mut answer = by_value_answer("Bench old", None);
+    answer["routine"]["routes"][0]["steps"][0]["ax_press"]["role"] = json!("Row");
+    answer["routine"]["routes"][0]["steps"][0]["expect"] =
+        json!("exists(role=Row, title=\"Bench old\")");
+    answer["routine"]["goal"] = json!("exists(role=Row, title=\"Bench old\")");
+    let (out, _) = lift_answer(&run, &answer.to_string());
+    if let Err(LiftError::Rejected(reasons)) = &out {
+        assert!(
+            !reasons
+                .iter()
+                .any(|r| r.contains("by the element's value") || r.contains("by its value")),
+            "{reasons:?}"
+        );
+    }
+}

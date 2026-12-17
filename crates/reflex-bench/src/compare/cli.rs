@@ -762,7 +762,16 @@ pub fn report(paths: &[PathBuf]) -> Result<String, String> {
                 .flatten()
         })
         .collect();
-    super::report::report_with_logs(&loaded, &logs)
+    let timings: Vec<_> = paths
+        .iter()
+        .zip(&loaded)
+        .map(|(p, (_, r))| {
+            (p.is_dir() && r.agent == super::run::AgentKind::Reflex)
+                .then(|| super::timing::Timing::of_run_dir(p, &r.runs))
+                .flatten()
+        })
+        .collect();
+    super::report::report_with_extras(&loaded, &logs, &timings)
 }
 
 #[cfg(test)]

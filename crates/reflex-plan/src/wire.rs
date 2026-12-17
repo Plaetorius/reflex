@@ -137,10 +137,160 @@ struct WireStep {
 /// Blank lines are not lines: the caller skips them (see
 /// [`crate::LineParser`]).
 pub fn parse_line(line: &str) -> Result<WireLine, LineError> {
+    parse_line_repaired(line).map(|(l, _)| l)
+}
+
+/// The keys a step line may carry besides `action`.
+const STEP_KEYS: &[&str] = &["slots", "expect", "risk", "via", "check"];
+
+/// Key names a model writes for punctuation keys, and the key they name.
+const KEY_NAMES: &[(&str, &str)] = &[
+    ("comma", ","),
+    ("period", "."),
+    ("dot", "."),
+    ("slash", "/"),
+    ("semicolon", ";"),
+    ("quote", "'"),
+    ("apostrophe", "'"),
+    ("minus", "-"),
+    ("hyphen", "-"),
+    ("equal", "="),
+    ("equals", "="),
+    ("backslash", "\\"),
+    ("grave", "`"),
+    ("backtick", "`"),
+    ("leftbracket", "["),
+    ("bracketleft", "["),
+    ("rightbracket", "]"),
+    ("bracketright", "]"),
+];
+
+/// [`parse_line`], and whether a harmless variant was repaired first. The
+/// repairs keep the meaning exactly and never choose a target:
+///
+/// - an action written at the top of the line without its `action`
+///   wrapper (`{"launch": "Notes", "expect": ...}`): taken as that step
+///   when it is the line's only key besides the step keys and is a valid
+///   action;
+/// - `id` for `identifier` in an action's selector, when `identifier` is
+///   not also there (the predicate spelling, unambiguous);
+/// - a punctuation key spelled out in a chord (`cmd+comma` is `cmd+,`).
+///
+/// Every repaired line is then parsed and validated like any other.
+pub fn parse_line_repaired(line: &str) -> Result<(WireLine, bool), LineError> {
     let value: Value = serde_json::from_str(line).map_err(|e| LineError::Json(detail(e)))?;
-    let Value::Object(map) = value else {
+    let Value::Object(mut map) = value else {
         return Err(LineError::Json("expected an object".into()));
     };
+    let mut repaired = false;
+    if !map.contains_key("action") {
+        let verbs: Vec<String> = map
+            .keys()
+            .filter(|k| !STEP_KEYS.contains(&k.as_str()))
+            .cloned()
+            .collect();
+        if let [verb] = verbs.as_slice() {
+            let candidate = json!({verb.as_str(): map[verb.as_str()].clone()});
+            if !matches!(
+                verb.as_str(),
+                "goal" | "reply" | "annotate" | "zoom" | "done"
+            ) && serde_json::from_value::<StepAction>(candidate.clone()).is_ok()
+            {
+                map.remove(verb.as_str());
+                map.insert("action".into(), candidate);
+                repaired = true;
+            }
+        }
+    }
+    if let Some(Value::Object(action)) = map.get_mut("action") {
+        repaired |= repair_action(action);
+        check_selector_keys(action)?;
+    }
+    parse_map(map).map(|l| (l, repaired))
+}
+
+/// The keys a selector may have.
+const SELECTOR_KEYS: &[&str] = &["role", "title", "title_contains", "identifier", "index"];
+
+/// Refuses a selector with a key it does not know. Deserializing would drop
+/// that key and leave a looser selector than the model meant (`{"role":
+/// "Button", "label": "Send"}` would match any button).
+fn check_selector_keys(action: &serde_json::Map<String, Value>) -> Result<(), LineError> {
+    let check = |sel: &serde_json::Map<String, Value>| -> Result<(), LineError> {
+        match sel.keys().find(|k| !SELECTOR_KEYS.contains(&k.as_str())) {
+            Some(k) => Err(LineError::Shape(detail(format!(
+                "unknown selector key {k:?}: a selector has role, title, title_contains, \
+                 identifier and index, each copied exactly from the tree"
+            )))),
+            None => Ok(()),
+        }
+    };
+    for (verb, value) in action {
+        let Value::Object(obj) = value else { continue };
+        if matches!(verb.as_str(), "ax_press" | "ax_focus") {
+            check(obj)?;
+        }
+        for nested in ["target", "from", "to"] {
+            if let Some(Value::Object(inner)) = obj.get(nested) {
+                check(inner)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The selector and key repairs of [`parse_line_repaired`], in place.
+fn repair_action(action: &mut serde_json::Map<String, Value>) -> bool {
+    let mut repaired = false;
+    for (verb, value) in action.iter_mut() {
+        match (verb.as_str(), value) {
+            ("press", Value::String(chord)) => {
+                if let Some((head, key)) = chord.rsplit_once('+').or(Some(("", chord.as_str()))) {
+                    let lower = key.trim().to_ascii_lowercase();
+                    if let Some((_, k)) = KEY_NAMES.iter().find(|(n, _)| *n == lower) {
+                        *chord = if head.is_empty() {
+                            (*k).to_owned()
+                        } else {
+                            format!("{head}+{k}")
+                        };
+                        repaired = true;
+                    }
+                }
+            }
+            ("call", Value::Object(call)) => {
+                if let Some(Value::Object(args)) = call.get_mut("args") {
+                    repaired |= rename_id(args);
+                }
+            }
+            (_, Value::Object(sel)) => {
+                repaired |= rename_id(sel);
+                for nested in ["target", "from", "to"] {
+                    if let Some(Value::Object(inner)) = sel.get_mut(nested) {
+                        repaired |= rename_id(inner);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    repaired
+}
+
+/// `id` becomes `identifier` in a selector that has no `identifier`.
+fn rename_id(sel: &mut serde_json::Map<String, Value>) -> bool {
+    if sel.contains_key("identifier") {
+        return false;
+    }
+    match sel.remove("id") {
+        Some(v) => {
+            sel.insert("identifier".into(), v);
+            true
+        }
+        None => false,
+    }
+}
+
+fn parse_map(map: serde_json::Map<String, Value>) -> Result<WireLine, LineError> {
     if map.contains_key("action") {
         let step: WireStep = serde_json::from_value(Value::Object(map))
             .map_err(|e| LineError::Shape(detail(format!("step: {e}"))))?;

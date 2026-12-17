@@ -263,13 +263,18 @@ impl reflex_app::session::StoreLoader for WithApp {
             bundle_id: "com.example.zorb".into(),
             path: "/Applications/Zorb Notes.app".into(),
         });
+        apps.push(reflex_store::InstalledApp {
+            name: "Quill".into(),
+            bundle_id: "com.example.quill".into(),
+            path: "/Applications/Quill.app".into(),
+        });
         apps
     }
 }
 
 #[test]
 fn a_plan_starts_in_the_allowed_app_the_request_names_first() {
-    let run = |plan_apps: Vec<String>| {
+    let run = |plan_apps: Vec<String>, request: &str| {
         let pl = Arc::new(StepPlanner::default());
         let world = Arc::new(FixtureWorld::new());
         let mut parts = fixture_parts(
@@ -284,9 +289,7 @@ fn a_plan_starts_in_the_allowed_app_the_request_names_first() {
         parts.planner = Some(pl.clone());
         parts.plan_apps = plan_apps;
         let mut s = Session::new(parts, Arc::new(|_| {})).unwrap();
-        s.handle(Input::Typed(
-            "open zorb notes, then start a note saying hello".into(),
-        ));
+        s.handle(Input::Typed(request.into()));
         let app = pl.app.lock().unwrap().clone();
         app
     };
@@ -294,14 +297,26 @@ fn a_plan_starts_in_the_allowed_app_the_request_names_first() {
         fixture_app::BUNDLE_ID.to_owned(),
         "com.example.zorb".to_owned(),
     ];
+    let first = "open zorb notes, then start a note saying hello";
     assert_eq!(
-        run(both).as_ref().map(|a| a.as_str()),
+        run(both.clone(), first).as_ref().map(|a| a.as_str()),
         Some("com.example.zorb")
     );
     // Not allowed there: the app in front, as before.
-    let front = run(vec![fixture_app::BUNDLE_ID.to_owned()]);
+    let front = run(vec![fixture_app::BUNDLE_ID.to_owned()], first);
     assert_ne!(front.as_ref().map(|a| a.as_str()), Some("com.example.zorb"));
     assert!(front.is_some());
+    // An app off the list named first (inside a folder name) does not
+    // hide the allowed app named after "in".
+    assert_eq!(
+        run(
+            both,
+            "open the Quill drafts folder on my desktop in zorb notes"
+        )
+        .as_ref()
+        .map(|a| a.as_str()),
+        Some("com.example.zorb")
+    );
 }
 
 /// Plans nothing and ends on a goal it could not tell.

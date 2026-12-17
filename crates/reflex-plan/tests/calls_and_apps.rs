@@ -63,9 +63,12 @@ fn window_and_menu_calls_are_allowed_without_an_app_map() {
         &[("identifier", "file-3"), ("index", "1")],
     ))
     .unwrap();
-    // A role alone names nothing; no position, no unknown key.
+    // A role alone is enough to open a menu (the first such element).
+    v.step(&call(SHOW_MENU_CALL, &[("role", "TextArea")]))
+        .unwrap();
+    // Nothing at all, a blank role, a position or an unknown key: refused.
     for args in [
-        vec![("role", "Row")],
+        vec![("role", " ")],
         vec![("title", "A"), ("x", "10")],
         vec![("title", "A"), ("index", "first")],
         vec![],

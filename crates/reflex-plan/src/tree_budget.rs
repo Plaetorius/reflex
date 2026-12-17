@@ -12,7 +12,9 @@
 //!
 //! Never dropped: the first [`ROLE_HEAD`] elements of a role the request
 //! names ("the first link", "the leftmost button": see [`ROLE_WORDS`]), the
-//! focused element, selected elements, elements whose
+//! focused element, selected elements, every item of a menu open outside
+//! the menu bar (a context menu, whose item the next step presses),
+//! elements whose
 //! title, value, identifier or description contains a word of the request
 //! (three letters or more, common words aside, and only a word that
 //! matches at most [`MAX_WORD_HITS`] elements), and every ancestor of
@@ -184,11 +186,37 @@ fn distinctive(root: &AxNode, words: &[String]) -> Vec<String> {
 /// Marks, in preorder, which nodes must stay: protected ones and their
 /// ancestors. Returns whether this subtree holds a protected node.
 fn mark(n: &AxNode, words: &[String], keep: &mut Vec<bool>) -> bool {
+    mark_in(n, words, keep, Menus::default())
+}
+
+/// Where a node is with respect to menus: under the menu bar (its menus
+/// are the app's, kept or cut like anything else), or inside a menu open
+/// elsewhere (a context menu: every item is kept, since the next step
+/// picks one of them).
+#[derive(Debug, Clone, Copy, Default)]
+struct Menus {
+    in_bar: bool,
+    in_open_menu: bool,
+}
+
+impl Menus {
+    fn enter(self, n: &AxNode) -> Self {
+        let role = n.role.strip_prefix("AX").unwrap_or(&n.role);
+        let in_bar = self.in_bar || role.eq_ignore_ascii_case("MenuBar");
+        Menus {
+            in_bar,
+            in_open_menu: self.in_open_menu || (!in_bar && role.eq_ignore_ascii_case("Menu")),
+        }
+    }
+}
+
+fn mark_in(n: &AxNode, words: &[String], keep: &mut Vec<bool>, menus: Menus) -> bool {
+    let menus = menus.enter(n);
     let at = keep.len();
     keep.push(false);
-    let mut any = n.focused || n.selected || hits(n, words);
+    let mut any = n.focused || n.selected || menus.in_open_menu || hits(n, words);
     for c in &n.children {
-        any |= mark(c, words, keep);
+        any |= mark_in(c, words, keep, menus);
     }
     keep[at] = any;
     any
@@ -208,8 +236,14 @@ fn elided(count: usize) -> AxNode {
 /// children and its protected ones, with one `Elided` line for the rest.
 /// Returns the number of elements left out.
 fn collapse(n: &mut AxNode, head: usize, words: &[String]) -> usize {
+    collapse_in(n, head, words, Menus::default())
+}
+
+fn collapse_in(n: &mut AxNode, head: usize, words: &[String], menus: Menus) -> usize {
+    let menus = menus.enter(n);
     let mut left_out = 0;
-    if n.children.len() > head + 1 {
+    // An open context menu is never shortened.
+    if n.children.len() > head + 1 && !menus.in_open_menu {
         let mut kept = Vec::new();
         let mut dropped = 0;
         for (i, c) in std::mem::take(&mut n.children).into_iter().enumerate() {
@@ -227,7 +261,7 @@ fn collapse(n: &mut AxNode, head: usize, words: &[String]) -> usize {
         left_out += dropped;
     }
     for c in &mut n.children {
-        left_out += collapse(c, head, words);
+        left_out += collapse_in(c, head, words, menus);
     }
     left_out
 }
@@ -262,15 +296,24 @@ fn render(tree: &AxTree) -> String {
 /// protected elements alone do not fit, they are all still written: the
 /// caller's block limit is the last bound.
 pub fn budget_tree_text(tree: &AxTree, words: &[String], max_bytes: usize) -> Budgeted {
+    budget_tree(tree, words, max_bytes).0
+}
+
+/// [`budget_tree_text`] and the pruned tree it rendered (secure values
+/// scrubbed), so a caller can tell which element each line is.
+pub(crate) fn budget_tree(tree: &AxTree, words: &[String], max_bytes: usize) -> (Budgeted, AxTree) {
     let mut tree = tree.clone();
     tree.root.scrub_secure();
     let text = render(&tree);
     if text.len() <= max_bytes {
-        return Budgeted {
-            text,
-            list_head: None,
-            left_out: 0,
-        };
+        return (
+            Budgeted {
+                text,
+                list_head: None,
+                left_out: 0,
+            },
+            tree,
+        );
     }
     let mut protecting = distinctive(&tree.root, words);
     for w in role_words(&tree.root, words) {
@@ -284,15 +327,17 @@ pub fn budget_tree_text(tree: &AxTree, words: &[String], max_bytes: usize) -> Bu
         let mut t = tree.clone();
         let left_out = collapse(&mut t.root, head, words);
         let text = render(&t);
-        let fits = text.len() <= max_bytes;
-        best = Some((t, head, left_out));
-        if fits {
-            return Budgeted {
-                text,
-                list_head: Some(head),
-                left_out,
-            };
+        if text.len() <= max_bytes {
+            return (
+                Budgeted {
+                    text,
+                    list_head: Some(head),
+                    left_out,
+                },
+                t,
+            );
         }
+        best = Some((t, head, left_out));
     }
     let (collapsed, head, collapsed_out) = best.expect("LIST_HEADS is not empty");
     let mut keep = Vec::new();
@@ -306,26 +351,29 @@ pub fn budget_tree_text(tree: &AxTree, words: &[String], max_bytes: usize) -> Bu
         if dropped > 0 {
             text.push_str(&format!("... {dropped} more elements left out\n"));
         }
-        (text, dropped)
+        (text, dropped, t)
     };
     // The largest cutoff that fits: binary search over preorder indexes.
     let (mut lo, mut hi) = (1, keep.len());
     let mut found = attempt(1);
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
-        let (text, dropped) = attempt(mid);
-        if text.len() <= max_bytes {
-            found = (text, dropped);
+        let attempt_mid = attempt(mid);
+        if attempt_mid.0.len() <= max_bytes {
+            found = attempt_mid;
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    Budgeted {
-        text: found.0,
-        list_head: Some(head),
-        left_out: collapsed_out + found.1,
-    }
+    (
+        Budgeted {
+            text: found.0,
+            list_head: Some(head),
+            left_out: collapsed_out + found.1,
+        },
+        found.2,
+    )
 }
 
 #[cfg(test)]

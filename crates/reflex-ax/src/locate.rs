@@ -36,18 +36,24 @@
 //!   child whose role, identifier or title could not be read counts as a
 //!   possible match unless a part that was read tells it apart, and a live
 //!   node whose role or title could not be read (or a web area with no
-//!   children yet) ends its content as a cut does. A snapshot target the
-//!   walk cut may have lost attributes, so its recorded identity alone
-//!   never picks it; only an unchanged list of siblings does. That
-//!   content is compared in memory and never printed or logged. It costs up
-//!   to 64 reads (plus value reads) per look-alike at that level.
+//!   children yet) ends its content as a cut does. A snapshot target whose
+//!   own identity read failed ([`AxNode::identity_unread`], or a partial
+//!   tree that does not say where) may have lost attributes, so its
+//!   recorded identity is only a lower bound: every live child agreeing
+//!   with it where it says something could be it, and it is taken only
+//!   when that is exactly one child, which also matches it exactly. A cut
+//!   that only left children or a value out (a node, time or row limit)
+//!   leaves the identity exact. Content is compared in memory and never
+//!   printed or logged. It costs up to 64 reads (plus value reads) per
+//!   look-alike at that level, fewer when the look-alike differs early
+//!   (the live read stops once the answer is settled).
 //!
 //! - a level above the target that stays ambiguous by these rules (groups
 //!   alike in identity and content, windows with the same title) is not
 //!   final yet: each candidate there is followed and the rest of the path
 //!   matched below it by the same rules. Exactly one candidate must lead to
-//!   the target and every other must certainly not; else the refusal
-//!   stands (bounded by [`MAX_BRANCHES`] and the read budget; see
+//!   the target and every other must certainly not; none certainly is
+//!   [`Refusal::Changed`]; else the refusal stands (bounded by [`MAX_BRANCHES`] and the read budget; see
 //!   [`locate`]). A refusal that comes out of this is final.
 //!
 //! The live children of a level are listed as the walk lists them
@@ -123,6 +129,31 @@ impl Seen {
                 .is_none_or(|i| *i == want.identifier)
             && self.title.as_ref().is_none_or(|t| *t == want.title)
     }
+}
+
+/// True when a live child could be the element a cut snapshot node
+/// recorded as `want`: the record may have lost the role (`Unknown`), the
+/// identifier (`None`) or the title (`None`, or the description in its
+/// place), so only what it does say must agree, and a part not read live
+/// agrees with anything.
+fn degraded_match<E>(seen: &Seen, read: &Read<E>, want: &Identity) -> bool {
+    let role = want.role == "Unknown" || seen.role.as_ref().is_none_or(|r| *r == want.role);
+    let identifier = want.identifier.is_none()
+        || seen
+            .identifier
+            .as_ref()
+            .is_none_or(|i| *i == want.identifier);
+    let title = want.title.is_none()
+        || seen.title.as_ref().is_none_or(|t| *t == want.title)
+        || read.description == want.title;
+    role && identifier && title
+}
+
+/// [`degraded_match`] for a sibling in the snapshot itself.
+fn snapshot_degraded_match(n: &AxNode, want: &Identity) -> bool {
+    (want.role == "Unknown" || n.role == want.role)
+        && (want.identifier.is_none() || n.identifier == want.identifier)
+        && (want.title.is_none() || n.title == want.title || n.description == want.title)
 }
 
 /// Why a path was not turned into a live element. `depth` is the level in
@@ -343,9 +374,25 @@ fn resolve<E: Element>(
                 .filter(|n| Identity::of(n) == want)
                 .count()
                 > 1;
-        // A snapshot target the walk cut may have lost attributes, so its
-        // recorded identity is not evidence.
-        let target_cut = cuts.at(&path[..=depth]);
+        // A snapshot target whose identity read failed (or a partial tree
+        // that does not say where) may have lost attributes, so its
+        // recorded identity alone is not evidence: it is a lower bound. The
+        // live children it could then stand for are every one that agrees
+        // with it where it says something (see `degraded_match`); a live
+        // child that could not be read is one of them. A cut that only
+        // left children or a value out leaves the identity exact.
+        let target_cut = cuts.at(&path[..=depth]) && (cuts.everywhere || target.identity_unread);
+        let compatible: Vec<usize> = if target_cut {
+            (0..children.len())
+                .filter(|&i| {
+                    live[i]
+                        .as_ref()
+                        .map_or(true, |r| degraded_match(&Seen::of(r), r, &want))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let chosen: Result<usize, Refusal> = 'level: {
             if same_list && !shared {
                 break 'level Ok(k);
@@ -354,9 +401,12 @@ fn resolve<E: Element>(
             match (matches.as_slice(), unknown) {
                 ([], 0) => Err(Refusal::Changed { depth }),
                 ([i], 0) if !shared && !target_cut => Ok(*i),
+                // The level read in full: taken only when the one exact match
+                // is also the only live child the cut record could stand for.
+                ([i], 0) if !shared && compatible == [*i] => Ok(*i),
                 ([_], 0) if !shared => Err(Refusal::Ambiguous {
                     depth,
-                    candidates: 1,
+                    candidates: compatible.len().max(1),
                 }),
                 (m, 0) => {
                     // Look-alikes: the index alone could name a sibling whose
@@ -385,7 +435,14 @@ fn resolve<E: Element>(
                     for &i in m {
                         let Ok(read) = &live[i] else { continue };
                         let mut fp = Fingerprint::default();
-                        live_fingerprint(&children[i], read, 0, &mut fp, &mut ctx.reads, &chain);
+                        live_fingerprint(
+                            &children[i],
+                            read,
+                            0,
+                            &mut fp,
+                            (&want_fp, &mut ctx.reads),
+                            &chain,
+                        );
                         if ctx.reads > ctx.max_reads {
                             return Err(Refusal::TooLarge);
                         }
@@ -410,12 +467,22 @@ fn resolve<E: Element>(
             Ok(i) => i,
             Err(refused @ Refusal::Ambiguous { .. })
                 if depth + 1 < path.len()
-                    && !target_cut
-                    && (matches.len() > 1 || !unknowns.is_empty()) =>
+                    && (if target_cut {
+                        !compatible.is_empty()
+                    } else {
+                        matches.len() > 1 || !unknowns.is_empty()
+                    }) =>
             {
-                let mut candidates = matches;
-                candidates.extend(unknowns);
-                candidates.sort_unstable();
+                // At a cut level every live child the record could stand
+                // for is a candidate, not only exact matches.
+                let candidates = if target_cut {
+                    compatible
+                } else {
+                    let mut c = matches;
+                    c.extend(unknowns);
+                    c.sort_unstable();
+                    c
+                };
                 return branch(
                     ctx,
                     Level {
@@ -454,8 +521,9 @@ struct Level<'l, E: Element> {
 
 /// Follows each of `candidates` at an ambiguous level and matches the rest
 /// of the path below it. The one element found when exactly one candidate
-/// leads to the target and every other one certainly does not; otherwise
-/// `refused` (or [`Refusal::TooLarge`] once the read budget is spent).
+/// leads to the target and every other one certainly does not;
+/// [`Refusal::Changed`] when none does, certainly; otherwise `refused` (or
+/// [`Refusal::TooLarge`] once the read budget is spent).
 fn branch<E: Element>(
     ctx: &mut Ctx<'_>,
     level: Level<'_, E>,
@@ -471,13 +539,21 @@ fn branch<E: Element>(
     // so a single live match could be the other one.
     let node = ctx.expected[depth];
     let want = Identity::of(node);
+    let cut = ctx.cuts.at(&ctx.path[..=depth]) && (ctx.cuts.everywhere || node.identity_unread);
     let goal = Identity::of(ctx.expected[ctx.path.len() - 1]);
     let duplicate = ctx
         .parent(depth)
         .children
         .iter()
         .enumerate()
-        .filter(|&(j, n)| j != ctx.path[depth] && Identity::of(n) == want)
+        .filter(|&(j, n)| {
+            j != ctx.path[depth]
+                && if cut {
+                    snapshot_degraded_match(n, &want)
+                } else {
+                    Identity::of(n) == want
+                }
+        })
         .any(|(_, n)| {
             let mut found = false;
             n.walk(&mut |d| found |= Identity::of(d) == goal);
@@ -507,7 +583,9 @@ fn branch<E: Element>(
             Err(_) => return Err(refused),
         }
     }
-    found.ok_or(refused)
+    // Every candidate certainly leads nowhere: the target is not below
+    // this level at all, which an enclosing branch may rely on.
+    found.ok_or(Refusal::Changed { depth })
 }
 
 /// Deepest level, below the node itself, a content fingerprint covers.
@@ -649,12 +727,18 @@ fn snapshot_fingerprint(node: &AxNode, path: &mut Vec<usize>, cuts: Cuts<'_>) ->
 /// The same fingerprint read live, with the walk's rules (a secure value is
 /// never requested). A read that fails, a role or title that could not be
 /// read, or a web area with no children yet ends it with [`Part::Rest`].
+///
+/// Read against `want` (the snapshot target's fingerprint): the read stops
+/// as soon as the parts so far settle the comparison, a part certainly
+/// different or `want` ending in [`Part::Rest`] there, so a look-alike
+/// that differs early costs a read or two, not its whole subtree. The
+/// parts read so far compare as the whole would.
 fn live_fingerprint<E: Element>(
     el: &E,
     read: &Read<E>,
     depth: usize,
     out: &mut Fingerprint,
-    reads: &mut usize,
+    (want, reads): (&Fingerprint, &mut usize),
     up: &Rc<Chain<E>>,
 ) -> bool {
     let seen = Seen::of(read);
@@ -670,6 +754,9 @@ fn live_fingerprint<E: Element>(
     // A failed value read leaves `None`, as in a snapshot.
     let _ = fill_value(el, &mut node);
     out.node(depth, node.role, node.title, node.value);
+    if settled(want, out) {
+        return false;
+    }
     let Ok(kids) = &read.children else {
         out.parts.push(Part::Rest);
         return false;
@@ -689,7 +776,7 @@ fn live_fingerprint<E: Element>(
         }
         *reads += 1;
         let more = match k.read() {
-            Ok(r) => live_fingerprint(k, &r, depth + 1, out, reads, &chain),
+            Ok(r) => live_fingerprint(k, &r, depth + 1, out, (want, &mut *reads), &chain),
             Err(_) => {
                 out.parts.push(Part::Rest);
                 false
@@ -700,6 +787,24 @@ fn live_fingerprint<E: Element>(
         }
     }
     true
+}
+
+/// True when the node part just added to `got` settles its comparison
+/// with `want`: it certainly differs from `want`'s part there (or `want`
+/// has none or children past the bound there), or `want` has
+/// [`Part::Rest`] there (unknown whatever follows). Reading on cannot
+/// change [`compare`]'s answer then.
+fn settled(want: &Fingerprint, got: &Fingerprint) -> bool {
+    let i = got.parts.len() - 1;
+    let Some(Part::Node(d, r, t, v)) = got.parts.get(i) else {
+        return false;
+    };
+    match want.parts.get(i) {
+        Some(Part::Node(wd, wr, wt, wv)) => {
+            (wd, wr, wt) != (d, r, t) || matches!((wv, v), (Some(x), Some(y)) if x != y)
+        }
+        Some(Part::Rest) | Some(Part::Deeper) | None => true,
+    }
 }
 
 #[cfg(test)]
@@ -1366,13 +1471,285 @@ mod tests {
             "without the cut, the wrong row"
         );
         let live = list(vec![row(12, None), row(10, Some("a")), row(11, Some("b"))]);
+        // Every live row could be the one whose title was not read.
         assert_eq!(
             locate(register(live), &tree.root, Cuts::of(&tree), &[0, 0], 1000).unwrap_err(),
             Refusal::Ambiguous {
                 depth: 1,
-                candidates: 1
+                candidates: 3
             }
         );
+    }
+
+    /// Safari-like: App > [Window "Ada" > WebArea > [`blocks` groups, the
+    /// first a paragraph of texts and links], Window "Other", MenuBar].
+    fn page(blocks: usize, links: &[&'static str]) -> Fake {
+        let mut para = Vec::new();
+        for (i, l) in links.iter().enumerate() {
+            para.push(anon(1000 + 2 * i, "AXStaticText", Some("words"), vec![]));
+            para.push(anon(
+                1001 + 2 * i,
+                "AXLink",
+                Some(l),
+                vec![anon(5000 + i, "AXStaticText", Some(l), vec![])],
+            ));
+        }
+        let mut body = vec![anon(100, "AXGroup", None, para)];
+        for b in 1..blocks {
+            let texts = (0..10)
+                .map(|t| anon(100_000 + b * 100 + t, "AXStaticText", Some("text"), vec![]))
+                .collect();
+            body.push(anon(100 + b, "AXGroup", None, texts));
+        }
+        let web = anon(3, "AXWebArea", Some("Ada"), body);
+        el(
+            0,
+            "AXApplication",
+            vec![
+                anon(1, "AXWindow", Some("Ada"), vec![web]),
+                anon(2, "AXWindow", Some("Other"), vec![]),
+                anon(4, "AXMenuBar", None, vec![]),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_unique_target_under_cut_ancestors_is_found() {
+        // The walk stopped inside the page: the window and the web area
+        // lost children (the benchmark's "1 elements at depth 0"). The path
+        // to the first link (window 0, web area 0, paragraph 0, link at 1)
+        // was read, and the paragraph is one of 40 unlabeled groups.
+        let full = page(40, &["née", "mathematician", "poet"]);
+        let mut root = snap(&full, 50);
+        root.children[0].children[0].children.truncate(10);
+        let tree = partial(root, vec![vec![0], vec![0, 0]]);
+        let found = locate(
+            register(full),
+            &tree.root,
+            Cuts::of(&tree),
+            &[0, 0, 0, 1],
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(found.id, 1001);
+    }
+
+    #[test]
+    fn a_cut_target_alone_of_its_kind_is_found() {
+        // TextEdit-like: the text area's value could not be read, so the
+        // walk cut it; it is the only text area in its scroll area.
+        let doc = || {
+            let area = anon(
+                3,
+                "AXScrollArea",
+                None,
+                vec![
+                    anon(4, "AXTextArea", None, vec![]),
+                    anon(5, "AXScrollBar", None, vec![]),
+                ],
+            );
+            el(
+                0,
+                "AXApplication",
+                vec![anon(1, "AXWindow", Some("Doc"), vec![area])],
+            )
+        };
+        let tree = partial(snap(&doc(), 50), vec![vec![0, 0, 0]]);
+        let found = locate(
+            register(doc()),
+            &tree.root,
+            Cuts::of(&tree),
+            &[0, 0, 0],
+            1000,
+        )
+        .unwrap();
+        assert_eq!(found.id, 4);
+        // Its identity was not read: every live child it could be counts.
+        // Alone of its kind it is still found; beside an element that could
+        // be it with the parts not read, refused.
+        let mut blind = tree.clone();
+        blind.root.children[0].children[0].children[0].identity_unread = true;
+        let found = locate(
+            register(doc()),
+            &blind.root,
+            Cuts::of(&blind),
+            &[0, 0, 0],
+            1000,
+        )
+        .unwrap();
+        assert_eq!(found.id, 4);
+        let mut beside = doc();
+        beside.children[0].children[0].children[1].fail_read = true;
+        assert_eq!(
+            locate(
+                register(beside),
+                &blind.root,
+                Cuts::of(&blind),
+                &[0, 0, 0],
+                1000
+            )
+            .unwrap_err(),
+            Refusal::Ambiguous {
+                depth: 2,
+                candidates: 2
+            }
+        );
+        // Two text areas live: the cut one could be either.
+        let mut two = doc();
+        two.children[0].children[0]
+            .children
+            .push(anon(6, "AXTextArea", None, vec![]));
+        assert_eq!(
+            locate(register(two), &tree.root, Cuts::of(&tree), &[0, 0, 0], 1000).unwrap_err(),
+            Refusal::Ambiguous {
+                depth: 2,
+                candidates: 2
+            }
+        );
+    }
+
+    #[test]
+    fn cut_windows_with_the_same_title_need_exactly_one_to_hold_the_target() {
+        let make = |second_has_link: bool| {
+            let mut app = page(3, &["née"]);
+            let mut other = app.children[0].clone();
+            other.id = 2;
+            fn renumber(n: &mut Fake, by: usize) {
+                n.id += by;
+                for c in &mut n.children {
+                    renumber(c, by);
+                }
+            }
+            for c in &mut other.children {
+                renumber(c, 1_000_000);
+            }
+            if !second_has_link {
+                other.children[0].children[0].children.truncate(1);
+            }
+            app.children[1] = other;
+            app
+        };
+        let snapshot = page(3, &["née"]);
+        let mut root = snap(&snapshot, 50);
+        root.children[0].children[0].children.truncate(1);
+        // The window itself was cut.
+        let tree = partial(root, vec![vec![0], vec![0, 0]]);
+        // Live, a second "Ada" window whose paragraph has no link: only one
+        // window leads to the link.
+        let found = locate(
+            register(make(false)),
+            &tree.root,
+            Cuts::of(&tree),
+            &[0, 0, 0, 1],
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(found.id, 1001);
+        // Both windows hold it: refused.
+        assert!(matches!(
+            locate(
+                register(make(true)),
+                &tree.root,
+                Cuts::of(&tree),
+                &[0, 0, 0, 1],
+                10_000
+            )
+            .unwrap_err(),
+            Refusal::Ambiguous { depth: 0, .. }
+        ));
+    }
+
+    /// The benchmark's dn-textedit-count ("1 elements at depth 2" on focus):
+    /// TextEdit windows of App > Window > ScrollArea > TextArea, the text
+    /// area cut and its identity possibly unread.
+    #[test]
+    fn a_textedit_text_area_is_found_unless_two_windows_hold_one() {
+        let window = |id: usize, title: &'static str| {
+            anon(
+                id,
+                "AXWindow",
+                Some(title),
+                vec![anon(
+                    id * 10,
+                    "AXScrollArea",
+                    None,
+                    vec![
+                        anon(id * 100, "AXTextArea", None, vec![]),
+                        anon(id * 100 + 1, "AXScrollBar", None, vec![]),
+                    ],
+                )],
+            )
+        };
+        let app = |wins: Vec<Fake>| el(0, "AXApplication", wins);
+        let one = || app(vec![window(1, "Untitled")]);
+        let mut snapshot = snap(&one(), 50);
+        snapshot.children[0].children[0].children[0].identity_unread = true;
+        let tree = partial(snapshot, vec![vec![0], vec![0, 0, 0]]);
+        let found = locate(
+            register(one()),
+            &tree.root,
+            Cuts::of(&tree),
+            &[0, 0, 0],
+            1000,
+        )
+        .unwrap();
+        assert_eq!(found.id, 100);
+        // A second window, another title: still the one.
+        let found = locate(
+            register(app(vec![window(1, "Untitled"), window(2, "Notes.txt")])),
+            &tree.root,
+            Cuts::of(&tree),
+            &[0, 0, 0],
+            1000,
+        )
+        .unwrap();
+        assert_eq!(found.id, 100);
+        // Two "Untitled" windows, each with its text area: either could be
+        // the one the snapshot read, refused.
+        assert!(matches!(
+            locate(
+                register(app(vec![window(1, "Untitled"), window(2, "Untitled")])),
+                &tree.root,
+                Cuts::of(&tree),
+                &[0, 0, 0],
+                1000
+            )
+            .unwrap_err(),
+            Refusal::Ambiguous { depth: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn a_large_page_is_read_along_the_path_only() {
+        // About 4,500 elements, as a long encyclopedia article.
+        let full = page(400, &["née", "mathematician", "poet"]);
+        let total = {
+            fn count(n: &Fake) -> usize {
+                1 + n.children.iter().map(count).sum::<usize>()
+            }
+            count(&full)
+        };
+        assert!(total > 4_000, "{total}");
+        let mut root = snap(&page(400, &["née", "mathematician", "poet"]), 50);
+        root.children[0].children[0].children.truncate(60);
+        let tree = partial(root, vec![vec![0, 0]]);
+        let before = crate::fake::reads();
+        let found = locate(
+            register(full),
+            &tree.root,
+            Cuts::of(&tree),
+            &[0, 0, 0, 1],
+            3_000,
+        )
+        .unwrap();
+        let read = crate::fake::reads() - before;
+        println!("page of {total} elements: {read} element reads to the first link");
+        assert_eq!(found.id, 1001);
+        // The root, the app's 3 children, the web area, its 400 blocks, a
+        // read or two into each look-alike block (they differ at their
+        // first text), and the paragraph's 6 children: no sweep of the
+        // page.
+        assert!(read <= 1_300, "{read}");
     }
 
     fn anon(id: usize, role: &'static str, title: Option<&'static str>, kids: Vec<Fake>) -> Fake {

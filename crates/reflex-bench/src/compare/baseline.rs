@@ -9,18 +9,24 @@
 //! 2. quit Safari (only the bench uses it) and System Settings;
 //! 3. close the settings windows of Notes, Calendar and TextEdit (never
 //!    quitting them);
-//! 4. close the Finder windows;
-//! 5. empty the bench folder, except `Bench vault`;
-//! 6. bring Finder to the front;
+//! 4. take bench apps' windows out of full screen (a full-screen window
+//!    has its own Space, where other apps' windows are not counted);
+//! 5. clear Notes' search field (a search left by one agent hides the
+//!    next task's note);
+//! 6. hide Notes, Calendar and Obsidian, so every task finds the apps it
+//!    does not open in the same state (its setup opens the ones it needs);
+//! 7. close the Finder windows;
+//! 8. empty the bench folder, except `Bench vault`;
+//! 9. bring Finder to the front;
 //!
 //! then waits, at most [`BASELINE_WAIT`], until a fingerprint shows it
 //! held. While it does not, the steps that address what is left are sent
 //! again every [`AGAIN_EVERY`] (an app busy loading a page may let a quit
 //! pass). TextEdit must have closed the bench's documents, and must answer
 //! an accessibility read; when it does not, it is stopped under the rule
-//! of [`BaseStep::StopTextEdit`]. Notes, Calendar and Obsidian are never quit (the human may be
-//! using them). `compare tidy`, and the end of `compare run` and
-//! `check-tasks`, apply the same steps and also hide Notes and Calendar.
+//! of [`BaseStep::StopTextEdit`]. Notes, Calendar and Obsidian are never
+//! quit (the human may be using them). `compare tidy`, and the end of
+//! `compare run` and `check-tasks`, apply the same steps.
 //!
 //! After baseline and setup the runner records a [`Fingerprint`]: the app
 //! in front, the window count of each bench app, and the bench folder's
@@ -55,6 +61,12 @@ pub const FRONT: &str = "com.apple.finder";
 /// TextEdit.
 pub const TEXTEDIT: &str = "com.apple.TextEdit";
 
+/// Notes.
+pub const NOTES: &str = "com.apple.Notes";
+
+/// The apps the baseline hides (never quits).
+pub const HIDDEN_APPS: [&str; 3] = [NOTES, "com.apple.iCal", "md.obsidian"];
+
 /// The apps whose settings windows the baseline closes (never quit).
 pub const SETTINGS_WINDOW_APPS: [&str; 3] = ["com.apple.Notes", "com.apple.iCal", TEXTEDIT];
 
@@ -86,8 +98,12 @@ pub enum BaseStep {
     ClearBenchFolder,
     /// Bring Finder to the front (without opening a window).
     FrontFinder,
-    /// Hide Notes and Calendar (tidy only; never quit).
-    HideNotesAndCalendar,
+    /// Hide Notes, Calendar and Obsidian ([`HIDDEN_APPS`]; never quit).
+    HideApps,
+    /// Take every bench app's full-screen windows out of full screen.
+    LeaveFullScreen,
+    /// Empty Notes' search field.
+    ClearNotesSearch,
     /// Close the settings windows of [`SETTINGS_WINDOW_APPS`] through their
     /// close buttons; the apps keep running.
     CloseSettingsWindows,
@@ -99,27 +115,22 @@ pub enum BaseStep {
 }
 
 /// The baseline before every task run, in order.
-pub const BASELINE: [BaseStep; 7] = [
+pub const BASELINE: [BaseStep; 10] = [
     BaseStep::CloseBenchDocuments,
     BaseStep::QuitSafari,
     BaseStep::QuitSettings,
     BaseStep::CloseSettingsWindows,
+    BaseStep::LeaveFullScreen,
+    BaseStep::ClearNotesSearch,
+    BaseStep::HideApps,
     BaseStep::CloseFinderWindows,
     BaseStep::ClearBenchFolder,
     BaseStep::FrontFinder,
 ];
 
-/// `compare tidy`: the baseline, then Notes and Calendar hidden.
-pub const TIDY: [BaseStep; 8] = [
-    BaseStep::CloseBenchDocuments,
-    BaseStep::QuitSafari,
-    BaseStep::QuitSettings,
-    BaseStep::CloseSettingsWindows,
-    BaseStep::CloseFinderWindows,
-    BaseStep::ClearBenchFolder,
-    BaseStep::FrontFinder,
-    BaseStep::HideNotesAndCalendar,
-];
+/// `compare tidy`: the baseline (which already hides Notes, Calendar and
+/// Obsidian).
+pub const TIDY: [BaseStep; 10] = BASELINE;
 
 impl BaseStep {
     /// For logs.
@@ -131,7 +142,9 @@ impl BaseStep {
             BaseStep::CloseFinderWindows => "close the Finder windows",
             BaseStep::ClearBenchFolder => "empty the bench folder but Bench vault",
             BaseStep::FrontFinder => "bring Finder to the front",
-            BaseStep::HideNotesAndCalendar => "hide Notes and Calendar",
+            BaseStep::HideApps => "hide Notes, Calendar and Obsidian",
+            BaseStep::LeaveFullScreen => "take bench apps out of full screen",
+            BaseStep::ClearNotesSearch => "empty Notes' search field",
             BaseStep::CloseSettingsWindows => {
                 "close the settings windows of Notes, Calendar and TextEdit"
             }
@@ -160,10 +173,23 @@ pub struct Fingerprint {
     /// [`SETTINGS_WINDOW_APPS`], per app, when any.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, usize>,
+    /// Full-screen windows per bench app, when any.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub full_screen: BTreeMap<String, usize>,
+    /// Notes' search fields that hold text (never the text).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub notes_search: usize,
+    /// Bench apps that run hidden, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<String>,
     /// The bench's TextEdit documents still open (the baseline's wait
     /// only; not recorded).
     #[serde(skip)]
     pub textedit_pending: Option<usize>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl Fingerprint {
@@ -198,6 +224,12 @@ impl Fingerprint {
         if let Some((b, n)) = self.settings.iter().find(|(_, n)| **n > 0) {
             return Some(format!("{b} still has {n} settings window(s)"));
         }
+        if let Some((b, n)) = self.full_screen.iter().find(|(_, n)| **n > 0) {
+            return Some(format!("{b} still has {n} full-screen window(s)"));
+        }
+        if self.notes_search > 0 {
+            return Some("Notes' search field still holds text".into());
+        }
         if let Some(n) = self.textedit_pending.filter(|n| *n > 0) {
             return Some(format!("TextEdit still has {n} bench document(s) open"));
         }
@@ -214,6 +246,9 @@ impl Fingerprint {
             && self.windows == other.windows
             && self.bench == other.bench
             && self.settings == other.settings
+            && self.full_screen == other.full_screen
+            && self.notes_search == other.notes_search
+            && self.hidden == other.hidden
     }
 
     /// One line, for reports.
@@ -224,12 +259,30 @@ impl Fingerprint {
             .filter(|(_, n)| **n > 0)
             .map(|(b, n)| format!("{}={n}", b.rsplit('.').next().unwrap_or(b)))
             .collect();
+        let short = |b: &str| b.rsplit('.').next().unwrap_or(b).to_owned();
         let settings: Vec<String> = self
             .settings
             .iter()
             .filter(|(_, n)| **n > 0)
-            .map(|(b, n)| format!(" {}={n}", b.rsplit('.').next().unwrap_or(b)))
+            .map(|(b, n)| format!(" {}={n}", short(b)))
             .collect();
+        let mut more = String::new();
+        let full: Vec<String> = self
+            .full_screen
+            .iter()
+            .filter(|(_, n)| **n > 0)
+            .map(|(b, n)| format!("{}={n}", short(b)))
+            .collect();
+        if !full.is_empty() {
+            more.push_str(&format!("; full screen {}", full.join(" ")));
+        }
+        if self.notes_search > 0 {
+            more.push_str("; Notes search holds text");
+        }
+        if !self.hidden.is_empty() {
+            let h: Vec<String> = self.hidden.iter().map(|b| short(b)).collect();
+            more.push_str(&format!("; hidden {}", h.join(" ")));
+        }
         format!(
             "front {}; windows {}; bench [{}]{}",
             self.front.as_deref().unwrap_or("?"),
@@ -244,7 +297,7 @@ impl Fingerprint {
             } else {
                 format!("; settings windows{}", settings.concat())
             }
-        )
+        ) + &more
     }
 }
 
@@ -333,6 +386,11 @@ fn again(fp: &Fingerprint, steps: &[BaseStep]) -> Vec<BaseStep> {
         BaseStep::CloseSettingsWindows,
         fp.settings.values().any(|n| *n > 0),
     );
+    want(
+        BaseStep::LeaveFullScreen,
+        fp.full_screen.values().any(|n| *n > 0),
+    );
+    want(BaseStep::ClearNotesSearch, fp.notes_search > 0);
     want(BaseStep::CloseFinderWindows, wins(FRONT) > 0);
     want(
         BaseStep::ClearBenchFolder,

@@ -8,8 +8,8 @@
 //! - [`RoutineOption`]: one candidate, as sent. Only its id, sentence, up
 //!   to [`MAX_PHRASES`] sample phrases and its slot names are sent.
 //! - [`request_body`]: the JSON body of one call. It holds the system
-//!   prompt, the request text in an untrusted block and the options in
-//!   another, and nothing else: no screen content, no vocabulary, no
+//!   prompt, the options in an untrusted block and then the request text in
+//!   another (the fixed part first, so it can be cached), and nothing else: no screen content, no vocabulary, no
 //!   entity cache, no paths, no user or machine identifiers.
 //! - [`parse_pick`]: the model's answer to a [`Validated`] pick. Nothing
 //!   the model says is trusted beyond the list: an id that was not
@@ -35,8 +35,20 @@ pub const MAX_PHRASES: usize = 3;
 /// Largest request body, in bytes. A larger body is refused before
 /// anything is sent.
 pub const MAX_PICK_BODY_BYTES: usize = 32 * 1024;
-/// Output token bound of one call. The answer is one short JSON object.
+/// Output token bound of one call. The answer is one short JSON object,
+/// but its slot values are text copied from the request (a dictated
+/// message can be long), so this stays well above an id alone: a cut
+/// answer would be malformed, and the pick none.
 pub const PICK_MAX_TOKENS: u32 = 256;
+
+/// Smallest prompt prefix the model caches, in tokens (the provider notes
+/// in this crate's README: 512 for the default model).
+pub const MIN_CACHEABLE_TOKENS: usize = 512;
+
+/// Bytes per token assumed when deciding whether the fixed part is long
+/// enough to cache: 4, a low token count for the bytes, so a breakpoint is
+/// set only where the prefix surely reaches the minimum.
+const CACHE_BYTES_PER_TOKEN: usize = 4;
 
 /// One candidate routine, as the model sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,9 +206,17 @@ pub fn answer_schema() -> Value {
     })
 }
 
-/// The user text: the request and the options, each in an untrusted
-/// block.
+/// The user text: the options, then the request, each in an untrusted
+/// block ([`routines_text`] then [`request_text`]).
 pub fn user_text(request: &str, options: &[RoutineOption]) -> String {
+    let mut t = routines_text(options);
+    t.push_str(&request_text(request));
+    t
+}
+
+/// The options in their untrusted block: the same for every request with
+/// the same options, so it goes first and can be cached.
+pub fn routines_text(options: &[RoutineOption]) -> String {
     let mut lines = String::new();
     for o in options {
         let phrases: Vec<&str> = o
@@ -214,15 +234,30 @@ pub fn user_text(request: &str, options: &[RoutineOption]) -> String {
         lines.push_str(&line.to_string());
         lines.push('\n');
     }
-    let mut t = String::from("REQUEST:\n");
-    t.push_str(&untrusted_block("request", request, MAX_PICK_BODY_BYTES));
-    t.push_str("ROUTINES:\n");
+    let mut t = String::from("ROUTINES:\n");
     t.push_str(&untrusted_block("routines", &lines, MAX_PICK_BODY_BYTES));
     t
 }
 
+/// The request in its untrusted block.
+pub fn request_text(request: &str) -> String {
+    let mut t = String::from("REQUEST:\n");
+    t.push_str(&untrusted_block("request", request, MAX_PICK_BODY_BYTES));
+    t
+}
+
+/// True when the system prompt and the options block together surely
+/// reach [`MIN_CACHEABLE_TOKENS`]: only then is a cache breakpoint set
+/// after the options (a cache write costs more than plain input).
+pub fn fixed_part_cacheable(options: &[RoutineOption]) -> bool {
+    let bytes = system_prompt().len() + routines_text(options).len();
+    bytes / CACHE_BYTES_PER_TOKEN >= MIN_CACHEABLE_TOKENS
+}
+
 /// Checks the inputs and builds the JSON body of one pick call on
-/// Claude: no caching, thinking off, [`PICK_MAX_TOKENS`] of output, and
+/// Claude: the options block, then the request, as two text blocks, with a
+/// cache breakpoint on the options block when the fixed part is long
+/// enough ([`fixed_part_cacheable`]); thinking off, [`PICK_MAX_TOKENS`] of output, and
 /// the answer held to [`answer_schema`].
 pub fn request_body(
     cfg: &AnthropicConfig,
@@ -255,9 +290,18 @@ pub fn request_body(
         json_schema: None,
     };
     let mut conv = Conversation::new();
-    conv.push_text(user_text(request, options));
+    conv.push_text(routines_text(options));
+    conv.push_text(request_text(request));
     conv.commit_user();
     let mut body = conv.request_body(&cfg, &session);
+    if fixed_part_cacheable(options) {
+        if let Some(block) = body
+            .pointer_mut("/messages/0/content/0")
+            .and_then(Value::as_object_mut)
+        {
+            block.insert("cache_control".into(), json!({"type": "ephemeral"}));
+        }
+    }
     if let Some(obj) = body.as_object_mut() {
         let out = obj
             .entry("output_config")

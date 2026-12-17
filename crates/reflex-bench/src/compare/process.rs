@@ -127,6 +127,47 @@ pub const TEXTEDIT_SCRIPT: &str = r#"on run argv
   return out & "closed " & closed & linefeed & "other " & other & linefeed & "pending " & pending
 end run"#;
 
+/// Takes the full-screen windows of apps that run out of full screen.
+/// argv: [`OSA_FIRST_ARG`], bundle ids (constants of this file).
+pub const FULL_SCREEN_SCRIPT: &str = r#"on run argv
+  tell application "System Events"
+    repeat with i from 2 to count of argv
+      set bid to item i of argv
+      repeat with p in (processes whose bundle identifier is bid)
+        repeat with w in windows of p
+          try
+            if value of attribute "AXFullScreen" of w is true then set value of attribute "AXFullScreen" of w to false
+          end try
+        end repeat
+      end repeat
+    end repeat
+  end tell
+end run"#;
+
+/// Empties Notes' search field (its cancel button, else its value), in
+/// every Notes window. Does not start Notes. argv: [`OSA_FIRST_ARG`].
+pub const NOTES_SEARCH_SCRIPT: &str = r#"on run argv
+  tell application "System Events"
+    repeat with p in (processes whose bundle identifier is "com.apple.Notes")
+      repeat with w in windows of p
+        try
+          repeat with e in (entire contents of toolbar 1 of w)
+            try
+              if subrole of e is "AXSearchField" and value of e is not "" then
+                try
+                  click (first button of e whose description is "cancel")
+                on error
+                  set value of e to ""
+                end try
+              end if
+            end try
+          end repeat
+        end try
+      end repeat
+    end repeat
+  end tell
+end run"#;
+
 /// Closes the settings windows (named Settings or Preferences, or
 /// dialogs) of apps that run, through their close buttons; never quits.
 /// argv: [`OSA_FIRST_ARG`], bundle ids (constants of this file).
@@ -194,6 +235,27 @@ pub const FINGERPRINT_SCRIPT: &str = r#"on run argv
       if (count of ps) > 0 then
         set p to item 1 of ps
         set out to out & "win" & tab & bid & tab & (count of windows of p) & linefeed
+        try
+          if visible of p is false then set out to out & "hidden" & tab & bid & linefeed
+        end try
+        set full to 0
+        repeat with w in windows of p
+          try
+            if value of attribute "AXFullScreen" of w is true then set full to full + 1
+          end try
+        end repeat
+        if full > 0 then set out to out & "full" & tab & bid & tab & full & linefeed
+        if bid is "com.apple.Notes" then
+          repeat with w in windows of p
+            try
+              repeat with e in (entire contents of toolbar 1 of w)
+                try
+                  if subrole of e is "AXSearchField" and value of e is not "" then set out to out & "search" & tab & bid & linefeed
+                end try
+              end repeat
+            end try
+          end repeat
+        end if
         if bid is in {"com.apple.Notes", "com.apple.iCal", "com.apple.TextEdit"} then
           try
             set n to count of (windows of p whose name contains "Settings" or name contains "Preferences" or subrole is "AXDialog")
@@ -335,6 +397,12 @@ pub fn parse_fingerprint(out: &str, bench: Vec<String>) -> super::baseline::Fing
         let f: Vec<&str> = line.split('\t').collect();
         match f.as_slice() {
             ["front", id] => fp.front = Some((*id).to_owned()),
+            ["hidden", id] => fp.hidden.push((*id).to_owned()),
+            ["search", _] => fp.notes_search += 1,
+            ["full", id, n] => {
+                fp.full_screen
+                    .insert((*id).to_owned(), n.trim().parse().unwrap_or(0));
+            }
             ["set", id, n] => {
                 fp.settings
                     .insert((*id).to_owned(), n.trim().parse().unwrap_or(0));
@@ -347,6 +415,7 @@ pub fn parse_fingerprint(out: &str, bench: Vec<String>) -> super::baseline::Fing
         }
     }
     fp.bench.sort();
+    fp.hidden.sort();
     fp
 }
 
@@ -684,10 +753,20 @@ impl ProcessHost {
     /// Runs a step's fixed script with `osascript` ([`osascript_argv`]),
     /// the names passed as arguments (`on run argv`), never put into the
     /// script text.
-    fn osascript(argv: &[String]) -> Result<(), String> {
-        match Self::run_to_end(argv, OSA_TIMEOUT, None)? {
+    /// Runs a step's osascript; the error carries the first line of what
+    /// it printed on stderr (AppleScript's own message).
+    fn osascript(&self, argv: &[String]) -> Result<(), String> {
+        let (o, e) = (self.scratch("step.out"), self.scratch("step.err"));
+        match Self::run_to_end(argv, OSA_TIMEOUT, Some((&o, &e)))? {
             Some(0) => Ok(()),
-            other => Err(format!("osascript exited with {other:?}")),
+            other => Err(format!(
+                "osascript exited with {other:?}: {}",
+                std::fs::read_to_string(&e)
+                    .unwrap_or_default()
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+            )),
         }
     }
 
@@ -823,7 +902,7 @@ impl Host for ProcessHost {
             }
             Step::Menu { .. } | Step::Key { .. } | Step::NewNote(_) => {
                 let argv = osascript_argv(step)?.ok_or("not an osascript step")?;
-                Self::osascript(&argv)
+                self.osascript(&argv)
             }
             Step::WaitUntil { .. } => Err("wait_until is run by the runner, not the host".into()),
         }
@@ -920,9 +999,13 @@ impl Host for ProcessHost {
             BaseStep::CloseFinderWindows => self.osa_out(FINDER_CLOSE_SCRIPT, &[]).map(drop)?,
             BaseStep::ClearBenchFolder => self.clear_bench()?,
             BaseStep::FrontFinder => self.osa_out(FINDER_FRONT_SCRIPT, &[]).map(drop)?,
-            BaseStep::HideNotesAndCalendar => self
-                .osa_out(HIDE_SCRIPT, &["com.apple.Notes", "com.apple.iCal"])
+            BaseStep::HideApps => self
+                .osa_out(HIDE_SCRIPT, &super::baseline::HIDDEN_APPS)
                 .map(drop)?,
+            BaseStep::LeaveFullScreen => self
+                .osa_out(FULL_SCREEN_SCRIPT, &super::baseline::BENCH_APPS)
+                .map(drop)?,
+            BaseStep::ClearNotesSearch => self.osa_out(NOTES_SEARCH_SCRIPT, &[]).map(drop)?,
             BaseStep::CloseSettingsWindows => self
                 .osa_out(
                     SETTINGS_CLOSE_SCRIPT,
@@ -1066,6 +1149,8 @@ mod tests {
             HIDE_SCRIPT,
             FINGERPRINT_SCRIPT,
             SETTINGS_CLOSE_SCRIPT,
+            FULL_SCREEN_SCRIPT,
+            NOTES_SEARCH_SCRIPT,
         ] {
             assert!(script.starts_with("on run argv"), "{script}");
             assert!(!script.contains("item 1 of argv"), "{script}");
@@ -1080,6 +1165,12 @@ mod tests {
         // Settings windows are closed, their apps never quit; the count
         // modes close nothing.
         assert!(!SETTINGS_CLOSE_SCRIPT.contains("quit"));
+        for script in [FULL_SCREEN_SCRIPT, NOTES_SEARCH_SCRIPT, HIDE_SCRIPT] {
+            assert!(!script.contains("quit"), "{script}");
+            assert!(!script.contains("tell application id"), "{script}");
+        }
+        // The fingerprint says a search holds text, never what text.
+        assert!(!FINGERPRINT_SCRIPT.contains("& (value of e)"));
         assert!(!SETTINGS_CLOSE_SCRIPT.contains("tell application id"));
         assert!(TEXTEDIT_SCRIPT.contains("if shut and dry then"));
     }
@@ -1094,12 +1185,16 @@ mod tests {
         assert_eq!(parse_pending("closed 0\nother 0\npending 2"), 2);
         assert_eq!(parse_pending("closed 0\nother 0"), 0);
         let fp = parse_fingerprint(
-            "front\tcom.apple.finder\nwin\tcom.apple.finder\t0\nwin\tcom.apple.Notes\t2\nset\tcom.apple.Notes\t1\njunk\n",
+            "front\tcom.apple.finder\nwin\tcom.apple.finder\t0\nwin\tcom.apple.Notes\t2\nset\tcom.apple.Notes\t1\nhidden\tmd.obsidian\nhidden\tcom.apple.iCal\nfull\tcom.apple.Notes\t1\nsearch\tcom.apple.Notes\njunk\n",
             vec!["b".into(), "Bench vault".into()],
         );
         assert_eq!(fp.front.as_deref(), Some("com.apple.finder"));
         assert_eq!(fp.windows.get("com.apple.Notes"), Some(&2));
         assert_eq!(fp.settings.get("com.apple.Notes"), Some(&1));
+        assert_eq!(fp.hidden, ["com.apple.iCal", "md.obsidian"]);
+        assert_eq!(fp.full_screen.get("com.apple.Notes"), Some(&1));
+        assert_eq!(fp.notes_search, 1);
+        assert!(fp.baseline_holds().is_some());
         assert_eq!(fp.bench, ["Bench vault", "b"]);
     }
 

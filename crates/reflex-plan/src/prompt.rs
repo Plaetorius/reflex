@@ -218,23 +218,34 @@ pub const GLOBAL_CALLS_TEXT: &str =
      {\"call\": {\"name\": \"window.minimize\"}}, likewise window.full_screen, window.left_half, \
      window.right_half, window.top_half, window.bottom_half, window.maximize, window.center, \
      window.new_by_menu: no args, on the window of the app in front\n\
-     To go to a web address use {\"open\": \"https://...\"}; never type a URL into an address \
-     field and press return.\n\
-     Moving a file in Finder without dragging: select it, press cmd+c, open the target folder, \
-     press cmd+alt+v.\n\
+     Every action above is a VERB inside a step line, for example:\n\
+     {\"action\": {\"launch\": \"Finder\"}, \"expect\": \"frontmost(Finder)\"}\n\
+     {\"action\": {\"open\": \"https://example.org\"}, \"expect\": \"window.title contains \\\"Example\\\"\"}\n\
+     {\"action\": {\"call\": {\"name\": \"window.maximize\"}}, \"expect\": \"frontmost(Notes)\"}\n\
+     Going to a web address is always open, even when the request spells out keys (cmd+l, type \
+     the URL, return): never type a URL into an address field.\n\
+     Moving a file in Finder, unless POINTER GESTURES are listed in the turn: select it, press \
+     cmd+c, open the target folder, press cmd+alt+v.\n\
      A request naming two apps: launch (or switch to) each app explicitly before its steps; \
      later steps act on the app in front, and the goal is checked in the app the plan ends in.\n\
-     Another app's content (a page in Safari, a Finder window, a note) is not in this tree: write \
-     {\"launch\": \"App\"} as a step and stop; the next turn brings that app's tree. The app \
-     used just before this one: press cmd+tab.\n\
+     Another app's content (a page in Safari, a Finder window, a note) is not in this tree: \
+     launch that app in a step and stop; the next turn brings its tree. A named window or folder \
+     that is in no tree you have is a Finder window. The app used just before this one: press \
+     cmd+tab.\n\
      Search fields: ax_focus, then type (ax_set does not focus or start a search). In a text \
      document, cmd+up and cmd+down go to its start and end.\n\
      A request that only names keys to press: goal frontmost(app), the presses, each with \
      expect frontmost(app).\n\
-     Nobody can answer you during a request: never ask the user to choose or confirm. Take the \
-     most likely reading (the front window, the main window over a settings window), use another \
-     route when a verb is missing (the Finder keyboard move instead of a drag), and scroll to \
-     bring in what is elided. Reply and stop only when no route can do it.\n";
+     Goals in Finder name what the front window shows when done: window.title contains \
+     \"Folder\" && exists(title=\"name.txt\") for an item in its list; never a fact about a \
+     folder that is not open in front. After a move, open the target folder and check there.\n\
+     Nobody can answer you during a request: never ask the user to choose or confirm, and never \
+     offer to do it later (\"tell me\", \"say the word\", \"should I\"): do it now. Take the most \
+     likely reading (the front window, the main window over a settings window, \"the one I just \
+     made\" is the newest: first in a list sorted by date; a thing described in words: name it \
+     yourself and act), use another route when a verb is missing (the Finder keyboard move \
+     instead of a drag), and scroll to bring in what is elided. Reply and stop only when no \
+     route can do it.\n";
 
 /// The step loop's system prompt. Kept short: it is sent (cached) with
 /// every turn.
@@ -247,21 +258,21 @@ fn strict_system_prompt(backend: PlanBackend, style: PromptStyle) -> String {
     );
     p.push_str("OUTPUT\n");
     p.push_str(
-        "Newline-delimited JSON only: one object per line, no prose, no code fences.\n\
-         1. First {\"goal\": PREDICATE}: true once the whole request is done. Literal values, no \
+        "One JSON object per line, each starting with {. No prose, no code fences: decide, then \
+         write.\n\
+         1. {\"goal\": PREDICATE}: true once the whole request is done; literal values, no \
          {slots}. Reflex checks it on the screen; the request is finished only when it holds.\n\
-         2. Then steps, each as soon as you know it: {\"action\": ACTION, \"slots\": {...}, \
-         \"expect\": PREDICATE, \"risk\": LABEL}. \"expect\" is required: true once the step \
-         worked. Omit empty slots and a null risk.\n\
-         3. Then {\"done\": true}.\n\
-         Write the goal once. On later turns do not write it again (a repeat is ignored; it can \
-         only be made stricter with &&, never changed).\n\
-         Optional: {\"reply\": \"text\"} for the overlay. Use as few steps as possible: a URL or \
-         shortcut beats clicking through menus.\n\
-         When the request cannot be done from this tree (it needs another app's content, the \
-         element is not in the tree, or it is unclear which one is meant), write no goal and no \
-         step: one {\"reply\": \"...\"} saying why and what you need, then {\"done\": true}. \
-         Never end a turn with no line.\n\n",
+         2. Steps, each as soon as you know it: {\"action\": {VERB: ...}, \"slots\": {...}, \
+         \"expect\": PREDICATE, \"risk\": LABEL}. \"expect\" is required; omit empty slots and a \
+         null risk. A verb never stands alone on a line.\n\
+         3. {\"done\": true}.\n\
+         Write the goal once; later it can only be made stricter with &&, never changed.\n\
+         Optional: {\"reply\": \"text\"} for the overlay. Fewest steps: a URL or shortcut beats \
+         menus.\n\
+         When the request names another app, or needs content this tree does not hold (a page, \
+         a Finder window, a note), the goal, then a launch step of that app, then stop: the next \
+         turn brings its tree. Only when no app you can open can do it: no goal, no step, one \
+         {\"reply\": \"...\"} saying why, then {\"done\": true}. Never end a turn with no line.\n\n",
     );
     p.push_str("ACTIONS (one key each)\n");
     p.push_str(ACTIONS_TEXT);
@@ -360,7 +371,9 @@ pub const POINTER_TEXT: &str = "POINTER GESTURES (the pixel route is on for this
      held inside one element (a canvas): 2 to 200 points, each [x, y] a fraction from 0 to 1 of that \
      element's frame\n\
      Targets are selectors on the tree in this turn. Never screen coordinates. Prefer ax_press, \
-     ax_set and keys when they do the same.\n";
+     ax_set and keys when they do the same.\n\
+     Moving files in Finder: one drag from the file to the folder, each named by a selector, \
+     instead of the keyboard move.\n";
 
 /// How a compact tree reads, for the system prompt.
 pub const TREE_LEGEND: &str = "One element per line, indented one space per level: Role \"title\" \
@@ -372,7 +385,7 @@ pub const TREE_LEGEND: &str = "One element per line, indented one space per leve
      rows by 6 columns over the window (r1 top, c1 left); @off: scrolled out of view; no mark: \
      where its parent is. Siblings are then in reading order (rows top to bottom, each left to \
      right). Resolve left/right/top/bottom/first/second from these, then target by role, title, \
-     identifier; index counts look-alikes (same role, title, identifier) in the order written.\n";
+     identifier; index counts the shown matches of the other fields, in this order, from 0.\n";
 
 /// Wraps untrusted content in a delimited block.
 ///
@@ -648,6 +661,17 @@ fn folded_texts(n: &reflex_types::AxNode) -> Option<Vec<String>> {
 ///   `Row selected ["Note 1", "Yesterday"]`.
 /// - At most `max_nodes` lines are written, then the number left out.
 pub fn compact_tree_text(tree: &AxTree, max_nodes: usize) -> String {
+    compact_tree_lines(tree, max_nodes, &mut Vec::new())
+}
+
+/// [`compact_tree_text`], also listing, in the order written, the subrole
+/// of each node that got a line of its own (`crate::shown` tags nodes
+/// through it to learn which element each line is).
+pub(crate) fn compact_tree_lines(
+    tree: &AxTree,
+    max_nodes: usize,
+    shown: &mut Vec<Option<String>>,
+) -> String {
     fn walk(
         n: &reflex_types::AxNode,
         depth: usize,
@@ -655,6 +679,7 @@ pub fn compact_tree_text(tree: &AxTree, max_nodes: usize) -> String {
         left: &mut usize,
         cut: &mut usize,
         out: &mut String,
+        shown: &mut Vec<Option<String>>,
     ) {
         place.enter(n);
         let order = reading_order(&n.children, depth == 0);
@@ -669,16 +694,23 @@ pub fn compact_tree_text(tree: &AxTree, max_nodes: usize) -> String {
             if *left == 0 {
                 *cut += 1;
                 for &i in &order {
-                    walk(&n.children[i], depth + 1, place, left, cut, out);
+                    walk(&n.children[i], depth + 1, place, left, cut, out, shown);
                 }
                 return;
             }
             *left -= 1;
+            shown.push(n.subrole.clone());
             for _ in 0..depth {
                 out.push(' ');
             }
             out.push_str(n.role.strip_prefix("AX").unwrap_or(&n.role));
-            if let Some(t) = n.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            // An untitled element a selector's title names by its value
+            // (a Finder file name) shows that value as its title: the way
+            // to select it.
+            let label = crate::shown::selector_title(n);
+            let value_is_label =
+                label.is_some() && n.title.as_deref().is_none_or(|t| t.trim().is_empty());
+            if let Some(t) = label {
                 out.push_str(&format!(" {:?}", cut_text(t, COMPACT_TEXT_BYTES)));
             }
             if let Some(id) = n.identifier.as_deref().filter(|t| !t.trim().is_empty()) {
@@ -687,7 +719,7 @@ pub fn compact_tree_text(tree: &AxTree, max_nodes: usize) -> String {
                     cut_text(id, COMPACT_ID_BYTES).escape_debug()
                 ));
             }
-            if !n.secure {
+            if !n.secure && !value_is_label {
                 if let Some(v) = n.value.as_deref().filter(|t| !t.is_empty()) {
                     out.push_str(&format!(" ={:?}", cut_text(v, COMPACT_TEXT_BYTES)));
                 }
@@ -719,7 +751,7 @@ pub fn compact_tree_text(tree: &AxTree, max_nodes: usize) -> String {
             depth + 1
         };
         for &i in &order {
-            walk(&n.children[i], child_depth, place, left, cut, out);
+            walk(&n.children[i], child_depth, place, left, cut, out, shown);
         }
     }
     let mut tree = tree.clone();
@@ -740,6 +772,7 @@ pub fn compact_tree_text(tree: &AxTree, max_nodes: usize) -> String {
         &mut left,
         &mut cut,
         &mut out,
+        shown,
     );
     if cut > 0 {
         out.push_str(&format!("... {cut} more elements\n"));
@@ -885,7 +918,10 @@ fn reading_order(children: &[AxNode], top: bool) -> Vec<usize> {
     }
     type Key<'a> = (&'a str, Option<&'a str>, Option<&'a str>);
     fn keys<'a>(n: &'a AxNode, out: &mut std::collections::HashSet<Key<'a>>) {
-        out.insert((n.role.as_str(), n.title.as_deref(), n.identifier.as_deref()));
+        // Alike as written: an untitled field is told apart by the value
+        // it is written with.
+        let label = crate::shown::selector_title(n);
+        out.insert((n.role.as_str(), label, n.identifier.as_deref()));
         for c in &n.children {
             keys(c, out);
         }

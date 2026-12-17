@@ -101,6 +101,7 @@ pub use context::{PriorConfirmation, RunContext};
 /// place of the flattened error. Ignored outside a delivery.
 pub use delivery::report as report_delivery_failure;
 pub use doubles::{AutoConfirmer, ManualKillSwitch, MemoryRecorder};
+pub use engine::GATE_INPUTS_NOTE;
 pub use error::{ExecError, Unlocated};
 pub use executor::{Executor, ExecutorBuilder};
 pub use pixel::{
@@ -111,7 +112,7 @@ pub use prepare::{
     no_launch_reason, AppControl, AppProcess, Preparation, PrepareFor, Prepared, RECENT_QUIT,
     UNDO_WINDOW,
 };
-pub use resolve::MENU_SEPARATOR;
+pub use resolve::{has_open_menu, MENU_SEPARATOR};
 pub use results::{
     RouteResult, RouteSkip, RouteUsed, RunOutcome, RunStatus, RunSummary, SkipReason, StepOutcome,
     StepStatus, StepSummary, DELIVERED_UNVERIFIED,

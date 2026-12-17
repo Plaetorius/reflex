@@ -303,9 +303,15 @@ fn a_context_menu_call_names_one_element_by_a_selector() {
             .index,
         Some(1)
     );
-    // A role alone names no element; an unknown argument is refused.
+    // A role alone names the first element with it (a text area, or a
+    // node pinned by role and position); nothing at all, or an unknown
+    // argument, is refused.
+    let role_only = show_menu_selector(&args(&[("role", "TextArea"), ("index", "2")])).unwrap();
+    assert_eq!(role_only.role.as_deref(), Some("TextArea"));
+    assert_eq!(role_only.index, Some(2));
     for bad in [
-        args(&[("role", "Row")]),
+        args(&[]),
+        args(&[("index", "1")]),
         args(&[("title", "plum"), ("x", "40")]),
         args(&[("title", "plum"), ("index", "first")]),
     ] {

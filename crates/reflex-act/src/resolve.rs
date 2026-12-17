@@ -246,13 +246,132 @@ pub(crate) fn drop_selector(action: &StepAction) -> Option<&Selector> {
 }
 
 /// Where a drag ends in `root`: the path of the node its `to` selector
-/// finds. `None` for any other action, or an empty selector.
+/// finds ([`find_target`]). `None` for any other action, or an empty
+/// selector.
 pub(crate) fn drop_path(root: &AxNode, action: &StepAction) -> Option<Vec<usize>> {
     let sel = drop_selector(action)?;
     if sel.is_empty() {
         return None;
     }
+    find_target(root, sel)
+}
+
+/// The paths of the open menus in `root`: every `Menu` node with no
+/// `MenuBar` above it (a context menu, which the app lists as its own
+/// child or under the element it opened on), outermost first. A menu-bar
+/// menu is not open in this sense: its items are listed whether it shows
+/// or not.
+pub(crate) fn open_menu_paths(root: &AxNode) -> Vec<Vec<usize>> {
+    fn go(node: &AxNode, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+        if role_in(node, &["MenuBar"]) {
+            return;
+        }
+        if role_in(node, &["Menu"]) {
+            out.push(path.clone());
+            return;
+        }
+        for (i, c) in node.children.iter().enumerate() {
+            path.push(i);
+            go(c, path, out);
+            path.pop();
+        }
+    }
+    let mut out = Vec::new();
+    go(root, &mut Vec::new(), &mut out);
+    out
+}
+
+/// True when `root` holds an open menu ([`open_menu_paths`]) with at
+/// least one item: a context menu opened by `element.show_menu` (or the
+/// pointer) and read while it shows.
+pub fn has_open_menu(root: &AxNode) -> bool {
+    open_menu_paths(root).iter().any(|p| {
+        root.at_path(p)
+            .is_some_and(|m| m.children.iter().any(|c| role_in(c, &["MenuItem"])))
+    })
+}
+
+/// The node an element selector names in `root`, as [`AxNode::find_path`]
+/// finds it (so with [`Selector::matches`]: a title-less name holder is
+/// matched on its value, `AxNode::value_label`), with one exception: with
+/// a menu open ([`open_menu_paths`]) and no `index`, a match inside that
+/// menu comes first. After `element.show_menu`, "Rename" is the context
+/// menu's item, not the menu bar's File > Rename, which acts on the
+/// selection instead of the element the menu opened on.
+pub(crate) fn find_target(root: &AxNode, sel: &Selector) -> Option<Vec<usize>> {
+    if sel.index.is_none() {
+        for menu in open_menu_paths(root) {
+            let Some(node) = root.at_path(&menu) else {
+                continue;
+            };
+            if let Some(rest) = node.find_path(sel) {
+                let mut path = menu;
+                path.extend(rest);
+                return Some(path);
+            }
+        }
+    }
     root.find_path(sel)
+}
+
+/// Roles a name field sits directly in when it is a static name holder
+/// (a Finder list's row or cell).
+const NAME_HOLDER_PARENTS: &[&str] = &["Row", "Cell", "OutlineRow"];
+
+/// True when the node at `path` holds a name rather than content the user
+/// edits: a `StaticText`, or a `TextField` directly inside a row or a cell
+/// (a list's name column).
+fn static_name_holder(root: &AxNode, path: &[usize]) -> bool {
+    let Some(node) = root.at_path(path) else {
+        return false;
+    };
+    if role_in(node, &["StaticText"]) {
+        return true;
+    }
+    if !role_in(node, &["TextField"]) {
+        return false;
+    }
+    let Some((_, up)) = path.split_last() else {
+        return false;
+    };
+    root.at_path(up).is_some_and(|p| {
+        role_in(p, NAME_HOLDER_PARENTS)
+            || p.subrole
+                .as_deref()
+                .is_some_and(|s| bare_role(s).eq_ignore_ascii_case("OutlineRow"))
+    })
+}
+
+/// The node at `path` as the gate reads it. A node the selector matched
+/// only through its value (`Selector::by_value`) gets that value as its
+/// label only when it is a static name holder ([`static_name_holder`]: a
+/// Finder row's name field) and the value qualifies
+/// (`AxNode::value_label`: not secure, identity read, one short line).
+/// Every other value-matched node goes to the gate with no label, so the
+/// gate asks: an editable field whose content reads "OK" is never judged
+/// as an "OK" button. The copy is for the gate only: the identity compared
+/// before delivery stays the node as read.
+pub(crate) fn gate_view(root: &AxNode, path: &[usize], sel: Option<&Selector>) -> Option<AxNode> {
+    let node = root.at_path(path)?;
+    let mut out = node.clone();
+    if sel.is_some_and(|s| s.by_value(node)) {
+        out.title = node
+            .value_label()
+            .filter(|_| static_name_holder(root, path))
+            .map(str::to_owned);
+    }
+    Some(out)
+}
+
+/// The selector naming an element-targeting action's element, the
+/// arguments of `element.show_menu` included.
+pub(crate) fn element_selector(action: &StepAction) -> Option<Selector> {
+    match action {
+        StepAction::Call { name, args } if name == crate::system::ELEMENT_SHOW_MENU => {
+            crate::system::show_menu_selector(args).ok()
+        }
+        other => selector_of(other).cloned(),
+    }
 }
 
 /// Where the action lands in `root`: the path of the node.
@@ -262,7 +381,7 @@ pub(crate) fn landing_path(root: &AxNode, action: &StepAction) -> Option<Vec<usi
         StepAction::Press(_) | StepAction::Type(_) => focused_path(root),
         StepAction::Call { name, args } if name == crate::system::ELEMENT_SHOW_MENU => {
             let sel = crate::system::show_menu_selector(args).ok()?;
-            root.find_path(&sel)
+            find_target(root, &sel)
         }
         other => {
             let sel = selector_of(other)?;
@@ -270,7 +389,7 @@ pub(crate) fn landing_path(root: &AxNode, action: &StepAction) -> Option<Vec<usi
             if sel.is_empty() {
                 return None;
             }
-            root.find_path(sel)
+            find_target(root, sel)
         }
     }
 }
@@ -509,8 +628,38 @@ pub(crate) fn map_selectors(
             target: hide(target),
             points: points.clone(),
         },
+        // A context menu's element is a selector written as arguments.
+        StepAction::Call { name, args } if name == crate::system::ELEMENT_SHOW_MENU => {
+            match crate::system::show_menu_selector(args) {
+                Ok(sel) => StepAction::Call {
+                    name: name.clone(),
+                    args: crate::system::show_menu_args(&hide(&sel)),
+                },
+                Err(_) => action.clone(),
+            }
+        }
         other => other.clone(),
     }
+}
+
+/// `sel` as it may be recorded against `tree`: when it finds its element
+/// only through the element's value (`Selector::by_value`: a file name in
+/// a list, the user's content), its title and `title_contains` are
+/// replaced by [`crate::results::REDACTED`]. Any other selector is
+/// returned as it is.
+pub(crate) fn hide_value_title(sel: &Selector, tree: &AxNode) -> Selector {
+    let by_value = tree
+        .find_path(sel)
+        .and_then(|p| tree.at_path(&p))
+        .is_some_and(|n| sel.by_value(n));
+    if !by_value {
+        return sel.clone();
+    }
+    let mut out = sel.clone();
+    let mark = || crate::results::REDACTED.to_owned();
+    out.title = out.title.as_ref().map(|_| mark());
+    out.title_contains = out.title_contains.as_ref().map(|_| mark());
+    out
 }
 
 #[cfg(test)]

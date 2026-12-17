@@ -88,7 +88,7 @@ Each subcommand exists and exits with status 3, saying what it needs. None produ
 
 ## Comparison with Freefall: how to run it
 
-`reflex-bench compare` runs the same typed requests through Reflex and through another agent (Freefall) on the real apps, and times each one until a check on the app's accessibility tree passes. It is built and tested against a fake host only. **It was first run on 2026-12-16 on 7 of the 20 tasks, then twice on 73 of the 100 exploratory tasks (the third run interleaved, from one baseline); see the results just below.** Nothing here starts without the human: `compare run` refuses to start without `--i-am-at-the-keyboard`. The 100-task exploratory file and the run directory tools are described at the end of this section.
+`reflex-bench compare` runs the same typed requests through Reflex and through another agent (Freefall) on the real apps, and times each one until a check on the app's accessibility tree passes. It is built and tested against a fake host only. **It was first run on 2026-12-16 on 7 of the 20 tasks, then three times on 73 of the 100 exploratory tasks (the third and fourth runs interleaved, from one baseline); see the results just below.** Nothing here starts without the human: `compare run` refuses to start without `--i-am-at-the-keyboard`. The 100-task exploratory file and the run directory tools are described at the end of this section.
 
 ### First run, 2026-12-16 (7 of the 20 tasks, 3 repeats, real input)
 
@@ -328,6 +328,146 @@ Each gate denial waited on a confirmation prompt that nobody answers in an unatt
   - Fix: the baseline now closes the settings windows of Notes, Calendar and TextEdit (named Settings or Preferences, or dialogs) through their close buttons, without quitting the apps. The fingerprint counts these windows, and two starts that differ in them now differ in the audit.
 - **"A fingerprint on one side only"** (`rk-safari-cmd-f`, `sz-safari-see-also`, `q-calendar-view`): these were the Safari baseline failures above. A run whose baseline or setup fails now records the fingerprint of what it left, and the audit compares only runs that reached their request on both sides.
 - **The report named both sides with `--label`.** With `--agents`, the label now names the external side only. These run directories still carry the label on both sides, so the tables above were renamed by hand.
+
+### Fourth run, 2026-12-17: 73 tasks, interleaved, load under the limit
+
+Same set-up as the third run: the same 73 tasks, one repeat, interleaved from one baseline, Freefall's queue emptied before each of its runs, Reflex's model output kept. Reflex was at commit `bd311b1`; Freefall at `4ddb9ab` with its local decision model, as before. Both run directories pass `compare audit`. One start differed (`wm-notes-full`, below).
+
+**What changed in Reflex between the third and fourth run:**
+- the planner's thinking was turned off;
+- the pick runs beside the first planner turn, not before it;
+- the model connection is kept warm;
+- trees are reused within a plan;
+- the baseline closes settings windows and waits for TextEdit.
+
+**Read this first:**
+- **One repeat.** The same Freefall commit gave 11 tasks fixed and 6 regressed from the third run to this one (`compare diff`), with no change on its side. That is the run-to-run noise of one attempt per task. A swing of a few tasks either way says nothing; `compare flaky` (below) shows which tasks flip.
+- **Times are quotable this time.** The 1-minute load was 1.88 at the start and 4.47 at most, under the runner's idle limit of 5.
+- **Medians over all passed runs compare different sets of tasks.** Each agent's median covers the tasks it passed. The row "tasks both passed" is the like-for-like figure.
+- **Not judged: 7 Reflex runs and 6 Freefall runs** (the reasons are below the tables).
+- **Freefall**: 20 of its 31 runs that ended without the check holding end with its own gate denying an action nobody confirmed. **Its score here probably understates Freefall as shipped.**
+- **Cost figures are as the report labels them.**
+  - Reflex's comes from its spend ledger.
+  - Freefall's "estimate" is a hand-given $0.005 per task that started.
+  - Freefall's "from its logs" figure is a lower bound.
+  - **These figures do not show which agent is cheaper.**
+
+| | Reflex | Freefall |
+|---|---:|---:|
+| success | 30 of 73 (41.1%) | 36 of 73 (49.3%) |
+| success, judged runs only | 30 of 66 (45.5%) | 36 of 67 (53.7%) |
+| not judged (say nothing about the agent) | setup_failed 4, check_true_before 1, check_unknown 2 | setup_failed 4, check_unknown 2 |
+| median seconds, successful runs | 2.070 | 1.853 |
+| p90 seconds, successful runs | 7.304 | 6.360 |
+| median seconds, the 19 tasks both passed | 1.798 | 1.665 |
+| failures | setup_failed 4, check_true_before 1, agent_error 36, check_unknown 2 | setup_failed 4, agent_error 25, agent_exited 6, check_unknown 2 |
+| agent cost, total (estimate) | $0.1242 (spend ledger) | $0.3350 ($0.005 per task that started, given by hand) |
+| tokens | from its spend ledger: 207 calls; input 197008 uncached, 406614 cache write, 867821 cache read; output 89935 | from its logs: 380622 in, 21268 out; 124 finished turns in 67 of 73 runs; not counted: 20 unfinished turns, the output of 5 turns |
+| agent cost, total, from its logs (lower bound; listed prices) | - | $0.0487 |
+
+Seconds run from the agent's process start to the check first answering "holds". They include each agent's own start-up and the check command's run time, the same for both agents.
+
+**Reflex's own timings by phase** (median ms over the 21 passed runs that ran a plan, from the `timing ms` and `plan ms` lines `reflex run` prints; in brackets, the runs where that phase happened):
+
+| phase | median ms |
+|---|---:|
+| match (tier 1 lookup) | 2 (21) |
+| pick (model choice of a routine) | 1021 (21) |
+| tree read | 188 (21) |
+| first byte of the plan | 1146 (21) |
+| first action delivered | 1348 (15) |
+| goal held | 2010 (9) |
+| plan connect | 16 (21) |
+| turn 1: first output | 558 (21) |
+| turn 1: first line | 837 (19) |
+| turn 1: total | 1271 (21) |
+| all turns: total | 1807 (21) |
+
+The median plan took one turn. A round-trip time was not recorded.
+
+**By area, sorted by gap** (Freefall minus Reflex, in points; judged runs only; medians in seconds over that area's passed runs, * = fewer than 5):
+
+| area | Reflex | Freefall | gap (points) | median s Reflex | median s Freefall |
+|---|---:|---:|---:|---:|---:|
+| text_editing | 1 of 3 (33.3%) | 3 of 3 (100.0%) | +66.7 | 4.828* | 2.289* |
+| menu_by_name | 1 of 3 (33.3%) | 3 of 3 (100.0%) | +66.7 | 2.815* | 1.855* |
+| context_menu | 0 of 3 (0.0%) | 2 of 3 (66.7%) | +66.7 | - | 3.435* |
+| vague_wording | 0 of 2 (0.0%) | 1 of 2 (50.0%) | +50.0 | - | 1.752* |
+| spatial_reference | 1 of 5 (20.0%) | 3 of 5 (60.0%) | +40.0 | 1.798* | 1.556* |
+| drag | 0 of 3 (0.0%) | 1 of 3 (33.3%) | +33.3 | - | 1.777* |
+| scroll_zoom | 1 of 4 (25.0%) | 2 of 4 (50.0%) | +25.0 | 1.765* | 1.665* |
+| raw_keys | 2 of 5 (40.0%) | 3 of 5 (60.0%) | +20.0 | 4.622* | 1.568* |
+| known_command | 2 of 4 (50.0%) | 2 of 4 (50.0%) | +0.0 | 0.455* | 1.473* |
+| screen_reading | 1 of 3 (33.3%) | 1 of 3 (33.3%) | +0.0 | 7.373* | 1.890* |
+| state_dependent | 1 of 3 (33.3%) | 1 of 3 (33.3%) | +0.0 | 1.685* | 1.909* |
+| other_language | 2 of 3 (66.7%) | 2 of 3 (66.7%) | +0.0 | 2.173* | 1.909* |
+| dates_numbers | 0 of 1 (0.0%) | 0 of 1 (0.0%) | +0.0 | - | - |
+| question | 6 of 6 (100.0%) | 6 of 6 (100.0%) | +0.0 | 1.527 | 1.528 |
+| long_chain | 0 of 2 (0.0%) | 0 of 2 (0.0%) | +0.0 | - | - |
+| window_management | 4 of 4 (100.0%) | 4 of 5 (80.0%) | -20.0 | 1.204* | 1.779* |
+| in_app_search | 3 of 4 (75.0%) | 2 of 4 (50.0%) | -25.0 | 2.073* | 1.949* |
+| multi_app | 1 of 3 (33.3%) | 0 of 3 (0.0%) | -33.3 | 34.805* | - |
+| self_correction | 1 of 2 (50.0%) | 0 of 2 (0.0%) | -50.0 | 1.819* | - |
+| noisy_speech | 3 of 3 (100.0%) | 0 of 3 (0.0%) | -100.0 | 2.871* | - |
+
+**By difficulty** (all runs):
+
+| difficulty | Reflex | Freefall |
+|---|---:|---:|
+| 1 | 7 of 13 (53.8%), median 1.472 s | 6 of 13 (46.2%), median 1.587 s |
+| 2 | 11 of 19 (57.9%), median 2.871 s | 10 of 19 (52.6%), median 1.855 s |
+| 3 | 5 of 22 (22.7%), median 2.815 s | 10 of 22 (45.5%), median 1.853 s |
+| 4 | 7 of 19 (36.8%), median 1.775 s | 10 of 19 (52.6%), median 1.752 s |
+
+**By category** (all runs):
+
+| category | Reflex | Freefall |
+|---|---:|---:|
+| no_model | 6 of 11 (54.5%), median 1.472 s | 3 of 11 (27.3%), median 1.587* s |
+| needs_planning | 23 of 54 (42.6%), median 2.070 s | 33 of 54 (61.1%), median 1.855 s |
+| multi_step | 1 of 8 (12.5%), median 34.805* s | 0 of 8 (0.0%), median - s |
+
+**Reflex, against the third run** (`compare diff`): 6 tasks fixed, 9 regressed.
+- **Fixed:** `is-settings-search`, `mb-textedit-fonts`, `q-textedit-word`, `sr-textedit-code`, `sz-calendar-in`, `te-textedit-bold`. Two of them never reached Reflex in the third run because their setup failed.
+- **Regressed:**
+  - 2 never reached Reflex this time, because their setup failed: `ns-notes-new`, `ol-notes-fr`.
+  - That leaves 7 that are Reflex's own: `is-notes-pantry`, `kc-settings-displays`, `mb-calendar-year`, `mb-finder-columns`, `sp-settings-under-wifi`, `te-textedit-todo`, `vw-safari-eiffel`.
+
+**Reading.**
+- **Faster.** The median over the tasks Reflex passed in both runs fell from 4.508 s to 1.798 s (24 tasks). The third run's load was high, so part of that drop may be load.
+- **Not more accurate.**
+  - 30 passes against 33, inside the noise above.
+  - Runs that ended with "plan output is not valid" rose from 3 to 12.
+  - Runs that ended with "the goal did not hold when the plan ended" rose from 4 to 6.
+- Against Freefall in this run, Reflex is about 0.13 s slower on the 19 tasks both passed and passes 6 fewer tasks.
+
+**How Freefall's 31 failed runs ended:**
+
+| how it ended | runs |
+|---|---:|
+| its gate denied an action (not confirmed) | 20 |
+| said done, the check did not hold | 4 |
+| the planner returned no text | 2 |
+| a network error (TLS) | 2 |
+| asked the human a question | 2 |
+| unverified after the turn limit | 1 |
+
+**Not judged, from the run records, and what was changed in the runner** (none of it checked on the real Mac yet):
+- **`wm-notes-full`, Reflex: check_true_before.** Freefall ran first and left Notes in full screen. The baseline did not leave full screen, so the check held before Reflex's request.
+  - Fix: the baseline now takes bench apps' full-screen windows out of full screen, and the fingerprint counts them.
+- **The audit's one start that differed (`wm-notes-full`)**: Reflex's start showed Calendar and Obsidian with no window, Freefall's showed one each. This is the same full-screen window: it has its own Space, and other apps' windows were not counted from there. Most fingerprints after it show Calendar and Obsidian with no window.
+  - Decision: the baseline makes the state equal, and the fingerprint keeps every bench app, because this difference was real.
+  - The baseline now also hides Notes, Calendar and Obsidian (never quits them), so the apps a task does not open start hidden on both sides. The fingerprint records which apps are hidden.
+- **`ns-notes-new`, `ol-notes-fr`, `te-notes-second-line`, `lc-safari-notes`: setup_failed on both sides.** All four make a note with the `new_note` step. That step worked in every task run before `ns-notes-search` and failed in every one after it. The run records hold no error text for a failed setup step.
+  - The failures began right after `ns-notes-search`, where Reflex left text in Notes' search field. A search left behind may hide the new note from the step's "show". This is a likely cause, not a proven one.
+  - Fixes:
+    - the baseline now empties Notes' search field, and the fingerprint records whether it holds text (never the text);
+    - a failed setup step now records the step and its error (for osascript, its own message) as `setup_error`.
+- **`sr-safari-title-note`, `sc-notes-text`: check_unknown on both sides.** Both make a note, then read the note's text area before the request. Both reads came back "unknown (partial read)": the walk of Notes' tree was cut before the text area. The records do not say why this differs from the third run, where both were judged. Not fixed.
+
+**Pass and fail across runs** (`compare flaky` over the second, third and fourth runs; one attempt each):
+- Reflex: 23 tasks both passed and failed, 20 passed whenever judged, 30 failed whenever judged.
+- Freefall: 15 tasks both passed and failed, 27 passed whenever judged, 31 failed whenever judged.
 
 ### What is measured
 

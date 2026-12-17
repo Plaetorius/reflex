@@ -326,6 +326,11 @@ fn stats_and_errors_never_hold_text_from_a_rejected_line() {
         "{}\n",
         serde_json::json!({"action": {"type": format!("{SECRET}\n")}})
     )));
+    // A format error is allowed one more than the limit: a third line.
+    p.push_turn(Turn::text(&format!(
+        "{}\n",
+        serde_json::json!({"action": {"press": {"key": SECRET}}})
+    )));
     let planner = TextPlanner::new(
         Arc::new(p.clone()) as Arc<dyn LlmProvider>,
         PlannerConfig {
@@ -347,7 +352,7 @@ fn stats_and_errors_never_hold_text_from_a_rejected_line() {
     };
     assert!(!msg.contains(SECRET), "{msg}");
     let stats = planner.last_stats();
-    assert_eq!(stats.invalid_lines, 2);
+    assert_eq!(stats.invalid_lines, 3);
     assert!(!format!("{stats:?}").contains(SECRET));
 }
 

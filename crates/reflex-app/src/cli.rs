@@ -80,6 +80,9 @@ Options:
                          with `run` only: whether the planner's model thinks
                          before it writes, for this run (default: the
                          config's fallback.planner_thinking, off)
+  --pixel-route          with `run` only: the pixel route is on for this run
+                         (pointer gestures and the pixel click; default:
+                         the config's pixel_route, off); never for `serve`
   --allow-socket-real    with `serve`: a request from the engine socket that
                          asks for real input gets it (default: every request
                          from the socket is a dry run)
@@ -124,6 +127,9 @@ pub struct Options {
     pub model_output_file: Option<PathBuf>,
     /// `--planner-thinking`: `run` overrides `fallback.planner_thinking`.
     pub planner_thinking: Option<crate::config::PlannerThinking>,
+    /// `--pixel-route`: `run` has the pixel route on for this run, whatever
+    /// `pixel_route` says. Never for `serve`.
+    pub pixel_route: bool,
     /// The command and its arguments.
     pub command: Vec<String>,
 }
@@ -147,6 +153,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         allow_socket_real: false,
         model_output_file: None,
         planner_thinking: None,
+        pixel_route: false,
         command: Vec::new(),
     };
     let mut it = args.iter();
@@ -162,6 +169,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--text" => o.text = true,
             "--no-speech" => o.no_speech = true,
             "--no-learn" => o.no_learn = true,
+            "--pixel-route" => o.pixel_route = true,
             "--allow-socket-real" => o.allow_socket_real = true,
             "--out" => {
                 o.out = Some(PathBuf::from(it.next().ok_or("--out needs a path")?));
@@ -210,6 +218,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     }
     if o.planner_thinking.is_some() && o.command.first().map(String::as_str) != Some("run") {
         return Err("--planner-thinking is for `run` only".into());
+    }
+    if o.pixel_route && o.command.first().map(String::as_str) != Some("run") {
+        return Err("--pixel-route is for `run` only".into());
     }
     Ok(o)
 }
@@ -352,8 +363,35 @@ pub fn recorder_for(target: Target) -> Arc<dyn Recorder> {
 }
 
 /// Prints each request record as it is written, then passes it on; keeps
-/// the gate rules behind each confirmation that was not given.
-struct PrintingRecorder(Arc<dyn Recorder>, Arc<std::sync::Mutex<Vec<String>>>);
+/// the gate rules behind each confirmation that was not given, and counts
+/// the pointer gestures tried and delivered.
+struct PrintingRecorder(
+    Arc<dyn Recorder>,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    Arc<std::sync::Mutex<Gestures>>,
+);
+
+/// Pointer gestures (`pointer_click`, `drag`, `stroke`) in one run: how
+/// many steps tried one and how many were delivered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Gestures {
+    /// Steps whose action was a pointer gesture.
+    pub tried: usize,
+    /// Those that were delivered (the record says ok).
+    pub delivered: usize,
+}
+
+impl Gestures {
+    /// Counts one action record.
+    pub fn count(&mut self, record: &ActionRecord) {
+        if record.action.is_pointer_gesture() && !record.skipped {
+            self.tried += 1;
+            if record.ok {
+                self.delivered += 1;
+            }
+        }
+    }
+}
 
 impl Recorder for PrintingRecorder {
     fn record(&self, record: &ActionRecord) {
@@ -363,6 +401,9 @@ impl Recorder for PrintingRecorder {
                     asked.push(rule);
                 }
             }
+        }
+        if let Ok(mut g) = self.2.lock() {
+            g.count(record);
         }
         self.0.record(record);
     }
@@ -402,6 +443,21 @@ fn refused_rules(
 /// given: the rules that asked, by id only. `None` when none was refused.
 pub fn asked_line(rules: &[String]) -> Option<String> {
     (!rules.is_empty()).then(|| format!("not confirmed, asked by rule: {}", rules.join(" ")))
+}
+
+/// The line `reflex run` prints about pointer gestures: whether one was
+/// delivered, with the counts. Printed when the pixel route is on for the
+/// run (`pixel_on`) or a gesture was tried; `None` otherwise.
+pub fn gesture_line(g: Gestures, pixel_on: bool) -> Option<String> {
+    (pixel_on || g.tried > 0).then(|| {
+        format!(
+            "pointer gesture delivered: {} (tried {}, delivered {}, pixel route {})",
+            if g.delivered > 0 { "yes" } else { "no" },
+            g.tried,
+            g.delivered,
+            if pixel_on { "on" } else { "off" }
+        )
+    })
 }
 
 /// One line for a request record.
@@ -479,6 +535,10 @@ struct Built {
     plan_stats: Option<fallback::PlanStatsSource>,
     /// The gate rules behind confirmations not given (see [`rule_id`]).
     asked: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The pointer gestures tried and delivered.
+    gestures: Arc<std::sync::Mutex<Gestures>>,
+    /// The pixel route is on for this run.
+    pixel_on: bool,
 }
 
 fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Built, String> {
@@ -488,9 +548,11 @@ fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Bui
         Duration::from_millis(config.confirm_countdown_ms),
     ));
     let asked: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let gestures: Arc<std::sync::Mutex<Gestures>> = Arc::default();
     let recorder: Arc<dyn Recorder> = Arc::new(PrintingRecorder(
         crate::record::for_logs(recorder_for(o.target), config.log_text),
         asked.clone(),
+        gestures.clone(),
     ));
     let last = Arc::new(std::sync::Mutex::new(None));
     let sink = {
@@ -562,7 +624,8 @@ fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Bui
     parts.no_learn = o.no_learn;
     // The pixel route as for `serve`: the planner is told pointer gestures
     // exist only when this executor may send them.
-    parts.pixel = pixel_parts(o.target, config.pixel_route);
+    parts.pixel = pixel_parts(o.target, config.pixel_route || o.pixel_route);
+    let parts_pixel_on = parts.pixel.enabled;
     parts.speed = config.speed_mode;
     parts.background_mode = config.background_mode;
     parts.tier2 = crate::tier2::Tier2Parts {
@@ -576,6 +639,8 @@ fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Bui
         last,
         plan_stats,
         asked,
+        gestures,
+        pixel_on: parts_pixel_on,
     })
 }
 
@@ -682,6 +747,9 @@ pub fn main(args: &[String]) -> i32 {
                 }
             };
             println!("{}", mode_banner(b.session.mode()));
+            // The provider's connection opens while the request is read and
+            // matched (nothing is sent but the connection itself).
+            b.session.warm();
             let done = one_request(&mut b, &text);
             // Where the time went, and the plan's counts: numbers only.
             if let Some(t) = b.session.last_timing() {
@@ -689,6 +757,15 @@ pub fn main(args: &[String]) -> i32 {
             }
             // Nobody answered (an unattended run): which rules asked.
             if let Some(line) = b.asked.lock().ok().and_then(|a| asked_line(&a)) {
+                println!("{line}");
+            }
+            // Whether a pointer gesture went out (numbers only).
+            if let Some(line) = b
+                .gestures
+                .lock()
+                .ok()
+                .and_then(|g| gesture_line(*g, b.pixel_on))
+            {
                 println!("{line}");
             }
             if let Some(s) = b.plan_stats.as_ref().map(|f| f()).filter(|s| s.turns > 0) {
@@ -2039,6 +2116,13 @@ mod tests {
         assert_eq!(o.command, args(&["run", "x"]));
         assert!(parse(&args(&["run", "--planner-thinking", "high", "x"])).is_err());
         assert!(parse(&args(&["serve", "--planner-thinking", "off"])).is_err());
+        // The pixel route for one run; never for serve.
+        let o = parse(&args(&["run", "--pixel-route", "x"])).unwrap();
+        assert!(o.pixel_route);
+        assert_eq!(o.command, args(&["run", "x"]));
+        assert!(!parse(&args(&["run", "x"])).unwrap().pixel_route);
+        assert!(parse(&args(&["serve", "--pixel-route"])).is_err());
+        assert!(parse(&args(&["repl", "--pixel-route"])).is_err());
     }
 
     #[test]
@@ -2085,6 +2169,46 @@ mod tests {
         };
         assert!(refused_rules(Some(&gate), Some(&yes)).is_empty());
         assert_eq!(asked_line(&[]), None);
+    }
+
+    #[test]
+    fn the_gesture_line_says_whether_a_pointer_gesture_went_out() {
+        use reflex_types::{Selector, StepAction};
+        let record = |action: StepAction, ok: bool| -> ActionRecord {
+            serde_json::from_value(serde_json::json!({
+                "request_id": "r1", "ts_unix_ms": 1, "request": "x", "tier": "plan",
+                "routine": null, "step_index": 0, "action": action, "rung": "pixel",
+                "mode": "drive", "clocks": {}, "check": null, "gate": null,
+                "confirmation": null, "retries": 0,
+                "usage": {"calls": 0, "tokens_in": 0, "tokens_out": 0, "cost_usd": null},
+                "local_model_calls": 0, "skipped": false, "ok": ok, "error": null
+            }))
+            .unwrap()
+        };
+        let drag = StepAction::Drag {
+            from: Selector::id("a"),
+            to: Selector::id("b"),
+            from_at: None,
+            to_at: None,
+            hold_ms: 0,
+        };
+        let mut g = Gestures::default();
+        g.count(&record(StepAction::Press("return".into()), true));
+        assert_eq!(gesture_line(g, false), None);
+        assert_eq!(
+            gesture_line(g, true).as_deref(),
+            Some("pointer gesture delivered: no (tried 0, delivered 0, pixel route on)")
+        );
+        g.count(&record(drag.clone(), false));
+        assert_eq!(
+            gesture_line(g, false).as_deref(),
+            Some("pointer gesture delivered: no (tried 1, delivered 0, pixel route off)")
+        );
+        g.count(&record(drag, true));
+        assert_eq!(
+            gesture_line(g, true).as_deref(),
+            Some("pointer gesture delivered: yes (tried 2, delivered 1, pixel route on)")
+        );
     }
 
     #[test]

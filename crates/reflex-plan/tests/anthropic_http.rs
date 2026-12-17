@@ -590,8 +590,24 @@ fn a_pick_sends_only_the_request_and_the_options() {
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 1);
     let content = messages[0]["content"].as_array().unwrap();
-    assert_eq!(content.len(), 1);
-    let text = content[0]["text"].as_str().unwrap();
+    // The options first (the fixed part), then the request.
+    assert_eq!(content.len(), 2);
+    assert_eq!(
+        content[0]["text"].as_str().unwrap(),
+        reflex_plan::pick::routines_text(&options())
+    );
+    assert_eq!(
+        content[1]["text"].as_str().unwrap(),
+        reflex_plan::pick::request_text(REQ)
+    );
+    // A short list is below the cacheable size: no breakpoint.
+    assert!(content[0].get("cache_control").is_none());
+    let text = format!(
+        "{}{}",
+        content[0]["text"].as_str().unwrap(),
+        content[1]["text"].as_str().unwrap()
+    );
+    let text = text.as_str();
     // Exactly the request and the options' id, sentence, three phrases
     // and slot names.
     let expected = reflex_plan::pick::user_text(REQ, &options());
@@ -657,8 +673,8 @@ fn an_injected_request_cannot_pick_what_was_not_offered() {
     // The request cannot close its block.
     let body = log.lock().unwrap().requests[0].body.clone();
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let text = v["messages"][0]["content"][0]["text"].as_str().unwrap();
-    assert_eq!(text.matches("<<<END UNTRUSTED>>>").count(), 2, "{text}");
+    let text = v["messages"][0]["content"][1]["text"].as_str().unwrap();
+    assert_eq!(text.matches("<<<END UNTRUSTED>>>").count(), 1, "{text}");
 }
 
 #[test]

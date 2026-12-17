@@ -751,6 +751,7 @@ fn rec(task: &str, cat: Category, ok: bool, secs: Option<f64>, cost: Option<f64>
         baseline_notes: Vec::new(),
         tokens: None,
         model_output: None,
+        setup_error: None,
     }
 }
 
@@ -1435,6 +1436,15 @@ fn repeated_setup_failures_skip_the_rest_of_that_app_only() {
     }
     assert_eq!(kind("n5"), Some(FailureKind::SkippedAppUnavailable));
     assert_eq!(kind("n6"), Some(FailureKind::SkippedAppUnavailable));
+    // The failed step and its error are in the record.
+    let n1 = r.runs.iter().find(|x| x.task == "n1").unwrap();
+    assert!(
+        n1.setup_error
+            .as_deref()
+            .is_some_and(|e| e.contains("step failed")),
+        "{:?}",
+        n1.setup_error
+    );
     assert!(r.runs.iter().find(|x| x.task == "cal").unwrap().success);
     assert!(
         !host.log.iter().any(|l| l.contains("n6 setup")),
@@ -1447,7 +1457,7 @@ fn repeated_setup_failures_skip_the_rest_of_that_app_only() {
     assert_eq!(
         r.left_for_human
             .iter()
-            .filter(|l| l.contains("setup failed; what it made"))
+            .filter(|l| l.contains("setup failed: ") && l.contains("; what it made"))
             .count(),
         5
     );
@@ -1827,13 +1837,17 @@ fn every_task_run_starts_from_the_baseline_and_records_its_fingerprint() {
         .count();
     assert_eq!(notes, 1);
     // Notes, Calendar and Obsidian are never quit; tidy only hides two.
-    assert!(!BASELINE.contains(&BaseStep::HideNotesAndCalendar));
-    assert_eq!(&TIDY[..BASELINE.len()], &BASELINE[..]);
-    assert_eq!(TIDY[BASELINE.len()], BaseStep::HideNotesAndCalendar);
+    assert!(BASELINE.contains(&BaseStep::HideApps));
+    assert!(BASELINE.contains(&BaseStep::LeaveFullScreen));
+    assert!(BASELINE.contains(&BaseStep::ClearNotesSearch));
+    assert_eq!(TIDY, BASELINE);
     assert!(!BASELINE.contains(&BaseStep::StopTextEdit));
     let mut host = FakeHost::default();
     base::apply(&mut host, &TIDY, Duration::from_millis(250)).unwrap();
-    assert!(host.log.iter().any(|l| l == "base hide Notes and Calendar"));
+    assert!(host
+        .log
+        .iter()
+        .any(|l| l == "base hide Notes, Calendar and Obsidian"));
     assert!(!host
         .log
         .iter()
@@ -2302,4 +2316,55 @@ fn kept_model_output_is_recorded_by_hash_and_triage_classifies_no_action_runs() 
     .unwrap();
     assert!(rel.ends_with("model-output-2.json"), "{rel}");
     assert!(!p.exists());
+}
+
+#[test]
+fn flaky_shows_tasks_that_flip_across_run_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = run_dir(tmp.path(), "a", &mut all_ok(), &[]);
+    // In b, alpha fails and gamma's setup fails (not judged).
+    let mut host = all_ok().behave("alpha", Behaviour::default()).behave(
+        "Bench box",
+        Behaviour {
+            setup_fails: true,
+            ..ok_quickly()
+        },
+    );
+    let b = run_dir(tmp.path(), "b", &mut host, &[]);
+    let dirs = [Loaded::read(&a).unwrap(), Loaded::read(&b).unwrap()];
+    let s = rundir::flaky(&dirs);
+    assert!(s.contains("| `alpha` | P F | yes |"), "{s}");
+    assert!(s.contains("| `gamma` | P n | |"), "{s}");
+    assert!(s.contains("| `beta` | P P | |"), "{s}");
+    // Flips first.
+    assert!(s.find("`alpha`").unwrap() < s.find("`beta`").unwrap());
+    assert!(
+        s.contains("- external: 1 task(s) both passed and failed, 2 passed whenever judged, 0 failed whenever judged."),
+        "{s}"
+    );
+}
+
+#[test]
+fn the_report_shows_the_median_over_tasks_both_passed_and_reflex_phases() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = run_dir(tmp.path(), "a", &mut all_ok(), &[]);
+    let mut host = all_ok().behave("alpha", Behaviour::default());
+    let b = run_dir(tmp.path(), "b", &mut host, &[]);
+    let md = cli::report(&[a.clone(), b]).unwrap();
+    assert!(
+        md.contains("| median seconds, the 2 task(s) both passed |"),
+        "{md}"
+    );
+    // No Reflex timing lines in an external agent's output: no section.
+    assert!(!md.contains("own timings by phase"), "{md}");
+    let d = Loaded::read(&a).unwrap();
+    let mut t = reflex_bench::compare::timing::Timing::default();
+    t.add("timing ms: match 2 pick 900 tree 100 first_byte 800 first_action 1000 goal 1500\nplan ms: turns 1 connect 10 rtt - turn 1 first_output 400 first_line 600 total 900\n");
+    let files = [("a".to_owned(), d.results())];
+    let md = reflex_bench::compare::report::report_with_extras(&files, &[], &[Some(t)]).unwrap();
+    assert!(
+        md.contains("| pick (model choice of a routine) | 900 (1) |"),
+        "{md}"
+    );
+    assert!(md.contains("| passed runs with a plan | 1 |"), "{md}");
 }

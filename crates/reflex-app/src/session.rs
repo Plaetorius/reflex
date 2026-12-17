@@ -1491,6 +1491,11 @@ fn build_executor(
                 cell,
             }));
         }
+    } else if parts.pixel.enabled {
+        // The pixel route reads its frames now, drawn cursor or not.
+        if let Some(f) = &parts.pointer.frames {
+            b = b.frames(f.clone());
+        }
     }
     Arc::new(b.build())
 }
@@ -3250,15 +3255,15 @@ impl Session {
                 .flatten()
                 .map_or_else(|| f.as_str().to_owned(), |m| m.bundle_id)
         });
+        let allowed = |b: &str| self.plan_allowed_in(Some(&AppId::from(b)));
         let named =
-            crate::fallback::first_named_app(&req.text, &self.parts.loader.installed_apps())
+            crate::fallback::request_app(&req.text, &self.parts.loader.installed_apps(), &allowed)
                 .map(AppId::from)
                 .filter(|a| {
                     !front_bundle
                         .as_deref()
                         .is_some_and(|f| f.eq_ignore_ascii_case(a.as_str()))
-                })
-                .filter(|a| self.plan_allowed_in(Some(a)));
+                });
         named.or(front)
     }
 
@@ -6997,10 +7002,11 @@ impl Session {
                     ..Clocks::default()
                 });
                 let (o, fb) = exec.run_plan_step(&step, &c, steps.len(), &cancel);
-                // The tree the check passed on, read in full: the planner's
-                // next observation, instead of a read of its own.
+                // The tree the check passed on, read in full or showing an
+                // open context menu: the planner's next observation,
+                // instead of a read of its own.
                 if let (StepStatus::Done, Some(after)) = (&o.status, &o.after) {
-                    if !after.partial {
+                    if handed_over(after) {
                         if let Ok(mut h) = handed.lock() {
                             *h = Some((Instant::now(), after.clone()));
                         }
@@ -8654,7 +8660,18 @@ pub fn describe_step(s: &StepOutcome) -> String {
         StepStatus::DryRun => format!("would {action}{confirm}"),
         StepStatus::Done => format!("{action}: done"),
         StepStatus::Skipped => format!("{action}: already true, skipped"),
-        StepStatus::NotConfirmed => format!("{action}: not confirmed"),
+        StepStatus::NotConfirmed => {
+            // What the gate's newline rule read for a `return`: field
+            // values only (`reflex_act::GATE_INPUTS_NOTE`).
+            match s
+                .notes
+                .iter()
+                .find(|n| n.starts_with(reflex_act::GATE_INPUTS_NOTE))
+            {
+                Some(n) => format!("{action}: not confirmed ({n})"),
+                None => format!("{action}: not confirmed"),
+            }
+        }
         StepStatus::CheckFailed { explanation } => format!("{action}: check failed: {explanation}"),
         StepStatus::Failed(e) => format!("{action}: failed: {e}"),
         StepStatus::Stopped => format!("{action}: stopped"),
@@ -8681,6 +8698,15 @@ struct TreeObserver {
     handed: Arc<Mutex<Option<(Instant, AxTree)>>>,
 }
 
+/// True when a tree the executor read after a step may stand for the
+/// planner's next observation: read in full, or holding an open context
+/// menu (`reflex_act::has_open_menu`), which a read of the planner's own
+/// may no longer show or may cut, and whose items are what the planner
+/// must see next. A partial tree keeps its partial mark.
+fn handed_over(tree: &AxTree) -> bool {
+    !tree.partial || reflex_act::has_open_menu(&tree.root)
+}
+
 /// How old a tree the executor read after a step may be to stand for the
 /// planner's next observation ([`TreeObserver::handed`]).
 const HANDED_TREE_MAX_AGE: Duration = Duration::from_millis(1000);
@@ -8705,7 +8731,7 @@ impl TreeObserver {
         };
         let handed = self.handed.lock().ok().and_then(|mut h| h.take());
         if let Some((at, tree)) = handed {
-            if !tree.partial && tree.app == app && at.elapsed() <= HANDED_TREE_MAX_AGE {
+            if handed_over(&tree) && tree.app == app && at.elapsed() <= HANDED_TREE_MAX_AGE {
                 return Some(tree);
             }
         }
@@ -9807,5 +9833,17 @@ mod early_tests {
             hand(tree(false, "after step"), old);
             assert_eq!(o.tree().unwrap().window_title.as_deref(), Some("read"));
         }
+        // Partial but showing an open context menu: handed over, still
+        // marked partial.
+        let mut menu = tree(true, "menu open");
+        let mut item = reflex_types::AxNode::new("MenuItem");
+        item.title = Some("Rename".into());
+        let mut open = reflex_types::AxNode::new("Menu");
+        open.children.push(item);
+        menu.root.children.push(open);
+        hand(menu, Instant::now());
+        let seen = o.tree().unwrap();
+        assert_eq!(seen.window_title.as_deref(), Some("menu open"));
+        assert!(seen.partial);
     }
 }

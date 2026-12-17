@@ -343,6 +343,55 @@ pub fn report_with_logs(
     files: &[(String, CompareResults)],
     logs: &[Option<super::logcost::LogCost>],
 ) -> Result<String, String> {
+    report_with_extras(files, logs, &[])
+}
+
+/// The median seconds of each file's successful runs, over the tasks every
+/// file passed at least once, and how many tasks that is. `None` for one
+/// file or no task passed by both.
+pub fn both_passed_medians(files: &[(String, CompareResults)]) -> Option<(usize, Vec<String>)> {
+    if files.len() != 2 {
+        return None;
+    }
+    let passed = |r: &CompareResults| -> std::collections::BTreeSet<String> {
+        r.runs
+            .iter()
+            .filter(|x| x.success)
+            .map(|x| x.task.clone())
+            .collect()
+    };
+    let both: Vec<String> = passed(&files[0].1)
+        .intersection(&passed(&files[1].1))
+        .cloned()
+        .collect();
+    if both.is_empty() {
+        return None;
+    }
+    let cells = files
+        .iter()
+        .map(|(_, r)| {
+            let mut ms: Vec<u64> = r
+                .runs
+                .iter()
+                .filter(|x| x.success && both.contains(&x.task))
+                .filter_map(|x| x.seconds)
+                .map(|x| (x * 1000.0).round() as u64)
+                .collect();
+            ms.sort_unstable();
+            crate::stats::nearest_rank(&ms, 50.0)
+                .map_or("-".into(), |m| format!("{:.3}", m as f64 / 1000.0))
+        })
+        .collect();
+    Some((both.len(), cells))
+}
+
+/// [`report_with_logs`], with Reflex's phase timings of each input (one
+/// entry per file, None where there are none).
+pub fn report_with_extras(
+    files: &[(String, CompareResults)],
+    logs: &[Option<super::logcost::LogCost>],
+    timings: &[Option<super::timing::Timing>],
+) -> Result<String, String> {
     if files.is_empty() || files.len() > 2 {
         return Err("report takes one or two results files".into());
     }
@@ -429,6 +478,13 @@ pub fn report_with_logs(
         "p90 seconds (successful runs)",
         figs.iter().map(Figures::p90).collect(),
     );
+    if let Some((n, cells)) = both_passed_medians(files) {
+        row(
+            &mut s,
+            &format!("median seconds, the {n} task(s) both passed"),
+            cells,
+        );
+    }
     row(
         &mut s,
         "agent cost, total (estimate)",
@@ -509,6 +565,37 @@ pub fn report_with_logs(
         "load average, 1 min",
         files.iter().map(|(_, r)| load(r)).collect(),
     );
+
+    if timings.iter().any(Option::is_some) {
+        s.push_str(
+            "\n### Reflex's own timings by phase\n\nMedian ms (runs with that phase) over passed runs that ran a plan, \
+             from the `timing ms` and `plan ms` lines `reflex run` prints. A phase that did not happen is left out of its median.\n\n",
+        );
+        header(&mut s, "phase");
+        for (key, what) in super::timing::PHASES {
+            s.push_str(&format!("| {what} |"));
+            for i in 0..files.len() {
+                let cell = timings
+                    .get(i)
+                    .and_then(Option::as_ref)
+                    .map_or("-".into(), |t| t.cell(key));
+                s.push_str(&format!(" {cell} |"));
+            }
+            s.push('\n');
+        }
+        s.push_str(&format!(
+            "| passed runs with a plan |{}\n",
+            (0..files.len())
+                .map(|i| format!(
+                    " {} |",
+                    timings
+                        .get(i)
+                        .and_then(Option::as_ref)
+                        .map_or(0, |t| t.runs)
+                ))
+                .collect::<String>()
+        ));
+    }
 
     s.push_str(&area_table(files));
 

@@ -11,9 +11,9 @@
 //! selector pinned to the exact node the gate judged.
 
 use crate::resolve::{
-    action_for_record, bare_role, control_char_problem, drop_path, drop_selector, landing_path,
-    map_predicate_selectors, map_selectors, pinned_action, press_label, selector_of, target_kind,
-    TargetKind,
+    action_for_record, bare_role, control_char_problem, drop_path, drop_selector, element_selector,
+    gate_view, has_open_menu, landing_path, map_predicate_selectors, map_selectors, pinned_action,
+    press_label, selector_of, target_kind, TargetKind,
 };
 use crate::results::{secrets_of, REDACTED};
 use crate::scope;
@@ -558,14 +558,28 @@ fn assess(
     let context = tree
         .filter(|t| crate::scope::read_whole_at(t, path.as_deref()))
         .and_then(|t| dialog_context(&t.root, path.as_deref()));
-    let gated_action = titled_drop(action, drop.as_ref(), true);
-    let input = gate_input(step, &gated_action, node.as_ref(), context);
+    // What the gate reads: a static name holder found by its value carries
+    // it as its label, any other node found by its value has none
+    // (`resolve::gate_view`); the identity below keeps the node as read.
+    let gate_node = match (tree, path.as_deref()) {
+        (Some(t), Some(p)) => gate_view(&t.root, p, element_selector(action).as_ref()),
+        _ => node.clone(),
+    };
+    let gate_drop = match (tree, drop.as_ref()) {
+        (Some(t), Some((p, n))) => Some((
+            p.clone(),
+            gate_view(&t.root, p, drop_selector(action)).unwrap_or_else(|| n.clone()),
+        )),
+        _ => None,
+    };
+    let gated_action = titled_drop(action, gate_drop.as_ref(), true);
+    let input = gate_input(step, &gated_action, gate_node.as_ref(), context);
     let surface = gate_context(tree, path.as_deref(), exec.apps.as_deref());
     let mut decision = exec.gate.assess_in(&input, &surface);
-    let as_written = titled_drop(action, drop.as_ref(), false);
+    let as_written = titled_drop(action, gate_drop.as_ref(), false);
     if gated_action != as_written {
         // The drop as written is read too: the selector's own text.
-        let written = gate_input(step, &as_written, node.as_ref(), input.context.clone());
+        let written = gate_input(step, &as_written, gate_node.as_ref(), input.context.clone());
         decision = stricter(decision, exec.gate.assess_in(&written, &surface));
     }
     if action.is_pointer_gesture() {
@@ -574,8 +588,8 @@ fn assess(
             step,
             action,
             tree,
-            (path.as_deref(), node.as_ref()),
-            drop.as_ref(),
+            (path.as_deref(), gate_node.as_ref()),
+            gate_drop.as_ref(),
             decision,
         );
     }
@@ -1046,6 +1060,43 @@ fn read_menu_target(exec: &Executor, app: &AppId, action: &StepAction) -> Option
 /// The tree kept as a step's "after" state: none for a routine step (it
 /// is for records only, and a full read costs ~0.75 s on a large app),
 /// a fresh read for a plan step (its trace keeps it).
+/// True for a press or click whose selector names a menu item by role.
+fn presses_menu_item(action: &StepAction) -> bool {
+    matches!(action, StepAction::AxPress(_) | StepAction::Click(_))
+        && selector_of(action)
+            .and_then(|s| s.role.as_deref())
+            .is_some_and(|r| bare_role(r).eq_ignore_ascii_case("MenuItem"))
+}
+
+/// True for an action that opens a context menu (`element.show_menu`).
+fn opens_menu(action: &StepAction) -> bool {
+    matches!(action, StepAction::Call { name, .. } if name == crate::system::ELEMENT_SHOW_MENU)
+}
+
+/// After a context menu opened: when the tree read after the step holds
+/// no open menu (a menu is listed only while it shows, often as the app's
+/// own child, which a read cut by its limits may leave out), the app is
+/// read again, through the deeper reader when there is one, and that read
+/// becomes the tree after the step when it holds the menu. Notes say which.
+fn menu_after(exec: &Executor, app: &AppId, d: &mut Draft<'_>) {
+    if d.after.as_ref().is_some_and(|t| has_open_menu(&t.root)) {
+        return;
+    }
+    let t = Instant::now();
+    let source = exec.deep.as_ref().unwrap_or(&exec.source);
+    match source.snapshot(app) {
+        Ok(tree) if has_open_menu(&tree.root) => {
+            d.notes
+                .push("the open context menu was read again after the step".to_owned());
+            d.after = Some(tree);
+        }
+        _ => d
+            .notes
+            .push("no open context menu in the tree read after the step".to_owned()),
+    }
+    d.extra_observation += t.elapsed();
+}
+
 fn after_tree(exec: &Executor, app: &AppId, sc: &StepCtx<'_>) -> Option<AxTree> {
     if sc.route.is_some() {
         return None;
@@ -1279,7 +1330,8 @@ impl<'a> Draft<'a> {
     /// How a selector is recorded. With a tree read for this step (before
     /// delivery, else after; else, in a dry run, the run's), an identifier
     /// is hidden when [`reflex_ax::hide_unsafe_identifier`] says so against
-    /// that tree's texts. With none (a step that read no tree), it fails
+    /// that tree's texts, and a title that finds its element only through
+    /// the element's value is hidden (`resolve::hide_value_title`). With none (a step that read no tree), it fails
     /// closed: an identifier is kept only when it is a literal of the step
     /// as written (no slot in it), and safe by its form; any other is
     /// hidden, as it may be slot or screen text.
@@ -1294,7 +1346,12 @@ impl<'a> Draft<'a> {
             .or_else(|| self.sc.run.read_before_input(self.sc.app));
         if let Some(tree) = tree {
             let shown = reflex_ax::ShownTexts::of(&tree);
-            return Box::new(move |sel| reflex_ax::hide_unsafe_identifier(sel, &shown));
+            // A title that names its element only through the element's
+            // value is the user's content (a file name): never recorded.
+            return Box::new(move |sel| {
+                let out = crate::resolve::hide_value_title(sel, &tree.root);
+                reflex_ax::hide_unsafe_identifier(&out, &shown)
+            });
         }
         let found = std::cell::RefCell::new(Vec::<String>::new());
         let keep = |sel: &Selector| {
@@ -1521,6 +1578,80 @@ fn take_slots(
 /// Shows a confirmation for `gated` and records it. Returns the answer.
 /// `tree` is the state the gate judged: a selector identifier it shows the
 /// user only if [`reflex_ax::hide_unsafe_identifier`] allows it.
+/// Start of the note [`newline_inputs`] writes.
+pub const GATE_INPUTS_NOTE: &str = "gate inputs for return:";
+
+/// For a `return` the gate asks about, the facts the gate's newline rule
+/// reads, as field values with no text of the screen: the bundle id known
+/// or not, `in_web_area`, the focused element's role (its role only),
+/// whether it is known not secure, whether the window around it was read
+/// (`context`), whether it has a label and whether a risk is declared. So
+/// a run that was asked can say which condition did not hold. `None` for
+/// any other step.
+fn newline_inputs(exec: &Executor, gated: &Gated, tree: Option<&AxTree>) -> Option<String> {
+    let StepAction::Press(chord) = &gated.input.action else {
+        return None;
+    };
+    let k = chord.parse::<reflex_types::KeyChord>().ok()?;
+    if k.key != "return" && k.key != "enter" {
+        return None;
+    }
+    let surface = gate_context(tree, gated.path.as_deref(), exec.apps.as_deref());
+    let opt = |b: Option<bool>| match b {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    let input = &gated.input;
+    Some(format!(
+        "{GATE_INPUTS_NOTE} bundle_id {}, in_web_area {}, role {}, secure {}, context {}, \
+         label {}, declared_risk {}, focused element {}, tree {}",
+        if surface.bundle_id.is_some() {
+            "known"
+        } else {
+            "unknown"
+        },
+        opt(surface.in_web_area),
+        input
+            .target_role
+            .as_deref()
+            .map(|r| bare_role(r)
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .collect())
+            .unwrap_or_else(|| "unknown".to_owned()),
+        opt(input.target_secure),
+        match input.context.as_deref() {
+            Some(c) if c.trim().is_empty() => "no dialog",
+            Some(_) => "in a dialog",
+            None => "not read",
+        },
+        if input.target_label.is_some() {
+            "present"
+        } else {
+            "none"
+        },
+        if input.declared_risk.is_some() {
+            "yes"
+        } else {
+            "no"
+        },
+        if gated.path.is_some() {
+            "found"
+        } else {
+            "not found"
+        },
+        match tree {
+            None => "not read",
+            Some(t) if !t.partial => "whole",
+            Some(t) if crate::scope::read_whole_at(t, gated.path.as_deref()) => {
+                "partial, front window whole"
+            }
+            Some(_) => "partial where it matters",
+        },
+    ))
+}
+
 fn ask(
     exec: &Executor,
     d: &mut Draft<'_>,
@@ -1528,6 +1659,9 @@ fn ask(
     app: Option<&AppId>,
     tree: Option<&AxTree>,
 ) -> bool {
+    if let Some(note) = newline_inputs(exec, gated, tree) {
+        d.notes.push(note);
+    }
     if let Some(prior) =
         d.sc.ctx
             .confirmed
@@ -2187,6 +2321,39 @@ fn execute_step(
             }
         }
     }
+    // A menu item pressed on a partial read that shows no open menu: a
+    // context menu just opened may be what the read left out, and the
+    // menu bar's item of the same name acts on the selection instead.
+    // Read once more through the deeper reader; when that read shows an
+    // open menu, the step goes on with it (`resolve::find_target` then
+    // takes the open menu's item first).
+    if let (Ok(_), Some(deep), Some(app), true) =
+        (&first, exec.deep.as_ref(), sc.app, is_live(exec))
+    {
+        let cut_menu = state
+            .as_ref()
+            .is_some_and(|t| t.partial && !has_open_menu(&t.root));
+        if cut_menu && presses_menu_item(&d.action) {
+            let t = Instant::now();
+            if let Ok(tree) = deep.snapshot(app) {
+                if has_open_menu(&tree.root) {
+                    let again = assess(exec, step, &d.action, Some(&tree), sc.app, front, pid);
+                    if again.is_ok() {
+                        d.notes.push(
+                            "a menu item on a read without the open menu: read again with \
+                             raised limits"
+                                .to_owned(),
+                        );
+                        d.deep_read = true;
+                        d.targeted = false;
+                        state = Some(tree);
+                        first = again;
+                    }
+                }
+            }
+            d.extra_observation += t.elapsed();
+        }
+    }
     // A target missing from a tree read only in part may sit in the part
     // not read: read once more through the deeper reader, when there is
     // one. The step then goes on with that tree (gate, delivery and the
@@ -2521,6 +2688,13 @@ fn execute_step(
         }
     };
 
+    // h. A context menu just opened: the tree after the step must show it,
+    // so the next step (and the planner's next look) finds its items. A
+    // read that left it out is read once more through the deeper reader.
+    if status == StepStatus::Done && opens_menu(&delivered) {
+        menu_after(exec, app, &mut d);
+    }
+
     // i. Pace.
     let checked = d.check.as_ref().is_some_and(|c| c.passed);
     if status == StepStatus::Done && sc.pace_after && !(sc.no_pace_when_checked && checked) {
@@ -2645,7 +2819,8 @@ struct Aim<'a> {
 
 /// The refusals every pixel input shares: the route off, no pointer, not
 /// drive mode, a step the gate did not allow outright, an unknown, secure
-/// or menu target, an unknown process, no frame reader.
+/// or menu target, an unknown process. Without a frame reader only the
+/// frames the tree read are used ([`pixel_frame`]).
 fn pixel_aim<'a>(
     exec: &'a Executor,
     gated: &'a Gated,
@@ -2680,8 +2855,10 @@ fn pixel_aim<'a>(
     let Some(pid) = gated.identity.pid else {
         return Err(Pixel::NotUsed("the target's process is not known"));
     };
-    let Some(reader) = exec.frames.as_deref() else {
-        return Err(Pixel::NotUsed("no frame reader is set"));
+    let reader: &dyn reflex_ax::FrameReader = match exec.frames.as_deref() {
+        Some(r) => r,
+        // Without a reader, only the frames the tree read.
+        None => &NO_FRAMES,
     };
     Ok(Aim {
         pointer,
@@ -2692,27 +2869,63 @@ fn pixel_aim<'a>(
     })
 }
 
+/// A frame reader that never answers: the pixel route then uses the
+/// frames the tree itself read ([`pixel_frame`]).
+struct NoFrames;
+
+impl reflex_ax::FrameReader for NoFrames {
+    fn frame(
+        &self,
+        _target: &reflex_ax::FrameTarget<'_>,
+    ) -> Result<Option<reflex_ax::Frame>, reflex_ax::FrameError> {
+        Ok(None)
+    }
+}
+
+static NO_FRAMES: NoFrames = NoFrames;
+
 /// The frame of the element at `path`, read now: finite and not empty.
+/// When the frame reader cannot answer (it finds the live element again
+/// from the tree's path, and two look-alike siblings stop it), the frame
+/// the gated tree itself read for that node (`AxNode::frame`, read with
+/// the tree the gate judged and the re-read before delivery confirmed) is
+/// used instead. Either way every point is still checked against the
+/// window under it before anything is posted.
 fn pixel_frame(
     aim: &Aim<'_>,
     path: &[usize],
     action: &StepAction,
 ) -> Result<reflex_ax::Frame, Pixel> {
+    let usable = |f: &reflex_ax::Frame| {
+        f.x.is_finite()
+            && f.y.is_finite()
+            && f.w.is_finite()
+            && f.h.is_finite()
+            && f.w > 0.0
+            && f.h > 0.0
+    };
     let target = reflex_ax::FrameTarget::Path {
         tree: aim.tree,
         path,
     };
-    match aim.reader.frame(&target) {
-        Ok(Some(f))
-            if f.x.is_finite()
-                && f.y.is_finite()
-                && f.w.is_finite()
-                && f.h.is_finite()
-                && f.w > 0.0
-                && f.h > 0.0 =>
-        {
-            Ok(f)
+    if let Ok(Some(f)) = aim.reader.frame(&target) {
+        if usable(&f) {
+            return Ok(f);
         }
+    }
+    let read = aim
+        .tree
+        .root
+        .at_path(path)
+        .and_then(|n| n.frame)
+        .map(|f| reflex_ax::Frame {
+            x: f64::from(f.x),
+            y: f64::from(f.y),
+            w: f64::from(f.w),
+            h: f64::from(f.h),
+        });
+    match read {
+        Some(f) if usable(&f) => Ok(f),
         _ => Err(Pixel::Refused(
             "the target's frame could not be read or is empty",
             ActError::NotFound(format!("no frame for {}", describe_target(action))).into(),

@@ -26,9 +26,12 @@ pub struct PlannerConfig {
     /// Most step lines accepted in one request. One more fails the request
     /// with [`PlanError::Malformed`].
     pub max_steps: usize,
-    /// Invalid lines tolerated in one request. Reaching this number fails
-    /// the request with [`PlanError::Malformed`]; below it, the model is
-    /// told and may correct itself.
+    /// Invalid lines tolerated in one request. Reaching this number of
+    /// refused lines (a step or goal the rules refuse) fails the request
+    /// with [`PlanError::Malformed`]; format errors (not JSON, a wrong
+    /// shape, a predicate that does not parse, each told its fix) are
+    /// allowed one more in all. Below that, the model is told and may
+    /// correct itself.
     pub max_invalid_lines: usize,
     /// Re-plans after a failed check in one request. A failed check beyond
     /// this ends the request.
@@ -326,6 +329,17 @@ pub struct PlanStats {
     /// Times a step left another allowed app in front, and the model was
     /// given that app's tree in a new turn.
     pub app_switches: usize,
+    /// Of `invalid_lines`, those refused only for their format (not JSON,
+    /// a wrong shape, a predicate that does not parse). One more of these
+    /// is allowed than `max_invalid_lines`.
+    pub format_errors: usize,
+    /// Prose lines skipped: text that does not start with `{` (the model
+    /// thinking aloud). Never run, never counted as invalid.
+    pub prose_lines: usize,
+    /// Lines taken after a repair of a harmless variant: an action without
+    /// its `action` wrapper, `id` for `identifier` in a selector, a
+    /// punctuation key spelled out.
+    pub repaired_lines: usize,
     /// Turns the provider stopped at the output limit (`max_tokens`). The
     /// cut line is dropped, not counted as invalid, and the model is asked
     /// for the rest; not counted in `empty_turns` either.
@@ -466,6 +480,15 @@ pub fn session_config(backend: PlanBackend, config: &PlannerConfig) -> SessionCo
         system: prompt::system_prompt_styled(backend, style),
         max_tokens: config.max_tokens,
         json_schema: Some(crate::wire::line_schema()),
+    }
+}
+
+/// True when `goal` is `frontmost(..)`, alone or joined with `&&`.
+fn only_frontmost(goal: &Predicate) -> bool {
+    match goal {
+        Predicate::Frontmost(_) => true,
+        Predicate::All(ps) => !ps.is_empty() && ps.iter().all(only_frontmost),
+        _ => false,
     }
 }
 
@@ -673,6 +696,11 @@ impl Core {
             turn_first_line: None,
             turn_truncated: false,
             truncated_asks: 0,
+            refused_lines: 0,
+            steps_required: false,
+            shown_src: None,
+            shown: None,
+            steps_since_shown: 0,
         };
         run.stats.timings.connect_ms = lock(&self.slot).last_connect.map(ms);
         let result = run.go();
@@ -796,6 +824,18 @@ struct Run<'a> {
     turn_first_line: Option<u64>,
     turn_truncated: bool,
     truncated_asks: usize,
+    /// Invalid lines that were refusals, not format errors.
+    refused_lines: usize,
+    /// The goal held before any step (a key-only request): it counts only
+    /// after a step ran.
+    steps_required: bool,
+    /// The tree last written for the model, with the request words it was
+    /// written with: what a selector's `index` counts over.
+    shown_src: Option<(reflex_types::AxTree, Vec<String>)>,
+    /// Which of its elements got a line, worked out on first need.
+    shown: Option<crate::shown::Shown>,
+    /// Steps sent since that tree was written.
+    steps_since_shown: usize,
 }
 
 /// A delivered step, for the loop guard: what it was and the target's tree
@@ -950,6 +990,7 @@ impl Run<'_> {
                     let t0 = Instant::now();
                     self.screen_mark = tree_mark(tree.as_deref());
                     self.shown_app = tree.as_ref().map(|t| t.app.clone());
+                    self.note_shown(tree.as_deref(), Vec::new());
                     let text = prompt::goal_not_reached_text(
                         &seen,
                         tree.as_deref(),
@@ -994,6 +1035,7 @@ impl Run<'_> {
                 let tree = self.target_tree();
                 self.screen_mark = tree_mark(tree.as_ref());
                 self.shown_app = tree.as_ref().map(|t| t.app.clone());
+                self.note_shown(tree.as_ref(), Vec::new());
                 let limits = self.cfg().limits;
                 let mut text = format!(
                     "[feedback] {} is in front now. Lines after that step in your last turn \
@@ -1037,6 +1079,7 @@ impl Run<'_> {
                 let tree = self.target_tree();
                 self.screen_mark = tree_mark(tree.as_ref());
                 self.shown_app = tree.as_ref().map(|t| t.app.clone());
+                self.note_shown(tree.as_ref(), Vec::new());
                 let text = match prompt::delivered_unverified(&why) {
                     // Delivered, not a failure: no re-plan is counted, and
                     // the guard remembers the screen after it.
@@ -1132,6 +1175,15 @@ impl Run<'_> {
             t.root.scrub_secure();
             t
         });
+        // A goal that held before anything ran proves nothing until a
+        // step has run.
+        if self.steps_required && self.stats.steps == 0 {
+            self.stats.goal_reached = Some(false);
+            return GoalCheck::NotYet {
+                seen: "no step has run yet".to_owned(),
+                tree: tree.map(Box::new),
+            };
+        }
         let holds = tree
             .as_ref()
             .is_some_and(|t| crate::scope::proven_scoped(&goal, t));
@@ -1523,6 +1575,10 @@ impl Run<'_> {
         };
         let mut text =
             prompt::user_turn_extras(self.request, tree.as_ref(), &extras, self.cfg().limits);
+        self.note_shown(
+            tree.as_ref(),
+            crate::tree_budget::request_words(&self.request.request),
+        );
         if let Some(note) = note.filter(|n| !n.is_empty()) {
             text.push_str(&note);
         }
@@ -1578,6 +1634,8 @@ impl Run<'_> {
     /// Reads one turn and records its times.
     fn read_turn(&mut self) -> Result<Flow, Fail> {
         let flow = self.read_turn_lines();
+        self.stats.prose_lines = self.parser.prose_lines();
+        self.stats.repaired_lines = self.parser.repaired_lines();
         if let Some(started) = self.turn_started.take() {
             if self.turn_truncated {
                 self.stats.truncated_turns += 1;
@@ -1590,6 +1648,28 @@ impl Run<'_> {
             });
         }
         flow
+    }
+
+    /// Remembers the tree just written for the model.
+    fn note_shown(&mut self, tree: Option<&reflex_types::AxTree>, words: Vec<String>) {
+        self.shown_src = tree.map(|t| (t.clone(), words));
+        self.shown = None;
+        self.steps_since_shown = 0;
+    }
+
+    /// Pins every `index` in `action` on the tree last written
+    /// ([`crate::shown`]).
+    fn pin_index(&mut self, action: &mut reflex_types::StepAction) -> Result<(), &'static str> {
+        if self.shown.is_none() {
+            let limits = self.cfg().limits;
+            let (tree, words) = self
+                .shown_src
+                .as_ref()
+                .ok_or(crate::shown::INDEX_UNRESOLVED)?;
+            self.shown = Some(crate::shown::Shown::new(tree, words, limits));
+        }
+        let shown = self.shown.as_ref().ok_or(crate::shown::INDEX_UNRESOLVED)?;
+        shown.pin_action(action)
     }
 
     /// Notes the time of the first output, and of the first line used.
@@ -1712,12 +1792,27 @@ impl Run<'_> {
     /// quote its own output; `safe` holds no text from the line and is what
     /// stats and errors keep, since a caller may log them.
     fn invalid(&mut self, to_model: String, safe: String) -> Result<Option<Flow>, Fail> {
+        self.refused_lines += 1;
+        self.invalid_line(to_model, safe)
+    }
+
+    /// An invalid line whose only fault is its format (not JSON, a wrong
+    /// shape, a predicate that does not parse): the model is told the fix.
+    /// Allowed once more than a refusal: the request fails at
+    /// `max_invalid_lines` refusals, or at one more invalid line in all.
+    fn invalid_format(&mut self, to_model: String, safe: String) -> Result<Option<Flow>, Fail> {
+        self.stats.format_errors += 1;
+        self.invalid_line(to_model, safe)
+    }
+
+    fn invalid_line(&mut self, to_model: String, safe: String) -> Result<Option<Flow>, Fail> {
         self.stats.invalid_lines += 1;
         // The lines after it were written assuming it ran: skipped, and
         // the model writes them again after reading the rejection.
         self.skip_turn = true;
         self.stats.rejections.push(safe.clone());
-        if self.stats.invalid_lines >= self.cfg().max_invalid_lines {
+        let max = self.cfg().max_invalid_lines;
+        if self.refused_lines >= max || self.stats.invalid_lines > max {
             self.needs_drain = true;
             self.try_cancel_turn();
             return Err(Fail::Plan(PlanError::Malformed(format!(
@@ -1752,7 +1847,7 @@ impl Run<'_> {
                 self.stats.skipped_after_invalid += 1;
                 return Ok(None);
             }
-            Err(e) => return self.invalid(e.to_string(), e.safe_message()),
+            Err(e) => return self.invalid_format(e.to_string(), e.safe_message()),
             Ok(line) => line,
         };
         if replan.is_some() {
@@ -1772,7 +1867,7 @@ impl Run<'_> {
                             e.message,
                             crate::validate::predicate_hint(&e.message)
                         );
-                        return self.invalid(m.clone(), m);
+                        return self.invalid_format(m.clone(), m);
                     }
                 };
                 // Literal values only: a goal with a placeholder has no
@@ -1817,6 +1912,15 @@ impl Run<'_> {
                     let holds = self
                         .target_tree()
                         .is_some_and(|t| reflex_ax::proven(&goal, &t));
+                    // A request that only names keys has no visible
+                    // effect to check: `frontmost(app)` alone is taken,
+                    // and holds only once a step has run.
+                    if holds && only_frontmost(&goal) {
+                        self.steps_required = true;
+                        self.goal = Some(goal);
+                        self.stats.goal = Some(text);
+                        return Ok(None);
+                    }
                     if holds {
                         self.stats.goals_already_true += 1;
                         self.skip_turn = true;
@@ -1855,7 +1959,7 @@ impl Run<'_> {
                 Err(r) => self.invalid(r.0.clone(), r.0),
                 Ok(()) => Ok(self.show(PlanEvent::Annotate(a))),
             },
-            WireLine::Step(step) => {
+            WireLine::Step(mut step) => {
                 if self.request.show_only {
                     self.stats.dropped_steps += 1;
                     self.send_text(prompt::SHOW_ME_DROPPED.to_owned())?;
@@ -1866,7 +1970,31 @@ impl Run<'_> {
                     return self.invalid(m.clone(), m);
                 }
                 if let Err(r) = self.validator.step(&step) {
+                    // A predicate that does not parse is a format error,
+                    // with its fixed hint; anything else is a refusal.
+                    if r.0.starts_with("expect does not parse") {
+                        return self.invalid_format(r.0.clone(), r.0);
+                    }
                     return self.invalid(r.0.clone(), r.0);
+                }
+                // An index counts what the model was shown; the executor
+                // counts every match in document order. Pinned here, on
+                // the tree written for this turn, or refused.
+                if crate::shown::has_index(&step.action) {
+                    if let Err(why) = self.pin_index(&mut step.action) {
+                        return self.invalid(why.to_owned(), why.to_owned());
+                    }
+                }
+                if let Some((tree, _)) = &self.shown_src {
+                    let mut checked = crate::shown::check_role_only(tree, &step.action);
+                    // The tree is partial: an identifier missing from it
+                    // may still exist.
+                    if checked.is_ok() && self.steps_since_shown == 0 && !tree.partial {
+                        checked = crate::shown::check_identifiers(tree, &step.action);
+                    }
+                    if let Err(why) = checked {
+                        return self.invalid(why.to_owned(), why.to_owned());
+                    }
                 }
                 // The loop guard: the step just delivered but not verified,
                 // or delivered with no change on screen, is never sent again
@@ -1912,6 +2040,7 @@ impl Run<'_> {
                 // The screen may change from here: no tree read before
                 // this step is used again.
                 self.fresh = None;
+                self.steps_since_shown += 1;
                 let fb = (self.on_event)(PlanEvent::Step { step, timing });
                 self.delivered
                     .push(format!("step {index} {summary}: {}", feedback_word(&fb)));

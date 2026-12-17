@@ -461,6 +461,36 @@ is whole, or when it is partial only outside the target's front window
 path from the window to the target, and any sheet over it, were read in
 full. A cut inside the front window still gives unknown.
 
+### Names shown as values, context menus, a `return` the gate asks about
+
+- **Value as label.** Selectors match a title-less name holder on its
+  value (`Selector::matches` with `AxNode::value_label`: not secure,
+  identity read, not a document body, one line of at most 128
+  characters): a Finder list shows a file's name as the value of a
+  title-less `TextField`, and the planner names it `title="name.txt"`.
+  The gate reads that value as the label only for a static name holder
+  (`resolve::gate_view`: a `StaticText`, or a `TextField` directly in a
+  `Row`, `Cell` or outline row), so a drag onto a folder row is judged on
+  the folder's name; any other node matched only by its value goes to the
+  gate unlabeled and the gate asks (an editable field reading "Cancel" is
+  never a "Cancel" button). The identity compared before delivery stays
+  the node as read, and the sink gets the node pinned by role and
+  position.
+- **Open menus first.** With a context menu open (a `Menu` outside the
+  menu bar, `has_open_menu`) and no `index`, a selector's match inside it
+  comes before the menu bar's ("Rename" of the context menu, not File >
+  Rename, which acts on the selection). A press of a `MenuItem` on a
+  partial read that shows no open menu reads once more through the deeper
+  reader, and goes on with that read when it shows one.
+- **After `element.show_menu`.** When the tree read after the step holds
+  no open menu, the app is read again (deeper reader first) and that read
+  is the step's `after` tree when it shows the menu; a note says which.
+- **A `return` the gate asks about** leaves a note starting with
+  `GATE_INPUTS_NOTE` with what the gate's newline rule read, as values
+  only: bundle id known, `in_web_area`, the focused element's role,
+  secure, dialog context read, label present, risk declared, the focused
+  element found, and whether the tree was whole where it matters.
+
 ## MVP configuration (D30)
 
 - **Pixel clicks off.** `ExecConfig::allow_click` is `false` by default: a
@@ -495,11 +525,16 @@ accessibility press: the sink answers `Unsupported` (`MacInput` does so for
 an `ax_press` on an element without the `AXPress` action). It is switched
 on with `ExecutorBuilder::pixel_route(true)` and needs a `Pointer`
 (`ExecutorBuilder::pointer`; `mac::MacPointer` on macOS, `FakePointer` in
-tests) and a frame reader (`ExecutorBuilder::frames`). Off, nothing changes:
-the step keeps its own failure and no pointer event is ever posted.
+tests); a frame reader (`ExecutorBuilder::frames`) is used when set. Off,
+nothing changes: the step keeps its own failure and no pointer event is
+ever posted.
 
 When on, one left click goes to the centre of the target element's frame,
-read through the `FrameReader` at that moment. The point is handed to the
+read through the `FrameReader` at that moment; when the reader cannot
+answer (none is set, or it cannot find the live element again, as with two
+look-alike siblings), the frame the gated tree read for that node
+(`AxNode::frame`) is used. The window under every point is checked either
+way. The point is handed to the
 pointer and dropped: never stored, never in a note, record or trace. The
 step's note says only that a pixel click was used. Nothing is clicked, and
 the step fails visibly with a note, when:
@@ -782,9 +817,11 @@ and carries no risk, unlike `window.new`.
 **Context menus without the pointer.** `system::ELEMENT_SHOW_MENU`
 (`element.show_menu`) performs `AXShowMenu` on one element of the target
 app, named by the call's arguments as a selector (`role`, `title`,
-`title_contains`, `identifier`, `index`; one of title, title_contains or
-identifier is required, any other argument is refused:
-`show_menu_selector`). The element is resolved like a press target: the
+`title_contains`, `identifier`, `index`; one of role, title,
+title_contains or identifier is required, any other argument is refused:
+`show_menu_selector`; a role alone names the first element with it, as
+when the executor pins a title-less element by role and position). The
+element is resolved like a press target: the
 deeper front-window read when the first read was partial, and the call's
 arguments are pinned to the element found (`show_menu_args`).
 Opening a menu commits nothing (no call risk); the

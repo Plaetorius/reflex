@@ -210,8 +210,12 @@ pub const ELEMENT_SHOW_MENU: &str = "element.show_menu";
 
 /// The selector of an [`ELEMENT_SHOW_MENU`] call: the arguments `role`,
 /// `title`, `title_contains`, `identifier` and `index`, as in a selector.
-/// At least one of `title`, `title_contains` or `identifier` is needed (a
-/// role alone names no element); any other argument is refused.
+/// At least one of `role`, `title`, `title_contains` or `identifier` is
+/// needed; any other argument is refused. A role alone names the first
+/// element with it (`index` the next ones): the one text area of a
+/// TextEdit window, or the element the gate judged, pinned by its role and
+/// position when it has no title (a Finder list's name field, whose name
+/// is its value).
 pub fn show_menu_selector(
     args: &BTreeMap<String, String>,
 ) -> Result<reflex_types::Selector, ActError> {
@@ -238,9 +242,13 @@ pub fn show_menu_selector(
             }
         }
     }
-    if sel.title.is_none() && sel.title_contains.is_none() && sel.identifier.is_none() {
+    if sel.role.is_none()
+        && sel.title.is_none()
+        && sel.title_contains.is_none()
+        && sel.identifier.is_none()
+    {
         return Err(ActError::Invalid(format!(
-            "{ELEMENT_SHOW_MENU} needs a title, title_contains or identifier"
+            "{ELEMENT_SHOW_MENU} needs a role, title, title_contains or identifier"
         )));
     }
     Ok(sel)

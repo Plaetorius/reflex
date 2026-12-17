@@ -104,6 +104,12 @@ pub struct AxNode {
     /// True for password and other secure fields.
     #[serde(default)]
     pub secure: bool,
+    /// True when the read of the role, title, identifier or description
+    /// failed, so those fields here may be missing rather than absent: the
+    /// node cannot be told apart from another by them. False when they
+    /// were read, or by a source that does not say.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub identity_unread: bool,
     /// Child elements in document order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<AxNode>,
@@ -116,6 +122,10 @@ pub struct AxNode {
 
 fn yes() -> bool {
     true
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Strips a platform prefix and compares roles without regard to case.
@@ -234,6 +244,35 @@ impl AxNode {
         }
     }
 
+    /// The text that stands for this node's title when it has none: its
+    /// value, under the "value as label" rule (Finder shows a file's name
+    /// as the value of an untitled text field). `Some` only when all hold:
+    ///
+    /// - the title is absent or blank;
+    /// - the node is not secure and its identity was read
+    ///   ([`AxNode::identity_unread`] false), so it is known not to be a
+    ///   password field (a source treats a field whose secrecy it could
+    ///   not read as secure);
+    /// - the role is not one of [`BODY_ROLES`] (a document body never
+    ///   names anything);
+    /// - the value, trimmed, is not empty, holds no line break and is at
+    ///   most [`VALUE_LABEL_MAX_CHARS`] characters.
+    ///
+    /// Selection only: the node's identity ([`AxNode::title`]) is
+    /// unchanged, and a node with a title is matched on its title alone.
+    pub fn value_label(&self) -> Option<&str> {
+        if self.title.as_deref().is_some_and(|t| !t.trim().is_empty())
+            || self.secure
+            || self.identity_unread
+            || BODY_ROLES.iter().any(|r| role_eq(r, &self.role))
+        {
+            return None;
+        }
+        let v = self.value.as_deref()?.trim();
+        (!v.is_empty() && !v.contains(['\n', '\r']) && v.chars().count() <= VALUE_LABEL_MAX_CHARS)
+            .then_some(v)
+    }
+
     /// Number of nodes in this subtree, this node included.
     pub fn size(&self) -> usize {
         let mut n = 0;
@@ -241,6 +280,14 @@ impl AxNode {
         n
     }
 }
+
+/// Roles whose value is a document body, never a label
+/// ([`AxNode::value_label`]).
+pub const BODY_ROLES: &[&str] = &["TextArea", "WebArea", "Document"];
+
+/// Longest value, in characters, that can stand for a missing title
+/// ([`AxNode::value_label`]).
+pub const VALUE_LABEL_MAX_CHARS: usize = 128;
 
 /// A snapshot of one app's accessibility tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,7 +398,9 @@ impl AxTree {
 /// Addresses an element by what it is, never by where it is.
 ///
 /// Every set field must match. Text comparisons ignore case and surrounding
-/// whitespace. Roles ignore case and a leading `AX`. The text form is
+/// whitespace. Roles ignore case and a leading `AX`. `title` and
+/// `title_contains` compare a node's title or, for an untitled node, its
+/// [`AxNode::value_label`]. The text form is
 /// `role=Button, title="Send", id=send, title~="Sen", index=1`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Selector {
@@ -395,15 +444,47 @@ impl Selector {
         self
     }
 
-    /// True when every set field except the index matches `node`.
+    /// True when every set field except the index matches `node`. The
+    /// title fields compare the node's title, or its
+    /// [`AxNode::value_label`] when it has none; an empty `title` still
+    /// asks for no title at all.
     pub fn matches(&self, node: &AxNode) -> bool {
-        let title = node.title.as_deref().unwrap_or("");
+        self.matches_with(node, true)
+    }
+
+    /// [`Selector::matches`] on the title alone, never a value: whether
+    /// the node is addressed by what its title says. A selector that
+    /// matches a node only through [`Selector::matches`] names it by its
+    /// content (see [`Selector::by_value`]).
+    pub fn matches_title(&self, node: &AxNode) -> bool {
+        self.matches_with(node, false)
+    }
+
+    /// True when this selector matches `node` only through the node's
+    /// value ([`AxNode::value_label`]): the text in it is the user's
+    /// content (a file name), so it must not be stored as a route.
+    pub fn by_value(&self, node: &AxNode) -> bool {
+        self.matches(node) && !self.matches_title(node)
+    }
+
+    fn matches_with(&self, node: &AxNode, value: bool) -> bool {
+        let own = node.title.as_deref().unwrap_or("");
+        let label = match node.value_label() {
+            Some(v) if value => v,
+            _ => own,
+        };
         self.role.as_deref().is_none_or(|r| role_eq(r, &node.role))
-            && self.title.as_deref().is_none_or(|t| text_eq(t, title))
+            && self.title.as_deref().is_none_or(|t| {
+                if t.trim().is_empty() {
+                    text_eq(t, own)
+                } else {
+                    text_eq(t, label)
+                }
+            })
             && self
                 .title_contains
                 .as_deref()
-                .is_none_or(|t| text_contains(title, t))
+                .is_none_or(|t| text_contains(label, t))
             && self
                 .identifier
                 .as_deref()
@@ -626,6 +707,68 @@ mod tests {
         assert!(NodeFrame::from_points(0.0, 0.0, 0.0, 10.0)
             .unwrap()
             .is_empty());
+    }
+
+    fn name_field(value: &str) -> AxNode {
+        let mut n = AxNode::new("TextField");
+        n.value = Some(value.into());
+        n
+    }
+
+    #[test]
+    fn an_untitled_name_field_is_matched_by_its_value() {
+        let sel = Selector::role("TextField").with_title("report.txt");
+        let n = name_field(" Report.txt ");
+        assert!(sel.matches(&n));
+        assert!(sel.by_value(&n));
+        assert!(!sel.matches_title(&n));
+        let part = Selector {
+            title_contains: Some("port".into()),
+            ..Default::default()
+        };
+        assert!(part.matches(&n));
+        let mut root = AxNode::new("Row");
+        root.children = vec![AxNode::new("Image"), n];
+        assert_eq!(root.find_path(&sel), Some(vec![1]));
+        // An empty title still asks for no title.
+        assert!(Selector::role("TextField")
+            .with_title("")
+            .matches(&name_field("x")));
+    }
+
+    #[test]
+    fn a_titled_node_matches_on_its_title_only() {
+        let mut n = name_field("report.txt");
+        n.title = Some("Name".into());
+        assert!(!Selector::default().with_title("report.txt").matches(&n));
+        assert!(Selector::default().with_title("name").matches(&n));
+        assert!(!Selector::default().with_title("name").by_value(&n));
+    }
+
+    #[test]
+    fn secure_unread_bodies_and_long_values_are_never_labels() {
+        let sel = |t: &str| Selector::default().with_title(t);
+        let mut secret = name_field("hunter2");
+        secret.secure = true;
+        assert!(!sel("hunter2").matches(&secret));
+        let mut maybe = name_field("hunter2");
+        maybe.identity_unread = true;
+        assert!(
+            !sel("hunter2").matches(&maybe),
+            "maybe secure counts as secure"
+        );
+        let mut body = name_field("Dear Ann");
+        body.role = "TextArea".into();
+        assert!(!sel("Dear Ann").matches(&body));
+        let mut web = name_field("Page");
+        web.role = "AXWebArea".into();
+        assert!(!sel("Page").matches(&web));
+        assert!(!sel("one").matches(&name_field("one\ntwo")));
+        let long = "x".repeat(VALUE_LABEL_MAX_CHARS + 1);
+        assert!(!sel(&long).matches(&name_field(&long)));
+        let edge = "x".repeat(VALUE_LABEL_MAX_CHARS);
+        assert!(sel(&edge).matches(&name_field(&edge)));
+        assert!(!sel("a").matches(&name_field("  ")));
     }
 
     #[test]

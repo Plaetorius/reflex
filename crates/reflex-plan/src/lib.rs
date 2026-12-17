@@ -36,6 +36,7 @@ mod realtime;
 pub mod realtime_wire;
 mod scope;
 mod scripted;
+mod shown;
 pub mod spoken;
 mod text;
 mod trace;
@@ -77,4 +78,4 @@ pub use validate::{
     WINDOW_CALLS,
 };
 pub use vocabulary::{OnScreenTerms, Vocabulary, VocabularyLimits};
-pub use wire::{line_schema, parse_line, LineError, WireLine};
+pub use wire::{line_schema, parse_line, parse_line_repaired, LineError, WireLine};

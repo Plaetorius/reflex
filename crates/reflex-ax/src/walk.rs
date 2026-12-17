@@ -222,6 +222,9 @@ pub(crate) fn node_of<E>(read: &Read<E>) -> AxNode {
     node.enabled = read.enabled.unwrap_or(true);
     node.selected = read.selected.unwrap_or(false);
     node.secure = secure;
+    node.identity_unread = ["AXRole", "AXTitle", "AXIdentifier", "AXDescription"]
+        .iter()
+        .any(|a| read.unread(a));
     node.frame = read.frame;
     node
 }

@@ -963,6 +963,116 @@ pub fn diff_tasks(a: &[RunRecord], b: &[RunRecord]) -> BTreeMap<String, (Change,
     out
 }
 
+/// One run's mark in `compare flaky`: `P` passed, `F` failed (judged),
+/// `n` not judged (setup, check before the request, skipped), `-` not run.
+fn mark_of(runs: &[&RunRecord]) -> String {
+    if runs.is_empty() {
+        return "-".into();
+    }
+    runs.iter()
+        .map(|r| {
+            if r.success {
+                'P'
+            } else if r
+                .failure
+                .is_some_and(FailureKind::says_nothing_about_the_agent)
+            {
+                'n'
+            } else {
+                'F'
+            }
+        })
+        .collect()
+}
+
+/// `compare flaky`: per task and agent, the pass/fail pattern across run
+/// directories (in the order given), so a task that flips from one run to
+/// the next without a code change behind it shows. One attempt per task
+/// and run makes a swing of a few tasks noise; a task that flips is noise
+/// until several runs agree.
+pub fn flaky(dirs: &[Loaded]) -> String {
+    let mut agents: Vec<AgentKind> = dirs.iter().map(|d| d.manifest.agent).collect();
+    agents.sort_by_key(|a| a.name());
+    agents.dedup();
+    let mut s = format!(
+        "## Pass/fail per task across {} run directories\n\n",
+        dirs.len()
+    );
+    for (i, d) in dirs.iter().enumerate() {
+        s.push_str(&format!(
+            "{}. {} ({})\n",
+            i + 1,
+            d.name(),
+            d.manifest.agent.name()
+        ));
+    }
+    s.push_str(
+        "\nP passed, F failed, n not judged (setup, check before the request, skipped), - not run; \
+         one mark per repeat, run directories in the order above, per agent.\n\n",
+    );
+    let tasks: std::collections::BTreeSet<&String> = dirs
+        .iter()
+        .flat_map(|d| d.runs.iter().map(|r| &r.task))
+        .collect();
+    // Per task and agent: the marks of that agent's directories.
+    let pattern = |task: &str, agent: AgentKind| -> Vec<String> {
+        dirs.iter()
+            .filter(|d| d.manifest.agent == agent)
+            .map(|d| {
+                let runs: Vec<&RunRecord> = d.runs.iter().filter(|r| r.task == task).collect();
+                mark_of(&runs)
+            })
+            .collect()
+    };
+    let flips = |p: &[String]| {
+        let all: String = p.concat();
+        all.contains('P') && all.contains('F')
+    };
+    let mut rows: Vec<(bool, &String, Vec<Vec<String>>)> = tasks
+        .iter()
+        .map(|t| {
+            let ps: Vec<Vec<String>> = agents.iter().map(|a| pattern(t, *a)).collect();
+            (ps.iter().any(|p| flips(p)), *t, ps)
+        })
+        .collect();
+    rows.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(y.1)));
+    s.push_str("| task |");
+    for a in &agents {
+        s.push_str(&format!(" {} |", a.name()));
+    }
+    s.push_str(" flips |\n|---|");
+    for _ in &agents {
+        s.push_str("---|");
+    }
+    s.push_str("---|\n");
+    for (flip, t, ps) in &rows {
+        s.push_str(&format!("| `{t}` |"));
+        for p in ps {
+            s.push_str(&format!(" {} |", p.join(" ")));
+        }
+        s.push_str(if *flip { " yes |\n" } else { " |\n" });
+    }
+    s.push('\n');
+    for (i, a) in agents.iter().enumerate() {
+        let (mut always, mut never, mut flip) = (0, 0, 0);
+        for (_, _, ps) in &rows {
+            let all = ps[i].concat();
+            if flips(&ps[i]) {
+                flip += 1;
+            } else if all.contains('P') {
+                always += 1;
+            } else if all.contains('F') {
+                never += 1;
+            }
+        }
+        s.push_str(&format!(
+            "- {}: {flip} task(s) both passed and failed, {always} passed whenever judged, {never} failed whenever judged.\n",
+            a.name()
+        ));
+    }
+    s
+}
+
 /// `compare diff` as Markdown.
 pub fn diff(a: &Loaded, b: &Loaded) -> String {
     let d = diff_tasks(&a.runs, &b.runs);

@@ -29,7 +29,7 @@
 //! reflex-bench compare tidy  --i-am-at-the-keyboard
 //! reflex-bench compare rerun RUN_DIR --failed|--only IDS [--agent ...] --i-am-at-the-keyboard
 //! reflex-bench compare report RUN_DIR|A.json [RUN_DIR|B.json] [--out FILE]
-//! reflex-bench compare audit RUN_DIR [RUN_DIR] | triage RUN_DIR [RUN_DIR] | diff RUN_DIR RUN_DIR
+//! reflex-bench compare audit RUN_DIR [RUN_DIR] | triage RUN_DIR [RUN_DIR] | diff RUN_DIR RUN_DIR | flaky RUN_DIR...
 //! reflex-bench compare export-cases RUN_DIR --out DIR
 //! reflex-bench voice | real-use | real-apps | tier2 | tier3 | freefall
 //! ```
@@ -112,6 +112,8 @@ const USAGE: &str = "usage: reflex-bench <results|compare|suite|summarize|confir
                 with runs kept by --keep-model-output, classifies the runs that
                 proposed no action; the model's text only with --show-model-output
   compare diff RUN_DIR RUN_DIR
+  compare flaky RUN_DIR RUN_DIR...
+                per task and agent, pass/fail across the run directories, flips first
   compare export-cases RUN_DIR --out DIR
   voice | real-use | real-apps | tier2 | tier3 | freefall
                 specified, not built: says what each needs and exits with status 3
@@ -768,6 +770,7 @@ const COMPARE_SUBCOMMANDS: &[&str] = &[
     "report",
     "audit",
     "triage",
+    "flaky",
     "diff",
     "export-cases",
 ];
@@ -873,6 +876,19 @@ fn cmd_compare_sub(sub: &str, o: &compare::cli::Opts) -> Result<ExitCode, String
                 "{}",
                 rundir::triage_with(&a, b.as_ref(), o.flag("show-model-output"))
             );
+            Ok(ExitCode::SUCCESS)
+        }
+        "flaky" => {
+            o.check(&[])?;
+            if o.positional.len() < 2 {
+                return Err("compare flaky takes two or more run directories".into());
+            }
+            let dirs = o
+                .positional
+                .iter()
+                .map(|p| Loaded::read(std::path::Path::new(p)))
+                .collect::<Result<Vec<_>, _>>()?;
+            print!("{}", rundir::flaky(&dirs));
             Ok(ExitCode::SUCCESS)
         }
         "diff" => {

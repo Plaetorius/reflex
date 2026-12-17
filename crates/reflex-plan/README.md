@@ -150,7 +150,7 @@ The API details were checked against the official documentation on 2026-12-15:
 
 Each plan line is handed to the planner as soon as its text arrives. The planner parses it, validates it and gives it to the executor.
 
-- **Model:** `claude-haiku-5-5` by default, the model the models overview lists as fastest. It is a configuration value (`AnthropicConfig::model`). Effort is `low`. Thinking is left at the model's default (adaptive) and can be switched off with `Thinking::Disabled`. Output is capped at 1,024 tokens per call (`max_output_tokens`), thinking included.
+- **Model:** `claude-haiku-5-5` by default, the model the models overview lists as fastest. It is a configuration value (`AnthropicConfig::model`). Effort is `low`. Thinking is off (`Thinking::Disabled`, from `PlannerConfig::thinking`, default `ModelThinking::Off`); `ModelThinking::ModelDefault` leaves the model's adaptive thinking. With thinking off the model may reason in prose lines: those are skipped, never run and never counted as invalid. Output is capped at 1,024 tokens per call (`max_output_tokens`), thinking included.
 - **Prompt caching:**
   - The system prompt (about 1,800 tokens) is a cache breakpoint.
   - Top-level automatic caching covers the conversation: the app map, the tree and earlier turns.

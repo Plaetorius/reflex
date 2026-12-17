@@ -187,16 +187,29 @@ impl<E: Element> Search<'_, E> {
         // A match is taken only from a complete read: a failed attribute
         // could hide a mismatch or a secure field.
         if read.failed.is_empty() {
-            let mut valued = false;
-            for i in 0..self.wanted.len() {
-                if self.hits[i].is_some() || !self.wanted[i].matches(&node) {
+            // An untitled node may be named by its value (`value_label`):
+            // its value is read first when a selector could match it so.
+            let by_value = |sel: &Selector| {
+                (sel.title.is_some() || sel.title_contains.is_some())
+                    && Selector {
+                        title: None,
+                        title_contains: None,
+                        ..sel.clone()
+                    }
+                    .matches(&node)
+            };
+            let wanted = (0..self.wanted.len()).filter(|&i| self.hits[i].is_none());
+            let needs = wanted
+                .clone()
+                .any(|i| self.wanted[i].matches(&node) || by_value(&self.wanted[i]));
+            if needs {
+                // A failed value read leaves `value` unread (`None`).
+                fill_value(el, &mut node);
+                node.focused = self.focused.is_some_and(|f| f.same(el));
+            }
+            for i in wanted.collect::<Vec<_>>() {
+                if !self.wanted[i].matches(&node) {
                     continue;
-                }
-                if !valued {
-                    // A failed value read leaves `value` unread (`None`).
-                    fill_value(el, &mut node);
-                    node.focused = self.focused.is_some_and(|f| f.same(el));
-                    valued = true;
                 }
                 self.hits[i] = Some(node.clone());
                 self.left -= 1;
@@ -371,6 +384,37 @@ mod tests {
 
     fn pred(text: &str) -> Predicate {
         text.parse().expect("predicate")
+    }
+
+    #[test]
+    fn an_untitled_field_is_found_by_its_value_as_a_snapshot_finds_it() {
+        // The app with a Finder-like name field (untitled, value
+        // "report.txt") added to the window.
+        let mut root = app();
+        let field = valued(50, "AXTextField", "report.txt");
+        root.children[1].children[1].children.push(field.clone());
+        root.windows[0].children[1].children.push(field);
+        let root = register(root);
+        for p in [
+            "exists(role=TextField, title=\"report.txt\")",
+            "exists(title~=\"report\")",
+        ] {
+            assert_eq!(quick(&pred(p), &root, 3000).0, Truth::True, "{p}");
+            assert_eq!(full(&pred(p), &root, 3000), Truth::True, "{p}");
+        }
+        // A secure field is never named by its value (it is never read).
+        let mut root = app();
+        let secret = Fake {
+            subrole: Some("AXSecureTextField"),
+            ..valued(50, "AXTextField", "report.txt")
+        };
+        root.children[1].children[1].children.push(secret.clone());
+        root.windows[0].children[1].children.push(secret);
+        let root = register(root);
+        assert_ne!(
+            full(&pred("exists(title=\"report.txt\")"), &root, 3000),
+            Truth::True
+        );
     }
 
     #[test]

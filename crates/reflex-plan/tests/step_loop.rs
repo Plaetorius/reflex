@@ -310,11 +310,13 @@ fn a_risky_step_stops_for_confirmation_even_when_the_model_calls_it_safe() {
 fn garbage_from_the_model_never_reaches_the_executor() {
     let p = ScriptedProvider::new();
     // The rest of a turn after an invalid line is skipped: one per turn.
+    // Prose is skipped, never run; the step before any goal is refused.
     p.push_turn(turn(&["Sure! Here is the plan:", FOCUS]));
     p.push_turn(turn(&[
         r#"{"action": {"teleport": "Maria"}, "expect": "focused(id=search)"}"#,
         FOCUS,
     ]));
+    p.push_turn(turn(&[FOCUS]));
     let w = world();
     let r = run(
         &p,
@@ -327,7 +329,11 @@ fn garbage_from_the_model_never_reaches_the_executor() {
     assert!(matches!(err, PlanError::Malformed(_)), "{err:?}");
     assert!(r.log.steps.is_empty());
     assert!(w.action_log().is_empty());
-    assert_eq!(r.planner.last_stats().invalid_lines, 2);
+    let stats = r.planner.last_stats();
+    // Two refusals end it; the format error in between was told its fix.
+    assert_eq!(stats.invalid_lines, 3);
+    assert_eq!(stats.format_errors, 1);
+    assert_eq!(stats.prose_lines, 1);
 }
 
 #[test]

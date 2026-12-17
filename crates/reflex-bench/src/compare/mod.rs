@@ -30,3 +30,4 @@ pub mod run;
 pub mod rundir;
 pub mod sha256;
 pub mod tasks;
+pub mod timing;

@@ -1,6 +1,6 @@
 //! Incremental parser: deltas in, lines out as soon as each is complete.
 
-use crate::wire::{parse_line, LineError, WireLine};
+use crate::wire::{parse_line_repaired, LineError, WireLine};
 
 /// Default longest line, in bytes.
 pub const DEFAULT_MAX_LINE_BYTES: usize = 16 * 1024;
@@ -12,7 +12,9 @@ pub const DEFAULT_MAX_STEPS: usize = 64;
 /// Input is bytes, so a delta may end anywhere: mid-line, mid-escape or in
 /// the middle of a UTF-8 character. A line is decoded only once its newline
 /// has arrived. Blank lines and Markdown code fences (lines starting with
-/// three backticks) are skipped. A trailing line with no newline is parsed
+/// three backticks) are skipped, and so is prose: a line that does not
+/// start with `{` is the model thinking aloud, never a line of the plan
+/// (counted in [`LineParser::prose_lines`]). Nothing in it is run. A trailing line with no newline is parsed
 /// by [`LineParser::finish`] at the end of a turn.
 ///
 /// Memory is bounded: at most `max_line_bytes` of an unfinished line are
@@ -26,6 +28,8 @@ pub struct LineParser {
     max_line_bytes: usize,
     max_steps: usize,
     steps: usize,
+    prose: usize,
+    repaired: usize,
 }
 
 impl Default for LineParser {
@@ -43,7 +47,20 @@ impl LineParser {
             max_line_bytes,
             max_steps,
             steps: 0,
+            prose: 0,
+            repaired: 0,
         }
+    }
+
+    /// Prose lines skipped so far (lines not starting with `{`).
+    pub fn prose_lines(&self) -> usize {
+        self.prose
+    }
+
+    /// Lines taken after a repair of a harmless variant so far (see
+    /// [`crate::wire::parse_line_repaired`]).
+    pub fn repaired_lines(&self) -> usize {
+        self.repaired
     }
 
     /// Step lines seen so far, including any over the limit.
@@ -117,7 +134,17 @@ impl LineParser {
         if text.is_empty() || text.starts_with("```") {
             return None;
         }
-        let parsed = parse_line(text);
+        if !text.starts_with('{') {
+            self.prose += 1;
+            return None;
+        }
+        let (parsed, repaired) = match parse_line_repaired(text) {
+            Ok((line, repaired)) => (Ok(line), repaired),
+            Err(e) => (Err(e), false),
+        };
+        if repaired {
+            self.repaired += 1;
+        }
         if matches!(parsed, Ok(WireLine::Step(_))) {
             self.steps += 1;
             if self.steps > self.max_steps {

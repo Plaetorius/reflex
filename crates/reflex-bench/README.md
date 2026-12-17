@@ -448,6 +448,12 @@ reflex-bench compare A.json B.json                           (unchanged: two `re
   - closes the settings windows of Notes, Calendar and TextEdit (named
     Settings or Preferences, or dialogs) through their close buttons; the
     apps are never quit. The fingerprint counts these windows;
+  - takes bench apps' windows out of full screen (a full-screen window has
+    its own Space, where other apps' windows are not counted), empties
+    Notes' search field, and hides Notes, Calendar and Obsidian, so the
+    apps a task does not open start hidden for both agents. The
+    fingerprint records full-screen windows, whether Notes' search holds
+    text (never the text), and the hidden apps;
   - closes the Finder windows and empties the bench folder except `Bench
     vault`. Entries are checked under the resolved folder; a link is
     removed, never followed;
@@ -484,6 +490,17 @@ reflex-bench compare A.json B.json                           (unchanged: two `re
   for both sides next to cost; the external agent's come from its logs and
   its cost there is labelled a lower bound, with the turns it could not
   count.
+- **Why a setup failed**: the record's `setup_error` names the step and
+  its error (for an osascript step, AppleScript's own message).
+- **Flips across runs**: `compare flaky RUN_DIR RUN_DIR...` shows, per
+  task and agent, the pass/fail marks of each run directory (P, F, n not
+  judged, - not run), tasks that both passed and failed first. With one
+  attempt per task, a task that flips is noise until several runs agree.
+- **Reflex timings**: for a Reflex run directory, `compare report` adds
+  the median of each phase of the `timing ms` and `plan ms` lines `reflex
+  run` prints, over passed runs that ran a plan. With two inputs it also
+  gives the median seconds over the tasks both passed: each agent's
+  overall median covers a different set of tasks.
 - **Model output** (opt-in): `compare run --keep-model-output` gives each
   Reflex task run `reflex run --model-output-file` with a new path in its
   artifacts folder (folder 0700, file 0600, written by Reflex; a taken name

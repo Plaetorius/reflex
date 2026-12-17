@@ -447,10 +447,17 @@ when `plan_steps: true`, else "no match".
 - **Offered:** active, reversible routines only; never shadow ones, never
   one with a declared risk or a quit step, never a verb such as quit,
   close, exit, send, delete, remove, pay, buy, post or publish, and never
-  one declined for the same wording this session. At most 40, ranked by
-  how many words of the request (common words left out) occur in the
-  routine's triggers and sentence. Each with its sentence, up to three of
-  its phrases and its slot names.
+  one declined for the same wording this session. At most 24
+  (`pick::MAX_SENT_OPTIONS`), ranked by how many words of the request
+  (common words left out) occur in the routine's triggers and sentence;
+  at equal score the generated `open.` and `quit.` routines come last (the
+  app lookup answers those first), and among routines sharing no word,
+  those with slots come first. Each with its sentence, its first phrase
+  and its slot names. The planner waits on the pick's "none", so every
+  token of it counts: on an invented store of 70 "open" routines, 6
+  everyday ones and 5 menu commands, the body went from about 7.2 KB (40
+  options, 3 phrases each) to about 4.2 KB (test
+  `the_pick_body_stays_small`).
 - **Sent:** that list and the request text, as typed or as heard (a
   transcript the vocabulary corrected goes uncorrected). Nothing from the
   screen, the vocabulary or the entity cache. "Thinking…" shows at once.
@@ -833,15 +840,23 @@ off the list that comes to the front is neither read nor acted on (the
 plan stays on the last allowed app). The goal is judged in the app the
 plan ended in.
 
-The plan starts in the first allowed app the request names, by its
-installed name as whole words ("open notes, then …" with the Finder in
-front starts in Notes; `fallback::first_named_app`); otherwise in the app
-in front. A goal the planner could neither prove nor refute (a partial
+The plan starts in the allowed app the request names, by its installed
+name as whole words (`fallback::request_app`): an app named right after
+"in", "dans", "on" or "sur" first ("open the Reflex Bench folder on my
+desktop in finder" with Notes in front starts in the Finder); otherwise
+the first allowed app named ("open notes, then …" with the Finder in
+front starts in Notes), leaving out a name that is part of a file or
+folder name (followed within three words by "folder", "file",
+"document", "dossier" or "fichier"); otherwise the app in front. An app
+off the planning list is never chosen, and does not hide an allowed one
+named later. A goal the planner could neither prove nor refute (a partial
 read, `PlanStats::goal_unknown`) ends "done, not verified: the goal could
 not be read in full" (outcome `check_failed`, as a routine whose goal went
 unverified), never "goal not reached". The tree the executor read after a
-step whose check passed, when read in full, is handed back as the
-planner's next observation (at most 1 s old, used once).
+step whose check passed, when read in full or when it shows an open
+context menu (after `element.show_menu`), is handed back as the
+planner's next observation (at most 1 s old, used once; a partial one
+stays marked partial).
 
 ### The pick and the planner at the same time
 
@@ -1504,7 +1519,19 @@ also `Session::last_timing`). The plan line, when a plan ran, carries
 `PlanStats::turns`, `truncated_turns`, `trees_reused`, `app_switches` and
 the phase durations (`timing::plan_line`). When a confirmation was asked
 and not given (an unattended run), one more line names the gate rules
-that asked, by rule id only (`not confirmed, asked by rule: submit`).
+that asked, by rule id only (`not confirmed, asked by rule: submit`); for
+a `return`, the step's line also says what the gate's newline rule read,
+as values only (`reflex_act::GATE_INPUTS_NOTE`). When the pixel route is
+on for the run, or a step tried a pointer gesture, one more line says
+whether one went out: `pointer gesture delivered: yes (tried 1,
+delivered 1, pixel route on)` (`cli::gesture_line`).
+
+`reflex run --pixel-route` turns the pixel route on for that one run
+(pointer gestures, and the pixel click as the last fallback), whatever
+`pixel_route` says; `serve` refuses the flag, and the setting stays off by
+default. With the route on, the executor gets the frame reader even when
+Reflex's cursor is not drawn. `run` also warms the provider's connection
+as it starts (the connection only; nothing is sent).
 
 ### `--no-speech`
 

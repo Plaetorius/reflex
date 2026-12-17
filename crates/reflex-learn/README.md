@@ -37,6 +37,10 @@ Safety rules enforced:
   slot value or an entity name or identifier outside a placeholder; the goal
   must be one of the step checks; one trigger, filled with the claimed values,
   must be the request.
+- No element is stored by its content: a step whose selector (or a selector
+  of its check) finds its element in the step's tree only through the
+  element's value (`Selector::by_value`: a file name in a Finder list) is
+  refused, unless that title is a `{slot}` placeholder.
 
 Not wired into `reflex-app` yet.
 

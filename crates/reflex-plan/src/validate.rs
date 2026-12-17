@@ -496,7 +496,8 @@ pub(crate) fn predicate_hint(message: &str) -> &'static str {
     if message.contains("expected \"=\"") || message.contains("unknown selector key") {
         " (a predicate selector is key=value pairs joined by commas, keys role, title, id, \
          index, or title~= for part of a title: exists(role=Button, title=\"Bold\"); not \
-         identifier= or title_contains= as in an action)"
+         identifier= or title_contains= as in an action. An identifier is copied exactly from \
+         the tree: #ListView is id=ListView, never id=\"list view\")"
     } else {
         ""
     }
@@ -540,8 +541,10 @@ pub const GLOBAL_CALLS: &[&str] = &[
 ];
 
 /// The arguments of a global call: none for a window call; a selector for
-/// [`SHOW_MENU_CALL`], naming its element by title, title_contains or
-/// identifier (a role alone names nothing), never by position.
+/// [`SHOW_MENU_CALL`], naming its element by role, title, title_contains or
+/// identifier, never by position. A role alone is enough here (the
+/// executor opens the menu of the first such element, as a right click on
+/// "the text area" would); a press still needs more than a role.
 fn check_global_call(
     name: &str,
     args: &std::collections::BTreeMap<String, String>,
@@ -566,12 +569,12 @@ fn check_global_call(
             }
         }
     }
-    let names = ["title", "title_contains", "identifier"]
+    let names = ["role", "title", "title_contains", "identifier"]
         .iter()
         .any(|k| args.get(*k).is_some_and(|v| !v.trim().is_empty()));
     if !names {
         return reject(format!(
-            "call: {name} needs a title, title_contains or identifier"
+            "call: {name} needs a role, title, title_contains or identifier"
         ));
     }
     Ok(())

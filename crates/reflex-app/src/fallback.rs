@@ -74,11 +74,53 @@ pub fn plan_allowed(plan_apps: &[String], app: Option<&AppId>, map_bundle: Optio
     reflex_plan::plan_allowed(plan_apps, app, map_bundle)
 }
 
-/// The bundle id of the installed app `text` names first: the earliest
-/// place where an app's name stands as whole words (ignoring case), the
-/// longest name at a place ("Visual Studio Code" over "Code"). `None`
-/// when it names none.
-pub fn first_named_app(text: &str, installed: &[reflex_store::InstalledApp]) -> Option<String> {
+/// Words that put the app named right after them in charge of the
+/// request: "... in Finder", "dans Notes", "on Safari", "open Notes",
+/// "switch to Mail".
+const APP_MARKERS: &[&str] = &[
+    "in", "dans", "on", "sur", "open", "launch", "start", "ouvre", "lance", "to",
+];
+
+/// Words that end a file or folder name: an app named a few words before
+/// one ("the Reflex Bench folder") is part of that name, not the app the
+/// request acts in.
+const ITEM_WORDS: &[&str] = &[
+    "folder",
+    "folders",
+    "file",
+    "files",
+    "document",
+    "documents",
+    "dossier",
+    "dossiers",
+    "fichier",
+    "fichiers",
+];
+
+/// How many words after an app name an [`ITEM_WORDS`] word may stand for
+/// the name to count as part of a file or folder name.
+const ITEM_REACH: usize = 3;
+
+/// The bundle id of the app a request acts in, among the installed apps
+/// it names by name as whole words (ignoring case; the longest name at a
+/// place, "Visual Studio Code" over "Code"), keeping only apps for which
+/// `allowed` holds:
+///
+/// 1. the first app named right after "in", "dans", "on", "sur" ("... in
+///    finder"), or after "open", "launch", "start", "ouvre", "lance" or
+///    "to" ("open notes, then show it in Finder" starts in Notes);
+/// 2. otherwise the first app named.
+///
+/// Either way a name that is part of a file or folder name (followed
+/// within three words by "folder", "file", "document", "dossier",
+/// "fichier": "the Reflex Bench folder") is left out.
+///
+/// `None` when it names none.
+pub fn request_app(
+    text: &str,
+    installed: &[reflex_store::InstalledApp],
+    allowed: &dyn Fn(&str) -> bool,
+) -> Option<String> {
     let words: Vec<String> = text
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -97,13 +139,33 @@ pub fn first_named_app(text: &str, installed: &[reflex_store::InstalledApp]) -> 
         })
         .filter(|(n, _)| !n.is_empty())
         .collect();
-    (0..words.len()).find_map(|i| {
-        names
+    // (where, how many words, bundle id), in the order the text names them.
+    let named: Vec<(usize, usize, &str)> = (0..words.len())
+        .filter_map(|i| {
+            names
+                .iter()
+                .filter(|(n, b)| words[i..].starts_with(n) && allowed(b))
+                .max_by_key(|(n, _)| n.len())
+                .map(|(n, b)| (i, n.len(), *b))
+        })
+        .collect();
+    let in_item_name = |i: usize, len: usize| {
+        words
             .iter()
-            .filter(|(n, _)| words[i..].starts_with(n))
-            .max_by_key(|(n, _)| n.len())
-            .map(|(_, b)| (*b).to_owned())
-    })
+            .skip(i + len)
+            .take(ITEM_REACH)
+            .any(|w| ITEM_WORDS.contains(&w.as_str()))
+    };
+    let named: Vec<&(usize, usize, &str)> = named
+        .iter()
+        .filter(|(i, len, _)| !in_item_name(*i, *len))
+        .collect();
+    let after_marker = named
+        .iter()
+        .find(|(i, _, _)| *i > 0 && APP_MARKERS.contains(&words[i - 1].as_str()));
+    after_marker
+        .or_else(|| named.first())
+        .map(|(_, _, b)| (*b).to_owned())
 }
 
 /// The app one step of a plan acts on, as the plan moves between apps:
@@ -806,7 +868,7 @@ mod step_app_tests {
             app("Code", "com.example.code"),
             app("Visual Studio Code", "com.microsoft.VSCode"),
         ];
-        let first = |t: &str| crate::fallback::first_named_app(t, &apps);
+        let first = |t: &str| crate::fallback::request_app(t, &apps, &|_| true);
         assert_eq!(
             first("open notes, then show it in Finder").as_deref(),
             Some("com.apple.Notes")
@@ -820,5 +882,62 @@ mod step_app_tests {
             Some("com.apple.Notes")
         );
         assert_eq!(first("open the downloads folder"), None);
+    }
+
+    #[test]
+    fn an_app_after_in_wins_and_one_inside_a_folder_name_does_not() {
+        let app = |name: &str, b: &str| reflex_store::InstalledApp {
+            name: name.into(),
+            bundle_id: b.into(),
+            path: "/Applications/x.app".into(),
+        };
+        let apps = [
+            app("Notes", "com.apple.Notes"),
+            app("Finder", "com.apple.finder"),
+            app("Reflex", "dev.reflex.app"),
+            app("Safari", "com.apple.Safari"),
+        ];
+        let all = |t: &str| crate::fallback::request_app(t, &apps, &|_| true);
+        // An app the request opens first stays first.
+        assert_eq!(
+            all("open notes, then show it in finder").as_deref(),
+            Some("com.apple.Notes")
+        );
+        // An app after "in" wins over one named before without a marker.
+        assert_eq!(
+            all("search for safari tips in notes").as_deref(),
+            Some("com.apple.Notes")
+        );
+        // "in finder" at the end wins over an app named earlier as part of
+        // a folder name.
+        assert_eq!(
+            all("open the Reflex Bench folder on my desktop in finder").as_deref(),
+            Some("com.apple.finder")
+        );
+        assert_eq!(
+            all("copy the notes folder to the desktop in finder").as_deref(),
+            Some("com.apple.finder")
+        );
+        assert_eq!(
+            all("ouvre le dossier Reflex Bench dans Finder").as_deref(),
+            Some("com.apple.finder")
+        );
+        // Without a marker, a name inside a folder name is left out.
+        assert_eq!(
+            all("open the Reflex Bench folder with finder").as_deref(),
+            Some("com.apple.finder")
+        );
+        assert_eq!(all("open the Notes folder"), None);
+        // An app off the list is never the answer, even after "in".
+        let no_reflex = |t: &str| {
+            crate::fallback::request_app(t, &apps, &|b| {
+                b != "dev.reflex.app" && b != "com.apple.finder"
+            })
+        };
+        assert_eq!(
+            no_reflex("open reflex then type it in safari").as_deref(),
+            Some("com.apple.Safari")
+        );
+        assert_eq!(no_reflex("open the reflex settings in finder"), None);
     }
 }

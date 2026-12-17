@@ -266,7 +266,7 @@ fn the_realtime_loop_runs_the_fixture_task_and_never_sends_a_frame_of_a_password
 fn the_realtime_backend_has_the_text_backends_strict_rules() {
     let p = scripted();
     // One invalid line per turn: the rest of a turn after one is skipped.
-    p.push_turn(turn(&["Sure, here you go:"]));
+    p.push_turn(turn(&[r#"{"say": "Sure, here you go"}"#]));
     p.push_turn(turn(&[FOCUS])); // before the goal
     p.push_turn(turn(&[GOAL, r#"{"action": {"press": "cmd+k"}}"#]));
     p.push_turn(turn(&[

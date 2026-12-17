@@ -361,6 +361,43 @@ fn control_literals(action: &StepAction) -> Vec<String> {
     }
 }
 
+/// True when the selector's title (or `title_contains`) is one `{slot}`
+/// placeholder: the text is the request's, not the screen's.
+fn title_is_placeholder(sel: &Selector) -> bool {
+    [sel.title.as_deref(), sel.title_contains.as_deref()]
+        .into_iter()
+        .flatten()
+        .all(|t| placeholder_only(t).is_some())
+        && (sel.title.is_some() || sel.title_contains.is_some())
+}
+
+/// True when `sel` finds its element in `tree` only through the element's
+/// value (`Selector::by_value`).
+fn names_by_value(sel: &Selector, tree: Option<&reflex_types::AxTree>) -> bool {
+    let Some(tree) = tree else {
+        return false;
+    };
+    tree.root
+        .find_path(sel)
+        .and_then(|p| tree.root.at_path(&p))
+        .is_some_and(|n| sel.by_value(n))
+}
+
+/// Every selector a predicate names, in order.
+fn predicate_selectors<'a>(p: &'a Predicate, out: &mut Vec<&'a Selector>) {
+    match p {
+        Predicate::Focused(s) | Predicate::Exists(s) => out.push(s),
+        Predicate::Value { target, .. }
+        | Predicate::Count { target, .. }
+        | Predicate::ChildCount { target, .. } => out.push(target),
+        Predicate::All(ps) | Predicate::Any(ps) => {
+            ps.iter().for_each(|p| predicate_selectors(p, out))
+        }
+        Predicate::Not(p) => predicate_selectors(p, out),
+        _ => {}
+    }
+}
+
 /// Parses and renders predicate text.
 fn rendered_predicate(text: &str, values: &SlotValues) -> Option<Predicate> {
     text.parse::<Predicate>().ok()?.render(values).ok()
@@ -518,6 +555,49 @@ pub fn check_lifted(
             // run is unproven (and rejected below as a changed check).
             (Some(r), None) => one_to_one &= placeholders(r).is_ok_and(|p| p.is_empty()),
             _ => {}
+        }
+        // A selector that finds its element only through the element's
+        // value (a file name in a list) holds the user's content: never
+        // stored, unless its title is a slot placeholder.
+        if let Ok(performed) = real.action.render(&real_values) {
+            let found_by_value = rs
+                .action
+                .selectors()
+                .into_iter()
+                .zip(performed.selectors())
+                .any(|(ours, theirs)| {
+                    !title_is_placeholder(ours) && names_by_value(theirs, ts.before.as_ref())
+                });
+            let check_by_value = rs.expect.as_deref().is_some_and(|e| {
+                let theirs = real
+                    .expect
+                    .as_deref()
+                    .and_then(|t| rendered_predicate(t, &real_values));
+                let ours = e.parse::<Predicate>().ok();
+                match (ours, theirs) {
+                    (Some(ours), Some(theirs)) => {
+                        let (mut o, mut t) = (Vec::new(), Vec::new());
+                        predicate_selectors(&ours, &mut o);
+                        predicate_selectors(&theirs, &mut t);
+                        o.into_iter().zip(t).any(|(ours, theirs)| {
+                            !title_is_placeholder(ours)
+                                && (names_by_value(theirs, ts.after.as_ref())
+                                    || names_by_value(theirs, ts.before.as_ref()))
+                        })
+                    }
+                    _ => false,
+                }
+            });
+            if found_by_value {
+                errs.push(format!(
+                    "step {i} names its element by the element's value (user content)"
+                ));
+            }
+            if check_by_value {
+                errs.push(format!(
+                    "the check of step {i} names an element by its value (user content)"
+                ));
+            }
         }
         match (rs.action.render(&bound), real.action.render(&real_values)) {
             (Ok(a), Ok(b)) if action_eq(&a, &b) => {}

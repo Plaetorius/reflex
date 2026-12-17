@@ -505,6 +505,9 @@ pub struct RunRecord {
     /// presence and SHA-256, never its text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_output: Option<super::modelout::ModelOutputRecord>,
+    /// The setup step that failed and why (the run is `setup_failed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_error: Option<String>,
 }
 
 impl RunRecord {
@@ -539,6 +542,7 @@ impl RunRecord {
             baseline_notes: Vec::new(),
             tokens: None,
             model_output: None,
+            setup_error: None,
         }
     }
 }
@@ -802,13 +806,19 @@ impl<'a> Lane<'a> {
             }
         }
         if record.failure == Some(FailureKind::SetupFailed) {
-            results.left_for_human.push(match &record.baseline_error {
-                Some(e) => format!("{} #{repeat}: setup failed: {e}", task.id),
-                None => format!(
-                    "{} #{repeat}: setup failed; what it made may be left (cleanup ran)",
-                    task.id
-                ),
-            });
+            results
+                .left_for_human
+                .push(match (&record.baseline_error, &record.setup_error) {
+                    (Some(e), _) => format!("{} #{repeat}: setup failed: {e}", task.id),
+                    (None, Some(e)) => format!(
+                        "{} #{repeat}: setup failed: {e}; what it made may be left (cleanup ran)",
+                        task.id
+                    ),
+                    (None, None) => format!(
+                        "{} #{repeat}: setup failed; what it made may be left (cleanup ran)",
+                        task.id
+                    ),
+                });
             let n = self.setup_failures.entry(task.app.clone()).or_default();
             *n += 1;
             if *n >= APP_SETUP_FAILURES {
@@ -933,8 +943,13 @@ fn run_one(
             if matches!(s, Step::Leave(_) | Step::RemoveBench(_)) {
                 continue;
             }
-            if do_step(host, &s.filled(mark), &task.app, config.poll).is_err() {
+            let step = s.filled(mark);
+            if let Err(e) = do_step(host, &step, &task.app, config.poll) {
                 record.setup_end_ms = Some(host.unix_ms());
+                record.setup_error = Some(super::rundir::mask_secrets(&format!(
+                    "{}: {e}",
+                    step.describe(mark)
+                )));
                 break 'attempt Some(FailureKind::SetupFailed);
             }
         }

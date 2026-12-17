@@ -82,7 +82,7 @@ pub use slots::{Missing, Resolve, SlotSpec, SlotType, SlotValue, SlotValues};
 pub use store::{Store, StoreError};
 pub use template::{placeholders, render, render_url, tokens, TemplateError, Token};
 pub use trace::{Trace, TraceStep};
-pub use tree::{AxNode, AxTree, NodeFrame, Selector};
+pub use tree::{AxNode, AxTree, NodeFrame, Selector, BODY_ROLES, VALUE_LABEL_MAX_CHARS};
 pub use vocab::{
     Alias, AliasOrigin, Correction, CorrectionRecord, CorrectionRule, Term, TermSource,
 };

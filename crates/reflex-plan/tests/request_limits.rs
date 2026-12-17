@@ -88,9 +88,10 @@ fn a_hard_validation_failure_stops_the_turn_when_the_provider_can() {
     let p = ScriptedProvider::new();
     p.set_cancel_supported(true);
     // The rest of a turn after an invalid line is skipped, and the turn is
-    // stopped; the limit is reached over three turns.
-    for _ in 0..3 {
-        p.push_turn(Turn::text("not json\nnot json\nnot json\nnot json\n"));
+    // stopped. Format errors get one more than the limit of 3: the request
+    // fails over four turns.
+    for _ in 0..4 {
+        p.push_turn(Turn::text("{not json\n{not json\n{not json\n{not json\n"));
     }
     let planner = TextPlanner::new(Arc::new(p.clone()), PlannerConfig::default());
     planner.connect(&CancelToken::new()).unwrap();
@@ -107,8 +108,9 @@ fn a_hard_validation_failure_stops_the_turn_when_the_provider_can() {
         .iter()
         .filter(|e| e.sent == Sent::CancelTurn)
         .count();
-    assert_eq!(cancels, 3, "each turn stopped at its first invalid line");
-    assert_eq!(planner.last_stats().invalid_lines, 3);
+    assert_eq!(cancels, 4, "each turn stopped at its first invalid line");
+    assert_eq!(planner.last_stats().invalid_lines, 4);
+    assert_eq!(planner.last_stats().format_errors, 4);
 }
 
 #[test]

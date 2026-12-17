@@ -447,29 +447,44 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The options for one request: at most [`MAX_ROUTINE_OPTIONS`] of the
+/// Most options sent in one pick. The pick's answer waits on every
+/// input token (the planner waits on the pick's "none"), so the list is
+/// cut well below what the picker accepts ([`MAX_ROUTINE_OPTIONS`]).
+pub const MAX_SENT_OPTIONS: usize = 24;
+
+/// Sample phrases sent per option: the routine's sentence says what it
+/// does; one phrase shows how it is asked for.
+pub const SENT_PHRASES: usize = 1;
+
+/// True for a routine generated for every installed app (`open.<bundle
+/// id>`, `quit.<bundle id>`): the app lookup answers those requests before
+/// the pick, so among options of equal score they come last.
+fn generated(id: &reflex_types::RoutineId) -> bool {
+    let id = id.as_str();
+    id.starts_with("open.") || id.starts_with("quit.")
+}
+
+/// The options for one request: at most [`MAX_SENT_OPTIONS`] of the
 /// given routines, best first by a cheap deterministic score (how many of
 /// the request's words, stop words left out, occur in the routine's
-/// triggers and sentence; ties by id), each with its sentence, up to three
-/// triggers (placeholders as written) and its slot names.
+/// triggers and sentence; then hand-written and learned routines before
+/// the generated `open.` and `quit.` ones; ties by id), each with its
+/// sentence, its first [`SENT_PHRASES`] trigger (placeholders as written)
+/// and its slot names.
 pub fn options(request: &str, routines: &[Routine], apps: &AppNames) -> Vec<RoutineOption> {
-    let mut scored = scored(request, routines, apps);
-    scored.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.id.cmp(&y.id)));
-    scored
-        .into_iter()
-        .take(MAX_ROUTINE_OPTIONS)
-        .map(|(_, o)| o)
-        .collect()
+    options_with_menus(request, routines, &[], apps)
 }
 
 /// The options for one request when the app in question has menu routines
-/// ([`crate::menus`]): at most [`MAX_ROUTINE_OPTIONS`]. First the other
+/// ([`crate::menus`]): at most [`MAX_SENT_OPTIONS`]. First the other
 /// routines (hand-written, learned, generated open routines) that share a
 /// word with the request, best first; then the app's menu routines, best
 /// first (a wording that shares no word with a menu title, "make the text
 /// bigger" for "Zoom In", still gets them); then the other routines that
-/// share no word. Ties by id. Menu routines of other apps are never
-/// offered: the caller passes only the app's.
+/// share no word, those with slots first. Within each part, as
+/// [`options`] orders them. Menu
+/// routines of other apps are never offered: the caller passes only the
+/// app's.
 pub fn options_with_menus(
     request: &str,
     routines: &[Routine],
@@ -477,7 +492,11 @@ pub fn options_with_menus(
     apps: &AppNames,
 ) -> Vec<RoutineOption> {
     let order = |v: &mut Vec<(usize, RoutineOption)>| {
-        v.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.id.cmp(&y.id)));
+        v.sort_by(|(a, x), (b, y)| {
+            b.cmp(a)
+                .then_with(|| generated(&x.id).cmp(&generated(&y.id)))
+                .then_with(|| x.id.cmp(&y.id))
+        });
     };
     let (mut hit, mut rest): (Vec<_>, Vec<_>) = scored(request, routines, apps)
         .into_iter()
@@ -486,10 +505,14 @@ pub fn options_with_menus(
     order(&mut hit);
     order(&mut menu);
     order(&mut rest);
+    // A request that shares no word with a routine carries its meaning in
+    // words of its own, often a slot's value ("bring up maria garcia"):
+    // among those, routines with slots first.
+    rest.sort_by_key(|(_, o)| o.slots.is_empty());
     hit.into_iter()
         .chain(menu)
         .chain(rest)
-        .take(MAX_ROUTINE_OPTIONS)
+        .take(MAX_SENT_OPTIONS.min(MAX_ROUTINE_OPTIONS))
         .map(|(_, o)| o)
         .collect()
 }
@@ -510,7 +533,12 @@ fn scored(request: &str, routines: &[Routine], apps: &AppNames) -> Vec<(usize, R
             let option = RoutineOption {
                 id: r.id.clone(),
                 sentence,
-                phrases: r.triggers.iter().take(MAX_PHRASES).cloned().collect(),
+                phrases: r
+                    .triggers
+                    .iter()
+                    .take(SENT_PHRASES.min(MAX_PHRASES))
+                    .cloned()
+                    .collect(),
                 slots: r.slots.keys().cloned().collect(),
             };
             (score, option)
@@ -559,6 +587,11 @@ pub fn classify(r: Result<RoutinePick, PickError>) -> Picked {
     }
 }
 
+/// The size the pick's request body is kept under for an ordinary store
+/// (see the test `the_pick_body_stays_small`).
+#[cfg(test)]
+const PICK_BODY_TARGET_BYTES: usize = 9 * 1024 / 2;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,9 +632,82 @@ mod tests {
             "routes":[{"via":"ui","steps":[{"launch":"com.example.x"}]}]}"#,
         ));
         let o = options("pull up my week", &rs, &AppNames::new());
-        assert_eq!(o.len(), MAX_ROUTINE_OPTIONS);
+        assert_eq!(o.len(), MAX_SENT_OPTIONS);
         assert_eq!(o[0].id.as_str(), "zz.week");
         assert_eq!(o[0].phrases, vec!["show the week view".to_string()]);
+        // A generated open routine comes after a hand-written one of the
+        // same score.
+        let mut with_open = rs.clone();
+        with_open.push(routine(
+            r#"{"id":"open.com.example.week","triggers":["open week"],"reversible":true,
+            "status":"active","routes":[{"via":"ui","steps":[{"launch":"com.example.week"}]}]}"#,
+        ));
+        let o = options("week", &with_open, &AppNames::new());
+        assert_eq!(o[0].id.as_str(), "zz.week");
+        assert_eq!(o[1].id.as_str(), "open.com.example.week");
+    }
+
+    /// Invented routines shaped like a real store: generated "open"
+    /// routines for many apps, a few everyday ones, and menu commands.
+    fn store_like() -> (Vec<Routine>, Vec<Routine>) {
+        let mut rs = Vec::new();
+        for i in 0..70 {
+            rs.push(routine(&format!(
+                r#"{{"id":"open.com.example.app{i:02}","verb":"open","triggers":["open app{i:02}",
+                "launch app{i:02}","start app{i:02}","switch to app{i:02}"],"reversible":true,
+                "status":"active","routes":[{{"via":"ui","steps":[{{"launch":"com.example.app{i:02}"}}]}}]}}"#
+            )));
+        }
+        for (id, t) in [
+            ("everyday.new_window", "new window"),
+            ("everyday.close_tab", "close this tab"),
+            ("everyday.web_search", "search the web for {query}"),
+            ("everyday.zoom_in", "make it bigger"),
+            ("everyday.show_desktop", "show the desktop"),
+            ("everyday.screenshot", "take a screenshot"),
+        ] {
+            rs.push(routine(&format!(
+                r#"{{"id":"{id}","triggers":["{t}","please {t}","{t} now"],"reversible":true,
+                "status":"active","routes":[{{"via":"ui","steps":[{{"press":"cmd+n"}}]}}]}}"#
+            )));
+        }
+        let mut menus = Vec::new();
+        for (i, t) in [
+            "New Folder",
+            "Duplicate",
+            "Rename",
+            "Get Info",
+            "Show View Options",
+        ]
+        .iter()
+        .enumerate()
+        {
+            menus.push(routine(&format!(
+                r#"{{"id":"menu.com.apple.finder.{i}","triggers":["{t}"],"reversible":true,
+                "status":"active","routes":[{{"via":"ui","steps":[{{"press":"cmd+{i}"}}]}}]}}"#
+            )));
+        }
+        (rs, menus)
+    }
+
+    /// Request sizes of the pick for a few invented requests over
+    /// [`store_like`] (printed with `--nocapture`): the body stays well
+    /// under what it was before options were trimmed.
+    #[test]
+    fn the_pick_body_stays_small() {
+        let (rs, menus) = store_like();
+        let cfg = reflex_plan::anthropic::AnthropicConfig::default();
+        for request in [
+            "open the Reflex Bench folder on my desktop in finder",
+            "right click Bench oldname in Reflex Bench and rename it to Bench newname",
+            "type the numbers one to five each on its own line",
+        ] {
+            let o = options_with_menus(request, &rs, &menus, &AppNames::new());
+            let body = reflex_plan::pick::request_body(&cfg, request, &o).unwrap();
+            let bytes = body.to_string().len();
+            eprintln!("pick body: {} options, {bytes} bytes", o.len());
+            assert!(bytes <= PICK_BODY_TARGET_BYTES, "{bytes}");
+        }
     }
 
     #[test]
