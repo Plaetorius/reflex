@@ -297,3 +297,28 @@ fn listed_prices_give_the_cost_and_the_long_prompt_card() {
     assert!((p.cost(&u) - want).abs() < 1e-12);
     assert!(PriceCard::listed("unknown-model").is_none());
 }
+
+#[test]
+fn only_message_delta_reports_the_output_count() {
+    use reflex_plan::anthropic::{SseEvent, StreamFold};
+    let ev = |event: &str, data: &str| SseEvent {
+        event: event.into(),
+        data: data.into(),
+    };
+    let mut f = StreamFold::new();
+    f.apply(&ev(
+        "message_start",
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":900,"output_tokens":1}}}"#,
+    ))
+    .unwrap();
+    // Cut here: the input is known, the output is not, so the session
+    // counts max_tokens for it.
+    assert_eq!(f.usage_reported(), (true, false));
+    f.apply(&ev(
+        "message_delta",
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}"#,
+    ))
+    .unwrap();
+    assert_eq!(f.usage_reported(), (true, true));
+    assert_eq!(f.usage().output_tokens, 20);
+}

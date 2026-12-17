@@ -206,6 +206,31 @@ mod anthropic {
          event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n\
          event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
 
+    /// A complete message whose only usage is the placeholder in
+    /// `message_start`; `message_delta` reports none.
+    const PLACEHOLDER_ONLY: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":900,\"output_tokens\":1}}}\n\n\
+         event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n\
+         event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+    /// The same start, then the connection drops.
+    const CUT_AFTER_START: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":900,\"output_tokens\":1}}}\n\n";
+
+    #[test]
+    fn a_placeholder_output_count_is_counted_at_max_tokens() {
+        dead_proxy();
+        for answer in [PLACEHOLDER_ONLY, CUT_AFTER_START] {
+            let (addr, _) = fake(answer);
+            let g = guard();
+            let p = Arc::new(provider(&addr, g.clone()));
+            run(p.clone());
+            let t = p.turn_timings();
+            assert_eq!(t.len(), 1);
+            assert_eq!(t[0].usage.input_tokens, 900);
+            assert_eq!(t[0].usage.output_tokens, 1024, "{answer}");
+            assert_eq!(g.report().unwrap().calls_month, 1);
+        }
+    }
+
     fn provider(addr: &str, g: Arc<SpendGuard>) -> AnthropicProvider {
         let keys = EnvKeySource::with_lookup(|v| (v == "FAKE").then(|| "fake-key".to_owned()))
             .var(PROVIDER_NAME, "FAKE");

@@ -391,6 +391,9 @@ pub struct ChatFold {
     text: String,
     calls: BTreeMap<u64, PartialCall>,
     usage: TurnUsage,
+    prompt_seen: u64,
+    cached_seen: u64,
+    completion_seen: u64,
     input_reported: bool,
     output_reported: bool,
     finish_reason: Option<String>,
@@ -482,17 +485,30 @@ impl ChatFold {
         out
     }
 
+    /// Merges one usage object field by field: a count is updated only
+    /// when the chunk has it, and the largest count seen is kept, so a
+    /// later chunk that lacks a field never lowers it. A prompt count of 0
+    /// is not a report (every request has a prompt): the caller then uses
+    /// its estimate.
     fn merge_usage(&mut self, u: &Value) {
         let get = |p: &str| u.pointer(p).and_then(Value::as_u64);
-        self.input_reported |= get("/prompt_tokens").is_some();
-        self.output_reported |= get("/completion_tokens").is_some();
-        let prompt = get("/prompt_tokens").unwrap_or(0);
-        let cached = get("/prompt_tokens_details/cached_tokens").unwrap_or(0);
+        if let Some(n) = get("/prompt_tokens") {
+            self.prompt_seen = self.prompt_seen.max(n);
+            self.input_reported |= n > 0;
+        }
+        if let Some(n) = get("/prompt_tokens_details/cached_tokens") {
+            self.cached_seen = self.cached_seen.max(n);
+        }
+        if let Some(n) = get("/completion_tokens") {
+            self.completion_seen = self.completion_seen.max(n);
+            self.output_reported = true;
+        }
+        let (prompt, cached) = (self.prompt_seen, self.cached_seen.min(self.prompt_seen));
         self.usage = TurnUsage {
-            input_tokens: prompt.saturating_sub(cached),
+            input_tokens: prompt - cached,
             cache_creation_input_tokens: 0,
-            cache_read_input_tokens: cached.min(prompt),
-            output_tokens: get("/completion_tokens").unwrap_or(0),
+            cache_read_input_tokens: cached,
+            output_tokens: self.completion_seen,
         };
     }
 
@@ -653,6 +669,27 @@ mod tests {
         assert_eq!(f.usage().output_tokens, 7);
         let (_, calls) = f.assistant_message();
         assert_eq!(calls.len(), 2);
+    }
+
+    #[test]
+    fn usage_merges_per_field_and_a_zero_prompt_is_not_a_report() {
+        let mut f = ChatFold::new();
+        for d in [
+            r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":40}}}"#,
+            // A later chunk without the prompt count, and a lower output.
+            r#"{"choices":[],"usage":{"completion_tokens":3}}"#,
+        ] {
+            f.apply(&ev(d)).unwrap();
+        }
+        assert_eq!(f.usage().input_tokens, 60);
+        assert_eq!(f.usage().cache_read_input_tokens, 40);
+        assert_eq!(f.usage().output_tokens, 7);
+        assert_eq!(f.usage_reported(), (true, true));
+
+        let mut f = ChatFold::new();
+        f.apply(&ev(r#"{"choices":[],"usage":{"prompt_tokens":0}}"#))
+            .unwrap();
+        assert_eq!(f.usage_reported(), (false, false));
     }
 
     #[test]

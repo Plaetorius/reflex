@@ -602,7 +602,7 @@ impl StreamFold {
         match kind {
             "message_start" => {
                 if let Some(u) = v.pointer("/message/usage") {
-                    self.merge_usage(u);
+                    self.merge_usage(u, false);
                 }
                 Ok(None)
             }
@@ -639,7 +639,7 @@ impl StreamFold {
                     self.stop_reason = Some(r.to_owned());
                 }
                 if let Some(u) = v.get("usage") {
-                    self.merge_usage(u);
+                    self.merge_usage(u, true);
                 }
                 Ok(None)
             }
@@ -652,13 +652,19 @@ impl StreamFold {
         }
     }
 
-    fn merge_usage(&mut self, u: &Value) {
+    /// Merges usage from `message_start` or, with `final_output`, from
+    /// `message_delta`. Only `message_delta` reports the output count:
+    /// `message_start` carries a placeholder (often 1), so a stream cut
+    /// before `message_delta` has not reported its output.
+    fn merge_usage(&mut self, u: &Value, final_output: bool) {
         self.usage.merge(u);
         let has = |k: &str| u.get(k).and_then(Value::as_u64).is_some();
         self.input_reported |= has("input_tokens")
             || has("cache_creation_input_tokens")
             || has("cache_read_input_tokens");
-        self.output_reported |= has("output_tokens");
+        if final_output {
+            self.output_reported |= has("output_tokens");
+        }
     }
 
     /// Whether the stream reported input and output token counts. A count
