@@ -80,6 +80,12 @@ pub struct ServeInfo {
     /// listening change goes out as `listening`, each utterance to the
     /// session as [`Input::HandsFree`]. `None`: no hands-free.
     pub hands_free: Option<mpsc::Receiver<crate::events::HandsFree>>,
+    /// Speech status changes after start (the helper died, restarts, is
+    /// ready again, is off): each goes out as `speech` and a `notice`.
+    pub speech_health: Option<mpsc::Receiver<crate::protocol::SpeechInfo>>,
+    /// The engine socket to open (see [`crate::socket`]); `None`: none.
+    /// Only an engine that holds the engine lock opens one.
+    pub socket: Option<crate::socket::SocketConfig>,
 }
 
 /// An open prompt: its waiting confirmer, and what the shell said about
@@ -378,6 +384,9 @@ where
     W: Write + Send + 'static,
 {
     let (out_tx, out_rx) = mpsc::channel::<Out>();
+    // The engine socket's request in progress: its messages go there too.
+    let tap: crate::socket::Tap = Arc::default();
+    let writer_tap = tap.clone();
     let writer_thread = std::thread::Builder::new()
         .name("reflex-serve-out".into())
         .spawn(move || {
@@ -391,6 +400,7 @@ where
                 {
                     return;
                 }
+                crate::socket::forward(&writer_tap, &m);
             }
         })
         .map_err(|e| e.to_string())?;
@@ -411,9 +421,22 @@ where
     let settings = Arc::new(std::sync::Mutex::new(info.settings));
     {
         let (pending, out, context) = (pending.clone(), out_tx.clone(), context.clone());
+        let tap = tap.clone();
         std::thread::spawn(move || {
             for (n, q) in ask_rx.into_iter().enumerate() {
                 let id = n as u64 + 1;
+                // A request from the engine socket is never confirmed: no
+                // prompt, a no at once, and the user is told.
+                if crate::socket::decline(&tap, &q.description, &q.reasons) {
+                    let _ = q.reply.send(false);
+                    let _ = out.send(Out::Notice {
+                        text: format!(
+                            "declined for another program (confirm it yourself if you want it): {}",
+                            q.description
+                        ),
+                    });
+                    continue;
+                }
                 if let Ok(mut p) = pending.lock() {
                     p.insert(
                         id,
@@ -527,12 +550,56 @@ where
         });
     }
 
+    if let Some(rx) = info.speech_health {
+        let out = out_tx.clone();
+        std::thread::spawn(move || {
+            for s in rx {
+                let _ = out.send(Out::Speech {
+                    state: s.state,
+                    line: s.line.clone(),
+                });
+                if out.send(Out::Notice { text: s.line }).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    // The talk key is down for a request (a repeated key down is no new
+    // press, so no barge-in). Shared with the engine socket, which starts
+    // nothing while it is down.
+    let key_held = Arc::new(AtomicBool::new(false));
+    let socket_guard = match info.socket {
+        Some(config) => {
+            let pending = pending.clone();
+            let hooks = crate::socket::Hooks {
+                input: in_tx.clone(),
+                key_held: key_held.clone(),
+                barge: barge.clone(),
+                stop: stop.clone(),
+                prompt_open: Arc::new(move || pending.lock().is_ok_and(|p| !p.is_empty())),
+                settings: settings.clone(),
+                replay_log: replay_log.clone(),
+                tap: tap.clone(),
+            };
+            match crate::socket::open(config, hooks) {
+                Ok(guard) => Some(guard),
+                Err(e) => {
+                    let _ = out_tx.send(Out::Notice {
+                        text: format!("the engine socket is not open: {e}"),
+                    });
+                    None
+                }
+            }
+        }
+        None => None,
+    };
     if let Some(rx) = info.hands_free {
-        let (out, input, settings, pending) = (
+        let (out, input, settings, pending, tap) = (
             out_tx.clone(),
             in_tx.clone(),
             settings.clone(),
             pending.clone(),
+            tap.clone(),
         );
         std::thread::spawn(move || {
             for ev in rx {
@@ -545,6 +612,7 @@ where
                     crate::events::HandsFree::Transcript(_)
                         if pending.lock().is_ok_and(|p| !p.is_empty()) => {}
                     crate::events::HandsFree::Transcript(ev) => {
+                        crate::socket::user_took_over(&tap);
                         if input.send(Input::HandsFree(ev)).is_err() {
                             return;
                         }
@@ -573,9 +641,6 @@ where
     let mut answering: Option<AnswerPress> = None;
     // Reflex's own voice is playing (`speaking`): no press opens the mic.
     let mut speaking = false;
-    // The talk key is down for a request (a repeated key down is no new
-    // press, so no barge-in).
-    let mut key_held = false;
     for line in reader.lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -754,6 +819,7 @@ where
                 // Marked replaced before the prompt closes: a request that
                 // ends on the declined prompt must already know it was
                 // replaced, or it would show its own final status.
+                crate::socket::user_took_over(&tap);
                 if barge.busy() {
                     barge.replace();
                     close_all(&pending, &out_tx, "cancelled", &context);
@@ -790,10 +856,10 @@ where
             In::TalkDown => {
                 // Barge-in: a new press replaces the request in progress
                 // (no prompt is open here: a press then is its answer).
-                if !key_held {
+                if !key_held.swap(true, Ordering::SeqCst) {
+                    crate::socket::user_took_over(&tap);
                     barge.replace();
                 }
-                key_held = true;
                 Input::TalkDown
             }
             In::TalkUp if answering.is_some() => {
@@ -805,11 +871,11 @@ where
                 continue;
             }
             In::TalkUp => {
-                key_held = false;
+                key_held.store(false, Ordering::SeqCst);
                 Input::TalkUp
             }
             In::TalkCancel => {
-                key_held = false;
+                key_held.store(false, Ordering::SeqCst);
                 Input::TalkCancel
             }
             In::SetMode { mode } => Input::SetMode(mode.into()),
@@ -835,6 +901,7 @@ where
 
     // The shell is gone or asked to quit: decline what is open, stop what
     // runs, let the session end, then say goodbye.
+    drop(socket_guard);
     close_all(&pending, &out_tx, "cancelled", &context);
     stop.stop();
     let _ = in_tx.send(Input::Shutdown);

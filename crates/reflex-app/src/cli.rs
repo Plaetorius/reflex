@@ -66,6 +66,9 @@ Options:
   --text                 with `log`: also show the request texts (local only)
   --no-speech            with `serve`: never start the speech helper (no
                          microphone, no hands-free; typed requests work)
+  --allow-socket-real    with `serve`: a request from the engine socket that
+                         asks for real input gets it (default: every request
+                         from the socket is a dry run)
 ";
 
 /// Where requests act.
@@ -96,6 +99,9 @@ pub struct Options {
     pub text: bool,
     /// `--no-speech`: `serve` never starts the speech helper.
     pub no_speech: bool,
+    /// `--allow-socket-real`: a request from the engine socket may ask for
+    /// real input (see [`crate::socket`]).
+    pub allow_socket_real: bool,
     /// The command and its arguments.
     pub command: Vec<String>,
 }
@@ -115,6 +121,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         out: None,
         text: false,
         no_speech: false,
+        allow_socket_real: false,
         command: Vec::new(),
     };
     let mut it = args.iter();
@@ -129,6 +136,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--all" => o.all = true,
             "--text" => o.text = true,
             "--no-speech" => o.no_speech = true,
+            "--allow-socket-real" => o.allow_socket_real = true,
             "--out" => {
                 o.out = Some(PathBuf::from(it.next().ok_or("--out needs a path")?));
             }
@@ -709,6 +717,9 @@ struct Speech {
     listen: Option<std::sync::mpsc::Receiver<crate::events::HandsFree>>,
     /// Whether the last press was taken while muted.
     muted: Option<crate::session::MutedProbe>,
+    /// The speech helper's health, as `speech` lines for the shell (it
+    /// died, restarts, is ready again, or is off for good).
+    health: Option<std::sync::mpsc::Receiver<crate::protocol::SpeechInfo>>,
     /// Keeps practice presses with their label, whatever `keep_audio` says.
     keep_label: Option<crate::practice::KeepLabel>,
     /// Drops the kept copy of an aborted press.
@@ -735,6 +746,43 @@ fn speech(config: &Config) -> Speech {
         }
     }
     sp
+}
+
+/// The helper's health as `speech` lines for the shell.
+#[cfg(target_os = "macos")]
+fn health_lines(
+    t: &Arc<reflex_voice::LocalTranscriber>,
+) -> std::sync::mpsc::Receiver<crate::protocol::SpeechInfo> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    t.set_health_listener(Some(Arc::new(move |h| {
+        if let Ok(tx) = tx.lock() {
+            let _ = tx.send(speech_line(&h));
+        }
+    })));
+    rx
+}
+
+/// The `speech` line for a helper health event.
+pub fn speech_line(h: &reflex_voice::HelperHealth) -> crate::protocol::SpeechInfo {
+    use crate::protocol::{SpeechInfo, SpeechState};
+    match h {
+        reflex_voice::HelperHealth::Restarting { attempt, of } => SpeechInfo {
+            state: SpeechState::Loading,
+            line: format!(
+                "Speech: restarting (the speech helper stopped; attempt {attempt} of {of})"
+            ),
+        },
+        reflex_voice::HelperHealth::Ready => SpeechInfo {
+            state: SpeechState::Ready,
+            line: "Speech: ready again".into(),
+        },
+        reflex_voice::HelperHealth::Failed(_) => SpeechInfo {
+            state: SpeechState::Unavailable,
+            line: "Speech: off (the speech helper keeps stopping; restart Reflex); typing works"
+                .into(),
+        },
+    }
 }
 
 /// The hands-free events of `t`, as `serve` reads them. A run that ends
@@ -855,6 +903,7 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
                 r.last_no_speech_reason() == Some(reflex_voice::NoSpeechReason::Muted)
             });
             let listen = hands_free_events(&t);
+            let health = health_lines(&t);
             let c = t.clone();
             let context: crate::serve::ContextSink =
                 Arc::new(move |list: Vec<String>| c.set_context_phrases(list));
@@ -887,6 +936,7 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
                 hands_free: Some(hands_free),
                 listen: Some(listen),
                 muted: Some(muted),
+                health: Some(health),
                 keep_label: Some(keep_label),
                 discard_press: Some(discard_press),
                 press,
@@ -998,6 +1048,7 @@ fn serve_command(o: &Options) -> i32 {
         hands_free: hands_free_switch,
         listen,
         muted: muted_probe,
+        health,
         keep_label,
         discard_press,
         press,
@@ -1063,6 +1114,15 @@ fn serve_command(o: &Options) -> i32 {
         #[cfg(not(target_os = "macos"))]
         automation: None,
         hands_free: listen,
+        speech_health: health,
+        // Only the engine that holds the engine lock opens the socket.
+        socket: needs_lock(o, "serve")
+            .then(paths::support_dir)
+            .flatten()
+            .map(|d| crate::socket::SocketConfig {
+                path: d.join(crate::socket::SOCKET_NAME),
+                allow_real: o.allow_socket_real,
+            }),
         settings: Some(crate::settings::SettingsHost {
             config_path: paths::config_file(),
             config: config.clone(),

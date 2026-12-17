@@ -328,15 +328,48 @@ fn the_planner_gets_the_instructions_and_the_last_requests() {
     let t = &told[0];
     assert_eq!(t.global.as_deref(), Some("Keep answers short"));
     assert_eq!(t.note.as_deref(), Some("Prefer the sidebar"));
-    // The memory holds the earlier request and how it ended: its words as
-    // recorded, nothing read from the screen.
-    assert_eq!(t.memory, vec![format!("{OPEN_MARIA} -> dry_run")]);
+    assert_eq!(
+        t.other_note,
+        Some("Never sent here".into()),
+        "kept, but see below"
+    );
+    // The earlier request and how it ended: a routine with a slot is kept
+    // as its trigger, never the name said for it.
+    assert_eq!(t.memory.len(), 1, "{t:?}");
+    assert!(t.memory[0].ends_with("-> dry_run"), "{t:?}");
+    assert!(!t.memory[0].contains("maria"), "{t:?}");
+    assert!(t.memory[0].contains('{'), "the trigger as written: {t:?}");
     // The session's memory now has both.
     assert_eq!(h.session.plan_memory().len(), 2);
 }
 
 #[test]
-fn plan_memory_off_keeps_and_sends_no_request() {
+fn dictated_slot_text_is_never_kept() {
+    let spy = Arc::new(PlanSpy::default());
+    let mut h = harness(ExecMode::DryRun, true, with_planner(spy.clone(), true));
+    h.session.handle(Input::Typed(SEND.into()));
+    let kept = h.session.plan_memory();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(!kept[0].contains("hello"), "{kept:?}");
+    assert!(!kept[0].contains("maria"), "{kept:?}");
+}
+
+#[test]
+fn a_request_in_an_app_not_on_plan_apps_is_never_kept() {
+    let spy = Arc::new(PlanSpy::default());
+    let mut h = harness(ExecMode::DryRun, true, |p| {
+        with_planner(spy.clone(), true)(p);
+        p.plan_apps = vec!["com.example.other".into()];
+    });
+    h.session.handle(Input::Typed(OPEN_MARIA.into()));
+    h.session.handle(Input::Typed(UNMATCHED.into()));
+    assert!(h.session.plan_memory().is_empty());
+}
+
+#[test]
+fn plan_memory_is_off_by_default_and_off_keeps_and_sends_nothing() {
+    assert!(!reflex_app::session::PlanContextParts::default().memory);
+    assert!(!reflex_app::Config::default().plan_memory);
     let spy = Arc::new(PlanSpy::default());
     let mut h = harness(ExecMode::DryRun, true, with_planner(spy.clone(), false));
     h.session.handle(Input::Typed(OPEN_MARIA.into()));
@@ -351,4 +384,51 @@ fn plan_memory_off_keeps_and_sends_no_request() {
     ));
     h.session.handle(Input::Typed(OPEN_MARIA.into()));
     assert_eq!(h.session.plan_memory().len(), 1);
+}
+
+/// A microphone whose helper is being restarted.
+struct Restarting;
+
+impl Transcriber for Restarting {
+    fn start(&self) -> Result<Receiver<TranscriptEvent>, VoiceError> {
+        Err(VoiceError::Runtime(reflex_voice::SPEECH_RESTARTING.into()))
+    }
+    fn stop(&self) {}
+    fn last_utterance_audio(&self) -> Option<AudioClip> {
+        None
+    }
+    fn last_utterance_sound(&self) -> Option<UtteranceSound> {
+        None
+    }
+}
+
+#[test]
+fn a_press_while_the_speech_helper_restarts_says_so() {
+    let mut h = harness(ExecMode::Drive, true, |p| {
+        p.transcriber = Some(Arc::new(Restarting));
+    });
+    h.session.handle(Input::TalkDown);
+    h.session.handle(Input::TalkUp);
+    assert_eq!(
+        h.last_status(),
+        Some(Status::Failed(reflex_app::session::RESTARTING_LINE.into()))
+    );
+    // Nothing was asked: no request record.
+    assert!(h.recorder.requests().is_empty());
+}
+
+#[test]
+fn helper_health_becomes_speech_lines() {
+    use reflex_app::protocol::SpeechState;
+    use reflex_voice::HelperHealth;
+    let l = reflex_app::cli::speech_line(&HelperHealth::Restarting { attempt: 1, of: 3 });
+    assert_eq!(l.state, SpeechState::Loading);
+    assert!(l.line.contains("restarting"), "{}", l.line);
+    assert_eq!(
+        reflex_app::cli::speech_line(&HelperHealth::Ready).state,
+        SpeechState::Ready
+    );
+    let l = reflex_app::cli::speech_line(&HelperHealth::Failed("exit 3".into()));
+    assert_eq!(l.state, SpeechState::Unavailable);
+    assert!(l.line.contains("restart Reflex"), "{}", l.line);
 }

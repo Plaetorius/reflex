@@ -218,6 +218,12 @@ impl Client {
 
     fn with(backend: FakeBackend, allow_real: bool) -> Client {
         let backend = Arc::new(backend);
+        let mut c = Client::with_backend(backend.clone(), allow_real);
+        c.backend = backend;
+        c
+    }
+
+    fn with_backend(b: Arc<dyn Backend>, allow_real: bool) -> Client {
         let (server_in, to_server) = pipe();
         let (from_server, server_out) = pipe();
         let config = Config {
@@ -229,7 +235,6 @@ impl Client {
                 after_stop: Duration::from_secs(2),
             },
         };
-        let b: Arc<dyn Backend> = backend.clone();
         let server = std::thread::spawn(move || {
             serve(BufReader::new(server_in), server_out, b, config);
         });
@@ -246,7 +251,7 @@ impl Client {
             to_server: Some(to_server),
             lines,
             server: Some(server),
-            backend,
+            backend: Arc::default(),
         }
     }
 
@@ -574,4 +579,212 @@ fn the_binary_speaks_on_stdio() {
     assert_eq!(lines[1]["error"]["code"], -32700);
     let text = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.starts_with("outcome: engine_error\n"), "{text}");
+}
+
+// ----- The running engine's socket -----
+
+/// A fresh folder under the system temp folder, removed when dropped.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new() -> TempDir {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "rmcp-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A scripted engine socket, as `reflex serve` opens it: a hello, then
+/// answers to `typed`. Records every line it gets.
+fn fake_socket(path: &std::path::Path, busy: bool) -> Arc<Mutex<Vec<Value>>> {
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+    let g = got.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let mut w = stream.try_clone().unwrap();
+            if busy {
+                let _ = writeln!(
+                    w,
+                    "{}",
+                    json!({"type": "error", "message": "another program is connected to the engine"})
+                );
+                continue;
+            }
+            let g = g.clone();
+            std::thread::spawn(move || {
+                let mut say = |v: Value| {
+                    let _ = writeln!(w, "{v}");
+                };
+                say(
+                    json!({"type": "hello", "protocol": 1, "version": "0.1.0", "mode": "dry_run", "socket": true, "real_allowed": false}),
+                );
+                for line in BufReader::new(stream).lines() {
+                    let Ok(line) = line else { return };
+                    let v: Value = serde_json::from_str(&line).unwrap();
+                    g.lock().unwrap().push(v.clone());
+                    if v["type"] != "typed" {
+                        continue;
+                    }
+                    if v["real"] == true {
+                        say(
+                            json!({"type": "refused", "message": "real input from the engine socket is off"}),
+                        );
+                        continue;
+                    }
+                    say(json!({"type": "status", "state": "working", "line": "Working"}));
+                    match v["text"].as_str().unwrap_or("") {
+                        "delete the note" => {
+                            say(
+                                json!({"type": "confirm_declined", "description": "Delete the note \"Plans\"", "reasons": ["destructive"]}),
+                            );
+                            say(
+                                json!({"type": "status", "state": "failed", "line": "Failed: not confirmed, nothing sent", "reason": "not confirmed"}),
+                            );
+                        }
+                        _ => {
+                            say(json!({"type": "step", "text": "would open Notes"}));
+                            say(
+                                json!({"type": "status", "state": "done", "line": "Dry run: open Notes (not done)", "dry_run": true}),
+                            );
+                        }
+                    }
+                }
+            });
+        }
+    });
+    got
+}
+
+fn socket_client(path: std::path::PathBuf, allow_real: bool) -> (Client, Arc<FakeBackend>) {
+    let fallback = Arc::new(FakeBackend::default());
+    let backend = SocketBackendHolder {
+        inner: reflex_mcp::SocketBackend {
+            socket: Some(path),
+            fallback: fallback.clone(),
+        },
+    };
+    (
+        Client::with_backend(Arc::new(backend), allow_real),
+        fallback,
+    )
+}
+
+/// Lets a [`reflex_mcp::SocketBackend`] stand where the tests' client
+/// wants a backend.
+struct SocketBackendHolder {
+    inner: reflex_mcp::SocketBackend,
+}
+
+impl Backend for SocketBackendHolder {
+    fn start(&self) -> Result<Arc<dyn Engine>, String> {
+        self.inner.start()
+    }
+    fn routines(&self, all: bool) -> Result<RoutineList, String> {
+        self.inner.routines(all)
+    }
+}
+
+#[test]
+fn the_running_engines_socket_is_used_when_it_is_there() {
+    let dir = TempDir::new();
+    let path = dir.0.join("engine.sock");
+    let got = fake_socket(&path, false);
+    let (mut c, fallback) = socket_client(path, true);
+    let (text, err) = c.tool(1, "reflex_run", json!({"text": "open notes"}));
+    assert!(!err, "{text}");
+    assert!(text.starts_with("outcome: dry_run\n"), "{text}");
+    assert!(text.contains("would open Notes"));
+    assert_eq!(
+        fallback.starts.load(Ordering::SeqCst),
+        0,
+        "no engine of our own"
+    );
+    // Real input is asked for with the request, never with set_mode; the
+    // engine refuses it.
+    let (text, err) = c.tool(2, "reflex_run", json!({"text": "open notes", "real": true}));
+    assert!(err);
+    assert!(text.starts_with("outcome: refused\n"), "{text}");
+    assert!(text.contains("socket is off"), "{text}");
+    // Declined by the engine: no confirm is ever sent from here.
+    let (text, _) = c.tool(3, "reflex_run", json!({"text": "delete the note"}));
+    assert!(text.starts_with("outcome: needs_confirmation\n"), "{text}");
+    assert!(text.contains("Delete the note"), "{text}");
+    c.close();
+    let got = got.lock().unwrap().clone();
+    assert!(got.iter().all(|v| v["type"] == "typed"), "{got:?}");
+    assert_eq!(got[0].get("real"), None);
+    assert_eq!(got[1]["real"], true);
+}
+
+#[test]
+fn without_a_listening_socket_an_engine_of_our_own_is_started() {
+    let dir = TempDir::new();
+    // No file at all.
+    let (mut c, fallback) = socket_client(dir.0.join("engine.sock"), false);
+    let (text, _) = c.tool(1, "reflex_run", json!({"text": "open notes"}));
+    assert!(text.starts_with("outcome: dry_run\n"), "{text}");
+    assert_eq!(fallback.starts.load(Ordering::SeqCst), 1);
+    c.close();
+    // A file left by an engine that is gone.
+    let path = dir.0.join("left.sock");
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    let (mut c, fallback) = socket_client(path, false);
+    let (text, _) = c.tool(1, "reflex_run", json!({"text": "open notes"}));
+    assert!(text.starts_with("outcome: dry_run\n"), "{text}");
+    assert_eq!(fallback.starts.load(Ordering::SeqCst), 1);
+    c.close();
+}
+
+#[test]
+fn a_socket_that_turns_us_away_says_why() {
+    let dir = TempDir::new();
+    let path = dir.0.join("engine.sock");
+    fake_socket(&path, true);
+    let (mut c, fallback) = socket_client(path, false);
+    let (text, err) = c.tool(1, "reflex_run", json!({"text": "open notes"}));
+    assert!(err);
+    assert!(text.starts_with("outcome: engine_error\n"), "{text}");
+    assert!(text.contains("another program"), "{text}");
+    assert_eq!(fallback.starts.load(Ordering::SeqCst), 0);
+    c.close();
+}
+
+/// The engine of our own is started with `--dry --no-speech serve`.
+#[test]
+fn the_fallback_engine_never_opens_the_microphone() {
+    let dir = TempDir::new();
+    let script = dir.0.join("reflex");
+    let args = dir.0.join("args");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s ' \"$@\" > '{}'\necho '{{\"type\":\"hello\",\"protocol\":1,\"mode\":\"dry_run\"}}'\ncat > /dev/null\n",
+            args.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let backend = reflex_mcp::ProcessBackend {
+        program: script,
+        target: "fixture".into(),
+    };
+    let engine = backend.start().unwrap();
+    reflex_mcp::tools::await_hello(&*engine, Duration::from_secs(5)).unwrap();
+    drop(engine);
+    let said = std::fs::read_to_string(&args).unwrap();
+    assert_eq!(said.trim(), "--dry --target fixture --no-speech serve");
 }

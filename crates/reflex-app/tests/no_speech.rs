@@ -67,7 +67,7 @@ fn no_speech_serve_answers_settings_right_after_the_hello() {
     // Off by default.
     assert_eq!(s.hands_free, Some(false));
     assert_eq!(s.mic_muted, Some(false));
-    assert_eq!(s.plan_memory, Some(true));
+    assert_eq!(s.plan_memory, Some(false));
     assert_eq!(s.fallback_provider.as_deref(), Some("none"));
     // No microphone was ever opened: nothing said it listens.
     assert!(!seen

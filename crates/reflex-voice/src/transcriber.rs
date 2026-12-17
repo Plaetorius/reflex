@@ -186,8 +186,17 @@ struct State {
     muted: bool,
     muted_press: Option<(Sender<TranscriptEvent>, Session)>,
     no_speech: Option<NoSpeechReason>,
-    restarts_left: u32,
+    /// Restarts in a row with no key press completed in between (see
+    /// [`RESTART_BACKOFF_MS`]).
+    restart_attempts: u32,
     restarted: bool,
+    /// A restart waits for its backoff: no helper runs, a key down is
+    /// refused with [`SPEECH_RESTARTING`].
+    restart_pending: bool,
+    /// Tell the health listener when the restarted helper is ready.
+    announce_ready: bool,
+    /// Told when the helper dies, restarts and is ready again.
+    health: Option<HealthListener>,
     last_clip: Option<AudioClip>,
     /// Sound vectors of the latest key press, once they arrived.
     last_sound: Option<UtteranceSound>,
@@ -458,8 +467,11 @@ impl LocalTranscriber {
                 muted: false,
                 muted_press: None,
                 no_speech: None,
-                restarts_left: 1,
+                restart_attempts: 0,
                 restarted: false,
+                restart_pending: false,
+                announce_ready: false,
+                health: None,
                 last_clip: None,
                 last_sound: None,
                 last_capture: None,
@@ -699,6 +711,20 @@ impl LocalTranscriber {
         } else {
             resume_hands_free(&self.inner, &mut st);
         }
+    }
+
+    /// Told when the helper dies, while it restarts (with backoff,
+    /// [`RESTART_BACKOFF_MS`]), when it is ready again, and when speech is
+    /// off for good. Called with the state lock held: the listener must not
+    /// call back into the transcriber (send on a channel).
+    pub fn set_health_listener(&self, listener: Option<HealthListener>) {
+        lock(&self.inner.st).health = listener;
+    }
+
+    /// True while the helper is dead and a restart waits or loads.
+    pub fn is_restarting(&self) -> bool {
+        let st = lock(&self.inner.st);
+        st.restart_pending || (st.announce_ready && st.readiness == Readiness::Loading)
     }
 
     /// Whether the microphone is muted ([`set_muted`](Self::set_muted)).
@@ -1089,6 +1115,9 @@ fn handle_line(inner: &Arc<Inner>, st: &mut State, l: HelperLine) {
     match l {
         HelperLine::Ready { load_ms } => {
             st.readiness = Readiness::Ready { load_ms };
+            if std::mem::take(&mut st.announce_ready) {
+                tell(st, HelperHealth::Ready);
+            }
             inner.ready_cv.notify_all();
             resume_hands_free(inner, st);
         }
@@ -1247,9 +1276,10 @@ fn handle_line(inner: &Arc<Inner>, st: &mut State, l: HelperLine) {
             }
             resume_hands_free(inner, st);
             if st.restarted {
-                // The restarted helper finished a key press: it may restart again.
+                // The restarted helper finished a key press: it may restart
+                // again, from the first attempt.
                 st.restarted = false;
-                st.restarts_left = 1;
+                st.restart_attempts = 0;
             }
         }
         HelperLine::Error { kind, message } => {
@@ -1305,9 +1335,6 @@ fn helper_exited(inner: &Arc<Inner>, generation: u64) {
         return;
     }
     let Some(mut p) = st.proc.take() else { return };
-    if let Some(f) = p.feed.take() {
-        f.abandon();
-    }
     // Give the exit status a moment to be collected for the message.
     let status = (0..50)
         .find_map(|_| match p.child.try_wait() {
@@ -1322,6 +1349,66 @@ fn helper_exited(inner: &Arc<Inner>, generation: u64) {
             let _ = p.child.wait();
             "killed".into()
         });
+    exit_locked(inner, &mut st, p, &status);
+}
+
+/// The helper of `st.proc` is found dead at a key down (its pipe may still
+/// be open): handled as its exit. True when it was dead.
+fn reap_if_dead(inner: &Arc<Inner>, st: &mut State) -> bool {
+    let status = match st.proc.as_mut().map(|p| p.child.try_wait()) {
+        Some(Ok(Some(s))) => s.to_string(),
+        _ => return false,
+    };
+    let Some(p) = st.proc.take() else {
+        return false;
+    };
+    // Its reader thread's late report is for an old helper: ignored.
+    st.generation += 1;
+    exit_locked(inner, st, p, &status);
+    true
+}
+
+/// How long each restart in a row waits after the helper died, in ms:
+/// the first at once, then with backoff. After the last, speech is off
+/// until the app restarts. A key press completed on a restarted helper
+/// starts the count again.
+pub const RESTART_BACKOFF_MS: [u64; 3] = [0, 500, 2000];
+
+/// The error of a key down while the helper is restarting.
+pub const SPEECH_RESTARTING: &str = "speech is restarting";
+
+/// What the health listener is told ([`LocalTranscriber::set_health_listener`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelperHealth {
+    /// The helper died and is being restarted: attempt `attempt` of `of`.
+    Restarting {
+        /// This attempt, from 1.
+        attempt: u32,
+        /// How many are allowed in a row.
+        of: u32,
+    },
+    /// A restarted helper is ready again.
+    Ready,
+    /// Speech is off until the app restarts, and why.
+    Failed(String),
+}
+
+/// Called with the transcriber's state lock held: it must not call back
+/// into the transcriber.
+pub type HealthListener = Arc<dyn Fn(HelperHealth) + Send + Sync>;
+
+fn tell(st: &State, h: HelperHealth) {
+    if let Some(f) = &st.health {
+        f(h);
+    }
+}
+
+/// The helper `p` is gone: its presses end, and it is restarted with
+/// backoff ([`RESTART_BACKOFF_MS`]) or speech is off.
+fn exit_locked(inner: &Arc<Inner>, st: &mut State, mut p: Proc, status: &str) {
+    if let Some(f) = p.feed.take() {
+        f.abandon();
+    }
     // Audio of the open key presses was in the helper and is lost: close
     // their channels.
     st.sessions.clear();
@@ -1331,21 +1418,50 @@ fn helper_exited(inner: &Arc<Inner>, generation: u64) {
     if matches!(st.readiness, Readiness::Failed(_)) {
         return;
     }
-    if st.restarts_left > 0 {
-        st.restarts_left -= 1;
+    let of = RESTART_BACKOFF_MS.len() as u32;
+    if st.restart_attempts < of {
+        let delay = RESTART_BACKOFF_MS[st.restart_attempts as usize];
+        st.restart_attempts += 1;
+        let attempt = st.restart_attempts;
         st.restarted = true;
-        st.last_error = Some(VoiceError::Runtime(format!("{why}; restarted")));
-        if let Err(e) = spawn(inner, &mut st) {
-            st.readiness = Readiness::Failed(e);
+        st.announce_ready = true;
+        st.readiness = Readiness::Loading;
+        st.last_error = Some(VoiceError::Runtime(format!(
+            "{why}; restarted (attempt {attempt} of {of})"
+        )));
+        tell(st, HelperHealth::Restarting { attempt, of });
+        if delay == 0 {
+            restart_now(inner, st);
+        } else {
+            st.restart_pending = true;
+            let weak = Arc::downgrade(inner);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(delay));
+                let Some(inner) = weak.upgrade() else { return };
+                let mut st = lock(&inner.st);
+                if st.restart_pending && !st.shutting_down && st.proc.is_none() {
+                    restart_now(&inner, &mut st);
+                }
+            });
         }
     } else {
-        st.readiness = Readiness::Failed(VoiceError::Runtime(format!(
-            "{why}, after one restart already; speech is off until the app restarts"
-        )));
+        let e =
+            format!("{why}, after {of} restarts in a row; speech is off until the app restarts");
+        st.readiness = Readiness::Failed(VoiceError::Runtime(e.clone()));
+        tell(st, HelperHealth::Failed(e));
     }
     inner.ready_cv.notify_all();
     inner.sound_cv.notify_all();
     inner.capture_cv.notify_all();
+}
+
+fn restart_now(inner: &Arc<Inner>, st: &mut State) {
+    st.restart_pending = false;
+    if let Err(e) = spawn(inner, st) {
+        tell(st, HelperHealth::Failed(e.to_string()));
+        st.readiness = Readiness::Failed(e);
+    }
+    inner.ready_cv.notify_all();
 }
 
 /// Plays `samples` then silence in real time, one chunk per period, until
@@ -1627,8 +1743,14 @@ impl Transcriber for LocalTranscriber {
             (Input::Microphone, None) => st.keep_dir.clone().map(|dir| Keep { dir, label }),
             _ => None,
         };
+        // A helper that died without its pipe closing is found here, at
+        // the latest.
+        reap_if_dead(inner, &mut st);
         if let Readiness::Failed(e) = &st.readiness {
             return Err(e.clone());
+        }
+        if st.restart_pending || st.proc.is_none() {
+            return Err(VoiceError::Runtime(SPEECH_RESTARTING.into()));
         }
         end_muted_press(&mut st);
         let (tx, rx) = std::sync::mpsc::channel();

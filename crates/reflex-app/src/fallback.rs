@@ -472,7 +472,13 @@ mod tests {
         assert_eq!(local[0].host, "localhost:1234");
         assert!(local[0].local);
         assert!(local[0].sends.contains(&"accessibility tree".to_owned()));
-        assert!(local[0].sends.contains(&"recent requests".to_owned()));
+        // plan_memory is off by default: no recent requests are listed.
+        assert!(!local[0].sends.contains(&"recent requests".to_owned()));
+        let mut with_memory = openai_config_with("http://localhost:1234/v1");
+        with_memory.plan_memory = true;
+        assert!(destinations(&with_memory)[0]
+            .sends
+            .contains(&"recent requests".to_owned()));
         let cloud = destinations(&openai_config_with("https://api.example.com/v1"));
         assert!(!cloud[0].local);
         // Plan steps off: an OpenAI-compatible server gets nothing (the

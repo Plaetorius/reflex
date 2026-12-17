@@ -5,9 +5,11 @@
 //! by hand on `serde_json::Value` ([`jsonrpc`]).
 //!
 //! The server never acts by itself. It talks to the engine through the
-//! [`engine::Backend`] trait: the real one ([`engine::ProcessBackend`])
-//! spawns `reflex --dry serve` and speaks its line-JSON protocol (see
-//! `crates/reflex-app/README.md`, "The serve protocol"); tests use a fake.
+//! [`engine::Backend`] trait: the real one ([`engine::SocketBackend`]) uses
+//! the running Reflex's engine socket when there is one, and otherwise
+//! ([`engine::ProcessBackend`]) spawns `reflex --dry --no-speech serve`; both
+//! speak the line-JSON protocol (see `crates/reflex-app/README.md`, "The
+//! serve protocol" and "The engine socket"); tests use a fake.
 //!
 //! Safety rules, all enforced here and not left to the caller:
 //!
@@ -25,5 +27,8 @@ pub mod jsonrpc;
 pub mod server;
 pub mod tools;
 
-pub use engine::{Backend, Engine, Event, ProcessBackend, RoutineInfo, RoutineList};
+pub use engine::{
+    default_socket, Backend, Engine, Event, ProcessBackend, RoutineInfo, RoutineList,
+    SocketBackend, SocketEngine,
+};
 pub use server::{serve, Config};

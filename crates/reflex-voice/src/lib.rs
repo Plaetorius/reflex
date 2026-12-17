@@ -67,4 +67,7 @@ pub use reflex_types::{
     AudioClip, Transcriber, TranscriptEvent, TranscriptUpdate, UtteranceSound, VoiceError,
     WordSound,
 };
-pub use transcriber::{HelperCommand, Input, LocalTranscriber, Readiness, TranscriberConfig};
+pub use transcriber::{
+    HealthListener, HelperCommand, HelperHealth, Input, LocalTranscriber, Readiness,
+    TranscriberConfig, RESTART_BACKOFF_MS, SPEECH_RESTARTING,
+};

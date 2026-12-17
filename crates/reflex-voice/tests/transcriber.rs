@@ -2,7 +2,7 @@
 //! microphone.
 
 use reflex_voice::{
-    HelperCommand, Input, LocalTranscriber, MicPermission, Readiness, Transcriber,
+    HelperCommand, HelperHealth, Input, LocalTranscriber, MicPermission, Readiness, Transcriber,
     TranscriberConfig, TranscriptEvent, TranscriptUpdate, VoiceError,
 };
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -233,22 +233,87 @@ fn model_end_of_utterance_while_held_starts_a_new_utterance() {
 }
 
 #[test]
-fn helper_death_restarts_once_then_errors() {
+fn helper_death_restarts_with_backoff_then_errors() {
+    // Every helper of this test dies at its first key press: three
+    // restarts in a row, then speech is off (no restart loop).
     let t = fake(&["--die-on-begin", "1"], speech(300));
     t.wait_ready(WAIT).unwrap();
-    let rx = t.start().unwrap();
-    // The press is lost with the helper: the channel closes.
-    let _ = collect(&rx);
-    t.wait_ready(WAIT).expect("restarted");
-    assert!(matches!(t.take_error(), Some(VoiceError::Runtime(m)) if m.contains("restarted")));
+    for attempt in 1..=3 {
+        let rx = t.start().unwrap();
+        // The press is lost with the helper: the channel closes.
+        let _ = collect(&rx);
+        t.wait_ready(WAIT).expect("restarted");
+        assert!(
+            matches!(t.take_error(), Some(VoiceError::Runtime(m)) if m.contains(&format!("attempt {attempt} of 3"))),
+            "{attempt}"
+        );
+    }
     let rx = t.start().unwrap();
     let _ = collect(&rx);
     let err = t.wait_ready(WAIT).unwrap_err();
     assert!(
-        matches!(&err, VoiceError::Runtime(m) if m.contains("after one restart")),
+        matches!(&err, VoiceError::Runtime(m) if m.contains("after 3 restarts")),
         "{err:?}"
     );
     assert_eq!(t.start().unwrap_err(), err);
+}
+
+/// The health events of `t`, as they come.
+fn health(t: &LocalTranscriber) -> Receiver<HelperHealth> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    t.set_health_listener(Some(Arc::new(move |h| {
+        let _ = tx.lock().unwrap().send(h);
+    })));
+    rx
+}
+
+#[test]
+fn an_idle_helper_that_dies_is_restarted_and_a_press_meanwhile_is_told() {
+    // Each helper dies 300 ms after it starts, idle.
+    let t = fake(&["--die-after-ms", "300"], speech(300));
+    let events = health(&t);
+    t.wait_ready(WAIT).unwrap();
+    let next = || events.recv_timeout(WAIT).expect("a health event");
+    assert_eq!(next(), HelperHealth::Restarting { attempt: 1, of: 3 });
+    assert_eq!(next(), HelperHealth::Ready);
+    assert_eq!(next(), HelperHealth::Restarting { attempt: 2, of: 3 });
+    // During the backoff no helper runs: a key down says so at once.
+    assert_eq!(
+        t.start().unwrap_err(),
+        VoiceError::Runtime(reflex_voice::SPEECH_RESTARTING.into())
+    );
+    assert!(t.is_restarting());
+    assert_eq!(next(), HelperHealth::Ready);
+    assert_eq!(next(), HelperHealth::Restarting { attempt: 3, of: 3 });
+    assert_eq!(next(), HelperHealth::Ready);
+    assert!(matches!(next(), HelperHealth::Failed(m) if m.contains("after 3 restarts")));
+    // Bounded: nothing more.
+    assert!(events.recv_timeout(Duration::from_secs(3)).is_err());
+    assert!(t.start().is_err());
+}
+
+#[test]
+fn a_dead_helper_whose_pipe_stays_open_is_found_at_the_next_key_down() {
+    // The helper exits but a child of it keeps its pipes open: no end of
+    // file. The key down finds it dead, and the press is told it restarts.
+    let t = fake(&["--orphan-pipe-after-ms", "200"], speech(300));
+    let events = health(&t);
+    t.wait_ready(WAIT).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(events.try_recv().is_err(), "not noticed without a key down");
+    // The first restart is immediate: the press goes to the new helper,
+    // which may still be loading.
+    let rx = t.start();
+    assert_eq!(
+        events.recv_timeout(WAIT).unwrap(),
+        HelperHealth::Restarting { attempt: 1, of: 3 }
+    );
+    if let Ok(rx) = rx {
+        t.stop();
+        let _ = collect(&rx);
+    }
+    t.wait_ready(WAIT).expect("restarted");
 }
 
 #[test]

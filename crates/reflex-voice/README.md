@@ -49,10 +49,16 @@ voice.stop();
   `Final`. A `start()` while the previous press is still being finalized gets
   its own channel. Its audio is queued behind the earlier press, not lost.
   A `start()` without a `stop()` ends the earlier press first. If the helper
-  dies, the open presses' channels close and the helper restarts once. If it
-  dies again before it finishes a key press, the transcriber fails:
-  `start()` returns `VoiceError::Runtime`. `take_error()` reports what
-  happened.
+  dies (its pipe closes, or, at the latest, `start()` finds it exited even
+  with its pipe still open), the open presses' channels close and it is
+  restarted: at once, then after 0.5 s, then after 2 s
+  (`RESTART_BACKOFF_MS`). A key press completed on a restarted helper
+  starts the count again. After the third restart in a row the
+  transcriber fails: `start()` returns `VoiceError::Runtime`. While a
+  restart waits, `start()` returns `VoiceError::Runtime(SPEECH_RESTARTING)`
+  at once. `take_error()` reports what happened, and
+  `set_health_listener` is told `HelperHealth::Restarting`, `Ready` and
+  `Failed` as they happen (the app shows them).
 - **Missing pieces are clear errors.** A missing helper or model is a
   `VoiceError::Unavailable` that names the command to run. Nothing is ever
   downloaded by the library.
@@ -734,8 +740,8 @@ The default tests need no model, audio, Swift or network. They cover:
 - `LocalTranscriber` against the fake helper (`tests/transcriber.rs`): event
   order, key-up end of utterance, a tap with no speech, a second press while
   the first is being finalized, a press before the models are loaded, a model
-  end of utterance while the key is held, helper death (restart once, then an
-  error), a denied or refused microphone, missing models and a missing helper;
+  end of utterance while the key is held, helper death (three restarts with backoff,
+  then an error; an idle death; a dead helper whose pipe stays open), a denied or refused microphone, missing models and a missing helper;
 - sound vectors from the fake helper (deterministic, `reflex_voice::fake`),
   cleared at the next press, and none for a tap with no speech;
 - the session state machine and the protocol;

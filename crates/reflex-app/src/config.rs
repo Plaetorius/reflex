@@ -548,8 +548,10 @@ pub struct Config {
     /// is the request's target. An empty note is none.
     #[serde(deserialize_with = "null_as_default")]
     pub app_notes: std::collections::BTreeMap<String, String>,
-    /// The planner sees the last few requests (their words and how they
-    /// ended; never text read from the screen). On by default.
+    /// The planner sees the last few requests made in apps on
+    /// `fallback.plan_apps` (their words, or a slotted routine's trigger,
+    /// and how they ended; never text read from the screen or said for a
+    /// slot). Off by default.
     pub plan_memory: bool,
 }
 
@@ -605,7 +607,7 @@ impl Default for Config {
             hands_free: false,
             instructions: String::new(),
             app_notes: Default::default(),
-            plan_memory: true,
+            plan_memory: false,
         }
     }
 }
@@ -741,9 +743,10 @@ hands_free: false
 instructions: \"\"
 app_notes:
 
-# The planner sees your last few requests (their words and how they
-# ended, never text read from the screen).
-plan_memory: true
+# The planner sees your last few requests made in apps on plan_apps
+# (their words, or the command's own words when it took a name or a text,
+# and how they ended; never text read from the screen). Off by default.
+plan_memory: false
 
 # Routines read from each app's menu bar, so a request works in an app with
 # no hand-written map. Off until it has run on real apps: when false, no

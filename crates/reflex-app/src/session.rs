@@ -252,6 +252,9 @@ pub type OnLoad = Arc<dyn Fn(&dyn Store, &[reflex_store::InstalledApp]) + Send +
 /// Says whether the last press was taken while muted.
 pub type MutedProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// What a press says while the speech helper restarts.
+pub const RESTARTING_LINE: &str = "Speech is restarting; try again in a moment";
+
 /// What a press taken while the microphone is muted says.
 pub const MUTED_LINE: &str = "The microphone is muted (Reflex menu or Settings)";
 
@@ -540,22 +543,14 @@ pub struct Parts {
 /// last few requests (their words as recorded and how they ended; never
 /// text read from the screen). Passed on planner calls only, never on a
 /// routine pick or a spoken-forms call.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlanContextParts {
     /// Custom instructions and per-app notes.
     pub instructions: reflex_plan::CustomInstructions,
-    /// Keep and pass the last few requests (config `plan_memory`, on by
-    /// default).
+    /// Keep and pass the last few requests (config `plan_memory`, off by
+    /// default). Only requests made in an app on `fallback.plan_apps` are
+    /// kept, and only those whose app is still on it are passed.
     pub memory: bool,
-}
-
-impl Default for PlanContextParts {
-    fn default() -> Self {
-        PlanContextParts {
-            instructions: reflex_plan::CustomInstructions::default(),
-            memory: true,
-        }
-    }
 }
 
 /// The shell's drawn cursor: just before a live step acts on an element,
@@ -818,6 +813,9 @@ struct Request {
     /// A replay as a dry run (see [`crate::replay`]): nothing it does may
     /// call a model.
     replay: bool,
+    /// A request from the engine socket (see [`crate::socket`]): nothing
+    /// it does may call a model, and it is not kept for the planner.
+    remote: bool,
     /// Started by a hands-free utterance, not a press: never started
     /// early, no press verdict, and the transcriber's run is not stopped
     /// at its end.
@@ -948,8 +946,11 @@ pub struct Session {
     early_seq: u64,
     /// A replay is running (see [`Session::replay`]).
     replaying: bool,
+    /// A request from the engine socket is running (see
+    /// [`Session::remote`]).
+    remote: bool,
     /// The last few requests, for the planner (see [`PlanContextParts`]).
-    memory: reflex_plan::ShortMemory,
+    memory: std::collections::VecDeque<MemoryEntry>,
     connected: Arc<AtomicBool>,
     connecting: Option<JoinHandle<()>>,
     /// Cancels the background connection when the fallback is switched.
@@ -1333,7 +1334,8 @@ impl Session {
             utterances: 0,
             early_seq: 0,
             replaying: false,
-            memory: reflex_plan::ShortMemory::default(),
+            remote: false,
+            memory: Default::default(),
             connected: Arc::new(AtomicBool::new(false)),
             connecting: None,
             connect_cancel: CancelToken::new(),
@@ -1497,6 +1499,7 @@ impl Session {
             Input::Undo => self.undo_correction(false),
             Input::Edit(text) => self.edit(&text),
             Input::Replay(id, stored) => self.replay(&id, stored),
+            Input::Remote(r) => self.remote(r),
             Input::DrawingsClosed => self.drawings_closed(),
             Input::MenusScanned => {
                 if self.current.is_none() {
@@ -1969,26 +1972,101 @@ impl Session {
         }
     }
 
-    /// Keeps a finished request for the planner's short memory: its words
-    /// as recorded (on-screen names put back as heard) and its outcome
-    /// kind. Not a replay, a control ("undo that") or a press with no
-    /// words.
+    /// Keeps a finished request for the planner's short memory, with its
+    /// target app: only when step planning is allowed in that app now
+    /// (`fallback.plan_apps`; no app known: not kept). What is kept: a
+    /// routine with slots by its trigger as written (`send {message} to
+    /// {contact}`), never the values said for them; anything else by its
+    /// words as recorded (on-screen names put back as heard); and the
+    /// outcome kind. Not a replay, a control ("undo that") or a press with
+    /// no words.
     fn remember(&mut self, req: &Request, record: &reflex_types::RequestRecord) {
-        if !self.parts.plan_context.memory || req.replay || req.dropped || req.nothing_heard {
+        if !self.parts.plan_context.memory
+            || req.replay
+            || req.remote
+            || req.dropped
+            || req.nothing_heard
+        {
             return;
         }
-        let kind = match record.outcome.as_deref() {
+        let Some(app) = record
+            .app
+            .clone()
+            .or_else(|| self.parts.source.frontmost().ok())
+        else {
+            return;
+        };
+        let bundle = self.store.app_map(&app).ok().flatten().map(|m| m.bundle_id);
+        if !crate::fallback::plan_allowed(&self.parts.plan_apps, Some(&app), bundle.as_deref()) {
+            return;
+        }
+        let slotted = req.intents.iter().any(|i| !i.slots.is_empty())
+            || record
+                .routine
+                .as_ref()
+                .and_then(|id| self.routine_by_id(id))
+                .is_some_and(|r| !r.slots.is_empty());
+        let text = if slotted {
+            // The routine's own words, never the values said for its slots.
+            let Some(trigger) = record
+                .routine
+                .as_ref()
+                .and_then(|id| self.routine_by_id(id))
+                .and_then(|r| r.triggers.first().cloned())
+            else {
+                return;
+            };
+            trigger
+        } else {
+            record.request.clone()
+        };
+        let outcome = match record.outcome.as_deref() {
             Some(k) => k,
             None if record.ok && record.dry_run => crate::outcome::DRY_RUN,
             None if record.ok => crate::outcome::DONE,
             None => crate::outcome::ENGINE_ERROR,
         };
-        self.memory.push(&record.request, kind);
+        let Some(outcome) = reflex_types::outcome::ALL
+            .iter()
+            .find(|k| **k == outcome)
+            .copied()
+        else {
+            return;
+        };
+        while self.memory.len() >= reflex_plan::DEFAULT_MEMORY_LEN {
+            self.memory.pop_front();
+        }
+        self.memory.push_back(MemoryEntry {
+            app,
+            bundle,
+            text,
+            outcome,
+        });
     }
 
-    /// The planner's short memory, oldest first: `request -> outcome`.
+    /// The short memory as the planner may see it now: the entries whose
+    /// app is still on `fallback.plan_apps`, oldest first.
+    fn allowed_memory(&self) -> reflex_plan::ShortMemory {
+        let mut m = reflex_plan::ShortMemory::default();
+        for e in &self.memory {
+            if crate::fallback::plan_allowed(
+                &self.parts.plan_apps,
+                Some(&e.app),
+                e.bundle.as_deref(),
+            ) {
+                m.push(&e.text, e.outcome);
+            }
+        }
+        m
+    }
+
+    /// The planner's short memory as kept, oldest first: `request ->
+    /// outcome` (before the filter of [`Self::allowed_memory`]).
     pub fn plan_memory(&self) -> Vec<String> {
-        self.memory.lines()
+        self.memory
+            .iter()
+            .map(|e| format!("{} -> {}", e.text, e.outcome))
+            .collect()
     }
 
     /// Applies a setting from the Settings window, between requests.
@@ -3805,6 +3883,7 @@ impl Session {
             early: None,
             in_early: false,
             replay: self.replaying,
+            remote: self.remote,
             hands_free: false,
         }
     }
@@ -3833,6 +3912,15 @@ impl Session {
         self.emit(UiEvent::Notice(format!(
             "replaying request {id} as a dry run"
         )));
+        self.replaying = true;
+        self.dry_run_typed(&text);
+        self.replaying = false;
+    }
+
+    /// Runs `text` as a dry run whatever the mode: the executor is a dry
+    /// one for it, tier 2 is off for it, and an open question is neither
+    /// answered nor lost by it.
+    fn dry_run_typed(&mut self, text: &str) {
         let mode = self.mode;
         let tier2 = self.tier2_on;
         if mode != ExecMode::DryRun {
@@ -3848,13 +3936,7 @@ impl Session {
         if tier2 {
             self.set_tier2(false);
         }
-        let ask = self.pending_ask.take();
-        let slot_answer = self.vocab.slot_answer.take();
-        self.replaying = true;
-        self.typed(&text, Vec::new());
-        self.replaying = false;
-        self.pending_ask = ask;
-        self.vocab.slot_answer = slot_answer;
+        self.aside(|s| s.typed(text, Vec::new()));
         if tier2 {
             self.set_tier2(true);
         }
@@ -3868,6 +3950,50 @@ impl Session {
                 (&self.events, &self.pointer),
             );
         }
+    }
+
+    /// Runs `f` with the open question and the slot answer put aside, then
+    /// puts them back: a request that is not the user's never answers them.
+    fn aside(&mut self, f: impl FnOnce(&mut Self)) {
+        let ask = self.pending_ask.take();
+        let slot_answer = self.vocab.slot_answer.take();
+        f(self);
+        self.pending_ask = ask;
+        self.vocab.slot_answer = slot_answer;
+    }
+
+    /// A request from the engine socket (see [`crate::socket`]). Refused
+    /// while a press, a hands-free utterance or practice is in progress: it
+    /// never replaces what the user is doing. A dry run unless it asked for
+    /// real input and the engine allows it (checked by the socket) and the
+    /// mode is real input; a replay is always a dry run. It never reaches
+    /// the fallback, the routine picker or learned routines ([`early_hold`]),
+    /// never answers the user's open question and is never kept for the
+    /// planner.
+    fn remote(&mut self, r: crate::events::RemoteRequest) {
+        if r.withdrawn.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.current.is_some() || self.practice.is_some() {
+            (r.refused)("busy: a request of the user is in progress".into());
+            return;
+        }
+        self.remote = true;
+        match r.what {
+            crate::events::RemoteWhat::Replay(id, crate::replay::Stored::Text(t))
+                if !t.trim().is_empty() =>
+            {
+                self.replay(&id, crate::replay::Stored::Text(t))
+            }
+            crate::events::RemoteWhat::Replay(_, other) => {
+                (r.refused)(other.line().unwrap_or("Nothing to replay.").to_owned())
+            }
+            crate::events::RemoteWhat::Text(text) if r.real => {
+                self.aside(|s| s.typed(&text, Vec::new()))
+            }
+            crate::events::RemoteWhat::Text(text) => self.dry_run_typed(&text),
+        }
+        self.remote = false;
     }
 
     fn typed(&mut self, text: &str, inherit: Vec<MCorrected>) {
@@ -3904,10 +4030,15 @@ impl Session {
             }
             Err(e) => req.fail(crate::outcome::ENGINE_ERROR, format!("matcher: {e}")),
         }
-        if req.undo && req.replay {
-            // "Undo that" acts on what ran last: never from a replay.
+        if req.undo && (req.replay || req.remote) {
+            // "Undo that" acts on what ran last: never from a replay or
+            // another program.
             req.undo = false;
-            req.fail(crate::outcome::NO_MATCH, "\"undo that\" is not replayed");
+            let line = match req.replay {
+                true => "\"undo that\" is not replayed",
+                false => "\"undo that\" is not taken from another program",
+            };
+            req.fail(crate::outcome::NO_MATCH, line);
         }
         if req.undo {
             req.dropped = true;
@@ -3966,6 +4097,12 @@ impl Session {
                 // Asked for and refused: a request that ends with why.
                 req.fail(crate::outcome::MIC_NOT_PERMITTED, MIC_LINE);
                 self.finish(req);
+            }
+            // The speech helper died and is being restarted: a plain line,
+            // never a silent press.
+            Err(reflex_types::VoiceError::Runtime(m)) if m == reflex_voice::SPEECH_RESTARTING => {
+                self.abandon(req);
+                self.emit(UiEvent::Status(Status::Failed(RESTARTING_LINE.into())));
             }
             Err(e) => {
                 self.abandon(req);
@@ -5584,11 +5721,11 @@ impl Session {
         };
         // Custom instructions and the short memory: on planner calls only.
         let instructions = &self.parts.plan_context.instructions;
-        let memory = &self.memory;
+        let memory = self.allowed_memory();
         let context = reflex_plan::PlanContext {
             vocabulary: vocabulary.as_ref(),
             instructions: (!instructions.is_empty()).then_some(instructions),
-            memory: (self.parts.plan_context.memory && !memory.is_empty()).then_some(memory),
+            memory: (self.parts.plan_context.memory && !memory.is_empty()).then_some(&memory),
         };
         let has_context = context.vocabulary.is_some()
             || context.instructions.is_some()
@@ -6794,6 +6931,19 @@ enum Admission {
     Refused,
 }
 
+/// One request in the planner's short memory.
+#[derive(Debug, Clone)]
+struct MemoryEntry {
+    /// The app it was made in.
+    app: AppId,
+    /// That app's bundle id, from its map, when known.
+    bundle: Option<String>,
+    /// Its words, or its routine's trigger when it had slots.
+    text: String,
+    /// How it ended.
+    outcome: &'static str,
+}
+
 /// What a decision leads to.
 enum Target<'a> {
     /// A routine.
@@ -7038,10 +7188,10 @@ fn delivered_something(out: &RunOutcome, not_running: &[String]) -> bool {
     })
 }
 
-/// True while a request may not reach a model: a replay, an early run in
-/// progress, or a spoken request whose key is still held with no final.
+/// True while a request may not reach a model: a replay, a request from
+/// the engine socket, an early run in progress, or a spoken request whose key is still held with no final.
 fn early_hold(req: &Request) -> bool {
-    req.replay || req.in_early || (req.voice && req.held_ms.is_none() && !req.reached)
+    req.replay || req.remote || req.in_early || (req.voice && req.held_ms.is_none() && !req.reached)
 }
 
 /// Whether an undo may run on its own after a misheard request: never one
@@ -7521,6 +7671,119 @@ mod undo_tests {
             apps,
             events,
         }
+    }
+
+    #[test]
+    fn the_memory_passed_holds_only_apps_still_on_plan_apps() {
+        let mut t = session(ExecMode::DryRun, true);
+        for (app, text) in [
+            ("dev.reflex.fixture", "open the inbox"),
+            ("com.example.other", "rename the file to secret plans"),
+        ] {
+            t.s.memory.push_back(MemoryEntry {
+                app: AppId::from(app),
+                bundle: Some(app.into()),
+                text: text.into(),
+                outcome: crate::outcome::DONE,
+            });
+        }
+        t.s.parts.plan_apps = vec!["dev.reflex.fixture".into(), "com.example.other".into()];
+        assert_eq!(t.s.allowed_memory().len(), 2);
+        // The other app was taken off the list: its entry is not sent.
+        t.s.parts.plan_apps = vec!["dev.reflex.fixture".into()];
+        assert_eq!(
+            t.s.allowed_memory().lines(),
+            vec!["open the inbox -> done".to_owned()]
+        );
+        t.s.parts.plan_apps.clear();
+        assert!(t.s.allowed_memory().is_empty());
+    }
+
+    fn remote(
+        text: &str,
+        real: bool,
+    ) -> (
+        crate::events::RemoteRequest,
+        Arc<Mutex<Vec<String>>>,
+        Arc<AtomicBool>,
+    ) {
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let s = said.clone();
+        let withdrawn = Arc::new(AtomicBool::new(false));
+        (
+            crate::events::RemoteRequest {
+                what: crate::events::RemoteWhat::Text(text.into()),
+                real,
+                refused: Arc::new(move |why| s.lock().unwrap().push(why)),
+                withdrawn: withdrawn.clone(),
+            },
+            said,
+            withdrawn,
+        )
+    }
+
+    const OPEN: &str = "open the fixture conversation with maria garcia";
+
+    #[test]
+    fn a_socket_request_is_a_dry_run_unless_real_and_the_mode_stays() {
+        let mut t = session(ExecMode::Drive, true);
+        let (r, said, _) = remote(OPEN, false);
+        t.s.handle(Input::Remote(r));
+        assert!(said.lock().unwrap().is_empty());
+        assert!(t.world.action_log().is_empty(), "a dry run sends nothing");
+        assert!(t
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, UiEvent::Status(Status::Done { dry_run: true, .. }))));
+        assert_eq!(t.s.mode, ExecMode::Drive, "the mode is put back");
+        let (r, _, _) = remote(OPEN, true);
+        t.s.handle(Input::Remote(r));
+        assert!(!t.world.action_log().is_empty(), "allowed real input runs");
+    }
+
+    #[test]
+    fn a_socket_request_never_replaces_a_press_in_progress() {
+        let mut t = session(ExecMode::Drive, true);
+        let press = t.s.begin("", true, Vec::new());
+        t.s.current = Some(press);
+        let (r, said, _) = remote(OPEN, true);
+        t.s.handle(Input::Remote(r));
+        assert_eq!(
+            *said.lock().unwrap(),
+            vec!["busy: a request of the user is in progress".to_owned()]
+        );
+        assert!(t.s.current.is_some(), "the press is still in progress");
+        assert!(t.world.action_log().is_empty());
+    }
+
+    #[test]
+    fn a_withdrawn_socket_request_never_starts() {
+        let mut t = session(ExecMode::Drive, true);
+        let (r, said, withdrawn) = remote(OPEN, true);
+        withdrawn.store(true, Ordering::SeqCst);
+        t.events.lock().unwrap().clear();
+        t.s.handle(Input::Remote(r));
+        assert!(said.lock().unwrap().is_empty());
+        assert!(t.events.lock().unwrap().is_empty());
+        assert!(t.world.action_log().is_empty());
+    }
+
+    #[test]
+    fn a_socket_request_keeps_away_from_models_and_the_users_question() {
+        let mut t = session(ExecMode::DryRun, true);
+        let (r, _, _) = remote("undo that", false);
+        t.s.handle(Input::Remote(r));
+        assert!(
+            t.events.lock().unwrap().iter().any(|e| matches!(
+                e,
+                UiEvent::Status(Status::Failed(l)) if l.contains("another program")
+            )),
+            "{:?}",
+            t.events.lock().unwrap()
+        );
+        assert!(!t.s.remote, "the flag is put back");
     }
 
     fn decision(action: Action, routine: &str) -> Decision {

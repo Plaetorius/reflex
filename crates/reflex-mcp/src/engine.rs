@@ -1,15 +1,18 @@
-//! The engine behind the tools: a small trait, and the real one that spawns
-//! `reflex serve` and `reflex routes`.
+//! The engine behind the tools: a small trait, and the real ones: the
+//! running engine's socket, or a `reflex serve` of our own.
 //!
-//! [`Engine`] is one running `reflex serve`: JSON objects in, JSON objects
-//! out, one per line (the protocol in `crates/reflex-app/README.md`, "The
-//! serve protocol"). [`Backend`] starts engines and lists routines. Tests
-//! put a fake behind both.
+//! [`Engine`] is one engine: JSON objects in, JSON objects out, one per
+//! line (the protocol in `crates/reflex-app/README.md`, "The serve
+//! protocol", and "The engine socket"). [`Backend`] starts engines and
+//! lists routines. [`SocketBackend`] uses the engine socket of the running
+//! Reflex when there is one and falls back to [`ProcessBackend`] (`reflex
+//! serve --no-speech`) otherwise. Tests put a fake behind both.
 
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -33,6 +36,12 @@ pub trait Engine: Send + Sync {
     fn send(&self, msg: &Value) -> Result<(), String>;
     /// Waits up to `timeout` for the next message.
     fn recv(&self, timeout: Duration) -> Event;
+    /// True for the running engine's socket: real input is asked for per
+    /// request (`"real": true`), never with `set_mode`, and a confirmation
+    /// is declined by the engine itself (`confirm_declined`).
+    fn via_socket(&self) -> bool {
+        false
+    }
 }
 
 /// One routine, as the engine lists it.
@@ -94,9 +103,10 @@ impl ProcessBackend {
 impl Backend for ProcessBackend {
     fn start(&self) -> Result<Arc<dyn Engine>, String> {
         // `--dry` whatever config.yaml says: real input is only ever turned
-        // on per request, with `set_mode`.
+        // on per request, with `set_mode`. `--no-speech`: never the
+        // microphone.
         let mut child = Command::new(&self.program)
-            .args(["--dry", "--target", &self.target, "serve"])
+            .args(["--dry", "--target", &self.target, "--no-speech", "serve"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -231,6 +241,136 @@ impl Drop for ProcessEngine {
                     }
                 }
             }
+        }
+    }
+}
+
+/// The engine socket's file name in the support folder.
+pub const SOCKET_NAME: &str = "engine.sock";
+
+/// The running engine's socket: `engine.sock` in the support folder
+/// (`$REFLEX_HOME`, else `~/Library/Application Support/Reflex`). `None`
+/// when the home folder is unknown.
+pub fn default_socket() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("REFLEX_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join(SOCKET_NAME));
+    }
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("Reflex")
+            .join(SOCKET_NAME),
+    )
+}
+
+/// The running engine's socket when it is there, else a `reflex serve`
+/// of our own.
+pub struct SocketBackend {
+    /// The socket file; `None`: always the fallback.
+    pub socket: Option<PathBuf>,
+    /// Started when no engine listens on the socket; also lists routines.
+    pub fallback: Arc<dyn Backend>,
+}
+
+impl Backend for SocketBackend {
+    fn start(&self) -> Result<Arc<dyn Engine>, String> {
+        if let Some(path) = self.socket.as_deref().filter(|p| p.exists()) {
+            match SocketEngine::connect(path) {
+                Ok(e) => return Ok(Arc::new(e)),
+                // A file left by an engine that is gone: nobody listens.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    ) => {}
+                Err(e) => return Err(format!("the engine socket: {e}")),
+            }
+        }
+        self.fallback.start()
+    }
+
+    fn routines(&self, all: bool) -> Result<RoutineList, String> {
+        self.fallback.routines(all)
+    }
+}
+
+/// A connection to the running engine's socket.
+pub struct SocketEngine {
+    stream: Mutex<UnixStream>,
+    rx: Mutex<Receiver<Value>>,
+    last_error: Arc<Mutex<Option<String>>>,
+}
+
+impl SocketEngine {
+    /// Connects to the socket at `path`.
+    pub fn connect(path: &Path) -> std::io::Result<SocketEngine> {
+        let stream = UnixStream::connect(path)?;
+        let read = stream.try_clone()?;
+        let last_error = Arc::new(Mutex::new(None));
+        let (tx, rx) = mpsc::channel();
+        let errors = last_error.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(read).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(&line) {
+                    if v.get("type").and_then(Value::as_str) == Some("error") {
+                        if let Ok(mut e) = errors.lock() {
+                            *e = v.get("message").and_then(Value::as_str).map(str::to_owned);
+                        }
+                    }
+                    if tx.send(v).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(SocketEngine {
+            stream: Mutex::new(stream),
+            rx: Mutex::new(rx),
+            last_error,
+        })
+    }
+
+    fn why_closed(&self) -> String {
+        match self.last_error.lock().ok().and_then(|e| e.clone()) {
+            Some(e) => format!("the engine closed the socket: {e}"),
+            None => "the engine closed the socket".into(),
+        }
+    }
+}
+
+impl Engine for SocketEngine {
+    fn send(&self, msg: &Value) -> Result<(), String> {
+        let mut s = self.stream.lock().map_err(|_| "socket poisoned")?;
+        writeln!(s, "{msg}")
+            .and_then(|_| s.flush())
+            .map_err(|_| self.why_closed())
+    }
+
+    fn recv(&self, timeout: Duration) -> Event {
+        let rx = match self.rx.lock() {
+            Ok(rx) => rx,
+            Err(_) => return Event::Closed("socket poisoned".into()),
+        };
+        match rx.recv_timeout(timeout) {
+            Ok(v) => Event::Msg(v),
+            Err(RecvTimeoutError::Timeout) => Event::Timeout,
+            Err(RecvTimeoutError::Disconnected) => Event::Closed(self.why_closed()),
+        }
+    }
+
+    fn via_socket(&self) -> bool {
+        true
+    }
+}
+
+impl Drop for SocketEngine {
+    fn drop(&mut self) {
+        // Closing the connection stops a request it started.
+        if let Ok(s) = self.stream.lock() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
         }
     }
 }

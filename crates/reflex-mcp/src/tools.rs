@@ -324,6 +324,9 @@ pub fn await_hello(engine: &dyn Engine, wait: Duration) -> Result<(), String> {
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         match engine.recv(left) {
+            Event::Msg(m) if kind(&m) == "error" => {
+                return Err(format!("the engine refused: {}", str_of(&m, "message")))
+            }
             Event::Msg(m) if kind(&m) == "hello" => {
                 let protocol = m.get("protocol").and_then(Value::as_u64);
                 if protocol != Some(1) {
@@ -342,6 +345,18 @@ pub fn await_hello(engine: &dyn Engine, wait: Duration) -> Result<(), String> {
             Event::Closed(why) => return Err(why),
         }
     }
+}
+
+fn strings(m: &Value, key: &str) -> Vec<String> {
+    m.get(key)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn kind(m: &Value) -> &str {
@@ -365,6 +380,27 @@ pub struct RunResult {
 pub fn run(engine: &dyn Engine, args: &RunArgs, limits: Limits) -> RunResult {
     let real = args.real;
     let mut report = Report::new(Outcome::Failed, real);
+    if engine.via_socket() {
+        // The running engine: real input is asked for with the request; the
+        // engine decides (dry run unless it allows it), and its mode is
+        // never changed from here.
+        let mut msg = json!({"type": "typed", "text": args.text});
+        if real {
+            msg["real"] = Value::Bool(true);
+        }
+        let drop_engine = match engine.send(&msg) {
+            Err(e) => {
+                report.outcome = Outcome::EngineError;
+                report.line = Some(e);
+                true
+            }
+            Ok(()) => follow(engine, limits, &mut report),
+        };
+        return RunResult {
+            report,
+            drop_engine,
+        };
+    }
     if real {
         if let Err(e) = set_mode(engine, "real", limits.mode, &mut report) {
             // Never leave it half switched.
@@ -458,22 +494,27 @@ fn follow(engine: &dyn Engine, limits: Limits, r: &mut Report) -> bool {
             "error" => r
                 .notices
                 .push(format!("engine error: {}", str_of(&m, "message"))),
+            // The running engine declined it itself (a request from its
+            // socket is never confirmed).
+            "confirm_declined" => {
+                r.declined = Some((str_of(&m, "description").into(), strings(&m, "reasons")));
+            }
+            "refused" => {
+                r.outcome = Outcome::Refused;
+                r.line = Some(str_of(&m, "message").into());
+                return false;
+            }
+            "replaced" => {
+                r.outcome = Outcome::Stopped;
+                r.line = Some(str_of(&m, "message").into());
+                return false;
+            }
             "confirm" => {
                 // Never a yes from here: decline at once.
                 if let Some(id) = m.get("id").and_then(Value::as_u64) {
                     let _ = engine.send(&json!({"type": "confirm", "id": id, "yes": false}));
                 }
-                let reasons = m
-                    .get("reasons")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                r.declined = Some((str_of(&m, "description").into(), reasons));
+                r.declined = Some((str_of(&m, "description").into(), strings(&m, "reasons")));
             }
             "bye" => {
                 r.outcome = Outcome::EngineError;

@@ -51,6 +51,7 @@ $R confirms list                       # yeses remembered for routine steps (D40
 $R confirms forget "notes.search"      # that routine asks again
 $R confirms clear                      # every confirmation asks again
 $R serve                               # the engine for Reflex.app (see the protocol below)
+$R serve --allow-socket-real           # requests from the engine socket may ask for real input
 ```
 
 Every request ends with exactly one request record (tier, routine, route,
@@ -672,7 +673,7 @@ mic_muted: false              # true: nothing is captured; a press says the micr
 hands_free: false             # true: listen without the key for "Reflex, ..." (see "Hands-free and mute")
 instructions: ""              # custom instructions for the planner (see "What the planner is told")
 app_notes:                    # a note per app for the planner, by bundle id: com.apple.Notes: "..."
-plan_memory: true             # the planner sees the last few requests (words and outcome only)
+plan_memory: false            # true: the planner sees the last few requests made in plan_apps apps (no slot values)
 act_early_stable_ms: 300      # how long the same match must hold on the words heard so far (a target value, not measured)
 speed_mode: balanced          # pause after each passed step: deliberate 0.6 s | balanced 0.15 s | fast none; checks unchanged
 background_mode: false        # true: real input acts inside the app (pointer and front app left alone) where it can
@@ -887,8 +888,8 @@ sound exemplar of its command.
 ## The serve protocol
 
 `reflex serve` reads JSON lines on stdin and writes JSON lines on stdout.
-Each line is one object with a `type`. Nothing goes over a socket or the
-network. The reference is `src/protocol.rs`, and the shell's copy is
+Each line is one object with a `type`. Nothing goes over the network; the
+only socket is the local engine socket below. The reference is `src/protocol.rs`, and the shell's copy is
 `swift/Sources/ReflexProtocol`.
 
 The engine speaks first, and its hello carries the protocol version (now
@@ -1180,9 +1181,15 @@ spoken-forms call, and only through `reflex_plan::PlanContext`:
   other apps' notes are never sent), placed by the planner below its own
   rules: they can choose among ways to do something, never change a risk,
   a check or a confirmation;
-- with `plan_memory` (on by default), the last 5 requests: their words as
-  recorded (names read on the screen put back as heard) and their outcome
-  kind. Not a replay, "undo that" or a press with no words.
+- with `plan_memory` (off by default), the last 5 requests made in an app
+  on `fallback.plan_apps` (the request's target app, else the app in
+  front; no app known: not kept), each with its outcome kind. A routine
+  with slots is kept as its trigger as written (`send {message} to
+  {contact}`), never the values said for them; any other request as its
+  words as recorded (names read on the screen put back as heard). The
+  list is filtered again on every planner call, so an app taken off
+  `plan_apps` stops its entries being sent. Not a replay, "undo that" or a
+  press with no words.
 
 ### An OpenAI-compatible planner
 
@@ -1219,6 +1226,52 @@ full or as known; no fuzzy word, no sound-alike). Heard approximately
 
 `reflex serve --no-speech` never starts the speech helper: no microphone,
 no hands-free, the hello says speech is off; typed requests work.
+
+### Speech restarting
+
+When the speech helper process dies, the engine notices at once (its pipe
+closes) or at the next key down at the latest (the process is checked
+before each press). It is restarted on its own, at most 3 times in a row,
+after 0, 0.5 and 2 seconds; a press that completes on a restarted helper
+resets the count. While it restarts the shell gets `speech` (`loading`,
+"Speech: restarting (the speech helper stopped; attempt n of 3)") and a
+press shows "Speech is restarting; try again in a moment" instead of
+nothing; once it is ready again, `speech` `ready`. After 3 failed restarts
+speech is off until Reflex restarts (`speech` `unavailable`); typing works.
+
+### The engine socket
+
+The engine that holds the engine lock (`reflex serve` on this Mac) opens a
+unix socket, `engine.sock` in the support folder (`src/socket.rs`), so a
+local program (`reflex-mcp`) can use the running engine instead of
+starting a second one. It is removed when the engine ends.
+
+- The file is mode 0600, and each connection's peer user id is checked
+  against the engine's; any other user is closed at once. One connection
+  at a time: a second one gets an `error` and is closed.
+- Taken from it: `typed`, `replay`, `cancel` (stops only a request this
+  connection started) and `get_settings`. Anything else (`confirm`,
+  `set_setting`, `set_mode`, the talk key, `quit`) gets an `error`.
+- A request from it is a dry run unless the engine was started with
+  `--allow-socket-real` AND the message says `"real": true`; even then the
+  engine's mode applies. A replay is always a dry run. It never reaches the
+  fallback, the routine picker or learned routines, never answers the
+  user's open question, and is never kept for the planner.
+- A confirmation for it is never shown and never answered from the socket:
+  it is declined at once, the connection gets `confirm_declined`
+  (`description`, `reasons`), the shell a notice.
+- It never replaces what the user does: it is `refused` ("busy: ...")
+  while the talk key is held, a press or hands-free utterance is in
+  progress, a prompt is open or a request runs; a press or typed request of
+  the user replaces it and the connection gets `replaced`.
+
+What the connection receives, one JSON object per line: `hello`
+(`protocol`, `version`, `mode` always `dry_run`, `socket: true`,
+`real_allowed`); then, for each request, the same messages the shell gets
+from its `working` status to its final status (`done`, `failed`,
+`stopped`, `idle`), or one `refused` (`message`), or `replaced`
+(`message`); `settings`; `error` (`message`). The shell sees the socket's
+requests too.
 
 ### One engine at a time
 
@@ -1379,14 +1432,19 @@ answered with an `error` and nothing runs.
 ## Tests
 
 ```sh
-CARGO_TARGET_DIR=target/reflex-app cargo test -p reflex-app
+cargo test -p reflex-app
 swift test --package-path crates/reflex-app/swift --scratch-path target/reflex-app/swift
 ```
 
 - `tests/session.rs`: the session's rules against the headless fixture
   world, with fakes for speech, the fallback model, hidden launches and the
   prompt.
-- `tests/serve.rs`: the protocol both ways with a fake shell on two pipes.
+- `tests/serve.rs`: the protocol both ways with a fake shell on two pipes;
+  the engine socket in a temporary folder (0600, dry run by default, real
+  only with the allow flag and the request asking, refused messages, a
+  confirmation declined and reported, refused while the talk key is held,
+  one connection at a time, a leftover socket replaced and anything else
+  left alone).
 - `tests/settings.rs`: each setting written to a temporary `config.yaml`
   (comments kept, permissions kept, absent keys added), refused for a
   broken or unreadable file and for bad values, and applied to the running
@@ -1534,13 +1592,6 @@ executor clicks through a `MacPointer` that leaves out the windows of the
 shell that started `serve` (its parent process, where Reflex's drawn
 pointer lives). Anything specific to people,
 channels or messaging beyond what the matcher passes through.
-
-`reflex-mcp` while the app runs is not built: the engine lock refuses a
-second engine. The intended route is a unix socket `engine.sock` in the
-support folder (mode 0600, the same JSON lines), opened by the engine that
-holds the lock; a request from it is a dry run unless the engine was
-started allowing socket input (off by default), and a prompt is never
-answered from it.
 
 ## Which copy of an app is used
 

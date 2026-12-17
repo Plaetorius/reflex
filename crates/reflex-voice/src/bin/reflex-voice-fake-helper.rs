@@ -25,6 +25,11 @@
 //!   begins
 //! - `--die-after-words N`: exit abruptly once N words were recognised in a
 //!   press (the helper dying mid-utterance)
+//! - `--die-after-ms N`: exit abruptly N ms after start, idle (its pipes
+//!   close)
+//! - `--orphan-pipe-after-ms N`: N ms after start, leave a `sleep 5` child
+//!   holding its pipes open, then exit: a dead helper whose pipe does not
+//!   close (found only by its exit status)
 //! - `--model-eou-after-words N`: send a model end of utterance and a final
 //!   once N words were recognised, then start a new segment
 //! - `--eou-on-silence-ms N`: like the real streaming model in a long
@@ -148,6 +153,22 @@ fn main() {
     let live = std::env::args().any(|a| a == "--live");
     let encoder = arg("--encoder-id").unwrap_or_else(|| reflex_voice::fake::ENCODER.into());
 
+    let die_after_ms = num("--die-after-ms", 0);
+    if die_after_ms > 0 {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(die_after_ms));
+            std::process::exit(3);
+        });
+    }
+    let orphan_after_ms = num("--orphan-pipe-after-ms", 0);
+    if orphan_after_ms > 0 {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(orphan_after_ms));
+            // The child inherits stdin, stdout and stderr.
+            let _ = std::process::Command::new("/bin/sleep").arg("5").spawn();
+            std::process::exit(3);
+        });
+    }
     eprintln!(
         "fake helper: mic device {}",
         arg("--mic-device").unwrap_or_else(|| "default".into())

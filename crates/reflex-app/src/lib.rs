@@ -45,6 +45,7 @@ pub mod session;
 pub mod settings;
 pub mod setup;
 pub mod shapes;
+pub mod socket;
 pub mod tier2;
 pub mod vocab;
 

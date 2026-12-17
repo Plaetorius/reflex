@@ -5,10 +5,17 @@ Reflex's local routines. Transport: stdio, JSON-RPC 2.0, one message per
 line. The JSON-RPC handling is written by hand on `serde_json`; there are no
 other dependencies.
 
-The server does not act by itself. On the first `reflex_run` it starts
-`reflex --dry serve` as a child process and speaks its line-JSON protocol
-(`crates/reflex-app/README.md`, "The serve protocol"). The engine is kept for
-later calls and stopped when the client closes stdin.
+The server does not act by itself. On the first `reflex_run` it uses the
+running Reflex's engine socket, `engine.sock` in the support folder
+(`$REFLEX_HOME`, else `~/Library/Application Support/Reflex`), when it is
+there and an engine listens on it (`crates/reflex-app/README.md`, "The
+engine socket"). Otherwise it starts `reflex --dry --target <t> --no-speech
+serve` as a child process (no microphone) and speaks its line-JSON protocol
+(same README, "The serve protocol"). The connection or engine is kept for
+later calls; an engine of its own is stopped when the client closes stdin,
+and closing the socket stops a request it started. The socket is never
+used with `--target fixture` (the running engine acts on this Mac);
+`--socket PATH` names another socket, `--no-socket` never uses one.
 
 ## Tools
 
@@ -57,10 +64,19 @@ the running `reflex_run` call then reports how it ended. A client's
   bidi overrides are refused; unknown argument names are refused. Nothing
   is passed to a shell: the text goes to the engine as a JSON string.
 - One request at a time; a second `reflex_run` while one runs is refused.
-- Only one Reflex engine may act on this Mac (`engine.lock`). While
-  Reflex.app runs, `reflex serve` here refuses to start with
-  `already_running`, and `reflex_run` reports `engine_error` with that line.
-  `reflex_list_routines` still works (`reflex routes` takes no lock).
+- Over the engine socket the running engine enforces its own rules: every
+  request is a dry run unless the engine was started with
+  `--allow-socket-real` (and is in real input); `real: true` (still only
+  with `--allow-real` here) is sent with the request, never as `set_mode`.
+  A confirmation is declined by the engine (`needs_confirmation`), a busy
+  engine refuses (`refused`, "busy: ..."), and a request the user's own
+  press replaced reports `stopped`. Another program already connected:
+  `engine_error`.
+- Only one Reflex engine may act on this Mac (`engine.lock`). The engine
+  that holds it opens the socket; an older engine without one makes
+  `reflex serve` here refuse with `already_running`, and `reflex_run`
+  reports `engine_error` with that line. `reflex_list_routines` still
+  works (`reflex routes` takes no lock).
 
 ## Routines
 
@@ -82,7 +98,9 @@ target/debug/reflex-mcp --help
 Options: `--allow-real`, `--reflex PATH` (default: `reflex` next to the
 `reflex-mcp` binary, else `reflex` on the `PATH`), `--target mac|fixture`
 (passed to `reflex`; `fixture` acts on the headless fixture world in
-memory, no real app is touched), `--timeout SECS` (default 120).
+memory, no real app is touched), `--timeout SECS` (default 120),
+`--socket PATH` (default: `engine.sock` in the support folder),
+`--no-socket`.
 
 ## Registering it in an MCP client
 
@@ -153,4 +171,9 @@ tool list, dry runs (with a reply and a question), real input refused
 without the flag, real input switched on and back with it, a confirmation
 declined, malformed lines, unknown tools and bad arguments, routine
 listing, `reflex_stop` during a run, an engine that cannot start, and the
-binary itself on stdio with a `reflex` that does not exist.
+binary itself on stdio with a `reflex` that does not exist. With a
+scripted engine socket in a temporary folder: the socket is used when an
+engine listens (real input asked per request, a refusal and a confirmation
+declined by the engine reported), an engine of its own is started when
+there is no socket or only a leftover file, a socket that turns it away
+says why, and the engine of its own gets `--dry ... --no-speech serve`.

@@ -4,6 +4,53 @@ use reflex_types::{ExecMode, TranscriptEvent, TranscriptUpdate};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
+/// What a request from the engine socket asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteWhat {
+    /// A typed request.
+    Text(String),
+    /// A replay of a stored request (always a dry run): its id and what the
+    /// log holds for it.
+    Replay(String, crate::replay::Stored),
+}
+
+/// Tells the socket why the session refused its request (it never started,
+/// so no final status comes).
+pub type Refused = Arc<dyn Fn(String) + Send + Sync>;
+
+/// A request from the engine socket (see [`crate::socket`]).
+#[derive(Clone)]
+pub struct RemoteRequest {
+    /// What it asks for.
+    pub what: RemoteWhat,
+    /// Real input asked for and allowed by the engine. The session's mode
+    /// still applies: in dry run it is a dry run.
+    pub real: bool,
+    /// Called instead of running it.
+    pub refused: Refused,
+    /// Set when the user took over before the session got to it: it is
+    /// dropped without a word (the socket already said so).
+    pub withdrawn: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl std::fmt::Debug for RemoteRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteRequest")
+            .field("what", &self.what)
+            .field("real", &self.real)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Equal when they ask for the same thing (the callback is not compared).
+impl PartialEq for RemoteRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.what == other.what && self.real == other.real
+    }
+}
+
+impl Eq for RemoteRequest {}
+
 /// One input event for the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
@@ -43,6 +90,8 @@ pub enum Input {
     /// The user closed the drawings: stop following the loop and the
     /// shapes (the shell already took them away).
     DrawingsClosed,
+    /// A request from the engine socket (see [`crate::socket`]).
+    Remote(RemoteRequest),
     /// One event of a hands-free utterance that said the wake phrase (end
     /// of utterance, optional `Heard`, final; never a partial). It starts a
     /// spoken request as a press would and goes through the same matcher

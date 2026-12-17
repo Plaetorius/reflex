@@ -1233,7 +1233,7 @@ mod tests {
             ("mic_device", serde_json::json!("BuiltInMicrophoneDevice")),
             ("mic_muted", serde_json::json!(true)),
             ("hands_free", serde_json::json!(true)),
-            ("plan_memory", serde_json::json!(false)),
+            ("plan_memory", serde_json::json!(true)),
             (
                 "instructions",
                 serde_json::json!("Prefer keyboard shortcuts. Use #general"),

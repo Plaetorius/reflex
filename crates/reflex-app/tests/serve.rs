@@ -98,6 +98,8 @@ fn info() -> ServeInfo {
         settings: None,
         automation: None,
         hands_free: None,
+        speech_health: None,
+        socket: None,
     }
 }
 
@@ -1301,7 +1303,7 @@ fn settings_are_read_changed_kept_and_applied_to_the_next_prompt() {
     assert_eq!(
         line,
         format!(
-            r#"{{"type":"settings","settings":{{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":false,"confirm_countdown_ms":15000,"show_cursor":true,"learn_enabled":false,"speed_mode":"balanced","background_mode":false,{tier2}"show_me":false,"sound_match_enabled":false,"act_early":false,"mic_device":"","mic_muted":false,"hands_free":false,"instructions":"","app_notes":{{}},"plan_memory":true,"fallback_provider":"none","openai":{{"label":"lm-studio","base_url":"http://localhost:1234/v1","model":"","output":"lines","input_usd_per_mtok":null,"output_usd_per_mtok":null,"local":true,"key_account":"openai-compatible.lm-studio","built_in":{openai}}},"recordings":2,"spend_today_usd":0.0,"spend_month_usd":0.5}}}}"#
+            r#"{{"type":"settings","settings":{{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":false,"confirm_countdown_ms":15000,"show_cursor":true,"learn_enabled":false,"speed_mode":"balanced","background_mode":false,{tier2}"show_me":false,"sound_match_enabled":false,"act_early":false,"mic_device":"","mic_muted":false,"hands_free":false,"instructions":"","app_notes":{{}},"plan_memory":false,"fallback_provider":"none","openai":{{"label":"lm-studio","base_url":"http://localhost:1234/v1","model":"","output":"lines","input_usd_per_mtok":null,"output_usd_per_mtok":null,"local":true,"key_account":"openai-compatible.lm-studio","built_in":{openai}}},"recordings":2,"spend_today_usd":0.0,"spend_month_usd":0.5}}}}"#
         )
     );
     let t0 = std::time::Instant::now();
@@ -1649,5 +1651,305 @@ fn hands_free_says_listening_runs_its_utterance_and_reports_turning_itself_off()
         }
         other => panic!("{other:?}"),
     }
+    p.quit();
+}
+
+#[test]
+fn speech_health_changes_reach_the_shell_as_speech_lines() {
+    use reflex_app::protocol::{SpeechInfo, SpeechState};
+    let (tx, rx) = mpsc::channel();
+    let mut i = info();
+    i.speech_health = Some(rx);
+    let p = start_with(ExecMode::DryRun, i);
+    p.until("hello", |_| true);
+    tx.send(SpeechInfo {
+        state: SpeechState::Loading,
+        line: "Speech: restarting".into(),
+    })
+    .unwrap();
+    let seen = p.until("notice", |m| matches!(m, Out::Notice { .. }));
+    assert!(
+        seen.contains(&Out::Speech {
+            state: SpeechState::Loading,
+            line: "Speech: restarting".into()
+        }),
+        "{seen:?}"
+    );
+    p.quit();
+}
+
+// ----- The engine socket -----
+
+/// A program on the engine socket.
+struct SocketPeer {
+    w: std::os::unix::net::UnixStream,
+    rx: Receiver<serde_json::Value>,
+}
+
+impl SocketPeer {
+    /// Connects once the engine has opened the socket (just after its
+    /// hello; a leftover file refuses until then).
+    fn connect(path: &std::path::Path) -> SocketPeer {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let s = loop {
+            match std::os::unix::net::UnixStream::connect(path) {
+                Ok(s) => break s,
+                Err(e) if std::time::Instant::now() > deadline => panic!("no socket: {e}"),
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        let r = s.try_clone().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(r).lines() {
+                let Ok(line) = line else { return };
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if tx.send(v).is_err() {
+                    return;
+                }
+            }
+        });
+        SocketPeer { w: s, rx }
+    }
+    fn send(&mut self, v: serde_json::Value) {
+        writeln!(self.w, "{v}").unwrap();
+    }
+    fn next(&self) -> serde_json::Value {
+        self.rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a message on the socket")
+    }
+    /// Messages up to and including the first of one of these types.
+    fn until(&self, types: &[&str]) -> Vec<serde_json::Value> {
+        let mut seen = Vec::new();
+        loop {
+            let v = self.next();
+            let end = types.contains(&v["type"].as_str().unwrap_or(""))
+                || (v["type"] == "status"
+                    && types.contains(&"final")
+                    && ["done", "failed", "stopped", "idle"]
+                        .contains(&v["state"].as_str().unwrap_or("")));
+            seen.push(v);
+            if end {
+                return seen;
+            }
+        }
+    }
+}
+
+fn start_socket(mode: ExecMode, allow_real: bool) -> (Peer, tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(reflex_app::socket::SOCKET_NAME);
+    let mut i = info();
+    i.socket = Some(reflex_app::socket::SocketConfig {
+        path: path.clone(),
+        allow_real,
+    });
+    let p = start_with(mode, i);
+    p.until("hello", |_| true);
+    (p, dir, path)
+}
+
+fn has_notice(seen: &[Out], part: &str) -> bool {
+    seen.iter()
+        .any(|m| matches!(m, Out::Notice { text } if text.contains(part)))
+}
+
+fn socket_hello(s: &SocketPeer) -> serde_json::Value {
+    let hello = s.next();
+    assert_eq!(hello["type"], "hello", "{hello}");
+    assert_eq!(hello["protocol"], PROTOCOL_VERSION);
+    assert_eq!(hello["mode"], "dry_run");
+    hello
+}
+
+#[test]
+fn the_socket_is_mine_only_and_its_requests_are_dry_runs_by_default() {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    let (p, _dir, path) = start_socket(ExecMode::Drive, false);
+    let mut s = SocketPeer::connect(&path);
+    let meta = std::fs::symlink_metadata(&path).unwrap();
+    assert!(meta.file_type().is_socket());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(socket_hello(&s)["real_allowed"], false);
+    // The engine is in real input; a request from the socket is not.
+    s.send(serde_json::json!({"type": "typed", "text": "open the fixture conversation with maria garcia"}));
+    let seen = s.until(&["final", "refused"]);
+    let last = seen.last().unwrap();
+    assert_eq!(last["state"], "done", "{seen:?}");
+    assert_eq!(last["dry_run"], true, "{seen:?}");
+    assert!(p.world.action_log().is_empty(), "nothing was sent");
+    // The shell saw it too.
+    p.finished();
+    // Real input is refused without the engine's allow flag.
+    s.send(serde_json::json!({"type": "typed", "text": "open the fixture conversation with maria garcia", "real": true}));
+    let r = s.next();
+    assert_eq!(r["type"], "refused", "{r}");
+    assert!(r["message"]
+        .as_str()
+        .unwrap()
+        .contains("--allow-socket-real"));
+    assert!(p.world.action_log().is_empty());
+    drop(s);
+    p.quit();
+    assert!(!path.exists(), "the socket is removed when the engine ends");
+}
+
+#[test]
+fn only_typed_replay_cancel_and_get_settings_are_taken_from_the_socket() {
+    let (p, _dir, path) = start_socket(ExecMode::Drive, true);
+    let mut s = SocketPeer::connect(&path);
+    socket_hello(&s);
+    for m in [
+        serde_json::json!({"type": "confirm", "id": 1, "yes": true}),
+        serde_json::json!({"type": "set_mode", "mode": "real"}),
+        serde_json::json!({"type": "set_setting", "key": "plan_memory", "value": true}),
+        serde_json::json!({"type": "talk_down"}),
+        serde_json::json!({"type": "quit"}),
+    ] {
+        let kind = m["type"].as_str().unwrap().to_owned();
+        s.send(m);
+        let r = s.next();
+        assert_eq!(r["type"], "error", "{kind}: {r}");
+        assert!(
+            r["message"].as_str().unwrap().contains("not taken"),
+            "{kind}: {r}"
+        );
+    }
+    s.send(serde_json::json!({"type": "cancel"}));
+    assert_eq!(s.next()["type"], "error", "nothing of its own to stop");
+    s.send(serde_json::json!({"type": "get_settings"}));
+    assert_eq!(s.next()["type"], "error", "this engine has no settings");
+    s.send(serde_json::json!({"type": "replay", "id": "r-1"}));
+    let r = s.next();
+    assert_eq!(r["type"], "refused", "no log: nothing to replay: {r}");
+    s.send(serde_json::json!("not an object"));
+    assert_eq!(s.next()["type"], "error");
+    // A second program is turned away while one is connected.
+    let other = SocketPeer::connect(&path);
+    let r = other.next();
+    assert_eq!(r["type"], "error");
+    assert!(r["message"].as_str().unwrap().contains("another program"));
+    p.quit();
+}
+
+#[test]
+fn a_socket_request_that_needs_a_confirmation_is_declined_and_reported() {
+    let (p, _dir, path) = start_socket(ExecMode::Drive, true);
+    let mut s = SocketPeer::connect(&path);
+    assert_eq!(socket_hello(&s)["real_allowed"], true);
+    s.send(serde_json::json!({"type": "typed", "text": "send hello to maria garcia in fixture", "real": true}));
+    let seen = s.until(&["final", "refused"]);
+    assert!(
+        seen.iter()
+            .any(|v| v["type"] == "confirm_declined"
+                && !v["description"].as_str().unwrap().is_empty()),
+        "{seen:?}"
+    );
+    assert!(!seen.iter().any(|v| v["type"] == "confirm"), "{seen:?}");
+    let shell = p.finished();
+    assert!(
+        !shell.iter().any(|m| matches!(m, Out::Confirm { .. })),
+        "the shell never shows a prompt it could answer: {shell:?}"
+    );
+    assert!(
+        has_notice(&shell, "declined for another program"),
+        "{shell:?}"
+    );
+    assert!(p.world.sent_messages().is_empty(), "nothing was sent");
+    p.quit();
+}
+
+#[test]
+fn a_socket_request_with_real_allowed_runs_for_real_only_when_it_asks() {
+    let (p, _dir, path) = start_socket(ExecMode::Drive, true);
+    let mut s = SocketPeer::connect(&path);
+    socket_hello(&s);
+    s.send(serde_json::json!({"type": "typed", "text": "open the fixture conversation with maria garcia"}));
+    let seen = s.until(&["final"]);
+    assert_eq!(seen.last().unwrap()["dry_run"], true, "{seen:?}");
+    assert!(p.world.action_log().is_empty());
+    p.finished();
+    s.send(serde_json::json!({"type": "typed", "text": "open the fixture conversation with maria garcia", "real": true}));
+    let seen = s.until(&["final"]);
+    assert_eq!(seen.last().unwrap()["dry_run"], false, "{seen:?}");
+    assert!(!p.world.action_log().is_empty());
+    p.quit();
+}
+
+#[test]
+fn a_socket_request_never_starts_while_the_talk_key_is_held() {
+    let mut i = info();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(reflex_app::socket::SOCKET_NAME);
+    i.socket = Some(reflex_app::socket::SocketConfig {
+        path: path.clone(),
+        allow_real: true,
+    });
+    let say = Say::new(&["open the fixture conversation with maria garcia"]);
+    let mut p = start_parts(ExecMode::Drive, i, move |parts| {
+        parts.transcriber = Some(say)
+    });
+    p.until("hello", |_| true);
+    let mut s = SocketPeer::connect(&path);
+    socket_hello(&s);
+    p.send(&In::TalkDown);
+    p.until("listening", |m| {
+        matches!(
+            m,
+            Out::Status {
+                state: State::Listening,
+                ..
+            }
+        )
+    });
+    s.send(serde_json::json!({"type": "typed", "text": "send hello to maria garcia in fixture", "real": true}));
+    let r = s.next();
+    assert_eq!(r["type"], "refused", "{r}");
+    assert!(r["message"].as_str().unwrap().starts_with("busy"), "{r}");
+    p.send(&In::TalkUp);
+    let seen = p.finished();
+    assert!(
+        seen.iter().any(|m| matches!(
+            m,
+            Out::Status {
+                state: State::Done,
+                dry_run: false,
+                ..
+            }
+        )),
+        "the user's own press ran: {seen:?}"
+    );
+    assert!(p.world.sent_messages().is_empty());
+    p.quit();
+}
+
+#[test]
+fn a_leftover_socket_file_is_replaced_and_anything_else_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(reflex_app::socket::SOCKET_NAME);
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    let mut i = info();
+    i.socket = Some(reflex_app::socket::SocketConfig {
+        path: path.clone(),
+        allow_real: false,
+    });
+    let p = start_with(ExecMode::DryRun, i);
+    p.until("hello", |_| true);
+    let s = SocketPeer::connect(&path);
+    socket_hello(&s);
+    drop(s);
+    p.quit();
+
+    std::fs::write(&path, "not a socket").unwrap();
+    let mut i = info();
+    i.socket = Some(reflex_app::socket::SocketConfig {
+        path: path.clone(),
+        allow_real: false,
+    });
+    let p = start_with(ExecMode::DryRun, i);
+    let seen = p.until("notice", |m| matches!(m, Out::Notice { .. }));
+    assert!(has_notice(&seen, "engine socket is not open"), "{seen:?}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a socket");
     p.quit();
 }
