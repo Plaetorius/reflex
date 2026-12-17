@@ -153,6 +153,24 @@ public enum SettingsText {
         "Picks between close matches on this Mac. Uses memory: it loads a model of about 1.4 to 3.1 GB "
         + "(file size). Off by default."
 
+    /// The menu's and Settings' item.
+    public static let muteTitle = "Mute microphone"
+    /// Under "Mute microphone".
+    public static let muteDetail = "Reflex does not listen until you unmute, even when you hold the talk key."
+
+    /// Under "Hands-free listening".
+    public static let handsFreeDetail =
+        "Listens without the talk key, and acts only on speech that starts with \u{201C}Reflex\u{201D}. "
+        + "Off by default."
+    /// Added while the engine says it listens.
+    public static let listeningNow = "Listening now."
+
+    /// The line under "Hands-free listening".
+    public static func handsFree(listening: Bool, muted: Bool) -> String {
+        if muted { return handsFreeDetail + " Muted: not listening." }
+        return listening ? handsFreeDetail + " " + listeningNow : handsFreeDetail
+    }
+
     /// "15 s".
     public static func countdown(_ ms: UInt64) -> String { "\(countdownSeconds(ms)) s" }
 
@@ -179,6 +197,34 @@ public enum SettingsText {
         case let n?: count = "\(n) recordings kept. "
         }
         return count + "Only on this Mac; nothing is uploaded."
+    }
+}
+
+/// Settings' read-only "Where data can go", from the engine's
+/// `destinations`.
+public enum DestinationsText {
+    public static let title = "Where data can go"
+    /// The engine sent an empty list.
+    public static let empty = "Nothing leaves this Mac"
+    /// No list yet (an engine that does not send it, or not yet).
+    public static let unknown = "The engine has not said yet."
+
+    /// One row: its title and the line under it ("api.example.com · sends
+    /// request text, routine names"; "On this Mac · keeps recordings").
+    public static func row(_ d: Destination) -> (title: String, detail: String) {
+        let name = d.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = d.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let place = d.local ? "On this Mac" : (host.isEmpty ? "Off this Mac" : host)
+        let sends = d.sends.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let what = sends.isEmpty ? nil : (d.local ? "keeps " : "sends ") + sends.joined(separator: ", ")
+        return (name.isEmpty ? (host.isEmpty ? "Unnamed" : host) : name,
+                [place, what].compactMap { $0 }.joined(separator: " · "))
+    }
+
+    /// The note under the list: nil while the list has rows.
+    public static func note(_ items: [Destination]?) -> String? {
+        guard let items else { return unknown }
+        return items.isEmpty ? empty : nil
     }
 }
 

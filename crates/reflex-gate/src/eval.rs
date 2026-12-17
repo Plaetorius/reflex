@@ -7,7 +7,7 @@
 //! measured on this hand-written set, not on real use.
 
 use crate::{Surface, WordGate};
-use reflex_types::{Direction, GateInput, Selector, StepAction, Verdict};
+use reflex_types::{Direction, FramePoint, GateInput, MouseButton, Selector, StepAction, Verdict};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -127,6 +127,37 @@ fn parse_action(text: &str) -> Result<StepAction, String> {
                 value: value.to_owned(),
             }
         }
+        "right_click" | "middle_click" | "double_click" | "triple_click" | "long_press" => {
+            let (button, count, hold_ms) = match kind {
+                "right_click" => (MouseButton::Right, 1, 0),
+                "middle_click" => (MouseButton::Middle, 1, 0),
+                "double_click" => (MouseButton::Left, 2, 0),
+                "triple_click" => (MouseButton::Left, 3, 0),
+                _ => (MouseButton::Left, 1, 800),
+            };
+            StepAction::PointerClick {
+                target: selector(arg),
+                button,
+                count,
+                hold_ms,
+            }
+        }
+        "drag" => {
+            let (from, to) = arg
+                .split_once(" > ")
+                .ok_or_else(|| format!("drag {arg:?} has no \" > \""))?;
+            StepAction::Drag {
+                from: selector(from),
+                to: selector(to),
+                from_at: None,
+                to_at: None,
+                hold_ms: 0,
+            }
+        }
+        "stroke" => StepAction::Stroke {
+            target: selector(arg),
+            points: vec![FramePoint::CENTRE],
+        },
         "type" => StepAction::Type(arg.to_owned()),
         "choose" => StepAction::Choose(arg.to_owned()),
         "open" => StepAction::Open(arg.to_owned()),

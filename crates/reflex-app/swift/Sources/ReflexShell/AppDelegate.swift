@@ -52,6 +52,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var circleShow = CircleShow()
     private var circleTimer: Timer?
     private var circleEscMonitors: [Any] = []
+    /// Shapes over the screen (`shape`): boxes, loops, arrows, labels, held;
+    /// drawing only. Their X (and the loop's) closes every drawing.
+    private let shapes = ShapesOverlay()
+    /// The microphone muted (the engine's `mic_muted`, or the last change).
+    private var micMuted = false
+    /// Hands-free listening is on now (the engine's `listening`).
+    private var handsFreeListening = false
+    private var muteItem: NSMenuItem!
     /// Replies read aloud (off unless turned on in Settings).
     private var replySpeech = ReplySpeech()
     private let voice = ReplyVoice()
@@ -153,6 +161,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.speak(why == .engineGone ? self.replySpeech.engineGone() : self.replySpeech.interrupt())
         }
         typePanel.onReplyMore = { [weak self] r in self?.history.showReply(r) }
+        // "Replay as dry run": the engine runs the past request again, dry.
+        history.onReplay = { [weak self] m in self?.send(m) }
         voice.onFinished = { [weak self] in
             guard let self else { return }
             self.speak(self.replySpeech.finished())
@@ -187,7 +197,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsWindow.onChange = { [weak self] c in
             // The yarn ball's pace follows the chosen speed at once.
             if case .speedMode(let m) = c { m.store(in: .standard) }
+            // Muting shows at once on the cats (the engine confirms).
+            if case .micMuted(let on) = c { self?.setMuted(on) }
             self?.send(.setSetting(c))
+        }
+        // Drawings: the X closes the shapes and the loop, and says so.
+        shapes.reduced = {
+            MotionPrefs(defaults: .standard).reduced(
+                systemReduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        }
+        shapes.otherDrawings = { [weak self] in self?.ghost.heldLoopBox.map { [$0] } ?? [] }
+        shapes.onClose = { [weak self] in
+            guard let self else { return }
+            self.applyCircle(self.circleShow.clear())
+            if self.engineUp { self.send(.drawingsClosed) }
         }
         // Read replies aloud turned off: stop the voice now.
         settingsWindow.onReadAloud = { [weak self] on in
@@ -299,6 +322,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         restartItem.isHidden = true
         typeItem = item("Type a request…", #selector(typeRequest))
         pillItem = item("Show request pill", #selector(togglePill))
+        muteItem = item(SettingsText.muteTitle, #selector(toggleMute))
+        muteItem.isEnabled = false
         permissionItem = item("", #selector(openPermissions))
         permissionItem.isHidden = true
         talkItem.target = self
@@ -308,7 +333,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for i in [
             stateItem, permissionItem!, speechItem, talkItem, noteItem, shortcutItem, restartItem!, .separator(),
             dryItem!, realItem!, .separator(),
-            typeItem!, pillItem!,
+            typeItem!, pillItem!, muteItem!,
             item("Stop", #selector(stopRequest)),
             item("Undo last correction", #selector(undoCorrection)),
             item("Edit last transcript…", #selector(editTranscript)), .separator(),
@@ -534,15 +559,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let button = statusItem?.button else { return }
         // The cat, no words: an outline in dry run, a dot while listening,
         // asleep with the engine down. The menu's first line says it.
-        let look = MenuBarLook.of(dryRun: mode == .dryRun, listening: listening, engineUp: engineUp)
+        let hearing = listening || handsFreeListening
+        let look = MenuBarLook.of(dryRun: mode == .dryRun, listening: hearing, engineUp: engineUp, muted: micMuted)
         if look != menuBarLook || button.image == nil {
             menuBarLook = look
             button.image = AppDelegate.menuBarImage(look)
         }
         button.title = ""
         button.imagePosition = .imageOnly
-        button.setAccessibilityLabel(MenuBarLook.toolTip(dryRun: mode == .dryRun, listening: listening, engineUp: engineUp))
-        button.toolTip = MenuBarLook.toolTip(dryRun: mode == .dryRun, listening: listening, engineUp: engineUp)
+        let tip = MenuBarLook.toolTip(dryRun: mode == .dryRun, listening: hearing, engineUp: engineUp, muted: micMuted)
+        button.setAccessibilityLabel(tip)
+        button.toolTip = tip
+        muteItem?.state = micMuted ? .on : .off
+        muteItem?.isEnabled = engineUp
         dryItem?.state = mode == .dryRun ? .on : .off
         realItem?.state = mode == .real ? .on : .off
         typePanel.setMode(mode)
@@ -561,6 +590,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         noteItem.isEnabled = action != nil
         noteItem.target = action == nil ? nil : self
         noteItem.action = action == nil ? nil : #selector(noteClicked)
+    }
+
+    /// "Mute microphone": the engine keeps the microphone closed.
+    @objc private func toggleMute() {
+        guard engineUp else { return }
+        let c = SettingChange.micMuted(!micMuted)
+        setMuted(!micMuted)
+        settingsWindow.changedElsewhere(c)
+        send(.setSetting(c))
+    }
+
+    private func setMuted(_ on: Bool) {
+        micMuted = on
+        typePanel.setMuted(on)
+        refreshTitle()
     }
 
     @objc private func chooseDry() { engine?.send(.setMode(.dryRun)) }
@@ -722,8 +766,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         engineUp = false
         typePanel.setEngineUp(false)
         settingsWindow.setEngineUp(false)
+        history.setEngineUp(false)
         practice.setEngineUp(false)
         listening = false
+        handsFreeListening = false
+        typePanel.setHandsFreeListening(false)
+        settingsWindow.setListening(false)
+        shapes.clear()
         talkSent = false  // nothing to close: the engine is gone
         talkKey?.stop()
         talkKey = nil
@@ -752,8 +801,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard practice.routesToPill(m) else { return }
         // The engine listens again: the last answer goes.
         if ReplyCard.endsReply(m) { typePanel.dismissReply(.nextRequest) }
-        // A new request, or the request stopped (Esc Esc): the loop goes.
-        if CircleShow.endsCircle(m) { applyCircle(circleShow.clear()) }
+        // A new request, or the request stopped (Esc Esc): the loop and the
+        // shapes go.
+        if CircleShow.endsCircle(m) {
+            applyCircle(circleShow.clear())
+            shapes.clear()
+        }
         switch m {
         case .hello(let h):
             guard h.protocolVersion == supportedProtocol else {
@@ -797,7 +850,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             showSpend(h.spend)
             setState("Ready")
             settingsWindow.setEngineUp(true)
-            if !SelfCheck.enabled { startTalkKey(h.talkKey) }
+            history.setEngineUp(true)
+            if !SelfCheck.enabled {
+                startTalkKey(h.talkKey)
+                // For the mute state on the cats and the menu.
+                send(.getSettings)
+            }
             refreshTitle()
             // The app in front now, so the first switch has a "before".
             forwardActivations = true
@@ -867,6 +925,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .error(let message) where practice.error(message):
             // An older engine refused practice: its window says so.
             break
+        case .error(let message) where ShellMessage.isReplayError(message):
+            // An older engine refused replay: History says so.
+            history.replayRefused()
         case .error(let message) where ShellMessage.isAppActivatedError(message):
             // An older engine refused app_activated: stop sending, say nothing.
             forwardActivations = false
@@ -884,6 +945,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             refreshPermissionLine()
         case .settings(let s):
             settingsWindow.received(s)
+            if let m = s.micMuted, m != micMuted { setMuted(m) }
             // Kept for the yarn ball's pace.
             s.speedMode?.store(in: .standard)
         case .automation(let targets):
@@ -924,6 +986,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             startCircle(c)
         case .circleMove(let f): applyCircle(circleShow.move(f))
         case .circleClear: applyCircle(circleShow.clear())
+        case .shape(let sh): shapes.show(sh)
+        case .shapeMove(let id, let f): shapes.move(id: id, frame: f)
+        case .shapeClear(let id): shapes.clear(id: id)
+        case .listening(let on):
+            handsFreeListening = on
+            typePanel.setHandsFreeListening(on)
+            settingsWindow.setListening(on)
+            refreshTitle()
+        case .destinations(let d): settingsWindow.setDestinations(d)
         case .practice(let p): practice.received(p)
         case .bye, .unknown: break
         }
@@ -992,6 +1063,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         circleTimer?.invalidate()
         circleTimer = nil
         watchCircleEscape(circleShow.active)
+        shapes.drawingsChanged()
         guard let deadline = circleShow.deadline else { return }
         let wait = max(deadline - Date().timeIntervalSinceReferenceDate, 0) + 0.02
         circleTimer = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in
@@ -1002,7 +1074,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// A request starts or stops: the loop goes (the ball goes back).
     private func endCircle(on m: ShellMessage) {
-        if CircleShow.endsCircle(m) { applyCircle(circleShow.clear()) }
+        if CircleShow.endsCircle(m) {
+            applyCircle(circleShow.clear())
+            shapes.clear()
+        }
     }
 
     /// The engine's pointer or show-me took the ball over, or the engine

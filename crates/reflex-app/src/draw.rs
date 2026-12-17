@@ -274,6 +274,28 @@ pub struct FollowParts {
 /// the request is stopped. At the end of the hold it stops quietly: the
 /// shell takes the loop away itself.
 pub fn follow(target: Target, first: Frame, parts: FollowParts) -> Follow {
+    follow_with(
+        target,
+        first,
+        parts,
+        Box::new(|f| UiEvent::CircleMove(CircleFrame::of(f))),
+        UiEvent::CircleClear,
+    )
+}
+
+/// What a follower sends when its element moves: the event for the
+/// visible frame now.
+pub type OnMove = Box<dyn Fn(Frame) -> UiEvent + Send>;
+
+/// [`follow`], sending `on_move` when the element moves and `clear` when it
+/// goes (a shape's `shape_move` and `shape_clear`).
+pub fn follow_with(
+    target: Target,
+    first: Frame,
+    parts: FollowParts,
+    on_move: OnMove,
+    clear: UiEvent,
+) -> Follow {
     let live = Arc::new(Mutex::new(true));
     let follow = Follow { live: live.clone() };
     let ticks = usize::try_from(parts.draw.hold_ms / FOLLOW_EVERY.as_millis() as u64).unwrap_or(0);
@@ -307,17 +329,17 @@ pub fn follow(target: Target, first: Frame, parts: FollowParts) -> Follow {
                     return;
                 }
                 if parts.cancel.is_cancelled() || parts.kill.stop_requested() {
-                    return end(Some(UiEvent::CircleClear));
+                    return end(Some(clear.clone()));
                 }
                 match target.read(parts.frames.as_ref(), &parts.draw.displays()) {
                     Seen::Visible(f) if f != last => {
-                        if !send(UiEvent::CircleMove(CircleFrame::of(f))) {
+                        if !send(on_move(f)) {
                             return;
                         }
                         last = f;
                     }
                     Seen::Visible(_) => {}
-                    Seen::Hidden | Seen::Gone => return end(Some(UiEvent::CircleClear)),
+                    Seen::Hidden | Seen::Gone => return end(Some(clear.clone())),
                 }
             }
             end(None);

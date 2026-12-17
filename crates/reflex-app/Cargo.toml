@@ -45,6 +45,9 @@ default = []
 # The Anthropic transport of the fallback planner (network code lives in
 # reflex-plan, not here). Off by default; scripts/bundle.sh turns it on.
 anthropic = ["reflex-plan/anthropic"]
+# The OpenAI-compatible transport (`fallback.provider: openai_compatible`).
+# Off by default; scripts/bundle.sh turns it on, as for `anthropic`.
+openai = ["reflex-plan/openai"]
 # The local tier 2 runtime (llama.cpp, needs cmake to build). Off by default:
 # without it `tier2_enabled` is not offered and tier 2 never loads.
 tier2 = ["reflex-decide/llama"]

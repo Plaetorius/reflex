@@ -28,7 +28,7 @@ pub fn validate() -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{act, observe};
+pub use mac::{act, check, observe};
 
 #[cfg(target_os = "macos")]
 mod mac {
@@ -61,6 +61,35 @@ mod mac {
             c.max_nodes = n;
         }
         c
+    }
+
+    /// `check`: one read-only verdict for `reflex-bench compare run
+    /// --check-cmd`. Reads the app's tree once with raised limits (see
+    /// [`reflex_trials::check`]); never posts input, never launches or
+    /// brings an app forward. Prints one word; the exit status is the
+    /// answer.
+    pub fn check(args: &Args) -> Result<reflex_trials::check::Verdict, String> {
+        use reflex_trials::check::{self, MAX_NODES, SNAPSHOT_BUDGET};
+        let app = args.app.as_deref().ok_or("check needs --app")?;
+        let predicate = args.predicate.as_deref().ok_or("check needs --predicate")?;
+        if !permissions().accessibility {
+            return Err("this process lacks the Accessibility permission".into());
+        }
+        let mut config = reflex_ax::MacAxConfig {
+            max_nodes: MAX_NODES,
+            snapshot_budget: SNAPSHOT_BUDGET,
+            ..Default::default()
+        };
+        if let Some(ms) = args.budget_ms {
+            config.snapshot_budget = Duration::from_millis(ms);
+        }
+        if let Some(n) = args.max_nodes {
+            config.max_nodes = n;
+        }
+        let ax = reflex_ax::MacAx::with_config(config);
+        let verdict = check::check(&ax, &check::app_id(app), predicate)?;
+        println!("{}", verdict.word());
+        Ok(verdict)
     }
 
     /// `observe`: phase 1, read-only.

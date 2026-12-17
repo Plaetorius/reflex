@@ -26,12 +26,19 @@
 //!   writes the JSON and Markdown files and compares two of them;
 //!   [`provenance`] records the commit and the machine; [`pending`] lists
 //!   what is specified but needs real apps, recordings or Freefall.
+//! - [`compare`]: the comparison with Freefall on real apps: task file,
+//!   plan, runner and report. It runs only when the human starts it with
+//!   `--i-am-at-the-keyboard`.
 //!
 //! Nothing in this crate posts real input: the only input sink it ever
 //! builds is the fixture's in-memory world, wrapped at most by the
-//! decorators in [`sinks`]. See the README, "No real input".
+//! decorators in [`sinks`]. `compare run` drives real apps only through
+//! other programs (`reflex run --real`, the human's agent and check
+//! commands), started from [`compare::process`], the one file allowed to
+//! start a process. See the README, "No real input".
 #![forbid(unsafe_code)]
 
+pub mod compare;
 pub mod confirm;
 pub mod cost;
 pub mod fixture;

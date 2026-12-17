@@ -132,3 +132,176 @@ impl<S: FrameSource, T: Fn() -> Option<AxTree> + Send + Sync> Observer for Gated
         self.gate.reset();
     }
 }
+
+/// A region of a frame for a closer look, as fractions of its width and
+/// height: `x` and `y` of the top-left corner, then `width` and `height`,
+/// each in `0.0..=1.0`, with the region inside the frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZoomRegion {
+    /// Left edge, as a fraction of the width.
+    pub x: f64,
+    /// Top edge, as a fraction of the height.
+    pub y: f64,
+    /// Width, as a fraction of the width.
+    pub width: f64,
+    /// Height, as a fraction of the height.
+    pub height: f64,
+}
+
+/// A rectangle in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelRect {
+    /// Left edge.
+    pub x: u32,
+    /// Top edge.
+    pub y: u32,
+    /// Width, at least 1.
+    pub width: u32,
+    /// Height, at least 1.
+    pub height: u32,
+}
+
+/// Why a frame could not be zoomed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZoomError {
+    /// A fraction is not finite, negative, the region is empty, or it
+    /// reaches past the frame.
+    BadRegion,
+    /// The frame has no pixels.
+    EmptyFrame,
+    /// The frame is encoded (`png`, `jpeg`, ...): this crate has no image
+    /// decoder. Capture the region itself instead ([`zoom_rect`] gives the
+    /// pixels to capture) or pass raw pixels.
+    Encoded(String),
+    /// The data length does not match width, height and format.
+    BadData,
+}
+
+impl std::fmt::Display for ZoomError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ZoomError::BadRegion => f.write_str("zoom region is not inside the frame"),
+            ZoomError::EmptyFrame => f.write_str("frame has no pixels"),
+            ZoomError::Encoded(fmt) => write!(
+                f,
+                "frame format {fmt:?} is encoded; only raw pixel formats can be zoomed"
+            ),
+            ZoomError::BadData => f.write_str("frame data does not match its size"),
+        }
+    }
+}
+
+impl std::error::Error for ZoomError {}
+
+/// Raw pixel formats [`zoom_frame`] can crop, with bytes per pixel. Rows
+/// are packed, top to bottom, no padding.
+pub const RAW_FORMATS: &[(&str, usize)] = &[("rgba", 4), ("bgra", 4), ("rgb", 3), ("gray", 1)];
+
+/// How far past 1.0 a region may reach, for rounding in the caller.
+const SLACK: f64 = 1e-6;
+
+/// The pixels of `region` in a `width` × `height` frame: edges rounded
+/// outwards, clamped to the frame, at least one pixel each way.
+pub fn zoom_rect(width: u32, height: u32, region: ZoomRegion) -> Result<PixelRect, ZoomError> {
+    if width == 0 || height == 0 {
+        return Err(ZoomError::EmptyFrame);
+    }
+    let ZoomRegion {
+        x,
+        y,
+        width: w,
+        height: h,
+    } = region;
+    let fine = [x, y, w, h].iter().all(|v| v.is_finite() && *v >= 0.0)
+        && w > 0.0
+        && h > 0.0
+        && x + w <= 1.0 + SLACK
+        && y + h <= 1.0 + SLACK;
+    if !fine {
+        return Err(ZoomError::BadRegion);
+    }
+    let edge = |frac: f64, side: u32, up: bool| -> u32 {
+        let v = frac.min(1.0) * f64::from(side);
+        let v = if up { v.ceil() } else { v.floor() };
+        (v as u32).min(side)
+    };
+    let x0 = edge(x, width, false).min(width - 1);
+    let y0 = edge(y, height, false).min(height - 1);
+    let x1 = edge(x + w, width, true).max(x0 + 1);
+    let y1 = edge(y + h, height, true).max(y0 + 1);
+    Ok(PixelRect {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    })
+}
+
+/// The size a `width` × `height` image is scaled to so its longer side is
+/// at most `max_side` (at least 1), keeping its aspect. Never larger than
+/// the input: zooming does not invent detail.
+pub fn zoomed_size(width: u32, height: u32, max_side: u32) -> (u32, u32) {
+    let max_side = max_side.max(1);
+    let long = width.max(height);
+    if long <= max_side {
+        return (width, height);
+    }
+    let scale = f64::from(max_side) / f64::from(long);
+    let side = |v: u32| ((f64::from(v) * scale).round() as u32).clamp(1, max_side);
+    (side(width), side(height))
+}
+
+/// A closer look at part of a frame: crops `frame` to `region` and scales
+/// the crop down, by averaging, so its longer side is at most `max_side`
+/// (the same cap as any frame, [`DEFAULT_MAX_SIDE`] by default). A pure
+/// function: it captures nothing and sends nothing.
+///
+/// For real detail the source frame must be sharper than the cap, for
+/// example a capture at full resolution: a crop of an already downscaled
+/// frame is only as sharp as that frame. Works on the raw pixel formats in
+/// [`RAW_FORMATS`]; an encoded frame is [`ZoomError::Encoded`]. The result
+/// keeps the frame's capture time and format.
+pub fn zoom_frame(frame: &Frame, region: ZoomRegion, max_side: u32) -> Result<Frame, ZoomError> {
+    let fmt = frame.format.to_ascii_lowercase();
+    let Some(&(_, bpp)) = RAW_FORMATS.iter().find(|(f, _)| *f == fmt) else {
+        return Err(ZoomError::Encoded(frame.format.clone()));
+    };
+    let (fw, fh) = (frame.width as usize, frame.height as usize);
+    if frame.data.len() != fw * fh * bpp {
+        return Err(ZoomError::BadData);
+    }
+    let r = zoom_rect(frame.width, frame.height, region)?;
+    let (ow, oh) = zoomed_size(r.width, r.height, max_side);
+    let (cw, ch) = (r.width as usize, r.height as usize);
+    let (ow_u, oh_u) = (ow as usize, oh as usize);
+    let mut data = Vec::with_capacity(ow_u * oh_u * bpp);
+    let mut sum = vec![0u64; bpp];
+    for oy in 0..oh_u {
+        // Source rows [sy0, sy1) of the crop map to output row oy.
+        let sy0 = oy * ch / oh_u;
+        let sy1 = ((oy + 1) * ch / oh_u).max(sy0 + 1);
+        for ox in 0..ow_u {
+            let sx0 = ox * cw / ow_u;
+            let sx1 = ((ox + 1) * cw / ow_u).max(sx0 + 1);
+            sum.iter_mut().for_each(|s| *s = 0);
+            for sy in sy0..sy1 {
+                let row = (r.y as usize + sy) * fw;
+                for sx in sx0..sx1 {
+                    let at = (row + r.x as usize + sx) * bpp;
+                    for (c, s) in sum.iter_mut().enumerate() {
+                        *s += u64::from(frame.data[at + c]);
+                    }
+                }
+            }
+            let n = ((sy1 - sy0) * (sx1 - sx0)) as u64;
+            data.extend(sum.iter().map(|s| ((s + n / 2) / n) as u8));
+        }
+    }
+    Ok(Frame {
+        captured_unix_ms: frame.captured_unix_ms,
+        width: ow,
+        height: oh,
+        data,
+        format: frame.format.clone(),
+    })
+}

@@ -32,9 +32,12 @@ fn host(path: &Path) -> SettingsHost {
     SettingsHost {
         config_path: Some(path.to_owned()),
         values: Values::from(&config),
+        config: config.clone(),
         fallback_config: config.fallback.clone(),
         log_text: Some(Arc::new(AtomicBool::new(config.log_text))),
         keep_audio: None,
+        mic_muted: None,
+        hands_free: None,
         build_fallback: None,
         recordings: Box::new(|| Some(3)),
         spend: Box::new(|| Some((0.25, 1.5))),

@@ -42,11 +42,14 @@
 use super::ffi;
 use super::REFLEX_EVENT_TAG;
 use crate::system::{
-    AutomationConsent, AutomationProbe, Hotkey, HotkeyEntry, MediaKey, SessionEnd, ShortcutError,
-    SystemControl,
+    AutomationConsent, AutomationProbe, Hotkey, HotkeyEntry, KnownFolder, MediaKey, SessionEnd,
+    ShortcutError, SystemControl,
 };
-use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSWorkspace};
-use objc2_foundation::{NSPoint, NSString};
+use objc2::rc::Retained;
+use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSPasteboard, NSWorkspace};
+use objc2_foundation::{
+    NSArray, NSFileManager, NSPoint, NSSearchPathDirectory, NSSearchPathDomainMask, NSString, NSURL,
+};
 use reflex_types::ActError;
 use std::ffi::c_void;
 use std::process::Command;
@@ -435,6 +438,152 @@ impl SystemControl for MacSystem {
             SessionEnd::ShutDown => "tell application \"System Events\" to shut down",
         };
         osascript(script).map(|_| ())
+    }
+
+    fn open_folder(&self, folder: KnownFolder) -> Result<(), ActError> {
+        let url = folder_url(folder)?;
+        // The same means as an `open` step: LaunchServices through
+        // `/usr/bin/open`, an argument vector, `-u` so the next argument is
+        // only ever a URL; `-b` so the Finder opens it, whatever app the
+        // user made the handler of folders.
+        let out = Command::new("/usr/bin/open")
+            .arg("-b")
+            .arg(FINDER_BUNDLE)
+            .arg("-u")
+            .arg(url)
+            .output()
+            .map_err(|e| ActError::Platform(format!("cannot run open: {e}")))?;
+        if !out.status.success() {
+            return Err(ActError::Platform(format!(
+                "the Finder did not open the {folder:?} folder"
+            )));
+        }
+        finder_came_forward(&NSWorkspace::sharedWorkspace(), "the folder")
+    }
+
+    fn reveal_front_document(&self) -> Result<(), ActError> {
+        let ws = NSWorkspace::sharedWorkspace();
+        let front = ws
+            .frontmostApplication()
+            .ok_or_else(|| ActError::NotFound("no app is in front".into()))?;
+        let url = front_document(front.processIdentifier())?;
+        ws.activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
+        finder_came_forward(&ws, "the document")
+    }
+}
+
+/// The check of a Finder call: the Finder is the frontmost app at one of
+/// [`FINDER_REREADS`], counted from now. `Platform` otherwise.
+fn finder_came_forward(ws: &NSWorkspace, what: &str) -> Result<(), ActError> {
+    let start = std::time::Instant::now();
+    for mark in FINDER_REREADS {
+        std::thread::sleep(mark.saturating_sub(start.elapsed()));
+        let finder = ws
+            .frontmostApplication()
+            .and_then(|a| a.bundleIdentifier())
+            .is_some_and(|b| b.to_string() == FINDER_BUNDLE);
+        if finder {
+            return Ok(());
+        }
+    }
+    Err(ActError::Platform(format!(
+        "the Finder did not come forward with {what}"
+    )))
+}
+
+/// When the frontmost app is read again after a Finder call. Fixed reads,
+/// not a poll.
+const FINDER_REREADS: [Duration; 4] = [
+    Duration::ZERO,
+    Duration::from_millis(150),
+    Duration::from_millis(500),
+    Duration::from_millis(1500),
+];
+
+/// The general pasteboard's change count (`NSPasteboard changeCount`). The
+/// pasteboard's contents are never read.
+pub fn pasteboard_change_count() -> i64 {
+    NSPasteboard::generalPasteboard().changeCount() as i64
+}
+
+/// The URL string of `folder`, resolved now through `NSFileManager` for the
+/// current user, and only when it is a folder that exists. The path is
+/// never put in an error message.
+fn folder_url(folder: KnownFolder) -> Result<String, ActError> {
+    let fm = NSFileManager::defaultManager();
+    let url = match folder {
+        KnownFolder::Home => Some(fm.homeDirectoryForCurrentUser()),
+        other => {
+            let dir = match other {
+                KnownFolder::Downloads => NSSearchPathDirectory::DownloadsDirectory,
+                KnownFolder::Documents => NSSearchPathDirectory::DocumentDirectory,
+                _ => NSSearchPathDirectory::DesktopDirectory,
+            };
+            fm.URLsForDirectory_inDomains(dir, NSSearchPathDomainMask::UserDomainMask)
+                .firstObject()
+        }
+    };
+    let missing = || ActError::NotFound(format!("no {folder:?} folder for this user"));
+    let url = url.ok_or_else(missing)?;
+    let is_dir = url.isFileURL()
+        && url
+            .path()
+            .is_some_and(|p| std::path::Path::new(&p.to_string()).is_dir());
+    if !is_dir {
+        return Err(missing());
+    }
+    url.absoluteString()
+        .map(|s| s.to_string())
+        .ok_or_else(missing)
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFStringGetTypeID() -> ffi::CFTypeID;
+}
+
+/// One attribute of an accessibility element, owned, or `None`.
+fn ax_attribute(element: &ffi::Owned, name: &str) -> Option<ffi::Owned> {
+    let attr = ffi::cf_string(name);
+    let mut value: ffi::CFTypeRef = std::ptr::null();
+    // SAFETY: `element` is a live AX element and `attr` a CFString; on
+    // success `value` is owned by the caller (Copy rule) and taken below.
+    let err = unsafe { ffi::AXUIElementCopyAttributeValue(element.get(), attr.get(), &mut value) };
+    if err != ffi::kAXErrorSuccess {
+        return None;
+    }
+    // SAFETY: `value` came from a Copy function.
+    unsafe { ffi::Owned::from_create(value) }
+}
+
+/// The document of `pid`'s focused (else main) window: its `AXDocument`, a
+/// file URL of a file that exists. `NotFound` otherwise. Neither the URL
+/// nor the path is logged or put in an error.
+fn front_document(pid: i32) -> Result<Retained<NSURL>, ActError> {
+    let none = || ActError::NotFound("the app in front shows no saved document".into());
+    // SAFETY: plain constructor; the result is owned (+1) or null.
+    let app = unsafe { ffi::Owned::from_create(ffi::AXUIElementCreateApplication(pid)) }
+        .ok_or_else(none)?;
+    let window = ax_attribute(&app, "AXFocusedWindow")
+        .or_else(|| ax_attribute(&app, "AXMainWindow"))
+        .ok_or_else(none)?;
+    let doc = ax_attribute(&window, "AXDocument").ok_or_else(none)?;
+    // SAFETY: `doc` is a live CF object.
+    if unsafe { ffi::CFGetTypeID(doc.get()) != CFStringGetTypeID() } {
+        return Err(none());
+    }
+    // SAFETY: a CFString is toll-free bridged to NSString; `doc` keeps it
+    // alive while the reference is used.
+    let text: &NSString = unsafe { &*doc.get().cast::<NSString>() };
+    let url = NSURL::URLWithString(text).ok_or_else(none)?;
+    let exists = url.isFileURL()
+        && url
+            .path()
+            .is_some_and(|p| std::path::Path::new(&p.to_string()).exists());
+    if exists {
+        Ok(url)
+    } else {
+        Err(none())
     }
 }
 

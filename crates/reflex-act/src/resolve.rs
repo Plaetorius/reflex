@@ -202,7 +202,10 @@ pub(crate) fn target_kind(action: &StepAction) -> TargetKind {
         | StepAction::AxFocus(_)
         | StepAction::AxSet { .. }
         | StepAction::Click(_)
-        | StepAction::Choose(_) => TargetKind::Element,
+        | StepAction::Choose(_)
+        | StepAction::PointerClick { .. }
+        | StepAction::Drag { .. }
+        | StepAction::Stroke { .. } => TargetKind::Element,
         StepAction::Press(_) | StepAction::Type(_) => TargetKind::Focused,
         StepAction::Call { .. }
         | StepAction::Open(_)
@@ -212,15 +215,38 @@ pub(crate) fn target_kind(action: &StepAction) -> TargetKind {
     }
 }
 
-/// The selector of an element-targeting action, when it has one.
+/// The selector of an element-targeting action, when it has one: for a
+/// drag, the element it starts on (the one it ends on is
+/// [`drop_selector`]).
 pub(crate) fn selector_of(action: &StepAction) -> Option<&Selector> {
     match action {
         StepAction::AxPress(s)
         | StepAction::AxFocus(s)
         | StepAction::Click(s)
-        | StepAction::AxSet { target: s, .. } => Some(s),
+        | StepAction::AxSet { target: s, .. }
+        | StepAction::PointerClick { target: s, .. }
+        | StepAction::Stroke { target: s, .. }
+        | StepAction::Drag { from: s, .. } => Some(s),
         _ => None,
     }
+}
+
+/// The element a drag ends on.
+pub(crate) fn drop_selector(action: &StepAction) -> Option<&Selector> {
+    match action {
+        StepAction::Drag { to, .. } => Some(to),
+        _ => None,
+    }
+}
+
+/// Where a drag ends in `root`: the path of the node its `to` selector
+/// finds. `None` for any other action, or an empty selector.
+pub(crate) fn drop_path(root: &AxNode, action: &StepAction) -> Option<Vec<usize>> {
+    let sel = drop_selector(action)?;
+    if sel.is_empty() {
+        return None;
+    }
+    root.find_path(sel)
 }
 
 /// Where the action lands in `root`: the path of the node.
@@ -275,12 +301,48 @@ pub(crate) fn pinned_selector(root: &AxNode, path: &[usize]) -> Option<Selector>
 }
 
 /// The action as the sink receives it: an element-targeting selector is
-/// replaced by the pinned selector of the node the gate judged.
-pub(crate) fn pinned_action(tree: &AxTree, action: &StepAction, path: &[usize]) -> StepAction {
+/// replaced by the pinned selector of the node the gate judged; for a drag,
+/// its `to` too, by the node at `drop` when given.
+pub(crate) fn pinned_action(
+    tree: &AxTree,
+    action: &StepAction,
+    path: &[usize],
+    drop: Option<&[usize]>,
+) -> StepAction {
     let Some(pinned) = pinned_selector(&tree.root, path) else {
         return action.clone();
     };
     match action {
+        StepAction::PointerClick {
+            button,
+            count,
+            hold_ms,
+            ..
+        } => StepAction::PointerClick {
+            target: pinned,
+            button: *button,
+            count: *count,
+            hold_ms: *hold_ms,
+        },
+        StepAction::Stroke { points, .. } => StepAction::Stroke {
+            target: pinned,
+            points: points.clone(),
+        },
+        StepAction::Drag {
+            to,
+            from_at,
+            to_at,
+            hold_ms,
+            ..
+        } => StepAction::Drag {
+            from: pinned,
+            to: drop
+                .and_then(|p| pinned_selector(&tree.root, p))
+                .unwrap_or_else(|| to.clone()),
+            from_at: *from_at,
+            to_at: *to_at,
+            hold_ms: *hold_ms,
+        },
         StepAction::AxPress(_) => StepAction::AxPress(pinned),
         StepAction::AxFocus(_) => StepAction::AxFocus(pinned),
         StepAction::Click(_) => StepAction::Click(pinned),
@@ -402,6 +464,34 @@ pub(crate) fn map_selectors(
         StepAction::AxSet { target, value } => StepAction::AxSet {
             target: hide(target),
             value: value.clone(),
+        },
+        StepAction::PointerClick {
+            target,
+            button,
+            count,
+            hold_ms,
+        } => StepAction::PointerClick {
+            target: hide(target),
+            button: *button,
+            count: *count,
+            hold_ms: *hold_ms,
+        },
+        StepAction::Drag {
+            from,
+            to,
+            from_at,
+            to_at,
+            hold_ms,
+        } => StepAction::Drag {
+            from: hide(from),
+            to: hide(to),
+            from_at: *from_at,
+            to_at: *to_at,
+            hold_ms: *hold_ms,
+        },
+        StepAction::Stroke { target, points } => StepAction::Stroke {
+            target: hide(target),
+            points: points.clone(),
         },
         other => other.clone(),
     }

@@ -64,6 +64,8 @@ Options:
                          routines
   --out PATH             with `phrases export`: write the phrase file there
   --text                 with `log`: also show the request texts (local only)
+  --no-speech            with `serve`: never start the speech helper (no
+                         microphone, no hands-free; typed requests work)
 ";
 
 /// Where requests act.
@@ -92,6 +94,8 @@ pub struct Options {
     pub out: Option<PathBuf>,
     /// `--text`.
     pub text: bool,
+    /// `--no-speech`: `serve` never starts the speech helper.
+    pub no_speech: bool,
     /// The command and its arguments.
     pub command: Vec<String>,
 }
@@ -110,6 +114,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         all: false,
         out: None,
         text: false,
+        no_speech: false,
         command: Vec::new(),
     };
     let mut it = args.iter();
@@ -123,6 +128,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--dry" => o.dry = true,
             "--all" => o.all = true,
             "--text" => o.text = true,
+            "--no-speech" => o.no_speech = true,
             "--out" => {
                 o.out = Some(PathBuf::from(it.next().ok_or("--out needs a path")?));
             }
@@ -177,6 +183,42 @@ pub fn one_shot_mode(o: &Options) -> ExecMode {
         ExecMode::Drive
     } else {
         ExecMode::DryRun
+    }
+}
+
+/// Whether `cmd` must hold the engine lock ([`crate::lock`]): `serve` on
+/// this Mac (it may switch to real input at any time), `run` and `repl`
+/// with `--real` on this Mac. A dry run and the fixture target need none.
+pub fn needs_lock(o: &Options, cmd: &str) -> bool {
+    if o.target == Target::Fixture {
+        return false;
+    }
+    match cmd {
+        "serve" => true,
+        "run" | "repl" => one_shot_mode(o) == ExecMode::Drive,
+        _ => false,
+    }
+}
+
+/// Takes the engine lock in `dir` when `cmd` needs it. `Err`: the line
+/// for the user and the exit code.
+pub fn engine_lock(
+    o: &Options,
+    cmd: &str,
+    dir: Option<&std::path::Path>,
+) -> Result<Option<crate::lock::EngineLock>, (String, i32)> {
+    if !needs_lock(o, cmd) {
+        return Ok(None);
+    }
+    let Some(dir) = dir else {
+        return Err(("engine lock: no support folder (HOME is not set)".into(), 1));
+    };
+    match crate::lock::acquire(dir) {
+        Ok(l) => Ok(Some(l)),
+        Err(e @ crate::lock::LockError::Held(_)) => {
+            Err((e.line(), crate::lock::EXIT_ALREADY_RUNNING))
+        }
+        Err(e) => Err((e.line(), 1)),
     }
 }
 
@@ -301,7 +343,14 @@ pub fn event_line(e: &UiEvent) -> Option<String> {
         | UiEvent::Annotate { .. }
         | UiEvent::AnnotateClear
         | UiEvent::CircleMove(_)
+        | UiEvent::ShapeMove { .. }
+        | UiEvent::ShapeClear(_)
+        | UiEvent::Listening(_)
         | UiEvent::CircleClear => return None,
+        UiEvent::Shape(s) => match &s.label {
+            Some(l) => format!("drawing round {l}"),
+            None => "drawing".into(),
+        },
         UiEvent::Circle { label, .. } => match label {
             Some(l) => format!("circle: {l}"),
             None => "circle".into(),
@@ -454,6 +503,15 @@ pub fn main(args: &[String]) -> i32 {
         }
     };
     let cmd = o.command.first().map(String::as_str).unwrap_or("help");
+    // One engine acts at a time: held until this returns (or the process
+    // ends, however it ends).
+    let _lock = match engine_lock(&o, cmd, paths::support_dir().as_deref()) {
+        Ok(l) => l,
+        Err((line, code)) => {
+            eprintln!("reflex {cmd}: {line}");
+            return code;
+        }
+    };
     match cmd {
         "help" | "-h" | "--help" => {
             print!("{USAGE}");
@@ -641,6 +699,16 @@ struct Speech {
     /// Starts or stops keeping presses (config `keep_audio`) while the
     /// engine runs.
     keep_audio: Option<Box<dyn Fn(bool) + Send>>,
+    /// Mutes or unmutes (config `mic_muted`) while the engine runs.
+    mic_muted: Option<Box<dyn Fn(bool) + Send>>,
+    /// Turns hands-free on or off (config `hands_free`) while the engine
+    /// runs.
+    hands_free: Option<Box<dyn Fn(bool) + Send>>,
+    /// The hands-free events, for `serve` (the recognizer listens without
+    /// the key only once this is read).
+    listen: Option<std::sync::mpsc::Receiver<crate::events::HandsFree>>,
+    /// Whether the last press was taken while muted.
+    muted: Option<crate::session::MutedProbe>,
     /// Keeps practice presses with their label, whatever `keep_audio` says.
     keep_label: Option<crate::practice::KeepLabel>,
     /// Drops the kept copy of an aborted press.
@@ -651,11 +719,56 @@ struct Speech {
 }
 
 #[cfg(target_os = "macos")]
-fn speech(keep_audio: bool) -> Speech {
-    speech_from(reflex_voice::TranscriberConfig {
-        keep_audio_dir: keep_audio.then(paths::recordings_dir).flatten(),
+fn speech(config: &Config) -> Speech {
+    // The microphone (config `mic_device`; empty: the system default).
+    let mic_device = (!config.mic_device.is_empty()).then(|| config.mic_device.clone());
+    let sp = speech_from(reflex_voice::TranscriberConfig {
+        keep_audio_dir: config.keep_audio.then(paths::recordings_dir).flatten(),
+        mic_device,
+        // Off by default; it listens only once `serve` reads the events.
+        hands_free: config.hands_free,
         ..reflex_voice::TranscriberConfig::default()
-    })
+    });
+    if config.mic_muted {
+        if let Some(mute) = &sp.mic_muted {
+            mute(true);
+        }
+    }
+    sp
+}
+
+/// The hands-free events of `t`, as `serve` reads them. A run that ends
+/// with an error while no press is capturing turned hands-free off (it
+/// could not record): that is reported as [`crate::events::HandsFree::Stopped`].
+#[cfg(target_os = "macos")]
+fn hands_free_events(
+    t: &Arc<reflex_voice::LocalTranscriber>,
+) -> std::sync::mpsc::Receiver<crate::events::HandsFree> {
+    use crate::events::HandsFree;
+    use reflex_voice::HandsFreeEvent;
+    let rx = t.hands_free_events();
+    let (tx, out) = std::sync::mpsc::channel();
+    let t = t.clone();
+    std::thread::spawn(move || {
+        for ev in rx {
+            let msg = match ev {
+                HandsFreeEvent::Listening(on) => HandsFree::Listening(on),
+                HandsFreeEvent::Transcript(ev) => HandsFree::Transcript(ev),
+            };
+            let ended = msg == HandsFree::Listening(false);
+            if tx.send(msg).is_err() {
+                return;
+            }
+            if ended && !t.is_capturing() {
+                if let Some(e) = t.take_error() {
+                    if tx.send(HandsFree::Stopped(e.to_string())).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    out
 }
 
 /// The file the recognizer needs to prefer known phrases, in the models
@@ -733,6 +846,15 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
             let d = t.clone();
             let discard_press: crate::practice::DiscardPress =
                 Arc::new(move || d.discard_live_keep());
+            let m = t.clone();
+            let mic_muted: Box<dyn Fn(bool) + Send> = Box::new(move |on| m.set_muted(on));
+            let h = t.clone();
+            let hands_free: Box<dyn Fn(bool) + Send> = Box::new(move |on| h.set_hands_free(on));
+            let r = t.clone();
+            let muted: crate::session::MutedProbe = Arc::new(move || {
+                r.last_no_speech_reason() == Some(reflex_voice::NoSpeechReason::Muted)
+            });
+            let listen = hands_free_events(&t);
             let c = t.clone();
             let context: crate::serve::ContextSink =
                 Arc::new(move |list: Vec<String>| c.set_context_phrases(list));
@@ -761,6 +883,10 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
                 })),
                 notes,
                 keep_audio: Some(keep_audio),
+                mic_muted: Some(mic_muted),
+                hands_free: Some(hands_free),
+                listen: Some(listen),
+                muted: Some(muted),
                 keep_label: Some(keep_label),
                 discard_press: Some(discard_press),
                 press,
@@ -815,6 +941,10 @@ fn serve_command(o: &Options) -> i32 {
         enabled: config.act_early,
         stable_ms: config.act_early_stable_ms,
     };
+    let plan_context = crate::session::PlanContextParts {
+        instructions: crate::settings::instructions_of(&config),
+        memory: config.plan_memory,
+    };
     let pixel_route = config.pixel_route;
     let sound_match = config.sound_match_enabled;
     let pins = o.pins.clone();
@@ -828,14 +958,30 @@ fn serve_command(o: &Options) -> i32 {
         }),
         ..Speech::default()
     };
+    // `--no-speech`: the helper is never started, so the microphone is
+    // never opened.
+    let no_speech = || Speech {
+        notes: vec!["speech is off (--no-speech); typed requests work".into()],
+        status: Some(crate::protocol::SpeechInfo {
+            state: crate::protocol::SpeechState::Off,
+            line: "Speech: off (--no-speech); typing works".into(),
+        }),
+        ..Speech::default()
+    };
     #[cfg(target_os = "macos")]
-    let sp = if target == Target::Mac {
-        speech(config.keep_audio)
+    let sp = if o.no_speech {
+        no_speech()
+    } else if target == Target::Mac {
+        speech(&config)
     } else {
         fixture_speech()
     };
     #[cfg(not(target_os = "macos"))]
-    let sp = fixture_speech();
+    let sp = if o.no_speech {
+        no_speech()
+    } else {
+        fixture_speech()
+    };
     let Speech {
         transcriber,
         error: speech_error,
@@ -848,6 +994,10 @@ fn serve_command(o: &Options) -> i32 {
         phrases_active,
         status: speech_status,
         keep_audio: keep_audio_switch,
+        mic_muted: mute_switch,
+        hands_free: hands_free_switch,
+        listen,
+        muted: muted_probe,
         keep_label,
         discard_press,
         press,
@@ -912,12 +1062,16 @@ fn serve_command(o: &Options) -> i32 {
         automation: Some(Arc::new(crate::automation::MacProbe)),
         #[cfg(not(target_os = "macos"))]
         automation: None,
+        hands_free: listen,
         settings: Some(crate::settings::SettingsHost {
             config_path: paths::config_file(),
+            config: config.clone(),
             values: (&config).into(),
             fallback_config: config.fallback.clone(),
             log_text: Some(log_text_flag.clone()),
             keep_audio: keep_audio_switch,
+            mic_muted: mute_switch,
+            hands_free: hands_free_switch,
             // The same build as at start: the stored key and the spend
             // guard apply.
             build_fallback: Some(Box::new(move |cfg: &crate::config::Fallback| {
@@ -1018,6 +1172,7 @@ fn serve_command(o: &Options) -> i32 {
             .map(|sink| Arc::new(crate::front::FrontPhrases::new(sink)));
         parts.phrases_active = phrases_active;
         parts.speech_error = speech_error;
+        parts.mic_muted = muted_probe;
         parts.sound_wait = sound_wait;
         parts.keep_label = keep_label;
         parts.discard_press = discard_press;
@@ -1025,6 +1180,7 @@ fn serve_command(o: &Options) -> i32 {
         parts.pointer.enabled = show_cursor;
         parts.show_me = show_me;
         parts.early = early;
+        parts.plan_context = plan_context;
         parts.pixel = pixel_parts(target, pixel_route);
         parts.press = crate::press::PressParts {
             exemplar_file: paths::support_dir().map(|d| d.join(crate::press::EXEMPLAR_FILE)),

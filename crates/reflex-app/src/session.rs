@@ -249,6 +249,12 @@ pub fn summarize(store: &dyn Store, sources: Vec<String>) -> LoadSummary {
 /// registers app ids, bundle ids and verified locations there.
 pub type OnLoad = Arc<dyn Fn(&dyn Store, &[reflex_store::InstalledApp]) + Send + Sync>;
 
+/// Says whether the last press was taken while muted.
+pub type MutedProbe = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// What a press taken while the microphone is muted says.
+pub const MUTED_LINE: &str = "The microphone is muted (Reflex menu or Settings)";
+
 /// Reads, and clears, the cause of a failed press of the talk key.
 pub type SpeechError = Arc<dyn Fn() -> Option<reflex_types::VoiceError> + Send + Sync>;
 
@@ -419,6 +425,10 @@ pub struct Parts {
     /// refused, helper or models missing), read once when its transcript
     /// channel closes without a final. `LocalTranscriber::take_error`.
     pub speech_error: Option<SpeechError>,
+    /// Whether the last press was taken while the microphone was muted
+    /// (`LocalTranscriber::last_no_speech_reason`): its empty result says
+    /// so instead of "Didn't hear anything".
+    pub mic_muted: Option<MutedProbe>,
     /// Waits for the encoder's vectors of the last utterance
     /// (`LocalTranscriber::wait_utterance_sound`); without it the session
     /// reads `Transcriber::last_utterance_sound` at once.
@@ -520,6 +530,32 @@ pub struct Parts {
     /// "Start before I finish speaking" (config `act_early`, off by
     /// default; see [`crate::early`]).
     pub early: crate::early::EarlyParts,
+    /// What the planner is told besides the request (config
+    /// `instructions`, `app_notes`, `plan_memory`).
+    pub plan_context: PlanContextParts,
+}
+
+/// What a planner call carries besides the request: the user's custom
+/// instructions (only the target app's note is sent) and, when on, the
+/// last few requests (their words as recorded and how they ended; never
+/// text read from the screen). Passed on planner calls only, never on a
+/// routine pick or a spoken-forms call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanContextParts {
+    /// Custom instructions and per-app notes.
+    pub instructions: reflex_plan::CustomInstructions,
+    /// Keep and pass the last few requests (config `plan_memory`, on by
+    /// default).
+    pub memory: bool,
+}
+
+impl Default for PlanContextParts {
+    fn default() -> Self {
+        PlanContextParts {
+            instructions: reflex_plan::CustomInstructions::default(),
+            memory: true,
+        }
+    }
 }
 
 /// The shell's drawn cursor: just before a live step acts on an element,
@@ -779,6 +815,13 @@ struct Request {
     /// An early run is in progress (see [`Session::start_early`]): nothing
     /// it does may call a model.
     in_early: bool,
+    /// A replay as a dry run (see [`crate::replay`]): nothing it does may
+    /// call a model.
+    replay: bool,
+    /// Started by a hands-free utterance, not a press: never started
+    /// early, no press verdict, and the transcriber's run is not stopped
+    /// at its end.
+    hands_free: bool,
 }
 
 /// A run started before the key was released (see [`crate::early`]).
@@ -903,6 +946,10 @@ pub struct Session {
     /// Numbers the matches seen for an early start (see
     /// [`crate::early`]), for the timer's check.
     early_seq: u64,
+    /// A replay is running (see [`Session::replay`]).
+    replaying: bool,
+    /// The last few requests, for the planner (see [`PlanContextParts`]).
+    memory: reflex_plan::ShortMemory,
     connected: Arc<AtomicBool>,
     connecting: Option<JoinHandle<()>>,
     /// Cancels the background connection when the fallback is switched.
@@ -923,6 +970,8 @@ pub struct Session {
     replaced: Arc<AtomicBool>,
     /// The loop being held round an element, followed.
     follow: Option<crate::draw::Follow>,
+    /// The shapes held round elements (see [`crate::shapes`]).
+    shape_follows: Vec<crate::draw::Follow>,
     /// The routine running, for the confirmer that remembers (D40).
     scope: crate::confirms::Scope,
     /// Learned phrases (normalized, slot values as `{name}`) and their
@@ -1283,6 +1332,8 @@ impl Session {
             next_id: 0,
             utterances: 0,
             early_seq: 0,
+            replaying: false,
+            memory: reflex_plan::ShortMemory::default(),
             connected: Arc::new(AtomicBool::new(false)),
             connecting: None,
             connect_cancel: CancelToken::new(),
@@ -1292,6 +1343,7 @@ impl Session {
             locate_ask: None,
             replaced: Arc::new(AtomicBool::new(false)),
             follow: None,
+            shape_follows: Vec::new(),
             scope,
             learned: HashMap::new(),
             declined: HashSet::new(),
@@ -1419,6 +1471,7 @@ impl Session {
             // The rest of a practice press after its final: dropped, never
             // matched.
             Input::Transcript(_) if self.practice.is_some() && self.current.is_none() => {}
+            Input::HandsFree(ev) => self.hands_free(ev),
             Input::TalkDown => self.talk_down(),
             Input::TalkUp => self.talk_up(),
             Input::TalkCancel => self.talk_cancel(),
@@ -1443,6 +1496,8 @@ impl Session {
             Input::Reload => self.reload(),
             Input::Undo => self.undo_correction(false),
             Input::Edit(text) => self.edit(&text),
+            Input::Replay(id, stored) => self.replay(&id, stored),
+            Input::DrawingsClosed => self.drawings_closed(),
             Input::MenusScanned => {
                 if self.current.is_none() {
                     self.apply_menus();
@@ -1914,10 +1969,39 @@ impl Session {
         }
     }
 
+    /// Keeps a finished request for the planner's short memory: its words
+    /// as recorded (on-screen names put back as heard) and its outcome
+    /// kind. Not a replay, a control ("undo that") or a press with no
+    /// words.
+    fn remember(&mut self, req: &Request, record: &reflex_types::RequestRecord) {
+        if !self.parts.plan_context.memory || req.replay || req.dropped || req.nothing_heard {
+            return;
+        }
+        let kind = match record.outcome.as_deref() {
+            Some(k) => k,
+            None if record.ok && record.dry_run => crate::outcome::DRY_RUN,
+            None if record.ok => crate::outcome::DONE,
+            None => crate::outcome::ENGINE_ERROR,
+        };
+        self.memory.push(&record.request, kind);
+    }
+
+    /// The planner's short memory, oldest first: `request -> outcome`.
+    pub fn plan_memory(&self) -> Vec<String> {
+        self.memory.lines()
+    }
+
     /// Applies a setting from the Settings window, between requests.
     fn apply_setting(&mut self, s: crate::settings::SessionSetting) {
         use crate::settings::SessionSetting;
         match s {
+            SessionSetting::Instructions(i) => self.parts.plan_context.instructions = i,
+            SessionSetting::PlanMemory(on) => {
+                self.parts.plan_context.memory = on;
+                if !on {
+                    self.memory.clear();
+                }
+            }
             SessionSetting::Menus(on) => {
                 if self.parts.menus.enabled == on {
                     return;
@@ -2889,6 +2973,7 @@ impl Session {
     /// "Which one?" waits.
     fn is_locate_words(&self, text: &str) -> bool {
         crate::locate::parse_locate(text).is_some()
+            || crate::shapes::parse_drawing(text).is_some()
             || self.locate_ask.as_ref().is_some_and(LocateAsk::live)
     }
 
@@ -2899,6 +2984,25 @@ impl Session {
                 self.emit(UiEvent::CircleClear);
             }
         }
+        let shapes = std::mem::take(&mut self.shape_follows);
+        let mut live = false;
+        for f in shapes {
+            live |= f.stop();
+        }
+        if live {
+            self.emit(UiEvent::ShapeClear(None));
+        }
+    }
+
+    /// The user closed the drawings with their X: stop following them.
+    /// The shell already took them away, so nothing is sent.
+    fn drawings_closed(&mut self) {
+        if let Some(f) = self.follow.take() {
+            f.stop();
+        }
+        for f in std::mem::take(&mut self.shape_follows) {
+            f.stop();
+        }
     }
 
     /// A locate request ("draw around the send button", "where is the
@@ -2907,6 +3011,11 @@ impl Session {
     /// and never sent to the fallback. True when it was.
     fn try_locate(&mut self, req: &mut Request) -> bool {
         use crate::locate::{parse_locate, pick_answer};
+        if let Some(drawing) = crate::shapes::parse_drawing(&req.text) {
+            self.locate_ask = None;
+            self.draw_shapes(req, drawing);
+            return true;
+        }
         let parsed = parse_locate(&req.text);
         if let Some(ask) = self.locate_ask.take().filter(LocateAsk::live) {
             if parsed.is_none() {
@@ -3207,6 +3316,240 @@ impl Session {
         });
     }
 
+    /// Draws the shapes `drawing` asks for (see [`crate::shapes`]): each
+    /// target found in the app in front, or the app named (never
+    /// launched, brought forward only when named and live), from one read
+    /// of it (read again for up to a second while a target is missing).
+    /// A dry run reads no frame and draws nothing; it says what it would
+    /// draw. Several matches of one target ask which (except "number the
+    /// …", which numbers them all).
+    fn draw_shapes(&mut self, req: &mut Request, drawing: crate::shapes::Drawing) {
+        use crate::locate::{find_choices, LocateOutcome};
+        let first = drawing.targets[0].clone();
+        let named = first.app.as_deref().and_then(|a| self.app_named_by(a));
+        let place = |t: &crate::locate::LocateRequest, named: bool| {
+            if !named && t.app.is_some() {
+                t.app_as_place()
+            } else {
+                t.clone()
+            }
+        };
+        let targets: Vec<_> = drawing
+            .targets
+            .iter()
+            .map(|t| place(t, named.is_some()))
+            .collect();
+        let app = named.clone().or_else(|| self.front.clone());
+        let Some(app) = app else {
+            self.locate_reply(
+                req,
+                None,
+                "No app is in front.".into(),
+                crate::outcome::APP_UNREACHABLE,
+            );
+            return;
+        };
+        let name = self.matcher.app_display_name(&app);
+        req.intents.push(reflex_types::IntentRecord {
+            routine: Some(RoutineId::from(crate::draw::LOCATE_ROUTINE)),
+            verb: Some(drawing.verb().to_owned()),
+            app: Some(app.clone()),
+            ..Default::default()
+        });
+        let dry = self.mode == ExecMode::DryRun;
+        let front = self.front.as_ref() == Some(&app);
+        if named.is_some() && !front && !dry {
+            let up = self
+                .parts
+                .apps
+                .clone()
+                .is_none_or(|apps| apps.activate(&app).is_ok());
+            if !up {
+                let line = format!("{name} did not come to the front.");
+                self.locate_reply(req, Some(app), line, crate::outcome::APP_UNREACHABLE);
+                return;
+            }
+        }
+        let now = self.parts.draw.now();
+        let frames = if dry {
+            None
+        } else {
+            self.parts.pointer.frames.clone()
+        };
+        let mut attempt = 0;
+        let (tree, found) = loop {
+            let tree = match self.parts.source.snapshot(&app) {
+                Ok(t) => t,
+                Err(reflex_types::AxError::NotTrusted) => {
+                    let line = "Reflex needs the Accessibility permission to find it.".to_owned();
+                    self.locate_reply(
+                        req,
+                        Some(app),
+                        line,
+                        crate::outcome::PERMISSION_ACCESSIBILITY,
+                    );
+                    return;
+                }
+                Err(_) => {
+                    let line = format!("{name} is not open.");
+                    self.locate_reply(req, Some(app), line, crate::outcome::APP_UNREACHABLE);
+                    return;
+                }
+            };
+            if !has_window(&tree) {
+                let line = format!("{name} has no window open.");
+                self.locate_reply(req, Some(app), line, crate::outcome::NO_WINDOW);
+                return;
+            }
+            let found: Vec<(LocateOutcome, Vec<Vec<usize>>)> = targets
+                .iter()
+                .map(|t| match &frames {
+                    Some(f) => find_choices(&tree, t, now, f.as_ref()),
+                    None => find_choices(&tree, t, now, &crate::draw::NoFrames),
+                })
+                .collect();
+            let missing = found.iter().any(|(o, _)| *o == LocateOutcome::NotFound);
+            if !missing || attempt >= crate::draw::RETRIES || self.stop_requested(req) {
+                break (tree, found);
+            }
+            attempt += 1;
+            (self.parts.draw.sleep)(crate::draw::RETRY_EVERY);
+        };
+        if self.stop_requested(req) {
+            req.stopped = true;
+            req.locate = Some(Located {
+                app: Some(app),
+                outcome: Some(crate::outcome::STOPPED),
+                what: None,
+            });
+            return;
+        }
+        // Each shape's element: its path and label, in order.
+        let mut picked: Vec<(Vec<usize>, String)> = Vec::new();
+        for (t, (outcome, paths)) in targets.iter().zip(found) {
+            match outcome {
+                LocateOutcome::Found { path, label } => picked.push((path, label)),
+                LocateOutcome::Ambiguous { candidates } if drawing.all => {
+                    for (p, l) in paths.into_iter().zip(candidates) {
+                        picked.push((p, l));
+                    }
+                }
+                LocateOutcome::Ambiguous { candidates } => {
+                    let line = format!(
+                        "I see several: {}. Say which one, for example \"the first {}\".",
+                        candidates.join(", "),
+                        t.spoken.join(" ")
+                    );
+                    self.locate_reply(req, Some(app), line, crate::outcome::NEEDS_SLOT);
+                    return;
+                }
+                LocateOutcome::NotFound => {
+                    let line = format!("I can't find {} in {name}.", t.spoken.join(" "));
+                    self.locate_reply(req, Some(app), line, crate::outcome::UNLOCATED);
+                    return;
+                }
+            }
+        }
+        picked.truncate(crate::shapes::MAX_SHAPES);
+        let numbered = drawing.numbered() && picked.len() > 1 || drawing.all;
+        let what = format!(
+            "{} {}",
+            drawing.verb(),
+            picked
+                .iter()
+                .map(|(_, l)| l.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if dry {
+            for (_, label) in &picked {
+                self.emit(UiEvent::Intended(label.clone()));
+            }
+            req.locate = Some(Located {
+                app: Some(app),
+                outcome: None,
+                what: Some(what),
+            });
+            return;
+        }
+        let Some(frames) = self.parts.pointer.frames.clone() else {
+            let line = "I found it but can't see where it is.".to_owned();
+            self.locate_reply(req, Some(app), line, crate::outcome::UNLOCATED);
+            return;
+        };
+        let hold_ms = self.parts.draw.hold_ms;
+        let mut drawn = 0;
+        for (i, (path, label)) in picked.into_iter().enumerate() {
+            let target = crate::draw::Target::new(tree.clone(), path);
+            let crate::draw::Seen::Visible(frame) =
+                target.read(frames.as_ref(), &self.parts.draw.displays())
+            else {
+                continue;
+            };
+            let id = format!("{}-{}", req.id, i + 1);
+            let number = numbered.then(|| u32::try_from(i + 1).unwrap_or(u32::MAX));
+            let seen = crate::events::CircleFrame::of(frame);
+            let kind = drawing.kind;
+            let (shape_frame, to) = match kind {
+                crate::events::ShapeKind::Arrow => {
+                    let (tail, head) = crate::shapes::arrow_at(seen);
+                    (tail, Some(head))
+                }
+                _ => (seen, None),
+            };
+            let text = match kind {
+                crate::events::ShapeKind::Label => drawing.label.clone(),
+                _ => Some(label.clone()),
+            };
+            self.emit(UiEvent::Intended(label));
+            self.emit(UiEvent::Shape(crate::events::Shape {
+                id: id.clone(),
+                kind,
+                frame: shape_frame,
+                to,
+                label: text,
+                number,
+                hold_ms,
+            }));
+            let move_id = id.clone();
+            let on_move: crate::draw::OnMove = Box::new(move |f| {
+                let seen = crate::events::CircleFrame::of(f);
+                let frame = match kind {
+                    crate::events::ShapeKind::Arrow => crate::shapes::arrow_at(seen).0,
+                    _ => seen,
+                };
+                UiEvent::ShapeMove {
+                    id: move_id.clone(),
+                    frame,
+                }
+            });
+            self.shape_follows.push(crate::draw::follow_with(
+                target,
+                frame,
+                crate::draw::FollowParts {
+                    frames: frames.clone(),
+                    draw: self.parts.draw.clone(),
+                    events: self.events.clone(),
+                    cancel: req.cancel.clone(),
+                    kill: self.parts.kill.clone(),
+                },
+                on_move,
+                UiEvent::ShapeClear(Some(id)),
+            ));
+            drawn += 1;
+        }
+        if drawn == 0 {
+            let line = format!("It is in {name} but scrolled out of view.");
+            self.locate_reply(req, Some(app), line, crate::outcome::UNLOCATED);
+            return;
+        }
+        req.locate = Some(Located {
+            app: Some(app),
+            outcome: None,
+            what: Some(what),
+        });
+    }
+
     /// Ends a locate request with a spoken line (not found, not open):
     /// recorded with `outcome`.
     fn locate_reply(
@@ -3461,10 +3804,71 @@ impl Session {
             early_seen: None,
             early: None,
             in_early: false,
+            replay: self.replaying,
+            hands_free: false,
         }
     }
 
     // ----- Typed requests -----
+
+    /// Runs request `id`'s stored text again as a dry run (see
+    /// [`crate::replay`]): the executor is a dry one for it whatever the
+    /// mode, tier 2 is off for it, an open question is not answered by it,
+    /// and the fallback, the routine picker and learned routines refuse it
+    /// ([`early_hold`]). Words not kept: a reply says so; nothing runs.
+    fn replay(&mut self, id: &str, stored: crate::replay::Stored) {
+        let text = match stored {
+            crate::replay::Stored::Text(t) if !t.trim().is_empty() => t,
+            other => {
+                let line = other.line().unwrap_or("Nothing to replay.");
+                self.replies += 1;
+                self.emit(UiEvent::Reply {
+                    id: self.replies,
+                    text: line.to_owned(),
+                    speak: false,
+                });
+                return;
+            }
+        };
+        self.emit(UiEvent::Notice(format!(
+            "replaying request {id} as a dry run"
+        )));
+        let mode = self.mode;
+        let tier2 = self.tier2_on;
+        if mode != ExecMode::DryRun {
+            self.mode = ExecMode::DryRun;
+            self.exec = build_executor(
+                &self.parts,
+                ExecMode::DryRun,
+                &self.capture,
+                &self.scope,
+                (&self.events, &self.pointer),
+            );
+        }
+        if tier2 {
+            self.set_tier2(false);
+        }
+        let ask = self.pending_ask.take();
+        let slot_answer = self.vocab.slot_answer.take();
+        self.replaying = true;
+        self.typed(&text, Vec::new());
+        self.replaying = false;
+        self.pending_ask = ask;
+        self.vocab.slot_answer = slot_answer;
+        if tier2 {
+            self.set_tier2(true);
+        }
+        if mode != ExecMode::DryRun {
+            self.mode = mode;
+            self.exec = build_executor(
+                &self.parts,
+                mode,
+                &self.capture,
+                &self.scope,
+                (&self.events, &self.pointer),
+            );
+        }
+    }
 
     fn typed(&mut self, text: &str, inherit: Vec<MCorrected>) {
         let text = text.trim();
@@ -3499,6 +3903,11 @@ impl Session {
                 }
             }
             Err(e) => req.fail(crate::outcome::ENGINE_ERROR, format!("matcher: {e}")),
+        }
+        if req.undo && req.replay {
+            // "Undo that" acts on what ran last: never from a replay.
+            req.undo = false;
+            req.fail(crate::outcome::NO_MATCH, "\"undo that\" is not replayed");
         }
         if req.undo {
             req.dropped = true;
@@ -3565,6 +3974,47 @@ impl Session {
         }
     }
 
+    /// One event of a hands-free utterance. The first starts a spoken
+    /// request as a key press does, and its "release" comes at once (the
+    /// utterance is over when the recognizer reports it): from there it is
+    /// a press's request, through the same matcher, gate and fallback. A
+    /// press in progress, Reflex speaking or practice wins: the event is
+    /// dropped. Never started early (it has no partials, and its release
+    /// time is set from the start).
+    fn hands_free(&mut self, ev: reflex_types::TranscriptEvent) {
+        // Partials never come hands-free (they come before the wake phrase
+        // is known); one that did would be dropped here.
+        if self.speaking
+            || self.practice.is_some()
+            || matches!(ev.update, TranscriptUpdate::Partial(_))
+        {
+            return;
+        }
+        match self.current.as_ref() {
+            Some(r) if r.hands_free => {}
+            // A press, typed request or run in progress: it wins.
+            Some(_) => return,
+            None => {
+                self.apply_menus();
+                self.refresh_screen();
+                let mut req = self.begin("", true, Vec::new());
+                self.raw.reset();
+                self.utterances += 1;
+                req.utterance = self.utterances;
+                req.hands_free = true;
+                self.current = Some(req);
+                self.emit(UiEvent::Status(Status::Listening));
+                self.talk_up();
+            }
+        }
+        self.handle(Input::Transcript(ev));
+    }
+
+    /// The last press was taken while the microphone was muted.
+    fn muted_press(&self) -> bool {
+        self.parts.mic_muted.as_ref().is_some_and(|f| f())
+    }
+
     /// Barge-in: ends the request in progress (a press whose final has not
     /// come yet) as replaced, so a new one can start: its microphone stops,
     /// its late words are dropped ([`Input::TranscriptOf`]), its unused
@@ -3609,7 +4059,7 @@ impl Session {
         let Some(mut req) = self.current.take() else {
             return;
         };
-        if let Some(t) = &self.parts.transcriber {
+        if let Some(t) = self.parts.transcriber.as_ref().filter(|_| !req.hands_free) {
             t.stop();
         }
         let held = u64::try_from(req.started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -3789,8 +4239,12 @@ impl Session {
         if is_final && !req.dropped && is_silent(&req.text) {
             req.held.clear();
             if req.runs == 0 && req.failure.is_none() {
-                req.nothing_heard = true;
-                req.fail(crate::outcome::NO_SPEECH, NOTHING_HEARD);
+                if self.muted_press() {
+                    req.fail(crate::outcome::NO_SPEECH, MUTED_LINE);
+                } else {
+                    req.nothing_heard = true;
+                    req.fail(crate::outcome::NO_SPEECH, NOTHING_HEARD);
+                }
             }
             self.finish(req);
             return;
@@ -3902,6 +4356,9 @@ impl Session {
                         req.fail(crate::outcome::MIC_NOT_PERMITTED, MIC_LINE);
                     }
                     Some(c) => req.fail(crate::outcome::NO_SPEECH, format!("speech: {c}")),
+                    None if self.muted_press() => {
+                        req.fail(crate::outcome::NO_SPEECH, MUTED_LINE);
+                    }
                     None => {
                         req.nothing_heard = true;
                         req.fail(crate::outcome::NO_SPEECH, NOTHING_HEARD);
@@ -4160,6 +4617,7 @@ impl Session {
             && req.started.elapsed() < Duration::from_millis(crate::press::SHORT_HOLD_MS);
         if !self.parts.early.enabled
             || !req.voice
+            || req.hands_free
             || req.held_ms.is_some()
             || req.dropped
             || req.replaced
@@ -4350,7 +4808,16 @@ impl Session {
                 req.fail(crate::outcome::CORRECTION_REFUSED, why);
                 return Admission::Refused;
             }
-            Guard::Go(text) => return Admission::Go(text),
+            Guard::Go(text) => {
+                // Quitting an app takes it away with its unsaved state: a
+                // quit heard only approximately asks first.
+                if let Target::Routine { id, sentence } = &target {
+                    if id.as_str().starts_with("quit.") && !self.heard_clearly(id, &req.text) {
+                        return self.confirm_unclear(req, id, sentence, text);
+                    }
+                }
+                return Admission::Go(text);
+            }
             Guard::Confirm { text, shown } => (text, shown),
         };
         let (key, what) = match &target {
@@ -4390,6 +4857,57 @@ impl Session {
         Admission::Go(text)
     }
 
+    /// True when `text` names routine `id` by the strict passes alone:
+    /// its triggers as written (or with a frame alias for the verb), no
+    /// fuzzy word and no sound-alike.
+    fn heard_clearly(&self, id: &RoutineId, text: &str) -> bool {
+        let words = reflex_match::normalize::normalize(text);
+        match self.matcher.tier1().match_words_strict(words) {
+            Ok(r) => matches!(
+                r.outcome,
+                reflex_match::Tier1Outcome::Match(m)
+                    if &m.routine == id && m.fuzzy.is_empty() && m.sound_alike.is_none()
+            ),
+            Err(_) => false,
+        }
+    }
+
+    /// Asks "Quit Chrome?" for a routine heard only approximately; no
+    /// answer is a no. Asked once per request and routine.
+    fn confirm_unclear(
+        &mut self,
+        req: &mut Request,
+        id: &RoutineId,
+        sentence: &str,
+        text: String,
+    ) -> Admission {
+        let description = format!("{sentence}? Heard: \"{}\"", req.text.trim());
+        let this = Confirmed {
+            target: id.to_string(),
+            description: description.clone(),
+            corrections: Vec::new(),
+        };
+        if req.confirmed.contains(&this) {
+            return Admission::Go(text);
+        }
+        let decision = reflex_types::GateDecision {
+            verdict: reflex_types::Verdict::Confirm,
+            reasons: vec!["heard approximately".into()],
+            countdown_ms: self
+                .parts
+                .vocab
+                .as_ref()
+                .map_or(8000, |v| v.confirm_countdown_ms),
+        };
+        if !self.parts.confirmer.confirm(&description, &decision) {
+            self.emit(UiEvent::Step(format!("{sentence}: not confirmed")));
+            req.fail(crate::outcome::NOT_CONFIRMED, "not confirmed, nothing done");
+            return Admission::Refused;
+        }
+        req.confirmed.push(this);
+        Admission::Go(text)
+    }
+
     /// A short press the recognizer is not sure of (its verdict: short,
     /// low confidence) fires only after a yes to "Did you say “back”?".
     /// Checked once per request, after the final; a routine with a risky
@@ -4399,7 +4917,8 @@ impl Session {
         if let Some(sure) = req.press_sure {
             return sure;
         }
-        if !req.voice || !req.reached {
+        // A hands-free utterance has no press verdict.
+        if !req.voice || !req.reached || req.hands_free {
             return true;
         }
         let Some(verdict) = self.parts.press.verdict.clone() else {
@@ -5063,9 +5582,20 @@ impl Session {
             // Pointing is deferred (MVP): nothing is drawn.
             PlanEvent::Annotate(_) => Feedback::Ok,
         };
-        let result = match (&vocab_planner, &vocabulary) {
-            (Some(vp), Some(v)) => {
-                vp.plan_with_vocabulary(&plan_req, &observer, &cancel, &mut on_event, v)
+        // Custom instructions and the short memory: on planner calls only.
+        let instructions = &self.parts.plan_context.instructions;
+        let memory = &self.memory;
+        let context = reflex_plan::PlanContext {
+            vocabulary: vocabulary.as_ref(),
+            instructions: (!instructions.is_empty()).then_some(instructions),
+            memory: (self.parts.plan_context.memory && !memory.is_empty()).then_some(memory),
+        };
+        let has_context = context.vocabulary.is_some()
+            || context.instructions.is_some()
+            || context.memory.is_some();
+        let result = match &vocab_planner {
+            Some(vp) if has_context => {
+                vp.plan_with_context(&plan_req, &observer, &cancel, &mut on_event, context)
             }
             _ => planner.plan(&plan_req, &observer, &cancel, &mut on_event),
         };
@@ -5450,6 +5980,7 @@ impl Session {
             record.app = l.app.clone();
         }
         self.capture.write(&record);
+        self.remember(&req, &record);
         self.capture
             .write_resolution(&resolution_of(&req, self.capture.take_retries()));
         let status = if req.stopped {
@@ -6476,6 +7007,16 @@ pub fn describe_action(a: &StepAction) -> String {
             )
         }
         StepAction::Click(s) => format!("click {}", selector(s)),
+        StepAction::PointerClick { target, count, .. } => match count {
+            2 => format!("double-click {}", selector(target)),
+            _ => format!("click at {}", selector(target)),
+        },
+        StepAction::Drag { from, to, .. } => {
+            format!("drag {} to {}", selector(from), selector(to))
+        }
+        StepAction::Stroke { target, points } => {
+            format!("draw {} points in {}", points.len(), selector(target))
+        }
     }
 }
 
@@ -6497,10 +7038,10 @@ fn delivered_something(out: &RunOutcome, not_running: &[String]) -> bool {
     })
 }
 
-/// True while a spoken request may not reach a model: an early run is in
-/// progress, or the key is still held and no final has been decided.
+/// True while a request may not reach a model: a replay, an early run in
+/// progress, or a spoken request whose key is still held with no final.
 fn early_hold(req: &Request) -> bool {
-    req.in_early || (req.voice && req.held_ms.is_none() && !req.reached)
+    req.replay || req.in_early || (req.voice && req.held_ms.is_none() && !req.reached)
 }
 
 /// Whether an undo may run on its own after a misheard request: never one

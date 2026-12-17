@@ -1012,6 +1012,11 @@ impl FixtureModel {
                     _ => self.do_press(element, &node),
                 }
             }
+            StepAction::PointerClick { .. }
+            | StepAction::Drag { .. }
+            | StepAction::Stroke { .. } => Err(ActError::Unsupported(
+                "pointer gestures need the pixel route".into(),
+            )),
             StepAction::Open(url) => self.open_url(url, background),
             StepAction::Launch(name) => {
                 check_app_name(name)?;

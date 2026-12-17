@@ -9,6 +9,7 @@
 //! module has no network code. Nothing is written to disk unless a press was
 //! given a keep target when it started (see [`crate::keep`]).
 
+use crate::hands_free::{HandsFreeEvent, NoSpeechReason, DEFAULT_WAKE_PHRASE};
 use crate::locate::{self, ModelDirs};
 use crate::protocol::{self, CaptureTiming, HelperLine, Hypotheses, MicPermission};
 use crate::session::Session;
@@ -77,6 +78,22 @@ pub struct TranscriberConfig {
     /// keep decision. 0 to 500; more is taken as 500. A cancel never has a
     /// tail. Change it later with [`LocalTranscriber::set_release_tail_ms`].
     pub release_tail_ms: u32,
+    /// The input device to record from: a Core Audio device UID (the same
+    /// as `AVCaptureDevice.uniqueID`). `None` (the default): the system
+    /// default input. Passed to the helper as `--mic-device`; when that
+    /// device is not present, the helper records from the system default
+    /// and says so once on its stderr, and the press goes on. Ignored for
+    /// file or sample input.
+    pub mic_device: Option<String>,
+    /// Hands-free listening (README, "Hands-free and mute"), off by
+    /// default: the microphone stays open without the key and the speech
+    /// model cuts utterances; only those that say [`wake_phrase`](Self::wake_phrase)
+    /// reach [`LocalTranscriber::hands_free_events`]. It starts once that
+    /// channel is taken. Change it with [`LocalTranscriber::set_hands_free`].
+    pub hands_free: bool,
+    /// The words an utterance must say for hands-free listening to return
+    /// it (default "reflex"), matched on the transcript on this machine.
+    pub wake_phrase: String,
 }
 
 /// Longest release tail, in ms.
@@ -94,6 +111,9 @@ impl Default for TranscriberConfig {
             phrases: Vec::new(),
             short_mode_ms: 0,
             release_tail_ms: 250,
+            mic_device: None,
+            hands_free: false,
+            wake_phrase: DEFAULT_WAKE_PHRASE.into(),
         }
     }
 }
@@ -156,6 +176,16 @@ struct State {
     /// handles them in order, so its events always belong to the front one.
     sessions: VecDeque<Live>,
     holding: bool,
+    /// Hands-free listening is on, and where its events go (none: it waits
+    /// for [`LocalTranscriber::hands_free_events`]).
+    hands_free: bool,
+    hands_free_tx: Option<Sender<HandsFreeEvent>>,
+    wake_phrase: Arc<Mutex<String>>,
+    /// Muted: nothing is captured. A press while muted is held here, sent
+    /// nowhere, until its key up gives it its empty final.
+    muted: bool,
+    muted_press: Option<(Sender<TranscriptEvent>, Session)>,
+    no_speech: Option<NoSpeechReason>,
     restarts_left: u32,
     restarted: bool,
     last_clip: Option<AudioClip>,
@@ -296,6 +326,8 @@ struct Live {
     finals: Vec<String>,
     /// Whether this press's clip arrived.
     clip: bool,
+    /// A hands-free run, not a key press.
+    hands_free: bool,
 }
 
 /// A press's keep decision.
@@ -366,6 +398,10 @@ impl LocalTranscriber {
             args.push("--short-mode-ms".into());
             args.push(config.short_mode_ms.to_string().into());
         }
+        if let Some(uid) = config.mic_device.filter(|u| !u.is_empty()) {
+            args.push("--mic-device".into());
+            args.push(uid.into());
+        }
         let t = Self::start_helper(
             HelperCommand {
                 program: helper,
@@ -376,6 +412,8 @@ impl LocalTranscriber {
         )?;
         t.set_keep_audio_dir(config.keep_audio_dir);
         t.set_release_tail_ms(config.release_tail_ms);
+        t.set_wake_phrase(&config.wake_phrase);
+        t.set_hands_free(config.hands_free);
         if !config.phrases.is_empty() {
             t.set_phrases(config.phrases);
         }
@@ -414,6 +452,12 @@ impl LocalTranscriber {
                 mic: MicPermission::Unknown,
                 sessions: VecDeque::new(),
                 holding: false,
+                hands_free: false,
+                hands_free_tx: None,
+                wake_phrase: Arc::new(Mutex::new(DEFAULT_WAKE_PHRASE.into())),
+                muted: false,
+                muted_press: None,
+                no_speech: None,
                 restarts_left: 1,
                 restarted: false,
                 last_clip: None,
@@ -528,6 +572,10 @@ impl LocalTranscriber {
     /// closes as after `stop`.
     pub fn cancel(&self) {
         let mut st = lock(&self.inner.st);
+        end_muted_press(&mut st);
+        if hands_free_live(&st) {
+            return;
+        }
         let held = st.holding;
         self.inner.key_up(&mut st, false);
         if !held {
@@ -535,6 +583,17 @@ impl LocalTranscriber {
             self.inner.cut_tail(&mut st);
         }
         discard_live(&mut st);
+    }
+
+    /// Test support, not for the app: the helper's latest stderr lines (at
+    /// most 40), oldest first.
+    #[doc(hidden)]
+    pub fn helper_log(&self) -> Vec<String> {
+        let st = lock(&self.inner.st);
+        st.proc
+            .as_ref()
+            .map(|p| lock(&p.log_tail).iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Test support, not for the app: with `true`, presses of fed input
@@ -577,6 +636,81 @@ impl LocalTranscriber {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// The hands-free channel (README, "Hands-free and mute"): whether
+    /// hands-free capture runs ([`HandsFreeEvent::Listening`], for the
+    /// indicator) and the utterances that said the wake phrase. Hands-free
+    /// listening runs only while it is on and this channel is read; taking
+    /// it again replaces the earlier one.
+    pub fn hands_free_events(&self) -> Receiver<HandsFreeEvent> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut st = lock(&self.inner.st);
+        st.hands_free_tx = Some(tx);
+        if hands_free_live(&st) {
+            // The run in progress reports to the old channel: end it; the
+            // next one starts on the new channel once it is done.
+            self.inner.key_up(&mut st, false);
+        } else {
+            resume_hands_free(&self.inner, &mut st);
+        }
+        rx
+    }
+
+    /// Turns hands-free listening on or off ([`TranscriberConfig::hands_free`]).
+    /// Off ends a run at once (an utterance being said still gets its final
+    /// if it said the wake phrase). A key press always wins: it ends the run,
+    /// and the run starts again when the press is done.
+    pub fn set_hands_free(&self, on: bool) {
+        let mut st = lock(&self.inner.st);
+        st.hands_free = on;
+        if on {
+            resume_hands_free(&self.inner, &mut st);
+        } else if hands_free_live(&st) {
+            self.inner.key_up(&mut st, false);
+        }
+    }
+
+    /// Whether hands-free capture is running now: the microphone is open
+    /// without the key.
+    pub fn is_listening(&self) -> bool {
+        hands_free_live(&lock(&self.inner.st))
+    }
+
+    /// Sets the wake phrase ([`TranscriberConfig::wake_phrase`]); it applies
+    /// from the next utterance.
+    pub fn set_wake_phrase(&self, phrase: &str) {
+        let st = lock(&self.inner.st);
+        *lock(&st.wake_phrase) = phrase.to_string();
+    }
+
+    /// Mutes or unmutes. Muted, nothing is captured: a press in progress or
+    /// a hands-free run ends at once (as a cancel, without its tail), a new
+    /// press tells the helper nothing and gives the result of a press with
+    /// no speech (an end of utterance and an empty final at key up), and
+    /// [`last_no_speech_reason`](Self::last_no_speech_reason) says
+    /// [`NoSpeechReason::Muted`]. Unmuted, hands-free listening resumes if on.
+    pub fn set_muted(&self, muted: bool) {
+        let mut st = lock(&self.inner.st);
+        st.muted = muted;
+        if muted {
+            self.inner.key_up(&mut st, false);
+            self.inner.cut_tail(&mut st);
+        } else {
+            resume_hands_free(&self.inner, &mut st);
+        }
+    }
+
+    /// Whether the microphone is muted ([`set_muted`](Self::set_muted)).
+    pub fn is_muted(&self) -> bool {
+        lock(&self.inner.st).muted
+    }
+
+    /// Why the latest key press gave no speech without listening:
+    /// [`NoSpeechReason::Muted`] for a press taken while muted; `None` for
+    /// a press that listened.
+    pub fn last_no_speech_reason(&self) -> Option<NoSpeechReason> {
+        lock(&self.inner.st).no_speech
     }
 
     /// Sets the release tail ([`TranscriberConfig::release_tail_ms`]), from
@@ -950,12 +1084,13 @@ fn final_info(audio_ms: Option<u32>, short_press_ms: u32, h: Option<&Hypotheses>
     }
 }
 
-fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
+fn handle_line(inner: &Arc<Inner>, st: &mut State, l: HelperLine) {
     let now = now_ms();
     match l {
         HelperLine::Ready { load_ms } => {
             st.readiness = Readiness::Ready { load_ms };
             inner.ready_cv.notify_all();
+            resume_hands_free(inner, st);
         }
         HelperLine::Mic(p) => st.mic = p,
         HelperLine::Hypotheses(h) => st.last_hypotheses = Some(h),
@@ -1103,8 +1238,14 @@ fn handle_line(inner: &Inner, st: &mut State, l: HelperLine) {
                 }
                 let evs = live.session.done(now);
                 send_all(&live, evs);
+                if live.hands_free && live.session.is_failed() {
+                    // It could not record (permission, no input): no retry
+                    // loop; the cause is in take_error.
+                    st.hands_free = false;
+                }
                 // Dropping `live` closes the caller's channel.
             }
+            resume_hands_free(inner, st);
             if st.restarted {
                 // The restarted helper finished a key press: it may restart again.
                 st.restarted = false;
@@ -1369,6 +1510,103 @@ fn samples_of(ms: u32) -> u64 {
     u64::from(ms) * u64::from(crate::audio::SAMPLE_RATE) / 1000
 }
 
+/// Starts a press (a key press or a hands-free run) on the helper: the
+/// press before it, held or in its tail, ends first. `live` is queued only
+/// once the helper was told.
+fn begin(inner: &Arc<Inner>, st: &mut State, live: Live) -> Result<(), VoiceError> {
+    // A refused microphone is not refused here from what the helper said
+    // before: the user may have granted it since. The helper reads the
+    // permission again at each press; a refused press closes its channel
+    // without a final and `take_error` says `NotPermitted`.
+    // A second key down without a key up ends the first press, and a
+    // key down during a release tail ends the tail: the new press
+    // starts clean.
+    inner.key_up(st, false);
+    inner.cut_tail(st);
+    let stepped = st.stepped_feed;
+    let Some(p) = st.proc.as_mut() else {
+        return Err(VoiceError::Runtime("speech helper is not running".into()));
+    };
+    // The test files are read before anything is sent, so a bad file
+    // fails this press cleanly.
+    let played: Option<Arc<[f32]>> = match &inner.input {
+        Input::Microphone => None,
+        Input::Samples(samples) => Some(Arc::clone(samples)),
+        Input::Wavs(w) => Some(Arc::from(w.next_press()?.1)),
+    };
+    match played {
+        None => {
+            write_frame(&p.stdin, &protocol::frame(protocol::MIC_START, &[]))?;
+            st.mic_started += 1;
+        }
+        Some(samples) => {
+            write_frame(
+                &p.stdin,
+                &protocol::frame(protocol::BEGIN, &now_ms().to_le_bytes()),
+            )?;
+            let f = Arc::new(Feed::new(Arc::clone(&p.stdin), stepped));
+            p.feed = Some(Arc::clone(&f));
+            let (chunk, weak) = (inner.chunk, Arc::downgrade(inner));
+            std::thread::spawn(move || feed(samples, chunk, f, weak));
+        }
+    }
+    st.sessions.push_back(live);
+    st.holding = true;
+    st.presses += 1;
+    st.last_partial = None;
+    Ok(())
+}
+
+/// Whether the press held now is a hands-free run.
+fn hands_free_live(st: &State) -> bool {
+    st.holding && st.sessions.back().is_some_and(|l| l.hands_free)
+}
+
+/// Key up for a press taken while muted: its end of utterance and empty
+/// final, then its channel closes.
+fn end_muted_press(st: &mut State) {
+    if let Some((tx, mut session)) = st.muted_press.take() {
+        let now = now_ms();
+        for e in session.key_up(now).into_iter().chain(session.done(now)) {
+            let _ = tx.send(e);
+        }
+    }
+}
+
+/// Starts a hands-free run when it should run and nothing else is on the
+/// helper: on, unmuted, its channel taken, the helper ready and idle.
+fn resume_hands_free(inner: &Arc<Inner>, st: &mut State) {
+    let idle = st.sessions.is_empty() && !st.holding && st.muted_press.is_none();
+    let ready = matches!(st.readiness, Readiness::Ready { .. }) && st.proc.is_some();
+    if !st.hands_free || st.muted || !idle || !ready || st.shutting_down {
+        return;
+    }
+    let Some(out) = st.hands_free_tx.clone() else {
+        return;
+    };
+    if out.send(HandsFreeEvent::Listening(true)).is_err() {
+        // Nobody reads it any more: do not listen for nobody.
+        st.hands_free_tx = None;
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let wake = Arc::clone(&st.wake_phrase);
+    std::thread::spawn(move || crate::hands_free::forward(rx, out, wake));
+    let live = Live {
+        id: 0,
+        tx,
+        session: Session::new(),
+        keep: None,
+        finals: Vec::new(),
+        clip: false,
+        hands_free: true,
+    };
+    // On failure `live` is dropped: the forwarder says Listening(false).
+    if let Err(e) = begin(inner, st, live) {
+        st.last_error = Some(e);
+    }
+}
+
 impl Transcriber for LocalTranscriber {
     fn start(&self) -> Result<Receiver<TranscriptEvent>, VoiceError> {
         let inner = &self.inner;
@@ -1392,67 +1630,44 @@ impl Transcriber for LocalTranscriber {
         if let Readiness::Failed(e) = &st.readiness {
             return Err(e.clone());
         }
-        // A refused microphone is not refused here from what the helper said
-        // before: the user may have granted it since. The helper reads the
-        // permission again at each press; a refused press closes its channel
-        // without a final and `take_error` says `NotPermitted`.
-        // A second key down without a key up ends the first press, and a
-        // key down during a release tail ends the tail: the new press
-        // starts clean.
-        inner.key_up(&mut st, false);
-        inner.cut_tail(&mut st);
-        let stepped = st.stepped_feed;
-        let Some(p) = st.proc.as_mut() else {
-            return Err(VoiceError::Runtime("speech helper is not running".into()));
-        };
-        // The test files are read before anything is sent, so a bad file
-        // fails this press cleanly.
-        let played: Option<Arc<[f32]>> = match &inner.input {
-            Input::Microphone => None,
-            Input::Samples(samples) => Some(Arc::clone(samples)),
-            Input::Wavs(w) => Some(Arc::from(w.next_press()?.1)),
-        };
-        match played {
-            None => {
-                write_frame(&p.stdin, &protocol::frame(protocol::MIC_START, &[]))?;
-                st.mic_started += 1;
-            }
-            Some(samples) => {
-                write_frame(
-                    &p.stdin,
-                    &protocol::frame(protocol::BEGIN, &now_ms().to_le_bytes()),
-                )?;
-                let f = Arc::new(Feed::new(Arc::clone(&p.stdin), stepped));
-                p.feed = Some(Arc::clone(&f));
-                let (chunk, weak) = (inner.chunk, Arc::downgrade(inner));
-                std::thread::spawn(move || feed(samples, chunk, f, weak));
-            }
-        }
+        end_muted_press(&mut st);
         let (tx, rx) = std::sync::mpsc::channel();
-        let id = st.press_seq;
-        st.sessions.push_back(Live {
-            id,
+        if st.muted {
+            // Nothing is captured: the helper is not even told. The key up
+            // gives the press its empty final, as for a press with no speech.
+            inner.key_up(&mut st, false);
+            inner.cut_tail(&mut st);
+            st.no_speech = Some(NoSpeechReason::Muted);
+            st.last_clip = None;
+            st.muted_press = Some((tx, Session::new()));
+            return Ok(rx);
+        }
+        st.no_speech = None;
+        let live = Live {
+            id: st.press_seq,
             tx,
             session: Session::new(),
             keep,
             finals: Vec::new(),
             clip: false,
-        });
-        st.holding = true;
-        st.presses += 1;
+            hands_free: false,
+        };
+        begin(inner, &mut st, live)?;
         st.last_sound = None;
         st.last_capture = None;
         st.last_hypotheses = None;
         st.last_heard = None;
         st.last_final = None;
-        st.last_partial = None;
         st.last_release_tail_ms = None;
         Ok(rx)
     }
 
     fn stop(&self) {
         let mut st = lock(&self.inner.st);
-        self.inner.key_up(&mut st, true);
+        end_muted_press(&mut st);
+        if !hands_free_live(&st) {
+            self.inner.key_up(&mut st, true);
+        }
     }
 
     fn last_utterance_audio(&self) -> Option<AudioClip> {

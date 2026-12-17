@@ -97,6 +97,7 @@ fn info() -> ServeInfo {
         permissions: None,
         settings: None,
         automation: None,
+        hands_free: None,
     }
 }
 
@@ -1251,10 +1252,13 @@ fn settings_host(path: &std::path::Path) -> reflex_app::settings::SettingsHost {
     let config = reflex_app::Config::default();
     reflex_app::settings::SettingsHost {
         config_path: Some(path.to_owned()),
+        config: config.clone(),
         values: (&config).into(),
         fallback_config: config.fallback.clone(),
         log_text: None,
         keep_audio: None,
+        mic_muted: None,
+        hands_free: None,
         build_fallback: None,
         recordings: Box::new(|| Some(2)),
         spend: Box::new(|| Some((0.0, 0.5))),
@@ -1293,10 +1297,11 @@ fn settings_are_read_changed_kept_and_applied_to_the_next_prompt() {
     } else {
         ""
     };
+    let openai = reflex_app::fallback::OPENAI_BUILT_IN;
     assert_eq!(
         line,
         format!(
-            r#"{{"type":"settings","settings":{{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":false,"confirm_countdown_ms":15000,"show_cursor":true,"learn_enabled":false,"speed_mode":"balanced","background_mode":false,{tier2}"show_me":false,"sound_match_enabled":false,"act_early":false,"recordings":2,"spend_today_usd":0.0,"spend_month_usd":0.5}}}}"#
+            r#"{{"type":"settings","settings":{{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":false,"confirm_countdown_ms":15000,"show_cursor":true,"learn_enabled":false,"speed_mode":"balanced","background_mode":false,{tier2}"show_me":false,"sound_match_enabled":false,"act_early":false,"mic_device":"","mic_muted":false,"hands_free":false,"instructions":"","app_notes":{{}},"plan_memory":true,"fallback_provider":"none","openai":{{"label":"lm-studio","base_url":"http://localhost:1234/v1","model":"","output":"lines","input_usd_per_mtok":null,"output_usd_per_mtok":null,"local":true,"key_account":"openai-compatible.lm-studio","built_in":{openai}}},"recordings":2,"spend_today_usd":0.0,"spend_month_usd":0.5}}}}"#
         )
     );
     let t0 = std::time::Instant::now();
@@ -1512,5 +1517,137 @@ fn a_typed_request_while_a_prompt_is_open_declines_it_and_replaces_the_request()
         "{seen:?}"
     );
     assert!(p.world.sent_messages().is_empty());
+    p.quit();
+}
+
+#[test]
+fn replay_runs_a_logged_request_as_a_dry_run_and_says_when_its_words_were_not_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let run = |id: &str, text: &str| reflex_types::RequestRecord {
+        request_id: id.into(),
+        request: text.into(),
+        tier: reflex_types::Tier::Reflex,
+        routine: None,
+        app: None,
+        route: None,
+        request_end_unix_ms: 1_700_000_000_000,
+        first_action_unix_ms: None,
+        done_unix_ms: None,
+        steps_run: 0,
+        steps_skipped: 0,
+        confirmations: 0,
+        ok: true,
+        source: None,
+        dry_run: false,
+        outcome: Some("done".into()),
+    };
+    let store = reflex_log::Store::new(&path);
+    store
+        .append(&reflex_log::Record::from_run(&run("kept", "mute fixture")))
+        .unwrap();
+    store
+        .append(&reflex_log::Record::from_run(&run("blank", "")))
+        .unwrap();
+    let mut i = info();
+    i.log_file = Some(path.display().to_string());
+    let mut p = start_with(ExecMode::Drive, i);
+    p.until("hello", |_| true);
+    p.raw(r#"{"id":"kept","type":"replay"}"#);
+    let seen = p.finished();
+    assert!(
+        seen.iter().any(|m| matches!(
+            m,
+            Out::Status {
+                state: State::Done,
+                dry_run: true,
+                ..
+            }
+        )),
+        "{seen:?}"
+    );
+    assert!(p.world.action_log().is_empty(), "nothing sent");
+    for id in ["blank", "missing"] {
+        p.raw(&format!(r#"{{"id":"{id}","type":"replay"}}"#));
+        let seen = p.until("reply", |m| matches!(m, Out::Reply { .. }));
+        match seen.last() {
+            Some(Out::Reply { text, .. }) => assert!(text.contains("can't be replayed"), "{text}"),
+            _ => unreachable!(),
+        }
+    }
+    assert!(p.world.action_log().is_empty());
+    p.quit();
+}
+
+#[test]
+fn hands_free_says_listening_runs_its_utterance_and_reports_turning_itself_off() {
+    use reflex_app::events::HandsFree;
+    use reflex_types::{TranscriptEvent, TranscriptUpdate};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    let (tx, rx) = mpsc::channel();
+    let mut i = info();
+    let mut host = settings_host(&path);
+    host.values.hands_free = true;
+    i.settings = Some(host);
+    i.hands_free = Some(rx);
+    let mut p = start_with(ExecMode::DryRun, i);
+    let seen = p.until("destinations", |m| matches!(m, Out::Destinations { .. }));
+    assert!(matches!(seen[0], Out::Hello { .. }), "{seen:?}");
+    // No fallback by default: data goes nowhere.
+    assert_eq!(seen.last(), Some(&Out::Destinations { items: vec![] }));
+    tx.send(HandsFree::Listening(true)).unwrap();
+    p.until("listening", |m| *m == Out::Listening { on: true });
+    let ev = |u| TranscriptEvent {
+        at_unix_ms: 1,
+        update: u,
+    };
+    tx.send(HandsFree::Transcript(ev(TranscriptUpdate::EndOfUtterance)))
+        .unwrap();
+    tx.send(HandsFree::Transcript(ev(TranscriptUpdate::final_text(
+        "open the fixture conversation with maria garcia",
+    ))))
+    .unwrap();
+    let done = p.finished();
+    assert!(
+        done.iter().any(|m| matches!(
+            m,
+            Out::Status {
+                state: State::Done,
+                ..
+            }
+        )),
+        "{done:?}"
+    );
+    // The run could not record: hands-free is off in the settings state.
+    tx.send(HandsFree::Listening(false)).unwrap();
+    tx.send(HandsFree::Stopped("microphone permission needed".into()))
+        .unwrap();
+    let seen = p.until("settings", |m| matches!(m, Out::Settings { .. }));
+    assert!(seen.contains(&Out::Listening { on: false }), "{seen:?}");
+    assert!(
+        seen.iter().any(
+            |m| matches!(m, Out::Notice { text } if text.contains("hands-free turned itself off"))
+        ),
+        "{seen:?}"
+    );
+    assert_eq!(settings_of(&seen).hands_free, Some(false));
+    // A setting change sends the destinations again: the fallback on lists
+    // where requests may go (routine pick, spoken forms).
+    p.raw(r#"{"key":"fallback_provider","type":"set_setting","value":"anthropic"}"#);
+    let seen = p.until("destinations", |m| matches!(m, Out::Destinations { .. }));
+    match seen.last() {
+        Some(Out::Destinations { items }) => {
+            assert!(!items.is_empty(), "{items:?}");
+            assert!(items.iter().all(|d| !d.local), "{items:?}");
+            assert!(
+                items
+                    .iter()
+                    .all(|d| d.sends.iter().all(|s| s != "accessibility tree")),
+                "plan_steps is off: no tree is sent: {items:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
     p.quit();
 }

@@ -42,10 +42,11 @@ mod vocab;
 mod yaml;
 
 pub use everyday::{
-    direct_call_names, direct_routines, everyday_routines, short_commands, standard_commands_of,
-    standard_window_routines, system_routine_ids, system_routines, ItemTrust, ScannedShortcut,
-    CLOSE_RISK, EMPTY_TRASH_RISK, LOCK_RISK, SESSION_RISK, SHORT_COMMAND_WORDS, SLEEP_RISK,
-    STANDARD_SEGMENT, SWITCH_BACK_ID, SWITCH_BACK_TRIGGERS, WEB_SEARCH_ID, WEB_SEARCH_URL,
+    direct_call_names, direct_routines, edit_key_ids, everyday_routines, short_commands,
+    standard_commands_of, standard_window_routines, system_routine_ids, system_routines, ItemTrust,
+    ScannedShortcut, CLOSE_RISK, EMPTY_TRASH_RISK, LOCK_RISK, SESSION_RISK, SHORT_COMMAND_WORDS,
+    SLEEP_RISK, STANDARD_SEGMENT, SWITCH_BACK_ID, SWITCH_BACK_TRIGGERS, WEB_SEARCH_ID,
+    WEB_SEARCH_URL,
 };
 pub use lookup::{
     find_app, find_app_in, AppIndex, AppLookup, AppPlaces, FoundAppAdded, IndexedApp,

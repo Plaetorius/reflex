@@ -76,6 +76,10 @@ pub struct ServeInfo {
     /// [`crate::automation`]). `None`: every target is `unknown` and
     /// `request_automation` is an error.
     pub automation: Option<Arc<dyn crate::automation::AutomationProbe>>,
+    /// The hands-free events (see [`crate::events::HandsFree`]): each
+    /// listening change goes out as `listening`, each utterance to the
+    /// session as [`Input::HandsFree`]. `None`: no hands-free.
+    pub hands_free: Option<mpsc::Receiver<crate::events::HandsFree>>,
 }
 
 /// An open prompt: its waiting confirmer, and what the shell said about
@@ -402,7 +406,9 @@ where
     ));
     let confirmer: Arc<dyn Confirmer> =
         Arc::new(ChannelConfirmer::shared(ask_tx, countdown_ms.clone()));
-    let mut settings = info.settings;
+    // Shared with the hands-free reader, which turns the setting off when
+    // hands-free stops itself.
+    let settings = Arc::new(std::sync::Mutex::new(info.settings));
     {
         let (pending, out, context) = (pending.clone(), out_tx.clone(), context.clone());
         std::thread::spawn(move || {
@@ -460,10 +466,16 @@ where
         spend: info.spend.as_ref().map(|f| f()),
         notes: info.notes,
         routes_dir: info.routes_dir,
-        log_file: info.log_file,
+        log_file: info.log_file.clone(),
         speech: info.speech,
         permissions: info.permissions.as_ref().map(|p| p.read()),
     });
+    // Where data may go under this configuration, right after the hello.
+    if let Some(items) = destinations_of(&settings) {
+        let _ = out_tx.send(Out::Destinations { items });
+    }
+    // `replay` reads the request's words from the log the hello names.
+    let replay_log = info.log_file.clone().map(std::path::PathBuf::from);
     let transcriber = parts.transcriber.clone();
     let activations = parts.activations.clone();
     let front = parts.front_phrases.clone();
@@ -512,6 +524,47 @@ where
                 line: text.clone(),
             });
             let _ = out.send(Out::Notice { text });
+        });
+    }
+
+    if let Some(rx) = info.hands_free {
+        let (out, input, settings, pending) = (
+            out_tx.clone(),
+            in_tx.clone(),
+            settings.clone(),
+            pending.clone(),
+        );
+        std::thread::spawn(move || {
+            for ev in rx {
+                match ev {
+                    crate::events::HandsFree::Listening(on) => {
+                        let _ = out.send(Out::Listening { on });
+                    }
+                    // A prompt is never answered hands-free: its words are
+                    // dropped, as is everything said while it is open.
+                    crate::events::HandsFree::Transcript(_)
+                        if pending.lock().is_ok_and(|p| !p.is_empty()) => {}
+                    crate::events::HandsFree::Transcript(ev) => {
+                        if input.send(Input::HandsFree(ev)).is_err() {
+                            return;
+                        }
+                    }
+                    crate::events::HandsFree::Stopped(why) => {
+                        let snapshot = settings.lock().ok().and_then(|mut s| {
+                            s.as_mut().map(|h| {
+                                h.values.hands_free = false;
+                                h.snapshot()
+                            })
+                        });
+                        let _ = out.send(Out::Notice {
+                            text: format!("hands-free turned itself off: {why}"),
+                        });
+                        if let Some(settings) = snapshot {
+                            let _ = out.send(Out::Settings { settings });
+                        }
+                    }
+                }
+            }
         });
     }
 
@@ -635,7 +688,8 @@ where
             // Answered here at once, in any state; a change for the session
             // reaches it between requests.
             In::GetSettings => {
-                let _ = out_tx.send(match &settings {
+                let guard = settings.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = out_tx.send(match guard.as_ref() {
                     Some(h) => Out::Settings {
                         settings: h.snapshot(),
                     },
@@ -646,7 +700,8 @@ where
                 continue;
             }
             In::SetSetting { key, value } => {
-                let Some(host) = settings.as_mut() else {
+                let mut guard = settings.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(host) = guard.as_mut() else {
                     let _ = out_tx.send(Out::Error {
                         message: "set_setting: this engine has no settings".into(),
                     });
@@ -674,6 +729,9 @@ where
                 let _ = out_tx.send(Out::Settings {
                     settings: host.snapshot(),
                 });
+                let _ = out_tx.send(Out::Destinations {
+                    items: host.destinations(),
+                });
                 continue;
             }
             // Recorded here, on the reader's thread, in any state: the
@@ -693,9 +751,12 @@ where
             In::Typed { text } => {
                 // Barge-in: a new typed request replaces the one in
                 // progress; its open prompt is declined.
+                // Marked replaced before the prompt closes: a request that
+                // ends on the declined prompt must already know it was
+                // replaced, or it would show its own final status.
                 if barge.busy() {
-                    close_all(&pending, &out_tx, "cancelled", &context);
                     barge.replace();
+                    close_all(&pending, &out_tx, "cancelled", &context);
                 }
                 Input::Typed(text)
             }
@@ -755,6 +816,11 @@ where
             In::Reload => Input::Reload,
             In::Undo => Input::Undo,
             In::Edit { text } => Input::Edit(text),
+            In::DrawingsClosed => Input::DrawingsClosed,
+            In::Replay { id } => {
+                let stored = crate::replay::stored_text(replay_log.as_deref(), &id);
+                Input::Replay(id, stored)
+            }
             In::PracticeStart { set: None } => Input::PracticeStart,
             In::PracticeStart {
                 set: Some(crate::protocol::PracticeSet::ShortCommands),
@@ -776,4 +842,12 @@ where
     let _ = out_tx.send(Out::Bye);
     let _ = writer_thread.join();
     Ok(())
+}
+
+/// Where data may go, from the settings host; `None` without one.
+fn destinations_of(
+    settings: &std::sync::Mutex<Option<crate::settings::SettingsHost>>,
+) -> Option<Vec<crate::protocol::DestinationInfo>> {
+    let guard = settings.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map(|h| h.destinations())
 }

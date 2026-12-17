@@ -2,10 +2,10 @@
 //! line, hand events to the caller, send its feedback back, re-plan after a
 //! failed check, and keep the session warm across requests.
 
+use crate::context::PlanContext;
 use crate::parser::{LineParser, DEFAULT_MAX_LINE_BYTES, DEFAULT_MAX_STEPS};
 use crate::prompt::{self, TurnLimits};
 use crate::validate::Validator;
-use crate::vocabulary::Vocabulary;
 use crate::wire::{LineError, WireLine};
 use reflex_types::{
     now_unix_ms, AppMap, CancelToken, Feedback, LlmError, LlmProvider, LlmSession, LlmUsage,
@@ -392,11 +392,16 @@ impl Core {
         lock(&self.stats).clone()
     }
 
-    fn validator(&self, request: &PlanRequest) -> Validator {
-        let stored: Option<AppMap> = match (&request.app_map, &self.store, &request.app) {
+    /// The request's app map, else the store's map for its app.
+    fn stored_map(&self, request: &PlanRequest) -> Option<AppMap> {
+        match (&request.app_map, &self.store, &request.app) {
             (None, Some(store), Some(app)) => store.app_map(app).ok().flatten(),
             _ => None,
-        };
+        }
+    }
+
+    fn validator(&self, request: &PlanRequest) -> Validator {
+        let stored = self.stored_map(request);
         let map = request.app_map.as_ref().or(stored.as_ref());
         let v =
             Validator::new(map, &self.config.extra_url_schemes).strict(self.config.require_expect);
@@ -415,7 +420,7 @@ impl Core {
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(PlanEvent) -> Feedback,
         reconnect: bool,
-        vocabulary: Option<&Vocabulary>,
+        context: PlanContext<'_>,
     ) -> Result<LlmUsage, PlanError> {
         let _one_at_a_time = lock(&self.run_lock);
         if let Some(allowed) = &self.config.plan_apps {
@@ -441,7 +446,7 @@ impl Core {
             core: self,
             session: Some(session),
             request,
-            vocabulary,
+            context,
             observer,
             cancel,
             on_event,
@@ -527,7 +532,7 @@ struct Run<'a> {
     core: &'a Core,
     session: Option<Box<dyn LlmSession>>,
     request: &'a PlanRequest,
-    vocabulary: Option<&'a Vocabulary>,
+    context: PlanContext<'a>,
     observer: &'a dyn Observer,
     cancel: &'a CancelToken,
     on_event: &'a mut dyn FnMut(PlanEvent) -> Feedback,
@@ -908,13 +913,29 @@ impl Run<'_> {
         let t0 = Instant::now();
         let tree = self.target_tree();
         let words = self
+            .context
             .vocabulary
             .map(|v| v.lines(tree.as_ref()))
             .unwrap_or_default();
-        let mut text = prompt::user_turn_with_vocabulary(
+        // Only the target app's note: matched on its id and its map's
+        // bundle id.
+        let notes = self.context.instructions.and_then(|i| {
+            let stored = self.core.stored_map(self.request);
+            let bundle = self
+                .request
+                .app_map
+                .as_ref()
+                .or(stored.as_ref())
+                .map(|m| m.bundle_id.clone());
+            i.for_request(self.request.app.as_ref(), bundle.as_deref())
+        });
+        let recent = self.context.memory.map(|m| m.lines()).unwrap_or_default();
+        let mut text = prompt::user_turn_with_context(
             self.request,
             tree.as_ref(),
             &words,
+            notes.as_deref(),
+            &recent,
             self.cfg().limits,
         );
         if let Some(note) = note.filter(|n| !n.is_empty()) {

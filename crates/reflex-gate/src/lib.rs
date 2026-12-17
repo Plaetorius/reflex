@@ -11,14 +11,19 @@
 //!
 //! - `target_label`, for every action;
 //! - selector `title`, `title_contains` and `identifier` of `AxPress`,
-//!   `AxFocus`, `AxSet` and `Click`;
+//!   `AxFocus`, `AxSet`, `Click`, `PointerClick`, `Stroke` and a drag's
+//!   source;
+//! - a drag's drop target selector, against the risk words and the
+//!   drop-target words ([`DROP_TARGET_WORDS`]: Trash, Corbeille, Outbox,
+//!   AirDrop), reported as `drop:<word>`;
 //! - the URL of `Open`, after `%XX` escapes are decoded;
 //! - the name of a `Call`, its argument keys, and its argument values except
 //!   under free-text keys ([`FREE_TEXT_KEYS`]: `text`, `body`, `message` and
 //!   similar), whose values are message content like typed text;
 //! - the item of `Choose`;
-//! - for activating actions (`AxPress`, `Click`, `Choose`, `return`, and
-//!   `space` outside a text input), `context`: the text of the enclosing
+//! - for activating actions (`AxPress`, `Click`, `Choose`, a pointer click
+//!   other than a native context-menu click, a drag, `return`, and `space`
+//!   outside a text input), `context`: the text of the enclosing
 //!   dialog, against the risk words and the dialog-only [`CONTEXT_WORDS`].
 //!
 //! Not scanned: text written by `Type` and the value of `AxSet` (a message may
@@ -49,6 +54,6 @@ pub use normalize::{normalize, normalize_joined};
 pub use surface::{Surface, WEB_AREA_ROLES, WEB_BUNDLE_IDS};
 pub use words::{
     Concept, Lang, AFFIRMATIVE_WORDS, BACK_OUT_WORDS, COLUMN_HEADER_ROLES, CONTEXT_WORDS,
-    FREE_TEXT_KEYS, NAVIGATION_ROLES, REVERSIBLE_PHRASES, RISKY_CHORDS, RISK_WORDS,
-    SAFE_CTRL_CHORDS, SECTION_NOUNS, TEXT_EDIT_CHORDS,
+    DRAWING_ROLES, DROP_TARGET_WORDS, FREE_TEXT_KEYS, NAVIGATION_ROLES, REVERSIBLE_PHRASES,
+    RISKY_CHORDS, RISK_WORDS, SAFE_CTRL_CHORDS, SECTION_NOUNS, TEXT_EDIT_CHORDS,
 };

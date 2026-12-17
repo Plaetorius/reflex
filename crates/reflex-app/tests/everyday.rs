@@ -506,7 +506,10 @@ fn every_sentence_reads_as_its_own_command() {
         reflex_app::everyday::sentence(r, &none, &names, request)
     };
     // Routines whose first step opens their app say what they do.
-    assert_eq!(said("finder.go_downloads", ""), "Open my downloads folder");
+    assert_eq!(
+        said("finder.open_downloads", ""),
+        "Open my downloads folder"
+    );
     assert_eq!(said("mail.new_message", ""), "Write a new email");
     assert_eq!(said("system_settings.sound", ""), "Open sound settings");
     assert_eq!(said("system.mute", "mute"), "Mute");

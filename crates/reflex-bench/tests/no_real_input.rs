@@ -4,6 +4,12 @@
 //! would have to change for that to stop being true: the source naming a
 //! real platform sink, and the manifest pulling in a platform input crate
 //! directly.
+//!
+//! One file may start processes: `src/compare/process.rs`, the real host
+//! of `compare run`, which drives real apps only through other programs
+//! (`reflex run --real`, the human's agent and check commands, `open -b`)
+//! and only after `--i-am-at-the-keyboard`. Every other forbidden name is
+//! still forbidden there.
 
 use std::path::{Path, PathBuf};
 
@@ -31,12 +37,22 @@ fn forbidden() -> Vec<String> {
         ("objc", "2"),
         ("Keychain", "KeySource"),
         ("unsafe", " {"),
-        ("std::process::", "Command"),
     ]
     .iter()
     .map(|(a, b)| format!("{a}{b}"))
     .collect()
 }
+
+/// Names that start a process. Built from pieces like [`forbidden`].
+fn spawning() -> Vec<String> {
+    [("std::process::", "Command"), ("Command::", "new")]
+        .iter()
+        .map(|(a, b)| format!("{a}{b}"))
+        .collect()
+}
+
+/// The one file allowed to start processes.
+const SPAWNING_FILE: &str = "src/compare/process.rs";
 
 #[test]
 fn no_source_file_names_a_real_sink() {
@@ -58,7 +74,27 @@ fn no_source_file_names_a_real_sink() {
                 f.display()
             );
         }
+        if f != &root.join(SPAWNING_FILE) {
+            for word in spawning() {
+                assert!(
+                    !text.contains(&word),
+                    "{} names {word:?}: only {SPAWNING_FILE} may start a process",
+                    f.display()
+                );
+            }
+        }
     }
+}
+
+#[test]
+fn the_spawning_file_exists_and_is_the_only_one() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(root.join(SPAWNING_FILE)).unwrap();
+    assert!(spawning().iter().any(|w| text.contains(w)));
+    // It refuses nothing itself: the refusal lives in the runner, which
+    // checks the flag before the host is touched.
+    let runner = std::fs::read_to_string(root.join("src/compare/run.rs")).unwrap();
+    assert!(runner.contains("--i-am-at-the-keyboard"));
 }
 
 #[test]
@@ -87,6 +123,8 @@ fn the_manifest_has_no_platform_dependency() {
         "serde",
         "serde_json",
         "thiserror",
+        // The comparison task file's parser.
+        "serde_yaml_ng",
     ];
     for d in &deps {
         assert!(allowed.contains(d), "unexpected dependency {d}");

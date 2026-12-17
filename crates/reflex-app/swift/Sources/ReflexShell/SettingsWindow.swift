@@ -11,6 +11,7 @@
 // the menu's path (permission check, stays dry without them).
 
 import AppKit
+import AVFoundation
 import ReflexProtocol
 import ReflexShellCore
 import ServiceManagement
@@ -80,9 +81,38 @@ final class SettingsModel: ObservableObject {
     /// The optional Automation row's states.
     let automation: AutomationModel
 
-    init(center: PermissionCenter, automation: AutomationModel = .shared) {
+    /// "Microphone": the input devices listed now (MicMenu's items need
+    /// the choice too), and the last choice kept on this Mac.
+    /// The engine says hands-free listening is on now.
+    @Published var listeningNow = false
+    /// "Where data can go", from the engine's `destinations`; nil before.
+    @Published var destinations: [Destination]?
+    @Published private(set) var listedDevices: [any AudioInputDevice] = []
+    @Published var rememberedMic: String? = UserDefaults.standard.string(forKey: MicMenu.defaultsKey)
+    let micSource: AudioInputSource
+
+    /// Lists the input devices again (opens no microphone).
+    func refreshMicrophones() {
+        listedDevices = micSource.inputDevices()
+    }
+
+    /// The popup's items for the choice shown.
+    func micChoices(selected: String) -> [MicChoice] {
+        MicMenu.choices(devices: listedDevices, selected: selected)
+    }
+
+    /// A microphone chosen: kept on this Mac and sent to the engine.
+    func chooseMic(_ id: String) {
+        rememberedMic = id
+        UserDefaults.standard.set(id, forKey: MicMenu.defaultsKey)
+        onChange(.micDevice(id))
+    }
+
+    init(center: PermissionCenter, automation: AutomationModel = .shared,
+         micSource: AudioInputSource = SystemMicrophones()) {
         self.center = center
         self.automation = automation
+        self.micSource = micSource
     }
 }
 
@@ -156,6 +186,13 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         }))
         host.frame = NSRect(x: 0, y: 0, width: 520, height: 640)
         window.contentView = host
+        // A microphone plugged in or out: list again.
+        for name in [AVCaptureDevice.wasConnectedNotification, AVCaptureDevice.wasDisconnectedNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard let self, self.window.isVisible else { return }
+                self.model.refreshMicrophones()
+            }
+        }
     }
 
     var isShown: Bool { window.isVisible }
@@ -181,6 +218,16 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     /// The engine refused a settings message (an older engine).
     func refused() { model.session.refused() }
 
+    /// A setting changed from elsewhere (the menu's "Mute microphone"):
+    /// shown until the engine answers.
+    func changedElsewhere(_ c: SettingChange) { model.session.changed(c, at: Date()) }
+
+    /// The engine's `listening`.
+    func setListening(_ on: Bool) { model.listeningNow = on }
+
+    /// The engine's `destinations`.
+    func setDestinations(_ d: [Destination]) { model.destinations = d }
+
     /// A permission state changed elsewhere.
     func permissionsChanged() { model.revision += 1 }
 
@@ -199,6 +246,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         model.motion = MotionPrefs(defaults: .standard)
         model.center.refresh()
         model.loginItem = LoginItem.state
+        model.refreshMicrophones()
         model.now = Date()
         model.revision += 1
     }
@@ -255,6 +303,7 @@ struct SettingsView: View {
                 .padding(.top, 6)
             general
             engine
+            DestinationsSection(items: model.destinations)
             permissions
         }
         .padding(.horizontal, 28)
@@ -327,6 +376,13 @@ struct SettingsView: View {
         return SettingsSection(title: "Requests", note: model.session.note(now: model.now)) {
             SpeedRow(mode: s?.speedMode, choose: { model.onChange(.speedMode($0)) })
             BackgroundRow(on: s?.backgroundMode, set: { model.onChange(.backgroundMode($0)) })
+            MicrophoneRow(model: model, engineValue: s?.micDevice, enabled: enabled)
+            SettingsRow(symbol: "mic.slash", tint: Color(red: 0.90, green: 0.30, blue: 0.30),
+                        title: SettingsText.muteTitle, detail: SettingsText.muteDetail) {
+                toggle(s?.micMuted) { .micMuted($0) }
+            }
+            HandsFreeRow(on: s?.handsFree, listening: model.listeningNow, muted: s?.micMuted ?? false,
+                         set: { model.onChange(.handsFree($0)) })
             SettingsRow(symbol: "hand.point.up.left", tint: Color(red: 0.95, green: 0.55, blue: 0.25),
                         title: "Show me before acting", detail: SettingsText.showMeDetail) {
                 toggle(s?.showMe) { .showMe($0) }
@@ -449,6 +505,85 @@ struct ReadAloudRow: View {
                     detail: "Answers are spoken with this Mac's own voice; nothing leaves this Mac. "
                         + "The microphone stays closed while Reflex speaks, and the talk key stops it.") {
             Toggle("", isOn: $on).toggleStyle(.switch).labelsHidden()
+        }
+    }
+}
+
+/// "Hands-free listening", sent as `hands_free`, with a listening dot while
+/// the engine says it listens.
+struct HandsFreeRow: View {
+    let on: Bool?
+    let listening: Bool
+    let muted: Bool
+    let set: (Bool) -> Void
+
+    var body: some View {
+        SettingsRow(symbol: "waveform", tint: Color(red: 0.20, green: 0.70, blue: 0.45),
+                    title: "Hands-free listening",
+                    detail: SettingsText.handsFree(listening: listening && on == true, muted: muted && on == true)) {
+            HStack(spacing: 8) {
+                if listening && on == true && !muted {
+                    HStack(spacing: 4) {
+                        Circle().fill(Color.green).frame(width: 7, height: 7)
+                        Text("Listening").font(.system(size: 11, weight: .semibold)).foregroundStyle(.green)
+                    }
+                    .fixedSize()
+                    .accessibilityElement(children: .combine)
+                }
+                Toggle("", isOn: Binding(get: { on ?? false }, set: { set($0) }))
+                    .toggleStyle(.switch).labelsHidden()
+                    .disabled(on == nil)
+            }
+        }
+    }
+}
+
+/// "Where data can go": read only, from the engine's `destinations`.
+struct DestinationsSection: View {
+    let items: [Destination]?
+
+    var body: some View {
+        SettingsSection(title: DestinationsText.title, note: items == nil ? DestinationsText.unknown : nil) {
+            if let items, items.isEmpty {
+                SettingsRow(symbol: "lock.laptopcomputer", tint: Color(red: 0.25, green: 0.62, blue: 0.40),
+                            title: DestinationsText.empty, detail: "The engine reports no place it sends data to.") {
+                    EmptyView()
+                }
+            }
+            ForEach(Array((items ?? []).enumerated()), id: \.offset) { _, d in
+                let row = DestinationsText.row(d)
+                SettingsRow(symbol: d.local ? "laptopcomputer" : "network",
+                            tint: d.local ? Color(red: 0.25, green: 0.62, blue: 0.40) : Color(red: 0.30, green: 0.55, blue: 0.90),
+                            title: row.title, detail: row.detail) {
+                    EmptyView()
+                }
+            }
+        }
+    }
+}
+
+/// "Microphone": System default first, then the input devices; sent as
+/// `mic_device` (the device's unique id, "" for the system default).
+/// Disabled until the engine answers, as the other engine settings are.
+struct MicrophoneRow: View {
+    @ObservedObject var model: SettingsModel
+    let engineValue: String?
+    let enabled: Bool
+
+    var body: some View {
+        let selected = MicMenu.shown(engine: engineValue, remembered: model.rememberedMic)
+        let choices = model.micChoices(selected: selected)
+        SettingsRow(symbol: "mic", tint: Color(red: 0.90, green: 0.35, blue: 0.45), title: "Microphone",
+                    detail: MicMenu.detail) {
+            Picker("", selection: Binding(get: { selected }, set: { model.chooseMic($0) })) {
+                ForEach(choices) { c in
+                    Text(c.title).foregroundStyle(c.available ? .primary : .secondary).tag(c.id)
+                }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .frame(maxWidth: 180)
+            .disabled(!enabled)
         }
     }
 }

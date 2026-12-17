@@ -538,6 +538,7 @@ pub fn fixture_parts(
         recorder,
         transcriber: None,
         speech_error: None,
+        mic_muted: None,
         sound_wait: None,
         vocab: None,
         planner: None,
@@ -571,6 +572,7 @@ pub fn fixture_parts(
         learn: Default::default(),
         draw: Default::default(),
         early: Default::default(),
+        plan_context: Default::default(),
     })
 }
 
@@ -740,6 +742,7 @@ pub fn mac_parts(
         recorder,
         transcriber: None,
         speech_error: None,
+        mic_muted: None,
         sound_wait: None,
         vocab: None,
         planner: None,
@@ -792,6 +795,7 @@ pub fn mac_parts(
         },
         // Off until the configuration says so (`act_early`).
         early: Default::default(),
+        plan_context: Default::default(),
     }
 }
 

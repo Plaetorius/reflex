@@ -72,21 +72,27 @@ public struct MenuBarLook: Equatable, Sendable {
     public var dot: Bool
     /// The engine is not running: the cat asleep (closed eyes).
     public var asleep: Bool
+    /// The microphone is muted: a slash across the cat (no dot).
+    public var muted: Bool
 
-    public init(outlined: Bool = false, dot: Bool = false, asleep: Bool = false) {
+    public init(outlined: Bool = false, dot: Bool = false, asleep: Bool = false, muted: Bool = false) {
         self.outlined = outlined
         self.dot = dot
         self.asleep = asleep
+        self.muted = muted
     }
 
-    public static func of(dryRun: Bool, listening: Bool, engineUp: Bool) -> MenuBarLook {
-        MenuBarLook(outlined: dryRun, dot: listening && engineUp, asleep: !engineUp)
+    /// `listening`: the talk key is held, or hands-free listening is on.
+    public static func of(dryRun: Bool, listening: Bool, engineUp: Bool, muted: Bool = false) -> MenuBarLook {
+        let m = muted && engineUp
+        return MenuBarLook(outlined: dryRun, dot: listening && engineUp && !m, asleep: !engineUp, muted: m)
     }
 
     /// The tooltip, in words.
-    public static func toolTip(dryRun: Bool, listening: Bool, engineUp: Bool) -> String {
+    public static func toolTip(dryRun: Bool, listening: Bool, engineUp: Bool, muted: Bool = false) -> String {
         if !engineUp { return "Reflex: the engine is not running" }
         let mode = dryRun ? "dry run (nothing is sent)" : "real input"
+        if muted { return "Reflex: microphone muted, \(mode)" }
         return listening ? "Reflex: listening, \(mode)" : "Reflex: \(mode)"
     }
 
@@ -126,6 +132,22 @@ public struct MenuBarLook: Equatable, Sendable {
             ctx.setBlendMode(.normal)
         }
         ctx.restoreGState()
+        if muted {
+            // A slash across the cat, with a clear edge so it reads.
+            let a = CGPoint(x: 2.5, y: 2), b = CGPoint(x: 15.5, y: 16)
+            ctx.setBlendMode(.clear)
+            ctx.setLineWidth(3.6)
+            ctx.setLineCap(.round)
+            ctx.move(to: a)
+            ctx.addLine(to: b)
+            ctx.strokePath()
+            ctx.setBlendMode(.normal)
+            ctx.setStrokeColor(CGColor(gray: 0, alpha: 1))
+            ctx.setLineWidth(1.6)
+            ctx.move(to: a)
+            ctx.addLine(to: b)
+            ctx.strokePath()
+        }
         if dot {
             ctx.setFillColor(CGColor(gray: 0, alpha: 1))
             ctx.fillEllipse(in: CGRect(x: 18.5, y: 6.5, width: 5, height: 5))

@@ -82,6 +82,21 @@ pub const LOG_OUT: &str = "system.log_out";
 pub const RESTART: &str = "system.restart";
 /// Shut down the Mac. Irreversible: always confirmed ([`call_risk`]).
 pub const SHUT_DOWN: &str = "system.shut_down";
+/// Open the user's Downloads folder in the Finder. The folder is resolved
+/// when the call runs ([`KnownFolder`]), never stored. Checked: the folder
+/// exists, the open succeeded and the Finder came forward.
+pub const FINDER_OPEN_DOWNLOADS: &str = "finder.open_downloads";
+/// Open the user's Documents folder in the Finder.
+pub const FINDER_OPEN_DOCUMENTS: &str = "finder.open_documents";
+/// Open the user's Desktop folder in the Finder.
+pub const FINDER_OPEN_DESKTOP: &str = "finder.open_desktop";
+/// Open the user's home folder in the Finder.
+pub const FINDER_OPEN_HOME: &str = "finder.open_home";
+/// Show the frontmost app's document (its focused window's
+/// `AXDocument`) selected in a Finder window. Fails, with nothing done,
+/// when the app exposes no document or the file is not there; checked by
+/// the Finder coming forward.
+pub const FINDER_REVEAL_DOCUMENT: &str = "finder.reveal_document";
 
 /// Every call [`SystemCalls`] carries out.
 ///
@@ -111,6 +126,11 @@ pub const SYSTEM_CALL_NAMES: &[&str] = &[
     LOG_OUT,
     RESTART,
     SHUT_DOWN,
+    FINDER_OPEN_DOWNLOADS,
+    FINDER_OPEN_DOCUMENTS,
+    FINDER_OPEN_DESKTOP,
+    FINDER_OPEN_HOME,
+    FINDER_REVEAL_DOCUMENT,
 ];
 
 /// Minimize the target app's focused (else main) window.
@@ -132,10 +152,19 @@ pub const APP_HIDE: &str = "app.hide";
 /// accessibility when the menu bar has one, else `cmd+n` translated
 /// through the active keyboard layout. Always confirmed ([`call_risk`]).
 pub const WINDOW_NEW: &str = "window.new";
+/// Copy the target app's selection: its `cmd+c` (translated through the
+/// active keyboard layout), checked by the pasteboard's change count. The
+/// clipboard's contents are never read.
+pub const CLIPBOARD_COPY: &str = "clipboard.copy";
+/// Cut the target app's selection: its `cmd+x`, checked like
+/// [`CLIPBOARD_COPY`].
+pub const CLIPBOARD_CUT: &str = "clipboard.cut";
 
 /// Every call [`WindowCalls`] carries out. Each acts on the step's target
 /// app.
 pub const WINDOW_CALL_NAMES: &[&str] = &[
+    CLIPBOARD_COPY,
+    CLIPBOARD_CUT,
     WINDOW_MINIMIZE,
     WINDOW_RESTORE,
     WINDOW_FULL_SCREEN,
@@ -208,6 +237,33 @@ pub enum MediaKey {
     BrightnessUp,
     /// Display brightness down.
     BrightnessDown,
+}
+
+/// A folder of the user's account that a Finder call opens. Resolved by
+/// the platform when the call runs; no path is stored or logged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KnownFolder {
+    /// Downloads.
+    Downloads,
+    /// Documents.
+    Documents,
+    /// Desktop.
+    Desktop,
+    /// The home folder.
+    Home,
+}
+
+impl KnownFolder {
+    /// The folder a call name opens, if it opens one.
+    pub fn of_call(name: &str) -> Option<KnownFolder> {
+        Some(match name {
+            FINDER_OPEN_DOWNLOADS => KnownFolder::Downloads,
+            FINDER_OPEN_DOCUMENTS => KnownFolder::Documents,
+            FINDER_OPEN_DESKTOP => KnownFolder::Desktop,
+            FINDER_OPEN_HOME => KnownFolder::Home,
+            _ => return None,
+        })
+    }
 }
 
 /// Ending the user's session or the machine's run.
@@ -436,6 +492,20 @@ pub trait SystemControl: Send + Sync {
     fn empty_trash(&self) -> Result<(), ActError>;
     /// Logs out, restarts or shuts down.
     fn end_session(&self, how: SessionEnd) -> Result<(), ActError>;
+    /// Opens `folder`, resolved now, in a Finder window. The default
+    /// cannot (`Unsupported`, nothing done).
+    fn open_folder(&self, folder: KnownFolder) -> Result<(), ActError> {
+        Err(ActError::Unsupported(format!(
+            "no Finder route to open {folder:?}"
+        )))
+    }
+    /// Shows the frontmost app's document selected in the Finder. The
+    /// default cannot (`Unsupported`, nothing done).
+    fn reveal_front_document(&self) -> Result<(), ActError> {
+        Err(ActError::Unsupported(
+            "no route to show a document in the Finder".into(),
+        ))
+    }
 }
 
 /// Carries out the calls of [`SYSTEM_CALL_NAMES`] through a
@@ -520,7 +590,11 @@ impl<C: SystemControl> SystemCalls<C> {
             LOG_OUT => c.end_session(SessionEnd::LogOut),
             RESTART => c.end_session(SessionEnd::Restart),
             SHUT_DOWN => c.end_session(SessionEnd::ShutDown),
-            _ => Err(ActError::Unsupported(format!("no system call {name}"))),
+            FINDER_REVEAL_DOCUMENT => c.reveal_front_document(),
+            _ => match KnownFolder::of_call(name) {
+                Some(folder) => c.open_folder(folder),
+                None => Err(ActError::Unsupported(format!("no system call {name}"))),
+            },
         }
     }
 
@@ -744,7 +818,45 @@ pub trait WindowRoutes {
         let _ = chord;
         Err(ActError::Unsupported(format!("no keyboard route to {app}")))
     }
+    /// The system pasteboard's change count, read now: a number that grows
+    /// each time anything is put on the clipboard. Never its contents. The
+    /// default reads the general pasteboard's count on macOS and cannot
+    /// elsewhere; test doubles answer their own.
+    fn pasteboard_change_count(&self) -> Result<i64, ActError> {
+        #[cfg(target_os = "macos")]
+        {
+            Ok(crate::mac::pasteboard_change_count())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(ActError::Unsupported(
+                "no pasteboard on this platform".into(),
+            ))
+        }
+    }
 }
+
+/// The chord a clipboard call presses, for [`CLIPBOARD_COPY`] and
+/// [`CLIPBOARD_CUT`] (Apple, "Mac keyboard shortcuts",
+/// support.apple.com/en-us/102650).
+pub fn clipboard_chord(name: &str) -> Option<&'static str> {
+    match name {
+        CLIPBOARD_COPY => Some("cmd+c"),
+        CLIPBOARD_CUT => Some("cmd+x"),
+        _ => None,
+    }
+}
+
+/// When the pasteboard's change count is read again after a copy or cut,
+/// from the key press: the app writes the clipboard a moment later. Fixed
+/// reads, not a poll.
+const CLIPBOARD_REREADS: [Duration; 5] = [
+    Duration::ZERO,
+    Duration::from_millis(50),
+    Duration::from_millis(150),
+    Duration::from_millis(400),
+    Duration::from_millis(1000),
+];
 
 /// The title of the menu item `window.new` presses.
 pub const NEW_WINDOW_ITEM: &str = "New Window";
@@ -766,6 +878,13 @@ impl WindowRoutes for FakeWindows {
     fn hide(&self, app: &AppId, timeout: Duration) -> Result<Performed<bool>, WindowError> {
         let closed = std::sync::mpsc::channel().1;
         reflex_ax::perform_hide(self, app, true, &closed, timeout)
+    }
+
+    /// The fake windows have no pasteboard: a test never reads the real one.
+    fn pasteboard_change_count(&self) -> Result<i64, ActError> {
+        Err(ActError::Unsupported(
+            "the fake windows have no pasteboard".into(),
+        ))
     }
 }
 
@@ -839,6 +958,9 @@ impl<W: WindowRoutes> WindowCalls<W> {
             return Err(ActError::Invalid(format!("{name} takes no arguments")));
         }
         let app = app.ok_or_else(|| ActError::Invalid(format!("{name} needs a target app")))?;
+        if let Some(chord) = clipboard_chord(name) {
+            return self.clipboard(app, chord);
+        }
         if name == WINDOW_NEW {
             // The menu item first (a direct route by accessibility); the
             // shortcut only when the menu bar has none.
@@ -852,6 +974,26 @@ impl<W: WindowRoutes> WindowCalls<W> {
             None => self.routes.hide(app, self.timeout).map(|_| ()),
         };
         done.map_err(|e| window_failure(app, &e))
+    }
+
+    /// Copy or cut: the change count first (nothing is pressed when it
+    /// cannot be read), then the chord to the app, then the count read
+    /// again at [`CLIPBOARD_REREADS`]. Unchanged: `Platform` (nothing was
+    /// selected, or the app has no such command), never `Unsupported`, so
+    /// the chord is not pressed twice.
+    fn clipboard(&self, app: &AppId, chord: &str) -> Result<(), ActError> {
+        let before = self.routes.pasteboard_change_count()?;
+        let start = Instant::now();
+        self.routes.press_shortcut(app, chord)?;
+        for mark in CLIPBOARD_REREADS {
+            std::thread::sleep(mark.saturating_sub(start.elapsed()));
+            if self.routes.pasteboard_change_count()? != before {
+                return Ok(());
+            }
+        }
+        Err(ActError::Platform(format!(
+            "nothing reached the clipboard from {app}: is anything selected?"
+        )))
     }
 }
 
@@ -1419,6 +1561,133 @@ mod tests {
             plain.call(WINDOW_NEW, None, &none()),
             Err(ActError::Invalid(_))
         ));
+    }
+
+    /// A keyboard and a pasteboard counter, in memory: a press of a chord
+    /// the "app" handles bumps the count, as an app writing the clipboard
+    /// does. No real pasteboard is read.
+    struct Clip {
+        count: Mutex<i64>,
+        /// Whether the app has a selection to copy or cut.
+        selection: bool,
+        /// Whether the count can be read.
+        readable: bool,
+        log: Mutex<Vec<String>>,
+    }
+
+    impl Clip {
+        fn new(selection: bool) -> Self {
+            Clip {
+                count: Mutex::new(7),
+                selection,
+                readable: true,
+                log: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl WindowRoutes for Clip {
+        fn window(
+            &self,
+            _: &AppId,
+            _: WindowAction,
+            _: Duration,
+        ) -> Result<Performed<WindowState>, WindowError> {
+            unreachable!("no window action here")
+        }
+        fn hide(&self, _: &AppId, _: Duration) -> Result<Performed<bool>, WindowError> {
+            unreachable!("no hide here")
+        }
+        fn press_shortcut(&self, app: &AppId, chord: &str) -> Result<(), ActError> {
+            self.log.lock().unwrap().push(format!("{app} keys {chord}"));
+            if self.selection {
+                *self.count.lock().unwrap() += 1;
+            }
+            Ok(())
+        }
+        fn pasteboard_change_count(&self) -> Result<i64, ActError> {
+            if !self.readable {
+                return Err(ActError::Unsupported("unreadable".into()));
+            }
+            Ok(*self.count.lock().unwrap())
+        }
+    }
+
+    #[test]
+    fn copy_and_cut_press_their_chord_and_are_checked_by_the_change_count() {
+        let app = notes();
+        for (name, chord) in [(CLIPBOARD_COPY, "cmd+c"), (CLIPBOARD_CUT, "cmd+x")] {
+            assert!(WindowCalls::<Clip>::handles(name));
+            assert_eq!(clipboard_chord(name), Some(chord));
+            assert_eq!(call_risk(name), None, "{name}");
+            let c = WindowCalls::new(Clip::new(true));
+            c.call(name, Some(&app), &none()).unwrap();
+            assert_eq!(
+                *c.routes().log.lock().unwrap(),
+                vec![format!("notes keys {chord}")]
+            );
+            // Nothing selected: the count stays, the step fails visibly and
+            // the chord was pressed once, never again.
+            let c = WindowCalls::new(Clip::new(false));
+            let e = c.call(name, Some(&app), &none()).unwrap_err();
+            assert!(matches!(e, ActError::Platform(_)), "{e:?}");
+            assert_eq!(c.routes().log.lock().unwrap().len(), 1);
+            // A count that cannot be read: nothing is pressed.
+            let c = WindowCalls::new(Clip {
+                readable: false,
+                ..Clip::new(true)
+            });
+            assert!(matches!(
+                c.call(name, Some(&app), &none()),
+                Err(ActError::Unsupported(_))
+            ));
+            assert!(c.routes().log.lock().unwrap().is_empty());
+            // No target app, or an argument: nothing is pressed either.
+            assert!(matches!(
+                c.call(name, None, &none()),
+                Err(ActError::Invalid(_))
+            ));
+        }
+        // The fake windows alone have no pasteboard: nothing read, nothing
+        // pressed.
+        let plain = WindowCalls::new(FakeWindows::new().with_app("notes", vec![]));
+        assert!(matches!(
+            plain.call(CLIPBOARD_COPY, Some(&app), &none()),
+            Err(ActError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn finder_calls_open_known_folders_and_the_front_document_only_where_supported() {
+        let names = [
+            (FINDER_OPEN_DOWNLOADS, KnownFolder::Downloads),
+            (FINDER_OPEN_DOCUMENTS, KnownFolder::Documents),
+            (FINDER_OPEN_DESKTOP, KnownFolder::Desktop),
+            (FINDER_OPEN_HOME, KnownFolder::Home),
+        ];
+        for (name, folder) in names {
+            assert_eq!(KnownFolder::of_call(name), Some(folder));
+            assert!(SystemCalls::<Fake>::handles(name));
+            assert_eq!(call_risk(name), None);
+        }
+        assert_eq!(KnownFolder::of_call(EMPTY_TRASH), None);
+        assert_eq!(call_risk(FINDER_REVEAL_DOCUMENT), None);
+        // The fake has no Finder route: the defaults refuse, nothing done.
+        let c = calls(0.5, false);
+        for name in names
+            .iter()
+            .map(|(n, _)| *n)
+            .chain([FINDER_REVEAL_DOCUMENT])
+        {
+            assert!(matches!(
+                c.call(name, &none()),
+                Err(ActError::Unsupported(_))
+            ));
+            let mut args = none();
+            args.insert("path".into(), "/tmp".into());
+            assert!(matches!(c.call(name, &args), Err(ActError::Invalid(_))));
+        }
+        assert!(log(&c).is_empty());
     }
 
     /// An Automation fake: a status per call, prompts and starts counted.

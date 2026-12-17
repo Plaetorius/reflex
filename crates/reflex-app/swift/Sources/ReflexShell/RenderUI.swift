@@ -25,6 +25,18 @@ private final class FakePermissions: PermissionSystem {
     func openSettings(_ p: Permission) {}
 }
 
+/// Made-up microphones for the Settings renders: no device is listed.
+private struct FakeMicrophones: AudioInputSource {
+    struct Device: AudioInputDevice {
+        let uniqueID: String
+        let localizedName: String
+    }
+    func inputDevices() -> [any AudioInputDevice] {
+        [Device(uniqueID: "built-in", localizedName: "MacBook Pro Microphone"),
+         Device(uniqueID: "usb-1", localizedName: "USB Microphone")]
+    }
+}
+
 @MainActor
 enum RenderUI {
     static func run(arguments: [String]) -> Int32 {
@@ -185,14 +197,39 @@ enum RenderUI {
                 }
             }
             // Show-me: the ball resting under the element, the ring, the
-            // label and the step; tied to the cat, and the free ball; on a
-            // plain and a busy background.
+            // label and the step badge; tied to the cat, and the free ball;
+            // on a plain and a busy background. Then step 2 of 3 just after
+            // it arrived: the arrow from step 1's element, its ring fading.
             for (label, tied) in [("tied", true), ("free", false)] {
                 for busy in [false, true] {
-                    let v = showMeView(tied: tied, dark: scheme == .dark)
-                    let name = "showme-\(label)-\(schemeName)\(busy ? "-busy" : "").png"
+                    for next in [false, true] {
+                        let v = showMeView(tied: tied, dark: scheme == .dark, nextStep: next)
+                        let name = "showme-\(label)\(next ? "-step2" : "")-\(schemeName)\(busy ? "-busy" : "").png"
+                        if write(view: v, appearance: appearance, dark: scheme == .dark, busy: busy,
+                                 to: dir.appendingPathComponent(name)) { written += 1 }
+                    }
+                }
+            }
+            // Shapes: numbered steps across elements (a box, a loop with its
+            // label, an arrow with its label, a label alone), drawn in and
+            // part-way in, with the X that closes them shown on hover.
+            for (label, t) in [("whole", 2.0), ("drawing", 0.3)] {
+                for busy in [false, true] {
+                    let v = shapesView(since: t)
+                    let name = "shapes-\(label)-\(schemeName)\(busy ? "-busy" : "").png"
                     if write(view: v, appearance: appearance, dark: scheme == .dark, busy: busy,
                              to: dir.appendingPathComponent(name)) { written += 1 }
+                }
+            }
+            // The pill's face muted, and listening hands-free.
+            for (label, muted, handsFree) in [("muted", true, false), ("hands-free", false, true)] {
+                let panel = TypePanel(renderMode: true)
+                panel.prepareRender(expanded: false, text: "", result: nil, hover: false, mode: .real, face: true,
+                                    buddy: .idle, muted: muted, handsFree: handsFree)
+                for scale: CGFloat in [2, 4] {
+                    let name = "pill-\(label)-\(schemeName)\(scale == 2 ? "" : "-2x").png"
+                    if write(view: panel.renderView, appearance: appearance, dark: scheme == .dark,
+                             to: dir.appendingPathComponent(name), scale: scale) { written += 1 }
                 }
             }
             // "Draw around": the loop mid-draw, whole with its label, the
@@ -244,6 +281,29 @@ enum RenderUI {
                             title: "Start before I finish speaking", detail: SettingsText.actEarlyDetail) {
                 Toggle("", isOn: .constant(false)).toggleStyle(.switch).labelsHidden()
             }, "act-early-off")
+            row(SettingsRow(symbol: "mic.slash", tint: Color(red: 0.90, green: 0.30, blue: 0.30),
+                            title: SettingsText.muteTitle, detail: SettingsText.muteDetail) {
+                Toggle("", isOn: .constant(true)).toggleStyle(.switch).labelsHidden()
+            }, "mute-on")
+            row(HandsFreeRow(on: false, listening: false, muted: false, set: { _ in }), "hands-free-off")
+            row(HandsFreeRow(on: true, listening: true, muted: false, set: { _ in }), "hands-free-listening")
+            row(HandsFreeRow(on: true, listening: false, muted: true, set: { _ in }), "hands-free-muted")
+            row(DestinationsSection(items: nil), "destinations-unknown")
+            row(DestinationsSection(items: []), "destinations-empty")
+            row(DestinationsSection(items: [
+                Destination(name: "Speech recognition", host: "", local: true, sends: ["audio"]),
+                Destination(name: "Cloud fallback", host: "api.example.com", local: false,
+                            sends: ["request text", "routine names"]),
+            ]), "destinations-list")
+            do {
+                let mics = SettingsModel(center: PermissionCenter(system: FakePermissions(granted: true)),
+                                         micSource: FakeMicrophones())
+                mics.refreshMicrophones()
+                row(MicrophoneRow(model: mics, engineValue: "", enabled: true), "microphone-default")
+                row(MicrophoneRow(model: mics, engineValue: "usb-1", enabled: true), "microphone-usb")
+                row(MicrophoneRow(model: mics, engineValue: "unplugged", enabled: true), "microphone-unplugged")
+                row(MicrophoneRow(model: mics, engineValue: nil, enabled: false), "microphone-unknown")
+            }
             do {
                 var d = RequestDisplay()
                 let panel = TypePanel(renderMode: true)
@@ -335,7 +395,9 @@ enum RenderUI {
                 let view = PracticeView(model: vm, solidBackground: true).environment(\.colorScheme, scheme)
                 if write(swiftUI: view, to: dir.appendingPathComponent("practice-\(label)-\(schemeName).png")) { written += 1 }
             }
-            let settings = SettingsModel(center: PermissionCenter(system: FakePermissions(granted: true)))
+            let settings = SettingsModel(center: PermissionCenter(system: FakePermissions(granted: true)),
+                                         micSource: FakeMicrophones())
+            settings.refreshMicrophones()
             settings.mode = .real
             let sv = SettingsView(model: settings, toggleLogin: { _ in }, solidBackground: true)
                 .environment(\.colorScheme, scheme)
@@ -391,6 +453,8 @@ enum RenderUI {
             ("dry", .of(dryRun: true, listening: false, engineUp: true)),
             ("dry-listening", .of(dryRun: true, listening: true, engineUp: true)),
             ("off", .of(dryRun: false, listening: false, engineUp: false)),
+            ("muted", .of(dryRun: false, listening: true, engineUp: true, muted: true)),
+            ("dry-muted", .of(dryRun: true, listening: false, engineUp: true, muted: true)),
         ]
         for dark in [false, true] {
             for scale in [2, 8] {
@@ -665,7 +729,9 @@ enum RenderUI {
     /// A screen-like canvas: a window with a few buttons, the pill at the
     /// bottom with its cat, and show-me pointing at "Send" (step 1 of 3):
     /// the ball at rest below it, the ring round it, the caption.
-    static func showMeView(tied: Bool, dark: Bool) -> NSView {
+    /// `nextStep`: step 2 of 3 instead, the arrow from "Attach" (step 1)
+    /// drawn whole, the old ring part faded.
+    static func showMeView(tied: Bool, dark: Bool, nextStep: Bool = false) -> NSView {
         let canvas = CGSize(width: 640, height: 360)
         let box = NSView(frame: NSRect(origin: .zero, size: canvas))
         let window = FakeWindow(frame: NSRect(x: 150, y: 150, width: 420, height: 170))
@@ -698,7 +764,16 @@ enum RenderUI {
         v.ballScale = frame.scale
         v.angle = run.angle
         v.ring = send
-        v.label = ShowMe.caption(Annotation(x: 0, y: 0, w: 1, h: 1, label: "Send", step: 1, total: 3))
+        let a = Annotation(x: 0, y: 0, w: 1, h: 1, label: "Send", step: nextStep ? 2 : 1, total: 3)
+        v.label = ShowMe.label(a)
+        v.badge = StepBadge.text(step: a.step, total: a.total)
+        if nextStep {
+            let attach = window.attach.offsetBy(dx: window.frame.minX, dy: window.frame.minY)
+            v.prevRing = attach
+            v.arrow = StepArrow(from: attach, to: send, within: CGRect(origin: .zero, size: canvas))
+            v.arrowProgress = 1
+            v.arrowAlpha = StepArrowTiming.alpha(since: 1.25)
+        }
         v.strand = tied ? line.points : tail.points
         if tied { v.occluder = tie.pill }
         panel.prepareRender(expanded: false, text: "", result: nil, hover: false, mode: .real, face: true, buddy: .idle,
@@ -706,6 +781,48 @@ enum RenderUI {
         pill.frame.origin = CGPoint(x: 40, y: 16)
         if tied { box.addSubview(pill) }
         box.addSubview(v)
+        return box
+    }
+
+    /// A screen-like canvas with shapes over a window: step 1 a box round
+    /// "Attach", step 2 a loop round "Send" with its label, an arrow from
+    /// "Emoji" to the text with a label, and a label alone; `since`
+    /// seconds after they came. The X shows over the loop, as on hover.
+    static func shapesView(since: Double) -> NSView {
+        let canvas = CGSize(width: 640, height: 360)
+        let box = NSView(frame: NSRect(origin: .zero, size: canvas))
+        let window = FakeWindow(frame: NSRect(x: 150, y: 150, width: 420, height: 170))
+        box.addSubview(window)
+        func onCanvas(_ r: CGRect) -> CGRect { r.offsetBy(dx: window.frame.minX, dy: window.frame.minY) }
+        let attach = onCanvas(window.attach), send = onCanvas(window.send)
+        let emoji = onCanvas(CGRect(x: 100, y: 14, width: 76, height: 26))
+        // Shapes in the engine's space (y down) on a canvas-sized "screen".
+        let h = Double(canvas.height)
+        func engine(_ r: CGRect) -> (Double, Double, Double, Double) {
+            (Double(r.minX), h - Double(r.maxY), Double(r.width), Double(r.height))
+        }
+        let screens = [(frame: CGRect(origin: .zero, size: canvas), visible: CGRect(x: 0, y: 0, width: canvas.width,
+                                                                                    height: canvas.height - 24))]
+        var list: [ScreenShape] = []
+        let (ax, ay, aw, ah) = engine(attach)
+        list.append(ScreenShape(id: "1", kind: .box, x: ax, y: ay, w: aw, h: ah, number: 1))
+        let (sx, sy, sw, sh) = engine(send)
+        list.append(ScreenShape(id: "2", kind: .circle, x: sx, y: sy, w: sw, h: sh, label: "Send", number: 2))
+        let (ex, ey, ew, eh) = engine(emoji)
+        list.append(ScreenShape(id: "3", kind: .arrow, x: ex, y: ey, w: ew, h: eh, toX: 330, toY: 70, label: "Then here"))
+        list.append(ScreenShape(id: "4", kind: .label, x: 40, y: 300, w: 0, h: 0, label: "3 steps"))
+        // Dropped: in the menu-bar strip.
+        list.append(ScreenShape(id: "5", kind: .box, x: 300, y: 2, w: 40, h: 16, number: 9))
+        let v = ShapesView(frame: NSRect(origin: .zero, size: canvas))
+        let placed = list.compactMap { ShapeGeometry.place($0, mainHeight: canvas.height, screens: screens) }
+        v.shapes = placed.map { p in
+            (p, ShapeTiming.progress(p.kind, since: since, reduced: false), ShapeTiming.alpha(since: since, reduced: false))
+        }
+        box.addSubview(v)
+        if since > 1, let loop = placed.first(where: { $0.kind == .circle }) {
+            let x = CloseHover.xRect(for: loop.extent, area: screens[0].visible)
+            box.addSubview(CloseXView(frame: x))
+        }
         return box
     }
 
@@ -847,6 +964,7 @@ enum RenderUI {
     final class FakeWindow: NSView {
         /// The Send button's frame in this view.
         var send: CGRect { CGRect(x: bounds.width - 92, y: 14, width: 76, height: 26) }
+        var attach: CGRect { CGRect(x: 16, y: 14, width: 76, height: 26) }
         override func draw(_ dirtyRect: NSRect) {
             let b = bounds
             let shape = NSBezierPath(roundedRect: b, xRadius: 10, yRadius: 10)
@@ -876,7 +994,7 @@ enum RenderUI {
                 let s = t.size()
                 t.draw(at: NSPoint(x: r.midX - s.width / 2, y: r.midY - s.height / 2))
             }
-            button(CGRect(x: 16, y: 14, width: 76, height: 26), "Attach", prominent: false)
+            button(attach, "Attach", prominent: false)
             button(CGRect(x: 100, y: 14, width: 76, height: 26), "Emoji", prominent: false)
             button(send, "Send", prominent: true)
         }

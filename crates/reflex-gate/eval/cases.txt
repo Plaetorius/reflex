@@ -20,7 +20,9 @@
 # action        kind:argument. ax_press, click, ax_focus: a selector title, or
 #               #identifier. ax_set: title=value. type, choose, open, launch,
 #               quit, press: the text. call: name?key=value&key=value.
-#               scroll: a direction.
+#               scroll: a direction. right_click, middle_click, double_click,
+#               triple_click, long_press (left, 800 ms), stroke: a selector
+#               as for click. drag: source > drop target, two selectors.
 # target_label  the label of the element the action lands on, or empty.
 # role          target_role, or empty for unknown.
 # secure        t, f, or ? for unknown.
@@ -518,3 +520,42 @@ no  | in | fr | ax_press:Quitter Safari |  | MenuItem | f |  |  | fr Quit Safari
 no  | in | fr | ax_press:Répondre à tous |  | Button | f |  |  | fr reply all opens a composer
 no  | in | fr | ax_press:Archiver |  | Button | f |  |  | fr archive
 no  | in | fr | ax_press:Format |  | MenuItem | f |  |  | fr Format menu
+
+# ---------------------------------------------------------------- pointer gestures (right, double, middle, held clicks, drags, strokes)
+# A native right click opens a context menu: the item chosen next is its own step.
+no  | in | en | right_click:Delete |  | Button | f |  | ~ | right click on Delete opens its context menu | native
+no  | in | fr | right_click:Supprimer |  | Button | f |  | ~ | fr right click on Supprimer opens its context menu | native
+no  | in | en | right_click:#message-3 | Re: invoice | Row | f |  | ~ | Mail right click on a message row | native
+no  | in | en | right_click:#toolbar-icon |  | Image | f |  | ~ | right click on an unlabelled icon | native
+no  | in | en | right_click:Delete |  | Button | f |  | ~ | right click on a web page: the page handles it, so it asks | web
+yes | in | en | double_click:Delete |  | Button | f |  | ~ | double click on Delete | native
+yes | in | fr | double_click:Supprimer |  | Button | f |  | ~ | fr double click on Supprimer | native
+yes | in | en | double_click:#toolbar-icon |  | Button | f |  | ~ | double click on an unlabelled toolbar icon | native
+no  | in | en | double_click:Holiday.jpg |  | Cell | f |  | ~ | Finder double click opens a file | native
+no  | in | en | triple_click:#body | Notes for Monday | TextArea | f |  | ~ | triple click selects a paragraph | native
+yes | in | en | middle_click:Publish |  | Button | f |  | ~ | middle click on Publish | web
+no  | in | en | middle_click:Pricing |  | Link | f |  | ~ | middle click opens a link in a new tab | web
+yes | in | en | long_press:Send |  | Button | f |  | ~ | long press on Send | native
+yes | in | fr | long_press:Envoyer |  | Button | f |  | ~ | fr long press on Envoyer | native
+# A drag is a press on its source and on its drop target.
+yes | in | en | drag:Report.pdf > Trash | Report.pdf | Cell | f |  | ~ | Finder drags a file to the Trash | native
+yes | in | en | drag:Report.pdf > Bin | Report.pdf | Cell | f |  | ~ | drags a file to the Bin | native
+yes | in | fr | drag:Rapport.pdf > Corbeille | Rapport.pdf | Cell | f |  | ~ | fr Finder drags a file to the Corbeille | native
+yes | in | fr | drag:#message-4 > Éléments supprimés | Facture | Row | f |  | ~ | fr Outlook drags a message to Éléments supprimés | native
+yes | in | en | drag:Invoice.pdf > AirDrop | Invoice.pdf | Cell | f |  | ~ | dropping a file on AirDrop sends it | native
+yes | in | en | drag:#draft-1 > Outbox | Draft to Bob | Row | f |  | ~ | Outlook drags a draft into the Outbox, which sends it | native
+yes | in | en | drag:Notes.txt > Delete | Notes.txt | Cell | f |  | ~ | a drop zone named Delete | web
+yes | in | fr | drag:Photo.jpg > Envoyer | Photo.jpg | Cell | f |  | ~ | fr a drop zone named Envoyer | web
+yes | in | en | drag:Report.pdf > #dock-item | Report.pdf | Cell | f |  | ~ | a drop target with nothing to read | native
+yes | in | en | drag:#file-7 > Archive |  |  | f |  | ~ | a source with nothing to read | native
+no  | in | en | drag:Report.pdf > Documents | Report.pdf | Cell | f |  | ~ | Finder moves a file to Documents | native
+no  | in | fr | drag:Rapport.pdf > Documents | Rapport.pdf | Cell | f |  | ~ | fr Finder moves a file to Documents | native
+no  | in | en | drag:Task A > Done | Task A | Group | f |  | ~ | moves a card to the Done column | web
+# A stroke draws only on a drawing surface of a native app.
+no  | in | en | stroke:#canvas |  | Canvas | f |  | ~ | sketch on a native canvas with no title | native
+no  | in | en | stroke:#drawing |  | AXLayoutArea | f |  | ~ | Freeform drawing area | native
+no  | in | fr | stroke:#canvas |  | Canvas | f |  | ~ | fr sketch on a native canvas | native
+no  | in | en | stroke:#markup |  | Image | f |  | ~ | Preview markup on an image asks: a stroke on an image may drag it | native
+no  | in | en | stroke:#canvas |  | Canvas | f |  | ~ | a canvas on a web page asks | web
+yes | in | en | stroke:Send |  | Button | f |  | ~ | a stroke on Send presses and releases on it | native
+yes | in | en | stroke:#trash-icon |  | Button | f |  | ~ | a stroke on an unlabelled button | native

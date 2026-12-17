@@ -83,6 +83,8 @@ pub const kCGKeyboardEventKeycode: CGEventField = 9;
 pub const kCGEventSourceUserData: CGEventField = 42;
 pub const kCGMouseEventClickState: CGEventField = 1;
 pub const kCGMouseButtonLeft: CGMouseButton = 0;
+pub const kCGMouseButtonRight: CGMouseButton = 1;
+pub const kCGMouseButtonCenter: CGMouseButton = 2;
 
 pub const kCFNumberSInt32Type: CFNumberType = 3;
 

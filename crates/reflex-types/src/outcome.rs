@@ -72,6 +72,10 @@ pub const PLAN_NOT_ALLOWED: &str = "plan_not_allowed";
 /// (or let it time out): nothing ran, nothing was learned (D38).
 pub const PICK_DECLINED: &str = "pick_declined";
 
+/// A new press or typed request replaced the request while it was in
+/// progress (barge-in): it was stopped, and what it had done stays done.
+pub const REPLACED: &str = "replaced";
+
 /// The kinds the executor itself can end with.
 pub const EXECUTOR: &[&str] = &[
     DONE,
@@ -118,6 +122,7 @@ pub const ALL: &[&str] = &[
     MIC_NOT_PERMITTED,
     PICK_DECLINED,
     PLAN_NOT_ALLOWED,
+    REPLACED,
 ];
 
 #[cfg(test)]

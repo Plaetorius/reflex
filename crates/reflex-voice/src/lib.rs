@@ -50,6 +50,7 @@ pub mod audio;
 pub mod commands;
 pub mod exemplars;
 pub mod fake;
+pub mod hands_free;
 pub mod keep;
 pub mod locate;
 pub mod phrase_guard;
@@ -59,6 +60,7 @@ pub mod session;
 pub mod test_audio;
 mod transcriber;
 
+pub use hands_free::{HandsFreeEvent, NoSpeechReason};
 pub use keep::PracticeKeep;
 pub use protocol::{CaptureTiming, Hypotheses, MicPermission};
 pub use reflex_types::{

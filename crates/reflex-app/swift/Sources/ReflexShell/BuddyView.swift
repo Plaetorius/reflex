@@ -12,6 +12,11 @@ final class BuddyView: NSView {
     var pose = BuddyPose() { didSet { if pose != oldValue { needsDisplay = true } } }
     /// Dry run: the same silhouette as a quiet dashed outline.
     var dry = false { didSet { if dry != oldValue { needsDisplay = true } } }
+    /// The microphone is muted: a small slashed-microphone badge.
+    var muted = false { didSet { if muted != oldValue { needsDisplay = true } } }
+    /// Hands-free listening is on now (and not muted): a small green
+    /// listening badge.
+    var handsFree = false { didSet { if handsFree != oldValue { needsDisplay = true } } }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -92,6 +97,26 @@ final class BuddyView: NSView {
                 .font: NSFont.systemFont(ofSize: 7, weight: .bold),
                 .foregroundColor: NSColor.secondaryLabelColor])
             z.draw(at: CGPoint(x: c.x + 9.5, y: c.y + 5))
+        }
+
+        // Muted, or listening hands-free: a small badge at the bottom right.
+        if muted || handsFree {
+            let d: CGFloat = 11
+            let r = NSRect(x: bounds.maxX - d - 0.5, y: bounds.midY - 11, width: d, height: d)
+            let fill = muted ? NSColor.systemRed : NSColor.systemGreen
+            fill.setFill()
+            NSBezierPath(ovalIn: r).fill()
+            NSColor.white.withAlphaComponent(0.9).setStroke()
+            let ring = NSBezierPath(ovalIn: r)
+            ring.lineWidth = 0.8
+            ring.stroke()
+            let name = muted ? "mic.slash.fill" : "waveform"
+            let cfg = NSImage.SymbolConfiguration(pointSize: 6.5, weight: .bold)
+                .applying(.init(paletteColors: [.white]))
+            if let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg) {
+                let s = img.size
+                img.draw(in: NSRect(x: r.midX - s.width / 2, y: r.midY - s.height / 2, width: s.width, height: s.height))
+            }
         }
     }
 }

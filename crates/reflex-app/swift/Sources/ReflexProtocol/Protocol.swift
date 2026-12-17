@@ -134,6 +134,15 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
     /// Start before I finish speaking (`act_early`); nil from an engine
     /// that does not say.
     public var actEarly: Bool?
+    /// The microphone (`mic_device`): an input device's unique id, "" for
+    /// the system default; nil from an engine that does not say.
+    public var micDevice: String?
+    /// The microphone muted (`mic_muted`); nil from an engine that does
+    /// not say.
+    public var micMuted: Bool?
+    /// Hands-free listening (`hands_free`): acts only on speech that starts
+    /// with "Reflex"; nil from an engine that does not say.
+    public var handsFree: Bool?
     /// How many voice recordings are kept on this Mac.
     public var recordings: UInt64?
     public var spendTodayUsd: Double?
@@ -153,6 +162,9 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         case showMe = "show_me"
         case soundMatchEnabled = "sound_match_enabled"
         case actEarly = "act_early"
+        case micDevice = "mic_device"
+        case micMuted = "mic_muted"
+        case handsFree = "hands_free"
         case recordings
         case spendTodayUsd = "spend_today_usd"
         case spendMonthUsd = "spend_month_usd"
@@ -162,7 +174,7 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
                 confirmCountdownMs: UInt64, showCursor: Bool? = nil, speedMode: SpeedMode? = nil,
                 backgroundMode: Bool? = nil, learnEnabled: Bool? = nil, tier2Enabled: Bool? = nil,
                 showMe: Bool? = nil, soundMatchEnabled: Bool? = nil, actEarly: Bool? = nil,
-                recordings: UInt64? = nil,
+                micDevice: String? = nil, micMuted: Bool? = nil, handsFree: Bool? = nil, recordings: UInt64? = nil,
                 spendTodayUsd: Double? = nil, spendMonthUsd: Double? = nil) {
         self.showCursor = showCursor
         self.speedMode = speedMode
@@ -172,6 +184,9 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         self.showMe = showMe
         self.soundMatchEnabled = soundMatchEnabled
         self.actEarly = actEarly
+        self.micDevice = micDevice
+        self.micMuted = micMuted
+        self.handsFree = handsFree
         self.keepAudio = keepAudio
         self.logText = logText
         self.menusEnabled = menusEnabled
@@ -205,6 +220,9 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         showMe = try? c.decodeIfPresent(Bool.self, forKey: .showMe)
         soundMatchEnabled = try? c.decodeIfPresent(Bool.self, forKey: .soundMatchEnabled)
         actEarly = try? c.decodeIfPresent(Bool.self, forKey: .actEarly)
+        micDevice = try? c.decodeIfPresent(String.self, forKey: .micDevice)
+        micMuted = try? c.decodeIfPresent(Bool.self, forKey: .micMuted)
+        handsFree = try? c.decodeIfPresent(Bool.self, forKey: .handsFree)
         recordings = try? count(.recordings)
         spendTodayUsd = try? c.decodeIfPresent(Double.self, forKey: .spendTodayUsd)
         spendMonthUsd = try? c.decodeIfPresent(Double.self, forKey: .spendMonthUsd)
@@ -228,6 +246,9 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         case .showMe(let v): s.showMe = v
         case .soundMatchEnabled(let v): s.soundMatchEnabled = v
         case .actEarly(let v): s.actEarly = v
+        case .micDevice(let v): s.micDevice = v
+        case .micMuted(let v): s.micMuted = v
+        case .handsFree(let v): s.handsFree = v
         }
         return s
     }
@@ -257,6 +278,13 @@ public enum SettingChange: Equatable, Sendable {
     case soundMatchEnabled(Bool)
     /// Settings, "Start before I finish speaking".
     case actEarly(Bool)
+    /// Settings, "Microphone": an input device's unique id
+    /// (AVCaptureDevice.uniqueID), "" for the system default.
+    case micDevice(String)
+    /// The menu's and Settings' "Mute microphone".
+    case micMuted(Bool)
+    /// Settings, "Hands-free listening".
+    case handsFree(Bool)
 
     /// The `key` on the wire.
     public var key: String {
@@ -274,6 +302,9 @@ public enum SettingChange: Equatable, Sendable {
         case .showMe: return "show_me"
         case .soundMatchEnabled: return "sound_match_enabled"
         case .actEarly: return "act_early"
+        case .micDevice: return "mic_device"
+        case .micMuted: return "mic_muted"
+        case .handsFree: return "hands_free"
         }
     }
 }
@@ -375,6 +406,75 @@ public struct CircleFrame: Equatable, Sendable {
         self.y = y
         self.w = w
         self.h = h
+    }
+}
+
+/// A drawn shape's kind.
+public enum ShapeKind: String, Equatable, Sendable, CaseIterable {
+    case box, circle, arrow, label
+}
+
+/// `shape`: something to draw over the screen and hold, in the same space
+/// as `pointer` (global screen points, origin at the top-left of the main
+/// display, y down). An arrow goes from the frame to (`toX`, `toY`).
+/// Drawing only: nothing is pressed.
+public struct ScreenShape: Equatable, Sendable {
+    public static let defaultHoldMs: UInt64 = 8000
+    public static let maxHoldMs: UInt64 = 60_000
+
+    public let id: String
+    public let kind: ShapeKind
+    public let x: Double
+    public let y: Double
+    public let w: Double
+    public let h: Double
+    public let toX: Double?
+    public let toY: Double?
+    public let label: String?
+    /// A step number shown in a badge (1 and up), or nil.
+    public let number: Int?
+    public let holdMs: UInt64
+
+    public init(id: String, kind: ShapeKind, x: Double, y: Double, w: Double, h: Double,
+                toX: Double? = nil, toY: Double? = nil, label: String? = nil, number: Int? = nil,
+                holdMs: UInt64 = ScreenShape.defaultHoldMs) {
+        self.id = id
+        self.kind = kind
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+        self.toX = toX
+        self.toY = toY
+        self.label = label
+        self.number = number
+        self.holdMs = holdMs
+    }
+}
+
+/// One place data can go (`destinations`): a name, its host, whether it
+/// is on this Mac, and what is sent there.
+public struct Destination: Equatable, Sendable, Decodable {
+    public let name: String
+    public let host: String
+    public let local: Bool
+    public let sends: [String]
+
+    enum CodingKeys: String, CodingKey { case name, host, local, sends }
+
+    public init(name: String, host: String, local: Bool, sends: [String]) {
+        self.name = name
+        self.host = host
+        self.local = local
+        self.sends = sends
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        host = (try? c.decodeIfPresent(String.self, forKey: .host)) ?? ""
+        local = (try? c.decodeIfPresent(Bool.self, forKey: .local)) ?? false
+        sends = (try? c.decodeIfPresent([String].self, forKey: .sends)) ?? []
     }
 }
 
@@ -501,6 +601,16 @@ public enum EngineMessage: Equatable, Sendable {
     case circleMove(CircleFrame)
     /// The loop goes now (it fades and the ball goes back).
     case circleClear
+    /// A shape to draw and hold (several may show at once). Drawing only.
+    case shape(ScreenShape)
+    /// A shape's element moved (`shape_move`).
+    case shapeMove(id: String, frame: CircleFrame)
+    /// `shape_clear`: this shape, or every shape when nil.
+    case shapeClear(id: String?)
+    /// Hands-free listening is on (or off) now.
+    case listening(Bool)
+    /// Where data can go (Settings' read-only list).
+    case destinations([Destination])
     /// A type this shell does not know (a newer engine). Ignored.
     case unknown(String)
 }
@@ -561,6 +671,35 @@ private struct Lenient<T: Decodable>: Decodable {
     }
 }
 
+/// An id that may come as a string or a whole number.
+private struct FlexibleID: Decodable {
+    let text: String?
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let s = try? c.decode(String.self) {
+            text = s.isEmpty ? nil : s
+        } else if let n = try? c.decode(UInt64.self) {
+            text = String(n)
+        } else {
+            text = nil
+        }
+    }
+}
+
+/// The fields only `shape` messages have.
+private struct ShapeRaw: Decodable {
+    var id: FlexibleID?
+    var kind: String?
+    var toX: Lenient<Double>?
+    var toY: Lenient<Double>?
+    var number: Lenient<Int>?
+    enum CodingKeys: String, CodingKey {
+        case id, kind, number
+        case toX = "to_x"
+        case toY = "to_y"
+    }
+}
+
 private struct Raw: Decodable {
     let type: String
     let protocolVersion: UInt32?
@@ -582,7 +721,8 @@ private struct Raw: Decodable {
     let dryRun: Bool?
     let reason: String?
     let text: String?
-    let id: UInt64?
+    /// Lenient: a shape's id may be a string.
+    let id: Lenient<UInt64>?
     let description: String?
     let reasons: [String]?
     let countdownMs: UInt64?
@@ -671,17 +811,17 @@ extension EngineMessage {
         case "intended": return .intended(try need(raw.text, "text"))
         case "ask": return .ask(try need(raw.text, "text"))
         case "reply":
-            return .reply(Reply(id: raw.id, text: try need(raw.text, "text"), speak: raw.speak?.value ?? false))
+            return .reply(Reply(id: raw.id?.value, text: try need(raw.text, "text"), speak: raw.speak?.value ?? false))
         case "step": return .step(try need(raw.text, "text"))
         case "notice": return .notice(try need(raw.text, "text"))
         case "mode": return .mode(try need(raw.mode, "mode"))
         case "confirm":
             return .confirm(
-                id: try need(raw.id, "id"), description: try need(raw.description, "description"),
+                id: try need(raw.id?.value, "id"), description: try need(raw.description, "description"),
                 reasons: raw.reasons ?? [], countdownMs: try need(raw.countdownMs, "countdown_ms"))
         case "confirm_closed":
             return .confirmClosed(
-                id: try need(raw.id, "id"), confirmed: try need(raw.confirmed, "confirmed"),
+                id: try need(raw.id?.value, "id"), confirmed: try need(raw.confirmed, "confirmed"),
                 reason: raw.reason ?? "")
         case "spend": return .spend(try need(raw.line, "line"))
         case "error": return .error(try need(raw.message, "message"))
@@ -755,6 +895,46 @@ extension EngineMessage {
             guard h >= 0 else { throw DecodeError.missing(type: raw.type, field: "h") }
             return .circleMove(CircleFrame(x: try finite(raw.x, "x"), y: try finite(raw.y, "y"), w: w, h: h))
         case "circle_clear": return .circleClear
+        case "shape", "shape_move", "shape_clear":
+            let extra = (try? JSONDecoder().decode(ShapeRaw.self, from: Data(line.utf8))) ?? ShapeRaw()
+            if raw.type == "shape_clear" { return .shapeClear(id: extra.id?.text) }
+            let id = try need(extra.id?.text, "id")
+            func finite(_ v: Double?, _ field: String) throws -> Double {
+                guard let v, v.isFinite else { throw DecodeError.missing(type: raw.type, field: field) }
+                return v
+            }
+            let w = try finite(raw.w, "w"), h = try finite(raw.h, "h")
+            guard w >= 0 else { throw DecodeError.missing(type: raw.type, field: "w") }
+            guard h >= 0 else { throw DecodeError.missing(type: raw.type, field: "h") }
+            let x = try finite(raw.x, "x"), y = try finite(raw.y, "y")
+            if raw.type == "shape_move" { return .shapeMove(id: id, frame: CircleFrame(x: x, y: y, w: w, h: h)) }
+            guard let kind = extra.kind.flatMap(ShapeKind.init(rawValue:)) else {
+                throw DecodeError.missing(type: raw.type, field: "kind")
+            }
+            var toX: Double?, toY: Double?
+            if kind == .arrow {
+                toX = try finite(extra.toX?.value, "to_x")
+                toY = try finite(extra.toY?.value, "to_y")
+            }
+            let label = raw.label?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = label?.isEmpty == false ? label : nil
+            if kind == .label, text == nil { throw DecodeError.missing(type: raw.type, field: "label") }
+            var hold = ScreenShape.defaultHoldMs
+            if let v = raw.holdMs?.value, v.isFinite, v >= 0 {
+                hold = v >= Double(ScreenShape.maxHoldMs) ? ScreenShape.maxHoldMs : UInt64(v.rounded())
+            }
+            let number = extra.number?.value.flatMap { $0 >= 1 ? $0 : nil }
+            return .shape(ScreenShape(id: id, kind: kind, x: x, y: y, w: w, h: h, toX: toX, toY: toY, label: text,
+                                number: number, holdMs: hold))
+        case "listening":
+            struct On: Decodable { let on: Bool }
+            let on = try? JSONDecoder().decode(On.self, from: Data(line.utf8))
+            return .listening(try need(on?.on, "on"))
+        case "destinations":
+            struct Items: Decodable { let items: [Lenient<Destination>] }
+            let items = try? JSONDecoder().decode(Items.self, from: Data(line.utf8))
+            // A malformed item is left out; the rest still show.
+            return .destinations(try need(items?.items, "items").compactMap(\.value))
         case "automation":
             // A malformed target is left out; the rest still show.
             return .automation(try need(raw.targets, "targets").compactMap(\.value))
@@ -820,6 +1000,11 @@ public enum ShellMessage: Equatable, Sendable {
     /// Reflex starts (true) or stops (false) reading a reply aloud: the
     /// engine keeps the microphone closed in between.
     case speaking(on: Bool)
+    /// History, "Replay as dry run": run a past request again, dry, by its
+    /// request id (`replay` with `id` as a string).
+    case replay(requestId: String)
+    /// The user closed the drawings (shapes, a loop) with their X.
+    case drawingsClosed
     case quit
 
     /// The `app_activated` message for an activation, or nil when it is
@@ -844,6 +1029,12 @@ public enum ShellMessage: Equatable, Sendable {
     /// is not this: it shows on the pill.
     public static func isAutomationError(_ message: String) -> Bool {
         message.contains("check_automation") || message.contains("request_automation")
+    }
+
+    /// An engine error that refuses `replay` (an older engine): History
+    /// says so; not a request error.
+    public static func isReplayError(_ message: String) -> Bool {
+        message.contains("`replay`")
     }
 
     /// An engine error that refuses voice practice (an older engine).
@@ -887,8 +1078,20 @@ public enum ShellMessage: Equatable, Sendable {
         }
     }
 
+    /// `replay`: its `id` is the request log's id, a string (the other
+    /// messages' `id` is a number).
+    private struct ReplayWire: Encodable {
+        let type = "replay"
+        let id: String
+    }
+
     /// One line for the engine, without the newline.
     public func encoded() -> String {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        if case .replay(let rid) = self, let data = try? enc.encode(ReplayWire(id: rid)) {
+            return String(decoding: data, as: UTF8.self)
+        }
         let w: Wire
         switch self {
         case .hello: w = Wire(type: "hello", protocolVersion: supportedProtocol)
@@ -911,10 +1114,11 @@ public enum ShellMessage: Equatable, Sendable {
             switch c {
             case .keepAudio(let b), .logText(let b), .menusEnabled(let b), .fallbackEnabled(let b), .showCursor(let b),
                  .backgroundMode(let b), .learnEnabled(let b), .tier2Enabled(let b), .showMe(let b),
-                 .soundMatchEnabled(let b), .actEarly(let b):
+                 .soundMatchEnabled(let b), .actEarly(let b), .micMuted(let b), .handsFree(let b):
                 v = .bool(b)
             case .confirmCountdownMs(let n): v = .number(n)
             case .speedMode(let m): v = .string(m.rawValue)
+            case .micDevice(let id): v = .string(id)
             }
             w = Wire(type: "set_setting", key: c.key, value: v)
         case .appActivated(let b, let pid): w = Wire(type: "app_activated", bundleId: b, pid: pid)
@@ -925,10 +1129,11 @@ public enum ShellMessage: Equatable, Sendable {
         case .checkAutomation: w = Wire(type: "check_automation")
         case .requestAutomation(let b): w = Wire(type: "request_automation", bundleId: b)
         case .speaking(let on): w = Wire(type: "speaking", on: on)
+        // Encoded above (cannot fail); never reached.
+        case .replay: w = Wire(type: "replay")
+        case .drawingsClosed: w = Wire(type: "drawings_closed")
         case .quit: w = Wire(type: "quit")
         }
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         // Encoding a struct of strings, numbers and booleans cannot fail.
         let data = (try? enc.encode(w)) ?? Data("{\"type\":\"quit\"}".utf8)
         return String(decoding: data, as: UTF8.self)

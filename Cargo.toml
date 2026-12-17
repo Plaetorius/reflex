@@ -32,3 +32,8 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Smaller build output: file and line numbers in backtraces, no full debug
+# info. Full debug info made `target/` several times larger for no use here.
+[profile.dev]
+debug = "line-tables-only"

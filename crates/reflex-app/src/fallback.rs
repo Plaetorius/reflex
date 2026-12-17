@@ -145,7 +145,175 @@ pub fn build_with_store(cfg: &FallbackConfig, store: Option<Arc<dyn Store>>) -> 
             learn: None,
         },
         FallbackProvider::Anthropic => anthropic(cfg, store),
+        FallbackProvider::OpenaiCompatible => openai_compatible(cfg, store),
     }
+}
+
+/// True when this build can call an OpenAI-compatible server.
+pub const OPENAI_BUILT_IN: bool = cfg!(feature = "openai");
+
+/// The `reflex-plan` settings of `fallback.openai_compatible`: lines or
+/// tools, and a price card from the two prices when both are set (cache
+/// reads and writes at the input price).
+pub fn openai_config(c: &crate::config::OpenAiCompatible) -> reflex_plan::openai::OpenAiConfig {
+    use reflex_plan::anthropic::{PriceCard, Prices};
+    let mut cfg =
+        reflex_plan::openai::OpenAiConfig::new(c.label.trim(), c.base_url.trim(), c.model.trim());
+    cfg.output = match c.output {
+        crate::config::OpenAiOutput::Lines => reflex_plan::openai::OutputMode::Lines,
+        crate::config::OpenAiOutput::Tools => reflex_plan::openai::OutputMode::Tools,
+    };
+    cfg.prices = match (c.input_usd_per_mtok, c.output_usd_per_mtok) {
+        (Some(input), Some(output)) => Some(PriceCard {
+            normal: Prices {
+                input,
+                cache_write: input,
+                cache_read: input,
+                output,
+            },
+            long: None,
+        }),
+        _ => None,
+    };
+    cfg
+}
+
+/// A fallback with nothing in it, and why.
+fn none_with(note: String) -> Fallback {
+    Fallback {
+        planner: None,
+        note,
+        vocab_planner: None,
+        forms: None,
+        picker: None,
+        plan_stats: None,
+        learn: None,
+    }
+}
+
+/// The OpenAI-compatible fallback: the step planner (and learning) over
+/// that server, under the same spend guard as Claude for a server off this
+/// Mac. No routine pick and no spoken forms: those are Claude's. Its key,
+/// for a server off this Mac, comes from the Keychain only.
+#[cfg(feature = "openai")]
+fn openai_compatible(cfg: &FallbackConfig, store: Option<Arc<dyn Store>>) -> Fallback {
+    use reflex_plan::openai::OpenAiProvider;
+    let c = &cfg.openai_compatible;
+    let oc = openai_config(c);
+    let label = oc.label.clone();
+    if let Err(e) = oc.check() {
+        return none_with(format!("fallback {label} not available: {e}"));
+    }
+    let key = if oc.is_local() {
+        None
+    } else {
+        #[cfg(target_os = "macos")]
+        {
+            use reflex_plan::KeySource;
+            match reflex_plan::KeychainKeySource.key(&c.key_account()) {
+                Ok(k) => Some(k),
+                Err(_) => {
+                    return none_with(format!(
+                        "fallback {label} not available: no key in the Keychain (account {})",
+                        c.key_account()
+                    ))
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        None
+    };
+    let provider = match OpenAiProvider::new(oc, key) {
+        Ok(p) => p.with_guard(Arc::new(SpendGuard::with_defaults())),
+        Err(e) => return none_with(format!("fallback {label} not available: {e}")),
+    };
+    let local = provider.config().is_local();
+    let provider = Arc::new(provider);
+    let planner = step_loop_planner(provider.clone(), store);
+    let guard = provider.guard().clone();
+    let learn = crate::learn::LearnSource {
+        provider: provider.clone(),
+        budget: (!local).then(|| {
+            Arc::new(move || {
+                guard
+                    .check(0.0)
+                    .map_err(|r| crate::pick::budget_line(&r).to_owned())
+            }) as crate::learn::LearnBudget
+        }),
+    };
+    let place = if local { "on this Mac" } else { "off this Mac" };
+    let steps = match (cfg.plan_steps, cfg.plan_apps.len()) {
+        (false, _) => "nothing to do: plan_steps is off (routine pick is Claude's)".to_owned(),
+        (true, 0) => "step planning on, but plan_apps is empty: no app allowed".to_owned(),
+        (true, n) => format!("step planning in {n} allowed app(s)"),
+    };
+    Fallback {
+        planner: Some(planner.clone()),
+        note: format!("fallback: {label}/{} ({place}): {steps}", c.model.trim()),
+        plan_stats: Some(stats_of(&planner)),
+        vocab_planner: Some(planner),
+        picker: None,
+        forms: None,
+        learn: Some(learn),
+    }
+}
+
+#[cfg(not(feature = "openai"))]
+fn openai_compatible(cfg: &FallbackConfig, _store: Option<Arc<dyn Store>>) -> Fallback {
+    none_with(format!(
+        "fallback {} is configured but this build has no OpenAI-compatible transport: \
+         rebuild with --features openai",
+        cfg.openai_compatible.label.trim()
+    ))
+}
+
+/// What `reflex-plan` needs to list where data may go under `config`.
+/// The planner is listed only when step planning can run (provider on,
+/// `plan_steps` on); the routine pick and spoken forms go to Claude only.
+pub fn data_flow(config: &crate::config::Config) -> reflex_plan::DataFlowConfig {
+    use reflex_plan::ProviderSetting;
+    let f = &config.fallback;
+    let claude = || {
+        ProviderSetting::Anthropic(reflex_plan::anthropic::AnthropicConfig::for_model(
+            &model_of(f),
+        ))
+    };
+    let planner = match f.provider {
+        FallbackProvider::None => None,
+        FallbackProvider::Anthropic => Some(claude()),
+        FallbackProvider::OpenaiCompatible => Some(ProviderSetting::OpenAiCompatible(
+            openai_config(&f.openai_compatible),
+        )),
+    };
+    let planner_config = PlannerConfig {
+        plan_apps: Some(f.plan_apps.clone()),
+        ..PlannerConfig::step_loop()
+    };
+    let instructions = !config.instructions.trim().is_empty()
+        || config.app_notes.values().any(|n| !n.trim().is_empty());
+    reflex_plan::DataFlowConfig {
+        planner: planner.filter(|_| f.plan_steps),
+        planner_config,
+        backend: reflex_types::PlanBackend::Text,
+        vocabulary: true,
+        instructions,
+        recent_requests: config.plan_memory,
+        routine_pick: (f.provider == FallbackProvider::Anthropic).then(claude),
+        spoken_forms: (f.provider == FallbackProvider::Anthropic).then(claude),
+    }
+}
+
+/// [`data_flow`]'s destinations, as the `destinations` message lists them.
+pub fn destinations(config: &crate::config::Config) -> Vec<crate::protocol::DestinationInfo> {
+    reflex_plan::destinations(&data_flow(config))
+        .into_iter()
+        .map(|d| crate::protocol::DestinationInfo {
+            name: format!("{} ({})", d.provider, d.purpose),
+            host: d.host,
+            local: d.local,
+            sends: d.data.iter().map(|k| k.label().to_owned()).collect(),
+        })
+        .collect()
 }
 
 /// The note's words on step planning.
@@ -285,6 +453,56 @@ pub fn describe_spend(r: &SpendReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn openai_config_with(base_url: &str) -> crate::config::Config {
+        let mut c = crate::config::Config::default();
+        c.fallback.provider = FallbackProvider::OpenaiCompatible;
+        c.fallback.plan_steps = true;
+        c.fallback.plan_apps = vec!["com.example.notes".into()];
+        c.fallback.openai_compatible.base_url = base_url.into();
+        c.fallback.openai_compatible.model = "qwen3:8b".into();
+        c
+    }
+
+    #[test]
+    fn a_loopback_server_is_listed_as_local_and_a_cloud_one_is_not() {
+        let local = destinations(&openai_config_with("http://localhost:1234/v1"));
+        assert_eq!(local.len(), 1, "{local:?}");
+        assert_eq!(local[0].name, "lm-studio (planning)");
+        assert_eq!(local[0].host, "localhost:1234");
+        assert!(local[0].local);
+        assert!(local[0].sends.contains(&"accessibility tree".to_owned()));
+        assert!(local[0].sends.contains(&"recent requests".to_owned()));
+        let cloud = destinations(&openai_config_with("https://api.example.com/v1"));
+        assert!(!cloud[0].local);
+        // Plan steps off: an OpenAI-compatible server gets nothing (the
+        // routine pick is Claude's).
+        let mut off = openai_config_with("http://localhost:1234/v1");
+        off.fallback.plan_steps = false;
+        assert!(destinations(&off).is_empty());
+        // No fallback: nowhere.
+        assert!(destinations(&crate::config::Config::default()).is_empty());
+    }
+
+    #[test]
+    fn an_openai_compatible_fallback_is_built_without_a_call() {
+        // No network: building checks the settings and, for a loopback
+        // server, needs no key.
+        let c = openai_config_with("http://localhost:1234/v1");
+        let fb = build(&c.fallback);
+        assert!(fb.picker.is_none() && fb.forms.is_none(), "{fb:?}");
+        if OPENAI_BUILT_IN {
+            assert!(fb.planner.is_some(), "{fb:?}");
+            assert!(fb.note.contains("on this Mac"), "{}", fb.note);
+        } else {
+            assert!(fb.planner.is_none());
+            assert!(fb.note.contains("--features openai"), "{}", fb.note);
+        }
+        // A plain-http server off this Mac is refused before any call.
+        let bad = openai_config_with("http://api.example.com/v1");
+        let fb = build(&bad.fallback);
+        assert!(fb.planner.is_none(), "{fb:?}");
+    }
 
     #[test]
     fn plan_apps_allow_only_the_listed_apps() {

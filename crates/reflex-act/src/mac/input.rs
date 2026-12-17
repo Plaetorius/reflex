@@ -1287,6 +1287,77 @@ impl Events {
     }
 }
 
+/// The event type and button number of one gesture event.
+fn mouse_kind(
+    event: &crate::pixel::PointerEvent,
+) -> Option<(ffi::CGEventType, ffi::CGMouseButton)> {
+    use crate::pixel::{MouseButton, PointerEvent};
+    let button = |b: MouseButton| match b {
+        MouseButton::Left => ffi::kCGMouseButtonLeft,
+        MouseButton::Right => ffi::kCGMouseButtonRight,
+        MouseButton::Middle => ffi::kCGMouseButtonCenter,
+    };
+    Some(match *event {
+        PointerEvent::Move(_) => (ffi::kCGEventMouseMoved, ffi::kCGMouseButtonLeft),
+        PointerEvent::Down { button: b, .. } => (
+            match b {
+                MouseButton::Left => ffi::kCGEventLeftMouseDown,
+                MouseButton::Right => ffi::kCGEventRightMouseDown,
+                MouseButton::Middle => ffi::kCGEventOtherMouseDown,
+            },
+            button(b),
+        ),
+        PointerEvent::Up { button: b, .. } => (
+            match b {
+                MouseButton::Left => ffi::kCGEventLeftMouseUp,
+                MouseButton::Right => ffi::kCGEventRightMouseUp,
+                MouseButton::Middle => ffi::kCGEventOtherMouseUp,
+            },
+            button(b),
+        ),
+        PointerEvent::Drag { button: b, .. } => (
+            match b {
+                MouseButton::Left => ffi::kCGEventLeftMouseDragged,
+                MouseButton::Right => ffi::kCGEventRightMouseDragged,
+                MouseButton::Middle => ffi::kCGEventOtherMouseDragged,
+            },
+            button(b),
+        ),
+        PointerEvent::Wait(_) => return None,
+    })
+}
+
+/// Posts one gesture event at the HID level, tagged with
+/// [`REFLEX_EVENT_TAG`]. A button's down and up carry their click count, so
+/// a second click reads as a double click. A wait posts nothing. The caller
+/// has checked the window under every point; nothing is checked here.
+pub(crate) fn post_pointer_event(event: &crate::pixel::PointerEvent) -> Result<(), ActError> {
+    use crate::pixel::PointerEvent;
+    let Some((kind, button)) = mouse_kind(event) else {
+        return Ok(());
+    };
+    let (at, clicks) = match *event {
+        PointerEvent::Down { at, clicks, .. } | PointerEvent::Up { at, clicks, .. } => {
+            (at, Some(clicks))
+        }
+        PointerEvent::Move(at) | PointerEvent::Drag { at, .. } => (at, None),
+        PointerEvent::Wait(_) => return Ok(()),
+    };
+    let mut events = Events::new()?;
+    let point = ffi::CGPoint { x: at.x, y: at.y };
+    // SAFETY: `events.source` is valid; the result is owned or null,
+    // checked by `push`.
+    let ev =
+        events.push(unsafe { ffi::CGEventCreateMouseEvent(events.source, kind, point, button) })?;
+    if let Some(n) = clicks {
+        // SAFETY: `ev` is valid; a documented integer field.
+        unsafe { ffi::CGEventSetIntegerValueField(ev, ffi::kCGMouseEventClickState, i64::from(n)) };
+    }
+    // SAFETY: `ev` is a valid, owned CGEvent alive until `events` is dropped.
+    unsafe { ffi::CGEventPost(ffi::kCGHIDEventTap, ev) };
+    Ok(())
+}
+
 /// Posts one left click at `(x, y)` (global points, top-left origin) at the
 /// HID level, tagged with [`REFLEX_EVENT_TAG`]. The caller has checked the
 /// window under the point; nothing is checked here.
@@ -1397,6 +1468,12 @@ impl InputSink for MacInput {
             }
             StepAction::Click(_) => Err(ActError::Unsupported(
                 "pixel clicks need the vision backend".into(),
+            )),
+            // Posted by the engine through the pixel route's pointer only.
+            StepAction::PointerClick { .. }
+            | StepAction::Drag { .. }
+            | StepAction::Stroke { .. } => Err(ActError::Unsupported(
+                "pointer gestures go through the pixel route".into(),
             )),
         }
     }

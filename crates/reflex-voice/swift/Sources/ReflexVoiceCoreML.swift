@@ -819,6 +819,54 @@ func defaultInputDevice() -> AudioDeviceID {
     return dev
 }
 
+/// The input device asked for with `--mic-device <uid>` (a Core Audio
+/// device UID, the same as `AVCaptureDevice.uniqueID`); `nil`: the system
+/// default.
+let micDeviceUID = arg("--mic-device")
+
+/// The device with Core Audio UID `uid`, if present and able to record.
+func inputDevice(uid: String) -> AudioDeviceID? {
+    var dev = AudioDeviceID(0)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    var cf = uid as CFString
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+        mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    let status = withUnsafeMutablePointer(to: &cf) { q in
+        AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &addr,
+            UInt32(MemoryLayout<CFString>.size), q, &size, &dev)
+    }
+    guard status == noErr, dev != kAudioObjectUnknown else { return nil }
+    // Input channels: an output-only device cannot be recorded from.
+    var streams = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyStreams,
+        mScope: kAudioDevicePropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
+    var bytes = UInt32(0)
+    guard AudioObjectGetPropertyDataSize(dev, &streams, 0, nil, &bytes) == noErr, bytes > 0
+    else { return nil }
+    return dev
+}
+
+/// Whether the missing device was already reported, so a run logs it once
+/// (again only after the device was seen in between).
+private var micDeviceMissingLogged = false
+
+/// The input device to capture from: the one asked for when present, else
+/// the system default (one stderr line; the press goes on).
+func chosenInputDevice() -> AudioDeviceID {
+    guard let uid = micDeviceUID else { return defaultInputDevice() }
+    if let dev = inputDevice(uid: uid) {
+        micDeviceMissingLogged = false
+        return dev
+    }
+    if !micDeviceMissingLogged {
+        micDeviceMissingLogged = true
+        log("input device \(uid) is not present; using the system default input")
+    }
+    return defaultInputDevice()
+}
+
 func hostMs(_ from: UInt64, _ to: UInt64) -> Double {
     (AVAudioTime.seconds(forHostTime: to) - AVAudioTime.seconds(forHostTime: from)) * 1000
 }
@@ -832,7 +880,8 @@ private struct Prepared {
     let observer: NSObjectProtocol
 }
 
-/// Captures the default input device with AVAudioEngine, converted to 16 kHz
+/// Captures the chosen input device (`--mic-device`, else the system
+/// default) with AVAudioEngine, converted to 16 kHz
 /// mono f32, only between `start` and `stop`.
 ///
 /// Between presses the engine is kept prepared but stopped (`warmUp`), so a key
@@ -892,8 +941,19 @@ final class Mic: @unchecked Sendable {
     /// On `queue`.
     private func build() -> Prepared? {
         let engine = AVAudioEngine()
-        let device = defaultInputDevice()
+        var device = chosenInputDevice()
         let input = engine.inputNode
+        if device != defaultInputDevice(), let unit = input.audioUnit {
+            // Before the format is read and the tap installed.
+            var id = device
+            let status = AudioUnitSetProperty(
+                unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                &id, UInt32(MemoryLayout<AudioDeviceID>.size))
+            if status != noErr {
+                log("cannot select input device \(micDeviceUID ?? "?") (\(status)); using the system default input")
+                device = defaultInputDevice()
+            }
+        }
         let inFmt = input.outputFormat(forBus: 0)
         guard inFmt.sampleRate > 0, inFmt.channelCount > 0,
             let outFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false),
@@ -949,7 +1009,7 @@ final class Mic: @unchecked Sendable {
         }
         queue.sync {
             var ready = true
-            if let p = prepared, p.device != defaultInputDevice() {
+            if let p = prepared, p.device != chosenInputDevice() {
                 prepared = nil
                 teardown(p)
             }

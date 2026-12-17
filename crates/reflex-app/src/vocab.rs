@@ -68,6 +68,23 @@ pub trait VocabularyPlanner: Send + Sync {
         on_event: &mut dyn FnMut(reflex_types::PlanEvent) -> reflex_types::Feedback,
         vocabulary: &reflex_plan::Vocabulary,
     ) -> Result<reflex_types::LlmUsage, reflex_types::PlanError>;
+
+    /// [`reflex_types::Planner::plan`] with what the planner is told
+    /// besides the request: the vocabulary, the custom instructions and
+    /// the short memory, each when set. By default only the vocabulary is
+    /// passed (an empty one when unset).
+    fn plan_with_context(
+        &self,
+        request: &reflex_types::PlanRequest,
+        observer: &dyn reflex_types::Observer,
+        cancel: &reflex_types::CancelToken,
+        on_event: &mut dyn FnMut(reflex_types::PlanEvent) -> reflex_types::Feedback,
+        context: reflex_plan::PlanContext<'_>,
+    ) -> Result<reflex_types::LlmUsage, reflex_types::PlanError> {
+        let empty = reflex_plan::Vocabulary::default();
+        let v = context.vocabulary.unwrap_or(&empty);
+        self.plan_with_vocabulary(request, observer, cancel, on_event, v)
+    }
 }
 
 impl VocabularyPlanner for reflex_plan::TextPlanner {
@@ -81,6 +98,19 @@ impl VocabularyPlanner for reflex_plan::TextPlanner {
     ) -> Result<reflex_types::LlmUsage, reflex_types::PlanError> {
         reflex_plan::TextPlanner::plan_with_vocabulary(
             self, request, vocabulary, observer, cancel, on_event,
+        )
+    }
+
+    fn plan_with_context(
+        &self,
+        request: &reflex_types::PlanRequest,
+        observer: &dyn reflex_types::Observer,
+        cancel: &reflex_types::CancelToken,
+        on_event: &mut dyn FnMut(reflex_types::PlanEvent) -> reflex_types::Feedback,
+        context: reflex_plan::PlanContext<'_>,
+    ) -> Result<reflex_types::LlmUsage, reflex_types::PlanError> {
+        reflex_plan::TextPlanner::plan_with_context(
+            self, request, context, observer, cancel, on_event,
         )
     }
 }

@@ -29,6 +29,7 @@ mod learn;
 mod llm;
 mod menu;
 pub mod outcome;
+mod pointer;
 mod predicate;
 mod risk;
 mod routine;
@@ -67,6 +68,7 @@ pub use llm::{
     Planner, SessionConfig, SessionInput, SessionOutput,
 };
 pub use menu::MenuItem;
+pub use pointer::{FramePoint, MouseButton};
 pub use predicate::{CmpOp, ParseError, Predicate, TextOp};
 pub use risk::{ConfirmAt, Confirmer, GateContext, GateDecision, GateInput, SafetyGate, Verdict};
 pub use routine::{

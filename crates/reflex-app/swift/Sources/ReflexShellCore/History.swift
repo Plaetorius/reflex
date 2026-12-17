@@ -6,10 +6,14 @@
 // is skipped, a field that is missing or of the wrong type is left out.
 
 import Foundation
+import ReflexProtocol
 
 public struct HistoryRow: Equatable, Sendable, Identifiable {
     /// The request id, or the line number when the line has none.
     public let id: String
+    /// The engine's request id; nil when the line has none (such a row
+    /// cannot be replayed).
+    public let requestId: String?
     public let at: Date?
     /// What was heard or typed; nil when the log has no text (`log_text`
     /// off, or hashed).
@@ -29,8 +33,9 @@ public struct HistoryRow: Equatable, Sendable, Identifiable {
 
     public init(id: String, at: Date?, heard: String?, hashed: Bool = false, routine: String?,
                 outcome: String?, ok: Bool, dryRun: Bool = false, source: String? = nil,
-                timeToDoneMs: UInt64? = nil) {
+                timeToDoneMs: UInt64? = nil, requestId: String? = nil) {
         self.id = id
+        self.requestId = requestId
         self.at = at
         self.heard = heard
         self.hashed = hashed
@@ -83,10 +88,11 @@ public enum HistoryLog {
         if at == nil, let ts = o["ts"] as? String { at = parseISO(ts) }
         let hashed = (o["request_hashed"] as? Bool) ?? false
         let text = (o["request"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rid = (o["request_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         var ttd: UInt64?
         if let end, let done = uint(o["done_unix_ms"]), done >= end { ttd = done - end }
         return HistoryRow(
-            id: (o["request_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "line-\(number)",
+            id: rid ?? "line-\(number)",
             at: at,
             heard: hashed || (text?.isEmpty ?? true) ? nil : text,
             hashed: hashed && !(text?.isEmpty ?? true),
@@ -95,7 +101,8 @@ public enum HistoryLog {
             ok: (o["ok"] as? Bool) ?? false,
             dryRun: (o["dry_run"] as? Bool) ?? false,
             source: o["source"] as? String,
-            timeToDoneMs: ttd)
+            timeToDoneMs: ttd,
+            requestId: rid)
     }
 
     /// The rows of a log's text, newest (last written) first, at most
@@ -176,6 +183,20 @@ public enum HistoryText {
         "heard_differently": ("Heard differently", .failure),
         "correction_refused": ("Correction refused", .failure),
     ]
+
+    /// The action on a row.
+    public static let replayTitle = "Replay as dry run"
+    public static let replayHelp = "Runs this request again as a dry run: Reflex says what it would do; nothing is sent."
+    /// History's note when the engine refuses `replay`.
+    public static let replayUnsupported = "This engine cannot replay requests yet. Update Reflex."
+    /// History's note when the engine is not running.
+    public static let replayEngineDown = "The engine is not running. Restart it from the menu to replay."
+
+    /// The message that replays a row (dry run, on the engine's side), or
+    /// nil for a row without a request id.
+    public static func replay(_ r: HistoryRow) -> ShellMessage? {
+        r.requestId.map { .replay(requestId: $0) }
+    }
 
     /// The outcome word and its tone. Without a logged outcome: from `ok`
     /// and `dry_run`. An unknown kind reads as its words.

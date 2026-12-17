@@ -23,22 +23,11 @@ pub use reflex_types::outcome::{
     ENGINE_ERROR, GOAL_ALREADY_TRUE, HEARD_DIFFERENTLY, MIC_NOT_PERMITTED, NEEDS_SLOT,
     NOT_CONFIRMED, NO_MATCH, NO_SPEECH, NO_WINDOW, PERMISSION, PERMISSION_ACCESSIBILITY,
     PERMISSION_INPUT_MONITORING, PICK_DECLINED, PLANNER_FAILED, PLAN_NOT_ALLOWED, REFUSED_BY_GATE,
-    STOPPED, UNLOCATED, UNVERIFIED_APP, WRONG_APP_IN_FRONT,
+    REPLACED, STOPPED, UNLOCATED, UNVERIFIED_APP, WRONG_APP_IN_FRONT,
 };
-
-/// A new press or typed request replaced the request while it was in
-/// progress (barge-in): it was stopped, and what it had done stays done.
-/// Not yet in [`reflex_types::outcome::ALL`] (that crate is the
-/// orchestrator's); [`is_known`] accepts it.
-pub const REPLACED: &str = "replaced";
 
 /// Every kind: the executor's and the session's.
 pub const ALL: &[&str] = reflex_types::outcome::ALL;
-
-/// [`ALL`] and the session's kinds not yet listed there ([`REPLACED`]).
-pub fn is_known(kind: &str) -> bool {
-    ALL.contains(&kind) || kind == REPLACED
-}
 
 /// True for the kinds that mean the request did what was asked (or showed
 /// it, in dry run).

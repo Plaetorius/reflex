@@ -20,7 +20,12 @@
 // Show-me mode (`annotate`) uses the same ball: it rolls to rest just below
 // the element, draws a ring round the element's frame instead of a pat
 // (nothing is pressed), shows the label and the step ("Send · 1 of 3"), and
-// stays until the next element, `annotate_clear` or 20 s (ShowMe). The run, the paths, the strings' physics, the roll and
+// stays until the next element, `annotate_clear` or 20 s (ShowMe). Over
+// several steps the step shows as a small coral badge ("2/3") beside the
+// label, and when the next element comes while one is shown, a short arrow
+// is drawn from the old element to the new one, then fades with the old
+// ring (StepBadge, StepArrow). A menu command (`annotate_menu`) draws
+// nothing here: it is text in the pill. The run, the paths, the strings' physics, the roll and
 // the moves are in ReflexShellCore (YarnPointer, YarnLine, YarnString,
 // Yarn, GhostCursor); this file draws them.
 //
@@ -82,6 +87,14 @@ final class GhostCursorView: NSView {
     var loop: [CGPoint] = []
     var loopAlpha: CGFloat = 1
     var loopBox: CGRect?
+    /// Show-me over several steps: the step badge ("2/3") beside the label
+    /// (nil: none); the previous element's ring and the arrow from it to
+    /// this one, how much of the arrow is drawn, and their alpha.
+    var badge: String?
+    var prevRing: CGRect?
+    var arrow: StepArrow?
+    var arrowProgress: CGFloat = 1
+    var arrowAlpha: CGFloat = 0
 
     /// Clips the string's drawing to outside the pill.
     private func clipOutPill(_ ctx: CGContext) {
@@ -95,8 +108,8 @@ final class GhostCursorView: NSView {
     }
 
     /// The ring's shape: a little outside the element, rounded.
-    private func ringPath() -> CGPath? {
-        guard let ring, ring.width >= 0, ring.height >= 0 else { return nil }
+    private func ringPath(_ ring: CGRect? = nil) -> CGPath? {
+        guard let ring = ring ?? self.ring, ring.width >= 0, ring.height >= 0 else { return nil }
         let r = ring.insetBy(dx: -4, dy: -4)
         let corner = min(8, r.height / 2, r.width / 2)
         return CGPath(roundedRect: r, cornerWidth: corner, cornerHeight: corner, transform: nil)
@@ -108,14 +121,41 @@ final class GhostCursorView: NSView {
     var centre: CGPoint { CGPoint(x: ballAt.x + pose.shift, y: ballAt.y + pose.lift) }
 
     private static let labelFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
+    private static let badgeFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .bold)
 
-    /// The label's capsule: beside the ball on the right, or on the left
-    /// when there is no room.
-    private func labelBox() -> (NSRect, NSAttributedString)? {
+    /// The step badge's text and box (StepBadge), beside the label; nil
+    /// without a badge or round a loop.
+    private func badgeBox() -> (NSRect, NSAttributedString)? {
+        guard let badge, !badge.isEmpty, loopBox == nil else { return nil }
+        let text = NSAttributedString(string: badge, attributes: [
+            .font: GhostCursorView.badgeFont, .foregroundColor: NSColor.white,
+        ])
+        let size = StepBadge.size(textWidth: text.size().width)
+        return (StepBadge.layout(label: labelSize(), badge: size, ball: ballAt, radius: Yarn.radius * ballScale,
+                                 bounds: bounds).badge, text)
+    }
+
+    private func labelText() -> NSAttributedString? {
         guard let label, !label.isEmpty else { return nil }
-        let text = NSAttributedString(string: label, attributes: [
+        return NSAttributedString(string: label, attributes: [
             .font: GhostCursorView.labelFont, .foregroundColor: NSColor.white,
         ])
+    }
+
+    private func labelSize() -> CGSize? {
+        labelText().map { CGSize(width: $0.size().width + 18, height: 20) }
+    }
+
+    /// The label's capsule: beside the ball on the right, or on the left
+    /// when there is no room (with the step badge after it, when shown).
+    private func labelBox() -> (NSRect, NSAttributedString)? {
+        guard let text = labelText() else { return nil }
+        if loopBox == nil, let badge, !badge.isEmpty {
+            let b = NSAttributedString(string: badge, attributes: [.font: GhostCursorView.badgeFont])
+            let l = StepBadge.layout(label: labelSize(), badge: StepBadge.size(textWidth: b.size().width),
+                                     ball: ballAt, radius: Yarn.radius * ballScale, bounds: bounds)
+            if let r = l.label { return (r, text) }
+        }
         let w = text.size().width + 18
         if let loopBox {
             let size = CGSize(width: min(w, bounds.width - 8), height: 20)
@@ -133,7 +173,14 @@ final class GhostCursorView: NSView {
         var r = CGRect(x: centre.x - m, y: centre.y - m, width: 2 * m, height: 2 * m)
         for p in strand { r = r.union(CGRect(x: p.x - 5, y: p.y - 6, width: 10, height: 10)) }
         if let (box, _) = labelBox() { r = r.union(box.insetBy(dx: -8, dy: -9)) }
+        if let (box, _) = badgeBox() { r = r.union(box.insetBy(dx: -8, dy: -9)) }
         if let ring { r = r.union(ring.insetBy(dx: -12, dy: -12)) }
+        if let prevRing { r = r.union(prevRing.insetBy(dx: -12, dy: -12)) }
+        if let arrow {
+            r = r.union(CGRect(x: min(arrow.start.x, arrow.end.x), y: min(arrow.start.y, arrow.end.y),
+                               width: abs(arrow.end.x - arrow.start.x), height: abs(arrow.end.y - arrow.start.y))
+                .insetBy(dx: -14, dy: -14))
+        }
         for p in loop { r = r.union(CGRect(x: p.x - 6, y: p.y - 7, width: 12, height: 12)) }
         return r
     }
@@ -157,6 +204,45 @@ final class GhostCursorView: NSView {
         // Show-me's ring round the element: a faint wash inside, a coral
         // line with a white edge, so it reads on any background and the
         // element inside stays readable.
+        // Show-me's previous step: its ring, fading, and the arrow from it
+        // to this element, drawn in from the old one.
+        if arrowAlpha > 0 {
+            ctx.saveGState()
+            ctx.setAlpha(arrowAlpha)
+            ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+            if let prevRing, let p = ringPath(prevRing) {
+                ctx.addPath(p)
+                ctx.setLineWidth(4.6)
+                ctx.setStrokeColor(edge)
+                ctx.strokePath()
+                ctx.addPath(p)
+                ctx.setLineWidth(2.2)
+                ctx.setStrokeColor(YarnTint.fill.withAlphaComponent(0.7).cgColor)
+                ctx.strokePath()
+            }
+            if let arrow, arrowProgress > 0 {
+                let tip = arrow.tip(at: arrowProgress)
+                let (w1, w2) = arrow.wings(at: tip)
+                let path = CGMutablePath()
+                path.move(to: arrow.start)
+                path.addLine(to: tip)
+                path.move(to: w1)
+                path.addLine(to: tip)
+                path.addLine(to: w2)
+                ctx.setLineCap(.round)
+                ctx.setLineJoin(.round)
+                ctx.addPath(path)
+                ctx.setLineWidth(5)
+                ctx.setStrokeColor(edge)
+                ctx.strokePath()
+                ctx.addPath(path)
+                ctx.setLineWidth(2.4)
+                ctx.setStrokeColor(YarnTint.fill.cgColor)
+                ctx.strokePath()
+            }
+            ctx.endTransparencyLayer()
+            ctx.restoreGState()
+        }
         if let ringPath = ringPath() {
             ctx.addPath(ringPath)
             ctx.setFillColor(YarnTint.fill.withAlphaComponent(0.10).cgColor)
@@ -272,25 +358,12 @@ final class GhostCursorView: NSView {
         ctx.endTransparencyLayer()
         ctx.restoreGState()
 
+        // The step badge, a small coral capsule after the label.
+        if let (box, text) = badgeBox() { YarnInk.badge(text.string, in: box) }
+
         // The label, a small dark capsule beside the ball.
         guard let (box, text) = labelBox() else { return }
-        let capsule = NSBezierPath(roundedRect: box, xRadius: 10, yRadius: 10)
-        NSGraphicsContext.saveGraphicsState()
-        let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(0.3)
-        shadow.shadowBlurRadius = 6
-        shadow.shadowOffset = NSSize(width: 0, height: -1)
-        shadow.set()
-        NSColor(calibratedWhite: 0.11, alpha: 0.92).setFill()
-        capsule.fill()
-        NSGraphicsContext.restoreGraphicsState()
-        NSColor.white.withAlphaComponent(0.28).setStroke()
-        capsule.lineWidth = 0.75
-        capsule.stroke()
-        NSGraphicsContext.saveGraphicsState()
-        capsule.addClip()
-        text.draw(at: NSPoint(x: box.minX + 9, y: box.midY - text.size().height / 2))
-        NSGraphicsContext.restoreGraphicsState()
+        YarnInk.label(text, in: box)
     }
 }
 
@@ -323,6 +396,11 @@ final class GhostCursorWindow {
     private var loopClearedAt: Double?
     /// The loop drawn so far, reused every tick.
     private var loopBuffer: [CGPoint] = []
+    /// Show-me over several steps: the previous element's frame and the
+    /// arrow from it (screen space), and when the arrow started; nil: none.
+    private var prevRing: CGRect?
+    private var stepArrow: StepArrow?
+    private var arrowAt: Double?
 
     /// Where the string leaves the pill for a target, and the pill's frame
     /// (screen space; YarnTie); nil while the pill is not on screen.
@@ -379,7 +457,34 @@ final class GhostCursorWindow {
         let display = screens.first { $0.frame.contains(centre) } ?? main
         let rest = ScreenSpace.clamp(ShowMe.rest(for: frame, below: frame.minY - display.visibleFrame.minY),
                                      to: [display.frame])
-        point(to: rest, action: .focus, label: caption, reduced: reduced, hold: true, pace: pace, ring: frame)
+        // The element shown before, if any, on this display.
+        let old = run.showing && loop == nil ? ringFrame : nil
+        let oldScreen = screen
+        let badge = StepBadge.text(step: a.step, total: a.total)
+        point(to: rest, action: .focus, label: badge == nil ? caption : ShowMe.label(a), reduced: reduced, hold: true,
+              pace: pace, ring: frame)
+        view.badge = badge
+        // An arrow from the old element to this one, inside the visible
+        // part of the display (never at the menu bar or the Dock).
+        guard let old, old != frame, screen == oldScreen,
+              let arrow = StepArrow(from: old, to: frame, within: visible) else { return }
+        prevRing = old
+        stepArrow = arrow
+        arrowAt = now
+        targets += [CGPoint(x: old.minX, y: old.minY), CGPoint(x: old.maxX, y: old.maxY)]
+        fit([CGPoint(x: old.minX - 12, y: old.minY - 12), CGPoint(x: old.maxX + 12, y: old.maxY + 12)], reset: false)
+        startTimer()
+    }
+
+    /// Forgets the previous step's ring and arrow and the badge.
+    private func clearSteps() {
+        prevRing = nil
+        stepArrow = nil
+        arrowAt = nil
+        view.badge = nil
+        view.prevRing = nil
+        view.arrow = nil
+        view.arrowAlpha = 0
     }
 
     /// "Draw around": rolls to the start of a loop round the element and
@@ -456,6 +561,7 @@ final class GhostCursorWindow {
             run = YarnPointer()
         }
         let was = run.showing
+        clearSteps()
         aim = to
         let a = tie?(to)?.point
         run.point(to: to, action: action, anchor: a, pointer: NSEvent.mouseLocation, screens: frames,
@@ -506,6 +612,7 @@ final class GhostCursorWindow {
         guard panel.isVisible else { return }
         // The ring goes at once; the loop fades; the ball reels back.
         ringFrame = nil
+        clearSteps()
         if loop != nil, loopClearedAt == nil { loopClearedAt = now }
         run.hide(anchor: tie?(aim)?.point, now: now)
         startTimer()
@@ -519,6 +626,13 @@ final class GhostCursorWindow {
         }
         let m = NSEvent.mouseLocation
         return NSScreen.screens.first { $0.frame.contains(m) } ?? NSScreen.main
+    }
+
+    /// The loop of "draw around" while it is held (screen space), for the
+    /// X that closes the drawings; nil when none or going.
+    var heldLoopBox: CGRect? {
+        guard panel.isVisible, loopClearedAt == nil, let l = loop else { return nil }
+        return l.box
     }
 
     /// The pill moved, resized, showed or hid: follow it.
@@ -554,6 +668,7 @@ final class GhostCursorWindow {
         loopClearedAt = nil
         view.loop = []
         view.loopBox = nil
+        clearSteps()
     }
 
     /// Sizes the window to cover `points` with room for the sag, the ball
@@ -610,6 +725,22 @@ final class GhostCursorWindow {
             loopMoving = YarnCircleTiming.animating(sinceArrived: since, sinceCleared: cleared, reduced: run.reduced)
             view.loopAlpha = YarnCircleTiming.alpha(sinceArrived: since, sinceCleared: cleared, reduced: run.reduced)
         }
+        // Show-me's previous step: the arrow drawn in, held, faded with the
+        // old ring.
+        var arrowMoving = false
+        if let at = arrowAt {
+            let since = t - at
+            if StepArrowTiming.animating(since: since) {
+                arrowMoving = true
+                view.arrowProgress = StepArrowTiming.progress(since: since, reduced: run.reduced)
+                view.arrowAlpha = StepArrowTiming.alpha(since: since)
+            } else {
+                prevRing = nil
+                stepArrow = nil
+                arrowAt = nil
+                view.arrowAlpha = 0
+            }
+        }
         let ball = CGPoint(x: f.position.x + f.pose.shift, y: f.position.y + f.pose.lift)
         var settling = false
         buffer.removeAll(keepingCapacity: true)
@@ -657,6 +788,11 @@ final class GhostCursorWindow {
         view.strand.removeAll(keepingCapacity: true)
         for p in buffer { view.strand.append(CGPoint(x: p.x - o.x, y: p.y - o.y)) }
         view.ring = ringFrame.map { $0.offsetBy(dx: -o.x, dy: -o.y) }
+        view.prevRing = prevRing.map { $0.offsetBy(dx: -o.x, dy: -o.y) }
+        view.arrow = stepArrow.map {
+            StepArrow(start: CGPoint(x: $0.start.x - o.x, y: $0.start.y - o.y),
+                      end: CGPoint(x: $0.end.x - o.x, y: $0.end.y - o.y))
+        }
         view.loop.removeAll(keepingCapacity: true)
         for p in loopBuffer { view.loop.append(CGPoint(x: p.x - o.x, y: p.y - o.y)) }
         view.loopBox = loop?.box.offsetBy(dx: -o.x, dy: -o.y)
@@ -667,7 +803,7 @@ final class GhostCursorWindow {
         panel.alphaValue = f.alpha
 
         // Nothing moves: sleep until the next deadline (or a new message).
-        if !f.animating && !settling && !loopMoving {
+        if !f.animating && !settling && !loopMoving && !arrowMoving {
             timer?.invalidate()
             timer = nil
             if let wake = f.wake {

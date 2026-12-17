@@ -3,6 +3,7 @@
 //! ```text
 //! reflex-trials observe [--apps fixture,notes,obsidian] [--snapshots 10] [--idle-secs 3] [--dump] --i-understand-this-drives-real-apps
 //! reflex-trials act [--apps ...] [--runs 5] [--real] --i-understand-this-drives-real-apps
+//! reflex-trials check --app <bundle id or key> --predicate <predicate> --i-understand-this-drives-real-apps
 //! reflex-trials validate
 //! ```
 
@@ -32,6 +33,8 @@ struct Args {
     open_first: bool,
     find_roles: Option<String>,
     slots: Vec<(String, String)>,
+    app: Option<String>,
+    predicate: Option<String>,
     consent: bool,
 }
 
@@ -105,6 +108,8 @@ fn parse() -> Result<Args, String> {
                 let (k, v) = v.split_once('=').ok_or("--slot needs name=value")?;
                 a.slots.push((k.to_owned(), v.to_owned()));
             }
+            "--app" => a.app = Some(value("--app")?),
+            "--predicate" => a.predicate = Some(value("--predicate")?),
             CONSENT => a.consent = true,
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -120,6 +125,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.cmd == "check" {
+        return check(&args);
+    }
     let result = match args.cmd.as_str() {
         "validate" => cli::validate(),
         "observe" | "act" if !args.consent => Err(format!(
@@ -145,11 +153,35 @@ fn main() -> ExitCode {
     }
 }
 
+/// `check` answers through its exit status, as `reflex-bench compare run
+/// --check-cmd` reads it: 0 holds, 1 does not hold or unknown, 2 error.
+fn check(args: &Args) -> ExitCode {
+    use reflex_trials::check::ERROR_EXIT;
+    if !args.consent {
+        eprintln!("error: check reads a real app's tree. Rerun with {CONSENT} if you mean it.");
+        return ExitCode::from(ERROR_EXIT);
+    }
+    #[cfg(target_os = "macos")]
+    let result = cli::check(args);
+    #[cfg(not(target_os = "macos"))]
+    let result: Result<reflex_trials::check::Verdict, String> =
+        Err("check reads the macOS accessibility API".into());
+    match result {
+        Ok(v) => ExitCode::from(v.exit_code()),
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(ERROR_EXIT)
+        }
+    }
+}
+
 const HELP: &str = "usage:
   reflex-trials validate
+  reflex-trials check --app BUNDLE_ID_OR_KEY --predicate PREDICATE [--budget-ms MS] [--max-nodes N] --i-understand-this-drives-real-apps
   reflex-trials observe [--apps fixture,notes,obsidian] [--snapshots N] [--idle-secs S] [--dump] [--interval-ms MS] [--tag NAME] [--budget-ms MS] [--max-nodes N] --i-understand-this-drives-real-apps
   reflex-trials act [--apps fixture,notes,obsidian] [--runs N] [--routes 0,1] [--routines ID_PART] [--real] [--keep-artifacts] [--map] [--open-first] [--slot NAME=VALUE] [--budget-ms MS] [--max-nodes N] [--tag NAME] --i-understand-this-drives-real-apps
 
-observe is read-only. act is a dry run unless --real is given.";
+observe and check are read-only. check exits 0 when the predicate holds, 1 when it
+does not or cannot be told, 2 on error. act is a dry run unless --real is given.";
 
 mod cli;

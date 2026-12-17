@@ -94,7 +94,9 @@ impl FakeDecider {
             if cancel.is_cancelled() {
                 return Err(DecideError::Cancelled);
             }
-            std::thread::sleep(Duration::from_millis(1).min(self.delay - start.elapsed()));
+            // Saturating: the delay may have run out since the check above.
+            let left = self.delay.saturating_sub(start.elapsed());
+            std::thread::sleep(Duration::from_millis(1).min(left));
         }
         Ok(())
     }
@@ -441,7 +443,11 @@ mod tests {
             Err(DecideError::Cancelled)
         );
 
-        let d = FakeDecider::new().with_delay(Duration::from_secs(10));
+        // A wait that ran its whole delay answers instead of reporting the
+        // cancel, so `Cancelled` alone shows the wait was cut short; the
+        // delay is long enough that no stall reaches it.
+        let delay = Duration::from_secs(3600);
+        let d = FakeDecider::new().with_delay(delay);
         let c = CancelToken::new();
         let c2 = c.clone();
         let t = std::thread::spawn(move || {
@@ -450,7 +456,7 @@ mod tests {
         });
         let start = Instant::now();
         assert_eq!(d.decide(&q, &c), Err(DecideError::Cancelled));
-        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(start.elapsed() < delay);
         t.join().unwrap();
     }
 

@@ -69,7 +69,8 @@ pub fn all() -> Vec<Pending> {
             &["H12", "M9"],
             "Freefall cloned and built at two recorded commits, real apps, keys, and the \
              human's go-ahead to send real input",
-            "the task format in `task.rs` (the compound flag marks H12's tasks) and \
+            "`reflex-bench compare plan|run|report` (20 real-app tasks in \
+             `compare/tasks.yaml`, ready, not run; needs a read-only check command) and \
              `results::compare`",
         ),
     ]

@@ -127,3 +127,21 @@ final class HistoryTests: XCTestCase {
         XCTAssertTrue(lastYear.contains("2025"), lastYear)
     }
 }
+
+final class HistoryReplayTests: XCTestCase {
+    func testARowWithARequestIdReplaysByIt() throws {
+        let row = try XCTUnwrap(HistoryLog.parse(#"{"kind":"run","request_id":"req-7","request_end_unix_ms":1700000000000,"ok":true}"#))
+        XCTAssertEqual(row.requestId, "req-7")
+        XCTAssertEqual(HistoryText.replay(row), .replay(requestId: "req-7"))
+        XCTAssertEqual(HistoryText.replay(row)?.encoded(), #"{"id":"req-7","type":"replay"}"#)
+    }
+
+    func testARowWithoutARequestIdCannotBeReplayed() throws {
+        let row = try XCTUnwrap(HistoryLog.parse(#"{"kind":"run","request_end_unix_ms":1700000000000,"ok":true}"#, number: 3))
+        XCTAssertEqual(row.id, "line-3")
+        XCTAssertNil(row.requestId)
+        XCTAssertNil(HistoryText.replay(row))
+        let blank = try XCTUnwrap(HistoryLog.parse(#"{"kind":"run","request_id":"","request_end_unix_ms":1,"ok":false}"#))
+        XCTAssertNil(HistoryText.replay(blank))
+    }
+}

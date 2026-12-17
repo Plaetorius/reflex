@@ -3,12 +3,13 @@
 use crate::normalize::{normalize, normalize_joined, percent_decode, split_identifier};
 use crate::surface::Surface;
 use crate::words::{
-    AFFIRMATIVE_WORDS, BACK_OUT_WORDS, COLUMN_HEADER_ROLES, CONTEXT_WORDS, FREE_TEXT_KEYS,
-    NAVIGATION_ROLES, REVERSIBLE_PHRASES, RISKY_CHORDS, RISK_WORDS, SAFE_CTRL_CHORDS,
-    SECTION_NOUNS, TEXT_EDIT_CHORDS,
+    AFFIRMATIVE_WORDS, BACK_OUT_WORDS, COLUMN_HEADER_ROLES, CONTEXT_WORDS, DRAWING_ROLES,
+    DROP_TARGET_WORDS, FREE_TEXT_KEYS, NAVIGATION_ROLES, REVERSIBLE_PHRASES, RISKY_CHORDS,
+    RISK_WORDS, SAFE_CTRL_CHORDS, SECTION_NOUNS, TEXT_EDIT_CHORDS,
 };
 use reflex_types::{
-    GateContext, GateDecision, GateInput, KeyChord, SafetyGate, Selector, StepAction, Verdict,
+    GateContext, GateDecision, GateInput, KeyChord, MouseButton, SafetyGate, Selector, StepAction,
+    Verdict,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -63,6 +64,9 @@ struct Entry {
     credential: bool,
     /// True when the entry is read in dialog text only ([`CONTEXT_WORDS`]).
     context_only: bool,
+    /// True when the entry is read in a drag's drop target only
+    /// ([`DROP_TARGET_WORDS`]).
+    drop_only: bool,
 }
 
 /// How a piece of text is read.
@@ -95,13 +99,17 @@ enum Kind {
 /// | `Press` of `delete` or a single character, no modifier but `shift`, when the role is not a text input (or unknown) | `key:outside-text-input` | Confirm |
 /// | `Press` of a `ctrl` chord that is not return-like, not risky and not in [`SAFE_CTRL_CHORDS`] | `ctrl-chord:<chord>` | Confirm |
 /// | `Press` of `return`/`enter` (any modifiers), `ctrl+m` or `ctrl+j`, unless the role is `SearchField` or a button-like role with a known label | `submit:unknown-effect` | Confirm |
-/// | `Press` of `space` outside a text input with no known label; `AxPress`, `Click` or `Choose` with no label, title or item text | `unknown-target` | Confirm |
+/// | `Press` of `space` outside a text input with no known label; `AxPress`, `Click`, `PointerClick` (but a native context-menu click), `Choose` or a drag's source with no label, title or item text | `unknown-target` | Confirm |
+/// | `Drag` whose drop target selector has no `title` or `title_contains` | `drop:unknown-target` | Confirm |
+/// | `Drag` whose drop target holds a risk word or a [`DROP_TARGET_WORDS`] entry (Trash, Corbeille, Outbox, AirDrop) | `drop:<word>` | Confirm |
+/// | `Stroke` off a native surface, on a role not in [`DRAWING_ROLES`], or with the secure state unknown | `stroke:surface-not-native`, `stroke:not-a-drawing-surface`, `stroke:secure-unknown` | Confirm |
 /// | `target_secure` is `None` and the action writes text (`Type`, `AxSet`) | `secure-unknown` | Confirm |
 /// | `advisory_score` is NaN or at or above the threshold | `advisory:<score>` | Confirm |
 /// | A built-in risk word or phrase appears in scanned text | `word:<word>` | Confirm |
 /// | A press of a known element whose every label is a neutral affirmative (`OK`, `Yes`, `Continue`, ...) and `context` is `None` | `context:unknown` | Confirm |
 /// | A built-in risk word or phrase appears in `context` (the enclosing dialog), for an activating action | `context:<word>` | Confirm |
 /// | A configured extra word appears in scanned text or, for an activating action, in `context` | `extra:<word>` | Confirm |
+/// | Context menu: a single right click with no hold on a native surface; built-in words in its labels are set aside | `context-menu:<word>` | Allow, unless a firm, soft or `extra` reason fired |
 /// | Back-out: a press, click or choose whose every label is wholly a back-out word | `back-out:<label>` | Allow, unless `secure-field`, `declared` or `extra` fired |
 /// | Role context: built-in words found only in the label of a known-not-secure text input that is focused, typed or set | `role-context:<word>` | Allow, unless anything else fired |
 /// | Full read, reversible phrase: the whole label is in [`REVERSIBLE_PHRASES`] | `reversible:<label>` | Allow, unless anything else fired |
@@ -109,9 +117,14 @@ enum Kind {
 /// | Full read, column header: the role is `ColumnHeader` and the title one word | `column-header:<word>` | Allow, unless anything else fired |
 /// | Full read, text edit: a chord of [`TEXT_EDIT_CHORDS`] in a known, not secure text input | `text-edit:<chord>` | Allow, unless anything else fired |
 ///
+/// A `PointerClick` other than a native context-menu click (a double,
+/// triple, middle or held click, or a right click off a native surface) is
+/// judged exactly as a `Click` of its target.
+///
 /// Every rule only adds confirmations, with the exceptions described on
 /// [`SafetyGate::assess`] where extra deterministic context lowers a
-/// verdict: back-out buttons, role context, and the full-read rules. None
+/// verdict: back-out buttons, role context, the full-read rules and the
+/// context-menu click. None
 /// can lower a verdict when a risk is declared, when the target is a known
 /// secure field, or when a configured extra word matched.
 #[derive(Debug, Clone)]
@@ -183,12 +196,17 @@ impl WordGate {
         };
         for (concept, _, words) in RISK_WORDS {
             for word in *words {
-                gate.add(word, false, concept.is_credential(), false);
+                gate.add(word, false, concept.is_credential(), Only::Everywhere);
             }
         }
         for (_, words) in CONTEXT_WORDS {
             for word in *words {
-                gate.add(word, false, false, true);
+                gate.add(word, false, false, Only::Context);
+            }
+        }
+        for (_, words) in DROP_TARGET_WORDS {
+            for word in *words {
+                gate.add(word, false, false, Only::DropTarget);
             }
         }
         gate
@@ -207,7 +225,7 @@ impl WordGate {
         S: AsRef<str>,
     {
         for word in words {
-            self.add(word.as_ref(), true, false, false);
+            self.add(word.as_ref(), true, false, Only::Everywhere);
         }
         self
     }
@@ -255,7 +273,9 @@ impl WordGate {
         self.back_out.contains(&normalize(label))
     }
 
-    fn add(&mut self, word: &str, extra: bool, credential: bool, context_only: bool) {
+    fn add(&mut self, word: &str, extra: bool, credential: bool, only: Only) {
+        let context_only = only == Only::Context;
+        let drop_only = only == Only::DropTarget;
         let name = normalize(word);
         if name.is_empty() {
             return;
@@ -269,6 +289,7 @@ impl WordGate {
             e.credential |= credential;
             // A word on the main list is read everywhere.
             e.context_only &= context_only;
+            e.drop_only &= drop_only;
             return;
         }
         bucket.push(Entry {
@@ -277,6 +298,7 @@ impl WordGate {
             extra,
             credential,
             context_only,
+            drop_only,
         });
     }
 
@@ -288,7 +310,9 @@ impl WordGate {
                 continue;
             };
             for entry in bucket {
-                if entry.context_only && kind != Kind::Context {
+                if (entry.context_only && kind != Kind::Context)
+                    || (entry.drop_only && !hits.drop_target)
+                {
                     continue;
                 }
                 let n = entry.words.len();
@@ -348,6 +372,11 @@ impl WordGate {
                 self.scan_selector(sel, hits)
             }
             StepAction::AxSet { target, .. } => self.scan_selector(target, hits),
+            StepAction::PointerClick { target: sel, .. }
+            | StepAction::Stroke { target: sel, .. } => self.scan_selector(sel, hits),
+            // The drop target is read apart, with the drop-target words
+            // (`drop_reasons`).
+            StepAction::Drag { from, .. } => self.scan_selector(from, hits),
             StepAction::Choose(item) => self.scan(item, Kind::Label, hits),
             StepAction::Launch(_)
             | StepAction::Quit(_)
@@ -421,12 +450,37 @@ impl WordGate {
                     out.push(format!("ctrl-chord:{k}"));
                 }
             }
-            StepAction::AxPress(sel) | StepAction::Click(sel)
-                if !label_known
-                    && !known(sel.title.as_deref())
-                    && !known(sel.title_contains.as_deref()) =>
+            // A native context-menu click activates nothing: nothing to read.
+            StepAction::PointerClick { .. } if opens_context_menu(&input.action, surface) => {}
+            StepAction::AxPress(sel)
+            | StepAction::Click(sel)
+            | StepAction::PointerClick { target: sel, .. }
+                if !label_known && !titled(sel) =>
             {
                 out.push("unknown-target".to_owned());
+            }
+            // A drag presses its source and releases on its drop target:
+            // each needs something to read.
+            StepAction::Drag { from, to, .. } => {
+                if !label_known && !titled(from) {
+                    out.push("unknown-target".to_owned());
+                }
+                if !titled(to) {
+                    out.push("drop:unknown-target".to_owned());
+                }
+            }
+            // A stroke draws only on a drawing surface of a native app, known
+            // not secure; anywhere else it drags or selects what it starts on.
+            StepAction::Stroke { .. } => {
+                if surface != Surface::Native {
+                    out.push("stroke:surface-not-native".to_owned());
+                }
+                if !role.is_some_and(|r| role_in(r, DRAWING_ROLES)) {
+                    out.push("stroke:not-a-drawing-surface".to_owned());
+                }
+                if input.target_secure.is_none() {
+                    out.push("stroke:secure-unknown".to_owned());
+                }
             }
             StepAction::Choose(item) if !label_known && !known(Some(item)) => {
                 out.push("unknown-target".to_owned());
@@ -444,7 +498,9 @@ impl WordGate {
     fn pressed_labels(input: &GateInput) -> Option<Vec<String>> {
         let mut labels: Vec<&str> = Vec::new();
         match &input.action {
-            StepAction::AxPress(sel) | StepAction::Click(sel) => {
+            StepAction::AxPress(sel)
+            | StepAction::Click(sel)
+            | StepAction::PointerClick { target: sel, .. } => {
                 labels.extend(sel.title.as_deref());
                 labels.extend(sel.title_contains.as_deref());
             }
@@ -478,7 +534,9 @@ impl WordGate {
     fn full_labels(input: &GateInput) -> Option<Vec<String>> {
         input.target_role.as_deref().filter(|r| known(Some(r)))?;
         let whole_title = match &input.action {
-            StepAction::AxPress(sel) | StepAction::Click(sel) => {
+            StepAction::AxPress(sel)
+            | StepAction::Click(sel)
+            | StepAction::PointerClick { target: sel, .. } => {
                 if sel.title_contains.is_some() {
                     return None;
                 }
@@ -564,12 +622,18 @@ impl WordGate {
     }
 
     /// True for actions that commit whatever the enclosing dialog proposes:
-    /// `AxPress`, `Click`, `Choose`, any `return`, and `space` outside a text
-    /// input. The dialog text is scanned for these only; typing into a field
-    /// of a dialog commits nothing, and the button that does is scanned.
-    fn activates(input: &GateInput) -> bool {
+    /// `AxPress`, `Click`, `Choose`, a pointer click (but a context-menu
+    /// click on a native surface), a drag, any `return`, and `space` outside
+    /// a text input. The dialog text is scanned for these only; typing into
+    /// a field of a dialog commits nothing, and the button that does is
+    /// scanned.
+    fn activates(input: &GateInput, surface: Surface) -> bool {
         match &input.action {
-            StepAction::AxPress(_) | StepAction::Click(_) | StepAction::Choose(_) => true,
+            StepAction::AxPress(_)
+            | StepAction::Click(_)
+            | StepAction::Choose(_)
+            | StepAction::Drag { .. } => true,
+            StepAction::PointerClick { .. } => !opens_context_menu(&input.action, surface),
             StepAction::Press(chord) => match chord.parse::<KeyChord>() {
                 Ok(k) if is_return_like(&k) => true,
                 Ok(k) if k.key == "space" => {
@@ -617,6 +681,29 @@ fn known(text: Option<&str>) -> bool {
     text.is_some_and(|t| !normalize(t).is_empty())
 }
 
+/// True when a selector carries a title to read: `title` or
+/// `title_contains`.
+fn titled(sel: &Selector) -> bool {
+    known(sel.title.as_deref()) || known(sel.title_contains.as_deref())
+}
+
+/// True for a single right click with no hold on a native surface: it opens
+/// the element's context menu and activates nothing. The item chosen from
+/// the menu is its own step, judged as a press. On a web page or an unknown
+/// surface a right click is judged as a press: a page handles it itself.
+fn opens_context_menu(action: &StepAction, surface: Surface) -> bool {
+    surface == Surface::Native
+        && matches!(
+            action,
+            StepAction::PointerClick {
+                button: MouseButton::Right,
+                count: 1,
+                hold_ms: 0,
+                ..
+            }
+        )
+}
+
 /// True when a chord submits like `return`: `return` or `enter` with any
 /// modifiers, and `ctrl+m` (carriage return) or `ctrl+j` (line feed), with or
 /// without `shift`, which macOS text fields and terminals treat as return.
@@ -659,9 +746,22 @@ fn role_context_applies(input: &GateInput) -> bool {
     }
 }
 
+/// Where a word of the index is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Only {
+    /// In every text scanned.
+    Everywhere,
+    /// In dialog text only ([`CONTEXT_WORDS`]).
+    Context,
+    /// In a drag's drop target only ([`DROP_TARGET_WORDS`]).
+    DropTarget,
+}
+
 /// Matches found while scanning, in order, without repeats.
 #[derive(Default)]
 struct Hits {
+    /// Reading a drag's drop target: the drop-target words count.
+    drop_target: bool,
     builtin: Vec<String>,
     extra: Vec<String>,
     /// A built-in word was found outside a label (identifier, URL, call).
@@ -777,12 +877,22 @@ impl WordGate {
             });
         }
         firm.extend(self.structural_reasons(input, surface));
+        let mut drop_extra: Vec<String> = Vec::new();
+        if let StepAction::Drag { to, .. } = &input.action {
+            let mut drop = Hits {
+                drop_target: true,
+                ..Hits::default()
+            };
+            self.scan_selector(to, &mut drop);
+            firm.extend(drop.builtin.iter().map(|w| format!("drop:{w}")));
+            drop_extra.extend(drop.extra.iter().map(|w| format!("extra:{w}")));
+        }
 
         // The enclosing dialog. Read for activations only, and only ever to
         // add reasons. A neutral affirmative with no dialog text known could
         // be the OK of "Delete 3 items?", so it confirms.
         let mut context_hits = Hits::default();
-        if Self::activates(input) {
+        if Self::activates(input, surface) {
             match input.context.as_deref() {
                 Some(text) => self.scan(text, Kind::Context, &mut context_hits),
                 None if self.is_affirmative(input) => firm.push("context:unknown".to_owned()),
@@ -816,11 +926,34 @@ impl WordGate {
             .map(|w| format!("context:{w}"))
             .collect();
         let mut extra: Vec<String> = hits.extra.iter().map(|w| format!("extra:{w}")).collect();
-        for w in &context_hits.extra {
-            let r = format!("extra:{w}");
+        for r in context_hits
+            .extra
+            .iter()
+            .map(|w| format!("extra:{w}"))
+            .chain(drop_extra)
+        {
             if !extra.contains(&r) {
                 extra.push(r);
             }
+        }
+
+        // A context-menu click on a native surface opens a menu and
+        // activates nothing: built-in words in its labels are set aside.
+        // The item chosen next is its own step.
+        if opens_context_menu(&input.action, surface)
+            && firm.is_empty()
+            && soft.is_empty()
+            && extra.is_empty()
+        {
+            return GateDecision {
+                verdict: Verdict::Allow,
+                reasons: hits
+                    .builtin
+                    .iter()
+                    .map(|w| format!("context-menu:{w}"))
+                    .collect(),
+                countdown_ms: 0,
+            };
         }
 
         if let Some(label) = self.back_out_label(input) {

@@ -298,6 +298,59 @@ Specified, not built. Each subcommand exists and exits with status 3, saying wha
 
 Percentiles: nearest-rank method (value at rank ceil(p/100*n), no interpolation). Times in ms. * = fewer than 5 samples for p50 or fewer than 20 for p95: not a reliable percentile.
 
+## Comparison with Freefall (`compare`)
+
+Ready to run, **not run**. It drives real apps, so it starts only when the
+human gives `--i-am-at-the-keyboard`; the steps are in
+`docs/BENCHMARKS.md`, "Comparison with Freefall: how to run it".
+
+```
+reflex-bench compare plan   [same options as run]            prints what run would do; runs nothing
+reflex-bench compare run    --agent reflex|external --repeats N --budget-usd X
+                            --check-cmd "<cmd> {app} {predicate}"
+                            [--external-cmd "<cmd> {request}"] [--external-cost-usd X | --cost-unknown]
+                            [--reflex-bin PATH] [--timeout-s 60] [--poll-ms 250] [--settle-ms 3000]
+                            [--tasks FILE] [--label TEXT] [--machine LABEL] [--allow-outside-d29]
+                            [--require-idle] [--out FILE] --i-am-at-the-keyboard
+reflex-bench compare report A.json [B.json] [--out FILE]
+reflex-bench compare A.json B.json                           (unchanged: two `results` files)
+```
+
+- **Tasks**: `compare/tasks.yaml`, 20 tasks (Notes, Obsidian, Calendar,
+  app switching, System Settings), each with a category (`no_model`,
+  `needs_planning`, `multi_step`), a typed request, setup and cleanup steps
+  (`open -b`, a Reflex tier 1 routine, a wait, or `leave`: listed for the
+  human, never run), and a model-free check (a `reflex_types::Predicate`
+  on the app's tree). `{mark}` makes each run's text unique. Loading
+  refuses an app outside D29 (System Settings only when marked
+  `outside_d29`, run only with `--allow-outside-d29`), a request or Reflex
+  step with a word that deletes, sends, shares, moves or makes an event,
+  and a check that does not parse.
+- **Run**: repeat 1 of every task in file order, then repeat 2. Per run:
+  setup; the check must be false (else `check_true_before`, not sent);
+  the agent's command starts and the clock with it; the check is polled
+  until it holds (success, seconds), the timeout passes (`timeout`, the
+  agent is stopped) or the agent has ended and the settle time passed
+  (`agent_exited`, or `agent_error` on a non-zero exit); then cleanup. A
+  failed cleanup or an unreadable spend ledger stops the run.
+- **Cost and budget**: Reflex's cost is read from its spend ledger
+  (`reflex-plan`, `tier3-spend.tsv`) for the run's time window; setup and
+  cleanup spend is counted apart. The external agent's is the human's
+  `--external-cost-usd` per task, or unknown with `--cost-unknown`. Before
+  each run it stops when the spend so far, plus the next run's estimate
+  (the external figure, or Reflex's dearest run so far), would pass
+  `--budget-usd`.
+- **Output**: a JSON file written after every run (per run: task,
+  category, repeat, success, seconds, cost, failure kind) with the commit,
+  machine and load; `report` turns one or two into a Markdown table
+  (success rate, median and p90 seconds, cost; by category and by task).
+- **Missing piece**: the check needs a read-only command that evaluates a
+  predicate on a real app's accessibility tree and exits 0 or 1. This
+  crate does not read real trees (see "No real input") and none of the
+  repository's commands does this yet; `reflex-trials` has the reader.
+- Tests: `tests/compare.rs` (fake host: order, timeout, settle, budget
+  stops, refusal, cleanup stop), unit tests in `src/compare/`.
+
 ## Commands
 
 Build with `CARGO_TARGET_DIR=target/reflex-bench`. The binary is
@@ -508,9 +561,14 @@ plugs in there.
 This crate never builds a real sink. `tests/no_real_input.rs` checks that:
 
 - no source file names the macOS sink, kill switch, Accessibility source,
-  `CGEvent`, Keychain, `unsafe` or process spawning;
+  `CGEvent`, Keychain or `unsafe`;
+- no source file starts a process except `src/compare/process.rs`, the
+  real host of `compare run`: it starts `reflex run --real`, the human's
+  agent and check commands and `open -b`, with no stdin and output
+  discarded, and only after `--i-am-at-the-keyboard`;
 - the manifest has no platform dependency (`reflex-match` is allowed: the
-  results command runs the real matcher on text, with no decision model);
+  results command runs the real matcher on text, with no decision model;
+  `serde_yaml_ng` reads the comparison task file);
 - the only `InputSink` and `Target` implementations are the in-memory
   decorators (`StampSink`, `FlakySink`, `CostSink`) and `FixtureTarget`.
 

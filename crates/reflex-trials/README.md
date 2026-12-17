@@ -82,9 +82,22 @@ CARGO_TARGET_DIR=target/reflex-trials cargo run -p reflex-trials -- observe \
 CARGO_TARGET_DIR=target/reflex-trials cargo run -p reflex-trials -- act \
   [--apps ...] [--routines ID_SUFFIX,...] [--map] [--slot NAME=VALUE] [--routes 0,1] [--runs 3] [--budget-ms MS] [--max-nodes N] \
   [--dump] [--real] [--tag NAME] --i-understand-this-drives-real-apps
+
+# one read-only verdict, for reflex-bench compare run --check-cmd
+CARGO_TARGET_DIR=target/reflex-trials cargo run -p reflex-trials -- check \
+  --app BUNDLE_ID_OR_KEY --predicate PREDICATE [--budget-ms MS] [--max-nodes N] \
+  --i-understand-this-drives-real-apps
 ```
 
-`observe` and `act` refuse to start without
+`check` reads the app's tree once (never posts input, never launches or
+brings an app forward; a secure field's value is never read, so a predicate
+on one is unknown) and judges the predicate with `reflex-ax`'s `judge`. It
+reads with raised limits by default (20000 nodes, 10 s), since the Notes
+editor is out of reach under the default ones. It prints one word and exits
+0 when the predicate holds, 1 when it does not or a partial read cannot tell,
+2 on an error (bad predicate, app not running, no permission).
+
+`observe`, `act` and `check` refuse to start without
 `--i-understand-this-drives-real-apps`. `act --real` also refuses when the
 login window is in front (`lsappinfo front`), that is, when the screen is
 locked.

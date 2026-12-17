@@ -17,6 +17,7 @@
 //! `--real`. A browser trial is deferred at the human's request.
 
 pub mod apps;
+pub mod check;
 pub mod cleanup;
 pub mod confirm;
 #[cfg(target_os = "macos")]

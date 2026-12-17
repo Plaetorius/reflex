@@ -1991,6 +1991,7 @@ dependencies = [
  "reflex-types",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "sysctl",
  "tempfile",
  "thiserror 2.0.21",
@@ -2053,6 +2054,13 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "reflex-mcp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

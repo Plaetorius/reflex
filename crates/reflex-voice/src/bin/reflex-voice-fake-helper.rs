@@ -27,7 +27,14 @@
 //!   press (the helper dying mid-utterance)
 //! - `--model-eou-after-words N`: send a model end of utterance and a final
 //!   once N words were recognised, then start a new segment
+//! - `--eou-on-silence-ms N`: like the real streaming model in a long
+//!   press, send an end of utterance and a final for the words of the
+//!   current segment once N ms of silence follow them, then start a new
+//!   segment (hands-free tests)
 //! - `--encoder-id ID`: echoed in sound lines (default `fake-encoder-v1`)
+//! - `--mic-device UID`: accepted and echoed on stderr at start
+//!   (`fake helper: mic device UID`, or `... default` without it), so tests
+//!   see what was passed
 //! - `--mic-tail-timer-ms N`: how long a granted microphone tail runs before
 //!   it ends by itself (default: the tail asked). Tests set it long so the
 //!   tail ends only by a cancel or a key down.
@@ -136,10 +143,15 @@ fn main() {
     let die_on_begin = num("--die-on-begin", 0);
     let die_after_words = num("--die-after-words", 0) as usize;
     let eou_after = num("--model-eou-after-words", 0) as usize;
+    let eou_silence = (num("--eou-on-silence-ms", 0) * 16) as usize;
     let mic_status = arg("--mic-status").unwrap_or_else(|| "authorized".into());
     let live = std::env::args().any(|a| a == "--live");
     let encoder = arg("--encoder-id").unwrap_or_else(|| reflex_voice::fake::ENCODER.into());
 
+    eprintln!(
+        "fake helper: mic device {}",
+        arg("--mic-device").unwrap_or_else(|| "default".into())
+    );
     let (tx, rx) = mpsc::channel::<Cmd>();
     if live {
         send(json!({"ev": "mic", "status": mic_status}));
@@ -298,6 +310,7 @@ fn main() {
     let mut seg_from = 0usize; // first word of the current segment
     let mut shown = 0usize; // words shown so far
     let mut finals = 0u32;
+    let mut silent_run = 0usize; // silent samples since the last sound
     let mut phrases: Vec<String> = Vec::new();
     let mut context: Vec<String> = Vec::new();
     let mut front: Vec<String> = Vec::new();
@@ -318,9 +331,13 @@ fn main() {
                 seg_from = 0;
                 shown = 0;
                 finals = 0;
+                silent_run = 0;
             }
             Cmd::Audio(s) => {
                 speech_ms += s.iter().filter(|x| x.abs() > 0.01).count() as f64 / 16.0;
+                for x in &s {
+                    silent_run = if x.abs() > 0.01 { 0 } else { silent_run + 1 };
+                }
                 samples.extend_from_slice(&s);
                 let words = ((speech_ms / ms_per_word) as usize).min(script.len());
                 if words > shown {
@@ -342,6 +359,17 @@ fn main() {
                         seg_from = shown;
                         finals += 1;
                     }
+                }
+                if eou_silence > 0 && silent_run >= eou_silence && shown > seg_from {
+                    let text = script[seg_from..shown].join(" ");
+                    let end = at(start, samples.len());
+                    send(json!({"ev": "eou", "at_unix_ms": end}));
+                    std::thread::sleep(final_delay);
+                    send(
+                        json!({"ev": "final", "text": text, "heard": text, "partial": text, "at_unix_ms": end}),
+                    );
+                    seg_from = shown;
+                    finals += 1;
                 }
             }
             Cmd::End => {

@@ -408,6 +408,34 @@ pub const CONTEXT_WORDS: &[(Lang, &[&str])] = &[
     ]),
 ];
 
+/// Names of drop targets that delete, send or hand over what is dropped on
+/// them, read only in the drop target of a drag (on top of [`RISK_WORDS`],
+/// which are read there too). As button labels they name folders and
+/// places ("Trash", "Outbox"), so they are not on the main list; a drop on
+/// one is a move to the Trash, a send or an AirDrop.
+#[rustfmt::skip]
+pub const DROP_TARGET_WORDS: &[(Lang, &[&str])] = &[
+    (L::En, &[
+        "trash", "bin", "recycle bin", "wastebasket", "waste basket", "deleted items",
+        "deleted messages", "junk", "spam", "outbox", "airdrop",
+    ]),
+    (L::Fr, &[
+        "corbeille", "poubelle", "éléments supprimés", "messages supprimés", "indésirables",
+        "courrier indésirable", "boîte d'envoi", "airdrop",
+    ]),
+    (L::Es, &["papelera", "elementos eliminados", "correo no deseado", "bandeja de salida"]),
+    (L::De, &["papierkorb", "gelöschte elemente", "postausgang"]),
+    (L::Pt, &["lixo", "lixeira", "reciclagem", "itens excluídos", "caixa de saída"]),
+    (L::It, &["cestino", "elementi eliminati", "posta indesiderata", "posta in uscita"]),
+];
+
+/// Roles of drawing surfaces, the only elements a free-hand stroke may be
+/// drawn on without asking (on a native surface, known not secure). A
+/// stroke on anything else drags or selects what it starts on: `Image` is
+/// left out, since a stroke on an image in Finder or Photos drags it.
+/// Compared ignoring case and a leading `AX`.
+pub const DRAWING_ROLES: &[&str] = &["Canvas", "LayoutArea"];
+
 /// Neutral affirmative button names by language, as written. A press whose
 /// whole label is one of these commits whatever its dialog proposes, so the
 /// gate reads the dialog text (`GateInput::context`) and confirms when that

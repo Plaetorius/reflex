@@ -55,6 +55,9 @@ public struct DiagnosticsLog: Equatable, Sendable {
         // An app's bundle id is not user content; kept for support.
         case .requestAutomation(let b): return "request_automation \(b)"
         case .speaking(let on): return "speaking " + (on ? "on" : "off")
+        // The kind only: never the request id.
+        case .replay: return "replay"
+        case .drawingsClosed: return "drawings_closed"
         default: return "other"
         }
     }
@@ -106,6 +109,13 @@ public struct DiagnosticsLog: Equatable, Sendable {
         case .circle(let c): return "circle \(c.holdMs)ms"
         case .circleMove: return "circle_move"
         case .circleClear: return "circle_clear"
+        // The kind only: a label can be on-screen text.
+        case .shape(let sh): return "shape \(sh.kind.rawValue)"
+        case .shapeMove: return "shape_move"
+        case .shapeClear(let id): return id == nil ? "shape_clear all" : "shape_clear"
+        case .listening(let on): return "listening " + (on ? "on" : "off")
+        // How many only: names and hosts are the engine's own.
+        case .destinations(let d): return "destinations \(d.count)"
         // Never the phrase or what was heard.
         case .practice(let p):
             return "practice " + (p.active ? "active" : "inactive") + (p.lastOk.map { $0 ? " ok" : " miss" } ?? "")

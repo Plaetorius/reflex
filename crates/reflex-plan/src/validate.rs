@@ -351,6 +351,12 @@ fn check_text(action: &StepAction) -> Result<(), Rejection> {
         StepAction::AxPress(s) | StepAction::AxFocus(s) | StepAction::Click(s) => {
             check_selector("target", s)
         }
+        StepAction::PointerClick { .. } | StepAction::Drag { .. } | StepAction::Stroke { .. } => {
+            action
+                .selectors()
+                .into_iter()
+                .try_for_each(|s| check_selector("target", s))
+        }
         StepAction::Open(url) => no_control("open URL", url),
         StepAction::Launch(name) => no_control("launch name", name),
         StepAction::Quit(name) => no_control("quit name", name),

@@ -27,8 +27,8 @@ pub use input::{
 pub use killswitch::{input_monitoring_permitted, MacKillSwitch, DEFAULT_ESC_INTERVAL};
 pub use pointer::MacPointer;
 pub use system::{
-    automation_consent, request_automation, MacAutomation, MacSystem, FINDER_BUNDLE,
-    SCREENSHOT_BUNDLE, SYSTEM_EVENTS_BUNDLE,
+    automation_consent, pasteboard_change_count, request_automation, MacAutomation, MacSystem,
+    FINDER_BUNDLE, SCREENSHOT_BUNDLE, SYSTEM_EVENTS_BUNDLE,
 };
 
 /// True when this process has the Accessibility permission. Never prompts

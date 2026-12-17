@@ -3,8 +3,10 @@
 //! Two kinds, both generated in memory at every load like the open and
 //! quit routines (nothing is stored):
 //!
-//! - [`everyday_routines`]: "switch back" ([`SWITCH_BACK_ID`]) and a web
-//!   search in the default browser ([`WEB_SEARCH_ID`]). They have no
+//! - [`everyday_routines`]: "switch back" ([`SWITCH_BACK_ID`]), a web
+//!   search in the default browser ([`WEB_SEARCH_ID`]), and the front
+//!   app's editing keys (paste, paste as plain text, select all, undo,
+//!   redo; shadow, see `EDIT_KEYS`). They have no
 //!   `valid_for`: the executor targets the frontmost app, and a URL goes to
 //!   its scheme's default handler.
 //! - [`system_routines`]: volume up and down, mute, unmute, play/pause,
@@ -87,6 +89,7 @@ pub const SWITCH_BACK_TRIGGERS: &[&str] = &[
 pub fn everyday_routines(taken: &HashSet<String>, ids: &HashSet<RoutineId>) -> Vec<Routine> {
     [switch_back(), web_search()]
         .into_iter()
+        .chain(EDIT_KEYS.iter().map(edit_key))
         .filter(|r| !ids.contains(&r.id))
         .filter_map(|mut r| {
             r.triggers.retain(|t| !taken.contains(&norm(t)));
@@ -158,6 +161,114 @@ fn web_search() -> Routine {
         valid_for: None,
         source: Source::AppMap,
         status: Status::Active,
+        thresholds: Thresholds::default(),
+        promotion: Default::default(),
+    }
+}
+
+/// One editing command of the front app, by its standard chord.
+struct EditKey {
+    id: &'static str,
+    chord: &'static str,
+    triggers: &'static [&'static str],
+    negatives: &'static [&'static str],
+}
+
+/// The front app's editing commands that are a key press: Apple's "Mac
+/// keyboard shortcuts" (support.apple.com/en-us/102650): Command-V paste,
+/// Option-Shift-Command-V Paste and Match Style, Command-A select all,
+/// Command-Z undo, Shift-Command-Z redo. Copy and cut are calls in `DIRECT`
+/// (checked by the pasteboard's change count).
+///
+/// Each is one `press`, `always`, with no `valid_for`: the executor targets
+/// the frontmost app, reads its tree, and the gate judges the press with
+/// the focused element in view (a paste into a password field asks). No
+/// check can say the press worked (the grammar has no "changed since
+/// before" and the clipboard is never read), so all are `shadow`. Bare
+/// "undo" and "undo that" are Reflex's own request (undo a correction),
+/// never a trigger here.
+const EDIT_KEYS: &[EditKey] = &[
+    EditKey {
+        id: "edit.paste",
+        chord: "cmd+v",
+        triggers: &[
+            "paste",
+            "paste it",
+            "paste here",
+            "paste the clipboard",
+            "paste from the clipboard",
+        ],
+        negatives: &["copy", "paste as plain text", "paste and match style"],
+    },
+    EditKey {
+        id: "edit.paste_plain_text",
+        chord: "cmd+alt+shift+v",
+        triggers: &[
+            "paste as plain text",
+            "paste and match style",
+            "paste without formatting",
+            "paste plain text",
+        ],
+        negatives: &["copy as plain text", "copy the text style"],
+    },
+    EditKey {
+        id: "edit.select_all",
+        chord: "cmd+a",
+        triggers: &[
+            "select all",
+            "select everything",
+            "select all the text",
+            "select all text",
+        ],
+        negatives: &["deselect all", "select none", "select the first item"],
+    },
+    EditKey {
+        id: "edit.undo",
+        chord: "cmd+z",
+        triggers: &[
+            "undo the last change",
+            "undo my last change",
+            "undo the last edit",
+            "undo typing",
+        ],
+        negatives: &["undo that", "undo the correction", "redo the last change"],
+    },
+    EditKey {
+        id: "edit.redo",
+        chord: "cmd+shift+z",
+        triggers: &[
+            "redo",
+            "redo that",
+            "redo the last change",
+            "redo my last change",
+        ],
+        negatives: &["undo the last change", "redo the correction"],
+    },
+];
+
+/// The ids of the editing commands of [`everyday_routines`] that press a
+/// key.
+pub fn edit_key_ids() -> Vec<&'static str> {
+    EDIT_KEYS.iter().map(|e| e.id).collect()
+}
+
+fn edit_key(e: &EditKey) -> Routine {
+    Routine {
+        id: RoutineId::from(e.id),
+        triggers: strings(e.triggers),
+        negatives: strings(e.negatives),
+        opposites: Vec::new(),
+        slots: BTreeMap::new(),
+        goal: None,
+        verb: Some("type".to_owned()),
+        reversible: true,
+        routes: vec![Route::Ui {
+            steps: vec![Step::new(StepAction::Press(e.chord.to_owned())).always()],
+        }],
+        stats: Default::default(),
+        valid_for: None,
+        source: Source::AppMap,
+        status: Status::Shadow,
         thresholds: Thresholds::default(),
         promotion: Default::default(),
     }
@@ -412,7 +523,13 @@ pub const SESSION_RISK: &str = "system";
 /// accessibility, `app.hide` hides the frontmost app. Active: the
 /// reversible ones that lose nothing (minimize, restore, full screen, exit
 /// full screen, hide, dark mode, Spotlight, Mission Control, show
-/// desktop, brightness). Shadow: close window ([`CLOSE_RISK`], may drop
+/// desktop, brightness, copy, cut, show in Finder, the Downloads,
+/// Documents, Desktop and home folders). The folder calls resolve the
+/// user's folder when they run (no path is stored) and check that it
+/// exists and that the Finder came forward. Copy and cut press the
+/// front app's own chord and are checked by the pasteboard's change count
+/// (its contents are never read); show in Finder reads the front window's
+/// document and checks that the Finder came forward. Shadow: close window ([`CLOSE_RISK`], may drop
 /// unsaved work), sleep ([`SLEEP_RISK`]), empty trash ([`EMPTY_TRASH_RISK`],
 /// irreversible), log out, restart and shut down ([`SESSION_RISK`]) and
 /// the selection screenshot (like the toolbar, never run). The toggles' triggers say "toggle": "turn on dark mode" cannot be
@@ -649,6 +766,127 @@ const DIRECT: &[System] = &[
         verb: "close",
         risk: Some(EMPTY_TRASH_RISK),
         status: Status::Shadow,
+    },
+    System {
+        id: "finder.open_downloads",
+        triggers: &[
+            "open my downloads folder",
+            "open downloads",
+            "open my downloads",
+            "open the downloads folder",
+            "show downloads in finder",
+            "go to downloads",
+        ],
+        negatives: &[
+            "show my safari downloads",
+            "open my documents folder",
+            "delete my downloads",
+            "pause the download",
+        ],
+        opposites: &[],
+        verb: "open",
+        risk: None,
+        status: Status::Active,
+    },
+    System {
+        id: "finder.open_documents",
+        triggers: &[
+            "open documents",
+            "open my documents",
+            "open my documents folder",
+            "open the documents folder",
+            "show documents in finder",
+            "go to documents",
+        ],
+        negatives: &[
+            "open my downloads folder",
+            "open my recent documents",
+            "open a new document",
+        ],
+        opposites: &[],
+        verb: "open",
+        risk: None,
+        status: Status::Active,
+    },
+    System {
+        id: "finder.open_desktop",
+        triggers: &[
+            "open my desktop folder",
+            "open the desktop folder",
+            "show the desktop folder in finder",
+        ],
+        negatives: &[
+            "show the desktop",
+            "change my desktop wallpaper",
+            "open desktop and dock settings",
+        ],
+        opposites: &[],
+        verb: "open",
+        risk: None,
+        status: Status::Active,
+    },
+    System {
+        id: "finder.open_home",
+        triggers: &[
+            "open my home folder",
+            "open the home folder",
+            "show my home folder in finder",
+            "go to my home folder",
+        ],
+        negatives: &["open the home app", "open my documents folder"],
+        opposites: &[],
+        verb: "open",
+        risk: None,
+        status: Status::Active,
+    },
+    System {
+        id: "clipboard.copy",
+        triggers: &[
+            "copy",
+            "copy this",
+            "copy it",
+            "copy the selected text",
+            "copy to the clipboard",
+        ],
+        negatives: &["paste", "paste this", "copy the link address"],
+        opposites: &[],
+        verb: "type",
+        risk: None,
+        status: Status::Active,
+    },
+    System {
+        id: "clipboard.cut",
+        triggers: &[
+            "cut",
+            "cut this",
+            "cut it",
+            "cut the selected text",
+            "cut to the clipboard",
+        ],
+        negatives: &["copy", "paste", "cut the music", "cut the call"],
+        opposites: &[],
+        verb: "type",
+        risk: None,
+        status: Status::Active,
+    },
+    System {
+        id: "finder.reveal_document",
+        triggers: &[
+            "show in finder",
+            "reveal in finder",
+            "show this in finder",
+            "show this file in finder",
+            "reveal this file in finder",
+        ],
+        negatives: &[
+            "open finder",
+            "show the finder sidebar",
+            "open my downloads folder",
+        ],
+        opposites: &[],
+        verb: "show",
+        risk: None,
+        status: Status::Active,
     },
     System {
         id: "system.log_out",
@@ -1397,7 +1635,8 @@ mod tests {
         let rs = direct();
         let pairs = [
             ("system.dark_mode_toggle", "turn on dark mode"),
-            ("system.show_desktop", "open my desktop folder"),
+            ("system.show_desktop", "open desktop and dock settings"),
+            ("finder.open_home", "open the home app"),
             ("system.sleep", "set a sleep timer"),
             ("finder.empty_trash", "open the trash"),
             ("window.minimize", "minimize all windows"),
@@ -1528,21 +1767,71 @@ mod tests {
     #[test]
     fn everyday_routines_validate_and_give_way_to_hand_written_ones() {
         let all = everyday_routines(&HashSet::new(), &HashSet::new());
-        assert_eq!(all.len(), 2);
+        assert_eq!(all.len(), 2 + EDIT_KEYS.len());
         for r in &all {
             assert!(r.validate().iter().all(|i| !i.fatal), "{}", r.id);
             assert!(r.valid_for.is_none());
             assert!(r.opposites.is_empty());
-            assert_eq!(r.status, Status::Active);
+            let edit = edit_key_ids().contains(&r.id.as_str());
+            assert_eq!(r.status == Status::Shadow, edit, "{}", r.id);
         }
         let taken: HashSet<String> = SWITCH_BACK_TRIGGERS.iter().map(|t| norm(t)).collect();
         let left = everyday_routines(&taken, &HashSet::new());
-        assert_eq!(ids(&left), vec!["search"]);
+        assert_eq!(ids(&left)[0], "search");
+        assert_eq!(left.len(), 1 + EDIT_KEYS.len());
         let ids_taken = HashSet::from([RoutineId::from(WEB_SEARCH_ID)]);
         assert_eq!(
-            ids(&everyday_routines(&HashSet::new(), &ids_taken)),
-            vec!["back"]
+            ids(&everyday_routines(&HashSet::new(), &ids_taken))[0],
+            "back"
         );
+    }
+
+    #[test]
+    fn edit_keys_press_apples_chords_on_the_front_app_and_stay_shadow() {
+        let all = everyday_routines(&HashSet::new(), &HashSet::new());
+        let expect = [
+            ("edit.paste", "cmd+v"),
+            ("edit.paste_plain_text", "cmd+alt+shift+v"),
+            ("edit.select_all", "cmd+a"),
+            ("edit.undo", "cmd+z"),
+            ("edit.redo", "cmd+shift+z"),
+        ];
+        assert_eq!(edit_key_ids().len(), expect.len());
+        for (id, chord) in expect {
+            let r = find(&all, id);
+            assert_eq!(presses(r), vec![chord.to_owned()], "{id}");
+            assert!(chord.parse::<KeyChord>().is_ok(), "{chord}");
+            let steps: Vec<Step> = r.routes.iter().flat_map(Route::steps).collect();
+            assert_eq!(steps.len(), 1);
+            assert!(steps[0].always && steps[0].risk.is_none(), "{id}");
+            assert!(r.reversible && r.goal.is_none() && r.valid_for.is_none());
+            assert_eq!(r.status, Status::Shadow, "{id}");
+            for t in &r.triggers {
+                assert!(!r.negatives.contains(t), "{t}");
+            }
+        }
+        // "undo" and "undo that" are Reflex's own request, never a trigger.
+        for t in ["undo", "undo that", "undo it", "undo this"] {
+            assert!(
+                all.iter().all(|r| !r.triggers.iter().any(|x| x == t)),
+                "{t}"
+            );
+        }
+        // Copy and cut are checked calls, not presses: they are in `DIRECT`.
+        for id in [
+            "clipboard.copy",
+            "clipboard.cut",
+            "finder.reveal_document",
+            "finder.open_downloads",
+            "finder.open_documents",
+            "finder.open_desktop",
+            "finder.open_home",
+        ] {
+            let r = find(&direct(), id).clone();
+            assert_eq!(calls(&r), vec![id.to_owned()]);
+            assert_eq!(r.status, Status::Active, "{id}");
+            assert!(r.reversible, "{id}");
+        }
     }
 
     #[test]

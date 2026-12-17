@@ -1,0 +1,21 @@
+[package]
+name = "reflex-mcp"
+description = "An MCP server (stdio, JSON-RPC 2.0) that lets other agents run Reflex requests through `reflex serve`: dry run by default, never confirms a risky step."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "reflex-mcp"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

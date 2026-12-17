@@ -86,8 +86,9 @@ pub enum Selection {
     /// this one ([`same_delivery`]). Robust to steps the executor skips,
     /// which make no call.
     Action {
-        /// The rendered action.
-        action: StepAction,
+        /// The rendered action (boxed: a `StepAction` is far larger than
+        /// the other variant).
+        action: Box<StepAction>,
         /// Which matching call.
         nth: usize,
     },

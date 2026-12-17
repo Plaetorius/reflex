@@ -14,7 +14,8 @@ reflex-ax.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-# Blocking HTTP client with rustls, only for the `anthropic` feature.
+# Blocking HTTP client with rustls, only for the `anthropic` and `openai`
+# features.
 ureq = { version = "3.6", optional = true, default-features = false, features = ["rustls"] }
 
 [features]
@@ -22,6 +23,9 @@ default = []
 # The Anthropic Messages API transport. Off by default: without it the
 # crate has no network code path.
 anthropic = ["dep:ureq"]
+# The OpenAI-compatible chat-completions transport (LM Studio, Ollama or
+# any compatible cloud). Off by default, like `anthropic`.
+openai = ["dep:ureq"]
 
 [dev-dependencies]
 fixture-app.workspace = true

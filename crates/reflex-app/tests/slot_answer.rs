@@ -293,3 +293,36 @@ fn never_mind_a_mode_change_practice_and_esc_drop_the_question() {
     assert_eq!(h.routine("chrome"), Some(open_chrome()));
     let _ = &h.src;
 }
+
+#[test]
+fn a_clearly_heard_quit_runs_without_asking_and_an_approximate_one_asks() {
+    // Strict: the trigger as written, with the app's name in full or as
+    // known. Nobody would answer yes: any prompt would stop it.
+    for said in ["quit chrome", "quit google chrome"] {
+        let mut h = harness(ExecMode::Drive, false, Front::Unknown);
+        let r = h.said(said).unwrap();
+        assert_eq!(h.answer.asked.load(Ordering::SeqCst), 0, "{said}");
+        assert_eq!(
+            r.routine.as_ref().map(|x| x.as_str().to_owned()),
+            Some(quit_chrome()),
+            "{said}"
+        );
+        assert_ne!(
+            r.outcome.as_deref(),
+            Some(reflex_app::outcome::NOT_CONFIRMED),
+            "{said}"
+        );
+    }
+    // Fuzzy: asked first, and a no quits nothing.
+    for said in ["quit crome", "quit chrom"] {
+        let mut h = harness(ExecMode::Drive, false, Front::Unknown);
+        let r = h.said(said).unwrap();
+        assert_eq!(h.answer.asked.load(Ordering::SeqCst), 1, "{said}");
+        assert_eq!(
+            r.outcome.as_deref(),
+            Some(reflex_app::outcome::NOT_CONFIRMED),
+            "{said}"
+        );
+        assert!(h.world.action_log().is_empty(), "{said}");
+    }
+}

@@ -1,5 +1,6 @@
 use crate::{
-    placeholders, AppId, ParseError, Predicate, RoutineId, Selector, SlotSpec, TemplateError,
+    placeholders, AppId, FramePoint, MouseButton, ParseError, Predicate, RoutineId, Selector,
+    SlotSpec, TemplateError,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -82,6 +83,67 @@ pub enum StepAction {
     /// Click an element by position. The position is found at run time and is
     /// never stored.
     Click(Selector),
+    /// Click an element by position with a chosen button, number of clicks
+    /// and hold: a right click, a double click, a middle click, a long
+    /// press. The position is found at run time and is never stored. Pixel
+    /// input: refused unless the pixel route is on.
+    PointerClick {
+        /// The element.
+        target: Selector,
+        /// The button. Left when absent.
+        #[serde(default, skip_serializing_if = "MouseButton::is_left")]
+        button: MouseButton,
+        /// Clicks in a row: 1 (default), 2 for a double click, 3 for a
+        /// triple click.
+        #[serde(default = "one_click", skip_serializing_if = "is_one_click")]
+        count: u8,
+        /// How long the button stays down, in milliseconds, for a single
+        /// click (a long press). 0 when absent.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        hold_ms: u32,
+    },
+    /// Press the left button on one element, move to another with the button
+    /// held, and release there. Positions are found at run time and are
+    /// never stored. Pixel input: refused unless the pixel route is on.
+    Drag {
+        /// Where the drag starts.
+        from: Selector,
+        /// Where it is released.
+        to: Selector,
+        /// The point inside `from`'s frame. Its centre when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_at: Option<FramePoint>,
+        /// The point inside `to`'s frame. Its centre when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_at: Option<FramePoint>,
+        /// How long the button is held before the move starts, in
+        /// milliseconds. 0 when absent (a short settle is always kept).
+        #[serde(default, skip_serializing_if = "is_zero")]
+        hold_ms: u32,
+    },
+    /// Draw a free-hand stroke inside one element with the left button held:
+    /// the pointer goes down at the first point, moves through the others
+    /// and is released at the last. Every point is a fraction of the
+    /// element's frame, so the stroke never leaves it. Pixel input: refused
+    /// unless the pixel route is on.
+    Stroke {
+        /// The element drawn in (a canvas).
+        target: Selector,
+        /// The points, in order.
+        points: Vec<FramePoint>,
+    },
+}
+
+fn one_click() -> u8 {
+    1
+}
+
+fn is_one_click(n: &u8) -> bool {
+    *n == 1
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl StepAction {
@@ -95,7 +157,42 @@ impl StepAction {
             StepAction::Press(_) | StepAction::Type(_) | StepAction::Scroll { .. } => {
                 Rung::Keyboard
             }
-            StepAction::Click(_) => Rung::Pixel,
+            StepAction::Click(_)
+            | StepAction::PointerClick { .. }
+            | StepAction::Drag { .. }
+            | StepAction::Stroke { .. } => Rung::Pixel,
+        }
+    }
+
+    /// True for a pointer gesture that only the pixel route can deliver:
+    /// [`StepAction::PointerClick`], [`StepAction::Drag`] and
+    /// [`StepAction::Stroke`].
+    pub fn is_pointer_gesture(&self) -> bool {
+        matches!(
+            self,
+            StepAction::PointerClick { .. } | StepAction::Drag { .. } | StepAction::Stroke { .. }
+        )
+    }
+
+    /// Every element selector the action names, in order: the target, and
+    /// for a drag the element it starts on, then the one it ends on.
+    pub fn selectors(&self) -> Vec<&Selector> {
+        match self {
+            StepAction::AxPress(s)
+            | StepAction::AxFocus(s)
+            | StepAction::Click(s)
+            | StepAction::AxSet { target: s, .. }
+            | StepAction::PointerClick { target: s, .. }
+            | StepAction::Stroke { target: s, .. } => vec![s],
+            StepAction::Drag { from, to, .. } => vec![from, to],
+            StepAction::Call { .. }
+            | StepAction::Open(_)
+            | StepAction::Launch(_)
+            | StepAction::Quit(_)
+            | StepAction::Press(_)
+            | StepAction::Type(_)
+            | StepAction::Choose(_)
+            | StepAction::Scroll { .. } => Vec::new(),
         }
     }
 
@@ -130,6 +227,34 @@ impl StepAction {
                 amount: *amount,
             },
             StepAction::Click(s) => StepAction::Click(s.render(slots)?),
+            StepAction::PointerClick {
+                target,
+                button,
+                count,
+                hold_ms,
+            } => StepAction::PointerClick {
+                target: target.render(slots)?,
+                button: *button,
+                count: *count,
+                hold_ms: *hold_ms,
+            },
+            StepAction::Drag {
+                from,
+                to,
+                from_at,
+                to_at,
+                hold_ms,
+            } => StepAction::Drag {
+                from: from.render(slots)?,
+                to: to.render(slots)?,
+                from_at: *from_at,
+                to_at: *to_at,
+                hold_ms: *hold_ms,
+            },
+            StepAction::Stroke { target, points } => StepAction::Stroke {
+                target: target.render(slots)?,
+                points: points.clone(),
+            },
         })
     }
 
@@ -194,7 +319,16 @@ impl StepAction {
             | StepAction::Quit(s)
             | StepAction::Type(s)
             | StepAction::Choose(s) => vec![s],
-            StepAction::AxPress(s) | StepAction::AxFocus(s) | StepAction::Click(s) => sel(s),
+            StepAction::AxPress(s)
+            | StepAction::AxFocus(s)
+            | StepAction::Click(s)
+            | StepAction::PointerClick { target: s, .. }
+            | StepAction::Stroke { target: s, .. } => sel(s),
+            StepAction::Drag { from, to, .. } => {
+                let mut v = sel(from);
+                v.extend(sel(to));
+                v
+            }
             StepAction::AxSet { target, value } => {
                 let mut v = sel(target);
                 v.push(value);
@@ -1155,5 +1289,66 @@ status: shadow    # shadow | active | demoted
             assert_eq!((p.replay_ok, p.clean_runs, p.learned_from), (true, 1, None));
         }
         assert!(serde_json::from_str::<Promotion>("{}").unwrap() == Promotion::default());
+    }
+
+    #[test]
+    fn pointer_gestures_read_from_yaml_with_their_defaults() {
+        let steps: Vec<Step> = serde_yaml_ng::from_str(
+            r#"
+- pointer_click: { target: { title: "{name}" }, button: right }
+- pointer_click: { target: { identifier: file }, count: 2 }
+- pointer_click: { target: { identifier: key }, hold_ms: 800 }
+- drag: { from: { title: a.txt }, to: { title: Archive }, to_at: [0.5, 0.25] }
+- stroke: { target: { role: Canvas }, points: [[0.1, 0.1], [0.9, 0.9]] }
+"#,
+        )
+        .unwrap();
+        let StepAction::PointerClick {
+            button,
+            count,
+            hold_ms,
+            ..
+        } = &steps[0].action
+        else {
+            panic!("{:?}", steps[0]);
+        };
+        assert_eq!((*button, *count, *hold_ms), (MouseButton::Right, 1, 0));
+        assert!(matches!(
+            steps[1].action,
+            StepAction::PointerClick {
+                button: MouseButton::Left,
+                count: 2,
+                ..
+            }
+        ));
+        let StepAction::Drag { from_at, to_at, .. } = &steps[3].action else {
+            panic!("{:?}", steps[3]);
+        };
+        assert_eq!(*from_at, None);
+        assert_eq!(*to_at, FramePoint::new(0.5, 0.25));
+        assert_eq!(steps[3].action.selectors().len(), 2);
+        for s in &steps {
+            assert!(s.action.is_pointer_gesture());
+            assert_eq!(s.action.rung(), Rung::Pixel);
+            let yaml = serde_yaml_ng::to_string(s).unwrap();
+            assert_eq!(&serde_yaml_ng::from_str::<Step>(&yaml).unwrap(), s);
+        }
+        // Defaults are left out when saved.
+        let json = serde_json::to_string(&steps[1]).unwrap();
+        assert!(
+            !json.contains("button") && !json.contains("hold_ms"),
+            "{json}"
+        );
+        // A slot in a gesture's selector is a template and renders.
+        assert_eq!(steps[0].action.templates(), vec!["{name}"]);
+        let mut slots = crate::SlotValues::new();
+        slots.insert("name".into(), crate::SlotValue::Text("notes.txt".into()));
+        let rendered = steps[0].action.render(&slots).unwrap();
+        assert_eq!(rendered.selectors()[0].title.as_deref(), Some("notes.txt"));
+        // A point outside the element is refused when read.
+        assert!(serde_yaml_ng::from_str::<Step>(
+            "stroke: { target: { role: Canvas }, points: [[1.5, 0.1]] }"
+        )
+        .is_err());
     }
 }

@@ -273,10 +273,97 @@ pub enum FallbackProvider {
     /// Claude through the Anthropic API (key from the Keychain or the
     /// environment, never from this file).
     Anthropic,
+    /// An OpenAI-compatible chat-completions server
+    /// ([`Fallback::openai_compatible`]): LM Studio, Ollama or a
+    /// compatible cloud. Step planning only: the routine pick and spoken
+    /// forms are Claude's.
+    OpenaiCompatible,
+}
+
+impl FallbackProvider {
+    /// Its name in `config.yaml` and `settings`.
+    pub fn name(self) -> &'static str {
+        match self {
+            FallbackProvider::None => "none",
+            FallbackProvider::Anthropic => "anthropic",
+            FallbackProvider::OpenaiCompatible => "openai_compatible",
+        }
+    }
+}
+
+/// How an OpenAI-compatible server returns plan lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAiOutput {
+    /// As text lines (works with every server).
+    #[default]
+    Lines,
+    /// As function calls, one per line (servers with reliable tools).
+    Tools,
+}
+
+impl OpenAiOutput {
+    /// Its name in `config.yaml` and `settings`.
+    pub fn name(self) -> &'static str {
+        match self {
+            OpenAiOutput::Lines => "lines",
+            OpenAiOutput::Tools => "tools",
+        }
+    }
+}
+
+/// An OpenAI-compatible server (`fallback.openai_compatible`). Its key,
+/// when it needs one, is read from the Keychain only: service
+/// `dev.reflex.tier3`, account [`OpenAiCompatible::key_account`]. A
+/// server on this Mac (a loopback base URL) needs no key, costs nothing
+/// and is shown as local.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OpenAiCompatible {
+    /// A short name: letters, digits, `-`, `_`, `.`.
+    pub label: String,
+    /// The base URL with the API prefix, for example
+    /// `http://localhost:1234/v1`. `https://`, or `http://` for this Mac.
+    pub base_url: String,
+    /// The model id as the server names it.
+    pub model: String,
+    /// How plan lines come back.
+    pub output: OpenAiOutput,
+    /// US dollars per million input tokens; required for a server that is
+    /// not on this Mac.
+    pub input_usd_per_mtok: Option<f64>,
+    /// US dollars per million output tokens; required with the other.
+    pub output_usd_per_mtok: Option<f64>,
+}
+
+impl Default for OpenAiCompatible {
+    fn default() -> Self {
+        OpenAiCompatible {
+            label: "lm-studio".into(),
+            base_url: "http://localhost:1234/v1".into(),
+            model: String::new(),
+            output: OpenAiOutput::Lines,
+            input_usd_per_mtok: None,
+            output_usd_per_mtok: None,
+        }
+    }
+}
+
+impl OpenAiCompatible {
+    /// The Keychain account its key is stored under (the service is
+    /// Claude's): `openai-compatible.<label>`.
+    pub fn key_account(&self) -> String {
+        format!("openai-compatible.{}", self.label.trim())
+    }
+
+    /// The base URL is this Mac's loopback interface: no key, no spend.
+    pub fn is_local(&self) -> bool {
+        reflex_plan::destinations::is_local_url(&self.base_url)
+    }
 }
 
 /// The fallback model.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Fallback {
     /// The provider.
@@ -293,6 +380,9 @@ pub struct Fallback {
     /// app's accessibility tree to the provider needs the human's
     /// go-ahead per app.
     pub plan_apps: Vec<String>,
+    /// The OpenAI-compatible server, used when `provider` is
+    /// `openai_compatible`.
+    pub openai_compatible: OpenAiCompatible,
 }
 
 impl Default for Fallback {
@@ -302,6 +392,7 @@ impl Default for Fallback {
             model: String::new(),
             plan_steps: false,
             plan_apps: Vec::new(),
+            openai_compatible: OpenAiCompatible::default(),
         }
     }
 }
@@ -440,6 +531,35 @@ pub struct Config {
     /// it starts early, in milliseconds. 300 is a target value, not a
     /// measured one.
     pub act_early_stable_ms: u64,
+    /// The microphone to listen with: its Core Audio device id (UID).
+    /// Empty (the default): the system's default input.
+    pub mic_device: String,
+    /// The microphone is muted: nothing is captured, a press says so.
+    /// Off by default.
+    pub mic_muted: bool,
+    /// Hands-free: listen without the key for utterances that start with
+    /// the wake phrase ("Reflex, …"). Off by default.
+    pub hands_free: bool,
+    /// Custom instructions for the planner: a text for every request.
+    /// Sent only with a planner turn, below its own rules; it never
+    /// changes a risk, a check or a confirmation.
+    pub instructions: String,
+    /// A note per app (bundle id) for the planner, sent only when that app
+    /// is the request's target. An empty note is none.
+    #[serde(deserialize_with = "null_as_default")]
+    pub app_notes: std::collections::BTreeMap<String, String>,
+    /// The planner sees the last few requests (their words and how they
+    /// ended; never text read from the screen). On by default.
+    pub plan_memory: bool,
+}
+
+/// A key written with no value (`app_notes:`) reads as empty.
+fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
 impl Config {
@@ -480,6 +600,12 @@ impl Default for Config {
             pixel_route: false,
             act_early: false,
             act_early_stable_ms: crate::early::STABLE_MS,
+            mic_device: String::new(),
+            mic_muted: false,
+            hands_free: false,
+            instructions: String::new(),
+            app_notes: Default::default(),
+            plan_memory: true,
         }
     }
 }
@@ -505,8 +631,9 @@ command_key: option+space
 start_mode: real
 
 # The model for requests no saved phrase matches.
-# provider: none (say \"no match\") or anthropic (key from the Keychain or
-# the ANTHROPIC_API_KEY environment variable, never from this file).
+# provider: none (say \"no match\"), anthropic (key from the Keychain or
+# the ANTHROPIC_API_KEY environment variable, never from this file) or
+# openai_compatible (the server below; step planning only).
 # With anthropic, the model picks one of your existing routines (it never
 # writes steps); you are asked \"Did you mean ...?\" first, and an accepted
 # choice that worked is remembered as a phrase. Only the request text and
@@ -520,6 +647,19 @@ fallback:
   model: \"\"
   plan_steps: false
   plan_apps: []
+  # An OpenAI-compatible server (LM Studio, Ollama, a compatible cloud).
+  # A base URL on this Mac (localhost) needs no key and costs nothing.
+  # Any other server needs https, both prices (US dollars per million
+  # tokens; the daily and monthly budgets apply) and a key in the
+  # Keychain: security add-generic-password -s dev.reflex.tier3
+  # -a openai-compatible.<label> -w
+  openai_compatible:
+    label: lm-studio
+    base_url: http://localhost:1234/v1
+    model: \"\"
+    output: lines        # lines, or tools for servers with reliable tools
+    input_usd_per_mtok: null
+    output_usd_per_mtok: null
 
 # The one-line overlay.
 overlay:
@@ -581,6 +721,29 @@ pixel_route: false
 # always wait for the key release.
 act_early: false
 act_early_stable_ms: 300
+
+# The microphone to listen with, by its device id. Empty: the system's
+# default input. Restart Reflex after a change.
+mic_device: \"\"
+
+# Mute: nothing is captured; a press says the microphone is muted.
+mic_muted: false
+
+# Hands-free: listen without the talk key, and act only on what follows
+# the wake phrase (\"Reflex, open Slack\"); everything else is dropped on
+# this Mac. A press of the talk key always wins. Off by default.
+hands_free: false
+
+# Custom instructions for the planner, sent only with its requests and
+# placed below its own rules: they can choose among ways to do something,
+# never change a risk, a check or a confirmation. app_notes: a note per
+# app, by bundle id, sent only when that app is the target.
+instructions: \"\"
+app_notes:
+
+# The planner sees your last few requests (their words and how they
+# ended, never text read from the screen).
+plan_memory: true
 
 # Routines read from each app's menu bar, so a request works in an app with
 # no hand-written map. Off until it has run on real apps: when false, no

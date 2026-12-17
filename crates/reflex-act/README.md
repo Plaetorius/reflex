@@ -503,6 +503,44 @@ event code and carry `REFLEX_EVENT_TAG`, so the kill switch does not take
 them for the user's input. Not tried on a real app: the route was tested
 on the in-memory fixture with fakes only.
 
+### Pointer gestures
+
+Three step kinds go through the pixel route alone, never through the sink:
+
+- `pointer_click: { target, button, count, hold_ms }`: a right, middle,
+  double (`count: 2`) or triple click, or a long press (`hold_ms`, single
+  click only, at most 10 s), at the centre of the element;
+- `drag: { from, to, from_at, to_at, hold_ms }`: left button down on one
+  element, a hold (at least 60 ms), a short straight path of held moves,
+  and release on the other; `from_at` and `to_at` are points inside each
+  frame given as fractions, as in `[0.5, 0.25]` (centre when absent);
+- `stroke: { target, points }`: a free-hand stroke with the left button
+  held, through 1 to 500 points given as fractions of the element's frame,
+  so it never leaves the element (a canvas).
+
+Positions are fractions of frames read at the moment of the gesture; no
+screen position is stored. With the route off a gesture fails as
+`Unsupported` before the gate's confirmation and nothing is read or posted;
+`ExecConfig::allow_click` off refuses it as `ClickDisabled`. Every refusal
+above applies, at both ends of a drag. In addition the window under every
+point of the gesture (a drag's path and each move of a stroke included)
+must be the target's own, below the menu bar, before the first event goes
+out. The gate has rules of its own for gestures (see
+`crates/reflex-gate/README.md`, "Pointer gestures"); a drag's drop target
+is given to it with the title of the element found. The executor also
+judges a click on each element a click or a drag acts on (the drop target
+with its own label and dialog), and the stricter verdict stands. A right
+click and a stroke are judged by the gate's own rules alone: a native right
+click opens a context menu (the item chosen next is its own step), and a
+stroke passes only on a native drawing surface such as a canvas. A step that is not allowed outright
+is refused before anyone is asked. A stop is checked between every event
+and every 50 ms of a wait; a stop or a failed post releases any button
+held. `Pointer::post` and `Pointer::wait` carry the events
+(`MacPointer` posts `CGEvent`s with the click count, tagged as Reflex's
+own); `FakePointer::events` records every one. Only a click of a control
+announces a drawn pointer (D50); a drag or a stroke does not. Not tried on
+a real app.
+
 ## Embedding
 
 The menu-bar app builds one `Executor` at start with

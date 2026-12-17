@@ -1,7 +1,7 @@
 //! Where a result came from: the commit, the machine and how busy it was.
 //!
-//! Read from files and, for the load average, the `vm.loadavg` sysctl. This crate never spawns a process (see
-//! `tests/no_real_input.rs`), so the commit is read from the repository's
+//! Read from files and, for the load average, the `vm.loadavg` sysctl. Only `compare run` starts processes, from one file (see
+//! `tests/no_real_input.rs`); this module starts none, so the commit is read from the repository's
 //! `.git` files, not from `git`, and whether the working tree had changes
 //! is not known: [`Commit::dirty`] is always `None`. The machine record
 //! holds nothing that names the user or the computer: no host name, no

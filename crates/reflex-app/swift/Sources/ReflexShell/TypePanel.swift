@@ -837,6 +837,22 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// The engine said hello (true) or exited (false).
     func setEngineUp(_ up: Bool) { apply(model.engine(up: up)) }
 
+    /// The microphone muted: the face shows it.
+    func setMuted(_ on: Bool) {
+        micMuted = on
+        buddy.muted = on
+        buddy.handsFree = handsFreeListening && !on
+    }
+
+    /// Hands-free listening on now (the engine's `listening`): the face
+    /// shows it.
+    func setHandsFreeListening(_ on: Bool) {
+        handsFreeListening = on
+        buddy.handsFree = on && !micMuted
+    }
+    private var micMuted = false
+    private var handsFreeListening = false
+
     /// The mode. Real input shows nothing; dry run a dashed outline and
     /// "dry run" in the placeholder. Switched in Settings and the menu.
     func setMode(_ mode: Mode) {
@@ -1961,7 +1977,10 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                        confirm: (question: String, detail: String, ring: CGFloat)? = nil,
                        engineDown down: Bool = false,
                        face: Bool = false, buddy expression: BuddyExpression? = nil,
-                       watch: CGVector? = nil, reply: String? = nil, settled: Bool = false) {
+                       watch: CGVector? = nil, reply: String? = nil, settled: Bool = false,
+                       muted: Bool = false, handsFree: Bool = false) {
+        setMuted(muted)
+        setHandsFreeListening(handsFree)
         renderSettled = settled
         renderWatch = watch
         renderExpanded = expanded

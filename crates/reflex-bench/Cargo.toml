@@ -38,6 +38,9 @@ serde.workspace = true
 # see exact values.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
+# The comparison task file (`compare/tasks.yaml`). Already in the lockfile
+# through reflex-trials.
+serde_yaml_ng = "0.10"
 
 [lints]
 workspace = true

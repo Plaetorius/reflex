@@ -1,5 +1,7 @@
 // The History window: the last requests from the engine's request log,
-// newest first. Read only: nothing here writes the log. Reading and
+// newest first. Read only: nothing here writes the log. A row with a
+// request id can be replayed as a dry run (`replay`, the engine runs it
+// again without acting); the button and the row's context menu send it. Reading and
 // wording are HistoryLog and HistoryText (ReflexShellCore); this file
 // draws the rows. The file is read off the main thread, on open and when
 // a request finishes while the window is shown.
@@ -17,6 +19,11 @@ final class HistoryModel: ObservableObject {
     /// A reply opened from the pill's "More in History": shown whole at
     /// the top, selectable.
     @Published var reply: Reply?
+    /// A short note about replaying (engine down, refused), or nil.
+    @Published var note: String?
+    /// Whether the engine runs (replay is disabled otherwise).
+    @Published var engineUp = false
+    var onReplay: (ShellMessage) -> Void = { _ in }
 }
 
 final class HistoryWindow: NSObject, NSWindowDelegate {
@@ -58,6 +65,21 @@ final class HistoryWindow: NSObject, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
         reload()
     }
+
+    /// "Replay as dry run": the message to send. The shell sends it.
+    var onReplay: (ShellMessage) -> Void {
+        get { model.onReplay }
+        set { model.onReplay = newValue }
+    }
+
+    /// The engine started or stopped.
+    func setEngineUp(_ up: Bool) {
+        model.engineUp = up
+        if up, model.note == HistoryText.replayEngineDown { model.note = nil }
+    }
+
+    /// The engine refused `replay` (an older engine).
+    func replayRefused() { model.note = HistoryText.replayUnsupported }
 
     /// "More in History" on a cut reply: the whole answer at the top.
     func showReply(_ r: Reply) {
@@ -106,6 +128,9 @@ struct HistoryView: View {
             VStack(alignment: .leading, spacing: 12) {
                 header
                 if let r = model.reply { ReplyEntry(reply: r, close: { model.reply = nil }) }
+                if let n = model.note {
+                    Text(n).font(.system(size: 11.5)).foregroundStyle(.secondary)
+                }
                 if model.rows.isEmpty {
                     empty
                 } else {
@@ -129,6 +154,19 @@ struct HistoryView: View {
         }
     }
 
+    /// Nil for a row that cannot be replayed (no request id).
+    private func replayAction(_ row: HistoryRow) -> (() -> Void)? {
+        guard let m = HistoryText.replay(row) else { return nil }
+        return {
+            guard model.engineUp else {
+                model.note = HistoryText.replayEngineDown
+                return
+            }
+            model.note = nil
+            model.onReplay(m)
+        }
+    }
+
     private var empty: some View {
         VStack(spacing: 6) {
             Spacer()
@@ -146,7 +184,9 @@ struct HistoryView: View {
     private var list: some View {
         ScrollView {
             LazyVStack(spacing: 6) {
-                ForEach(model.rows) { HistoryRowView(row: $0, now: model.now) }
+                ForEach(model.rows) { row in
+                    HistoryRowView(row: row, now: model.now, replay: replayAction(row))
+                }
             }
             .padding(.bottom, 4)
         }
@@ -186,6 +226,8 @@ struct ReplyEntry: View {
 struct HistoryRowView: View {
     let row: HistoryRow
     let now: Date
+    /// "Replay as dry run"; nil when the row cannot be replayed.
+    var replay: (() -> Void)? = nil
 
     var body: some View {
         let outcome = HistoryText.outcome(row)
@@ -207,12 +249,26 @@ struct HistoryRowView: View {
             }
             Spacer(minLength: 8)
             OutcomeTag(text: outcome.text, tone: outcome.tone)
+            if let replay {
+                Button(action: replay) {
+                    Image(systemName: "arrow.counterclockwise").font(.system(size: 11, weight: .semibold))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Brand.accentFlat)
+                .help(HistoryText.replayTitle + ". " + HistoryText.replayHelp)
+                .accessibilityLabel(HistoryText.replayTitle)
+            }
         }
         .padding(.horizontal, 12)
         .frame(minHeight: 48)
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.primary.opacity(0.05)))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.primary.opacity(0.08), lineWidth: 0.75))
         .help(HistoryText.detail(row))
+        .contextMenu {
+            if let replay {
+                Button(HistoryText.replayTitle, action: replay)
+            }
+        }
     }
 }
 

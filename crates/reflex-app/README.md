@@ -644,10 +644,17 @@ talk_key: right_option        # right_option | right_command | right_control | r
 command_key: option+space     # brings up the command field: modifiers (command, option, control, shift) + one key; a key with no modifier is refused
 start_mode: dry               # dry | real
 fallback:
-  provider: none              # none | anthropic (key in the Keychain or ANTHROPIC_API_KEY, never here)
+  provider: none              # none | anthropic (key in the Keychain or ANTHROPIC_API_KEY, never here) | openai_compatible
   model: ""                   # empty: the provider's default; e.g. claude-haiku-5-5
   plan_steps: false           # true: the model may also plan steps when it picks no routine
   plan_apps: []               # bundle ids step planning may send a tree from; empty: none
+  openai_compatible:          # used when provider is openai_compatible (step planning only)
+    label: lm-studio          # letters, digits, - _ .
+    base_url: http://localhost:1234/v1   # https://, or http:// on this Mac only
+    model: ""                 # the model id as the server names it
+    output: lines             # lines | tools (servers with reliable function calls)
+    input_usd_per_mtok: null  # both prices required for a server off this Mac
+    output_usd_per_mtok: null
 overlay:
   position: top               # top | bottom
   linger_ms: 2500
@@ -660,6 +667,12 @@ pixel_route: false            # true: click at an element's position when nothin
 show_me: false                # true: before each live step, annotate the control it presses; a menu command is named as text
 sound_match_enabled: false    # true: keep sound exemplars (vectors only) of short commands and let the recognizer use them
 act_early: false              # true: a clear, safe request starts while the talk key is still held (see "Start before I finish speaking")
+mic_device: ""                # the microphone's device id; empty: the system default input (restart to apply)
+mic_muted: false              # true: nothing is captured; a press says the microphone is muted
+hands_free: false             # true: listen without the key for "Reflex, ..." (see "Hands-free and mute")
+instructions: ""              # custom instructions for the planner (see "What the planner is told")
+app_notes:                    # a note per app for the planner, by bundle id: com.apple.Notes: "..."
+plan_memory: true             # the planner sees the last few requests (words and outcome only)
 act_early_stable_ms: 300      # how long the same match must hold on the words heard so far (a target value, not measured)
 speed_mode: balanced          # pause after each passed step: deliberate 0.6 s | balanced 0.15 s | fast none; checks unchanged
 background_mode: false        # true: real input acts inside the app (pointer and front app left alone) where it can
@@ -884,7 +897,8 @@ messages marked as added in version 1 (`command_key`, `permissions`,
 `speech`, `check_permissions`, `get_settings`, `set_setting`, `settings`,
 and since then `pointer`, `pointer_hide`, `automation`,
 `check_automation`, `request_automation`, `show_cursor`, `circle`,
-`circle_move`, `circle_clear`) are backward
+`circle_move`, `circle_clear`, `shape`, `shape_move`, `shape_clear`,
+`drawings_closed`, `listening`, `destinations`) are backward
 compatible: optional in the
 hello, and an older shell ignores unknown fields and message types, so the
 version stays `1`.
@@ -908,6 +922,11 @@ Engine to shell:
 | `circle` | `x`, `y`, `w`, `h` (what can be seen of the element, global screen points, origin top left of the main display), `label`? (the element's label, never a secure value), `hold_ms` (6000) | "draw around …": the yarn ball loops yarn round this, for `hold_ms` (see "Draw around") |
 | `circle_move` | `x`, `y`, `w`, `h` | the held loop's element moved or changed size: the loop moves with it without being drawn again; ignored when no loop shows |
 | `circle_clear` | | take the loop away now: its element went away or left the screen, the request was stopped, or a new request began |
+| `shape` | `id` (string, `<request id>-<n>`), `kind` (`box`/`circle`/`arrow`/`label`), `x`, `y`, `w`, `h` (the element as seen, global screen points), `to_x`?, `to_y`? (an arrow's head; then `x`…`h` is its tail, a zero-size frame), `label`? (a label's text), `number`? (from 1, several targets or "number the …"), `hold_ms` (8000) | draw one shape round, at or on an element (see "Drawing shapes") |
+| `shape_move` | `id`, `x`, `y`, `w`, `h` | that shape's element moved: the shape moves with it (an arrow's tail moves; the shell shifts its head by the same delta) |
+| `shape_clear` | `id`? | take that shape away, or every shape when `id` is absent |
+| `listening` | `on` | hands-free listening started (`true`: the microphone is open without the key) or ended |
+| `destinations` | `items` [{`name` (provider and purpose, e.g. `anthropic (routine pick)`), `host`, `local`, `sends` [what may be sent, e.g. `request text`, `accessibility tree`, `custom instructions`, `recent requests`]}] | where data may go under the configuration now; after the hello and after every `set_setting`. Empty: nothing leaves the engine |
 | `mode` | `mode` | the mode changed |
 | `confirm` | `id`, `description`, `reasons`, `countdown_ms` | ask the user |
 | `confirm_closed` | `id`, `confirmed`, `reason` (`answered` by the shell or by voice/`timed_out`/`cancelled`) | hide the prompt; always sent before any step the answer allows and before the final status |
@@ -920,7 +939,7 @@ Engine to shell:
 | `pointer` | `x`, `y`, `w`, `h` (global screen points, origin top left of the main display), `action` (`press`/`click`), `label` (the control's title, or null) | a live step is about to press or click an on-screen control (see "The drawn cursor") |
 | `pointer_hide` | | the request that sent a `pointer` ended, whatever its outcome |
 | `automation` | `targets` [{`bundle_id`, `name`, `state` (`granted`/`denied`/`not_asked`/`unknown`)}] | answer to `check_automation` and `request_automation` (see "Automation") |
-| `settings` | `settings` {`keep_audio`, `log_text`, `menus_enabled`, `fallback_enabled`, `confirm_countdown_ms`, `show_cursor`, `learn_enabled`, `speed_mode`?, `background_mode`?, `tier2_enabled`? (only in a build with tier 2), `show_me`?, `sound_match_enabled`?, `act_early`?, `recordings`?, `spend_today_usd`?, `spend_month_usd`?} | answer to `get_settings` and to every `set_setting`, applied or not: always the full state. `recordings` is the count of kept presses, the spend figures come from the spend guard's ledger; each is absent when it cannot be read |
+| `settings` | `settings` {`keep_audio`, `log_text`, `menus_enabled`, `fallback_enabled`, `confirm_countdown_ms`, `show_cursor`, `learn_enabled`, `speed_mode`?, `background_mode`?, `tier2_enabled`? (only in a build with tier 2), `show_me`?, `sound_match_enabled`?, `act_early`?, `mic_device`?, `mic_muted`?, `hands_free`?, `instructions`?, `app_notes`? {bundle id: note}, `plan_memory`?, `fallback_provider`?, `openai`? {`label`, `base_url`, `model`, `output`, `input_usd_per_mtok`, `output_usd_per_mtok`, `local`, `key_account`, `built_in`}, `recordings`?, `spend_today_usd`?, `spend_month_usd`?} | answer to `get_settings` and to every `set_setting`, applied or not: always the full state. `recordings` is the count of kept presses, the spend figures come from the spend guard's ledger; each is absent when it cannot be read |
 
 Shell to engine: `hello` {`protocol`} (optional), `typed` {`text`},
 `talk_down`, `talk_up`, `talk_cancel`, `speaking` {`on`} (see "Reflex's own voice"), `confirm` {`id`, `yes`},
@@ -929,6 +948,13 @@ text is cut: a spoken yes needs it), `cancel`
 (stop the request and decline any open prompt), `set_mode` {`mode`},
 `reload`, `undo` (revert the last correction), `edit` {`text`} (the user
 corrected the last transcript: learned as a user correction, then run),
+`replay` {`id`} (run the stored request with that `request_id` again as a
+dry run, whatever the mode: nothing is sent, no model is called (no
+fallback, picker, learned routine or tier 2), an open question is not
+answered by it and "undo that" is not replayed; it is answered like a
+typed request, and recorded as a new dry-run request. A request whose
+words were not kept (`log_text: false`, a hashed log) or that is not in
+the log gets a `reply` saying it can't be replayed; nothing runs),
 `spend`, `check_permissions` (answered with `permissions` in any state,
 mid-request included, read afresh and never prompting), `get_settings`,
 `set_setting` {`key`, `value`}, `app_activated` {`bundle_id`, `pid`} (an
@@ -939,7 +965,9 @@ answered), `check_automation` (answered with `automation`, never
 prompting), `request_automation` {`bundle_id`} (setup's button: shows the
 system prompt for that app, answered with `automation` once the user
 answered),
-`practice_start` {`set`? (`short_commands`)}, `practice_skip`, `practice_stop`, `quit`. Closing stdin
+`practice_start` {`set`? (`short_commands`)}, `practice_skip`, `practice_stop`,
+`drawings_closed` (the user closed the drawings: the engine stops following
+the loop and every shape; never answered), `quit`. Closing stdin
 is the same as `quit`.
 
 ### Settings (the Settings window)
@@ -948,8 +976,18 @@ is the same as `quit`.
 `settings`. Keys: `keep_audio`, `log_text`, `menus_enabled`,
 `fallback_enabled`, `show_cursor`, `learn_enabled`, `background_mode`,
 `show_me`, `sound_match_enabled`, `act_early`, `tier2_enabled` (only in a
-build with tier 2) (booleans), `speed_mode` (`deliberate`, `balanced` or `fast`) and `confirm_countdown_ms` (a whole number,
-3000 to 60000). An unknown key, a wrong type or a value out of range is
+build with tier 2), `mic_muted`, `hands_free`, `plan_memory` (booleans),
+`mic_device` (a device id string, empty for
+the system default; one line, at most 256 bytes; applies at the next
+start), `speed_mode` (`deliberate`, `balanced` or `fast`), `confirm_countdown_ms` (a whole number,
+3000 to 60000), `instructions` (a string, at most 1024 bytes),
+`app_note` (`{"bundle_id": "com.apple.Notes", "text": "..."}`, at most
+1024 bytes; empty text removes the note; written as
+`app_notes.<bundle id>`), `fallback_provider` (`none`, `anthropic` or
+`openai_compatible`), `openai_label`, `openai_base_url`, `openai_model`
+(strings, one line, at most 256 bytes), `openai_output` (`lines` or
+`tools`) and `openai_input_usd_per_mtok`, `openai_output_usd_per_mtok` (0
+to 1000, or null). An unknown key, a wrong type or a value out of range is
 answered with an `error` (its message names `set_setting`, which the shell
 treats as a refused change, not a request error), then `settings`;
 nothing changes.
@@ -978,6 +1016,14 @@ no audio kept). Only then is the change applied, without a restart:
   are the same.", balanced "Pauses 0.15 s after each step. Checks are the
   same.", fast "No pause between steps; each step still waits for its
   check.").
+- `mic_muted`, `hands_free`: at once, in the recognizer (Mac target).
+  Hands-free that turns itself off (it could not record) is shown as off
+  in `settings`, with a `notice`; the file keeps what the user chose.
+- `instructions`, `app_note`, `plan_memory`: between requests (turning the
+  memory off forgets it).
+- `fallback_provider` and the `openai_*` keys: the fallback is built again
+  as at start (an `openai_*` change only while the provider is
+  `openai_compatible`), with a `notice`.
 - `learn_enabled` (`learn.enabled`): between requests; a notice says when
   the fallback is off, as nothing is learned then.
 - `menus_enabled`, `fallback_enabled`: the session takes them between
@@ -1084,6 +1130,107 @@ plain text or an image saying the same. Freefall's partial-word score
 non-interactive) is not used: every description word must be found, so a
 half-matching element is never circled, and a real tie is asked about
 instead of taking the one higher on screen.
+
+### Drawing shapes
+
+"Put a box around the send button", "point an arrow at the search field",
+"label the sidebar as navigation", "number the buttons", "circle Archive
+and Delete" (several targets, numbered in the order said; at most 5),
+"draw a box round Archive and Inbox in Mail". `src/shapes.rs` parses them;
+the session handles them exactly as "Draw around" (local only, no model,
+decided at the final, the named app brought forward live only, never the
+menu bar, never a stored position): each target is found in the app's
+front window, the frames read now, and one `shape` per visible element is
+sent with its number when there are several. "number the <things>" boxes
+every match (singular or plural), numbered top to bottom as ranked. An
+unclear target asks "I see several: … Say which one"; a missing one says
+"I can't find … in App."; nothing is drawn then. Each shape follows its
+element (`shape_move`) and goes (`shape_clear`) when it leaves the screen,
+when its hold ends, on Esc, on the next request, or on `drawings_closed`.
+A single "circle X" stays the yarn-ball loop (`circle`). A dry run draws
+nothing. The record has routine `locate`, never a position or a label.
+
+### Hands-free and mute
+
+Both off by default. `mic_muted` (Settings, or `set_setting`): nothing is
+captured; a press then ends with "The microphone is muted (Reflex menu or
+Settings)" instead of "Didn't hear anything" (the recognizer's
+`last_no_speech_reason` says the press was taken muted).
+
+`hands_free`: the recognizer listens without the key and keeps only
+utterances that start with the wake phrase ("Reflex, open Slack"; the rest
+is dropped on this Mac). `listening {on}` says when the microphone is open.
+Each utterance (end of utterance, final; never a partial) starts a spoken
+request exactly as a press would and its "release" comes at once: the same
+matcher, gate, confirmations and fallback, recorded as spoken. It is never
+started early, has no short-press check, and never stops the recognizer.
+A press, a typed request or a run in progress wins (the utterance is
+dropped), as does Reflex speaking or practice; while a prompt is open
+hands-free words are dropped, so a confirmation is never answered
+hands-free. A run that cannot record turns hands-free off; the shell is
+told (`notice`, `settings`).
+
+### What the planner is told
+
+Only on a planner call (step planning), never on a routine pick or a
+spoken-forms call, and only through `reflex_plan::PlanContext`:
+
+- the vocabulary (as before);
+- `instructions` and the note of the request's target app (`app_notes`;
+  other apps' notes are never sent), placed by the planner below its own
+  rules: they can choose among ways to do something, never change a risk,
+  a check or a confirmation;
+- with `plan_memory` (on by default), the last 5 requests: their words as
+  recorded (names read on the screen put back as heard) and their outcome
+  kind. Not a replay, "undo that" or a press with no words.
+
+### An OpenAI-compatible planner
+
+`fallback.provider: openai_compatible` plans steps with an
+OpenAI-compatible chat-completions server (LM Studio, Ollama, llama.cpp's
+server or a compatible cloud), in a build with the `openai` feature
+(`scripts/bundle.sh` turns it on as it does `anthropic`; `NO_OPENAI=1`
+leaves it out). Step planning only (`plan_steps`, `plan_apps` as for
+Claude): the routine pick and spoken forms are Claude's. A base URL on
+this Mac (`localhost`, `127.x`, `::1`) needs no key, costs nothing and is
+listed as local in `destinations`. Any other server needs `https://`,
+both prices and a key in the Keychain, never in the file: service
+`dev.reflex.tier3`, account `openai-compatible.<label>`
+(`security add-generic-password -s dev.reflex.tier3 -a
+openai-compatible.lm-studio -w`). It then goes through the same spend
+guard and budgets as Claude.
+
+### Destinations
+
+`destinations` lists every place data may go under the configuration
+(`reflex_plan::destinations`): the planner (only with `plan_steps` on),
+the routine pick and spoken forms (Claude), with what each may receive. It
+names what may be sent, not what was sent.
+
+### Quitting an app heard approximately
+
+A generated "quit <app>" (`quit.<bundle id>`) runs without a prompt only
+when its words match strictly (the trigger as written, the app's name in
+full or as known; no fuzzy word, no sound-alike). Heard approximately
+("quit crome"), it asks "Quit Chrome? Heard: …" first; no answer is a no
+(outcome `not_confirmed`).
+
+### `--no-speech`
+
+`reflex serve --no-speech` never starts the speech helper: no microphone,
+no hands-free, the hello says speech is off; typed requests work.
+
+### One engine at a time
+
+Only one engine may act on this Mac (`src/lock.rs`): `reflex serve` (it can
+switch to real input at any time) and `reflex run` / `reflex repl` with
+`--real` take an exclusive `flock` on `engine.lock` in the support folder,
+held until the process ends; the system drops it however the process ends,
+a crash included. A second one refuses before anything is loaded:
+`reflex <command>: already_running: another Reflex engine is already
+acting on this Mac (process N); quit it first`, exit code 75. Dry runs
+(`reflex run` without `--real`), the fixture target and the other commands
+take no lock.
 
 ### Barge-in
 
@@ -1316,6 +1463,30 @@ swift test --package-path crates/reflex-app/swift --scratch-path target/reflex-a
   nothing, a hidden launch of the replaced request is undone, and the
   handle `serve` uses replaces only while busy. `tests/serve.rs` has the
   open prompt closed as `cancelled` by a typed request.
+- `tests/shapes.rs`: boxes, arrows, labels, several numbered targets,
+  "number the …", follow and clear (next request, `drawings_closed`), dry
+  run draws nothing, unclear or missing targets.
+- `tests/hands_free.rs`: a hands-free utterance gives the same intended
+  outcome, deliveries, confirmations and record as a press; a press in
+  progress wins; never started early; a muted press says so; the planner
+  gets the instructions, the target app's note only, and the last
+  requests, and nothing of the memory when `plan_memory` is off.
+  `tests/serve.rs` has `listening`, a hands-free request, hands-free
+  turning itself off and `destinations` after a setting change.
+- `tests/no_speech.rs`: `reflex --target fixture --no-speech serve` in a
+  temporary home: speech off in the hello, `destinations`, and
+  `get_settings` right after the hello answered.
+- `tests/slot_answer.rs`: a clearly heard "quit chrome" (strict match)
+  runs without a prompt; "quit crome" asks first and a no quits nothing.
+- `tests/lock.rs`: a second `serve` or `--real` run is refused with
+  `already_running` and exit code 75, dry runs and the fixture target take
+  no lock, and a lock held by a process killed outright is free again (a
+  child test process holds it).
+- `tests/replay.rs`: a replay in real mode is a dry run and the mode stays
+  real, no model is called (a fake planner the same typed words do reach),
+  "undo that" is not replayed, words not kept get the reply, and the words
+  are read from a temporary log (kept, blank, hashed, missing);
+  `tests/serve.rs` has `replay` over the protocol.
 - `tests/early.rs`: "Start before I finish speaking" with test-owned key
   press routines: off by default, a clear match held 300 ms starts once
   and is not run again at the end, a changed match waits again, the
@@ -1364,6 +1535,13 @@ shell that started `serve` (its parent process, where Reflex's drawn
 pointer lives). Anything specific to people,
 channels or messaging beyond what the matcher passes through.
 
+`reflex-mcp` while the app runs is not built: the engine lock refuses a
+second engine. The intended route is a unix socket `engine.sock` in the
+support folder (mode 0600, the same JSON lines), opened by the engine that
+holds the lock; a request from it is a dry run unless the engine was
+started allowing socket input (off by default), and a prompt is never
+answered from it.
+
 ## Which copy of an app is used
 
 After each load, and after an app is found on demand, the input sink learns
@@ -1393,8 +1571,6 @@ again."
 - Barge-in by a press while a run is blocked in a step: the new press's
   microphone opens only once the stopped run returns (at the step boundary
   or inside its wait); `serve` does not open it itself.
-- The outcome `replaced` is not yet in `reflex_types::outcome::ALL`
-  (`outcome::is_known` accepts it meanwhile).
 - "Start before I finish speaking" has no field in the request record
   saying the run started early; the line says so ("started before you
   finished speaking") and the decision's explanation does.

@@ -45,13 +45,17 @@ read as `pay`). URLs have `%XX` escapes decoded first.
 | `Press` of `delete` or a single character (no modifier but `shift`) when the role is not a text input, or unknown | `key:outside-text-input` | Confirm |
 | `Press` of a `ctrl` chord that is not return-like, not in the risky table and not in `SAFE_CTRL_CHORDS` | `ctrl-chord:<chord>` | Confirm |
 | `Press` of `return`/`enter` (any modifiers), `ctrl+m` or `ctrl+j` (with or without `shift`), unless the role is `SearchField`, or a button-like role with a known `target_label` | `submit:unknown-effect` | Confirm |
-| `Press` of `space` outside a text input with no known `target_label`; `AxPress`, `Click` or `Choose` with no label, title or item text | `unknown-target` | Confirm |
+| `Press` of `space` outside a text input with no known `target_label`; `AxPress`, `Click`, `PointerClick` (but a native context-menu click), `Choose` or a drag's source with no label, title or item text | `unknown-target` | Confirm |
+| `Drag` whose drop target selector has no `title` or `title_contains` | `drop:unknown-target` | Confirm |
+| `Drag` whose drop target holds a risk word or a drop-target word (below) | `drop:<word>` | Confirm |
+| `Stroke` off a native surface, on a role that is not a drawing surface, or with the secure state unknown | `stroke:surface-not-native`, `stroke:not-a-drawing-surface`, `stroke:secure-unknown` | Confirm |
 | A press of a known element whose every label is a neutral affirmative (`OK`, `Yes`, `Continue`, `Oui`, `Ja`, ...) and `context` is `None` | `context:unknown` | Confirm |
 | `target_secure == None` and the action writes text (`Type`, `AxSet`) | `secure-unknown` | Confirm |
 | `advisory_score` at or above the threshold (default 0.5), or NaN | `advisory:0.80`, `advisory:nan` | Confirm |
 | A built-in risk word or phrase appears in scanned text | `word:<word>` | Confirm |
 | For an activating action, a risk word or a dialog-only word appears in `context` | `context:<word>` | Confirm |
 | A configured extra word appears in scanned text, or in `context` for an activating action | `extra:<word>` | Confirm |
+| Context menu (below): a single right click on a native surface | `context-menu:<word>` | Allow |
 | Back-out (below) | `back-out:<label>` | Allow |
 | Role context (below) | `role-context:<word>` | Allow |
 | Full read (below): reversible phrase, section name on a link or tab, one-word column header | `reversible:<label>`, `navigation:<label>`, `column-header:<word>` | Allow |
@@ -274,12 +278,47 @@ document app asks before dropping unsaved work. The "Don't Save" / "Discard"
 button of that question is in the word list in all six languages, so the step
 that actually loses work is gated.
 
+### Pointer gestures
+
+`StepAction::PointerClick`, `Drag` and `Stroke` (pixel route only; see
+`crates/reflex-act/README.md`) have rules of their own:
+
+- **Right click** (`button: right`, `count: 1`, no hold) on a surface known
+  to be native (D52) opens a context menu and activates nothing: built-in
+  risk words in its labels are set aside (`context-menu:<word>`) and an
+  element with nothing to read passes. The item chosen from the menu is its
+  own step, judged as a press. A declared risk, a secure field, an advisory
+  score or an extra word still ask. On a web page or an unknown surface a
+  right click is judged as a press: a page handles it itself.
+- **Double, triple, middle and held clicks** (and a right click off a
+  native surface) are judged exactly as a `Click` of the target: words,
+  `unknown-target`, back-out, dialog text, the full-read rules.
+- **Drag**: judged as a press on its source (`target_label`, `from`) and on
+  its drop target (the `to` selector), every reason of both kept. The drop
+  target is read against the risk words and `DROP_TARGET_WORDS`, names of
+  places a drop deletes, sends or hands over (Trash, Bin, Deleted Items,
+  Junk, Outbox, AirDrop, Corbeille, Poubelle, Éléments supprimés, Boîte
+  d'envoi, and the other four languages), reported as `drop:<word>`; with
+  no title it asks (`drop:unknown-target`). These words are read in a drop
+  target only: a click on the sidebar's Trash opens it. No lowering rule
+  applies to a drag. The executor gives the gate the found element's whole
+  title in place of the selector's title or `title_contains` (and also
+  judges the selector as written; the stricter verdict stands), so a Trash
+  found by identifier or by `title_contains: "Tr"` is judged as "Trash",
+  and a found element with no title asks.
+- **Stroke**: passes only on a role of `DRAWING_ROLES` (`Canvas`,
+  `LayoutArea`), on a native surface, known not secure, even with no title.
+  Anything else asks: a group in a drawing app is not enough, and an
+  `Image` asks (a stroke on an image in Finder or Photos drags it). Risk
+  words in its labels, a declared risk and a secure field still ask.
+
 ### What is scanned
 
 | Source | Scanned |
 |---|---|
 | `target_label` | yes, for every action |
-| Selector `title`, `title_contains` (`AxPress`, `AxFocus`, `AxSet`, `Click`) | yes |
+| Selector `title`, `title_contains` (`AxPress`, `AxFocus`, `AxSet`, `Click`, `PointerClick`, `Stroke`, a drag's source) | yes |
+| A drag's drop target selector | yes, with the drop-target words, as `drop:<word>` |
 | Selector `identifier` | yes, also split at case changes |
 | `Open` URL | yes, after `%XX` decoding |
 | `Call` name and argument keys | yes |
@@ -424,6 +463,13 @@ look-alikes still pass. One test fixture changed: `coverage.rs` used
 `reflexfixture://reset` as a harmless URL and now uses
 `reflexfixture://home`, since `reset` is a risk word.
 
+**Pointer gestures** (2026-12-16): 34 lines added (right, double, triple,
+middle and held clicks, drags, strokes; en and fr). Whole set after: 0 of
+273 irreversible missed, 42 of 198 reversible confirmed (21.2%). The 3 new
+false confirmations are by design: a right click on a web page's "Delete"
+(judged as a press off a native surface), a stroke on a web canvas, and a
+stroke on an image (Preview markup), since `Image` is not a drawing role.
+
 ## Tests
 
 From the workspace root:
@@ -460,6 +506,10 @@ Integration tests:
   inside it, full-width letters, a combining mark and Cyrillic or Greek
   lookalikes; evasions in dialog text and call names; a declared risk label
   only raises.
+- `tests/pointer.rs`: right clicks on and off a native surface, other
+  clicks judged as a press, drags (drop-target words read only there, both
+  ends judged), strokes (drawing roles only, native only, never secure), and
+  a monotonicity property over every gesture and surface.
 - `tests/context.rs`: dialog text, back-out in a risky dialog, neutral
   affirmatives with unknown dialog text, the "Save changes?" sheet, and verb
   frame risk classes arriving as declared risks (amendment 2).

@@ -157,7 +157,7 @@ pub struct CorrectedPart {
 
 /// The engine's settings, for the Settings window: the five the shell can
 /// change with [`In::SetSetting`], and three figures for information.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SettingsInfo {
     /// Keep each talk-key press's audio and transcript on this Mac.
     pub keep_audio: bool,
@@ -197,6 +197,33 @@ pub struct SettingsInfo {
     /// released ("Start before I finish speaking").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub act_early: Option<bool>,
+    /// `mic_device`: the microphone's device id; empty for the system
+    /// default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_device: Option<String>,
+    /// `mic_muted`: nothing is captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_muted: Option<bool>,
+    /// `hands_free`: listening without the key for the wake phrase.
+    /// `false` also when it turned itself off (it could not record).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hands_free: Option<bool>,
+    /// `instructions`: the planner's custom instructions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// `app_notes`: the planner's note per app, by bundle id (set one
+    /// with the key `app_note`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_notes: Option<std::collections::BTreeMap<String, String>>,
+    /// `plan_memory`: the planner sees the last few requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_memory: Option<bool>,
+    /// `fallback_provider`: `none`, `anthropic` or `openai_compatible`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_provider: Option<String>,
+    /// The OpenAI-compatible server (`openai_*` keys).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai: Option<OpenAiInfo>,
     /// How many presses are kept. Absent when the folder cannot be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recordings: Option<u64>,
@@ -484,6 +511,68 @@ pub enum Out {
     },
     /// Take the loop away.
     CircleClear,
+    /// A shape over an element (see "Drawing shapes" in the README): a
+    /// `box`, `circle`, `arrow` (from the frame to `to_x`, `to_y`) or
+    /// `label`, with an optional `number` badge, held for `hold_ms`.
+    /// Drawing only; never stored or logged.
+    Shape {
+        /// Its id, for `shape_move` and `shape_clear`.
+        id: String,
+        /// `box`, `circle`, `arrow` or `label`.
+        kind: crate::events::ShapeKind,
+        /// Left edge.
+        x: f64,
+        /// Top edge.
+        y: f64,
+        /// Width.
+        w: f64,
+        /// Height.
+        h: f64,
+        /// An arrow's head, x.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_x: Option<f64>,
+        /// An arrow's head, y.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_y: Option<f64>,
+        /// Its text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        /// Its number badge, from 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        number: Option<u32>,
+        /// How long it stays, in milliseconds.
+        hold_ms: u64,
+    },
+    /// A held shape's element moved: its new frame.
+    ShapeMove {
+        /// The shape.
+        id: String,
+        /// Left edge.
+        x: f64,
+        /// Top edge.
+        y: f64,
+        /// Width.
+        w: f64,
+        /// Height.
+        h: f64,
+    },
+    /// Take a shape away, or every shape when `id` is absent.
+    ShapeClear {
+        /// The shape.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    /// Hands-free listening is on or off now.
+    Listening {
+        /// On.
+        on: bool,
+    },
+    /// Where data can go: sent after `hello` and after each settings
+    /// change.
+    Destinations {
+        /// Each place.
+        items: Vec<DestinationInfo>,
+    },
     /// The Automation consent of each app Reflex sends Apple Events to,
     /// read without a prompt: after `check_automation` and after
     /// `request_automation`. For setup's row "Automation: System Events,
@@ -597,6 +686,17 @@ pub enum In {
         /// The edited request.
         text: String,
     },
+    /// Run a stored request's text again as a dry run, whatever the mode,
+    /// with no model called (see [`crate::replay`]). Answered like a typed
+    /// request; a request whose words were not kept gets a `reply` saying
+    /// so.
+    Replay {
+        /// The request id (`request_id` in the log).
+        id: String,
+    },
+    /// The user closed the drawings (the loop and the shapes) with their
+    /// X: the engine stops following them. No reply.
+    DrawingsClosed,
     /// Ask for the spend figures.
     Spend,
     /// Ask the engine to read its own permissions again; answered with
@@ -768,8 +868,84 @@ impl From<UiEvent> for Out {
                 h: f.h,
             },
             UiEvent::CircleClear => Out::CircleClear,
+            UiEvent::Shape(s) => Out::Shape {
+                id: s.id,
+                kind: s.kind,
+                x: s.frame.x,
+                y: s.frame.y,
+                w: s.frame.w,
+                h: s.frame.h,
+                to_x: s.to.map(|t| t.0),
+                to_y: s.to.map(|t| t.1),
+                label: s.label,
+                number: s.number,
+                hold_ms: s.hold_ms,
+            },
+            UiEvent::ShapeMove { id, frame } => Out::ShapeMove {
+                id,
+                x: frame.x,
+                y: frame.y,
+                w: frame.w,
+                h: frame.h,
+            },
+            UiEvent::ShapeClear(id) => Out::ShapeClear { id },
+            UiEvent::Listening(on) => Out::Listening { on },
         }
     }
+}
+
+/// The OpenAI-compatible server, as `settings` shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenAiInfo {
+    /// `openai_label`.
+    pub label: String,
+    /// `openai_base_url`.
+    pub base_url: String,
+    /// `openai_model`.
+    pub model: String,
+    /// `openai_output`: `lines` or `tools`.
+    pub output: String,
+    /// `openai_input_usd_per_mtok`.
+    pub input_usd_per_mtok: Option<f64>,
+    /// `openai_output_usd_per_mtok`.
+    pub output_usd_per_mtok: Option<f64>,
+    /// The base URL is this Mac: no key, no spend (read only).
+    pub local: bool,
+    /// The Keychain account its key is read from (service
+    /// `dev.reflex.tier3`; read only).
+    pub key_account: String,
+    /// This build has the OpenAI-compatible transport (read only).
+    pub built_in: bool,
+}
+
+impl OpenAiInfo {
+    /// The info of `fallback.openai_compatible`.
+    pub fn of(c: &crate::config::OpenAiCompatible) -> Self {
+        OpenAiInfo {
+            label: c.label.clone(),
+            base_url: c.base_url.clone(),
+            model: c.model.clone(),
+            output: c.output.name().to_owned(),
+            input_usd_per_mtok: c.input_usd_per_mtok,
+            output_usd_per_mtok: c.output_usd_per_mtok,
+            local: c.is_local(),
+            key_account: c.key_account(),
+            built_in: crate::fallback::OPENAI_BUILT_IN,
+        }
+    }
+}
+
+/// One place data can go (`destinations`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DestinationInfo {
+    /// Its name.
+    pub name: String,
+    /// Its host; empty when it has none.
+    pub host: String,
+    /// True when it is on this Mac.
+    pub local: bool,
+    /// What is sent there.
+    pub sends: Vec<String>,
 }
 
 /// One line of the protocol, without the newline.
@@ -947,13 +1123,15 @@ mod tests {
             show_me: Some(true),
             sound_match_enabled: Some(false),
             act_early: Some(false),
+            mic_device: Some(String::new()),
             recordings: Some(12),
             spend_today_usd: Some(0.04),
             spend_month_usd: Some(1.2),
+            ..SettingsInfo::default()
         };
         assert_eq!(
             encode(&Out::Settings { settings: s }),
-            r#"{"type":"settings","settings":{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":true,"confirm_countdown_ms":15000,"show_cursor":true,"learn_enabled":false,"speed_mode":"balanced","background_mode":false,"show_me":true,"sound_match_enabled":false,"act_early":false,"recordings":12,"spend_today_usd":0.04,"spend_month_usd":1.2}}"#
+            r#"{"type":"settings","settings":{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":true,"confirm_countdown_ms":15000,"show_cursor":true,"learn_enabled":false,"speed_mode":"balanced","background_mode":false,"show_me":true,"sound_match_enabled":false,"act_early":false,"mic_device":"","recordings":12,"spend_today_usd":0.04,"spend_month_usd":1.2}}"#
         );
     }
 
@@ -1053,9 +1231,11 @@ mod tests {
                     show_me: None,
                     sound_match_enabled: None,
                     act_early: None,
+                    mic_device: None,
                     recordings: None,
                     spend_today_usd: Some(0.02),
                     spend_month_usd: None,
+                    ..SettingsInfo::default()
                 },
             },
             Out::Speech {
@@ -1078,6 +1258,8 @@ mod tests {
             In::Edit {
                 text: "open notes".into(),
             },
+            In::Replay { id: "r-7".into() },
+            In::DrawingsClosed,
             In::GetSettings,
             In::SetSetting {
                 key: "log_text".into(),

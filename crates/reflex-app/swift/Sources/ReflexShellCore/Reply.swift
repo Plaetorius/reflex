@@ -259,6 +259,12 @@ public struct ShowMe: Equatable, Sendable {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
+    /// The label alone, without the step: the overlay shows the step as a
+    /// badge (StepBadge) when there are several.
+    public static func label(_ a: Annotation) -> String? {
+        GhostCursor.label(PointerTarget(x: a.x, y: a.y, w: a.w, h: a.h, action: .focus, label: a.label))
+    }
+
     /// A menu command as the pill shows it: "View › Week", with the step
     /// when there are several ("View › Week · 2 of 3"). Text only: nothing
     /// ever points at the menu bar.

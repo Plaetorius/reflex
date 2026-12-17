@@ -1156,3 +1156,74 @@ fn a_press_verdict_combines_the_phrase_and_the_exemplars() {
     assert!(!v.short);
     assert_eq!(v.source, VerdictSource::Score);
 }
+
+/// A models folder with empty stand-ins for every file the setup checks, for
+/// [`LocalTranscriber::new`] with the fake helper (which loads nothing).
+fn stand_in_models(name: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "reflex-voice-stand-in-models-{name}-{}",
+        std::process::id()
+    ));
+    let eou = root.join("parakeet-eou-120m-coreml/160ms");
+    let tdt = root.join("parakeet-tdt-0.6b-v2-coreml");
+    for d in [
+        "streaming_encoder.mlmodelc",
+        "decoder.mlmodelc",
+        "joint_decision.mlmodelc",
+    ] {
+        std::fs::create_dir_all(eou.join(d)).unwrap();
+    }
+    std::fs::write(eou.join("vocab.json"), "{}").unwrap();
+    for d in [
+        "Preprocessor.mlmodelc",
+        "Encoder.mlmodelc",
+        "Decoder.mlmodelc",
+        "JointDecision.mlmodelc",
+    ] {
+        std::fs::create_dir_all(tdt.join(d)).unwrap();
+    }
+    root
+}
+
+/// The fake helper's echo of `--mic-device`, waited for on its stderr.
+fn mic_device_echo(t: &LocalTranscriber) -> String {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(l) = t
+            .helper_log()
+            .into_iter()
+            .find(|l| l.starts_with("fake helper: mic device "))
+        {
+            return l["fake helper: mic device ".len()..].to_string();
+        }
+        assert!(Instant::now() < deadline, "no echo: {:?}", t.helper_log());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn the_chosen_microphone_is_passed_to_the_helper() {
+    // Fed input: nothing here can open a microphone, and the fake opens none.
+    let config = |name: &str, mic_device: Option<&str>| TranscriberConfig {
+        input: speech(100),
+        helper: Some(env!("CARGO_BIN_EXE_reflex-voice-fake-helper").into()),
+        models_dir: Some(stand_in_models(name)),
+        mic_device: mic_device.map(Into::into),
+        ..TranscriberConfig::default()
+    };
+    let uid = "AppleUSBAudioEngine:Test:Mic:1234:1";
+    let t = LocalTranscriber::new(config("chosen", Some(uid))).unwrap();
+    t.wait_ready(WAIT).unwrap();
+    assert_eq!(mic_device_echo(&t), uid);
+
+    // None, or an empty id: no flag, the system default.
+    for (name, d) in [("none", None), ("empty", Some(""))] {
+        let t = LocalTranscriber::new(config(name, d)).unwrap();
+        t.wait_ready(WAIT).unwrap();
+        assert_eq!(mic_device_echo(&t), "default", "{d:?}");
+    }
+    assert_eq!(TranscriberConfig::default().mic_device, None);
+    for name in ["chosen", "none", "empty"] {
+        let _ = std::fs::remove_dir_all(stand_in_models(name));
+    }
+}

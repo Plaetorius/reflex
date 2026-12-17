@@ -11,7 +11,7 @@ forced to `shadow` and loses its links and calls (D13, D21).
 |---|---|---|---|---|
 | `fixture.yaml` | `fixture` | `dev.reflex.fixture` | 11 | 11 |
 | `slack.yaml` | `slack` | `com.tinyspeck.slackmacgap` | 5 | 1 |
-| `finder.yaml` | `finder` | `com.apple.finder` | 8 | 1 |
+| `finder.yaml` | `finder` | `com.apple.finder` | 13 | 1 |
 | `safari.yaml` | `safari` | `com.apple.Safari` | 2 | 1 |
 | `chrome.yaml` | `chrome` | `com.google.Chrome` | 3 | 1 |
 | `mail.yaml` | `mail` | `com.apple.mail` | 6 | 1 |
@@ -21,7 +21,7 @@ forced to `shadow` and loses its links and calls (D13, D21).
 | `calendar.yaml` | `calendar` | `com.apple.iCal` | 16 | 5 |
 | `discord.yaml` | `discord` | `com.hnc.Discord` | 2 | 0 |
 
-90 routines, 79 of them outside the fixture; 38 active. The System Settings
+95 routines, 84 of them outside the fixture; 38 active. The System Settings
 pane routines are system routes (plan v2, 9.4): one link and no slot, so
 they answer from any app in front ("open sound settings", "wifi settings",
 "open settings for displays"); their goal only says System Settings is in
@@ -185,11 +185,10 @@ routine built only from documented launches or URLs, `no` for shadow.
 | finder | `finder.open` | 3 | link (launch) | active | yes | - | docs |
 | finder | `finder.go_applications` | 2 | link | shadow | yes | - | no |
 | finder | `finder.go_utilities` | 2 | link, keyboard | shadow | yes | - | no |
-| finder | `finder.go_downloads` | 3 | keyboard | shadow | yes | - | no |
-| finder | `finder.go_desktop` | 2 | keyboard | shadow | yes | - | no |
-| finder | `finder.go_documents` | 3 | keyboard | shadow | yes | - | no |
 | finder | `finder.show_sidebar` | 2 | ax | shadow | yes | - | no |
 | finder | `finder.hide_sidebar` | 2 | ax | shadow | yes | - | no |
+| finder | `finder.new_window`, `new_folder`, `go_back`, `go_forward`, `view_icons`, `view_list`, `view_columns` | 3 or 4 each | keyboard | shadow | yes | - | no (added 2026-12-16) |
+| finder | `finder.move_to_trash` | 4 | keyboard | shadow | no | delete | no (always asks: risk label and the gate's risky chord) |
 | safari | `safari.open` | 3 | link (launch) | active | yes | - | docs |
 | safari | `safari.quit` | 2 | link (quit) | shadow | yes | - | no |
 | chrome | `chrome.open` | 3 | link (launch) | active | yes | - | docs |
@@ -228,10 +227,17 @@ before the run, true after it, and every step's check passed.
    name after the documented deep link? For `send_dm`: does focus land in
    the composer, is its value readable, and does a sent message appear as an
    element whose title contains the text?
-3. **Finder window titles** (`go_applications`, `go_utilities`,
-   `go_downloads`, `go_desktop`, `go_documents`): is the window title exactly
-   the English folder name? Does `open -u file:///Applications/` bring
-   Finder forward?
+3. **Finder window titles** (`go_applications`, `go_utilities`): is the
+   window title exactly the English folder name? Does
+   `open -u file:///Applications/` bring Finder forward? Downloads,
+   Documents, Desktop and the home folder are now global generated routines
+   (`finder.open_*` in `reflex-store`'s `everyday.rs`), checked by their
+   call (folder resolved at run time, Finder in front afterwards).
+   The 2026-12-16 Finder routines: Command-N adds a window; the new folder
+   reads "untitled folder" in the tree; column view is an AXBrowser and
+   list view an AXOutline (the sidebar may be one too, which makes the list
+   and icon checks weak); Command-[ and ] go back and forward;
+   Command-Delete asks before anything moves.
 4. **Finder menu items** (`show_sidebar`, `hide_sidebar`): does `MacAx`
    expose menu bar items in the tree, and does `ax_press` on a closed menu's
    item work?

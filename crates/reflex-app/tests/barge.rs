@@ -203,7 +203,7 @@ fn a_typed_request_replaces_one_waiting_on_its_prompt_and_nothing_is_sent_twice(
     let first = &h.recorder.requests()[0];
     assert_eq!(first.outcome.as_deref(), Some("replaced"));
     assert!(!first.ok);
-    assert!(reflex_app::outcome::is_known("replaced"));
+    assert!(reflex_app::outcome::ALL.contains(&"replaced"));
     // What it had done stays in the record, one action per step delivered,
     // none of them twice, and nothing was undone.
     let actions: Vec<_> = h

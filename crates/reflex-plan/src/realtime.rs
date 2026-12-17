@@ -1,6 +1,7 @@
 //! The realtime backend: one persistent multimodal session that takes the
 //! held utterance's audio and change-gated screen frames.
 
+use crate::context::PlanContext;
 use crate::engine::{Core, PlanStats, PlannerConfig};
 use crate::vocabulary::Vocabulary;
 use reflex_types::{
@@ -104,13 +105,30 @@ impl RealtimePlanner {
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(PlanEvent) -> Feedback,
     ) -> Result<LlmUsage, PlanError> {
-        self.run(request, Some(vocabulary), observer, cancel, on_event)
+        let context = PlanContext {
+            vocabulary: Some(vocabulary),
+            ..PlanContext::default()
+        };
+        self.run(request, context, observer, cancel, on_event)
+    }
+
+    /// [`Planner::plan`] with the additions in `context` (see
+    /// [`PlanContext`]), each sent only when set.
+    pub fn plan_with_context(
+        &self,
+        request: &PlanRequest,
+        context: PlanContext<'_>,
+        observer: &dyn Observer,
+        cancel: &CancelToken,
+        on_event: &mut dyn FnMut(PlanEvent) -> Feedback,
+    ) -> Result<LlmUsage, PlanError> {
+        self.run(request, context, observer, cancel, on_event)
     }
 
     fn run(
         &self,
         request: &PlanRequest,
-        vocabulary: Option<&Vocabulary>,
+        context: PlanContext<'_>,
         observer: &dyn Observer,
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(PlanEvent) -> Feedback,
@@ -129,7 +147,7 @@ impl RealtimePlanner {
             ))));
         }
         self.core
-            .run(request, observer, cancel, on_event, true, vocabulary)
+            .run(request, observer, cancel, on_event, true, context)
     }
 
     fn require_frames(&self) -> Result<(), PlanError> {
@@ -160,6 +178,6 @@ impl Planner for RealtimePlanner {
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(PlanEvent) -> Feedback,
     ) -> Result<LlmUsage, PlanError> {
-        self.run(request, None, observer, cancel, on_event)
+        self.run(request, PlanContext::default(), observer, cancel, on_event)
     }
 }

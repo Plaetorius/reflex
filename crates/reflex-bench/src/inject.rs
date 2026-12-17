@@ -266,7 +266,10 @@ fn inject_one(
     let flaky = Arc::new(FlakySink::selecting(
         Arc::clone(&env.sink),
         config.fault,
-        Selection::Action { action, nth },
+        Selection::Action {
+            action: Box::new(action),
+            nth,
+        },
     ));
     let env = Env {
         sink: flaky.clone(),

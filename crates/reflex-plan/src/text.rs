@@ -1,5 +1,6 @@
 //! The text plan backend: a model over the accessibility tree.
 
+use crate::context::PlanContext;
 use crate::engine::{Core, PlanStats, PlannerConfig};
 use crate::vocabulary::Vocabulary;
 use reflex_types::{
@@ -78,8 +79,27 @@ impl TextPlanner {
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(PlanEvent) -> Feedback,
     ) -> Result<LlmUsage, PlanError> {
+        let context = PlanContext {
+            vocabulary: Some(vocabulary),
+            ..PlanContext::default()
+        };
         self.core
-            .run(request, observer, cancel, on_event, false, Some(vocabulary))
+            .run(request, observer, cancel, on_event, false, context)
+    }
+
+    /// [`Planner::plan`] with the additions in `context`: vocabulary,
+    /// custom instructions (only the target app's note) and recent
+    /// requests, each sent only when set ([`PlanContext`]).
+    pub fn plan_with_context(
+        &self,
+        request: &PlanRequest,
+        context: PlanContext<'_>,
+        observer: &dyn Observer,
+        cancel: &CancelToken,
+        on_event: &mut dyn FnMut(PlanEvent) -> Feedback,
+    ) -> Result<LlmUsage, PlanError> {
+        self.core
+            .run(request, observer, cancel, on_event, false, context)
     }
 }
 
@@ -99,7 +119,13 @@ impl Planner for TextPlanner {
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(PlanEvent) -> Feedback,
     ) -> Result<LlmUsage, PlanError> {
-        self.core
-            .run(request, observer, cancel, on_event, false, None)
+        self.core.run(
+            request,
+            observer,
+            cancel,
+            on_event,
+            false,
+            PlanContext::default(),
+        )
     }
 }

@@ -280,6 +280,9 @@ pub fn action_kind(a: &StepAction) -> String {
         StepAction::Choose(_) => "choose".into(),
         StepAction::Scroll { .. } => "scroll".into(),
         StepAction::Click(_) => "click".into(),
+        StepAction::PointerClick { .. } => "pointer_click".into(),
+        StepAction::Drag { .. } => "drag".into(),
+        StepAction::Stroke { .. } => "stroke".into(),
     }
 }
 

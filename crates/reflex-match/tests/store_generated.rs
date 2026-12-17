@@ -1221,3 +1221,114 @@ fn a_literal_slot_keeps_the_characters_said() {
         dump(&ds)
     );
 }
+
+/// The shadow routines that would have fired for `text`.
+fn would_fire(m: &mut Matcher, text: &str) -> Vec<String> {
+    say(m, text)
+        .iter()
+        .flat_map(|d| d.would_have_fired.iter().map(|h| h.routine.to_string()))
+        .collect()
+}
+
+#[test]
+fn clipboard_folders_and_show_in_finder_fire_from_any_app() {
+    let store = loaded();
+    let mut m = matcher_over(&store);
+    // Another app in front: these are global (no app of their own).
+    m.set_frontmost_app(Some("com.apple.Notes".into()));
+    for (text, id) in [
+        ("copy", "clipboard.copy"),
+        ("copy this", "clipboard.copy"),
+        ("copy the selected text", "clipboard.copy"),
+        ("cut", "clipboard.cut"),
+        ("cut it", "clipboard.cut"),
+        ("show in finder", "finder.reveal_document"),
+        ("reveal this file in finder", "finder.reveal_document"),
+        ("open downloads", "finder.open_downloads"),
+        ("open my downloads folder", "finder.open_downloads"),
+        ("go to downloads", "finder.open_downloads"),
+        ("open documents", "finder.open_documents"),
+        ("show documents in finder", "finder.open_documents"),
+        ("open my desktop folder", "finder.open_desktop"),
+        ("open my home folder", "finder.open_home"),
+    ] {
+        let d = tier1_fires(&mut m, text);
+        assert_eq!(d.routine.as_ref().unwrap().as_str(), id, "{text}");
+    }
+}
+
+#[test]
+fn editing_keys_and_new_finder_routines_are_shadow_and_reach_their_routine() {
+    let store = loaded();
+    let mut m = matcher_over(&store);
+    m.set_frontmost_app(Some("com.apple.Notes".into()));
+    // Global: the front app's editing keys, and the Finder routines whose
+    // frame only opens or shows.
+    for (text, id) in [
+        ("paste", "edit.paste"),
+        ("paste from the clipboard", "edit.paste"),
+        ("paste as plain text", "edit.paste_plain_text"),
+        ("paste and match style", "edit.paste_plain_text"),
+        ("select all", "edit.select_all"),
+        ("select everything", "edit.select_all"),
+        ("undo the last change", "edit.undo"),
+        ("redo", "edit.redo"),
+        ("open applications", "finder.go_applications"),
+        ("new finder window", "finder.new_window"),
+        ("go back in finder", "finder.go_back"),
+        ("go forward in finder", "finder.go_forward"),
+        ("view as list in finder", "finder.view_list"),
+        ("view as columns in finder", "finder.view_columns"),
+        ("finder icon view", "finder.view_icons"),
+    ] {
+        let ds = say(&mut m, text);
+        assert!(
+            ds.iter().all(|d| !d.fires()),
+            "{text}: a shadow routine fired:\n{}",
+            dump(&ds)
+        );
+        let hits = would_fire(&mut m, text);
+        assert!(
+            hits.iter().any(|h| h == id),
+            "{text}: {id} not among {hits:?}"
+        );
+    }
+    // Finder's own commands without the app named: only with it in front.
+    for (text, id) in [
+        ("new folder", "finder.new_folder"),
+        ("move this to the trash", "finder.move_to_trash"),
+    ] {
+        assert!(!would_fire(&mut m, text).iter().any(|h| h == id), "{text}");
+        front_of(&mut m, id);
+        assert!(would_fire(&mut m, text).iter().any(|h| h == id), "{text}");
+        m.set_frontmost_app(Some("com.apple.Notes".into()));
+    }
+}
+
+#[test]
+fn reflex_undo_go_back_and_the_home_app_keep_their_meaning() {
+    let store = loaded();
+    let mut m = matcher_over(&store);
+    m.set_frontmost_app(Some("com.apple.Notes".into()));
+    // "undo that" is Reflex's own request: never the editing key.
+    for text in ["undo", "undo that"] {
+        let ds = say(&mut m, text);
+        assert!(!named(&ds).iter().any(|r| r == "edit.undo"), "{text}");
+        assert!(!would_fire(&mut m, text).iter().any(|r| r == "edit.undo"));
+    }
+    // "go back" is still switching back, never the Finder's folder.
+    let d = tier1_fires(&mut m, "go back");
+    assert_eq!(d.routine.as_ref().unwrap().as_str(), "switch.back");
+    // The Home app is not the home folder.
+    let ds = say(&mut m, "open the home app");
+    assert!(!named(&ds).iter().any(|r| r == "finder.open_home"));
+    // "show the desktop" is the system command, not the folder.
+    let d = tier1_fires(&mut m, "show the desktop");
+    assert_eq!(d.routine.as_ref().unwrap().as_str(), "system.show_desktop");
+    // Copy is never paste, and paste never copy.
+    let d = tier1_fires(&mut m, "copy");
+    assert_ne!(d.routine.as_ref().unwrap().as_str(), "edit.paste");
+    assert!(!would_fire(&mut m, "paste")
+        .iter()
+        .any(|r| r == "clipboard.copy"));
+}

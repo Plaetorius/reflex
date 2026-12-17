@@ -37,6 +37,17 @@ pub enum Input {
     /// The user edited the last transcript into this text: learn the
     /// change as a correction, then run it.
     Edit(String),
+    /// Run a stored request again as a dry run (see [`crate::replay`]):
+    /// its id and what the log holds for it.
+    Replay(String, crate::replay::Stored),
+    /// The user closed the drawings: stop following the loop and the
+    /// shapes (the shell already took them away).
+    DrawingsClosed,
+    /// One event of a hands-free utterance that said the wake phrase (end
+    /// of utterance, optional `Heard`, final; never a partial). It starts a
+    /// spoken request as a press would and goes through the same matcher
+    /// and gate; dropped while a press is in progress.
+    HandsFree(TranscriptEvent),
     /// An app's menus were read in the background: put their routines in
     /// use, between requests.
     MenusScanned,
@@ -320,7 +331,57 @@ pub enum UiEvent {
     /// Take the loop away: its element went away or left the screen, or
     /// the request was stopped.
     CircleClear,
+    /// A shape to draw round (or at) an element and hold (see
+    /// [`crate::shapes`]). Never stored or logged.
+    Shape(Shape),
+    /// A held shape's element moved: the shape's new frame (an arrow's
+    /// end moves with it).
+    ShapeMove {
+        /// The shape.
+        id: String,
+        /// Its new frame.
+        frame: CircleFrame,
+    },
+    /// Take a shape away, or every shape (`None`).
+    ShapeClear(Option<String>),
+    /// Hands-free listening is on or off now.
+    Listening(bool),
 }
+
+/// A shape's kind (`shape` on the wire).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShapeKind {
+    /// A box round the element.
+    Box,
+    /// A loop round the element.
+    Circle,
+    /// An arrow from the frame to (`to_x`, `to_y`).
+    Arrow,
+    /// A label on the element.
+    Label,
+}
+
+/// One shape (see [`UiEvent::Shape`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shape {
+    /// Its id, for `shape_move` and `shape_clear`.
+    pub id: String,
+    /// What is drawn.
+    pub kind: ShapeKind,
+    /// The element's visible frame; for an arrow, where it starts.
+    pub frame: CircleFrame,
+    /// An arrow's head.
+    pub to: Option<(f64, f64)>,
+    /// The text shown with it (a label's text, or the element's label).
+    pub label: Option<String>,
+    /// Its number (1 and up), when several are numbered.
+    pub number: Option<u32>,
+    /// How long it stays, in milliseconds.
+    pub hold_ms: u64,
+}
+
+impl Eq for Shape {}
 
 /// A frame for a loop, in global screen points (origin top left of the
 /// main display), as [`PointerTarget`]'s.
@@ -430,4 +491,15 @@ pub fn channel_sink(tx: Sender<UiEvent>) -> EventSink {
     Arc::new(move |e| {
         let _ = tx.send(e);
     })
+}
+
+/// What the hands-free side of the recognizer says to `serve`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HandsFree {
+    /// The microphone is open without the key (`true`) or not.
+    Listening(bool),
+    /// One event of an utterance that said the wake phrase.
+    Transcript(TranscriptEvent),
+    /// Hands-free turned itself off (it could not record), and why.
+    Stopped(String),
 }

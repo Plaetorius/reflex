@@ -138,6 +138,51 @@ is the app that launched the helper, not the helper itself:
 - `reflex-voice-coreml --check-mic` prints the status without prompting and
   without opening the microphone.
 
+### Which microphone
+
+`TranscriberConfig::mic_device: Option<String>` picks the input device: a
+Core Audio device UID (the same string as `AVCaptureDevice.uniqueID`).
+`None`, the default, records from the system default input. It reaches the
+helper as `--mic-device <uid>`. The helper selects that device for its
+engine, and checks at each key down that it is still the one to use, so a
+device plugged in later is picked up at the next press. When the device is
+not present (unplugged, or an id that records nothing), the helper records
+from the system default input and writes one line to its stderr; the press
+never fails for it.
+
+### Hands-free and mute
+
+Both are off by default.
+
+- **Hands-free** (`TranscriberConfig::hands_free`, or
+  `LocalTranscriber::set_hands_free`): the helper keeps one press open
+  without the key, and the streaming model's own end of utterance cuts it
+  into utterances, as it does in a long held press. It runs only while it
+  is on, unmuted, and `hands_free_events()` was taken: that channel says
+  `HandsFreeEvent::Listening(true/false)` (show the indicator while true;
+  `is_listening()` says the same) and carries, as
+  `HandsFreeEvent::Transcript`, the `EndOfUtterance`, optional `Heard` and
+  `Final` of each utterance that said the wake phrase.
+- **Wake phrase** (`TranscriberConfig::wake_phrase`, default "reflex",
+  or `set_wake_phrase`): matched on the transcript on this machine,
+  ignoring case and punctuation. The final is the text after it ("Reflex,
+  open Slack." gives "open Slack."). An utterance without it, or with
+  nothing after it, is dropped, and what came before it is never returned;
+  partials are never returned. With a phrase list the decision uses what
+  the recognizer heard, so a final replaced by a phrase still counts.
+- **Key presses win.** A key down ends the run; the press works as without
+  hands-free; listening resumes when the press is done. `stop` and `cancel`
+  with no key press held leave the run alone. A run that cannot record (no
+  permission, no input) turns hands-free off; the cause is in `take_error`.
+- **Mute** (`set_muted`, `is_muted`): nothing is captured. A held press or
+  a run ends at once (as a cancel, no tail). A press while muted tells the
+  helper nothing and gives the result of a press with no speech: an end of
+  utterance and an empty final at key up; `last_no_speech_reason()` says
+  `NoSpeechReason::Muted` (`None` for a press that listened).
+- Hands-free audio is the run's: `last_utterance_audio` and the sound
+  vectors cover a whole run, not one utterance, and a run is never kept on
+  disk (`keep_audio_dir` applies to key presses only).
+
 ### Key down and key up timing
 
 - **Between presses** the helper keeps an audio engine allocated, with its

@@ -1,9 +1,10 @@
 //! The pixel route's pointer on macOS: the front process, the window under
-//! a point (`CGWindowListCopyWindowInfo`), and a left click posted through
-//! the sink's own event code (tagged with `REFLEX_EVENT_TAG`).
+//! a point (`CGWindowListCopyWindowInfo`), and a left click or the events of
+//! a gesture (any button's down, up and drag, a move) posted through the
+//! sink's own event code (tagged with `REFLEX_EVENT_TAG`).
 
 use super::ffi;
-use crate::pixel::{Pointer, ScreenPoint, WindowAt};
+use crate::pixel::{Pointer, PointerEvent, ScreenPoint, WindowAt};
 use reflex_types::ActError;
 use std::ffi::c_void;
 
@@ -114,5 +115,9 @@ impl Pointer for MacPointer {
 
     fn click(&self, point: ScreenPoint) -> Result<(), ActError> {
         super::input::post_click(point.x, point.y)
+    }
+
+    fn post(&self, event: &PointerEvent) -> Result<(), ActError> {
+        super::input::post_pointer_event(event)
     }
 }

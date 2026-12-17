@@ -35,7 +35,7 @@ use std::sync::Arc;
 pub const COUNTDOWN_RANGE: std::ops::RangeInclusive<u64> = 3000..=60000;
 
 /// One change asked by the shell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     /// `keep_audio`.
     KeepAudio(bool),
@@ -64,7 +64,65 @@ pub enum Change {
     SoundMatch(bool),
     /// `act_early`.
     ActEarly(bool),
+    /// `mic_device`: the microphone's device id; empty for the system
+    /// default.
+    MicDevice(String),
+    /// `mic_muted`.
+    MicMuted(bool),
+    /// `hands_free`.
+    HandsFree(bool),
+    /// `instructions`: the planner's custom instructions.
+    Instructions(String),
+    /// `app_notes.<bundle id>`: the planner's note for one app; empty
+    /// removes it.
+    AppNote(String, String),
+    /// `plan_memory`.
+    PlanMemory(bool),
+    /// `fallback.provider`.
+    FallbackProvider(FallbackProvider),
+    /// `fallback.openai_compatible.*`.
+    OpenAi(OpenAiField),
 }
+
+/// One field of `fallback.openai_compatible`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OpenAiField {
+    /// `label`.
+    Label(String),
+    /// `base_url`.
+    BaseUrl(String),
+    /// `model`.
+    Model(String),
+    /// `output`.
+    Output(crate::config::OpenAiOutput),
+    /// `input_usd_per_mtok`; `None` clears it.
+    InputPrice(Option<f64>),
+    /// `output_usd_per_mtok`; `None` clears it.
+    OutputPrice(Option<f64>),
+}
+
+impl Eq for OpenAiField {}
+
+/// The longest `instructions` text or app note accepted, in bytes (the
+/// planner's own cap, [`reflex_plan::InstructionLimits`]).
+pub const NOTE_MAX: usize = 1024;
+
+/// The longest OpenAI-compatible label, base URL or model accepted, in
+/// bytes.
+pub const OPENAI_FIELD_MAX: usize = 256;
+
+/// A price as written in `config.yaml`.
+fn price(v: Option<f64>) -> String {
+    v.map_or_else(|| "null".into(), |p| p.to_string())
+}
+
+/// A JSON string is a YAML double-quoted scalar.
+fn quoted(v: &str) -> String {
+    serde_json::to_string(v).unwrap_or_else(|_| "\"\"".into())
+}
+
+/// The longest `mic_device` accepted, in bytes.
+pub const MIC_DEVICE_MAX: usize = 256;
 
 /// The words of a speed mode, as in `config.yaml` and `settings`.
 pub fn speed_name(s: reflex_types::SpeedMode) -> &'static str {
@@ -108,6 +166,111 @@ impl Change {
             "show_me" => Change::ShowMe(flag()?),
             "sound_match_enabled" => Change::SoundMatch(flag()?),
             "act_early" => Change::ActEarly(flag()?),
+            "mic_muted" => Change::MicMuted(flag()?),
+            "hands_free" => Change::HandsFree(flag()?),
+            "plan_memory" => Change::PlanMemory(flag()?),
+            "instructions" => {
+                let text = value.as_str().ok_or_else(|| {
+                    format!("set_setting: instructions takes a string, not {value}")
+                })?;
+                if text.len() > NOTE_MAX {
+                    return Err(format!(
+                        "set_setting: instructions is longer than {NOTE_MAX} bytes"
+                    ));
+                }
+                Change::Instructions(text.to_owned())
+            }
+            "app_note" => {
+                let bad = || {
+                    format!(
+                        "set_setting: app_note takes {{\"bundle_id\": \"…\", \"text\": \"…\"}}, not {value}"
+                    )
+                };
+                let id = value.get("bundle_id").and_then(|v| v.as_str()).ok_or_else(bad)?;
+                let text = value.get("text").and_then(|v| v.as_str()).ok_or_else(bad)?;
+                let id = id.trim();
+                let id_ok = !id.is_empty()
+                    && id.len() <= reflex_plan::MAX_APP_KEY_BYTES
+                    && id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+                if !id_ok {
+                    return Err(format!(
+                        "set_setting: app_note: {id:?} is not a bundle id (letters, digits, '.', '-', '_')"
+                    ));
+                }
+                if text.len() > NOTE_MAX {
+                    return Err(format!(
+                        "set_setting: app_note is longer than {NOTE_MAX} bytes"
+                    ));
+                }
+                Change::AppNote(id.to_owned(), text.to_owned())
+            }
+            "fallback_provider" => Change::FallbackProvider(match value.as_str() {
+                Some("none") => FallbackProvider::None,
+                Some("anthropic") => FallbackProvider::Anthropic,
+                Some("openai_compatible") => FallbackProvider::OpenaiCompatible,
+                _ => {
+                    return Err(format!(
+                        "set_setting: fallback_provider takes none, anthropic or openai_compatible, not {value}"
+                    ))
+                }
+            }),
+            "openai_label" | "openai_base_url" | "openai_model" => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| format!("set_setting: {key} takes a string, not {value}"))?;
+                if text.len() > OPENAI_FIELD_MAX || text.chars().any(char::is_control) {
+                    return Err(format!(
+                        "set_setting: {key} must be one line of at most {OPENAI_FIELD_MAX} bytes"
+                    ));
+                }
+                let text = text.trim().to_owned();
+                Change::OpenAi(match key {
+                    "openai_label" => OpenAiField::Label(text),
+                    "openai_base_url" => OpenAiField::BaseUrl(text),
+                    _ => OpenAiField::Model(text),
+                })
+            }
+            "openai_output" => Change::OpenAi(OpenAiField::Output(match value.as_str() {
+                Some("lines") => crate::config::OpenAiOutput::Lines,
+                Some("tools") => crate::config::OpenAiOutput::Tools,
+                _ => {
+                    return Err(format!(
+                        "set_setting: openai_output takes lines or tools, not {value}"
+                    ))
+                }
+            })),
+            "openai_input_usd_per_mtok" | "openai_output_usd_per_mtok" => {
+                let price = match value {
+                    serde_json::Value::Null => None,
+                    v => Some(
+                        v.as_f64()
+                            .filter(|p| p.is_finite() && *p >= 0.0 && *p <= 1000.0)
+                            .ok_or_else(|| {
+                                format!(
+                                    "set_setting: {key} takes a price from 0 to 1000 or null, not {value}"
+                                )
+                            })?,
+                    ),
+                };
+                Change::OpenAi(if key == "openai_input_usd_per_mtok" {
+                    OpenAiField::InputPrice(price)
+                } else {
+                    OpenAiField::OutputPrice(price)
+                })
+            }
+            "mic_device" => {
+                let id = value.as_str().ok_or_else(|| {
+                    format!("set_setting: mic_device takes a device id string, not {value}")
+                })?;
+                if id.len() > MIC_DEVICE_MAX || id.chars().any(char::is_control) {
+                    return Err(format!(
+                        "set_setting: mic_device must be one line of at most {MIC_DEVICE_MAX} bytes"
+                    ));
+                }
+                Change::MicDevice(id.trim().to_owned())
+            }
             "tier2_enabled" if crate::tier2::AVAILABLE => Change::Tier2Enabled(flag()?),
             "tier2_enabled" => {
                 return Err("set_setting: tier2_enabled: this build has no tier 2 runtime".into())
@@ -140,8 +303,26 @@ impl Change {
     }
 
     /// Where it is in `config.yaml`, and the value as written there.
-    fn yaml(&self) -> (&'static [&'static str], String) {
-        match *self {
+    fn yaml(&self) -> (Vec<String>, String) {
+        let (path, value): (&[&str], String) = match self.clone() {
+            Change::Instructions(v) => return (vec!["instructions".into()], quoted(&v)),
+            Change::AppNote(id, v) => return (vec!["app_notes".into(), id], quoted(&v)),
+            Change::OpenAi(f) => {
+                let (key, value) = match f {
+                    OpenAiField::Label(v) => ("label", quoted(&v)),
+                    OpenAiField::BaseUrl(v) => ("base_url", quoted(&v)),
+                    OpenAiField::Model(v) => ("model", quoted(&v)),
+                    OpenAiField::Output(v) => ("output", v.name().to_owned()),
+                    OpenAiField::InputPrice(v) => ("input_usd_per_mtok", price(v)),
+                    OpenAiField::OutputPrice(v) => ("output_usd_per_mtok", price(v)),
+                };
+                return (
+                    vec!["fallback".into(), "openai_compatible".into(), key.into()],
+                    value,
+                );
+            }
+            Change::PlanMemory(v) => (&["plan_memory"], v.to_string()),
+            Change::FallbackProvider(p) => (&["fallback", "provider"], p.name().to_owned()),
             Change::KeepAudio(v) => (&["keep_audio"], v.to_string()),
             Change::LogText(v) => (&["log_text"], v.to_string()),
             Change::MenusEnabled(v) => (&["menus", "enabled"], v.to_string()),
@@ -158,12 +339,20 @@ impl Change {
             Change::ShowMe(v) => (&["show_me"], v.to_string()),
             Change::SoundMatch(v) => (&["sound_match_enabled"], v.to_string()),
             Change::ActEarly(v) => (&["act_early"], v.to_string()),
-        }
+            Change::MicMuted(v) => (&["mic_muted"], v.to_string()),
+            Change::HandsFree(v) => (&["hands_free"], v.to_string()),
+            // A JSON string is a YAML double-quoted scalar.
+            Change::MicDevice(v) => (
+                &["mic_device"],
+                serde_json::to_string(&v).unwrap_or_else(|_| "\"\"".into()),
+            ),
+        };
+        (path.iter().map(|k| (*k).to_owned()).collect(), value)
     }
 
     /// The configuration with this change.
     pub fn apply_to(&self, c: &mut Config) {
-        match *self {
+        match self.clone() {
             Change::KeepAudio(v) => c.keep_audio = v,
             Change::LogText(v) => c.log_text = v,
             Change::MenusEnabled(v) => c.menus.enabled = v,
@@ -182,12 +371,32 @@ impl Change {
             Change::ShowMe(v) => c.show_me = v,
             Change::SoundMatch(v) => c.sound_match_enabled = v,
             Change::ActEarly(v) => c.act_early = v,
+            Change::MicDevice(v) => c.mic_device = v,
+            Change::MicMuted(v) => c.mic_muted = v,
+            Change::HandsFree(v) => c.hands_free = v,
+            Change::Instructions(v) => c.instructions = v,
+            Change::AppNote(id, v) => {
+                c.app_notes.insert(id, v);
+            }
+            Change::PlanMemory(v) => c.plan_memory = v,
+            Change::FallbackProvider(p) => c.fallback.provider = p,
+            Change::OpenAi(f) => {
+                let o = &mut c.fallback.openai_compatible;
+                match f {
+                    OpenAiField::Label(v) => o.label = v,
+                    OpenAiField::BaseUrl(v) => o.base_url = v,
+                    OpenAiField::Model(v) => o.model = v,
+                    OpenAiField::Output(v) => o.output = v,
+                    OpenAiField::InputPrice(v) => o.input_usd_per_mtok = v,
+                    OpenAiField::OutputPrice(v) => o.output_usd_per_mtok = v,
+                }
+            }
         }
     }
 }
 
 /// The values the shell can change, as in effect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Values {
     /// `keep_audio`.
     pub keep_audio: bool,
@@ -215,6 +424,12 @@ pub struct Values {
     pub sound_match_enabled: bool,
     /// `act_early`.
     pub act_early: bool,
+    /// `mic_device`; empty for the system default.
+    pub mic_device: String,
+    /// `mic_muted`.
+    pub mic_muted: bool,
+    /// `hands_free`, as running: `false` once it turned itself off.
+    pub hands_free: bool,
 }
 
 impl From<&Config> for Values {
@@ -233,6 +448,9 @@ impl From<&Config> for Values {
             show_me: c.show_me,
             sound_match_enabled: c.sound_match_enabled,
             act_early: c.act_early,
+            mic_device: c.mic_device.clone(),
+            mic_muted: c.mic_muted,
+            hands_free: c.hands_free,
         }
     }
 }
@@ -274,6 +492,20 @@ fn value_span(line: &str, indent: usize, key: &str) -> Option<(usize, usize)> {
     let value_part = &body[vstart..];
     let vend_rel = if value_part.starts_with('#') {
         0
+    } else if value_part.starts_with('"') {
+        // A double-quoted scalar ends at its closing quote: a `#` inside
+        // it is no comment.
+        let mut escaped = false;
+        let close = value_part
+            .char_indices()
+            .skip(1)
+            .find(|&(_, c)| {
+                let end = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                end
+            })
+            .map(|(i, _)| i + 1);
+        close.unwrap_or(value_part.len())
     } else {
         value_part
             .find(" #")
@@ -388,7 +620,77 @@ pub fn edit_yaml(text: &str, path: &[&str], value: &str) -> Result<String, Strin
             }
             Ok(out)
         }
-        _ => Err("a settings path has one or two keys".into()),
+        [parent, mid, key] => {
+            let Some((p, span)) = top(parent) else {
+                return Err(format!(
+                    "{parent} is missing; add {parent}.{mid}.{key} by hand"
+                ));
+            };
+            if span.0 != span.1 {
+                return Err(format!(
+                    "{parent} is written on one line; change {parent}.{mid}.{key} by hand"
+                ));
+            }
+            // The middle mapping, inside the parent's.
+            let mut child_indent = None;
+            let mut found = None;
+            for (i, l) in lines.iter().enumerate().skip(p + 1) {
+                let Some(ind) = indent_of(l) else { continue };
+                if ind == 0 {
+                    break;
+                }
+                let ci = *child_indent.get_or_insert(ind);
+                if ind == ci {
+                    if let Some(span) = value_span(l, ci, mid) {
+                        found = Some((i, ci, span));
+                        break;
+                    }
+                }
+            }
+            let Some((m, ci, span)) = found else {
+                return Err(format!(
+                    "{parent}.{mid} is missing; add {parent}.{mid}.{key} by hand"
+                ));
+            };
+            if span.0 != span.1 {
+                return Err(format!(
+                    "{parent}.{mid} is written on one line; change {parent}.{mid}.{key} by hand"
+                ));
+            }
+            let mut key_indent = None;
+            let mut last = m;
+            for (i, l) in lines.iter().enumerate().skip(m + 1) {
+                let Some(ind) = indent_of(l) else { continue };
+                if ind <= ci {
+                    break;
+                }
+                last = i;
+                let ki = *key_indent.get_or_insert(ind);
+                if ind == ki {
+                    if let Some(span) = value_span(l, ki, key) {
+                        if span.0 == span.1 {
+                            return Err(format!(
+                                "{parent}.{mid}.{key} has its value on the next line"
+                            ));
+                        }
+                        return Ok(replace(i, span));
+                    }
+                }
+            }
+            let ki = key_indent.unwrap_or(ci + 2);
+            let mut out = String::with_capacity(text.len() + 32);
+            for (n, l) in lines.iter().enumerate() {
+                out.push_str(l);
+                if n == last {
+                    if !l.ends_with('\n') {
+                        out.push_str(newline);
+                    }
+                    out.push_str(&format!("{}{key}: {value}{newline}", " ".repeat(ki)));
+                }
+            }
+            Ok(out)
+        }
+        _ => Err("a settings path has one to three keys".into()),
     }
 }
 
@@ -424,7 +726,8 @@ pub fn persist(path: &Path, change: &Change) -> Result<Config, String> {
         )
     })?;
     let (keys, value) = change.yaml();
-    let edited = edit_yaml(&text, keys, &value)
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let edited = edit_yaml(&text, &keys, &value)
         .map_err(|e| format!("config file {}: {e}", path.display()))?;
     let mut want = before;
     change.apply_to(&mut want);
@@ -574,6 +877,19 @@ pub enum SessionSetting {
     /// Start a clear, safe request before the key is released (see
     /// [`crate::early`]).
     ActEarly(bool),
+    /// The planner's custom instructions and per-app notes.
+    Instructions(reflex_plan::CustomInstructions),
+    /// Pass the last few requests to the planner or not.
+    PlanMemory(bool),
+}
+
+/// The planner's custom instructions in `config`.
+pub fn instructions_of(config: &Config) -> reflex_plan::CustomInstructions {
+    reflex_plan::CustomInstructions::from_parts(
+        &config.instructions,
+        &config.app_notes,
+        reflex_plan::InstructionLimits::default(),
+    )
 }
 
 /// Builds the fallback when it is turned on, and its note.
@@ -583,6 +899,10 @@ pub type FallbackBuilder = Box<dyn Fn(&FallbackConfig) -> (FallbackSwap, String)
 pub struct SettingsHost {
     /// `config.yaml`. `None`: changes are refused (no support folder).
     pub config_path: Option<PathBuf>,
+    /// The configuration as read at start or last written: the custom
+    /// instructions, the OpenAI-compatible server and the destinations
+    /// are read from it.
+    pub config: Config,
     /// The values in effect.
     pub values: Values,
     /// The fallback's other settings (model, plan steps), for turning it
@@ -594,6 +914,12 @@ pub struct SettingsHost {
     /// Starts or stops keeping presses. `None`: no transcriber; a change
     /// applies at the next start.
     pub keep_audio: Option<Box<dyn Fn(bool) + Send>>,
+    /// Mutes or unmutes the transcriber. `None`: no transcriber; a change
+    /// applies at the next start.
+    pub mic_muted: Option<Box<dyn Fn(bool) + Send>>,
+    /// Turns hands-free on or off. `None`: no transcriber; a change
+    /// applies at the next start.
+    pub hands_free: Option<Box<dyn Fn(bool) + Send>>,
     /// Builds the fallback. `None`: a change applies at the next start.
     pub build_fallback: Option<FallbackBuilder>,
     /// How many presses are kept.
@@ -614,10 +940,38 @@ pub struct Applied {
 }
 
 impl SettingsHost {
+    /// Where data may go under the configuration now (the `destinations`
+    /// message).
+    pub fn destinations(&self) -> Vec<crate::protocol::DestinationInfo> {
+        crate::fallback::destinations(&self.config)
+    }
+
+    /// Builds the fallback [`Self::fallback_config`] names and hands it to
+    /// the session (none when off).
+    fn rebuild_fallback(&self, applied: &mut Applied) {
+        if self.fallback_config.provider == FallbackProvider::None {
+            applied.session = Some(Input::Setting(SessionSetting::Fallback(
+                FallbackSwap::default(),
+            )));
+            applied.notice = Some("fallback off: unmatched requests say \"no match\"".into());
+            return;
+        }
+        match &self.build_fallback {
+            Some(build) => {
+                let (swap, note) = build(&self.fallback_config);
+                applied.session = Some(Input::Setting(SessionSetting::Fallback(swap)));
+                applied.notice = Some(note);
+            }
+            None => {
+                applied.notice = Some("fallback takes effect when Reflex restarts".into());
+            }
+        }
+    }
+
     /// The full state for the shell. Reads the recordings folder and the
     /// spend ledger now.
     pub fn snapshot(&self) -> SettingsInfo {
-        let v = self.values;
+        let v = &self.values;
         let spend = (self.spend)();
         SettingsInfo {
             keep_audio: v.keep_audio,
@@ -635,6 +989,23 @@ impl SettingsHost {
             show_me: Some(v.show_me),
             sound_match_enabled: Some(v.sound_match_enabled),
             act_early: Some(v.act_early),
+            mic_device: Some(v.mic_device.clone()),
+            mic_muted: Some(v.mic_muted),
+            hands_free: Some(v.hands_free),
+            instructions: Some(self.config.instructions.clone()),
+            app_notes: Some(
+                self.config
+                    .app_notes
+                    .iter()
+                    .filter(|(_, n)| !n.trim().is_empty())
+                    .map(|(k, n)| (k.clone(), n.clone()))
+                    .collect(),
+            ),
+            plan_memory: Some(self.config.plan_memory),
+            fallback_provider: Some(self.config.fallback.provider.name().to_owned()),
+            openai: Some(crate::protocol::OpenAiInfo::of(
+                &self.config.fallback.openai_compatible,
+            )),
             recordings: (self.recordings)(),
             spend_today_usd: spend.map(|s| s.0),
             spend_month_usd: spend.map(|s| s.1),
@@ -652,9 +1023,29 @@ impl SettingsHost {
         };
         let written = persist(&path, &change)
             .map_err(|e| Refused::Config(format!("settings: {e}; nothing changed")))?;
+        self.config = written.clone();
         let mut applied = Applied::default();
         let restart = |what: &str| Some(format!("{what} takes effect when Reflex restarts"));
         match change {
+            Change::Instructions(_) | Change::AppNote(..) => {
+                applied.session = Some(Input::Setting(SessionSetting::Instructions(
+                    instructions_of(&written),
+                )));
+            }
+            Change::PlanMemory(on) => {
+                applied.session = Some(Input::Setting(SessionSetting::PlanMemory(on)));
+            }
+            Change::FallbackProvider(p) => {
+                self.values.fallback_enabled = p != FallbackProvider::None;
+                self.fallback_config = written.fallback.clone();
+                self.rebuild_fallback(&mut applied);
+            }
+            Change::OpenAi(_) => {
+                self.fallback_config = written.fallback.clone();
+                if written.fallback.provider == FallbackProvider::OpenaiCompatible {
+                    self.rebuild_fallback(&mut applied);
+                }
+            }
             Change::LogText(on) => {
                 self.values.log_text = on;
                 match &self.log_text {
@@ -704,6 +1095,33 @@ impl SettingsHost {
             Change::ActEarly(on) => {
                 self.values.act_early = on;
                 applied.session = Some(Input::Setting(SessionSetting::ActEarly(on)));
+            }
+            Change::MicMuted(on) => {
+                self.values.mic_muted = on;
+                match &self.mic_muted {
+                    Some(set) => set(on),
+                    None => applied.notice = restart("mic_muted"),
+                }
+            }
+            Change::HandsFree(on) => {
+                self.values.hands_free = on;
+                match &self.hands_free {
+                    Some(set) => {
+                        set(on);
+                        if on && self.values.mic_muted {
+                            applied.notice = Some(
+                                "hands-free is on, but the microphone is muted: it listens once unmuted"
+                                    .into(),
+                            );
+                        }
+                    }
+                    None => applied.notice = restart("hands_free"),
+                }
+            }
+            Change::MicDevice(id) => {
+                // The recognizer opens its device when it starts.
+                self.values.mic_device = id;
+                applied.notice = restart("mic_device");
             }
             Change::LearnEnabled(on) => {
                 self.values.learn_enabled = on;
@@ -812,10 +1230,29 @@ mod tests {
             ("show_me", serde_json::json!(true)),
             ("sound_match_enabled", serde_json::json!(true)),
             ("act_early", serde_json::json!(true)),
+            ("mic_device", serde_json::json!("BuiltInMicrophoneDevice")),
+            ("mic_muted", serde_json::json!(true)),
+            ("hands_free", serde_json::json!(true)),
+            ("plan_memory", serde_json::json!(false)),
+            (
+                "instructions",
+                serde_json::json!("Prefer keyboard shortcuts. Use #general"),
+            ),
+            ("fallback_provider", serde_json::json!("openai_compatible")),
+            ("openai_label", serde_json::json!("ollama")),
+            (
+                "openai_base_url",
+                serde_json::json!("http://localhost:11434/v1"),
+            ),
+            ("openai_model", serde_json::json!("qwen3:8b")),
+            ("openai_output", serde_json::json!("tools")),
+            ("openai_input_usd_per_mtok", serde_json::json!(0.5)),
+            ("openai_output_usd_per_mtok", serde_json::json!(1.5)),
         ] {
             let change = Change::parse(key, &value).unwrap();
             let (path, v) = change.yaml();
-            let out = edit(DEFAULT_FILE, path, &v);
+            let path: Vec<&str> = path.iter().map(String::as_str).collect();
+            let out = edit(DEFAULT_FILE, &path, &v);
             assert_eq!(
                 out.lines().count(),
                 DEFAULT_FILE.lines().count(),
@@ -831,6 +1268,51 @@ mod tests {
             change.apply_to(&mut want);
             assert_eq!(Config::parse(&out).unwrap(), want);
         }
+    }
+
+    #[test]
+    fn app_notes_are_added_changed_and_cleared_under_their_mapping() {
+        let note = |id: &str, text: &str| {
+            Change::parse(
+                "app_note",
+                &serde_json::json!({"bundle_id": id, "text": text}),
+            )
+            .unwrap()
+        };
+        let mut text = DEFAULT_FILE.to_owned();
+        let mut want = Config::default();
+        for change in [
+            note(
+                "com.apple.Notes",
+                "New notes go in the \"Inbox\" folder # not a comment",
+            ),
+            note("com.tinyspeck.slackmacgap", "Post in #general"),
+            note("com.apple.Notes", "Use the Work folder"),
+            note("com.tinyspeck.slackmacgap", ""),
+        ] {
+            let (path, v) = change.yaml();
+            let path: Vec<&str> = path.iter().map(String::as_str).collect();
+            text = edit(&text, &path, &v);
+            change.apply_to(&mut want);
+            assert_eq!(Config::parse(&text).unwrap(), want, "{text}");
+        }
+        assert_eq!(want.app_notes["com.apple.Notes"], "Use the Work folder");
+        // An empty note is none for the planner.
+        let i = instructions_of(&want);
+        assert_eq!(i.app("com.apple.notes"), Some("Use the Work folder"));
+        assert_eq!(i.app("com.tinyspeck.slackmacgap"), None);
+        for bad in [
+            serde_json::json!({"bundle_id": "../x", "text": "a"}),
+            serde_json::json!({"bundle_id": "com.a"}),
+            serde_json::json!("com.a"),
+            serde_json::json!({"bundle_id": "com.a", "text": "x".repeat(NOTE_MAX + 1)}),
+        ] {
+            assert!(Change::parse("app_note", &bad).is_err(), "{bad}");
+        }
+        assert!(Change::parse("openai_base_url", &serde_json::json!("a\nb")).is_err());
+        assert!(Change::parse("openai_input_usd_per_mtok", &serde_json::json!(-1)).is_err());
+        assert!(Change::parse("openai_output", &serde_json::json!("xml")).is_err());
+        assert!(Change::parse("fallback_provider", &serde_json::json!("gpt")).is_err());
     }
 
     #[test]

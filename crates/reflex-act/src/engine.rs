@@ -11,8 +11,9 @@
 //! selector pinned to the exact node the gate judged.
 
 use crate::resolve::{
-    action_for_record, bare_role, control_char_problem, landing_path, map_predicate_selectors,
-    map_selectors, pinned_action, press_label, selector_of, target_kind, TargetKind,
+    action_for_record, bare_role, control_char_problem, drop_path, drop_selector, landing_path,
+    map_predicate_selectors, map_selectors, pinned_action, press_label, selector_of, target_kind,
+    TargetKind,
 };
 use crate::results::{secrets_of, REDACTED};
 use crate::{
@@ -157,6 +158,9 @@ fn posts_to_frontmost(exec: &Executor, action: &StepAction) -> bool {
                 | StepAction::Type(_)
                 | StepAction::Scroll { .. }
                 | StepAction::Click(_)
+                | StepAction::PointerClick { .. }
+                | StepAction::Drag { .. }
+                | StepAction::Stroke { .. }
         )
 }
 
@@ -251,15 +255,124 @@ struct Identity {
     /// The process the tree was read from: another instance of the app is
     /// another target.
     pid: Option<i32>,
+    /// For a drag: the path and identity of the element it ends on.
+    drop: Option<(Vec<usize>, NodeIdentity)>,
 }
 
 /// One gate decision and everything it was made on.
 struct Gated {
     path: Option<Vec<usize>>,
     node: Option<AxNode>,
+    /// For a drag: where it ends, and that element.
+    drop: Option<(Vec<usize>, AxNode)>,
     input: GateInput,
     decision: GateDecision,
     identity: Identity,
+}
+
+fn node_identity(n: &AxNode) -> NodeIdentity {
+    (
+        n.role.clone(),
+        n.title.clone(),
+        n.identifier.clone(),
+        n.secure,
+        n.enabled,
+    )
+}
+
+/// The stricter of two gate decisions: a confirmation wins, with the
+/// reasons of both and the longer countdown.
+fn stricter(a: GateDecision, b: GateDecision) -> GateDecision {
+    match (a.verdict, b.verdict) {
+        (_, Verdict::Allow) => a,
+        (Verdict::Allow, _) => b,
+        _ => {
+            let mut reasons = a.reasons;
+            for r in b.reasons {
+                if !reasons.contains(&r) {
+                    reasons.push(r);
+                }
+            }
+            GateDecision {
+                verdict: Verdict::Confirm,
+                reasons,
+                countdown_ms: a.countdown_ms.max(b.countdown_ms),
+            }
+        }
+    }
+}
+
+/// A pointer gesture needs the allowance a press of each element it acts
+/// on would need: the gate also judges a click on the element (a left,
+/// middle, double or held click, a drag's start) and on a drag's drop
+/// target, each with its own label, role and dialog, and the stricter
+/// decision stands. A right click and a stroke are judged as themselves:
+/// the gate has its own rules for them (a right click opens a context menu
+/// on a native surface and is judged as a press elsewhere; a stroke passes
+/// only on a native drawing surface).
+fn gesture_decision(
+    exec: &Executor,
+    step: &Step,
+    action: &StepAction,
+    tree: Option<&AxTree>,
+    (path, node): (Option<&[usize]>, Option<&AxNode>),
+    drop: Option<&(Vec<usize>, AxNode)>,
+    decision: GateDecision,
+) -> GateDecision {
+    let as_click = |sel: &Selector, path: Option<&[usize]>, node: Option<&AxNode>| {
+        let context = tree
+            .filter(|t| !t.partial)
+            .and_then(|t| dialog_context(&t.root, path));
+        let input = gate_input(step, &StepAction::Click(sel.clone()), node, context);
+        exec.gate.assess_in(&input, &gate_context(tree, path))
+    };
+    let mut out = decision;
+    let own_rule = matches!(
+        action,
+        StepAction::PointerClick {
+            button: reflex_types::MouseButton::Right,
+            ..
+        } | StepAction::Stroke { .. }
+    );
+    if let (false, Some(sel)) = (own_rule, selector_of(action)) {
+        out = stricter(out, as_click(sel, path, node));
+    }
+    if let Some(to) = drop_selector(action) {
+        let (p, n) = match drop {
+            Some((p, n)) => (Some(p.as_slice()), Some(n)),
+            None => (None, None),
+        };
+        out = stricter(out, as_click(to, p, n));
+    }
+    out
+}
+
+/// The action as the gate reads it: a drag whose drop target was found
+/// carries that element's whole title in place of the selector's title and
+/// `title_contains` (its identifier is kept), so the gate judges the drop
+/// on what it is ("Trash"), not on how it was found (`title_contains:
+/// "Tr"`). A found element with no title leaves the drop with nothing to
+/// read, and the gate asks. The caller also judges the action as written
+/// (the selector's own text; a selector with no title at all is given the
+/// found element's, so an identifier alone does not read as unknown) and
+/// keeps the stricter verdict. The source and the target of any other
+/// gesture need nothing here: their found element's title reaches the gate
+/// as `target_label`, read for every action.
+fn titled_drop(
+    action: &StepAction,
+    drop: Option<&(Vec<usize>, AxNode)>,
+    whole: bool,
+) -> StepAction {
+    let mut action = action.clone();
+    if let (StepAction::Drag { to, .. }, Some((_, n))) = (&mut action, drop) {
+        if whole {
+            to.title = n.title.clone();
+            to.title_contains = None;
+        } else if to.title.is_none() && to.title_contains.is_none() {
+            to.title = n.title.clone();
+        }
+    }
+    action
 }
 
 fn gate_input(
@@ -366,8 +479,13 @@ fn assess(
     front_hint: Option<bool>,
     pid_hint: Option<i32>,
 ) -> Result<Gated, ExecError> {
-    if matches!(action, StepAction::Click(_)) && !exec.config.allow_click {
+    if (matches!(action, StepAction::Click(_)) || action.is_pointer_gesture())
+        && !exec.config.allow_click
+    {
         return Err(ExecError::ClickDisabled);
+    }
+    if let Some(problem) = crate::pixel::gesture_problem(action) {
+        return Err(ActError::Invalid(problem).into());
     }
     let kind = target_kind(action);
     let path = tree.and_then(|t| landing_path(&t.root, action));
@@ -381,6 +499,18 @@ fn assess(
             return Err(ExecError::TargetUnknown(describe_target(action)));
         }
         return Err(ActError::NotFound(describe_target(action)).into());
+    }
+    // A drag's drop target is found in the same tree, as its start is.
+    let drop = tree.and_then(|t| {
+        let p = drop_path(&t.root, action)?;
+        let n = t.root.at_path(&p)?.clone();
+        Some((p, n))
+    });
+    if let (true, Some(to), None) = (is_live(exec), drop_selector(action), &drop) {
+        if tree.is_some_and(|t| t.partial) {
+            return Err(ExecError::TargetUnknown(to.to_string()));
+        }
+        return Err(ActError::NotFound(to.to_string()).into());
     }
     if let Some(problem) = control_char_problem(action, node.as_ref().map(|n| n.role.as_str())) {
         return Err(ActError::Invalid(problem).into());
@@ -401,31 +531,43 @@ fn assess(
     let context = tree
         .filter(|t| !t.partial)
         .and_then(|t| dialog_context(&t.root, path.as_deref()));
-    let input = gate_input(step, action, node.as_ref(), context);
+    let gated_action = titled_drop(action, drop.as_ref(), true);
+    let input = gate_input(step, &gated_action, node.as_ref(), context);
     let surface = gate_context(tree, path.as_deref());
-    let decision = exec.gate.assess_in(&input, &surface);
+    let mut decision = exec.gate.assess_in(&input, &surface);
+    let as_written = titled_drop(action, drop.as_ref(), false);
+    if gated_action != as_written {
+        // The drop as written is read too: the selector's own text.
+        let written = gate_input(step, &as_written, node.as_ref(), input.context.clone());
+        decision = stricter(decision, exec.gate.assess_in(&written, &surface));
+    }
+    if action.is_pointer_gesture() {
+        decision = gesture_decision(
+            exec,
+            step,
+            action,
+            tree,
+            (path.as_deref(), node.as_ref()),
+            drop.as_ref(),
+            decision,
+        );
+    }
     let identity = Identity {
         frontmost: frontmost_matters.then_some(front),
         path: path.clone().filter(|_| kind != TargetKind::None),
-        node: node.as_ref().map(|n| {
-            (
-                n.role.clone(),
-                n.title.clone(),
-                n.identifier.clone(),
-                n.secure,
-                n.enabled,
-            )
-        }),
+        node: node.as_ref().map(node_identity),
         context: input.context.clone(),
         // From the tree, else the process read without it (a light step).
         pid: match tree {
             Some(t) => t.pid,
             None => pid_hint,
         },
+        drop: drop.as_ref().map(|(p, n)| (p.clone(), node_identity(n))),
     };
     Ok(Gated {
         path,
         node,
+        drop,
         input,
         decision,
         identity,
@@ -486,6 +628,29 @@ fn describe(
             format!("Scroll {direction:?} by {amount} lines").to_lowercase()
         }
         StepAction::Click(sel) => format!("Click {}", name(format!("[{sel}]"))),
+        StepAction::PointerClick {
+            target,
+            button,
+            count,
+            hold_ms,
+        } => {
+            let verb = match (button, count, hold_ms) {
+                (reflex_types::MouseButton::Right, 1, _) => "Right-click".to_owned(),
+                (reflex_types::MouseButton::Middle, 1, _) => "Middle-click".to_owned(),
+                (reflex_types::MouseButton::Left, 1, 0) => "Click".to_owned(),
+                (_, 1, ms) => format!("Hold for {ms} ms"),
+                (reflex_types::MouseButton::Left, 2, _) => "Double-click".to_owned(),
+                (reflex_types::MouseButton::Left, 3, _) => "Triple-click".to_owned(),
+                (b, n, _) => format!("{b:?}-click {n} times"),
+            };
+            format!("{verb} {}", name(format!("[{target}]")))
+        }
+        StepAction::Drag { from, to, .. } => {
+            format!("Drag {} to [{to}]", name(format!("[{from}]")))
+        }
+        StepAction::Stroke { target, .. } => {
+            format!("Draw in {}", name(format!("[{target}]")))
+        }
     };
     if let Some(app) = app {
         s.push_str(&format!(" in {app}"));
@@ -1992,6 +2157,22 @@ fn execute_step(
         d.before = state;
         return d.finish(StepStatus::DryRun);
     }
+    // A pointer gesture goes out only through the pixel route, and only when
+    // the gate allowed it outright: refused here, before anyone is asked.
+    if d.action.is_pointer_gesture() {
+        let why = if !exec.pixel_route {
+            Some("a pointer gesture needs the pixel route, which is off")
+        } else if gated.decision.verdict != Verdict::Allow {
+            Some("the gate did not allow the gesture without confirmation")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            d.notes.push(format!("pixel route: {why}: nothing posted"));
+            d.before = state;
+            return d.finish(StepStatus::Failed(ActError::Unsupported(why.into()).into()));
+        }
+    }
     if gated.decision.verdict == Verdict::Confirm
         && !ask(exec, &mut d, &gated, sc.app, state.as_ref())
     {
@@ -2121,9 +2302,12 @@ fn execute_step(
         }
     }
     let delivered = match (&state, &gated.path) {
-        (Some(tree), Some(path)) if target_kind(&d.action) == TargetKind::Element => {
-            pinned_action(tree, &d.action, path)
-        }
+        (Some(tree), Some(path)) if target_kind(&d.action) == TargetKind::Element => pinned_action(
+            tree,
+            &d.action,
+            path,
+            gated.drop.as_ref().map(|(p, _)| p.as_slice()),
+        ),
         _ => d.action.clone(),
     };
     d.before = state;
@@ -2133,14 +2317,60 @@ fn execute_step(
     // The gate allowed it (and any confirmation was given): tell the
     // observer, if any, where it lands. Never in a dry run (returned above).
     fire_target(exec, &delivered, &gated.identity, d.before.as_ref(), app);
-    let (result, precise) =
-        crate::delivery::with_target(gated.identity.pid, d.before.as_ref(), || {
-            exec.sink.perform(to, &delivered, background)
-        });
-    let mut result = result.map_err(|e| precise.unwrap_or_else(|| e.into()));
-    // The element has no accessibility press: the pixel route, when it is
-    // switched on, is the last fallback.
-    if let Err(ExecError::Act(ActError::Unsupported(_))) = &result {
+    // A pointer gesture has no accessibility form: it goes to the pixel
+    // route alone, never to the sink.
+    let mut result = if delivered.is_pointer_gesture() {
+        Err(ExecError::Act(ActError::Unsupported(
+            "a pointer gesture has no accessibility form".into(),
+        )))
+    } else {
+        let (result, precise) =
+            crate::delivery::with_target(gated.identity.pid, d.before.as_ref(), || {
+                exec.sink.perform(to, &delivered, background)
+            });
+        result.map_err(|e| precise.unwrap_or_else(|| e.into()))
+    };
+    if delivered.is_pointer_gesture() {
+        match pixel_gesture(exec, &delivered, &gated, d.before.as_ref(), app, cancel) {
+            Pixel::Off => {}
+            Pixel::NotUsed(why) => {
+                d.notes.push(format!("pixel route not used: {why}"));
+                result = Err(ActError::Unsupported(why.into()).into());
+            }
+            Pixel::Clicked => {
+                d.pixel = true;
+                d.notes.push(format!(
+                    "delivered by the pixel route: {}",
+                    action_kind(&delivered)
+                ));
+                result = Ok(());
+            }
+            Pixel::Refused(why, e) => {
+                d.notes.push(format!("pixel route: {why}: nothing posted"));
+                result = Err(e);
+            }
+            Pixel::Broken(e) => {
+                d.pixel = true;
+                d.notes.push(
+                    "pixel route: an event could not be posted part way: any button held was \
+                     released"
+                        .to_owned(),
+                );
+                result = Err(e);
+            }
+            Pixel::Stopped => {
+                d.pixel = true;
+                d.clocks.dispatch_us = Some(d.dispatch());
+                d.notes.push(
+                    "pixel route: stopped: no further event posted, any button held released"
+                        .to_owned(),
+                );
+                return d.finish(StepStatus::Stopped);
+            }
+        }
+    } else if let Err(ExecError::Act(ActError::Unsupported(_))) = &result {
+        // The element has no accessibility press: the pixel route, when it
+        // is switched on, is the last fallback.
         match pixel_click(exec, &delivered, &gated, d.before.as_ref(), app, cancel) {
             Pixel::Off => {}
             Pixel::NotUsed(why) => d.notes.push(format!("pixel route not used: {why}")),
@@ -2154,6 +2384,13 @@ fn execute_step(
             }
             Pixel::Refused(why, e) => {
                 d.notes.push(format!("pixel route: {why}: not clicked"));
+                result = Err(e);
+            }
+            // A single click is posted whole or not at all.
+            Pixel::Broken(e) => {
+                d.pixel = true;
+                d.notes
+                    .push("pixel route: the click could not be posted".to_owned());
                 result = Err(e);
             }
             Pixel::Stopped => {
@@ -2239,7 +2476,9 @@ fn fire_target(
     let node = identity.node.as_ref();
     let kind = match action {
         StepAction::AxPress(_) | StepAction::Choose(_) => TargetAction::Press,
-        StepAction::Click(_) => TargetAction::Click,
+        // A click of any button on a control on screen (D50). A drag or a
+        // stroke is not a press of a control: no pointer is drawn.
+        StepAction::Click(_) | StepAction::PointerClick { .. } => TargetAction::Click,
         StepAction::AxFocus(_) => TargetAction::Focus,
         StepAction::AxSet { .. } => TargetAction::Type,
         // Keys land on the focused element: only when there is one.
@@ -2284,8 +2523,12 @@ enum Pixel {
     Clicked,
     /// The route applied but the click was refused; nothing was clicked.
     Refused(&'static str, ExecError),
-    /// A stop arrived before the click; nothing was clicked.
+    /// A stop arrived before the click; nothing was clicked. For a gesture:
+    /// before its end, and any button held was released.
     Stopped,
+    /// A gesture's event could not be posted part way; any button held was
+    /// released.
+    Broken(ExecError),
 }
 
 /// Roles that sit in the menu bar or an open menu.
@@ -2312,6 +2555,116 @@ fn in_menu(tree: &AxTree, path: &[usize]) -> bool {
         }
     }
     false
+}
+
+/// What the pixel route may act on, once every refusal common to a click
+/// and a gesture has passed.
+struct Aim<'a> {
+    pointer: &'a dyn crate::Pointer,
+    reader: &'a dyn reflex_ax::FrameReader,
+    tree: &'a AxTree,
+    path: &'a [usize],
+    pid: i32,
+}
+
+/// The refusals every pixel input shares: the route off, no pointer, not
+/// drive mode, a step the gate did not allow outright, an unknown, secure
+/// or menu target, an unknown process, no frame reader.
+fn pixel_aim<'a>(
+    exec: &'a Executor,
+    gated: &'a Gated,
+    tree: Option<&'a AxTree>,
+) -> Result<Aim<'a>, Pixel> {
+    if !exec.pixel_route {
+        return Err(Pixel::Off);
+    }
+    let Some(pointer) = exec.pointer.as_deref() else {
+        return Err(Pixel::NotUsed("no pointer is set"));
+    };
+    if exec.mode != ExecMode::Drive {
+        return Err(Pixel::NotUsed(
+            "a pixel click moves the pointer: drive mode only",
+        ));
+    }
+    if gated.decision.verdict != Verdict::Allow {
+        return Err(Pixel::NotUsed(
+            "the gate did not allow the step without confirmation",
+        ));
+    }
+    let (Some(node), Some(path), Some(tree)) = (gated.node.as_ref(), gated.path.as_deref(), tree)
+    else {
+        return Err(Pixel::NotUsed("the target element is not known"));
+    };
+    if node.secure {
+        return Err(Pixel::NotUsed("never on a secure field"));
+    }
+    if in_menu(tree, path) {
+        return Err(Pixel::NotUsed("never at the menu bar or in a menu"));
+    }
+    let Some(pid) = gated.identity.pid else {
+        return Err(Pixel::NotUsed("the target's process is not known"));
+    };
+    let Some(reader) = exec.frames.as_deref() else {
+        return Err(Pixel::NotUsed("no frame reader is set"));
+    };
+    Ok(Aim {
+        pointer,
+        reader,
+        tree,
+        path,
+        pid,
+    })
+}
+
+/// The frame of the element at `path`, read now: finite and not empty.
+fn pixel_frame(
+    aim: &Aim<'_>,
+    path: &[usize],
+    action: &StepAction,
+) -> Result<reflex_ax::Frame, Pixel> {
+    let target = reflex_ax::FrameTarget::Path {
+        tree: aim.tree,
+        path,
+    };
+    match aim.reader.frame(&target) {
+        Ok(Some(f))
+            if f.x.is_finite()
+                && f.y.is_finite()
+                && f.w.is_finite()
+                && f.h.is_finite()
+                && f.w > 0.0
+                && f.h > 0.0 =>
+        {
+            Ok(f)
+        }
+        _ => Err(Pixel::Refused(
+            "the target's frame could not be read or is empty",
+            ActError::NotFound(format!("no frame for {}", describe_target(action))).into(),
+        )),
+    }
+}
+
+/// The target's app must be in front.
+fn pixel_front(aim: &Aim<'_>, app: &AppId) -> Result<(), Pixel> {
+    if aim.pointer.front_pid() != Some(aim.pid) {
+        return Err(Pixel::Refused(
+            "the target is not the app in front",
+            ExecError::NotFrontmost(app.clone()),
+        ));
+    }
+    Ok(())
+}
+
+/// The topmost window under `point` must be the target process's own,
+/// below the menu bar.
+fn pixel_window(aim: &Aim<'_>, point: crate::pixel::ScreenPoint, app: &AppId) -> Result<(), Pixel> {
+    let refused = |why| Err(Pixel::Refused(why, ExecError::NotFrontmost(app.clone())));
+    match aim.pointer.window_at(point) {
+        Some(w) if w.pid == aim.pid && !w.menu_bar => Ok(()),
+        Some(w) if w.menu_bar => refused("the point is at the menu bar"),
+        Some(_) => refused("another window covers the target"),
+        None => refused("the window under the target could not be read"),
+    }
 }
 
 /// The pixel route (switched on with `ExecutorBuilder::pixel_route`): one
@@ -2341,90 +2694,144 @@ fn pixel_click(
     if !matches!(action, StepAction::AxPress(_) | StepAction::Click(_)) {
         return Pixel::NotUsed("only a press or a click");
     }
-    let Some(pointer) = exec.pointer.as_ref() else {
-        return Pixel::NotUsed("no pointer is set");
-    };
-    if exec.mode != ExecMode::Drive {
-        return Pixel::NotUsed("a pixel click moves the pointer: drive mode only");
-    }
-    if gated.decision.verdict != Verdict::Allow {
-        return Pixel::NotUsed("the gate did not allow the step without confirmation");
-    }
-    let (Some(node), Some(path), Some(tree)) = (gated.node.as_ref(), gated.path.as_ref(), tree)
-    else {
-        return Pixel::NotUsed("the target element is not known");
-    };
-    if node.secure {
-        return Pixel::NotUsed("never on a secure field");
-    }
-    if in_menu(tree, path) {
-        return Pixel::NotUsed("never at the menu bar or in a menu");
-    }
-    let Some(pid) = gated.identity.pid else {
-        return Pixel::NotUsed("the target's process is not known");
-    };
-    let Some(reader) = exec.frames.as_ref() else {
-        return Pixel::NotUsed("no frame reader is set");
+    let aim = match pixel_aim(exec, gated, tree) {
+        Ok(a) => a,
+        Err(p) => return p,
     };
     if stop_requested(exec, cancel) {
         return Pixel::Stopped;
     }
-    let target = reflex_ax::FrameTarget::Path { tree, path };
-    let frame = match reader.frame(&target) {
-        Ok(Some(f))
-            if f.x.is_finite()
-                && f.y.is_finite()
-                && f.w.is_finite()
-                && f.h.is_finite()
-                && f.w > 0.0
-                && f.h > 0.0 =>
-        {
-            f
-        }
-        _ => {
-            return Pixel::Refused(
-                "the target's frame could not be read or is empty",
-                ActError::NotFound(format!("no frame for {}", describe_target(action))).into(),
-            )
-        }
+    let frame = match pixel_frame(&aim, aim.path, action) {
+        Ok(f) => f,
+        Err(p) => return p,
     };
     let point = ScreenPoint {
         x: frame.x + frame.w / 2.0,
         y: frame.y + frame.h / 2.0,
     };
-    if pointer.front_pid() != Some(pid) {
-        return Pixel::Refused(
-            "the target is not the app in front",
-            ExecError::NotFrontmost(app.clone()),
-        );
-    }
-    match pointer.window_at(point) {
-        Some(w) if w.pid == pid && !w.menu_bar => {}
-        Some(w) if w.menu_bar => {
-            return Pixel::Refused(
-                "the point is at the menu bar",
-                ExecError::NotFrontmost(app.clone()),
-            )
-        }
-        Some(_) => {
-            return Pixel::Refused(
-                "another window covers the target",
-                ExecError::NotFrontmost(app.clone()),
-            )
-        }
-        None => {
-            return Pixel::Refused(
-                "the window under the target could not be read",
-                ExecError::NotFrontmost(app.clone()),
-            )
-        }
+    if let Err(p) = pixel_front(&aim, app).and_then(|()| pixel_window(&aim, point, app)) {
+        return p;
     }
     if stop_requested(exec, cancel) {
         return Pixel::Stopped;
     }
-    match pointer.click(point) {
+    match aim.pointer.click(point) {
         Ok(()) => Pixel::Clicked,
         Err(e) => Pixel::Refused("the click could not be posted", e.into()),
+    }
+}
+
+/// The pixel route for a pointer gesture: a click of any button, count and
+/// hold, a drag, or a free-hand stroke. The same refusals as a pixel click
+/// ([`pixel_click`]), and for a drag the same again for the element it ends
+/// on. Every point is computed from frames read now (a stroke's points are
+/// fractions of its element's frame, so it never leaves it); before
+/// anything is posted, the target must be in front and the topmost window
+/// under every point of the gesture, the path included, must be the
+/// target's own, below the menu bar. A stop is checked before the frame
+/// read, before the first event and between every event and wait slice; a
+/// stop or a failed post releases any button held. The points go to the
+/// pointer and nowhere else.
+fn pixel_gesture(
+    exec: &Executor,
+    action: &StepAction,
+    gated: &Gated,
+    tree: Option<&AxTree>,
+    app: &AppId,
+    cancel: &CancelToken,
+) -> Pixel {
+    use crate::pixel::{
+        click_events, drag_events, frame_point, play, points_of, stroke_events, Played,
+    };
+    use reflex_types::FramePoint;
+    let aim = match pixel_aim(exec, gated, tree) {
+        Ok(a) => a,
+        Err(p) => return p,
+    };
+    let drop = match (action, gated.drop.as_ref()) {
+        (StepAction::Drag { .. }, None) => {
+            return Pixel::NotUsed("the element the drag ends on is not known")
+        }
+        (StepAction::Drag { .. }, Some((path, node))) => {
+            if node.secure {
+                return Pixel::NotUsed("never on a secure field");
+            }
+            if in_menu(aim.tree, path) {
+                return Pixel::NotUsed("never at the menu bar or in a menu");
+            }
+            Some(path.as_slice())
+        }
+        _ => None,
+    };
+    if stop_requested(exec, cancel) {
+        return Pixel::Stopped;
+    }
+    let frame = match pixel_frame(&aim, aim.path, action) {
+        Ok(f) => f,
+        Err(p) => return p,
+    };
+    let ms = |n: u32| Duration::from_millis(u64::from(n));
+    let events = match action {
+        StepAction::PointerClick {
+            button,
+            count,
+            hold_ms,
+            ..
+        } => click_events(
+            *button,
+            *count,
+            ms(*hold_ms),
+            frame_point(&frame, FramePoint::CENTRE),
+        ),
+        StepAction::Drag {
+            from_at,
+            to_at,
+            hold_ms,
+            ..
+        } => {
+            let Some(drop) = drop else {
+                return Pixel::NotUsed("the element the drag ends on is not known");
+            };
+            let end = match pixel_frame(&aim, drop, action) {
+                Ok(f) => f,
+                Err(p) => return p,
+            };
+            drag_events(
+                frame_point(&frame, from_at.unwrap_or(FramePoint::CENTRE)),
+                frame_point(&end, to_at.unwrap_or(FramePoint::CENTRE)),
+                ms(*hold_ms),
+            )
+        }
+        StepAction::Stroke { points, .. } => {
+            let points: Vec<_> = points.iter().map(|p| frame_point(&frame, *p)).collect();
+            stroke_events(&points)
+        }
+        _ => return Pixel::NotUsed("not a pointer gesture"),
+    };
+    if events.is_empty() {
+        return Pixel::NotUsed("the gesture has no point");
+    }
+    if let Err(p) = pixel_front(&aim, app) {
+        return p;
+    }
+    let mut last = None;
+    for point in points_of(&events) {
+        if last == Some(point) {
+            continue;
+        }
+        last = Some(point);
+        if let Err(p) = pixel_window(&aim, point, app) {
+            return p;
+        }
+    }
+    let stop = || stop_requested(exec, cancel);
+    if stop() {
+        return Pixel::Stopped;
+    }
+    match play(aim.pointer, &events, &stop) {
+        Ok(Played::Done) => Pixel::Clicked,
+        Ok(Played::Stopped) => Pixel::Stopped,
+        Err(e) => Pixel::Broken(e.into()),
     }
 }
 
@@ -2681,6 +3088,9 @@ fn action_kind(action: &StepAction) -> &'static str {
         StepAction::Choose(_) => "a menu choice",
         StepAction::Scroll { .. } => "a scroll",
         StepAction::Click(_) => "a click",
+        StepAction::PointerClick { .. } => "a pointer click",
+        StepAction::Drag { .. } => "a drag",
+        StepAction::Stroke { .. } => "a stroke",
     }
 }
 
