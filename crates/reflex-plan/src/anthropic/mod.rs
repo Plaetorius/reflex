@@ -569,6 +569,8 @@ pub enum StreamItem {
 pub struct StreamFold {
     blocks: BTreeMap<u64, Value>,
     usage: TurnUsage,
+    input_reported: bool,
+    output_reported: bool,
     stop_reason: Option<String>,
     done: bool,
 }
@@ -600,7 +602,7 @@ impl StreamFold {
         match kind {
             "message_start" => {
                 if let Some(u) = v.pointer("/message/usage") {
-                    self.usage.merge(u);
+                    self.merge_usage(u);
                 }
                 Ok(None)
             }
@@ -637,7 +639,7 @@ impl StreamFold {
                     self.stop_reason = Some(r.to_owned());
                 }
                 if let Some(u) = v.get("usage") {
-                    self.usage.merge(u);
+                    self.merge_usage(u);
                 }
                 Ok(None)
             }
@@ -648,6 +650,21 @@ impl StreamFold {
             "error" => Err(stream_error(&v)),
             _ => Ok(None),
         }
+    }
+
+    fn merge_usage(&mut self, u: &Value) {
+        self.usage.merge(u);
+        let has = |k: &str| u.get(k).and_then(Value::as_u64).is_some();
+        self.input_reported |= has("input_tokens")
+            || has("cache_creation_input_tokens")
+            || has("cache_read_input_tokens");
+        self.output_reported |= has("output_tokens");
+    }
+
+    /// Whether the stream reported input and output token counts. A count
+    /// it never reported must be estimated, high, by the caller.
+    pub fn usage_reported(&self) -> (bool, bool) {
+        (self.input_reported, self.output_reported)
     }
 
     /// True once `message_stop` arrived.

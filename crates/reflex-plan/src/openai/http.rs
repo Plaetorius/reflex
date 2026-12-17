@@ -9,7 +9,7 @@
 
 use super::{chat_http_error, ChatConversation, ChatFold, ChatItem, OpenAiConfig, PROVIDER_NAME};
 use crate::anthropic::{
-    worst_case_cost, BudgetRefusal, PlanningTurn, SpendGuard, SpendRecord, SseDecoder, TurnUsage,
+    worst_case_cost, BudgetRefusal, PlanningTurn, SpendGuard, SpendRecord, SseDecoder,
 };
 use crate::keys::ApiKey;
 use reflex_types::{
@@ -91,6 +91,17 @@ impl OpenAiProvider {
             .timeout_connect(Some(self.cfg.connect_timeout))
             .timeout_per_read(Some(self.cfg.read_timeout))
             .max_redirects(0)
+            // A loopback base URL must stay on this machine: an environment
+            // proxy (HTTP_PROXY, ALL_PROXY) would carry the request, key
+            // included, elsewhere. That holds with `forwards_off_machine`
+            // too: the local proxy, not the environment's, does the
+            // forwarding. A cloud base URL keeps the environment's proxy:
+            // it tunnels TLS end to end.
+            .proxy(if crate::destinations::is_local_url(&self.cfg.base_url) {
+                None
+            } else {
+                ureq::Proxy::try_from_env()
+            })
             .max_idle_connections_per_host(1)
             .max_idle_age(Duration::from_secs(30))
             .user_agent("reflex-plan")
@@ -244,12 +255,14 @@ impl OpenAiSession {
         let (text, calls) = a.fold.assistant_message();
         self.conv.push_assistant(text, calls);
         let mut usage = a.fold.usage();
-        if !done {
-            // Cut short: count the most it could have cost (fail closed).
+        let (input_reported, output_reported) = a.fold.usage_reported();
+        if !done || !output_reported {
+            // Cut short, or the server never said how much it wrote: count
+            // the most it could have (fail closed).
             usage.output_tokens = usage.output_tokens.max(u64::from(a.max_tokens));
-            if usage.prompt_tokens() == 0 {
-                usage.input_tokens = a.est_input_tokens;
-            }
+        }
+        if !input_reported && usage.prompt_tokens() == 0 {
+            usage.input_tokens = a.est_input_tokens;
         }
         let local = self.cfg.is_local();
         let prices = if local { None } else { self.cfg.prices };
@@ -258,7 +271,8 @@ impl OpenAiSession {
             u.cost_usd = Some(0.0);
         }
         self.usage.add(&u);
-        if !local && usage != TurnUsage::default() {
+        // A turn to a server off this machine is always recorded.
+        if !local {
             let _ = self.guard.record(SpendRecord {
                 at_unix_ms: now_unix_ms(),
                 model: self.cfg.model.clone(),

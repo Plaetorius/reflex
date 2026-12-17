@@ -148,6 +148,15 @@ impl AnthropicProvider {
             // A redirect would carry the key to another host: never follow
             // one. A 3xx then fails as a non-200 status.
             .max_redirects(0)
+            // A loopback base URL must stay on this machine: an
+            // environment proxy (HTTP_PROXY, ALL_PROXY) would carry the
+            // request, key included, elsewhere. A cloud base URL keeps the
+            // environment's proxy: it tunnels TLS end to end.
+            .proxy(if crate::destinations::is_local_url(&self.cfg.base_url) {
+                None
+            } else {
+                ureq::Proxy::try_from_env()
+            })
             .max_idle_connections_per_host(1)
             // Drop an idle connection before the server is likely to: a
             // request on a connection the server closed fails and is not
@@ -332,14 +341,14 @@ impl AnthropicSession {
         }
         self.conv.push_assistant(a.fold.assistant_blocks());
         let mut usage = a.fold.usage();
-        if !done {
-            // The stream was cut before the API said how much it wrote:
-            // count the most it could have, and the estimated input when
-            // the API never reported it. Spend accounting fails closed.
+        let (input_reported, output_reported) = a.fold.usage_reported();
+        if !done || !output_reported {
+            // The stream was cut, or never said how much it wrote: count
+            // the most it could have. Spend accounting fails closed.
             usage.output_tokens = usage.output_tokens.max(u64::from(a.max_tokens));
-            if usage.prompt_tokens() == 0 {
-                usage.input_tokens = a.est_input_tokens;
-            }
+        }
+        if !input_reported && usage.prompt_tokens() == 0 {
+            usage.input_tokens = a.est_input_tokens;
         }
         let prices = self.cfg.prices;
         let u = usage.to_llm_usage(prices.as_ref());
@@ -523,16 +532,23 @@ impl LlmSession for AnthropicSession {
         let body = self.conv.request_body(&self.cfg, &self.system).to_string();
         let max_tokens = self.cfg.max_tokens(&self.system);
         let est_input_tokens = (body.len() as u64).div_ceil(3);
-        if let Some(prices) = &self.cfg.prices {
-            let estimate = worst_case_cost(prices, body.len(), max_tokens);
-            let checked = self.guard.check(estimate);
-            if let Ok(mut last) = self.last_refusal.lock() {
-                *last = checked.as_ref().err().cloned();
-            }
-            if let Err(r) = checked {
-                self.conv.drop_last_user();
-                return Err(r.into());
-            }
+        // A model with no listed price cannot be bounded by the guard:
+        // refuse, as routine picks and spoken forms do.
+        let Some(prices) = &self.cfg.prices else {
+            self.conv.drop_last_user();
+            return Err(LlmError::Provider(
+                "anthropic: no listed price for this model; nothing sent".into(),
+            ));
+        };
+        let checked = self
+            .guard
+            .check(worst_case_cost(prices, body.len(), max_tokens));
+        if let Ok(mut last) = self.last_refusal.lock() {
+            *last = checked.as_ref().err().cloned();
+        }
+        if let Err(r) = checked {
+            self.conv.drop_last_user();
+            return Err(r.into());
         }
         let (tx, rx) = mpsc::channel();
         let abort = Arc::new(AtomicBool::new(false));

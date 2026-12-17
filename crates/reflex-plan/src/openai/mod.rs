@@ -391,6 +391,8 @@ pub struct ChatFold {
     text: String,
     calls: BTreeMap<u64, PartialCall>,
     usage: TurnUsage,
+    input_reported: bool,
+    output_reported: bool,
     finish_reason: Option<String>,
     done: bool,
 }
@@ -482,6 +484,8 @@ impl ChatFold {
 
     fn merge_usage(&mut self, u: &Value) {
         let get = |p: &str| u.pointer(p).and_then(Value::as_u64);
+        self.input_reported |= get("/prompt_tokens").is_some();
+        self.output_reported |= get("/completion_tokens").is_some();
         let prompt = get("/prompt_tokens").unwrap_or(0);
         let cached = get("/prompt_tokens_details/cached_tokens").unwrap_or(0);
         self.usage = TurnUsage {
@@ -490,6 +494,12 @@ impl ChatFold {
             cache_read_input_tokens: cached.min(prompt),
             output_tokens: get("/completion_tokens").unwrap_or(0),
         };
+    }
+
+    /// Whether the stream reported prompt and completion token counts. A
+    /// count it never reported must be estimated, high, by the caller.
+    pub fn usage_reported(&self) -> (bool, bool) {
+        (self.input_reported, self.output_reported)
     }
 
     /// True once `[DONE]` arrived or [`Self::complete`] was called.
