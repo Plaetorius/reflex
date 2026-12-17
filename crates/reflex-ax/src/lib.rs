@@ -38,10 +38,12 @@ mod locate;
 mod menus;
 mod record;
 mod scan;
+mod scope;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod search;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod walk;
+mod web;
 mod windows;
 
 #[cfg(target_os = "macos")]
@@ -67,7 +69,11 @@ pub use record::{
     HIDDEN_IDENTIFIER,
 };
 pub use scan::{scan_url_schemes, AppSchemes, ScanReport, SkippedBundle};
+pub use scope::front_window_view;
 pub use walk::{Cut, CutReason};
+pub use web::{
+    known_native, sparse, SPARSE_WEB_NODES, SPARSE_WINDOW_NODES, WAKE_PAUSE, WAKE_REREADS,
+};
 pub use windows::{
     perform, perform_hide, FakeWindow, FakeWindowRef, FakeWindows, Performed, WindowAction,
     WindowControl, WindowError, WindowState, WithWindows,

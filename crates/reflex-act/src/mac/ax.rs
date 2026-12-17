@@ -5,7 +5,8 @@
 //!
 //! Elements inside an app are never found here: the sink reaches the node
 //! the gate judged through `reflex_ax::MacAx::element_at`. No value
-//! (`AXValue`) is read.
+//! (`AXValue`) is read, but a window's `AXPosition` and `AXSize` for the
+//! placement calls ([`Frames`]).
 
 use super::ffi::{self, cf_string, Owned};
 use reflex_types::ActError;
@@ -131,6 +132,176 @@ impl Element {
             ffi::AXUIElementSetAttributeValue(self.0.get(), attr.get(), ffi::kCFBooleanTrue)
         };
         check(err, name)
+    }
+}
+
+/// The window placement means over accessibility, for
+/// [`crate::system::place_window`]: one process, its focused (else main)
+/// window, the displays' bounds below the app's menu bar.
+pub struct Frames {
+    /// The process of the target app, as the caller pinned it.
+    pub pid: i32,
+    /// The messaging timeout of each call, in seconds.
+    pub timeout_s: f32,
+}
+
+fn window_error(err: ffi::AXErrorCode, what: &'static str) -> reflex_ax::WindowError {
+    use reflex_ax::WindowError;
+    match err {
+        AX_ATTRIBUTE_UNSUPPORTED => WindowError::Unsupported(what),
+        // kAXErrorInvalidUIElement: the window went away.
+        -25202 => WindowError::Gone,
+        e => WindowError::Refused { what, code: e },
+    }
+}
+
+impl Element {
+    fn window_for_placement(&self) -> Option<Element> {
+        self.copy_attr("AXFocusedWindow")
+            .ok()
+            .flatten()
+            .or_else(|| self.copy_attr("AXMainWindow").ok().flatten())
+            .map(Element)
+    }
+
+    /// An `AXValue` attribute of type `kind` read into `T`.
+    fn value_attr<T: Default>(&self, name: &str, kind: ffi::AXValueType) -> Option<T> {
+        let v = self.copy_attr(name).ok().flatten()?;
+        let mut out = T::default();
+        // SAFETY: `v` is a valid CF object; its type is checked before
+        // AXValueGetValue, which writes a `T` (the C struct of `kind`) to
+        // a valid out-pointer.
+        let ok = unsafe {
+            ffi::CFGetTypeID(v.get()) == ffi::AXValueGetTypeID()
+                && ffi::AXValueGetValue(v.get(), kind, (&mut out as *mut T).cast()) != 0
+        };
+        ok.then_some(out)
+    }
+
+    fn frame(&self) -> Option<reflex_ax::Frame> {
+        let p: ffi::CGPoint = self.value_attr("AXPosition", ffi::kAXValueCGPointType)?;
+        let s: ffi::CGSize = self.value_attr("AXSize", ffi::kAXValueCGSizeType)?;
+        Some(reflex_ax::Frame {
+            x: p.x,
+            y: p.y,
+            w: s.width,
+            h: s.height,
+        })
+    }
+
+    fn set_value<T>(
+        &self,
+        name: &'static str,
+        kind: ffi::AXValueType,
+        value: &T,
+    ) -> Result<(), reflex_ax::WindowError> {
+        // SAFETY: `value` points to the C struct of `kind` for the call;
+        // the result is owned (+1) or null.
+        let v = unsafe { Owned::from_create(ffi::AXValueCreate(kind, (value as *const T).cast())) }
+            .ok_or(reflex_ax::WindowError::Unsupported(name))?;
+        let attr = cf_string(name);
+        // SAFETY: valid element, attribute and value for the call.
+        let err = unsafe { ffi::AXUIElementSetAttributeValue(self.0.get(), attr.get(), v.get()) };
+        match err {
+            ffi::kAXErrorSuccess => Ok(()),
+            e => Err(window_error(e, name)),
+        }
+    }
+}
+
+/// Each active display's bounds: global points, origin at the top left of
+/// the main display, as accessibility frames are.
+fn display_bounds() -> Vec<reflex_ax::Frame> {
+    let mut ids = [0u32; 16];
+    let mut count = 0u32;
+    // SAFETY: the list has room for 16 ids and the call writes at most that
+    // many, and their count; both pointers live for the call.
+    if unsafe { ffi::CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut count) } != 0 {
+        return Vec::new();
+    }
+    ids[..(count as usize).min(ids.len())]
+        .iter()
+        .map(|&d| {
+            // SAFETY: a display id from the list; the call only reads it.
+            let r = unsafe { ffi::CGDisplayBounds(d) };
+            reflex_ax::Frame {
+                x: r.origin.x,
+                y: r.origin.y,
+                w: r.size.width,
+                h: r.size.height,
+            }
+        })
+        .collect()
+}
+
+impl crate::system::WindowFrames for Frames {
+    type Window = Element;
+
+    fn frame_window(&self, _app: &reflex_types::AppId) -> Result<Element, reflex_ax::WindowError> {
+        let app = Element::application(self.pid, self.timeout_s)
+            .map_err(|_| reflex_ax::WindowError::NoWindow)?;
+        app.window_for_placement()
+            .ok_or(reflex_ax::WindowError::NoWindow)
+    }
+
+    fn read_frame(
+        &self,
+        window: &Element,
+    ) -> Result<Option<reflex_ax::Frame>, reflex_ax::WindowError> {
+        Ok(window.frame())
+    }
+
+    fn usable_area(
+        &self,
+        _app: &reflex_types::AppId,
+        frame: reflex_ax::Frame,
+    ) -> Option<reflex_ax::Frame> {
+        let displays = display_bounds();
+        let (cx, cy) = (frame.x + frame.w / 2.0, frame.y + frame.h / 2.0);
+        let inside =
+            |d: &reflex_ax::Frame| cx >= d.x && cx < d.x + d.w && cy >= d.y && cy < d.y + d.h;
+        let distance = |d: &reflex_ax::Frame| {
+            let dx = (d.x + d.w / 2.0 - cx).abs();
+            let dy = (d.y + d.h / 2.0 - cy).abs();
+            dx * dx + dy * dy
+        };
+        let display = displays.iter().find(|d| inside(d)).copied().or_else(|| {
+            displays
+                .iter()
+                .copied()
+                .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+        })?;
+        // Below the menu bar: its height as the app reports it (the Dock is
+        // not taken out; the system keeps a window off it when it can).
+        let bar = Element::application(self.pid, self.timeout_s)
+            .ok()
+            .and_then(|app| app.copy_attr("AXMenuBar").ok().flatten().map(Element))
+            .and_then(|bar| bar.frame())
+            .map_or(0.0, |f| f.h.clamp(0.0, 64.0));
+        Some(reflex_ax::Frame {
+            y: display.y + bar,
+            h: display.h - bar,
+            ..display
+        })
+    }
+
+    fn set_position(&self, window: &Element, x: f64, y: f64) -> Result<(), reflex_ax::WindowError> {
+        window.set_value(
+            "AXPosition",
+            ffi::kAXValueCGPointType,
+            &ffi::CGPoint { x, y },
+        )
+    }
+
+    fn set_size(&self, window: &Element, w: f64, h: f64) -> Result<(), reflex_ax::WindowError> {
+        window.set_value(
+            "AXSize",
+            ffi::kAXValueCGSizeType,
+            &ffi::CGSize {
+                width: w,
+                height: h,
+            },
+        )
     }
 }
 

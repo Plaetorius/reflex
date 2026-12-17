@@ -88,7 +88,7 @@ Each subcommand exists and exits with status 3, saying what it needs. None produ
 
 ## Comparison with Freefall: how to run it
 
-`reflex-bench compare` runs the same typed requests through Reflex and through another agent (Freefall) on the real apps, and times each one until a check on the app's accessibility tree passes. It is built and tested against a fake host only. **It was first run on 2026-12-16 on 7 of the 20 tasks; see the results just below.** Nothing here starts without the human: `compare run` refuses to start without `--i-am-at-the-keyboard`. The 100-task exploratory file and the run directory tools are described at the end of this section.
+`reflex-bench compare` runs the same typed requests through Reflex and through another agent (Freefall) on the real apps, and times each one until a check on the app's accessibility tree passes. It is built and tested against a fake host only. **It was first run on 2026-12-16 on 7 of the 20 tasks, then on 73 of the 100 exploratory tasks; see the results just below.** Nothing here starts without the human: `compare run` refuses to start without `--i-am-at-the-keyboard`. The 100-task exploratory file and the run directory tools are described at the end of this section.
 
 ### First run, 2026-12-16 (7 of the 20 tasks, 3 repeats, real input)
 
@@ -107,6 +107,111 @@ Measured with `reflex-bench compare run` on one Apple silicon laptop. Only the f
 - **After D63**, the first run of each `needs_planning` task took 2.0 s and 1.5 s (one model call); the two repeats took about 0.5 s because the phrase had been learned. A fresh phrase costs the model call each time until it is learned.
 - **`switch-notes-then-obsidian`**: Freefall's own gate denied its Spotlight key press on all 3 runs. Reflex failed it before the fix because "apple notes" was not a known name for Notes.
 - **Not covered:** the other 13 tasks, voice, anything on a web page, and Freefall with its default decision model. Seven tasks on two apps say little about general ability.
+
+### Second run, 2026-12-16: 73 exploratory tasks
+
+Measured with `reflex-bench compare run` on one Apple silicon laptop (macOS 27.2, release builds), one repeat of 73 of the 100 tasks in `tasks-100.yaml`, timeout 90 s, check every 250 ms. Both run directories pass `compare audit`. The 1-minute load stayed under the runner's idle limit of 5 (at most 4.33 for Reflex, 4.14 for Freefall).
+
+**Read this first:**
+- **73 of the 100 ran.** Held back: 16 Obsidian tasks, 4 Calendar event tasks, the 2 `check: unverifiable` tasks, and 5 tasks whose checks were not sound.
+- **One repeat.** Every per-task figure is one run.
+- **Reflex**: commit `4577342`, with step planning on for six apps and learning off (`--no-learn`).
+- **Freefall**: commit `4ddb9ab`, run from its command line with `anthropic:claude-haiku-5-5` and its **local** decision model, not its default cloud one. 25 of its 44 failed runs end with its own gate denying a `type` or `press` action. **Its score here probably understates Freefall as shipped.**
+  - In all 66 runs where it started, its first prompt also listed tasks queued from earlier sessions.
+- **Freefall's cost** in the estimate rows is a hand-given $0.03 per task that started, not a measurement. The "from its logs" rows are measured but are a lower bound (see below). **These figures do not show which agent is cheaper.**
+- **Small samples.** Most areas have 2 to 4 judged tasks, so a per-area percentage moves by one or two tasks either way. A median marked * has fewer than 5 samples, a p90 fewer than 10.
+- **Some checks and setups were wrong** (listed below the tables). They have since been fixed in `tasks-100.yaml`, so these figures belong to the task file copy kept in each run directory, not to the current file.
+
+| | Reflex | Freefall |
+|---|---:|---:|
+| success | 29 of 73 (39.7%) | 29 of 73 (39.7%) |
+| success, judged runs only | 29 of 70 (41.4%) | 29 of 66 (43.9%) |
+| not judged (say nothing about the agent) | check_true_before 2, check_unknown 1 | check_true_before 1, check_error 3, check_unknown 3 |
+| median seconds (successful runs) | 4.441 | 2.539 |
+| p90 seconds (successful runs) | 9.750 | 11.721 |
+| agent cost, total (estimate) | $0.1015 (spend ledger) | $1.9800 ($0.03 per task, given by hand) |
+| agent cost per run (estimate) | $0.0014 | $0.0271 |
+| tokens | from its spend ledger, over the agent's run windows: 159 calls; input 211493 uncached, 337932 cache write, 353772 cache read; output 69053 | from its logs: 451063 in, 26121 out; 114 finished turns in 66 of 73 runs; not counted: 19 unfinished turns, the output of 4 turns |
+| agent cost, total, from its logs (lower bound; listed prices) | - | $0.0582 |
+| agent cost per run, from its logs (lower bound) | - | $0.0008 |
+| failures | check_true_before 2, agent_error 41, check_unknown 1 | check_true_before 1, check_error 3, agent_error 30, agent_exited 7, check_unknown 3 |
+
+**Where the cost and token figures come from.**
+- **Freefall, from its logs.** The `input_tokens` and `output_tokens` of every `turn_done` line in its own session logs (kept in the run directory), priced at the listed `claude-haiku-5-5` card in `crates/reflex-plan/src/anthropic/mod.rs` ($0.10 per million input tokens, $0.50 per million output). `compare report` adds these rows by itself when given run directories.
+- **Reflex, from its spend ledger.** Token counts and cost come from the ledger lines that fall inside each run's agent window. The ledger's total matches the $0.1015 above. Runs recorded by this runner did not keep token counts, so these were summed from the ledger afterwards; newer runs record them.
+- **Why Freefall's figure is a lower bound.**
+  - Turns cut off before `turn_done` (19, most often because the check held and the runner stopped Freefall) are not counted, nor is the output of 4 turns whose count was missing.
+  - Its logs carry no cache counts. If its provider read part of the prompt from a cache, those tokens may be missing from the logged input.
+- **Screenshots.** All 114 finished Freefall turns sent a screenshot. Their logged input runs from 3121 to 5207 tokens (median 3996.5), and after taking off a rough estimate of the text (characters / 4) at least 2960 tokens are left in every turn. That is consistent with the image being counted in the logged input, but it is not proven: no logged turn went without an image.
+- **Why the two costs cannot be compared.** Freefall did less model work than a full attempt would take:
+  - 25 of its failed runs ended when its own gate denied an action;
+  - 7 runs have no finished turn in its logs.
+
+  Reflex's figure covers every model call it made, including step planning. Neither side's total says what a finished task costs.
+
+**By area, sorted by gap** (Freefall minus Reflex, in points; judged runs only):
+
+| area | Reflex | Freefall | gap (points) | median s Reflex | median s Freefall |
+|---|---:|---:|---:|---:|---:|
+| spatial_reference | 0 of 4 (0.0%) | 4 of 4 (100.0%) | +100.0 | - | 2.587* |
+| context_menu | 0 of 3 (0.0%) | 1 of 2 (50.0%) | +50.0 | - | 5.821* |
+| menu_by_name | 2 of 3 (66.7%) | 2 of 2 (100.0%) | +33.3 | 4.049* | 2.692* |
+| multi_app | 0 of 3 (0.0%) | 1 of 3 (33.3%) | +33.3 | - | 11.721* |
+| drag | 0 of 3 (0.0%) | 1 of 3 (33.3%) | +33.3 | - | 2.284* |
+| scroll_zoom | 1 of 4 (25.0%) | 2 of 4 (50.0%) | +25.0 | 4.478* | 1.941* |
+| window_management | 0 of 5 (0.0%) | 1 of 5 (20.0%) | +20.0 | - | 1.994* |
+| state_dependent | 1 of 3 (33.3%) | 1 of 2 (50.0%) | +16.7 | 6.475* | 1.886* |
+| other_language | 2 of 3 (66.7%) | 3 of 4 (75.0%) | +8.3 | 2.936* | 6.713* |
+| vague_wording | 1 of 2 (50.0%) | 1 of 2 (50.0%) | +0.0 | 3.550* | 1.861* |
+| screen_reading | 1 of 4 (25.0%) | 1 of 4 (25.0%) | +0.0 | 10.408* | 2.600* |
+| dates_numbers | 0 of 1 (0.0%) | 0 of 1 (0.0%) | +0.0 | - | - |
+| raw_keys | 3 of 4 (75.0%) | 3 of 4 (75.0%) | +0.0 | 4.441* | 2.265* |
+| long_chain | 0 of 3 (0.0%) | 0 of 3 (0.0%) | +0.0 | - | - |
+| question | 6 of 6 (100.0%) | 5 of 6 (83.3%) | -16.7 | 3.312 | 2.281 |
+| self_correction | 1 of 3 (33.3%) | 0 of 3 (0.0%) | -33.3 | 3.329* | - |
+| known_command | 4 of 4 (100.0%) | 2 of 3 (66.7%) | -33.3 | 1.276* | 1.241* |
+| noisy_speech | 2 of 4 (50.0%) | 0 of 4 (0.0%) | -50.0 | 1.525* | - |
+| text_editing | 2 of 4 (50.0%) | 0 of 3 (0.0%) | -50.0 | 7.892* | - |
+| in_app_search | 3 of 4 (75.0%) | 1 of 4 (25.0%) | -50.0 | 7.410* | 1.945* |
+
+**By difficulty** (all runs):
+
+| difficulty | Reflex | Freefall |
+|---|---:|---:|
+| 1 | 9 of 13 (69.2%), median 2.936 s | 7 of 13 (53.8%), median 1.994 s |
+| 2 | 10 of 19 (52.6%), median 4.478 s | 6 of 19 (31.6%), median 1.945 s |
+| 3 | 4 of 22 (18.2%), median 4.049* s | 6 of 22 (27.3%), median 2.284 s |
+| 4 | 6 of 19 (31.6%), median 3.812 s | 10 of 19 (52.6%), median 2.587 s |
+
+**By category** (all runs):
+
+| category | Reflex | Freefall |
+|---|---:|---:|
+| no_model | 7 of 11 (63.6%), median 2.936 s | 4 of 11 (36.4%), median 1.633* s |
+| needs_planning | 22 of 54 (40.7%), median 4.441 s | 24 of 54 (44.4%), median 2.284 s |
+| multi_step | 0 of 8 (0.0%), median - s | 1 of 8 (12.5%), median 11.721* s |
+
+Seconds run from the agent's process start to the check first answering "holds". They include each agent's own start-up and the check command's run time, the same for both agents.
+
+**Checks and setups found wrong after the run** (evidence from the two run directories; fixed in `tasks-100.yaml`):
+- **`sd-notes-toggle`, `sp-notes-top-left`, `rk-notes-sidebar-keys`.**
+  - Fault: the setup step "View > Show Folders" did nothing, because Notes names the item "Show Sidebar". The check `!exists(role=Outline)` was unknown or already true before the request.
+  - Evidence: Reflex hid the list by pressing "Hide Sidebar" and read "Show Sidebar" afterwards, yet the check never held.
+  - Fix: the setup uses Show/Hide Sidebar and waits until the `Folders` outline shows. The check is now `!exists(role=Outline, title="Folders")`.
+- **`ol-calendar-fr`** was already true before Reflex's run, because the Month view had not taken. Fix: each Calendar view setup now waits until that view's button is selected.
+- **`te-textedit-word`, `mb-textedit-fonts`, `cm-textedit-spelling`** were `check_error` for Freefall: TextEdit did not answer the check (error -25204).
+  - In **`q-textedit-word`**, Freefall answered from another window that was in front.
+  - Fix: every TextEdit and Finder setup now waits until that app is in front showing the task's window. A check that fails before the request is read again, like an unknown one.
+- **`wm-textedit-minimise`** checked `window.minimized`. After a minimise, the front window is another TextEdit window left from an earlier task.
+  - Evidence: Freefall pressed cmd+m and reported it done; the same check passed for System Settings.
+  - Fix: the check is now the bench window existing while not in front. This is still a guess.
+- **`wm-finder-close-one`**: the absence half of the check came back unknown. Fix: the check is now only the window left in front.
+- **`te-textedit-bold`** looked for the text `\b Bench`. TextEdit's RTF does not write it that way. Freefall reported bolding and saving. Fix: the check now looks for `\b0`, which is still a guess.
+- **Not changed, judged unclear:**
+  - `wm-notes-full`: Freefall pressed the full-screen shortcut twice, which may have toggled it back.
+  - `sz-calendar-out`: Freefall zoomed the time scale; the check wants the Year view.
+  - `kc-finder-open-bench`: Freefall's check was unknown, probably because other "Reflex Bench" Finder windows were left open.
+- **Windows pile up.** Cleanup steps that only list a window for the human leave it open, so later tasks start among windows from earlier ones.
 
 ### What is measured
 
@@ -189,7 +294,7 @@ Measured with `reflex-bench compare run` on one Apple silicon laptop. Only the f
 
 ### The 100 exploratory tasks (D64): where does one agent work and the other not?
 
-`crates/reflex-bench/compare/tasks-100.yaml` holds 100 tasks written to find gaps, not to score either agent overall. **Not run yet.**
+`crates/reflex-bench/compare/tasks-100.yaml` holds 100 tasks written to find gaps, not to score either agent overall. 73 of them ran once on 2026-12-16; see "Second run" above.
 
 - **Apps (D64)**: Notes, Obsidian, Calendar, Finder, TextEdit, System Settings, and Safari on public pages only. Finder and TextEdit work only inside the `Reflex Bench` folder on the Desktop. New Calendar events are titled "Bench …" and go on a `Reflex Bench` calendar. System Settings panes are opened and never changed. Nothing is sent or deleted, and nothing that existed before is edited.
 - **Area**: each task has one of 20 areas: known_command, vague_wording, screen_reading, state_dependent, spatial_reference, multi_app, self_correction, noisy_speech, other_language (French and mixed), dates_numbers, raw_keys, window_management, scroll_zoom, text_editing, in_app_search, menu_by_name, context_menu, drag, question, long_chain. Each area has at least 4 tasks.
@@ -239,6 +344,28 @@ The dry pass found setup failures. Each one came from a `reflex run --real "<sen
   - The Notes tasks that read the editor now start with a seeded note.
 - **`check-tasks`** ends with a one-line count per outcome, and `--out` writes its table to a file.
 - **Still guesses:** the menu item names, the Sound pane id, the Notes `show` command and the Obsidian link have not been checked against the real apps.
+
+### The same starting ground for both agents
+
+In the first two runs, all of Reflex's tasks ran, then all of Freefall's. Each task ran only its own setup, so leftovers from earlier tasks differed between the two agents: open documents, tabs, Finder windows, files in the bench folder, and the app in front.
+
+**The baseline.** Before every task run, whichever agent, the runner now applies a fixed baseline, then the task's own setup:
+- close the bench's TextEdit documents without saving;
+- quit Safari and System Settings;
+- close the Finder windows;
+- empty the bench folder except `Bench vault`;
+- bring Finder to the front;
+- wait until a fingerprint shows that state.
+
+**What is never touched.** Notes, Calendar and Obsidian are never quit. A TextEdit document that is not the bench's is left open and reported.
+
+**Fingerprints.** Each run records a fingerprint after setup: the front app, the window count of each bench app, and the bench folder's entries. `compare audit A B` lists the task runs whose fingerprints differ between the two agents.
+
+**Interleaving.** `compare run --agents reflex,external` runs the two agents task by task, alternating which one goes first. The budget is shared, and the run writes two run directories.
+
+**No hangs.** Every AppleScript call has a hard time limit, and closing a document never saves, so no save sheet can appear.
+
+**Tidying.** `compare tidy` applies the baseline once and hides Notes and Calendar. `compare run` and `check-tasks` do the same when they end.
 
 ### Run directories, audit, triage and replay
 

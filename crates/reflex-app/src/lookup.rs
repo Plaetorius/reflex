@@ -43,7 +43,8 @@ pub fn open_verbs() -> &'static [&'static str] {
 /// [`open_verbs`], when the text starts with one and something follows.
 /// Nothing else is an open request (never "quit X" or "close X"), nor is
 /// one whose rest names a place inside an app ("show the folders in apple
-/// notes": a thing "in" or "on" something is not an app's name).
+/// notes": a thing "in" or "on" something is not an app's name), nor one
+/// that holds several commands (a comma, a semicolon or "then").
 pub fn open_query(text: &str) -> Option<String> {
     let lower = text.trim().to_lowercase();
     open_verbs().iter().find_map(|v| {
@@ -59,7 +60,13 @@ pub fn open_query(text: &str) -> Option<String> {
             .split_whitespace()
             .skip(1)
             .any(|w| matches!(w, "in" | "on" | "inside" | "within"));
-        (!rest.is_empty() && !inside).then(|| rest.to_owned())
+        // Several commands ("open notes, then open safari and …"): an app
+        // name holds no comma, "then" or "and then".
+        let several = rest.contains([',', ';'])
+            || rest
+                .split_whitespace()
+                .any(|w| matches!(w, "then" | "puis" | "ensuite"));
+        (!rest.is_empty() && !inside && !several).then(|| rest.to_owned())
     })
 }
 
@@ -87,5 +94,8 @@ mod tests {
         assert_eq!(open_query("send hello to maria"), None);
         assert_eq!(open_query("show the folders in apple notes"), None);
         assert_eq!(open_query("open the photo on my desktop"), None);
+        // Several commands are no app name.
+        assert_eq!(open_query("open calendar, then open mail"), None);
+        assert_eq!(open_query("launch maps then show my home"), None);
     }
 }

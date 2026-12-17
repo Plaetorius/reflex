@@ -557,3 +557,54 @@ fn requests_back_to_back_each_start_at_once() {
         h.notices()
     );
 }
+
+#[test]
+fn window_commands_name_the_app_and_act_on_its_window() {
+    // Found in an unattended run: "minimise this <app> window", "put <app>
+    // in full screen" and "minimise <app>" reached no routine, and the
+    // model's pick asked a question nobody answered.
+    let mut h = harness();
+    h.runs(BRAVE);
+    for (text, routine) in [
+        ("minimise this brave browser window", "window.minimize"),
+        ("minimise brave browser", "window.minimize"),
+        ("put brave browser in full screen", "window.full_screen"),
+        (
+            "move the brave browser window to the left half",
+            "window.left_half",
+        ),
+        ("maximise brave browser", "window.maximize"),
+        ("open a new brave browser window", "window.new_by_menu"),
+    ] {
+        let r = h.typed(text);
+        assert_eq!(
+            r.routine.as_ref().map(|x| x.as_str()),
+            Some(routine),
+            "{text}: {r:?}"
+        );
+        // The named app's window, not the app in front.
+        assert_eq!(r.app.as_ref().map(|a| a.as_str()), Some(BRAVE), "{text}");
+    }
+    // The app in front when none is named.
+    let r = h.typed("snap this window to the right");
+    assert_eq!(
+        r.routine.as_ref().map(|x| x.as_str()),
+        Some("window.right_half")
+    );
+    assert!(h.world.action_log().is_empty(), "dry runs");
+}
+
+#[test]
+fn a_window_command_for_an_app_that_does_not_run_opens_nothing() {
+    let mut h = harness();
+    let r = h.typed("minimise brave browser");
+    assert!(r.routine.is_none() && !r.ok, "{r:?}");
+    assert_eq!(r.outcome.as_deref(), Some("app_unreachable"));
+    assert!(
+        h.notices()
+            .iter()
+            .any(|n| n == "Brave Browser is not open."),
+        "{:?}",
+        h.notices()
+    );
+}

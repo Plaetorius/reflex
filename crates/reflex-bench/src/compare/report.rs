@@ -1,6 +1,6 @@
 //! `compare report`: one or two results files as a Markdown table.
 
-use super::run::{AgentKind, CompareResults, FailureKind, StopReason};
+use super::run::{AgentKind, CompareResults, FailureKind, StopReason, Tokens};
 use super::tasks::{Area, Category};
 use crate::stats::{nearest_rank, LOW_SAMPLE_MARK};
 use std::collections::BTreeMap;
@@ -334,6 +334,15 @@ type AreaRow = (Option<Area>, Option<f64>, String, String, String, String);
 
 /// The report of one or two results files, given with the names to show.
 pub fn report(files: &[(String, CompareResults)]) -> Result<String, String> {
+    report_with_logs(files, &[])
+}
+
+/// [`report`], with what each input's external agent logs say about its
+/// model spend (one entry per file, None where there is none).
+pub fn report_with_logs(
+    files: &[(String, CompareResults)],
+    logs: &[Option<super::logcost::LogCost>],
+) -> Result<String, String> {
     if files.is_empty() || files.len() > 2 {
         return Err("report takes one or two results files".into());
     }
@@ -430,6 +439,49 @@ pub fn report(files: &[(String, CompareResults)]) -> Result<String, String> {
         "agent cost per run (estimate)",
         figs.iter().map(Figures::cost_per_run).collect(),
     );
+    // Token counts next to cost, for both sides: Reflex's from the spend
+    // ledger lines its runs recorded, the external agent's from its logs.
+    let tokens: Vec<String> = files
+        .iter()
+        .enumerate()
+        .map(|(i, (_, r))| {
+            let recorded: Vec<&Tokens> = r.runs.iter().filter_map(|x| x.tokens.as_ref()).collect();
+            if !recorded.is_empty() {
+                let mut t = Tokens::default();
+                for x in &recorded {
+                    t.add(x);
+                }
+                format!(
+                    "from its spend ledger: {} call(s); input {} uncached, {} cache write, {} cache read; output {}",
+                    t.calls, t.input, t.cache_write, t.cache_read, t.output
+                )
+            } else if let Some(c) = logs.get(i).and_then(Option::as_ref) {
+                format!("from its logs: {}", c.tokens_cell())
+            } else if r.agent == AgentKind::Reflex {
+                "not recorded in these run records (runner older than token recording)".into()
+            } else {
+                "not recorded (no external logs kept)".into()
+            }
+        })
+        .collect();
+    row(&mut s, "tokens", tokens);
+    if logs.iter().any(Option::is_some) {
+        let cell = |f: fn(&super::logcost::LogCost) -> String| -> Vec<String> {
+            (0..files.len())
+                .map(|i| logs.get(i).and_then(Option::as_ref).map_or("-".into(), f))
+                .collect()
+        };
+        row(
+            &mut s,
+            "agent cost, total, from its logs (lower bound; listed prices)",
+            cell(|c| c.total_cell()),
+        );
+        row(
+            &mut s,
+            "agent cost per run, from its logs (lower bound)",
+            cell(|c| c.per_run().map_or("unknown".into(), |u| format!("${u:.4}"))),
+        );
+    }
     row(
         &mut s,
         "Reflex spend in setup and cleanup",

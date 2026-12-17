@@ -126,11 +126,11 @@ pub enum Step {
     /// Cleanup only: remove a file or folder the task itself created inside
     /// the bench folder (a setup path or a path its file checks name).
     RemoveBench(String),
-    /// Click a menu item by its path (`["View", "Show Folders"]`) through
+    /// Click a menu item by its path (`["View", "Show Sidebar"]`) through
     /// System Events. The path must be in the file's `allow.menus`. Nothing
     /// happens, and it is no error, when the item is absent or when
     /// `unless_menu` is present in the same menu (the state is already
-    /// right, as "Hide Folders" says the folders show).
+    /// right, as "Hide Sidebar" says the folder list shows).
     Menu {
         /// Bundle id.
         app: String,
@@ -1340,7 +1340,12 @@ mod tests {
 
     #[test]
     fn a_bad_check_is_refused() {
-        let text = BUILTIN.replacen("check: '!exists(role=Outline)'", "check: 'exists('", 1);
+        let text = BUILTIN.replacen(
+            "check: '!exists(role=Outline, title=\"Folders\")'",
+            "check: 'exists('",
+            1,
+        );
+        assert_ne!(text, BUILTIN);
         assert!(CompareFile::parse(&text).unwrap_err().contains("check"));
     }
 

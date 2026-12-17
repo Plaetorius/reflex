@@ -34,6 +34,7 @@ pub mod pick;
 pub mod prompt;
 mod realtime;
 pub mod realtime_wire;
+mod scope;
 mod scripted;
 pub mod spoken;
 mod text;
@@ -50,8 +51,8 @@ pub use context::{
 };
 pub use destinations::{destinations, DataFlowConfig, DataKind, Destination, ProviderSetting};
 pub use engine::{
-    has_secure_field, session_config, usage_diff, FrameRefusal, FrameSent, PlanStats,
-    PlannerConfig, MAX_ZOOMS, REPEATED_STEP,
+    has_secure_field, session_config, usage_diff, FrameRefusal, FrameSent, ModelOutput, PlanStats,
+    PlannerConfig, MAX_ZOOMS, MODEL_OUTPUT_MAX_BYTES, REPEATED_STEP,
 };
 pub use frames::{
     fingerprint, zoom_frame, zoom_rect, zoomed_size, ChangeGate, GatedObserver, PixelRect,
@@ -70,7 +71,8 @@ pub use text::TextPlanner;
 pub use trace::{Execution, TraceBuilder, TraceError, REDACTED};
 pub use validate::{
     is_invisible_format, slot_values, url_scheme, Rejection, Validator, DENIED_SCHEMES,
-    MAX_HOLD_MS, MAX_STROKE_POINTS, POINTER_OFF, WEB_SCHEMES,
+    GLOBAL_CALLS, MAX_HOLD_MS, MAX_STROKE_POINTS, POINTER_OFF, SHOW_MENU_CALL, WEB_SCHEMES,
+    WINDOW_CALLS,
 };
 pub use vocabulary::{OnScreenTerms, Vocabulary, VocabularyLimits};
 pub use wire::{line_schema, parse_line, LineError, WireLine};

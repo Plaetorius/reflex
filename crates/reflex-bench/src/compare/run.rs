@@ -5,6 +5,7 @@
 //! host is [`super::process::ProcessHost`]; tests use a fake. The runner
 //! itself starts nothing.
 
+use super::baseline::{BaseStep, Fingerprint, BASELINE};
 use super::tasks::{Area, Category, CompareFile, CompareTask, FileCheck, Step};
 use crate::provenance::{Commit, LoadRecord, Machine};
 use serde::{Deserialize, Serialize};
@@ -117,6 +118,54 @@ pub trait Host {
     fn external_logs(&mut self, _from_unix_ms: u64, _to_unix_ms: u64) -> Vec<(String, Vec<u8>)> {
         Vec::new()
     }
+    /// Runs one fixed baseline step; returns what the human should know.
+    fn base_step(&mut self, _step: BaseStep) -> Result<Vec<String>, String> {
+        Err("this host has no baseline".into())
+    }
+    /// The state now: front app, bench app windows, bench folder entries.
+    fn fingerprint(&mut self) -> Result<Fingerprint, String> {
+        Err("this host has no baseline".into())
+    }
+    /// Runs `--external-reset-cmd` (the external agent's own state back to
+    /// a fixed start); `None` when none was given. `Ok` carries its exit
+    /// status.
+    fn reset_external(&mut self) -> Option<Result<i32, String>> {
+        None
+    }
+    /// Reflex's token counts between two times, from its spend ledger;
+    /// `None` when unreadable.
+    fn reflex_tokens(&mut self, _from_unix_ms: u64, _to_unix_ms: u64) -> Option<Tokens> {
+        None
+    }
+    /// Where the next agent start writes Reflex's model output
+    /// (`--model-output-file`); `None` after the run.
+    fn set_model_output(&mut self, _path: Option<&std::path::Path>) {}
+}
+
+/// Token counts of model calls, summed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tokens {
+    /// Calls.
+    pub calls: u64,
+    /// Input tokens neither read from nor written to a cache.
+    pub input: u64,
+    /// Input tokens written to the cache.
+    pub cache_write: u64,
+    /// Input tokens read from the cache.
+    pub cache_read: u64,
+    /// Output tokens.
+    pub output: u64,
+}
+
+impl Tokens {
+    /// Adds another count.
+    pub fn add(&mut self, o: &Tokens) {
+        self.calls += o.calls;
+        self.input += o.input;
+        self.cache_write += o.cache_write;
+        self.cache_read += o.cache_read;
+        self.output += o.output;
+    }
 }
 
 /// What the agent printed.
@@ -152,6 +201,16 @@ pub trait RunSink {
     /// Saves the artifacts; returns their path relative to the run
     /// directory.
     fn artifacts(&mut self, record: &RunRecord, artifacts: &Artifacts) -> Result<String, String>;
+    /// A new path, not yet taken, for Reflex's model output of this task
+    /// run, inside its artifacts folder (made private), and that path
+    /// relative to the run directory. `None` when this sink keeps none.
+    fn model_output_path(
+        &mut self,
+        _task: &str,
+        _repeat: u32,
+    ) -> Result<Option<(std::path::PathBuf, String)>, String> {
+        Ok(None)
+    }
     /// Appends the finished record (flushed).
     fn append(&mut self, record: &RunRecord) -> Result<(), String>;
 }
@@ -195,6 +254,12 @@ pub struct RunConfig {
     pub only: Option<Vec<String>>,
     /// Only tasks of this difficulty (`--difficulty`).
     pub difficulty: Option<u8>,
+    /// Apply the baseline ([`super::baseline`]) before every task run and
+    /// record a fingerprint after its setup.
+    pub baseline: bool,
+    /// `--keep-model-output`: each Reflex task run writes its model output
+    /// into its artifacts folder.
+    pub keep_model_output: bool,
 }
 
 impl RunConfig {
@@ -218,6 +283,8 @@ impl RunConfig {
             session: "0000".into(),
             only: None,
             difficulty: None,
+            baseline: false,
+            keep_model_output: false,
         }
     }
 
@@ -308,7 +375,8 @@ pub enum FailureKind {
 /// skipped as [`FailureKind::SkippedAppUnavailable`].
 pub const APP_SETUP_FAILURES: usize = 5;
 
-/// Readings of the check before the request while it stays unknown.
+/// Readings of the check before the request while it stays unknown or
+/// fails (an app that does not answer yet, as TextEdit did in run 2).
 pub const BEFORE_TRIES: usize = 3;
 
 impl FailureKind {
@@ -420,6 +488,23 @@ pub struct RunRecord {
     /// The artifacts' folder, relative to the run directory.
     #[serde(default)]
     pub artifacts: Option<String>,
+    /// The state after baseline and setup, the marker written `{mark}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<Fingerprint>,
+    /// Why the baseline failed (the run is then `setup_failed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_error: Option<String>,
+    /// What the baseline left for the human (documents not the bench's).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub baseline_notes: Vec<String>,
+    /// Reflex's token counts over the agent's window, from its spend
+    /// ledger (not recorded by runners before this field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<Tokens>,
+    /// Reflex's model output file (`--keep-model-output`): its name,
+    /// presence and SHA-256, never its text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_output: Option<super::modelout::ModelOutputRecord>,
 }
 
 impl RunRecord {
@@ -449,6 +534,11 @@ impl RunRecord {
             polls: Vec::new(),
             exit_code: None,
             artifacts: None,
+            fingerprint: None,
+            baseline_error: None,
+            baseline_notes: Vec::new(),
+            tokens: None,
+            model_output: None,
         }
     }
 }
@@ -553,129 +643,246 @@ pub fn mark(agent: AgentKind, repeat: u32, session: &str) -> String {
 /// Refuses before touching the host when [`RunConfig::refusal`] says so.
 /// Order: repeat 1 of every task in file order, then repeat 2, and so on.
 /// A run already in `results` (from `--resume`) is skipped.
-pub fn run(
+pub fn run<'a>(
     file: &CompareFile,
-    config: &RunConfig,
-    host: &mut dyn Host,
-    mut results: CompareResults,
-    mut sink: Option<&mut dyn RunSink>,
-    after_each: &mut dyn FnMut(&CompareResults),
+    config: &'a RunConfig,
+    host: &'a mut dyn Host,
+    results: CompareResults,
+    sink: Option<&'a mut dyn RunSink>,
+    after_each: &'a mut dyn FnMut(&CompareResults),
 ) -> Result<CompareResults, String> {
     if let Some(why) = config.refusal() {
         return Err(why);
     }
     let tasks = config.selected(file)?;
-    results.tasks_per_repeat = tasks.len();
-    let done: std::collections::BTreeSet<(String, u32)> = results
-        .runs
-        .iter()
-        .map(|r| (r.task.clone(), r.repeat))
-        .collect();
-    let mut max_reflex_cost = 0.0_f64;
-    // Setup failures in a row, per app; apps past the limit are skipped.
-    let mut setup_failures: std::collections::BTreeMap<String, usize> = Default::default();
-    let mut unavailable: std::collections::BTreeSet<String> = Default::default();
+    let mut lane = Lane::new(config, host, results, sink, after_each, tasks.len());
     'repeats: for repeat in 1..=config.repeats {
         for task in &tasks {
-            if done.contains(&(task.id.clone(), repeat)) {
-                continue;
-            }
-            let m = mark(config.agent, repeat, &config.session);
-            if std::iter::once(&task.app)
-                .chain(&task.involves)
-                .any(|a| unavailable.contains(a))
-            {
-                let mut record = RunRecord::new(task, repeat, &m);
-                record.cost_usd = Some(0.0);
-                record.failure = Some(FailureKind::SkippedAppUnavailable);
-                record.setup_start_ms = None;
-                if let Some(sink) = sink.as_deref_mut() {
-                    let rel = sink
-                        .artifacts(&record, &Artifacts::default())
-                        .map_err(|e| format!("run directory: {e}"))?;
-                    record.artifacts = Some(rel);
-                    sink.append(&record)
-                        .map_err(|e| format!("run directory: {e}"))?;
-                }
-                results.runs.push(record);
-                after_each(&results);
-                continue;
-            }
-            let estimate = match config.agent {
-                AgentKind::External => config.external_cost_usd.unwrap_or(0.0),
-                AgentKind::Reflex => max_reflex_cost,
-            };
-            if results.spent_usd >= config.budget_usd
-                || results.spent_usd + estimate > config.budget_usd
-            {
-                results.stopped = Some(StopReason::Budget);
-                break 'repeats;
-            }
-            let outcome = run_one(task, repeat, &m, config, host);
-            let ((mut record, artifacts), spend_ok) = match outcome {
-                Ok(r) => (r, true),
-                Err(r) => (*r, false),
-            };
-            if let Some(sink) = sink.as_deref_mut() {
-                match sink.artifacts(&record, &artifacts) {
-                    Ok(rel) => record.artifacts = Some(rel),
-                    Err(e) => return Err(format!("run directory: {e}")),
-                }
-                sink.append(&record)
-                    .map_err(|e| format!("run directory: {e}"))?;
-            }
-            if let Some(c) = record.cost_usd {
-                results.spent_usd += c;
-                if config.agent == AgentKind::Reflex {
-                    max_reflex_cost = max_reflex_cost.max(c);
-                }
-            }
-            results.spent_usd += record.overhead_usd;
-            for s in &task.cleanup {
-                if let Step::Leave(w) = s {
-                    results.left_for_human.push(super::tasks::fill(w, &m));
-                }
-            }
-            if record.failure == Some(FailureKind::SetupFailed) {
-                results.left_for_human.push(format!(
-                    "{} #{repeat}: setup failed; what it made may be left (cleanup ran)",
-                    task.id
-                ));
-                let n = setup_failures.entry(task.app.clone()).or_default();
-                *n += 1;
-                if *n >= APP_SETUP_FAILURES {
-                    unavailable.insert(task.app.clone());
-                    results.left_for_human.push(format!(
-                        "{}: setup failed {n} times in a row; its remaining tasks were skipped",
-                        task.app
-                    ));
-                }
-            } else {
-                setup_failures.insert(task.app.clone(), 0);
-            }
-            if !record.cleanup_ok {
-                results.left_for_human.push(format!(
-                    "{} #{repeat}: cleanup failed; tidy by hand: {}",
-                    task.id,
-                    task.cleanup
-                        .iter()
-                        .map(|s| s.describe(&m))
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                ));
-            }
-            results.runs.push(record);
-            after_each(&results);
-            // Only the budget (above), Ctrl-C and an unreadable spend
-            // ledger (which leaves the budget unkept) stop a run; a failed
-            // setup or cleanup is recorded on its task and the run goes on.
-            if !spend_ok {
-                results.stopped = Some(StopReason::SpendUnreadable);
+            if let Some(why) = lane.one(task, repeat, 0.0)? {
+                lane.results.stopped = Some(why);
                 break 'repeats;
             }
         }
     }
-    Ok(results)
+    Ok(lane.results)
+}
+
+/// One agent's side of a run: its settings, host, results and what it
+/// keeps between tasks.
+pub struct Lane<'a> {
+    config: &'a RunConfig,
+    host: &'a mut dyn Host,
+    /// The results so far.
+    pub results: CompareResults,
+    sink: Option<&'a mut dyn RunSink>,
+    after_each: &'a mut dyn FnMut(&CompareResults),
+    done: std::collections::BTreeSet<(String, u32)>,
+    max_reflex_cost: f64,
+    // Setup failures in a row, per app; apps past the limit are skipped.
+    setup_failures: std::collections::BTreeMap<String, usize>,
+    unavailable: std::collections::BTreeSet<String>,
+}
+
+impl<'a> Lane<'a> {
+    /// A lane over `tasks` tasks per repeat; runs already in `results`
+    /// (from `--resume`) are skipped.
+    pub fn new(
+        config: &'a RunConfig,
+        host: &'a mut dyn Host,
+        mut results: CompareResults,
+        sink: Option<&'a mut dyn RunSink>,
+        after_each: &'a mut dyn FnMut(&CompareResults),
+        tasks: usize,
+    ) -> Lane<'a> {
+        results.tasks_per_repeat = tasks;
+        let done = results
+            .runs
+            .iter()
+            .map(|r| (r.task.clone(), r.repeat))
+            .collect();
+        Lane {
+            config,
+            host,
+            results,
+            sink,
+            after_each,
+            done,
+            max_reflex_cost: 0.0,
+            setup_failures: Default::default(),
+            unavailable: Default::default(),
+        }
+    }
+
+    /// The host, for the tidy at the end.
+    pub fn host(&mut self) -> &mut dyn Host {
+        &mut *self.host
+    }
+
+    /// Runs one task once. `other_spent` is spend outside this lane that
+    /// counts against the same budget (the other agent, interleaved).
+    /// `Some` when the run must stop.
+    fn one(
+        &mut self,
+        task: &CompareTask,
+        repeat: u32,
+        other_spent: f64,
+    ) -> Result<Option<StopReason>, String> {
+        let config = self.config;
+        if self.done.contains(&(task.id.clone(), repeat)) {
+            return Ok(None);
+        }
+        let m = mark(config.agent, repeat, &config.session);
+        if std::iter::once(&task.app)
+            .chain(&task.involves)
+            .any(|a| self.unavailable.contains(a))
+        {
+            let mut record = RunRecord::new(task, repeat, &m);
+            record.cost_usd = Some(0.0);
+            record.failure = Some(FailureKind::SkippedAppUnavailable);
+            record.setup_start_ms = None;
+            if let Some(sink) = self.sink.as_deref_mut() {
+                let rel = sink
+                    .artifacts(&record, &Artifacts::default())
+                    .map_err(|e| format!("run directory: {e}"))?;
+                record.artifacts = Some(rel);
+                sink.append(&record)
+                    .map_err(|e| format!("run directory: {e}"))?;
+            }
+            self.results.runs.push(record);
+            (self.after_each)(&self.results);
+            return Ok(None);
+        }
+        let estimate = match config.agent {
+            AgentKind::External => config.external_cost_usd.unwrap_or(0.0),
+            AgentKind::Reflex => self.max_reflex_cost,
+        };
+        let spent = self.results.spent_usd + other_spent;
+        if spent >= config.budget_usd || spent + estimate > config.budget_usd {
+            return Ok(Some(StopReason::Budget));
+        }
+        let kept = match self.sink.as_deref_mut() {
+            Some(sink) if config.keep_model_output && config.agent == AgentKind::Reflex => sink
+                .model_output_path(&task.id, repeat)
+                .map_err(|e| format!("run directory: {e}"))?,
+            _ => None,
+        };
+        let path = kept.as_ref().map(|(p, _)| p.as_path());
+        let outcome = run_one(task, repeat, &m, config, &mut *self.host, path);
+        let ((mut record, artifacts), spend_ok) = match outcome {
+            Ok(r) => (r, true),
+            Err(r) => (*r, false),
+        };
+        if let Some((p, rel)) = kept {
+            record.model_output = Some(super::modelout::ModelOutputRecord::read(&p, rel));
+        }
+        if let Some(sink) = self.sink.as_deref_mut() {
+            match sink.artifacts(&record, &artifacts) {
+                Ok(rel) => record.artifacts = Some(rel),
+                Err(e) => return Err(format!("run directory: {e}")),
+            }
+            sink.append(&record)
+                .map_err(|e| format!("run directory: {e}"))?;
+        }
+        let results = &mut self.results;
+        if let Some(c) = record.cost_usd {
+            results.spent_usd += c;
+            if config.agent == AgentKind::Reflex {
+                self.max_reflex_cost = self.max_reflex_cost.max(c);
+            }
+        }
+        results.spent_usd += record.overhead_usd;
+        for s in &task.cleanup {
+            if let Step::Leave(w) = s {
+                results.left_for_human.push(super::tasks::fill(w, &m));
+            }
+        }
+        for n in &record.baseline_notes {
+            if !results.left_for_human.contains(n) {
+                results.left_for_human.push(n.clone());
+            }
+        }
+        if record.failure == Some(FailureKind::SetupFailed) {
+            results.left_for_human.push(match &record.baseline_error {
+                Some(e) => format!("{} #{repeat}: setup failed: {e}", task.id),
+                None => format!(
+                    "{} #{repeat}: setup failed; what it made may be left (cleanup ran)",
+                    task.id
+                ),
+            });
+            let n = self.setup_failures.entry(task.app.clone()).or_default();
+            *n += 1;
+            if *n >= APP_SETUP_FAILURES {
+                self.unavailable.insert(task.app.clone());
+                results.left_for_human.push(format!(
+                    "{}: setup failed {n} times in a row; its remaining tasks were skipped",
+                    task.app
+                ));
+            }
+        } else {
+            self.setup_failures.insert(task.app.clone(), 0);
+        }
+        if !record.cleanup_ok {
+            results.left_for_human.push(format!(
+                "{} #{repeat}: cleanup failed; tidy by hand: {}",
+                task.id,
+                task.cleanup
+                    .iter()
+                    .map(|s| s.describe(&m))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+        results.runs.push(record);
+        (self.after_each)(&self.results);
+        // Only the budget (above), Ctrl-C and an unreadable spend ledger
+        // (which leaves the budget unkept) stop a run; a failed setup or
+        // cleanup is recorded on its task and the run goes on.
+        Ok((!spend_ok).then_some(StopReason::SpendUnreadable))
+    }
+}
+
+/// Two agents interleaved: for each task run, one agent then the other,
+/// back to back, each from the baseline. Who goes first alternates from
+/// one task run to the next, so neither always goes first. The budget is
+/// shared: each lane's `budget_usd` is checked against both lanes' spend.
+/// When one lane must stop, both stop, with the same reason.
+pub fn run_pair(
+    file: &CompareFile,
+    mut lanes: [Lane<'_>; 2],
+) -> Result<[CompareResults; 2], String> {
+    for l in &lanes {
+        if let Some(why) = l.config.refusal() {
+            return Err(why);
+        }
+        if !l.config.baseline {
+            return Err("interleaved runs apply the baseline before every task".into());
+        }
+    }
+    let tasks = lanes[0].config.selected(file)?;
+    let other = lanes[1].config.selected(file)?;
+    if tasks.iter().map(|t| &t.id).ne(other.iter().map(|t| &t.id))
+        || lanes[0].config.repeats != lanes[1].config.repeats
+    {
+        return Err("the two agents must run the same tasks and repeats".into());
+    }
+    let mut turn = 0usize;
+    'repeats: for repeat in 1..=lanes[0].config.repeats {
+        for task in &tasks {
+            let order = if turn % 2 == 0 { [0, 1] } else { [1, 0] };
+            turn += 1;
+            for i in order {
+                let other_spent = lanes[1 - i].results.spent_usd;
+                if let Some(why) = lanes[i].one(task, repeat, other_spent)? {
+                    for l in &mut lanes {
+                        l.results.stopped = Some(why);
+                    }
+                    break 'repeats;
+                }
+            }
+        }
+    }
+    let [a, b] = lanes;
+    Ok([a.results, b.results])
 }
 
 /// One run. `Err` carries the record when Reflex's ledger could not be
@@ -686,6 +893,7 @@ fn run_one(
     mark: &str,
     config: &RunConfig,
     host: &mut dyn Host,
+    model_output: Option<&std::path::Path>,
 ) -> Result<(RunRecord, Artifacts), Box<(RunRecord, Artifacts)>> {
     let begin_unix = host.unix_ms();
     let mut record = RunRecord::new(task, repeat, mark);
@@ -694,6 +902,33 @@ fn run_one(
     let checks = Checks::of(task, mark);
     let mut agent_window = None;
     record.failure = 'attempt: {
+        if config.baseline {
+            match super::baseline::apply(host, &BASELINE, config.poll) {
+                Ok(notes) => record.baseline_notes = notes,
+                Err(e) => {
+                    record.baseline_error = Some(e);
+                    record.setup_end_ms = Some(host.unix_ms());
+                    break 'attempt Some(FailureKind::SetupFailed);
+                }
+            }
+        }
+        let mut reset = None;
+        if config.agent == AgentKind::External {
+            match host.reset_external() {
+                None => {}
+                Some(Ok(0)) => reset = Some(0),
+                Some(Ok(code)) => {
+                    record.baseline_error = Some(format!("the external reset exited with {code}"));
+                    record.setup_end_ms = Some(host.unix_ms());
+                    break 'attempt Some(FailureKind::SetupFailed);
+                }
+                Some(Err(e)) => {
+                    record.baseline_error = Some(format!("the external reset failed: {e}"));
+                    record.setup_end_ms = Some(host.unix_ms());
+                    break 'attempt Some(FailureKind::SetupFailed);
+                }
+            }
+        }
         for s in &task.setup {
             if matches!(s, Step::Leave(_) | Step::RemoveBench(_)) {
                 continue;
@@ -704,12 +939,19 @@ fn run_one(
             }
         }
         record.setup_end_ms = Some(host.unix_ms());
+        if config.baseline {
+            record.fingerprint = host.fingerprint().ok().map(|f| {
+                let mut f = f.unmarked(mark);
+                f.external_reset = reset;
+                f
+            });
+        }
         let mut tries = 0;
         let before = loop {
             let b = checks.eval(host, true);
             record.polls.push(Poll::of(host.unix_ms(), &b));
             tries += 1;
-            if !matches!(b, Ok(None)) || tries >= BEFORE_TRIES {
+            if matches!(b, Ok(Some(_))) || tries >= BEFORE_TRIES {
                 break b;
             }
             host.sleep(config.poll);
@@ -725,7 +967,10 @@ fn run_one(
         let start_unix = host.unix_ms();
         record.agent_start_ms = Some(start_unix);
         let t0 = host.now();
-        if host.start_agent(&record.request.clone()).is_err() {
+        host.set_model_output(model_output);
+        let started = host.start_agent(&record.request.clone());
+        host.set_model_output(None);
+        if started.is_err() {
             agent_window = Some((start_unix, host.unix_ms()));
             record.agent_exit_ms = Some(host.unix_ms());
             break 'attempt Some(FailureKind::AgentError);
@@ -765,7 +1010,10 @@ fn run_one(
     }
     let total = host.reflex_spend(begin_unix, end_unix);
     let agent_reflex = match (config.agent, agent_window) {
-        (AgentKind::Reflex, Some((a, b))) => Some(host.reflex_spend(a, b)),
+        (AgentKind::Reflex, Some((a, b))) => {
+            record.tokens = host.reflex_tokens(a, b);
+            Some(host.reflex_spend(a, b))
+        }
         _ => None,
     };
     match (total, agent_reflex) {
@@ -1004,7 +1252,12 @@ pub fn check_tasks(
         let m = mark(config.agent, 1, &config.session);
         let checks = Checks::of(task, &m);
         let mut outcome = None;
-        for s in &task.setup {
+        if config.baseline {
+            if let Err(e) = super::baseline::apply(host, &BASELINE, config.poll) {
+                outcome = Some(PreCheck::SetupFailed(e));
+            }
+        }
+        for s in task.setup.iter().filter(|_| outcome.is_none()) {
             if matches!(s, Step::Leave(_) | Step::RemoveBench(_)) {
                 continue;
             }
@@ -1113,6 +1366,33 @@ pub fn ledger_spend(text: &str, from_unix_ms: u64, to_unix_ms: u64) -> Result<f6
         }
     }
     Ok(sum)
+}
+
+/// Token counts of the ledger's calls that ended between two times
+/// (inclusive). Damaged lines are skipped here; [`ledger_spend`] is the
+/// one that refuses them.
+pub fn ledger_tokens(text: &str, from_unix_ms: u64, to_unix_ms: u64) -> Tokens {
+    let mut t = Tokens::default();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 9 || f[0] != "v1" {
+            continue;
+        }
+        let n = |i: usize| f[i].parse::<u64>().ok();
+        let (Some(at), Some(i), Some(w), Some(r), Some(o)) = (n(1), n(4), n(5), n(6), n(7)) else {
+            continue;
+        };
+        if (from_unix_ms..=to_unix_ms).contains(&at) {
+            t.add(&Tokens {
+                calls: 1,
+                input: i,
+                cache_write: w,
+                cache_read: r,
+                output: o,
+            });
+        }
+    }
+    t
 }
 
 /// Splits a command template into arguments: whitespace separates, single

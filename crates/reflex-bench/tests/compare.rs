@@ -1,13 +1,14 @@
 //! `compare run` and `compare report` against a fake host: no process, no
 //! real app, no clock but a virtual one.
 
+use reflex_bench::compare::baseline::{BaseStep, Fingerprint};
 use reflex_bench::compare::report::{report, Figures};
 use reflex_bench::compare::run::{
     check_tasks, check_tasks_report, check_tasks_summary, PreCheck, APP_SETUP_FAILURES,
 };
 use reflex_bench::compare::run::{
     run, AgentKind, AgentOutput, AgentStatus, CompareResults, FailureKind, Host, Poll, RunConfig,
-    RunRecord, StopReason, SCHEMA,
+    RunRecord, StopReason, Tokens, SCHEMA,
 };
 use reflex_bench::compare::tasks::{Area, Category, CompareFile, FileCheck, Step};
 use reflex_bench::provenance::{Commit, LoadRecord, Machine};
@@ -36,6 +37,9 @@ struct Behaviour {
     says: &'static str,
     /// The tree check answers "unknown", before or after the request.
     unknown: Option<Unknown>,
+    /// The check fails (the app does not answer) this many times before
+    /// the request.
+    errors_before: u32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -56,6 +60,22 @@ struct FakeHost {
     ledger: Vec<(u64, f64)>,
     ledger_broken: bool,
     log: Vec<String>,
+    errors_seen: u32,
+    /// TextEdit documents that are not the bench's.
+    foreign_docs: usize,
+    /// The baseline never holds (another app stays in front).
+    baseline_stuck: bool,
+    /// A bench folder entry each setup step makes (the baseline empties
+    /// the folder again).
+    bench_entry: Option<String>,
+    made: Option<String>,
+    /// `--external-reset-cmd`'s exit status, when one is given.
+    reset: Option<i32>,
+    /// Where the next start writes model output, as `reflex run
+    /// --model-output-file` would.
+    model_output: Option<std::path::PathBuf>,
+    /// A run that does not succeed says its planner proposed no action.
+    no_action: bool,
 }
 
 impl FakeHost {
@@ -110,6 +130,26 @@ impl Host for FakeHost {
         }
         self.current = Some((b, self.clock));
         self.stopped = false;
+        if let Some(p) = &self.model_output {
+            // As Reflex does: a new file, 0600, never over an existing one.
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let turns = if request.starts_with("alpha") {
+                r#"["{\"done\": true}"]"#
+            } else if request.starts_with("beta") {
+                r#"["{\"reply\": \"I see no Bench file.\"}"]"#
+            } else {
+                "[]"
+            };
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(p)
+                .map_err(|e| format!("model output not written: {e}"))?;
+            writeln!(f, r#"{{"truncated":false,"turns":{turns}}}"#).unwrap();
+            self.log.push("model output written".into());
+        }
         if b.spend > 0.0 {
             let at = self.unix_ms();
             self.ledger.push((at, b.spend));
@@ -144,6 +184,10 @@ impl Host for FakeHost {
             }
             _ => {
                 let b = self.pending(predicate);
+                if self.errors_seen < b.errors_before {
+                    self.errors_seen += 1;
+                    return Err("accessibility call failed: the app did not answer".into());
+                }
                 if b.unknown == Some(Unknown::Before) {
                     return Ok(None);
                 }
@@ -153,6 +197,7 @@ impl Host for FakeHost {
     }
     fn step(&mut self, step: &Step) -> Result<(), String> {
         self.log.push(format!("step {}", step.describe("")));
+        self.made.clone_from(&self.bench_entry);
         let fails = |f: fn(&Behaviour) -> bool| {
             self.behaviours
                 .iter()
@@ -188,6 +233,7 @@ impl Host for FakeHost {
     fn take_output(&mut self) -> AgentOutput {
         let says = match self.current {
             Some((b, _)) if b.true_after.is_some() => b.says.to_owned(),
+            _ if self.no_action => "reflex: the fallback proposed no action".to_owned(),
             _ => String::new(),
         };
         AgentOutput {
@@ -198,6 +244,58 @@ impl Host for FakeHost {
     }
     fn snapshot(&mut self, app: &str) -> Option<String> {
         Some(format!("tree of {app}"))
+    }
+    fn base_step(&mut self, step: BaseStep) -> Result<Vec<String>, String> {
+        self.log.push(format!("base {}", step.describe()));
+        if step == BaseStep::ClearBenchFolder {
+            self.made = None;
+        }
+        self.clock += Duration::from_millis(50);
+        Ok(match step {
+            BaseStep::CloseBenchDocuments if self.foreign_docs > 0 => vec![format!(
+                "TextEdit: {} document(s) that are not the bench's were left open",
+                self.foreign_docs
+            )],
+            _ => Vec::new(),
+        })
+    }
+    fn set_model_output(&mut self, path: Option<&std::path::Path>) {
+        self.model_output = path.map(std::path::Path::to_path_buf);
+    }
+    fn reset_external(&mut self) -> Option<Result<i32, String>> {
+        let code = self.reset?;
+        self.log.push("reset external".into());
+        Some(Ok(code))
+    }
+    fn reflex_tokens(&mut self, from: u64, to: u64) -> Option<Tokens> {
+        let calls = self
+            .ledger
+            .iter()
+            .filter(|(at, _)| (from..=to).contains(at))
+            .count() as u64;
+        Some(Tokens {
+            calls,
+            input: 100 * calls,
+            output: 10 * calls,
+            ..Tokens::default()
+        })
+    }
+    fn fingerprint(&mut self) -> Result<Fingerprint, String> {
+        self.log.push("fingerprint".into());
+        let mut fp = Fingerprint {
+            front: Some(if self.baseline_stuck {
+                "com.apple.TextEdit".into()
+            } else {
+                "com.apple.finder".into()
+            }),
+            ..Fingerprint::default()
+        };
+        fp.bench.push("Bench vault".into());
+        // What the last setup made, as the real host would list it.
+        if let Some(e) = &self.made {
+            fp.bench.push(e.clone());
+        }
+        Ok(fp)
     }
 }
 
@@ -648,6 +746,11 @@ fn rec(task: &str, cat: Category, ok: bool, secs: Option<f64>, cost: Option<f64>
         polls: Vec::new(),
         exit_code: None,
         artifacts: None,
+        fingerprint: None,
+        baseline_error: None,
+        baseline_notes: Vec::new(),
+        tokens: None,
+        model_output: None,
     }
 }
 
@@ -1641,4 +1744,537 @@ fn an_obsidian_note_opens_by_link_with_its_path_encoded() {
         link,
         "obsidian://open?path=/b/Bench%20vault/a%26b%20%C3%A9.md"
     );
+}
+
+#[test]
+fn a_check_that_fails_before_the_request_is_read_again() {
+    // TextEdit not answering at first (run 2): two failed readings, then a
+    // decided one, and the run goes ahead.
+    let slow = Behaviour {
+        errors_before: 2,
+        ..ok_quickly()
+    };
+    let mut host = FakeHost::default()
+        .behave("alpha", slow)
+        .behave("beta", ok_quickly());
+    let c = config(AgentKind::Reflex);
+    let r = go(&mut host, &c).unwrap();
+    let alpha = r.runs.iter().find(|x| x.task == "alpha").unwrap();
+    assert!(alpha.success, "{alpha:?}");
+    // Failing every time it is tried: check_error, never sent.
+    let stuck = Behaviour {
+        errors_before: u32::MAX,
+        ..ok_quickly()
+    };
+    let mut host = FakeHost::default()
+        .behave("alpha", stuck)
+        .behave("beta", ok_quickly());
+    let r = go(&mut host, &c).unwrap();
+    let alpha = r.runs.iter().find(|x| x.task == "alpha").unwrap();
+    assert_eq!(alpha.failure, Some(FailureKind::CheckError));
+    assert_eq!(alpha.polls.len(), reflex_bench::compare::run::BEFORE_TRIES);
+    assert!(!host.log.iter().any(|l| l.starts_with("start alpha")));
+}
+
+// ---------------------------------------------------------------- the same ground for both agents
+
+use reflex_bench::compare::baseline::{self as base, BASELINE, BASELINE_WAIT, TIDY};
+use reflex_bench::compare::run::{run_pair, Lane};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+#[test]
+fn every_task_run_starts_from_the_baseline_and_records_its_fingerprint() {
+    let mut host = FakeHost {
+        foreign_docs: 1,
+        ..FakeHost::default()
+    }
+    .behave("alpha", ok_quickly())
+    .behave("beta", ok_quickly());
+    let mut c = config(AgentKind::Reflex);
+    c.baseline = true;
+    let r = go(&mut host, &c).unwrap();
+    assert!(r.runs.iter().all(|x| x.success), "{:?}", r.runs);
+    // The six baseline steps, in order, come before each task's setup.
+    let base_lines: Vec<String> = BASELINE
+        .iter()
+        .map(|s| format!("base {}", s.describe()))
+        .collect();
+    for first_setup in ["step open -b com.apple.Notes", "step wait 10 ms"] {
+        let at = host.log.iter().position(|l| l == first_setup).unwrap();
+        let before: Vec<&String> = host.log[..at]
+            .iter()
+            .rev()
+            .filter(|l| l.starts_with("base "))
+            .take(6)
+            .collect();
+        let before: Vec<&String> = before.into_iter().rev().collect();
+        assert_eq!(
+            before,
+            base_lines.iter().collect::<Vec<_>>(),
+            "{first_setup}"
+        );
+    }
+    for x in &r.runs {
+        let fp = x.fingerprint.as_ref().expect("a fingerprint after setup");
+        assert_eq!(fp.front.as_deref(), Some("com.apple.finder"));
+    }
+    // A document that is not the bench's is reported once, never closed.
+    let notes = r
+        .left_for_human
+        .iter()
+        .filter(|l| l.contains("not the bench's"))
+        .count();
+    assert_eq!(notes, 1);
+    // Notes, Calendar and Obsidian are never quit; tidy only hides two.
+    assert!(!BASELINE.contains(&BaseStep::HideNotesAndCalendar));
+    assert_eq!(&TIDY[..6], &BASELINE[..]);
+    assert_eq!(TIDY[6], BaseStep::HideNotesAndCalendar);
+    let mut host = FakeHost::default();
+    base::apply(&mut host, &TIDY, Duration::from_millis(250)).unwrap();
+    assert!(host.log.iter().any(|l| l == "base hide Notes and Calendar"));
+    assert!(!host
+        .log
+        .iter()
+        .any(|l| l.contains("quit") && (l.contains("Notes") || l.contains("Calendar"))));
+}
+
+#[test]
+fn a_baseline_that_does_not_hold_fails_the_setup_and_the_run_goes_on() {
+    let mut host = FakeHost {
+        baseline_stuck: true,
+        ..FakeHost::default()
+    }
+    .behave("alpha", ok_quickly())
+    .behave("beta", ok_quickly());
+    let mut c = config(AgentKind::Reflex);
+    c.baseline = true;
+    let r = go(&mut host, &c).unwrap();
+    assert_eq!(r.runs.len(), 2, "the run went on");
+    for x in &r.runs {
+        assert_eq!(x.failure, Some(FailureKind::SetupFailed));
+        assert!(x
+            .baseline_error
+            .as_deref()
+            .unwrap()
+            .contains("com.apple.TextEdit is in front"));
+    }
+    assert!(host.clock >= BASELINE_WAIT, "bounded, and waited for");
+    assert!(!host.log.iter().any(|l| l.starts_with("start ")));
+    assert!(r
+        .left_for_human
+        .iter()
+        .any(|l| l.contains("setup failed: baseline did not hold")));
+}
+
+/// Forwards to a fake host and writes who started what into a shared log.
+struct Tap {
+    host: FakeHost,
+    who: &'static str,
+    starts: Rc<RefCell<Vec<String>>>,
+}
+
+impl Host for Tap {
+    fn now(&self) -> Duration {
+        self.host.now()
+    }
+    fn unix_ms(&self) -> u64 {
+        self.host.unix_ms()
+    }
+    fn sleep(&mut self, d: Duration) {
+        self.host.sleep(d)
+    }
+    fn start_agent(&mut self, request: &str) -> Result<(), String> {
+        let task = request.split_whitespace().next().unwrap_or("");
+        self.starts
+            .borrow_mut()
+            .push(format!("{} {task}", self.who));
+        self.host.start_agent(request)
+    }
+    fn agent_status(&mut self) -> AgentStatus {
+        self.host.agent_status()
+    }
+    fn stop_agent(&mut self) {
+        self.host.stop_agent()
+    }
+    fn check(&mut self, app: &str, predicate: &str) -> Result<Option<bool>, String> {
+        self.host.check(app, predicate)
+    }
+    fn step(&mut self, step: &Step) -> Result<(), String> {
+        self.host.step(step)
+    }
+    fn reflex_spend(&mut self, from: u64, to: u64) -> Result<f64, String> {
+        self.host.reflex_spend(from, to)
+    }
+    fn take_output(&mut self) -> AgentOutput {
+        self.host.take_output()
+    }
+    fn base_step(&mut self, step: BaseStep) -> Result<Vec<String>, String> {
+        self.host.base_step(step)
+    }
+    fn fingerprint(&mut self) -> Result<Fingerprint, String> {
+        self.host.fingerprint()
+    }
+}
+
+fn tap(who: &'static str, starts: &Rc<RefCell<Vec<String>>>, spend: f64) -> Tap {
+    let b = Behaviour {
+        spend,
+        ..ok_quickly()
+    };
+    Tap {
+        host: FakeHost::default().behave("alpha", b).behave("beta", b),
+        who,
+        starts: starts.clone(),
+    }
+}
+
+#[test]
+fn interleaved_agents_take_turns_and_alternate_who_goes_first() {
+    let f = file();
+    let starts = Rc::new(RefCell::new(Vec::new()));
+    let (mut ha, mut hb) = (tap("R", &starts, 0.0), tap("E", &starts, 0.0));
+    let mut ca = config(AgentKind::Reflex);
+    let mut cb = config(AgentKind::External);
+    for c in [&mut ca, &mut cb] {
+        c.baseline = true;
+        c.repeats = 2;
+        c.budget_usd = 1.0;
+    }
+    cb.external_cost_usd = Some(0.01);
+    let (mut fa, mut fb) = (|_: &CompareResults| {}, |_: &CompareResults| {});
+    let [ra, rb] = run_pair(
+        &f,
+        [
+            Lane::new(&ca, &mut ha, empty(ca.agent), None, &mut fa, 2),
+            Lane::new(&cb, &mut hb, empty(cb.agent), None, &mut fb, 2),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        *starts.borrow(),
+        ["R alpha", "E alpha", "E beta", "R beta", "R alpha", "E alpha", "E beta", "R beta"]
+    );
+    assert_eq!((ra.runs.len(), rb.runs.len()), (4, 4));
+    assert!(ra.runs.iter().chain(&rb.runs).all(|x| x.success));
+    // Each agent's runs come from the baseline, with a fingerprint.
+    assert!(ra.runs.iter().all(|x| x.fingerprint.is_some()));
+    assert!(
+        ha.host
+            .log
+            .iter()
+            .filter(|l| l.starts_with("base "))
+            .count()
+            >= 4 * 6
+    );
+
+    // The budget is shared: one lane's stop stops both.
+    let starts = Rc::new(RefCell::new(Vec::new()));
+    let (mut ha, mut hb) = (tap("R", &starts, 0.01), tap("E", &starts, 0.0));
+    for c in [&mut ca, &mut cb] {
+        c.budget_usd = 0.025;
+    }
+    let [ra, rb] = run_pair(
+        &f,
+        [
+            Lane::new(&ca, &mut ha, empty(ca.agent), None, &mut fa, 2),
+            Lane::new(&cb, &mut hb, empty(cb.agent), None, &mut fb, 2),
+        ],
+    )
+    .unwrap();
+    assert_eq!(*starts.borrow(), ["R alpha", "E alpha"]);
+    assert_eq!(ra.stopped, Some(StopReason::Budget));
+    assert_eq!(rb.stopped, Some(StopReason::Budget));
+
+    // Without the baseline an interleaved run is refused.
+    cb.baseline = false;
+    let e = run_pair(
+        &f,
+        [
+            Lane::new(&ca, &mut ha, empty(ca.agent), None, &mut fa, 2),
+            Lane::new(&cb, &mut hb, empty(cb.agent), None, &mut fb, 2),
+        ],
+    )
+    .err()
+    .unwrap();
+    assert!(e.contains("baseline"), "{e}");
+}
+
+#[test]
+fn audit_of_two_run_directories_shows_where_the_start_differs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = run_dir(tmp.path(), "a", &mut all_ok(), &[]);
+    let b = run_dir(tmp.path(), "b", &mut all_ok(), &[]);
+    let mut stray = all_ok();
+    stray.bench_entry = Some("Bench stray".into());
+    let c = run_dir(tmp.path(), "c", &mut stray, &[]);
+    let (a, b, c) = (
+        Loaded::read(&a).unwrap(),
+        Loaded::read(&b).unwrap(),
+        Loaded::read(&c).unwrap(),
+    );
+    assert!(a.runs.iter().all(|r| r.fingerprint.is_some()));
+    assert!(rundir::start_differences(&a, &b).is_empty());
+    let d = rundir::start_differences(&a, &c);
+    assert_eq!(d.len(), 3, "{d:?}");
+    assert!(d[0].contains("Bench stray"), "{d:?}");
+}
+
+#[test]
+fn agents_option_makes_two_option_sets() {
+    let p = |a: &[&str]| cli::pair_opts(&Opts::parse(a.iter().map(|x| (*x).to_owned())).unwrap());
+    let [a, b] = p(&["--agents", "reflex,external", "--budget-usd", "1"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(a.get("agent"), Some("reflex"));
+    assert_eq!(b.get("agent"), Some("external"));
+    assert_eq!(b.get("budget-usd"), Some("1"));
+    assert!(a.get("agents").is_none());
+    assert!(p(&["--agent", "reflex"]).unwrap().is_none());
+    for bad in [
+        &["--agents", "reflex"][..],
+        &["--agents", "reflex,reflex"],
+        &["--agents", "reflex,external", "--agent", "reflex"],
+        &["--agents", "reflex,nobody"],
+    ] {
+        assert!(p(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn the_external_reset_runs_before_every_external_task_and_its_status_is_kept() {
+    let mut c = config(AgentKind::External);
+    c.baseline = true;
+    c.external_cost_usd = Some(0.01);
+    let mut host = FakeHost {
+        reset: Some(0),
+        ..FakeHost::default()
+    }
+    .behave("alpha", ok_quickly())
+    .behave("beta", ok_quickly());
+    let r = go(&mut host, &c).unwrap();
+    assert!(r.runs.iter().all(|x| x.success));
+    assert_eq!(
+        host.log.iter().filter(|l| *l == "reset external").count(),
+        2
+    );
+    // After the baseline, before the task's own setup.
+    let reset = host.log.iter().position(|l| l == "reset external").unwrap();
+    let setup = host
+        .log
+        .iter()
+        .position(|l| l == "step open -b com.apple.Notes")
+        .unwrap();
+    let base = host
+        .log
+        .iter()
+        .position(|l| l.starts_with("base "))
+        .unwrap();
+    assert!(base < reset && reset < setup);
+    for x in &r.runs {
+        assert_eq!(x.fingerprint.as_ref().unwrap().external_reset, Some(0));
+    }
+    // A failing reset: setup_failed, never sent.
+    let mut host = FakeHost {
+        reset: Some(3),
+        ..FakeHost::default()
+    }
+    .behave("alpha", ok_quickly())
+    .behave("beta", ok_quickly());
+    let r = go(&mut host, &c).unwrap();
+    assert!(r
+        .runs
+        .iter()
+        .all(|x| x.failure == Some(FailureKind::SetupFailed)));
+    assert!(r.runs[0]
+        .baseline_error
+        .as_deref()
+        .unwrap()
+        .contains("exited with 3"));
+    assert!(!host.log.iter().any(|l| l.starts_with("start ")));
+    // Reflex's runs never run it, and its status does not make two
+    // agents' starts differ.
+    let mut c = config(AgentKind::Reflex);
+    c.baseline = true;
+    let mut host = FakeHost {
+        reset: Some(0),
+        ..FakeHost::default()
+    }
+    .behave("alpha", ok_quickly());
+    go(&mut host, &c).unwrap();
+    assert!(!host.log.iter().any(|l| l == "reset external"));
+    let a = Fingerprint::default();
+    let b = Fingerprint {
+        external_reset: Some(0),
+        ..Fingerprint::default()
+    };
+    assert!(a.same_ground(&b));
+}
+
+#[test]
+fn reflex_tokens_come_from_its_ledger_and_show_next_to_cost() {
+    let ledger = "v1\t100\tclaude-haiku-5-5\t90\t4\t2362\t0\t121\t0.000356\n\
+                  v1\t200\tclaude-haiku-5-5\t190\t4\t523\t1841\t195\t0.000182\n\
+                  v1\t900\tclaude-haiku-5-5\t890\t1\t1\t1\t1\t0.000001\n\
+                  damaged\n";
+    let t = reflex_bench::compare::run::ledger_tokens(ledger, 100, 500);
+    assert_eq!(
+        t,
+        Tokens {
+            calls: 2,
+            input: 8,
+            cache_write: 2885,
+            cache_read: 1841,
+            output: 316
+        }
+    );
+    let mut host = FakeHost::default().behave(
+        "alpha",
+        Behaviour {
+            spend: 0.002,
+            ..ok_quickly()
+        },
+    );
+    let c = config(AgentKind::Reflex);
+    let r = go(&mut host, &c).unwrap();
+    assert_eq!(r.runs[0].tokens.unwrap().calls, 1);
+    let md = report(&[("r.json".into(), r)]).unwrap();
+    assert!(
+        md.contains("| tokens | from its spend ledger: 1 call(s)"),
+        "{md}"
+    );
+}
+
+#[test]
+fn kept_model_output_is_recorded_by_hash_and_triage_classifies_no_action_runs() {
+    use reflex_bench::compare::modelout;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let tasks = tmp.path().join("tagged.yaml");
+    std::fs::write(&tasks, TAGGED).unwrap();
+    let args = |keep: bool, agent: &str| {
+        let mut v: Vec<String> = [
+            "--agent",
+            agent,
+            "--external-cmd",
+            "freefall-test {request}",
+            "--external-cost-usd",
+            "0.01",
+            "--check-cmd",
+            "checker {app} {predicate}",
+            "--i-am-at-the-keyboard",
+            "--budget-usd",
+            "1",
+            "--timeout-s",
+            "1",
+            "--poll-ms",
+            "250",
+            "--settle-ms",
+            "250",
+        ]
+        .map(String::from)
+        .to_vec();
+        v.push("--tasks".into());
+        v.push(tasks.display().to_string());
+        if keep {
+            v.push("--keep-model-output".into());
+        }
+        Opts::parse(v).unwrap()
+    };
+    // Opt-in, and for Reflex only.
+    assert!(
+        !cli::setup(&args(false, "reflex"))
+            .unwrap()
+            .config
+            .keep_model_output
+    );
+    assert!(
+        !cli::setup(&args(true, "external"))
+            .unwrap()
+            .config
+            .keep_model_output
+    );
+    let o = args(true, "reflex");
+    let s = cli::setup(&o).unwrap();
+    assert!(s.config.keep_model_output);
+    assert!(
+        s.config
+            .agent_command
+            .contains("--model-output-file {model_output}"),
+        "{}",
+        s.config.agent_command
+    );
+    let mut host = FakeHost {
+        no_action: true,
+        ..FakeHost::default()
+    };
+    let dir = tmp.path().join("kept");
+    cli::run_into_dir(
+        RunRequest {
+            setup: &s,
+            opts: &o,
+            run_dir: &dir,
+            resume: false,
+            parent: None,
+            out: None,
+        },
+        &mut host,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        host.log
+            .iter()
+            .filter(|l| *l == "model output written")
+            .count(),
+        3
+    );
+    let d = Loaded::read(&dir).unwrap();
+    for r in &d.runs {
+        let m = r.model_output.as_ref().expect("model output recorded");
+        assert!(m.present);
+        assert!(!Path::new(&m.file).is_absolute());
+        let p = dir.join(&m.file);
+        let bytes = std::fs::read(&p).unwrap();
+        assert_eq!(
+            m.sha256.as_deref(),
+            Some(modelout::sha256_hex(&bytes).as_str())
+        );
+        assert_eq!(m.bytes, Some(bytes.len() as u64));
+        let folder = std::fs::metadata(p.parent().unwrap()).unwrap();
+        assert_eq!(folder.permissions().mode() & 0o777, 0o700);
+        let file = std::fs::metadata(&p).unwrap();
+        assert_eq!(file.permissions().mode() & 0o777, 0o600);
+    }
+    // The text is not in the records.
+    let runs = std::fs::read_to_string(dir.join(rundir::RUNS)).unwrap();
+    assert!(!runs.contains("I see no Bench file"), "{runs}");
+    let t = rundir::triage(&d, None);
+    assert!(t.contains("### Proposed no action: 3 run(s)"), "{t}");
+    for k in ["| bare done | 1 |", "| reply | 1 |", "| no plan ran | 1 |"] {
+        assert!(t.contains(k), "{k}\n{t}");
+    }
+    assert!(!t.contains("I see no Bench file"), "{t}");
+    let shown = rundir::triage_with(&d, None, true);
+    assert!(shown.contains("I see no Bench file"), "{shown}");
+
+    // A second attempt in the same folder gets a fresh name, and a file
+    // changed after the run is not classified.
+    let first = dir.join(&d.runs[0].model_output.as_ref().unwrap().file);
+    std::fs::write(&first, "{\"truncated\":false,\"turns\":[]}\n").unwrap();
+    let t = rundir::triage(&Loaded::read(&dir).unwrap(), None);
+    assert!(
+        t.contains("| model output file changed since the run | 1 |"),
+        "{t}"
+    );
+    let mut sink = rundir::RunDir::create(&dir, true).unwrap();
+    let (p, rel) = reflex_bench::compare::run::RunSink::model_output_path(
+        &mut sink,
+        &d.runs[0].task,
+        d.runs[0].repeat,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(rel.ends_with("model-output-2.json"), "{rel}");
+    assert!(!p.exists());
 }

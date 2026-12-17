@@ -60,6 +60,7 @@ read as `pay`). URLs have `%XX` escapes decoded first.
 | Role context (below) | `role-context:<word>` | Allow |
 | Full read (below): reversible phrase, section name on a link or tab, one-word column header | `reversible:<label>`, `navigation:<label>`, `column-header:<word>` | Allow |
 | Text edit (below): `cmd+delete`, `alt+delete`, `ctrl+k` in a read text input | `text-edit:<chord>` | Allow |
+| Newline (below): `return`, `shift+return` or `alt+return` in a document body of TextEdit or Notes | `newline:<chord>` | Allow |
 | Nothing fired | none | Allow |
 
 `countdown_ms` is the configured countdown (default 3000) on Confirm and 0 on
@@ -73,7 +74,10 @@ score would otherwise raise: back-out, role context, full read and text
 edit. None ever sets aside `secure-field` (`Some(true)`), a declared risk, a
 configured extra word, `submit:unknown-effect`, `unknown-target` or
 `context:unknown`; only text edit sets aside a `chord:` or `ctrl-chord:`
-reason, for its own three chords. So on-screen text alone (a label, a role,
+reason, for its own three chords. Apart from these, the newline rule (under
+"Keys and unknown targets") keeps a `return` in a TextEdit or Notes document
+body from raising `submit:unknown-effect` in the first place; it too
+clears nothing when anything else fired. So on-screen text alone (a label, a role,
 an item name) can never trigger one once a risk is declared.
 
 **Back-out.** When the action is `AxPress`, `Click`, `Choose`, or `return` or
@@ -219,6 +223,26 @@ runs a search, which can be run again; on a button-like role (`Button`,
 presses that element, and the word rules read its label exactly as for a
 click. A text input with a known label still confirms: in a message box,
 return sends whatever the default button says.
+
+**Newline.** One more narrow case, through `SafetyGate::assess_in` only
+(it needs the bundle id of `GateContext`): `return`, `shift+return` or
+`alt+return` (never with `cmd` or `ctrl`, so never `ctrl+m` or `ctrl+j`) is
+allowed with `newline:<chord>` when every one of these holds: the app is on
+`NEWLINE_RETURN_BUNDLE_IDS` (`com.apple.TextEdit`, `com.apple.Notes`); the
+target is native, which needs the whole path from the window to the focus
+read with no web area on it (a partial read gives `in_web_area: None`); the
+focus is a `TextArea` known not secure; `context` is `Some("")`, so the
+window was read and the focus sits in no sheet, dialog, alert or popover; no
+default button is reported (`target_label` unknown); no risk is declared;
+and nothing else fired. It is an allow list on purpose: in Messages, Slack,
+Discord, Mail and other chat or mail apps a text area and `return` send, and
+the gate gets nothing else that tells a message composer from a document.
+Anything not on the list, or any fact unknown, keeps `submit:unknown-effect`.
+
+`return` in a browser's address field still confirms: the gate is given
+neither the field's identifier nor the URL it holds, so it can neither tell
+the address field from a form field nor apply the URL checks an `Open`
+gets.
 
 `space` types in a text input (role context may relax it there) and presses
 anything else: then the word rules read `target_label`, and with no label it

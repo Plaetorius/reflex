@@ -29,6 +29,8 @@ pub(crate) struct Fake {
     pub(crate) anon: bool,
     /// Read as `AXEnabled = false`.
     pub(crate) disabled: bool,
+    /// Read as `AXPosition` and `AXSize`.
+    pub(crate) frame: Option<reflex_types::NodeFrame>,
 }
 
 thread_local! {
@@ -76,6 +78,7 @@ impl Element for Fake {
             identifier: (!self.anon).then(|| format!("e{}", self.id)),
             enabled: self.disabled.then_some(false),
             selected: None,
+            frame: self.frame,
             children: if self.fail_children {
                 Err("timed out".into())
             } else {

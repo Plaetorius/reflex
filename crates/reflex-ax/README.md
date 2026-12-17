@@ -212,10 +212,15 @@ The accessibility layer of Reflex and its model-free checker.
     - Cost per level of the path: one read per live child; with
       look-alikes, up to 64 more reads, plus value reads, per look-alike.
       All of it counts against `max_nodes`.
-  - On the first read of a process, `AXManualAccessibility` is set to true.
-    Electron and Chromium apps otherwise build their tree lazily. Apps that
-    do not know the attribute refuse it, and the refusal is ignored.
-    `AXEnhancedUserInterface` is not set.
+  - For an app that is not Apple's, the first full snapshot of a process
+    sets `AXManualAccessibility` to true first (not quick checks or menu
+    reads). When a snapshot still comes back sparse (a web area with under
+    3 descendants, or a window with under 8), once per process: if the app
+    did not support that attribute, `AXEnhancedUserInterface` (it can change
+    window animation in some apps), and once a switch is set the tree is
+    read again, at most 4 times 150 ms apart, until it is not sparse. A
+    refusal is a quiet no-op. `MacAxConfig::wake_web_content` (default
+    true) turns it all off. See `src/web.rs`.
   - Every tree carries `pid`, the process it was read from. A sink acting on
     what a tree showed must act on `tree.pid` and refuse when its own
     resolution differs.

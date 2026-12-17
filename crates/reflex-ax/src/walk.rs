@@ -5,7 +5,7 @@
 //! never asks a secure element for its value, and records every place where
 //! the tree is incomplete as a [`Cut`]. A snapshot with any cut is partial.
 
-use reflex_types::{AxNode, Selector};
+use reflex_types::{AxNode, NodeFrame, Selector};
 use std::fmt;
 use std::rc::Rc;
 use std::time::Instant;
@@ -22,6 +22,10 @@ pub(crate) struct Read<E> {
     pub identifier: Option<String>,
     pub enabled: Option<bool>,
     pub selected: Option<bool>,
+    /// `AXPosition` and `AXSize`, when both were read. A failed read of
+    /// either is not in `failed`: a frame decides nothing about safety or
+    /// completeness, so its absence is never a cut.
+    pub frame: Option<NodeFrame>,
     /// Children in document order, or the error that kept them unread.
     pub children: Result<Vec<E>, String>,
     /// Attributes whose read failed with a real error (a timeout, an
@@ -218,6 +222,7 @@ pub(crate) fn node_of<E>(read: &Read<E>) -> AxNode {
     node.enabled = read.enabled.unwrap_or(true);
     node.selected = read.selected.unwrap_or(false);
     node.secure = secure;
+    node.frame = read.frame;
     node
 }
 
@@ -1122,5 +1127,16 @@ mod tests {
             tree.focused_node().unwrap().identifier.as_deref(),
             Some("e2")
         );
+    }
+
+    #[test]
+    fn a_frame_read_with_the_element_is_on_its_node_and_a_missing_one_is_no_cut() {
+        let mut root = app();
+        let frame = NodeFrame::from_points(10.0, 20.0, 300.0, 200.0);
+        root.children[0].frame = frame;
+        let (tree, cuts) = walk(root, NO_FOCUS, limits(40, 1000)).unwrap();
+        assert!(cuts.is_empty());
+        assert_eq!(tree.children[0].frame, frame);
+        assert_eq!(tree.frame, None, "the app reported none");
     }
 }

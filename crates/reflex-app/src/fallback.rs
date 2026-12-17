@@ -21,11 +21,34 @@ pub fn step_loop_planner(
     provider: Arc<dyn LlmProvider>,
     store: Option<Arc<dyn Store>>,
 ) -> Arc<TextPlanner> {
-    let planner = TextPlanner::new(provider, PlannerConfig::step_loop());
+    step_loop_planner_with(provider, store, PlannerConfig::step_loop())
+}
+
+/// [`step_loop_planner`] with its configuration given: the fallback builds
+/// it from [`planner_config`].
+pub fn step_loop_planner_with(
+    provider: Arc<dyn LlmProvider>,
+    store: Option<Arc<dyn Store>>,
+    config: PlannerConfig,
+) -> Arc<TextPlanner> {
+    let planner = TextPlanner::new(provider, config);
     Arc::new(match store {
         Some(s) => planner.with_store(s),
         None => planner,
     })
+}
+
+/// The planner's configuration for `cfg`: [`PlannerConfig::step_loop`]
+/// with the planning list (`plan_apps`: a plan that moves to another
+/// allowed app reads that app's tree) and, for a one-shot run that asked
+/// for it (`reflex run --model-output-file`), the model's raw output kept
+/// in memory for the caller.
+pub fn planner_config(cfg: &FallbackConfig, keep_model_output: bool) -> PlannerConfig {
+    PlannerConfig {
+        plan_apps: Some(cfg.plan_apps.clone()),
+        keep_model_output,
+        ..PlannerConfig::step_loop()
+    }
 }
 
 /// The stats of `planner`'s last request.
@@ -41,6 +64,35 @@ pub fn stats_of(planner: &Arc<TextPlanner>) -> PlanStatsSource {
 pub fn plan_allowed(plan_apps: &[String], app: Option<&AppId>, map_bundle: Option<&str>) -> bool {
     // The planner's own rule, so the app and the planner never disagree.
     reflex_plan::plan_allowed(plan_apps, app, map_bundle)
+}
+
+/// The app one step of a plan acts on, as the plan moves between apps:
+///
+/// - a launch acts on the app it launches (`resolve` turns a name into its
+///   bundle id), and only when step planning is allowed there (`allowed`):
+///   otherwise `Err` with that app, and nothing is run;
+/// - any other step acts on the app in front (`front`) when it is allowed
+///   there, else on the app the plan acted on last (`current`): a tree is
+///   only ever read from, and a step only sent to, an allowed app.
+pub fn step_app(
+    action: &reflex_types::StepAction,
+    front: Option<AppId>,
+    current: Option<&AppId>,
+    allowed: &dyn Fn(&AppId) -> bool,
+    resolve: &dyn Fn(&str) -> AppId,
+) -> Result<Option<AppId>, AppId> {
+    if let reflex_types::StepAction::Launch(name) = action {
+        let app = resolve(name);
+        return if allowed(&app) {
+            Ok(Some(app))
+        } else {
+            Err(app)
+        };
+    }
+    match front {
+        Some(f) if allowed(&f) => Ok(Some(f)),
+        _ => Ok(current.cloned()),
+    }
 }
 
 /// One line of a step plan's stats, for the engine's log (stderr): counts
@@ -134,6 +186,18 @@ pub fn build(cfg: &FallbackConfig) -> Fallback {
 /// [`build`], with the store the step planner reads app maps and URL
 /// schemes from.
 pub fn build_with_store(cfg: &FallbackConfig, store: Option<Arc<dyn Store>>) -> Fallback {
+    build_with(cfg, store, false)
+}
+
+/// [`build_with_store`]; `keep_model_output` keeps the planner's raw
+/// output per request ([`planner_config`]), for `reflex run
+/// --model-output-file` only.
+pub fn build_with(
+    cfg: &FallbackConfig,
+    store: Option<Arc<dyn Store>>,
+    keep_model_output: bool,
+) -> Fallback {
+    let config = planner_config(cfg, keep_model_output);
     match cfg.provider {
         FallbackProvider::None => Fallback {
             planner: None,
@@ -144,8 +208,8 @@ pub fn build_with_store(cfg: &FallbackConfig, store: Option<Arc<dyn Store>>) -> 
             plan_stats: None,
             learn: None,
         },
-        FallbackProvider::Anthropic => anthropic(cfg, store),
-        FallbackProvider::OpenaiCompatible => openai_compatible(cfg, store),
+        FallbackProvider::Anthropic => anthropic(cfg, store, config),
+        FallbackProvider::OpenaiCompatible => openai_compatible(cfg, store, config),
     }
 }
 
@@ -196,7 +260,11 @@ fn none_with(note: String) -> Fallback {
 /// Mac. No routine pick and no spoken forms: those are Claude's. Its key,
 /// for a server off this Mac, comes from the Keychain only.
 #[cfg(feature = "openai")]
-fn openai_compatible(cfg: &FallbackConfig, store: Option<Arc<dyn Store>>) -> Fallback {
+fn openai_compatible(
+    cfg: &FallbackConfig,
+    store: Option<Arc<dyn Store>>,
+    config: PlannerConfig,
+) -> Fallback {
     use reflex_plan::openai::OpenAiProvider;
     let c = &cfg.openai_compatible;
     let oc = openai_config(c);
@@ -229,7 +297,7 @@ fn openai_compatible(cfg: &FallbackConfig, store: Option<Arc<dyn Store>>) -> Fal
     };
     let local = provider.config().is_local();
     let provider = Arc::new(provider);
-    let planner = step_loop_planner(provider.clone(), store);
+    let planner = step_loop_planner_with(provider.clone(), store, config);
     let guard = provider.guard().clone();
     let learn = crate::learn::LearnSource {
         provider: provider.clone(),
@@ -259,7 +327,11 @@ fn openai_compatible(cfg: &FallbackConfig, store: Option<Arc<dyn Store>>) -> Fal
 }
 
 #[cfg(not(feature = "openai"))]
-fn openai_compatible(cfg: &FallbackConfig, _store: Option<Arc<dyn Store>>) -> Fallback {
+fn openai_compatible(
+    cfg: &FallbackConfig,
+    _store: Option<Arc<dyn Store>>,
+    _config: PlannerConfig,
+) -> Fallback {
     none_with(format!(
         "fallback {} is configured but this build has no OpenAI-compatible transport: \
          rebuild with --features openai",
@@ -285,10 +357,7 @@ pub fn data_flow(config: &crate::config::Config) -> reflex_plan::DataFlowConfig 
             openai_config(&f.openai_compatible),
         )),
     };
-    let planner_config = PlannerConfig {
-        plan_apps: Some(f.plan_apps.clone()),
-        ..PlannerConfig::step_loop()
-    };
+    let planner_config = planner_config(f, false);
     let instructions = !config.instructions.trim().is_empty()
         || config.app_notes.values().any(|n| !n.trim().is_empty());
     reflex_plan::DataFlowConfig {
@@ -327,7 +396,11 @@ fn steps_note(cfg: &FallbackConfig) -> String {
 }
 
 #[cfg(feature = "anthropic")]
-fn anthropic(cfg: &FallbackConfig, store: Option<Arc<dyn Store>>) -> Fallback {
+fn anthropic(
+    cfg: &FallbackConfig,
+    store: Option<Arc<dyn Store>>,
+    config: PlannerConfig,
+) -> Fallback {
     use reflex_plan::anthropic::{default_key_source, AnthropicConfig, AnthropicProvider};
     let model = model_of(cfg);
     let provider =
@@ -346,7 +419,7 @@ fn anthropic(cfg: &FallbackConfig, store: Option<Arc<dyn Store>>) -> Fallback {
             }
         };
     let provider = Arc::new(provider);
-    let planner = step_loop_planner(provider.clone(), store);
+    let planner = step_loop_planner_with(provider.clone(), store, config);
     let guard = provider.guard().clone();
     let learn = crate::learn::LearnSource {
         provider: provider.clone(),
@@ -389,7 +462,11 @@ impl crate::vocab::SpokenFormsSource for AnthropicForms {
 }
 
 #[cfg(not(feature = "anthropic"))]
-fn anthropic(cfg: &FallbackConfig, _store: Option<Arc<dyn Store>>) -> Fallback {
+fn anthropic(
+    cfg: &FallbackConfig,
+    _store: Option<Arc<dyn Store>>,
+    _config: PlannerConfig,
+) -> Fallback {
     Fallback {
         planner: None,
         vocab_planner: None,
@@ -543,5 +620,61 @@ mod tests {
         let cfg = FallbackConfig::default();
         assert!(!cfg.plan_steps);
         assert!(cfg.plan_apps.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod step_app_tests {
+    use super::step_app;
+    use reflex_types::{AppId, StepAction};
+
+    fn allowed(a: &AppId) -> bool {
+        matches!(a.as_str(), "com.example.notes" | "com.example.browser")
+    }
+
+    fn resolve(name: &str) -> AppId {
+        AppId::from(match name {
+            "Browser" => "com.example.browser",
+            other => other,
+        })
+    }
+
+    #[test]
+    fn a_plan_follows_the_app_it_moves_to_among_allowed_apps() {
+        let notes = AppId::from("com.example.notes");
+        let browser = AppId::from("com.example.browser");
+        let other = AppId::from("com.example.other");
+        let at = |action: StepAction, front: Option<&AppId>, current: Option<&AppId>| {
+            step_app(&action, front.cloned(), current, &allowed, &resolve)
+        };
+        // A launch acts on the launched app, by name or bundle id.
+        assert_eq!(
+            at(
+                StepAction::Launch("Browser".into()),
+                Some(&notes),
+                Some(&notes)
+            ),
+            Ok(Some(browser.clone()))
+        );
+        // Then the app in front, once it is there.
+        let key = StepAction::Press("cmd+l".into());
+        assert_eq!(
+            at(key.clone(), Some(&browser), Some(&browser)),
+            Ok(Some(browser.clone()))
+        );
+        // An app off the list in front: the plan stays where it was.
+        assert_eq!(
+            at(key.clone(), Some(&other), Some(&notes)),
+            Ok(Some(notes.clone()))
+        );
+        // A launch of an app off the list is refused.
+        assert_eq!(
+            at(
+                StepAction::Launch("com.example.other".into()),
+                Some(&notes),
+                Some(&notes)
+            ),
+            Err(other)
+        );
     }
 }

@@ -265,15 +265,14 @@ fn the_realtime_loop_runs_the_fixture_task_and_never_sends_a_frame_of_a_password
 #[test]
 fn the_realtime_backend_has_the_text_backends_strict_rules() {
     let p = scripted();
+    // One invalid line per turn: the rest of a turn after one is skipped.
+    p.push_turn(turn(&["Sure, here you go:"]));
+    p.push_turn(turn(&[FOCUS])); // before the goal
+    p.push_turn(turn(&[GOAL, r#"{"action": {"press": "cmd+k"}}"#]));
     p.push_turn(turn(&[
-        "Sure, here you go:",
-        FOCUS, // before the goal
-        GOAL,
-        r#"{"action": {"press": "cmd+k"}}"#,
         r#"{"action": {"press": "cmd+k"}, "expect": "focused(id=search)", "check": "model"}"#,
-        DONE, // the goal does not hold
     ]));
-    p.push_turn(turn(&[DONE]));
+    p.push_turn(turn(&[DONE])); // the goal does not hold
     p.push_turn(turn(&[DONE]));
     let x = RealtimePlanner::new(
         Arc::new(p.clone()),

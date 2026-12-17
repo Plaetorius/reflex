@@ -309,8 +309,9 @@ fn a_risky_step_stops_for_confirmation_even_when_the_model_calls_it_safe() {
 #[test]
 fn garbage_from_the_model_never_reaches_the_executor() {
     let p = ScriptedProvider::new();
+    // The rest of a turn after an invalid line is skipped: one per turn.
+    p.push_turn(turn(&["Sure! Here is the plan:", FOCUS]));
     p.push_turn(turn(&[
-        "Sure! Here is the plan:",
         r#"{"action": {"teleport": "Maria"}, "expect": "focused(id=search)"}"#,
         FOCUS,
     ]));
@@ -332,7 +333,9 @@ fn garbage_from_the_model_never_reaches_the_executor() {
 #[test]
 fn steps_without_expect_with_a_model_check_or_before_the_goal_are_refused() {
     let p = ScriptedProvider::new();
-    p.push_turn(turn(&[
+    // One line per turn: the rest of a turn after an invalid line is
+    // skipped.
+    for line in [
         FOCUS, // before the goal
         r#"{"goal": "window.title contains {person}"}"#,
         GOAL_MARIA,
@@ -341,24 +344,27 @@ fn steps_without_expect_with_a_model_check_or_before_the_goal_are_refused() {
         r#"{"action": {"press": "cmd+k"}, "expect": "focused(id=search)", "check": "model"}"#,
         r#"{"action": {"press": "cmd+k"}, "expect": "focused(id=search)", "check": "unchecked"}"#,
         r#"{"action": {"choose": "Maria Garcia"}, "expect": "focused(id=search)", "via": "decide"}"#,
-        r#"{"goal": "focused(id=search)"}"#,
+        r#"{"goal": "focused(id=search)"}"#, // a different goal: not taken
         r#"{"action": {"press": "cmd+k"}, "expect": "focused(id=search)", "bogus": 1}"#,
-    ]));
+    ] {
+        p.push_turn(turn(&[line]));
+    }
     let config = PlannerConfig {
         max_invalid_lines: 100,
+        max_turns: 20,
         ..PlannerConfig::step_loop()
     };
     let w = world();
     let r = run(&p, config, w.clone(), false, "open Maria");
     assert!(r.log.steps.is_empty(), "{:?}", r.log.steps);
     let stats = r.planner.last_stats();
-    assert_eq!(stats.invalid_lines, 9, "{:?}", stats.rejections);
+    assert_eq!(stats.invalid_lines, 8, "{:?}", stats.rejections);
+    assert_eq!(stats.goals_kept, 1);
     let all = stats.rejections.join("\n");
     assert!(all.contains("before the first step"));
     assert!(all.contains("every step needs \"expect\""));
     assert!(all.contains("no model decides"));
     assert!(all.contains("via"));
-    assert!(all.contains("second goal"));
     assert!(all.contains("literal values"));
     // The goal never held: the request fails rather than claiming success.
     assert!(
@@ -700,15 +706,11 @@ fn turn_sizes_for_a_200_element_tree() {
 #[test]
 fn a_goal_only_the_source_can_answer_is_refused() {
     let p = ScriptedProvider::new();
+    p.push_turn(turn(&[r#"{"goal": "window.minimized"}"#]));
     p.push_turn(turn(&[
-        r#"{"goal": "window.minimized"}"#,
         r#"{"goal": "!hidden(fixture) && exists(id=search)"}"#,
-        GOAL_MARIA,
-        FOCUS,
-        TYPE_MARIA,
-        OPEN_ROW,
-        DONE,
     ]));
+    p.push_turn(turn(&[GOAL_MARIA, FOCUS, TYPE_MARIA, OPEN_ROW, DONE]));
     let config = PlannerConfig {
         max_invalid_lines: 100,
         ..PlannerConfig::step_loop()

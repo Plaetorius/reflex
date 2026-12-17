@@ -85,8 +85,7 @@ pub fn offerable(r: &Routine) -> bool {
 /// away ([`auto_run`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AsksFirst {
-    /// Not active, not reversible, or irreversible by its verb or frame
-    /// (a menu routine is irreversible: it asks on first use).
+    /// Not active, not reversible, or irreversible by its verb or frame.
     Irreversible,
     /// A step declares a risk, or is a built-in action the executor gives
     /// one.
@@ -105,6 +104,26 @@ pub enum AsksFirst {
     SeveralParts,
     /// A slot value is not in the user's own words.
     InventedSlot,
+    /// A routine generated from an app's menu bar: it asks on first use.
+    MenuItem,
+}
+
+impl AsksFirst {
+    /// True when the question is only whether the pick does what was said
+    /// (it types text the model chose, fills a slot with other words, does
+    /// one part of several, or presses a menu item never run before), not
+    /// whether a step is risky. With step planning allowed, such a request
+    /// is planned instead of asked: every planned step goes through the
+    /// gate on its own, so nothing risky runs unasked either way.
+    pub fn plannable(&self) -> bool {
+        matches!(
+            self,
+            AsksFirst::TypesText
+                | AsksFirst::InventedSlot
+                | AsksFirst::SeveralParts
+                | AsksFirst::MenuItem
+        )
+    }
 }
 
 /// Gate reasons that only say what is not known before the run (the label
@@ -151,11 +170,12 @@ pub fn auto_run(
     if has_several_parts(request) {
         return Err(AsksFirst::SeveralParts);
     }
-    if routine.status != Status::Active
-        || !routine.reversible
-        || irreversible
-        || crate::menus::is_menu_routine(routine)
-    {
+    // A menu routine is stored irreversible with the declared risk `menu`
+    // (asked on first use): its own reason, before the general one.
+    if routine.status == Status::Active && crate::menus::is_menu_routine(routine) {
+        return Err(AsksFirst::MenuItem);
+    }
+    if routine.status != Status::Active || !routine.reversible || irreversible {
         return Err(AsksFirst::Irreversible);
     }
     if routine
@@ -295,7 +315,10 @@ const PARAPHRASE_WORDS: &[&str] = &[
 /// slot value the model gave. A paraphrase swaps words, so the words left
 /// are offset by the number of content words of the closest trigger the
 /// request does not use ("zoom my calendar all the way out so I can see the
-/// whole year" for "calendar year view": "zoom" for "view").
+/// whole year" for "calendar year view": "zoom" for "view"). A word that
+/// names another app is left out even when a trigger uses it, unless the
+/// request also names the routine's own app ("search my notes for …" is
+/// not a pick of Obsidian's vault search).
 pub fn uncovered(
     request: &str,
     routine: &Routine,
@@ -377,7 +400,28 @@ pub fn uncovered(
         })
         .min()
         .unwrap_or(0);
-    extra.into_iter().skip(swapped).collect()
+    let mut out: Vec<String> = extra.into_iter().skip(swapped).collect();
+    // A word that names another app ("notes" for a routine of Obsidian)
+    // is never covered by the routine's triggers, even when one of them
+    // happens to use it ("… across my obsidian notes"), unless the request
+    // also names the routine's own app.
+    let own = |w: &str| {
+        app_ids.iter().any(|id| {
+            normalize(id).iter().any(|n| n == w)
+                || apps
+                    .names(id)
+                    .iter()
+                    .any(|n| normalize(n).iter().any(|k| k == w))
+        })
+    };
+    if !asked.iter().any(|w| own(w)) {
+        for w in &asked {
+            if apps.knows(w) && !own(w) && !out.contains(w) {
+                out.push(w.clone());
+            }
+        }
+    }
+    out
 }
 
 /// Every word, lowercased, punctuation dropped (stop words kept: a slot
@@ -770,5 +814,32 @@ mod coverage_tests {
             ),
             ["budget"]
         );
+    }
+
+    fn obsidian_search() -> Routine {
+        match reflex_store::parse_yaml(include_str!("../../../maps/obsidian.yaml")).unwrap() {
+            reflex_store::YamlDoc::Map(m) => m.routines,
+            reflex_store::YamlDoc::Routines(r) => r,
+        }
+        .into_iter()
+        .find(|r| r.id.as_str() == "obsidian.search_vault")
+        .unwrap()
+    }
+
+    #[test]
+    fn a_pick_in_another_app_than_the_one_named_leaves_the_app_out() {
+        let r = obsidian_search();
+        let mut apps = AppNames::new();
+        apps.add("Notes", &["com.apple.Notes", "notes", "apple notes"]);
+        apps.add("Obsidian", &["md.obsidian", "obsidian"]);
+        let values = BTreeMap::from([("query".to_owned(), "kiwi jam".to_owned())]);
+        let sentence = crate::everyday::sentence(&r, &SlotValues::new(), &apps, "");
+        let left = |request: &str| uncovered(request, &r, &sentence, &values, &apps);
+        // "notes" names Apple Notes; one of the vault search's triggers
+        // uses the word, but the request is not about Obsidian.
+        assert_eq!(left("er find kiwi jam in my notes please"), ["notes"]);
+        // Named together with Obsidian, "notes" is just a word.
+        assert!(left("look for kiwi jam across my obsidian notes").is_empty());
+        assert!(left("search obsidian for kiwi jam").is_empty());
     }
 }

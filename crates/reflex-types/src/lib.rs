@@ -10,8 +10,10 @@
 //!   [`std::sync::mpsc`] channels, and long calls take a [`CancelToken`].
 //! - Platform code sits behind [`AxSource`], [`InputSink`] and [`KillSwitch`],
 //!   so Windows and Linux can follow macOS.
-//! - Nothing here can hold a screen coordinate. Elements are addressed by
-//!   [`Selector`] only.
+//! - Nothing here that is stored can hold a screen coordinate. Elements are
+//!   addressed by [`Selector`] only. The one coordinate type,
+//!   [`NodeFrame`] on [`AxNode::frame`], is transient read data: it has no
+//!   serde implementation and its field is skipped by serde.
 //! - Text read from the screen is untrusted. Slot values are substituted into
 //!   a [`Predicate`] after it is parsed, never before.
 #![forbid(unsafe_code)]
@@ -80,7 +82,7 @@ pub use slots::{Missing, Resolve, SlotSpec, SlotType, SlotValue, SlotValues};
 pub use store::{Store, StoreError};
 pub use template::{placeholders, render, render_url, tokens, TemplateError, Token};
 pub use trace::{Trace, TraceStep};
-pub use tree::{AxNode, AxTree, Selector};
+pub use tree::{AxNode, AxTree, NodeFrame, Selector};
 pub use vocab::{
     Alias, AliasOrigin, Correction, CorrectionRecord, CorrectionRule, Term, TermSource,
 };

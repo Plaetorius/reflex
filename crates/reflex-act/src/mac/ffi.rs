@@ -23,6 +23,11 @@ pub type CFNumberType = isize;
 
 pub type AXUIElementRef = *const c_void;
 pub type AXErrorCode = i32;
+pub type AXValueType = u32;
+/// `kAXValueCGPointType`.
+pub const kAXValueCGPointType: AXValueType = 1;
+/// `kAXValueCGSizeType`.
+pub const kAXValueCGSizeType: AXValueType = 2;
 
 pub type CGEventRef = *mut c_void;
 pub type CGEventSourceRef = *mut c_void;
@@ -170,6 +175,9 @@ extern "C" {
     ) -> AXErrorCode;
     pub fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXErrorCode;
     pub fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, seconds: f32) -> AXErrorCode;
+    pub fn AXValueCreate(kind: AXValueType, value: *const c_void) -> CFTypeRef;
+    pub fn AXValueGetValue(value: CFTypeRef, kind: AXValueType, out: *mut c_void) -> Boolean;
+    pub fn AXValueGetTypeID() -> CFTypeID;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -224,6 +232,8 @@ extern "C" {
     ) -> CFArrayRef;
     pub fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CGRect)
         -> bool;
+    pub fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
+    pub fn CGDisplayBounds(display: u32) -> CGRect;
 }
 
 /// An owned Core Foundation reference, released on drop.

@@ -369,7 +369,7 @@ reflex-bench compare A.json B.json                           (unchanged: two `re
     the loader refuses a name, app, chord or note text that starts with
     `-`. It does nothing when the item is absent, or when
     `unless_menu` names an item that is there (the state is already
-    right, for example "Hide Folders");
+    right, for example "Hide Sidebar");
   - `key: {app, chord}` presses a documented shortcut such as `cmd+1`,
     for when no menu item exists;
   - `wait_until: {check, app, timeout_ms}` polls the check command until
@@ -436,6 +436,69 @@ reflex-bench compare A.json B.json                           (unchanged: two `re
   `--external-cost-usd` per task, or unknown with `--cost-unknown`. Before
   each run it stops when the spend so far, plus the next run's estimate,
   would pass `--budget-usd`.
+- **The same starting ground** (`src/compare/baseline.rs`): before every
+  task run, whichever agent, the runner applies a fixed baseline, then the
+  task's setup. The baseline:
+  - closes the bench's TextEdit documents without saving (`close saving
+    no`, so no save sheet can appear). The bench's documents are files in
+    the bench folder, and untitled documents that were not open when the
+    run began. Every other document is left open and counted in the
+    left-for-human list;
+  - quits Safari (only the bench uses it) and System Settings;
+  - closes the Finder windows and empties the bench folder except `Bench
+    vault`. Entries are checked under the resolved folder; a link is
+    removed, never followed;
+  - brings Finder to the front;
+  - then waits, at most 10 s (a setting), until a fingerprint shows the
+    state above. If it does not, the run is `setup_failed` with the reason.
+
+  Notes, Calendar and Obsidian are never quit. After setup, each run
+  records its `fingerprint` (front app, window count of each bench app,
+  bench folder entries with the marker written `{mark}`).
+  `compare audit A B` lists task runs whose fingerprints differ.
+
+  Every osascript call has a hard 10 s limit. If TextEdit does not answer,
+  it is stopped, and its saved window state removed, only when the last
+  reading showed nothing but bench documents open; otherwise the baseline
+  fails and says why.
+
+  The external agent's own saved state is not part of the baseline.
+  `--external-reset-cmd <cmd>` (a template like `--external-cmd`, with no
+  shell; masked in records) runs before every external task run, after
+  the baseline, with the same 10 s limit. A non-zero exit, a signal or a
+  timeout makes the run `setup_failed`. Its exit status is kept in the
+  fingerprint as `external_reset`, but is left out when comparing two
+  starts.
+- **Tokens**: each Reflex run records the token counts of the spend-ledger
+  lines inside its agent window (`tokens`). `compare report` shows tokens
+  for both sides next to cost; the external agent's come from its logs and
+  its cost there is labelled a lower bound, with the turns it could not
+  count.
+- **Model output** (opt-in): `compare run --keep-model-output` gives each
+  Reflex task run `reflex run --model-output-file` with a new path in its
+  artifacts folder (folder 0700, file 0600, written by Reflex; a taken name
+  gets a number). The record keeps the file's name, whether it was there
+  and its SHA-256, never the text. `compare triage` classifies the failed
+  runs whose output says "proposed no action" by the model's last turn: no
+  plan ran, empty turn, bare done, reply, other (or not kept, missing,
+  changed since the run). The text is printed only with
+  `compare triage --show-model-output`.
+- **Interleaved runs**: `compare run --agents reflex,external` runs both
+  agents task by task, back to back, each from the baseline. Who goes
+  first alternates from one task run to the next. The budget is shared:
+  either lane stops both. It writes two run directories (`--run-dir D`
+  gives `D-reflex` and `D-external`).
+- **`compare tidy --i-am-at-the-keyboard`**: the baseline once, then Notes
+  and Calendar hidden. `compare run` and `check-tasks` do the same when
+  they end. Untitled TextEdit documents are never closed by `tidy` alone,
+  since whose they are cannot be told.
+- **Cost from the external agent's own logs** (`src/compare/logcost.rs`):
+  given run directories, `compare report` also sums the `input_tokens`
+  and `output_tokens` of every `turn_done` line in the kept external logs
+  (Freefall's session JSON lines), prices them with the listed card of
+  the model its `session` line names (`reflex_plan::anthropic::PriceCard`),
+  and says what it could not count: unfinished turns and missing output
+  counts. The logs carry no cache counts, so input is priced uncached.
 - **Run directory** (`--run-dir`; default
   `target/reflex-bench/compare/runs/<UTC time>-<agent>/`), self-contained:
   - `manifest.json`: tool version and commit, the task file's SHA-256,

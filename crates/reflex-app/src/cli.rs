@@ -70,6 +70,12 @@ Options:
                          learned phrase, learner off whatever learn.enabled
                          says, no exemplar, no remembered yes); the request
                          log is still written
+  --model-output-file PATH
+                         with `run` only: keep the planner's raw output and
+                         write it after the request to PATH as JSON
+                         ({\"turns\": [...], \"truncated\": false}); a new file,
+                         mode 0600, never over an existing file or through
+                         a link; nothing of it goes to stdout or the logs
   --allow-socket-real    with `serve`: a request from the engine socket that
                          asks for real input gets it (default: every request
                          from the socket is a dry run)
@@ -109,6 +115,9 @@ pub struct Options {
     /// `--allow-socket-real`: a request from the engine socket may ask for
     /// real input (see [`crate::socket`]).
     pub allow_socket_real: bool,
+    /// `--model-output-file`: `run` keeps the planner's raw output and
+    /// writes it there after the request ([`write_model_output`]).
+    pub model_output_file: Option<PathBuf>,
     /// The command and its arguments.
     pub command: Vec<String>,
 }
@@ -130,6 +139,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         no_speech: false,
         no_learn: false,
         allow_socket_real: false,
+        model_output_file: None,
         command: Vec::new(),
     };
     let mut it = args.iter();
@@ -148,6 +158,11 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--allow-socket-real" => o.allow_socket_real = true,
             "--out" => {
                 o.out = Some(PathBuf::from(it.next().ok_or("--out needs a path")?));
+            }
+            "--model-output-file" => {
+                o.model_output_file = Some(PathBuf::from(
+                    it.next().ok_or("--model-output-file needs a path")?,
+                ));
             }
             "--target" => {
                 o.target = match it.next().map(String::as_str) {
@@ -176,6 +191,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     }
     if o.real && o.dry {
         return Err("--real and --dry exclude each other".into());
+    }
+    if o.model_output_file.is_some() && o.command.first().map(String::as_str) != Some("run") {
+        return Err("--model-output-file is for `run` only".into());
     }
     Ok(o)
 }
@@ -402,6 +420,8 @@ struct Built {
     session: Session,
     world: Option<Arc<FixtureWorld>>,
     last: Arc<std::sync::Mutex<Option<Status>>>,
+    /// The step planner's stats, for `--model-output-file`.
+    plan_stats: Option<fallback::PlanStatsSource>,
 }
 
 fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Built, String> {
@@ -455,12 +475,17 @@ fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Bui
             return Err("--target mac needs macOS".into());
         }
     };
-    let fb = fallback::build_with_store(&config.fallback, parts.loader.store());
+    let fb = fallback::build_with(
+        &config.fallback,
+        parts.loader.store(),
+        o.model_output_file.is_some(),
+    );
     if config.fallback.provider != crate::config::FallbackProvider::None {
         eprintln!("note: {}", fb.note);
     }
     parts.planner = fb.step_planner(&config.fallback);
     parts.plan_stats = fb.step_stats(&config.fallback);
+    let plan_stats = parts.plan_stats.clone();
     parts.plan_apps = config.fallback.plan_apps.clone();
     parts.picker = fb.picker.clone();
     parts.pick_auto_run = config.pick_auto_run;
@@ -485,6 +510,7 @@ fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Bui
         session,
         world,
         last,
+        plan_stats,
     })
 }
 
@@ -503,6 +529,39 @@ fn fixture_state(world: &FixtureWorld) -> String {
         m.status(),
         world.sent_messages().len()
     )
+}
+
+/// Writes the planner's raw output of the request (`--model-output-file`)
+/// to `path` as JSON: `{"turns": ["<turn 1>", ...], "truncated": false}`,
+/// empty `turns` when no plan ran. The file is new (an existing file or a
+/// symbolic link at `path` is refused: never overwritten, never followed)
+/// and readable by this user only (mode 0600). The text is the model's and
+/// may quote the screen: it goes to this file only.
+pub fn write_model_output(
+    path: &std::path::Path,
+    out: Option<&reflex_plan::ModelOutput>,
+) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let json = serde_json::json!({
+        "turns": out.map(|o| o.turns.clone()).unwrap_or_default(),
+        "truncated": out.is_some_and(|o| o.truncated),
+    });
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        // O_CREAT | O_EXCL: fails on any existing entry, a link included,
+        // without following it.
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => "the file already exists".to_owned(),
+            _ => format!("cannot create the file: {e}"),
+        })?;
+    let text = serde_json::to_string(&json).map_err(|e| e.to_string())?;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.write_all(b"\n"))
+        .map_err(|e| format!("cannot write the file: {e}"))
 }
 
 fn one_request(b: &mut Built, text: &str) -> bool {
@@ -558,7 +617,17 @@ pub fn main(args: &[String]) -> i32 {
                 }
             };
             println!("{}", mode_banner(b.session.mode()));
-            if one_request(&mut b, &text) {
+            let done = one_request(&mut b, &text);
+            if let Some(path) = &o.model_output_file {
+                let stats = b.plan_stats.as_ref().map(|f| f());
+                let out = stats.as_ref().and_then(|s| s.model_output.as_ref());
+                if let Err(e) = write_model_output(path, out) {
+                    // The reason only: never the text.
+                    eprintln!("reflex run: model output not written: {e}");
+                    return 1;
+                }
+            }
+            if done {
                 0
             } else {
                 1
@@ -1865,6 +1934,22 @@ mod tests {
         let o = parse(&args(&["run", "open", "notes", "--no-learn"])).unwrap();
         assert!(o.no_learn);
         assert!(!parse(&args(&["run", "x"])).unwrap().no_learn);
+        let o = parse(&args(&[
+            "run",
+            "--model-output-file",
+            "/tmp/x.json",
+            "open notes",
+        ]))
+        .unwrap();
+        assert_eq!(
+            o.model_output_file.as_deref(),
+            Some(std::path::Path::new("/tmp/x.json"))
+        );
+        assert_eq!(o.command, args(&["run", "open notes"]));
+        // One-shot runs only, never serve; a path is needed.
+        assert!(parse(&args(&["serve", "--model-output-file", "x.json"])).is_err());
+        assert!(parse(&args(&["repl", "--model-output-file", "x.json"])).is_err());
+        assert!(parse(&args(&["run", "x", "--model-output-file"])).is_err());
     }
 
     #[test]
@@ -1884,5 +1969,41 @@ mod tests {
         assert_eq!(one_shot_mode(&o), ExecMode::DryRun);
         let o = parse(&args(&["--real", "run", "x"])).unwrap();
         assert_eq!(one_shot_mode(&o), ExecMode::Drive);
+    }
+
+    #[test]
+    fn the_model_output_file_is_new_private_and_never_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let out = reflex_plan::ModelOutput {
+            turns: vec!["{\"goal\": \"x\"}".into(), "{\"done\": true}".into()],
+            truncated: true,
+        };
+        let path = dir.path().join("out.json");
+        write_model_output(&path, Some(&out)).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"turns": ["{\"goal\": \"x\"}", "{\"done\": true}"], "truncated": true})
+        );
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // Never over an existing file.
+        assert!(write_model_output(&path, None).is_err());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("goal"));
+        // Never through a link, even one to a file that does not exist.
+        let target = dir.path().join("elsewhere.json");
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(write_model_output(&link, None).is_err());
+        assert!(!target.exists());
+        // No plan ran: an empty list.
+        let empty = dir.path().join("empty.json");
+        write_model_output(&empty, None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&empty).unwrap().trim(),
+            r#"{"truncated":false,"turns":[]}"#
+        );
     }
 }

@@ -458,3 +458,15 @@ The human's second amendment (2026-12-15). It wins over the specification and am
 - **Step planning:** for these apps, Reflex may send the app's accessibility tree to Claude to plan steps. No screenshots from Reflex.
 - **Setup:** the orchestrator may create the "Reflex Bench" Notes folder and Obsidian vault itself.
 - **Spend:** $5 for the 100-task run, both agents together.
+
+## D65: positions for the planner, never stored (2026-12-16)
+
+The step planner now sees a coarse position for each element: a cell on a 4 by 6 grid over its window, and siblings in reading order. Frames are read from accessibility with the attributes already fetched. They exist only in memory while a tree is in use: the frame field is skipped by every serializer, so the store, logs, learned phrases and run records never hold a coordinate. Selectors stay non-positional. Reason: the 73-task comparison scored 0 of 4 on requests that name a position.
+
+## D66: Return is a newline in two document editors (2026-12-16)
+
+The gate lets a plain Return through as a text edit only in TextEdit and Notes, in a fully read, non-secure text area of a standard window with no sheet, dialog, alert or popover around it. Every other Return keeps `submit:unknown-effect` and asks, chat and mail apps included. It is an allow-list by bundle id because the gate cannot recognise a message box. Return in a browser address field still asks; the planner opens URLs through the checked open action instead.
+
+## D67: local screen capture and text recognition approved as a fallback (2026-12-16)
+
+The user approved Reflex capturing the screen and recognising text on the Mac when the accessibility tree does not have the answer. No image leaves the machine. Sending screen frames to a provider is still not approved and stays a stop-and-ask. The first choice for web-based apps remains their accessibility tree, which Reflex now asks Electron and Chromium apps to expose.

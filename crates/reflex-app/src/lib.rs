@@ -50,6 +50,7 @@ pub mod shapes;
 pub mod socket;
 pub mod tier2;
 pub mod vocab;
+pub mod window;
 
 pub use config::Config;
 pub use events::{channel_sink, EventSink, Input, Status, UiEvent};

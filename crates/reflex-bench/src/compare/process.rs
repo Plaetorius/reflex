@@ -27,6 +27,7 @@
 //!
 //! Only `compare run` builds one, and only after `--i-am-at-the-keyboard`.
 
+use super::baseline::BaseStep;
 use super::run::{fill_template, AgentOutput, AgentStatus, Host};
 use super::tasks::{FileCheck, Step, SAFARI_APP};
 use std::fs::File;
@@ -41,6 +42,112 @@ pub const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long one `reflex run` setup or cleanup step may take.
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The hard limit on one osascript call: a fixed script never holds the
+/// run longer (a save sheet or a busy app makes it wait for ever).
+pub const OSA_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Closes the bench's TextEdit documents, never saving, and counts the
+/// others. argv: [`OSA_FIRST_ARG`], the bench folder's path ending in
+/// `/`, the mode, then the untitled document names to keep.
+/// Modes: `list` (close nothing; print `untitled<TAB>name` lines and
+/// `other N`), `close` (also close untitled documents not kept), `files`
+/// (close bench files only; untitled documents count as others). Does not
+/// start TextEdit.
+pub const TEXTEDIT_SCRIPT: &str = r#"on run argv
+  set benchRoot to item 2 of argv
+  set mode to item 3 of argv
+  set keepNames to {}
+  if (count of argv) > 3 then set keepNames to items 4 thru -1 of argv
+  tell application "System Events"
+    if (count of (processes whose bundle identifier is "com.apple.TextEdit")) is 0 then return "closed 0" & linefeed & "other 0"
+  end tell
+  set closed to 0
+  set other to 0
+  set out to ""
+  tell application id "com.apple.TextEdit"
+    repeat with i from (count of documents) to 1 by -1
+      set d to document i
+      set p to missing value
+      try
+        set p to path of d
+      end try
+      if p is missing value then
+        set n to name of d
+        if mode is "list" then
+          set out to out & "untitled" & tab & n & linefeed
+        else if mode is "close" and keepNames does not contain n then
+          close d saving no
+          set closed to closed + 1
+        else
+          set other to other + 1
+        end if
+      else if p starts with benchRoot then
+        if mode is not "list" then
+          close d saving no
+          set closed to closed + 1
+        end if
+      else
+        set other to other + 1
+      end if
+    end repeat
+  end tell
+  return out & "closed " & closed & linefeed & "other " & other
+end run"#;
+
+/// Quits an app if it runs. argv: [`OSA_FIRST_ARG`], its bundle id (a
+/// constant of this file: Safari or System Settings).
+pub const QUIT_SCRIPT: &str = r#"on run argv
+  set bid to item 2 of argv
+  tell application "System Events"
+    if (count of (processes whose bundle identifier is bid)) is 0 then return "absent"
+  end tell
+  tell application id bid to quit
+  return "quit"
+end run"#;
+
+/// Closes every Finder window.
+pub const FINDER_CLOSE_SCRIPT: &str = r#"on run argv
+  tell application id "com.apple.finder" to close every window
+end run"#;
+
+/// Brings Finder to the front without opening a window.
+pub const FINDER_FRONT_SCRIPT: &str = r#"on run argv
+  tell application id "com.apple.finder" to activate
+end run"#;
+
+/// Hides apps if they run. argv: [`OSA_FIRST_ARG`], bundle ids
+/// (constants of this file: Notes and Calendar).
+pub const HIDE_SCRIPT: &str = r#"on run argv
+  tell application "System Events"
+    repeat with i from 2 to count of argv
+      set bid to item i of argv
+      repeat with p in (processes whose bundle identifier is bid)
+        set visible of p to false
+      end repeat
+    end repeat
+  end tell
+end run"#;
+
+/// The front app and the window count of each running bench app. argv:
+/// [`OSA_FIRST_ARG`], then bundle ids. Prints `front<TAB>id` and
+/// `win<TAB>id<TAB>n` lines.
+pub const FINGERPRINT_SCRIPT: &str = r#"on run argv
+  set out to ""
+  tell application "System Events"
+    try
+      set out to "front" & tab & (bundle identifier of first process whose frontmost is true) & linefeed
+    end try
+    repeat with i from 2 to count of argv
+      set bid to item i of argv
+      set ps to (processes whose bundle identifier is bid)
+      if (count of ps) > 0 then
+        set out to out & "win" & tab & bid & tab & (count of windows of (item 1 of ps)) & linefeed
+      end if
+    end repeat
+  end tell
+  return out
+end run"#;
 
 /// The first argument after the script, always this literal: osascript
 /// stops reading options at the first argument that is not one, so no
@@ -138,6 +245,59 @@ pub fn osascript_argv(step: &Step) -> Result<Option<Vec<String>>, String> {
     Ok(Some(argv))
 }
 
+/// Untitled names and the count of other documents, from
+/// [`TEXTEDIT_SCRIPT`]'s output.
+pub fn parse_textedit(out: &str) -> (Vec<String>, usize) {
+    let mut names = Vec::new();
+    let mut others = 0;
+    for line in out.lines() {
+        if let Some(n) = line.strip_prefix("untitled\t") {
+            names.push(n.to_owned());
+        } else if let Some(n) = line.strip_prefix("other ") {
+            others = n.trim().parse().unwrap_or(0);
+        }
+    }
+    (names, others)
+}
+
+/// The fingerprint script's lines, plus the bench folder's entries.
+pub fn parse_fingerprint(out: &str, bench: Vec<String>) -> super::baseline::Fingerprint {
+    let mut fp = super::baseline::Fingerprint {
+        bench,
+        ..Default::default()
+    };
+    for line in out.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        match f.as_slice() {
+            ["front", id] => fp.front = Some((*id).to_owned()),
+            ["win", id, n] => {
+                fp.windows
+                    .insert((*id).to_owned(), n.trim().parse().unwrap_or(0));
+            }
+            _ => {}
+        }
+    }
+    fp.bench.sort();
+    fp
+}
+
+/// TextEdit's saved window state, removed after it was stopped so it
+/// does not reopen the bench's documents. Only under the home folder,
+/// never through a link.
+fn remove_textedit_saved_state() {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let p = PathBuf::from(home).join(
+        "Library/Containers/com.apple.TextEdit/Data/Library/Saved Application State/com.apple.TextEdit.savedState",
+    );
+    if let Ok(m) = std::fs::symlink_metadata(&p) {
+        if m.is_dir() && !m.file_type().is_symlink() {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+}
+
 /// `obsidian://open?path=<the absolute path, percent-encoded>`.
 pub fn obsidian_link(p: &Path) -> String {
     let mut enc = String::new();
@@ -167,6 +327,13 @@ pub struct Extras {
     pub reflex_args: Vec<String>,
     /// `--check-timeout-s`; [`CHECK_TIMEOUT`] when not given.
     pub check_timeout: Option<Duration>,
+    /// Untitled TextEdit documents open when the run began: the baseline
+    /// never closes them. `None` (as in `compare tidy`): no untitled
+    /// document is closed.
+    pub keep_untitled: Option<Vec<String>>,
+    /// `--external-reset-cmd`, split; run (no shell) before every external
+    /// task run, with the hard limit of [`OSA_TIMEOUT`].
+    pub external_reset: Option<Vec<String>>,
 }
 
 /// Starts the agent, the checker and the setup steps as processes.
@@ -180,6 +347,11 @@ pub struct ProcessHost {
     scratch: PathBuf,
     child: Option<Child>,
     status: Option<(bool, Option<i32>)>,
+    /// TextEdit documents that are not the bench's, at the last reading;
+    /// `None` when unknown. TextEdit is stopped, when it hangs, only at 0.
+    textedit_others: Option<usize>,
+    /// Fills `{model_output}` of the agent template at the next start.
+    model_output: Option<PathBuf>,
 }
 
 impl ProcessHost {
@@ -206,7 +378,149 @@ impl ProcessHost {
             scratch,
             child: None,
             status: None,
+            textedit_others: None,
+            model_output: None,
         }
+    }
+
+    /// Runs a fixed script with a hard limit and returns what it printed.
+    fn osa_out(&self, script: &str, data: &[&str]) -> Result<String, String> {
+        let mut argv = vec![
+            "/usr/bin/osascript".to_owned(),
+            "-e".to_owned(),
+            script.to_owned(),
+            OSA_FIRST_ARG.to_owned(),
+        ];
+        argv.extend(data.iter().map(|d| (*d).to_owned()));
+        let (o, e) = (self.scratch("osa.out"), self.scratch("osa.err"));
+        match Self::run_to_end(&argv, OSA_TIMEOUT, Some((&o, &e)))? {
+            Some(0) => Ok(std::fs::read_to_string(&o).unwrap_or_default()),
+            other => Err(format!(
+                "osascript exited with {other:?}: {}",
+                std::fs::read_to_string(&e)
+                    .unwrap_or_default()
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+            )),
+        }
+    }
+
+    /// The bench folder as TextEdit spells paths: absolute, ending in `/`.
+    fn bench_prefix(&self) -> Result<String, String> {
+        let mut p = self.bench()?.display().to_string();
+        if !p.ends_with('/') {
+            p.push('/');
+        }
+        Ok(p)
+    }
+
+    /// Sets [`Extras::keep_untitled`] (read once before a run).
+    pub fn set_keep_untitled(&mut self, keep: Option<Vec<String>>) {
+        self.extras.keep_untitled = keep;
+    }
+
+    /// The untitled TextEdit documents open now (for
+    /// [`Extras::keep_untitled`], read once before a run).
+    pub fn textedit_untitled(&mut self) -> Result<Vec<String>, String> {
+        let root = self.bench_prefix()?;
+        let out = self.osa_out(TEXTEDIT_SCRIPT, &[&root, "list"])?;
+        let (names, others) = parse_textedit(&out);
+        self.textedit_others = Some(others + names.len());
+        Ok(names)
+    }
+
+    fn close_bench_documents(&mut self) -> Result<Vec<String>, String> {
+        let root = self.bench_prefix()?;
+        let keep = self.extras.keep_untitled.clone();
+        let mode = if keep.is_some() { "close" } else { "files" };
+        let mut data = vec![root, mode.to_owned()];
+        data.extend(keep.unwrap_or_default());
+        let refs: Vec<&str> = data.iter().map(String::as_str).collect();
+        match self.osa_out(TEXTEDIT_SCRIPT, &refs) {
+            Ok(out) => {
+                let (_, others) = parse_textedit(&out);
+                self.textedit_others = Some(others);
+                Ok(if others > 0 {
+                    vec![format!(
+                        "TextEdit: {others} document(s) that are not the bench's were left open"
+                    )]
+                } else {
+                    Vec::new()
+                })
+            }
+            // Hung (a save sheet, a busy app): stopped only when nothing
+            // but the bench's documents was open at the last reading.
+            Err(e) if self.textedit_others == Some(0) => {
+                let _ = Self::run_to_end(
+                    &["/usr/bin/killall".into(), "-9".into(), "TextEdit".into()],
+                    OSA_TIMEOUT,
+                    None,
+                );
+                remove_textedit_saved_state();
+                Ok(vec![format!(
+                    "TextEdit did not answer ({e}); it was stopped and its saved windows \
+                     removed (only bench documents were open)"
+                )])
+            }
+            Err(e) => Err(format!(
+                "TextEdit did not answer ({e}); left running because documents that are \
+                 not the bench's may be open"
+            )),
+        }
+    }
+
+    fn clear_bench(&self) -> Result<(), String> {
+        let root = self.bench()?;
+        let meta = match std::fs::symlink_metadata(root) {
+            Ok(m) => m,
+            Err(_) => return Ok(()),
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("the bench folder is not a real folder".into());
+        }
+        let real = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
+        for entry in std::fs::read_dir(root).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if entry.file_name() == std::ffi::OsStr::new(super::baseline::KEEP) {
+                continue;
+            }
+            let p = entry.path();
+            // An entry of the bench folder itself, checked after resolving
+            // the folder: never a path outside it.
+            let parent = p.parent().and_then(|d| std::fs::canonicalize(d).ok());
+            if parent.as_ref() != Some(&real) {
+                return Err(format!(
+                    "{:?} is not inside the bench folder",
+                    entry.file_name()
+                ));
+            }
+            let m = std::fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
+            // A link is removed itself, never followed.
+            let r = if m.is_dir() && !m.file_type().is_symlink() {
+                std::fs::remove_dir_all(&p)
+            } else {
+                std::fs::remove_file(&p)
+            };
+            r.map_err(|e| format!("{:?}: {e}", entry.file_name()))?;
+        }
+        Ok(())
+    }
+
+    /// The bench folder's entries, sorted; empty when it does not exist.
+    fn bench_entries(&self) -> Vec<String> {
+        let Ok(root) = self.bench() else {
+            return Vec::new();
+        };
+        let mut v: Vec<String> = std::fs::read_dir(root)
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
     }
 
     fn scratch(&self, name: &str) -> PathBuf {
@@ -271,7 +585,7 @@ impl ProcessHost {
     /// the names passed as arguments (`on run argv`), never put into the
     /// script text.
     fn osascript(argv: &[String]) -> Result<(), String> {
-        match Self::run_to_end(argv, STEP_TIMEOUT, None)? {
+        match Self::run_to_end(argv, OSA_TIMEOUT, None)? {
             Some(0) => Ok(()),
             other => Err(format!("osascript exited with {other:?}")),
         }
@@ -300,7 +614,15 @@ impl Host for ProcessHost {
 
     fn start_agent(&mut self, request: &str) -> Result<(), String> {
         self.stop_agent();
-        let argv = fill_template(&self.agent, &[("request", request)]);
+        let wants = self.agent.iter().any(|a| a.contains("{model_output}"));
+        let mo = match (&self.model_output, wants) {
+            (Some(p), true) => p.display().to_string(),
+            // Never a literal `{model_output}` file in the working folder.
+            (None, true) => return Err("no model output path for this run".into()),
+            (_, false) => String::new(),
+        };
+        // `{model_output}` first: a request holding that text is left as is.
+        let argv = fill_template(&self.agent, &[("model_output", &mo), ("request", request)]);
         let (o, e) = (self.scratch("agent.out"), self.scratch("agent.err"));
         let child = Self::command(&argv, Some((&o, &e)))?
             .spawn()
@@ -488,6 +810,47 @@ impl Host for ProcessHost {
         Some(out)
     }
 
+    fn base_step(&mut self, step: BaseStep) -> Result<Vec<String>, String> {
+        match step {
+            BaseStep::CloseBenchDocuments => return self.close_bench_documents(),
+            BaseStep::QuitSafari => self.osa_out(QUIT_SCRIPT, &[SAFARI_APP]).map(drop)?,
+            BaseStep::QuitSettings => self
+                .osa_out(QUIT_SCRIPT, &["com.apple.systempreferences"])
+                .map(drop)?,
+            BaseStep::CloseFinderWindows => self.osa_out(FINDER_CLOSE_SCRIPT, &[]).map(drop)?,
+            BaseStep::ClearBenchFolder => self.clear_bench()?,
+            BaseStep::FrontFinder => self.osa_out(FINDER_FRONT_SCRIPT, &[]).map(drop)?,
+            BaseStep::HideNotesAndCalendar => self
+                .osa_out(HIDE_SCRIPT, &["com.apple.Notes", "com.apple.iCal"])
+                .map(drop)?,
+        }
+        Ok(Vec::new())
+    }
+
+    fn reset_external(&mut self) -> Option<Result<i32, String>> {
+        let argv = self.extras.external_reset.clone()?;
+        let (o, e) = (self.scratch("reset.out"), self.scratch("reset.err"));
+        Some(match Self::run_to_end(&argv, OSA_TIMEOUT, Some((&o, &e))) {
+            Ok(Some(code)) => Ok(code),
+            Ok(None) => Err("ended by a signal".into()),
+            Err(e) => Err(e),
+        })
+    }
+
+    fn set_model_output(&mut self, path: Option<&Path>) {
+        self.model_output = path.map(Path::to_path_buf);
+    }
+
+    fn reflex_tokens(&mut self, from_unix_ms: u64, to_unix_ms: u64) -> Option<super::run::Tokens> {
+        let text = std::fs::read_to_string(self.ledger.as_ref()?).ok()?;
+        Some(super::run::ledger_tokens(&text, from_unix_ms, to_unix_ms))
+    }
+
+    fn fingerprint(&mut self) -> Result<super::baseline::Fingerprint, String> {
+        let out = self.osa_out(FINGERPRINT_SCRIPT, &super::baseline::BENCH_APPS)?;
+        Ok(parse_fingerprint(&out, self.bench_entries()))
+    }
+
     fn external_logs(&mut self, from_unix_ms: u64, to_unix_ms: u64) -> Vec<(String, Vec<u8>)> {
         let Some(glob) = &self.extras.external_log_glob else {
             return Vec::new();
@@ -572,5 +935,122 @@ mod tests {
         assert!(MENU_SCRIPT.contains("items 4 thru -1 of argv"));
         assert!(KEY_SCRIPT.contains("repeat with i from 4 to count of argv"));
         assert!(NOTE_SCRIPT.contains("{body:item 2 of argv}"));
+    }
+
+    #[test]
+    fn baseline_scripts_never_save_and_never_hang() {
+        // Every close of a TextEdit document says "saving no", so no save
+        // sheet can be raised; every script reads data from argv only,
+        // skipping the fixed first argument.
+        let closes = TEXTEDIT_SCRIPT.matches("close d").count();
+        assert_eq!(closes, TEXTEDIT_SCRIPT.matches("close d saving no").count());
+        assert!(closes >= 2);
+        for script in [
+            TEXTEDIT_SCRIPT,
+            QUIT_SCRIPT,
+            FINDER_CLOSE_SCRIPT,
+            FINDER_FRONT_SCRIPT,
+            HIDE_SCRIPT,
+            FINGERPRINT_SCRIPT,
+        ] {
+            assert!(script.starts_with("on run argv"), "{script}");
+            assert!(!script.contains("item 1 of argv"), "{script}");
+            for word in ["delete", "trash", "empty", "do shell script", "keystroke"] {
+                assert!(!script.contains(word), "{word} in {script}");
+            }
+        }
+        // TextEdit is never started by the baseline, and only Safari and
+        // System Settings are ever quit (the bundle ids are constants).
+        assert!(TEXTEDIT_SCRIPT.contains(
+            "processes whose bundle identifier is \"com.apple.TextEdit\")) is 0 then return"
+        ));
+        assert!(OSA_TIMEOUT <= Duration::from_secs(10));
+    }
+
+    #[test]
+    fn script_output_is_parsed() {
+        let (names, others) =
+            parse_textedit("untitled\tUntitled\nuntitled\tUntitled 2\nclosed 0\nother 1\n");
+        assert_eq!(names, ["Untitled", "Untitled 2"]);
+        assert_eq!(others, 1);
+        assert_eq!(parse_textedit("closed 3\nother 0").1, 0);
+        let fp = parse_fingerprint(
+            "front\tcom.apple.finder\nwin\tcom.apple.finder\t0\nwin\tcom.apple.Notes\t2\njunk\n",
+            vec!["b".into(), "Bench vault".into()],
+        );
+        assert_eq!(fp.front.as_deref(), Some("com.apple.finder"));
+        assert_eq!(fp.windows.get("com.apple.Notes"), Some(&2));
+        assert_eq!(fp.bench, ["Bench vault", "b"]);
+    }
+
+    #[test]
+    fn the_bench_folder_is_emptied_but_its_vault_and_nothing_outside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bench = tmp.path().join("Reflex Bench");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(bench.join("Bench vault")).unwrap();
+        std::fs::write(bench.join("Bench vault/Bench welcome.md"), "x").unwrap();
+        std::fs::create_dir_all(bench.join("Bench box R1/inner")).unwrap();
+        std::fs::write(bench.join("Bench a R1.txt"), "x").unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, bench.join("Bench link")).unwrap();
+        let host = ProcessHost::new(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Extras {
+                bench_root: Some(bench.clone()),
+                ..Extras::default()
+            },
+        );
+        host.clear_bench().unwrap();
+        assert_eq!(host.bench_entries(), ["Bench vault"]);
+        assert!(bench.join("Bench vault/Bench welcome.md").exists());
+        assert!(
+            outside.join("keep.txt").exists(),
+            "a link is removed, not followed"
+        );
+        // A bench folder that is itself a link is refused.
+        let link = tmp.path().join("linked bench");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let host = ProcessHost::new(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Extras {
+                bench_root: Some(link),
+                ..Extras::default()
+            },
+        );
+        assert!(host.clear_bench().is_err());
+        assert!(outside.join("keep.txt").exists());
+    }
+
+    #[test]
+    fn an_agent_template_with_model_output_needs_a_path_and_starts_nothing_without() {
+        use super::super::run::Host;
+        let mut host = ProcessHost::new(
+            Vec::new(),
+            [
+                "no-such-reflex",
+                "run",
+                "--model-output-file",
+                "{model_output}",
+                "{request}",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            Vec::new(),
+            None,
+            Extras::default(),
+        );
+        let e = host.start_agent("open notes").unwrap_err();
+        assert!(e.contains("no model output path"), "{e}");
+        assert!(host.child.is_none());
     }
 }

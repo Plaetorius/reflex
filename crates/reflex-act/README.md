@@ -78,7 +78,10 @@ optional `Recorder`). It is `Send + Sync`. The macOS parts (`mac::MacInput`,
    `in_web_area` is `Some(true)` when the target or an ancestor has a
    `WebArea` role, `Some(false)` only when the target was found in a tree
    read whole, else `None`; `bundle_id` is the tree's app when it reads as
-   a bundle identifier (a short name gives `None`). A gate that does not
+   a bundle identifier; a short name (the macOS reader names a registered
+   app `textedit`, `notes`) is turned into its bundle id by the executor's
+   `AppControl::bundle_id`, and gives `None` only when that does not know
+   it or answers no reverse-DNS id. A gate that does not
    implement `assess_in` falls back to `assess`; `WordGate` classifies the
    surface (`Surface::classify`), and its native-only rules (full read,
    text edit) apply only when both facts are known and native. Unknown
@@ -740,9 +743,34 @@ symbolic hotkeys preference. It answers `Unsupported`.
 
 **Window and app calls.** `system::WINDOW_CALL_NAMES`: `window.minimize`,
 `window.restore`, `window.full_screen`, `window.exit_full_screen`,
-`window.close`, `window.raise`, `app.hide`, `window.new`, on the step's
+`window.close`, `window.raise`, `app.hide`, `window.new`,
+`window.new_by_menu`, and the placements `window.left_half`,
+`window.right_half`, `window.top_half`, `window.bottom_half`,
+`window.maximize` and `window.center`, on the step's
 target app's focused (else main) window; restore acts on its first
-minimized window. `window.new` presses the first menu-bar item titled
+minimized window. A placement (`system::Placement`, `place_window` over
+`WindowFrames`) reads the window's `AXPosition` and `AXSize`, takes the
+display that holds its centre (the nearest one otherwise; `CGDisplayBounds`)
+less the app's menu bar height (`AXMenuBar`; the Dock is not taken out),
+does nothing when the window is already there, else sets the position,
+the size and the position again, and reads the frame back at 0, 150, 400
+and 1000 ms: within 24 points on the left edge and width and 64 on the
+top edge and height it is placed, otherwise `NotReached`, never a second
+try. `window.new_by_menu` presses only the "New Window" menu item (never
+`cmd+n`, so no other meaning of the key can run; `NotFound` without one)
+and carries no risk, unlike `window.new`.
+
+**Context menus without the pointer.** `system::ELEMENT_SHOW_MENU`
+(`element.show_menu`) performs `AXShowMenu` on one element of the target
+app, named by the call's arguments as a selector (`role`, `title`,
+`title_contains`, `identifier`, `index`; one of title, title_contains or
+identifier is required, any other argument is refused:
+`show_menu_selector`). Opening a menu commits nothing (no call risk); the
+item chosen next is an ordinary `ax_press`, judged by the gate on its
+label. An element with no such action is `Unsupported`. Tests:
+tests/window_place.rs (every placement over a fake desk, already placed,
+no window, no effect, a minimum width, the tolerance, `window.new_by_menu`
+with and without the item, the context-menu selector). `window.new` presses the first menu-bar item titled
 "New Window" (English titles) through accessibility, located with
 `element_at` in the tree read for the delivery; a disabled one fails
 (`Platform`, no keys sent); with none in the menu bar it posts `cmd+n`

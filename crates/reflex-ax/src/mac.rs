@@ -86,6 +86,7 @@ use crate::signing::{process_meets, verified_requirement, ProcessIdentity};
 use crate::walk::{
     cut_paths, fill_value, node_of, walk, walk_menu, Cut, CutReason, Element, Focus, Limits, Read,
 };
+use crate::web::{known_native, SetOutcome, WakeSwitch, Waker};
 use objc2_app_kit::NSRunningApplication;
 use objc2_application_services::{
     AXCopyMultipleAttributeOptions, AXError, AXIsProcessTrusted, AXObserver, AXUIElement, AXValue,
@@ -97,11 +98,11 @@ use objc2_core_foundation::{
 use objc2_foundation::NSString;
 use reflex_types::{
     now_unix_ms, AppId, AxError as RxError, AxEvent, AxEventKind, AxNode, AxSource, AxTree,
-    MenuItem, Predicate, Selector, WindowFlags,
+    MenuItem, NodeFrame, Predicate, Selector, WindowFlags,
 };
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
@@ -131,6 +132,10 @@ pub struct MacAxConfig {
     /// note list holds thousands of nodes). A row on the way to the focused
     /// element is read even past it. Default 50.
     pub max_rows: usize,
+    /// Ask a web-based app (Electron, Chromium) to build its tree: on the
+    /// first full snapshot of a process, and when a snapshot comes back
+    /// nearly empty, then read again (see [`crate::web`]). Default on.
+    pub wake_web_content: bool,
 }
 
 impl Default for MacAxConfig {
@@ -141,6 +146,7 @@ impl Default for MacAxConfig {
             messaging_timeout: Duration::from_millis(250),
             snapshot_budget: Duration::from_secs(2),
             max_rows: 50,
+            wake_web_content: true,
         }
     }
 }
@@ -168,8 +174,8 @@ pub struct MacAx {
     hubs: Arc<Mutex<HashMap<libc::pid_t, Arc<Hub>>>>,
     threads: Arc<AtomicUsize>,
     /// Processes already asked to build their full tree (see
-    /// [`MacAx::first_contact`]).
-    contacted: Mutex<HashSet<libc::pid_t>>,
+    /// [`crate::web`]).
+    waker: Waker,
 }
 
 impl Default for MacAx {
@@ -197,7 +203,7 @@ impl MacAx {
             accepted: Mutex::new(HashMap::new()),
             hubs: Arc::new(Mutex::new(HashMap::new())),
             threads: Arc::new(AtomicUsize::new(0)),
-            contacted: Mutex::new(HashSet::new()),
+            waker: Waker::default(),
         }
     }
 
@@ -474,31 +480,6 @@ impl MacAx {
             .unwrap_or_else(|| AppId::from(bid))
     }
 
-    /// On the first read of a process, asks it to build its whole
-    /// accessibility tree: `AXManualAccessibility = true`, which Electron and
-    /// Chromium apps honour (they otherwise build it lazily, on demand from a
-    /// screen reader). Apps that do not know the attribute refuse it; the
-    /// error is ignored. `AXEnhancedUserInterface` is deliberately not set:
-    /// it changes how some apps move and animate their windows.
-    fn first_contact(&self, pid: libc::pid_t) {
-        if !lock(&self.contacted).insert(pid) {
-            return;
-        }
-        // SAFETY: Create rule; released by `CFRetained` at the end of this
-        // function.
-        let el = unsafe { AXUIElement::new_application(pid) };
-        set_timeout(&el, self.timeout_secs());
-        // SAFETY: `el` is valid, the attribute name is a CFString and the
-        // value a CFBoolean, the type this attribute takes. The result is
-        // ignored on purpose (see above).
-        let _ = unsafe {
-            el.set_attribute_value(
-                &CFString::from_static_str("AXManualAccessibility"),
-                CFBoolean::new(true),
-            )
-        };
-    }
-
     /// A snapshot and the places where it is incomplete.
     ///
     /// [`AxTree::partial`] is true exactly when the list is not empty, and
@@ -528,12 +509,27 @@ impl MacAx {
     /// The Apple menu's contents are left out by design and are not a cut.
     /// A failure to read the application element itself is an error, not a
     /// partial tree.
+    ///
+    /// A web-based app is asked to build its tree on the first snapshot of
+    /// its process, and a nearly empty tree is read again
+    /// ([`MacAxConfig::wake_web_content`]).
     pub fn snapshot_with_cuts(&self, app: &AppId) -> Result<(AxTree, Vec<Cut>), RxError> {
         if !self.trusted() {
             return Err(RxError::NotTrusted);
         }
         let pid = self.pid(app)?;
-        self.first_contact(pid);
+        let mut read = || self.read_snapshot(app, pid);
+        if !self.config.wake_web_content {
+            return read();
+        }
+        let native = self.bundle_id(app).is_some_and(|b| known_native(&b));
+        self.waker
+            .read(pid, native, self, &std::thread::sleep, &mut read)
+    }
+
+    /// One snapshot of process `pid`, as [`MacAx::snapshot_with_cuts`]
+    /// describes it.
+    fn read_snapshot(&self, app: &AppId, pid: libc::pid_t) -> Result<(AxTree, Vec<Cut>), RxError> {
         let names = Names::new();
         let timeout = self.timeout_secs();
         let root = MacEl::application(pid, &names, timeout);
@@ -630,7 +626,6 @@ impl MacAx {
             return Err(RxError::NotTrusted);
         }
         let pid = self.pid(app)?;
-        self.first_contact(pid);
         let names = Names::new();
         let timeout = self.timeout_secs();
         let root = MacEl::application(pid, &names, timeout);
@@ -740,7 +735,6 @@ impl MacAx {
             Ok(pid) => pid,
             Err(e) => return Some(Err(e)),
         };
-        self.first_contact(pid);
         let names = Names::new();
         let root = MacEl::application(pid, &names, self.timeout_secs());
         let mut q = Quick {
@@ -1127,6 +1121,28 @@ impl MacElement {
     }
 }
 
+impl WakeSwitch for MacAx {
+    /// `AXUIElementSetAttributeValue` on the application element, with the
+    /// reader's messaging timeout. Nothing else is sent.
+    fn set_true(&self, pid: i32, attr: &'static str) -> SetOutcome {
+        // SAFETY: Create rule; released by `CFRetained` at the end of this
+        // function.
+        let el = unsafe { AXUIElement::new_application(pid) };
+        set_timeout(&el, self.timeout_secs());
+        // SAFETY: `el` is valid, the attribute name is a CFString and the
+        // value a CFBoolean, the type both switches take.
+        let err =
+            unsafe { el.set_attribute_value(&CFString::from_str(attr), CFBoolean::new(true)) };
+        match err {
+            AXError::Success => SetOutcome::Set,
+            AXError::AttributeUnsupported | AXError::NotImplemented | AXError::IllegalArgument => {
+                SetOutcome::Unsupported
+            }
+            _ => SetOutcome::Failed,
+        }
+    }
+}
+
 impl FrameReader for MacAx {
     /// A path is located as [`MacAx::element_at`] locates it (same process,
     /// identity at every level); the focused element is the application's
@@ -1186,8 +1202,17 @@ fn frame_of(el: &AXUIElement) -> Result<Option<Frame>, AXError> {
     if let Some(e) = values.iter().find_map(|v| slot_error(v)) {
         return Err(e);
     }
-    let pair = |i: usize, kind: AXValueType| -> Option<[f64; 2]> {
-        let v = values.get(i)?.downcast_ref::<AXValue>()?;
+    Ok(frame_in(values.first(), values.get(1)))
+}
+
+/// The frame held by an `AXPosition` and an `AXSize` value, `None` when
+/// either is missing or of another type.
+fn frame_in(
+    position: Option<&CFRetained<CFType>>,
+    size: Option<&CFRetained<CFType>>,
+) -> Option<Frame> {
+    let pair = |v: Option<&CFRetained<CFType>>, kind: AXValueType| -> Option<[f64; 2]> {
+        let v = v?.downcast_ref::<AXValue>()?;
         // SAFETY: `v` is a valid AXValue for the duration of the call.
         if unsafe { v.r#type() } != kind {
             return None;
@@ -1201,12 +1226,9 @@ fn frame_of(el: &AXUIElement) -> Result<Option<Frame>, AXError> {
         let ok = unsafe { v.value(kind, NonNull::from(&mut out).cast()) };
         ok.then_some(out)
     };
-    let (Some([x, y]), Some([w, h])) =
-        (pair(0, AXValueType::CGPoint), pair(1, AXValueType::CGSize))
-    else {
-        return Ok(None);
-    };
-    Ok(Some(Frame { x, y, w, h }))
+    let [x, y] = pair(position, AXValueType::CGPoint)?;
+    let [w, h] = pair(size, AXValueType::CGSize)?;
+    Some(Frame { x, y, w, h })
 }
 
 /// Locks a mutex, recovering from a panic in another thread: every state
@@ -1328,9 +1350,12 @@ const A_IDENTIFIER: usize = 4;
 const A_ENABLED: usize = 5;
 const A_SELECTED: usize = 6;
 const A_CHILDREN: usize = 7;
+const A_POSITION: usize = 8;
+const A_SIZE: usize = 9;
 /// `AXValue` is deliberately not here: it is requested separately, and only
-/// once the element is known not to be secure.
-const COMMON: [&str; 8] = [
+/// once the element is known not to be secure. `AXPosition` and `AXSize`
+/// give the node's transient frame ([`reflex_types::AxNode::frame`]).
+const COMMON: [&str; 10] = [
     "AXRole",
     "AXSubrole",
     "AXTitle",
@@ -1339,6 +1364,8 @@ const COMMON: [&str; 8] = [
     "AXEnabled",
     "AXSelected",
     "AXChildren",
+    "AXPosition",
+    "AXSize",
 ];
 
 impl Names {
@@ -1506,8 +1533,9 @@ impl<'a> Element for MacEl<'a> {
         let failed = attrs
             .iter()
             .enumerate()
-            // The children slot is reported through `children` below.
-            .filter(|(i, _)| *i != A_CHILDREN)
+            // The children slot is reported through `children` below; a
+            // frame that could not be read is only absent (see `Read`).
+            .filter(|(i, _)| ![A_CHILDREN, A_POSITION, A_SIZE].contains(i))
             .filter_map(|(i, v)| slot_error(v).map(|e| format!("{}: {}", COMMON[i], AxErr(e))))
             .collect();
         let children = match get(A_CHILDREN) {
@@ -1525,6 +1553,8 @@ impl<'a> Element for MacEl<'a> {
             identifier: text(get(A_IDENTIFIER)),
             enabled: flag(get(A_ENABLED)),
             selected: flag(get(A_SELECTED)),
+            frame: frame_in(get(A_POSITION), get(A_SIZE))
+                .and_then(|f| NodeFrame::from_points(f.x, f.y, f.w, f.h)),
             children,
             failed,
         })

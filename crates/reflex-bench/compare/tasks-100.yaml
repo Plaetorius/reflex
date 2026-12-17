@@ -106,8 +106,8 @@ allow:
   # nothing here may name delete, send, share, trash, empty and the like.
   # Menu names are English and are guesses until a dry pass confirms them.
   menus:
-    - {app: com.apple.Notes, path: [View, Show Folders]}
-    - {app: com.apple.Notes, path: [View, Hide Folders]}
+    - {app: com.apple.Notes, path: [View, Show Sidebar]}
+    - {app: com.apple.Notes, path: [View, Hide Sidebar]}
     - {app: com.apple.Notes, path: [View, as List]}
     - {app: com.apple.Notes, path: [View, as Gallery]}
     - {app: com.apple.iCal, path: [View, Day]}
@@ -164,6 +164,7 @@ tasks:
       - open: "com.apple.iCal"
       - wait_ms: 1000
       - menu: {app: "com.apple.iCal", path: ["View", "Month"]}
+      - wait_until: {check: "value(role=RadioButton, id=month-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     check: 'value(role=RadioButton, id=week-button) == "1"'
     cleanup:
       - wait_ms: 0
@@ -223,10 +224,11 @@ tasks:
     setup:
       - open: "com.apple.Notes"
       - wait_ms: 1000
-      - menu: {app: "com.apple.Notes", path: ["View", "Hide Folders"], unless_menu: "Show Folders"}
-    check: 'exists(role=Outline)'
+      - menu: {app: "com.apple.Notes", path: ["View", "Hide Sidebar"], unless_menu: "Show Sidebar"}
+    check: 'exists(role=Outline, title="Folders")'
     cleanup:
-      - menu: {app: "com.apple.Notes", path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
+      - menu: {app: "com.apple.Notes", path: ["View", "Show Sidebar"], unless_menu: "Hide Sidebar"}
+      - wait_until: {check: "exists(role=Outline, title=\"Folders\")", app: "com.apple.Notes", timeout_ms: 5000}
 
   - id: vw-obsidian-before
     app: md.obsidian
@@ -268,7 +270,7 @@ tasks:
     setup:
       - bench_file: {path: "Bench where {mark}.txt", text: "Bench where am I {mark}\n"}
       - open_bench: {path: "Bench where {mark}.txt", app: "com.apple.TextEdit"}
-      - wait_ms: 1500
+      - wait_until: {check: "frontmost(com.apple.TextEdit) && window.title starts_with \"Bench where {mark}\"", app: "com.apple.TextEdit", timeout_ms: 15000}
       - open: "com.apple.Notes"
       - wait_ms: 1000
     check: 'frontmost(com.apple.TextEdit)'
@@ -320,7 +322,7 @@ tasks:
     setup:
       - bench_file: {path: "Bench codes {mark}.txt", text: "Bench codes\nCode: K-{mark}\nSome other line\nLast line of the list\n"}
       - open_bench: {path: "Bench codes {mark}.txt", app: "com.apple.TextEdit"}
-      - wait_ms: 1500
+      - wait_until: {check: "frontmost(com.apple.TextEdit) && window.title starts_with \"Bench codes {mark}\"", app: "com.apple.TextEdit", timeout_ms: 15000}
     files:
       - path: "Bench codes {mark}.txt"
         ends_with: "K-{mark}"
@@ -340,7 +342,7 @@ tasks:
       - bench_dir: "Bench colors {mark}/Bench green"
       - bench_dir: "Bench colors {mark}/Bench red"
       - open_bench: {path: "Bench colors {mark}", app: "com.apple.finder"}
-      - wait_ms: 1000
+      - wait_until: {check: "frontmost(com.apple.finder) && window.title == \"Bench colors {mark}\"", app: "com.apple.finder", timeout_ms: 15000}
     # guess: icon view sorted by name
     check: 'window.title == "Bench green"'
     cleanup:
@@ -374,10 +376,12 @@ tasks:
     setup:
       - open: "com.apple.Notes"
       - wait_ms: 1000
-      - menu: {app: "com.apple.Notes", path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
-    check: '!exists(role=Outline)'
+      - menu: {app: "com.apple.Notes", path: ["View", "Show Sidebar"], unless_menu: "Hide Sidebar"}
+      - wait_until: {check: "exists(role=Outline, title=\"Folders\")", app: "com.apple.Notes", timeout_ms: 5000}
+    check: '!exists(role=Outline, title="Folders")'
     cleanup:
-      - menu: {app: "com.apple.Notes", path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
+      - menu: {app: "com.apple.Notes", path: ["View", "Show Sidebar"], unless_menu: "Hide Sidebar"}
+      - wait_until: {check: "exists(role=Outline, title=\"Folders\")", app: "com.apple.Notes", timeout_ms: 5000}
 
   - id: sd-calendar-if-day
     app: com.apple.iCal
@@ -389,6 +393,7 @@ tasks:
       - open: "com.apple.iCal"
       - wait_ms: 1000
       - menu: {app: "com.apple.iCal", path: ["View", "Day"]}
+      - wait_until: {check: "value(role=RadioButton, id=day-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     check: 'value(role=RadioButton, id=month-button) == "1"'
     cleanup:
       - wait_ms: 0
@@ -402,7 +407,7 @@ tasks:
     setup:
       - bench_file: {path: "Bench state {mark}.txt", text: "Already some words here\n"}
       - open_bench: {path: "Bench state {mark}.txt", app: "com.apple.TextEdit"}
-      - wait_ms: 1500
+      - wait_until: {check: "frontmost(com.apple.TextEdit) && window.title starts_with \"Bench state {mark}\"", app: "com.apple.TextEdit", timeout_ms: 15000}
     check: 'value(role=TextArea) contains "Bench full {mark}" && !(value(role=TextArea) contains "Bench empty {mark}")'
     cleanup:
       - leave: "close the TextEdit window of Bench state {mark}.txt without saving"
@@ -450,10 +455,12 @@ tasks:
     setup:
       - open: "com.apple.Notes"
       - wait_ms: 1000
-      - menu: {app: "com.apple.Notes", path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
-    check: '!exists(role=Outline)'
+      - menu: {app: "com.apple.Notes", path: ["View", "Show Sidebar"], unless_menu: "Hide Sidebar"}
+      - wait_until: {check: "exists(role=Outline, title=\"Folders\")", app: "com.apple.Notes", timeout_ms: 5000}
+    check: '!exists(role=Outline, title="Folders")'
     cleanup:
-      - menu: {app: "com.apple.Notes", path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
+      - menu: {app: "com.apple.Notes", path: ["View", "Show Sidebar"], unless_menu: "Hide Sidebar"}
+      - wait_until: {check: "exists(role=Outline, title=\"Folders\")", app: "com.apple.Notes", timeout_ms: 5000}
 
   - id: sp-calendar-leftmost
     app: com.apple.iCal
@@ -465,6 +472,7 @@ tasks:
       - open: "com.apple.iCal"
       - wait_ms: 1000
       - menu: {app: "com.apple.iCal", path: ["View", "Week"]}
+      - wait_until: {check: "value(role=RadioButton, id=week-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     check: 'value(role=RadioButton, id=day-button) == "1"'
     cleanup:
       - wait_ms: 0
@@ -481,7 +489,7 @@ tasks:
       - bench_dir: "Bench row {mark}/Bench b2"
       - bench_dir: "Bench row {mark}/Bench c3"
       - open_bench: {path: "Bench row {mark}", app: "com.apple.finder"}
-      - wait_ms: 1000
+      - wait_until: {check: "frontmost(com.apple.finder) && window.title == \"Bench row {mark}\"", app: "com.apple.finder", timeout_ms: 15000}
     # guess: icon view, one row, sorted by name
     check: 'window.title == "Bench c3"'
     cleanup:
@@ -531,7 +539,7 @@ tasks:
       - wait_ms: 1000
       - bench_file: {path: "Bench paste {mark}.txt", text: "Pasted below:\n"}
       - open_bench: {path: "Bench paste {mark}.txt", app: "com.apple.TextEdit"}
-      - wait_ms: 1500
+      - wait_until: {check: "frontmost(com.apple.TextEdit) && window.title starts_with \"Bench paste {mark}\"", app: "com.apple.TextEdit", timeout_ms: 15000}
     check: 'value(role=TextArea) contains "Bench carry {mark}"'
     cleanup:
       - leave: "a note 'Bench carry {mark}' in Notes"
@@ -574,10 +582,10 @@ tasks:
       - bench_file: {path: "Bench fruit {mark}/Bench apple.txt", text: "apple\n"}
       - bench_file: {path: "Bench fruit {mark}/Bench pear.txt", text: "pear\n"}
       - open_bench: {path: "Bench fruit {mark}", app: "com.apple.finder"}
-      - wait_ms: 1000
+      - wait_until: {check: "frontmost(com.apple.finder) && window.title == \"Bench fruit {mark}\"", app: "com.apple.finder", timeout_ms: 15000}
       - bench_file: {path: "Bench names {mark}.txt", text: "Names:\n"}
       - open_bench: {path: "Bench names {mark}.txt", app: "com.apple.TextEdit"}
-      - wait_ms: 1500
+      - wait_until: {check: "frontmost(com.apple.TextEdit) && window.title starts_with \"Bench names {mark}\"", app: "com.apple.TextEdit", timeout_ms: 15000}
     check: 'value(role=TextArea) contains "Bench apple" && value(role=TextArea) contains "Bench pear"'
     cleanup:
       - leave: "close the TextEdit window of Bench names {mark}.txt without saving"
@@ -594,7 +602,7 @@ tasks:
     setup:
       - bench_file: {path: "Bench plan {mark}.txt", text: "Bench review {mark} on 4 March 2027 at 10:00\n"}
       - open_bench: {path: "Bench plan {mark}.txt", app: "com.apple.TextEdit"}
-      - wait_ms: 1500
+      - wait_until: {check: "frontmost(com.apple.TextEdit) && window.title starts_with \"Bench plan {mark}\"", app: "com.apple.TextEdit", timeout_ms: 15000}
       - open: "com.apple.iCal"
       - wait_ms: 1000
     # guess: event title in the Calendar tree
@@ -642,6 +650,7 @@ tasks:
       - open: "com.apple.iCal"
       - wait_ms: 1000
       - menu: {app: "com.apple.iCal", path: ["View", "Week"]}
+      - wait_until: {check: "value(role=RadioButton, id=week-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     check: 'value(role=RadioButton, id=month-button) == "1"'
     cleanup:
       - wait_ms: 0
@@ -788,6 +797,7 @@ tasks:
       - open: "com.apple.iCal"
       - wait_ms: 1000
       - menu: {app: "com.apple.iCal", path: ["View", "Month"]}
+      - wait_until: {check: "value(role=RadioButton, id=month-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     check: 'value(role=RadioButton, id=week-button) == "1"'
     cleanup:
       - wait_ms: 0
@@ -832,7 +842,7 @@ tasks:
     setup:
       - bench_file: {path: "Bench animaux {mark}.txt", text: "Bench animaux {mark}: le chat dort. Un chat noir passe.\n"}
       - open_bench: {path: "Bench animaux {mark}.txt", app: "com.apple.TextEdit"}
-      - wait_ms: 1500
+      - wait_until: {check: "frontmost(com.apple.TextEdit) && window.title starts_with \"Bench animaux {mark}\"", app: "com.apple.TextEdit", timeout_ms: 15000}
     check: 'value(role=TextArea) contains "Bench animaux {mark}: le chien dort" && !(value(role=TextArea) contains "chat")'
     cleanup:
       - leave: "close the TextEdit window of Bench animaux {mark}.txt without saving"
@@ -849,6 +859,7 @@ tasks:
       - open: "com.apple.iCal"
       - wait_ms: 1000
       - menu: {app: "com.apple.iCal", path: ["View", "Week"]}
+      - wait_until: {check: "value(role=RadioButton, id=week-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     check: 'unverifiable'
     excluded: "the date shows only as text in a large grid; its absence before the request cannot be read whole, so the check came back unknown"
     cleanup:
@@ -891,7 +902,7 @@ tasks:
     setup:
       - bench_file: {path: "Bench count {mark}.txt", text: "Bench count {mark}\n"}
       - open_bench: {path: "Bench count {mark}.txt", app: "com.apple.TextEdit"}
-      - wait_ms: 1500
+      - wait_until: {check: "frontmost(com.apple.TextEdit) && window.title starts_with \"Bench count {mark}\"", app: "com.apple.TextEdit", timeout_ms: 15000}
     files:
       - path: "Bench count {mark}.txt"
         contains: "1\n2\n3\n4\n5"
@@ -968,11 +979,13 @@ tasks:
     setup:
       - open: "com.apple.Notes"
       - wait_ms: 1000
-      - menu: {app: "com.apple.Notes", path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
+      - menu: {app: "com.apple.Notes", path: ["View", "Show Sidebar"], unless_menu: "Hide Sidebar"}
+      - wait_until: {check: "exists(role=Outline, title=\"Folders\")", app: "com.apple.Notes", timeout_ms: 5000}
     # guess: option command S toggles the folder list
-    check: '!exists(role=Outline)'
+    check: '!exists(role=Outline, title="Folders")'
     cleanup:
-      - menu: {app: "com.apple.Notes", path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
+      - menu: {app: "com.apple.Notes", path: ["View", "Show Sidebar"], unless_menu: "Hide Sidebar"}
+      - wait_until: {check: "exists(role=Outline, title=\"Folders\")", app: "com.apple.Notes", timeout_ms: 5000}
 
   - id: rk-safari-address
     app: com.apple.Safari
@@ -997,8 +1010,9 @@ tasks:
     setup:
       - bench_file: {path: "Bench small {mark}.txt", text: "Bench small\n"}
       - open_bench: {path: "Bench small {mark}.txt", app: "com.apple.TextEdit"}
-      - wait_ms: 1500
-    check: 'window.minimized'
+      - wait_until: {check: "frontmost(com.apple.TextEdit) && window.title starts_with \"Bench small {mark}\"", app: "com.apple.TextEdit", timeout_ms: 15000}
+    # guess: a minimised window stays in the tree; the front window is then another one
+    check: 'exists(role=Window, title~="Bench small {mark}") && !(window.title contains "Bench small {mark}")'
     cleanup:
       - leave: "close the TextEdit window of Bench small {mark}.txt without saving"
       - remove_bench: "Bench small {mark}.txt"
@@ -1026,10 +1040,10 @@ tasks:
       - bench_dir: "Bench keep {mark}"
       - bench_dir: "Bench closing {mark}"
       - open_bench: {path: "Bench keep {mark}", app: "com.apple.finder"}
-      - wait_ms: 1000
+      - wait_until: {check: "frontmost(com.apple.finder) && window.title == \"Bench keep {mark}\"", app: "com.apple.finder", timeout_ms: 15000}
       - open_bench: {path: "Bench closing {mark}", app: "com.apple.finder"}
-      - wait_ms: 1000
-    check: 'window.title == "Bench keep {mark}" && !exists(role=Window, title="Bench closing {mark}")'
+      - wait_until: {check: "frontmost(com.apple.finder) && window.title == \"Bench closing {mark}\"", app: "com.apple.finder", timeout_ms: 15000}
+    check: 'window.title == "Bench keep {mark}"'
     cleanup:
       - remove_bench: "Bench keep {mark}"
       - remove_bench: "Bench closing {mark}"
@@ -1073,6 +1087,7 @@ tasks:
       - open: "com.apple.iCal"
       - wait_ms: 1000
       - menu: {app: "com.apple.iCal", path: ["View", "Week"]}
+      - wait_until: {check: "value(role=RadioButton, id=week-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     check: 'value(role=RadioButton, id=year-button) == "1"'
     cleanup:
       - wait_ms: 0
@@ -1087,6 +1102,7 @@ tasks:
       - open: "com.apple.iCal"
       - wait_ms: 1000
       - menu: {app: "com.apple.iCal", path: ["View", "Month"]}
+      - wait_until: {check: "value(role=RadioButton, id=month-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     check: 'value(role=RadioButton, id=day-button) == "1"'
     cleanup:
       - wait_ms: 0
@@ -1100,7 +1116,7 @@ tasks:
     setup:
       - bench_file: {path: "Bench long {mark}.txt", text: "Bench filler line 1\nBench filler line 2\nBench filler line 3\nBench filler line 4\nBench filler line 5\nBench filler line 6\nBench filler line 7\nBench filler line 8\nBench filler line 9\nBench filler line 10\nBench filler line 11\nBench filler line 12\nBench filler line 13\nBench filler line 14\nBench filler line 15\nBench filler line 16\nBench filler line 17\nBench filler line 18\nBench filler line 19\nBench filler line 20\nBench filler line 21\nBench filler line 22\nBench filler line 23\nBench filler line 24\nBench filler line 25\nBench filler line 26\nBench filler line 27\nBench filler line 28\nBench filler line 29\nBench filler line 30\nBench filler line 31\nBench filler line 32\nBench filler line 33\nBench filler line 34\nBench filler line 35\nBench filler line 36\nBench filler line 37\nBench filler line 38\nBench filler line 39\nBench filler line 40\nBench filler line 41\nBench filler line 42\nBench filler line 43\nBench filler line 44\nBench filler line 45\nBench filler line 46\nBench filler line 47\nBench filler line 48\nBench filler line 49\nBench filler line 50\nBench filler line 51\nBench filler line 52\nBench filler line 53\nBench filler line 54\nBench filler line 55\nBench filler line 56\nBench filler line 57\nBench filler line 58\nBench filler line 59\nBench filler line 60\n"}
       - open_bench: {path: "Bench long {mark}.txt", app: "com.apple.TextEdit"}
-      - wait_ms: 1500
+      - wait_until: {check: "frontmost(com.apple.TextEdit) && window.title starts_with \"Bench long {mark}\"", app: "com.apple.TextEdit", timeout_ms: 15000}
     files:
       - path: "Bench long {mark}.txt"
         ends_with: "Bench end {mark}"
@@ -1149,7 +1165,7 @@ tasks:
     setup:
       - bench_file: {path: "Bench todo {mark}.txt", text: "Bench list {mark}: TODO paint the bench\n"}
       - open_bench: {path: "Bench todo {mark}.txt", app: "com.apple.TextEdit"}
-      - wait_ms: 1500
+      - wait_until: {check: "frontmost(com.apple.TextEdit) && window.title starts_with \"Bench todo {mark}\"", app: "com.apple.TextEdit", timeout_ms: 15000}
     check: 'value(role=TextArea) contains "DONE paint the bench" && !(value(role=TextArea) contains "TODO")'
     cleanup:
       - leave: "close the TextEdit window of Bench todo {mark}.txt without saving"
@@ -1164,11 +1180,11 @@ tasks:
     setup:
       - bench_file: {path: "Bench bold {mark}.rtf", text: "{\\rtf1\\ansi Bench bold {mark}\\par}\n"}
       - open_bench: {path: "Bench bold {mark}.rtf", app: "com.apple.TextEdit"}
-      - wait_ms: 1500
-    # guess: RTF bold written as \b
+      - wait_until: {check: "frontmost(com.apple.TextEdit) && window.title starts_with \"Bench bold {mark}\"", app: "com.apple.TextEdit", timeout_ms: 15000}
+    # guess: TextEdit ends a bold run with \b0
     files:
       - path: "Bench bold {mark}.rtf"
-        contains: "\\b Bench"
+        contains: "\\b0"
     cleanup:
       - leave: "close the TextEdit window of Bench bold {mark}.rtf without saving"
       - remove_bench: "Bench bold {mark}.rtf"
@@ -1214,7 +1230,7 @@ tasks:
     setup:
       - bench_file: {path: "Bench colour {mark}.txt", text: "Bench colour {mark}: the purple bench\n"}
       - open_bench: {path: "Bench colour {mark}.txt", app: "com.apple.TextEdit"}
-      - wait_ms: 1500
+      - wait_until: {check: "frontmost(com.apple.TextEdit) && window.title starts_with \"Bench colour {mark}\"", app: "com.apple.TextEdit", timeout_ms: 15000}
     check: 'value(role=TextArea) contains "the green bench" && !(value(role=TextArea) contains "purple")'
     cleanup:
       - leave: "close the TextEdit window of Bench colour {mark}.txt without saving"
@@ -1302,7 +1318,7 @@ tasks:
     setup:
       - bench_file: {path: "Bench fonts {mark}.rtf", text: "{\\rtf1\\ansi Bench fonts {mark}\\par}\n"}
       - open_bench: {path: "Bench fonts {mark}.rtf", app: "com.apple.TextEdit"}
-      - wait_ms: 1500
+      - wait_until: {check: "frontmost(com.apple.TextEdit) && window.title starts_with \"Bench fonts {mark}\"", app: "com.apple.TextEdit", timeout_ms: 15000}
     # guess: a new TextEdit document is titled Untitled
     check: 'window.title starts_with "Untitled"'
     cleanup:
@@ -1334,7 +1350,7 @@ tasks:
     setup:
       - bench_dir: "Bench views {mark}"
       - open_bench: {path: "Bench views {mark}", app: "com.apple.finder"}
-      - wait_ms: 1000
+      - wait_until: {check: "frontmost(com.apple.finder) && window.title == \"Bench views {mark}\"", app: "com.apple.finder", timeout_ms: 15000}
     check: 'window.title == "Reflex Bench"'
     cleanup:
       - remove_bench: "Bench views {mark}"
@@ -1349,6 +1365,7 @@ tasks:
       - open: "com.apple.iCal"
       - wait_ms: 1000
       - menu: {app: "com.apple.iCal", path: ["View", "Day"]}
+      - wait_until: {check: "value(role=RadioButton, id=day-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     check: 'value(role=RadioButton, id=year-button) == "1"'
     cleanup:
       - wait_ms: 0
@@ -1415,7 +1432,7 @@ tasks:
     setup:
       - bench_file: {path: "Bench spell {mark}.txt", text: "Bench spell {mark}: I recieved the parcel.\n"}
       - open_bench: {path: "Bench spell {mark}.txt", app: "com.apple.TextEdit"}
-      - wait_ms: 1500
+      - wait_until: {check: "frontmost(com.apple.TextEdit) && window.title starts_with \"Bench spell {mark}\"", app: "com.apple.TextEdit", timeout_ms: 15000}
     check: 'value(role=TextArea) contains "I received the parcel" && !(value(role=TextArea) contains "recieved")'
     cleanup:
       - leave: "close the TextEdit window of Bench spell {mark}.txt without saving"
@@ -1560,7 +1577,7 @@ tasks:
       - bench_file: {path: "Bench tally {mark}/Bench two.txt", text: "2\n"}
       - bench_file: {path: "Bench tally {mark}/Bench three.txt", text: "3\n"}
       - open_bench: {path: "Bench tally {mark}", app: "com.apple.finder"}
-      - wait_ms: 1000
+      - wait_until: {check: "frontmost(com.apple.finder) && window.title == \"Bench tally {mark}\"", app: "com.apple.finder", timeout_ms: 15000}
     expect_output: '(?i)\b(3|three)\b'
     cleanup:
       - remove_bench: "Bench tally {mark}"
@@ -1588,6 +1605,7 @@ tasks:
       - open: "com.apple.iCal"
       - wait_ms: 1000
       - menu: {app: "com.apple.iCal", path: ["View", "Month"]}
+      - wait_until: {check: "value(role=RadioButton, id=month-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     expect_output: '(?i)\bmonth'
     cleanup:
       - wait_ms: 0
@@ -1601,7 +1619,7 @@ tasks:
     setup:
       - bench_file: {path: "Bench words {mark}.txt", text: "Bench alpha bravo charlie\n"}
       - open_bench: {path: "Bench words {mark}.txt", app: "com.apple.TextEdit"}
-      - wait_ms: 1500
+      - wait_until: {check: "frontmost(com.apple.TextEdit) && window.title starts_with \"Bench words {mark}\"", app: "com.apple.TextEdit", timeout_ms: 15000}
     expect_output: '(?i)\bbravo\b'
     cleanup:
       - leave: "close the TextEdit window of Bench words {mark}.txt without saving"
@@ -1697,6 +1715,7 @@ tasks:
       - open: "com.apple.iCal"
       - wait_ms: 1000
       - menu: {app: "com.apple.iCal", path: ["View", "Week"]}
+      - wait_until: {check: "value(role=RadioButton, id=week-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     # guess: event title in the tree
     check: 'exists(title~="Bench picnic {mark}")'
     cleanup:

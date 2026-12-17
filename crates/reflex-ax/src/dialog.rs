@@ -21,7 +21,8 @@ const DIALOG_SUBROLES: &[&str] = &[
 /// Notes and Calendar give their main window subrole `Dialog`. The tree
 /// does not say which window is the main one or which is modal, so such a
 /// window is unknown: no text from it reaches the gate (it may be the
-/// user's content) and the context is `None`, never `Some("")`.
+/// user's content) and the context is `None`, unless it shows every mark
+/// of a document window ([`looks_like_main_window`]).
 const AMBIGUOUS_WINDOW_SUBROLES: &[&str] = &["Dialog", "FloatingWindow", "SystemFloatingWindow"];
 /// Roles whose title and (non-secure) value are dialog text.
 const TEXT_ROLES: &[&str] = &["StaticText", "TextArea", "Heading", "Group", "WebArea"];
@@ -65,6 +66,37 @@ fn is_ambiguous_window(node: &AxNode) -> bool {
     is_window(node) && subrole_in(node, AMBIGUOUS_WINDOW_SUBROLES)
 }
 
+/// The title bar buttons a document window has, each enabled: close,
+/// minimize, and zoom or full screen. A modal dialog has no enabled
+/// minimize button (a modal session blocks it).
+fn has_document_title_bar(window: &AxNode) -> bool {
+    let enabled = |subroles: &[&str]| {
+        window
+            .children
+            .iter()
+            .any(|c| c.enabled && bare_role(&c.role) == "Button" && subrole_in(c, subroles))
+    };
+    enabled(&["CloseButton"])
+        && enabled(&["MinimizeButton"])
+        && enabled(&["ZoomButton", "FullScreenButton"])
+}
+
+/// A window with subrole `Dialog` that is provably an app's main document
+/// window, not a dialog: it has a toolbar and a document title bar (close,
+/// minimize and zoom or full screen, all enabled), and no sheet, alert or
+/// other dialog among its children. Any doubt (a floating window, a
+/// missing or disabled button, a sheet) answers false.
+fn looks_like_main_window(window: &AxNode) -> bool {
+    is_window(window)
+        && subrole_in(window, &["Dialog"])
+        && has_document_title_bar(window)
+        && window
+            .children
+            .iter()
+            .any(|c| bare_role(&c.role) == "Toolbar")
+        && !window.children.iter().any(is_dialog)
+}
+
 fn is_standard_window(node: &AxNode) -> bool {
     is_window(node)
         && node
@@ -89,7 +121,10 @@ fn is_standard_window(node: &AxNode) -> bool {
 ///   `Window`, subrole `StandardWindow`): `Some("")`.
 /// - A window with subrole `Dialog`, `FloatingWindow` or
 ///   `SystemFloatingWindow` nearer than any dialog: `None`. It may be the
-///   app's main window (Notes, Calendar), whose text is the user's.
+///   app's main window (Notes, Calendar), whose text is the user's. The one
+///   exception: a `Dialog` window with a toolbar, an enabled close,
+///   minimize and zoom (or full screen) button, and no sheet or other
+///   dialog among its children is a document window: `Some("")`.
 /// - Anything else (no path, a path that leaves the tree, a window of
 ///   another kind or none, a tree without subroles): `None`. Modality is
 ///   not in the tree, so a window is only trusted when it says it is a
@@ -112,8 +147,8 @@ pub fn dialog_context(root: &AxNode, path: Option<&[usize]>) -> Option<String> {
         .iter()
         .rev()
         .find(|n| is_dialog(n) || is_ambiguous_window(n));
-    if decides.is_some_and(|n| !is_dialog(n)) {
-        return None;
+    if let Some(window) = decides.filter(|n| !is_dialog(n)) {
+        return looks_like_main_window(window).then(String::new);
     }
     let Some(dialog) = decides else {
         return chain
@@ -216,6 +251,77 @@ mod tests {
             )],
         );
         assert_eq!(dialog_context(&plain, Some(&[0, 0])), None);
+    }
+
+    fn button(subrole: &str) -> AxNode {
+        node("Button", Some(subrole), None)
+    }
+
+    /// Notes: App > Window(Dialog) > [close, minimize, full screen,
+    /// Toolbar, TextArea, `extra`...].
+    fn notes(extra: Vec<AxNode>) -> AxNode {
+        let mut kids = vec![
+            button("CloseButton"),
+            button("MinimizeButton"),
+            button("FullScreenButton"),
+            with(
+                node("Toolbar", None, None),
+                vec![node("Button", None, Some("New Note"))],
+            ),
+            node("TextArea", None, None),
+        ];
+        kids.extend(extra);
+        with(
+            node("Application", None, Some("Notes")),
+            vec![with(node("Window", Some("Dialog"), Some("Notes")), kids)],
+        )
+    }
+
+    #[test]
+    fn a_main_window_with_subrole_dialog_is_empty_context() {
+        assert_eq!(
+            dialog_context(&notes(vec![]), Some(&[0, 4])).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            dialog_context(&notes(vec![]), Some(&[0, 3, 0])).as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn a_dialog_window_without_every_mark_of_a_main_window_stays_unknown() {
+        // A modal dialog: minimize disabled.
+        let mut modal = notes(vec![]);
+        modal.children[0].children[1].enabled = false;
+        assert_eq!(dialog_context(&modal, Some(&[0, 4])), None);
+        // No toolbar, or a button missing.
+        for gone in [3, 2, 0] {
+            let mut t = notes(vec![]);
+            t.children[0].children.remove(gone);
+            assert_eq!(dialog_context(&t, Some(&[0, 3])), None, "without {gone}");
+        }
+        // A floating window with every mark is not trusted.
+        let mut floating = notes(vec![]);
+        floating.children[0].subrole = Some("FloatingWindow".into());
+        assert_eq!(dialog_context(&floating, Some(&[0, 4])), None);
+    }
+
+    #[test]
+    fn a_sheet_over_a_main_window_gives_its_text_and_blocks_the_rest() {
+        let mut text = node("StaticText", None, None);
+        text.value = Some("Delete this note?".into());
+        let sheet = with(
+            node("Sheet", None, None),
+            vec![text, node("Button", None, Some("Delete"))],
+        );
+        let t = notes(vec![sheet]);
+        assert_eq!(
+            dialog_context(&t, Some(&[0, 5, 1])).as_deref(),
+            Some("Delete this note?")
+        );
+        // Outside the sheet, the window is not a plain document window now.
+        assert_eq!(dialog_context(&t, Some(&[0, 4])), None);
     }
 
     #[test]

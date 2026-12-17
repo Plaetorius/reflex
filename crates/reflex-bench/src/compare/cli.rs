@@ -31,12 +31,15 @@ pub const FLAGS: &[&str] = &[
     "resume",
     "failed",
     "json",
+    "keep-model-output",
+    "show-model-output",
 ];
 
 /// Options `compare plan`, `run` and `rerun` take.
 pub const RUN_OPTIONS: &[&str] = &[
     "tasks",
     "agent",
+    "agents",
     "repeats",
     "budget-usd",
     "external-cmd",
@@ -64,12 +67,20 @@ pub const RUN_OPTIONS: &[&str] = &[
     "failed",
     "reflex-args",
     "check-timeout-s",
+    "external-reset-cmd",
+    "keep-model-output",
     "i-am-at-the-keyboard",
 ];
 
 /// Options whose stored values are commands; masked in the manifest, so a
 /// rerun asks for them again when masking changed them.
-pub const COMMAND_OPTIONS: &[&str] = &["external-cmd", "check-cmd", "snapshot-cmd", "reflex-args"];
+pub const COMMAND_OPTIONS: &[&str] = &[
+    "external-cmd",
+    "check-cmd",
+    "snapshot-cmd",
+    "reflex-args",
+    "external-reset-cmd",
+];
 
 /// Options a rerun never inherits from the first run: consent is given
 /// again, and the selection and directory are the rerun's own.
@@ -175,6 +186,9 @@ pub struct Setup {
     pub reflex_args: Vec<String>,
     /// `--check-timeout-s`.
     pub check_timeout: Option<Duration>,
+    /// `--external-reset-cmd`, split: run before every external task run
+    /// to put the external agent's own state back to a fixed start.
+    pub external_reset: Option<Vec<String>>,
 }
 
 fn template(o: &Opts, key: &str, needs: &[&str]) -> Result<Option<Vec<String>>, String> {
@@ -188,6 +202,33 @@ fn template(o: &Opts, key: &str, needs: &[&str]) -> Result<Option<Vec<String>>, 
         }
     }
     Ok(Some(v))
+}
+
+/// `--agents reflex,external`: the two agents of an interleaved run, as
+/// two option sets (each with its own `--agent`), or None.
+pub fn pair_opts(o: &Opts) -> Result<Option<[Opts; 2]>, String> {
+    let Some(list) = o.get("agents") else {
+        return Ok(None);
+    };
+    if o.get("agent").is_some() {
+        return Err("give --agent or --agents, not both".into());
+    }
+    let names: Vec<&str> = list.split(',').map(str::trim).collect();
+    let [a, b] = names.as_slice() else {
+        return Err("--agents takes two agents, for example reflex,external".into());
+    };
+    if a == b {
+        return Err("--agents takes two different agents".into());
+    }
+    let one = |name: &str| -> Result<Opts, String> {
+        name.parse::<AgentKind>()
+            .map_err(|e| format!("--agents: {e}"))?;
+        let mut x = o.clone();
+        x.options.retain(|(k, _)| k != "agents");
+        x.options.push(("agent".into(), Some(name.to_owned())));
+        Ok(x)
+    };
+    Ok(Some([one(a)?, one(b)?]))
 }
 
 /// Reads the options into a [`Setup`].
@@ -213,14 +254,21 @@ pub fn setup(o: &Opts) -> Result<Setup, String> {
         Some(a) => split_template(a).map_err(|e| format!("--reflex-args: {e}"))?,
         None => Vec::new(),
     };
-    if reflex_args.iter().any(|a| a.contains("{request}")) {
-        return Err("--reflex-args must not hold {request}".into());
+    if reflex_args
+        .iter()
+        .any(|a| a.contains("{request}") || a.contains("{model_output}"))
+    {
+        return Err("--reflex-args must not hold {request} or {model_output}".into());
     }
     let agent_argv = match agent {
         AgentKind::Reflex => {
             let mut v = reflex.clone();
             v.extend(["run", "--real"].map(str::to_owned));
             v.extend(reflex_args.iter().cloned());
+            if o.flag("keep-model-output") {
+                // A fresh file in the run's artifacts folder, per task run.
+                v.extend(["--model-output-file", "{model_output}"].map(str::to_owned));
+            }
             v.push("{request}".to_owned());
             Some(v)
         }
@@ -253,6 +301,7 @@ pub fn setup(o: &Opts) -> Result<Setup, String> {
     c.poll = Duration::from_millis(o.num("poll-ms", 250)?);
     c.settle = Duration::from_millis(o.num("settle-ms", 3000)?);
     c.at_keyboard = o.flag("i-am-at-the-keyboard");
+    c.keep_model_output = agent == AgentKind::Reflex && o.flag("keep-model-output");
     c.allow_outside_d29 = o.flag("allow-outside-d29");
     c.session = format!("{:04}", (reflex_types::now_unix_ms() / 1000) % 10_000);
     c.only = o.get("only").map(|s| {
@@ -261,6 +310,8 @@ pub fn setup(o: &Opts) -> Result<Setup, String> {
             .filter(|x| !x.is_empty())
             .collect()
     });
+    // Every real run starts each task from the same ground.
+    c.baseline = true;
     c.difficulty = match o.get("difficulty") {
         Some(_) => {
             let d: u8 = o.num("difficulty", 0)?;
@@ -280,6 +331,7 @@ pub fn setup(o: &Opts) -> Result<Setup, String> {
         checker,
         snapshot,
         reflex_args,
+        external_reset: template(o, "external-reset-cmd", &[])?,
         check_timeout: match o.get("check-timeout-s") {
             Some(_) => {
                 let t: f64 = o.num("check-timeout-s", 0.0)?;
@@ -373,13 +425,21 @@ pub struct RunRequest<'a> {
     pub out: Option<PathBuf>,
 }
 
-/// Runs the tasks into a run directory with any host. Refuses, before the
-/// directory is touched, when the configuration may not start.
-pub fn run_into_dir(
-    req: RunRequest<'_>,
-    host: &mut dyn Host,
-    progress: &mut dyn FnMut(&str),
-) -> Result<CompareResults, String> {
+/// A run directory made and its manifest written, ready for runs.
+pub struct OpenRun<'r> {
+    req: RunRequest<'r>,
+    writer: RunDir,
+    manifest: Manifest,
+    manifest_live: Manifest,
+    threads: Option<usize>,
+    write_error: Option<String>,
+}
+
+/// Makes the run directory of `req` and writes its manifest; returns the
+/// writer, the directory as the runs' sink, and the results so far.
+/// Refuses, before the directory is touched, when the configuration may
+/// not start.
+pub fn open_run(req: RunRequest<'_>) -> Result<(OpenRun<'_>, RunDir, CompareResults), String> {
     let s = req.setup;
     if let Some(why) = s.config.refusal() {
         return Err(why);
@@ -387,7 +447,7 @@ pub fn run_into_dir(
     // Unknown --only ids are refused before anything is made.
     s.config.selected(&s.file)?;
     let hash = super::sha256::hex(s.tasks_text.as_bytes());
-    let mut dir = RunDir::create(req.run_dir, req.resume)?;
+    let dir = RunDir::create(req.run_dir, req.resume)?;
     let threads = std::thread::available_parallelism().ok().map(|n| n.get());
     let load_start = provenance::load_average();
     let started = reflex_types::now_unix_ms();
@@ -466,73 +526,149 @@ pub fn run_into_dir(
     }
     dir.write_tasks(&s.tasks_text)?;
     dir.write_manifest(&manifest)?;
-    let mut write_error = None;
-    let root = dir.root().to_path_buf();
-    let writer = RunDir::create(&root, true)?;
-    let mut manifest_live = manifest.clone();
-    let mut results = crun::run(
-        &s.file,
-        &s.config,
-        host,
-        results,
-        Some(&mut dir),
-        &mut |r| {
-            if let Some(x) = r.runs.last() {
-                progress(&format!(
-                    "{} #{}: {}{}",
-                    x.task,
-                    x.repeat,
-                    if x.success { "ok" } else { "failed" },
-                    match (x.seconds, x.failure) {
-                        (Some(sec), _) => format!(" in {sec:.3} s"),
-                        (None, Some(k)) => format!(" ({})", k.name()),
-                        _ => String::new(),
-                    }
-                ));
-            }
-            manifest_live.spent_usd = r.spent_usd;
-            let w = writer
-                .write_results(r)
-                .and_then(|()| writer.write_manifest(&manifest_live));
-            if let (Err(e), None) = (w, &write_error) {
-                write_error = Some(e);
-            }
-            if let Some(out) = &req.out {
-                if let Some(parent) = out.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = rundir::write_private(
-                    out,
-                    serde_json::to_string_pretty(r)
-                        .unwrap_or_default()
-                        .as_bytes(),
-                );
-            }
-        },
-    )?;
-    results.finished_unix_ms = reflex_types::now_unix_ms();
-    results.load = LoadRecord::judge(results.load.start, provenance::load_average(), threads);
-    manifest.finished_unix_ms = results.finished_unix_ms;
-    manifest.load = results.load.clone();
-    manifest.spent_usd = results.spent_usd;
-    manifest.stopped = results.stopped;
-    writer.write_results(&results)?;
-    writer.write_manifest(&manifest)?;
-    if let Some(out) = &req.out {
-        rundir::write_private(
-            out,
-            serde_json::to_string_pretty(&results)
-                .unwrap_or_default()
-                .as_bytes(),
-        )
-        .map_err(|e| format!("{}: {e}", shown_path(out)))?;
-    }
-    if let Some(e) = write_error {
-        progress(&format!("a partial write failed: {e}"));
-    }
-    Ok(results)
+    let writer = RunDir::create(dir.root(), true)?;
+    let open = OpenRun {
+        req,
+        writer,
+        manifest_live: manifest.clone(),
+        manifest,
+        threads,
+        write_error: None,
+    };
+    Ok((open, dir, results))
 }
 
+impl OpenRun<'_> {
+    /// After each run: progress line, results and manifest written.
+    fn after_each(&mut self, r: &CompareResults, progress: &mut dyn FnMut(&str)) {
+        if let Some(x) = r.runs.last() {
+            progress(&format!(
+                "{} {} #{}: {}{}",
+                r.agent.name(),
+                x.task,
+                x.repeat,
+                if x.success { "ok" } else { "failed" },
+                match (x.seconds, x.failure) {
+                    (Some(sec), _) => format!(" in {sec:.3} s"),
+                    (None, Some(k)) => format!(" ({})", k.name()),
+                    _ => String::new(),
+                }
+            ));
+        }
+        self.manifest_live.spent_usd = r.spent_usd;
+        let w = self
+            .writer
+            .write_results(r)
+            .and_then(|()| self.writer.write_manifest(&self.manifest_live));
+        if let (Err(e), None) = (w, &self.write_error) {
+            self.write_error = Some(e);
+        }
+        if let Some(out) = &self.req.out {
+            if let Some(parent) = out.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = rundir::write_private(
+                out,
+                serde_json::to_string_pretty(r)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            );
+        }
+    }
+
+    /// Final results and manifest written.
+    fn finish(
+        mut self,
+        mut results: CompareResults,
+        progress: &mut dyn FnMut(&str),
+    ) -> Result<CompareResults, String> {
+        results.finished_unix_ms = reflex_types::now_unix_ms();
+        results.load =
+            LoadRecord::judge(results.load.start, provenance::load_average(), self.threads);
+        self.manifest.finished_unix_ms = results.finished_unix_ms;
+        self.manifest.load = results.load.clone();
+        self.manifest.spent_usd = results.spent_usd;
+        self.manifest.stopped = results.stopped;
+        self.writer.write_results(&results)?;
+        self.writer.write_manifest(&self.manifest)?;
+        if let Some(out) = &self.req.out {
+            rundir::write_private(
+                out,
+                serde_json::to_string_pretty(&results)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            )
+            .map_err(|e| format!("{}: {e}", shown_path(out)))?;
+        }
+        if let Some(e) = self.write_error.take() {
+            progress(&format!("a partial write failed: {e}"));
+        }
+        Ok(results)
+    }
+}
+
+/// Runs the tasks into a run directory with any host. Refuses, before the
+/// directory is touched, when the configuration may not start.
+pub fn run_into_dir(
+    req: RunRequest<'_>,
+    host: &mut dyn Host,
+    progress: &mut dyn FnMut(&str),
+) -> Result<CompareResults, String> {
+    let s = req.setup;
+    let (mut open, mut dir, results) = open_run(req)?;
+    let results = {
+        let open = std::cell::RefCell::new(&mut open);
+        let progress = std::cell::RefCell::new(&mut *progress);
+        crun::run(
+            &s.file,
+            &s.config,
+            host,
+            results,
+            Some(&mut dir),
+            &mut |r| {
+                open.borrow_mut()
+                    .after_each(r, &mut **progress.borrow_mut())
+            },
+        )?
+    };
+    open.finish(results, progress)
+}
+
+/// Two agents interleaved task by task ([`crun::run_pair`]), each into its
+/// own run directory, each from the baseline before every task run.
+pub fn run_pair_into_dirs(
+    reqs: [RunRequest<'_>; 2],
+    hosts: [&mut dyn Host; 2],
+    progress: &mut dyn FnMut(&str),
+) -> Result<[CompareResults; 2], String> {
+    let [ra, rb] = reqs;
+    let (sa, sb) = (ra.setup, rb.setup);
+    let (mut oa, mut da, resa) = open_run(ra)?;
+    let (mut ob, mut db, resb) = open_run(rb)?;
+    let [ha, hb] = hosts;
+    let progress = std::cell::RefCell::new(progress);
+    let [a, b] = {
+        let (ca, cb) = (
+            std::cell::RefCell::new(&mut oa),
+            std::cell::RefCell::new(&mut ob),
+        );
+        let mut fa =
+            |r: &CompareResults| ca.borrow_mut().after_each(r, &mut **progress.borrow_mut());
+        let mut fb =
+            |r: &CompareResults| cb.borrow_mut().after_each(r, &mut **progress.borrow_mut());
+        let ta = sa.config.selected(&sa.file)?.len();
+        let tb = sb.config.selected(&sb.file)?.len();
+        crun::run_pair(
+            &sa.file,
+            [
+                crun::Lane::new(&sa.config, ha, resa, Some(&mut da), &mut fa, ta),
+                crun::Lane::new(&sb.config, hb, resb, Some(&mut db), &mut fb, tb),
+            ],
+        )?
+    };
+    let p = progress.into_inner();
+    Ok([oa.finish(a, p)?, ob.finish(b, p)?])
+}
 /// The options of a rerun: the first run's options (without the ones a
 /// rerun never inherits), then the human's new ones, the first run's task
 /// file copy, and the selection.
@@ -613,7 +749,16 @@ pub fn report(paths: &[PathBuf]) -> Result<String, String> {
         .iter()
         .map(|p| load_results(p).map(|r| (shown_path(p), r)))
         .collect::<Result<Vec<_>, _>>()?;
-    super::report::report(&loaded)
+    let logs: Vec<_> = paths
+        .iter()
+        .zip(&loaded)
+        .map(|(p, (_, r))| {
+            p.is_dir()
+                .then(|| super::logcost::LogCost::of_run_dir(p, &r.runs))
+                .flatten()
+        })
+        .collect();
+    super::report::report_with_logs(&loaded, &logs)
 }
 
 #[cfg(test)]

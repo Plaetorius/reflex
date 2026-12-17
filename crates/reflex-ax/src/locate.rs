@@ -42,6 +42,14 @@
 //!   content is compared in memory and never printed or logged. It costs up
 //!   to 64 reads (plus value reads) per look-alike at that level.
 //!
+//! - a level above the target that stays ambiguous by these rules (groups
+//!   alike in identity and content, windows with the same title) is not
+//!   final yet: each candidate there is followed and the rest of the path
+//!   matched below it by the same rules. Exactly one candidate must lead to
+//!   the target and every other must certainly not; else the refusal
+//!   stands (bounded by [`MAX_BRANCHES`] and the read budget; see
+//!   [`locate`]). A refusal that comes out of this is final.
+//!
 //! The live children of a level are listed as the walk lists them
 //! (`AXChildren`, plus at the top any window the app leaves out of them), so
 //! a path means the same thing here as in the snapshot.
@@ -203,9 +211,46 @@ impl<'a> Cuts<'a> {
     }
 }
 
+/// Most candidates tried at one ambiguous level of the path (see
+/// [`locate`]); more is refused as ambiguous.
+pub(crate) const MAX_BRANCHES: usize = 8;
+
+/// What every level of one [`locate`] shares: the snapshot, the path and
+/// the read budget, spent across every branch tried.
+struct Ctx<'a> {
+    snapshot: &'a AxNode,
+    cuts: Cuts<'a>,
+    path: &'a [usize],
+    /// The snapshot node at each level of the path.
+    expected: Vec<&'a AxNode>,
+    max_reads: usize,
+    reads: usize,
+}
+
+impl<'a> Ctx<'a> {
+    /// The snapshot parent of the level at `depth`.
+    fn parent(&self, depth: usize) -> &'a AxNode {
+        match depth {
+            0 => self.snapshot,
+            d => self.expected[d - 1],
+        }
+    }
+}
+
 /// The live element at `path`, matched level by level against `snapshot`
 /// (the root node of the snapshot the path comes from, whose cuts are
 /// `cuts`). Reads at most `max_reads` elements.
+///
+/// When a level above the target is ambiguous (look-alike groups, windows
+/// with the same title), each candidate there, at most [`MAX_BRANCHES`], is
+/// followed and the rest of the path matched below it by the same rules.
+/// It is taken only when exactly one candidate leads to the target and
+/// every other one certainly does not ([`Refusal::Changed`] below it);
+/// otherwise the level's refusal stands. It is not tried when the snapshot
+/// node at that level was cut, when a candidate could not be read, or when
+/// a look-alike of that node in the snapshot itself holds an element with
+/// the target's identity. The element found is the one a caller checks and
+/// acts on, as for any other path.
 pub(crate) fn locate<E: Element>(
     root: E,
     snapshot: &AxNode,
@@ -234,14 +279,37 @@ pub(crate) fn locate<E: Element>(
         Err(e) => return Err(unreadable(0, format!("AXWindows: {e}"))),
     }
     // As in the walk, an element listed below itself is left out.
-    let mut chain = Chain::new(&root, None);
+    let chain = Chain::new(&root, None);
     children.retain(|c| !chain.holds(c));
-    let mut reads = 1;
-    let mut parent = snapshot;
-    let mut current = root;
-    for (depth, (&k, &target)) in path.iter().zip(&expected).enumerate() {
-        reads += children.len();
-        if reads > max_reads {
+    let mut ctx = Ctx {
+        snapshot,
+        cuts,
+        path,
+        expected,
+        max_reads,
+        reads: 1,
+    };
+    resolve(&mut ctx, children, chain, 0, root)
+}
+
+/// Matches the path from level `start` down, `children` being the live
+/// children of `current` (the element matched at the level above).
+fn resolve<E: Element>(
+    ctx: &mut Ctx<'_>,
+    mut children: Vec<E>,
+    mut chain: Rc<Chain<E>>,
+    start: usize,
+    mut current: E,
+) -> Result<E, Refusal> {
+    let unreadable = |depth, e: String| Refusal::Unreadable { depth, error: e };
+    let path = ctx.path;
+    let cuts = ctx.cuts;
+    for depth in start..path.len() {
+        let k = path[depth];
+        let target = ctx.expected[depth];
+        let parent = ctx.parent(depth);
+        ctx.reads += children.len();
+        if ctx.reads > ctx.max_reads {
             return Err(Refusal::TooLarge);
         }
         let live: Vec<Result<Read<E>, E::Error>> = children.iter().map(Element::read).collect();
@@ -261,6 +329,12 @@ pub(crate) fn locate<E: Element>(
         let matches: Vec<usize> = (0..ids.len())
             .filter(|&i| ids[i].as_ref() == Some(&want))
             .collect();
+        // Live children that could be the target: unread, or read in part
+        // with nothing read that tells them apart from it.
+        let unknowns: Vec<usize> = (0..ids.len())
+            .filter(|&i| ids[i].is_none())
+            .filter(|&i| seen[i].as_ref().is_none_or(|s| s.could_be(&want)))
+            .collect();
         // Siblings that look the same as the target, in the snapshot or live.
         let shared = matches.len() > 1
             || parent
@@ -269,33 +343,31 @@ pub(crate) fn locate<E: Element>(
                 .filter(|n| Identity::of(n) == want)
                 .count()
                 > 1;
-        let chosen = if same_list && !shared {
-            k
-        } else {
-            // Live children that could be the target: unread, or read in
-            // part with nothing read that tells them apart from it.
-            let unknown = (0..ids.len())
-                .filter(|&i| ids[i].is_none())
-                .filter(|&i| seen[i].as_ref().is_none_or(|s| s.could_be(&want)))
-                .count();
-            // A snapshot target the walk cut may have lost attributes, so
-            // its recorded identity is not evidence.
-            let target_cut = cuts.at(&path[..=depth]);
+        // A snapshot target the walk cut may have lost attributes, so its
+        // recorded identity is not evidence.
+        let target_cut = cuts.at(&path[..=depth]);
+        let chosen: Result<usize, Refusal> = 'level: {
+            if same_list && !shared {
+                break 'level Ok(k);
+            }
+            let unknown = unknowns.len();
             match (matches.as_slice(), unknown) {
-                ([], 0) => return Err(Refusal::Changed { depth }),
-                ([i], 0) if !shared && !target_cut => *i,
-                ([_], 0) if !shared => {
-                    return Err(Refusal::Ambiguous {
-                        depth,
-                        candidates: 1,
-                    })
-                }
+                ([], 0) => Err(Refusal::Changed { depth }),
+                ([i], 0) if !shared && !target_cut => Ok(*i),
+                ([_], 0) if !shared => Err(Refusal::Ambiguous {
+                    depth,
+                    candidates: 1,
+                }),
                 (m, 0) => {
                     // Look-alikes: the index alone could name a sibling whose
                     // content moved. Content decides only when it singles
                     // the target out among the snapshot's look-alikes and
                     // matches exactly one live child, with no live child
                     // left unknown. Incomplete content never excludes one.
+                    let refused = Refusal::Ambiguous {
+                        depth,
+                        candidates: m.len(),
+                    };
                     let mut at = path[..=depth].to_vec();
                     let want_fp = snapshot_fingerprint(target, &mut at, cuts);
                     let alike_in_snapshot = parent.children.iter().enumerate().any(|(j, n)| {
@@ -306,18 +378,15 @@ pub(crate) fn locate<E: Element>(
                         compare(&want_fp, &snapshot_fingerprint(n, &mut at, cuts)) != Same::Differs
                     });
                     if !want_fp.is_complete() || alike_in_snapshot {
-                        return Err(Refusal::Ambiguous {
-                            depth,
-                            candidates: m.len(),
-                        });
+                        break 'level Err(refused);
                     }
                     let mut fitting = Vec::new();
                     let mut unknown = 0;
                     for &i in m {
                         let Ok(read) = &live[i] else { continue };
                         let mut fp = Fingerprint::default();
-                        live_fingerprint(&children[i], read, 0, &mut fp, &mut reads, &chain);
-                        if reads > max_reads {
+                        live_fingerprint(&children[i], read, 0, &mut fp, &mut ctx.reads, &chain);
+                        if ctx.reads > ctx.max_reads {
                             return Err(Refusal::TooLarge);
                         }
                         match compare(&want_fp, &fp) {
@@ -327,22 +396,39 @@ pub(crate) fn locate<E: Element>(
                         }
                     }
                     match (fitting.as_slice(), unknown) {
-                        ([i], 0) => *i,
-                        _ => {
-                            return Err(Refusal::Ambiguous {
-                                depth,
-                                candidates: m.len(),
-                            })
-                        }
+                        ([i], 0) => Ok(*i),
+                        _ => Err(refused),
                     }
                 }
-                (m, u) => {
-                    return Err(Refusal::Ambiguous {
-                        depth,
-                        candidates: m.len() + u,
-                    })
-                }
+                (m, u) => Err(Refusal::Ambiguous {
+                    depth,
+                    candidates: m.len() + u,
+                }),
             }
+        };
+        let chosen = match chosen {
+            Ok(i) => i,
+            Err(refused @ Refusal::Ambiguous { .. })
+                if depth + 1 < path.len()
+                    && !target_cut
+                    && (matches.len() > 1 || !unknowns.is_empty()) =>
+            {
+                let mut candidates = matches;
+                candidates.extend(unknowns);
+                candidates.sort_unstable();
+                return branch(
+                    ctx,
+                    Level {
+                        depth,
+                        children: &children,
+                        live: &live,
+                        chain: &chain,
+                    },
+                    &candidates,
+                    refused,
+                );
+            }
+            Err(refused) => return Err(refused),
         };
         let mut live = live;
         let read = live
@@ -354,9 +440,74 @@ pub(crate) fn locate<E: Element>(
             children = read.children.map_err(|e| unreadable(depth + 1, e))?;
             children.retain(|c| !chain.holds(c));
         }
-        parent = target;
     }
     Ok(current)
+}
+
+/// One ambiguous level, as [`branch`] needs it.
+struct Level<'l, E: Element> {
+    depth: usize,
+    children: &'l [E],
+    live: &'l [Result<Read<E>, E::Error>],
+    chain: &'l Rc<Chain<E>>,
+}
+
+/// Follows each of `candidates` at an ambiguous level and matches the rest
+/// of the path below it. The one element found when exactly one candidate
+/// leads to the target and every other one certainly does not; otherwise
+/// `refused` (or [`Refusal::TooLarge`] once the read budget is spent).
+fn branch<E: Element>(
+    ctx: &mut Ctx<'_>,
+    level: Level<'_, E>,
+    candidates: &[usize],
+    refused: Refusal,
+) -> Result<E, Refusal> {
+    let depth = level.depth;
+    if candidates.len() > MAX_BRANCHES {
+        return Err(refused);
+    }
+    // In the snapshot itself, a look-alike of this level's node holding an
+    // element with the target's identity: the target was not unique there,
+    // so a single live match could be the other one.
+    let node = ctx.expected[depth];
+    let want = Identity::of(node);
+    let goal = Identity::of(ctx.expected[ctx.path.len() - 1]);
+    let duplicate = ctx
+        .parent(depth)
+        .children
+        .iter()
+        .enumerate()
+        .filter(|&(j, n)| j != ctx.path[depth] && Identity::of(n) == want)
+        .any(|(_, n)| {
+            let mut found = false;
+            n.walk(&mut |d| found |= Identity::of(d) == goal);
+            found
+        });
+    if duplicate {
+        return Err(refused);
+    }
+    let mut found = None;
+    for &i in candidates {
+        // A candidate that cannot be read or listed may hold the target.
+        let Ok(read) = &level.live[i] else {
+            return Err(refused);
+        };
+        let Ok(kids) = &read.children else {
+            return Err(refused);
+        };
+        let el = level.children[i].clone();
+        let chain = Chain::new(&el, Some(Rc::clone(level.chain)));
+        let mut kids = kids.clone();
+        kids.retain(|c| !chain.holds(c));
+        match resolve(ctx, kids, chain, depth + 1, el) {
+            Ok(_) if found.is_some() => return Err(refused),
+            Ok(e) => found = Some(e),
+            Err(Refusal::Changed { .. }) => {}
+            Err(Refusal::TooLarge) => return Err(Refusal::TooLarge),
+            Err(_) => return Err(refused),
+        }
+    }
+    found.ok_or(refused)
 }
 
 /// Deepest level, below the node itself, a content fingerprint covers.
@@ -1221,6 +1372,135 @@ mod tests {
                 depth: 1,
                 candidates: 1
             }
+        );
+    }
+
+    fn anon(id: usize, role: &'static str, title: Option<&'static str>, kids: Vec<Fake>) -> Fake {
+        Fake {
+            anon: true,
+            title,
+            ..el(id, role, kids)
+        }
+    }
+
+    /// App > Window > `groups` look-alike unlabeled groups, each holding
+    /// what `kid` gives for its index.
+    fn groups(n: usize, kid: impl Fn(usize) -> Fake) -> Fake {
+        let gs = (0..n)
+            .map(|i| anon(10 + i, "AXGroup", None, vec![kid(i)]))
+            .collect();
+        el(0, "AXApplication", vec![el(1, "AXWindow", gs)])
+    }
+
+    #[test]
+    fn a_unique_target_under_look_alike_groups_is_found() {
+        // The day button has an identifier; its group and the other one
+        // are alike in everything the fingerprint reads.
+        let make = || {
+            groups(2, |i| match i {
+                0 => anon(100, "AXButton", None, vec![]),
+                _ => el(101, "AXButton", vec![]),
+            })
+        };
+        let tree = snap(&make(), 50);
+        assert_eq!(
+            tree.children[0].children[1].children[0]
+                .identifier
+                .as_deref(),
+            Some("e101")
+        );
+        let found = locate(register(make()), &tree, Cuts::NONE, &[0, 1, 0], 1000).unwrap();
+        assert_eq!(found.id, 101);
+        // The groups swapped live: still the one holding the button.
+        let mut live = make();
+        live.children[0].children.reverse();
+        let found = locate(register(live), &tree, Cuts::NONE, &[0, 1, 0], 1000).unwrap();
+        assert_eq!(found.id, 101);
+    }
+
+    #[test]
+    fn two_matching_targets_under_look_alike_groups_are_refused() {
+        // In the snapshot only the second group holds an "OK" button; live,
+        // both do: either could be the target.
+        let before = groups(2, |i| match i {
+            0 => anon(100, "AXStaticText", None, vec![]),
+            _ => anon(101, "AXButton", Some("OK"), vec![]),
+        });
+        let tree = snap(&before, 50);
+        let after = groups(2, |i| anon(100 + i, "AXButton", Some("OK"), vec![]));
+        assert_eq!(
+            locate(register(after), &tree, Cuts::NONE, &[0, 1, 0], 1000).unwrap_err(),
+            Refusal::Ambiguous {
+                depth: 1,
+                candidates: 2
+            }
+        );
+        // Both groups already held one in the snapshot: refused as well,
+        // even if live only one is left.
+        let both = groups(2, |i| anon(100 + i, "AXButton", Some("OK"), vec![]));
+        let tree = snap(&both, 50);
+        let one = groups(2, |i| match i {
+            0 => anon(100, "AXStaticText", None, vec![]),
+            _ => anon(101, "AXButton", Some("OK"), vec![]),
+        });
+        assert!(matches!(
+            locate(register(one), &tree, Cuts::NONE, &[0, 1, 0], 1000).unwrap_err(),
+            Refusal::Ambiguous { depth: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn windows_with_the_same_title_are_told_apart_by_the_target() {
+        let make = || {
+            let win = |id, kid| anon(id, "AXWindow", Some("Calendar"), vec![kid]);
+            el(
+                0,
+                "AXApplication",
+                vec![
+                    win(1, anon(10, "AXButton", Some("Today"), vec![])),
+                    win(2, el(11, "AXButton", vec![])),
+                ],
+            )
+        };
+        let tree = snap(&make(), 50);
+        let found = locate(register(make()), &tree, Cuts::NONE, &[1, 0], 1000).unwrap();
+        assert_eq!(found.id, 11);
+        // The front window's target too ("Today" is only in it).
+        let found = locate(register(make()), &tree, Cuts::NONE, &[0, 0], 1000).unwrap();
+        assert_eq!(found.id, 10);
+    }
+
+    #[test]
+    fn branching_past_its_caps_is_refused() {
+        let n = MAX_BRANCHES + 1;
+        let make = || {
+            groups(n, |i| {
+                if i + 1 == n {
+                    el(200, "AXButton", vec![])
+                } else {
+                    anon(100 + i, "AXButton", None, vec![])
+                }
+            })
+        };
+        let tree = snap(&make(), 50);
+        assert_eq!(
+            locate(register(make()), &tree, Cuts::NONE, &[0, n - 1, 0], 10_000).unwrap_err(),
+            Refusal::Ambiguous {
+                depth: 1,
+                candidates: n
+            }
+        );
+        // Within the candidate cap but past the read budget.
+        let make = || {
+            groups(2, |i| match i {
+                0 => anon(100, "AXButton", None, vec![]),
+                _ => el(101, "AXButton", vec![]),
+            })
+        };
+        let tree = snap(&make(), 50);
+        assert_eq!(
+            locate(register(make()), &tree, Cuts::NONE, &[0, 1, 0], 5).unwrap_err(),
+            Refusal::TooLarge
         );
     }
 

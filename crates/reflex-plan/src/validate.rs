@@ -275,7 +275,13 @@ impl Validator {
         if let Some(expect) = &step.expect {
             let predicate = match expect.parse::<Predicate>() {
                 Ok(p) => p,
-                Err(e) => return reject(format!("expect does not parse: {}", e.message)),
+                Err(e) => {
+                    return reject(format!(
+                        "expect does not parse: {}{}",
+                        e.message,
+                        predicate_hint(&e.message)
+                    ))
+                }
             };
             if let Err(e) = predicate.render(&slots) {
                 return reject(format!(
@@ -302,8 +308,14 @@ impl Validator {
                 }
                 Some(_) => {}
             },
+            StepAction::Call { name, args } if GLOBAL_CALLS.contains(&name.as_str()) => {
+                check_global_call(name, args)?;
+            }
             StepAction::Call { name, .. } if !self.calls.contains(name) => {
-                return reject(format!("call: {name:?} is not a call the app map lists"));
+                return reject(format!(
+                    "call: {name:?} is not a call the app map lists, nor one of the window \
+                     and menu calls"
+                ));
             }
             StepAction::AxPress(s)
             | StepAction::AxFocus(s)
@@ -467,4 +479,92 @@ fn template_error_kind(e: &TemplateError) -> String {
             format!("slot {name:?} would change the URL's scheme or host, or is not an http(s) URL")
         }
     }
+}
+
+/// A fixed hint for the predicate mistakes models make most: selectors
+/// written as in an action (`identifier`, `title_contains`, a bare role) or
+/// with `:`. Empty for other errors.
+pub(crate) fn predicate_hint(message: &str) -> &'static str {
+    if message.contains("expected \"=\"") || message.contains("unknown selector key") {
+        " (a predicate selector is key=value pairs joined by commas, keys role, title, id, \
+         index, or title~= for part of a title: exists(role=Button, title=\"Bold\"); not \
+         identifier= or title_contains= as in an action)"
+    } else {
+        ""
+    }
+}
+
+/// Opens the context menu of the element its arguments name (a selector:
+/// `role`, `title`, `title_contains`, `identifier`, `index`): the
+/// accessibility route to a right-click menu. The item is then pressed with
+/// an ordinary `ax_press`, gated on its label. The executor's
+/// `reflex_act::system::ELEMENT_SHOW_MENU`.
+pub const SHOW_MENU_CALL: &str = "element.show_menu";
+
+/// The window calls a plan may use in any allowed app, with no argument:
+/// each acts on the window of the app in front. Names as in
+/// `reflex_act::system`.
+pub const WINDOW_CALLS: &[&str] = &[
+    "window.minimize",
+    "window.full_screen",
+    "window.left_half",
+    "window.right_half",
+    "window.top_half",
+    "window.bottom_half",
+    "window.maximize",
+    "window.center",
+    "window.new_by_menu",
+];
+
+/// Every call allowed whatever the app map lists: [`SHOW_MENU_CALL`] and
+/// [`WINDOW_CALLS`].
+pub const GLOBAL_CALLS: &[&str] = &[
+    SHOW_MENU_CALL,
+    "window.minimize",
+    "window.full_screen",
+    "window.left_half",
+    "window.right_half",
+    "window.top_half",
+    "window.bottom_half",
+    "window.maximize",
+    "window.center",
+    "window.new_by_menu",
+];
+
+/// The arguments of a global call: none for a window call; a selector for
+/// [`SHOW_MENU_CALL`], naming its element by title, title_contains or
+/// identifier (a role alone names nothing), never by position.
+fn check_global_call(
+    name: &str,
+    args: &std::collections::BTreeMap<String, String>,
+) -> Result<(), Rejection> {
+    let reject = |m: String| Err(Rejection(m));
+    if name != SHOW_MENU_CALL {
+        if !args.is_empty() {
+            return reject(format!("call: {name} takes no arguments"));
+        }
+        return Ok(());
+    }
+    for (k, v) in args {
+        match k.as_str() {
+            "role" | "title" | "title_contains" | "identifier" => {}
+            "index" if v.trim().parse::<usize>().is_ok() => {}
+            "index" => return reject(format!("call: {name}: index must be a number")),
+            _ => {
+                return reject(format!(
+                    "call: {name} takes a selector: role, title, title_contains, identifier, \
+                     index"
+                ))
+            }
+        }
+    }
+    let names = ["title", "title_contains", "identifier"]
+        .iter()
+        .any(|k| args.get(*k).is_some_and(|v| !v.trim().is_empty()));
+    if !names {
+        return reject(format!(
+            "call: {name} needs a title, title_contains or identifier"
+        ));
+    }
+    Ok(())
 }

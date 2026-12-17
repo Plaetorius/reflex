@@ -501,3 +501,48 @@ fn a_session_that_learns_nothing_runs_a_pick_but_keeps_no_phrase() {
         h.events()
     );
 }
+
+/// A session with step planning allowed in the fixture, planning through
+/// the spy.
+fn planning(picker: Arc<Picks>, spy: Arc<Spy>, menus: bool) -> H {
+    harness(picker, move |p| {
+        p.planner = Some(spy);
+        p.plan_apps = vec![fixture_app::BUNDLE_ID.to_owned()];
+        p.menus.enabled = menus;
+    })
+}
+
+#[test]
+fn with_step_planning_a_pick_that_would_only_ask_whether_it_fits_is_planned() {
+    // Found in an unattended run: "Did you mean: Minimize in <app>?" and
+    // "Did you mean: New note saying …?" were asked, nobody answered, and
+    // nothing was done. A menu item never run before, a slot the user did
+    // not say: the question is only whether the pick does what was said,
+    // and step planning does what was said, each step gated.
+    let spy = Arc::new(Spy::default());
+    let mut h = planning(picks("menu.fixture.view_compact", &[]), spy.clone(), true);
+    h.typed("make the fixture smaller");
+    assert!(h.asked().is_empty(), "{:?}", h.asked());
+    assert!(h.world.action_log().is_empty(), "the pick did not run");
+    assert_eq!(spy.0.lock().unwrap().len(), 1, "{:?}", h.events());
+
+    let spy = Arc::new(Spy::default());
+    let mut h = planning(
+        picks("zz.show_person", &[("person", "maria garcia")]),
+        spy.clone(),
+        false,
+    );
+    h.typed("bring up my last chat in fixture");
+    assert!(h.asked().is_empty(), "{:?}", h.asked());
+    assert_eq!(spy.0.lock().unwrap().len(), 1, "{:?}", h.events());
+}
+
+#[test]
+fn with_step_planning_a_pick_the_gate_would_ask_about_still_asks() {
+    // A risky step is asked about by the pick, as before.
+    let spy = Arc::new(Spy::default());
+    let mut h = planning(picks("zz.submit_search", &[]), spy.clone(), false);
+    h.typed("run the fixture lookup");
+    assert!(h.did_you_mean(), "{:?}", h.events());
+    assert!(spy.0.lock().unwrap().is_empty());
+}

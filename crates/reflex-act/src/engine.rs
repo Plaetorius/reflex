@@ -325,7 +325,8 @@ fn gesture_decision(
             .filter(|t| !t.partial)
             .and_then(|t| dialog_context(&t.root, path));
         let input = gate_input(step, &StepAction::Click(sel.clone()), node, context);
-        exec.gate.assess_in(&input, &gate_context(tree, path))
+        exec.gate
+            .assess_in(&input, &gate_context(tree, path, exec.apps.as_deref()))
     };
     let mut out = decision;
     let own_rule = matches!(
@@ -422,19 +423,33 @@ fn is_web_area(role: &str) -> bool {
 ///   in a tree read whole (not partial) and no node on its path is one;
 ///   `None` otherwise (no tree, no target, or a partial read).
 /// - `bundle_id`: the tree's app when it reads as a bundle identifier
-///   (reverse-DNS: a dot, no whitespace). A short name proves nothing about
-///   the app's kind and stays `None`. The tree was read from the app's
-///   pinned process, so this is the target's app.
+///   (reverse-DNS: a dot, no whitespace). The reader names an app it knows
+///   by its short name (`textedit`, `notes`): such a name is turned into
+///   its bundle identifier by the executor's app control
+///   ([`crate::AppControl::bundle_id`]), and stays `None` when that does
+///   not know it, or answers something that is not reverse-DNS: a short
+///   name alone proves nothing about the app's kind. The tree was read
+///   from the app's pinned process, so this is the target's app.
 ///
 /// Anything `None` makes the gate judge the surface as unknown, which
 /// clears nothing.
-pub(crate) fn gate_context(tree: Option<&AxTree>, path: Option<&[usize]>) -> GateContext {
+pub(crate) fn gate_context(
+    tree: Option<&AxTree>,
+    path: Option<&[usize]>,
+    apps: Option<&dyn crate::AppControl>,
+) -> GateContext {
     let Some(tree) = tree else {
         return GateContext::default();
     };
+    let reverse_dns = |s: &str| s.contains('.') && !s.chars().any(char::is_whitespace);
     let app = tree.app.as_str().trim();
-    let bundle_id =
-        (app.contains('.') && !app.chars().any(char::is_whitespace)).then(|| app.to_owned());
+    let bundle_id = if reverse_dns(app) {
+        Some(app.to_owned())
+    } else {
+        apps.and_then(|a| a.bundle_id(&tree.app))
+            .map(|b| b.trim().to_owned())
+            .filter(|b| reverse_dns(b))
+    };
     let in_web_area = path.and_then(|path| {
         let mut node = &tree.root;
         let mut web = is_web_area(&node.role);
@@ -458,7 +473,7 @@ pub(crate) fn gate_context(tree: Option<&AxTree>, path: Option<&[usize]>) -> Gat
 
 fn describe_target(action: &StepAction) -> String {
     match (action, selector_of(action)) {
-        (StepAction::Choose(label), _) => format!("no item titled {label:?}"),
+        (StepAction::Choose(label), _) => format!("the item titled {label:?}"),
         (_, Some(sel)) => sel.to_string(),
         _ => "the target".to_owned(),
     }
@@ -534,7 +549,7 @@ fn assess(
         .and_then(|t| dialog_context(&t.root, path.as_deref()));
     let gated_action = titled_drop(action, drop.as_ref(), true);
     let input = gate_input(step, &gated_action, node.as_ref(), context);
-    let surface = gate_context(tree, path.as_deref());
+    let surface = gate_context(tree, path.as_deref(), exec.apps.as_deref());
     let mut decision = exec.gate.assess_in(&input, &surface);
     let as_written = titled_drop(action, drop.as_ref(), false);
     if gated_action != as_written {
@@ -1121,6 +1136,8 @@ struct Draft<'a> {
     passed_late: bool,
     unreadable: bool,
     unverified: bool,
+    /// The tree the step was gated on came from the deeper reader.
+    deep_read: bool,
     /// The step reads no tree: its action and its gate need none (see
     /// [`needs_tree`]); the front is judged without one.
     light: bool,
@@ -1189,6 +1206,7 @@ impl<'a> Draft<'a> {
             passed_late: false,
             unreadable: false,
             unverified: false,
+            deep_read: false,
             light: false,
             targeted: false,
             first_after_activation: false,
@@ -1796,7 +1814,11 @@ fn reobserve(
         .targeted
         .then(|| read_menu_target(exec, app, &d.action))
         .flatten()
-        .or_else(|| exec.source.snapshot(app).ok());
+        .or_else(|| match (d.deep_read, exec.deep.as_ref()) {
+            // Read the way the gated tree was.
+            (true, Some(deep)) => deep.snapshot(app).ok(),
+            _ => exec.source.snapshot(app).ok(),
+        });
     d.extra_observation += t.elapsed();
     let gated = assess(exec, step, &d.action, fresh.as_ref(), Some(app), None, None);
     (fresh, gated)
@@ -2153,6 +2175,30 @@ fn execute_step(
                 )),
             }
         }
+    }
+    // A target missing from a tree read only in part may sit in the part
+    // not read: read once more through the deeper reader, when there is
+    // one. The step then goes on with that tree (gate, delivery and the
+    // re-read before delivery all use it); a deeper read that proves the
+    // target absent fails the step as not found.
+    if let (Err(ExecError::TargetUnknown(_)), Some(deep), Some(app), true) =
+        (&first, exec.deep.as_ref(), sc.app, is_live(exec))
+    {
+        let t = Instant::now();
+        if let Ok(tree) = deep.snapshot(app) {
+            let again = assess(exec, step, &d.action, Some(&tree), sc.app, front, pid);
+            if !matches!(again, Err(ExecError::TargetUnknown(_))) {
+                d.notes.push(
+                    "the target was not in the partial read: read again with raised limits"
+                        .to_owned(),
+                );
+                d.deep_read = true;
+                d.targeted = false;
+                state = Some(tree);
+                first = again;
+            }
+        }
+        d.extra_observation += t.elapsed();
     }
     let mut gated = match first {
         Ok(g) => g,

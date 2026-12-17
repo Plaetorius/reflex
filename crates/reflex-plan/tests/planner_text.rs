@@ -295,11 +295,16 @@ fn validation_errors_cancellation_provider_failures_and_usage() {
         Feedback::Ok
     })
     .unwrap();
-    assert_eq!(n, 2);
+    // The lines after an invalid one were written assuming it ran: they
+    // are skipped, and the model is asked again.
+    assert_eq!(n, 1);
     assert_eq!(x.last_stats().invalid_lines, 1);
+    assert_eq!(x.last_stats().skipped_after_invalid, 2);
     assert!(p.texts().iter().any(|s| s.contains("[rejected]")));
+    // Invalid lines in two turns reach the limit.
     let p = ScriptedProvider::new();
     p.push_turn(Turn::text(&format!("{bad}\n{bad}\n{DONE}")));
+    p.push_turn(Turn::text(&format!("{bad}\n{DONE}")));
     let x = planner(
         &p,
         PlannerConfig {

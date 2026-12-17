@@ -19,8 +19,11 @@
 //! - [`cli`]: the subcommands, host-independent.
 //! - [`sha256`]: the task file's hash.
 
+pub mod baseline;
 pub mod bench;
 pub mod cli;
+pub mod logcost;
+pub mod modelout;
 pub mod process;
 pub mod report;
 pub mod run;

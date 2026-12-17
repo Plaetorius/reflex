@@ -49,8 +49,8 @@
 
 allow:
   menus:
-    - {app: com.apple.Notes, path: [View, Show Folders]}
-    - {app: com.apple.Notes, path: [View, Hide Folders]}
+    - {app: com.apple.Notes, path: [View, Show Sidebar]}
+    - {app: com.apple.Notes, path: [View, Hide Sidebar]}
     - {app: com.apple.Notes, path: [View, as Gallery]}
     - {app: com.apple.iCal, path: [View, Day]}
     - {app: com.apple.iCal, path: [View, Week]}
@@ -86,10 +86,10 @@ tasks:
     request: "hide the folders in apple notes"
     setup:
       - open: com.apple.Notes
-      - menu: {app: com.apple.Notes, path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
-    check: '!exists(role=Outline)'
+      - menu: {app: com.apple.Notes, path: ["View", "Show Sidebar"], unless_menu: "Hide Sidebar"}
+    check: '!exists(role=Outline, title="Folders")'
     cleanup:
-      - menu: {app: com.apple.Notes, path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
+      - menu: {app: com.apple.Notes, path: ["View", "Show Sidebar"], unless_menu: "Hide Sidebar"}
 
   - id: notes-list-view
     app: com.apple.Notes
@@ -119,11 +119,11 @@ tasks:
     request: "open apple notes, hide the folders, then start a new note saying Bench note 3 {mark}"
     setup:
       - open: com.apple.iCal
-      - menu: {app: com.apple.Notes, path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
+      - menu: {app: com.apple.Notes, path: ["View", "Show Sidebar"], unless_menu: "Hide Sidebar"}
       - open: com.apple.iCal
-    check: 'frontmost(com.apple.Notes) && !exists(role=Outline) && value(role=TextArea) contains "Bench note 3 {mark}"'
+    check: 'frontmost(com.apple.Notes) && !exists(role=Outline, title="Folders") && value(role=TextArea) contains "Bench note 3 {mark}"'
     cleanup:
-      - menu: {app: com.apple.Notes, path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
+      - menu: {app: com.apple.Notes, path: ["View", "Show Sidebar"], unless_menu: "Hide Sidebar"}
       - leave: "a note 'Bench note 3 {mark}' in the Reflex Bench folder of Notes"
 
   # ------------------------------------------------------------- Obsidian

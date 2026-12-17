@@ -83,6 +83,58 @@ pub struct PlannerConfig {
     /// app's tree cannot be read, is partial, belongs to another app, or
     /// holds a secure field ([`FrameRefusal`]).
     pub frame_apps: Vec<String>,
+    /// Keep the model's raw output of each turn of a request, in memory,
+    /// in [`PlanStats::model_output`], for a benchmark's run record. Off by
+    /// default. The text is the model's own and may quote the screen: it is
+    /// handed to the caller only, never logged here.
+    pub keep_model_output: bool,
+}
+
+/// Most bytes of model output kept for one request with
+/// [`PlannerConfig::keep_model_output`]; the rest is dropped and
+/// [`ModelOutput::truncated`] set.
+pub const MODEL_OUTPUT_MAX_BYTES: usize = 64 * 1024;
+
+/// The model's raw output, one entry per turn read, in order (turns
+/// stopped early hold what arrived). Its `Debug` shows sizes only, so a
+/// stats dump never prints the text.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ModelOutput {
+    /// The text of each turn.
+    pub turns: Vec<String>,
+    /// True when [`MODEL_OUTPUT_MAX_BYTES`] cut the output.
+    pub truncated: bool,
+}
+
+impl std::fmt::Debug for ModelOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelOutput")
+            .field("turns", &self.turns.len())
+            .field("bytes", &self.bytes())
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
+impl ModelOutput {
+    /// Bytes kept, all turns together.
+    pub fn bytes(&self) -> usize {
+        self.turns.iter().map(String::len).sum()
+    }
+
+    fn push(&mut self, delta: &str) {
+        let room = MODEL_OUTPUT_MAX_BYTES.saturating_sub(self.bytes());
+        let mut take = delta.len().min(room);
+        while !delta.is_char_boundary(take) {
+            take -= 1;
+        }
+        if take < delta.len() {
+            self.truncated = true;
+        }
+        if let Some(t) = self.turns.last_mut() {
+            t.push_str(&delta[..take]);
+        }
+    }
 }
 
 /// Why a frame was not captured or not sent. Holds no screen text.
@@ -185,6 +237,7 @@ impl Default for PlannerConfig {
             require_goal: false,
             plan_apps: None,
             frame_apps: Vec::new(),
+            keep_model_output: false,
         }
     }
 }
@@ -228,6 +281,37 @@ pub struct PlanStats {
     /// Steps delivered whose check could not be read (the executor's
     /// "delivered, not verified"). Not counted as re-plans.
     pub unverified_steps: usize,
+    /// Later goal lines identical to the goal: accepted, nothing changes.
+    pub goals_restated: usize,
+    /// Later goal lines that add to the goal with `&&` (every part of the
+    /// goal kept): the goal becomes the stronger one.
+    pub goals_refined: usize,
+    /// Later goal lines that would change or drop part of the goal: not
+    /// taken (the goal stays as first written), the model is told, and the
+    /// line is not counted as invalid.
+    pub goals_kept: usize,
+    /// Goal lines refused because the goal already held on the screen
+    /// before any step ran: it could not tell a done request from one not
+    /// started. Not counted as invalid.
+    pub goals_already_true: usize,
+    /// Reply lines the model wrote.
+    pub replies: usize,
+    /// True when the request ended on the model's reply with no step run
+    /// at all: it answered, asked or declined instead of acting. The
+    /// caller shows that reply as the outcome (it holds the text, from
+    /// [`reflex_types::PlanEvent::Reply`]); the stats keep no text.
+    pub answered_without_steps: bool,
+    /// Turns that gave nothing to do (no goal, no step, no reply: empty, or
+    /// only `done`) while nothing had run, answered with one request to
+    /// write the plan or say why not.
+    pub empty_turns: usize,
+    /// Lines left unread in a turn after an invalid line: the model is told
+    /// of the invalid line and writes the rest again from there.
+    pub skipped_after_invalid: usize,
+    /// The model's raw output per turn, only with
+    /// [`PlannerConfig::keep_model_output`] (`None` otherwise). Text from
+    /// the model: for the caller's own record, never for a log.
+    pub model_output: Option<ModelOutput>,
     /// True when the plan ended because the model asked for the same step
     /// again right after it was delivered, on a screen that had not
     /// changed ([`REPEATED_STEP`]).
@@ -487,6 +571,9 @@ impl Core {
             dearest_turn: 0.0,
             last_sent: None,
             screen_mark: None,
+            skip_turn: false,
+            turn_replies: 0,
+            turn_steps: 0,
         };
         let result = run.go();
         let mut slot = lock(&self.slot);
@@ -587,6 +674,11 @@ struct Run<'a> {
     /// a step, or with a fresh state): what the screen showed before the
     /// next step.
     screen_mark: Option<u64>,
+    /// An invalid line came in this turn: the rest of the turn is skipped.
+    skip_turn: bool,
+    /// Replies and steps in this turn.
+    turn_replies: usize,
+    turn_steps: usize,
 }
 
 /// A delivered step, for the loop guard: what it was and the target's tree
@@ -608,6 +700,18 @@ struct LastSent {
 pub const REPEATED_STEP: &str = "the same step (same action and target) was asked again right \
                                  after it was delivered, and the screen had not changed: \
                                  stopped instead of sending it twice";
+
+/// True when `new` keeps every part of `old` and adds more with `&&`.
+fn strengthens(new: &Predicate, old: &Predicate) -> bool {
+    fn parts(p: &Predicate) -> Vec<&Predicate> {
+        match p {
+            Predicate::All(v) => v.iter().flat_map(parts).collect(),
+            other => vec![other],
+        }
+    }
+    let have = parts(new);
+    new != old && parts(old).iter().all(|o| have.contains(o))
+}
 
 /// The step as the loop guard compares it: action, selector and slots.
 fn step_key(step: &reflex_types::PlanStep) -> String {
@@ -681,7 +785,11 @@ impl Run<'_> {
         if let Some(note) = start.take() {
             self.start_turn(note)?;
         }
-        match self.read_turn()? {
+        let flow = self.read_turn()?;
+        if let Some(over) = self.after_turn(&flow)? {
+            return Ok(over);
+        }
+        match flow {
             Flow::Stop => Ok(true),
             Flow::Done => match self.goal_check() {
                 GoalCheck::Holds | GoalCheck::Unknown => Ok(true),
@@ -789,15 +897,28 @@ impl Run<'_> {
         }
     }
 
-    /// The target app's tree. A tree of any other app is never sent: when
-    /// the request names an app and the observer returns another app's
-    /// tree, the model is told no tree is available.
+    /// The target app's tree. A tree of an app off the planning list is
+    /// never sent: when the request names an app and the observer returns
+    /// such an app's tree, the model is told no tree is available.
+    ///
+    /// A plan may move to another app (a launch, a switch): then the tree
+    /// of the app in front is taken when the planning list
+    /// ([`PlannerConfig::plan_apps`]) allows that app too. Without a list,
+    /// only the request's app.
     fn target_tree(&self) -> Option<reflex_types::AxTree> {
         let tree = self.observer.tree()?;
         match &self.request.app {
-            Some(app) if *app != tree.app => None,
+            Some(app) if *app != tree.app && !self.other_app_allowed(&tree.app) => None,
             _ => Some(tree),
         }
+    }
+
+    /// True when the planning list names `app`.
+    fn other_app_allowed(&self, app: &reflex_types::AppId) -> bool {
+        self.cfg()
+            .plan_apps
+            .as_ref()
+            .is_some_and(|list| crate::plan_allowed(list, Some(app), None))
     }
 
     /// Evaluates the goal on a fresh tree of the target app, with the
@@ -815,7 +936,9 @@ impl Run<'_> {
             t.root.scrub_secure();
             t
         });
-        let holds = tree.as_ref().is_some_and(|t| reflex_ax::proven(&goal, t));
+        let holds = tree
+            .as_ref()
+            .is_some_and(|t| crate::scope::proven_scoped(&goal, t));
         self.stats.goal_reached = Some(holds);
         if holds {
             return GoalCheck::Holds;
@@ -833,6 +956,47 @@ impl Run<'_> {
     /// The request is over without a `done` or with no turn left: it
     /// succeeds only when there is no goal, it cannot be checked, or it
     /// holds.
+    /// A turn that ended (`done` or end of output) before any step ran:
+    /// with a reply, the model answered, asked or declined, and the request
+    /// ends on that reply (no goal loop: there is nothing to wait for);
+    /// with nothing at all in the step loop, the model is asked once to
+    /// write the plan or say why not. `None`: go on as usual.
+    fn after_turn(&mut self, flow: &Flow) -> Result<Option<bool>, Fail> {
+        if !matches!(flow, Flow::Done | Flow::Ended { .. })
+            || self.stats.steps > 0
+            || self.turn_steps > 0
+        {
+            return Ok(None);
+        }
+        if self.turn_replies > 0 {
+            if self.goal.is_some() && !self.not_run {
+                if let GoalCheck::Holds = self.goal_check() {
+                    return Ok(Some(true));
+                }
+            }
+            // Not a goal failure: nothing was tried.
+            self.stats.goal_reached = None;
+            self.stats.answered_without_steps = true;
+            return Ok(Some(true));
+        }
+        if self.cfg().require_goal
+            && self.goal.is_none()
+            && !self.skip_turn
+            && self.stats.empty_turns == 0
+            && self.stats.turns < self.cfg().max_turns
+        {
+            self.stats.empty_turns += 1;
+            self.check_cost()?;
+            if self.needs_drain && !self.try_cancel_turn() {
+                self.drain()?;
+            }
+            self.send_text(prompt::NOTHING_WRITTEN.to_owned())?;
+            self.commit()?;
+            return Ok(Some(false));
+        }
+        Ok(None)
+    }
+
     fn end_of_request(&mut self) -> Result<bool, Fail> {
         match self.goal_check() {
             GoalCheck::Holds | GoalCheck::Unknown => Ok(true),
@@ -1140,7 +1304,13 @@ impl Run<'_> {
             match self.session()?.recv(poll) {
                 Ok(SessionOutput::TurnDone) => break,
                 Ok(SessionOutput::Closed) | Err(LlmError::Closed) => return Err(Fail::Dropped),
-                Ok(SessionOutput::Delta(_)) => last = Instant::now(),
+                Ok(SessionOutput::Delta(d)) => {
+                    last = Instant::now();
+                    // The rest of a turn read to its end and dropped.
+                    if let Some(out) = self.stats.model_output.as_mut() {
+                        out.push(&d);
+                    }
+                }
                 Ok(SessionOutput::Idle) if last.elapsed() > idle => break,
                 Ok(SessionOutput::Idle) => {}
                 Err(_) => break,
@@ -1151,6 +1321,16 @@ impl Run<'_> {
     }
 
     fn read_turn(&mut self) -> Result<Flow, Fail> {
+        if self.cfg().keep_model_output {
+            self.stats
+                .model_output
+                .get_or_insert_with(ModelOutput::default)
+                .turns
+                .push(String::new());
+        }
+        self.skip_turn = false;
+        self.turn_replies = 0;
+        self.turn_steps = 0;
         let poll = self.cfg().poll;
         let idle = self.cfg().idle_timeout;
         let mut lines = 0;
@@ -1177,9 +1357,20 @@ impl Run<'_> {
                 }
                 Ok(SessionOutput::Delta(d)) => {
                     last = Instant::now();
+                    if let Some(out) = self.stats.model_output.as_mut() {
+                        out.push(&d);
+                    }
                     for item in self.parser.push(d.as_bytes()) {
                         lines += 1;
-                        match self.handle(item, &mut replan)? {
+                        let skipping = self.skip_turn;
+                        let flow = self.handle(item, &mut replan)?;
+                        // After an invalid line the rest of the turn is
+                        // skipped: stop it now if the provider can.
+                        if !skipping && self.skip_turn && replan.is_none() && self.try_cancel_turn()
+                        {
+                            return Ok(Flow::Ended { lines });
+                        }
+                        match flow {
                             None => {}
                             // The turn is still running. Stop it if the
                             // provider can; otherwise discard the rest of
@@ -1223,6 +1414,9 @@ impl Run<'_> {
     /// stats and errors keep, since a caller may log them.
     fn invalid(&mut self, to_model: String, safe: String) -> Result<Option<Flow>, Fail> {
         self.stats.invalid_lines += 1;
+        // The lines after it were written assuming it ran: skipped, and
+        // the model writes them again after reading the rejection.
+        self.skip_turn = true;
         self.stats.rejections.push(safe.clone());
         if self.stats.invalid_lines >= self.cfg().max_invalid_lines {
             self.needs_drain = true;
@@ -1255,6 +1449,10 @@ impl Run<'_> {
                 ))));
             }
             Err(_) if replan.is_some() => return Ok(None),
+            _ if self.skip_turn => {
+                self.stats.skipped_after_invalid += 1;
+                return Ok(None);
+            }
             Err(e) => return self.invalid(e.to_string(), e.safe_message()),
             Ok(line) => line,
         };
@@ -1267,16 +1465,14 @@ impl Run<'_> {
         match line {
             WireLine::Done => Ok(Some(Flow::Done)),
             WireLine::Goal(text) => {
-                if self.goal.is_some() {
-                    return self.invalid(
-                        "a goal was already given for this request".into(),
-                        "a second goal line".into(),
-                    );
-                }
                 let parsed = match text.parse::<Predicate>() {
                     Ok(p) => p,
                     Err(e) => {
-                        let m = format!("goal does not parse: {}", e.message);
+                        let m = format!(
+                            "goal does not parse: {}{}",
+                            e.message,
+                            crate::validate::predicate_hint(&e.message)
+                        );
                         return self.invalid(m.clone(), m);
                     }
                 };
@@ -1296,6 +1492,38 @@ impl Run<'_> {
                              window.minimized and window.full_screen are not"
                         .to_owned();
                     return self.invalid(m.clone(), m);
+                }
+                // A later goal line (models restate it after feedback): the
+                // same goal is taken as is, one that keeps every part and
+                // adds more with `&&` replaces it, and any other is not
+                // taken. A goal is never weakened or swapped mid-request,
+                // and a restatement never fails the plan.
+                if let Some(current) = &self.goal {
+                    if goal == *current {
+                        self.stats.goals_restated += 1;
+                    } else if strengthens(&goal, current) {
+                        self.stats.goals_refined += 1;
+                        self.goal = Some(goal);
+                        self.stats.goal = Some(text);
+                    } else {
+                        self.stats.goals_kept += 1;
+                        let note = prompt::goal_kept_text(&current.to_string());
+                        self.send_text(note)?;
+                    }
+                    return Ok(None);
+                }
+                // A goal true before anything ran cannot tell a done request
+                // from one not started: refused, the rest of the turn too.
+                if self.stats.steps == 0 && !self.not_run {
+                    let holds = self
+                        .target_tree()
+                        .is_some_and(|t| reflex_ax::proven(&goal, &t));
+                    if holds {
+                        self.stats.goals_already_true += 1;
+                        self.skip_turn = true;
+                        self.send_text(prompt::GOAL_ALREADY_TRUE.to_owned())?;
+                        return Ok(None);
+                    }
                 }
                 self.goal = Some(goal);
                 self.stats.goal = Some(text);
@@ -1319,7 +1547,11 @@ impl Run<'_> {
                 }
                 Ok(Some(Flow::Zoom(region)))
             }
-            WireLine::Reply(text) => Ok(self.show(PlanEvent::Reply(text))),
+            WireLine::Reply(text) => {
+                self.stats.replies += 1;
+                self.turn_replies += 1;
+                Ok(self.show(PlanEvent::Reply(text)))
+            }
             WireLine::Annotate(a) => match self.validator.annotation(&a) {
                 Err(r) => self.invalid(r.0.clone(), r.0),
                 Ok(()) => Ok(self.show(PlanEvent::Annotate(a))),
@@ -1368,6 +1600,7 @@ impl Run<'_> {
                 // planner cannot know whether the target is secure.
                 let summary = serde_json::to_string(&step.action.redacted()).unwrap_or_default();
                 self.stats.steps += 1;
+                self.turn_steps += 1;
                 let index = self.stats.steps;
                 let fb = (self.on_event)(PlanEvent::Step { step, timing });
                 self.delivered

@@ -41,6 +41,16 @@ pub const BUTTON_LIKE_ROLES: &[&str] = &[
     "Cell",
 ];
 
+/// Bundle identifiers of document editors where `return` (alone, or with
+/// `shift` or `alt`) in the document body only inserts a new line: there is
+/// no send, post or submit bound to it. An allow list on purpose: in chat
+/// and mail apps (Messages, Slack, Discord, Mail quick reply) a text area
+/// and `return` send, and the gate gets nothing else that tells a message
+/// composer from a document (no nearby Send button, no default button), so
+/// only apps known to have no composer are listed. Compared ignoring case.
+/// See [`WordGate`], rule "newline".
+pub const NEWLINE_RETURN_BUNDLE_IDS: &[&str] = &["com.apple.TextEdit", "com.apple.Notes"];
+
 /// Keys whose press role context may relax inside a text input: editing and
 /// moving keys that cannot submit, and `space`, which types. `return` is not
 /// here, and neither is any chord with `cmd`, `ctrl` or `alt`. A single
@@ -116,6 +126,7 @@ enum Kind {
 /// | Full read, section name: the whole label is in [`SECTION_NOUNS`] and the role is a `Link` or `Tab` | `navigation:<label>` | Allow, unless anything else fired |
 /// | Full read, column header: the role is `ColumnHeader` and the title one word | `column-header:<word>` | Allow, unless anything else fired |
 /// | Full read, text edit: a chord of [`TEXT_EDIT_CHORDS`] in a known, not secure text input | `text-edit:<chord>` | Allow, unless anything else fired |
+/// | Newline: `return`, `shift+return` or `alt+return` in a document body of an app on [`NEWLINE_RETURN_BUNDLE_IDS`] (see [`WordGate::assess_in`]) | `newline:<chord>` | Allow, unless anything else fired |
 ///
 /// A `PointerClick` other than a native context-menu click (a double,
 /// triple, middle or held click, or a right click off a native surface) is
@@ -389,7 +400,12 @@ impl WordGate {
     /// Reasons that come from the shape of the action rather than its words:
     /// a risky chord, a `return` whose effect is unknown, an activation with
     /// nothing to read. None of the lowering exceptions sets these aside.
-    fn structural_reasons(&self, input: &GateInput, surface: Surface) -> Vec<String> {
+    fn structural_reasons(
+        &self,
+        input: &GateInput,
+        surface: Surface,
+        bundle_id: Option<&str>,
+    ) -> Vec<String> {
         let mut out = Vec::new();
         let role = input.target_role.as_deref();
         let label_known = known(input.target_label.as_deref());
@@ -413,12 +429,13 @@ impl WordGate {
                 }
                 if is_return_like(&k) {
                     // Return submits whatever has focus. It stays Allow only in
-                    // a search field (a search can be run again) or on a
+                    // a search field (a search can be run again), on a
                     // button-like element whose label is known, where the word
-                    // rules read that label.
+                    // rules read that label, or in the body of a listed
+                    // document editor, where it inserts a new line.
                     let narrow = role.is_some_and(|r| {
                         role_in(r, &["SearchField"]) || (is_button_like_role(r) && label_known)
-                    });
+                    }) || newline_return(input, surface, bundle_id).is_some();
                     if !narrow {
                         out.push("submit:unknown-effect".to_owned());
                     }
@@ -713,6 +730,65 @@ pub fn is_return_like(k: &KeyChord) -> bool {
         || (k.mods.ctrl && !k.mods.cmd && !k.mods.alt && (k.key == "m" || k.key == "j"))
 }
 
+/// The chord, as parsed, when a `return` only inserts a new line: every one
+/// of these holds, or `None` and the press keeps `submit:unknown-effect`.
+///
+/// - the chord is `return` with no modifier but `shift` or `alt` (not
+///   `cmd`, not `ctrl`, so neither `ctrl+m` nor `ctrl+j`);
+/// - the target is [`Surface::Native`]: the bundle id is known and the whole
+///   path from the window to the focused element was read (a tree read in
+///   part gives no `in_web_area`) with no web area on it;
+/// - the bundle id is on [`NEWLINE_RETURN_BUNDLE_IDS`];
+/// - the focused element's role is `TextArea` (multi-line; a `TextField`
+///   submits its form);
+/// - it is known not secure;
+/// - `context` is `Some("")`: the window was read and the element sits in
+///   no sheet, dialog, alert or popover, inside a standard window;
+/// - no default button is reported (`target_label` unknown): a `return`
+///   that would press one is that button's effect;
+/// - no risk is declared.
+fn newline_return(
+    input: &GateInput,
+    surface: Surface,
+    bundle_id: Option<&str>,
+) -> Option<KeyChord> {
+    if surface != Surface::Native {
+        return None;
+    }
+    let bundle = bundle_id?.trim();
+    if !NEWLINE_RETURN_BUNDLE_IDS
+        .iter()
+        .any(|b| b.eq_ignore_ascii_case(bundle))
+    {
+        return None;
+    }
+    let StepAction::Press(chord) = &input.action else {
+        return None;
+    };
+    let k = chord.parse::<KeyChord>().ok()?;
+    if k.key != "return" || k.mods.cmd || k.mods.ctrl {
+        return None;
+    }
+    let declared = input
+        .declared_risk
+        .as_deref()
+        .is_some_and(|d| !d.is_empty());
+    let in_no_dialog = input
+        .context
+        .as_deref()
+        .is_some_and(|c| c.trim().is_empty());
+    let text_area = input
+        .target_role
+        .as_deref()
+        .is_some_and(|r| role_in(r, &["TextArea"]));
+    (text_area
+        && input.target_secure == Some(false)
+        && in_no_dialog
+        && !known(input.target_label.as_deref())
+        && !declared)
+        .then_some(k)
+}
+
 /// True when a key chord only edits or moves inside a text input.
 fn is_editing_chord(chord: &str) -> bool {
     let Ok(k) = chord.parse::<KeyChord>() else {
@@ -830,7 +906,8 @@ impl SafetyGate for WordGate {
     ///    `ctrl-chord:` reason is not raised, reason `text-edit:<chord>`.
     ///    Only on a target known native.
     ///
-    /// Apart from rule 4 for its own chords, no exception ever sets aside
+    /// Apart from rule 4 for its own chords, and the newline rule of
+    /// [`SafetyGate::assess_in`] for `return`, no exception ever sets aside
     /// `chord:`, `submit:unknown-effect` or `unknown-target`.
     ///
     /// No exception can lower a verdict when a risk is declared, when
@@ -851,9 +928,19 @@ impl SafetyGate for WordGate {
     /// native only when both are known (a bundle id not on
     /// [`crate::WEB_BUNDLE_IDS`] and no web-area ancestor on a fully read
     /// path); anything unknown is [`Surface::Unknown`], as in `assess`.
+    ///
+    /// The bundle id also feeds one rule `assess_on` cannot apply, newline:
+    /// a `return`, `shift+return` or `alt+return` that would otherwise
+    /// confirm with `submit:unknown-effect` is allowed, reason
+    /// `newline:<chord>`, when the app is on [`NEWLINE_RETURN_BUNDLE_IDS`]
+    /// (TextEdit, Notes), the target is native, the focus is a known, not
+    /// secure `TextArea`, `context` is `Some("")` (read, in no dialog, sheet,
+    /// alert or popover), no default button is reported and nothing else
+    /// fired. Chat and mail apps are not listed: there `return` sends.
     fn assess_in(&self, input: &GateInput, context: &GateContext) -> GateDecision {
-        let surface = Surface::classify(context.bundle_id.as_deref(), context.in_web_area);
-        self.assess_on(input, surface)
+        let bundle_id = context.bundle_id.as_deref();
+        let surface = Surface::classify(bundle_id, context.in_web_area);
+        self.assess_where(input, surface, bundle_id)
     }
 }
 
@@ -863,6 +950,17 @@ impl WordGate {
     /// the text-edit rule apply only on [`Surface::Native`]: inside web
     /// content, or when it is not known, they clear nothing.
     pub fn assess_on(&self, input: &GateInput, surface: Surface) -> GateDecision {
+        self.assess_where(input, surface, None)
+    }
+
+    /// [`WordGate::assess_on`] with the target app's bundle id, which only
+    /// the newline rule reads. `None` clears nothing.
+    fn assess_where(
+        &self,
+        input: &GateInput,
+        surface: Surface,
+        bundle_id: Option<&str>,
+    ) -> GateDecision {
         // Firm reasons: no exception sets them aside.
         let mut firm: Vec<String> = Vec::new();
         if input.target_secure == Some(true) {
@@ -876,7 +974,7 @@ impl WordGate {
                 format!("declared:{n}")
             });
         }
-        firm.extend(self.structural_reasons(input, surface));
+        firm.extend(self.structural_reasons(input, surface, bundle_id));
         let mut drop_extra: Vec<String> = Vec::new();
         if let StepAction::Drag { to, .. } = &input.action {
             let mut drop = Hits {
@@ -1012,10 +1110,16 @@ impl WordGate {
             .chain(extra)
             .collect();
         if reasons.is_empty() {
-            match self.text_edit_chord(input, surface) {
-                Some(chord) => GateDecision {
+            let cleared = self
+                .text_edit_chord(input, surface)
+                .map(|chord| format!("text-edit:{chord}"))
+                .or_else(|| {
+                    newline_return(input, surface, bundle_id).map(|k| format!("newline:{k}"))
+                });
+            match cleared {
+                Some(reason) => GateDecision {
                     verdict: Verdict::Allow,
-                    reasons: vec![format!("text-edit:{chord}")],
+                    reasons: vec![reason],
                     countdown_ms: 0,
                 },
                 None => GateDecision::allow(),

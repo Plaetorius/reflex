@@ -1060,6 +1060,10 @@ impl MacInput {
     }
 }
 
+/// The accessibility messaging timeout of each call a window placement
+/// makes, in seconds.
+const PLACE_MESSAGING_TIMEOUT_S: f32 = 1.0;
+
 /// The window routes of one window or app call on macOS: window actions
 /// and hiding through a reader pinned to the judged process, the menu
 /// item through the tree read for this delivery (`element_at` checks the
@@ -1088,6 +1092,23 @@ impl crate::system::WindowRoutes for MacWindowRoutes<'_> {
         timeout: Duration,
     ) -> Result<reflex_ax::Performed<bool>, reflex_ax::WindowError> {
         self.reader.hide_app(app, true, timeout)
+    }
+
+    fn place(
+        &self,
+        app: &AppId,
+        placement: crate::system::Placement,
+        timeout: Duration,
+    ) -> Result<reflex_ax::Frame, reflex_ax::WindowError> {
+        let pid = self
+            .reader
+            .resolve_pid(app)
+            .map_err(reflex_ax::WindowError::Source)?;
+        let frames = super::ax::Frames {
+            pid,
+            timeout_s: PLACE_MESSAGING_TIMEOUT_S,
+        };
+        crate::system::place_window(&frames, app, placement, timeout)
     }
 
     fn press_menu_item(&self, app: &AppId, title: &str) -> Result<bool, ActError> {
@@ -1402,6 +1423,16 @@ impl InputSink for MacInput {
                 if self.system && crate::system::WindowCalls::<reflex_ax::MacAx>::handles(name) =>
             {
                 self.window_call(app, name, args, background)
+            }
+            StepAction::Call { name, args } if name == crate::system::ELEMENT_SHOW_MENU => {
+                let sel = crate::system::show_menu_selector(args)?;
+                let el = self.by_selector(app, &sel)?;
+                match el.perform("AXShowMenu") {
+                    Err(reflex_types::AxError::Platform(m)) if no_press_action(&m) => Err(
+                        ActError::Unsupported("the element has no accessibility menu".into()),
+                    ),
+                    other => acted(app, other),
+                }
             }
             StepAction::Call { name, args } => match &self.calls {
                 Some(h) => h.call(name, args),

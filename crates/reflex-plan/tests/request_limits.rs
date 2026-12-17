@@ -87,7 +87,11 @@ fn a_request_stops_when_its_cost_reaches_the_cap() {
 fn a_hard_validation_failure_stops_the_turn_when_the_provider_can() {
     let p = ScriptedProvider::new();
     p.set_cancel_supported(true);
-    p.push_turn(Turn::text("not json\nnot json\nnot json\nnot json\n"));
+    // The rest of a turn after an invalid line is skipped, and the turn is
+    // stopped; the limit is reached over three turns.
+    for _ in 0..3 {
+        p.push_turn(Turn::text("not json\nnot json\nnot json\nnot json\n"));
+    }
     let planner = TextPlanner::new(Arc::new(p.clone()), PlannerConfig::default());
     planner.connect(&CancelToken::new()).unwrap();
     let obs = Tree {
@@ -98,7 +102,13 @@ fn a_hard_validation_failure_stops_the_turn_when_the_provider_can() {
         .plan(&request(), &obs, &CancelToken::new(), &mut |_| Feedback::Ok)
         .unwrap_err();
     assert!(matches!(err, PlanError::Malformed(_)), "{err:?}");
-    assert!(p.log().iter().any(|e| e.sent == Sent::CancelTurn));
+    let cancels = p
+        .log()
+        .iter()
+        .filter(|e| e.sent == Sent::CancelTurn)
+        .count();
+    assert_eq!(cancels, 3, "each turn stopped at its first invalid line");
+    assert_eq!(planner.last_stats().invalid_lines, 3);
 }
 
 #[test]

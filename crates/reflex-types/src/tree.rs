@@ -2,10 +2,76 @@ use crate::AppId;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// Where an element was on screen when the tree was read: global screen
+/// points, origin at the top-left corner of the main display, y growing
+/// downwards (macOS `AXPosition` and `AXSize`, rounded to whole points).
+///
+/// Transient read data. It has no serde implementation and the field that
+/// holds it ([`AxNode::frame`]) is skipped by serde, so a frame never
+/// reaches a store, a learned phrase, a map, a trace, a log or a run record.
+/// It may tell a model where an element is; a [`Selector`] still addresses
+/// the element, never a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NodeFrame {
+    /// Left edge.
+    pub x: i32,
+    /// Top edge.
+    pub y: i32,
+    /// Width.
+    pub w: i32,
+    /// Height.
+    pub h: i32,
+}
+
+impl NodeFrame {
+    /// The frame from points as the platform reports them, rounded. `None`
+    /// when a number is not finite, out of range, or the size is negative.
+    pub fn from_points(x: f64, y: f64, w: f64, h: f64) -> Option<NodeFrame> {
+        let round = |v: f64| -> Option<i32> {
+            // In range by the check, so the cast is exact after rounding.
+            (v.is_finite() && v.abs() < 1e9).then(|| v.round() as i32)
+        };
+        let f = NodeFrame {
+            x: round(x)?,
+            y: round(y)?,
+            w: round(w)?,
+            h: round(h)?,
+        };
+        (f.w >= 0 && f.h >= 0).then_some(f)
+    }
+
+    /// True when the frame covers no area.
+    pub fn is_empty(&self) -> bool {
+        self.w <= 0 || self.h <= 0
+    }
+
+    /// The centre, in points.
+    pub fn centre(&self) -> (i64, i64) {
+        (
+            i64::from(self.x) + i64::from(self.w) / 2,
+            i64::from(self.y) + i64::from(self.h) / 2,
+        )
+    }
+
+    /// The part of this frame inside `other`, `None` when they do not meet.
+    pub fn intersect(&self, other: &NodeFrame) -> Option<NodeFrame> {
+        let (x0, y0) = (self.x.max(other.x), self.y.max(other.y));
+        let right = |f: &NodeFrame| i64::from(f.x) + i64::from(f.w);
+        let bottom = |f: &NodeFrame| i64::from(f.y) + i64::from(f.h);
+        let x1 = right(self).min(right(other));
+        let y1 = bottom(self).min(bottom(other));
+        let w = i32::try_from(x1 - i64::from(x0)).ok()?;
+        let h = i32::try_from(y1 - i64::from(y0)).ok()?;
+        (w > 0 && h > 0).then_some(NodeFrame { x: x0, y: y0, w, h })
+    }
+}
+
 /// One element of an accessibility tree, in a platform-neutral form.
 ///
 /// Roles are normalized: the platform prefix is dropped, so macOS
-/// `AXTextField` is `TextField`. A node never carries a position or a size.
+/// `AXTextField` is `TextField`. A node may carry its on-screen frame
+/// ([`AxNode::frame`]) as read; that frame is never serialized, so a saved
+/// or logged tree holds no position or size.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AxNode {
     /// Normalized role, for example `Button`, `TextField`, `List`, `Row`.
@@ -41,6 +107,11 @@ pub struct AxNode {
     /// Child elements in document order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<AxNode>,
+    /// The element's frame when the tree was read, `None` when the app did
+    /// not report one. Never serialized (and so never deserialized either):
+    /// for the current read only, see [`NodeFrame`].
+    #[serde(skip)]
+    pub frame: Option<NodeFrame>,
 }
 
 fn yes() -> bool {
@@ -504,6 +575,57 @@ mod tests {
             ..Default::default()
         };
         assert!(t.root.find_all(&empty).is_empty());
+    }
+
+    #[test]
+    fn a_serialized_tree_holds_no_frame() {
+        let mut t = sample();
+        let frame = NodeFrame::from_points(1234.4, 567.6, 89.0, 21.0).unwrap();
+        assert_eq!(
+            frame,
+            NodeFrame {
+                x: 1234,
+                y: 568,
+                w: 89,
+                h: 21
+            }
+        );
+        t.root.frame = Some(frame);
+        for c in &mut t.root.children {
+            c.frame = Some(frame);
+        }
+        let json = serde_json::to_string(&t).unwrap();
+        assert!(!json.contains("frame"), "{json}");
+        for n in ["1234", "568", "89"] {
+            assert!(!json.contains(n), "{n} in {json}");
+        }
+        let back: AxTree = serde_json::from_str(&json).unwrap();
+        let mut none = 0;
+        back.root.walk(&mut |n| {
+            assert_eq!(n.frame, None);
+            none += 1;
+        });
+        assert_eq!(none, t.root.size());
+        // The text dump has no frame either.
+        assert!(!t.to_text(100).contains("1234"));
+    }
+
+    #[test]
+    fn frames_round_meet_and_refuse_nonsense() {
+        assert_eq!(NodeFrame::from_points(f64::NAN, 0.0, 1.0, 1.0), None);
+        assert_eq!(NodeFrame::from_points(0.0, 0.0, -1.0, 1.0), None);
+        let a = NodeFrame::from_points(0.0, 0.0, 100.0, 50.0).unwrap();
+        let b = NodeFrame::from_points(50.0, 25.0, 100.0, 100.0).unwrap();
+        assert_eq!(
+            a.intersect(&b),
+            NodeFrame::from_points(50.0, 25.0, 50.0, 25.0)
+        );
+        let far = NodeFrame::from_points(500.0, 0.0, 10.0, 10.0).unwrap();
+        assert_eq!(a.intersect(&far), None);
+        assert_eq!(a.centre(), (50, 25));
+        assert!(NodeFrame::from_points(0.0, 0.0, 0.0, 10.0)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

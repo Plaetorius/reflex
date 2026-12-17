@@ -1,8 +1,10 @@
 //! The on-screen frame of one element, read on demand.
 //!
-//! The shared tree never holds a position or a size ([`reflex_types::AxNode`]:
-//! routines, traces and logs stay free of coordinates). A caller that must
-//! draw something at an element (the shell's pointer) asks for that one
+//! A snapshot's nodes carry the frame read with them
+//! ([`reflex_types::AxNode::frame`]), for the planner's sense of where
+//! things are; it is never serialized, so routines, traces and logs stay
+//! free of coordinates. That frame is as old as the snapshot. A caller that
+//! must draw or act at an element (the shell's pointer) asks for that one
 //! element's frame here, right before it is used, and keeps it nowhere.
 //!
 //! [`FrameReader`] is the platform trait (`MacAx` implements it on macOS);

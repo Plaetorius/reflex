@@ -361,7 +361,10 @@ ranks the front app's own routine first. The third argument of
 **Direct routines (plan v2, 9.4).** `direct_routines` adds, the same way,
 one global `call` routine per row of the `DIRECT` table in `everyday.rs`
 (`direct_call_names` lists them): `window.minimize`, `window.restore`,
-`window.full_screen`, `window.exit_full_screen`, `app.hide`,
+`window.full_screen`, `window.exit_full_screen`, `window.left_half`,
+`window.right_half`, `window.top_half`, `window.bottom_half`,
+`window.maximize`, `window.center`, `window.new_by_menu` (the "New
+Window" menu item only), `app.hide`,
 `system.dark_mode_toggle`,
 `system.spotlight`, `system.mission_control`, `system.show_desktop`,
 `system.brightness_up` and `_down` (active); `window.close` (risk

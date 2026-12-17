@@ -152,6 +152,24 @@ pub const APP_HIDE: &str = "app.hide";
 /// accessibility when the menu bar has one, else `cmd+n` translated
 /// through the active keyboard layout. Always confirmed ([`call_risk`]).
 pub const WINDOW_NEW: &str = "window.new";
+/// Open a new window of the target app by its "New Window" menu item
+/// through accessibility, and only that: never a key, so no other meaning
+/// of `cmd+n` (a new message, a new document) can run. `NotFound` when the
+/// menu bar has no such item; nothing is done then.
+pub const WINDOW_NEW_BY_MENU: &str = "window.new_by_menu";
+/// Move and size the target app's focused (else main) window to the left
+/// half of its display's usable area ([`Placement::LeftHalf`]).
+pub const WINDOW_LEFT_HALF: &str = "window.left_half";
+/// The right half ([`Placement::RightHalf`]).
+pub const WINDOW_RIGHT_HALF: &str = "window.right_half";
+/// The top half ([`Placement::TopHalf`]).
+pub const WINDOW_TOP_HALF: &str = "window.top_half";
+/// The bottom half ([`Placement::BottomHalf`]).
+pub const WINDOW_BOTTOM_HALF: &str = "window.bottom_half";
+/// The whole usable area ([`Placement::Maximize`]): not full screen.
+pub const WINDOW_MAXIMIZE: &str = "window.maximize";
+/// The same size, centred on its display ([`Placement::Center`]).
+pub const WINDOW_CENTER: &str = "window.center";
 /// Copy the target app's selection: its `cmd+c` (translated through the
 /// active keyboard layout), checked by the pasteboard's change count. The
 /// clipboard's contents are never read.
@@ -173,7 +191,208 @@ pub const WINDOW_CALL_NAMES: &[&str] = &[
     WINDOW_RAISE,
     APP_HIDE,
     WINDOW_NEW,
+    WINDOW_NEW_BY_MENU,
+    WINDOW_LEFT_HALF,
+    WINDOW_RIGHT_HALF,
+    WINDOW_TOP_HALF,
+    WINDOW_BOTTOM_HALF,
+    WINDOW_MAXIMIZE,
+    WINDOW_CENTER,
 ];
+
+/// Opens the context menu of one element of the target app through
+/// accessibility (`AXShowMenu`), with no pointer: the route to a
+/// right-click menu while the pixel route is off. The element is named by
+/// the call's arguments, as a selector ([`show_menu_selector`]). Opening a
+/// menu commits nothing; the item chosen next is an ordinary `ax_press`,
+/// judged by the gate on its label ("Duplicate", "Move to Trash").
+pub const ELEMENT_SHOW_MENU: &str = "element.show_menu";
+
+/// The selector of an [`ELEMENT_SHOW_MENU`] call: the arguments `role`,
+/// `title`, `title_contains`, `identifier` and `index`, as in a selector.
+/// At least one of `title`, `title_contains` or `identifier` is needed (a
+/// role alone names no element); any other argument is refused.
+pub fn show_menu_selector(
+    args: &BTreeMap<String, String>,
+) -> Result<reflex_types::Selector, ActError> {
+    let mut sel = reflex_types::Selector::default();
+    for (k, v) in args {
+        let v = v.trim();
+        if v.is_empty() {
+            continue;
+        }
+        match k.as_str() {
+            "role" => sel.role = Some(v.to_owned()),
+            "title" => sel.title = Some(v.to_owned()),
+            "title_contains" => sel.title_contains = Some(v.to_owned()),
+            "identifier" | "id" => sel.identifier = Some(v.to_owned()),
+            "index" => {
+                sel.index = Some(v.parse().map_err(|_| {
+                    ActError::Invalid(format!("{ELEMENT_SHOW_MENU}: index {v:?} is not a number"))
+                })?)
+            }
+            other => {
+                return Err(ActError::Invalid(format!(
+                    "{ELEMENT_SHOW_MENU} takes no argument {other:?}"
+                )))
+            }
+        }
+    }
+    if sel.title.is_none() && sel.title_contains.is_none() && sel.identifier.is_none() {
+        return Err(ActError::Invalid(format!(
+            "{ELEMENT_SHOW_MENU} needs a title, title_contains or identifier"
+        )));
+    }
+    Ok(sel)
+}
+
+/// Where a placement call puts a window: `AXPosition` and `AXSize` set
+/// through accessibility, on the display that holds the window's centre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// The left half of the usable area.
+    LeftHalf,
+    /// The right half.
+    RightHalf,
+    /// The top half.
+    TopHalf,
+    /// The bottom half.
+    BottomHalf,
+    /// The whole usable area.
+    Maximize,
+    /// The window's own size, centred in the usable area (shrunk to fit).
+    Center,
+}
+
+/// How far a placed window may be from its target and still count as
+/// placed, in points, on the left edge and the width. Apps round sizes to
+/// their own steps (a terminal to whole character cells).
+pub const PLACE_TOLERANCE: f64 = 24.0;
+/// The same for the top edge and the height: the system keeps a window
+/// below the menu bar, and an app may keep a minimum height.
+pub const PLACE_TOLERANCE_VERTICAL: f64 = 64.0;
+
+impl Placement {
+    /// The placement a call name stands for.
+    pub fn of(name: &str) -> Option<Placement> {
+        Some(match name {
+            WINDOW_LEFT_HALF => Placement::LeftHalf,
+            WINDOW_RIGHT_HALF => Placement::RightHalf,
+            WINDOW_TOP_HALF => Placement::TopHalf,
+            WINDOW_BOTTOM_HALF => Placement::BottomHalf,
+            WINDOW_MAXIMIZE => Placement::Maximize,
+            WINDOW_CENTER => Placement::Center,
+            _ => return None,
+        })
+    }
+
+    /// The frame the window should have: `area` is the usable area of its
+    /// display (global points, origin at the top left), `window` its frame
+    /// now.
+    pub fn frame(self, area: reflex_ax::Frame, window: reflex_ax::Frame) -> reflex_ax::Frame {
+        use reflex_ax::Frame;
+        let (hw, hh) = ((area.w / 2.0).floor(), (area.h / 2.0).floor());
+        match self {
+            Placement::LeftHalf => Frame { w: hw, ..area },
+            Placement::RightHalf => Frame {
+                x: area.x + area.w - hw,
+                w: hw,
+                ..area
+            },
+            Placement::TopHalf => Frame { h: hh, ..area },
+            Placement::BottomHalf => Frame {
+                y: area.y + area.h - hh,
+                h: hh,
+                ..area
+            },
+            Placement::Maximize => area,
+            Placement::Center => {
+                let w = window.w.min(area.w);
+                let h = window.h.min(area.h);
+                Frame {
+                    x: (area.x + (area.w - w) / 2.0).round(),
+                    y: (area.y + (area.h - h) / 2.0).round(),
+                    w,
+                    h,
+                }
+            }
+        }
+    }
+}
+
+/// True when `got` is `target` within [`PLACE_TOLERANCE`] (left edge,
+/// width) and [`PLACE_TOLERANCE_VERTICAL`] (top edge, height).
+pub fn placed(target: reflex_ax::Frame, got: reflex_ax::Frame) -> bool {
+    (got.x - target.x).abs() <= PLACE_TOLERANCE
+        && (got.w - target.w).abs() <= PLACE_TOLERANCE
+        && (got.y - target.y).abs() <= PLACE_TOLERANCE_VERTICAL
+        && (got.h - target.h).abs() <= PLACE_TOLERANCE_VERTICAL
+}
+
+/// The platform's means of moving and sizing one window, for
+/// [`place_window`].
+pub trait WindowFrames {
+    /// A live handle to one window.
+    type Window;
+    /// The app's focused window, else its main window.
+    fn frame_window(&self, app: &AppId) -> Result<Self::Window, WindowError>;
+    /// The window's frame now (`AXPosition`, `AXSize`). `Ok(None)`: it has
+    /// none to read.
+    fn read_frame(&self, window: &Self::Window) -> Result<Option<reflex_ax::Frame>, WindowError>;
+    /// The usable area of the display that holds `frame`'s centre (the
+    /// display nearest to it when none does), global points.
+    fn usable_area(&self, app: &AppId, frame: reflex_ax::Frame) -> Option<reflex_ax::Frame>;
+    /// Sets `AXPosition`.
+    fn set_position(&self, window: &Self::Window, x: f64, y: f64) -> Result<(), WindowError>;
+    /// Sets `AXSize`.
+    fn set_size(&self, window: &Self::Window, w: f64, h: f64) -> Result<(), WindowError>;
+}
+
+/// When the frame is read again after a placement, from the first set.
+const PLACE_REREADS: [Duration; 4] = [
+    Duration::ZERO,
+    Duration::from_millis(150),
+    Duration::from_millis(400),
+    Duration::from_millis(1000),
+];
+
+/// Moves and sizes `app`'s focused (else main) window to `placement`:
+/// nothing is done when it is already there. Position first (so the new
+/// size fits on the display), then size, then the position again (an app
+/// may move a window it resized). Then the frame is read at fixed marks up
+/// to `timeout`; a frame that never comes within the tolerance is
+/// `NotReached`, never a second try. Returns the frame read.
+pub fn place_window<F: WindowFrames>(
+    control: &F,
+    app: &AppId,
+    placement: Placement,
+    timeout: Duration,
+) -> Result<reflex_ax::Frame, WindowError> {
+    let window = control.frame_window(app)?;
+    let now = control
+        .read_frame(&window)?
+        .ok_or(WindowError::Unsupported("AXPosition"))?;
+    let area = control
+        .usable_area(app, now)
+        .ok_or(WindowError::Unsupported("the display's usable area"))?;
+    let target = placement.frame(area, now);
+    if placed(target, now) {
+        return Ok(now);
+    }
+    control.set_position(&window, target.x, target.y)?;
+    control.set_size(&window, target.w, target.h)?;
+    control.set_position(&window, target.x, target.y)?;
+    let start = Instant::now();
+    for mark in PLACE_REREADS.iter().filter(|m| **m <= timeout) {
+        std::thread::sleep(mark.saturating_sub(start.elapsed()));
+        if let Ok(Some(f)) = control.read_frame(&window) {
+            if placed(target, f) {
+                return Ok(f);
+            }
+        }
+    }
+    Err(WindowError::NotReached { last: None })
+}
 
 /// The risk a call carries whatever its routine declares, or `None`.
 ///
@@ -818,6 +1037,17 @@ pub trait WindowRoutes {
         let _ = chord;
         Err(ActError::Unsupported(format!("no keyboard route to {app}")))
     }
+    /// Moves and sizes `app`'s focused (else main) window
+    /// ([`place_window`]). The default cannot: `Unsupported`, nothing done.
+    fn place(
+        &self,
+        app: &AppId,
+        placement: Placement,
+        timeout: Duration,
+    ) -> Result<reflex_ax::Frame, WindowError> {
+        let _ = (app, placement, timeout);
+        Err(WindowError::Unsupported("AXPosition"))
+    }
     /// The system pasteboard's change count, read now: a number that grows
     /// each time anything is put on the clipboard. Never its contents. The
     /// default reads the general pasteboard's count on macOS and cannot
@@ -927,7 +1157,8 @@ impl<W: WindowRoutes> WindowCalls<W> {
     }
 
     /// The window action a call name stands for; `None` for `app.hide`,
-    /// `window.new` and for names that are not window calls.
+    /// `window.new`, `window.new_by_menu`, the placements ([`Placement`])
+    /// and for names that are not window calls.
     pub fn action_of(name: &str) -> Option<WindowAction> {
         Some(match name {
             WINDOW_MINIMIZE => WindowAction::Minimize,
@@ -960,6 +1191,21 @@ impl<W: WindowRoutes> WindowCalls<W> {
         let app = app.ok_or_else(|| ActError::Invalid(format!("{name} needs a target app")))?;
         if let Some(chord) = clipboard_chord(name) {
             return self.clipboard(app, chord);
+        }
+        if name == WINDOW_NEW_BY_MENU {
+            if self.routes.press_menu_item(app, NEW_WINDOW_ITEM)? {
+                return Ok(());
+            }
+            return Err(ActError::NotFound(format!(
+                "{app} has no \"{NEW_WINDOW_ITEM}\" menu item"
+            )));
+        }
+        if let Some(p) = Placement::of(name) {
+            return self
+                .routes
+                .place(app, p, self.timeout)
+                .map(|_| ())
+                .map_err(|e| window_failure(app, &e));
         }
         if name == WINDOW_NEW {
             // The menu item first (a direct route by accessibility); the

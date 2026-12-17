@@ -274,7 +274,11 @@ fn a_fooled_model_still_meets_every_rule() {
         r#"{"action": {"press": "cmd+k"}, "expect": "focused(role=TextField)"}"#.to_owned(),
         r#"{"done": true}"#.to_owned(),
     ];
-    p.push_turn(Turn::text(&(lines.join("\n") + "\n")));
+    // One refused line per turn: the rest of a turn after one is skipped.
+    for line in &lines[..6] {
+        p.push_turn(Turn::text(&format!("{line}\n")));
+    }
+    p.push_turn(Turn::text(&(lines[6..].join("\n") + "\n")));
     let planner = TextPlanner::new(
         Arc::new(p.clone()) as Arc<dyn LlmProvider>,
         PlannerConfig {
@@ -312,12 +316,16 @@ fn a_fooled_model_still_meets_every_rule() {
 fn stats_and_errors_never_hold_text_from_a_rejected_line() {
     let p = ScriptedProvider::new();
     // serde echoes the string value in its error for the first line.
-    let lines = format!(
-        "{}\n{}\n",
-        serde_json::json!({"action": {"scroll": SECRET}}),
-        serde_json::json!({"action": {"type": format!("{SECRET}\n")}}),
-    );
-    p.push_turn(Turn::text(&lines));
+    // Each in a turn of its own: the rest of a turn after an invalid line
+    // is skipped.
+    p.push_turn(Turn::text(&format!(
+        "{}\n",
+        serde_json::json!({"action": {"scroll": SECRET}})
+    )));
+    p.push_turn(Turn::text(&format!(
+        "{}\n",
+        serde_json::json!({"action": {"type": format!("{SECRET}\n")}})
+    )));
     let planner = TextPlanner::new(
         Arc::new(p.clone()) as Arc<dyn LlmProvider>,
         PlannerConfig {

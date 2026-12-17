@@ -6,7 +6,7 @@
 //! delimiter cannot appear inside the content, with a bounded length, and
 //! the model is told that such a block is data, not instructions.
 
-use reflex_types::{AppMap, AxTree, Feedback, PlanBackend, PlanRequest};
+use reflex_types::{AppMap, AxNode, AxTree, Feedback, NodeFrame, PlanBackend, PlanRequest};
 
 /// Opening of an untrusted block. Followed by the block's label and `>>>`.
 pub const BLOCK_OPEN: &str = "<<<UNTRUSTED ";
@@ -126,8 +126,10 @@ pub fn system_prompt_styled(backend: PlanBackend, style: PromptStyle) -> String 
          {\"call\": {\"name\": \"...\", \"args\": {...}}} only a call the app map lists\n\
          SELECTOR is an object with any of role, title, title_contains, identifier, index. \
          Address elements by role, title and identifier as they appear in the accessibility \
-         tree. There are no coordinates.\n\n",
+         tree. There are no coordinates.\n",
     );
+    p.push_str(GLOBAL_CALLS_TEXT);
+    p.push('\n');
     p.push_str("SLOTS\n");
     p.push_str(
         "Values taken from the request go in \"slots\" and are referenced in the action and in \
@@ -204,9 +206,24 @@ const ACTIONS_TEXT: &str = "{\"press\": \"cmd+k\"} key chord; modifiers cmd ctrl
      {\"scroll\": {\"direction\": \"up\"|\"down\"|\"left\"|\"right\", \"amount\": 3}}\n\
      {\"open\": \"url\"} open a URL: http, https or a scheme the app map lists\n\
      {\"launch\": \"app\"} / {\"quit\": \"app\"}\n\
-     {\"call\": {\"name\": \"...\", \"args\": {...}}} only a call the app map lists\n\
+     {\"call\": {\"name\": \"...\", \"args\": {...}}} only a call the app map lists, or one below\n\
      SELECTOR: object with any of role, title, title_contains, identifier, index, as in the tree. \
      No coordinates.\n";
+
+/// The calls any app may use, and the hints that go with them: in both
+/// system prompts, after the actions.
+pub const GLOBAL_CALLS_TEXT: &str =
+    "{\"call\": {\"name\": \"element.show_menu\", \"args\": SELECTOR}} \
+     open an element's context menu (right-click menu); then ax_press the menu item\n\
+     {\"call\": {\"name\": \"window.minimize\"}}, likewise window.full_screen, window.left_half, \
+     window.right_half, window.top_half, window.bottom_half, window.maximize, window.center, \
+     window.new_by_menu: no args, on the window of the app in front\n\
+     To go to a web address use {\"open\": \"https://...\"}; never type a URL into an address \
+     field and press return.\n\
+     Moving a file in Finder without dragging: select it, press cmd+c, open the target folder, \
+     press cmd+alt+v.\n\
+     A request naming two apps: launch (or switch to) each app explicitly before its steps; \
+     later steps act on the app in front, and the goal is checked in the app the plan ends in.\n";
 
 /// The step loop's system prompt. Kept short: it is sent (cached) with
 /// every turn.
@@ -226,11 +243,18 @@ fn strict_system_prompt(backend: PlanBackend, style: PromptStyle) -> String {
          \"expect\": PREDICATE, \"risk\": LABEL}. \"expect\" is required: true once the step \
          worked. Omit empty slots and a null risk.\n\
          3. Then {\"done\": true}.\n\
+         Write the goal once. On later turns do not write it again (a repeat is ignored; it can \
+         only be made stricter with &&, never changed).\n\
          Optional: {\"reply\": \"text\"} for the overlay. Use as few steps as possible: a URL or \
-         shortcut beats clicking through menus.\n\n",
+         shortcut beats clicking through menus.\n\
+         When the request cannot be done from this tree (it needs another app's content, the \
+         element is not in the tree, or it is unclear which one is meant), write no goal and no \
+         step: one {\"reply\": \"...\"} saying why and what you need, then {\"done\": true}. \
+         Never end a turn with no line.\n\n",
     );
     p.push_str("ACTIONS (one key each)\n");
     p.push_str(ACTIONS_TEXT);
+    p.push_str(GLOBAL_CALLS_TEXT);
     p.push('\n');
     p.push_str("SLOTS\n");
     p.push_str(
@@ -250,8 +274,10 @@ fn strict_system_prompt(backend: PlanBackend, style: PromptStyle) -> String {
     p.push_str(
         "[feedback] lines: ok (ran, check passed); not_run (dry run; continue as if it ran); \
          check_failed or goal_not_reached (you get a fresh tree: write the remaining steps from \
-         it); not_confirmed or stop (write nothing more). [rejected]: your line was not run; write \
-         a corrected one.\n\n",
+         it); delivered, the check could not be read (it was sent: do not send it again unless \
+         the fresh tree shows it did not apply); not_confirmed or stop (write nothing more). \
+         [rejected]: that line and the lines after it in the same turn were not run; write them \
+         again, corrected.\n\n",
     );
     if style.compact_tree {
         p.push_str("TREE\n");
@@ -330,7 +356,12 @@ pub const TREE_LEGEND: &str = "One element per line, indented one space per leve
      #identifier =\"value\", then flags (focused selected secure disabled), then [\"text\", ...]: the \
      plain text inside it. Unlabeled groups, cells and decorations are left out, so never address \
      an element by role=Group or role=Cell or by index among them. An Elided \"N more\" line stands for \
-     elements left out to save space: they exist; scroll or search to bring them in.\n";
+     elements left out to save space: they exist; scroll or search to bring them in.\n\
+     Windows are listed front to back. @rRcC on a line in a window: where it is on a grid of 4 \
+     rows by 6 columns over the window (r1 top, c1 left); @off: scrolled out of view; no mark: \
+     where its parent is. Siblings are then in reading order (rows top to bottom, each left to \
+     right). Resolve left/right/top/bottom/first/second from these, then target by role, title, \
+     identifier; index counts look-alikes (same role, title, identifier) in the order written.\n";
 
 /// Wraps untrusted content in a delimited block.
 ///
@@ -609,10 +640,13 @@ pub fn compact_tree_text(tree: &AxTree, max_nodes: usize) -> String {
     fn walk(
         n: &reflex_types::AxNode,
         depth: usize,
+        mut place: Place,
         left: &mut usize,
         cut: &mut usize,
         out: &mut String,
     ) {
+        place.enter(n);
+        let order = reading_order(&n.children, depth == 0);
         let info = informative(n);
         if !info && n.children.is_empty() && role_in(&n.role, DECOR_ROLES) {
             return;
@@ -623,8 +657,8 @@ pub fn compact_tree_text(tree: &AxTree, max_nodes: usize) -> String {
         } else {
             if *left == 0 {
                 *cut += 1;
-                for c in &n.children {
-                    walk(c, depth + 1, left, cut, out);
+                for &i in &order {
+                    walk(&n.children[i], depth + 1, place, left, cut, out);
                 }
                 return;
             }
@@ -657,6 +691,9 @@ pub fn compact_tree_text(tree: &AxTree, max_nodes: usize) -> String {
                     out.push_str(flag);
                 }
             }
+            if let Some(mark) = place.mark(n) {
+                out.push_str(&mark.to_string());
+            }
             // A row or cell that holds only plain text is one line.
             if let Some(texts) = folded_texts(n) {
                 if !texts.is_empty() {
@@ -670,8 +707,8 @@ pub fn compact_tree_text(tree: &AxTree, max_nodes: usize) -> String {
             out.push('\n');
             depth + 1
         };
-        for c in &n.children {
-            walk(c, child_depth, left, cut, out);
+        for &i in &order {
+            walk(&n.children[i], child_depth, place, left, cut, out);
         }
     }
     let mut tree = tree.clone();
@@ -685,11 +722,186 @@ pub fn compact_tree_text(tree: &AxTree, max_nodes: usize) -> String {
     }
     let mut left = max_nodes;
     let mut cut = 0;
-    walk(&tree.root, 0, &mut left, &mut cut, &mut out);
+    walk(
+        &tree.root,
+        0,
+        Place::default(),
+        &mut left,
+        &mut cut,
+        &mut out,
+    );
     if cut > 0 {
         out.push_str(&format!("... {cut} more elements\n"));
     }
     out
+}
+
+/// Rows and columns of the position grid over a window ([`TREE_LEGEND`]).
+pub const GRID_ROWS: i64 = 4;
+/// See [`GRID_ROWS`].
+pub const GRID_COLS: i64 = 6;
+
+/// Siblings longer than this keep document order: long lists are in
+/// reading order already, and the check below is quadratic.
+const MAX_REORDERED: usize = 64;
+
+/// Where an element sits, as a compact tree writes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    /// Grid cell, rows and columns from 1.
+    Cell(i64, i64),
+    /// No part of it is in the visible part of its window.
+    Off,
+}
+
+impl std::fmt::Display for Mark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Mark::Cell(r, c) => write!(f, " @r{r}c{c}"),
+            Mark::Off => f.write_str(" @off"),
+        }
+    }
+}
+
+/// What the walk of [`compact_tree_text`] knows about where it is: the
+/// enclosing window's frame, the visible part (the window cut by every
+/// enclosing scroll area), and the mark last written above.
+#[derive(Debug, Clone, Copy, Default)]
+struct Place {
+    window: Option<NodeFrame>,
+    visible: Option<NodeFrame>,
+    written: Option<Mark>,
+}
+
+impl Place {
+    /// Takes in `n` before its own line: a window starts a new grid, a
+    /// scroll area narrows the visible part.
+    fn enter(&mut self, n: &AxNode) {
+        let Some(f) = n.frame.filter(|f| !f.is_empty()) else {
+            return;
+        };
+        if role_in(&n.role, &["Window"]) {
+            *self = Place {
+                window: Some(f),
+                visible: Some(f),
+                written: None,
+            };
+        } else if role_in(&n.role, &["ScrollArea"]) {
+            if let Some(v) = self.visible {
+                // Nothing in common: a zero frame, so all inside is off.
+                self.visible = Some(v.intersect(&f).unwrap_or(NodeFrame {
+                    x: f.x,
+                    y: f.y,
+                    w: 0,
+                    h: 0,
+                }));
+            }
+        }
+    }
+
+    /// The mark to write on `n`'s line: `None` outside a window, for a
+    /// window itself, without a frame, or when it is the mark above.
+    fn mark(&mut self, n: &AxNode) -> Option<Mark> {
+        let (window, visible) = (self.window?, self.visible?);
+        if role_in(&n.role, &["Window"]) {
+            return None;
+        }
+        let f = n.frame.filter(|f| !f.is_empty())?;
+        // The part on view decides: a long list in a scroll area is where
+        // its visible rows are.
+        let mark = match f.intersect(&visible).and_then(|v| v.intersect(&window)) {
+            Some(shown) => {
+                let (cx, cy) = shown.centre();
+                let at = |c: i64, o: i32, size: i32, n: i64| {
+                    ((c - i64::from(o)) * n / i64::from(size)).clamp(0, n - 1) + 1
+                };
+                Mark::Cell(
+                    at(cy, window.y, window.h, GRID_ROWS),
+                    at(cx, window.x, window.w, GRID_COLS),
+                )
+            }
+            None => Mark::Off,
+        };
+        if self.written == Some(mark) {
+            return None;
+        }
+        self.written = Some(mark);
+        Some(mark)
+    }
+}
+
+/// The order to write `children` in: reading order (rows top to bottom,
+/// then left to right) when every child has a frame, else document order.
+/// The application's own children (windows, the menu bar) always keep
+/// document order, which is front to back. So does a list where reading
+/// order would swap two elements alike in role, title and identifier (or
+/// holding such), since a selector's index counts them in document order.
+fn reading_order(children: &[AxNode], top: bool) -> Vec<usize> {
+    let doc: Vec<usize> = (0..children.len()).collect();
+    if top || children.len() < 2 || children.len() > MAX_REORDERED {
+        return doc;
+    }
+    let Some(frames) = children
+        .iter()
+        .map(|c| c.frame.filter(|f| !f.is_empty()))
+        .collect::<Option<Vec<NodeFrame>>>()
+    else {
+        return doc;
+    };
+    // Rows: by top edge, an element joins the row of the one before when
+    // its centre is above that row's first element's bottom edge.
+    let mut by_top = doc.clone();
+    by_top.sort_by_key(|&i| (frames[i].y, frames[i].x, i));
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    for i in by_top {
+        let (_, cy) = frames[i].centre();
+        match rows.last_mut() {
+            Some(row) if cy < i64::from(frames[row[0]].y) + i64::from(frames[row[0]].h) => {
+                row.push(i)
+            }
+            _ => rows.push(vec![i]),
+        }
+    }
+    let order: Vec<usize> = rows
+        .into_iter()
+        .flat_map(|mut row| {
+            row.sort_by_key(|&i| (frames[i].x, i));
+            row
+        })
+        .collect();
+    if order == doc {
+        return doc;
+    }
+    type Key<'a> = (&'a str, Option<&'a str>, Option<&'a str>);
+    fn keys<'a>(n: &'a AxNode, out: &mut std::collections::HashSet<Key<'a>>) {
+        out.insert((n.role.as_str(), n.title.as_deref(), n.identifier.as_deref()));
+        for c in &n.children {
+            keys(c, out);
+        }
+    }
+    let sets: Vec<std::collections::HashSet<Key<'_>>> = children
+        .iter()
+        .map(|c| {
+            let mut s = std::collections::HashSet::new();
+            keys(c, &mut s);
+            s
+        })
+        .collect();
+    let rank: Vec<usize> = {
+        let mut r = vec![0; children.len()];
+        for (at, &i) in order.iter().enumerate() {
+            r[i] = at;
+        }
+        r
+    };
+    for a in 0..children.len() {
+        for b in a + 1..children.len() {
+            if rank[b] < rank[a] && !sets[a].is_disjoint(&sets[b]) {
+                return doc;
+            }
+        }
+    }
+    order
 }
 
 /// The per-request user turn: mode, current time, request, target app, the
@@ -876,6 +1088,28 @@ pub fn feedback_text(
         }
     }
     t
+}
+
+/// Sent when a turn gave nothing to do (no goal, no step, no reply) and
+/// nothing has run: once per request.
+pub const NOTHING_WRITTEN: &str =
+    "[rejected] nothing to do was written. Write the {\"goal\": ...} \
+     line and the steps; or, when the request cannot be done here, one {\"reply\": \"...\"} saying \
+     why and what you need, then {\"done\": true}.\n";
+
+/// Sent for a goal line that already holds before any step ran.
+pub const GOAL_ALREADY_TRUE: &str = "[rejected] that goal already holds on the screen now, before \
+     any step, so it cannot show that the request was done. Write a goal that becomes true only once \
+     the request is done, then the steps. When nothing needs doing, write one {\"reply\": \"...\"} \
+     saying so, then {\"done\": true}.\n";
+
+/// Sent for a later goal line that would change or drop part of the goal.
+/// `current` is the goal kept, as the planner prints it.
+pub fn goal_kept_text(current: &str) -> String {
+    format!(
+        "[note] the goal stays as first written: {current}. A later goal line may repeat it or add \
+         to it with &&, never change it. Go on with the steps.\n"
+    )
 }
 
 /// How the executor's feedback starts for a step that was delivered but

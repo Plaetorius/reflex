@@ -51,10 +51,18 @@ const DONE: &str = "{\"done\":true}\n";
 /// over, everything sent, and the stats' rejections.
 fn run_text(lines: &[&str], pointer: bool) -> (Vec<PlanStep>, String, Vec<String>) {
     let p = ScriptedProvider::new();
-    let mut text = lines.join("\n");
-    text.push('\n');
-    text.push_str(DONE);
-    p.push_turn(Turn::text(&text));
+    if pointer {
+        let mut text = lines.join("\n");
+        text.push('\n');
+        text.push_str(DONE);
+        p.push_turn(Turn::text(&text));
+    } else {
+        // Refused lines: the rest of a turn after one is skipped, so each
+        // goes in a turn of its own.
+        for line in lines {
+            p.push_turn(Turn::text(&format!("{line}\n")));
+        }
+    }
     let planner = TextPlanner::new(Arc::new(p.clone()), PlannerConfig::default());
     planner.connect(&CancelToken::new()).unwrap();
     let mut steps = Vec::new();

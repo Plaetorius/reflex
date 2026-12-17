@@ -21,14 +21,15 @@
 //!                            [--machine LABEL] [--require-idle] [--json]
 //! reflex-bench compare       A.json B.json [--json]
 //! reflex-bench compare plan  [compare options]
-//! reflex-bench compare run   --agent reflex|external --repeats N --budget-usd X
+//! reflex-bench compare run   --agent reflex|external | --agents reflex,external --repeats N --budget-usd X
 //!                            --check-cmd "<cmd> {app} {predicate}" [--external-cmd "<cmd> {request}"]
 //!                            [--external-cost-usd X | --cost-unknown] [--only IDS] [--difficulty N]
 //!                            [--run-dir DIR] [--resume] --i-am-at-the-keyboard
 //! reflex-bench compare check-tasks --tasks FILE --check-cmd CMD --i-am-at-the-keyboard
+//! reflex-bench compare tidy  --i-am-at-the-keyboard
 //! reflex-bench compare rerun RUN_DIR --failed|--only IDS [--agent ...] --i-am-at-the-keyboard
 //! reflex-bench compare report RUN_DIR|A.json [RUN_DIR|B.json] [--out FILE]
-//! reflex-bench compare audit RUN_DIR | triage RUN_DIR [RUN_DIR] | diff RUN_DIR RUN_DIR
+//! reflex-bench compare audit RUN_DIR [RUN_DIR] | triage RUN_DIR [RUN_DIR] | diff RUN_DIR RUN_DIR
 //! reflex-bench compare export-cases RUN_DIR --out DIR
 //! reflex-bench voice | real-use | real-apps | tier2 | tier3 | freefall
 //! ```
@@ -80,24 +81,36 @@ const USAGE: &str = "usage: reflex-bench <results|compare|suite|summarize|confir
                 [--external-cmd CMD] [--check-cmd CMD] [--allow-outside-d29] ...
                 prints what `compare run` would do; runs nothing
   compare run   --agent reflex|external --repeats N --budget-usd X --check-cmd CMD
+                (or --agents reflex,external: both, task by task, who goes first
+                alternating, one shared budget, two run directories)
                 [--external-cmd CMD] [--external-cost-usd X | --cost-unknown]
                 [--reflex-bin PATH] [--timeout-s S] [--poll-ms MS] [--settle-ms MS] [--tasks FILE]
                 [--label TEXT] [--machine LABEL] [--allow-outside-d29] [--require-idle] [--out FILE]
                 [--only ID,ID] [--difficulty 1-4] [--run-dir DIR] [--resume] [--models LIST]
                 [--external-commit SHA] [--snapshot-cmd CMD] [--reflex-log-dir DIR]
                 [--external-log-glob GLOB] [--reflex-args ARGS] [--check-timeout-s S]
+                [--external-reset-cmd CMD] [--keep-model-output]
                 --i-am-at-the-keyboard
                 drives REAL apps through other programs; refuses without the last flag.
                 --check-cmd: a template with {app} and {predicate}, exit 0 = holds, 1 = not;
                 --external-cmd: a template with {request}; --snapshot-cmd: with {app}.
                 No shell is involved. Writes a run directory (default under target/).
+                Before every task run: the baseline (bench TextEdit documents closed
+                unsaved, Safari and System Settings quit, Finder windows closed, the
+                bench folder emptied but Bench vault, Finder in front); at the end: tidy.
   compare check-tasks --tasks FILE --check-cmd CMD [--only ID,ID] [--out FILE] --i-am-at-the-keyboard
                 setup and one check reading per task, no agent: lists checks already
                 true, unknown or failing (exit 1 if any)
+  compare tidy --i-am-at-the-keyboard
+                the baseline once, and Notes and Calendar hidden; never quits Notes,
+                Calendar or Obsidian; documents not the bench's are left open and counted
   compare rerun RUN_DIR --failed|--only ID,ID [--agent ...] [--run-dir DIR] --i-am-at-the-keyboard
   compare report RUN_DIR|A.json [RUN_DIR|B.json] [--out FILE]
-  compare audit RUN_DIR          exit 1 on any problem
-  compare triage RUN_DIR [RUN_DIR]
+  compare audit RUN_DIR [RUN_DIR] exit 1 on any problem; with two, also the
+                task runs whose start fingerprints differ
+  compare triage RUN_DIR [RUN_DIR] [--show-model-output]
+                with runs kept by --keep-model-output, classifies the runs that
+                proposed no action; the model's text only with --show-model-output
   compare diff RUN_DIR RUN_DIR
   compare export-cases RUN_DIR --out DIR
   voice | real-use | real-apps | tier2 | tier3 | freefall
@@ -749,6 +762,7 @@ fn cmd_compare(args: &Args, raw: &[String]) -> Result<ExitCode, String> {
 const COMPARE_SUBCOMMANDS: &[&str] = &[
     "plan",
     "check-tasks",
+    "tidy",
     "run",
     "rerun",
     "report",
@@ -774,6 +788,7 @@ fn cmd_compare_sub(sub: &str, o: &compare::cli::Opts) -> Result<ExitCode, String
         }
         "run" => compare_run(o, None),
         "check-tasks" => compare_check_tasks(o),
+        "tidy" => compare_tidy(o),
         "rerun" => {
             let [dir] = o.positional.as_slice() else {
                 return Err("compare rerun takes one run directory".into());
@@ -812,29 +827,52 @@ fn cmd_compare_sub(sub: &str, o: &compare::cli::Opts) -> Result<ExitCode, String
         }
         "audit" => {
             o.check(&[])?;
-            let [dir] = o.positional.as_slice() else {
-                return Err("compare audit takes one run directory".into());
-            };
-            let problems = rundir::audit(std::path::Path::new(dir));
-            if problems.is_empty() {
-                println!("{}: sound", shown_path(std::path::Path::new(dir)));
-                Ok(ExitCode::SUCCESS)
-            } else {
-                for p in &problems {
-                    println!("problem: {p}");
-                }
-                Ok(ExitCode::from(1))
+            let p = paths();
+            if p.is_empty() || p.len() > 2 {
+                return Err("compare audit takes one or two run directories".into());
             }
+            let mut bad = false;
+            for dir in &p {
+                let problems = rundir::audit(dir);
+                if problems.is_empty() {
+                    println!("{}: sound", shown_path(dir));
+                } else {
+                    bad = true;
+                    for x in &problems {
+                        println!("problem in {}: {x}", shown_path(dir));
+                    }
+                }
+            }
+            if let [a, b] = p.as_slice() {
+                let (a, b) = (Loaded::read(a)?, Loaded::read(b)?);
+                let diffs = rundir::start_differences(&a, &b);
+                if diffs.is_empty() {
+                    println!("both agents started every task they share from the same fingerprint");
+                } else {
+                    bad = true;
+                    for x in &diffs {
+                        println!("start differs: {x}");
+                    }
+                }
+            }
+            Ok(if bad {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            })
         }
         "triage" => {
-            o.check(&[])?;
+            o.check(&["show-model-output"])?;
             let p = paths();
             if p.is_empty() || p.len() > 2 {
                 return Err("compare triage takes one or two run directories".into());
             }
             let a = Loaded::read(&p[0])?;
             let b = p.get(1).map(|x| Loaded::read(x)).transpose()?;
-            print!("{}", rundir::triage(&a, b.as_ref()));
+            print!(
+                "{}",
+                rundir::triage_with(&a, b.as_ref(), o.flag("show-model-output"))
+            );
             Ok(ExitCode::SUCCESS)
         }
         "diff" => {
@@ -898,9 +936,13 @@ fn compare_check_tasks(o: &compare::cli::Opts) -> Result<ExitCode, String> {
         reflex_plan::anthropic::SpendGuard::default_ledger_path(),
         extras,
     );
+    let keep = untitled_before(&mut host)?;
+    host.set_keep_untitled(Some(keep));
     let found = compare::run::check_tasks(&s.file, &s.config, &mut host, &mut |c| {
         eprintln!("{}: {:?}", c.task, c.outcome);
-    })?;
+    });
+    tidy_up(&mut host);
+    let found = found?;
     drop(host);
     let summary = compare::run::check_tasks_summary(&found, &s.file);
     let md = format!("{}\n{summary}\n", compare::run::check_tasks_report(&found));
@@ -926,43 +968,14 @@ fn compare_check_tasks(o: &compare::cli::Opts) -> Result<ExitCode, String> {
     )
 }
 
-/// `compare run`, and `compare rerun` with its parent.
-fn compare_run(o: &compare::cli::Opts, parent: Option<String>) -> Result<ExitCode, String> {
-    use compare::cli::{self, RunRequest};
+/// The real host of one agent.
+fn real_host(
+    s: &compare::cli::Setup,
+    o: &compare::cli::Opts,
+    agent: Vec<String>,
+    checker: Vec<String>,
+) -> compare::process::ProcessHost {
     use compare::process::{Extras, ProcessHost};
-    let s = cli::setup(o)?;
-    // The refusal comes first: without the flag nothing else is looked at.
-    if let Some(why) = s.config.refusal() {
-        eprintln!("reflex-bench compare run: {why}");
-        return Ok(ExitCode::from(2));
-    }
-    let Some(agent) = s.agent.clone() else {
-        return Err("--agent external needs --external-cmd \"<cmd> {request}\"".into());
-    };
-    let Some(checker) = s.checker.clone() else {
-        return Err(
-            "--check-cmd \"<cmd> {app} {predicate}\" is required: a read-only command that \
-             exits 0 when the predicate holds on the app's accessibility tree and 1 when not"
-                .into(),
-        );
-    };
-    if o.flag("require-idle") {
-        if let Err(why) = measure::check_idle() {
-            eprintln!("reflex-bench compare run: refused, the machine is {why}");
-            return Ok(ExitCode::from(EXIT_BUSY));
-        }
-    }
-    let run_dir = match o.get("run-dir") {
-        Some(p) => PathBuf::from(p),
-        None => cli::default_run_dir(s.config.agent, reflex_types::now_unix_ms()),
-    };
-    print!("{}", compare::run::plan(&s.file, &s.config));
-    println!(
-        "\nREAL INPUT in 5 s. Ctrl-C stops this runner (the running agent is stopped with it); \
-         Esc twice stops Reflex. Run directory: {}",
-        shown_path(&run_dir)
-    );
-    std::thread::sleep(Duration::from_secs(5));
     let extras = Extras {
         snapshot: s.snapshot.clone(),
         reflex_log_dir: o.get("reflex-log-dir").map(PathBuf::from),
@@ -970,24 +983,47 @@ fn compare_run(o: &compare::cli::Opts, parent: Option<String>) -> Result<ExitCod
         bench_root: compare::bench::default_root(),
         reflex_args: s.reflex_args.clone(),
         check_timeout: s.check_timeout,
+        keep_untitled: None,
+        // The external agent's own reset; never given to Reflex's host.
+        external_reset: (s.config.agent == compare::run::AgentKind::External)
+            .then(|| s.external_reset.clone())
+            .flatten(),
     };
-    let mut host = ProcessHost::new(
+    ProcessHost::new(
         s.reflex.clone(),
         agent,
         checker,
         reflex_plan::anthropic::SpendGuard::default_ledger_path(),
         extras,
-    );
-    let req = RunRequest {
-        setup: &s,
-        opts: o,
-        run_dir: &run_dir,
-        resume: o.flag("resume"),
-        parent,
-        out: o.get("out").map(PathBuf::from),
-    };
-    let results = cli::run_into_dir(req, &mut host, &mut |line| println!("{line}"))?;
-    drop(host);
+    )
+}
+
+/// The untitled TextEdit documents open before a run: the baseline never
+/// closes them.
+fn untitled_before(host: &mut compare::process::ProcessHost) -> Result<Vec<String>, String> {
+    host.textedit_untitled()
+        .map_err(|e| format!("TextEdit could not be read before the run: {e}"))
+}
+
+/// The baseline once more, and Notes and Calendar hidden; what is left is
+/// printed. Never quits Notes, Calendar or Obsidian.
+fn tidy_up(host: &mut dyn compare::run::Host) -> bool {
+    match compare::baseline::apply(host, &compare::baseline::TIDY, Duration::from_millis(250)) {
+        Ok(notes) => {
+            println!("tidied: bench windows closed, bench folder emptied but Bench vault, Notes and Calendar hidden");
+            for n in notes {
+                println!("  left open: {n}");
+            }
+            true
+        }
+        Err(e) => {
+            println!("tidy did not finish: {e}");
+            false
+        }
+    }
+}
+
+fn print_summary(results: &compare::run::CompareResults, run_dir: &std::path::Path) {
     let f = compare::report::Figures::of(&results.runs);
     println!(
         "\n{}: success {}, median {} s, spent ${:.4} (estimate){}",
@@ -1006,13 +1042,188 @@ fn compare_run(o: &compare::cli::Opts, parent: Option<String>) -> Result<ExitCod
             println!("  - {l}");
         }
     }
-    println!("run directory: {}", shown_path(&run_dir));
+    println!("run directory: {}", shown_path(run_dir));
+}
+
+/// `compare tidy`: the baseline once, Notes and Calendar hidden.
+fn compare_tidy(o: &compare::cli::Opts) -> Result<ExitCode, String> {
+    o.check(&["i-am-at-the-keyboard"])?;
+    if !o.flag("i-am-at-the-keyboard") {
+        eprintln!(
+            "reflex-bench compare tidy: refused: it closes bench windows and empties the bench \
+             folder; give --i-am-at-the-keyboard"
+        );
+        return Ok(ExitCode::from(2));
+    }
+    let extras = compare::process::Extras {
+        bench_root: compare::bench::default_root(),
+        // No untitled document is closed: whose it is cannot be told.
+        keep_untitled: None,
+        ..compare::process::Extras::default()
+    };
+    let mut host =
+        compare::process::ProcessHost::new(Vec::new(), Vec::new(), Vec::new(), None, extras);
+    Ok(if tidy_up(&mut host) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+/// `compare run`, and `compare rerun` with its parent.
+fn compare_run(o: &compare::cli::Opts, parent: Option<String>) -> Result<ExitCode, String> {
+    use compare::cli::{self, RunRequest};
+    if let Some(pair) = cli::pair_opts(o)? {
+        return compare_run_pair(o, pair, parent);
+    }
+    let s = cli::setup(o)?;
+    // The refusal comes first: without the flag nothing else is looked at.
+    if let Some(why) = s.config.refusal() {
+        eprintln!("reflex-bench compare run: {why}");
+        return Ok(ExitCode::from(2));
+    }
+    let Some(agent) = s.agent.clone() else {
+        return Err("--agent external needs --external-cmd \"<cmd> {request}\"".into());
+    };
+    let Some(checker) = s.checker.clone() else {
+        return Err(CHECK_CMD_NEEDED.into());
+    };
+    if s.external_reset.is_some() && s.config.agent != compare::run::AgentKind::External {
+        return Err("--external-reset-cmd is for --agent external (or --agents)".into());
+    }
+    if o.flag("keep-model-output") && s.config.agent != compare::run::AgentKind::Reflex {
+        return Err("--keep-model-output is for --agent reflex (or --agents)".into());
+    }
+    if o.flag("require-idle") {
+        if let Err(why) = measure::check_idle() {
+            eprintln!("reflex-bench compare run: refused, the machine is {why}");
+            return Ok(ExitCode::from(EXIT_BUSY));
+        }
+    }
+    let run_dir = match o.get("run-dir") {
+        Some(p) => PathBuf::from(p),
+        None => cli::default_run_dir(s.config.agent, reflex_types::now_unix_ms()),
+    };
+    print!("{}", compare::run::plan(&s.file, &s.config));
+    println!(
+        "\nREAL INPUT in 5 s. Ctrl-C stops this runner (the running agent is stopped with it); \
+         Esc twice stops Reflex. Run directory: {}",
+        shown_path(&run_dir)
+    );
+    std::thread::sleep(Duration::from_secs(5));
+    let mut host = real_host(&s, o, agent, checker);
+    let keep = untitled_before(&mut host)?;
+    host.set_keep_untitled(Some(keep));
+    let req = RunRequest {
+        setup: &s,
+        opts: o,
+        run_dir: &run_dir,
+        resume: o.flag("resume"),
+        parent,
+        out: o.get("out").map(PathBuf::from),
+    };
+    let results = cli::run_into_dir(req, &mut host, &mut |line| println!("{line}"));
+    tidy_up(&mut host);
+    let results = results?;
+    drop(host);
+    print_summary(&results, &run_dir);
     Ok(if results.runs.iter().any(|r| r.cleanup_failed) {
         println!("at least one cleanup failed: see the list above");
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
     })
+}
+
+const CHECK_CMD_NEEDED: &str = "--check-cmd \"<cmd> {app} {predicate}\" is required: a read-only \
+     command that exits 0 when the predicate holds on the app's accessibility tree and 1 when not";
+
+/// `compare run --agents a,b`: both agents task by task, alternating who
+/// goes first, each from the baseline, into two run directories.
+fn compare_run_pair(
+    o: &compare::cli::Opts,
+    pair: [compare::cli::Opts; 2],
+    parent: Option<String>,
+) -> Result<ExitCode, String> {
+    use compare::cli::{self, RunRequest};
+    let [oa, ob] = pair;
+    let sa = cli::setup(&oa)?;
+    let mut sb = cli::setup(&ob)?;
+    if let Some(why) = sa.config.refusal().or_else(|| sb.config.refusal()) {
+        eprintln!("reflex-bench compare run: {why}");
+        return Ok(ExitCode::from(2));
+    }
+    // One session: the two agents' markers differ only by their letter.
+    sb.config.session = sa.config.session.clone();
+    let (Some(agent_a), Some(agent_b)) = (sa.agent.clone(), sb.agent.clone()) else {
+        return Err("--agents with external needs --external-cmd \"<cmd> {request}\"".into());
+    };
+    let Some(checker) = sa.checker.clone() else {
+        return Err(CHECK_CMD_NEEDED.into());
+    };
+    if o.flag("require-idle") {
+        if let Err(why) = measure::check_idle() {
+            eprintln!("reflex-bench compare run: refused, the machine is {why}");
+            return Ok(ExitCode::from(EXIT_BUSY));
+        }
+    }
+    let now = reflex_types::now_unix_ms();
+    let dir_of = |s: &compare::cli::Setup| match o.get("run-dir") {
+        Some(p) => PathBuf::from(format!("{p}-{}", s.config.agent.name())),
+        None => cli::default_run_dir(s.config.agent, now),
+    };
+    let (da, db) = (dir_of(&sa), dir_of(&sb));
+    print!("{}", compare::run::plan(&sa.file, &sa.config));
+    println!(
+        "\nINTERLEAVED: {} and {} take turns on each task, each from the same baseline. \
+         The budget is shared. REAL INPUT in 5 s. Ctrl-C stops this runner. Run directories: {}, {}",
+        sa.config.agent.name(),
+        sb.config.agent.name(),
+        shown_path(&da),
+        shown_path(&db)
+    );
+    std::thread::sleep(Duration::from_secs(5));
+    let mut ha = real_host(&sa, &oa, agent_a, checker.clone());
+    let mut hb = real_host(&sb, &ob, agent_b, checker);
+    let keep = untitled_before(&mut ha)?;
+    ha.set_keep_untitled(Some(keep.clone()));
+    hb.set_keep_untitled(Some(keep));
+    let reqs = [
+        RunRequest {
+            setup: &sa,
+            opts: &oa,
+            run_dir: &da,
+            resume: o.flag("resume"),
+            parent: parent.clone(),
+            out: None,
+        },
+        RunRequest {
+            setup: &sb,
+            opts: &ob,
+            run_dir: &db,
+            resume: o.flag("resume"),
+            parent,
+            out: None,
+        },
+    ];
+    let results = cli::run_pair_into_dirs(reqs, [&mut ha, &mut hb], &mut |line| println!("{line}"));
+    tidy_up(&mut ha);
+    let [ra, rb] = results?;
+    print_summary(&ra, &da);
+    print_summary(&rb, &db);
+    println!(
+        "check the shared start: reflex-bench compare audit {} {}",
+        shown_path(&da),
+        shown_path(&db)
+    );
+    Ok(
+        if ra.runs.iter().chain(&rb.runs).any(|r| r.cleanup_failed) {
+            println!("at least one cleanup failed: see the lists above");
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        },
+    )
 }
 
 fn cmd_pending(id: &str) -> ExitCode {

@@ -606,6 +606,22 @@ impl crate::system::WindowRoutes for reflex_ax::MacAx {
     ) -> Result<reflex_ax::Performed<bool>, reflex_ax::WindowError> {
         self.hide_app(app, true, timeout)
     }
+
+    fn place(
+        &self,
+        app: &reflex_types::AppId,
+        placement: crate::system::Placement,
+        timeout: Duration,
+    ) -> Result<reflex_ax::Frame, reflex_ax::WindowError> {
+        let pid = self
+            .resolve_pid(app)
+            .map_err(reflex_ax::WindowError::Source)?;
+        let frames = super::ax::Frames {
+            pid,
+            timeout_s: 1.0,
+        };
+        crate::system::place_window(&frames, app, placement, timeout)
+    }
 }
 
 /// Opens a system app by bundle id through LaunchServices, without

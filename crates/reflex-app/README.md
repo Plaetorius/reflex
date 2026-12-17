@@ -431,7 +431,9 @@ after 100 ms says "Looking for <query>…".
 
 Only a single verified app is remembered. The path of a found app is never
 recorded or sent to the shell. Quit and close phrasings never trigger a
-lookup. Every request, found or not, ends with a final `status`.
+lookup, nor does a request of several commands (a comma, a semicolon or
+"then": "open notes, then open safari and …" is no app name), nor one
+whose rest names a place inside an app ("… in …", "… on …"). Every request, found or not, ends with a final `status`.
 
 ## The model picks a routine (D38)
 
@@ -480,6 +482,19 @@ when `plan_steps: true`, else "no match".
   it asks "Did you mean …?". Such a pick is never learned, confirmed or
   not. "zoom my calendar all the way out so I can see the whole year"
   picked as the year view still runs straight away.
+- **Planned instead of asked:** with step planning on and the app in
+  front on `plan_apps`, a pick that would ask only whether it does what
+  was said is not offered either (`pick::AsksFirst::plannable`): one that
+  types text the model chose, fills a slot with words the user did not
+  say, does one part of a request in several parts, or presses a menu item
+  ("Minimize", "Zoom Out") never run before. "“<sentence>” would need a
+  yes: working out the steps instead" shows and the request goes to the
+  planner, whose every step goes through the gate on its own. An unattended
+  run (`reflex run`) has nobody to answer "Did you mean"; a risky pick
+  (a declared risk, a quit, a step the gate asks about, an irreversible
+  routine) still asks. A word that names another app than the pick's
+  ("search my notes for …" picked as Obsidian's vault search) counts as
+  left out, unless the request also names the pick's own app.
 - **Asked first otherwise:** "Did you mean: <sentence>?" on the confirm
   prompt, with the configured countdown; running out is a no. This is
   besides anything the gate asks later. Declined: outcome `pick_declined`,
@@ -807,6 +822,41 @@ planner's errors map through `PlanError::outcome`). Each plan writes one stats l
 the goal held, never its text). The pill says "Step planning is off for
 this app" (or "Step planning needs an app in front"). The allowlist rule
 is `reflex_plan::plan_allowed`, the planner's own.
+
+A plan may move between apps ("open notes, then open safari and …"):
+each step acts on the app it moved to, and the planner's next look reads
+that app's tree (`fallback::step_app`). A launch step acts on the app it
+launches; any other step on the app in front. Only apps on `plan_apps`:
+the launch of an app off the list stops the plan before that step
+(`plan_not_allowed`, "step planning is not allowed in <App>"), and an app
+off the list that comes to the front is neither read nor acted on (the
+plan stays on the last allowed app). The goal is judged in the app the
+plan ended in.
+
+## Window commands
+
+"minimise this TextEdit window", "put Notes in full screen", "move the
+Safari window to the left half", "maximise System Settings", "centre the
+Notes window", "open a new Finder window", "unminimise the Notes window"
+(`window::parse`). Tier 1, no model, tried when the matcher finds no
+routine (before the app lookup and the model pick). A request is a window
+command only when every word is accounted for: the command's own words
+(British spellings too), at most one app name (installed apps and their
+known names, up to three words), and words that name nothing ("the",
+"this", "window", "put", "move", "screen", "please", …). Anything else
+("minimise all windows", "close the second window", "a new Safari window
+with example.org in it") is not one and goes on as before.
+
+Each runs one of the store's global window routines (`window.minimize`,
+`window.restore`, `window.full_screen`, `window.exit_full_screen`,
+`window.left_half`, `window.right_half`, `window.top_half`,
+`window.bottom_half`, `window.maximize`, `window.center`,
+`window.new_by_menu`: one direct accessibility call each, no key) on the
+named app's focused (else main) window, else the front app's. The app is
+not launched or brought forward; a named app that does not run says
+"<App> is not open." (`app_unreachable`). The sentence names the app
+("Minimize TextEdit's window"). Closing a window is not a window command:
+"close this window" stays the shadow routine that asks every time.
 
 ## Learning routines (`learn.enabled`, off by default)
 
@@ -1373,6 +1423,32 @@ that …" answer "Nothing is remembered or forgotten in this run
 (--no-learn)." The request log is written as usual (the benchmark reads
 it).
 
+### `--model-output-file`
+
+`reflex run --model-output-file <path> "<request>"` (one-shot runs only:
+refused with `serve`, `repl` or any other command) keeps the step
+planner's raw output in memory (`PlannerConfig::keep_model_output`) and,
+after the request, writes it to `<path>` as one line of JSON:
+
+```json
+{"truncated":false,"turns":["<model output of turn 1>","<turn 2>"]}
+```
+
+`turns` is empty when no plan ran; `truncated` is true when the planner's
+64 KiB cap cut the output. The file is created new with mode 0600; an
+existing file or a symbolic link at the path is refused (never
+overwritten, never followed), and the run then exits 1 with "model output
+not written: <reason>" on stderr. The text goes to that file only, never
+to stdout, stderr or the logs.
+
+When the planner answers, asks or declines without running a step
+(`PlanStats::answered_without_steps`), the request fails with the model's
+reply as its reason instead of "the fallback proposed no action".
+
+Every planner the app builds (`fallback::planner_config`, serve and run
+alike) carries `plan_apps`, so a plan that moves to another allowed app
+reads that app's tree.
+
 ### `--no-speech`
 
 `reflex serve --no-speech` never starts the speech helper: no microphone,
@@ -1655,7 +1731,10 @@ swift test --package-path crates/reflex-app/swift --scratch-path target/reflex-a
   the gate would ask about, an irreversible (menu) pick and a slot value
   the user never said still ask; the exact `reflex run` lines; a pick that
   leaves words of the request out asks (or goes to the step planner when
-  allowed) and is never learned; `no_learn` keeps no phrase.
+  allowed) and is never learned; `no_learn` keeps no phrase; with step
+  planning allowed, a menu pick or one with a slot value never said is
+  planned instead of asked, and a pick the gate would ask about still
+  asks.
 - `tests/compound.rs`: requests in several parts, however joined; a failed
   or declined part stops the rest.
 - `tests/phrases.rs`: `reflex phrases` on the fixture store.
@@ -1679,7 +1758,15 @@ swift test --package-path crates/reflex-app/swift --scratch-path target/reflex-a
 - `tests/step_plan.rs`: step planning on the scripted provider: allowed for
   the fixture, refused with nothing sent for an empty list or another app,
   a risky step stops for confirmation, a goal that never holds fails, the
-  per-request spend cap.
+  per-request spend cap, a plan that launches an app off the list stops
+  before the launch.
+- `tests/plan_calls.rs`: planned global calls through fakes: a context
+  menu opened by `element.show_menu`, then its item pressed; a window call
+  on the plan's app.
+- `tests/everyday.rs` (window commands): "minimise this <app> window",
+  "put <app> in full screen", the halves, maximise and a new window run
+  the global window routines on the named app's window, the front app's
+  when none is named; a named app that does not run opens nothing.
 - `tests/learn.rs`: learning on the scripted provider: learned in shadow
   after a verified run; nothing learned when off, unverified or over the
   cap; the question before a shadow run and nothing on no; promotion after

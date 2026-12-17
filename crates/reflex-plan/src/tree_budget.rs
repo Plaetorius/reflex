@@ -10,15 +10,19 @@
 //! 2. whole subtrees are dropped from the end of the document, the latest
 //!    first, with one closing line saying how many elements were left out.
 //!
-//! Never dropped: the focused element, selected elements, elements whose
+//! Never dropped: the first [`ROLE_HEAD`] elements of a role the request
+//! names ("the first link", "the leftmost button": see [`ROLE_WORDS`]), the
+//! focused element, selected elements, elements whose
 //! title, value, identifier or description contains a word of the request
 //! (three letters or more, common words aside, and only a word that
 //! matches at most [`MAX_WORD_HITS`] elements), and every ancestor of
 //! those, so each kept element keeps its path. Empty wrappers and
 //! decorations are already left out by [`crate::prompt::compact_tree_text`].
 //!
-//! The tree carries no position, size or visibility: there is no
-//! offscreen flag to prune by. What the source did not read is not here.
+//! Positions ([`reflex_types::AxNode::frame`]), when the source read them,
+//! are written as grid marks by [`crate::prompt::compact_tree_text`] and
+//! count against the budget like any other text; pruning does not use
+//! them. What the source did not read is not here.
 
 use crate::prompt::compact_tree_text;
 use reflex_types::{AxNode, AxTree};
@@ -40,6 +44,77 @@ pub const LIST_HEADS: &[usize] = &[20, 10, 5, 3];
 /// it does not single anything out ("message" in a chat, "reply" on every
 /// row's button).
 pub const MAX_WORD_HITS: usize = 8;
+
+/// How many elements of a role the request names are kept, the first in
+/// document order.
+pub const ROLE_HEAD: usize = 6;
+
+/// Request words that name a role, and the roles they name.
+pub const ROLE_WORDS: &[(&str, &[&str])] = &[
+    ("link", &["Link"]),
+    ("links", &["Link"]),
+    (
+        "button",
+        &["Button", "RadioButton", "PopUpButton", "MenuButton"],
+    ),
+    (
+        "buttons",
+        &["Button", "RadioButton", "PopUpButton", "MenuButton"],
+    ),
+    ("checkbox", &["CheckBox"]),
+    ("tab", &["Tab", "RadioButton"]),
+    ("tabs", &["Tab", "RadioButton"]),
+    ("row", &["Row"]),
+    ("rows", &["Row"]),
+    ("field", &["TextField", "TextArea", "SearchField"]),
+    ("heading", &["Heading"]),
+    ("image", &["Image"]),
+    ("folder", &["Row", "Cell"]),
+];
+
+/// The labels of the first [`ROLE_HEAD`] elements of each role a request
+/// word names, lowercased: they protect those elements like request words.
+fn role_words(root: &AxNode, words: &[String]) -> Vec<String> {
+    let mut roles: Vec<&str> = Vec::new();
+    for w in words {
+        if let Some((_, r)) = ROLE_WORDS.iter().find(|(k, _)| k == w) {
+            roles.extend(r.iter().copied());
+        }
+    }
+    let mut out = Vec::new();
+    for role in roles {
+        let mut seen = 0;
+        root.walk(&mut |n| {
+            if seen < ROLE_HEAD && n.role == role {
+                if let Some(l) = label(n, 3) {
+                    seen += 1;
+                    let l = l.to_lowercase();
+                    if !out.contains(&l) {
+                        out.push(l);
+                    }
+                }
+            }
+        });
+    }
+    out
+}
+
+/// What an element reads as: its title, description or value, else the
+/// first of those inside it, `depth` levels down at most.
+fn label(n: &AxNode, depth: usize) -> Option<String> {
+    let value = if n.secure { None } else { n.value.as_ref() };
+    if let Some(t) = [n.title.as_ref(), n.description.as_ref(), value]
+        .into_iter()
+        .flatten()
+        .find(|t| t.trim().chars().count() >= 2)
+    {
+        return Some(t.trim().to_owned());
+    }
+    if depth == 0 {
+        return None;
+    }
+    n.children.iter().find_map(|c| label(c, depth - 1))
+}
 
 /// The role of the line that stands for collapsed children.
 pub const ELIDED_ROLE: &str = "Elided";
@@ -197,7 +272,13 @@ pub fn budget_tree_text(tree: &AxTree, words: &[String], max_bytes: usize) -> Bu
             left_out: 0,
         };
     }
-    let words = &distinctive(&tree.root, words)[..];
+    let mut protecting = distinctive(&tree.root, words);
+    for w in role_words(&tree.root, words) {
+        if !protecting.contains(&w) {
+            protecting.push(w);
+        }
+    }
+    let words = &protecting[..];
     let mut best = None;
     for &head in LIST_HEADS {
         let mut t = tree.clone();

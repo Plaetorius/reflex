@@ -893,6 +893,9 @@ struct Request {
     /// The sentence the next run shows instead of its routine's own (the
     /// open routine "switch back" runs reads "Back to <App>").
     say_as: Option<String>,
+    /// The app the next run acts on instead of its routine's own (a window
+    /// command for a named app, [`crate::window`]).
+    run_app: Option<AppId>,
     /// When the request began (the talk key went down for speech).
     started: Instant,
     /// How long the talk key was held, once released.
@@ -2504,6 +2507,72 @@ impl Session {
     /// full name. Only outside the app folders, refused or no routine: no
     /// match, nothing launched. `false` when nothing was found or this is
     /// not an open request: the caller goes on (fallback or no match).
+    /// A window command for the front app or a named one
+    /// ([`crate::window`]): runs the store's global window routine on that
+    /// app's front window. A named app that does not run is told, never
+    /// opened. `false`: not a window command, or no such routine.
+    fn try_window(&mut self, req: &mut Request, d: &Decision) -> bool {
+        if !matches!(d.stage, Stage::Final | Stage::Typed) {
+            return false;
+        }
+        let mut apps: Vec<(String, String)> = self
+            .parts
+            .loader
+            .installed_apps()
+            .into_iter()
+            .map(|a| (a.name, a.bundle_id))
+            .collect();
+        apps.extend(self.found_names.iter().cloned());
+        let names = self.matcher.app_names();
+        let bundle_of = |said: &str| -> Option<String> {
+            apps.iter()
+                .find(|(name, bundle)| {
+                    name.trim().eq_ignore_ascii_case(said)
+                        || names.names(bundle).iter().any(|n| n == said)
+                })
+                .map(|(_, bundle)| bundle.clone())
+        };
+        let Some(cmd) = crate::window::parse(&req.text, &|w| bundle_of(w).is_some()) else {
+            return false;
+        };
+        let id = RoutineId::from(cmd.op.routine());
+        if self.matcher.tier1().routine(&id).is_none() {
+            return false;
+        }
+        let app = match &cmd.app {
+            Some(said) => match bundle_of(said) {
+                Some(b) => Some(AppId::from(b)),
+                None => return false,
+            },
+            None => self.parts.source.frontmost().ok(),
+        };
+        let name = app.as_ref().map_or_else(
+            || "the app".to_owned(),
+            |a| self.matcher.app_display_name(a),
+        );
+        if cmd.app.is_some() {
+            if let Some(a) = &app {
+                if !matches!(self.parts.source.running(a), Ok(true)) {
+                    let line = format!("{name} is not open.");
+                    self.emit(UiEvent::Notice(line.clone()));
+                    req.fail(crate::outcome::APP_UNREACHABLE, line);
+                    return true;
+                }
+            }
+        }
+        req.say_as = Some(cmd.op.sentence(&name));
+        req.run_app = app;
+        let mut run = d.clone();
+        run.action = Action::Fire;
+        run.routine = Some(id.clone());
+        run.slots = SlotValues::new();
+        run.route = None;
+        run.explanation = "a window command".into();
+        self.fire(req, &run, &id, &SlotValues::new());
+        req.run_app = None;
+        true
+    }
+
     fn try_lookup(&mut self, req: &mut Request, d: &Decision) -> bool {
         use reflex_store::{AppLookup, FoundAppAdded};
         if req.looked_up || !matches!(d.stage, Stage::Final | Stage::Typed) {
@@ -2792,6 +2861,11 @@ impl Session {
     /// anything the gate asks later), then runs the routine through the
     /// normal path with the picked slots, tier `plan`. A run that reached
     /// its goal in real mode teaches the wording as a learned phrase.
+    ///
+    /// With step planning allowed in the app in front, a pick that leaves
+    /// words out, or that would ask only whether it does what was said
+    /// ([`crate::pick::AsksFirst::plannable`]), is not offered: `false`,
+    /// and the request goes to the planner.
     fn offer_pick(
         &mut self,
         req: &mut Request,
@@ -2833,8 +2907,7 @@ impl Session {
             )));
             return false;
         }
-        req.tier = Tier::Plan;
-        let auto = self.parts.pick_auto_run && left_out.is_empty() && {
+        let unasked = {
             let installed = self.parts.loader.installed_apps();
             let known = |b: &str| {
                 installed
@@ -2849,8 +2922,19 @@ impl Session {
                 &req.text,
                 &known,
             )
-            .is_ok()
         };
+        if let Err(why) = &unasked {
+            if why.plannable() && self.parts.planner.is_some() && self.plan_allowed_here() {
+                // The question would only be whether the pick does what was
+                // said: step planning does what was said, each step gated.
+                self.emit(UiEvent::Step(format!(
+                    "\u{201c}{sentence}\u{201d} would need a yes: working out the steps instead"
+                )));
+                return false;
+            }
+        }
+        req.tier = Tier::Plan;
+        let auto = self.parts.pick_auto_run && left_out.is_empty() && unasked.is_ok();
         let question = format!("Did you mean: {sentence}?");
         let decision = reflex_types::GateDecision {
             verdict: reflex_types::Verdict::Confirm,
@@ -4544,6 +4628,7 @@ impl Session {
             replied: false,
             decide_us: None,
             say_as: None,
+            run_app: None,
             started: Instant::now(),
             held_ms: None,
             nothing_heard: false,
@@ -5313,6 +5398,7 @@ impl Session {
                 Action::Escalate => {
                     if d.stage == Stage::Partial
                         || self.try_learned(req, &d)
+                        || self.try_window(req, &d)
                         || self.refuse_updated(req, &d)
                         || self.try_lookup(req, &d)
                         || self.try_menus(req, &d)
@@ -5330,6 +5416,7 @@ impl Session {
                     if d.stage != Stage::Partial
                         && !d.explanation.contains("empty request")
                         && (vetoed || !self.try_learned(req, &d))
+                        && (vetoed || !self.try_window(req, &d))
                         && !self.try_lookup(req, &d)
                         && (vetoed || (!self.try_menus(req, &d) && !self.try_pick(req, &d)))
                     {
@@ -5932,6 +6019,9 @@ impl Session {
         let mut ctx = RunContext::new(req.id.clone(), req.text.clone(), d.tier)
             .with_routine(id.clone())
             .with_request_end(end);
+        if let Some(app) = req.run_app.take() {
+            ctx = ctx.with_app(app);
+        }
         if let (Tier::Decide, Some(us)) = (d.tier, req.decide_us) {
             ctx = ctx.with_upstream(Clocks {
                 inference_us: Some(us),
@@ -6356,11 +6446,44 @@ impl Session {
             app_map,
             show_only: false,
         };
+        // The app the plan acts on: the one in front at the start, then
+        // each app the plan moves to, allowed apps only (`step_app`).
+        let current = Arc::new(Mutex::new(app.clone()));
         let observer = TreeObserver {
             source: self.parts.source.clone(),
             deep: self.parts.draw.source.clone(),
-            app: app.clone(),
+            app: current.clone(),
         };
+        let allowed = {
+            let store = self.store.clone();
+            let plan_apps = self.parts.plan_apps.clone();
+            move |a: &AppId| {
+                let map = store.app_map(a).ok().flatten();
+                crate::fallback::plan_allowed(
+                    &plan_apps,
+                    Some(a),
+                    map.as_ref().map(|m| m.bundle_id.as_str()),
+                )
+            }
+        };
+        let resolve = {
+            let installed = self.parts.loader.installed_apps();
+            move |name: &str| {
+                let name = name.trim();
+                installed
+                    .iter()
+                    .find(|a| a.name.eq_ignore_ascii_case(name))
+                    .map_or_else(
+                        || AppId::from(name.to_owned()),
+                        |a| AppId::from(a.bundle_id.clone()),
+                    )
+            }
+        };
+        let front_source = self.parts.source.clone();
+        let mut refused: Option<AppId> = None;
+        // The model's last reply: the outcome when it answered instead of
+        // acting (`PlanStats::answered_without_steps`).
+        let mut last_reply: Option<String> = None;
         let end = req.end_ms.unwrap_or_else(now_unix_ms);
         let mut ctx =
             RunContext::new(req.id.clone(), text.clone(), Tier::Plan).with_request_end(end);
@@ -6409,7 +6532,28 @@ impl Session {
                     t.begin_step(step.clone(), timing);
                 }
                 plan_slots.extend(step.slots.keys().cloned());
-                let c = ctx.clone().with_upstream(Clocks {
+                let last = current.lock().ok().and_then(|c| c.clone());
+                let target = match crate::fallback::step_app(
+                    &step.action,
+                    front_source.frontmost().ok(),
+                    last.as_ref(),
+                    &allowed,
+                    &resolve,
+                ) {
+                    Ok(t) => t,
+                    Err(app) => {
+                        refused = Some(app);
+                        return Feedback::Stop;
+                    }
+                };
+                if let Ok(mut c) = current.lock() {
+                    c.clone_from(&target);
+                }
+                let mut c = ctx.clone();
+                if let Some(t) = target {
+                    c = c.with_app(t);
+                }
+                let c = c.with_upstream(Clocks {
                     observation_us: timing.observation_us,
                     transport_us: timing.transport_us,
                     inference_us: timing.inference_us,
@@ -6421,6 +6565,7 @@ impl Session {
                 fb
             }
             PlanEvent::Reply(text) => {
+                last_reply = Some(text.clone());
                 events(UiEvent::Reply {
                     id: 0,
                     text,
@@ -6465,6 +6610,18 @@ impl Session {
         };
         watching.store(false, Ordering::SeqCst);
         let _ = watcher.join();
+        // The plan moved to an app off the list: stopped before that step,
+        // nothing of that app read or sent.
+        if let Some(app) = refused {
+            self.capture.set_tap(None);
+            let line = format!(
+                "step planning is not allowed in {} (fallback.plan_apps)",
+                self.matcher.app_display_name(&app)
+            );
+            self.emit(UiEvent::Notice(line));
+            req.fail(crate::outcome::PLAN_NOT_ALLOWED, PLAN_OFF_LINE);
+            return;
+        }
         // The goal the planner declared (step loop): the executor waits for
         // it in a live mode, and a goal that did not hold is a failure.
         let stats = self.parts.plan_stats.as_ref().map(|f| f());
@@ -6473,6 +6630,10 @@ impl Session {
         }
         let goal_text = stats.as_ref().and_then(|s| s.goal.clone());
         let goal: Option<Result<reflex_types::Predicate, _>> = goal_text.as_deref().map(str::parse);
+        // The goal is judged in the app the plan ended in.
+        if let Some(last) = current.lock().ok().and_then(|c| c.clone()) {
+            ctx = ctx.with_app(last);
+        }
         let record = self.exec.finish_plan(
             &ctx,
             &steps,
@@ -6537,10 +6698,14 @@ impl Session {
             let why = self.user_line(kind, app.as_ref()).unwrap_or(why);
             req.fail(kind, why);
         } else if steps.is_empty() {
-            req.fail(
-                crate::outcome::PLANNER_FAILED,
-                "the fallback proposed no action",
-            );
+            // The model answered, asked or declined instead of acting: its
+            // reply is the reason, not "no action".
+            let answered = stats.as_ref().is_some_and(|s| s.answered_without_steps);
+            let why = match last_reply.as_deref().map(str::trim) {
+                Some(reply) if answered && !reply.is_empty() => reply.to_owned(),
+                _ => "the fallback proposed no action".to_owned(),
+            };
+            req.fail(crate::outcome::PLANNER_FAILED, why);
         } else if !record.ok && self.mode != ExecMode::DryRun {
             req.fail(
                 crate::outcome::PLANNER_FAILED,
@@ -7972,13 +8137,15 @@ struct TreeObserver {
     /// read is partial, so the planner's goal is not judged "not yet" only
     /// because part of the window was not read.
     deep: Option<Arc<dyn AxSource>>,
-    app: Option<AppId>,
+    /// The app the plan acts on now: it moves with the plan, to allowed
+    /// apps only (`crate::fallback::step_app`).
+    app: Arc<Mutex<Option<AppId>>>,
 }
 
 impl Observer for TreeObserver {
     fn tree(&self) -> Option<AxTree> {
-        let app = match &self.app {
-            Some(a) => a.clone(),
+        let app = match self.app.lock().ok().and_then(|a| a.clone()) {
+            Some(a) => a,
             None => self.source.frontmost().ok()?,
         };
         let tree = self.source.snapshot(&app).ok()?;
@@ -9043,7 +9210,7 @@ mod early_tests {
         let observer = |shallow: AxTree, deep: Option<AxTree>| TreeObserver {
             source: Arc::new(OneTree(shallow)),
             deep: deep.map(|t| Arc::new(OneTree(t)) as Arc<dyn AxSource>),
-            app: None,
+            app: Arc::new(Mutex::new(None)),
         };
         let o = observer(tree(true, "shallow"), Some(tree(false, "deep")));
         assert_eq!(o.tree().unwrap().window_title.as_deref(), Some("deep"));

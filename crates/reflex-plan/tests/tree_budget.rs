@@ -362,3 +362,261 @@ fn secure_values_never_survive_pruning() {
     assert!(!b.text.contains("hunter2"));
     assert!(b.text.contains("Password"));
 }
+
+/// The comparison run's "first link in the opening paragraph": a long
+/// article whose paragraph links fell in an elided list, so the model saw
+/// only the hatnote link above the paragraph and declined.
+#[test]
+fn the_first_elements_of_a_role_the_request_names_are_kept() {
+    let mut article = vec![with(node("Link", Some("Hatnote target")), vec![])];
+    // An infobox before the paragraph, as on an encyclopedia page.
+    for i in 0..30 {
+        article.push(text(&format!("Infobox line {i}")));
+    }
+    let mut para = vec![text("An opening sentence with")];
+    for i in 0..4 {
+        para.push(with(
+            node("Link", None),
+            vec![text(&format!("Topic {i} word"))],
+        ));
+        para.push(text("and more words in between"));
+    }
+    article.push(with(node("Group", Some("Opening paragraph")), para));
+    for i in 0..400 {
+        article.push(text(&format!(
+            "Paragraph {i} of a long article, with enough words to take room in the prompt."
+        )));
+    }
+    let web = with(node("WebArea", Some("Article")), article);
+    let t = tree("safari", "Article", vec![web]);
+    let words = request_words("click the first blue link in the opening paragraph");
+    let b = budget_tree_text(&t, &words, TREE_BUDGET_BYTES);
+    assert!(b.text.len() <= TREE_BUDGET_BYTES + 200, "{}", b.text.len());
+    assert!(b.left_out > 0, "the budget had to cut");
+    for i in 0..4 {
+        assert!(b.text.contains(&format!("Topic {i} word")), "{}", b.text);
+    }
+    // Without the role word, the paragraph's links are not protected.
+    let plain = budget_tree_text(
+        &t,
+        &request_words("summarize the article"),
+        TREE_BUDGET_BYTES,
+    );
+    assert!(!plain.text.contains("Topic 3 word"));
+}
+
+fn at(mut n: AxNode, x: i32, y: i32, w: i32, h: i32) -> AxNode {
+    n.frame = Some(reflex_types::NodeFrame { x, y, w, h });
+    n
+}
+
+fn one_window(window: AxNode) -> AxTree {
+    let mut t = tree("app", "Main", vec![]);
+    t.root.children[1] = window;
+    t
+}
+
+/// Lays out every node of `n` (inside `x, y, w, h`): children stacked top
+/// to bottom, each a slice of its parent's height, or side by side every
+/// other level when `across`. Stands in for an app that reports a frame on
+/// every element.
+fn lay_out(n: &mut AxNode, x: i32, y: i32, w: i32, h: i32, across: bool, depth: usize) {
+    n.frame = Some(reflex_types::NodeFrame { x, y, w, h });
+    let k = n.children.len().max(1) as i32;
+    let side = across && depth % 2 == 1 && k <= 6;
+    for (i, c) in n.children.iter_mut().enumerate() {
+        let i = i as i32;
+        if side {
+            let step = (w / k).max(1);
+            lay_out(c, x + step * i, y, step, h, across, depth + 1);
+        } else {
+            let step = (h / k).max(1);
+            lay_out(c, x, y + step * i, w, step, across, depth + 1);
+        }
+    }
+}
+
+#[test]
+fn a_tree_without_frames_renders_as_before() {
+    for (name, t, _, _) in corpus() {
+        let text = compact_tree_text(&t, usize::MAX);
+        assert!(!text.contains(" @r") && !text.contains(" @off"), "{name}");
+    }
+}
+
+#[test]
+fn positions_are_grid_cells_over_the_window_in_reading_order() {
+    // A toolbar whose buttons are listed right to left, and a field below.
+    let toolbar = at(
+        with(
+            node("Toolbar", None),
+            vec![
+                at(node("Button", Some("Share")), 1100, 105, 30, 30),
+                at(node("Button", Some("Back")), 110, 105, 30, 30),
+                at(node("Button", Some("Middle")), 600, 108, 30, 24),
+            ],
+        ),
+        100,
+        100,
+        1200,
+        40,
+    );
+    let field = at(node("TextField", Some("Search")), 120, 800, 300, 30);
+    let window = at(
+        with(node("Window", Some("Main")), vec![field, toolbar]),
+        100,
+        100,
+        1200,
+        800,
+    );
+    let text = compact_tree_text(&one_window(window), usize::MAX);
+    let lines: Vec<&str> = text.lines().collect();
+    let pos = |s: &str| lines.iter().position(|l| l.contains(s)).unwrap();
+    // Toolbar above the field; inside it, left to right.
+    assert!(pos("Toolbar") < pos("Search"), "{text}");
+    assert!(pos("Back") < pos("Middle") && pos("Middle") < pos("Share"));
+    // The toolbar spans the top row: its centre is in column 4.
+    assert!(lines[pos("Toolbar")].ends_with("@r1c4"), "{text}");
+    assert!(lines[pos("Back")].ends_with("@r1c1"), "{text}");
+    assert!(lines[pos("Middle")].ends_with("@r1c3"), "{text}");
+    assert!(lines[pos("Share")].ends_with("@r1c6"), "{text}");
+    assert!(lines[pos("Search")].ends_with("@r4c1"), "{text}");
+    // The window line has no mark; the menu bar (no frames) has none.
+    assert!(lines[pos("Window \"Main\"")].ends_with("\"Main\""));
+}
+
+#[test]
+fn an_element_scrolled_out_of_view_is_off() {
+    let rows = (0..3)
+        .map(|i| {
+            at(
+                node("Row", Some(&format!("Row {i}"))),
+                0,
+                100 + 400 * i,
+                400,
+                40,
+            )
+        })
+        .collect();
+    let list = at(with(node("List", None), rows), 0, 100, 400, 1200);
+    let scroll = at(with(node("ScrollArea", None), vec![list]), 0, 100, 400, 500);
+    let window = at(
+        with(node("Window", Some("Main")), vec![scroll]),
+        0,
+        0,
+        400,
+        1000,
+    );
+    let text = compact_tree_text(&one_window(window), usize::MAX);
+    assert!(
+        text.contains("List @r2c4\n"),
+        "where its visible rows are: {text}"
+    );
+    assert!(text.contains("Row \"Row 0\" @r1c4"), "{text}");
+    assert!(text.contains("Row \"Row 1\" @r3c4"), "{text}");
+    assert!(text.contains("Row \"Row 2\" @off"), "{text}");
+}
+
+#[test]
+fn look_alikes_keep_document_order_so_an_index_still_counts_right() {
+    // Two unlabeled "OK" buttons listed right one first: reading order
+    // would swap them, and index=0 means the right one.
+    let window = at(
+        with(
+            node("Window", Some("Main")),
+            vec![
+                at(node("Button", Some("OK")), 900, 500, 60, 30),
+                at(node("Button", Some("OK")), 100, 500, 60, 30),
+            ],
+        ),
+        0,
+        0,
+        1200,
+        800,
+    );
+    let text = compact_tree_text(&one_window(window), usize::MAX);
+    let first = text.find("@r3c5").unwrap();
+    let second = text.find("@r3c1").unwrap();
+    assert!(first < second, "document order kept: {text}");
+}
+
+#[test]
+fn windows_are_written_front_to_back_even_with_the_same_title() {
+    let win = |kid: &str, x: i32| {
+        at(
+            with(
+                node("Window", Some("Calendar")),
+                vec![node("Button", Some(kid))],
+            ),
+            x,
+            0,
+            800,
+            600,
+        )
+    };
+    let mut t = tree("cal", "Calendar", vec![]);
+    // Front window on the right of the screen, listed first by the app.
+    t.root.children[1] = win("Front", 900);
+    t.root.children.push(win("Back", 0));
+    let text = compact_tree_text(&t, usize::MAX);
+    assert!(
+        text.find("Front").unwrap() < text.find("Back").unwrap(),
+        "{text}"
+    );
+    assert!(prompt::TREE_LEGEND.contains("front to back"));
+    assert!(prompt::TREE_LEGEND.contains("@rRcC"));
+}
+
+#[test]
+fn positions_stay_within_the_budget_and_their_cost_is_measured() {
+    println!(
+        "app      plain  with positions  (+bytes, ~tokens at 3 B)   budgeted kept plain/positions"
+    );
+    for ((name, plain, req, must), across) in corpus()
+        .into_iter()
+        .flat_map(|c| [(c.clone(), false), (c, true)])
+    {
+        let mut framed = plain.clone();
+        for w in framed
+            .root
+            .children
+            .iter_mut()
+            .filter(|c| c.role == "Window")
+        {
+            lay_out(w, 0, 25, 1440, 875, across, 0);
+        }
+        let name = format!("{name}{}", if across { "/grid" } else { "" });
+        let a = compact_tree_text(&plain, usize::MAX);
+        let b = compact_tree_text(&framed, usize::MAX);
+        let words = request_words(req);
+        let ba = budget_tree_text(&plain, &words, TREE_BUDGET_BYTES);
+        let bb = budget_tree_text(&framed, &words, TREE_BUDGET_BYTES);
+        let lines = |s: &str| s.lines().count();
+        println!(
+            "{name:<13} {:>6}  {:>14}  (+{}, ~{})   {}/{} lines, {}/{} bytes",
+            a.len(),
+            b.len(),
+            b.len() - a.len(),
+            (b.len() - a.len()) / 3,
+            lines(&ba.text),
+            lines(&bb.text),
+            ba.text.len(),
+            bb.text.len(),
+        );
+        println!(
+            "  heads {:?}/{:?} left out {}/{}",
+            ba.list_head, bb.list_head, ba.left_out, bb.left_out
+        );
+        assert!(
+            bb.text.len() <= TREE_BUDGET_BYTES,
+            "{name}: {}",
+            bb.text.len()
+        );
+        assert!(bb.text.contains(must), "{name}");
+        assert_eq!(
+            bb.text.contains(" focused"),
+            a.contains(" focused"),
+            "{name}"
+        );
+    }
+}

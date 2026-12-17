@@ -286,3 +286,30 @@ fn the_per_request_spend_cap_still_applies() {
         h.last_status()
     );
 }
+
+#[test]
+fn a_plan_that_moves_to_an_app_off_the_list_stops_before_the_launch() {
+    // A plan may move between apps (each step acts on the app it moved
+    // to), but only between apps on the list: the launch of another app
+    // is refused and nothing of it is sent or read.
+    let p = ScriptedProvider::new();
+    let launch_other = r#"{"action": {"launch": "com.example.other"}, "expect": "frontmost(\"com.example.other\")"}"#;
+    p.push_turn(turn(&[GOAL_MARIA, launch_other, FOCUS, DONE]));
+    let mut h = harness(ExecMode::Drive, true, &p, &[FIXTURE_BUNDLE]);
+    let r = h.typed(UNMATCHED);
+    assert!(!r.ok, "{r:?}");
+    assert_eq!(
+        r.outcome.as_deref(),
+        Some(reflex_app::outcome::PLAN_NOT_ALLOWED),
+        "{:?}",
+        h.events.lock().unwrap()
+    );
+    assert!(h.world.action_log().is_empty(), "nothing delivered");
+    assert!(
+        h.notices()
+            .iter()
+            .any(|n| n.starts_with("step planning is not allowed in")),
+        "{:?}",
+        h.notices()
+    );
+}

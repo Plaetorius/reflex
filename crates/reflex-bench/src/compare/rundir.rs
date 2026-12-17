@@ -393,6 +393,29 @@ impl RunSink for RunDir {
         Ok(rel)
     }
 
+    fn model_output_path(
+        &mut self,
+        task: &str,
+        repeat: u32,
+    ) -> Result<Option<(PathBuf, String)>, String> {
+        let rel = artifacts_rel(task, repeat);
+        let dir = self.root.join(&rel);
+        private_dir(&dir).map_err(|e| format!("{}: {e}", shown_path(&dir)))?;
+        // A fresh name: Reflex refuses an existing file, and nothing kept
+        // from an earlier attempt is overwritten.
+        for n in 1..=100u32 {
+            let name = if n == 1 {
+                format!("{}.json", super::modelout::FILE)
+            } else {
+                format!("{}-{n}.json", super::modelout::FILE)
+            };
+            if std::fs::symlink_metadata(dir.join(&name)).is_err() {
+                return Ok(Some((dir.join(&name), format!("{rel}/{name}"))));
+            }
+        }
+        Err(format!("{}: no free model output name", shown_path(&dir)))
+    }
+
     fn append(&mut self, record: &RunRecord) -> Result<(), String> {
         let p = self.root.join(RUNS);
         let mut f = private_file(&p, true).map_err(|e| format!("{}: {e}", shown_path(&p)))?;
@@ -504,6 +527,39 @@ impl Loaded {
     pub fn name(&self) -> String {
         shown_path(&self.root)
     }
+}
+
+/// Task runs two run directories share (same task, same repeat) whose
+/// start fingerprints differ, or that have one on one side only. Runs
+/// skipped or failed before setup ended carry none and are left out.
+pub fn start_differences(a: &Loaded, b: &Loaded) -> Vec<String> {
+    let mut out = Vec::new();
+    for ra in &a.runs {
+        let Some(rb) = b
+            .runs
+            .iter()
+            .find(|r| r.task == ra.task && r.repeat == ra.repeat)
+        else {
+            continue;
+        };
+        match (&ra.fingerprint, &rb.fingerprint) {
+            (Some(fa), Some(fb)) if !fa.same_ground(fb) => out.push(format!(
+                "{} #{}: {}: {} | {}: {}",
+                ra.task,
+                ra.repeat,
+                a.manifest.agent.name(),
+                fa.describe(),
+                b.manifest.agent.name(),
+                fb.describe()
+            )),
+            (Some(_), None) | (None, Some(_)) => out.push(format!(
+                "{} #{}: a fingerprint on one side only",
+                ra.task, ra.repeat
+            )),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Every problem `compare audit` finds; empty when the directory is sound.
@@ -648,6 +704,94 @@ fn area_name(a: Option<Area>) -> &'static str {
 /// `compare triage`: failed runs by kind and area, and with a second run
 /// directory the tasks one passed and the other failed.
 pub fn triage(a: &Loaded, b: Option<&Loaded>) -> String {
+    triage_with(a, b, false)
+}
+
+/// The words Reflex prints when its planner ran and proposed nothing.
+pub const NO_ACTION: &str = "proposed no action";
+
+/// The failed runs whose output says the planner proposed no action.
+fn no_action_runs(d: &Loaded) -> Vec<&RunRecord> {
+    d.runs
+        .iter()
+        .filter(|r| !r.success)
+        .filter(|r| {
+            let Some(rel) = &r.artifacts else {
+                return false;
+            };
+            ["stdout.txt", "stderr.txt"].iter().any(|f| {
+                std::fs::read(d.root.join(rel).join(f))
+                    .is_ok_and(|b| String::from_utf8_lossy(&b).contains(NO_ACTION))
+            })
+        })
+        .collect()
+}
+
+/// The runs that proposed no action, classified by their kept model
+/// output; the model's text only with `show`.
+fn no_action_section(d: &Loaded, show: bool) -> String {
+    use super::modelout::{classify_kept, NoActionKind};
+    let runs = no_action_runs(d);
+    if runs.is_empty() {
+        return String::new();
+    }
+    let mut s = format!(
+        "### Proposed no action: {} run(s), by the model's last turn\n\n",
+        runs.len()
+    );
+    let rows: Vec<_> = runs
+        .iter()
+        .map(|r| {
+            let (k, out) = classify_kept(&d.root, r.model_output.as_ref());
+            (r, k, out)
+        })
+        .collect();
+    let mut by: BTreeMap<NoActionKind, usize> = BTreeMap::new();
+    for (_, k, _) in &rows {
+        *by.entry(*k).or_default() += 1;
+    }
+    s.push_str("| kind | runs |\n|---|---:|\n");
+    for (k, n) in &by {
+        s.push_str(&format!("| {} | {n} |\n", k.name()));
+    }
+    s.push_str("\n| task | repeat | kind | turns |\n|---|---:|---|---:|\n");
+    for (r, k, out) in &rows {
+        let turns = out.as_ref().map_or("-".into(), |o| {
+            format!(
+                "{}{}",
+                o.turns.len(),
+                if o.truncated { " (truncated)" } else { "" }
+            )
+        });
+        s.push_str(&format!(
+            "| `{}` | {} | {} | {turns} |\n",
+            r.task,
+            r.repeat,
+            k.name()
+        ));
+    }
+    s.push('\n');
+    if show {
+        s.push_str("The model's text (--show-model-output; it may quote the screen):\n\n");
+        for (r, _, out) in &rows {
+            let Some(out) = out else { continue };
+            for (i, t) in out.turns.iter().enumerate() {
+                s.push_str(&format!(
+                    "`{}` #{} turn {}:\n\n~~~~text\n{}\n~~~~\n\n",
+                    r.task,
+                    r.repeat,
+                    i + 1,
+                    t.replace("~~~~", "~ ~ ~ ~")
+                ));
+            }
+        }
+    }
+    s
+}
+
+/// [`triage`], and with `show_model_output` the kept model text of the
+/// runs that proposed no action.
+pub fn triage_with(a: &Loaded, b: Option<&Loaded>, show_model_output: bool) -> String {
     let mut s = String::new();
     for d in std::iter::once(a).chain(b) {
         let failed: Vec<&RunRecord> = d.runs.iter().filter(|r| !r.success).collect();
@@ -694,6 +838,7 @@ pub fn triage(a: &Loaded, b: Option<&Loaded>) -> String {
             ));
         }
         s.push('\n');
+        s.push_str(&no_action_section(d, show_model_output));
     }
     if let Some(b) = b {
         let va = verdicts(&a.runs);
