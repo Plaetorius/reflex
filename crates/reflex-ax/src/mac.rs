@@ -1612,13 +1612,34 @@ extern "C" {
 /// `NSWorkspace.frontmostApplication`: in a long-running process both kept
 /// naming the previous front app for seconds after a change, while
 /// LaunchServices followed at once. The read messages no app.
+///
+/// Only a regular app (activation policy `Regular`: one with a Dock icon
+/// and menu bar) counts. LaunchServices may name a background agent in
+/// front (Universal Control while the pointer is shared, a login item's
+/// helper); then `NSWorkspace.frontmostApplication` is asked instead, and
+/// taken only when it is a regular app. Neither: `None`.
 pub fn front_pid() -> Option<i32> {
     let mut psn = ProcessSerialNumber::default();
     let mut pid: i32 = 0;
     // SAFETY: both functions take valid pointers to plain local values and
     // write only through them.
     let ok = unsafe { GetFrontProcess(&mut psn) == 0 && GetProcessPID(&psn, &mut pid) == 0 };
-    (ok && pid > 0).then_some(pid)
+    let front = (ok && pid > 0).then_some(pid);
+    let regular = |pid: i32| {
+        NSRunningApplication::runningApplicationWithProcessIdentifier(pid).is_none_or(|a| {
+            a.activationPolicy() == objc2_app_kit::NSApplicationActivationPolicy::Regular
+        })
+    };
+    match front {
+        Some(pid) if regular(pid) => Some(pid),
+        _ => objc2_app_kit::NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .filter(|a| {
+                a.activationPolicy() == objc2_app_kit::NSApplicationActivationPolicy::Regular
+            })
+            .map(|a| a.processIdentifier())
+            .filter(|p| *p > 0),
+    }
 }
 
 /// The outcome of choosing among running instances.

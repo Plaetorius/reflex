@@ -2,6 +2,7 @@
 //! real app, no clock but a virtual one.
 
 use reflex_bench::compare::report::{report, Figures};
+use reflex_bench::compare::run::{check_tasks, check_tasks_report, PreCheck, APP_SETUP_FAILURES};
 use reflex_bench::compare::run::{
     run, AgentKind, AgentOutput, AgentStatus, CompareResults, FailureKind, Host, Poll, RunConfig,
     RunRecord, StopReason, SCHEMA,
@@ -31,6 +32,16 @@ struct Behaviour {
     cleanup_fails: bool,
     /// What the agent prints once its check would hold.
     says: &'static str,
+    /// The tree check answers "unknown", before or after the request.
+    unknown: Option<Unknown>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Unknown {
+    /// After the agent started.
+    After,
+    /// Before the request.
+    Before,
 }
 
 #[derive(Default)]
@@ -119,14 +130,23 @@ impl Host for FakeHost {
             self.stopped = true;
         }
     }
-    fn check(&mut self, app: &str, predicate: &str) -> Result<bool, String> {
+    fn check(&mut self, app: &str, predicate: &str) -> Result<Option<bool>, String> {
         self.log.push(format!("check {app}"));
         self.clock += self.check_cost;
         match self.current {
             Some((b, t0)) if !self.stopped => {
-                Ok(b.true_after.is_some_and(|a| self.clock - t0 >= a))
+                if b.unknown == Some(Unknown::After) {
+                    return Ok(None);
+                }
+                Ok(Some(b.true_after.is_some_and(|a| self.clock - t0 >= a)))
             }
-            _ => Ok(self.pending(predicate).true_before),
+            _ => {
+                let b = self.pending(predicate);
+                if b.unknown == Some(Unknown::Before) {
+                    return Ok(None);
+                }
+                Ok(Some(b.true_before))
+            }
         }
     }
     fn step(&mut self, step: &Step) -> Result<(), String> {
@@ -525,20 +545,39 @@ fn reflex_spend_in_setup_counts_against_the_budget_as_overhead() {
 }
 
 #[test]
-fn a_failed_cleanup_or_an_unreadable_ledger_stops_the_run() {
-    let mut host = FakeHost::default().behave("alpha", ok_quickly()).behave(
-        "alpha cleanup",
-        Behaviour {
-            cleanup_fails: true,
-            ..Behaviour::default()
-        },
-    );
+fn a_failed_cleanup_goes_on_but_an_unreadable_ledger_stops_the_run() {
+    let mut host = FakeHost::default()
+        .behave("alpha", ok_quickly())
+        .behave("beta", ok_quickly())
+        .behave(
+            "alpha cleanup",
+            Behaviour {
+                cleanup_fails: true,
+                ..Behaviour::default()
+            },
+        );
     let mut c = config(AgentKind::Reflex);
     c.repeats = 3;
     let r = go(&mut host, &c).unwrap();
-    assert_eq!(r.runs.len(), 1);
-    assert!(!r.runs[0].cleanup_ok);
-    assert_eq!(r.stopped, Some(StopReason::CleanupFailed));
+    assert_eq!(r.runs.len(), 6, "the run went on");
+    assert_eq!(r.stopped, None);
+    let alpha: Vec<&RunRecord> = r.runs.iter().filter(|x| x.task == "alpha").collect();
+    assert!(alpha
+        .iter()
+        .all(|x| x.cleanup_failed && !x.cleanup_ok && x.success));
+    assert!(r
+        .runs
+        .iter()
+        .filter(|x| x.task == "beta")
+        .all(|x| !x.cleanup_failed));
+    // The human is told, once per failed cleanup.
+    assert_eq!(
+        r.left_for_human
+            .iter()
+            .filter(|l| l.contains("alpha #") && l.contains("cleanup failed"))
+            .count(),
+        3
+    );
 
     let mut host = FakeHost {
         ledger_broken: true,
@@ -588,6 +627,7 @@ fn rec(task: &str, cat: Category, ok: bool, secs: Option<f64>, cost: Option<f64>
         overhead_usd: 0.0,
         failure: (!ok).then_some(FailureKind::Timeout),
         cleanup_ok: true,
+        cleanup_failed: false,
         area: None,
         difficulty: None,
         app: String::new(),
@@ -1035,6 +1075,7 @@ fn audit_finds_each_kind_of_problem() {
     recs[2].polls = vec![Poll {
         at_ms: recs[2].agent_start_ms.unwrap() + 10,
         holds: Some(true),
+        unknown: false,
     }];
     recs[2].cost_usd = Some(5.0);
     let text: String = recs
@@ -1207,7 +1248,10 @@ fn the_area_table_puts_the_biggest_external_lead_first() {
     }
     // One file: the weakest area first.
     let md = report(&[("r".into(), reflex)]).unwrap();
-    let w = md.split("### By area (weakest first)").nth(1).unwrap();
+    let w = md
+        .split("### By area (weakest first; judged runs only)")
+        .nth(1)
+        .unwrap();
     assert!(w.find("| drag |").unwrap() < w.find("| known_command |").unwrap());
 }
 
@@ -1238,5 +1282,250 @@ fn the_hundred_tasks_plan_cleanly() {
     assert!(plan.contains("100"), "{plan}");
     for t in &f.tasks {
         assert!(plan.contains(&t.id), "{}", t.id);
+    }
+}
+
+// ---------------------------------------------------------------- after the first real run
+
+#[test]
+fn repeated_setup_failures_skip_the_rest_of_that_app_only() {
+    // Five Notes tasks whose setup fails, a Calendar task, then more Notes.
+    let mut yaml = String::from("tasks:\n");
+    for i in 0..7 {
+        yaml.push_str(&format!(
+            "  - id: n{i}\n    app: com.apple.Notes\n    category: no_model\n    request: \"n{i} Bench {{mark}}\"\n    setup:\n      - reflex: \"n{i} setup\"\n    check: 'value(role=TextArea) contains \"n{i} {{mark}}\"'\n    cleanup:\n      - wait_ms: 0\n"
+        ));
+        if i == 2 {
+            yaml.push_str("  - id: cal\n    app: com.apple.iCal\n    category: no_model\n    request: \"cal Bench {mark}\"\n    setup:\n      - wait_ms: 1\n    check: 'value(role=RadioButton, id=week-button) == \"cal {mark}\"'\n    cleanup:\n      - wait_ms: 0\n");
+        }
+    }
+    let f = CompareFile::parse(&yaml).unwrap();
+    let mut host = FakeHost::default().behave("cal", ok_quickly());
+    for i in 0..7 {
+        host = host.behave(
+            &format!("n{i} setup"),
+            Behaviour {
+                setup_fails: true,
+                ..Behaviour::default()
+            },
+        );
+    }
+    let c = config(AgentKind::Reflex);
+    let r = run(&f, &c, &mut host, empty(c.agent), None, &mut |_| {}).unwrap();
+    assert_eq!(r.runs.len(), 8, "every task has a record");
+    assert_eq!(r.stopped, None);
+    let kind = |id: &str| r.runs.iter().find(|x| x.task == id).unwrap().failure;
+    for i in 0..APP_SETUP_FAILURES {
+        assert_eq!(
+            kind(&format!("n{i}")),
+            Some(FailureKind::SetupFailed),
+            "n{i}"
+        );
+    }
+    assert_eq!(kind("n5"), Some(FailureKind::SkippedAppUnavailable));
+    assert_eq!(kind("n6"), Some(FailureKind::SkippedAppUnavailable));
+    assert!(r.runs.iter().find(|x| x.task == "cal").unwrap().success);
+    assert!(
+        !host.log.iter().any(|l| l.contains("n6 setup")),
+        "skipped tasks run nothing"
+    );
+    assert!(r
+        .left_for_human
+        .iter()
+        .any(|l| l.contains("com.apple.Notes: setup failed 5 times")));
+    assert_eq!(
+        r.left_for_human
+            .iter()
+            .filter(|l| l.contains("setup failed; what it made"))
+            .count(),
+        5
+    );
+}
+
+#[test]
+fn an_unknown_check_is_told_apart_from_a_false_one() {
+    let c = config(AgentKind::Reflex);
+    // Unknown before the request: not sent.
+    let mut host = FakeHost::default().behave(
+        "alpha",
+        Behaviour {
+            unknown: Some(Unknown::Before),
+            ..ok_quickly()
+        },
+    );
+    let r = go(&mut host, &c).unwrap();
+    let a = &r.runs[0];
+    assert_eq!(a.failure, Some(FailureKind::CheckUnknown));
+    assert!(!host.log.iter().any(|l| l.starts_with("start alpha")));
+    assert_eq!(a.polls.len(), reflex_bench::compare::run::BEFORE_TRIES);
+    assert!(a.polls.iter().all(|p| p.unknown && p.holds.is_none()));
+
+    // Unknown on every reading after the start: check_unknown, not a
+    // timeout.
+    let mut host = FakeHost::default().behave(
+        "alpha",
+        Behaviour {
+            unknown: Some(Unknown::After),
+            ..Behaviour::default()
+        },
+    );
+    let r = go(&mut host, &c).unwrap();
+    let a = &r.runs[0];
+    assert_eq!(a.failure, Some(FailureKind::CheckUnknown));
+    assert!(host.log.iter().any(|l| l.starts_with("start alpha")));
+    assert_eq!(a.polls[0].holds, Some(false), "known false before");
+    assert!(a.polls[1..].iter().all(|p| p.unknown));
+    // In the results file the flag is written only when set.
+    let line = serde_json::to_string(&a.polls[0]).unwrap();
+    assert!(!line.contains("unknown"), "{line}");
+
+    // The report counts it as not judged.
+    let mut res = empty(AgentKind::Reflex);
+    res.runs = vec![
+        a.clone(),
+        rec("x", Category::NoModel, true, Some(1.0), Some(0.0)),
+        rec("y", Category::NoModel, false, None, Some(0.0)),
+    ];
+    let md = report(&[("r".into(), res)]).unwrap();
+    assert!(md.contains("| success | 1 of 3 (33.3%) |"), "{md}");
+    assert!(
+        md.contains("| success, judged runs only | 1 of 2 (50.0%) |"),
+        "{md}"
+    );
+    assert!(
+        md.contains("| not judged (say nothing about the agent) | check_unknown 1 |"),
+        "{md}"
+    );
+}
+
+#[test]
+fn check_tasks_finds_bad_checks_without_starting_an_agent() {
+    let mut host = FakeHost::default().behave(
+        "alpha",
+        Behaviour {
+            true_before: true,
+            ..Behaviour::default()
+        },
+    );
+    let mut c = config(AgentKind::Reflex);
+    c.at_keyboard = false;
+    assert!(check_tasks(&tagged(), &c, &mut host, &mut |_| {})
+        .unwrap_err()
+        .contains("--i-am-at-the-keyboard"));
+    assert!(host.log.is_empty());
+    c.at_keyboard = true;
+    let found = check_tasks(&tagged(), &c, &mut host, &mut |_| {}).unwrap();
+    let by = |id: &str| found.iter().find(|x| x.task == id).unwrap().outcome.clone();
+    assert_eq!(by("alpha"), PreCheck::AlreadyTrue);
+    assert_eq!(by("beta"), PreCheck::AnswerOnly);
+    assert_eq!(by("gamma"), PreCheck::FalseBefore);
+    assert!(!host.log.iter().any(|l| l.starts_with("start")));
+    assert!(
+        host.log.iter().any(|l| l.contains("remove bench path")),
+        "cleanup ran"
+    );
+    let md = check_tasks_report(&found);
+    assert!(md.contains("1 problem(s) in 3 task(s)"), "{md}");
+    assert!(md.find("`alpha`").unwrap() < md.find("`beta`").unwrap());
+
+    // An unknown check and a failed setup are problems too.
+    let mut host = FakeHost::default()
+        .behave(
+            "alpha",
+            Behaviour {
+                unknown: Some(Unknown::Before),
+                ..Behaviour::default()
+            },
+        )
+        .behave(
+            "Bench box",
+            Behaviour {
+                setup_fails: true,
+                ..Behaviour::default()
+            },
+        );
+    let found = check_tasks(&tagged(), &c, &mut host, &mut |_| {}).unwrap();
+    assert_eq!(found[0].outcome, PreCheck::Unknown);
+    assert!(
+        matches!(found[2].outcome, PreCheck::SetupFailed(_)),
+        "{:?}",
+        found[2]
+    );
+}
+
+#[test]
+fn reflex_args_reach_every_reflex_run_and_secrets_are_masked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tasks = tmp.path().join("t.yaml");
+    std::fs::write(&tasks, TAGGED).unwrap();
+    let o = Opts::parse(
+        [
+            "--agent",
+            "reflex",
+            "--reflex-args",
+            "--no-learn",
+            "--tasks",
+        ]
+        .map(String::from)
+        .into_iter()
+        .chain([tasks.display().to_string()]),
+    )
+    .unwrap();
+    let s = cli::setup(&o).unwrap();
+    assert_eq!(
+        s.agent.as_deref().unwrap(),
+        ["reflex", "run", "--real", "--no-learn", "{request}"]
+    );
+    assert_eq!(s.reflex_args, vec!["--no-learn"]);
+
+    // A secret in a command is masked in the manifest, results and args;
+    // a rerun then asks for the command again.
+    let mut host = all_ok();
+    let dir = run_dir(
+        tmp.path(),
+        "a",
+        &mut host,
+        &[
+            "--external-cmd",
+            "freefall --token abcdefgh12345678 {request}",
+        ],
+    );
+    let manifest = std::fs::read_to_string(dir.join(rundir::MANIFEST)).unwrap();
+    let results = std::fs::read_to_string(dir.join(rundir::RESULTS)).unwrap();
+    for text in [&manifest, &results] {
+        assert!(!text.contains("abcdefgh12345678"), "{text}");
+    }
+    let d = Loaded::read(&dir).unwrap();
+    assert_eq!(d.manifest.agent_command[2], "***");
+    let e = cli::rerun_opts(
+        &d,
+        false,
+        &Opts::parse(["--only", "alpha"].map(String::from)).unwrap(),
+    )
+    .unwrap_err();
+    assert!(e.contains("--external-cmd"), "{e}");
+    let again =
+        Opts::parse(["--only", "alpha", "--external-cmd", "freefall {request}"].map(String::from))
+            .unwrap();
+    assert!(cli::rerun_opts(&d, false, &again).is_ok());
+
+    // Owner-only permissions.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&dir.join(rundir::ARTIFACTS)), 0o700);
+        for f in [
+            rundir::MANIFEST,
+            rundir::RUNS,
+            rundir::RESULTS,
+            rundir::TASKS_COPY,
+        ] {
+            assert_eq!(mode(&dir.join(f)), 0o600, "{f}");
+        }
+        let art = dir.join(d.runs[0].artifacts.as_ref().unwrap());
+        assert_eq!(mode(&art), 0o700);
+        assert_eq!(mode(&art.join("stdout.txt")), 0o600);
     }
 }

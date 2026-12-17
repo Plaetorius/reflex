@@ -66,6 +66,10 @@ Options:
   --text                 with `log`: also show the request texts (local only)
   --no-speech            with `serve`: never start the speech helper (no
                          microphone, no hands-free; typed requests work)
+  --no-learn             with `run`: nothing is learned or remembered (no
+                         learned phrase, learner off whatever learn.enabled
+                         says, no exemplar, no remembered yes); the request
+                         log is still written
   --allow-socket-real    with `serve`: a request from the engine socket that
                          asks for real input gets it (default: every request
                          from the socket is a dry run)
@@ -99,6 +103,9 @@ pub struct Options {
     pub text: bool,
     /// `--no-speech`: `serve` never starts the speech helper.
     pub no_speech: bool,
+    /// `--no-learn`: `run` learns and remembers nothing (see
+    /// [`crate::session::Parts::no_learn`]).
+    pub no_learn: bool,
     /// `--allow-socket-real`: a request from the engine socket may ask for
     /// real input (see [`crate::socket`]).
     pub allow_socket_real: bool,
@@ -121,6 +128,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         out: None,
         text: false,
         no_speech: false,
+        no_learn: false,
         allow_socket_real: false,
         command: Vec::new(),
     };
@@ -136,6 +144,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--all" => o.all = true,
             "--text" => o.text = true,
             "--no-speech" => o.no_speech = true,
+            "--no-learn" => o.no_learn = true,
             "--allow-socket-real" => o.allow_socket_real = true,
             "--out" => {
                 o.out = Some(PathBuf::from(it.next().ok_or("--out needs a path")?));
@@ -459,8 +468,12 @@ fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Bui
     parts.ocr_locate = config.ocr_locate;
     parts.ocr = ocr_parts(o.target);
     parts.menus.enabled = config.menus.enabled;
-    parts.learn.enabled = config.learn.enabled;
+    parts.learn.enabled = config.learn.enabled && !o.no_learn;
     parts.learn.source = fb.learn.clone();
+    parts.no_learn = o.no_learn;
+    // The pixel route as for `serve`: the planner is told pointer gestures
+    // exist only when this executor may send them.
+    parts.pixel = pixel_parts(o.target, config.pixel_route);
     parts.speed = config.speed_mode;
     parts.background_mode = config.background_mode;
     parts.tier2 = crate::tier2::Tier2Parts {
@@ -961,10 +974,11 @@ fn speech_from(config: reflex_voice::TranscriberConfig) -> Speech {
     }
 }
 
-/// The pixel route for `serve` (config `pixel_route`, off by default): on
-/// this Mac a `MacPointer` that leaves out the windows of the shell that
-/// started the engine (its parent process: Reflex's drawn pointer is one of
-/// them and never takes a click). Off for the fixture target.
+/// The pixel route for `serve` and `run` (config `pixel_route`, off by
+/// default): on this Mac a `MacPointer` that leaves out the windows of the
+/// process that started the engine (its parent: for `serve` the shell,
+/// whose drawn pointer never takes a click; for `run` the terminal). Off
+/// for the fixture target.
 fn pixel_parts(target: Target, enabled: bool) -> crate::session::PixelParts {
     if !enabled || target != Target::Mac {
         return crate::session::PixelParts::default();
@@ -1848,6 +1862,9 @@ mod tests {
         assert_eq!(o.pins, vec![Pin::Process("fixture".into(), 42)]);
         assert!(parse(&args(&["--real", "--dry", "run", "x"])).is_err());
         assert!(parse(&args(&["--bogus"])).is_err());
+        let o = parse(&args(&["run", "open", "notes", "--no-learn"])).unwrap();
+        assert!(o.no_learn);
+        assert!(!parse(&args(&["run", "x"])).unwrap().no_learn);
     }
 
     #[test]

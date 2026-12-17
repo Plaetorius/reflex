@@ -16,11 +16,14 @@
 # the matcher takes them from any app in front. Fourteen are `active`
 # (Wi-Fi, Bluetooth, Network, Sound, Displays, Notifications, Focus,
 # Battery, Keyboard, Trackpad, Appearance, Privacy & Security, General,
-# Accessibility): opening a pane changes nothing, and their goal only says
-# System Settings is in front, which is true whichever pane opened. The
-# pane itself is not checked (the scheme is undocumented; see check 7 in
-# maps/README.md). Desktop & Dock and Software Update stay `shadow` with
-# the window-title goal, not checked live.
+# Accessibility): opening a pane changes nothing. Their goal names the pane
+# by the window's title (System Settings in front and its window title
+# containing the pane's sidebar name; a guess, not checked live): a goal of
+# "System Settings in front" alone was true whichever pane was open, so
+# "open the display settings" with another pane showing was skipped as
+# already done. The link's own check stays "System Settings in front".
+# Desktop & Dock and Software Update stay `shadow` (the scheme is
+# undocumented; see check 7 in maps/README.md).
 #
 # Do not disturb: no public URL, call or command turns a Focus on or off
 # without a click or a private API, so "do not disturb" opens the Focus
@@ -118,10 +121,12 @@ routines:
       - "turn off wi-fi"
       - "turn on wi-fi"
       - "open network settings"
-    goal: 'frontmost(system_settings)'
+    goal: 'frontmost(system_settings) && (window.title contains "Wi-Fi" || window.title contains "Wi‑Fi")'
     reversible: true
-    # Active: opening a pane changes nothing, and the goal only says System
-    # Settings is in front (the pane itself is unchecked; see README check 7).
+    # Active: opening a pane changes nothing. The goal names the pane by the
+    # window title (a guess, not checked live: System Settings titles its
+    # window with the pane's sidebar name), so a request for this pane while
+    # another is open is not skipped as "already true".
     status: active
     valid_for: { app: system_settings }
     routes:
@@ -140,10 +145,12 @@ routines:
       - "turn off bluetooth"
       - "turn on bluetooth"
       - "connect my headphones over bluetooth"
-    goal: 'frontmost(system_settings)'
+    goal: 'frontmost(system_settings) && window.title contains "Bluetooth"'
     reversible: true
-    # Active: opening a pane changes nothing, and the goal only says System
-    # Settings is in front (the pane itself is unchecked; see README check 7).
+    # Active: opening a pane changes nothing. The goal names the pane by the
+    # window title (a guess, not checked live: System Settings titles its
+    # window with the pane's sidebar name), so a request for this pane while
+    # another is open is not skipped as "already true".
     status: active
     valid_for: { app: system_settings }
     routes:
@@ -161,10 +168,12 @@ routines:
     negatives:
       - "open wi-fi settings"
       - "disconnect from the network"
-    goal: 'frontmost(system_settings)'
+    goal: 'frontmost(system_settings) && window.title contains "Network"'
     reversible: true
-    # Active: opening a pane changes nothing, and the goal only says System
-    # Settings is in front (the pane itself is unchecked; see README check 7).
+    # Active: opening a pane changes nothing. The goal names the pane by the
+    # window title (a guess, not checked live: System Settings titles its
+    # window with the pane's sidebar name), so a request for this pane while
+    # another is open is not skipped as "already true".
     status: active
     valid_for: { app: system_settings }
     routes:
@@ -183,10 +192,12 @@ routines:
       - "mute the sound"
       - "turn the volume up"
       - "open notification settings"
-    goal: 'frontmost(system_settings)'
+    goal: 'frontmost(system_settings) && window.title contains "Sound"'
     reversible: true
-    # Active: opening a pane changes nothing, and the goal only says System
-    # Settings is in front (the pane itself is unchecked; see README check 7).
+    # Active: opening a pane changes nothing. The goal names the pane by the
+    # window title (a guess, not checked live: System Settings titles its
+    # window with the pane's sidebar name), so a request for this pane while
+    # another is open is not skipped as "already true".
     status: active
     valid_for: { app: system_settings }
     routes:
@@ -206,10 +217,12 @@ routines:
       - "turn the brightness down"
       - "change my wallpaper"
       - "open appearance settings"
-    goal: 'frontmost(system_settings)'
+    goal: 'frontmost(system_settings) && window.title contains "Displays"'
     reversible: true
-    # Active: opening a pane changes nothing, and the goal only says System
-    # Settings is in front (the pane itself is unchecked; see README check 7).
+    # Active: opening a pane changes nothing. The goal names the pane by the
+    # window title (a guess, not checked live: System Settings titles its
+    # window with the pane's sidebar name), so a request for this pane while
+    # another is open is not skipped as "already true".
     status: active
     valid_for: { app: system_settings }
     routes:
@@ -229,10 +242,12 @@ routines:
       - "turn off notifications"
       - "show my notifications"
       - "open focus settings"
-    goal: 'frontmost(system_settings)'
+    goal: 'frontmost(system_settings) && window.title contains "Notifications"'
     reversible: true
-    # Active: opening a pane changes nothing, and the goal only says System
-    # Settings is in front (the pane itself is unchecked; see README check 7).
+    # Active: opening a pane changes nothing. The goal names the pane by the
+    # window title (a guess, not checked live: System Settings titles its
+    # window with the pane's sidebar name), so a request for this pane while
+    # another is open is not skipped as "already true".
     status: active
     valid_for: { app: system_settings }
     routes:
@@ -255,10 +270,12 @@ routines:
       - "turn off do not disturb"
       - "turn off focus"
       - "open notification settings"
-    goal: 'frontmost(system_settings)'
+    goal: 'frontmost(system_settings) && window.title contains "Focus"'
     reversible: true
-    # Active: opening a pane changes nothing, and the goal only says System
-    # Settings is in front (the pane itself is unchecked; see README check 7).
+    # Active: opening a pane changes nothing. The goal names the pane by the
+    # window title (a guess, not checked live: System Settings titles its
+    # window with the pane's sidebar name), so a request for this pane while
+    # another is open is not skipped as "already true".
     status: active
     valid_for: { app: system_settings }
     routes:
@@ -276,10 +293,12 @@ routines:
     negatives:
       - "how much battery is left"
       - "turn on low power mode"
-    goal: 'frontmost(system_settings)'
+    goal: 'frontmost(system_settings) && window.title contains "Battery"'
     reversible: true
-    # Active: opening a pane changes nothing, and the goal only says System
-    # Settings is in front (the pane itself is unchecked; see README check 7).
+    # Active: opening a pane changes nothing. The goal names the pane by the
+    # window title (a guess, not checked live: System Settings titles its
+    # window with the pane's sidebar name), so a request for this pane while
+    # another is open is not skipped as "already true".
     status: active
     valid_for: { app: system_settings }
     routes:
@@ -297,10 +316,12 @@ routines:
     negatives:
       - "open trackpad settings"
       - "show keyboard shortcuts for slack"
-    goal: 'frontmost(system_settings)'
+    goal: 'frontmost(system_settings) && window.title contains "Keyboard"'
     reversible: true
-    # Active: opening a pane changes nothing, and the goal only says System
-    # Settings is in front (the pane itself is unchecked; see README check 7).
+    # Active: opening a pane changes nothing. The goal names the pane by the
+    # window title (a guess, not checked live: System Settings titles its
+    # window with the pane's sidebar name), so a request for this pane while
+    # another is open is not skipped as "already true".
     status: active
     valid_for: { app: system_settings }
     routes:
@@ -318,10 +339,12 @@ routines:
     negatives:
       - "open keyboard settings"
       - "turn on tap to click"
-    goal: 'frontmost(system_settings)'
+    goal: 'frontmost(system_settings) && window.title contains "Trackpad"'
     reversible: true
-    # Active: opening a pane changes nothing, and the goal only says System
-    # Settings is in front (the pane itself is unchecked; see README check 7).
+    # Active: opening a pane changes nothing. The goal names the pane by the
+    # window title (a guess, not checked live: System Settings titles its
+    # window with the pane's sidebar name), so a request for this pane while
+    # another is open is not skipped as "already true".
     status: active
     valid_for: { app: system_settings }
     routes:
@@ -340,10 +363,12 @@ routines:
       - "turn on dark mode"
       - "turn off dark mode"
       - "open display settings"
-    goal: 'frontmost(system_settings)'
+    goal: 'frontmost(system_settings) && window.title contains "Appearance"'
     reversible: true
-    # Active: opening a pane changes nothing, and the goal only says System
-    # Settings is in front (the pane itself is unchecked; see README check 7).
+    # Active: opening a pane changes nothing. The goal names the pane by the
+    # window title (a guess, not checked live: System Settings titles its
+    # window with the pane's sidebar name), so a request for this pane while
+    # another is open is not skipped as "already true".
     status: active
     valid_for: { app: system_settings }
     routes:
@@ -384,10 +409,12 @@ routines:
       - "turn off location services"
       - "open safari privacy report"
       - "show my passwords"
-    goal: 'frontmost(system_settings)'
+    goal: 'frontmost(system_settings) && window.title contains "Privacy & Security"'
     reversible: true
-    # Active: opening a pane changes nothing, and the goal only says System
-    # Settings is in front (the pane itself is unchecked; see README check 7).
+    # Active: opening a pane changes nothing. The goal names the pane by the
+    # window title (a guess, not checked live: System Settings titles its
+    # window with the pane's sidebar name), so a request for this pane while
+    # another is open is not skipped as "already true".
     status: active
     valid_for: { app: system_settings }
     routes:
@@ -425,10 +452,12 @@ routines:
     negatives:
       - "open software update settings"
       - "open slack settings"
-    goal: 'frontmost(system_settings)'
+    goal: 'frontmost(system_settings) && window.title contains "General"'
     reversible: true
-    # Active: opening a pane changes nothing, and the goal only says System
-    # Settings is in front (the pane itself is unchecked; see README check 7).
+    # Active: opening a pane changes nothing. The goal names the pane by the
+    # window title (a guess, not checked live: System Settings titles its
+    # window with the pane's sidebar name), so a request for this pane while
+    # another is open is not skipped as "already true".
     status: active
     valid_for: { app: system_settings }
     routes:
@@ -447,10 +476,12 @@ routines:
       - "turn on voiceover"
       - "turn off voiceover"
       - "turn on zoom"
-    goal: 'frontmost(system_settings)'
+    goal: 'frontmost(system_settings) && window.title contains "Accessibility"'
     reversible: true
-    # Active: opening a pane changes nothing, and the goal only says System
-    # Settings is in front (the pane itself is unchecked; see README check 7).
+    # Active: opening a pane changes nothing. The goal names the pane by the
+    # window title (a guess, not checked live: System Settings titles its
+    # window with the pane's sidebar name), so a request for this pane while
+    # another is open is not skipped as "already true".
     status: active
     valid_for: { app: system_settings }
     routes:

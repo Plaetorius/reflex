@@ -1055,8 +1055,13 @@ fn a_pick_on_a_request_corrected_from_the_screen_is_never_learned() {
         h.say(said);
         (h, spy)
     };
-    let (h, spy) = run(vec![], "make zorblax beta quiet in fixture");
+    // A pick that covers the request is learned...
+    let (h, spy) = run(vec![], "make the fixture quiet");
     assert_eq!(spy.learned.lock().unwrap().len(), 1, "{:?}", h.events());
+    // ...one that leaves words out is not, corrected or not (see
+    // `pick::uncovered`).
+    let (h, spy) = run(vec![], "make zorblax beta quiet in fixture");
+    assert!(spy.learned.lock().unwrap().is_empty(), "{:?}", h.events());
     let screen = vec![alias_term(
         "Zorblax Beta",
         "zorb lacks beta",

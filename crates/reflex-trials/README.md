@@ -89,13 +89,20 @@ CARGO_TARGET_DIR=target/reflex-trials cargo run -p reflex-trials -- check \
   --i-understand-this-drives-real-apps
 ```
 
-`check` reads the app's tree once (never posts input, never launches or
-brings an app forward; a secure field's value is never read, so a predicate
-on one is unknown) and judges the predicate with `reflex-ax`'s `judge`. It
-reads with raised limits by default (20000 nodes, 10 s), since the Notes
-editor is out of reach under the default ones. It prints one word and exits
-0 when the predicate holds, 1 when it does not or a partial read cannot tell,
-2 on an error (bad predicate, app not running, no permission).
+`check` never posts input, never launches or brings an app forward; a
+secure field's value is never read, so a predicate on one is unknown. It
+answers in steps and stops at the first that decides: a targeted read that
+stops once the named elements are found (`reflex-ax`'s `quick_eval`, for
+the predicates it supports); then one snapshot judged whole; then, if that
+is unknown, the same snapshot judged on the front window only (the app
+element, every window as a bare node, and the front window's subtree), so a
+cut in the menu bar or another window no longer leaves it unknown. An
+element outside the front window then counts as absent. It reads with
+raised limits by default (20000 nodes, 10 s); `--max-nodes` and
+`--budget-ms` change them and can sit in the bench's `--check-cmd`
+template. It prints one word and exits 0 when the predicate holds, 1 when
+it does not, 3 when a partial read cannot tell, 2 on an error (bad
+predicate, app not running, no permission).
 
 `observe`, `act` and `check` refuse to start without
 `--i-understand-this-drives-real-apps`. `act --real` also refuses when the

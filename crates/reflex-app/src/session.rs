@@ -272,6 +272,11 @@ pub const SAY_AGAIN: &str = "say that again";
 /// The most phrases the recognizer is given.
 pub const MAX_PHRASES: usize = 2000;
 
+/// The reply to "remember that …" or "forget that …" in a session that
+/// learns nothing (`reflex run --no-learn`).
+pub const NO_LEARN_PREFERENCES: &str =
+    "Nothing is remembered or forgotten in this run (--no-learn).";
+
 /// The reply to a preference command from the engine socket: preferences
 /// are neither changed nor listed for another program.
 pub const REMOTE_PREFERENCES_REFUSED: &str = "Preferences are only available at the keyboard.";
@@ -558,6 +563,12 @@ pub struct Parts {
     /// The screen and the recogniser for [`Parts::ocr_locate`]. Default:
     /// no screen, so nothing is ever captured.
     pub ocr: crate::ocr_locate::OcrParts,
+    /// Nothing is learned in this session (`reflex run --no-learn`): no
+    /// learned phrase is added or counted, the learner is off whatever
+    /// `learn_enabled` says, no sound exemplar, no remembered yes, no
+    /// vocabulary alias, no planner memory and no preference is written.
+    /// The request log is still written.
+    pub no_learn: bool,
 }
 
 /// What a planner call carries besides the request: the user's custom
@@ -1401,6 +1412,10 @@ impl Session {
         // Tier 2 loads once, at start when it is on. A failure is said and
         // the session runs without it.
         let parts_prefs = parts.preferences.loaded.clone();
+        if parts.no_learn {
+            parts.learn.enabled = false;
+            parts.confirm_memory = None;
+        }
         let mut tier2_note = None;
         let decider = match (&parts.tier2.load, parts.tier2.enabled) {
             (Some(load), true) => match load() {
@@ -2099,7 +2114,11 @@ impl Session {
     /// thread. Vectors only, never audio.
     fn learn_sound(&self, command: &str, outcome: reflex_voice::exemplars::PressOutcome) {
         let words = command.split_whitespace().count();
-        if !self.bank.enabled() || words == 0 || words > reflex_store::SHORT_COMMAND_WORDS {
+        if self.parts.no_learn
+            || !self.bank.enabled()
+            || words == 0
+            || words > reflex_store::SHORT_COMMAND_WORDS
+        {
             return;
         }
         let bank = self.bank.clone();
@@ -2131,6 +2150,7 @@ impl Session {
     /// no words.
     fn remember(&mut self, req: &Request, record: &reflex_types::RequestRecord) {
         if !self.parts.plan_context.memory
+            || self.parts.no_learn
             || req.replay
             || req.remote
             || req.dropped
@@ -2260,7 +2280,7 @@ impl Session {
                     (&self.events, &self.pointer),
                 );
             }
-            SessionSetting::Learn(on) => self.parts.learn.enabled = on,
+            SessionSetting::Learn(on) => self.parts.learn.enabled = on && !self.parts.no_learn,
             SessionSetting::ShowMe(on) => {
                 if self.parts.show_me == on {
                     return;
@@ -2627,6 +2647,9 @@ impl Session {
         origin: reflex_types::PhraseOrigin,
         shape: impl FnOnce(&str) -> Option<String>,
     ) -> Option<String> {
+        if self.parts.no_learn {
+            return None;
+        }
         let phrase = shape(&storable_text(req)?)?;
         let lp = reflex_types::LearnedPhrase {
             phrase: phrase.clone(),
@@ -2781,8 +2804,25 @@ impl Session {
         };
         let sentence =
             crate::everyday::sentence(&routine, &slots, self.matcher.app_names(), &req.text);
+        // The words of the request the pick leaves out: a pick that drops
+        // what carries the meaning never runs unasked and is never learned.
+        let left_out = crate::pick::uncovered(
+            &req.text,
+            &routine,
+            &sentence,
+            &p.slots,
+            self.matcher.app_names(),
+        );
+        if !left_out.is_empty() && self.parts.planner.is_some() && self.plan_allowed_here() {
+            // Step planning can do the whole request: the pick was a hint.
+            self.emit(UiEvent::Step(format!(
+                "the suggested routine leaves out \u{201c}{}\u{201d}: working out the steps instead",
+                left_out.join(" ")
+            )));
+            return false;
+        }
         req.tier = Tier::Plan;
-        let auto = self.parts.pick_auto_run && {
+        let auto = self.parts.pick_auto_run && left_out.is_empty() && {
             let installed = self.parts.loader.installed_apps();
             let known = |b: &str| {
                 installed
@@ -2831,10 +2871,24 @@ impl Session {
         let failed_before = req.failure.is_some();
         self.fire(req, &picked, &id, &slots);
         let reached = !failed_before && req.failure.is_none() && !req.stopped && req.runs > 0;
-        if reached && self.mode != ExecMode::DryRun {
+        if reached && self.mode != ExecMode::DryRun && left_out.is_empty() {
             self.learn_pick(req, &slots, &routine);
         }
         true
+    }
+
+    /// True when step planning may run in the app in front
+    /// (`fallback.plan_apps`), as [`Session::fallback`] checks it.
+    fn plan_allowed_here(&self) -> bool {
+        let app = self.parts.source.frontmost().ok();
+        let app_map = app
+            .as_ref()
+            .and_then(|a| self.store.app_map(a).ok().flatten());
+        crate::fallback::plan_allowed(
+            &self.parts.plan_apps,
+            app.as_ref(),
+            app_map.as_ref().map(|m| m.bundle_id.as_str()),
+        )
     }
 
     /// The picked slot values as tier 1 would have filled them: a trigger
@@ -2885,6 +2939,9 @@ impl Session {
     /// phrase the store drops (more failures than successes) leaves the
     /// matcher at once.
     fn count_phrase(&mut self, req: &mut Request, routine: &Routine, slots: &SlotValues, ok: bool) {
+        if self.parts.no_learn {
+            return;
+        }
         let Some(key) = reflex_store::templated(&req.text, slots, routine) else {
             return;
         };
@@ -3262,6 +3319,11 @@ impl Session {
         if req.remote {
             self.reply(req, REMOTE_PREFERENCES_REFUSED.to_owned());
             req.fail(crate::outcome::REFUSED_BY_GATE, REMOTE_PREFERENCES_REFUSED);
+            return true;
+        }
+        if self.parts.no_learn && !matches!(cmd, Command::List) {
+            self.reply(req, NO_LEARN_PREFERENCES.to_owned());
+            req.fail(crate::outcome::REFUSED_BY_GATE, NO_LEARN_PREFERENCES);
             return true;
         }
         let mut prefs = self.prefs.clone();
@@ -3768,7 +3830,7 @@ impl Session {
         app: &AppId,
         tree: &AxTree,
     ) -> bool {
-        use crate::ocr_locate::{front_window, holds_secure, look, Looked};
+        use crate::ocr_locate::{front_window, look, unsafe_to_capture, Looked};
         if self.parts.ocr.screen.is_none() || request.words.is_empty() {
             return false;
         }
@@ -3780,9 +3842,9 @@ impl Session {
         };
         let name = self.matcher.app_display_name(app);
         let said = request.spoken.join(" ");
-        if holds_secure(tree, index) {
+        if unsafe_to_capture(tree) {
             let line = format!(
-                "I can't find {said} in {name}, and I don't read the screen while a password field is showing."
+                "I can't find {said} in {name}, and I don't read the screen while a password field is showing or could be in a part of the window I could not read."
             );
             self.locate_reply(req, Some(app.clone()), line, crate::outcome::UNLOCATED);
             return true;
@@ -3799,7 +3861,22 @@ impl Session {
             return false;
         };
         let displays = self.parts.draw.displays();
-        match look(&self.parts.ocr, window, &displays, &request.words) {
+        // Read again right after the capture: a password field that
+        // appeared meanwhile, or a read that is now partial, drops the
+        // image unread.
+        let source = self.locate_source();
+        let mut still_safe = || {
+            source
+                .snapshot(app)
+                .is_ok_and(|fresh| !unsafe_to_capture(&fresh))
+        };
+        match look(
+            &self.parts.ocr,
+            window,
+            &displays,
+            &request.words,
+            &mut still_safe,
+        ) {
             Looked::Found(frame) => {
                 self.emit(UiEvent::Intended(said.clone()));
                 let hold_ms = self.parts.draw.hold_ms;
@@ -3834,6 +3911,13 @@ impl Session {
                     "I can't find {said} in {name}. Reading the text on screen needs the Screen Recording permission, which Reflex does not have, so nothing was read."
                 );
                 self.locate_reply(req, Some(app.clone()), line, crate::outcome::PERMISSION);
+                true
+            }
+            Looked::Unsafe => {
+                let line = format!(
+                    "I can't find {said} in {name}, and I don't read the screen while a password field is showing or could be in a part of the window I could not read."
+                );
+                self.locate_reply(req, Some(app.clone()), line, crate::outcome::UNLOCATED);
                 true
             }
             Looked::Unavailable | Looked::Failed => false,
@@ -6218,6 +6302,7 @@ impl Session {
         };
         let observer = TreeObserver {
             source: self.parts.source.clone(),
+            deep: self.parts.draw.source.clone(),
             app: app.clone(),
         };
         let end = req.end_ms.unwrap_or_else(now_unix_ms);
@@ -6554,7 +6639,7 @@ impl Session {
     /// run counts, a failed check demotes it, anything else changes
     /// nothing. A change is put in use before the next request.
     fn record_learned_run(&mut self, routine: &Routine, slots: &SlotValues, out: &RunOutcome) {
-        if self.mode == ExecMode::DryRun {
+        if self.mode == ExecMode::DryRun || self.parts.no_learn {
             return;
         }
         let run = reflex_learn::Run {
@@ -7050,7 +7135,7 @@ impl Session {
         let stored = self.stored_alias(&c.canonical, &c.heard);
         let effect = reflex_match::vocab::undo(&c, stored.as_ref());
         // A restart is no vocabulary match: undoing it stores nothing.
-        if c.source.may_be_stored() && reflex_match::vocab::learns(c.rule) {
+        if c.source.may_be_stored() && reflex_match::vocab::learns(c.rule) && !self.parts.no_learn {
             if let Some(terms) = self.parts.vocab.as_ref().and_then(|v| v.terms.clone()) {
                 terms.put_alias(&effect.canonical, &effect.alias);
             }
@@ -7826,6 +7911,11 @@ pub fn describe_step(s: &StepOutcome) -> String {
 /// realtime backend is not part of the MVP).
 struct TreeObserver {
     source: Arc<dyn AxSource>,
+    /// The reader with the deeper limits of a locate request
+    /// ([`crate::draw::DrawParts::source`]): asked again when the usual
+    /// read is partial, so the planner's goal is not judged "not yet" only
+    /// because part of the window was not read.
+    deep: Option<Arc<dyn AxSource>>,
     app: Option<AppId>,
 }
 
@@ -7835,7 +7925,20 @@ impl Observer for TreeObserver {
             Some(a) => a.clone(),
             None => self.source.frontmost().ok()?,
         };
-        self.source.snapshot(&app).ok()
+        let tree = self.source.snapshot(&app).ok()?;
+        if !tree.partial {
+            return Some(tree);
+        }
+        match self.deep.as_ref().map(|d| d.snapshot(&app)) {
+            // The deeper read reads more; it is not taken only when it says
+            // less about where it is incomplete (no cut recorded: anywhere).
+            Some(Ok(deeper))
+                if !deeper.partial || !deeper.cuts.is_empty() || tree.cuts.is_empty() =>
+            {
+                Some(deeper)
+            }
+            _ => Some(tree),
+        }
     }
 
     fn changed_frame(&self) -> Option<Frame> {
@@ -8839,5 +8942,60 @@ mod early_tests {
         let mut typed = s.begin("open the side panel", false, Vec::new());
         s.fallback(&mut typed, &d);
         assert_eq!(spy.0.lock().unwrap().len(), 2);
+    }
+
+    /// One fixed tree per reader.
+    struct OneTree(AxTree);
+
+    impl AxSource for OneTree {
+        fn trusted(&self) -> bool {
+            true
+        }
+        fn frontmost(&self) -> Result<AppId, reflex_types::AxError> {
+            Ok(self.0.app.clone())
+        }
+        fn snapshot(&self, _: &AppId) -> Result<AxTree, reflex_types::AxError> {
+            Ok(self.0.clone())
+        }
+        fn subscribe(
+            &self,
+            _: &AppId,
+        ) -> Result<std::sync::mpsc::Receiver<reflex_types::AxEvent>, reflex_types::AxError>
+        {
+            Err(reflex_types::AxError::Platform("none".into()))
+        }
+        fn running(&self, _: &AppId) -> Result<bool, reflex_types::AxError> {
+            Ok(true)
+        }
+    }
+
+    fn tree(partial: bool, title: &str) -> AxTree {
+        AxTree {
+            app: AppId::from("com.example.notes"),
+            captured_unix_ms: 0,
+            partial,
+            cuts: vec![],
+            pid: None,
+            frontmost: true,
+            window_title: Some(title.into()),
+            root: reflex_types::AxNode::new("Application"),
+        }
+    }
+
+    #[test]
+    fn the_planner_observer_reads_deeper_when_the_usual_read_is_partial() {
+        let observer = |shallow: AxTree, deep: Option<AxTree>| TreeObserver {
+            source: Arc::new(OneTree(shallow)),
+            deep: deep.map(|t| Arc::new(OneTree(t)) as Arc<dyn AxSource>),
+            app: None,
+        };
+        let o = observer(tree(true, "shallow"), Some(tree(false, "deep")));
+        assert_eq!(o.tree().unwrap().window_title.as_deref(), Some("deep"));
+        // A complete usual read is used as it is.
+        let o = observer(tree(false, "shallow"), Some(tree(false, "deep")));
+        assert_eq!(o.tree().unwrap().window_title.as_deref(), Some("shallow"));
+        // No deeper reader: the partial read.
+        let o = observer(tree(true, "shallow"), None);
+        assert_eq!(o.tree().unwrap().window_title.as_deref(), Some("shallow"));
     }
 }

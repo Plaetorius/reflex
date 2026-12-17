@@ -154,7 +154,7 @@ fn main() -> ExitCode {
 }
 
 /// `check` answers through its exit status, as `reflex-bench compare run
-/// --check-cmd` reads it: 0 holds, 1 does not hold or unknown, 2 error.
+/// --check-cmd` reads it: 0 holds, 1 does not hold, 3 unknown, 2 error.
 fn check(args: &Args) -> ExitCode {
     use reflex_trials::check::ERROR_EXIT;
     if !args.consent {
@@ -182,6 +182,6 @@ const HELP: &str = "usage:
   reflex-trials act [--apps fixture,notes,obsidian] [--runs N] [--routes 0,1] [--routines ID_PART] [--real] [--keep-artifacts] [--map] [--open-first] [--slot NAME=VALUE] [--budget-ms MS] [--max-nodes N] [--tag NAME] --i-understand-this-drives-real-apps
 
 observe and check are read-only. check exits 0 when the predicate holds, 1 when it
-does not or cannot be told, 2 on error. act is a dry run unless --real is given.";
+does not, 3 when it cannot be told from what was read, 2 on error. act is a dry run unless --real is given.";
 
 mod cli;

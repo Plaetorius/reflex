@@ -396,3 +396,108 @@ fn the_command_line_prints_what_it_understood_and_runs_it() {
         "{real:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// A pick that leaves words of the request out
+// ---------------------------------------------------------------------------
+
+/// The fixture's mute for a request that also names a room no routine
+/// knows: the pick drops "falcon room".
+const MORE_THAN_MUTE: &str = "make the fixture quiet in the Falcon room";
+
+struct Yes;
+
+impl Confirmer for Yes {
+    fn confirm(&self, _: &str, _: &GateDecision) -> bool {
+        true
+    }
+}
+
+/// Records each request it is asked to plan; plans nothing.
+#[derive(Default)]
+struct Spy(Mutex<Vec<String>>);
+
+impl reflex_types::Planner for Spy {
+    fn backend(&self) -> reflex_types::PlanBackend {
+        reflex_types::PlanBackend::Text
+    }
+    fn connect(&self, _: &CancelToken) -> Result<std::time::Duration, reflex_types::PlanError> {
+        Ok(std::time::Duration::ZERO)
+    }
+    fn plan(
+        &self,
+        request: &reflex_types::PlanRequest,
+        _: &dyn reflex_types::Observer,
+        _: &CancelToken,
+        _: &mut dyn FnMut(reflex_types::PlanEvent) -> reflex_types::Feedback,
+    ) -> Result<reflex_types::LlmUsage, reflex_types::PlanError> {
+        self.0.lock().unwrap().push(request.request.clone());
+        Err(reflex_types::PlanError::MissingInput("spy".into()))
+    }
+}
+
+#[test]
+fn a_pick_that_leaves_words_out_asks_and_is_never_learned() {
+    let mut h = harness(picks("fixture.mute", &[]), |_| {});
+    h.typed(MORE_THAN_MUTE);
+    assert!(h.did_you_mean(), "{:?}", h.events());
+    assert!(h.world.action_log().is_empty(), "declined: nothing ran");
+    assert!(!h.notices().iter().any(|n| n.starts_with("Understood as")));
+
+    // Confirmed, it runs, but the wording is not learned: it says more
+    // than the routine does.
+    let mut h = harness(picks("fixture.mute", &[]), |p| p.confirmer = Arc::new(Yes));
+    h.typed(MORE_THAN_MUTE);
+    assert!(!h.world.action_log().is_empty(), "confirmed: it ran");
+    assert!(h.learned().is_empty(), "{:?}", h.learned());
+    assert!(!h.notices().iter().any(|n| n.starts_with("Learned")));
+}
+
+#[test]
+fn with_step_planning_a_pick_that_leaves_words_out_goes_to_the_planner() {
+    let spy = Arc::new(Spy::default());
+    let s = spy.clone();
+    let mut h = harness(picks("fixture.mute", &[]), move |p| {
+        p.planner = Some(s);
+        p.plan_apps = vec![fixture_app::BUNDLE_ID.to_owned()];
+    });
+    h.typed(MORE_THAN_MUTE);
+    assert!(h.asked().is_empty(), "{:?}", h.asked());
+    assert!(h.world.action_log().is_empty(), "the pick did not run");
+    assert_eq!(spy.0.lock().unwrap().len(), 1, "{:?}", h.events());
+    assert!(h.learned().is_empty());
+
+    // A pick that covers the request still runs straight away.
+    let spy = Arc::new(Spy::default());
+    let s = spy.clone();
+    let mut h = harness(picks("fixture.mute", &[]), move |p| {
+        p.planner = Some(s);
+        p.plan_apps = vec![fixture_app::BUNDLE_ID.to_owned()];
+    });
+    h.typed(QUIET);
+    assert!(spy.0.lock().unwrap().is_empty());
+    assert!(!h.world.action_log().is_empty());
+}
+
+#[test]
+fn a_session_that_learns_nothing_runs_a_pick_but_keeps_no_phrase() {
+    // `reflex run --no-learn`: the pick runs as usual, nothing is written.
+    let mut h = harness(picks("fixture.mute", &[]), |p| {
+        p.no_learn = true;
+        p.learn.enabled = true;
+    });
+    h.typed(QUIET);
+    assert!(!h.world.action_log().is_empty(), "the routine ran");
+    assert!(h.learned().is_empty(), "{:?}", h.learned());
+    assert!(!h.notices().iter().any(|n| n.starts_with("Learned")));
+    // Nor is a preference remembered.
+    h.typed("remember that my browser is Safari");
+    assert!(
+        h.events().iter().any(|e| matches!(
+            e,
+            UiEvent::Reply { text, .. } if text == reflex_app::session::NO_LEARN_PREFERENCES
+        )),
+        "{:?}",
+        h.events()
+    );
+}

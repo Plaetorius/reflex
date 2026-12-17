@@ -68,8 +68,16 @@
 #   - Finder and Obsidian copy names ("... copy.txt", "... 1.md"), new-item
 #     names ("untitled folder", "Untitled.md"), TextEdit saving rich text
 #     as .rtf with bold written as "\b";
-#   - System Settings sidebar order and English pane titles; the Safari
-#     Reader state shown as a "Hide Reader" item.
+#   - System Settings sidebar order, and the pane's English name as the
+#     window title (window.title == "Displays" and the like).
+#     kc-settings-displays read as "does not hold" in the first real run
+#     though the pane opens: verify these before trusting them;
+#   - the Safari Reader state shown as a "Hide Reader" item.
+#
+# Run `reflex-bench compare check-tasks --tasks <this file> --check-cmd ...
+# --i-am-at-the-keyboard` first: it runs each task's setup and one reading
+# of its check, with no agent, and lists checks already true, unknown or
+# failing. It cannot show that a check turns true after a correct action.
 # File checks and expect_output need no app tree and are not guesses about
 # one, though the file names an app picks are.
 
@@ -140,6 +148,7 @@ tasks:
       - open: "com.apple.systempreferences"
       - wait_ms: 1500
       - reflex: "open sound settings"
+    # guess: the Displays pane's window title is exactly Displays; it read as not holding in the first real run, so verify it
     check: 'window.title == "Displays"'
     cleanup:
       - wait_ms: 0
@@ -450,7 +459,7 @@ tasks:
       - open: "com.apple.systempreferences"
       - wait_ms: 1500
       - reflex: "open sound settings"
-    # guess: sidebar order Wi-Fi then Bluetooth
+    # guess: sidebar order Wi-Fi then Bluetooth, and the pane title is the window title
     check: 'window.title == "Bluetooth"'
     cleanup:
       - wait_ms: 0
@@ -608,6 +617,7 @@ tasks:
       - open: "com.apple.systempreferences"
       - wait_ms: 1500
       - reflex: "open sound settings"
+    # guess: the pane title is the window title; verify with compare check-tasks and one manual run
     check: 'window.title == "Trackpad"'
     cleanup:
       - wait_ms: 0
@@ -730,6 +740,7 @@ tasks:
       - open: "com.apple.systempreferences"
       - wait_ms: 1500
       - reflex: "open sound settings"
+    # guess: the pane title is the window title; verify with compare check-tasks and one manual run
     check: 'window.title == "Keyboard" || window.title == "Clavier"'
     cleanup:
       - wait_ms: 0

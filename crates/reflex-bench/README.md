@@ -316,7 +316,9 @@ reflex-bench compare run    --agent reflex|external --repeats N --budget-usd X
                             [--models "a,b"] [--external-commit SHA]
                             [--snapshot-cmd "<cmd> {app}"] [--reflex-log-dir DIR]
                             [--external-log-glob "DIR/*.log"]
+                            [--reflex-args "--no-learn"] [--check-timeout-s 30]
                             [--require-idle] [--out FILE] --i-am-at-the-keyboard
+reflex-bench compare check-tasks --tasks FILE --check-cmd "<cmd> {app} {predicate}" [--only ...] [--out FILE] --i-am-at-the-keyboard
 reflex-bench compare rerun  RUN_DIR --failed | --only ID,... [--agent ...] [--run-dir DIR] --i-am-at-the-keyboard
 reflex-bench compare report RUN_DIR|A.json [RUN_DIR|B.json] [--out FILE]
 reflex-bench compare audit  RUN_DIR                          exit 1 on any problem
@@ -344,7 +346,10 @@ reflex-bench compare A.json B.json                           (unchanged: two `re
   text unique. The 100-task file's header lists which tree predicates are
   guesses about real app trees; none has been run against a real app.
 - **Steps**: `open` (`open -b`), `open_url` (Safari, public pages of a
-  fixed host list), `reflex` (a Reflex tier 1 routine), `wait_ms`,
+  fixed host list; parsed by a strict hand parser, `tasks::safe_url`, with
+  no new dependency: https only, no userinfo, no port, an exact host match,
+  no backslash, space, control or non-ASCII character, valid `%` escapes;
+  only the re-serialised URL is passed to `open`), `reflex` (a Reflex tier 1 routine), `wait_ms`,
   `leave` (listed for the human, never run), and inside the bench folder
   (`~/Desktop/Reflex Bench`, resolved at run time): `bench_file` and
   `bench_dir` (setup only), `open_bench`, `reveal_bench`, and
@@ -365,8 +370,32 @@ reflex-bench compare A.json B.json                           (unchanged: two `re
   sent); the agent's command starts and the clock with it; the checks are
   polled until all hold (success, seconds), the timeout passes (`timeout`,
   the agent is stopped) or the agent has ended and the settle time passed
-  (`agent_exited`, or `agent_error` on a non-zero exit); then cleanup. A
-  failed cleanup or an unreadable spend ledger stops the run.
+  (`agent_exited`, or `agent_error` on a non-zero exit); then cleanup.
+- **Failures never stop the run**: a failed setup is `setup_failed` on its
+  task, a failed cleanup sets `cleanup_failed` on its task (the other
+  cleanup steps still run); both go to the left-for-human list and the run
+  goes on. After 5 setup failures in a row for one app, its remaining
+  tasks are recorded as `skipped_app_unavailable` without running. Only
+  the budget, Ctrl-C and an unreadable spend ledger (the budget could not
+  be kept) stop a run.
+- **Unknown is not false**: the check command exits 0 holds, 1 does not,
+  3 unknown (a partial read), anything else an error. Each poll records
+  `holds` and, for an unknown answer, `unknown: true`. Before the request
+  an unknown reading is tried 3 times, then the run is `check_unknown` and
+  not sent; a run whose every reading after the start was unknown is
+  `check_unknown`, not `timeout`. `check_unknown`, `check_error`,
+  `check_true_before`, `setup_failed` and `skipped_app_unavailable` say
+  nothing about the agent: the report shows them in their own row, adds
+  "success, judged runs only", and the area tables count judged runs only.
+  `--check-timeout-s` (default 30) bounds one check; `reflex-trials check`
+  takes `--max-nodes` and `--budget-ms` in the `--check-cmd` template.
+- **`--reflex-args`**: added to every `reflex run` the runner starts, the
+  agent and the setup and cleanup steps, for example `--no-learn` so a
+  benchmark teaches nothing to the human's phrase store.
+- **check-tasks**: per task, setup, one reading of its checks, cleanup; no
+  agent. Lists checks already true, unknown or failing, and failed setups
+  and cleanups; exit 1 when there is any. Run it before spending on agents.
+  It cannot show that a check turns true after a correct action.
 - **Cost and budget**: Reflex's cost is read from its spend ledger
   (`reflex-plan`, `tier3-spend.tsv`) for the run's time window; setup and
   cleanup spend is counted apart. The external agent's is the human's
@@ -393,6 +422,11 @@ reflex-bench compare A.json B.json                           (unchanged: two `re
     the run (`--external-log-glob`, file names matched with `*` and `?`).
     Each is capped at 256 KiB with `sk-...`, bearer and API key strings
     masked. No screenshots.
+  The commands stored in the manifest (each argument), the options and
+  the command strings in `results.json` are masked the same way, plus the
+  value after a flag naming a key, token, secret or password; `rerun` asks
+  for a command again when its stored form was masked. Folders are made
+  0700 and files 0600.
   `--resume` continues a run directory: runs already in `runs.jsonl` are
   skipped; a different agent or a changed task file is refused.
 - **audit** checks the manifest is there, the task copy matches its

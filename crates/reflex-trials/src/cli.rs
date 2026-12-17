@@ -87,7 +87,16 @@ mod mac {
             config.max_nodes = n;
         }
         let ax = reflex_ax::MacAx::with_config(config);
-        let verdict = check::check(&ax, &check::app_id(app), predicate)?;
+        let id = check::app_id(app);
+        // 1. A targeted read stops once the named elements are found; an
+        //    answer it cannot give (unsupported, unknown, a read error)
+        //    falls back to the snapshot.
+        let p = check::parse(predicate)?;
+        let verdict = match ax.quick_eval(&id, &p) {
+            Some(Ok(true)) => check::Verdict::Holds,
+            Some(Ok(false)) => check::Verdict::DoesNotHold,
+            Some(Err(_)) | None => check::check(&ax, &id, predicate)?,
+        };
         println!("{}", verdict.word());
         Ok(verdict)
     }

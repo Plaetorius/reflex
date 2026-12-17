@@ -62,8 +62,14 @@ pub const RUN_OPTIONS: &[&str] = &[
     "only",
     "difficulty",
     "failed",
+    "reflex-args",
+    "check-timeout-s",
     "i-am-at-the-keyboard",
 ];
+
+/// Options whose stored values are commands; masked in the manifest, so a
+/// rerun asks for them again when masking changed them.
+pub const COMMAND_OPTIONS: &[&str] = &["external-cmd", "check-cmd", "snapshot-cmd", "reflex-args"];
 
 /// Options a rerun never inherits from the first run: consent is given
 /// again, and the selection and directory are the rerun's own.
@@ -164,6 +170,11 @@ pub struct Setup {
     pub checker: Option<Vec<String>>,
     /// The snapshot command template.
     pub snapshot: Option<Vec<String>>,
+    /// `--reflex-args`, split: added to every `reflex run` (agent, setup
+    /// and cleanup), for example `--no-learn`.
+    pub reflex_args: Vec<String>,
+    /// `--check-timeout-s`.
+    pub check_timeout: Option<Duration>,
 }
 
 fn template(o: &Opts, key: &str, needs: &[&str]) -> Result<Option<Vec<String>>, String> {
@@ -198,10 +209,19 @@ pub fn setup(o: &Opts) -> Result<Setup, String> {
         .parse()
         .map_err(|e| format!("--agent: {e}"))?;
     let reflex = vec![o.get("reflex-bin").unwrap_or("reflex").to_owned()];
+    let reflex_args = match o.get("reflex-args") {
+        Some(a) => split_template(a).map_err(|e| format!("--reflex-args: {e}"))?,
+        None => Vec::new(),
+    };
+    if reflex_args.iter().any(|a| a.contains("{request}")) {
+        return Err("--reflex-args must not hold {request}".into());
+    }
     let agent_argv = match agent {
         AgentKind::Reflex => {
             let mut v = reflex.clone();
-            v.extend(["run", "--real", "{request}"].map(str::to_owned));
+            v.extend(["run", "--real"].map(str::to_owned));
+            v.extend(reflex_args.iter().cloned());
+            v.push("{request}".to_owned());
             Some(v)
         }
         AgentKind::External => template(o, "external-cmd", &["{request}"])?,
@@ -210,12 +230,17 @@ pub fn setup(o: &Opts) -> Result<Setup, String> {
     let snapshot = template(o, "snapshot-cmd", &["{app}"])?;
     let mut c = RunConfig::new(agent);
     c.label = o.get("label").map(str::to_owned);
-    c.agent_command = agent_argv
-        .as_deref()
-        .map_or("not given (--external-cmd)".into(), shown_command);
-    c.check_command = checker
-        .as_deref()
-        .map_or("not given (--check-cmd)".into(), shown_command);
+    // Masked: these strings go into results files and reports.
+    c.agent_command = rundir::mask_secrets(
+        &agent_argv
+            .as_deref()
+            .map_or("not given (--external-cmd)".into(), shown_command),
+    );
+    c.check_command = rundir::mask_secrets(
+        &checker
+            .as_deref()
+            .map_or("not given (--check-cmd)".into(), shown_command),
+    );
     c.tasks_name = tasks_name;
     c.repeats = o.num("repeats", 1)?;
     c.budget_usd = o.num("budget-usd", 0.0)?;
@@ -254,7 +279,42 @@ pub fn setup(o: &Opts) -> Result<Setup, String> {
         agent: agent_argv,
         checker,
         snapshot,
+        reflex_args,
+        check_timeout: match o.get("check-timeout-s") {
+            Some(_) => {
+                let t: f64 = o.num("check-timeout-s", 0.0)?;
+                if !(t.is_finite() && t > 0.0) {
+                    return Err("--check-timeout-s must be positive".into());
+                }
+                Some(Duration::from_secs_f64(t))
+            }
+            None => None,
+        },
     })
+}
+
+/// Every element masked, and an element after a flag that names a secret
+/// (`--token X`, `--api-key X`) replaced whole.
+fn masked_all(v: &[String]) -> Vec<String> {
+    let secret_flag = |a: &str| {
+        let a = a.to_ascii_lowercase();
+        a.starts_with('-')
+            && !a.contains('=')
+            && [
+                "api-key", "api_key", "apikey", "token", "secret", "password", "passwd", "auth",
+            ]
+            .iter()
+            .any(|w| a.contains(w))
+    };
+    let mut out = Vec::with_capacity(v.len());
+    for (i, a) in v.iter().enumerate() {
+        if i > 0 && secret_flag(&v[i - 1]) && !a.starts_with('-') {
+            out.push("***".to_owned());
+        } else {
+            out.push(rundir::mask_secrets(a));
+        }
+    }
+    out
 }
 
 /// `YYYYMMDDTHHMMSSZ` of a Unix time in milliseconds (UTC).
@@ -358,16 +418,16 @@ pub fn run_into_dir(
         tasks_sha256: hash.clone(),
         agent: s.config.agent,
         label: s.config.label.clone(),
-        agent_command: s.agent.clone().unwrap_or_default(),
-        check_command: s.checker.clone().unwrap_or_default(),
-        snapshot_command: s.snapshot.clone(),
+        agent_command: masked_all(&s.agent.clone().unwrap_or_default()),
+        check_command: masked_all(&s.checker.clone().unwrap_or_default()),
+        snapshot_command: s.snapshot.as_deref().map(masked_all),
         models: req
             .opts
             .get("models")
             .map(|m| m.split(',').map(|x| x.trim().to_owned()).collect())
             .unwrap_or_default(),
         external_commit: req.opts.get("external-commit").map(str::to_owned),
-        args: req.opts.to_args(&["i-am-at-the-keyboard", "resume"]),
+        args: masked_all(&req.opts.to_args(&["i-am-at-the-keyboard", "resume"])),
         machine: results.machine.clone(),
         load: results.load.clone(),
         started_unix_ms: started,
@@ -434,7 +494,12 @@ pub fn run_into_dir(
                 if let Some(parent) = out.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                let _ = std::fs::write(out, serde_json::to_string_pretty(r).unwrap_or_default());
+                let _ = rundir::write_private(
+                    out,
+                    serde_json::to_string_pretty(r)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                );
             }
         },
     )?;
@@ -447,9 +512,11 @@ pub fn run_into_dir(
     writer.write_results(&results)?;
     writer.write_manifest(&manifest)?;
     if let Some(out) = &req.out {
-        std::fs::write(
+        rundir::write_private(
             out,
-            serde_json::to_string_pretty(&results).unwrap_or_default(),
+            serde_json::to_string_pretty(&results)
+                .unwrap_or_default()
+                .as_bytes(),
         )
         .map_err(|e| format!("{}: {e}", shown_path(out)))?;
     }
@@ -482,6 +549,17 @@ pub fn rerun_opts(parent: &Loaded, failed: bool, extra: &Opts) -> Result<Opts, S
         return Err("nothing to rerun: no run failed".into());
     }
     let inherited = Opts::parse(parent.manifest.args.clone())?;
+    // A command stored masked cannot be run again as stored: it must be
+    // given again.
+    for k in COMMAND_OPTIONS {
+        if let Some(v) = inherited.get(k) {
+            if v.contains("***") && extra.get(k).is_none() {
+                return Err(format!(
+                    "the first run's --{k} was stored with a secret masked; give --{k} again"
+                ));
+            }
+        }
+    }
     let mut o = Opts {
         positional: Vec::new(),
         options: inherited

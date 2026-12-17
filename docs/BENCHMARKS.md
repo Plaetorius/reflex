@@ -127,7 +127,7 @@ Measured with `reflex-bench compare run` on one Apple silicon laptop. Only the f
 
 ### What must exist first
 
-- **A read-only check command.** It is given as `--check-cmd "<cmd> {app} {predicate}"`. It must read the app's accessibility tree, evaluate the predicate, and exit with 0 if it holds, 1 if not, and anything else on error. `reflex-bench` deliberately does not read real trees; `reflex-trials check` does: `--check-cmd "reflex-trials check --app {app} --predicate {predicate} --i-understand-this-drives-real-apps"` (built binary; read-only, raised read limits, exit 1 also when a partial read cannot tell).
+- **A read-only check command.** It is given as `--check-cmd "<cmd> {app} {predicate}"`. It must read the app's accessibility tree, evaluate the predicate, and exit with 0 if it holds, 1 if not, 3 if it cannot tell (unknown), and anything else on error. `reflex-bench` deliberately does not read real trees; `reflex-trials check` does: `--check-cmd "reflex-trials check --app {app} --predicate {predicate} --i-understand-this-drives-real-apps"` (built binary; read-only, raised read limits, exit 3 when a partial read cannot tell).
 - **Read limits for Notes.** The Notes tree needs raised read limits: under the default limits the editor is never reached (`crates/reflex-trials/README.md`).
 
 ### Steps (the human)
@@ -205,6 +205,20 @@ Measured with `reflex-bench compare run` on one Apple silicon laptop. Only the f
   The orchestrator may do all of this itself (D64).
 - **Spend**: D64 allows $5 for the 100-task run, both agents together. Give each agent its share with `--budget-usd`.
 - **Main output**: the per-area table of `compare report`, sorted by gap: the other agent's success rate minus Reflex's, in points, biggest Freefall lead first.
+
+### After the first real run of the 100 tasks
+
+The first run stopped after 6 tasks on a failed cleanup, and the Notes checks came back "unknown (partial read)". What changed:
+
+- **Failures no longer stop a run.** A failed setup or cleanup is recorded on its task (`setup_failed`, `cleanup_failed`) and in the left-for-human list. After 5 setup failures in a row for one app, the rest of that app's tasks are recorded as `skipped_app_unavailable` without running. Only the budget, Ctrl-C and an unreadable spend ledger stop a run.
+- **Unknown is told apart from false.** `reflex-trials check` exits 3 for unknown. It first does a targeted read that stops once the named elements are found. Then it judges one snapshot, and when that is unknown, judges only the front window, so a cut in the menu bar or another window no longer leaves it unknown.
+  - Runs whose check was only ever unknown are `check_unknown`.
+  - The report shows them, with the other runs that say nothing about the agent, in their own row.
+  - The area tables count judged runs only.
+  - `--check-timeout-s` (default 30) bounds one check. `--max-nodes` and `--budget-ms` can go in the `--check-cmd` template.
+- **`--reflex-args "--no-learn"`** is passed to every `reflex run` the runner starts, so a benchmark teaches nothing to your phrase store.
+- **`compare check-tasks --tasks FILE --check-cmd ... --i-am-at-the-keyboard`** runs each task's setup and one check reading, with no agent, and lists checks that are already true, unknown or failing. Run it before spending on agents. `kc-settings-displays` (`window.title == "Displays"`) read as "does not hold" in the first run; it and the other System Settings title checks are marked as guesses to verify.
+- **Security.** Commands and options are masked in the manifest and results, and run directories are owner-only. Safari URLs go through a strict parser: https only, an exact host match, no userinfo or port.
 
 ### Run directories, audit, triage and replay
 

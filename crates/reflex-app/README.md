@@ -467,7 +467,19 @@ when `plan_steps: true`, else "no match".
   the run (only "unknown-target" and "secure-unknown", which the gate
   checks again with the element read when the step runs, are let through:
   if it asks then, the usual prompt shows); every slot value the model gave
-  is in the request word for word.
+  is in the request word for word; and the pick covers the request
+  (`pick::uncovered`): every content word of the request is a word of one
+  of the routine's triggers or of its sentence, its verb or an alias of
+  it, a name of its app, a slot value, or a word that names nothing
+  (function words, "all the way", "whole", "zoom out", "so I can see"),
+  after allowing one swapped word per trigger word the request leaves out
+  (the matcher's residue rule). "open the Reflex Bench folder on my
+  desktop in finder" picked as "Open my desktop folder" leaves out
+  "reflex bench": with step planning on and the app on `plan_apps` the
+  request goes to the planner instead (the pick is not used); otherwise
+  it asks "Did you mean …?". Such a pick is never learned, confirmed or
+  not. "zoom my calendar all the way out so I can see the whole year"
+  picked as the year view still runs straight away.
 - **Asked first otherwise:** "Did you mean: <sentence>?" on the confirm
   prompt, with the configured countdown; running out is a no. This is
   besides anything the gate asks later. Declined: outcome `pick_declined`,
@@ -1209,8 +1221,12 @@ it is mostly on), its text recognised on this Mac (Apple Vision), and the
 best match drawn round (`circle`, labelled with the user's own words). The
 picture is dropped right after recognition; neither it nor the text read
 is sent, logged or stored. Never for a socket request, never in a dry run,
-never for a window that shows a password field ("… and I don't read the
-screen while a password field is showing."). Without Screen Recording
+never when the app shows a password field or its front window was read
+only in part (a password field could be in the part not read): "… and I
+don't read the screen while a password field is showing or could be in a
+part of the window I could not read." The app is read again right after
+the capture; a password field or a partial read then drops the image
+before anything is recognised. Without Screen Recording
 nothing is captured: "… Reading the text on screen needs the Screen
 Recording permission, which Reflex does not have, so nothing was read."
 The text in several places: "I see “…” in 2 places in Mail's window. Say
@@ -1346,6 +1362,16 @@ when its words match strictly (the trigger as written, the app's name in
 full or as known; no fuzzy word, no sound-alike). Heard approximately
 ("quit crome"), it asks "Quit Chrome? Heard: …" first; no answer is a no
 (outcome `not_confirmed`).
+
+### `--no-learn`
+
+`reflex run --no-learn "<request>"` learns and remembers nothing: no
+learned phrase is added or counted, the learner is off whatever
+`learn.enabled` says, no sound exemplar, no remembered yes, no
+vocabulary alias, no planner memory, and "remember that …" / "forget
+that …" answer "Nothing is remembered or forgotten in this run
+(--no-learn)." The request log is written as usual (the benchmark reads
+it).
 
 ### `--no-speech`
 
@@ -1627,7 +1653,9 @@ swift test --package-path crates/reflex-app/swift --scratch-path target/reflex-a
 - `tests/pick_auto.rs`: a safe pick runs straight away, learns only after
   its check passed and is forgotten by an undo; the setting off, a pick
   the gate would ask about, an irreversible (menu) pick and a slot value
-  the user never said still ask; the exact `reflex run` lines.
+  the user never said still ask; the exact `reflex run` lines; a pick that
+  leaves words of the request out asks (or goes to the step planner when
+  allowed) and is never learned; `no_learn` keeps no phrase.
 - `tests/compound.rs`: requests in several parts, however joined; a failed
   or declined part stops the rest.
 - `tests/phrases.rs`: `reflex phrases` on the fixture store.
@@ -1783,8 +1811,10 @@ the machine). Today such a request says "I can't find …".
 
 The pixel route is wired but off (`pixel_route: false`): when on, the
 executor clicks through a `MacPointer` that leaves out the windows of the
-shell that started `serve` (its parent process, where Reflex's drawn
-pointer lives). Anything specific to people,
+process that started the engine (for `serve` the shell, where Reflex's
+drawn pointer lives; for `run` the terminal), in `serve` and `run` alike,
+and the step planner is told pointer gestures exist (`PlanContext.pointer`)
+only then. Anything specific to people,
 channels or messaging beyond what the matcher passes through.
 
 ## Which copy of an app is used

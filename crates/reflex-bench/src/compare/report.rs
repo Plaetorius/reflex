@@ -28,6 +28,10 @@ pub struct Figures {
     pub overhead_usd: f64,
     /// Failures by kind.
     pub failures: BTreeMap<FailureKind, usize>,
+    /// Runs that say something about the agent: all but those not sent,
+    /// skipped, or whose check could not be read or told
+    /// ([`FailureKind::says_nothing_about_the_agent`]).
+    pub judged: usize,
 }
 
 impl Figures {
@@ -42,6 +46,7 @@ impl Figures {
             cost_unknown_runs: 0,
             overhead_usd: 0.0,
             failures: BTreeMap::new(),
+            judged: 0,
         };
         let mut ms: Vec<u64> = Vec::new();
         for r in runs {
@@ -59,6 +64,12 @@ impl Figures {
             f.overhead_usd += r.overhead_usd;
             if let Some(k) = r.failure {
                 *f.failures.entry(k).or_default() += 1;
+            }
+            if !r
+                .failure
+                .is_some_and(FailureKind::says_nothing_about_the_agent)
+            {
+                f.judged += 1;
             }
         }
         ms.sort_unstable();
@@ -83,6 +94,34 @@ impl Figures {
             self.runs,
             100.0 * self.successes as f64 / self.runs as f64
         )
+    }
+
+    /// "k of n (x%)" over judged runs only.
+    pub fn judged_rate(&self) -> String {
+        if self.judged == 0 {
+            return "no judged run".into();
+        }
+        format!(
+            "{} of {} ({:.1}%)",
+            self.successes,
+            self.judged,
+            100.0 * self.successes as f64 / self.judged as f64
+        )
+    }
+
+    /// The runs that say nothing about the agent, by kind.
+    pub fn not_judged(&self) -> String {
+        let v: Vec<String> = self
+            .failures
+            .iter()
+            .filter(|(k, _)| k.says_nothing_about_the_agent())
+            .map(|(k, n)| format!("{} {n}", k.name()))
+            .collect();
+        if v.is_empty() {
+            "none".into()
+        } else {
+            v.join(", ")
+        }
     }
 
     /// The median in seconds, marked when it rests on too few samples.
@@ -178,14 +217,22 @@ fn stopped(r: &CompareResults) -> String {
     match r.stopped {
         None => "no".into(),
         Some(StopReason::Budget) => "yes: budget reached".into(),
-        Some(StopReason::CleanupFailed) => "yes: a cleanup step failed".into(),
+        Some(StopReason::CleanupFailed) => {
+            "yes: a cleanup step failed (older runner; now recorded per task)".into()
+        }
         Some(StopReason::SpendUnreadable) => "yes: the spend ledger could not be read".into(),
     }
 }
 
-/// One area's success rate in one file, `None` when it had no run.
+/// One area's success rate in one file over judged runs, `None` when it
+/// had no judged run.
 fn area_rate(r: &CompareResults, a: Option<Area>) -> Option<(f64, Figures)> {
-    let f = Figures::of(r.runs.iter().filter(|x| x.area == a));
+    let f = Figures::of(r.runs.iter().filter(|x| {
+        x.area == a
+            && !x
+                .failure
+                .is_some_and(FailureKind::says_nothing_about_the_agent)
+    }));
     (f.runs > 0).then(|| (f.successes as f64 / f.runs as f64, f))
 }
 
@@ -208,7 +255,7 @@ pub fn area_table(files: &[(String, CompareResults)]) -> String {
     match files {
         [(_, one)] => {
             s.push_str(
-                "\n### By area (weakest first)\n\n| area | success | median s |\n|---|---:|---:|\n",
+                "\n### By area (weakest first; judged runs only)\n\n| area | success | median s |\n|---|---:|---:|\n",
             );
             let mut rows: Vec<(Option<Area>, f64, Figures)> = areas
                 .into_iter()
@@ -236,7 +283,7 @@ pub fn area_table(files: &[(String, CompareResults)]) -> String {
                 })
             };
             s.push_str(&format!(
-                "\n### By area, sorted by gap ({} minus {}; biggest lead of {} first)\n\n| area | {} | {} | gap (points) | median s {} | median s {} |\n|---|---:|---:|---:|---:|---:|\n",
+                "\n### By area, sorted by gap ({} minus {}; biggest lead of {} first; judged runs only)\n\n| area | {} | {} | gap (points) | median s {} | median s {} |\n|---|---:|---:|---:|---:|---:|\n",
                 label(other),
                 label(base),
                 label(other),
@@ -353,6 +400,16 @@ pub fn report(files: &[(String, CompareResults)]) -> Result<String, String> {
         s.push('\n');
     };
     row(&mut s, "success", figs.iter().map(Figures::rate).collect());
+    row(
+        &mut s,
+        "success, judged runs only",
+        figs.iter().map(Figures::judged_rate).collect(),
+    );
+    row(
+        &mut s,
+        "not judged (say nothing about the agent)",
+        figs.iter().map(Figures::not_judged).collect(),
+    );
     row(
         &mut s,
         "median seconds (successful runs)",

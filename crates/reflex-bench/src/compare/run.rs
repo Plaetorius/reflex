@@ -78,8 +78,10 @@ pub trait Host {
     fn agent_status(&mut self) -> AgentStatus;
     /// Stops the agent if it still runs.
     fn stop_agent(&mut self);
-    /// Reads the app's tree and evaluates the predicate.
-    fn check(&mut self, app: &str, predicate: &str) -> Result<bool, String>;
+    /// Reads the app's tree and evaluates the predicate: `Some(true)` holds,
+    /// `Some(false)` does not, `None` unknown (a partial read could not
+    /// decide; the check command's exit status 3). `Err` on an error.
+    fn check(&mut self, app: &str, predicate: &str) -> Result<Option<bool>, String>;
     /// Runs one setup or cleanup step (`leave` is never passed).
     fn step(&mut self, step: &Step) -> Result<(), String>;
     /// Reflex's estimated spend between two times (Unix ms, inclusive),
@@ -293,7 +295,21 @@ pub enum FailureKind {
     AgentExited,
     /// The check did not hold within the timeout; the agent was stopped.
     Timeout,
+    /// Every reading of the check (before the request, or every one after
+    /// it) was unknown: the check could not tell, which says nothing about
+    /// the agent.
+    CheckUnknown,
+    /// Not run: setup failed for this app too many times in a row
+    /// ([`APP_SETUP_FAILURES`]), so the app counts as unavailable.
+    SkippedAppUnavailable,
 }
+
+/// Setup failures in a row for one app after which its remaining tasks are
+/// skipped as [`FailureKind::SkippedAppUnavailable`].
+pub const APP_SETUP_FAILURES: usize = 5;
+
+/// Readings of the check before the request while it stays unknown.
+pub const BEFORE_TRIES: usize = 3;
 
 impl FailureKind {
     /// The name in results and reports.
@@ -305,7 +321,22 @@ impl FailureKind {
             FailureKind::AgentError => "agent_error",
             FailureKind::AgentExited => "agent_exited",
             FailureKind::Timeout => "timeout",
+            FailureKind::CheckUnknown => "check_unknown",
+            FailureKind::SkippedAppUnavailable => "skipped_app_unavailable",
         }
+    }
+
+    /// The run says nothing about the agent: it was not sent, or the check
+    /// could not be read or told. Reports leave these out of judged rates.
+    pub fn says_nothing_about_the_agent(self) -> bool {
+        matches!(
+            self,
+            FailureKind::SetupFailed
+                | FailureKind::CheckTrueBefore
+                | FailureKind::CheckError
+                | FailureKind::CheckUnknown
+                | FailureKind::SkippedAppUnavailable
+        )
     }
 }
 
@@ -315,7 +346,8 @@ impl FailureKind {
 pub enum StopReason {
     /// The budget was reached, or the next task's estimate would pass it.
     Budget,
-    /// A cleanup step failed: later tasks could start from a wrong state.
+    /// A cleanup step failed (results written before cleanup failures were
+    /// recorded per task; no longer used to stop a run).
     CleanupFailed,
     /// Reflex's spend ledger could not be read, so the budget could not be
     /// kept.
@@ -348,6 +380,10 @@ pub struct RunRecord {
     pub failure: Option<FailureKind>,
     /// Every cleanup step ran without error.
     pub cleanup_ok: bool,
+    /// A cleanup step failed (the opposite of `cleanup_ok`, said plainly);
+    /// the run went on and the task is in `left_for_human`.
+    #[serde(default)]
+    pub cleanup_failed: bool,
     /// The task's area.
     #[serde(default)]
     pub area: Option<Area>,
@@ -386,13 +422,58 @@ pub struct RunRecord {
     pub artifacts: Option<String>,
 }
 
+impl RunRecord {
+    /// A record of a task's run before anything happened.
+    pub fn new(task: &CompareTask, repeat: u32, mark: &str) -> RunRecord {
+        RunRecord {
+            task: task.id.clone(),
+            category: task.category,
+            repeat,
+            mark: mark.to_owned(),
+            success: false,
+            seconds: None,
+            cost_usd: None,
+            overhead_usd: 0.0,
+            failure: None,
+            cleanup_ok: true,
+            cleanup_failed: false,
+            area: task.area,
+            difficulty: task.difficulty,
+            app: task.app.clone(),
+            request: task.request_for(mark),
+            setup_start_ms: None,
+            setup_end_ms: None,
+            agent_start_ms: None,
+            agent_exit_ms: None,
+            first_true_ms: None,
+            polls: Vec::new(),
+            exit_code: None,
+            artifacts: None,
+        }
+    }
+}
+
 /// One check reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Poll {
     /// When it returned, Unix ms.
     pub at_ms: u64,
-    /// Held, did not hold, or could not be read.
+    /// Held, did not hold, or no answer (`None`: see `unknown`).
     pub holds: Option<bool>,
+    /// With `holds: None`: the check answered "unknown" (a partial read),
+    /// rather than failing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unknown: bool,
+}
+
+impl Poll {
+    fn of(at_ms: u64, r: &Result<Option<bool>, String>) -> Poll {
+        Poll {
+            at_ms,
+            holds: r.as_ref().ok().copied().flatten(),
+            unknown: matches!(r, Ok(None)),
+        }
+    }
 }
 
 /// One `compare run`, as written to its JSON file.
@@ -491,9 +572,33 @@ pub fn run(
         .map(|r| (r.task.clone(), r.repeat))
         .collect();
     let mut max_reflex_cost = 0.0_f64;
+    // Setup failures in a row, per app; apps past the limit are skipped.
+    let mut setup_failures: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut unavailable: std::collections::BTreeSet<String> = Default::default();
     'repeats: for repeat in 1..=config.repeats {
         for task in &tasks {
             if done.contains(&(task.id.clone(), repeat)) {
+                continue;
+            }
+            let m = mark(config.agent, repeat, &config.session);
+            if std::iter::once(&task.app)
+                .chain(&task.involves)
+                .any(|a| unavailable.contains(a))
+            {
+                let mut record = RunRecord::new(task, repeat, &m);
+                record.cost_usd = Some(0.0);
+                record.failure = Some(FailureKind::SkippedAppUnavailable);
+                record.setup_start_ms = None;
+                if let Some(sink) = sink.as_deref_mut() {
+                    let rel = sink
+                        .artifacts(&record, &Artifacts::default())
+                        .map_err(|e| format!("run directory: {e}"))?;
+                    record.artifacts = Some(rel);
+                    sink.append(&record)
+                        .map_err(|e| format!("run directory: {e}"))?;
+                }
+                results.runs.push(record);
+                after_each(&results);
                 continue;
             }
             let estimate = match config.agent {
@@ -506,7 +611,6 @@ pub fn run(
                 results.stopped = Some(StopReason::Budget);
                 break 'repeats;
             }
-            let m = mark(config.agent, repeat, &config.session);
             let outcome = run_one(task, repeat, &m, config, host);
             let ((mut record, artifacts), spend_ok) = match outcome {
                 Ok(r) => (r, true),
@@ -532,15 +636,41 @@ pub fn run(
                     results.left_for_human.push(super::tasks::fill(w, &m));
                 }
             }
-            let cleanup_ok = record.cleanup_ok;
+            if record.failure == Some(FailureKind::SetupFailed) {
+                results.left_for_human.push(format!(
+                    "{} #{repeat}: setup failed; what it made may be left (cleanup ran)",
+                    task.id
+                ));
+                let n = setup_failures.entry(task.app.clone()).or_default();
+                *n += 1;
+                if *n >= APP_SETUP_FAILURES {
+                    unavailable.insert(task.app.clone());
+                    results.left_for_human.push(format!(
+                        "{}: setup failed {n} times in a row; its remaining tasks were skipped",
+                        task.app
+                    ));
+                }
+            } else {
+                setup_failures.insert(task.app.clone(), 0);
+            }
+            if !record.cleanup_ok {
+                results.left_for_human.push(format!(
+                    "{} #{repeat}: cleanup failed; tidy by hand: {}",
+                    task.id,
+                    task.cleanup
+                        .iter()
+                        .map(|s| s.describe(&m))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ));
+            }
             results.runs.push(record);
             after_each(&results);
+            // Only the budget (above), Ctrl-C and an unreadable spend
+            // ledger (which leaves the budget unkept) stop a run; a failed
+            // setup or cleanup is recorded on its task and the run goes on.
             if !spend_ok {
                 results.stopped = Some(StopReason::SpendUnreadable);
-                break 'repeats;
-            }
-            if !cleanup_ok {
-                results.stopped = Some(StopReason::CleanupFailed);
                 break 'repeats;
             }
         }
@@ -558,30 +688,8 @@ fn run_one(
     host: &mut dyn Host,
 ) -> Result<(RunRecord, Artifacts), Box<(RunRecord, Artifacts)>> {
     let begin_unix = host.unix_ms();
-    let mut record = RunRecord {
-        task: task.id.clone(),
-        category: task.category,
-        repeat,
-        mark: mark.to_owned(),
-        success: false,
-        seconds: None,
-        cost_usd: None,
-        overhead_usd: 0.0,
-        failure: None,
-        cleanup_ok: true,
-        area: task.area,
-        difficulty: task.difficulty,
-        app: task.app.clone(),
-        request: task.request_for(mark),
-        setup_start_ms: Some(begin_unix),
-        setup_end_ms: None,
-        agent_start_ms: None,
-        agent_exit_ms: None,
-        first_true_ms: None,
-        polls: Vec::new(),
-        exit_code: None,
-        artifacts: None,
-    };
+    let mut record = RunRecord::new(task, repeat, mark);
+    record.setup_start_ms = Some(begin_unix);
     let mut art = Artifacts::default();
     let checks = Checks::of(task, mark);
     let mut agent_window = None;
@@ -596,14 +704,21 @@ fn run_one(
             }
         }
         record.setup_end_ms = Some(host.unix_ms());
-        let before = checks.eval(host, true);
-        record.polls.push(Poll {
-            at_ms: host.unix_ms(),
-            holds: before.as_ref().ok().copied(),
-        });
+        let mut tries = 0;
+        let before = loop {
+            let b = checks.eval(host, true);
+            record.polls.push(Poll::of(host.unix_ms(), &b));
+            tries += 1;
+            if !matches!(b, Ok(None)) || tries >= BEFORE_TRIES {
+                break b;
+            }
+            host.sleep(config.poll);
+        };
         match before {
-            Ok(false) => {}
-            Ok(true) => break 'attempt Some(FailureKind::CheckTrueBefore),
+            Ok(Some(false)) => {}
+            Ok(Some(true)) => break 'attempt Some(FailureKind::CheckTrueBefore),
+            // Not known false before: sending would prove nothing.
+            Ok(None) => break 'attempt Some(FailureKind::CheckUnknown),
             Err(_) => break 'attempt Some(FailureKind::CheckError),
         }
         art.snapshot_before = host.snapshot(&task.app);
@@ -638,8 +753,9 @@ fn run_one(
             continue;
         }
         if host.step(&s.filled(mark)).is_err() {
+            // The other cleanup steps still run: each undoes its own part.
             record.cleanup_ok = false;
-            break;
+            record.cleanup_failed = true;
         }
     }
     let end_unix = host.unix_ms();
@@ -697,15 +813,11 @@ impl Checks {
     }
 
     /// `before`: the reading before the request, when the agent has
-    /// printed nothing yet.
-    fn eval(&self, host: &mut dyn Host, before: bool) -> Result<bool, String> {
-        if let Some(t) = &self.tree {
-            if !host.check(&self.app, t)? {
-                return Ok(false);
-            }
-        }
+    /// printed nothing yet. All must hold: one false decides false; else
+    /// one unknown leaves it unknown.
+    fn eval(&self, host: &mut dyn Host, before: bool) -> Result<Option<bool>, String> {
         if !self.files.is_empty() && !host.files(&self.files)? {
-            return Ok(false);
+            return Ok(Some(false));
         }
         if let Some(re) = &self.output {
             let out = if before {
@@ -714,10 +826,13 @@ impl Checks {
                 host.output_so_far()
             };
             if !re.is_match(&out) {
-                return Ok(false);
+                return Ok(Some(false));
             }
         }
-        Ok(true)
+        match &self.tree {
+            Some(t) => host.check(&self.app, t),
+            None => Ok(Some(true)),
+        }
     }
 }
 
@@ -733,21 +848,31 @@ fn poll(
 ) -> Option<FailureKind> {
     let mut errors = 0;
     let mut exited: Option<(Duration, bool)> = None;
+    // A plain failure only when some reading after the start was decided.
+    let mut decided = false;
+    let fail = |k: FailureKind, decided: bool| {
+        Some(if decided {
+            k
+        } else {
+            FailureKind::CheckUnknown
+        })
+    };
     loop {
         let result = checks.eval(host, false);
         let elapsed = host.now().saturating_sub(t0);
-        record.polls.push(Poll {
-            at_ms: host.unix_ms(),
-            holds: result.as_ref().ok().copied(),
-        });
+        record.polls.push(Poll::of(host.unix_ms(), &result));
         match result {
-            Ok(true) if elapsed <= config.timeout => {
+            Ok(Some(true)) if elapsed <= config.timeout => {
                 record.success = true;
                 record.first_true_ms = Some(host.unix_ms());
                 record.seconds = Some(elapsed.as_millis() as f64 / 1000.0);
                 return None;
             }
-            Ok(_) => errors = 0,
+            Ok(Some(_)) => {
+                errors = 0;
+                decided = true;
+            }
+            Ok(None) => errors = 0,
             Err(_) => {
                 errors += 1;
                 if errors >= 3 {
@@ -758,7 +883,7 @@ fn poll(
         }
         if elapsed >= config.timeout {
             host.stop_agent();
-            return Some(FailureKind::Timeout);
+            return fail(FailureKind::Timeout, decided);
         }
         if exited.is_none() {
             if let AgentStatus::Exited { ok } = host.agent_status() {
@@ -767,15 +892,147 @@ fn poll(
         }
         if let Some((at, ok)) = exited {
             if host.now().saturating_sub(at) >= config.settle {
-                return Some(if ok {
-                    FailureKind::AgentExited
-                } else {
-                    FailureKind::AgentError
-                });
+                return fail(
+                    if ok {
+                        FailureKind::AgentExited
+                    } else {
+                        FailureKind::AgentError
+                    },
+                    decided,
+                );
             }
         }
         host.sleep(config.poll);
     }
+}
+
+/// What `compare check-tasks` found for one task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreCheck {
+    /// The check is false after setup, as it must be.
+    FalseBefore,
+    /// The check already holds after setup: the task cannot measure.
+    AlreadyTrue,
+    /// The check could not tell (a partial read).
+    Unknown,
+    /// The check command failed.
+    Error(String),
+    /// A setup step failed.
+    SetupFailed(String),
+    /// Only an expected answer: nothing to read before the request.
+    AnswerOnly,
+}
+
+impl PreCheck {
+    /// The task needs a look before agents are run on it.
+    pub fn is_problem(&self) -> bool {
+        !matches!(self, PreCheck::FalseBefore | PreCheck::AnswerOnly)
+    }
+
+    fn word(&self) -> String {
+        match self {
+            PreCheck::FalseBefore => "false before (good)".into(),
+            PreCheck::AlreadyTrue => "ALREADY TRUE".into(),
+            PreCheck::Unknown => "UNKNOWN".into(),
+            PreCheck::Error(e) => format!("ERROR: {e}"),
+            PreCheck::SetupFailed(e) => format!("SETUP FAILED: {e}"),
+            PreCheck::AnswerOnly => "expected answer only (nothing to read)".into(),
+        }
+    }
+}
+
+/// One task's result in `compare check-tasks`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskCheck {
+    /// The task.
+    pub task: String,
+    /// The app its check reads.
+    pub app: String,
+    /// What was found.
+    pub outcome: PreCheck,
+    /// Every cleanup step ran.
+    pub cleanup_ok: bool,
+}
+
+/// `compare check-tasks`: for each selected task, setup, one reading of
+/// its checks (no agent is started), cleanup. Finds checks that already
+/// hold, cannot be told or fail, before anything is spent on agents. It
+/// runs setup steps on real apps, so it refuses without the keyboard flag.
+pub fn check_tasks(
+    file: &CompareFile,
+    config: &RunConfig,
+    host: &mut dyn Host,
+    progress: &mut dyn FnMut(&TaskCheck),
+) -> Result<Vec<TaskCheck>, String> {
+    if !config.at_keyboard {
+        return Err(format!(
+            "refused: check-tasks runs setup steps on real apps. Run it only in a time window \
+             you chose, at the keyboard, and say so with {AT_KEYBOARD_FLAG}"
+        ));
+    }
+    let tasks = config.selected(file)?;
+    let mut out = Vec::new();
+    for task in tasks {
+        let m = mark(config.agent, 1, &config.session);
+        let checks = Checks::of(task, &m);
+        let mut outcome = None;
+        for s in &task.setup {
+            if matches!(s, Step::Leave(_) | Step::RemoveBench(_)) {
+                continue;
+            }
+            if let Err(e) = host.step(&s.filled(&m)) {
+                outcome = Some(PreCheck::SetupFailed(format!("{}: {e}", s.describe(&m))));
+                break;
+            }
+        }
+        let outcome = match outcome {
+            Some(o) => o,
+            None if checks.tree.is_none() && checks.files.is_empty() => PreCheck::AnswerOnly,
+            None => match checks.eval(host, true) {
+                Ok(Some(false)) => PreCheck::FalseBefore,
+                Ok(Some(true)) => PreCheck::AlreadyTrue,
+                Ok(None) => PreCheck::Unknown,
+                Err(e) => PreCheck::Error(e),
+            },
+        };
+        let mut cleanup_ok = true;
+        for s in &task.cleanup {
+            if !matches!(s, Step::Leave(_)) && host.step(&s.filled(&m)).is_err() {
+                cleanup_ok = false;
+            }
+        }
+        let c = TaskCheck {
+            task: task.id.clone(),
+            app: task.app.clone(),
+            outcome,
+            cleanup_ok,
+        };
+        progress(&c);
+        out.push(c);
+    }
+    Ok(out)
+}
+
+/// `compare check-tasks` as Markdown: the problems first.
+pub fn check_tasks_report(found: &[TaskCheck]) -> String {
+    let problems = found.iter().filter(|c| c.outcome.is_problem()).count();
+    let mut s = format!(
+        "## Task checks before the request: {problems} problem(s) in {} task(s)\n\n\
+         | task | app | check after setup | cleanup |\n|---|---|---|---|\n",
+        found.len()
+    );
+    let mut rows: Vec<&TaskCheck> = found.iter().collect();
+    rows.sort_by_key(|c| (!c.outcome.is_problem(), c.task.clone()));
+    for c in rows {
+        s.push_str(&format!(
+            "| `{}` | {} | {} | {} |\n",
+            c.task,
+            c.app,
+            c.outcome.word().replace('|', "/"),
+            if c.cleanup_ok { "ok" } else { "FAILED" }
+        ));
+    }
+    s
 }
 
 /// Sums the estimated cost of Reflex's spend ledger lines between two

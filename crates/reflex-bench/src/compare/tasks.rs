@@ -443,11 +443,54 @@ pub fn fill(text: &str, mark: &str) -> String {
 }
 
 /// The host of an `http(s)://` URL.
-fn url_host(url: &str) -> Option<&str> {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    Some(rest.split(['/', '?', '#', ':']).next().unwrap_or(""))
+/// A URL a task may open, re-serialised; `Err` says why not. A strict hand
+/// parser (no new dependency): `https` only, written in lower case; the
+/// authority is exactly one host of [`SAFE_HOSTS`], in lower case, with no
+/// userinfo (`@`), no port (`:`) and no trailing dot; the path, query and
+/// fragment hold only printable ASCII URL characters, with `%` followed by
+/// two hex digits. Backslashes, spaces, control and non-ASCII characters
+/// are refused anywhere. The result is `https://` + host + the rest (or
+/// `/`), so what is opened is exactly what was checked.
+pub fn safe_url(raw: &str) -> Result<String, String> {
+    let bad = |why: &str| Err(format!("URL {raw:?} refused: {why}"));
+    if raw
+        .chars()
+        .any(|c| !c.is_ascii() || c.is_ascii_control() || c == ' ' || c == '\\')
+    {
+        return bad("only printable ASCII, no spaces or backslashes");
+    }
+    let Some(rest) = raw.strip_prefix("https://") else {
+        return bad("https only");
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (host, tail) = rest.split_at(end);
+    if host.contains(['@', ':', '[', ']', '%']) {
+        return bad("no userinfo, port or encoded host");
+    }
+    if !SAFE_HOSTS.contains(&host) {
+        return bad("the host is not one of the safe public hosts");
+    }
+    let b = tail.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i] as char;
+        if c == '%' {
+            let hex = |j: usize| b.get(j).is_some_and(|x| x.is_ascii_hexdigit());
+            if !(hex(i + 1) && hex(i + 2)) {
+                return bad("a % not followed by two hex digits");
+            }
+            i += 3;
+            continue;
+        }
+        if !(c.is_ascii_alphanumeric() || "-._~!$&'()*+,;=:@/?#".contains(c)) {
+            return bad("a character not allowed in a URL");
+        }
+        i += 1;
+    }
+    Ok(format!(
+        "https://{host}{}",
+        if tail.is_empty() { "/" } else { tail }
+    ))
 }
 
 impl CompareFile {
@@ -542,9 +585,7 @@ fn validate_task(t: &CompareTask) -> Result<(), String> {
                 }
             }
             Step::OpenUrl(u) => {
-                if !url_host(u).is_some_and(|h| SAFE_HOSTS.contains(&h)) {
-                    return Err(format!("opens {u}: only public pages of {SAFE_HOSTS:?}"));
-                }
+                safe_url(u)?;
             }
             Step::WaitMs(ms) if *ms > 30_000 => return Err("a wait over 30 s".into()),
             Step::WaitMs(_) | Step::Leave(_) => {}
@@ -668,10 +709,8 @@ pub fn check_words(text: &str, apps: &[&str]) -> Result<(), String> {
     }
     for token in lower.split_whitespace() {
         let token = token.trim_matches(|c: char| ",.;!?\"'()".contains(c));
-        if (token.starts_with("http://") || token.starts_with("https://"))
-            && !url_host(token).is_some_and(|h| SAFE_HOSTS.contains(&h))
-        {
-            return Err(format!("{text:?} names {token}: only {SAFE_HOSTS:?}"));
+        if token.contains("://") {
+            safe_url(token).map_err(|e| format!("{text:?}: {e}"))?;
         }
     }
     if apps.contains(&FINDER_APP) && apps.len() == 1 && !names_bench_folder {
@@ -777,6 +816,51 @@ mod tests {
             .map(|t| t.request.replace(MARK, "").to_lowercase())
             .collect();
         assert_eq!(norm.len(), 100);
+    }
+
+    #[test]
+    fn urls_are_parsed_strictly_and_reserialised() {
+        assert_eq!(
+            safe_url("https://example.com").unwrap(),
+            "https://example.com/"
+        );
+        assert_eq!(
+            safe_url("https://en.wikipedia.org/wiki/Ada_Lovelace#Life").unwrap(),
+            "https://en.wikipedia.org/wiki/Ada_Lovelace#Life"
+        );
+        assert!(safe_url("https://fr.wikipedia.org/wiki/%C3%89t%C3%A9").is_ok());
+        for bypass in [
+            "https://example.com@evil.test/",
+            "https://example.com.evil.test/",
+            "https://evil.test\\@example.com/",
+            "https://evil.test\\.example.com/",
+            "https://user:pw@example.com/",
+            "https://example.com:8443/",
+            "https://example.com./",
+            "https://EXAMPLE.com/",
+            "http://example.com/",
+            "HTTPS://example.com/",
+            "javascript:alert(1)",
+            "https://example.com/a b",
+            "https://example.com/\u{7f}",
+            "https://example.com/\n",
+            "https://exämple.com/",
+            "https://example.com/%zz",
+            "https://example.com%2f@evil.test/",
+            "https://[::1]/",
+            "https:///example.com",
+            "https://example.com/<script>",
+        ] {
+            assert!(safe_url(bypass).is_err(), "{bypass:?} passed");
+        }
+        // The same rules hold for a URL in a request and in a setup step.
+        let w = &[SAFARI_APP];
+        assert!(check_words("open https://example.com@evil.test/ please", w).is_err());
+        assert!(check_words("open https://example.com.evil.test/", w).is_err());
+        let task = format!(
+            "{BASE}    setup: [{{ open_url: \"https://example.com@evil.test/\" }}]\n    files: [{{ path: \"a {{mark}}\" }}]\n    cleanup: [{{ wait_ms: 0 }}]\n"
+        );
+        assert!(one(&task).unwrap_err().contains("refused"));
     }
 
     #[test]
@@ -894,7 +978,7 @@ mod tests {
         assert!(one(&bad).unwrap_err().contains("holds before"));
         // An unsafe URL and an app out of scope.
         let bad = ok.replace("setup: [", "setup: [{ open_url: \"https://evil.test\" }, ");
-        assert!(one(&bad).unwrap_err().contains("public pages"));
+        assert!(one(&bad).unwrap_err().contains("safe public hosts"));
         let bad = ok.replace("app: com.apple.finder", "app: com.apple.mail");
         assert!(one(&bad).unwrap_err().contains("not in scope"));
         let bad = ok.replace(

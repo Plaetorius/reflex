@@ -1149,7 +1149,15 @@ fn settings_panes_load_as_active_system_routes_without_risk_or_collision() {
         assert_eq!(r.status, Status::Active, "{id}");
         assert!(r.reversible, "{id}");
         assert!(r.slots.is_empty(), "{id}");
-        assert_eq!(r.goal_predicate().unwrap().unwrap(), front, "{id}");
+        // The goal names the pane by the window title, after System
+        // Settings in front: "in front" alone holds whichever pane is open.
+        match r.goal_predicate().unwrap().unwrap() {
+            Predicate::All(parts) => {
+                assert_eq!(parts[0], front, "{id}");
+                assert!(format!("{:?}", parts[1]).contains("WindowTitle"), "{id}");
+            }
+            other => panic!("{id}: {other:?}"),
+        }
         assert!(
             r.validate().iter().all(|i| !i.fatal),
             "{id}: {:?}",

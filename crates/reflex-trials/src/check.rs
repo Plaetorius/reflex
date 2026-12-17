@@ -10,13 +10,27 @@
 //! or brings a window forward, and a secure field's value is never read by
 //! the source; a predicate on one is unknown.
 //!
+//! Reading a whole tree is slow for big apps (Notes did not fit in 20,000
+//! nodes and 10 s), so a check answers in steps and stops at the first one
+//! that decides:
+//!
+//! 1. on macOS, a targeted read (`MacAx::quick_eval`) for the predicates it
+//!    supports: it stops once every named element is found (`cli.rs`);
+//! 2. the snapshot judged as a whole;
+//! 3. when that is unknown, the snapshot judged on the front window only
+//!    ([`front_window_view`]): the app element, its windows as single
+//!    nodes, and the front window's subtree. The menu bar and other
+//!    windows' contents are left out of the question, so a cut there no
+//!    longer makes the answer unknown. A predicate on an element outside
+//!    the front window is then judged as if it were absent.
+//!
 //! Exit status, as the bench expects: 0 when the predicate holds, 1 when it
-//! does not or cannot be told from what was read (a partial tree; the bench
-//! polls again), 2 on an error (bad predicate, app not running, no
-//! permission, a failed read).
+//! does not, 3 when it cannot be told from what was read (a partial tree;
+//! the bench records it as unknown and polls again), 2 on an error (bad
+//! predicate, app not running, no permission, a failed read).
 
 use reflex_ax::{judge_knowing, RunningFacts, Truth};
-use reflex_types::{AppId, AxError, AxSource, Predicate};
+use reflex_types::{AppId, AxError, AxSource, AxTree, Predicate};
 use std::time::Duration;
 
 /// Most elements one check reads. Notes needs this many: under the default
@@ -40,11 +54,20 @@ pub enum Verdict {
 }
 
 impl Verdict {
-    /// The exit status the bench reads: 0 holds, 1 otherwise.
+    /// The exit status the bench reads: 0 holds, 1 does not, 3 unknown.
     pub fn exit_code(self) -> u8 {
         match self {
             Verdict::Holds => 0,
-            Verdict::DoesNotHold | Verdict::Unknown => 1,
+            Verdict::DoesNotHold => 1,
+            Verdict::Unknown => UNKNOWN_EXIT,
+        }
+    }
+
+    fn of(t: Truth) -> Verdict {
+        match t {
+            Truth::True => Verdict::Holds,
+            Truth::False => Verdict::DoesNotHold,
+            Truth::Unknown => Verdict::Unknown,
         }
     }
 
@@ -61,6 +84,9 @@ impl Verdict {
 /// Exit status of an error.
 pub const ERROR_EXIT: u8 = 2;
 
+/// Exit status of an unknown answer (a partial read that could not decide).
+pub const UNKNOWN_EXIT: u8 = 3;
+
 /// The app a `--app` value names: a trial key (`notes`, `fixture`, ...)
 /// maps to its bundle identifier; anything else is taken as given (the
 /// bench passes bundle identifiers).
@@ -71,26 +97,113 @@ pub fn app_id(arg: &str) -> AppId {
     }
 }
 
-/// Parses `predicate`, reads `app` once from `source` and judges. The error
-/// text holds the predicate (ours) and the app identifier, never anything
-/// read from the app.
+/// Parses `predicate`, reads `app` once from `source` and judges: the whole
+/// tree first, then, when that is unknown, the front window only
+/// ([`front_window_view`]). The error text holds the predicate (ours) and
+/// the app identifier, never anything read from the app.
 pub fn check<S: AxSource + ?Sized>(
     source: &S,
     app: &AppId,
     predicate: &str,
 ) -> Result<Verdict, String> {
-    let p: Predicate = predicate
-        .parse()
-        .map_err(|e| format!("bad predicate {predicate:?}: {e}"))?;
+    let p = parse(predicate)?;
     let tree = source.snapshot(app).map_err(|e| match e {
         AxError::AppNotFound(_) => format!("{} is not running", app.as_str()),
         other => other.to_string(),
     })?;
     let facts = RunningFacts::ask_about(app, &p, source);
-    Ok(match judge_knowing(&p, &tree, &facts) {
-        Truth::True => Verdict::Holds,
-        Truth::False => Verdict::DoesNotHold,
-        Truth::Unknown => Verdict::Unknown,
+    Ok(judge_scoped(&p, &tree, &facts))
+}
+
+/// Parses a predicate; the error names it.
+pub fn parse(predicate: &str) -> Result<Predicate, String> {
+    predicate
+        .parse()
+        .map_err(|e| format!("bad predicate {predicate:?}: {e}"))
+}
+
+/// The whole tree's verdict, or the front window's when the whole is
+/// unknown.
+pub fn judge_scoped(p: &Predicate, tree: &AxTree, facts: &RunningFacts) -> Verdict {
+    match Verdict::of(judge_knowing(p, tree, facts)) {
+        Verdict::Unknown => match front_window_view(tree) {
+            Some(view) => Verdict::of(judge_knowing(p, &view, facts)),
+            None => Verdict::Unknown,
+        },
+        v => v,
+    }
+}
+
+/// The tree cut down to its front window: the application element, every
+/// window as a node without children, and the front window (the one titled
+/// as the tree's `window_title`, else the only window) with its subtree.
+/// It is partial only when the walk left something out inside the front
+/// window or at the application element itself. `None` when the front
+/// window cannot be told, or the tree is partial without saying where.
+pub fn front_window_view(tree: &AxTree) -> Option<AxTree> {
+    if tree.partial && tree.cuts.is_empty() {
+        return None;
+    }
+    let windows: Vec<usize> = tree
+        .root
+        .children
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.role == "Window")
+        .map(|(i, _)| i)
+        .collect();
+    let front = match &tree.window_title {
+        Some(t) => {
+            let titled: Vec<usize> = windows
+                .iter()
+                .copied()
+                .filter(|&i| tree.root.children[i].title.as_deref() == Some(t.as_str()))
+                .collect();
+            match titled.as_slice() {
+                [one] => *one,
+                _ => return None,
+            }
+        }
+        None => match windows.as_slice() {
+            [one] => *one,
+            _ => return None,
+        },
+    };
+    let mut root = tree.root.clone();
+    let mut kept = Vec::new();
+    let mut front_at = 0;
+    for (i, child) in std::mem::take(&mut root.children).into_iter().enumerate() {
+        if i == front {
+            front_at = kept.len();
+            kept.push(child);
+        } else if child.role == "Window" {
+            let mut shallow = child;
+            shallow.children.clear();
+            kept.push(shallow);
+        }
+    }
+    root.children = kept;
+    // Cuts inside the front window move with it; a cut at the application
+    // element itself (a failed read of the focus or of the frontmost app)
+    // stays. Every other cut is outside the question.
+    let cuts: Vec<Vec<usize>> = tree
+        .cuts
+        .iter()
+        .filter_map(|c| match c.split_first() {
+            None => Some(Vec::new()),
+            Some((&i, rest)) if i == front => {
+                let mut v = vec![front_at];
+                v.extend_from_slice(rest);
+                Some(v)
+            }
+            Some(_) => None,
+        })
+        .collect();
+    Some(AxTree {
+        partial: !cuts.is_empty(),
+        cuts,
+        root,
+        ..tree.clone()
     })
 }
 
@@ -206,9 +319,75 @@ mod tests {
     fn partial_tree_is_unknown_not_false() {
         let f = Fake::new(Some(tree(true)));
         assert_eq!(run(&f, "!exists(role=Outline)"), Ok(Verdict::Unknown));
-        assert_eq!(Verdict::Unknown.exit_code(), 1);
+        assert_eq!(Verdict::Unknown.exit_code(), 3);
         // What was read still proves a presence.
         assert_eq!(run(&f, "exists(role=TextArea)"), Ok(Verdict::Holds));
+    }
+
+    /// Notes-like: the front window read whole, the menu bar and a second
+    /// window cut by the limits.
+    fn cut_outside_front() -> AxTree {
+        let mut t = tree(false);
+        t.root.children[0].title = Some("Notes".into());
+        let mut other = AxNode::new("Window");
+        other.title = Some("Other".into());
+        other.children = vec![AxNode::new("Outline")];
+        t.root.children.push(other);
+        t.root.children.push(AxNode::new("MenuBar"));
+        t.partial = true;
+        t.cuts = vec![vec![2]];
+        t
+    }
+
+    #[test]
+    fn a_cut_outside_the_front_window_does_not_make_it_unknown() {
+        let f = Fake::new(Some(cut_outside_front()));
+        assert_eq!(
+            run(&f, r#"value(role=TextArea) contains "Bench note 2""#),
+            Ok(Verdict::DoesNotHold)
+        );
+        // What the whole tree decides stands (the other window's Outline
+        // was read); what only the cut could decide is judged on the front
+        // window.
+        assert_eq!(run(&f, "!exists(role=Outline)"), Ok(Verdict::DoesNotHold));
+        assert_eq!(
+            run(&f, "!exists(role=Table)"),
+            Ok(Verdict::Holds),
+            "the menu bar's cut is out of scope"
+        );
+        assert_eq!(
+            run(&f, "count(role=Window) == 2"),
+            Ok(Verdict::Holds),
+            "windows stay as nodes"
+        );
+        assert_eq!(
+            run(&f, r#"exists(role=Window, title="Other")"#),
+            Ok(Verdict::Holds)
+        );
+        // A cut inside the front window still leaves it unknown.
+        let mut t = cut_outside_front();
+        t.cuts.push(vec![0]);
+        let f = Fake::new(Some(t));
+        assert_eq!(run(&f, "!exists(role=Table)"), Ok(Verdict::Unknown));
+        // A cut at the application element stays too.
+        let mut t = cut_outside_front();
+        t.cuts.push(Vec::new());
+        assert_eq!(front_window_view(&t).map(|v| v.partial), Some(true));
+    }
+
+    #[test]
+    fn no_view_when_the_front_window_is_unclear() {
+        let mut t = cut_outside_front();
+        t.window_title = Some("Nope".into());
+        assert!(front_window_view(&t).is_none());
+        t.window_title = None;
+        assert!(front_window_view(&t).is_none(), "two windows, no title");
+        let mut t = cut_outside_front();
+        t.cuts.clear();
+        assert!(
+            front_window_view(&t).is_none(),
+            "partial without saying where"
+        );
     }
 
     #[test]

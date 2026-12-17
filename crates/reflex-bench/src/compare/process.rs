@@ -7,7 +7,8 @@
 //!   `--external-cmd` template with `{request}` filled;
 //! - the check: the human's `--check-cmd` template with `{app}` and
 //!   `{predicate}` filled; exit status 0 means the predicate holds, 1 that
-//!   it does not, anything else is an error;
+//!   it does not, 3 that it cannot be told (unknown), anything else is an
+//!   error;
 //! - the snapshot, when asked: `--snapshot-cmd` with `{app}` filled;
 //! - setup and cleanup: `open -b <bundle id> [path or url]`, `open -R
 //!   <bench path>` and `reflex run --real <request>`.
@@ -29,8 +30,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-/// How long one check may take before it counts as an error.
-pub const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long one check may take before it counts as an error, unless
+/// `--check-timeout-s` says otherwise. Above `reflex-trials check`'s own
+/// read budget (10 s) plus its targeted read and process start.
+pub const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long one `reflex run` setup or cleanup step may take.
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -46,6 +49,11 @@ pub struct Extras {
     pub external_log_glob: Option<String>,
     /// The bench folder.
     pub bench_root: Option<PathBuf>,
+    /// `--reflex-args`: added to every `reflex run` of setup and cleanup
+    /// (the agent's own command has them already).
+    pub reflex_args: Vec<String>,
+    /// `--check-timeout-s`; [`CHECK_TIMEOUT`] when not given.
+    pub check_timeout: Option<Duration>,
 }
 
 /// Starts the agent, the checker and the setup steps as processes.
@@ -210,12 +218,14 @@ impl Host for ProcessHost {
         }
     }
 
-    fn check(&mut self, app: &str, predicate: &str) -> Result<bool, String> {
+    fn check(&mut self, app: &str, predicate: &str) -> Result<Option<bool>, String> {
         let argv = fill_template(&self.checker, &[("app", app), ("predicate", predicate)]);
         let (o, e) = (self.scratch("check.out"), self.scratch("check.err"));
-        match Self::run_to_end(&argv, CHECK_TIMEOUT, Some((&o, &e)))? {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
+        let limit = self.extras.check_timeout.unwrap_or(CHECK_TIMEOUT);
+        match Self::run_to_end(&argv, limit, Some((&o, &e)))? {
+            Some(0) => Ok(Some(true)),
+            Some(1) => Ok(Some(false)),
+            Some(3) => Ok(None),
             other => Err(format!("check command exited with {other:?}")),
         }
     }
@@ -223,10 +233,17 @@ impl Host for ProcessHost {
     fn step(&mut self, step: &Step) -> Result<(), String> {
         match step {
             Step::Open(bundle) => Self::open(vec!["-b".into(), bundle.clone()]),
-            Step::OpenUrl(url) => Self::open(vec!["-b".into(), SAFARI_APP.into(), url.clone()]),
+            Step::OpenUrl(url) => {
+                // Checked again here, and only the re-serialised form is
+                // passed on.
+                let url = super::tasks::safe_url(url)?;
+                Self::open(vec!["-b".into(), SAFARI_APP.into(), url])
+            }
             Step::Reflex(request) => {
                 let mut argv = self.reflex.clone();
-                argv.extend(["run".to_owned(), "--real".to_owned(), request.clone()]);
+                argv.extend(["run".to_owned(), "--real".to_owned()]);
+                argv.extend(self.extras.reflex_args.iter().cloned());
+                argv.push(request.clone());
                 match Self::run_to_end(&argv, STEP_TIMEOUT, None)? {
                     Some(0) => Ok(()),
                     other => Err(format!("reflex run {request:?} exited with {other:?}")),
@@ -298,7 +315,8 @@ impl Host for ProcessHost {
     fn snapshot(&mut self, app: &str) -> Option<String> {
         let argv = fill_template(self.extras.snapshot.as_ref()?, &[("app", app)]);
         let (o, e) = (self.scratch("snap.out"), self.scratch("snap.err"));
-        let code = Self::run_to_end(&argv, CHECK_TIMEOUT, Some((&o, &e)));
+        let limit = self.extras.check_timeout.unwrap_or(CHECK_TIMEOUT);
+        let code = Self::run_to_end(&argv, limit, Some((&o, &e)));
         let text = String::from_utf8_lossy(&std::fs::read(&o).unwrap_or_default()).into_owned();
         Some(match code {
             Ok(Some(0)) => text,

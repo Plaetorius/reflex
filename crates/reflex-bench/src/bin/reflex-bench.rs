@@ -25,6 +25,7 @@
 //!                            --check-cmd "<cmd> {app} {predicate}" [--external-cmd "<cmd> {request}"]
 //!                            [--external-cost-usd X | --cost-unknown] [--only IDS] [--difficulty N]
 //!                            [--run-dir DIR] [--resume] --i-am-at-the-keyboard
+//! reflex-bench compare check-tasks --tasks FILE --check-cmd CMD --i-am-at-the-keyboard
 //! reflex-bench compare rerun RUN_DIR --failed|--only IDS [--agent ...] --i-am-at-the-keyboard
 //! reflex-bench compare report RUN_DIR|A.json [RUN_DIR|B.json] [--out FILE]
 //! reflex-bench compare audit RUN_DIR | triage RUN_DIR [RUN_DIR] | diff RUN_DIR RUN_DIR
@@ -84,11 +85,15 @@ const USAGE: &str = "usage: reflex-bench <results|compare|suite|summarize|confir
                 [--label TEXT] [--machine LABEL] [--allow-outside-d29] [--require-idle] [--out FILE]
                 [--only ID,ID] [--difficulty 1-4] [--run-dir DIR] [--resume] [--models LIST]
                 [--external-commit SHA] [--snapshot-cmd CMD] [--reflex-log-dir DIR]
-                [--external-log-glob GLOB] --i-am-at-the-keyboard
+                [--external-log-glob GLOB] [--reflex-args ARGS] [--check-timeout-s S]
+                --i-am-at-the-keyboard
                 drives REAL apps through other programs; refuses without the last flag.
                 --check-cmd: a template with {app} and {predicate}, exit 0 = holds, 1 = not;
                 --external-cmd: a template with {request}; --snapshot-cmd: with {app}.
                 No shell is involved. Writes a run directory (default under target/).
+  compare check-tasks --tasks FILE --check-cmd CMD [--only ID,ID] [--out FILE] --i-am-at-the-keyboard
+                setup and one check reading per task, no agent: lists checks already
+                true, unknown or failing (exit 1 if any)
   compare rerun RUN_DIR --failed|--only ID,ID [--agent ...] [--run-dir DIR] --i-am-at-the-keyboard
   compare report RUN_DIR|A.json [RUN_DIR|B.json] [--out FILE]
   compare audit RUN_DIR          exit 1 on any problem
@@ -743,6 +748,7 @@ fn cmd_compare(args: &Args, raw: &[String]) -> Result<ExitCode, String> {
 
 const COMPARE_SUBCOMMANDS: &[&str] = &[
     "plan",
+    "check-tasks",
     "run",
     "rerun",
     "report",
@@ -767,6 +773,7 @@ fn cmd_compare_sub(sub: &str, o: &compare::cli::Opts) -> Result<ExitCode, String
             Ok(ExitCode::SUCCESS)
         }
         "run" => compare_run(o, None),
+        "check-tasks" => compare_check_tasks(o),
         "rerun" => {
             let [dir] = o.positional.as_slice() else {
                 return Err("compare rerun takes one run directory".into());
@@ -858,6 +865,65 @@ fn cmd_compare_sub(sub: &str, o: &compare::cli::Opts) -> Result<ExitCode, String
     }
 }
 
+/// `compare check-tasks`: setup and one check reading per task, no agent.
+fn compare_check_tasks(o: &compare::cli::Opts) -> Result<ExitCode, String> {
+    use compare::process::{Extras, ProcessHost};
+    let s = compare::cli::setup(o)?;
+    if !s.config.at_keyboard {
+        eprintln!(
+            "reflex-bench compare check-tasks: refused: it runs setup steps on real apps; \
+             give --i-am-at-the-keyboard in a time window you chose"
+        );
+        return Ok(ExitCode::from(2));
+    }
+    let Some(checker) = s.checker.clone() else {
+        return Err("--check-cmd \"<cmd> {app} {predicate}\" is required".into());
+    };
+    s.config.selected(&s.file)?;
+    println!(
+        "REAL INPUT in 5 s: setup and cleanup steps of {} task(s), no agent. Ctrl-C stops.",
+        s.config.selected(&s.file)?.len()
+    );
+    std::thread::sleep(Duration::from_secs(5));
+    let extras = Extras {
+        bench_root: compare::bench::default_root(),
+        reflex_args: s.reflex_args.clone(),
+        check_timeout: s.check_timeout,
+        ..Extras::default()
+    };
+    let mut host = ProcessHost::new(
+        s.reflex.clone(),
+        Vec::new(),
+        checker,
+        reflex_plan::anthropic::SpendGuard::default_ledger_path(),
+        extras,
+    );
+    let found = compare::run::check_tasks(&s.file, &s.config, &mut host, &mut |c| {
+        eprintln!("{}: {:?}", c.task, c.outcome);
+    })?;
+    drop(host);
+    let md = compare::run::check_tasks_report(&found);
+    match o.get("out") {
+        Some(f) => {
+            let path = std::path::Path::new(f);
+            compare::rundir::write_private(path, md.as_bytes())
+                .map_err(|e| format!("{}: {e}", shown_path(path)))?;
+            println!("written: {}", shown_path(path));
+        }
+        None => print!("{md}"),
+    }
+    Ok(
+        if found
+            .iter()
+            .any(|c| c.outcome.is_problem() || !c.cleanup_ok)
+        {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        },
+    )
+}
+
 /// `compare run`, and `compare rerun` with its parent.
 fn compare_run(o: &compare::cli::Opts, parent: Option<String>) -> Result<ExitCode, String> {
     use compare::cli::{self, RunRequest};
@@ -900,6 +966,8 @@ fn compare_run(o: &compare::cli::Opts, parent: Option<String>) -> Result<ExitCod
         reflex_log_dir: o.get("reflex-log-dir").map(PathBuf::from),
         external_log_glob: o.get("external-log-glob").map(str::to_owned),
         bench_root: compare::bench::default_root(),
+        reflex_args: s.reflex_args.clone(),
+        check_timeout: s.check_timeout,
     };
     let mut host = ProcessHost::new(
         s.reflex.clone(),
@@ -937,13 +1005,12 @@ fn compare_run(o: &compare::cli::Opts, parent: Option<String>) -> Result<ExitCod
         }
     }
     println!("run directory: {}", shown_path(&run_dir));
-    Ok(
-        if results.stopped == Some(compare::run::StopReason::CleanupFailed) {
-            ExitCode::from(1)
-        } else {
-            ExitCode::SUCCESS
-        },
-    )
+    Ok(if results.runs.iter().any(|r| r.cleanup_failed) {
+        println!("at least one cleanup failed: see the list above");
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 fn cmd_pending(id: &str) -> ExitCode {

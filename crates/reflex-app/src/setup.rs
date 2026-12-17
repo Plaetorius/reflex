@@ -559,6 +559,7 @@ pub fn fixture_parts(
         pick_auto_run: true,
         ocr_locate: false,
         ocr: Default::default(),
+        no_learn: false,
         confirm_memory: None,
         menus: crate::menus::MenuParts::default(),
         phrases: None,
@@ -776,6 +777,7 @@ pub fn mac_parts(
         pick_auto_run: true,
         ocr_locate: false,
         ocr: Default::default(),
+        no_learn: false,
         confirm_memory: crate::confirms::ConfirmMemory::default_location()
             .map(|p| Arc::new(crate::confirms::ConfirmMemory::at(p))),
         menus: crate::menus::MenuParts {

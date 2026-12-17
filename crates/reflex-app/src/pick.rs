@@ -210,6 +210,176 @@ pub fn auto_run(
     Ok(())
 }
 
+/// Words a paraphrase adds around a routine without naming anything of its
+/// own, on top of [`reflex_match::normalize::FUNCTION_WORDS`]: extent and
+/// degree ("all the way", "the whole year", "a bit"), verb particles
+/// ("zoom out", "turn up"), and the helpers of a purpose clause ("so I can
+/// see …"). A noun or a name is never here: it is what a pick must cover.
+const PARAPHRASE_WORDS: &[&str] = &[
+    "way",
+    "whole",
+    "entire",
+    "completely",
+    "fully",
+    "bit",
+    "little",
+    "lot",
+    "more",
+    "less",
+    "much",
+    "very",
+    "really",
+    "too",
+    "also",
+    "again",
+    "instead",
+    "out",
+    "up",
+    "down",
+    "off",
+    "over",
+    "back",
+    "away",
+    "around",
+    "see",
+    "look",
+    "get",
+    "go",
+    "make",
+    "need",
+    "there",
+    "here",
+    "then",
+    "into",
+    "onto",
+    "by",
+    "as",
+    "if",
+    "when",
+    "than",
+    "that",
+    "which",
+    "what",
+    "how",
+    "thing",
+    "things",
+    "everything",
+    "something",
+    "one",
+    "ones",
+    "am",
+    "was",
+    "were",
+    "been",
+    "have",
+    "has",
+    "had",
+    "hey",
+    "thanks",
+    "thank",
+    "kindly",
+    "quickly",
+];
+
+/// The content words of `request` that the picked `routine` leaves out:
+/// empty when the pick covers the request. A pick that drops words which
+/// carry the meaning ("open the Reflex Bench folder on my desktop" picked
+/// as "open my desktop folder") never runs without asking and is never
+/// learned.
+///
+/// The rule is the matcher's residue rule ([`reflex_match::Tier1::residue`])
+/// with a wider set of words that name nothing: a word is accounted for
+/// when it is a function or paraphrase word, a word of one of the
+/// routine's triggers or of its sentence (`sentence`), its verb or one of
+/// that verb's aliases, a word of one of its apps' names, or a word of a
+/// slot value the model gave. A paraphrase swaps words, so the words left
+/// are offset by the number of content words of the closest trigger the
+/// request does not use ("zoom my calendar all the way out so I can see the
+/// whole year" for "calendar year view": "zoom" for "view").
+pub fn uncovered(
+    request: &str,
+    routine: &Routine,
+    sentence: &str,
+    values: &std::collections::BTreeMap<String, String>,
+    apps: &AppNames,
+) -> Vec<String> {
+    use reflex_match::normalize::{is_function_word, normalize};
+    let content_of = |text: &str| -> Vec<String> {
+        normalize(text)
+            .into_iter()
+            .filter(|w| !is_function_word(w) && !PARAPHRASE_WORDS.contains(&w.as_str()))
+            .collect()
+    };
+    let near = |a: &str, b: &str| {
+        a == b
+            || a.strip_suffix('s') == Some(b)
+            || b.strip_suffix('s') == Some(a)
+            || (a.len() >= 5 && b.len() >= 5 && reflex_match::phonetic::edit_distance(a, b) <= 1)
+    };
+    // Triggers without their placeholders.
+    let triggers: Vec<Vec<String>> = routine
+        .triggers
+        .iter()
+        .map(|t| {
+            let plain: String = t
+                .split_whitespace()
+                .filter(|w| !w.contains('{'))
+                .collect::<Vec<_>>()
+                .join(" ");
+            content_of(&plain)
+        })
+        .collect();
+    let mut known: Vec<String> = triggers.iter().flatten().cloned().collect();
+    known.extend(content_of(sentence));
+    for v in values.values() {
+        known.extend(content_of(v));
+    }
+    if let Some(verb) = &routine.verb {
+        known.extend(normalize(verb));
+        if let Some(f) = reflex_match::default_frames()
+            .into_iter()
+            .find(|f| f.verb.eq_ignore_ascii_case(verb.trim()))
+        {
+            for a in &f.aliases {
+                known.extend(normalize(a));
+            }
+        }
+    }
+    let mut app_ids: Vec<String> = routine
+        .valid_for
+        .iter()
+        .map(|v| v.app.to_string())
+        .collect();
+    for s in routine.routes.iter().flat_map(|r| r.steps()) {
+        if let StepAction::Launch(app) = &s.action {
+            app_ids.push(app.clone());
+        }
+    }
+    for id in &app_ids {
+        known.extend(normalize(id));
+        known.extend(normalize(&apps.display(id)));
+        for n in apps.names(id) {
+            known.extend(normalize(&n));
+        }
+    }
+    let asked = content_of(request);
+    let extra: Vec<String> = asked
+        .iter()
+        .filter(|w| !known.iter().any(|k| near(w, k)))
+        .cloned()
+        .collect();
+    let swapped = triggers
+        .iter()
+        .map(|t| {
+            t.iter()
+                .filter(|l| !asked.iter().any(|w| near(w, l)))
+                .count()
+        })
+        .min()
+        .unwrap_or(0);
+    extra.into_iter().skip(swapped).collect()
+}
+
 /// Every word, lowercased, punctuation dropped (stop words kept: a slot
 /// value is matched word for word).
 fn said_words(text: &str) -> Vec<String> {
@@ -523,5 +693,82 @@ mod several_parts_tests {
         assert!(has_several_parts("open notes, then the week view"));
         assert!(!has_several_parts("show the whole year in my calendar"));
         assert!(!has_several_parts("then again"));
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::uncovered;
+    use reflex_match::plan::AppNames;
+    use reflex_types::{Routine, SlotValues};
+    use std::collections::{BTreeMap, HashSet};
+
+    fn shipped(id: &str) -> Routine {
+        let calendar =
+            match reflex_store::parse_yaml(include_str!("../../../maps/calendar.yaml")).unwrap() {
+                reflex_store::YamlDoc::Map(m) => m.routines,
+                reflex_store::YamlDoc::Routines(r) => r,
+            };
+        let system =
+            reflex_store::system_routines(&HashSet::new(), &HashSet::new(), &HashSet::new());
+        let direct = reflex_store::direct_routines(&HashSet::new(), &HashSet::new());
+        calendar
+            .into_iter()
+            .chain(system)
+            .chain(direct)
+            .find(|r| r.id.as_str() == id)
+            .unwrap_or_else(|| panic!("no routine {id}"))
+    }
+
+    fn left_out(request: &str, id: &str) -> Vec<String> {
+        let r = shipped(id);
+        let apps = AppNames::new();
+        let sentence = crate::everyday::sentence(&r, &SlotValues::new(), &apps, "");
+        uncovered(request, &r, &sentence, &BTreeMap::new(), &apps)
+    }
+
+    #[test]
+    fn a_pick_that_drops_the_named_folder_leaves_words_out() {
+        assert_eq!(
+            left_out(
+                "open the Reflex Bench folder on my desktop in finder",
+                "finder.open_desktop"
+            ),
+            ["reflex", "bench"]
+        );
+        assert!(left_out("open my desktop folder in finder", "finder.open_desktop").is_empty());
+    }
+
+    #[test]
+    fn a_paraphrase_of_the_routine_leaves_nothing_out() {
+        for (request, id) in [
+            (
+                "zoom my calendar all the way out so I can see the whole year",
+                "calendar.view_year",
+            ),
+            (
+                "I want to see the entire month at once in my calendar",
+                "calendar.view_month",
+            ),
+            ("show the week view in calendar", "calendar.view_week"),
+            ("calendar day view", "calendar.view_day"),
+        ] {
+            assert!(
+                left_out(request, id).is_empty(),
+                "{request}: {:?}",
+                left_out(request, id)
+            );
+        }
+    }
+
+    #[test]
+    fn an_added_object_is_left_out() {
+        assert_eq!(
+            left_out(
+                "show the year view of the budget calendar",
+                "calendar.view_year"
+            ),
+            ["budget"]
+        );
     }
 }

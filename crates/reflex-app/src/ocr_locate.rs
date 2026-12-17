@@ -9,7 +9,11 @@
 //! - Only when `ocr_locate` is on, only at the keyboard (never for a socket
 //!   request), only live (a dry run reads nothing), only after the
 //!   accessibility search found nothing.
-//! - Never for a window that shows a secure (password) field.
+//! - Never for a window that shows a secure (password) field, nor for one
+//!   whose tree was read only in part (a secure field may be in the part
+//!   not read). The tree is read again right after the capture: when that
+//!   read is partial in the window or shows a secure field anywhere, the
+//!   image is dropped unread.
 //! - The capture is one still image of the front window (clipped to the
 //!   display it is on), kept in memory, dropped right after recognition.
 //!   Neither the image nor the recognised text is sent, logged or stored:
@@ -151,13 +155,23 @@ pub enum Looked {
     NoPermission,
     /// This build cannot capture the screen.
     Unavailable,
+    /// The read right after the capture was partial or showed a secure
+    /// field: the image was dropped unread.
+    Unsafe,
     /// The capture or the recognition failed.
     Failed,
 }
 
 /// Captures `window` (clipped to the display it is on, when `displays`
-/// are known), finds `words` in its text and drops the capture.
-pub fn look(parts: &OcrParts, window: Frame, displays: &[Frame], words: &[String]) -> Looked {
+/// are known), asks `still_safe` (a fresh read of the app) before anything
+/// is recognised, finds `words` in its text and drops the capture.
+pub fn look(
+    parts: &OcrParts,
+    window: Frame,
+    displays: &[Frame],
+    words: &[String],
+    still_safe: &mut dyn FnMut() -> bool,
+) -> Looked {
     let Some(screen) = &parts.screen else {
         return Looked::Unavailable;
     };
@@ -175,6 +189,10 @@ pub fn look(parts: &OcrParts, window: Frame, displays: &[Frame], words: &[String
     };
     let found = match capture {
         Ok(capture) => {
+            if !still_safe() {
+                drop(capture);
+                return Looked::Unsafe;
+            }
             let found = parts.text.find(&capture, words);
             drop(capture);
             found
@@ -226,13 +244,17 @@ pub fn front_window(tree: &AxTree) -> Option<usize> {
     })
 }
 
-/// True when the window at `index` shows a secure (password) field: the
-/// screen is then never captured.
-pub fn holds_secure(tree: &AxTree, index: usize) -> bool {
+/// True when the screen must not be captured for `tree`: it shows a secure
+/// (password) field anywhere, or its front window may have been read only
+/// in part ([`AxTree::cut_inside`]), or it has no window.
+pub fn unsafe_to_capture(tree: &AxTree) -> bool {
     fn any(node: &AxNode) -> bool {
         crate::locate::is_secure(node) || node.children.iter().any(any)
     }
-    tree.root.children.get(index).is_some_and(any)
+    match front_window(tree) {
+        Some(index) => tree.cut_inside(&[index]) || any(&tree.root),
+        None => true,
+    }
 }
 
 #[cfg(test)]

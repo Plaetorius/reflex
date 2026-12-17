@@ -106,6 +106,10 @@ pub fn mask_secrets(text: &str) -> String {
                 "${1}***",
             ),
             (r"AIza[0-9A-Za-z_\-]{20,}", "AIza***"),
+            (
+                r"(?i)(--?[a-z0-9_-]*(?:api[_-]?key|token|secret|password|passwd)[a-z0-9_-]*(?:\s+|=))[^\s\x22']{6,}",
+                "${1}***",
+            ),
         ]
         .into_iter()
         .filter_map(|(p, r)| regex::Regex::new(p).ok().map(|re| (re, r)))
@@ -169,6 +173,50 @@ pub fn lines_in_window(text: &str, from_unix_ms: u64, to_unix_ms: u64) -> String
     out
 }
 
+/// Makes a folder (and its parents) readable by the owner only (0700; a
+/// parent that exists is left as it is).
+pub fn private_dir(p: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        b.mode(0o700);
+        b.create(p)?;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    b.create(p)
+}
+
+/// Opens a file readable by the owner only (0600), created if missing.
+pub fn private_file(p: &Path, append: bool) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true);
+    if append {
+        o.append(true);
+    } else {
+        o.write(true).truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let f = o.open(p)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(f)
+}
+
+/// Writes a whole file, owner only.
+pub fn write_private(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    private_file(p, false)?.write_all(bytes)
+}
+
 /// A run directory being written.
 pub struct RunDir {
     root: PathBuf,
@@ -188,7 +236,8 @@ impl RunDir {
         if !has && resume {
             return Err(format!("{}: nothing to resume", shown_path(root)));
         }
-        std::fs::create_dir_all(root.join(ARTIFACTS))
+        private_dir(root)
+            .and_then(|()| private_dir(&root.join(ARTIFACTS)))
             .map_err(|e| format!("{}: {e}", shown_path(root)))?;
         Ok(RunDir {
             root: root.to_path_buf(),
@@ -203,7 +252,7 @@ impl RunDir {
     fn write(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
         let p = self.root.join(name);
         let tmp = self.root.join(format!(".{name}.tmp"));
-        std::fs::write(&tmp, bytes)
+        write_private(&tmp, bytes)
             .and_then(|()| std::fs::rename(&tmp, &p))
             .map_err(|e| format!("{}: {e}", shown_path(&p)))
     }
@@ -243,9 +292,9 @@ impl RunSink for RunDir {
     fn artifacts(&mut self, record: &RunRecord, a: &Artifacts) -> Result<String, String> {
         let rel = artifacts_rel(&record.task, record.repeat);
         let dir = self.root.join(&rel);
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", shown_path(&dir)))?;
+        private_dir(&dir).map_err(|e| format!("{}: {e}", shown_path(&dir)))?;
         let put = |name: &str, bytes: &[u8]| {
-            std::fs::write(dir.join(name), capped(bytes))
+            write_private(&dir.join(name), capped(bytes).as_bytes())
                 .map_err(|e| format!("{}: {e}", shown_path(&dir.join(name))))
         };
         put("stdout.txt", &a.output.stdout)?;
@@ -262,15 +311,18 @@ impl RunSink for RunDir {
         }
         if !a.external_logs.is_empty() {
             let ext = dir.join("external");
-            std::fs::create_dir_all(&ext).map_err(|e| e.to_string())?;
+            private_dir(&ext).map_err(|e| e.to_string())?;
             for (name, bytes) in &a.external_logs {
                 // A plain file name only.
                 let safe: String = name
                     .chars()
                     .map(|c| if c == '/' || c == '\\' { '_' } else { c })
                     .collect();
-                std::fs::write(ext.join(safe.trim_start_matches('.')), capped(bytes))
-                    .map_err(|e| e.to_string())?;
+                write_private(
+                    &ext.join(safe.trim_start_matches('.')),
+                    capped(bytes).as_bytes(),
+                )
+                .map_err(|e| e.to_string())?;
             }
         }
         Ok(rel)
@@ -278,11 +330,7 @@ impl RunSink for RunDir {
 
     fn append(&mut self, record: &RunRecord) -> Result<(), String> {
         let p = self.root.join(RUNS);
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&p)
-            .map_err(|e| format!("{}: {e}", shown_path(&p)))?;
+        let mut f = private_file(&p, true).map_err(|e| format!("{}: {e}", shown_path(&p)))?;
         let line = serde_json::to_string(record).map_err(|e| e.to_string())?;
         f.write_all(format!("{line}\n").as_bytes())
             .and_then(|()| f.sync_data())
@@ -769,7 +817,7 @@ pub const CASE_SCHEMA: u32 = 1;
 /// `compare export-cases`: one case file per run. Returns how many.
 pub fn export_cases(d: &Loaded, out: &Path) -> Result<usize, String> {
     let tasks = d.tasks()?;
-    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", shown_path(out)))?;
+    private_dir(out).map_err(|e| format!("{}: {e}", shown_path(out)))?;
     let mut n = 0;
     for r in &d.runs {
         let Some(t) = tasks.tasks.iter().find(|t| t.id == r.task) else {
@@ -803,8 +851,13 @@ pub fn export_cases(d: &Loaded, out: &Path) -> Result<usize, String> {
             },
         };
         let p = out.join(format!("{}.json", case.id));
-        std::fs::write(&p, serde_json::to_string_pretty(&case).unwrap_or_default())
-            .map_err(|e| format!("{}: {e}", shown_path(&p)))?;
+        write_private(
+            &p,
+            serde_json::to_string_pretty(&case)
+                .unwrap_or_default()
+                .as_bytes(),
+        )
+        .map_err(|e| format!("{}: {e}", shown_path(&p)))?;
         n += 1;
     }
     Ok(n)

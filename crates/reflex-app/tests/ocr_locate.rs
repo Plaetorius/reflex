@@ -18,7 +18,7 @@ use reflex_app::{Input, Session, UiEvent};
 use reflex_ax::{Frame, FrameError, FrameReader, FrameTarget};
 use reflex_ocr::{
     Candidate, Capture, DisplayInfo, FakeScreenSource, Image, OcrError, PixelFormat, PointRect,
-    TextMatch,
+    ScreenSource, TextMatch,
 };
 use reflex_types::{
     AppId, AxError, AxEvent, AxNode, AxSource, AxTree, Confirmer, ExecMode, GateDecision,
@@ -176,9 +176,32 @@ fn display(id: u32, frame: PointRect) -> (DisplayInfo, Image) {
     )
 }
 
+/// The fake screen; on a capture, it may swap the app's tree (a password
+/// field appearing, a read that is now partial) for the read after it.
+struct Screen {
+    fake: FakeScreenSource,
+    world: Arc<World>,
+    after_capture: Option<AxTree>,
+}
+
+impl ScreenSource for Screen {
+    fn displays(&self) -> Result<Vec<DisplayInfo>, OcrError> {
+        self.fake.displays()
+    }
+    fn capture_display(&self, id: u32) -> Result<Capture, OcrError> {
+        self.fake.capture_display(id)
+    }
+    fn capture_area(&self, area: PointRect) -> Result<Capture, OcrError> {
+        if let Some(t) = &self.after_capture {
+            *self.world.tree.lock().unwrap() = t.clone();
+        }
+        self.fake.capture_area(area)
+    }
+}
+
 struct H {
     session: Session,
-    screen: Arc<Mutex<FakeScreenSource>>,
+    screen: Arc<Mutex<Screen>>,
     finder: Arc<Finder>,
     recorder: Arc<MemoryRecorder>,
     events: Arc<Mutex<Vec<UiEvent>>>,
@@ -188,6 +211,8 @@ struct Setup {
     on: bool,
     permitted: bool,
     secure: bool,
+    partial: bool,
+    after_capture: Option<AxTree>,
     mode: ExecMode,
     screen: bool,
 }
@@ -198,6 +223,8 @@ impl Default for Setup {
             on: true,
             permitted: true,
             secure: false,
+            partial: false,
+            after_capture: None,
             mode: ExecMode::Background,
             screen: true,
         }
@@ -207,11 +234,18 @@ impl Default for Setup {
 fn harness(s: Setup) -> H {
     let (main, main_img) = display(1, MAIN);
     let (left, left_img) = display(2, LEFT);
-    let screen = Arc::new(Mutex::new(
-        FakeScreenSource::new()
+    let mut first = tree(s.secure);
+    first.partial = s.partial;
+    let world = Arc::new(World {
+        tree: Mutex::new(first),
+    });
+    let screen = Arc::new(Mutex::new(Screen {
+        fake: FakeScreenSource::new()
             .with_display(main, main_img)
             .with_display(left, left_img),
-    ));
+        world: world.clone(),
+        after_capture: s.after_capture,
+    }));
     let finder = Arc::new(Finder {
         answer: Mutex::new(TextMatch::Found {
             bbox: CHART,
@@ -228,9 +262,7 @@ fn harness(s: Setup) -> H {
         recorder.clone(),
     )
     .unwrap();
-    parts.source = Arc::new(World {
-        tree: Mutex::new(tree(s.secure)),
-    });
+    parts.source = world;
     parts.pointer = PointerParts {
         enabled: false,
         frames: Some(Arc::new(Frames)),
@@ -295,7 +327,7 @@ impl H {
             .collect()
     }
     fn captures(&self) -> usize {
-        self.screen.lock().unwrap().capture_count()
+        self.screen.lock().unwrap().fake.capture_count()
     }
     fn warms(&self) -> usize {
         self.finder.warms.load(Ordering::SeqCst)
@@ -507,4 +539,44 @@ fn the_recogniser_is_warmed_once_at_start_and_when_switched_on() {
     assert_eq!(h.warms(), 1);
     h.typed("draw around the falcon chart");
     assert_eq!(h.captures(), 1);
+}
+
+#[test]
+fn a_window_read_only_in_part_is_never_captured() {
+    let mut h = harness(Setup {
+        partial: true,
+        ..Setup::default()
+    });
+    h.typed("draw around the falcon chart");
+    assert_eq!(h.captures(), 0);
+    assert!(h.circles().is_empty());
+    assert!(
+        h.replies().iter().any(|r| r.contains("could not read")),
+        "{:?}",
+        h.replies()
+    );
+}
+
+#[test]
+fn a_password_field_or_a_partial_read_after_the_capture_drops_the_image_unread() {
+    let mut partial = tree(false);
+    partial.partial = true;
+    for after in [tree(true), partial] {
+        let mut h = harness(Setup {
+            after_capture: Some(after),
+            ..Setup::default()
+        });
+        h.typed("draw around the falcon chart");
+        assert_eq!(h.captures(), 1, "captured, then read again");
+        assert!(
+            h.finder.asked.lock().unwrap().is_empty(),
+            "the image was never recognised"
+        );
+        assert!(h.circles().is_empty());
+        assert!(
+            h.replies().iter().any(|r| r.contains("password field")),
+            "{:?}",
+            h.replies()
+        );
+    }
 }
