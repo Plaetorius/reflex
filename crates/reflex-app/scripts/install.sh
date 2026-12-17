@@ -40,7 +40,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
+built_here=0
 if [ -z "$src" ]; then
+    built_here=1
     echo "install.sh: building Reflex.app with bundle.sh" >&2
     "$script_dir/bundle.sh" >&2
     app="$workspace/target/reflex-app/Reflex.app"
@@ -80,8 +82,12 @@ if [ -e "$dest" ]; then
 fi
 
 ditto "$app" "$dest"
-# A copy made by this script is not a download; skip the quarantine prompt.
-xattr -dr com.apple.quarantine "$dest" 2>/dev/null || true
+# Only an app this script built itself skips the quarantine prompt. A .dmg
+# or .app that was handed in keeps its quarantine mark, so Gatekeeper still
+# checks it at first launch.
+if [ "$built_here" = 1 ]; then
+    xattr -dr com.apple.quarantine "$dest" 2>/dev/null || true
+fi
 
 version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$dest/Contents/Info.plist" 2>/dev/null || echo '?')"
 cat <<EOF
