@@ -255,6 +255,7 @@ fn run_with(
     .quick(quick)
     .config(ExecConfig {
         check_timeout: Duration::from_millis(300),
+        launch_check_timeout: Duration::from_millis(300),
         ..ExecConfig::default()
     })
     .build();

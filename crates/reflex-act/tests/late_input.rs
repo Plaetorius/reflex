@@ -88,6 +88,7 @@ fn run_full(
     .speed(SpeedMode::Fast)
     .config(ExecConfig {
         check_timeout: TIMEOUT,
+        launch_check_timeout: TIMEOUT,
         ..ExecConfig::default()
     })
     .build();
@@ -399,6 +400,7 @@ fn run_scripted(echo: bool) -> (RunOutcome, Arc<FixtureWorld>) {
     .speed(SpeedMode::Fast)
     .config(ExecConfig {
         check_timeout: TIMEOUT,
+        launch_check_timeout: TIMEOUT,
         ..ExecConfig::default()
     })
     .build();

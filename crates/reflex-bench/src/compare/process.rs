@@ -10,8 +10,12 @@
 //!   it does not, 3 that it cannot be told (unknown), anything else is an
 //!   error;
 //! - the snapshot, when asked: `--snapshot-cmd` with `{app}` filled;
-//! - setup and cleanup: `open -b <bundle id> [path or url]`, `open -R
-//!   <bench path>` and `reflex run --real <request>`.
+//! - setup and cleanup: `open -b <bundle id> [path or url]`, `open
+//!   x-apple.systempreferences:<pane>`, `open -R <bench path>`, and
+//!   `/usr/bin/osascript` with one of three fixed scripts ([`MENU_SCRIPT`],
+//!   [`KEY_SCRIPT`], [`NOTE_SCRIPT`]) whose names and text come in as
+//!   arguments, never as script text. (`reflex run --real` setup steps are
+//!   refused on load: setup must not depend on an agent.)
 //!
 //! It also writes, reads and removes files inside the bench folder
 //! (`super::bench`, which refuses any path outside it).
@@ -37,6 +41,115 @@ pub const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long one `reflex run` setup or cleanup step may take.
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The first argument after the script, always this literal: osascript
+/// stops reading options at the first argument that is not one, so no
+/// task text after it can be taken for an option. Every script skips it.
+pub const OSA_FIRST_ARG: &str = "reflex-bench";
+
+/// Clicks a menu item by path. argv: [`OSA_FIRST_ARG`], bundle id, the
+/// "unless" name (empty for none), then the path. No error when the item is absent or the
+/// "unless" item is present (the state is already right).
+pub const MENU_SCRIPT: &str = r#"on run argv
+  set bid to item 2 of argv
+  set unlessName to item 3 of argv
+  set itemPath to items 4 thru -1 of argv
+  set n to count of itemPath
+  tell application "System Events"
+    set p to first application process whose bundle identifier is bid
+    set frontmost of p to true
+    delay 0.2
+    if not (exists menu bar item (item 1 of itemPath) of menu bar 1 of p) then return "absent"
+    set m to menu 1 of menu bar item (item 1 of itemPath) of menu bar 1 of p
+    repeat with i from 2 to n - 1
+      if not (exists menu item (item i of itemPath) of m) then return "absent"
+      set m to menu 1 of menu item (item i of itemPath) of m
+    end repeat
+    if unlessName is not "" then
+      if exists menu item unlessName of m then return "already"
+    end if
+    if not (exists menu item (item n of itemPath) of m) then return "absent"
+    click menu item (item n of itemPath) of m
+    return "clicked"
+  end tell
+end run"#;
+
+/// Presses a shortcut. argv: [`OSA_FIRST_ARG`], bundle id, the key, then
+/// modifiers in System
+/// Events' words (command, option, control, shift).
+pub const KEY_SCRIPT: &str = r#"on run argv
+  set bid to item 2 of argv
+  set k to item 3 of argv
+  set mods to {}
+  repeat with i from 4 to count of argv
+    set w to item i of argv
+    if w is "command" then set end of mods to command down
+    if w is "option" then set end of mods to option down
+    if w is "control" then set end of mods to control down
+    if w is "shift" then set end of mods to shift down
+  end repeat
+  tell application "System Events"
+    set p to first application process whose bundle identifier is bid
+    set frontmost of p to true
+    delay 0.2
+    keystroke k using mods
+  end tell
+end run"#;
+
+/// Makes a note in the Notes folder "Reflex Bench" and shows it. argv:
+/// [`OSA_FIRST_ARG`], the text.
+pub const NOTE_SCRIPT: &str = r#"on run argv
+  tell application id "com.apple.Notes"
+    set n to make new note at folder "Reflex Bench" with properties {body:item 2 of argv}
+    show n
+  end tell
+end run"#;
+
+/// The full osascript argv of a menu, key or new-note step:
+/// `/usr/bin/osascript -e <fixed script> reflex-bench <task data…>`.
+/// None for any other step.
+pub fn osascript_argv(step: &Step) -> Result<Option<Vec<String>>, String> {
+    let (script, data): (&str, Vec<String>) = match step {
+        Step::Menu {
+            app,
+            path,
+            unless_menu,
+        } => {
+            let mut a = vec![app.clone(), unless_menu.clone().unwrap_or_default()];
+            a.extend(path.iter().cloned());
+            (MENU_SCRIPT, a)
+        }
+        Step::Key { app, chord } => {
+            let (mods, key) = super::tasks::parse_chord(chord)?;
+            let mut a = vec![app.clone(), key.to_string()];
+            a.extend(mods.iter().map(|m| (*m).to_owned()));
+            (KEY_SCRIPT, a)
+        }
+        Step::NewNote(text) => (NOTE_SCRIPT, vec![text.clone()]),
+        _ => return Ok(None),
+    };
+    let mut argv = vec![
+        "/usr/bin/osascript".to_owned(),
+        "-e".to_owned(),
+        script.to_owned(),
+        OSA_FIRST_ARG.to_owned(),
+    ];
+    argv.extend(data);
+    Ok(Some(argv))
+}
+
+/// `obsidian://open?path=<the absolute path, percent-encoded>`.
+pub fn obsidian_link(p: &Path) -> String {
+    let mut enc = String::new();
+    for b in p.display().to_string().bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            enc.push(b as char);
+        } else {
+            enc.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("obsidian://open?path={enc}")
+}
 
 /// Optional extras of a real host.
 #[derive(Debug, Clone, Default)]
@@ -154,6 +267,16 @@ impl ProcessHost {
         }
     }
 
+    /// Runs a step's fixed script with `osascript` ([`osascript_argv`]),
+    /// the names passed as arguments (`on run argv`), never put into the
+    /// script text.
+    fn osascript(argv: &[String]) -> Result<(), String> {
+        match Self::run_to_end(argv, STEP_TIMEOUT, None)? {
+            Some(0) => Ok(()),
+            other => Err(format!("osascript exited with {other:?}")),
+        }
+    }
+
     fn bench(&self) -> Result<&Path, String> {
         self.extras
             .bench_root
@@ -233,6 +356,11 @@ impl Host for ProcessHost {
     fn step(&mut self, step: &Step) -> Result<(), String> {
         match step {
             Step::Open(bundle) => Self::open(vec!["-b".into(), bundle.clone()]),
+            Step::OpenUrl(url) if url.starts_with(super::tasks::PANE_SCHEME) => {
+                // A System Settings pane, re-serialised; `open` routes it
+                // by its scheme to System Settings.
+                Self::open(vec![super::tasks::pane_url(url)?])
+            }
             Step::OpenUrl(url) => {
                 // Checked again here, and only the re-serialised form is
                 // passed on.
@@ -257,6 +385,12 @@ impl Host for ProcessHost {
             Step::BenchFile { path, text } => super::bench::write_file(self.bench()?, path, text),
             Step::BenchDir(path) => super::bench::make_dir(self.bench()?, path),
             Step::RemoveBench(path) => super::bench::remove(self.bench()?, path),
+            Step::OpenBench { path, app } if app == "md.obsidian" && path.ends_with(".md") => {
+                // Obsidian opens a note of an open vault from its own link
+                // (`obsidian://open?path=`), more surely than from `open -b`.
+                let p = super::bench::resolve(self.bench()?, path)?;
+                Self::open(vec![obsidian_link(&p)])
+            }
             Step::OpenBench { path, app } => {
                 let p = super::bench::open_path(self.bench()?, path)?;
                 Self::open(vec!["-b".into(), app.clone(), p.display().to_string()])
@@ -265,6 +399,11 @@ impl Host for ProcessHost {
                 let p = super::bench::resolve(self.bench()?, path)?;
                 Self::open(vec!["-R".into(), p.display().to_string()])
             }
+            Step::Menu { .. } | Step::Key { .. } | Step::NewNote(_) => {
+                let argv = osascript_argv(step)?.ok_or("not an osascript step")?;
+                Self::osascript(&argv)
+            }
+            Step::WaitUntil { .. } => Err("wait_until is run by the runner, not the host".into()),
         }
     }
 
@@ -387,5 +526,51 @@ impl Drop for ProcessHost {
     fn drop(&mut self) {
         self.stop_agent();
         let _ = std::fs::remove_dir_all(&self.scratch);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osascript_task_data_comes_after_a_fixed_first_argument() {
+        let steps = [
+            Step::Menu {
+                app: "com.apple.Notes".into(),
+                path: vec!["View".into(), "Show Folders".into()],
+                unless_menu: Some("Hide Folders".into()),
+            },
+            Step::Key {
+                app: "com.apple.iCal".into(),
+                chord: "cmd+shift+1".into(),
+            },
+            Step::NewNote("Bench seed".into()),
+        ];
+        let want: [&[&str]; 3] = [
+            &["com.apple.Notes", "Hide Folders", "View", "Show Folders"],
+            &["com.apple.iCal", "1", "command", "shift"],
+            &["Bench seed"],
+        ];
+        for (step, data) in steps.iter().zip(want) {
+            let argv = osascript_argv(step).unwrap().unwrap();
+            assert_eq!(argv[0], "/usr/bin/osascript");
+            assert_eq!(argv[1], "-e");
+            assert!(argv[2].starts_with("on run argv"));
+            assert_eq!(argv[3], OSA_FIRST_ARG);
+            assert!(!OSA_FIRST_ARG.starts_with('-'));
+            assert_eq!(&argv[4..], data);
+        }
+        assert!(osascript_argv(&Step::WaitMs(1)).unwrap().is_none());
+        // Every script skips item 1, the fixed argument.
+        for script in [MENU_SCRIPT, KEY_SCRIPT, NOTE_SCRIPT] {
+            assert!(!script.contains("item 1 of argv"), "{script}");
+            assert!(!script.contains("items 1 thru"), "{script}");
+            assert!(!script.contains("from 1 to count of argv"), "{script}");
+        }
+        assert!(MENU_SCRIPT.contains("set bid to item 2 of argv"));
+        assert!(MENU_SCRIPT.contains("items 4 thru -1 of argv"));
+        assert!(KEY_SCRIPT.contains("repeat with i from 4 to count of argv"));
+        assert!(NOTE_SCRIPT.contains("{body:item 2 of argv}"));
     }
 }

@@ -51,7 +51,7 @@ pub use context::{
 pub use destinations::{destinations, DataFlowConfig, DataKind, Destination, ProviderSetting};
 pub use engine::{
     has_secure_field, session_config, usage_diff, FrameRefusal, FrameSent, PlanStats,
-    PlannerConfig, MAX_ZOOMS,
+    PlannerConfig, MAX_ZOOMS, REPEATED_STEP,
 };
 pub use frames::{
     fingerprint, zoom_frame, zoom_rect, zoomed_size, ChangeGate, GatedObserver, PixelRect,
@@ -63,7 +63,7 @@ pub use keys::{
     valid_provider_name, ApiKey, ChainKeySource, EnvKeySource, KeySource, KEYCHAIN_SERVICE,
 };
 pub use parser::{LineParser, DEFAULT_MAX_LINE_BYTES, DEFAULT_MAX_STEPS};
-pub use prompt::TurnLimits;
+pub use prompt::{TurnLimits, DELIVERED_UNVERIFIED};
 pub use realtime::{RealtimePlanner, ALLOW_FRAMES_FLAG};
 pub use scripted::{split_text, LogEntry, Reactor, ScriptItem, ScriptedProvider, Sent, Turn};
 pub use text::TextPlanner;

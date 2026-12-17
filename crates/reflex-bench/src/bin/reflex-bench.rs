@@ -902,16 +902,18 @@ fn compare_check_tasks(o: &compare::cli::Opts) -> Result<ExitCode, String> {
         eprintln!("{}: {:?}", c.task, c.outcome);
     })?;
     drop(host);
-    let md = compare::run::check_tasks_report(&found);
+    let summary = compare::run::check_tasks_summary(&found, &s.file);
+    let md = format!("{}\n{summary}\n", compare::run::check_tasks_report(&found));
     match o.get("out") {
         Some(f) => {
             let path = std::path::Path::new(f);
             compare::rundir::write_private(path, md.as_bytes())
                 .map_err(|e| format!("{}: {e}", shown_path(path)))?;
-            println!("written: {}", shown_path(path));
+            println!("table written: {}", shown_path(path));
         }
         None => print!("{md}"),
     }
+    println!("{summary}");
     Ok(
         if found
             .iter()

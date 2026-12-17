@@ -34,6 +34,9 @@ pub struct Executor {
     pub(crate) pixel_route: bool,
     /// Posts the pixel route's click.
     pub(crate) pointer: Option<Arc<dyn crate::Pointer>>,
+    /// Reads the app's tree with raised limits, once per step, when the
+    /// check's own read was partial and could not answer.
+    pub(crate) deep: Option<Arc<dyn AxSource>>,
     pub(crate) mode: ExecMode,
     pub(crate) speed: SpeedMode,
     pub(crate) config: ExecConfig,
@@ -53,6 +56,7 @@ impl std::fmt::Debug for Executor {
             .field("frames", &self.frames.is_some())
             .field("pixel_route", &self.pixel_route)
             .field("pointer", &self.pointer.is_some())
+            .field("deep", &self.deep.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -146,6 +150,17 @@ impl ExecutorBuilder {
         self
     }
 
+    /// Sets a reader with raised limits (deeper walk, more nodes, a longer
+    /// budget) for a step's check. When the check's own read was partial
+    /// and the postcondition could not be told on it, nor on the front
+    /// window alone, the step reads once more through this reader, before
+    /// its timeout. Without one, such a step ends delivered but not
+    /// verified ([`crate::StepOutcome::unverified`]).
+    pub fn deep_source(mut self, deep: Arc<dyn AxSource>) -> Self {
+        self.exec.deep = Some(deep);
+        self
+    }
+
     /// Sets the durations.
     pub fn config(mut self, config: ExecConfig) -> Self {
         self.exec.config = config;
@@ -183,6 +198,7 @@ impl Executor {
                 frames: None,
                 pixel_route: false,
                 pointer: None,
+                deep: None,
                 mode: ExecMode::default(),
                 speed: SpeedMode::default(),
                 config: ExecConfig::default(),

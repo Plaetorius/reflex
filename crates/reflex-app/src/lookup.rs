@@ -41,7 +41,9 @@ pub fn open_verbs() -> &'static [&'static str] {
 
 /// The app name of an open request: the text after one of the
 /// [`open_verbs`], when the text starts with one and something follows.
-/// Nothing else is an open request (never "quit X" or "close X").
+/// Nothing else is an open request (never "quit X" or "close X"), nor is
+/// one whose rest names a place inside an app ("show the folders in apple
+/// notes": a thing "in" or "on" something is not an app's name).
 pub fn open_query(text: &str) -> Option<String> {
     let lower = text.trim().to_lowercase();
     open_verbs().iter().find_map(|v| {
@@ -53,7 +55,11 @@ pub fn open_query(text: &str) -> Option<String> {
             .trim()
             .trim_end_matches(|c: char| c.is_ascii_punctuation())
             .trim();
-        (!rest.is_empty()).then(|| rest.to_owned())
+        let inside = rest
+            .split_whitespace()
+            .skip(1)
+            .any(|w| matches!(w, "in" | "on" | "inside" | "within"));
+        (!rest.is_empty() && !inside).then(|| rest.to_owned())
     })
 }
 
@@ -79,5 +85,7 @@ mod tests {
         assert_eq!(open_query("close zed"), None);
         assert_eq!(open_query("opener zed"), None);
         assert_eq!(open_query("send hello to maria"), None);
+        assert_eq!(open_query("show the folders in apple notes"), None);
+        assert_eq!(open_query("open the photo on my desktop"), None);
     }
 }

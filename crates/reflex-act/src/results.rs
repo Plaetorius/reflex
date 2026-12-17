@@ -10,6 +10,13 @@ use std::time::Duration;
 /// Marker that replaces revealed text.
 pub(crate) const REDACTED: &str = "<redacted>";
 
+/// How [`StepOutcome::feedback`] starts a check failure that is not one:
+/// the input was delivered, but the postcondition could not be told on any
+/// read of the app (each was partial). A planner reads it as "delivered,
+/// not verified", never as "the step did not work". `reflex-plan` keeps
+/// the same text.
+pub const DELIVERED_UNVERIFIED: &str = "delivered; the check could not be read: ";
+
 /// How one step ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepStatus {
@@ -63,6 +70,13 @@ pub struct StepOutcome {
     /// read until the step's timeout (it did not answer, was not
     /// registered, had no window): the outcome kind `app_unreachable`.
     pub unreadable: bool,
+    /// True when the input was delivered but the check could not be told:
+    /// every read at the timeout was partial and left the postcondition
+    /// unknown, on the whole tree and on its front window, also after the
+    /// deeper re-read when there is one. The status stays
+    /// [`StepStatus::CheckFailed`] (a routine stops there as before); the
+    /// planner's feedback starts with [`DELIVERED_UNVERIFIED`].
+    pub unverified: bool,
     /// The timeout the checker was given, when it was asked to wait.
     pub check_timeout: Option<Duration>,
     /// Time spent paused because the user was active (drive mode). Not part
@@ -200,7 +214,8 @@ impl StepOutcome {
     /// The feedback to hand back to a planner for this step.
     ///
     /// `Done` is `Ok`, `DryRun` is `NotRun`, `NotConfirmed` is
-    /// `NotConfirmed`, `CheckFailed` carries its explanation, `Stopped` is
+    /// `NotConfirmed`, `CheckFailed` carries its explanation (after
+    /// [`DELIVERED_UNVERIFIED`] when the step is [`StepOutcome::unverified`]), `Stopped` is
     /// `Stop`. A failure is `Stop` when it is a live-mode refusal (no kill
     /// switch, no accessibility permission), since the next step would hit
     /// the same wall, and otherwise `CheckFailed` with the error text, so
@@ -210,6 +225,9 @@ impl StepOutcome {
             StepStatus::Done | StepStatus::Skipped => Feedback::Ok,
             StepStatus::DryRun => Feedback::NotRun,
             StepStatus::NotConfirmed => Feedback::NotConfirmed,
+            StepStatus::CheckFailed { explanation } if self.unverified => {
+                Feedback::CheckFailed(format!("{DELIVERED_UNVERIFIED}{explanation}"))
+            }
             StepStatus::CheckFailed { explanation } => Feedback::CheckFailed(explanation.clone()),
             StepStatus::Stopped => Feedback::Stop,
             StepStatus::Failed(e) if e.is_refusal() => Feedback::Stop,

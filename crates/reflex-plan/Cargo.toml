@@ -31,6 +31,8 @@ openai = ["dep:ureq"]
 fixture-app.workspace = true
 # The deterministic safety gate, for the end-to-end step loop test.
 reflex-gate.workspace = true
+# The executor, for the "delivered, not verified" test through its fakes.
+reflex-act.workspace = true
 
 [[example]]
 name = "ask"

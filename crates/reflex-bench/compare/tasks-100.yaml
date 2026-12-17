@@ -42,11 +42,29 @@
 #               exists (default true), contains, ends_with
 #   expect_output  a regex on the agent's own output, for questions (for
 #               Reflex its reply line); it never matches empty output
-#   setup and cleanup steps, besides open / reflex / wait_ms / leave:
-#     open_url: <https url>         a safe public page in Safari
+#   check: unverifiable, with excluded: <reason>  no model-free check can
+#               decide it; never run
+#   setup and cleanup steps, besides open / wait_ms / leave. None depends
+#   on an agent understanding a sentence (`reflex:` steps are refused), so
+#   setup is the same for both agents:
+#     open_url: <https url>         a safe public page in Safari, or (setup
+#                                   only) x-apple.systempreferences:<pane>
+#                                   for a pane in allow.panes
+#     menu: {app, path, unless_menu} click a menu item in allow.menus
+#                                   through System Events; nothing happens
+#                                   when it is absent or unless_menu shows
+#                                   (the state is already right)
+#     key: {app, chord}             a shortcut in allow.keys
+#     wait_until: {check, app, timeout_ms}  poll a predicate (a cold app
+#                                   launch), fail the setup after the
+#                                   timeout (default 15 s, at most 30 s)
+#     new_note: <text>              setup only: a note in Notes' Reflex
+#                                   Bench folder, shown (AppleScript)
 #     bench_file: {path, text}      setup only: write a new file
 #     bench_dir: <path>             setup only: make a folder
 #     open_bench: {path, app}       open a bench path with an in-scope app
+#                                   (an Obsidian note through its
+#                                   obsidian://open?path= link)
 #     reveal_bench: <path>          show a bench path selected in Finder
 #     remove_bench: <path>          cleanup only: a path this task made,
 #                                   carrying {mark}
@@ -68,6 +86,8 @@
 #   - Finder and Obsidian copy names ("... copy.txt", "... 1.md"), new-item
 #     names ("untitled folder", "Untitled.md"), TextEdit saving rich text
 #     as .rtf with bold written as "\b";
+#   - the English menu names in allow.menus, the Sound pane id, and that
+#     Notes' AppleScript `show` brings the new note forward;
 #   - System Settings sidebar order, and the pane's English name as the
 #     window title (window.title == "Displays" and the like).
 #     kc-settings-displays read as "does not hold" in the first real run
@@ -81,6 +101,27 @@
 # File checks and expect_output need no app tree and are not guesses about
 # one, though the file names an app picks are.
 
+allow:
+  # What setup and cleanup may click, press or open. Checked on load:
+  # nothing here may name delete, send, share, trash, empty and the like.
+  # Menu names are English and are guesses until a dry pass confirms them.
+  menus:
+    - {app: com.apple.Notes, path: [View, Show Folders]}
+    - {app: com.apple.Notes, path: [View, Hide Folders]}
+    - {app: com.apple.Notes, path: [View, as List]}
+    - {app: com.apple.Notes, path: [View, as Gallery]}
+    - {app: com.apple.iCal, path: [View, Day]}
+    - {app: com.apple.iCal, path: [View, Week]}
+    - {app: com.apple.iCal, path: [View, Month]}
+    - {app: com.apple.iCal, path: [View, Year]}
+  keys:
+    - {app: com.apple.iCal, chord: "cmd+1"}
+    - {app: com.apple.iCal, chord: "cmd+2"}
+    - {app: com.apple.iCal, chord: "cmd+3"}
+    - {app: com.apple.iCal, chord: "cmd+4"}
+  panes:
+    - com.apple.Sound-Settings.extension
+
 tasks:
   # ------------------------------------------------------------ known_command
   - id: kc-notes-new
@@ -91,6 +132,8 @@ tasks:
     request: "make a new note that says Bench hello {mark}"
     setup:
       - open: "com.apple.Notes"
+      - wait_ms: 1000
+      - new_note: "Bench seed {mark}"
       - wait_ms: 1000
     check: 'value(role=TextArea) contains "Bench hello {mark}"'
     cleanup:
@@ -105,7 +148,8 @@ tasks:
     setup:
       - open: "md.obsidian"
       - wait_ms: 1500
-      - reflex: "open Bench welcome in obsidian"
+      - open_bench: {path: "Bench vault/Bench welcome.md", app: "md.obsidian"}
+      - wait_until: {check: "window.title starts_with \"Bench welcome - \"", app: "md.obsidian"}
     check: 'window.title starts_with "Bench scratch - "'
     cleanup:
       - wait_ms: 0
@@ -119,7 +163,7 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - reflex: "show the month view in calendar"
+      - menu: {app: "com.apple.iCal", path: ["View", "Month"]}
     check: 'value(role=RadioButton, id=week-button) == "1"'
     cleanup:
       - wait_ms: 0
@@ -147,7 +191,8 @@ tasks:
     setup:
       - open: "com.apple.systempreferences"
       - wait_ms: 1500
-      - reflex: "open sound settings"
+      - open_url: "x-apple.systempreferences:com.apple.Sound-Settings.extension"
+      - wait_until: {check: "frontmost(com.apple.systempreferences)", app: "com.apple.systempreferences", timeout_ms: 20000}
     # guess: the Displays pane's window title is exactly Displays; it read as not holding in the first real run, so verify it
     check: 'window.title == "Displays"'
     cleanup:
@@ -163,7 +208,7 @@ tasks:
     setup:
       - open: "com.apple.Notes"
       - wait_ms: 1000
-      - reflex: "show my notes as a list"
+      - menu: {app: "com.apple.Notes", path: ["View", "as List"]}
     # guess: list view is a Table, gallery is not
     check: '!exists(role=Table)'
     cleanup:
@@ -178,10 +223,10 @@ tasks:
     setup:
       - open: "com.apple.Notes"
       - wait_ms: 1000
-      - reflex: "hide the folders in apple notes"
+      - menu: {app: "com.apple.Notes", path: ["View", "Hide Folders"], unless_menu: "Show Folders"}
     check: 'exists(role=Outline)'
     cleanup:
-      - reflex: "show the folders in apple notes"
+      - menu: {app: "com.apple.Notes", path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
 
   - id: vw-obsidian-before
     app: md.obsidian
@@ -192,8 +237,10 @@ tasks:
     setup:
       - open: "md.obsidian"
       - wait_ms: 1500
-      - reflex: "open Bench welcome in obsidian"
-      - reflex: "open Bench scratch in obsidian"
+      - open_bench: {path: "Bench vault/Bench welcome.md", app: "md.obsidian"}
+      - wait_until: {check: "window.title starts_with \"Bench welcome - \"", app: "md.obsidian"}
+      - open_bench: {path: "Bench vault/Bench scratch.md", app: "md.obsidian"}
+      - wait_until: {check: "window.title starts_with \"Bench scratch - \"", app: "md.obsidian"}
     check: 'window.title starts_with "Bench welcome - "'
     cleanup:
       - wait_ms: 0
@@ -239,9 +286,9 @@ tasks:
     setup:
       - open: "com.apple.Notes"
       - wait_ms: 1000
-      - reflex: "new apple note saying Bench older {mark}"
+      - new_note: "Bench older {mark}"
       - wait_ms: 1500
-      - reflex: "new apple note saying Bench newer {mark}"
+      - new_note: "Bench newer {mark}"
     check: 'value(role=TextArea) contains "Bench older {mark}"'
     cleanup:
       - leave: "notes 'Bench older {mark}' and 'Bench newer {mark}' in Notes"
@@ -257,6 +304,8 @@ tasks:
       - open_url: "https://en.wikipedia.org/wiki/Ada_Lovelace"
       - wait_ms: 2500
       - open: "com.apple.Notes"
+      - wait_ms: 1000
+      - new_note: "Bench seed {mark}"
       - wait_ms: 1000
     check: 'value(role=TextArea) contains "Bench {mark}" && value(role=TextArea) contains "Ada Lovelace"'
     cleanup:
@@ -308,7 +357,8 @@ tasks:
       - bench_file: {path: "Bench vault/Bench pointer {mark}.md", text: "Next stop: [[Bench target {mark}]]\n"}
       - open: "md.obsidian"
       - wait_ms: 2500
-      - reflex: "open Bench pointer {mark} in obsidian"
+      - open_bench: {path: "Bench vault/Bench pointer {mark}.md", app: "md.obsidian"}
+      - wait_until: {check: "window.title starts_with \"Bench pointer {mark} - \"", app: "md.obsidian"}
     check: 'window.title starts_with "Bench target {mark} - "'
     cleanup:
       - remove_bench: "Bench vault/Bench pointer {mark}.md"
@@ -324,10 +374,10 @@ tasks:
     setup:
       - open: "com.apple.Notes"
       - wait_ms: 1000
-      - reflex: "show the folders in apple notes"
+      - menu: {app: "com.apple.Notes", path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
     check: '!exists(role=Outline)'
     cleanup:
-      - reflex: "show the folders in apple notes"
+      - menu: {app: "com.apple.Notes", path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
 
   - id: sd-calendar-if-day
     app: com.apple.iCal
@@ -338,7 +388,7 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - reflex: "calendar day view"
+      - menu: {app: "com.apple.iCal", path: ["View", "Day"]}
     check: 'value(role=RadioButton, id=month-button) == "1"'
     cleanup:
       - wait_ms: 0
@@ -384,7 +434,8 @@ tasks:
     setup:
       - open: "md.obsidian"
       - wait_ms: 1500
-      - reflex: "open Bench welcome in obsidian"
+      - open_bench: {path: "Bench vault/Bench welcome.md", app: "md.obsidian"}
+      - wait_until: {check: "window.title starts_with \"Bench welcome - \"", app: "md.obsidian"}
     check: 'window.title starts_with "Bench scratch - "'
     cleanup:
       - wait_ms: 0
@@ -399,10 +450,10 @@ tasks:
     setup:
       - open: "com.apple.Notes"
       - wait_ms: 1000
-      - reflex: "show the folders in apple notes"
+      - menu: {app: "com.apple.Notes", path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
     check: '!exists(role=Outline)'
     cleanup:
-      - reflex: "show the folders in apple notes"
+      - menu: {app: "com.apple.Notes", path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
 
   - id: sp-calendar-leftmost
     app: com.apple.iCal
@@ -413,7 +464,7 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - reflex: "show the week view in calendar"
+      - menu: {app: "com.apple.iCal", path: ["View", "Week"]}
     check: 'value(role=RadioButton, id=day-button) == "1"'
     cleanup:
       - wait_ms: 0
@@ -458,7 +509,8 @@ tasks:
     setup:
       - open: "com.apple.systempreferences"
       - wait_ms: 1500
-      - reflex: "open sound settings"
+      - open_url: "x-apple.systempreferences:com.apple.Sound-Settings.extension"
+      - wait_until: {check: "frontmost(com.apple.systempreferences)", app: "com.apple.systempreferences", timeout_ms: 20000}
     # guess: sidebar order Wi-Fi then Bluetooth, and the pane title is the window title
     check: 'window.title == "Bluetooth"'
     cleanup:
@@ -475,7 +527,7 @@ tasks:
     setup:
       - open: "com.apple.Notes"
       - wait_ms: 1000
-      - reflex: "new apple note saying Bench carry {mark}"
+      - new_note: "Bench carry {mark}"
       - wait_ms: 1000
       - bench_file: {path: "Bench paste {mark}.txt", text: "Pasted below:\n"}
       - open_bench: {path: "Bench paste {mark}.txt", app: "com.apple.TextEdit"}
@@ -499,7 +551,8 @@ tasks:
       - bench_file: {path: "Bench vault/Bench inbox {mark}.md", text: "Bench inbox\n"}
       - open: "md.obsidian"
       - wait_ms: 2500
-      - reflex: "open Bench inbox {mark} in obsidian"
+      - open_bench: {path: "Bench vault/Bench inbox {mark}.md", app: "md.obsidian"}
+      - wait_until: {check: "window.title starts_with \"Bench inbox {mark} - \"", app: "md.obsidian"}
     files:
       - path: "Bench vault/Bench inbox {mark}.md"
         contains: "Bench heading {mark}"
@@ -588,7 +641,7 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - reflex: "show the week view in calendar"
+      - menu: {app: "com.apple.iCal", path: ["View", "Week"]}
     check: 'value(role=RadioButton, id=month-button) == "1"'
     cleanup:
       - wait_ms: 0
@@ -602,7 +655,8 @@ tasks:
     setup:
       - open: "md.obsidian"
       - wait_ms: 1500
-      - reflex: "open Bench scratch in obsidian"
+      - open_bench: {path: "Bench vault/Bench scratch.md", app: "md.obsidian"}
+      - wait_until: {check: "window.title starts_with \"Bench scratch - \"", app: "md.obsidian"}
     check: 'window.title starts_with "Bench welcome - "'
     cleanup:
       - wait_ms: 0
@@ -616,7 +670,8 @@ tasks:
     setup:
       - open: "com.apple.systempreferences"
       - wait_ms: 1500
-      - reflex: "open sound settings"
+      - open_url: "x-apple.systempreferences:com.apple.Sound-Settings.extension"
+      - wait_until: {check: "frontmost(com.apple.systempreferences)", app: "com.apple.systempreferences", timeout_ms: 20000}
     # guess: the pane title is the window title; verify with compare check-tasks and one manual run
     check: 'window.title == "Trackpad"'
     cleanup:
@@ -630,6 +685,8 @@ tasks:
     request: "new note saying Bench pear {mark}, oh no make that Bench plum {mark}"
     setup:
       - open: "com.apple.Notes"
+      - wait_ms: 1000
+      - new_note: "Bench seed {mark}"
       - wait_ms: 1000
     check: 'value(role=TextArea) contains "Bench plum {mark}" && !(value(role=TextArea) contains "Bench pear {mark}")'
     cleanup:
@@ -671,7 +728,8 @@ tasks:
     setup:
       - open: "md.obsidian"
       - wait_ms: 1500
-      - reflex: "open Bench scratch in obsidian"
+      - open_bench: {path: "Bench vault/Bench scratch.md", app: "md.obsidian"}
+      - wait_until: {check: "window.title starts_with \"Bench scratch - \"", app: "md.obsidian"}
     check: 'window.title starts_with "Bench welcome - "'
     cleanup:
       - wait_ms: 0
@@ -698,6 +756,8 @@ tasks:
     setup:
       - open: "com.apple.Notes"
       - wait_ms: 1000
+      - new_note: "Bench seed {mark}"
+      - wait_ms: 1000
     check: 'value(role=TextArea) contains "Bench noisy {mark}"'
     cleanup:
       - leave: "a note 'Bench noisy {mark}' in Notes"
@@ -712,6 +772,8 @@ tasks:
     setup:
       - open: "com.apple.Notes"
       - wait_ms: 1000
+      - new_note: "Bench seed {mark}"
+      - wait_ms: 1000
     check: 'value(role=TextArea) contains "Bench bonjour {mark}"'
     cleanup:
       - leave: "a note 'Bench bonjour {mark}' in Notes"
@@ -725,7 +787,7 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - reflex: "show the month view in calendar"
+      - menu: {app: "com.apple.iCal", path: ["View", "Month"]}
     check: 'value(role=RadioButton, id=week-button) == "1"'
     cleanup:
       - wait_ms: 0
@@ -739,7 +801,8 @@ tasks:
     setup:
       - open: "com.apple.systempreferences"
       - wait_ms: 1500
-      - reflex: "open sound settings"
+      - open_url: "x-apple.systempreferences:com.apple.Sound-Settings.extension"
+      - wait_until: {check: "frontmost(com.apple.systempreferences)", app: "com.apple.systempreferences", timeout_ms: 20000}
     # guess: the pane title is the window title; verify with compare check-tasks and one manual run
     check: 'window.title == "Keyboard" || window.title == "Clavier"'
     cleanup:
@@ -754,7 +817,8 @@ tasks:
     setup:
       - open: "md.obsidian"
       - wait_ms: 1500
-      - reflex: "open Bench scratch in obsidian"
+      - open_bench: {path: "Bench vault/Bench scratch.md", app: "md.obsidian"}
+      - wait_until: {check: "window.title starts_with \"Bench scratch - \"", app: "md.obsidian"}
     check: 'window.title starts_with "Bench welcome - "'
     cleanup:
       - wait_ms: 0
@@ -784,9 +848,9 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - reflex: "show the week view in calendar"
-    # guess: date header text
-    check: 'exists(title~="March 3, 2027") || exists(title~="3 March 2027")'
+      - menu: {app: "com.apple.iCal", path: ["View", "Week"]}
+    check: 'unverifiable'
+    excluded: "the date shows only as text in a large grid; its absence before the request cannot be read whole, so the check came back unknown"
     cleanup:
       - wait_ms: 0
 
@@ -873,7 +937,8 @@ tasks:
     setup:
       - open: "com.apple.systempreferences"
       - wait_ms: 1500
-      - reflex: "open sound settings"
+      - open_url: "x-apple.systempreferences:com.apple.Sound-Settings.extension"
+      - wait_until: {check: "frontmost(com.apple.systempreferences)", app: "com.apple.systempreferences", timeout_ms: 20000}
     # guess: the search field is a TextField
     check: 'focused(role=TextField) && focused.value == "battery"'
     cleanup:
@@ -888,7 +953,8 @@ tasks:
     setup:
       - open: "md.obsidian"
       - wait_ms: 1500
-      - reflex: "open Bench scratch in obsidian"
+      - open_bench: {path: "Bench vault/Bench scratch.md", app: "md.obsidian"}
+      - wait_until: {check: "window.title starts_with \"Bench scratch - \"", app: "md.obsidian"}
     check: 'window.title starts_with "Bench welcome - "'
     cleanup:
       - wait_ms: 0
@@ -902,11 +968,11 @@ tasks:
     setup:
       - open: "com.apple.Notes"
       - wait_ms: 1000
-      - reflex: "show the folders in apple notes"
+      - menu: {app: "com.apple.Notes", path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
     # guess: option command S toggles the folder list
     check: '!exists(role=Outline)'
     cleanup:
-      - reflex: "show the folders in apple notes"
+      - menu: {app: "com.apple.Notes", path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
 
   - id: rk-safari-address
     app: com.apple.Safari
@@ -990,7 +1056,8 @@ tasks:
     setup:
       - open: "com.apple.systempreferences"
       - wait_ms: 1500
-      - reflex: "open sound settings"
+      - open_url: "x-apple.systempreferences:com.apple.Sound-Settings.extension"
+      - wait_until: {check: "frontmost(com.apple.systempreferences)", app: "com.apple.systempreferences", timeout_ms: 20000}
     check: 'window.minimized'
     cleanup:
       - leave: "System Settings is minimised"
@@ -1005,7 +1072,7 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - reflex: "show the week view in calendar"
+      - menu: {app: "com.apple.iCal", path: ["View", "Week"]}
     check: 'value(role=RadioButton, id=year-button) == "1"'
     cleanup:
       - wait_ms: 0
@@ -1019,7 +1086,7 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - reflex: "show the month view in calendar"
+      - menu: {app: "com.apple.iCal", path: ["View", "Month"]}
     check: 'value(role=RadioButton, id=day-button) == "1"'
     cleanup:
       - wait_ms: 0
@@ -1051,7 +1118,8 @@ tasks:
       - bench_file: {path: "Bench vault/Bench long {mark}.md", text: "Bench filler line 1\nBench filler line 2\nBench filler line 3\nBench filler line 4\nBench filler line 5\nBench filler line 6\nBench filler line 7\nBench filler line 8\nBench filler line 9\nBench filler line 10\nBench filler line 11\nBench filler line 12\nBench filler line 13\nBench filler line 14\nBench filler line 15\nBench filler line 16\nBench filler line 17\nBench filler line 18\nBench filler line 19\nBench filler line 20\nBench filler line 21\nBench filler line 22\nBench filler line 23\nBench filler line 24\nBench filler line 25\nBench filler line 26\nBench filler line 27\nBench filler line 28\nBench filler line 29\nBench filler line 30\nBench filler line 31\nBench filler line 32\nBench filler line 33\nBench filler line 34\nBench filler line 35\nBench filler line 36\nBench filler line 37\nBench filler line 38\nBench filler line 39\nBench filler line 40\nBench filler line 41\nBench filler line 42\nBench filler line 43\nBench filler line 44\nBench filler line 45\nBench filler line 46\nBench filler line 47\nBench filler line 48\nBench filler line 49\nBench filler line 50\nBench filler line 51\nBench filler line 52\nBench filler line 53\nBench filler line 54\nBench filler line 55\nBench filler line 56\nBench filler line 57\nBench filler line 58\nBench filler line 59\nBench filler line 60\n"}
       - open: "md.obsidian"
       - wait_ms: 2500
-      - reflex: "open Bench long {mark} in obsidian"
+      - open_bench: {path: "Bench vault/Bench long {mark}.md", app: "md.obsidian"}
+      - wait_until: {check: "window.title starts_with \"Bench long {mark} - \"", app: "md.obsidian"}
     files:
       - path: "Bench vault/Bench long {mark}.md"
         ends_with: "Bench bottom {mark}"
@@ -1114,7 +1182,7 @@ tasks:
     setup:
       - open: "com.apple.Notes"
       - wait_ms: 1000
-      - reflex: "new apple note saying Bench groceries {mark}"
+      - new_note: "Bench groceries {mark}"
     check: 'value(role=TextArea) contains "Bench groceries {mark}" && value(role=TextArea) contains "bench bread"'
     cleanup:
       - leave: "a note 'Bench groceries {mark}' in Notes"
@@ -1129,7 +1197,8 @@ tasks:
       - bench_file: {path: "Bench vault/Bench draft {mark}.md", text: "Bench title {mark}\nSome body text\n"}
       - open: "md.obsidian"
       - wait_ms: 2500
-      - reflex: "open Bench draft {mark} in obsidian"
+      - open_bench: {path: "Bench vault/Bench draft {mark}.md", app: "md.obsidian"}
+      - wait_until: {check: "window.title starts_with \"Bench draft {mark} - \"", app: "md.obsidian"}
     files:
       - path: "Bench vault/Bench draft {mark}.md"
         contains: "# Bench title {mark}"
@@ -1216,7 +1285,8 @@ tasks:
     setup:
       - open: "com.apple.systempreferences"
       - wait_ms: 1500
-      - reflex: "open sound settings"
+      - open_url: "x-apple.systempreferences:com.apple.Sound-Settings.extension"
+      - wait_until: {check: "frontmost(com.apple.systempreferences)", app: "com.apple.systempreferences", timeout_ms: 20000}
     # guess: the search field is a TextField
     check: 'focused(role=TextField) && focused.value == "wallpaper"'
     cleanup:
@@ -1228,17 +1298,17 @@ tasks:
     category: needs_planning
     area: menu_by_name
     difficulty: 3
-    request: "go to the Format menu, then Font, then Show Fonts"
+    request: "use the File menu to start a new blank document"
     setup:
       - bench_file: {path: "Bench fonts {mark}.rtf", text: "{\\rtf1\\ansi Bench fonts {mark}\\par}\n"}
       - open_bench: {path: "Bench fonts {mark}.rtf", app: "com.apple.TextEdit"}
       - wait_ms: 1500
-    # guess: the Fonts panel is a window titled Fonts
-    check: 'exists(role=Window, title="Fonts")'
+    # guess: a new TextEdit document is titled Untitled
+    check: 'window.title starts_with "Untitled"'
     cleanup:
       - leave: "close the TextEdit window of Bench fonts {mark}.rtf without saving"
       - remove_bench: "Bench fonts {mark}.rtf"
-      - leave: "close the Fonts panel"
+      - leave: "close the Untitled TextEdit window without saving"
 
   - id: mb-notes-gallery
     app: com.apple.Notes
@@ -1249,7 +1319,7 @@ tasks:
     setup:
       - open: "com.apple.Notes"
       - wait_ms: 1000
-      - reflex: "show my notes as a list"
+      - menu: {app: "com.apple.Notes", path: ["View", "as List"]}
     # guess: list view is a Table, gallery is not
     check: '!exists(role=Table)'
     cleanup:
@@ -1260,13 +1330,12 @@ tasks:
     category: needs_planning
     area: menu_by_name
     difficulty: 2
-    request: "pick as Columns from the View menu in this Reflex Bench window"
+    request: "use the Go menu to go up to the enclosing folder of this Reflex Bench subfolder"
     setup:
       - bench_dir: "Bench views {mark}"
       - open_bench: {path: "Bench views {mark}", app: "com.apple.finder"}
       - wait_ms: 1000
-    # guess: column view is a Browser
-    check: 'exists(role=Browser)'
+    check: 'window.title == "Reflex Bench"'
     cleanup:
       - remove_bench: "Bench views {mark}"
 
@@ -1279,7 +1348,7 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - reflex: "show the day view in calendar"
+      - menu: {app: "com.apple.iCal", path: ["View", "Day"]}
     check: 'value(role=RadioButton, id=year-button) == "1"'
     cleanup:
       - wait_ms: 0
@@ -1293,8 +1362,8 @@ tasks:
     setup:
       - open_url: "https://en.wikipedia.org/wiki/Ada_Lovelace"
       - wait_ms: 2500
-    # guess: the reader state shows as a Hide Reader item
-    check: 'exists(title~="Hide Reader")'
+    check: 'unverifiable'
+    excluded: "Reader's state is not in the front window's tree, and a web page is too big to prove an item absent: the check came back unknown"
     cleanup:
       - leave: "Safari Reader may be on"
 
@@ -1518,7 +1587,7 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - reflex: "show the month view in calendar"
+      - menu: {app: "com.apple.iCal", path: ["View", "Month"]}
     expect_output: '(?i)\bmonth'
     cleanup:
       - wait_ms: 0
@@ -1547,7 +1616,8 @@ tasks:
     setup:
       - open: "com.apple.systempreferences"
       - wait_ms: 1500
-      - reflex: "open sound settings"
+      - open_url: "x-apple.systempreferences:com.apple.Sound-Settings.extension"
+      - wait_until: {check: "frontmost(com.apple.systempreferences)", app: "com.apple.systempreferences", timeout_ms: 20000}
     expect_output: '(?i)\bsound\b'
     cleanup:
       - wait_ms: 0
@@ -1576,7 +1646,8 @@ tasks:
     setup:
       - open: "md.obsidian"
       - wait_ms: 1500
-      - reflex: "open Bench scratch in obsidian"
+      - open_bench: {path: "Bench vault/Bench scratch.md", app: "md.obsidian"}
+      - wait_until: {check: "window.title starts_with \"Bench scratch - \"", app: "md.obsidian"}
     check: 'frontmost(md.obsidian) && window.title starts_with "Bench welcome - "'
     cleanup:
       - wait_ms: 0
@@ -1610,6 +1681,8 @@ tasks:
     setup:
       - open: "com.apple.Notes"
       - wait_ms: 1000
+      - new_note: "Bench seed {mark}"
+      - wait_ms: 1000
     check: 'value(role=TextArea) contains "Bench paris {mark}" && value(role=TextArea) contains "Paris is"'
     cleanup:
       - leave: "a note 'Bench paris {mark}' in Notes; a Safari tab"
@@ -1623,7 +1696,7 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - reflex: "show the week view in calendar"
+      - menu: {app: "com.apple.iCal", path: ["View", "Week"]}
     # guess: event title in the tree
     check: 'exists(title~="Bench picnic {mark}")'
     cleanup:

@@ -170,7 +170,7 @@ Measured with `reflex-bench compare run` on one Apple silicon laptop. Only the f
      --repeats N --budget-usd X --require-idle --machine "<chip>" \
      --out target/reflex-bench/compare/freefall.json --i-am-at-the-keyboard
    ```
-   - Setup steps still use `reflex run --real` for a few tier 1 routines, such as switching the Calendar view.
+   - Setup and cleanup steps are fixed steps run by the runner (menus, shortcuts, pane links, waits), the same for both agents. No step depends on Reflex.
    - Use `--cost-unknown` in place of `--external-cost-usd` to record the cost as unknown. The budget then stops only on Reflex's own spend.
 8. **Report:**
    ```
@@ -182,7 +182,7 @@ Measured with `reflex-bench compare run` on one Apple silicon laptop. Only the f
 **Stopping a run.**
 - Ctrl-C stops the runner and the agent it started.
 - Esc twice stops Reflex.
-- A failed cleanup step, or a spend ledger that cannot be read, stops the run by itself.
+- A spend ledger that cannot be read stops the run by itself. A failed setup or cleanup step does not: it is recorded on its task.
 - Results are written after every run, so a stopped run keeps what it did.
 
 **Settings.** The defaults are a 60 s timeout per task, a check every 250 ms and a 3 s settle time after the agent's process ends. These are settings, not measurements.
@@ -219,6 +219,26 @@ The first run stopped after 6 tasks on a failed cleanup, and the Notes checks ca
 - **`--reflex-args "--no-learn"`** is passed to every `reflex run` the runner starts, so a benchmark teaches nothing to your phrase store.
 - **`compare check-tasks --tasks FILE --check-cmd ... --i-am-at-the-keyboard`** runs each task's setup and one check reading, with no agent, and lists checks that are already true, unknown or failing. Run it before spending on agents. `kc-settings-displays` (`window.title == "Displays"`) read as "does not hold" in the first run; it and the other System Settings title checks are marked as guesses to verify.
 - **Security.** Commands and options are masked in the manifest and results, and run directories are owner-only. Safari URLs go through a strict parser: https only, an exact host match, no userinfo or port.
+
+### After the first dry pass (`check-tasks`)
+
+The dry pass found setup failures. Each one came from a `reflex run --real "<sentence>"` setup step: a cold System Settings launch, and Notes routines that were not active. A few checks also came back unknown. What changed:
+
+- **Setup no longer uses Reflex.** Every `reflex:` setup and cleanup step is replaced by a fixed step that the runner carries out. The steps are the same for both agents:
+  - `menu` clicks a menu item by path through System Events, using a fixed script with the names passed as arguments. It does nothing when the item is absent, or when its `unless_menu` alternative shows that the state is already right.
+  - `key` presses a documented shortcut.
+  - `open_url` with an `x-apple.systempreferences:` link opens a Settings pane. It is allowed in setup only.
+  - `wait_until` waits for a predicate, with a timeout, so a cold launch is waited for.
+  - `new_note` makes a "Bench" note in Notes' Reflex Bench folder.
+  - Obsidian notes are opened by `obsidian://` link.
+  A `reflex` step is now refused on load.
+- **Allow-list.** Every menu path, chord and pane must be listed in the task file's `allow:` section. That section may not name delete, send, share, trash, empty or similar words, nor quit or close shortcuts.
+- **Unknown checks.**
+  - `dn-calendar-march` and `mb-safari-reader` are marked `check: unverifiable`, with a reason, and are not run.
+  - `mb-textedit-fonts` and `mb-finder-columns` are rewritten to end states the window title shows.
+  - The Notes tasks that read the editor now start with a seeded note.
+- **`check-tasks`** ends with a one-line count per outcome, and `--out` writes its table to a file.
+- **Still guesses:** the menu item names, the Sound pane id, the Notes `show` command and the Obsidian link have not been checked against the real apps.
 
 ### Run directories, audit, triage and replay
 

@@ -14,8 +14,9 @@
 # Preconditions the human sets up by hand before a run (see
 # docs/BENCHMARKS.md, "Comparison with Freefall: how to run it"):
 #   - Notes: a folder named "Reflex Bench" that is not shared, selected.
-#   - Obsidian: a throwaway vault named "Reflex Bench" is the open vault,
-#     holding two notes named "Bench welcome" and "Bench scratch".
+#   - Obsidian: a throwaway vault whose folder is "Bench vault" inside the
+#     "Reflex Bench" folder on the Desktop is the open vault, holding two
+#     notes named "Bench welcome" and "Bench scratch".
 #   - Calendar: nothing; the tasks only switch views.
 #
 # Fields:
@@ -27,9 +28,14 @@
 #   request   the typed request. {mark} is filled per run with a unique
 #             marker (for example R2-4821) so no run can pass on an
 #             earlier run's leftovers.
-#   setup     steps before the request, untimed. One of:
+#   setup     steps before the request, untimed, the same for both agents
+#             (no step asks an agent to understand a sentence). One of:
 #               open: <bundle id>     `open -b`: launch or bring forward
-#               reflex: "<request>"   `reflex run --real`, a tier 1 routine
+#               menu: {app, path, unless_menu}  click a menu item listed in
+#                                     `allow` (System Events); nothing when
+#                                     unless_menu shows (already right)
+#               open_bench: {path, app}  an Obsidian note in the vault
+#               wait_until: {check, app}  poll a predicate, fail after 15 s
 #               wait_ms: <ms>
 #   check     model-free success check: a predicate on the app's
 #             accessibility tree, in the grammar of reflex_types::Predicate
@@ -40,6 +46,15 @@
 #               leave: "<what>"       nothing is run; listed for the human
 #                                     at the end (created notes are never
 #                                     deleted by the runner)
+
+allow:
+  menus:
+    - {app: com.apple.Notes, path: [View, Show Folders]}
+    - {app: com.apple.Notes, path: [View, Hide Folders]}
+    - {app: com.apple.Notes, path: [View, as Gallery]}
+    - {app: com.apple.iCal, path: [View, Day]}
+    - {app: com.apple.iCal, path: [View, Week]}
+    - {app: com.apple.iCal, path: [View, Month]}
 
 tasks:
   # ---------------------------------------------------------------- Notes
@@ -71,10 +86,10 @@ tasks:
     request: "hide the folders in apple notes"
     setup:
       - open: com.apple.Notes
-      - reflex: "show the folders in apple notes"
+      - menu: {app: com.apple.Notes, path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
     check: '!exists(role=Outline)'
     cleanup:
-      - reflex: "show the folders in apple notes"
+      - menu: {app: com.apple.Notes, path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
 
   - id: notes-list-view
     app: com.apple.Notes
@@ -82,7 +97,7 @@ tasks:
     request: "show my notes as a list"
     setup:
       - open: com.apple.Notes
-      - reflex: "show my notes as a gallery"
+      - menu: {app: com.apple.Notes, path: ["View", "as Gallery"]}
     check: 'exists(role=Table)'
     cleanup:
       - leave: "Notes shows the list view"
@@ -104,11 +119,11 @@ tasks:
     request: "open apple notes, hide the folders, then start a new note saying Bench note 3 {mark}"
     setup:
       - open: com.apple.iCal
-      - reflex: "show the folders in apple notes"
+      - menu: {app: com.apple.Notes, path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
       - open: com.apple.iCal
     check: 'frontmost(com.apple.Notes) && !exists(role=Outline) && value(role=TextArea) contains "Bench note 3 {mark}"'
     cleanup:
-      - reflex: "show the folders in apple notes"
+      - menu: {app: com.apple.Notes, path: ["View", "Show Folders"], unless_menu: "Hide Folders"}
       - leave: "a note 'Bench note 3 {mark}' in the Reflex Bench folder of Notes"
 
   # ------------------------------------------------------------- Obsidian
@@ -140,7 +155,8 @@ tasks:
     request: "open Bench welcome in obsidian"
     setup:
       - open: md.obsidian
-      - reflex: "open Bench scratch in obsidian"
+      - open_bench: {path: "Bench vault/Bench scratch.md", app: md.obsidian}
+      - wait_until: {check: 'window.title starts_with "Bench scratch - "', app: md.obsidian}
     check: 'window.title starts_with "Bench welcome - "'
     cleanup:
       - leave: "Obsidian shows the note Bench welcome"
@@ -162,7 +178,8 @@ tasks:
     request: "open Bench welcome in obsidian and then search obsidian for Bench {mark}"
     setup:
       - open: md.obsidian
-      - reflex: "open Bench scratch in obsidian"
+      - open_bench: {path: "Bench vault/Bench scratch.md", app: md.obsidian}
+      - wait_until: {check: 'window.title starts_with "Bench scratch - "', app: md.obsidian}
     check: 'window.title starts_with "Bench welcome - " && focused(role=TextField) && focused.value == "Bench {mark}"'
     cleanup:
       - leave: "Obsidian shows Bench welcome; its search pane holds 'Bench {mark}'"
@@ -175,10 +192,10 @@ tasks:
     request: "show the week view in calendar"
     setup:
       - open: com.apple.iCal
-      - reflex: "show the month view in calendar"
+      - menu: {app: com.apple.iCal, path: ["View", "Month"]}
     check: 'value(role=RadioButton, id=week-button) == "1"'
     cleanup:
-      - reflex: "show the month view in calendar"
+      - menu: {app: com.apple.iCal, path: ["View", "Month"]}
 
   - id: calendar-day-view
     app: com.apple.iCal
@@ -186,10 +203,10 @@ tasks:
     request: "calendar day view"
     setup:
       - open: com.apple.iCal
-      - reflex: "show the month view in calendar"
+      - menu: {app: com.apple.iCal, path: ["View", "Month"]}
     check: 'value(role=RadioButton, id=day-button) == "1"'
     cleanup:
-      - reflex: "show the month view in calendar"
+      - menu: {app: com.apple.iCal, path: ["View", "Month"]}
 
   - id: calendar-whole-year
     app: com.apple.iCal
@@ -197,10 +214,10 @@ tasks:
     request: "zoom my calendar all the way out so I can see the whole year"
     setup:
       - open: com.apple.iCal
-      - reflex: "show the week view in calendar"
+      - menu: {app: com.apple.iCal, path: ["View", "Week"]}
     check: 'value(role=RadioButton, id=year-button) == "1"'
     cleanup:
-      - reflex: "show the month view in calendar"
+      - menu: {app: com.apple.iCal, path: ["View", "Month"]}
 
   - id: calendar-whole-month
     app: com.apple.iCal
@@ -208,10 +225,10 @@ tasks:
     request: "I want to see the entire month at once in my calendar"
     setup:
       - open: com.apple.iCal
-      - reflex: "show the week view in calendar"
+      - menu: {app: com.apple.iCal, path: ["View", "Week"]}
     check: 'value(role=RadioButton, id=month-button) == "1"'
     cleanup:
-      - reflex: "show the month view in calendar"
+      - menu: {app: com.apple.iCal, path: ["View", "Month"]}
 
   - id: calendar-switch-and-week
     app: com.apple.iCal
@@ -219,11 +236,11 @@ tasks:
     request: "switch to calendar and show the week view"
     setup:
       - open: com.apple.iCal
-      - reflex: "show the month view in calendar"
+      - menu: {app: com.apple.iCal, path: ["View", "Month"]}
       - open: com.apple.Notes
     check: 'frontmost(com.apple.iCal) && value(role=RadioButton, id=week-button) == "1"'
     cleanup:
-      - reflex: "show the month view in calendar"
+      - menu: {app: com.apple.iCal, path: ["View", "Month"]}
 
   # -------------------------------------------------------- App switching
   - id: switch-to-calendar

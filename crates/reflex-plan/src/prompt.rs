@@ -878,6 +878,53 @@ pub fn feedback_text(
     t
 }
 
+/// How the executor's feedback starts for a step that was delivered but
+/// whose check could not be read (every read was partial): the same text
+/// as `reflex_act::DELIVERED_UNVERIFIED`. Not a failed check: the input
+/// was sent.
+pub const DELIVERED_UNVERIFIED: &str = "delivered; the check could not be read: ";
+
+/// The rest of a "delivered, not verified" feedback (what was expected and
+/// what was read), or `None` for any other feedback.
+pub fn delivered_unverified(why: &str) -> Option<&str> {
+    why.strip_prefix(DELIVERED_UNVERIFIED)
+}
+
+/// The text sent after a step that was delivered but whose check could not
+/// be read, with the fresh tree: the model is told the input was sent, so
+/// it does not send it again as if it had failed.
+pub fn unverified_text(
+    step_index: usize,
+    seen: &str,
+    fresh_tree: Option<&AxTree>,
+    now_unix_ms: u64,
+    limits: TurnLimits,
+) -> String {
+    let mut t = format!(
+        "[feedback] step {step_index} at {now_unix_ms} Unix ms: delivered; the check could not \
+         be read. The input was sent, but no read of the app could tell whether it took effect. \
+         Do not send the same step again unless the fresh tree shows it did not apply. What was \
+         expected and what was read:\n"
+    );
+    t.push_str(&untrusted_block("check", seen, limits.block_bytes));
+    match fresh_tree {
+        Some(tree) => {
+            t.push_str(&format!(
+                "FRESH ACCESSIBILITY TREE (captured {} Unix ms):\n",
+                tree.captured_unix_ms
+            ));
+            t.push_str(&untrusted_block(
+                "tree",
+                &limits.render(tree, &[]),
+                limits.block_bytes,
+            ));
+        }
+        None => t.push_str("FRESH ACCESSIBILITY TREE: not available\n"),
+    }
+    t.push_str("Continue from this state: the next step, or done when the goal holds.\n");
+    t
+}
+
 /// The text sent when the model wrote `done` (or ran out of steps) and the
 /// goal predicate does not hold on a fresh tree. `seen` is the evaluator's
 /// explanation; it comes from the screen, so it goes in an untrusted block.

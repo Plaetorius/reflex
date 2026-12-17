@@ -225,6 +225,13 @@ pub struct PlanStats {
     pub turns_cancelled: usize,
     /// True when a failed check came after the last allowed re-plan.
     pub replans_exhausted: bool,
+    /// Steps delivered whose check could not be read (the executor's
+    /// "delivered, not verified"). Not counted as re-plans.
+    pub unverified_steps: usize,
+    /// True when the plan ended because the model asked for the same step
+    /// again right after it was delivered, on a screen that had not
+    /// changed ([`REPEATED_STEP`]).
+    pub repeat_refused: bool,
     /// Model turns: commits sent.
     pub turns: usize,
     /// Network round trip, measured once on the session at the start.
@@ -478,6 +485,8 @@ impl Core {
             not_run: false,
             spent_at_last_check: 0.0,
             dearest_turn: 0.0,
+            last_sent: None,
+            screen_mark: None,
         };
         let result = run.go();
         let mut slot = lock(&self.slot);
@@ -571,6 +580,51 @@ struct Run<'a> {
     spent_at_last_check: f64,
     /// The most one model turn has cost so far, in US dollars.
     dearest_turn: f64,
+    /// The last step delivered, when it came back `ok` or delivered but
+    /// not verified: the loop guard's memory.
+    last_sent: Option<LastSent>,
+    /// [`tree_mark`] of the target's tree as last read (for a turn, after
+    /// a step, or with a fresh state): what the screen showed before the
+    /// next step.
+    screen_mark: Option<u64>,
+}
+
+/// A delivered step, for the loop guard: what it was and the target's tree
+/// after it.
+struct LastSent {
+    /// The action with its selector and slots, as JSON.
+    key: String,
+    /// [`tree_mark`] of the target's tree after the step.
+    tree: Option<u64>,
+    /// The step came back `ok` and changed the screen: sending it again
+    /// can move further (another Tab, more text), so the guard lets it
+    /// through. Never for a step delivered but not verified.
+    progressive: bool,
+}
+
+/// Why a plan ends when the model asks again for the step it just had
+/// delivered, on an unchanged screen, after that step was not verified or
+/// changed nothing. Holds no text from the screen or the model.
+pub const REPEATED_STEP: &str = "the same step (same action and target) was asked again right \
+                                 after it was delivered, and the screen had not changed: \
+                                 stopped instead of sending it twice";
+
+/// The step as the loop guard compares it: action, selector and slots.
+fn step_key(step: &reflex_types::PlanStep) -> String {
+    serde_json::to_string(&(&step.action, &step.slots)).unwrap_or_default()
+}
+
+/// A mark of what a tree shows, without its capture time. `None` without
+/// a tree.
+fn tree_mark(tree: Option<&reflex_types::AxTree>) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let tree = tree?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(&tree.root).ok()?.hash(&mut h);
+    tree.window_title.hash(&mut h);
+    tree.frontmost.hash(&mut h);
+    tree.partial.hash(&mut h);
+    Some(h.finish())
 }
 
 impl Run<'_> {
@@ -645,6 +699,7 @@ impl Run<'_> {
                     }
                     self.stats.replans += 1;
                     let t0 = Instant::now();
+                    self.screen_mark = tree_mark(tree.as_deref());
                     let text = prompt::goal_not_reached_text(
                         &seen,
                         tree.as_deref(),
@@ -696,16 +751,35 @@ impl Run<'_> {
                     return self.end_of_request();
                 }
                 self.check_cost()?;
-                self.stats.replans += 1;
                 let t0 = Instant::now();
                 let tree = self.target_tree();
-                let text = prompt::feedback_text(
-                    self.delivered.len(),
-                    &Feedback::CheckFailed(why),
-                    tree.as_ref(),
-                    now_unix_ms(),
-                    self.cfg().limits,
-                );
+                self.screen_mark = tree_mark(tree.as_ref());
+                let text = match prompt::delivered_unverified(&why) {
+                    // Delivered, not a failure: no re-plan is counted, and
+                    // the guard remembers the screen after it.
+                    Some(seen) => {
+                        if let Some(sent) = self.last_sent.as_mut() {
+                            sent.tree = self.screen_mark;
+                        }
+                        prompt::unverified_text(
+                            self.delivered.len(),
+                            seen,
+                            tree.as_ref(),
+                            now_unix_ms(),
+                            self.cfg().limits,
+                        )
+                    }
+                    None => {
+                        self.stats.replans += 1;
+                        prompt::feedback_text(
+                            self.delivered.len(),
+                            &Feedback::CheckFailed(why),
+                            tree.as_ref(),
+                            now_unix_ms(),
+                            self.cfg().limits,
+                        )
+                    }
+                };
                 self.send_text(text)?;
                 self.send_changed_frame()?;
                 self.commit()?;
@@ -1003,6 +1077,7 @@ impl Run<'_> {
     fn start_turn(&mut self, note: Option<String>) -> Result<(), Fail> {
         let t0 = Instant::now();
         let tree = self.target_tree();
+        self.screen_mark = tree_mark(tree.as_ref());
         let words = self
             .context
             .vocabulary
@@ -1262,6 +1337,26 @@ impl Run<'_> {
                 if let Err(r) = self.validator.step(&step) {
                     return self.invalid(r.0.clone(), r.0);
                 }
+                // The loop guard: the step just delivered but not verified,
+                // or delivered with no change on screen, is never sent again
+                // on an unchanged screen. The tree is read only for such a
+                // repeat.
+                let key = step_key(&step);
+                if let Some(sent) = self
+                    .last_sent
+                    .as_ref()
+                    .filter(|s| s.key == key && !s.progressive)
+                {
+                    let before = sent.tree;
+                    let now = tree_mark(self.target_tree().as_ref());
+                    let changed = before.is_some() && now.is_some() && before != now;
+                    if !changed {
+                        self.stats.repeat_refused = true;
+                        self.needs_drain = true;
+                        self.try_cancel_turn();
+                        return Err(Fail::Plan(PlanError::Malformed(REPEATED_STEP.to_owned())));
+                    }
+                }
                 let since = self.t_ref.elapsed();
                 let transport = self.stats.transport.unwrap_or_default();
                 let timing = PlanTiming {
@@ -1281,7 +1376,36 @@ impl Run<'_> {
                 if fb == Feedback::NotRun {
                     self.not_run = true;
                 }
+                let before = self.screen_mark.take();
+                self.last_sent = match &fb {
+                    Feedback::Ok => {
+                        let after = tree_mark(self.target_tree().as_ref());
+                        self.screen_mark = after;
+                        Some(LastSent {
+                            key,
+                            tree: after,
+                            progressive: before.is_none() || after.is_none() || before != after,
+                        })
+                    }
+                    // The tree after it is read with the fresh state.
+                    Feedback::CheckFailed(why) if prompt::delivered_unverified(why).is_some() => {
+                        Some(LastSent {
+                            key,
+                            tree: None,
+                            progressive: false,
+                        })
+                    }
+                    _ => None,
+                };
                 match fb {
+                    Feedback::CheckFailed(why) if prompt::delivered_unverified(&why).is_some() => {
+                        self.stats.unverified_steps += 1;
+                        self.send_text(format!(
+                            "[feedback] step {index}: delivered; the check could not be read; \
+                             a fresh state follows. Stop this plan.\n"
+                        ))?;
+                        Ok(Some(Flow::Replan(why)))
+                    }
                     Feedback::Ok | Feedback::NotRun => {
                         let text = prompt::feedback_text(
                             index,
@@ -1327,6 +1451,9 @@ impl Run<'_> {
 fn feedback_word(fb: &Feedback) -> &'static str {
     match fb {
         Feedback::Ok => "ok",
+        Feedback::CheckFailed(why) if prompt::delivered_unverified(why).is_some() => {
+            "delivered_unverified"
+        }
         Feedback::CheckFailed(_) => "check_failed",
         Feedback::NotConfirmed => "not_confirmed",
         Feedback::NotRun => "not_run",

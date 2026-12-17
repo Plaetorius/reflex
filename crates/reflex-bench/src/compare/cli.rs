@@ -231,16 +231,16 @@ pub fn setup(o: &Opts) -> Result<Setup, String> {
     let mut c = RunConfig::new(agent);
     c.label = o.get("label").map(str::to_owned);
     // Masked: these strings go into results files and reports.
-    c.agent_command = rundir::mask_secrets(
-        &agent_argv
-            .as_deref()
-            .map_or("not given (--external-cmd)".into(), shown_command),
-    );
-    c.check_command = rundir::mask_secrets(
-        &checker
-            .as_deref()
-            .map_or("not given (--check-cmd)".into(), shown_command),
-    );
+    c.agent_command = agent_argv
+        .as_deref()
+        .map_or("not given (--external-cmd)".into(), |a| {
+            shown_command(&masked_all(a))
+        });
+    c.check_command = checker
+        .as_deref()
+        .map_or("not given (--check-cmd)".into(), |a| {
+            shown_command(&masked_all(a))
+        });
     c.tasks_name = tasks_name;
     c.repeats = o.num("repeats", 1)?;
     c.budget_usd = o.num("budget-usd", 0.0)?;
@@ -293,26 +293,33 @@ pub fn setup(o: &Opts) -> Result<Setup, String> {
     })
 }
 
-/// Every element masked, and an element after a flag that names a secret
-/// (`--token X`, `--api-key X`) replaced whole.
+/// [`rundir::mask_argv`].
 fn masked_all(v: &[String]) -> Vec<String> {
-    let secret_flag = |a: &str| {
-        let a = a.to_ascii_lowercase();
-        a.starts_with('-')
-            && !a.contains('=')
-            && [
-                "api-key", "api_key", "apikey", "token", "secret", "password", "passwd", "auth",
-            ]
-            .iter()
-            .any(|w| a.contains(w))
-    };
-    let mut out = Vec::with_capacity(v.len());
-    for (i, a) in v.iter().enumerate() {
-        if i > 0 && secret_flag(&v[i - 1]) && !a.starts_with('-') {
-            out.push("***".to_owned());
-        } else {
-            out.push(rundir::mask_secrets(a));
+    rundir::mask_argv(v)
+}
+
+/// The options as recorded: a command option's value is split, masked
+/// argument by argument and joined again; any other value is masked as
+/// text; and a value after a secret-named option is replaced whole.
+pub fn masked_args(o: &Opts, skip: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (k, v) in &o.options {
+        if skip.contains(&k.as_str()) {
+            continue;
         }
+        out.push(format!("--{k}"));
+        let Some(v) = v else { continue };
+        let masked = if rundir::is_secret_flag(&format!("--{k}")) {
+            "***".to_owned()
+        } else if COMMAND_OPTIONS.contains(&k.as_str()) {
+            match split_template(v) {
+                Ok(argv) => rundir::join_argv(&masked_all(&argv)),
+                Err(_) => rundir::mask_secrets(v),
+            }
+        } else {
+            rundir::mask_secrets(v)
+        };
+        out.push(masked);
     }
     out
 }
@@ -427,7 +434,7 @@ pub fn run_into_dir(
             .map(|m| m.split(',').map(|x| x.trim().to_owned()).collect())
             .unwrap_or_default(),
         external_commit: req.opts.get("external-commit").map(str::to_owned),
-        args: masked_all(&req.opts.to_args(&["i-am-at-the-keyboard", "resume"])),
+        args: masked_args(req.opts, &["i-am-at-the-keyboard", "resume"]),
         machine: results.machine.clone(),
         load: results.load.clone(),
         started_unix_ms: started,
@@ -622,6 +629,56 @@ mod tests {
             .display()
             .to_string()
             .ends_with("19700101T000000Z-reflex"));
+    }
+
+    #[test]
+    fn commands_and_options_are_masked_before_flattening() {
+        let tmp = std::env::temp_dir().join(format!("rb-mask-{}", std::process::id()));
+        std::fs::write(&tmp, BUILTIN).unwrap();
+        let o = Opts::parse(
+            [
+                "--agent",
+                "external",
+                "--external-cmd",
+                "freefall --api-key k9z {request}",
+                "--check-cmd",
+                "chk --auth 'p w' -H 'Authorization: Basic dXNlcjpwYXNz' {app} {predicate}",
+                "--snapshot-cmd",
+                "snap --token t0k {app}",
+                "--label",
+                "run with Bearer abcdefghijkl",
+                "--tasks",
+            ]
+            .map(String::from)
+            .into_iter()
+            .chain([tmp.display().to_string()]),
+        )
+        .unwrap();
+        let s = setup(&o).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        // Short secrets alone in their argument: caught only at argv level.
+        assert_eq!(s.config.agent_command, "freefall --api-key *** {request}");
+        assert!(
+            !s.config.check_command.contains("p w"),
+            "{}",
+            s.config.check_command
+        );
+        assert!(
+            !s.config.check_command.contains("dXNlcjpwYXNz"),
+            "{}",
+            s.config.check_command
+        );
+        let args = masked_args(&o, &[]);
+        let joined = args.join(" ");
+        for secret in ["k9z", "p w", "dXNlcjpwYXNz", "t0k", "abcdefghijkl"] {
+            assert!(!joined.contains(secret), "{secret}: {joined}");
+        }
+        // A masked command value still splits into the same shape.
+        let i = args.iter().position(|a| a == "--check-cmd").unwrap();
+        let back = split_template(&args[i + 1]).unwrap();
+        assert_eq!(back[0], "chk");
+        assert_eq!(back[2], "***");
+        assert!(back.contains(&"{predicate}".to_owned()));
     }
 
     #[test]

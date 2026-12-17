@@ -2,7 +2,9 @@
 //! real app, no clock but a virtual one.
 
 use reflex_bench::compare::report::{report, Figures};
-use reflex_bench::compare::run::{check_tasks, check_tasks_report, PreCheck, APP_SETUP_FAILURES};
+use reflex_bench::compare::run::{
+    check_tasks, check_tasks_report, check_tasks_summary, PreCheck, APP_SETUP_FAILURES,
+};
 use reflex_bench::compare::run::{
     run, AgentKind, AgentOutput, AgentStatus, CompareResults, FailureKind, Host, Poll, RunConfig,
     RunRecord, StopReason, SCHEMA,
@@ -202,6 +204,12 @@ impl Host for FakeHost {
 /// Two tasks. Each task's setup and cleanup name the task so a behaviour
 /// keyed by the task's word can make them fail.
 const TWO: &str = r#"
+allow:
+  menus:
+    - app: com.apple.Notes
+      path: ["View", "alpha setup"]
+    - app: com.apple.Notes
+      path: ["View", "alpha cleanup"]
 tasks:
   - id: alpha
     app: com.apple.Notes
@@ -209,10 +217,10 @@ tasks:
     request: "alpha Bench {mark}"
     setup:
       - open: com.apple.Notes
-      - reflex: "alpha setup"
+      - menu: {app: com.apple.Notes, path: ["View", "alpha setup"]}
     check: 'value(role=TextArea) contains "alpha {mark}"'
     cleanup:
-      - reflex: "alpha cleanup"
+      - menu: {app: com.apple.Notes, path: ["View", "alpha cleanup"]}
       - leave: "alpha note {mark}"
   - id: beta
     app: com.apple.iCal
@@ -350,7 +358,7 @@ fn runs_setup_check_request_cleanup_in_order_repeat_by_repeat() {
         .map(String::as_str)
         .collect();
     assert_eq!(first[0], "step open -b com.apple.Notes");
-    assert_eq!(first[1], "step reflex run --real \"alpha setup\"");
+    assert_eq!(first[1], "step menu View > alpha setup of com.apple.Notes");
     assert_eq!(first[2], "check com.apple.Notes");
     assert_eq!(first[3], "start alpha Bench R1-4821");
     assert!(first[4..first.len() - 1]
@@ -1293,7 +1301,7 @@ fn repeated_setup_failures_skip_the_rest_of_that_app_only() {
     let mut yaml = String::from("tasks:\n");
     for i in 0..7 {
         yaml.push_str(&format!(
-            "  - id: n{i}\n    app: com.apple.Notes\n    category: no_model\n    request: \"n{i} Bench {{mark}}\"\n    setup:\n      - reflex: \"n{i} setup\"\n    check: 'value(role=TextArea) contains \"n{i} {{mark}}\"'\n    cleanup:\n      - wait_ms: 0\n"
+            "  - id: n{i}\n    app: com.apple.Notes\n    category: no_model\n    request: \"n{i} Bench {{mark}}\"\n    setup:\n      - new_note: \"Bench n{i} setup\"\n    check: 'value(role=TextArea) contains \"n{i} {{mark}}\"'\n    cleanup:\n      - wait_ms: 0\n"
         ));
         if i == 2 {
             yaml.push_str("  - id: cal\n    app: com.apple.iCal\n    category: no_model\n    request: \"cal Bench {mark}\"\n    setup:\n      - wait_ms: 1\n    check: 'value(role=RadioButton, id=week-button) == \"cal {mark}\"'\n    cleanup:\n      - wait_ms: 0\n");
@@ -1528,4 +1536,109 @@ fn reflex_args_reach_every_reflex_run_and_secrets_are_masked() {
         assert_eq!(mode(&art), 0o700);
         assert_eq!(mode(&art.join("stdout.txt")), 0o600);
     }
+}
+
+// ---------------------------------------------------------------- fixed setup steps
+
+/// A task whose setup waits for a predicate, and an unverifiable one.
+const WAITS: &str = r#"
+tasks:
+  - id: ready
+    app: com.apple.Notes
+    category: no_model
+    request: "ready Bench {mark}"
+    setup:
+      - open: com.apple.Notes
+      - wait_until: { check: 'exists(title="Warm window")', timeout_ms: 2000 }
+    check: 'value(role=TextArea) contains "ready {mark}"'
+    cleanup:
+      - wait_ms: 0
+  - id: cold
+    app: com.apple.Notes
+    category: no_model
+    request: "cold Bench {mark}"
+    setup:
+      - wait_until: { check: 'exists(title="Chilly window")', timeout_ms: 2000 }
+    check: 'value(role=TextArea) contains "cold {mark}"'
+    cleanup:
+      - wait_ms: 0
+  - id: never
+    app: com.apple.Notes
+    category: no_model
+    request: "never show the Bench popover"
+    setup:
+      - wait_ms: 0
+    check: unverifiable
+    excluded: the state shows in a popover, not the front window
+    cleanup:
+      - wait_ms: 0
+"#;
+
+#[test]
+fn wait_until_waits_for_its_predicate_or_fails_the_setup() {
+    let f = CompareFile::parse(WAITS).unwrap();
+    let ready = Behaviour {
+        true_before: true,
+        ..Behaviour::default()
+    };
+    // The warm window is there at once; the chilly one never comes.
+    let mut host = FakeHost::default()
+        .behave("Warm window", ready)
+        .behave("ready", ok_quickly())
+        .behave("cold", ok_quickly());
+    let c = config(AgentKind::Reflex);
+    let r = run(&f, &c, &mut host, empty(c.agent), None, &mut |_| {}).unwrap();
+    assert_eq!(r.runs.len(), 2, "the unverifiable task is never run");
+    let by = |id: &str| r.runs.iter().find(|x| x.task == id).unwrap();
+    assert!(by("ready").success, "{:?}", by("ready"));
+    assert_eq!(by("cold").failure, Some(FailureKind::SetupFailed));
+    assert!(
+        !host.log.iter().any(|l| l.contains("cold Bench")),
+        "never sent"
+    );
+    // The wait is a check on the host, never a step.
+    assert!(!host.log.iter().any(|l| l.starts_with("step wait until")));
+    let waited = host
+        .log
+        .iter()
+        .filter(|l| *l == "check com.apple.Notes")
+        .count();
+    assert!(waited > 2, "{waited}");
+
+    // The plan names the excluded task and why.
+    let plan = reflex_bench::compare::run::plan(&f, &c);
+    assert!(
+        plan.contains("never: the state shows in a popover"),
+        "{plan}"
+    );
+}
+
+#[test]
+fn check_tasks_ends_with_a_summary_line() {
+    let f = CompareFile::parse(WAITS).unwrap();
+    let mut host = FakeHost::default().behave(
+        "Warm window",
+        Behaviour {
+            true_before: true,
+            ..Behaviour::default()
+        },
+    );
+    let c = config(AgentKind::Reflex);
+    let found = check_tasks(&f, &c, &mut host, &mut |_| {}).unwrap();
+    assert_eq!(found.len(), 2);
+    let line = check_tasks_summary(&found, &f);
+    assert_eq!(
+        line,
+        "check-tasks: 2 task(s): 1 false before (good), 0 answer only, 0 already true, \
+         0 unknown, 0 error, 1 setup failed; 0 cleanup(s) failed; 1 excluded as unverifiable"
+    );
+}
+
+#[test]
+fn an_obsidian_note_opens_by_link_with_its_path_encoded() {
+    let link = reflex_bench::compare::process::obsidian_link(Path::new("/b/Bench vault/a&b é.md"));
+    assert_eq!(
+        link,
+        "obsidian://open?path=/b/Bench%20vault/a%26b%20%C3%A9.md"
+    );
 }

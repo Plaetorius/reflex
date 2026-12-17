@@ -268,7 +268,13 @@ fn the_per_request_spend_cap_still_applies() {
     });
     // A model that keeps going without reaching the goal or saying done.
     p.push_turn(turn(&[GOAL_MARIA, FOCUS]));
-    p.set_reactor(|_| Some(turn(&[FOCUS])));
+    // It alternates two steps: asking for the same step twice in a row on
+    // an unchanged screen ends the plan before the cap is reached.
+    let flip = std::sync::atomic::AtomicBool::new(false);
+    p.set_reactor(move |_| {
+        let odd = flip.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
+        Some(turn(&[if odd { FOCUS } else { TYPE_MARIA }]))
+    });
     let mut h = harness(ExecMode::Drive, false, &p, &[FIXTURE_BUNDLE]);
     let r = h.typed(UNMATCHED);
     assert!(!r.ok);

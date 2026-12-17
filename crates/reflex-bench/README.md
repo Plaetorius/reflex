@@ -349,13 +349,45 @@ reflex-bench compare A.json B.json                           (unchanged: two `re
   fixed host list; parsed by a strict hand parser, `tasks::safe_url`, with
   no new dependency: https only, no userinfo, no port, an exact host match,
   no backslash, space, control or non-ASCII character, valid `%` escapes;
-  only the re-serialised URL is passed to `open`), `reflex` (a Reflex tier 1 routine), `wait_ms`,
+  only the re-serialised URL is passed to `open`; a System Settings pane
+  link `x-apple.systempreferences:<pane id>` is allowed in setup only, for
+  a pane in the file's allow-list), `wait_ms`,
   `leave` (listed for the human, never run), and inside the bench folder
   (`~/Desktop/Reflex Bench`, resolved at run time): `bench_file` and
   `bench_dir` (setup only), `open_bench`, `reveal_bench`, and
   `remove_bench` (cleanup only, a path the task itself made and carrying
   `{mark}`, checked under the folder after symlinks are resolved; a
   symlinked bench folder is refused).
+- **Fixed setup steps, the same for both agents**: setup and cleanup never
+  depend on Reflex understanding a sentence; a `reflex` step is refused on
+  load. In its place:
+  - `menu: {app, path: [Menu, Item], unless_menu: Other Item}` clicks a
+    menu item through System Events, run by `/usr/bin/osascript` with a
+    fixed script and the names passed as arguments, never put into the
+    script text. The literal `reflex-bench` always comes first after the
+    script, so osascript stops reading options before any task data, and
+    the loader refuses a name, app, chord or note text that starts with
+    `-`. It does nothing when the item is absent, or when
+    `unless_menu` names an item that is there (the state is already
+    right, for example "Hide Folders");
+  - `key: {app, chord}` presses a documented shortcut such as `cmd+1`,
+    for when no menu item exists;
+  - `wait_until: {check, app, timeout_ms}` polls the check command until
+    the predicate holds (default 15 s, at most 30 s), so a cold app launch
+    is waited for instead of slept through; past the timeout the setup
+    failed;
+  - `new_note: "Bench …"` (setup only) makes a note in Notes' Reflex Bench
+    folder, so tasks that read the note editor have one;
+  - `open_bench` of a `.md` file with Obsidian opens it by
+    `obsidian://open?path=` link.
+- **Allow-list**: the file's `allow:` section, before `tasks:`, lists every
+  menu path and chord per app, and every Settings pane. A step outside it
+  is refused. The list itself may name only in-scope apps, never a menu
+  word such as delete, send, share, trash, empty, remove, quit, close or
+  move, nor cmd+q or cmd+w, nor a chord with no modifier.
+- **`check: unverifiable`**: a task whose state the front window cannot
+  decide carries `check: unverifiable` and an `excluded:` reason; it is
+  never run, and `compare plan` lists it with the reason.
 - **Refused on load** (`src/compare/tasks.rs`): an app outside D64; the
   words delete, remove, trash, send, share and the like, in English and
   French; "move", "rename" and "duplicate" unless the text names the
@@ -389,12 +421,14 @@ reflex-bench compare A.json B.json                           (unchanged: two `re
   "success, judged runs only", and the area tables count judged runs only.
   `--check-timeout-s` (default 30) bounds one check; `reflex-trials check`
   takes `--max-nodes` and `--budget-ms` in the `--check-cmd` template.
-- **`--reflex-args`**: added to every `reflex run` the runner starts, the
-  agent and the setup and cleanup steps, for example `--no-learn` so a
+- **`--reflex-args`**: added to the `reflex run` of the Reflex agent, for example `--no-learn` so a
   benchmark teaches nothing to the human's phrase store.
 - **check-tasks**: per task, setup, one reading of its checks, cleanup; no
   agent. Lists checks already true, unknown or failing, and failed setups
   and cleanups; exit 1 when there is any. Run it before spending on agents.
+  It ends with one summary line (counts per outcome, failed cleanups, and
+  tasks excluded as unverifiable); `--out` writes the table and that line
+  to a file.
   It cannot show that a check turns true after a correct action.
 - **Cost and budget**: Reflex's cost is read from its spend ledger
   (`reflex-plan`, `tier3-spend.tsv`) for the run's time window; setup and

@@ -126,6 +126,203 @@ pub enum Step {
     /// Cleanup only: remove a file or folder the task itself created inside
     /// the bench folder (a setup path or a path its file checks name).
     RemoveBench(String),
+    /// Click a menu item by its path (`["View", "Show Folders"]`) through
+    /// System Events. The path must be in the file's `allow.menus`. Nothing
+    /// happens, and it is no error, when the item is absent or when
+    /// `unless_menu` is present in the same menu (the state is already
+    /// right, as "Hide Folders" says the folders show).
+    Menu {
+        /// Bundle id.
+        app: String,
+        /// Menu bar item, then submenus, then the item.
+        path: Vec<String>,
+        /// The item's other name, meaning the state is already right.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unless_menu: Option<String>,
+    },
+    /// Press a documented shortcut where no menu item exists, through
+    /// System Events. Must be in the file's `allow.keys`.
+    Key {
+        /// Bundle id.
+        app: String,
+        /// `cmd+opt+s`: modifiers (cmd, opt, ctrl, shift), then one key.
+        chord: String,
+    },
+    /// Poll a predicate until it holds; the setup fails after the timeout.
+    /// Waits for a cold app launch instead of sleeping through it.
+    WaitUntil {
+        /// The predicate, with `{mark}`.
+        check: String,
+        /// The app it reads; the task's app when not given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+        /// Longest wait, ms (default 15000, at most 30000).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+    /// Setup only: a new note in the Notes folder "Reflex Bench" with this
+    /// text, shown (Notes' AppleScript `make new note` and `show`, with the
+    /// text passed as an argument).
+    NewNote(String),
+}
+
+/// System Settings pane links (`x-apple.systempreferences:<pane id>`):
+/// setup only, panes in the file's `allow.panes` only.
+pub const PANE_SCHEME: &str = "x-apple.systempreferences:";
+
+/// What setup and cleanup steps may click, press or open, per app. In the
+/// task file's `allow` section, checked on load.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Allow {
+    /// Menu paths per app.
+    #[serde(default)]
+    pub menus: Vec<AllowedMenu>,
+    /// Shortcuts per app.
+    #[serde(default)]
+    pub keys: Vec<AllowedKey>,
+    /// System Settings pane ids.
+    #[serde(default)]
+    pub panes: Vec<String>,
+}
+
+/// One allowed menu path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowedMenu {
+    /// Bundle id.
+    pub app: String,
+    /// The path.
+    pub path: Vec<String>,
+}
+
+/// One allowed shortcut.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowedKey {
+    /// Bundle id.
+    pub app: String,
+    /// The chord.
+    pub chord: String,
+}
+
+/// Words no allowed menu item or shortcut may name.
+pub const MENU_FORBIDDEN_WORDS: &[&str] = &[
+    "delete", "send", "share", "trash", "empty", "erase", "remove", "quit", "close", "move",
+    "revert", "clear", "sign", "log", "print", "export", "publish", "invite", "mail", "message",
+];
+
+/// A chord split: modifiers in System Events' words, and the key. Refuses
+/// anything but cmd/opt/ctrl/shift and one letter, digit or comma, and
+/// cmd+q (quit), cmd+w (close) and delete keys.
+pub fn parse_chord(chord: &str) -> Result<(Vec<&'static str>, char), String> {
+    let parts: Vec<&str> = chord.split('+').collect();
+    let (key, mods) = parts.split_last().ok_or("empty chord")?;
+    let mut out = Vec::new();
+    for m in mods {
+        let w = match *m {
+            "cmd" => "command",
+            "opt" => "option",
+            "ctrl" => "control",
+            "shift" => "shift",
+            other => return Err(format!("chord {chord:?}: unknown modifier {other:?}")),
+        };
+        if out.contains(&w) {
+            return Err(format!("chord {chord:?}: a modifier twice"));
+        }
+        out.push(w);
+    }
+    let mut k = key.chars();
+    let (Some(c), None) = (k.next(), k.next()) else {
+        return Err(format!(
+            "chord {chord:?}: the key is one letter, digit or comma"
+        ));
+    };
+    if !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == ',') {
+        return Err(format!(
+            "chord {chord:?}: the key is one letter, digit or comma"
+        ));
+    }
+    if out.contains(&"command") && (c == 'q' || c == 'w') {
+        return Err(format!("chord {chord:?}: quits or closes"));
+    }
+    if out.is_empty() {
+        return Err(format!("chord {chord:?}: needs a modifier"));
+    }
+    Ok((out, c))
+}
+
+/// A pane link re-serialised: [`PANE_SCHEME`] and an id of letters,
+/// digits, dots, dashes and underscores.
+pub fn pane_url(raw: &str) -> Result<String, String> {
+    let id = raw
+        .strip_prefix(PANE_SCHEME)
+        .ok_or_else(|| format!("{raw:?} is not a pane link"))?;
+    if id.is_empty()
+        || id.len() > 100
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
+    {
+        return Err(format!("pane link {raw:?}: a bad pane id"));
+    }
+    Ok(format!("{PANE_SCHEME}{id}"))
+}
+
+/// Refuses task data that starts with `-`: it is passed to osascript as
+/// an argument and must never look like an option.
+fn no_dash(what: &str, text: &str) -> Result<(), String> {
+    if text.trim_start().starts_with('-') {
+        return Err(format!("{what} {text:?} starts with '-'"));
+    }
+    Ok(())
+}
+
+impl Allow {
+    fn validate(&self) -> Result<(), String> {
+        let words = |text: &str| -> Result<(), String> {
+            let lower = text.to_lowercase();
+            if let Some(w) = MENU_FORBIDDEN_WORDS
+                .iter()
+                .chain(FORBIDDEN_WORDS)
+                .find(|w| contains_word(&lower, w))
+            {
+                return Err(format!("allow: {text:?} names {w:?}"));
+            }
+            Ok(())
+        };
+        for m in &self.menus {
+            if !D64_APPS.contains(&m.app.as_str()) {
+                return Err(format!("allow: menu of {}, which is not in scope", m.app));
+            }
+            if m.path.len() < 2 || m.path.iter().any(|x| x.trim().is_empty()) {
+                return Err(format!(
+                    "allow: menu path {:?} needs a menu and an item",
+                    m.path
+                ));
+            }
+            no_dash("allow: app", &m.app)?;
+            for x in &m.path {
+                no_dash("allow: menu name", x)?;
+                words(x)?;
+            }
+        }
+        for k in &self.keys {
+            if !D64_APPS.contains(&k.app.as_str()) {
+                return Err(format!(
+                    "allow: shortcut of {}, which is not in scope",
+                    k.app
+                ));
+            }
+            no_dash("allow: app", &k.app)?;
+            no_dash("allow: chord", &k.chord)?;
+            parse_chord(&k.chord)?;
+        }
+        for p in &self.panes {
+            pane_url(&format!("{PANE_SCHEME}{p}"))?;
+        }
+        Ok(())
+    }
 }
 
 impl Step {
@@ -145,6 +342,30 @@ impl Step {
             Step::OpenBench { path, app } => format!("open bench path {:?} with {app}", f(path)),
             Step::RevealBench(p) => format!("reveal bench path {:?} in Finder", f(p)),
             Step::RemoveBench(p) => format!("remove bench path {:?}", f(p)),
+            Step::Menu {
+                app,
+                path,
+                unless_menu,
+            } => format!(
+                "menu {} of {app}{}",
+                path.join(" > "),
+                unless_menu
+                    .as_ref()
+                    .map(|u| format!(" (unless {u:?} shows)"))
+                    .unwrap_or_default()
+            ),
+            Step::Key { app, chord } => format!("press {chord} in {app}"),
+            Step::WaitUntil {
+                check,
+                app,
+                timeout_ms,
+            } => format!(
+                "wait until {}{} (at most {} ms)",
+                f(check),
+                app.as_ref().map(|a| format!(" on {a}")).unwrap_or_default(),
+                timeout_ms.unwrap_or(WAIT_UNTIL_DEFAULT_MS)
+            ),
+            Step::NewNote(t) => format!("new note in Notes' Reflex Bench folder: {:?}", f(t)),
         }
     }
 
@@ -165,6 +386,16 @@ impl Step {
             },
             Step::RevealBench(p) => Step::RevealBench(f(p)),
             Step::RemoveBench(p) => Step::RemoveBench(f(p)),
+            Step::NewNote(t) => Step::NewNote(f(t)),
+            Step::WaitUntil {
+                check,
+                app,
+                timeout_ms,
+            } => Step::WaitUntil {
+                check: f(check),
+                app: app.clone(),
+                timeout_ms: *timeout_ms,
+            },
             other => other.clone(),
         }
     }
@@ -260,7 +491,19 @@ pub struct CompareTask {
     /// Steps after the run.
     #[serde(with = "serde_yaml_ng::with::singleton_map_recursive")]
     pub cleanup: Vec<Step>,
+    /// Why the task is left out of runs (written with `check:
+    /// unverifiable`): no model-free check could decide it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded: Option<String>,
 }
+
+/// The `check` value of a task no model-free check can decide.
+pub const UNVERIFIABLE: &str = "unverifiable";
+
+/// Default and longest `wait_until`, ms.
+pub const WAIT_UNTIL_DEFAULT_MS: u64 = 15_000;
+/// See [`WAIT_UNTIL_DEFAULT_MS`].
+pub const WAIT_UNTIL_MAX_MS: u64 = 30_000;
 
 impl CompareTask {
     /// The request of one run.
@@ -268,9 +511,17 @@ impl CompareTask {
         fill(&self.request, mark)
     }
 
-    /// The tree check of one run.
+    /// The tree check of one run (none for an unverifiable task).
     pub fn check_for(&self, mark: &str) -> Option<String> {
-        self.check.as_ref().map(|c| fill(c, mark))
+        self.check
+            .as_ref()
+            .filter(|c| c.as_str() != UNVERIFIABLE)
+            .map(|c| fill(c, mark))
+    }
+
+    /// Marked `check: unverifiable`: never run.
+    pub fn is_unverifiable(&self) -> bool {
+        self.check.as_deref() == Some(UNVERIFIABLE)
     }
 
     /// The file checks of one run.
@@ -305,6 +556,9 @@ impl CompareTask {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompareFile {
+    /// What setup and cleanup may click, press or open.
+    #[serde(default)]
+    pub allow: Allow,
     /// The tasks, in run order.
     pub tasks: Vec<CompareTask>,
 }
@@ -505,7 +759,10 @@ impl CompareFile {
     /// The shipped file.
     pub fn builtin() -> CompareFile {
         // Checked by a unit test; a broken shipped file is a build bug.
-        CompareFile::parse(BUILTIN).unwrap_or(CompareFile { tasks: Vec::new() })
+        CompareFile::parse(BUILTIN).unwrap_or(CompareFile {
+            allow: Allow::default(),
+            tasks: Vec::new(),
+        })
     }
 
     /// Loads a task file from disk.
@@ -520,27 +777,29 @@ impl CompareFile {
         if self.tasks.is_empty() {
             return Err("task file: no task".into());
         }
+        self.allow.validate()?;
         let mut ids = std::collections::BTreeSet::new();
         for t in &self.tasks {
             if !ids.insert(t.id.as_str()) {
                 return Err(format!("task {}: the id is used twice", t.id));
             }
-            validate_task(t).map_err(|why| format!("task {}: {why}", t.id))?;
+            validate_task(t, &self.allow).map_err(|why| format!("task {}: {why}", t.id))?;
         }
         Ok(())
     }
 
-    /// Tasks that may run: all of them, or only those inside D29.
+    /// Tasks that may run: all of them, or only those inside D29; never an
+    /// unverifiable one.
     pub fn runnable(&self, allow_outside_d29: bool) -> Vec<&CompareTask> {
         self.tasks
             .iter()
-            .filter(|t| allow_outside_d29 || !t.outside_d29)
+            .filter(|t| (allow_outside_d29 || !t.outside_d29) && !t.is_unverifiable())
             .collect()
     }
 }
 
 /// The rules for one task.
-fn validate_task(t: &CompareTask) -> Result<(), String> {
+fn validate_task(t: &CompareTask, allow: &Allow) -> Result<(), String> {
     if t.id.is_empty()
         || !t
             .id
@@ -567,6 +826,11 @@ fn validate_task(t: &CompareTask) -> Result<(), String> {
     if t.setup.is_empty() || t.cleanup.is_empty() {
         return Err("needs at least one setup step and one cleanup step".into());
     }
+    if t.is_unverifiable() != t.excluded.is_some() {
+        return Err(
+            "`check: unverifiable` goes with `excluded: <reason>`, and only with it".into(),
+        );
+    }
     if t.check.is_none() && t.files.is_empty() && t.expect_output.is_none() {
         return Err("needs a check, a file check or an expected output".into());
     }
@@ -578,14 +842,93 @@ fn validate_task(t: &CompareTask) -> Result<(), String> {
     for (i, s) in t.setup.iter().chain(&t.cleanup).enumerate() {
         let in_setup = i < t.setup.len();
         match s {
-            Step::Reflex(r) => texts.push(r),
             Step::Open(b) | Step::OpenBench { app: b, .. } => {
                 if !D64_APPS.contains(&b.as_str()) {
                     return Err(format!("opens {b}, which is not in scope"));
                 }
             }
+            Step::OpenUrl(u) if u.starts_with(PANE_SCHEME) => {
+                if !in_setup {
+                    return Err("a System Settings pane link is a setup step only".into());
+                }
+                let id = &pane_url(u)?[PANE_SCHEME.len()..];
+                if !allow.panes.iter().any(|p| p == id) {
+                    return Err(format!("pane {id} is not in allow.panes"));
+                }
+            }
             Step::OpenUrl(u) => {
                 safe_url(u)?;
+            }
+            Step::Reflex(_) => {
+                return Err(
+                    "a `reflex` setup or cleanup step depends on Reflex understanding a \
+                     sentence; use fixed steps (open, open_url, menu, key, wait_until, new_note)"
+                        .into(),
+                );
+            }
+            Step::Menu {
+                app,
+                path,
+                unless_menu,
+            } => {
+                no_dash("menu: app", app)?;
+                for x in path.iter().chain(unless_menu) {
+                    no_dash("menu: name", x)?;
+                }
+                if !allow.menus.iter().any(|m| &m.app == app && &m.path == path) {
+                    return Err(format!("menu {path:?} of {app} is not in allow.menus"));
+                }
+                if let Some(u) = unless_menu {
+                    let mut other = path.clone();
+                    if let Some(last) = other.last_mut() {
+                        *last = u.clone();
+                    }
+                    if !allow.menus.iter().any(|m| &m.app == app && m.path == other) {
+                        return Err(format!(
+                            "unless_menu {other:?} of {app} is not in allow.menus"
+                        ));
+                    }
+                }
+            }
+            Step::Key { app, chord } => {
+                no_dash("key: app", app)?;
+                no_dash("key: chord", chord)?;
+                if !allow
+                    .keys
+                    .iter()
+                    .any(|k| &k.app == app && &k.chord == chord)
+                {
+                    return Err(format!("shortcut {chord} of {app} is not in allow.keys"));
+                }
+            }
+            Step::WaitUntil {
+                check,
+                app,
+                timeout_ms,
+            } => {
+                if let Some(a) = app {
+                    if !D64_APPS.contains(&a.as_str()) {
+                        return Err(format!("wait_until reads {a}, which is not in scope"));
+                    }
+                }
+                if timeout_ms.is_some_and(|ms| ms == 0 || ms > WAIT_UNTIL_MAX_MS) {
+                    return Err(format!(
+                        "wait_until: a timeout of 1 to {WAIT_UNTIL_MAX_MS} ms"
+                    ));
+                }
+                fill(check, "R1-0000")
+                    .parse::<Predicate>()
+                    .map_err(|e| format!("wait_until: {e}"))?;
+            }
+            Step::NewNote(text) => {
+                if !in_setup {
+                    return Err("new_note is a setup step only".into());
+                }
+                no_dash("new_note: text", text)?;
+                if !contains_word(&text.to_lowercase(), "bench") {
+                    return Err("new_note: the text must say Bench".into());
+                }
+                texts.push(text);
             }
             Step::WaitMs(ms) if *ms > 30_000 => return Err("a wait over 30 s".into()),
             Step::WaitMs(_) | Step::Leave(_) => {}
@@ -1016,5 +1359,209 @@ mod tests {
         let q = t.iter().find(|t| t.expect_output.is_some()).unwrap();
         let e = q.expect_for("R1.0000").unwrap();
         assert!(!e.contains("{mark}"));
+    }
+
+    /// A Notes task with an allow section; `setup` and `cleanup` are
+    /// flow sequences.
+    fn fixed(allow: &str, setup: &str, cleanup: &str) -> Result<CompareFile, String> {
+        let some = |s: &str| {
+            if s == "[]" {
+                "[{ wait_ms: 0 }]".to_owned()
+            } else {
+                s.to_owned()
+            }
+        };
+        let (setup, cleanup) = (some(setup), some(cleanup));
+        CompareFile::parse(&format!(
+            "allow:\n{allow}tasks:\n  - id: t\n    app: com.apple.Notes\n    category: no_model\n    request: \"show the Bench note {{mark}}\"\n    setup: {setup}\n    check: 'value(role=TextArea) contains \"{{mark}}\"'\n    cleanup: {cleanup}\n"
+        ))
+    }
+
+    const ALLOW: &str = "  menus:\n    - { app: com.apple.Notes, path: [View, Show Folders] }\n    - { app: com.apple.Notes, path: [View, Hide Folders] }\n  keys:\n    - { app: com.apple.Notes, chord: cmd+1 }\n  panes: [com.apple.Sound-Settings.extension]\n";
+
+    #[test]
+    fn fixed_steps_follow_the_allow_list() {
+        let menu = "[{ menu: { app: com.apple.Notes, path: [View, Show Folders], unless_menu: Hide Folders } }]";
+        fixed(ALLOW, menu, "[{ wait_ms: 0 }]").unwrap();
+        // A menu not in the list, or whose `unless_menu` is not in it.
+        let e = fixed(
+            ALLOW,
+            "[{ menu: { app: com.apple.Notes, path: [View, as List] } }]",
+            "[]",
+        )
+        .unwrap_err();
+        assert!(e.contains("allow"), "{e}");
+        let e = fixed(
+            "  menus:\n    - { app: com.apple.Notes, path: [View, Show Folders] }\n",
+            menu,
+            "[]",
+        )
+        .unwrap_err();
+        assert!(e.contains("Hide Folders"), "{e}");
+        // A key in the list, then one not in it.
+        fixed(
+            ALLOW,
+            "[{ key: { app: com.apple.Notes, chord: cmd+1 } }]",
+            "[]",
+        )
+        .unwrap();
+        assert!(fixed(
+            ALLOW,
+            "[{ key: { app: com.apple.Notes, chord: cmd+2 } }]",
+            "[]"
+        )
+        .is_err());
+        // A pane link: listed panes in setup only.
+        let pane =
+            "[{ open_url: \"x-apple.systempreferences:com.apple.Sound-Settings.extension\" }]";
+        fixed(ALLOW, pane, "[]").unwrap();
+        assert!(fixed(ALLOW, "[]", pane).is_err(), "never in cleanup");
+        let other =
+            "[{ open_url: \"x-apple.systempreferences:com.apple.Wi-Fi-Settings.extension\" }]";
+        assert!(fixed(ALLOW, other, "[]").is_err());
+        // A Reflex sentence is refused in setup and cleanup.
+        for (s, c) in [
+            ("[{ reflex: \"open notes\" }]", "[]"),
+            ("[]", "[{ reflex: \"x\" }]"),
+        ] {
+            let e = fixed(ALLOW, s, c).unwrap_err();
+            assert!(e.contains("understanding a sentence"), "{e}");
+        }
+        // wait_until: bounded timeout, a predicate that parses.
+        fixed(
+            ALLOW,
+            "[{ wait_until: { check: 'frontmost(com.apple.Notes)', timeout_ms: 20000 } }]",
+            "[]",
+        )
+        .unwrap();
+        assert!(fixed(
+            ALLOW,
+            "[{ wait_until: { check: 'frontmost(com.apple.Notes)', timeout_ms: 60000 } }]",
+            "[]"
+        )
+        .is_err());
+        assert!(fixed(
+            ALLOW,
+            "[{ wait_until: { check: 'not a predicate((' } }]",
+            "[]"
+        )
+        .is_err());
+        // new_note: Bench text, setup only.
+        fixed(ALLOW, "[{ new_note: \"Bench seed {mark}\" }]", "[]").unwrap();
+        assert!(fixed(ALLOW, "[{ new_note: \"seed {mark}\" }]", "[]").is_err());
+        assert!(fixed(ALLOW, "[]", "[{ new_note: \"Bench seed\" }]").is_err());
+    }
+
+    #[test]
+    fn the_allow_list_refuses_harmful_items() {
+        for bad in [
+            "  menus:\n    - { app: com.apple.Notes, path: [Note, Delete] }\n",
+            "  menus:\n    - { app: com.apple.Notes, path: [File, Share] }\n",
+            "  menus:\n    - { app: com.apple.Notes, path: [Edit, Move to Trash] }\n",
+            "  menus:\n    - { app: com.apple.Notes, path: [View] }\n",
+            "  menus:\n    - { app: com.apple.mail, path: [View, Show Folders] }\n",
+            "  keys:\n    - { app: com.apple.Notes, chord: cmd+q }\n",
+            "  keys:\n    - { app: com.apple.Notes, chord: cmd+w }\n",
+            "  keys:\n    - { app: com.apple.Notes, chord: x }\n",
+            "  keys:\n    - { app: com.apple.Notes, chord: cmd+f5 }\n",
+            "  panes: [\"com.apple.Sound-Settings.extension&x=1\"]\n",
+        ] {
+            assert!(fixed(bad, "[]", "[]").is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn osascript_data_never_starts_with_a_dash() {
+        // In a step, even when the allow-list would match it.
+        let allow = "  menus:\n    - { app: com.apple.Notes, path: [View, \" -e\"] }\n";
+        let e = fixed(
+            allow,
+            "[{ menu: { app: com.apple.Notes, path: [View, \" -e\"] } }]",
+            "[]",
+        )
+        .unwrap_err();
+        assert!(e.contains("starts with '-'"), "{e}");
+        let e = fixed(ALLOW, "[{ new_note: \"  -l JavaScript Bench\" }]", "[]").unwrap_err();
+        assert!(e.contains("starts with '-'"), "{e}");
+        let e = fixed(
+            ALLOW,
+            "[{ menu: { app: com.apple.Notes, path: [View, Show Folders], unless_menu: \"-s\" } }]",
+            "[]",
+        )
+        .unwrap_err();
+        assert!(e.contains("starts with '-'"), "{e}");
+        // Every check in the step, in its own words.
+        assert!(no_dash("key: chord", "-cmd+1").is_err());
+        assert!(no_dash("key: app", " -com.apple.Notes").is_err());
+        assert!(no_dash("menu: name", "Show - Folders").is_ok());
+        // And in the allow-list itself.
+        for bad in [
+            "  menus:\n    - { app: com.apple.Notes, path: [\"-View\", Show Folders] }\n",
+            "  keys:\n    - { app: com.apple.Notes, chord: \"-cmd+1\" }\n",
+        ] {
+            let e = fixed(bad, "[]", "[]").unwrap_err();
+            assert!(e.contains("'-'"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn chords_and_pane_links_parse() {
+        assert_eq!(
+            parse_chord("cmd+shift+1").unwrap(),
+            (vec!["command", "shift"], '1')
+        );
+        assert_eq!(parse_chord("ctrl+opt+,").unwrap().1, ',');
+        assert!(parse_chord("cmd+").is_err());
+        assert!(parse_chord("hyper+a").is_err());
+        assert_eq!(
+            pane_url("x-apple.systempreferences:com.apple.Sound-Settings.extension").unwrap(),
+            "x-apple.systempreferences:com.apple.Sound-Settings.extension"
+        );
+        for bad in [
+            "x-apple.systempreferences:",
+            "x-apple.systempreferences:com.apple x",
+            "x-apple.systempreferences:../a",
+            "https://example.com",
+        ] {
+            assert!(pane_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_unverifiable_task_needs_a_reason_and_is_never_run() {
+        let task = |extra: &str| {
+            CompareFile::parse(&format!(
+                "tasks:\n  - id: u\n    app: com.apple.Notes\n    category: no_model\n    request: \"show the Bench note\"\n    setup: [{{ wait_ms: 0 }}]\n    check: unverifiable\n    cleanup: [{{ wait_ms: 0 }}]\n{extra}"
+            ))
+        };
+        assert!(task("").unwrap_err().contains("excluded"));
+        let f = task("    excluded: the state is not in the front window\n").unwrap();
+        assert!(f.tasks[0].is_unverifiable());
+        assert!(f.runnable(true).is_empty());
+        // `excluded` without `check: unverifiable` is refused too.
+        assert!(CompareFile::parse(
+            "tasks:\n  - id: u\n    app: com.apple.Notes\n    category: no_model\n    request: \"show the Bench note\"\n    setup: [{ wait_ms: 0 }]\n    check: 'exists(role=Window)'\n    cleanup: [{ wait_ms: 0 }]\n    excluded: why\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn the_shipped_files_depend_on_no_reflex_sentence() {
+        for (name, text) in [("tasks.yaml", BUILTIN), ("tasks-100.yaml", HUNDRED)] {
+            let f = CompareFile::parse(text).unwrap();
+            for t in &f.tasks {
+                for s in t.setup.iter().chain(&t.cleanup) {
+                    assert!(!matches!(s, Step::Reflex(_)), "{name} {}", t.id);
+                }
+            }
+        }
+        let f = CompareFile::parse(HUNDRED).unwrap();
+        let out: Vec<&str> = f
+            .tasks
+            .iter()
+            .filter(|t| t.is_unverifiable())
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(out, ["dn-calendar-march", "mb-safari-reader"]);
     }
 }

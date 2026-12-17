@@ -1314,6 +1314,12 @@ fn build_executor(
     if let Some(q) = &parts.quick {
         b = b.quick(q.clone());
     }
+    // The reader with the locate request's raised limits
+    // (`draw::locate_ax_config`, the one planning reads with): asked once
+    // when a step's check is unknown on a partial read.
+    if let Some(deep) = &parts.draw.source {
+        b = b.deep_source(deep.clone());
+    }
     // The pixel route only with a pointer; off by default.
     match (&parts.pixel.pointer, parts.pixel.enabled) {
         (Some(p), true) => b = b.pixel_route(true).pointer(p.clone()),
@@ -2506,6 +2512,12 @@ impl Session {
         let Some(query) = crate::lookup::open_query(&req.text) else {
             return false;
         };
+        // A routine fits the words (a shadow one, say "show the folders in
+        // apple notes"): the request names a thing in an app, not an app
+        // to look up.
+        if self.strict_hit(&req.text) {
+            return false;
+        }
         if let Some(id) = self.found.get(&query).cloned() {
             if self.matcher.tier1().routine(&id).is_some() {
                 req.looked_up = true;
@@ -3524,12 +3536,26 @@ impl Session {
             }
             return drawing;
         }
+        // A command first: a drawing or locate phrasing with no explicit
+        // drawing or "where" word ("label …", "number …", "show me …") is
+        // left to the matcher when a routine, a menu routine or a learned
+        // phrase fits the words (active or shadow).
+        let explicit = crate::locate::explicit_form(&req.text);
         if let Some(drawing) = crate::shapes::parse_drawing(&req.text) {
-            self.locate_ask = None;
-            self.draw_shapes(req, drawing);
-            return true;
+            if explicit || !self.strict_hit(&req.text) {
+                self.locate_ask = None;
+                self.draw_shapes(req, drawing);
+                return true;
+            }
+            return false;
         }
         let parsed = parse_locate(&req.text);
+        // "show me X": a locate request only when no command fits and X is
+        // not a part of the view a command shows ("show me the sidebar").
+        let soft = parsed.is_some() && crate::locate::soft_opening(&req.text);
+        let parsed = parsed.filter(|p| {
+            explicit || !(self.strict_hit(&req.text) || (soft && crate::locate::names_view(p)))
+        });
         if let Some(ask) = self.locate_ask.take().filter(LocateAsk::live) {
             if parsed.is_none() {
                 if crate::ask::is_never_mind(&req.text) {
@@ -3540,7 +3566,7 @@ impl Session {
                 if let Some(i) = pick_answer(&req.text, &ask.candidates) {
                     let request = ask.request.for_label(&ask.candidates[i]);
                     let pin = ask.pins.get(i).cloned();
-                    self.locate_in(req, request, ask.app, ask.named, pin);
+                    self.locate_in(req, request, ask.app, ask.named, pin, false);
                     return true;
                 }
                 // Not an answer: a request of its own.
@@ -3568,8 +3594,31 @@ impl Session {
             );
             return true;
         };
-        self.locate_in(req, request, app, named, None);
-        true
+        // A soft "show me X" that finds nothing goes on as a request
+        // (the picker, the planner) instead of ending in "I can't find".
+        self.locate_in(req, request, app, named, None, soft)
+    }
+
+    /// True when a routine (active or shadow, a menu routine included) or
+    /// a learned phrase fits `text` at tier 1 with confidence (a weak,
+    /// below-threshold match does not count): then a phrasing that could be
+    /// a locate or drawing request is a command.
+    fn strict_hit(&self, text: &str) -> bool {
+        if self
+            .learned
+            .get(&phrase_of(text))
+            .is_some_and(|id| self.matcher.tier1().routine(id).is_some())
+        {
+            return true;
+        }
+        let Ok(r) = self.matcher.tier1().match_text(text) else {
+            return false;
+        };
+        !r.shadow.is_empty()
+            || matches!(
+                r.outcome,
+                reflex_match::Tier1Outcome::Match(_) | reflex_match::Tier1Outcome::Ambiguous(_)
+            )
     }
 
     /// A locate description without words that name nothing on screen: an
@@ -3666,7 +3715,8 @@ impl Session {
         app: AppId,
         named: bool,
         pin: Option<(Vec<usize>, String)>,
-    ) {
+        soft: bool,
+    ) -> bool {
         use crate::locate::{find_choices, label_at, LocateOutcome};
         let name = self.matcher.app_display_name(&app);
         req.intents.push(reflex_types::IntentRecord {
@@ -3690,7 +3740,7 @@ impl Session {
             if running == Some(false) {
                 let line = format!("{name} is not open.");
                 self.locate_reply(req, Some(app), line, crate::outcome::APP_UNREACHABLE);
-                return;
+                return true;
             }
         }
         // Brought forward only when named, only live.
@@ -3699,7 +3749,7 @@ impl Session {
                 if apps.activate(&app).is_err() {
                     let line = format!("{name} did not come to the front.");
                     self.locate_reply(req, Some(app), line, crate::outcome::APP_UNREACHABLE);
-                    return;
+                    return true;
                 }
             }
         }
@@ -3722,12 +3772,12 @@ impl Session {
                         line,
                         crate::outcome::PERMISSION_ACCESSIBILITY,
                     );
-                    return;
+                    return true;
                 }
                 Err(_) if attempt == 0 => {
                     let line = format!("{name} is not open.");
                     self.locate_reply(req, Some(app), line, crate::outcome::APP_UNREACHABLE);
-                    return;
+                    return true;
                 }
                 // Gone between two reads: nothing found.
                 Err(_) => break (None, LocateOutcome::NotFound, Vec::new()),
@@ -3739,7 +3789,7 @@ impl Session {
                     format!("{name} has no window open.")
                 };
                 self.locate_reply(req, Some(app), line, crate::outcome::NO_WINDOW);
-                return;
+                return true;
             }
             let (outcome, paths) = match &pin {
                 Some((path, label)) if label_at(&tree, path).as_ref() == Some(label) => (
@@ -3771,7 +3821,7 @@ impl Session {
                 outcome: Some(crate::outcome::STOPPED),
                 what: None,
             });
-            return;
+            return true;
         }
         match (tree, outcome) {
             (Some(tree), LocateOutcome::Found { path, label }) => {
@@ -3805,8 +3855,13 @@ impl Session {
             (tree, _) => {
                 if let Some(tree) = tree.filter(|_| self.parts.ocr_locate && !dry && !req.remote) {
                     if self.locate_by_text(req, &request, &app, &tree) {
-                        return;
+                        return true;
                     }
+                }
+                if soft {
+                    // Not a locate after all: the request goes on.
+                    req.intents.pop();
+                    return false;
                 }
                 let line = format!(
                     "I can't find {} in {name}. I looked in {name}'s front window for: {}.",
@@ -3816,6 +3871,7 @@ impl Session {
                 self.locate_reply(req, Some(app), line, crate::outcome::UNLOCATED);
             }
         }
+        true
     }
 
     /// The last resort of a locate request (see [`crate::ocr_locate`]): the

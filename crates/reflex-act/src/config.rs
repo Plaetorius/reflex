@@ -6,6 +6,12 @@ use std::time::Duration;
 /// Check timeout used when a step gives no `timeout_ms`: 2000 ms.
 pub const DEFAULT_CHECK_TIMEOUT: Duration = Duration::from_millis(2000);
 
+/// Check timeout for a `launch` or `open` step without `timeout_ms`, and
+/// for the routine's goal after one was delivered: long enough for an app
+/// to start cold (the same 15 s the Mac input waits for LaunchServices to
+/// report a launch). A check that passes sooner ends sooner.
+pub const DEFAULT_LAUNCH_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// In drive mode, the user counts as active when they touched the keyboard
 /// or pointer within this window: 500 ms.
 pub const DEFAULT_USER_IDLE_WINDOW: Duration = Duration::from_millis(500);
@@ -66,6 +72,10 @@ impl Pauses {
 pub struct ExecConfig {
     /// Check timeout for a step without `timeout_ms`.
     pub check_timeout: Duration,
+    /// Check timeout for a `launch` or `open` step without `timeout_ms`,
+    /// and for the goal of a run that delivered one (a cold app start).
+    /// Never shorter than `check_timeout`.
+    pub launch_check_timeout: Duration,
     /// Drive mode pauses while the user was active within this window.
     pub user_idle_window: Duration,
     /// Re-check interval while paused for user activity or between steps.
@@ -86,6 +96,7 @@ impl Default for ExecConfig {
     fn default() -> Self {
         ExecConfig {
             check_timeout: DEFAULT_CHECK_TIMEOUT,
+            launch_check_timeout: DEFAULT_LAUNCH_CHECK_TIMEOUT,
             user_idle_window: DEFAULT_USER_IDLE_WINDOW,
             poll: DEFAULT_POLL,
             pauses: Pauses::default(),

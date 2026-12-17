@@ -375,8 +375,10 @@ fn steps_without_expect_with_a_model_check_or_before_the_goal_are_refused() {
 #[test]
 fn the_step_cap_ends_a_runaway_plan() {
     let p = ScriptedProvider::new();
+    // Two different steps in turn: the loop guard only stops the same step
+    // twice in a row on an unchanged screen.
     let mut lines = vec![GOAL_MARIA];
-    lines.extend(std::iter::repeat_n(FOCUS, 13));
+    lines.extend([FOCUS, TYPE_MARIA].iter().copied().cycle().take(13));
     p.push_turn(turn(&lines));
     let w = world();
     let config = PlannerConfig::step_loop();
@@ -397,8 +399,10 @@ fn the_spend_cap_stops_before_the_turn_that_would_cross_it() {
         cost_usd: Some(0.008),
     });
     // A model that keeps going without reaching the goal or saying done.
+    // Typing again changes the field each time, so the loop guard lets the
+    // same step through.
     p.push_turn(turn(&[GOAL_MARIA, FOCUS]));
-    p.set_reactor(|_| Some(turn(&[FOCUS])));
+    p.set_reactor(|_| Some(turn(&[TYPE_MARIA])));
     let w = world();
     let r = run(
         &p,

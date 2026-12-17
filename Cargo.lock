@@ -2086,6 +2086,7 @@ name = "reflex-plan"
 version = "0.1.0"
 dependencies = [
  "fixture-app",
+ "reflex-act",
  "reflex-ax",
  "reflex-gate",
  "reflex-types",

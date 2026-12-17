@@ -82,6 +82,7 @@ mod pixel;
 mod prepare;
 mod resolve;
 mod results;
+mod scope;
 pub mod system;
 mod target;
 mod verify;
@@ -91,7 +92,7 @@ pub mod mac;
 
 pub use config::{
     ExecConfig, Pauses, DEFAULT_BALANCED_PAUSE, DEFAULT_CHECK_TIMEOUT, DEFAULT_DELIBERATE_PAUSE,
-    DEFAULT_MAX_REGATES, DEFAULT_POLL, DEFAULT_USER_IDLE_WINDOW,
+    DEFAULT_LAUNCH_CHECK_TIMEOUT, DEFAULT_MAX_REGATES, DEFAULT_POLL, DEFAULT_USER_IDLE_WINDOW,
 };
 pub use context::{PriorConfirmation, RunContext};
 /// For an [`reflex_types::InputSink`] inside `perform`: reports the precise
@@ -113,7 +114,7 @@ pub use prepare::{
 pub use resolve::MENU_SEPARATOR;
 pub use results::{
     RouteResult, RouteSkip, RouteUsed, RunOutcome, RunStatus, RunSummary, SkipReason, StepOutcome,
-    StepStatus, StepSummary,
+    StepStatus, StepSummary, DELIVERED_UNVERIFIED,
 };
 pub use target::{Frame, TargetAction, TargetCallback, TargetHint, TARGET_FRAME_BOUND};
 pub use verify::{ExecutorWorld, VersionReader};

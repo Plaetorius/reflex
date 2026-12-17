@@ -93,26 +93,57 @@ pub struct Manifest {
     pub session: String,
 }
 
-/// Replaces API keys and bearer tokens with `***`.
+/// Words that mark a flag or field as naming a secret. One list for the
+/// text patterns of [`mask_secrets`] and the argument rule of
+/// [`mask_argv`].
+pub const SECRET_WORDS: &[&str] = &[
+    "api-key", "api_key", "apikey", "token", "secret", "password", "passwd", "auth",
+];
+
+/// A command-line flag that names a secret (`--token`, `-H`-free forms
+/// like `--auth`): the argument after it is a secret.
+pub fn is_secret_flag(a: &str) -> bool {
+    let a = a.to_ascii_lowercase();
+    a.starts_with('-') && !a.contains('=') && SECRET_WORDS.iter().any(|w| a.contains(w))
+}
+
+/// Replaces API keys, bearer and basic credentials, and the values of
+/// secret-named fields and flags with `***`, quoted or not.
 pub fn mask_secrets(text: &str) -> String {
     use std::sync::OnceLock;
     static RES: OnceLock<Vec<(regex::Regex, &'static str)>> = OnceLock::new();
     let res = RES.get_or_init(|| {
+        let words = SECRET_WORDS
+            .iter()
+            .map(|w| regex::escape(w))
+            .collect::<Vec<_>>()
+            .join("|");
         [
-            (r"sk-[A-Za-z0-9_\-]{8,}", "sk-***"),
-            (r"(?i)(bearer\s+)[A-Za-z0-9._\-~+/=]{8,}", "${1}***"),
+            (r"sk-[A-Za-z0-9_\-]{8,}".to_owned(), "sk-***"),
+            // `Bearer x`, `Basic x`, quoted or not.
             (
-                r#"(?i)((?:api[_-]?key|x-api-key|authorization|token)["']?\s*[:=]\s*["']?)[A-Za-z0-9._\-~+/=]{8,}"#,
+                r#"(?i)\b((?:bearer|basic)\s+["']?)[A-Za-z0-9._\-~+/=]{6,}"#.to_owned(),
                 "${1}***",
             ),
-            (r"AIza[0-9A-Za-z_\-]{20,}", "AIza***"),
+            // `authorization: x`, `api_key="x"`, `token=x`, a value that is
+            // not a scheme word.
             (
-                r"(?i)(--?[a-z0-9_-]*(?:api[_-]?key|token|secret|password|passwd)[a-z0-9_-]*(?:\s+|=))[^\s\x22']{6,}",
+                format!(
+                    r#"(?i)((?:x-api-key|authorization|{words})["']?\s*[:=]\s*["']?)(?:bearer\s+|basic\s+)?[^\s"',;]{{6,}}"#
+                ),
+                "${1}***",
+            ),
+            (r"AIza[0-9A-Za-z_\-]{20,}".to_owned(), "AIza***"),
+            // `--token x`, `--api-key="x"`.
+            (
+                format!(
+                    r#"(?i)(--?[a-z0-9_-]*(?:{words})[a-z0-9_-]*(?:\s+|=)["']?)[^\s"']{{6,}}"#
+                ),
                 "${1}***",
             ),
         ]
         .into_iter()
-        .filter_map(|(p, r)| regex::Regex::new(p).ok().map(|re| (re, r)))
+        .filter_map(|(p, r)| regex::Regex::new(&p).ok().map(|re| (re, r)))
         .collect()
     });
     let mut s = text.to_owned();
@@ -120,6 +151,40 @@ pub fn mask_secrets(text: &str) -> String {
         s = re.replace_all(&s, *rep).into_owned();
     }
     s
+}
+
+/// An argv masked argument by argument, before any flattening: each
+/// argument through [`mask_secrets`], and an argument after a flag that
+/// names a secret ([`is_secret_flag`]) replaced whole.
+pub fn mask_argv(v: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(v.len());
+    for (i, a) in v.iter().enumerate() {
+        if i > 0 && is_secret_flag(&v[i - 1]) && !a.starts_with('-') {
+            out.push("***".to_owned());
+        } else {
+            out.push(mask_secrets(a));
+        }
+    }
+    out
+}
+
+/// Joins an argv so `split_template` reads it back: an argument with a
+/// space or a quote is quoted.
+pub fn join_argv(v: &[String]) -> String {
+    v.iter()
+        .map(|a| {
+            if a.is_empty() || a.contains(char::is_whitespace) || a.contains(['"', '\'']) {
+                if a.contains('"') {
+                    format!("'{a}'")
+                } else {
+                    format!("\"{a}\"")
+                }
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The bytes as text, secrets masked, capped at [`ARTIFACT_CAP`].
@@ -902,6 +967,63 @@ mod tests {
         assert!(!s.contains("zzzzzzzzzzzz"), "{s}");
         assert!(s.contains("sk-***"));
         assert_eq!(mask_secrets("nothing secret"), "nothing secret");
+        // Basic credentials, quoted values, and flags with their value.
+        for (text, secret) in [
+            (
+                "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+                "dXNlcjpwYXNzd29yZA",
+            ),
+            ("-H 'Authorization: Basic dXNlcjpwYXNz'", "dXNlcjpwYXNz"),
+            ("authorization=\"Bearer abcdefghij\"", "abcdefghij"),
+            ("token: 'qwertyuiop'", "qwertyuiop"),
+            ("--token \"zxcvbnmasd\" run", "zxcvbnmasd"),
+            ("--auth=hjklhjklhjkl", "hjklhjklhjkl"),
+            ("client_secret=\"s3cr3tvalue\"", "s3cr3tvalue"),
+        ] {
+            let m = mask_secrets(text);
+            assert!(!m.contains(secret), "{text} -> {m}");
+        }
+    }
+
+    #[test]
+    fn argv_is_masked_argument_by_argument() {
+        let v: Vec<String> = [
+            "ff",
+            "--token",
+            "abc",
+            "--auth",
+            "pw12",
+            "-k",
+            "sk-abcdefghijkl",
+            "{request}",
+        ]
+        .map(String::from)
+        .to_vec();
+        let m = mask_argv(&v);
+        assert_eq!(
+            m,
+            [
+                "ff",
+                "--token",
+                "***",
+                "--auth",
+                "***",
+                "-k",
+                "sk-***",
+                "{request}"
+            ]
+        );
+        // A short secret alone in its argument is caught only by the
+        // argument rule, which is why masking happens before joining.
+        assert!(mask_secrets(&v.join(" ")).contains("abc"));
+        assert!(is_secret_flag("--API-KEY") && is_secret_flag("--authorization"));
+        assert!(!is_secret_flag("--external-cmd") && !is_secret_flag("value"));
+        // Joining reads back.
+        let j = join_argv(&["a b".into(), "c".into(), "say \"hi\"".into()]);
+        assert_eq!(
+            super::super::run::split_template(&j).unwrap(),
+            vec!["a b", "c", "say \"hi\""]
+        );
     }
 
     #[test]

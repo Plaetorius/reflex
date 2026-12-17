@@ -698,7 +698,7 @@ fn run_one(
             if matches!(s, Step::Leave(_) | Step::RemoveBench(_)) {
                 continue;
             }
-            if host.step(&s.filled(mark)).is_err() {
+            if do_step(host, &s.filled(mark), &task.app, config.poll).is_err() {
                 record.setup_end_ms = Some(host.unix_ms());
                 break 'attempt Some(FailureKind::SetupFailed);
             }
@@ -752,7 +752,7 @@ fn run_one(
         if matches!(s, Step::Leave(_)) {
             continue;
         }
-        if host.step(&s.filled(mark)).is_err() {
+        if do_step(host, &s.filled(mark), &task.app, config.poll).is_err() {
             // The other cleanup steps still run: each undoes its own part.
             record.cleanup_ok = false;
             record.cleanup_failed = true;
@@ -786,6 +786,34 @@ fn run_one(
             Ok((record, art))
         }
         _ => Err(Box::new((record, art))),
+    }
+}
+
+/// Runs one setup or cleanup step: `wait_until` here, by polling the
+/// check, and every other step on the host.
+fn do_step(host: &mut dyn Host, step: &Step, task_app: &str, poll: Duration) -> Result<(), String> {
+    let Step::WaitUntil {
+        check,
+        app,
+        timeout_ms,
+    } = step
+    else {
+        return host.step(step);
+    };
+    let app = app.as_deref().unwrap_or(task_app);
+    let limit = Duration::from_millis(timeout_ms.unwrap_or(super::tasks::WAIT_UNTIL_DEFAULT_MS));
+    let t0 = host.now();
+    loop {
+        if let Ok(Some(true)) = host.check(app, check) {
+            return Ok(());
+        }
+        if host.now().saturating_sub(t0) >= limit {
+            return Err(format!(
+                "wait_until {check:?}: not within {} ms",
+                limit.as_millis()
+            ));
+        }
+        host.sleep(poll.max(Duration::from_millis(100)));
     }
 }
 
@@ -980,7 +1008,7 @@ pub fn check_tasks(
             if matches!(s, Step::Leave(_) | Step::RemoveBench(_)) {
                 continue;
             }
-            if let Err(e) = host.step(&s.filled(&m)) {
+            if let Err(e) = do_step(host, &s.filled(&m), &task.app, config.poll) {
                 outcome = Some(PreCheck::SetupFailed(format!("{}: {e}", s.describe(&m))));
                 break;
             }
@@ -997,7 +1025,9 @@ pub fn check_tasks(
         };
         let mut cleanup_ok = true;
         for s in &task.cleanup {
-            if !matches!(s, Step::Leave(_)) && host.step(&s.filled(&m)).is_err() {
+            if !matches!(s, Step::Leave(_))
+                && do_step(host, &s.filled(&m), &task.app, config.poll).is_err()
+            {
                 cleanup_ok = false;
             }
         }
@@ -1011,6 +1041,25 @@ pub fn check_tasks(
         out.push(c);
     }
     Ok(out)
+}
+
+/// One line: how many tasks had each outcome, the failed cleanups, and
+/// how many tasks the file leaves out as unverifiable.
+pub fn check_tasks_summary(found: &[TaskCheck], file: &CompareFile) -> String {
+    let n = |f: fn(&PreCheck) -> bool| found.iter().filter(|c| f(&c.outcome)).count();
+    format!(
+        "check-tasks: {} task(s): {} false before (good), {} answer only, {} already true, \
+         {} unknown, {} error, {} setup failed; {} cleanup(s) failed; {} excluded as unverifiable",
+        found.len(),
+        n(|o| *o == PreCheck::FalseBefore),
+        n(|o| *o == PreCheck::AnswerOnly),
+        n(|o| *o == PreCheck::AlreadyTrue),
+        n(|o| *o == PreCheck::Unknown),
+        n(|o| matches!(o, PreCheck::Error(_))),
+        n(|o| matches!(o, PreCheck::SetupFailed(_))),
+        found.iter().filter(|c| !c.cleanup_ok).count(),
+        file.tasks.iter().filter(|t| t.is_unverifiable()).count()
+    )
 }
 
 /// `compare check-tasks` as Markdown: the problems first.
@@ -1220,6 +1269,20 @@ pub fn plan(file: &CompareFile, config: &RunConfig) -> String {
         s.push_str(&format!("  check:   {}\n", t.checks_line(&m)));
         for st in &t.cleanup {
             s.push_str(&format!("  cleanup: {}\n", st.describe(&m)));
+        }
+    }
+    let excluded: Vec<&CompareTask> = file.tasks.iter().filter(|t| t.is_unverifiable()).collect();
+    if !excluded.is_empty() {
+        s.push_str(&format!(
+            "\nexcluded ({} task(s), check: unverifiable):\n",
+            excluded.len()
+        ));
+        for t in excluded {
+            s.push_str(&format!(
+                "  {}: {}\n",
+                t.id,
+                t.excluded.as_deref().unwrap_or("no reason given")
+            ));
         }
     }
     s.push_str("\nNothing was run. `compare run` refuses to start without ");

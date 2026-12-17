@@ -16,6 +16,7 @@ use crate::resolve::{
     TargetKind,
 };
 use crate::results::{secrets_of, REDACTED};
+use crate::scope;
 use crate::{
     ExecError, Executor, RouteSkip, RouteUsed, RunContext, RunOutcome, RunStatus, SkipReason,
     StepOutcome, StepStatus,
@@ -670,6 +671,19 @@ fn same_state(before: Option<&AxTree>, fresh: Option<&AxTree>) -> bool {
     }
 }
 
+/// The check timeout of a step without `timeout_ms`: a `launch` or `open`
+/// may start its app cold, so it gets [`crate::ExecConfig::launch_check_timeout`];
+/// every other step [`crate::ExecConfig::check_timeout`].
+fn default_check_timeout(exec: &Executor, action: &StepAction) -> Duration {
+    match action {
+        StepAction::Launch(_) | StepAction::Open(_) => exec
+            .config
+            .launch_check_timeout
+            .max(exec.config.check_timeout),
+        _ => exec.config.check_timeout,
+    }
+}
+
 /// Waits for `predicate` until `timeout`, treating a source that does not
 /// answer yet as unknown rather than as a failed check.
 ///
@@ -1106,6 +1120,7 @@ struct Draft<'a> {
     after: Option<AxTree>,
     passed_late: bool,
     unreadable: bool,
+    unverified: bool,
     /// The step reads no tree: its action and its gate need none (see
     /// [`needs_tree`]); the front is judged without one.
     light: bool,
@@ -1173,6 +1188,7 @@ impl<'a> Draft<'a> {
             after: None,
             passed_late: false,
             unreadable: false,
+            unverified: false,
             light: false,
             targeted: false,
             first_after_activation: false,
@@ -1388,6 +1404,7 @@ impl<'a> Draft<'a> {
             error,
             skipped,
         };
+        let unverified = self.unverified && matches!(status, StepStatus::CheckFailed { .. });
         StepOutcome {
             status,
             record,
@@ -1396,6 +1413,7 @@ impl<'a> Draft<'a> {
             deliveries: self.deliveries,
             passed_late: self.passed_late,
             unreadable: self.unreadable,
+            unverified,
             check_timeout: self.check_timeout,
             user_pause: self.user_pause,
             confirm_wait: self.confirm_wait,
@@ -2864,14 +2882,40 @@ fn check_and_recover(
     let timeout = step
         .timeout_ms
         .map(Duration::from_millis)
-        .unwrap_or(exec.config.check_timeout);
+        .unwrap_or_else(|| default_check_timeout(exec, &step.action));
     d.check_timeout = Some(timeout);
     let record = |d: &Draft<'_>, passed: bool| CheckRecord {
         predicate: d.predicate_text(predicate),
         kind: CheckKind::Predicate,
         passed,
     };
-    let mut outcome = wait_check(exec, app, predicate, timeout, cancel);
+    // At most one deeper read that leaves the check unknown, per step.
+    let mut deep_left = exec.deep.is_some();
+    let mut outcome = if deep_left && !free_only(predicate) {
+        // Halfway, a check the checker's partial read cannot answer is
+        // read once more, scoped to the front window and with raised
+        // limits, before the timeout.
+        let half = timeout / 2;
+        match wait_check(exec, app, predicate, half, cancel) {
+            CheckOutcome::TimedOut => {
+                if let Some(tree) = probe_partial(exec, app, predicate, &mut deep_left) {
+                    d.passed_late = true;
+                    d.notes.push(
+                        "the check's own read was partial; a re-read of the front window \
+                         satisfies it: passed"
+                            .to_owned(),
+                    );
+                    d.check = Some(record(d, true));
+                    d.after = Some(tree);
+                    return StepStatus::Done;
+                }
+                wait_check(exec, app, predicate, timeout - half, cancel)
+            }
+            other => other,
+        }
+    } else {
+        wait_check(exec, app, predicate, timeout, cancel)
+    };
     if matches!(outcome, CheckOutcome::TimedOut) {
         d.sc.run.timed_out.set(true);
     }
@@ -2908,20 +2952,38 @@ fn check_and_recover(
 
         // Re-read fresh state. Only a proven postcondition passes late: on
         // a partial tree a value that was never read must not look empty.
+        // A partial read that cannot tell is judged on its front window,
+        // then read once more with raised limits when that is possible.
         let fresh = exec.source.snapshot(app);
         let fresh_tree = fresh.as_ref().ok();
-        let truth = fresh_tree.map(|t| {
-            reflex_ax::judge_knowing(predicate, t, &running_facts(exec, Some(app), predicate))
-        });
+        let mut truth = fresh_tree
+            .map(|t| scope::judge_scoped(predicate, t, &running_facts(exec, Some(app), predicate)));
+        let mut deep_tree = None;
+        if timed_out
+            && deep_left
+            && truth == Some(Truth::Unknown)
+            && fresh_tree.is_some_and(|t| t.partial)
+        {
+            match deep_judge(exec, app, predicate) {
+                Some((t, tree)) => {
+                    deep_left = t != Truth::Unknown;
+                    truth = Some(t);
+                    deep_tree = Some(tree);
+                }
+                None => deep_left = false,
+            }
+        }
         // Unread, a front-only check is still judged without the tree.
         let free = fresh_tree.is_none() && tree_free(exec, app, predicate) == Truth::True;
         if truth == Some(Truth::True) || free {
             d.passed_late = true;
-            d.notes.push(format!(
-                "{failure}, but fresh state satisfies it: passed late"
-            ));
+            d.notes.push(if deep_tree.is_some() {
+                format!("{failure}, but a deeper read of fresh state satisfies it: passed late")
+            } else {
+                format!("{failure}, but fresh state satisfies it: passed late")
+            });
             d.check = Some(record(d, true));
-            d.after = fresh.ok();
+            d.after = deep_tree.or(fresh.ok());
             return StepStatus::Done;
         }
 
@@ -3032,15 +3094,70 @@ fn check_and_recover(
                     .to_owned(),
             );
         }
-        let seen = d.explain(predicate, fresh.as_ref().map_err(|e| format!(": {e}")));
+        // Sent, but no read could tell: delivered, not verified. Not the
+        // same as a check that failed (the planner must not send it again
+        // as if it had not worked); the status is unchanged for a routine.
+        let judged = deep_tree.as_ref().or(fresh_tree);
+        if timed_out
+            && truth == Some(Truth::Unknown)
+            && judged.is_some_and(scope::partial_where_it_matters)
+        {
+            d.unverified = true;
+            d.notes.push(
+                "delivered, not verified: every read was partial and the check could not be told"
+                    .to_owned(),
+            );
+        }
+        let seen = match deep_tree.as_ref() {
+            Some(tree) => d.explain(predicate, Ok(tree)),
+            None => d.explain(predicate, fresh.as_ref().map_err(|e| format!(": {e}"))),
+        };
         let explanation = d.scrub(format!(
             "{failure}; fresh state: {}: {seen}",
             truth_word(truth)
         ));
         d.check = Some(record(d, false));
-        d.after = fresh.ok();
+        d.after = deep_tree.or(fresh.ok());
         return StepStatus::CheckFailed { explanation };
     }
+}
+
+/// Halfway through a step's wait: when the checker's read is partial and
+/// cannot tell, neither on the whole tree nor on its front window, reads
+/// once more through the deeper reader. The tree that proves the
+/// postcondition, if any. A deeper read that still cannot tell uses up
+/// `deep_left`.
+fn probe_partial(
+    exec: &Executor,
+    app: &AppId,
+    predicate: &Predicate,
+    deep_left: &mut bool,
+) -> Option<AxTree> {
+    let tree = exec.source.snapshot(app).ok()?;
+    let facts = running_facts(exec, Some(app), predicate);
+    match scope::judge_scoped(predicate, &tree, &facts) {
+        Truth::True => return Some(tree),
+        Truth::False => return None,
+        Truth::Unknown if !tree.partial || !*deep_left => return None,
+        Truth::Unknown => {}
+    }
+    match deep_judge(exec, app, predicate) {
+        Some((Truth::True, deep)) => Some(deep),
+        Some((Truth::False, _)) => None,
+        _ => {
+            *deep_left = false;
+            None
+        }
+    }
+}
+
+/// The app's tree through the deeper reader, and the check judged on it
+/// (whole tree, then front window). `None` without a deeper reader or when
+/// its read fails.
+fn deep_judge(exec: &Executor, app: &AppId, predicate: &Predicate) -> Option<(Truth, AxTree)> {
+    let tree = exec.deep.as_ref()?.snapshot(app).ok()?;
+    let truth = scope::judge_scoped(predicate, &tree, &running_facts(exec, Some(app), predicate));
+    Some((truth, tree))
 }
 
 /// True when `action` may be delivered a second time after its check
@@ -3511,6 +3628,9 @@ fn run_routine_inner(
     // from the goal's explanation.
     let mut secrets: Vec<String> = Vec::new();
     let order = route_order(routine, ctx, background);
+    // A launch or an open was sent in this run: the goal waits for a cold
+    // app start ([`default_check_timeout`]).
+    let mut launched = false;
     'routes: for (pos, &index) in order.iter().enumerate() {
         // A later route exists to fall back to.
         let more = pos + 1 < order.len();
@@ -3556,6 +3676,9 @@ fn run_routine_inner(
             let outcome = execute(exec, step, slots, &sc, cancel);
             if outcome.deliveries > 0 {
                 run_state.delivered();
+                if matches!(step.action, StepAction::Launch(_) | StepAction::Open(_)) {
+                    launched = true;
+                }
             }
             if i == 0 {
                 let unsupported = match &outcome.status {
@@ -3632,7 +3755,15 @@ fn run_routine_inner(
         // The goal, when declared, decides: its passing ends time-to-done.
         let end = match (&goal, &app) {
             (Some(goal), Some(app)) => {
-                let timeout = exec.config.check_timeout;
+                // After a launch or an open was sent, the app may still be
+                // starting cold: the goal waits as long as such a step.
+                let timeout = if launched {
+                    exec.config
+                        .launch_check_timeout
+                        .max(exec.config.check_timeout)
+                } else {
+                    exec.config.check_timeout
+                };
                 match wait_check(exec, app, goal, timeout, cancel) {
                     CheckOutcome::Passed { .. } if run_state.timed_out.get() => {
                         let done = reflex_types::now_unix_ms();

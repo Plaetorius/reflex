@@ -1286,6 +1286,104 @@ pub fn parse_locate(text: &str) -> Option<LocateRequest> {
     Some(request)
 }
 
+/// Words that make a request an explicit drawing or "where" request: with
+/// one of them a locate or drawing request is taken even when a routine
+/// matches the words too.
+pub const EXPLICIT_WORDS: &[&str] = &[
+    "circle",
+    "encircle",
+    "draw",
+    "box",
+    "rectangle",
+    "square",
+    "loop",
+    "ring",
+    "arrow",
+    "highlight",
+    "underline",
+    "outline",
+    "point",
+    "where",
+    "wheres",
+    "entoure",
+    "entourez",
+    "encercle",
+    "encerclez",
+    "dessine",
+    "cercle",
+    "fleche",
+    "surligne",
+    "surlignez",
+    "evidence",
+    "pointe",
+    "ou",
+    "cadre",
+];
+
+/// True when `text` holds one of the [`EXPLICIT_WORDS`] (as a whole word,
+/// accents folded).
+pub fn explicit_form(text: &str) -> bool {
+    command_words(text)
+        .iter()
+        .any(|w| EXPLICIT_WORDS.contains(&w.as_str()))
+}
+
+/// True when `text` opens softly ("show me …", "montre-moi …") with no
+/// "where": a locate request only when no command fits better.
+pub fn soft_opening(text: &str) -> bool {
+    let words = command_words(text);
+    opening(strip_polite(&words)).is_some_and(|(_, _, soft)| soft)
+}
+
+/// True when the description names a part of an app's view that a command
+/// shows or hides ("the sidebar", "the folders", "the toolbar", "the week
+/// view", "the status bar", "the preview"): "show me the sidebar" is that
+/// command, not a request to draw round it.
+pub fn names_view(request: &LocateRequest) -> bool {
+    const VIEW: &[&str] = &[
+        "sidebar",
+        "sidebars",
+        "toolbar",
+        "toolbars",
+        "folders",
+        "view",
+        "views",
+        "preview",
+        "previews",
+        "inspector",
+        "tabbar",
+        "statusbar",
+        "pathbar",
+        "ruler",
+        "rulers",
+        "minimap",
+        "outline",
+        "panel",
+        "pane",
+        "palette",
+        "barre",
+        "dossiers",
+        "vue",
+    ];
+    const BARS: &[&str] = &[
+        "tab",
+        "status",
+        "path",
+        "bookmarks",
+        "favorites",
+        "favourites",
+        "formatting",
+        "menu",
+        "side",
+        "tool",
+        "title",
+    ];
+    let w = &request.words;
+    w.iter().any(|x| VIEW.contains(&x.as_str()))
+        || w.windows(2)
+            .any(|p| p[1] == "bar" && BARS.contains(&p[0].as_str()))
+}
+
 /// The opening of a locate command: its gesture, the words after it, and
 /// whether it is a soft opening.
 fn opening(words: &[String]) -> Option<(Gesture, &[String], bool)> {
