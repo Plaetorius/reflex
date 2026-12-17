@@ -159,6 +159,7 @@ fn targets(words: &[String]) -> Option<Vec<LocateRequest>> {
 /// single "circle X" (a "draw around" request).
 pub fn parse_drawing(text: &str) -> Option<Drawing> {
     let w = words(text);
+    let w = crate::locate::strip_polite(&w).to_vec();
     // "number the buttons", "number all the rows".
     if let Some(rest) = strip(&w, "number") {
         let rest: Vec<String> = rest
@@ -189,10 +190,24 @@ pub fn parse_drawing(text: &str) -> Option<Drawing> {
             all: false,
         });
     }
-    let (rest, kind) = OPENINGS
+    let found = OPENINGS
         .iter()
-        .find_map(|(p, k)| strip(&w, p).map(|r| (r, *k)))?;
-    let targets = targets(rest)?;
+        .find_map(|(p, k)| strip(&w, p).map(|r| (r.to_vec(), *k)));
+    // "make a box around …", "add an arrow to …", "put a circle on …".
+    let (rest, kind) = match found {
+        Some(f) => f,
+        None => {
+            let (mark, rest) = crate::locate::mark_request(text)?;
+            let kind = match mark {
+                crate::locate::Mark::Box => ShapeKind::Box,
+                crate::locate::Mark::Arrow => ShapeKind::Arrow,
+                crate::locate::Mark::Circle => ShapeKind::Circle,
+                crate::locate::Mark::Highlight => return None,
+            };
+            (rest, kind)
+        }
+    };
+    let targets = targets(&rest)?;
     if kind == ShapeKind::Circle && targets.len() < 2 {
         return None;
     }

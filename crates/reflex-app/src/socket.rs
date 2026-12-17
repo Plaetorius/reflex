@@ -25,8 +25,8 @@
 //!
 //! Messages to the connection, one JSON object per line: a `hello`
 //! (`protocol`, `version`, `mode` always `dry_run`, `socket: true`,
-//! `real_allowed`), then for each request the shell messages from its
-//! `working` status to its final status (`done`, `failed`, `stopped`,
+//! `real_allowed`), then for each request the session's messages from the
+//! moment the session begins that very request to its final status (`done`, `failed`, `stopped`,
 //! `idle`), or one `refused` (`message`), or `replaced` (`message`) once the
 //! user took over; `confirm_declined` (`description`, `reasons`);
 //! `settings`; `error` (`message`).
@@ -46,6 +46,9 @@ use std::sync::{Arc, Mutex};
 /// The socket's file name in the support folder.
 pub const SOCKET_NAME: &str = "engine.sock";
 
+/// Numbers the socket's requests.
+static TURNS: AtomicU64 = AtomicU64::new(0);
+
 /// The longest line taken from a connection, in bytes.
 pub const MAX_LINE: usize = 16 * 1024;
 
@@ -62,9 +65,11 @@ pub struct SocketConfig {
 /// The socket's request in progress: where its messages go.
 pub(crate) struct Turn {
     client: u64,
+    /// Numbers the socket's requests: the session marks this one started.
+    id: u64,
     tx: Sender<String>,
-    /// Its `working` status went out: from here on the shell's messages
-    /// are the request's.
+    /// The session began this very request ([`RemoteRequest::started`]):
+    /// from here on the session's messages are the request's.
     started: bool,
     /// The user took over before the session got to it.
     withdrawn: Arc<AtomicBool>,
@@ -78,23 +83,15 @@ fn lock_tap(tap: &Tap) -> std::sync::MutexGuard<'_, Option<Turn>> {
     tap.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// After `m` went to the shell: also to the connection whose request runs.
-/// Messages before its `working` status are not its own; a prompt never
-/// reaches it; its final status ends the turn.
+/// A message of the session (called on the session's thread, in the order
+/// it emits them): also to the connection whose request the session
+/// began. Nothing before that; a prompt never reaches it; its final status
+/// ends the turn.
 pub(crate) fn forward(tap: &Tap, m: &Out) {
     let mut guard = lock_tap(tap);
     let Some(turn) = guard.as_mut() else { return };
     if !turn.started {
-        if !matches!(
-            m,
-            Out::Status {
-                state: State::Working,
-                ..
-            }
-        ) {
-            return;
-        }
-        turn.started = true;
+        return;
     }
     if matches!(m, Out::Confirm { .. } | Out::ConfirmClosed { .. }) {
         return;
@@ -131,8 +128,12 @@ pub(crate) fn decline(tap: &Tap, description: &str, reasons: &[String]) -> bool 
 /// The user pressed the talk key or typed a request: the socket's request
 /// gives way (the caller replaces it if it runs; if the session has not
 /// got to it yet, it never starts).
-pub(crate) fn user_took_over(tap: &Tap) {
-    if let Some(turn) = lock_tap(tap).take() {
+///
+/// True when a socket request was waiting or running.
+pub(crate) fn user_took_over(tap: &Tap) -> bool {
+    let turn = lock_tap(tap).take();
+    let had = turn.is_some();
+    if let Some(turn) = turn {
         turn.withdrawn.store(true, Ordering::SeqCst);
         let _ = turn.tx.send(
             json!({
@@ -141,6 +142,14 @@ pub(crate) fn user_took_over(tap: &Tap) {
             })
             .to_string(),
         );
+    }
+    had
+}
+
+/// The session began the socket's request numbered `turn`.
+fn mark_started(tap: &Tap, turn: u64) {
+    if let Some(t) = lock_tap(tap).as_mut().filter(|t| t.id == turn) {
+        t.started = true;
     }
 }
 
@@ -154,6 +163,9 @@ pub(crate) struct Hooks {
     pub settings: Arc<Mutex<Option<crate::settings::SettingsHost>>>,
     pub replay_log: Option<PathBuf>,
     pub tap: Tap,
+    /// User inputs queued and not handled yet
+    /// ([`crate::Session::queued_handle`]).
+    pub queued: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// The open socket: removes its file and stops taking connections when
@@ -350,21 +362,18 @@ fn client(stream: UnixStream, id: u64, hooks: &Hooks, allow_real: bool) {
             let _ = tx.send(reply);
         }
     }
-    // Gone: a request it started is stopped.
-    let mine = {
-        let mut guard = lock_tap(&hooks.tap);
-        match guard.as_ref() {
-            Some(t) if t.client == id => {
-                t.withdrawn.store(true, Ordering::SeqCst);
-                guard.take();
-                true
-            }
-            _ => false,
+    // Gone: a request it started is stopped first (still marked as the
+    // socket's while it ends), then the turn is cleared. Not begun yet: the
+    // session drops it, `withdrawn` being set.
+    let mut guard = lock_tap(&hooks.tap);
+    if let Some(t) = guard.as_ref().filter(|t| t.client == id) {
+        t.withdrawn.store(true, Ordering::SeqCst);
+        if t.started {
+            hooks.stop.stop();
         }
-    };
-    if mine && hooks.barge.busy() {
-        hooks.stop.stop();
+        guard.take();
     }
+    drop(guard);
     drop(tx);
     let _ = writer.join();
 }
@@ -449,6 +458,7 @@ fn handle(
         return Some(refused(why));
     }
     let withdrawn = Arc::new(AtomicBool::new(false));
+    let turn = TURNS.fetch_add(1, Ordering::SeqCst) + 1;
     {
         let mut guard = lock_tap(&hooks.tap);
         if guard.is_some() {
@@ -458,15 +468,32 @@ fn handle(
         }
         *guard = Some(Turn {
             client: id,
+            id: turn,
             tx: tx.clone(),
             started: false,
             withdrawn: withdrawn.clone(),
         });
     }
+    // The session marks this very request started; a turn replaced
+    // meanwhile is not touched.
+    let tap = hooks.tap.clone();
+    let started: Arc<dyn Fn() + Send + Sync> = Arc::new(move || mark_started(&tap, turn));
+    let back = tx.clone();
+    let declined: crate::session::DeclineReport =
+        Arc::new(move |description: String, reasons: Vec<String>| {
+            let _ = back.send(
+                json!({
+                    "type": "confirm_declined",
+                    "description": description,
+                    "reasons": reasons,
+                })
+                .to_string(),
+            );
+        });
     let (tap, back) = (hooks.tap.clone(), tx.clone());
     let refused_cb: crate::events::Refused = Arc::new(move |why: String| {
         let mut guard = lock_tap(&tap);
-        if guard.as_ref().is_some_and(|t| t.client == id) {
+        if guard.as_ref().is_some_and(|t| t.id == turn) {
             guard.take();
         }
         let _ = back.send(refused(&why));
@@ -476,6 +503,8 @@ fn handle(
         real: real && !replay && allow_real,
         refused: refused_cb,
         withdrawn,
+        started,
+        declined,
     };
     if hooks.input.send(Input::Remote(req)).is_err() {
         lock_tap(&hooks.tap).take();
@@ -490,6 +519,8 @@ fn busy(hooks: &Hooks) -> Option<&'static str> {
         Some("busy: the talk key is held")
     } else if (hooks.prompt_open)() {
         Some("busy: a confirmation is open")
+    } else if hooks.queued.load(Ordering::SeqCst) > 0 {
+        Some("busy: a request of the user is queued")
     } else if hooks.barge.busy() {
         Some("busy: a request is in progress")
     } else {
@@ -506,6 +537,7 @@ mod tests {
         let withdrawn = Arc::new(AtomicBool::new(false));
         let tap: Tap = Arc::new(Mutex::new(Some(Turn {
             client: 1,
+            id: 1,
             tx,
             started: false,
             withdrawn: withdrawn.clone(),
@@ -524,11 +556,17 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_gets_what_follows_its_working_status_up_to_its_final_one() {
+    fn a_turn_gets_the_session_messages_from_its_start_to_its_final_status() {
         let (tap, rx, _) = armed();
-        // Left over from before it: not its own.
+        // Before the session began it, even a `working` is not its own.
+        forward(&tap, &status(State::Working));
         forward(&tap, &status(State::Done));
         forward(&tap, &Out::Notice { text: "old".into() });
+        // Another request's mark does not start it.
+        lock_tap(&tap).as_mut().unwrap().id = 7;
+        mark_started(&tap, 8);
+        forward(&tap, &Out::Notice { text: "old".into() });
+        mark_started(&tap, 7);
         forward(&tap, &status(State::Working));
         forward(
             &tap,

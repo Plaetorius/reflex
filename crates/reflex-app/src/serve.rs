@@ -384,9 +384,9 @@ where
     W: Write + Send + 'static,
 {
     let (out_tx, out_rx) = mpsc::channel::<Out>();
-    // The engine socket's request in progress: its messages go there too.
+    // The engine socket's request in progress: the session's messages for
+    // it go there too (from the sink, on the session's thread, in order).
     let tap: crate::socket::Tap = Arc::default();
-    let writer_tap = tap.clone();
     let writer_thread = std::thread::Builder::new()
         .name("reflex-serve-out".into())
         .spawn(move || {
@@ -400,7 +400,6 @@ where
                 {
                     return;
                 }
-                crate::socket::forward(&writer_tap, &m);
             }
         })
         .map_err(|e| e.to_string())?;
@@ -504,9 +503,11 @@ where
     let front = parts.front_phrases.clone();
     let discard = parts.discard_press.clone();
     let sink = {
-        let out = out_tx.clone();
+        let (out, tap) = (out_tx.clone(), tap.clone());
         Arc::new(move |e: UiEvent| {
-            let _ = out.send(Out::from(e));
+            let m = Out::from(e);
+            crate::socket::forward(&tap, &m);
+            let _ = out.send(m);
         })
     };
     let mut session = match Session::new(parts, sink) {
@@ -524,6 +525,8 @@ where
     session.attach(in_tx.clone());
     let stop = session.stop_handle();
     let barge = session.barge_handle();
+    // User inputs queued and not handled yet: the socket waits for them.
+    let queued = session.queued_handle();
     let session_thread = std::thread::Builder::new()
         .name("reflex-session".into())
         .spawn(move || session.run(in_rx))
@@ -580,6 +583,7 @@ where
                 settings: settings.clone(),
                 replay_log: replay_log.clone(),
                 tap: tap.clone(),
+                queued: queued.clone(),
             };
             match crate::socket::open(config, hooks) {
                 Ok(guard) => Some(guard),
@@ -594,12 +598,14 @@ where
         None => None,
     };
     if let Some(rx) = info.hands_free {
-        let (out, input, settings, pending, tap) = (
+        let (out, input, settings, pending, tap, barge, queued) = (
             out_tx.clone(),
             in_tx.clone(),
             settings.clone(),
             pending.clone(),
             tap.clone(),
+            barge.clone(),
+            queued.clone(),
         );
         std::thread::spawn(move || {
             for ev in rx {
@@ -612,7 +618,12 @@ where
                     crate::events::HandsFree::Transcript(_)
                         if pending.lock().is_ok_and(|p| !p.is_empty()) => {}
                     crate::events::HandsFree::Transcript(ev) => {
-                        crate::socket::user_took_over(&tap);
+                        // As a press or a typed request: the socket's
+                        // request gives way, and stops if it runs.
+                        if crate::socket::user_took_over(&tap) && barge.busy() {
+                            barge.replace();
+                        }
+                        queued.fetch_add(1, Ordering::SeqCst);
                         if input.send(Input::HandsFree(ev)).is_err() {
                             return;
                         }
@@ -894,6 +905,9 @@ where
             In::PracticeSkip => Input::PracticeSkip,
             In::PracticeStop => Input::PracticeStop,
         };
+        if input.is_user_request() {
+            queued.fetch_add(1, Ordering::SeqCst);
+        }
         if in_tx.send(input).is_err() {
             break;
         }

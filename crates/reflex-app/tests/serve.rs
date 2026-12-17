@@ -1953,3 +1953,193 @@ fn a_leftover_socket_file_is_replaced_and_anything_else_is_left_alone() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a socket");
     p.quit();
 }
+
+/// Asks on every step with a reason a yes may be remembered for.
+struct SubmitGate;
+
+impl reflex_types::SafetyGate for SubmitGate {
+    fn assess(&self, _input: &reflex_types::GateInput) -> reflex_types::GateDecision {
+        reflex_types::GateDecision {
+            verdict: reflex_types::Verdict::Confirm,
+            reasons: vec!["submit:unknown-effect".into()],
+            countdown_ms: 20_000,
+        }
+    }
+}
+
+#[test]
+fn a_socket_request_never_uses_a_yes_the_user_gave_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(reflex_app::socket::SOCKET_NAME);
+    let mut i = info();
+    i.confirm_countdown = Duration::from_secs(20);
+    i.socket = Some(reflex_app::socket::SocketConfig {
+        path: path.clone(),
+        allow_real: true,
+    });
+    let mut p = start_parts(ExecMode::Drive, i, |parts| {
+        parts.gate = Arc::new(SubmitGate);
+        parts.confirm_memory = Some(Arc::new(reflex_app::confirms::ConfirmMemory::in_memory()));
+    });
+    p.until("hello", |_| true);
+    // The user says yes to both, once: remembered.
+    for text in ["mute fixture", "unmute fixture"] {
+        p.send(&In::Typed { text: text.into() });
+        let seen = p.until("confirm", |m| matches!(m, Out::Confirm { .. }));
+        let Some(Out::Confirm { id, .. }) = seen.last().cloned() else {
+            unreachable!()
+        };
+        p.send(&In::Confirm { id, yes: true });
+        p.finished();
+    }
+    // The user's own second time runs without a prompt.
+    p.send(&In::Typed {
+        text: "mute fixture".into(),
+    });
+    let seen = p.finished();
+    assert!(
+        !seen.iter().any(|m| matches!(m, Out::Confirm { .. })),
+        "{seen:?}"
+    );
+    assert!(p.world.model().muted());
+    p.send(&In::Typed {
+        text: "unmute fixture".into(),
+    });
+    p.finished();
+    assert!(!p.world.model().muted());
+    // The same request from the socket, real input allowed: declined.
+    let mut s = SocketPeer::connect(&path);
+    socket_hello(&s);
+    s.send(serde_json::json!({"type": "typed", "text": "mute fixture", "real": true}));
+    let got = s.until(&["final", "refused"]);
+    assert!(
+        got.iter().any(|v| v["type"] == "confirm_declined"),
+        "{got:?}"
+    );
+    let shell = p.finished();
+    assert!(!shell.iter().any(|m| matches!(m, Out::Confirm { .. })));
+    assert!(!p.world.model().muted(), "the remembered yes was not used");
+    p.quit();
+}
+
+#[test]
+fn a_hands_free_request_stops_a_running_socket_request() {
+    // A socket request that runs until stopped: a held prompt would be
+    // declined, so the long run is a lookup that never ends.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(reflex_app::socket::SOCKET_NAME);
+    let (hf_tx, hf_rx) = mpsc::channel();
+    let mut i = info();
+    i.socket = Some(reflex_app::socket::SocketConfig {
+        path: path.clone(),
+        allow_real: false,
+    });
+    i.hands_free = Some(hf_rx);
+    let p = start_slow_socket(i);
+    let mut s = SocketPeer::connect(&path);
+    socket_hello(&s);
+    s.send(serde_json::json!({"type": "typed", "text": "open slowapp"}));
+    // Wait until it runs (its `working` reached the socket).
+    let got = s.until(&["status"]);
+    assert_eq!(got.last().unwrap()["state"], "working", "{got:?}");
+    for update in [
+        reflex_types::TranscriptUpdate::EndOfUtterance,
+        reflex_types::TranscriptUpdate::final_text(
+            "open the fixture conversation with maria garcia",
+        ),
+    ] {
+        hf_tx
+            .send(reflex_app::events::HandsFree::Transcript(
+                reflex_types::TranscriptEvent {
+                    at_unix_ms: 0,
+                    update,
+                },
+            ))
+            .unwrap();
+    }
+    let got = s.until(&["replaced"]);
+    assert!(got.last().unwrap()["message"]
+        .as_str()
+        .unwrap()
+        .contains("gave way"));
+    let seen = p.until("the hands-free request's end", |m| {
+        matches!(
+            m,
+            Out::Status {
+                state: State::Done,
+                ..
+            }
+        )
+    });
+    assert!(
+        seen.iter().any(|m| matches!(m, Out::Intended { .. })),
+        "{seen:?}"
+    );
+    // The socket's request was replaced (stopped, no final status of its
+    // own): the only final status is the hands-free request's.
+    let finals = seen
+        .iter()
+        .filter(|m| {
+            matches!(
+                m,
+                Out::Status {
+                    state: State::Done | State::Failed | State::Stopped,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(finals, 1, "{seen:?}");
+    p.quit();
+}
+
+/// Serve with an app lookup that takes a second and a half (it finds
+/// nothing): "open slowapp" runs that long.
+fn start_slow_socket(i: ServeInfo) -> Peer {
+    let p = start_parts(ExecMode::DryRun, i, |parts| {
+        parts.app_finder = Some(Arc::new(SlowFinder {
+            answer: reflex_store::AppLookup::None,
+            delay: Duration::from_millis(1500),
+        }));
+    });
+    p.until("hello", |m| matches!(m, Out::Hello { .. }));
+    p
+}
+
+#[test]
+fn a_socket_request_is_stopped_when_its_connection_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(reflex_app::socket::SOCKET_NAME);
+    let mut i = info();
+    i.socket = Some(reflex_app::socket::SocketConfig {
+        path: path.clone(),
+        allow_real: false,
+    });
+    let p = start_slow_socket(i);
+    let mut s = SocketPeer::connect(&path);
+    socket_hello(&s);
+    s.send(serde_json::json!({"type": "typed", "text": "open slowapp"}));
+    let got = s.until(&["status"]);
+    assert_eq!(got.last().unwrap()["state"], "working", "{got:?}");
+    s.w.shutdown(std::net::Shutdown::Both).unwrap();
+    let seen = p.until("the end of the socket's request", |m| {
+        matches!(
+            m,
+            Out::Status {
+                state: State::Done | State::Failed | State::Stopped,
+                ..
+            }
+        )
+    });
+    assert!(
+        matches!(
+            seen.last(),
+            Some(Out::Status {
+                state: State::Stopped,
+                ..
+            })
+        ),
+        "{seen:?}"
+    );
+    p.quit();
+}

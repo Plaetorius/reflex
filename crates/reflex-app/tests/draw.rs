@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 const MAIL: &str = "com.example.mail";
 const CALENDAR: &str = "com.example.calendar";
+const CHAT: &str = "com.example.t3";
 
 // ---------------------------------------------------------------------------
 // Fakes
@@ -399,6 +400,11 @@ fn harness(mode: ExecMode, gated: bool, hold_ms: u64) -> H {
             bundle_id: CALENDAR.into(),
             path: PathBuf::from("Calendar.app"),
         },
+        InstalledApp {
+            name: "T3 Code".into(),
+            bundle_id: CHAT.into(),
+            path: PathBuf::from("T3 Code.app"),
+        },
     ]));
     parts.apps = Some(apps.clone());
     parts.kill = kill.clone();
@@ -413,6 +419,7 @@ fn harness(mode: ExecMode, gated: bool, hold_ms: u64) -> H {
         now: Some(Arc::new(|| CivilTime::new(2026, 12, 16, 9, 0))),
         displays: Some(Arc::new(|| vec![f(0.0, 0.0, 1440.0, 900.0)])),
         hold_ms,
+        source: None,
     };
     let events: Arc<Mutex<Vec<UiEvent>>> = Arc::default();
     let e = events.clone();
@@ -678,7 +685,10 @@ fn before_saying_not_found_the_app_is_read_again_for_a_second() {
         .all(|d| *d == Duration::from_millis(250)));
     assert_eq!(
         h.replies(),
-        vec!["I can't find save button in Mail.".to_owned()]
+        vec![
+            "I can't find save button in Mail. I looked in Mail's front window for: save, button."
+                .to_owned()
+        ]
     );
     assert!(h.circles().is_empty());
     assert_eq!(
@@ -749,7 +759,7 @@ fn several_matches_ask_which_one_and_the_answer_draws() {
     let mut h = harness(ExecMode::Background, false, HOLD_MS);
     h.typed("draw around the archive button");
     assert!(h.all().contains(&UiEvent::Ask(
-        "Which one? Archive (Inbox) or Archive (Drafts)?".into()
+        "Which one? 1. Archive (Inbox) or 2. Archive (Drafts)?".into()
     )));
     assert!(h.circles().is_empty());
     assert_eq!(
@@ -906,5 +916,102 @@ fn the_wire_has_circle_clear() {
     assert_eq!(
         line,
         r#"{"type":"circle","x":10.0,"y":10.0,"w":60.0,"h":24.0,"hold_ms":6000}"#
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A chat app in front (the first live try's two requests)
+// ---------------------------------------------------------------------------
+
+/// An Electron-style chat window: a channel list, a message list of groups
+/// in groups, an input box.
+fn chat() -> AxNode {
+    let text = |v: &str| {
+        let mut t = n("StaticText");
+        t.value = Some(v.into());
+        t
+    };
+    let message = |who: &str, body: &str| {
+        kids(
+            n("Group"),
+            vec![
+                kids(n("Group"), vec![text(who)]),
+                kids(n("Group"), vec![kids(n("Group"), vec![text(body)])]),
+            ],
+        )
+    };
+    kids(
+        titled("Application", "T3 Code"),
+        vec![kids(
+            titled("Window", "T3 Code"),
+            vec![kids(
+                n("WebArea"),
+                vec![
+                    kids(
+                        n("Group"),
+                        vec![titled("Link", "general"), titled("Link", "random")],
+                    ),
+                    kids(
+                        n("Group"),
+                        vec![kids(
+                            n("Group"),
+                            vec![
+                                message("Ada", "The build is green again"),
+                                message("Ben", "Can someone review the parser"),
+                                message("Cleo", "Ship it after lunch"),
+                            ],
+                        )],
+                    ),
+                    desc(n("TextArea"), "Message input"),
+                ],
+            )],
+        )],
+    )
+}
+
+fn chat_in_front(h: &H) {
+    h.world.set_tree(CHAT, chat());
+    *h.world.front.lock().unwrap() = Some(AppId::from(CHAT));
+}
+
+#[test]
+fn my_latest_message_in_the_chat_app_in_front_is_found_however_it_is_asked() {
+    for text in [
+        "Circle around my latest T3 message.",
+        "Make a circle around my latest T3 message.",
+        "Can you put a circle on my latest T3 message please",
+        // The app's name misheard: a word in no message is left out.
+        "Circle around my latest tea message.",
+    ] {
+        let mut h = harness(ExecMode::DryRun, false, HOLD_MS);
+        chat_in_front(&h);
+        h.typed(text);
+        assert!(
+            h.all()
+                .contains(&UiEvent::Intended("Cleo Ship it after lunch".into())),
+            "{text}: {:?}",
+            h.all()
+        );
+        let r = &h.recorder.requests()[0];
+        assert_eq!(
+            r.routine.as_ref().map(|r| r.as_str()),
+            Some("locate"),
+            "{text}"
+        );
+        // Searched in the app in front, never brought forward.
+        assert!(h.apps.activated.lock().unwrap().is_empty());
+        assert_eq!(h.world.snapshots_of(MAIL), 0, "{text}");
+    }
+}
+
+#[test]
+fn not_found_says_where_it_looked_and_for_what() {
+    let mut h = harness(ExecMode::DryRun, false, HOLD_MS);
+    chat_in_front(&h);
+    h.typed("circle the purple elephant button");
+    let last = h.replies().last().cloned().unwrap_or_default();
+    assert!(
+        last.ends_with("I looked in T3 Code's front window for: purple, elephant, button."),
+        "{last}"
     );
 }

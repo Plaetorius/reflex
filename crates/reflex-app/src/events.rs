@@ -31,6 +31,11 @@ pub struct RemoteRequest {
     /// Set when the user took over before the session got to it: it is
     /// dropped without a word (the socket already said so).
     pub withdrawn: Arc<std::sync::atomic::AtomicBool>,
+    /// Called by the session when it begins this request: from then on its
+    /// messages are the socket's.
+    pub started: Arc<dyn Fn() + Send + Sync>,
+    /// Called for each confirmation declined for it.
+    pub declined: crate::session::DeclineReport,
 }
 
 impl std::fmt::Debug for RemoteRequest {
@@ -50,6 +55,24 @@ impl PartialEq for RemoteRequest {
 }
 
 impl Eq for RemoteRequest {}
+
+impl Input {
+    /// An input that starts or carries a request of the user's (typed,
+    /// spoken, hands-free, an edit, an undo, a replay from the shell): the
+    /// engine socket starts nothing while one is queued.
+    pub fn is_user_request(&self) -> bool {
+        matches!(
+            self,
+            Input::Typed(_)
+                | Input::TalkDown
+                | Input::TalkUp
+                | Input::HandsFree(_)
+                | Input::Edit(_)
+                | Input::Undo
+                | Input::Replay(..)
+        )
+    }
+}
 
 /// One input event for the session.
 #[derive(Debug, Clone, PartialEq, Eq)]

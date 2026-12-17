@@ -440,11 +440,15 @@ fn next_event_descriptions_are_recognised() {
 
 #[test]
 fn an_unknown_app_part_becomes_a_place() {
-    let r = req("circle the photo in the email");
-    assert_eq!(r.app.as_deref(), Some("email"));
+    let r = req("circle the photo in the letter");
+    assert_eq!(r.app.as_deref(), Some("letter"));
     let place = r.app_as_place();
     assert_eq!(place.app, None);
-    assert_eq!(place.words, vec!["photo", "email"]);
+    assert_eq!(place.words, vec!["photo", "letter"]);
+    // "email" names a kind of item: never an app part.
+    let r = req("circle the photo in the email");
+    assert_eq!(r.app, None);
+    assert_eq!(r.words, vec!["photo", "email"]);
 }
 
 // ---------------------------------------------------------------------------

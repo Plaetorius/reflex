@@ -1100,9 +1100,11 @@ never launched).
 2. Its accessibility tree is read and `locate::find_choices` ranks the
    front window's elements (frames rank ordinals by position). Nothing
    found: the app is read again every 250 ms for up to a second (a sheet
-   or a list still opening), then "I can't find save button in Mail."
-3. Several elements fit equally well: "Which one? Archive (Inbox) or
-   Archive (Drafts)?" The answer ("the second one", "2", "last", "the one
+   or a list still opening), then "I can't find save button in Mail. I
+   looked in Mail's front window for: save, button." (so a mishearing
+   can be told from a miss).
+3. Several elements fit equally well: "Which one? 1. Archive (Inbox) or
+   2. Archive (Drafts)?" The answer ("the second one", "2", "last", "the one
    in drafts", "never mind") draws round the element chosen, read again
    from the app; another request drops the question.
 4. Found: its frame is read now, cut by its scroll areas and window, and
@@ -1126,11 +1128,45 @@ in the menu bar or a menu is ever found.
 
 Ties are broken as Freefall does where it helps: an element in an open
 sheet, dialog or popover wins over one behind it, then a control over
-plain text or an image saying the same. Freefall's partial-word score
-(share of words hit, threshold 0.5, ×0.8 for static text, ×0.6 for
-non-interactive) is not used: every description word must be found, so a
-half-matching element is never circled, and a real tie is asked about
-instead of taking the one higher on screen.
+plain text or an image saying the same.
+
+**Ways of asking.** Besides the forms above: "make / draw / put / add /
+place a circle, loop, ring, box, rectangle, arrow or highlight around /
+on / at / to X", "circle around X", "outline X", "mark X" (never "mark …
+as …"), "show me (where) X (is)", "where is X", "point at / to X", each
+with or without "please", "can you", "could you", "I want you to". A box
+or an arrow is a shape (`shapes.rs`); the rest a locate request.
+
+**What is dropped from the description.** "my", "the", "this", "that",
+"current", and the name of the app in front, whole or by its first words
+("T3" for "T3 Code"). A word naming another app right before a list item
+("my latest Slack message") makes that app the one searched.
+
+**List items** ("message", "email", "item", "note", "event", "file"; also
+in French) have no role of their own: the window's scroll areas are taken
+largest first (by frame, else by the words they show), and in the first
+that has one, the dominant group of repeated siblings (one parent, one
+role: rows, groups, articles, texts; two or more showing text; of similar
+width when frames are known; a few big layout blocks holding a list are
+skipped) is the list. An email list is rows, tried in every area first.
+"latest" / "last" / "bottom" is the bottom-most item in view, "first" /
+"top" the top-most, "second" the second; an email's "latest" / "newest"
+is the top row (a mailbox lists the newest first). Other description
+words narrow the items; a word found in no item at all is left out, so
+a misheard app name does not sink the match. No ordinal: the one left,
+else "Which one?" over the last few. "line" and "paragraph" are rows and
+texts.
+
+**Partial matches.** When no element has every word, each scores the
+share of the said words it has (its own words 1, a labelled ancestor's
+½, a role word that fits 2 of 2) and needs at least one of its own: the
+best is taken when it reaches 0.5 and leads the next by 0.15, else up to
+five that reach 0.5 are offered as numbered choices, else nothing.
+
+**Deeper reads.** A locate request reads the app with deeper limits than
+other reads (`draw::LOCATE_MAX_DEPTH` 96 levels, 8000 elements, 200 rows
+a list, 3 s), as web and Electron windows nest far below the default 40
+levels.
 
 ### Drawing shapes
 
@@ -1258,17 +1294,22 @@ starting a second one. It is removed when the engine ends.
   fallback, the routine picker or learned routines, never answers the
   user's open question, and is never kept for the planner.
 - A confirmation for it is never shown and never answered from the socket:
-  it is declined at once, the connection gets `confirm_declined`
-  (`description`, `reasons`), the shell a notice.
+  the session itself declines every question while a socket request runs
+  (whatever the socket's bookkeeping says), never uses a remembered yes for
+  it, and the connection gets `confirm_declined` (`description`,
+  `reasons`), the shell a notice.
 - It never replaces what the user does: it is `refused` ("busy: ...")
   while the talk key is held, a press or hands-free utterance is in
-  progress, a prompt is open or a request runs; a press or typed request of
-  the user replaces it and the connection gets `replaced`.
+  progress, a prompt is open, a request runs or a user input is still
+  queued; a press, typed request or hands-free request of the user replaces
+  it (stopped if it runs, dropped if it has not begun, checked again once it
+  has) and the connection gets `replaced`. A connection that closes stops
+  its request first.
 
 What the connection receives, one JSON object per line: `hello`
 (`protocol`, `version`, `mode` always `dry_run`, `socket: true`,
-`real_allowed`); then, for each request, the same messages the shell gets
-from its `working` status to its final status (`done`, `failed`,
+`real_allowed`); then, for each request, the session's messages from the
+moment the session begins that very request to its final status (`done`, `failed`,
 `stopped`, `idle`), or one `refused` (`message`), or `replaced`
 (`message`); `settings`; `error` (`message`). The shell sees the socket's
 requests too.
@@ -1511,7 +1552,11 @@ swift test --package-path crates/reflex-app/swift --scratch-path target/reflex-a
   answers, the record (`locate`, no position, no label), dry run (no frame
   read), the loop followed (`circle_move`, `circle_clear` when gone or
   off screen), cleared by the next request, Esc and the kill switch, and
-  followed for its hold only. `tests/locate.rs` has the ranking, the tie
+  followed for its hold only. `tests/locate_lists.rs` has the ways of
+  asking (34 phrasings and what is not one), list items in a chat window
+  (with and without a scroll area, with frames), a mailbox and a
+  calendar, a tree deeper than the default limit, and partial matches.
+  `tests/locate.rs` has the ranking, the tie
   rules, the answer to "Which one?" and the visibility geometry.
 - `tests/barge.rs`: barge-in with a fake app control and transcriber: a
   typed request replaces one waiting on its prompt (declined, nothing sent

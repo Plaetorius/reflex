@@ -688,6 +688,79 @@ impl Barge {
     }
 }
 
+/// Tells the engine socket which confirmation was declined for its request:
+/// the description and the gate's reasons.
+pub type DeclineReport = Arc<dyn Fn(String, Vec<String>) + Send + Sync>;
+
+/// Set for the whole of a request from the engine socket
+/// ([`Session::remote`]): every confirmation asked meanwhile is declined.
+#[derive(Default)]
+pub struct RemoteGuard {
+    running: AtomicBool,
+    report: Mutex<Option<DeclineReport>>,
+}
+
+impl RemoteGuard {
+    fn begin(&self, report: DeclineReport) {
+        if let Ok(mut r) = self.report.lock() {
+            *r = Some(report);
+        }
+        self.running.store(true, Ordering::SeqCst);
+    }
+
+    fn end(&self) {
+        self.running.store(false, Ordering::SeqCst);
+        if let Ok(mut r) = self.report.lock() {
+            *r = None;
+        }
+    }
+
+    /// True while a request from the engine socket runs.
+    pub fn running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+}
+
+/// The session's confirmer: the configured one, except while a request from
+/// the engine socket runs, when every question is declined at once (the
+/// user is told, the socket gets `confirm_declined`).
+struct DeclineRemote {
+    inner: Arc<dyn Confirmer>,
+    guard: Arc<RemoteGuard>,
+    events: EventSink,
+}
+
+impl DeclineRemote {
+    fn declined(&self, description: &str, decision: &reflex_types::GateDecision) -> bool {
+        if !self.guard.running() {
+            return false;
+        }
+        let report = self.guard.report.lock().ok().and_then(|r| r.clone());
+        if let Some(report) = report {
+            report(description.to_owned(), decision.reasons.clone());
+        }
+        (self.events)(UiEvent::Notice(format!(
+            "declined for another program (confirm it yourself if you want it): {description}"
+        )));
+        true
+    }
+}
+
+impl Confirmer for DeclineRemote {
+    fn confirm(&self, description: &str, decision: &reflex_types::GateDecision) -> bool {
+        !self.declined(description, decision) && self.inner.confirm(description, decision)
+    }
+
+    fn confirm_at(
+        &self,
+        description: &str,
+        decision: &reflex_types::GateDecision,
+        at: &reflex_types::ConfirmAt,
+    ) -> bool {
+        !self.declined(description, decision) && self.inner.confirm_at(description, decision, at)
+    }
+}
+
 /// The session could not start.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
@@ -949,6 +1022,15 @@ pub struct Session {
     /// A request from the engine socket is running (see
     /// [`Session::remote`]).
     remote: bool,
+    /// Declines every confirmation while a request from the engine socket
+    /// runs, whatever the socket's own bookkeeping says.
+    remote_guard: Arc<RemoteGuard>,
+    /// Set when the user took over the socket's request: checked again
+    /// once the request has begun (and its stop can reach it).
+    remote_withdrawn: Option<Arc<AtomicBool>>,
+    /// User inputs queued by the reader and not handled yet (see
+    /// [`Session::queued_handle`]).
+    queued: Arc<std::sync::atomic::AtomicUsize>,
     /// The last few requests, for the planner (see [`PlanContextParts`]).
     memory: std::collections::VecDeque<MemoryEntry>,
     connected: Arc<AtomicBool>,
@@ -1274,8 +1356,16 @@ const LOOKING_NOTICE_AFTER: Duration = Duration::from_millis(100);
 
 impl Session {
     /// Loads the routes and builds the matcher and the executor.
-    pub fn new(parts: Parts, events: EventSink) -> Result<Session, SessionError> {
+    pub fn new(mut parts: Parts, events: EventSink) -> Result<Session, SessionError> {
         let loaded = parts.loader.load().map_err(SessionError::Load)?;
+        // Every question goes through the guard: one asked for a request
+        // from the engine socket is declined here, never shown.
+        let remote_guard = Arc::new(RemoteGuard::default());
+        parts.confirmer = Arc::new(DeclineRemote {
+            inner: parts.confirmer.clone(),
+            guard: remote_guard.clone(),
+            events: events.clone(),
+        });
 
         if let Some(on_load) = &parts.on_load {
             on_load(loaded.store.as_ref(), &parts.loader.installed_apps());
@@ -1335,6 +1425,9 @@ impl Session {
             early_seq: 0,
             replaying: false,
             remote: false,
+            remote_guard,
+            remote_withdrawn: None,
+            queued: Arc::default(),
             memory: Default::default(),
             connected: Arc::new(AtomicBool::new(false)),
             connecting: None,
@@ -1400,6 +1493,14 @@ impl Session {
         }
     }
 
+    /// The count of user inputs (see [`Input::is_user_request`]) queued
+    /// and not handled yet: the reader adds one before it queues such an
+    /// input, the session takes it off once handled. The engine socket
+    /// starts nothing while it is above zero.
+    pub fn queued_handle(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        self.queued.clone()
+    }
+
     /// A handle that stops the request in progress from another thread.
     pub fn stop_handle(&self) -> StopHandle {
         self.stop.clone()
@@ -1449,6 +1550,23 @@ impl Session {
 
     /// Handles one input.
     pub fn handle(&mut self, input: Input) {
+        let user = input.is_user_request();
+        self.handle_one(input);
+        if user {
+            let mut n = self.queued.load(Ordering::SeqCst);
+            while n > 0 {
+                match self
+                    .queued
+                    .compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst)
+                {
+                    Ok(_) => break,
+                    Err(now) => n = now,
+                }
+            }
+        }
+    }
+
+    fn handle_one(&mut self, input: Input) {
         if self.current.is_none() && !self.settings_pending.is_empty() {
             for s in std::mem::take(&mut self.settings_pending) {
                 self.apply_setting(s);
@@ -1492,7 +1610,7 @@ impl Session {
             Input::TranscriptClosed(n) => self.transcript_closed(n),
             // A replaced press's late words: dropped.
             Input::TranscriptOf(n, _) if n != self.utterances => {}
-            Input::TranscriptOf(_, ev) => self.handle(Input::Transcript(ev)),
+            Input::TranscriptOf(_, ev) => self.handle_one(Input::Transcript(ev)),
             Input::EarlyCheck(n, seq) => self.early_check(n, seq),
             Input::SetMode(mode) => self.set_mode(mode),
             Input::Reload => self.reload(),
@@ -3115,6 +3233,7 @@ impl Session {
         let Some(request) = parsed else {
             return false;
         };
+        let request = self.refine_locate(request);
         let named = request.app.as_deref().and_then(|a| self.app_named_by(a));
         let (request, app, named) = match named {
             Some(app) => (request, Some(app), true),
@@ -3134,6 +3253,54 @@ impl Session {
         };
         self.locate_in(req, request, app, named, None);
         true
+    }
+
+    /// A locate description without words that name nothing on screen: an
+    /// app said right before a list item ("my latest Slack message") is
+    /// the app to search, and the name of the app in front (or its first
+    /// words, "T3" for "T3 Code") is dropped.
+    fn refine_locate(&self, request: crate::locate::LocateRequest) -> crate::locate::LocateRequest {
+        use crate::locate::names_app_start;
+        let mut request = request;
+        if request.app.is_none() {
+            for (start, end) in request.app_spans() {
+                let said = request.words[start..end].join(" ");
+                let front = self.front.as_ref().filter(|f| {
+                    let names = self.matcher.app_names();
+                    names_app_start(&said, &names.display(f.as_str()))
+                        || names
+                            .names(f.as_str())
+                            .iter()
+                            .any(|n| names_app_start(&said, n))
+                });
+                if front.is_some() || self.app_named_by(&said).is_some() {
+                    request = request.with_app_span(start, end);
+                    if front.is_some() {
+                        // The app in front by its first words: no app part.
+                        request.app = None;
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(front) = &self.front {
+            let names = self.matcher.app_names();
+            let mut all = vec![names.display(front.as_str())];
+            all.extend(names.names(front.as_str()));
+            for n in all {
+                request = request.drop_name(&n);
+            }
+        }
+        request
+    }
+
+    /// The reader of a locate request: deeper limits when set.
+    fn locate_source(&self) -> Arc<dyn AxSource> {
+        self.parts
+            .draw
+            .source
+            .clone()
+            .unwrap_or_else(|| self.parts.source.clone())
     }
 
     /// The app `said` names (normalized words, `calendar`): the app in
@@ -3228,7 +3395,7 @@ impl Session {
         };
         let mut attempt = 0;
         let (tree, outcome, paths) = loop {
-            let tree = match self.parts.source.snapshot(&app) {
+            let tree = match self.locate_source().snapshot(&app) {
                 Ok(t) => t,
                 Err(reflex_types::AxError::NotTrusted) => {
                     let line = "Reflex needs the Accessibility permission to find it.".to_owned();
@@ -3319,7 +3486,11 @@ impl Session {
                 self.emit(UiEvent::Ask(q));
             }
             _ => {
-                let line = format!("I can't find {} in {name}.", request.spoken.join(" "));
+                let line = format!(
+                    "I can't find {} in {name}. I looked in {name}'s front window for: {}.",
+                    request.spoken.join(" "),
+                    request.searched()
+                );
                 self.locate_reply(req, Some(app), line, crate::outcome::UNLOCATED);
             }
         }
@@ -3401,8 +3572,12 @@ impl Session {
     /// A dry run reads no frame and draws nothing; it says what it would
     /// draw. Several matches of one target ask which (except "number the
     /// …", which numbers them all).
-    fn draw_shapes(&mut self, req: &mut Request, drawing: crate::shapes::Drawing) {
+    fn draw_shapes(&mut self, req: &mut Request, mut drawing: crate::shapes::Drawing) {
         use crate::locate::{find_choices, LocateOutcome};
+        drawing.targets = std::mem::take(&mut drawing.targets)
+            .into_iter()
+            .map(|t| self.refine_locate(t))
+            .collect();
         let first = drawing.targets[0].clone();
         let named = first.app.as_deref().and_then(|a| self.app_named_by(a));
         let place = |t: &crate::locate::LocateRequest, named: bool| {
@@ -3456,7 +3631,7 @@ impl Session {
         };
         let mut attempt = 0;
         let (tree, found) = loop {
-            let tree = match self.parts.source.snapshot(&app) {
+            let tree = match self.locate_source().snapshot(&app) {
                 Ok(t) => t,
                 Err(reflex_types::AxError::NotTrusted) => {
                     let line = "Reflex needs the Accessibility permission to find it.".to_owned();
@@ -3522,7 +3697,11 @@ impl Session {
                     return;
                 }
                 LocateOutcome::NotFound => {
-                    let line = format!("I can't find {} in {name}.", t.spoken.join(" "));
+                    let line = format!(
+                        "I can't find {} in {name}. I looked in {name}'s front window for: {}.",
+                        t.spoken.join(" "),
+                        t.searched()
+                    );
                     self.locate_reply(req, Some(app), line, crate::outcome::UNLOCATED);
                     return;
                 }
@@ -3979,6 +4158,9 @@ impl Session {
             return;
         }
         self.remote = true;
+        self.remote_withdrawn = Some(r.withdrawn.clone());
+        self.remote_guard.begin(r.declined.clone());
+        (r.started)();
         match r.what {
             crate::events::RemoteWhat::Replay(id, crate::replay::Stored::Text(t))
                 if !t.trim().is_empty() =>
@@ -3993,6 +4175,8 @@ impl Session {
             }
             crate::events::RemoteWhat::Text(text) => self.dry_run_typed(&text),
         }
+        self.remote_guard.end();
+        self.remote_withdrawn = None;
         self.remote = false;
     }
 
@@ -4005,6 +4189,16 @@ impl Session {
         self.replace_current();
         self.apply_menus();
         let mut req = self.begin(text, false, inherit);
+        // The user took over the socket's request before it began: its stop
+        // may have missed the fresh cancel token, so it ends here unseen.
+        if self
+            .remote_withdrawn
+            .as_ref()
+            .is_some_and(|w| w.load(Ordering::SeqCst))
+        {
+            self.abandon(req);
+            return;
+        }
         let end = now_unix_ms();
         req.end_ms = Some(end);
         self.emit(UiEvent::Status(Status::Working));
@@ -5246,7 +5440,8 @@ impl Session {
             .set_rendering(Some((routine.clone(), slots.clone())));
         self.set_scope(Some(crate::confirms::RunScope {
             routine: id.clone(),
-            eligible: self.may_remember_yes(&routine, d.tier),
+            // A request from the engine socket never uses a remembered yes.
+            eligible: !req.remote && self.may_remember_yes(&routine, d.tier),
             menu: self.menu_prompt(&routine),
             apps: self.apps_of(&routine),
         }));
@@ -6673,8 +6868,15 @@ fn intent_of(
 /// not be stored (the screen), else each name read on the screen put back
 /// as heard. The log's own text setting applies after this.
 /// "Which one? A, B or C?"
+/// The question for several matches, numbered so a number answers it:
+/// "Which one? 1. Archive (Inbox) or 2. Archive (Drafts)?".
 fn which_one(candidates: &[String]) -> String {
-    match candidates {
+    let numbered: Vec<String> = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("{}. {c}", i + 1))
+        .collect();
+    match numbered.as_slice() {
         [] => "Which one?".into(),
         [one] => format!("Which one? {one}?"),
         [rest @ .., last] => format!("Which one? {} or {last}?", rest.join(", ")),
@@ -7716,6 +7918,8 @@ mod undo_tests {
                 real,
                 refused: Arc::new(move |why| s.lock().unwrap().push(why)),
                 withdrawn: withdrawn.clone(),
+                started: Arc::new(|| {}),
+                declined: Arc::new(|_, _| {}),
             },
             said,
             withdrawn,
@@ -7756,6 +7960,57 @@ mod undo_tests {
         );
         assert!(t.s.current.is_some(), "the press is still in progress");
         assert!(t.world.action_log().is_empty());
+    }
+
+    #[test]
+    fn a_socket_request_is_declined_by_the_session_even_with_a_yes_confirmer() {
+        // The test confirmer answers every prompt yes, and no socket
+        // bookkeeping is involved: the session's own guard declines.
+        let mut t = session(ExecMode::Drive, true);
+        let declined = Arc::new(Mutex::new(Vec::new()));
+        let d = declined.clone();
+        let (mut r, _, _) = remote("send hello to maria garcia in fixture", true);
+        r.declined = Arc::new(move |desc, _| d.lock().unwrap().push(desc));
+        t.s.handle(Input::Remote(r));
+        assert_eq!(declined.lock().unwrap().len(), 1);
+        assert!(t.world.sent_messages().is_empty(), "nothing was sent");
+        assert!(!t.s.remote_guard.running());
+        // The same request typed by the user is confirmed (yes) and sent.
+        t.s.handle(Input::Typed("send hello to maria garcia in fixture".into()));
+        assert_eq!(t.world.sent_messages().len(), 1);
+    }
+
+    #[test]
+    fn a_socket_request_withdrawn_after_it_began_ends_unseen() {
+        let mut t = session(ExecMode::Drive, true);
+        let (mut r, _, withdrawn) = remote(OPEN, true);
+        // The user takes over at the moment the session begins it.
+        let w = withdrawn.clone();
+        r.started = Arc::new(move || w.store(true, Ordering::SeqCst));
+        t.events.lock().unwrap().clear();
+        t.s.handle(Input::Remote(r));
+        assert!(t.world.action_log().is_empty());
+        assert!(!t
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, UiEvent::Status(_))));
+        assert!(!t.s.vocab.busy.load(Ordering::SeqCst), "not left busy");
+    }
+
+    #[test]
+    fn handled_user_inputs_are_taken_off_the_queue_count() {
+        let mut t = session(ExecMode::DryRun, true);
+        let q = t.s.queued_handle();
+        q.store(2, Ordering::SeqCst);
+        t.s.handle(Input::Typed(OPEN.into()));
+        assert_eq!(q.load(Ordering::SeqCst), 1);
+        t.s.handle(Input::Reload);
+        assert_eq!(q.load(Ordering::SeqCst), 1, "not a user request");
+        t.s.handle(Input::Typed(OPEN.into()));
+        t.s.handle(Input::Typed(OPEN.into()));
+        assert_eq!(q.load(Ordering::SeqCst), 0, "never below zero");
     }
 
     #[test]

@@ -687,11 +687,14 @@ pub fn mac_parts(
     use reflex_act::mac::{MacInput, MacKillSwitch};
     use reflex_ax::MacAx;
     let ax = Arc::new(MacAx::new());
+    // The same apps and pins, with the deeper limits of a locate read.
+    let locate_ax = Arc::new(MacAx::with_config(crate::draw::locate_ax_config()));
     let input = Arc::new(MacInput::new());
     for p in pins {
         match p {
             Pin::Process(app, pid) => {
                 ax.pin_process(app.as_str(), *pid);
+                locate_ax.pin_process(app.as_str(), *pid);
                 input.pin_process(app, *pid);
             }
             Pin::Bundle(app, path) => input.pin_bundle(app, path),
@@ -701,7 +704,12 @@ pub fn mac_parts(
     let verified: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     warm_running_copies(input.clone(), verified.clone());
     let on_load = {
-        let (ax, input, verified) = (ax.clone(), input.clone(), verified.clone());
+        let (ax, locate_ax, input, verified) = (
+            ax.clone(),
+            locate_ax.clone(),
+            input.clone(),
+            verified.clone(),
+        );
         Arc::new(move |store: &dyn Store, installed: &[InstalledApp]| {
             let maps: Vec<(String, String)> = store
                 .app_maps()
@@ -709,6 +717,7 @@ pub fn mac_parts(
                 .into_iter()
                 .map(|m| {
                     ax.register(m.app.clone(), &m.bundle_id);
+                    locate_ax.register(m.app.clone(), &m.bundle_id);
                     (m.app.as_str().to_owned(), m.bundle_id)
                 })
                 .collect();
@@ -791,6 +800,7 @@ pub fn mac_parts(
         // "Draw around": the real clock and this Mac's displays.
         draw: crate::draw::DrawParts {
             displays: crate::draw::system_displays(),
+            source: Some(locate_ax),
             ..Default::default()
         },
         // Off until the configuration says so (`act_early`).

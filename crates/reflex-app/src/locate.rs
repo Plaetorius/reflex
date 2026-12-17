@@ -62,8 +62,11 @@ pub enum Gesture {
 pub enum Ordinal {
     /// The n-th, counted from 1 ("first", "third", "3rd", "row 3").
     Nth(usize),
-    /// "last", "dernier".
+    /// "last", "bottom", "dernier": the bottom-most.
     Last,
+    /// "latest", "newest", "most recent": the bottom-most, as in a chat;
+    /// for an email the top-most (a mailbox lists the newest first).
+    Latest,
     /// "next", "upcoming", "prochain": the next event in time. Ignored for
     /// anything that is not an event.
     Next,
@@ -138,6 +141,66 @@ impl LocateRequest {
             Gesture::Point => "point",
             Gesture::Show => "show",
         }
+    }
+
+    /// What was searched for, for "I looked in … for: latest, message": the
+    /// description as said (ordinal included), filler and app name left
+    /// out.
+    pub fn searched(&self) -> String {
+        self.spoken.join(", ")
+    }
+
+    /// The same request without the words of `name` (an app's name, the
+    /// app in front): its whole name or its first words, said together.
+    /// Unchanged when they are not there, or when nothing else would be left.
+    pub fn drop_name(&self, name: &str) -> LocateRequest {
+        let name = text_words(name);
+        for k in (1..=name.len()).rev() {
+            let part = &name[..k];
+            if part.iter().all(|w| w.chars().count() < 2) {
+                continue;
+            }
+            let Some(at) = find_run(&self.words, part) else {
+                continue;
+            };
+            if self.words.len() == k {
+                return self.clone();
+            }
+            let mut out = self.clone();
+            out.words.drain(at..at + k);
+            if let Some(at) = find_run(&out.spoken, part) {
+                out.spoken.drain(at..at + k);
+            }
+            return out;
+        }
+        self.clone()
+    }
+
+    /// Runs of one to three words said right before a kind of list item
+    /// ("my latest Slack message"): each may name an app. Longest first,
+    /// as `(start, end)` in [`LocateRequest::words`].
+    pub fn app_spans(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (at, kind) in split_roles(&self.words).0 {
+            if !is_list_kind(kind) {
+                continue;
+            }
+            for len in (1..=3.min(at)).rev() {
+                out.push((at - len, at));
+            }
+        }
+        out
+    }
+
+    /// The same request with `words[start..end]` read as the app's name.
+    pub fn with_app_span(&self, start: usize, end: usize) -> LocateRequest {
+        let mut out = self.clone();
+        let span: Vec<String> = out.words.drain(start..end).collect();
+        if let Some(at) = find_run(&out.spoken, &span) {
+            out.spoken.drain(at..at + span.len());
+        }
+        out.app = Some(span.join(" "));
+        out
     }
 
     /// The same request with the named app part read as part of the
@@ -320,11 +383,72 @@ fn fold(word: &str) -> String {
 
 /// Words that carry no description of their own, in both languages.
 const STOPWORDS: &[&str] = &[
-    "the", "a", "an", "my", "your", "our", "this", "that", "these", "those", "it", "its", "them",
-    "of", "with", "called", "named", "labeled", "labelled", "saying", "says", "which", "is", "are",
-    "le", "la", "les", "l", "un", "une", "mon", "ma", "mes", "ton", "ta", "tes", "votre", "vos",
-    "notre", "de", "du", "des", "d", "avec", "nomme", "nommee", "appele", "appelee", "qui", "est",
-    "sont", "ce", "cet", "cette", "ces", "sur", "au", "aux", "in", "inside", "within", "dans",
+    "the",
+    "a",
+    "an",
+    "my",
+    "your",
+    "our",
+    "this",
+    "that",
+    "these",
+    "those",
+    "it",
+    "its",
+    "them",
+    "of",
+    "with",
+    "called",
+    "named",
+    "labeled",
+    "labelled",
+    "saying",
+    "says",
+    "which",
+    "is",
+    "are",
+    "le",
+    "la",
+    "les",
+    "l",
+    "un",
+    "une",
+    "mon",
+    "ma",
+    "mes",
+    "ton",
+    "ta",
+    "tes",
+    "votre",
+    "vos",
+    "notre",
+    "de",
+    "du",
+    "des",
+    "d",
+    "avec",
+    "nomme",
+    "nommee",
+    "appele",
+    "appelee",
+    "qui",
+    "est",
+    "sont",
+    "ce",
+    "cet",
+    "cette",
+    "ces",
+    "sur",
+    "au",
+    "aux",
+    "in",
+    "inside",
+    "within",
+    "dans",
+    "current",
+    "currently",
+    "actuel",
+    "actuelle",
 ];
 
 fn is_stop(word: &str) -> bool {
@@ -365,6 +489,14 @@ fn command_words(text: &str) -> Vec<String> {
         .into_iter()
         .map(|w| fold(&w))
         .collect()
+}
+
+/// Where `run` starts in `words`, said together.
+fn find_run(words: &[String], run: &[String]) -> Option<usize> {
+    if run.is_empty() || run.len() > words.len() {
+        return None;
+    }
+    (0..=words.len() - run.len()).find(|&i| words[i..i + run.len()] == *run)
 }
 
 fn starts_with(words: &[String], phrase: &[&str]) -> bool {
@@ -408,6 +540,32 @@ enum Kind {
     Heading,
     Window,
     Dialog,
+    /// "paragraph": a block of text.
+    Paragraph,
+    /// "line": a row or a line of text.
+    Line,
+    // Kinds with no role of their own: an item of the list the window
+    // shows most of ([`list_item`]).
+    /// "message".
+    Message,
+    /// "email": a mailbox row.
+    Email,
+    /// "item", "entry".
+    Item,
+    /// "note".
+    Note,
+    /// "event".
+    Event,
+    /// "file".
+    File,
+}
+
+/// True for a kind with no role of its own, found as an item of a list.
+fn is_list_kind(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Message | Kind::Email | Kind::Item | Kind::Note | Kind::Event | Kind::File
+    )
 }
 
 /// Role phrases, as normalized words (accents folded, stopwords already
@@ -495,6 +653,22 @@ const ROLE_PHRASES: &[(&[&str], Kind)] = &[
     (&["dialog"], Kind::Dialog),
     (&["dialogue"], Kind::Dialog),
     (&["sheet"], Kind::Dialog),
+    (&["paragraph"], Kind::Paragraph),
+    (&["paragraphe"], Kind::Paragraph),
+    (&["line"], Kind::Line),
+    (&["message"], Kind::Message),
+    (&["msg"], Kind::Message),
+    (&["email"], Kind::Email),
+    (&["e", "mail"], Kind::Email),
+    (&["courriel"], Kind::Email),
+    (&["item"], Kind::Item),
+    (&["entry"], Kind::Item),
+    (&["element"], Kind::Item),
+    (&["note"], Kind::Note),
+    (&["event"], Kind::Event),
+    (&["evenement"], Kind::Event),
+    (&["file"], Kind::File),
+    (&["fichier"], Kind::File),
 ];
 
 /// The role phrase starting at `words[i]`, longest first.
@@ -623,7 +797,23 @@ fn kind_fits(kind: Kind, node: &AxNode, parent: &str, own: &[String]) -> bool {
         Kind::Dialog => {
             role_is(node, &["Sheet", "Dialog"]) || subrole_is(node, &["Dialog", "SystemDialog"])
         }
+        Kind::Paragraph => role_is(node, &["StaticText", "TextArea"]),
+        Kind::Line => role_is(node, &["Row", "OutlineRow", "StaticText"]),
+        k if is_list_kind(k) => role_is(node, &item_roles(k)),
+        _ => false,
     }
+}
+
+/// The roles an item of a list of `kind` may have.
+fn item_roles(kind: Kind) -> Vec<&'static str> {
+    let mut roles = vec!["Row", "OutlineRow", "Cell", "Group", "Article", "ListItem"];
+    match kind {
+        Kind::Event => roles.extend(["Button", "StaticText"]),
+        Kind::File => roles.extend(["Image", "Button"]),
+        Kind::Message | Kind::Note | Kind::Item => roles.extend(["StaticText", "Link"]),
+        _ => {}
+    }
+    roles
 }
 
 /// A word for an element with no label of its own.
@@ -704,7 +894,11 @@ const OPENINGS: &[(&[&str], Gesture)] = &[
     (&["put", "a", "circle", "around"], Gesture::Circle),
     (&["circle", "around"], Gesture::Circle),
     (&["circle"], Gesture::Circle),
+    (&["encircle"], Gesture::Circle),
+    (&["outline"], Gesture::Circle),
     (&["highlight"], Gesture::Highlight),
+    (&["underline"], Gesture::Highlight),
+    (&["mark"], Gesture::Highlight),
     (&["point", "me", "to"], Gesture::Point),
     (&["point", "at"], Gesture::Point),
     (&["point", "to"], Gesture::Point),
@@ -752,6 +946,156 @@ const SOFT_OPENINGS: &[&[&str]] = &[
 
 /// Words that end the first opening without being a locate: `circle back`.
 const NOT_AFTER_CIRCLE: &[&str] = &["back", "round", "up"];
+
+/// What a drawing request asks to draw, from its opening ("make a box
+/// around", "add an arrow to", "put a circle on").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// A loop: "circle", "loop", "ring", "outline", "cercle".
+    Circle,
+    /// A box: "box", "rectangle", "square", "frame", "cadre".
+    Box,
+    /// An arrow: "arrow", "flèche".
+    Arrow,
+    /// "highlight", "marker".
+    Highlight,
+}
+
+/// Polite or filler words before a command: "please", "can you", "could
+/// you", "I want you to", "peux-tu".
+const POLITE: &[&[&str]] = &[
+    &["please"],
+    &["pls"],
+    &["plz"],
+    &["kindly"],
+    &["hey"],
+    &["ok"],
+    &["okay"],
+    &["just"],
+    &["now"],
+    &["can", "you"],
+    &["could", "you"],
+    &["would", "you"],
+    &["will", "you"],
+    &["can", "u"],
+    &["i", "want", "you", "to"],
+    &["i", "need", "you", "to"],
+    &["i", "would", "like", "you", "to"],
+    &["id", "like", "you", "to"],
+    &["go", "ahead", "and"],
+    &["peux", "tu"],
+    &["tu", "peux"],
+    &["pouvez", "vous"],
+    &["vous", "pouvez"],
+    &["peuxtu"],
+    &["pouvezvous"],
+    &["stp"],
+    &["svp"],
+];
+
+/// `words` without the polite words before the command.
+pub fn strip_polite(mut words: &[String]) -> &[String] {
+    while let Some(p) = POLITE
+        .iter()
+        .filter(|p| words.len() > p.len() && starts_with(words, p))
+        .max_by_key(|p| p.len())
+    {
+        words = &words[p.len()..];
+    }
+    words
+}
+
+/// Verbs that make a mark: "make", "draw", "put", "add", "fais", "mets".
+const MAKE_VERBS: &[&str] = &[
+    "make", "draw", "put", "add", "place", "create", "give", "stick", "do", "fais", "faites",
+    "dessine", "dessinez", "mets", "mettez", "ajoute", "ajoutez", "trace", "tracez",
+];
+
+/// Articles between the verb and the mark.
+const MARK_ARTICLES: &[&str] = &["a", "an", "the", "1", "some", "un", "une", "le", "la"];
+
+/// The marks, by their nouns.
+const MARK_NOUNS: &[(&str, Mark)] = &[
+    ("circle", Mark::Circle),
+    ("circles", Mark::Circle),
+    ("loop", Mark::Circle),
+    ("ring", Mark::Circle),
+    ("outline", Mark::Circle),
+    ("oval", Mark::Circle),
+    ("cercle", Mark::Circle),
+    ("boucle", Mark::Circle),
+    ("box", Mark::Box),
+    ("boxes", Mark::Box),
+    ("rectangle", Mark::Box),
+    ("square", Mark::Box),
+    ("frame", Mark::Box),
+    ("border", Mark::Box),
+    ("cadre", Mark::Box),
+    ("carre", Mark::Box),
+    ("arrow", Mark::Arrow),
+    ("arrows", Mark::Arrow),
+    ("fleche", Mark::Arrow),
+    ("highlight", Mark::Highlight),
+    ("marker", Mark::Highlight),
+];
+
+/// Words between the mark and what it goes round: "around", "on", "at",
+/// "to", "next to", "autour de".
+const MARK_PREPS: &[&str] = &[
+    "around", "round", "on", "at", "to", "over", "onto", "near", "by", "about", "for", "toward",
+    "towards", "beside", "next", "autour", "sur", "vers", "a", "pres", "de", "du", "of",
+    "pointing", "point",
+];
+
+fn mark_of(word: &str) -> Option<Mark> {
+    MARK_NOUNS.iter().find(|(n, _)| *n == word).map(|(_, m)| *m)
+}
+
+/// The mark an opening asks for and how many words it takes: "make a
+/// circle around", "draw a box on", "add an arrow to", "circle around",
+/// "arrow at". A mark noun alone needs a word after it ("circle around");
+/// after a verb the words after it are optional.
+fn mark_opening(words: &[String]) -> Option<(Mark, usize)> {
+    let mut i = 0;
+    let verb = words
+        .first()
+        .is_some_and(|w| MAKE_VERBS.contains(&w.as_str()));
+    if verb {
+        i += 1;
+        while words
+            .get(i)
+            .is_some_and(|w| MARK_ARTICLES.contains(&w.as_str()))
+            && i < 3
+        {
+            i += 1;
+        }
+    }
+    let mark = mark_of(words.get(i)?)?;
+    i += 1;
+    let before = i;
+    while words
+        .get(i)
+        .is_some_and(|w| MARK_PREPS.contains(&w.as_str()))
+        && i < before + 2
+    {
+        i += 1;
+    }
+    if !verb && i == before {
+        return None;
+    }
+    Some((mark, i))
+}
+
+/// A drawing request's mark and the words after its opening (polite words
+/// before it skipped): "please make a box around the send button" is
+/// `(Box, ["send", "button"])` with the articles kept for the caller.
+/// `None` when the text opens with no mark.
+pub fn mark_request(text: &str) -> Option<(Mark, Vec<String>)> {
+    let words = command_words(text);
+    let words = strip_polite(&words);
+    let (mark, n) = mark_opening(words)?;
+    Some((mark, words[n..].to_vec()))
+}
 
 /// Trailing words that say nothing about the element.
 const TRAILING: &[&[&str]] = &[
@@ -830,6 +1174,8 @@ fn ordinal_of(word: &str) -> Option<Ordinal> {
     ];
     match word {
         "last" | "dernier" | "derniere" | "bottom" => return Some(Ordinal::Last),
+        "latest" | "newest" => return Some(Ordinal::Latest),
+        "top" | "oldest" | "earliest" => return Some(Ordinal::Nth(1)),
         "next" | "upcoming" | "prochain" | "prochaine" => return Some(Ordinal::Next),
         _ => {}
     }
@@ -853,8 +1199,19 @@ fn ordinal_of(word: &str) -> Option<Ordinal> {
 /// describes nothing.
 pub fn parse_locate(text: &str) -> Option<LocateRequest> {
     let words = command_words(text);
-    let (gesture, rest, soft) = opening(&words)?;
+    let words = strip_polite(&words);
+    let (gesture, rest, soft) = opening(words)?;
     let mut rest: Vec<String> = rest.to_vec();
+    // "most recent", "plus récent": one ordinal.
+    let mut i = 0;
+    while i + 1 < rest.len() {
+        if matches!(rest[i].as_str(), "most" | "plus")
+            && matches!(rest[i + 1].as_str(), "recent" | "recente" | "recents")
+        {
+            rest.splice(i..i + 2, ["latest".to_owned()]);
+        }
+        i += 1;
+    }
     loop {
         let before = rest.len();
         if let Some(p) = TRAILING.iter().find(|p| ends_with(&rest, p)) {
@@ -916,7 +1273,14 @@ pub fn parse_locate(text: &str) -> Option<LocateRequest> {
         ordinal,
         spoken,
     };
-    if soft && !has_role_word(&request.words) && !request.is_next_event() {
+    // A soft opening ("show me …") needs a kind of element; a list item
+    // ("message", "note") only with an ordinal ("show me my notes" stays a
+    // command).
+    let (kinds, _) = split_roles(&request.words);
+    let names_kind = kinds
+        .iter()
+        .any(|(_, k)| !is_list_kind(*k) || request.ordinal.is_some());
+    if soft && !names_kind && !request.is_next_event() {
         return None;
     }
     Some(request)
@@ -928,18 +1292,43 @@ fn opening(words: &[String]) -> Option<(Gesture, &[String], bool)> {
     let hard = OPENINGS
         .iter()
         .filter(|(p, _)| starts_with(words, p))
-        .max_by_key(|(p, _)| p.len());
-    if let Some((p, gesture)) = hard {
-        let rest = &words[p.len()..];
-        if p.len() == 1
-            && p[0] == "circle"
+        .max_by_key(|(p, _)| p.len())
+        .map(|(p, g)| (*g, p.len(), p[0]));
+    // "make a circle around", "add an arrow to": the longer opening wins.
+    let marked = mark_opening(words).map(|(m, n)| {
+        let g = match m {
+            Mark::Circle | Mark::Box => Gesture::Circle,
+            Mark::Arrow => Gesture::Point,
+            Mark::Highlight => Gesture::Highlight,
+        };
+        (g, n, "")
+    });
+    let hard = match (hard, marked) {
+        (Some(h), Some(m)) if m.1 > h.1 => Some(m),
+        (None, m) => m,
+        (h, _) => h,
+    };
+    if let Some((gesture, n, first)) = hard {
+        let rest = &words[n..];
+        if n == 1
+            && first == "circle"
             && rest
                 .first()
                 .is_some_and(|w| NOT_AFTER_CIRCLE.contains(&w.as_str()))
         {
             return None;
         }
-        return Some((*gesture, rest, false));
+        // "mark all as read", "mark this as done": an app's command.
+        if n == 1
+            && first == "mark"
+            && (rest.iter().any(|w| w == "as")
+                || rest
+                    .first()
+                    .is_some_and(|w| matches!(w.as_str(), "all" | "everything" | "it" | "them")))
+        {
+            return None;
+        }
+        return Some((gesture, rest, false));
     }
     let soft = SOFT_OPENINGS
         .iter()
@@ -1107,6 +1496,15 @@ fn find_inner(
     }
 
     let (kinds, content) = split_roles(&request.words);
+    // "my latest message", "the first note": an item of the list the
+    // window shows most of.
+    if let Some(kind) = kinds.iter().map(|(_, k)| *k).find(|k| is_list_kind(*k)) {
+        if kinds.iter().all(|(_, k)| is_list_kind(*k)) {
+            if let Some(out) = list_item(&cands, kind, &content, request.ordinal, &mut frame_of) {
+                return out;
+            }
+        }
+    }
     for (kinds, content) in attempts(&kinds, &content, &request.words) {
         let mut scored: Vec<(usize, (u8, i32))> = cands
             .iter()
@@ -1125,7 +1523,7 @@ fn find_inner(
             continue;
         }
         return match request.ordinal {
-            Some(Ordinal::Nth(_)) | Some(Ordinal::Last) => {
+            Some(Ordinal::Nth(_)) | Some(Ordinal::Last) | Some(Ordinal::Latest) => {
                 let top = scored.iter().map(|(_, s)| s.0).max().unwrap_or(0);
                 let set: Vec<usize> = scored
                     .iter()
@@ -1159,7 +1557,385 @@ fn find_inner(
             }
         };
     }
-    (LocateOutcome::NotFound, Vec::new())
+    // No element has every word: the best that has most of them, when it
+    // stands out; else the plausible ones to choose from.
+    partial(&cands, &request.words, &mut frame_of)
+}
+
+/// The least share of the said words (role words count double) an element
+/// must have when none has them all.
+pub const PARTIAL_THRESHOLD: f64 = 0.5;
+
+/// How far the best partial match must be ahead of the next one to be taken
+/// without asking.
+pub const PARTIAL_MARGIN: f64 = 0.15;
+
+/// Partial scoring, for a word misheard or not shown: each element scores
+/// the share of the said words it has (its own words count 1, a labelled
+/// ancestor's ½, a role word that fits 2 of 2), and needs at least one of
+/// its own. The best is taken when it clears [`PARTIAL_THRESHOLD`] and is
+/// [`PARTIAL_MARGIN`] ahead of the next; else up to [`MAX_CANDIDATES`]
+/// that clear it are offered; else nothing.
+fn partial(
+    cands: &[Cand],
+    words: &[String],
+    frame_of: &mut dyn FnMut(&[usize]) -> Option<Frame>,
+) -> (LocateOutcome, Vec<Vec<usize>>) {
+    let (kinds, content) = split_roles(words);
+    if content.is_empty() {
+        return (LocateOutcome::NotFound, Vec::new());
+    }
+    let kinds: Vec<Kind> = kinds.into_iter().map(|(_, k)| k).collect();
+    let total = content.len() as f64 + 2.0 * kinds.len() as f64;
+    let mut score = vec![0.0f64; cands.len()];
+    let mut set = Vec::new();
+    for (i, c) in cands.iter().enumerate() {
+        if c.is_scope {
+            continue;
+        }
+        let mut own = 0usize;
+        let mut got = 0.0;
+        for w in &content {
+            if c.own.iter().any(|o| o == w || similar(w, o)) {
+                own += 1;
+                got += 1.0;
+            } else if c.context.iter().any(|o| o == w || similar(w, o)) {
+                got += 0.5;
+            }
+        }
+        if own == 0 {
+            continue;
+        }
+        got += 2.0
+            * kinds
+                .iter()
+                .filter(|k| kind_fits(**k, c.node, &c.parent_role, &c.own))
+                .count() as f64;
+        score[i] = got / total;
+        if score[i] >= PARTIAL_THRESHOLD {
+            set.push(i);
+        }
+    }
+    set.retain(|&i| frame_of(&cands[i].path).is_none_or(|f| f.w > 0.0 && f.h > 0.0));
+    // A container that scores no better than an element inside it gives
+    // way to it.
+    let set: Vec<usize> = set
+        .iter()
+        .copied()
+        .filter(|&a| {
+            !set.iter().any(|&d| {
+                d != a && cands[d].path.starts_with(&cands[a].path) && score[d] >= score[a]
+            })
+        })
+        .collect();
+    let mut set = prefer_in_front(cands, set);
+    set.sort_by(|a, b| score[*b].total_cmp(&score[*a]).then(a.cmp(b)));
+    match set.as_slice() {
+        [] => (LocateOutcome::NotFound, Vec::new()),
+        [one] => (found(&cands[*one]), Vec::new()),
+        [best, next, ..] if score[*best] - score[*next] >= PARTIAL_MARGIN => {
+            (found(&cands[*best]), Vec::new())
+        }
+        _ => {
+            set.truncate(MAX_CANDIDATES);
+            let paths = set.iter().map(|&i| cands[i].path.clone()).collect();
+            (ambiguous(cands, &set), paths)
+        }
+    }
+}
+
+/// The most texts read inside one list item, and how deep.
+const ITEM_TEXTS: usize = 12;
+const ITEM_DEPTH: usize = 16;
+
+/// The words shown inside an element, however deep (a message in a web
+/// view is groups in groups): its own words and those of its text
+/// descendants, never a secure one's.
+fn deep_words(node: &AxNode) -> Vec<String> {
+    let mut out = own_words(node);
+    for t in deep_texts(node) {
+        out.extend(text_words(&t));
+    }
+    out
+}
+
+/// The texts inside an element, at most [`ITEM_TEXTS`], [`ITEM_DEPTH`]
+/// levels deep.
+fn deep_texts(node: &AxNode) -> Vec<String> {
+    fn go(n: &AxNode, depth: usize, out: &mut Vec<String>) {
+        if depth > ITEM_DEPTH || out.len() >= ITEM_TEXTS || is_secure(n) || is_menu(n) {
+            return;
+        }
+        if role_is(
+            n,
+            &["StaticText", "Heading", "Link", "TextField", "TextArea"],
+        ) {
+            for t in [&n.title, &n.value, &n.description].into_iter().flatten() {
+                if !t.trim().is_empty() && out.len() < ITEM_TEXTS {
+                    out.push(t.trim().to_owned());
+                }
+            }
+        }
+        for c in &n.children {
+            go(c, depth + 1, out);
+        }
+    }
+    let mut out = Vec::new();
+    for c in &node.children {
+        go(c, 1, &mut out);
+    }
+    out
+}
+
+/// The label of a list item: its own label, else the first texts inside.
+fn item_label(node: &AxNode) -> String {
+    let label = own_label(node).unwrap_or_else(|| {
+        let texts = deep_texts(node);
+        if texts.is_empty() {
+            role_label(node).to_owned()
+        } else {
+            texts.into_iter().take(3).collect::<Vec<_>>().join(" ")
+        }
+    });
+    clip(&label)
+}
+
+/// The item of the list the front window shows most of ("my latest
+/// message", "the first note", "the last email"): the repeated-sibling
+/// heuristic for kinds with no role of their own.
+///
+/// 1. Scroll areas of the window, largest first (by frame when every one
+///    is known, else by the words they hold), then the window itself.
+/// 2. In the first that has one, the dominant group: children of one
+///    parent with the same role (a row, a group, an article, ...) that
+///    show text, two or more, of similar width when frames are known; the
+///    group showing the most words wins. An email list prefers rows.
+/// 3. Its items in reading order (top to bottom when frames are known,
+///    only those in view of the scroll area), else document order.
+/// 4. Description words narrow the items (words found in no item at all are
+///    left out: a misheard word must not sink the match); then the ordinal
+///    picks: "latest"/"last" the bottom-most (an email's "latest" the
+///    top-most), "first"/"top" the top-most, "second" the second. No
+///    ordinal: the one item left, else the choices.
+///
+/// `None` when no list is found: the caller searches as usual.
+fn list_item(
+    cands: &[Cand],
+    kind: Kind,
+    content: &[String],
+    ordinal: Option<Ordinal>,
+    frame_of: &mut dyn FnMut(&[usize]) -> Option<Frame>,
+) -> Option<(LocateOutcome, Vec<Vec<usize>>)> {
+    let words: Vec<Vec<String>> = cands.iter().map(|c| deep_words(c.node)).collect();
+    let mut areas: Vec<usize> = (0..cands.len())
+        .filter(|&i| !cands[i].is_scope && role_is(cands[i].node, &["ScrollArea"]))
+        .collect();
+    let area_frames: Vec<Option<Frame>> = areas.iter().map(|&i| frame_of(&cands[i].path)).collect();
+    let in_area = |a: usize| -> usize {
+        (0..cands.len())
+            .filter(|&i| cands[i].path.starts_with(&cands[a].path))
+            .filter(|&i| role_is(cands[i].node, &["StaticText", "Heading", "Link"]))
+            .map(|i| words[i].len())
+            .sum()
+    };
+    if area_frames.iter().all(Option::is_some) && !areas.is_empty() {
+        let size: Vec<(usize, f64)> = areas
+            .iter()
+            .zip(&area_frames)
+            .map(|(&i, f)| (i, f.map_or(0.0, |f| f.w * f.h)))
+            .collect();
+        let mut size = size;
+        size.sort_by(|a, b| b.1.total_cmp(&a.1));
+        areas = size.into_iter().map(|(i, _)| i).collect();
+    } else {
+        areas.sort_by_key(|&a| std::cmp::Reverse(in_area(a)));
+    }
+    if let Some(scope) = cands.iter().position(|c| c.is_scope) {
+        areas.push(scope);
+    }
+    // An email is a row: every area is tried for rows before any for
+    // other repeated groups.
+    let passes: &[bool] = if kind == Kind::Email {
+        &[true, false]
+    } else {
+        &[false]
+    };
+    for &rows_only in passes {
+        for &area in &areas {
+            let Some(items) = dominant_group(cands, &words, area, kind, rows_only, frame_of) else {
+                continue;
+            };
+            return Some(pick_item(
+                cands, &words, area, &items, kind, content, ordinal, frame_of,
+            ));
+        }
+    }
+    None
+}
+
+/// Siblings of one parent with one role: the parent's path, the role and
+/// the subrole.
+type SiblingKey = (Vec<usize>, String, Option<String>);
+
+/// The dominant group of repeated siblings inside the area at `area`.
+fn dominant_group(
+    cands: &[Cand],
+    words: &[Vec<String>],
+    area: usize,
+    kind: Kind,
+    rows_only: bool,
+    frame_of: &mut dyn FnMut(&[usize]) -> Option<Frame>,
+) -> Option<Vec<usize>> {
+    let roles = if rows_only {
+        vec!["Row", "OutlineRow"]
+    } else {
+        item_roles(kind)
+    };
+    let top = &cands[area].path;
+    // (parent path, role, subrole) -> members, in document order.
+    let mut groups: Vec<(SiblingKey, Vec<usize>)> = Vec::new();
+    for (i, c) in cands.iter().enumerate() {
+        if c.path.len() <= top.len() || !c.path.starts_with(top) || c.is_scope {
+            continue;
+        }
+        if !role_is(c.node, &roles) || words[i].is_empty() {
+            continue;
+        }
+        let key = (
+            c.path[..c.path.len() - 1].to_vec(),
+            bare(&c.node.role).to_owned(),
+            c.node.subrole.clone(),
+        );
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, g)) => g.push(i),
+            None => groups.push((key, vec![i])),
+        }
+    }
+    let mut lists: Vec<(Vec<usize>, usize)> = Vec::new();
+    for (_, g) in groups {
+        if g.len() < 2 {
+            continue;
+        }
+        let g = similar_widths(cands, g, frame_of);
+        if g.len() < 2 {
+            continue;
+        }
+        let shown: usize = g.iter().map(|&i| words[i].len()).sum();
+        lists.push((g, shown));
+    }
+    // A few big blocks that hold a list carrying most of their words are
+    // the page's layout, not the list.
+    let inside = |inner: &[usize], outer: &[usize]| {
+        inner.iter().all(|&i| {
+            outer
+                .iter()
+                .any(|&o| o != i && cands[i].path.starts_with(&cands[o].path))
+        })
+    };
+    let kept: Vec<&(Vec<usize>, usize)> = lists
+        .iter()
+        .filter(|(g, shown)| {
+            !lists
+                .iter()
+                .any(|(h, hs)| h.len() >= 3 && inside(h, g) && hs * 2 >= *shown)
+        })
+        .collect();
+    kept.into_iter()
+        .max_by_key(|(g, shown)| *shown as i64 + 3 * g.len() as i64)
+        .map(|(g, _)| g.clone())
+}
+
+/// The members whose width is within a third of the median width, when
+/// every frame is known; all of them otherwise. Zero-size ones are dropped.
+fn similar_widths(
+    cands: &[Cand],
+    g: Vec<usize>,
+    frame_of: &mut dyn FnMut(&[usize]) -> Option<Frame>,
+) -> Vec<usize> {
+    let frames: Vec<Option<Frame>> = g.iter().map(|&i| frame_of(&cands[i].path)).collect();
+    if frames.iter().any(Option::is_none) {
+        return g;
+    }
+    let mut widths: Vec<f64> = frames.iter().flatten().map(|f| f.w).collect();
+    widths.sort_by(f64::total_cmp);
+    let median = widths[widths.len() / 2];
+    g.into_iter()
+        .zip(frames.into_iter().flatten())
+        .filter(|(_, f)| f.w > 0.0 && f.h > 0.0 && (f.w - median).abs() <= median / 3.0)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_item(
+    cands: &[Cand],
+    words: &[Vec<String>],
+    area: usize,
+    items: &[usize],
+    kind: Kind,
+    content: &[String],
+    ordinal: Option<Ordinal>,
+    frame_of: &mut dyn FnMut(&[usize]) -> Option<Frame>,
+) -> (LocateOutcome, Vec<Vec<usize>>) {
+    // Reading order, and only what is in view, when frames are known.
+    let mut items = items.to_vec();
+    let frames: Option<Vec<Frame>> = items.iter().map(|&i| frame_of(&cands[i].path)).collect();
+    if let Some(frames) = frames {
+        let clip = (!cands[area].is_scope)
+            .then(|| frame_of(&cands[area].path))
+            .flatten();
+        let mut keyed: Vec<(usize, Frame)> = items.iter().copied().zip(frames).collect();
+        if let Some(clip) = clip {
+            let seen: Vec<(usize, Frame)> = keyed
+                .iter()
+                .copied()
+                .filter(|(_, f)| visible_part(*f, &[clip], &[]).is_some())
+                .collect();
+            if !seen.is_empty() {
+                keyed = seen;
+            }
+        }
+        keyed.sort_by(|a, b| a.1.y.total_cmp(&b.1.y).then(a.1.x.total_cmp(&b.1.x)));
+        items = keyed.into_iter().map(|(i, _)| i).collect();
+    }
+    // Description words narrow the items; words no item shows are left out.
+    let has = |i: usize, w: &String| words[i].iter().any(|o| o == w || similar(w, o));
+    let useful: Vec<&String> = content
+        .iter()
+        .filter(|w| items.iter().any(|&i| has(i, w)))
+        .collect();
+    if !useful.is_empty() {
+        let score = |i: usize| useful.iter().filter(|w| has(i, w)).count();
+        let top = items.iter().map(|&i| score(i)).max().unwrap_or(0);
+        if (top as f64) / (useful.len() as f64) >= PARTIAL_THRESHOLD {
+            items.retain(|&i| score(i) == top);
+        }
+    }
+    let label = |i: usize| LocateOutcome::Found {
+        path: cands[i].path.clone(),
+        label: item_label(cands[i].node),
+    };
+    let pick = match ordinal {
+        Some(Ordinal::Latest) if kind == Kind::Email => items.first(),
+        Some(Ordinal::Last) | Some(Ordinal::Latest) => items.last(),
+        Some(Ordinal::Nth(n)) => n.checked_sub(1).and_then(|n| items.get(n)),
+        _ if items.len() == 1 => items.first(),
+        _ => None,
+    };
+    if let Some(&i) = pick {
+        return (label(i), Vec::new());
+    }
+    if ordinal.is_some_and(|o| o != Ordinal::Next) {
+        return (LocateOutcome::NotFound, Vec::new());
+    }
+    // No ordinal: the last few shown, to choose from.
+    let start = items.len().saturating_sub(MAX_CANDIDATES);
+    let set = &items[start..];
+    let labels = set.iter().map(|&i| item_label(cands[i].node)).collect();
+    (
+        LocateOutcome::Ambiguous { candidates: labels },
+        set.iter().map(|&i| cands[i].path.clone()).collect(),
+    )
 }
 
 /// The role and content words to try, in order: every role word, then
@@ -1360,7 +2136,7 @@ fn pick_ordinal(
     }
     let pick = match ordinal {
         Some(Ordinal::Nth(n)) => n.checked_sub(1).and_then(|n| chosen.get(n)),
-        Some(Ordinal::Last) => chosen.last(),
+        Some(Ordinal::Last) | Some(Ordinal::Latest) => chosen.last(),
         _ => None,
     };
     pick.map_or(LocateOutcome::NotFound, |&i| found(&cands[i]))
@@ -1580,6 +2356,15 @@ pub fn names_app(said: &str, name: &str) -> bool {
             .is_some_and(|last| fold(last) == said[0])
 }
 
+/// True when `said` is the first word or words of the app called `name`
+/// ("t3" for "T3 Code"): for dropping the name of the app in front from a
+/// description.
+pub fn names_app_start(said: &str, name: &str) -> bool {
+    let said = text_words(said);
+    let name = text_words(name);
+    !said.is_empty() && said.len() <= name.len() && name[..said.len()] == said[..]
+}
+
 /// The candidate an answer to "Which one?" picks, by index into
 /// `candidates` (the labels [`LocateOutcome::Ambiguous`] gave): an ordinal
 /// or a number (`the second one`, `2`, `last`), or words found in exactly
@@ -1602,7 +2387,7 @@ pub fn pick_answer(answer: &str, candidates: &[String]) -> Option<usize> {
         .iter()
         .find_map(|w| match ordinal_of(w) {
             Some(Ordinal::Nth(n)) => Some(n),
-            Some(Ordinal::Last) => Some(candidates.len()),
+            Some(Ordinal::Last) | Some(Ordinal::Latest) => Some(candidates.len()),
             _ => None,
         })
         .or_else(|| match words.as_slice() {

@@ -43,6 +43,32 @@ pub const FOLLOW_EVERY: Duration = Duration::from_millis(125);
 /// intent's: it ran no routine, and no position or element text is kept.
 pub const LOCATE_ROUTINE: &str = "locate";
 
+/// The deepest level a locate snapshot reads (the default snapshot stops
+/// at 40; a message in an Electron chat window sits deeper than that).
+pub const LOCATE_MAX_DEPTH: usize = 96;
+
+/// The most elements a locate snapshot reads.
+pub const LOCATE_MAX_NODES: usize = 8000;
+
+/// The most children a locate snapshot reads from one list or table.
+pub const LOCATE_MAX_ROWS: usize = 200;
+
+/// The longest a locate snapshot may walk.
+pub const LOCATE_BUDGET: Duration = Duration::from_secs(3);
+
+/// The snapshot limits of a locate read: deeper and larger than the
+/// default, the rest as the default.
+#[cfg(target_os = "macos")]
+pub fn locate_ax_config() -> reflex_ax::MacAxConfig {
+    reflex_ax::MacAxConfig {
+        max_depth: LOCATE_MAX_DEPTH,
+        max_nodes: LOCATE_MAX_NODES,
+        max_rows: LOCATE_MAX_ROWS,
+        snapshot_budget: LOCATE_BUDGET,
+        ..Default::default()
+    }
+}
+
 /// Waits for a duration. The default sleeps the thread.
 pub type Sleeper = Arc<dyn Fn(Duration) + Send + Sync>;
 
@@ -64,6 +90,11 @@ pub struct DrawParts {
     pub displays: Option<Displays>,
     /// How long a loop stays, in milliseconds.
     pub hold_ms: u64,
+    /// Reads the app for a locate request, with the deeper limits of
+    /// [`LOCATE_MAX_DEPTH`] and the others (web and Electron windows nest
+    /// far deeper than the default snapshot reads). `None`: the session's
+    /// usual reader.
+    pub source: Option<Arc<dyn reflex_types::AxSource>>,
 }
 
 impl Default for DrawParts {
@@ -73,6 +104,7 @@ impl Default for DrawParts {
             now: None,
             displays: None,
             hold_ms: HOLD_MS,
+            source: None,
         }
     }
 }

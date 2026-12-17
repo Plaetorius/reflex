@@ -413,6 +413,7 @@ fn harness(mode: ExecMode, gated: bool, hold_ms: u64) -> H {
         now: Some(Arc::new(|| CivilTime::new(2026, 12, 16, 9, 0))),
         displays: Some(Arc::new(|| vec![f(0.0, 0.0, 1440.0, 900.0)])),
         hold_ms,
+        source: None,
     };
     let events: Arc<Mutex<Vec<UiEvent>>> = Arc::default();
     let e = events.clone();
