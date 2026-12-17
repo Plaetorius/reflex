@@ -223,7 +223,7 @@ impl AnthropicConfig {
             base_url: DEFAULT_BASE_URL.to_owned(),
             max_output_tokens: 1024,
             effort: Some(Effort::Low),
-            thinking: Thinking::Default,
+            thinking: Thinking::Disabled,
             cache_system: true,
             cache_conversation: true,
             max_history_bytes: 256 * 1024,
@@ -231,6 +231,20 @@ impl AnthropicConfig {
             read_timeout: Duration::from_secs(60),
             prices: PriceCard::listed(model),
         }
+    }
+
+    /// [`Self::for_model`] with the planner's thinking setting
+    /// ([`crate::PlannerConfig::thinking`]). The output cap stays the
+    /// planner's `max_tokens` (the session's value is lowered to
+    /// [`Self::max_output_tokens`]); a turn cut at it is reported, never
+    /// taken silently.
+    pub fn for_planner(model: &str, planner: &crate::PlannerConfig) -> Self {
+        let mut cfg = AnthropicConfig::for_model(model);
+        cfg.thinking = match planner.thinking {
+            crate::ModelThinking::Off => Thinking::Disabled,
+            crate::ModelThinking::ModelDefault => Thinking::Default,
+        };
+        cfg
     }
 
     /// Checks the base URL and model id. The key is sent to the base URL,

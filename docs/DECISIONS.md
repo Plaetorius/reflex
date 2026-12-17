@@ -470,3 +470,7 @@ The gate lets a plain Return through as a text edit only in TextEdit and Notes, 
 ## D67: local screen capture and text recognition approved as a fallback (2026-12-16)
 
 The user approved Reflex capturing the screen and recognising text on the Mac when the accessibility tree does not have the answer. No image leaves the machine. Sending screen frames to a provider is still not approved and stays a stop-and-ask. The first choice for web-based apps remains their accessibility tree, which Reflex now asks Electron and Chromium apps to expose.
+
+## D68: planner speed (2026-12-17)
+
+A timing study of the third comparison run found about 2 s of sequential work before Reflex's first planned action. Changes: planner turns run with thinking off by default (`planner_thinking`, switchable so both can be measured); the routine pick and the first planner turn run at the same time, and no planner step is delivered or shown until the pick has answered "none" or been rejected by the existing rules; the provider connection is warmed at start and sends nothing but the connection itself; a complete, fresh tree read is reused as the next observation. Every step's fixed-rule check and the goal check stay. The per-request spend cap covers the pick and the first planner turn together; when it cannot, the old sequential order is used.

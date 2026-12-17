@@ -159,7 +159,10 @@ mod openai {
         dead_proxy();
         for forwards in [false, true] {
             let (addr, seen) = fake(NO_USAGE);
-            run(Arc::new(provider(&addr, forwards, guard())));
+            let p = Arc::new(provider(&addr, forwards, guard()));
+            // The warm-up probe and the turn both stay off the proxy.
+            p.warm(&CancelToken::new()).unwrap();
+            run(p);
             assert_eq!(
                 *seen.lock().unwrap(),
                 ["GET", "POST"],
@@ -223,11 +226,14 @@ mod anthropic {
             let g = guard();
             let p = Arc::new(provider(&addr, g.clone()));
             run(p.clone());
+            // A turn with no line is asked again: every turn counts.
             let t = p.turn_timings();
-            assert_eq!(t.len(), 1);
-            assert_eq!(t[0].usage.input_tokens, 900);
-            assert_eq!(t[0].usage.output_tokens, 1024, "{answer}");
-            assert_eq!(g.report().unwrap().calls_month, 1);
+            assert!(!t.is_empty());
+            for turn in &t {
+                assert_eq!(turn.usage.input_tokens, 900);
+                assert_eq!(turn.usage.output_tokens, 1024, "{answer}");
+            }
+            assert_eq!(g.report().unwrap().calls_month, t.len() as u64);
         }
     }
 
@@ -247,7 +253,10 @@ mod anthropic {
     fn a_loopback_request_ignores_the_environment_proxy() {
         dead_proxy();
         let (addr, seen) = fake(NO_USAGE);
-        run(Arc::new(provider(&addr, guard())));
+        let p = Arc::new(provider(&addr, guard()));
+        // The warm-up probe and the turn both stay off the proxy.
+        p.warm(&CancelToken::new()).unwrap();
+        run(p);
         assert_eq!(*seen.lock().unwrap(), ["GET", "POST"]);
     }
 
@@ -281,8 +290,9 @@ mod anthropic {
             .plan(&req, &Fixture, &CancelToken::new(), &mut |_| Feedback::Ok)
             .unwrap_err();
         assert!(err.to_string().contains("no listed price"), "{err}");
-        // Only the probe reached the server: no planning request.
-        assert_eq!(*seen.lock().unwrap(), ["GET"]);
+        // Nothing reached the server: connecting sends no probe, and the
+        // planning request was refused first.
+        assert!(seen.lock().unwrap().is_empty());
         assert_eq!(g.report().unwrap().calls_month, 0);
     }
 

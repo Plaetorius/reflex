@@ -531,7 +531,8 @@ impl Loaded {
 
 /// Task runs two run directories share (same task, same repeat) whose
 /// start fingerprints differ, or that have one on one side only. Runs
-/// skipped or failed before setup ended carry none and are left out.
+/// skipped, or whose baseline or setup failed, never started and are left
+/// out.
 pub fn start_differences(a: &Loaded, b: &Loaded) -> Vec<String> {
     let mut out = Vec::new();
     for ra in &a.runs {
@@ -542,6 +543,17 @@ pub fn start_differences(a: &Loaded, b: &Loaded) -> Vec<String> {
         else {
             continue;
         };
+        // A failed baseline or setup (or a skipped task) never reached its
+        // start: it is in the failures, not a start that differs.
+        let never = |r: &RunRecord| {
+            matches!(
+                r.failure,
+                Some(FailureKind::SetupFailed | FailureKind::SkippedAppUnavailable)
+            )
+        };
+        if never(ra) || never(rb) {
+            continue;
+        }
         match (&ra.fingerprint, &rb.fingerprint) {
             (Some(fa), Some(fb)) if !fa.same_ground(fb) => out.push(format!(
                 "{} #{}: {}: {} | {}: {}",

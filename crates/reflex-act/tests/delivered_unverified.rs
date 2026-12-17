@@ -276,3 +276,48 @@ fn a_routine_step_that_cannot_be_verified_stops_the_routine_as_before() {
     );
     assert_eq!(out.status, RunStatus::Done, "{:?}", out.status);
 }
+
+#[test]
+fn a_goal_the_partial_read_cannot_tell_goes_to_the_deeper_read_at_once() {
+    // The checker's reads are partial and cannot tell the goal: the wait
+    // moves to the deeper reader instead of polling them to the timeout.
+    let mut r = routine(vec![Step::new(StepAction::AxPress(Selector::id(
+        ids::MUTE,
+    )))]);
+    r.goal = Some(ABSENT.to_owned());
+    let rig = rig(vec![], Some(None));
+    let start = Instant::now();
+    let out = rig.exec.run_routine(
+        &r,
+        &SlotValues::new(),
+        &RunContext::new("p1", "unverified", Tier::Reflex).with_app("fixture"),
+        &CancelToken::new(),
+    );
+    assert_eq!(out.status, RunStatus::Done, "{:?}", out.notes);
+    assert!(
+        start.elapsed() < Duration::from_millis(TIMEOUT_MS),
+        "{:?}",
+        start.elapsed()
+    );
+
+    // The same goal on a plan: held, well before the timeout.
+    let rig = self::rig(vec![], Some(None));
+    let (step, _) = plan_step(&rig.exec, "exists(id=mute)");
+    let start = Instant::now();
+    let goal: Predicate = ABSENT.parse().unwrap();
+    let record = rig
+        .exec
+        .finish_plan(&context(), &[step], Some(&goal), &CancelToken::new());
+    assert!(record.ok, "{record:?}");
+    assert!(start.elapsed() < Duration::from_millis(TIMEOUT_MS));
+
+    // Without a deeper reader the goal is never proven: not reached.
+    let rig = self::rig(vec![], None);
+    let out = rig.exec.run_routine(
+        &r,
+        &SlotValues::new(),
+        &RunContext::new("p1", "unverified", Tier::Reflex).with_app("fixture"),
+        &CancelToken::new(),
+    );
+    assert_ne!(out.status, RunStatus::Done);
+}

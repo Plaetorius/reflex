@@ -49,6 +49,7 @@ pub mod setup;
 pub mod shapes;
 pub mod socket;
 pub mod tier2;
+pub mod timing;
 pub mod vocab;
 pub mod window;
 

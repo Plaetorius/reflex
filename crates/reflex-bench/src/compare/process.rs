@@ -52,12 +52,20 @@ pub const OSA_TIMEOUT: Duration = Duration::from_secs(10);
 /// `/`, the mode, then the untitled document names to keep.
 /// Modes: `list` (close nothing; print `untitled<TAB>name` lines and
 /// `other N`), `close` (also close untitled documents not kept), `files`
-/// (close bench files only; untitled documents count as others). Goes
+/// (close bench files only; untitled documents count as others),
+/// `count-close` and `count-files` (close nothing; `pending N` is what
+/// `close` or `files` would close). Goes
 /// through System Events only: TextEdit itself may not answer Apple
 /// events, and asking it would start it. Does not start TextEdit.
 pub const TEXTEDIT_SCRIPT: &str = r#"on run argv
   set benchRoot to item 2 of argv
   set mode to item 3 of argv
+  set dry to false
+  if mode starts with "count-" then
+    set dry to true
+    set mode to text 7 thru -1 of mode
+  end if
+  set pending to 0
   set keepNames to {}
   if (count of argv) > 3 then set keepNames to items 4 thru -1 of argv
   set oldDelims to AppleScript's text item delimiters
@@ -94,7 +102,9 @@ pub const TEXTEDIT_SCRIPT: &str = r#"on run argv
         else
           set other to other + 1
         end if
-        if shut then
+        if shut and dry then
+          set pending to pending + 1
+        else if shut then
           click (first button of w whose subrole is "AXCloseButton")
           delay 0.4
           try
@@ -114,7 +124,25 @@ pub const TEXTEDIT_SCRIPT: &str = r#"on run argv
       end repeat
     end tell
   end tell
-  return out & "closed " & closed & linefeed & "other " & other
+  return out & "closed " & closed & linefeed & "other " & other & linefeed & "pending " & pending
+end run"#;
+
+/// Closes the settings windows (named Settings or Preferences, or
+/// dialogs) of apps that run, through their close buttons; never quits.
+/// argv: [`OSA_FIRST_ARG`], bundle ids (constants of this file).
+pub const SETTINGS_CLOSE_SCRIPT: &str = r#"on run argv
+  tell application "System Events"
+    repeat with i from 2 to count of argv
+      set bid to item i of argv
+      repeat with p in (processes whose bundle identifier is bid)
+        repeat with w in (windows of p whose name contains "Settings" or name contains "Preferences" or subrole is "AXDialog")
+          try
+            click (first button of w whose subrole is "AXCloseButton")
+          end try
+        end repeat
+      end repeat
+    end repeat
+  end tell
 end run"#;
 
 /// Quits an app if it runs. argv: [`OSA_FIRST_ARG`], its bundle id (a
@@ -164,7 +192,14 @@ pub const FINGERPRINT_SCRIPT: &str = r#"on run argv
       set bid to item i of argv
       set ps to (processes whose bundle identifier is bid)
       if (count of ps) > 0 then
-        set out to out & "win" & tab & bid & tab & (count of windows of (item 1 of ps)) & linefeed
+        set p to item 1 of ps
+        set out to out & "win" & tab & bid & tab & (count of windows of p) & linefeed
+        if bid is in {"com.apple.Notes", "com.apple.iCal", "com.apple.TextEdit"} then
+          try
+            set n to count of (windows of p whose name contains "Settings" or name contains "Preferences" or subrole is "AXDialog")
+            if n > 0 then set out to out & "set" & tab & bid & tab & n & linefeed
+          end try
+        end if
       end if
     end repeat
   end tell
@@ -282,6 +317,14 @@ pub fn parse_textedit(out: &str) -> (Vec<String>, usize) {
     (names, others)
 }
 
+/// `pending N` of [`TEXTEDIT_SCRIPT`]'s output (0 when absent).
+pub fn parse_pending(out: &str) -> usize {
+    out.lines()
+        .find_map(|l| l.strip_prefix("pending "))
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 /// The fingerprint script's lines, plus the bench folder's entries.
 pub fn parse_fingerprint(out: &str, bench: Vec<String>) -> super::baseline::Fingerprint {
     let mut fp = super::baseline::Fingerprint {
@@ -292,6 +335,10 @@ pub fn parse_fingerprint(out: &str, bench: Vec<String>) -> super::baseline::Fing
         let f: Vec<&str> = line.split('\t').collect();
         match f.as_slice() {
             ["front", id] => fp.front = Some((*id).to_owned()),
+            ["set", id, n] => {
+                fp.settings
+                    .insert((*id).to_owned(), n.trim().parse().unwrap_or(0));
+            }
             ["win", id, n] => {
                 fp.windows
                     .insert((*id).to_owned(), n.trim().parse().unwrap_or(0));
@@ -453,11 +500,7 @@ impl ProcessHost {
     }
 
     fn close_bench_documents(&mut self) -> Result<Vec<String>, String> {
-        let root = self.bench_prefix()?;
-        let keep = self.extras.keep_untitled.clone();
-        let mode = if keep.is_some() { "close" } else { "files" };
-        let mut data = vec![root, mode.to_owned()];
-        data.extend(keep.unwrap_or_default());
+        let data = self.textedit_data(false)?;
         let refs: Vec<&str> = data.iter().map(String::as_str).collect();
         match self.osa_out(TEXTEDIT_SCRIPT, &refs) {
             Ok(out) => {
@@ -473,23 +516,55 @@ impl ProcessHost {
             }
             // Hung (a save sheet, a busy app): stopped only when nothing
             // but the bench's documents was open at the last reading.
-            Err(e) if self.textedit_others == Some(0) => {
-                let _ = Self::run_to_end(
-                    &["/usr/bin/killall".into(), "-9".into(), "TextEdit".into()],
-                    OSA_TIMEOUT,
-                    None,
-                );
-                remove_textedit_saved_state();
-                Ok(vec![format!(
-                    "TextEdit did not answer ({e}); it was stopped and its saved windows \
-                     removed (only bench documents were open)"
-                )])
-            }
-            Err(e) => Err(format!(
-                "TextEdit did not answer ({e}); left running because documents that are \
-                 not the bench's may be open"
-            )),
+            Err(e) => self.stop_textedit(&format!("it did not answer ({e})")),
         }
+    }
+
+    /// The close mode of [`TEXTEDIT_SCRIPT`] and its data.
+    fn textedit_data(&self, dry: bool) -> Result<Vec<String>, String> {
+        let root = self.bench_prefix()?;
+        let keep = self.extras.keep_untitled.clone();
+        let mode = if keep.is_some() { "close" } else { "files" };
+        let mode = if dry {
+            format!("count-{mode}")
+        } else {
+            mode.to_owned()
+        };
+        let mut data = vec![root, mode];
+        data.extend(keep.unwrap_or_default());
+        Ok(data)
+    }
+
+    /// The bench's TextEdit documents still open.
+    fn textedit_pending(&mut self) -> Result<usize, String> {
+        let data = self.textedit_data(true)?;
+        let refs: Vec<&str> = data.iter().map(String::as_str).collect();
+        let out = self.osa_out(TEXTEDIT_SCRIPT, &refs)?;
+        let (_, others) = parse_textedit(&out);
+        self.textedit_others = Some(others);
+        Ok(parse_pending(&out))
+    }
+
+    /// Stops TextEdit (hung on a sheet, busy, or not answering) and
+    /// removes its saved windows, only when the last reading showed
+    /// nothing but the bench's documents open.
+    fn stop_textedit(&mut self, why: &str) -> Result<Vec<String>, String> {
+        if self.textedit_others != Some(0) {
+            return Err(format!(
+                "TextEdit: {why}; left running because documents that are not the \
+                 bench's may be open"
+            ));
+        }
+        let _ = Self::run_to_end(
+            &["/usr/bin/killall".into(), "-9".into(), "TextEdit".into()],
+            OSA_TIMEOUT,
+            None,
+        );
+        remove_textedit_saved_state();
+        Ok(vec![format!(
+            "TextEdit: {why}; it was stopped and its saved windows removed (only bench \
+             documents were open)"
+        )])
     }
 
     fn clear_bench(&self) -> Result<(), String> {
@@ -848,6 +923,13 @@ impl Host for ProcessHost {
             BaseStep::HideNotesAndCalendar => self
                 .osa_out(HIDE_SCRIPT, &["com.apple.Notes", "com.apple.iCal"])
                 .map(drop)?,
+            BaseStep::CloseSettingsWindows => self
+                .osa_out(
+                    SETTINGS_CLOSE_SCRIPT,
+                    &super::baseline::SETTINGS_WINDOW_APPS,
+                )
+                .map(drop)?,
+            BaseStep::StopTextEdit => return self.stop_textedit("it did not close or answer"),
         }
         Ok(Vec::new())
     }
@@ -873,7 +955,11 @@ impl Host for ProcessHost {
 
     fn fingerprint(&mut self) -> Result<super::baseline::Fingerprint, String> {
         let out = self.osa_out(FINGERPRINT_SCRIPT, &super::baseline::BENCH_APPS)?;
-        Ok(parse_fingerprint(&out, self.bench_entries()))
+        let mut fp = parse_fingerprint(&out, self.bench_entries());
+        if fp.windows.contains_key(super::baseline::TEXTEDIT) {
+            fp.textedit_pending = Some(self.textedit_pending()?);
+        }
+        Ok(fp)
     }
 
     fn external_logs(&mut self, from_unix_ms: u64, to_unix_ms: u64) -> Vec<(String, Vec<u8>)> {
@@ -979,6 +1065,7 @@ mod tests {
             FINDER_FRONT_SCRIPT,
             HIDE_SCRIPT,
             FINGERPRINT_SCRIPT,
+            SETTINGS_CLOSE_SCRIPT,
         ] {
             assert!(script.starts_with("on run argv"), "{script}");
             assert!(!script.contains("item 1 of argv"), "{script}");
@@ -990,6 +1077,11 @@ mod tests {
         // System Settings are ever quit (the bundle ids are constants).
         assert!(TEXTEDIT_SCRIPT.contains("if (count of ps) is 0 then return"));
         assert!(OSA_TIMEOUT <= Duration::from_secs(10));
+        // Settings windows are closed, their apps never quit; the count
+        // modes close nothing.
+        assert!(!SETTINGS_CLOSE_SCRIPT.contains("quit"));
+        assert!(!SETTINGS_CLOSE_SCRIPT.contains("tell application id"));
+        assert!(TEXTEDIT_SCRIPT.contains("if shut and dry then"));
     }
 
     #[test]
@@ -999,12 +1091,15 @@ mod tests {
         assert_eq!(names, ["Untitled", "Untitled 2"]);
         assert_eq!(others, 1);
         assert_eq!(parse_textedit("closed 3\nother 0").1, 0);
+        assert_eq!(parse_pending("closed 0\nother 0\npending 2"), 2);
+        assert_eq!(parse_pending("closed 0\nother 0"), 0);
         let fp = parse_fingerprint(
-            "front\tcom.apple.finder\nwin\tcom.apple.finder\t0\nwin\tcom.apple.Notes\t2\njunk\n",
+            "front\tcom.apple.finder\nwin\tcom.apple.finder\t0\nwin\tcom.apple.Notes\t2\nset\tcom.apple.Notes\t1\njunk\n",
             vec!["b".into(), "Bench vault".into()],
         );
         assert_eq!(fp.front.as_deref(), Some("com.apple.finder"));
         assert_eq!(fp.windows.get("com.apple.Notes"), Some(&2));
+        assert_eq!(fp.settings.get("com.apple.Notes"), Some(&1));
         assert_eq!(fp.bench, ["Bench vault", "b"]);
     }
 

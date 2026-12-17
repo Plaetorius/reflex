@@ -442,6 +442,25 @@ the system's front process against the app's pinned one) or, without it,
 the source's front app name, so a launch step passes as soon as the app is
 in front. Any check that needs the tree passes only on a tree.
 
+### Goals on a partial read, pace after a checked planner step
+
+A run's or a plan's goal that has not held after 200 ms
+(`GOAL_PARTIAL_PROBE`), on a checker read that is partial and cannot tell
+(whole tree, then front window), is waited for through the deeper reader
+from then on (a read every 100 ms) instead of polling the partial read to
+the timeout; only a goal proven on a read passes. The settle re-read after
+a timed-out step reads deeper the same way. A planner's step (tier
+`plan`) whose own check passed is not followed by the speed-mode pause:
+the check already waited for the app.
+
+### Gate context on a read cut elsewhere
+
+The dialog context and `in_web_area` the gate gets are read when the tree
+is whole, or when it is partial only outside the target's front window
+(`scope::read_whole_at`: the menu bar of a big app, another window): the
+path from the window to the target, and any sheet over it, were read in
+full. A cut inside the front window still gives unknown.
+
 ## MVP configuration (D30)
 
 - **Pixel clicks off.** `ExecConfig::allow_click` is `false` by default: a
@@ -765,7 +784,10 @@ and carries no risk, unlike `window.new`.
 app, named by the call's arguments as a selector (`role`, `title`,
 `title_contains`, `identifier`, `index`; one of title, title_contains or
 identifier is required, any other argument is refused:
-`show_menu_selector`). Opening a menu commits nothing (no call risk); the
+`show_menu_selector`). The element is resolved like a press target: the
+deeper front-window read when the first read was partial, and the call's
+arguments are pinned to the element found (`show_menu_args`).
+Opening a menu commits nothing (no call risk); the
 item chosen next is an ordinary `ax_press`, judged by the gate on its
 label. An element with no such action is `Unsupported`. Tests:
 tests/window_place.rs (every placement over a fake desk, already placed,

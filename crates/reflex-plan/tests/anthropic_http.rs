@@ -41,6 +41,11 @@ struct Log {
 }
 
 fn sse(text: &str) -> String {
+    // "MAXTOK:" answers: the API stopped the turn at the output limit.
+    let (text, stop) = match text.strip_prefix("MAXTOK:") {
+        Some(t) => (t, "max_tokens"),
+        None => (text, "end_turn"),
+    };
     let delta = serde_json::json!({
         "type": "content_block_delta", "index": 0,
         "delta": {"type": "text_delta", "text": text}
@@ -51,7 +56,7 @@ fn sse(text: &str) -> String {
          event: ping\ndata: {{\"type\":\"ping\"}}\n\n\
          event: content_block_delta\ndata: {delta}\n\n\
          event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
-         event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":20}}}}\n\n\
+         event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop}\"}},\"usage\":{{\"output_tokens\":20}}}}\n\n\
          event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
     )
 }
@@ -219,6 +224,9 @@ fn a_plan_streams_over_one_warm_connection_with_the_documented_headers() {
     let guard = SpendGuard::new(BudgetLimits::default(), None);
     let p = Arc::new(provider(&base, guard));
     let planner = TextPlanner::new(p.clone(), PlannerConfig::default());
+    // Warmed ahead: the probe opens the connection the turns then use.
+    let rtt = p.warm(&CancelToken::new()).unwrap();
+    assert_eq!(p.last_warm().map(|(r, _)| r), Some(rtt));
     planner.connect(&CancelToken::new()).unwrap();
     let mut steps = Vec::new();
     for _ in 0..2 {
@@ -379,12 +387,7 @@ fn a_redirect_is_never_followed_so_the_key_never_reaches_another_host() {
     let (other, other_log) = fake_api(PLAN);
     let (base, _) = fake_api(&format!("REDIRECT:{other}"));
     let p = provider(&base, SpendGuard::new(BudgetLimits::default(), None));
-    let cfg = SessionConfig {
-        system: "s".into(),
-        max_tokens: 10,
-        json_schema: None,
-    };
-    let Err(err) = p.connect(&cfg, &CancelToken::new()) else {
+    let Err(err) = p.warm(&CancelToken::new()) else {
         panic!("a redirect was followed")
     };
     assert!(err.to_string().contains("HTTP 302"), "{err}");
@@ -730,4 +733,48 @@ fn a_cancel_mid_call_returns_at_once_and_counts_the_worst_case() {
     let r = p.guard().report().unwrap();
     assert_eq!(r.calls_month, 1);
     assert!(r.month_usd >= 256.0 * 0.50 / 1e6, "{r:?}");
+}
+
+#[test]
+fn connecting_sends_nothing_and_warm_measures_the_round_trip() {
+    let (base, log) = fake_api(PLAN);
+    let p = provider(&base, SpendGuard::new(BudgetLimits::default(), None));
+    let cfg = SessionConfig {
+        system: "s".into(),
+        max_tokens: 10,
+        json_schema: None,
+    };
+    let mut s = p.connect(&cfg, &CancelToken::new()).unwrap();
+    assert!(s.round_trip().is_err(), "nothing measured, nothing sent");
+    assert!(log.lock().unwrap().requests.is_empty());
+    assert_eq!(p.last_warm(), None);
+    let rtt = p.warm(&CancelToken::new()).unwrap();
+    assert_eq!(s.round_trip().unwrap(), rtt);
+    assert_eq!(log.lock().unwrap().requests.len(), 1);
+    // A cancelled warm-up sends nothing.
+    let c = CancelToken::new();
+    c.cancel();
+    assert_eq!(p.warm(&c), Err(LlmError::Cancelled));
+    assert_eq!(log.lock().unwrap().requests.len(), 1);
+}
+
+#[test]
+fn a_turn_stopped_at_max_tokens_is_counted_as_truncated() {
+    // The plan is cut inside its second line.
+    let (base, _) = fake_api("MAXTOK:{\"action\":{\"press\":\"cmd+k\"}}\n{\"do");
+    let p = Arc::new(provider(
+        &base,
+        SpendGuard::new(BudgetLimits::default(), None),
+    ));
+    let planner = TextPlanner::new(p.clone(), PlannerConfig::default());
+    planner.connect(&CancelToken::new()).unwrap();
+    let _ = planner.plan(&request(), &Fixture, &CancelToken::new(), &mut |_| {
+        Feedback::Ok
+    });
+    let stats = planner.last_stats();
+    assert!(stats.truncated_turns >= 1, "{stats:?}");
+    assert_eq!(stats.invalid_lines, 0);
+    let t = p.turn_timings();
+    assert!(t[0].hit_output_limit);
+    assert!(stats.timings.turns[0].output_limit);
 }

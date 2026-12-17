@@ -42,14 +42,22 @@ pub fn step_loop_planner_with(
 /// with the planning list (`plan_apps`: a plan that moves to another
 /// allowed app reads that app's tree) and, for a one-shot run that asked
 /// for it (`reflex run --model-output-file`), the model's raw output kept
-/// in memory for the caller.
+/// in memory for the caller; the model thinks or not as
+/// `fallback.planner_thinking` says.
 pub fn planner_config(cfg: &FallbackConfig, keep_model_output: bool) -> PlannerConfig {
     PlannerConfig {
         plan_apps: Some(cfg.plan_apps.clone()),
         keep_model_output,
+        thinking: cfg.planner_thinking.planner(),
         ..PlannerConfig::step_loop()
     }
 }
+
+/// Opens (or refreshes) the provider's connection ahead of a call and
+/// checks the key and the model; returns the round trip. Sends nothing of
+/// the user's and is not billed. The one hook every warm-up goes through.
+pub type Warm =
+    Arc<dyn Fn(&reflex_types::CancelToken) -> Result<std::time::Duration, String> + Send + Sync>;
 
 /// The stats of `planner`'s last request.
 pub fn stats_of(planner: &Arc<TextPlanner>) -> PlanStatsSource {
@@ -64,6 +72,38 @@ pub fn stats_of(planner: &Arc<TextPlanner>) -> PlanStatsSource {
 pub fn plan_allowed(plan_apps: &[String], app: Option<&AppId>, map_bundle: Option<&str>) -> bool {
     // The planner's own rule, so the app and the planner never disagree.
     reflex_plan::plan_allowed(plan_apps, app, map_bundle)
+}
+
+/// The bundle id of the installed app `text` names first: the earliest
+/// place where an app's name stands as whole words (ignoring case), the
+/// longest name at a place ("Visual Studio Code" over "Code"). `None`
+/// when it names none.
+pub fn first_named_app(text: &str, installed: &[reflex_store::InstalledApp]) -> Option<String> {
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let names: Vec<(Vec<String>, &str)> = installed
+        .iter()
+        .map(|a| {
+            let n: Vec<String> = a
+                .name
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_lowercase)
+                .collect();
+            (n, a.bundle_id.as_str())
+        })
+        .filter(|(n, _)| !n.is_empty())
+        .collect();
+    (0..words.len()).find_map(|i| {
+        names
+            .iter()
+            .filter(|(n, _)| words[i..].starts_with(n))
+            .max_by_key(|(n, _)| n.len())
+            .map(|(_, b)| (*b).to_owned())
+    })
 }
 
 /// The app one step of a plan acts on, as the plan moves between apps:
@@ -128,6 +168,49 @@ pub struct Fallback {
     pub plan_stats: Option<PlanStatsSource>,
     /// The provider and spend guard learning uses (see [`crate::learn`]).
     pub learn: Option<crate::learn::LearnSource>,
+    /// Whether a routine pick and the planner's first turn may go out at
+    /// the same time under the spend guard (see [`ParallelSpend`]).
+    pub parallel_spend: Option<ParallelSpend>,
+    /// The provider's warm-up (see [`Warm`]); `None` without a provider.
+    pub warm: Option<Warm>,
+}
+
+/// Whether the spend guard allows a routine pick (the words sent, the
+/// routines offered) and the planner's first turn together: their worst
+/// cases summed must fit the per-request cap, the planner's own request
+/// cap, and what is left of the day and the month. `false`: they go one
+/// after the other. Asks nothing of the network.
+pub type ParallelSpend =
+    Arc<dyn Fn(&str, &[reflex_plan::pick::RoutineOption]) -> bool + Send + Sync>;
+
+/// The bytes of a planner's first turn assumed for [`ParallelSpend`]
+/// before its tree is read: the system prompt, the app map, a tree at
+/// its budget and the request, rounded up.
+pub const FIRST_TURN_BYTES: usize = 64 * 1024;
+
+/// The worst cost of a pick of `options` for `request` and of a first
+/// planner turn of [`FIRST_TURN_BYTES`] with `turn_max_tokens` of output,
+/// at `prices`. `None` when the pick's body cannot be built.
+pub fn pick_and_turn_cost(
+    cfg: &reflex_plan::anthropic::AnthropicConfig,
+    request: &str,
+    options: &[reflex_plan::pick::RoutineOption],
+    turn_max_tokens: u32,
+) -> Option<f64> {
+    use reflex_plan::anthropic::worst_case_cost;
+    let prices = cfg.prices.as_ref()?;
+    let body = reflex_plan::pick::request_body(cfg, request, options).ok()?;
+    let pick = worst_case_cost(
+        prices,
+        body.to_string().len(),
+        reflex_plan::pick::PICK_MAX_TOKENS,
+    );
+    let turn = worst_case_cost(
+        prices,
+        FIRST_TURN_BYTES,
+        turn_max_tokens.min(cfg.max_output_tokens),
+    );
+    Some(pick + turn)
 }
 
 impl std::fmt::Debug for Fallback {
@@ -207,6 +290,8 @@ pub fn build_with(
             picker: None,
             plan_stats: None,
             learn: None,
+            parallel_spend: None,
+            warm: None,
         },
         FallbackProvider::Anthropic => anthropic(cfg, store, config),
         FallbackProvider::OpenaiCompatible => openai_compatible(cfg, store, config),
@@ -252,6 +337,8 @@ fn none_with(note: String) -> Fallback {
         picker: None,
         plan_stats: None,
         learn: None,
+        parallel_spend: None,
+        warm: None,
     }
 }
 
@@ -297,6 +384,10 @@ fn openai_compatible(
     };
     let local = provider.config().is_local();
     let provider = Arc::new(provider);
+    let warm: Warm = {
+        let provider = provider.clone();
+        Arc::new(move |cancel| provider.warm(cancel).map_err(|e| e.to_string()))
+    };
     let planner = step_loop_planner_with(provider.clone(), store, config);
     let guard = provider.guard().clone();
     let learn = crate::learn::LearnSource {
@@ -323,6 +414,8 @@ fn openai_compatible(
         picker: None,
         forms: None,
         learn: Some(learn),
+        parallel_spend: None,
+        warm: Some(warm),
     }
 }
 
@@ -346,8 +439,9 @@ pub fn data_flow(config: &crate::config::Config) -> reflex_plan::DataFlowConfig 
     use reflex_plan::ProviderSetting;
     let f = &config.fallback;
     let claude = || {
-        ProviderSetting::Anthropic(reflex_plan::anthropic::AnthropicConfig::for_model(
+        ProviderSetting::Anthropic(reflex_plan::anthropic::AnthropicConfig::for_planner(
             &model_of(f),
+            &planner_config(f, false),
         ))
     };
     let planner = match f.provider {
@@ -403,24 +497,41 @@ fn anthropic(
 ) -> Fallback {
     use reflex_plan::anthropic::{default_key_source, AnthropicConfig, AnthropicProvider};
     let model = model_of(cfg);
-    let provider =
-        match AnthropicProvider::new(AnthropicConfig::for_model(&model), default_key_source()) {
-            Ok(p) => p.with_guard(Arc::new(SpendGuard::with_defaults())),
-            Err(e) => {
-                return Fallback {
-                    planner: None,
-                    note: format!("fallback {PROVIDER_NAME}/{model} not available: {e}"),
-                    vocab_planner: None,
-                    forms: None,
-                    picker: None,
-                    plan_stats: None,
-                    learn: None,
-                }
+    let provider = match AnthropicProvider::new(
+        AnthropicConfig::for_planner(&model, &config),
+        default_key_source(),
+    ) {
+        Ok(p) => p.with_guard(Arc::new(SpendGuard::with_defaults())),
+        Err(e) => {
+            return Fallback {
+                planner: None,
+                note: format!("fallback {PROVIDER_NAME}/{model} not available: {e}"),
+                vocab_planner: None,
+                forms: None,
+                picker: None,
+                plan_stats: None,
+                learn: None,
+                parallel_spend: None,
+                warm: None,
             }
-        };
+        }
+    };
     let provider = Arc::new(provider);
+    let warm: Warm = {
+        let provider = provider.clone();
+        Arc::new(move |cancel| provider.warm(cancel).map_err(|e| e.to_string()))
+    };
+    let (turn_max_tokens, request_cap) = (config.max_tokens, config.max_request_cost_usd);
     let planner = step_loop_planner_with(provider.clone(), store, config);
     let guard = provider.guard().clone();
+    let parallel_spend: ParallelSpend = {
+        let (cfg, guard) = (provider.config().clone(), guard.clone());
+        Arc::new(move |request, options| {
+            pick_and_turn_cost(&cfg, request, options, turn_max_tokens).is_some_and(|sum| {
+                request_cap.is_none_or(|cap| sum <= cap) && guard.check(sum).is_ok()
+            })
+        })
+    };
     let learn = crate::learn::LearnSource {
         provider: provider.clone(),
         // Over the day's or the month's cap already: nothing is asked.
@@ -438,6 +549,8 @@ fn anthropic(
         picker: Some(Arc::new(crate::pick::AnthropicPicker(provider.clone()))),
         forms: Some(Arc::new(AnthropicForms(provider))),
         learn: Some(learn),
+        parallel_spend: Some(parallel_spend),
+        warm: Some(warm),
     }
 }
 
@@ -479,6 +592,8 @@ fn anthropic(
              transport: rebuild with --features anthropic",
             model_of(cfg)
         ),
+        parallel_spend: None,
+        warm: None,
     }
 }
 
@@ -676,5 +791,34 @@ mod step_app_tests {
             ),
             Err(other)
         );
+    }
+
+    #[test]
+    fn the_first_app_named_wins_and_the_longest_name_at_a_place() {
+        let app = |name: &str, b: &str| reflex_store::InstalledApp {
+            name: name.into(),
+            bundle_id: b.into(),
+            path: "/Applications/x.app".into(),
+        };
+        let apps = [
+            app("Notes", "com.apple.Notes"),
+            app("Finder", "com.apple.finder"),
+            app("Code", "com.example.code"),
+            app("Visual Studio Code", "com.microsoft.VSCode"),
+        ];
+        let first = |t: &str| crate::fallback::first_named_app(t, &apps);
+        assert_eq!(
+            first("open notes, then show it in Finder").as_deref(),
+            Some("com.apple.Notes")
+        );
+        assert_eq!(
+            first("in visual studio code open notes").as_deref(),
+            Some("com.microsoft.VSCode")
+        );
+        assert_eq!(
+            first("take notes-ish things").as_deref(),
+            Some("com.apple.Notes")
+        );
+        assert_eq!(first("open the downloads folder"), None);
     }
 }

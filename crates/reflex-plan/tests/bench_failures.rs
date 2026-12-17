@@ -233,7 +233,7 @@ fn a_reply_that_declines_ends_the_request_on_that_reply() {
 }
 
 #[test]
-fn a_turn_with_nothing_to_do_is_asked_for_once() {
+fn a_turn_with_nothing_to_do_is_asked_for_again() {
     // The run: "proposed no action" with no reply, no goal and no invalid
     // line: the turn held nothing, or only done.
     for first in [vec![DONE], vec![""]] {
@@ -245,14 +245,15 @@ fn a_turn_with_nothing_to_do_is_asked_for_once() {
         assert_eq!(o.stats.empty_turns, 1);
         assert!(o.texts.contains("nothing to do was written"), "{}", o.texts);
     }
-    // Asked once only: a second empty turn ends the request as before.
+    // Asked a bounded number of times: then the request ends as before.
     let p = ScriptedProvider::new();
+    p.push_turn(turn(&[DONE]));
     p.push_turn(turn(&[DONE]));
     p.push_turn(turn(&[DONE]));
     let o = run(&p, false);
     assert!(o.result.is_ok());
-    assert_eq!(o.stats.empty_turns, 1);
-    assert_eq!(o.stats.turns, 2);
+    assert_eq!(o.stats.empty_turns, reflex_plan::MAX_EMPTY_TURNS);
+    assert_eq!(o.stats.turns, reflex_plan::MAX_EMPTY_TURNS + 1);
 }
 
 #[test]

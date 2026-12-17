@@ -6,6 +6,10 @@
 //! short-lived thread that sends the request and hands raw bytes to the
 //! session over a channel; the caller's thread decodes them in `recv`. No
 //! retry, no redirect (a redirect could carry the key to another host).
+//!
+//! Connection: the provider holds one agent shared by its sessions;
+//! `connect` sends nothing, and [`OpenAiProvider::warm`] opens the
+//! connection and checks the server ahead of a request.
 
 use super::{chat_http_error, ChatConversation, ChatFold, ChatItem, OpenAiConfig, PROVIDER_NAME};
 use crate::anthropic::{
@@ -34,6 +38,10 @@ pub struct OpenAiProvider {
     guard: Arc<SpendGuard>,
     name: String,
     last_refusal: Arc<Mutex<Option<BudgetRefusal>>>,
+    /// The one agent, shared by every session of this provider.
+    shared: std::sync::OnceLock<ureq::Agent>,
+    /// The latest [`Self::warm`]: when, and how long the round trip took.
+    last_probe: Arc<Mutex<Option<(Instant, Duration)>>>,
 }
 
 impl std::fmt::Debug for OpenAiProvider {
@@ -58,6 +66,8 @@ impl OpenAiProvider {
             key: key.map(Arc::new),
             guard: Arc::new(SpendGuard::with_defaults()),
             last_refusal: Arc::default(),
+            shared: std::sync::OnceLock::new(),
+            last_probe: Arc::default(),
         })
     }
 
@@ -82,6 +92,35 @@ impl OpenAiProvider {
     /// when it passed (or the server is local, where nothing is checked).
     pub fn last_budget_refusal(&self) -> Option<BudgetRefusal> {
         self.last_refusal.lock().ok().and_then(|r| r.clone())
+    }
+
+    /// Opens (or refreshes) the connection ahead of a request and checks
+    /// the server and the key: `GET {base}/models` on the shared agent.
+    /// Returns the round trip. Nothing is billed and the spend guard is not
+    /// involved. Call it at startup and while a routine pick runs; sessions
+    /// report the latest figure as their round trip.
+    pub fn warm(&self, cancel: &CancelToken) -> Result<Duration, LlmError> {
+        if cancel.is_cancelled() {
+            return Err(LlmError::Cancelled);
+        }
+        let rtt = probe(&self.shared_agent(), &self.cfg, self.key.as_deref())?;
+        if let Ok(mut p) = self.last_probe.lock() {
+            *p = Some((Instant::now(), rtt));
+        }
+        Ok(rtt)
+    }
+
+    /// The latest [`Self::warm`] round trip and its age, if any.
+    pub fn last_warm(&self) -> Option<(Duration, Duration)> {
+        self.last_probe
+            .lock()
+            .ok()
+            .and_then(|p| *p)
+            .map(|(at, rtt)| (rtt, at.elapsed()))
+    }
+
+    fn shared_agent(&self) -> ureq::Agent {
+        self.shared.get_or_init(|| self.agent()).clone()
     }
 
     fn agent(&self) -> ureq::Agent {
@@ -183,11 +222,8 @@ impl LlmProvider for OpenAiProvider {
         if cancel.is_cancelled() {
             return Err(LlmError::Cancelled);
         }
-        let agent = self.agent();
-        let rtt = probe(&agent, &self.cfg, self.key.as_deref())?;
-        if cancel.is_cancelled() {
-            return Err(LlmError::Cancelled);
-        }
+        // No probe here: opening a session sends nothing.
+        let agent = self.shared_agent();
         Ok(Box::new(OpenAiSession {
             cfg: self.cfg.clone(),
             system: config.clone(),
@@ -201,7 +237,7 @@ impl LlmProvider for OpenAiProvider {
             guard: Arc::clone(&self.guard),
             last_refusal: Arc::clone(&self.last_refusal),
             request: now_unix_ms(),
-            last_probe: Some((Instant::now(), rtt)),
+            last_probe: Arc::clone(&self.last_probe),
         }))
     }
 }
@@ -236,10 +272,8 @@ struct OpenAiSession {
     guard: Arc<SpendGuard>,
     last_refusal: Arc<Mutex<Option<BudgetRefusal>>>,
     request: u64,
-    last_probe: Option<(Instant, Duration)>,
+    last_probe: Arc<Mutex<Option<(Instant, Duration)>>>,
 }
-
-const PROBE_MAX_AGE: Duration = Duration::from_secs(120);
 
 impl OpenAiSession {
     /// Ends the active turn: keeps the answer in the history and records
@@ -298,7 +332,9 @@ impl OpenAiSession {
         let mut done = false;
         for item in items {
             match item {
-                ChatItem::Text(t) => text.push_str(&t),
+                // NUL never reaches the planner from the model: it marks
+                // the provider's own output-limit notice.
+                ChatItem::Text(t) => text.extend(t.chars().filter(|&c| c != '\0')),
                 ChatItem::Done => done = true,
             }
         }
@@ -306,7 +342,15 @@ impl OpenAiSession {
             self.queued.push_back(SessionOutput::Delta(text));
         }
         if done {
+            let cut = self
+                .active
+                .as_ref()
+                .is_some_and(|a| a.fold.finish_reason() == Some("length"));
             self.finish();
+            if cut {
+                self.queued
+                    .push_back(SessionOutput::Delta(crate::OUTPUT_LIMIT_MARK.to_owned()));
+            }
             self.queued.push_back(SessionOutput::TurnDone);
         }
     }
@@ -530,14 +574,13 @@ impl LlmSession for OpenAiSession {
         }
         self.request = now_unix_ms();
         self.guard.note_planning();
-        if let Some((at, rtt)) = self.last_probe {
-            if at.elapsed() < PROBE_MAX_AGE {
-                return Ok(rtt);
-            }
+        // Never sends anything: the provider's latest `warm` figure.
+        match self.last_probe.lock().ok().and_then(|p| *p) {
+            Some((_, rtt)) => Ok(rtt),
+            None => Err(LlmError::Unsupported(format!(
+                "{PROVIDER_NAME}: no round trip measured; call warm"
+            ))),
         }
-        let rtt = probe(&self.agent, &self.cfg, self.key.as_deref())?;
-        self.last_probe = Some((Instant::now(), rtt));
-        Ok(rtt)
     }
 
     fn usage(&self) -> LlmUsage {

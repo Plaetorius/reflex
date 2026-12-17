@@ -1795,7 +1795,7 @@ fn every_task_run_starts_from_the_baseline_and_records_its_fingerprint() {
     c.baseline = true;
     let r = go(&mut host, &c).unwrap();
     assert!(r.runs.iter().all(|x| x.success), "{:?}", r.runs);
-    // The six baseline steps, in order, come before each task's setup.
+    // The baseline steps, in order, come before each task's setup.
     let base_lines: Vec<String> = BASELINE
         .iter()
         .map(|s| format!("base {}", s.describe()))
@@ -1806,7 +1806,7 @@ fn every_task_run_starts_from_the_baseline_and_records_its_fingerprint() {
             .iter()
             .rev()
             .filter(|l| l.starts_with("base "))
-            .take(6)
+            .take(BASELINE.len())
             .collect();
         let before: Vec<&String> = before.into_iter().rev().collect();
         assert_eq!(
@@ -1828,8 +1828,9 @@ fn every_task_run_starts_from_the_baseline_and_records_its_fingerprint() {
     assert_eq!(notes, 1);
     // Notes, Calendar and Obsidian are never quit; tidy only hides two.
     assert!(!BASELINE.contains(&BaseStep::HideNotesAndCalendar));
-    assert_eq!(&TIDY[..6], &BASELINE[..]);
-    assert_eq!(TIDY[6], BaseStep::HideNotesAndCalendar);
+    assert_eq!(&TIDY[..BASELINE.len()], &BASELINE[..]);
+    assert_eq!(TIDY[BASELINE.len()], BaseStep::HideNotesAndCalendar);
+    assert!(!BASELINE.contains(&BaseStep::StopTextEdit));
     let mut host = FakeHost::default();
     base::apply(&mut host, &TIDY, Duration::from_millis(250)).unwrap();
     assert!(host.log.iter().any(|l| l == "base hide Notes and Calendar"));
@@ -2018,6 +2019,22 @@ fn audit_of_two_run_directories_shows_where_the_start_differs() {
     let d = rundir::start_differences(&a, &c);
     assert_eq!(d.len(), 3, "{d:?}");
     assert!(d[0].contains("Bench stray"), "{d:?}");
+
+    // A run whose setup failed on one side never started: it keeps a
+    // fingerprint for the human, and the audit leaves it out.
+    let mut broken = all_ok().behave(
+        "Bench box",
+        Behaviour {
+            setup_fails: true,
+            ..ok_quickly()
+        },
+    );
+    let e = Loaded::read(&run_dir(tmp.path(), "e", &mut broken, &[])).unwrap();
+    let failed = e.runs.iter().find(|r| r.task == "gamma").unwrap();
+    assert_eq!(failed.failure, Some(FailureKind::SetupFailed));
+    assert!(failed.fingerprint.is_some());
+    assert!(rundir::start_differences(&a, &e).is_empty());
+    assert!(rundir::start_differences(&e, &a).is_empty());
 }
 
 #[test]
@@ -2031,6 +2048,14 @@ fn agents_option_makes_two_option_sets() {
     assert_eq!(b.get("budget-usd"), Some("1"));
     assert!(a.get("agents").is_none());
     assert!(p(&["--agent", "reflex"]).unwrap().is_none());
+    // `--label` names the external agent: the Reflex side keeps its own
+    // name.
+    let [r, x] = p(&["--agents", "external,reflex", "--label", "freefall abc"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(x.get("agent"), Some("reflex"));
+    assert_eq!(x.get("label"), None);
+    assert_eq!(r.get("label"), Some("freefall abc"));
     for bad in [
         &["--agents", "reflex"][..],
         &["--agents", "reflex,reflex"],

@@ -9,9 +9,12 @@
 //! response at its next read, which closes the connection (it is not put
 //! back in the pool), and the session ignores anything it sent.
 //!
-//! Connection: the agent keeps one idle connection per host, so turns
-//! after the first reuse the TLS connection `connect` opened. A turn that
-//! was cancelled costs one new connection on the next turn.
+//! Connection: the provider holds one agent, shared by its sessions, its
+//! routine picks and its spoken forms. The agent keeps one idle connection
+//! per host, so a turn reuses the TLS connection the previous call left,
+//! or the one [`AnthropicProvider::warm`] opened ahead of the request.
+//! `connect` sends nothing: no probe on the request path. A turn that was
+//! cancelled costs one new connection on the next turn.
 
 use super::{
     http_error, worst_case_cost, AnthropicConfig, BudgetRefusal, Conversation, PlanningTurn,
@@ -62,6 +65,10 @@ pub struct TurnTiming {
     pub cost_usd: Option<f64>,
     /// True when the turn was cancelled before it ended.
     pub cancelled: bool,
+    /// True when the API stopped the turn at its output limit
+    /// (`stop_reason` `max_tokens`). With no `first_text`, the limit was
+    /// spent (on thinking) before any line: the planner sees an empty turn.
+    pub hit_output_limit: bool,
 }
 
 /// Claude, for the text backend. See the module documentation of
@@ -72,8 +79,11 @@ pub struct AnthropicProvider {
     guard: Arc<SpendGuard>,
     name: String,
     timings: Arc<Mutex<Vec<TurnTiming>>>,
-    /// Agent for calls outside a session (spoken forms, routine picks).
+    /// The one agent: sessions, spoken forms and routine picks share its
+    /// pool, so a connection warmed by any of them serves the next turn.
     shared: std::sync::OnceLock<ureq::Agent>,
+    /// The latest [`Self::warm`]: when, and how long the round trip took.
+    last_probe: Arc<Mutex<Option<(Instant, Duration)>>>,
     /// The spend guard's answer to the latest planning turn of any
     /// session of this provider: `Some` when it refused.
     last_refusal: Arc<Mutex<Option<BudgetRefusal>>>,
@@ -100,6 +110,7 @@ impl AnthropicProvider {
             guard: Arc::new(SpendGuard::with_defaults()),
             timings: Arc::default(),
             shared: std::sync::OnceLock::new(),
+            last_probe: Arc::default(),
             last_refusal: Arc::default(),
         })
     }
@@ -137,6 +148,34 @@ impl AnthropicProvider {
     /// Timing of every turn so far, oldest first.
     pub fn turn_timings(&self) -> Vec<TurnTiming> {
         self.timings.lock().map(|t| t.clone()).unwrap_or_default()
+    }
+
+    /// Opens (or refreshes) the connection ahead of a request and checks
+    /// the key and the model: `GET /v1/models/{model}` on the shared agent.
+    /// Returns the round trip. Nothing is billed and the spend guard is not
+    /// involved. Call it at startup and again while a routine pick runs, so
+    /// the planner's first turn finds an open TLS connection; an idle
+    /// connection is dropped after 30 s. Sessions report the latest figure
+    /// as their round trip.
+    pub fn warm(&self, cancel: &CancelToken) -> Result<Duration, LlmError> {
+        if cancel.is_cancelled() {
+            return Err(LlmError::Cancelled);
+        }
+        let key = self.keys.key(PROVIDER_NAME)?;
+        let rtt = probe(&self.shared_agent(), &self.cfg, &key)?;
+        if let Ok(mut p) = self.last_probe.lock() {
+            *p = Some((Instant::now(), rtt));
+        }
+        Ok(rtt)
+    }
+
+    /// The latest [`Self::warm`] round trip and its age, if any.
+    pub fn last_warm(&self) -> Option<(Duration, Duration)> {
+        self.last_probe
+            .lock()
+            .ok()
+            .and_then(|p| *p)
+            .map(|(at, rtt)| (rtt, at.elapsed()))
     }
 
     fn agent(&self) -> ureq::Agent {
@@ -240,12 +279,10 @@ impl LlmProvider for AnthropicProvider {
         if cancel.is_cancelled() {
             return Err(LlmError::Cancelled);
         }
+        // No probe here: opening a session sends nothing. The connection
+        // is the shared agent's, warmed by `warm` or by the last call.
         let key = self.keys.key(PROVIDER_NAME)?;
-        let agent = self.agent();
-        let rtt = probe(&agent, &self.cfg, &key)?;
-        if cancel.is_cancelled() {
-            return Err(LlmError::Cancelled);
-        }
+        let agent = self.shared_agent();
         Ok(Box::new(AnthropicSession {
             cfg: self.cfg.clone(),
             system: config.clone(),
@@ -259,7 +296,7 @@ impl LlmProvider for AnthropicProvider {
             guard: Arc::clone(&self.guard),
             last_refusal: Arc::clone(&self.last_refusal),
             request: now_unix_ms(),
-            last_probe: Some((Instant::now(), rtt)),
+            last_probe: Arc::clone(&self.last_probe),
             timings: Arc::clone(&self.timings),
         }))
     }
@@ -311,7 +348,7 @@ pub struct AnthropicSession {
     last_refusal: Arc<Mutex<Option<BudgetRefusal>>>,
     /// Start time of the current planner request, in Unix ms.
     request: u64,
-    last_probe: Option<(Instant, Duration)>,
+    last_probe: Arc<Mutex<Option<(Instant, Duration)>>>,
     timings: Arc<Mutex<Vec<TurnTiming>>>,
 }
 
@@ -324,9 +361,6 @@ impl std::fmt::Debug for AnthropicSession {
             .finish_non_exhaustive()
     }
 }
-
-/// How long a round-trip measurement is reused before a new probe.
-const PROBE_MAX_AGE: Duration = Duration::from_secs(120);
 
 impl AnthropicSession {
     /// Ends the active turn: keeps what the model said in the history,
@@ -356,6 +390,7 @@ impl AnthropicSession {
         a.timing.usage = usage;
         a.timing.cost_usd = u.cost_usd;
         a.timing.cancelled = cancelled;
+        a.timing.hit_output_limit = a.fold.stop_reason() == Some("max_tokens");
         if a.timing.done.is_none() && done {
             a.timing.done = Some(a.started.elapsed());
         }
@@ -402,7 +437,9 @@ impl AnthropicSession {
                     if a.timing.first_text.is_none() {
                         a.timing.first_text = Some(a.started.elapsed());
                     }
-                    text.push_str(&t);
+                    // NUL never reaches the planner from the model: it
+                    // marks the provider's own output-limit notice.
+                    text.extend(t.chars().filter(|&c| c != '\0'));
                 }
                 Some(StreamItem::Done) => {
                     a.timing.done = Some(a.started.elapsed());
@@ -415,7 +452,12 @@ impl AnthropicSession {
             self.queued.push_back(SessionOutput::Delta(text));
         }
         if done {
+            let cut = a.fold.stop_reason() == Some("max_tokens");
             self.finish(false);
+            if cut {
+                self.queued
+                    .push_back(SessionOutput::Delta(crate::OUTPUT_LIMIT_MARK.to_owned()));
+            }
             self.queued.push_back(SessionOutput::TurnDone);
         }
         Ok(())
@@ -627,22 +669,22 @@ impl LlmSession for AnthropicSession {
     }
 
     /// The planners call this once at the start of every request, so it
-    /// also marks a new request for the spend ledger. A measurement younger
-    /// than two minutes is reused, so a request does not wait for a probe.
+    /// also marks a new request for the spend ledger. It never sends
+    /// anything: it reports the provider's latest
+    /// [`AnthropicProvider::warm`] round trip, and fails when there was
+    /// none (the planner then records no transport time).
     fn round_trip(&mut self) -> Result<Duration, LlmError> {
         if self.closed {
             return Err(LlmError::Closed);
         }
         self.request = now_unix_ms();
         self.guard.note_planning();
-        if let Some((at, rtt)) = self.last_probe {
-            if at.elapsed() < PROBE_MAX_AGE {
-                return Ok(rtt);
-            }
+        match self.last_probe.lock().ok().and_then(|p| *p) {
+            Some((_, rtt)) => Ok(rtt),
+            None => Err(LlmError::Unsupported(
+                "anthropic: no round trip measured; call warm".into(),
+            )),
         }
-        let rtt = probe(&self.agent, &self.cfg, &self.key)?;
-        self.last_probe = Some((Instant::now(), rtt));
-        Ok(rtt)
     }
 
     fn usage(&self) -> LlmUsage {

@@ -222,7 +222,10 @@ fn a_local_server_plans_in_lines_mode_without_a_key_and_spends_nothing() {
             .with_guard(g.clone()),
     );
     let planner = TextPlanner::new(p.clone(), PlannerConfig::default());
+    // Warmed ahead; connecting the session sends nothing.
+    p.warm(&CancelToken::new()).unwrap();
     planner.connect(&CancelToken::new()).unwrap();
+    assert_eq!(log.lock().unwrap().requests.len(), 1);
     for _ in 0..2 {
         let (r, steps) = plan(&planner);
         let usage = r.unwrap();
@@ -244,6 +247,10 @@ fn a_local_server_plans_in_lines_mode_without_a_key_and_spends_nothing() {
     let body: serde_json::Value = serde_json::from_str(&log.requests[2].body).unwrap();
     assert_eq!(body["model"], "local-model");
     assert_eq!(body["stream"], true);
+    // No thinking or reasoning setting goes to an OpenAI-compatible server.
+    for field in ["thinking", "reasoning_effort", "reasoning"] {
+        assert!(body.get(field).is_none(), "{field}");
+    }
     // system, then the first exchange, then the second request.
     let roles: Vec<&str> = body["messages"]
         .as_array()
@@ -268,7 +275,8 @@ fn tool_calls_map_to_the_same_plan_and_the_key_goes_only_in_the_header() {
             .with_guard(guard()),
     );
     assert!(!format!("{p:?}").contains(FAKE_KEY));
-    let planner = TextPlanner::new(p, PlannerConfig::default());
+    let planner = TextPlanner::new(p.clone(), PlannerConfig::default());
+    p.warm(&CancelToken::new()).unwrap();
     planner.connect(&CancelToken::new()).unwrap();
     let (r, steps) = plan(&planner);
     r.unwrap();

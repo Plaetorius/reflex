@@ -523,6 +523,8 @@ where
     };
     let (in_tx, in_rx) = mpsc::channel::<Input>();
     session.attach(in_tx.clone());
+    // The planner's connection opens now, not at the first request.
+    session.warm();
     let stop = session.stop_handle();
     let barge = session.barge_handle();
     // User inputs queued and not handled yet: the socket waits for them.

@@ -992,6 +992,11 @@ fn run_one(
         art.snapshot_after = host.snapshot(&task.app);
         failure
     };
+    if config.baseline && record.fingerprint.is_none() {
+        // What the failed baseline or setup left, for the human (the audit
+        // compares only runs whose request was sent).
+        record.fingerprint = host.fingerprint().ok().map(|f| f.unmarked(mark));
+    }
     art.check_output = host.last_check_output();
     for s in &task.cleanup {
         if matches!(s, Step::Leave(_)) {

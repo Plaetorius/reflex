@@ -485,6 +485,14 @@ fn template_error_kind(e: &TemplateError) -> String {
 /// written as in an action (`identifier`, `title_contains`, a bare role) or
 /// with `:`. Empty for other errors.
 pub(crate) fn predicate_hint(message: &str) -> &'static str {
+    if message.contains("expected contains") {
+        return " (text comparisons are contains, ==, equals and starts_with; there is no \
+                ends_with: use contains)";
+    }
+    if message.contains("trailing text") {
+        return " (a predicate is one expression: negate with !(...), join with && or ||; \
+                never compare it with == true or == false)";
+    }
     if message.contains("expected \"=\"") || message.contains("unknown selector key") {
         " (a predicate selector is key=value pairs joined by commas, keys role, title, id, \
          index, or title~= for part of a title: exists(role=Button, title=\"Bold\"); not \

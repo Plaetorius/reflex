@@ -24,6 +24,52 @@ pub(crate) fn partial_where_it_matters(tree: &AxTree) -> bool {
     tree.partial && front_window_view(tree).is_none_or(|v| v.partial)
 }
 
+/// The index, among the application element's children, of the tree's
+/// front window: the window titled as the tree's `window_title`, else the
+/// only window. `None` when it cannot be told.
+pub(crate) fn front_window_index(tree: &AxTree) -> Option<usize> {
+    let windows: Vec<usize> = tree
+        .root
+        .children
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.role == "Window")
+        .map(|(i, _)| i)
+        .collect();
+    match &tree.window_title {
+        Some(t) => {
+            let titled: Vec<usize> = windows
+                .iter()
+                .copied()
+                .filter(|&i| tree.root.children[i].title.as_deref() == Some(t.as_str()))
+                .collect();
+            match titled.as_slice() {
+                [one] => Some(*one),
+                _ => None,
+            }
+        }
+        None => match windows.as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        },
+    }
+}
+
+/// True when what the gate reads about the node at `path` was read in
+/// full: the whole tree, or, for a node inside the front window, the
+/// front window ([`front_window_view`] not partial). Cuts elsewhere (the
+/// menu bar, another window) do not reach the path from the window to the
+/// node, nor any sheet or dialog over it.
+pub(crate) fn read_whole_at(tree: &AxTree, path: Option<&[usize]>) -> bool {
+    if !tree.partial {
+        return true;
+    }
+    let Some(&first) = path.and_then(<[usize]>::first) else {
+        return false;
+    };
+    front_window_index(tree) == Some(first) && front_window_view(tree).is_some_and(|v| !v.partial)
+}
+
 /// The tree cut down to its front window: the application element, every
 /// window as a node without children, and the front window (the one titled
 /// as the tree's `window_title`, else the only window) with its subtree.
@@ -34,31 +80,7 @@ pub(crate) fn front_window_view(tree: &AxTree) -> Option<AxTree> {
     if tree.partial && tree.cuts.is_empty() {
         return None;
     }
-    let windows: Vec<usize> = tree
-        .root
-        .children
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| n.role == "Window")
-        .map(|(i, _)| i)
-        .collect();
-    let front = match &tree.window_title {
-        Some(t) => {
-            let titled: Vec<usize> = windows
-                .iter()
-                .copied()
-                .filter(|&i| tree.root.children[i].title.as_deref() == Some(t.as_str()))
-                .collect();
-            match titled.as_slice() {
-                [one] => *one,
-                _ => return None,
-            }
-        }
-        None => match windows.as_slice() {
-            [one] => *one,
-            _ => return None,
-        },
-    };
+    let front = front_window_index(tree)?;
     let mut root = tree.root.clone();
     let mut kept = Vec::new();
     let mut front_at = 0;

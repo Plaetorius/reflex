@@ -246,6 +246,23 @@ pub fn show_menu_selector(
     Ok(sel)
 }
 
+/// The arguments of an [`ELEMENT_SHOW_MENU`] call naming the element
+/// `sel` names: the inverse of [`show_menu_selector`].
+pub fn show_menu_args(sel: &reflex_types::Selector) -> BTreeMap<String, String> {
+    let mut args = BTreeMap::new();
+    let mut put = |k: &str, v: Option<String>| {
+        if let Some(v) = v {
+            args.insert(k.to_owned(), v);
+        }
+    };
+    put("role", sel.role.clone());
+    put("title", sel.title.clone());
+    put("title_contains", sel.title_contains.clone());
+    put("identifier", sel.identifier.clone());
+    put("index", sel.index.map(|i| i.to_string()));
+    args
+}
+
 /// Where a placement call puts a window: `AXPosition` and `AXSize` set
 /// through accessibility, on the display that holds the window's centre.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -272,3 +272,56 @@ fn an_app_the_reader_names_by_its_short_name_reaches_the_gate_by_its_bundle_id()
     let c = context_with_names(tree("odd", "Remove filter", false, false), press);
     assert_eq!(c.bundle_id, None);
 }
+
+/// What the gate saw for `step` on `tree` (dry run).
+fn gated(tree: AxTree, step: Step) -> (GateDecision, GateContext) {
+    let source: Arc<dyn AxSource> = Arc::new(Scripted(tree));
+    let spy = Arc::new(Spy {
+        inner: WordGate::new(),
+        seen: Mutex::new(Vec::new()),
+    });
+    let exec = Executor::builder(
+        Arc::new(Sink::default()),
+        source.clone(),
+        Arc::new(EventChecker::new(source)),
+        spy.clone(),
+        Arc::new(AutoConfirmer::no()),
+        Arc::new(ManualKillSwitch::new()),
+    )
+    .mode(ExecMode::DryRun)
+    .speed(SpeedMode::Fast)
+    .build();
+    let ctx = RunContext::new("g1", "newline", Tier::Plan).with_app("com.apple.TextEdit");
+    exec.run_step(&step, &SlotValues::new(), &ctx, 0, &CancelToken::new());
+    let seen = spy.seen.lock().unwrap();
+    let (_, d, c) = seen[0].clone();
+    (d, c)
+}
+
+#[test]
+fn cuts_outside_the_front_window_leave_its_path_and_dialogs_read_whole() {
+    // Run 3: return in a TextEdit document asked, the big app's read cut
+    // in its menu bar. The document window itself was read in full.
+    let doc = |cut: Vec<usize>| {
+        let mut t = tree("com.apple.TextEdit", "unused", false, true);
+        let mut area = AxNode::new("TextArea");
+        area.focused = true;
+        t.root.children[0].children.push(area);
+        t.root.children.push(AxNode::new("MenuBar"));
+        t.cuts = vec![cut];
+        t
+    };
+    let ret = || Step::new(StepAction::Press("return".into()));
+    let (d, c) = gated(doc(vec![1, 3]), ret());
+    assert_eq!(c.in_web_area, Some(false));
+    assert_eq!(d.verdict, Verdict::Allow, "{:?}", d.reasons);
+    assert!(
+        d.reasons.iter().any(|r| r.starts_with("newline:")),
+        "{:?}",
+        d.reasons
+    );
+    // A cut inside the document window still asks.
+    let (d, c) = gated(doc(vec![0, 0]), ret());
+    assert_eq!(c.in_web_area, None);
+    assert_eq!(d.verdict, Verdict::Confirm, "{:?}", d.reasons);
+}

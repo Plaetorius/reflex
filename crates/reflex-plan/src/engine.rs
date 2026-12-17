@@ -88,6 +88,28 @@ pub struct PlannerConfig {
     /// default. The text is the model's own and may quote the screen: it is
     /// handed to the caller only, never logged here.
     pub keep_model_output: bool,
+    /// Whether the model reasons before it writes. [`ModelThinking::Off`]
+    /// by default: a plan is a few short lines, and thinking spent the
+    /// output limit before the first line in measured runs. The provider
+    /// is built by the caller, so this reaches Claude through
+    /// [`crate::anthropic::AnthropicConfig::for_planner`]; an
+    /// OpenAI-compatible server is sent no thinking setting at all.
+    pub thinking: ModelThinking,
+    /// The tree read after a step that came back `ok` is used again for
+    /// the goal check, or the next observation, when no step ran since and
+    /// it is at most this old and read in full. Zero reads afresh each time.
+    pub tree_reuse_max_age: Duration,
+}
+
+/// Whether the model thinks before it answers. See
+/// [`PlannerConfig::thinking`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModelThinking {
+    /// Thinking turned off explicitly (`{"type": "disabled"}` for Claude).
+    #[default]
+    Off,
+    /// The model's own default (adaptive thinking on Claude).
+    ModelDefault,
 }
 
 /// Most bytes of model output kept for one request with
@@ -238,6 +260,8 @@ impl Default for PlannerConfig {
             plan_apps: None,
             frame_apps: Vec::new(),
             keep_model_output: false,
+            thinking: ModelThinking::Off,
+            tree_reuse_max_age: Duration::from_millis(1000),
         }
     }
 }
@@ -294,6 +318,23 @@ pub struct PlanStats {
     /// before any step ran: it could not tell a done request from one not
     /// started. Not counted as invalid.
     pub goals_already_true: usize,
+    /// True when the goal could be neither proven nor refuted at the end:
+    /// the tree was read in part. The request ends with
+    /// `PlanError::GoalNotReached` but `goal_reached` stays `None`: done,
+    /// not verified, never claimed as reached.
+    pub goal_unknown: bool,
+    /// Times a step left another allowed app in front, and the model was
+    /// given that app's tree in a new turn.
+    pub app_switches: usize,
+    /// Turns the provider stopped at the output limit (`max_tokens`). The
+    /// cut line is dropped, not counted as invalid, and the model is asked
+    /// for the rest; not counted in `empty_turns` either.
+    pub truncated_turns: usize,
+    /// Tree reads saved: a tree read after the last step was used again
+    /// ([`PlannerConfig::tree_reuse_max_age`]).
+    pub trees_reused: usize,
+    /// Where the time went, per phase. Durations only, no text.
+    pub timings: PhaseTimings,
     /// Reply lines the model wrote.
     pub replies: usize,
     /// True when the request ended on the model's reply with no step run
@@ -354,6 +395,53 @@ pub struct PlanStats {
 /// Most closer looks in one request.
 pub const MAX_ZOOMS: usize = 2;
 
+/// Per-phase times of one request, in milliseconds, for a benchmark.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PhaseTimings {
+    /// How long opening the session took, when this request opened it
+    /// (reconnect) or it was opened before by `connect`: the connection
+    /// clock. With a warmed provider this sends nothing.
+    pub connect_ms: Option<u64>,
+    /// The session's network round trip (the provider's latest warm-up
+    /// probe); `None` when it measured none.
+    pub round_trip_ms: Option<u64>,
+    /// One entry per model turn, in order.
+    pub turns: Vec<TurnTimes>,
+    /// Each tree read from the observer, in order. Reused trees are not
+    /// read and not listed.
+    pub tree_reads_ms: Vec<u64>,
+}
+
+/// Times of one model turn, from its commit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TurnTimes {
+    /// To the first output text from the provider (the first byte the
+    /// planner sees; the provider's own header time is in its timings).
+    pub first_output_ms: Option<u64>,
+    /// To the first line that was used (parsed and valid).
+    pub first_line_ms: Option<u64>,
+    /// To the end of the turn, or to the point the planner stopped
+    /// reading it.
+    pub total_ms: u64,
+    /// The provider stopped the turn at the output limit.
+    pub output_limit: bool,
+}
+
+/// What a provider of this crate sends as a delta of its own, just before
+/// the end of a turn the API stopped at the output limit (`max_tokens`,
+/// `length`). Never model text: the providers remove NUL from the model's
+/// output.
+pub const OUTPUT_LIMIT_MARK: &str = "\u{0}reflex:output-limit\u{0}";
+
+/// Most times per request a turn cut at the output limit is answered with
+/// a request for the rest.
+pub const MAX_TRUNCATED_TURNS: usize = 2;
+
+/// Sent after a turn the output limit cut.
+pub const TRUNCATED_TURN: &str = "[rejected] your last turn was cut at the output limit; its \
+     last line was not read. Write the remaining lines now, shorter: one step per line, no \
+     commentary.\n";
+
 /// The warm session and its state, kept between requests.
 #[derive(Default)]
 pub(crate) struct Slot {
@@ -394,6 +482,10 @@ fn source_only(goal: &Predicate) -> bool {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn us(d: Duration) -> u64 {
@@ -571,10 +663,18 @@ impl Core {
             dearest_turn: 0.0,
             last_sent: None,
             screen_mark: None,
+            shown_app: None,
             skip_turn: false,
             turn_replies: 0,
             turn_steps: 0,
+            fresh: None,
+            turn_started: None,
+            turn_first_output: None,
+            turn_first_line: None,
+            turn_truncated: false,
+            truncated_asks: 0,
         };
+        run.stats.timings.connect_ms = lock(&self.slot).last_connect.map(ms);
         let result = run.go();
         let mut slot = lock(&self.slot);
         slot.busy = false;
@@ -604,6 +704,9 @@ enum Flow {
     Replan(String),
     /// The model asked for a closer look at this region.
     Zoom(crate::frames::ZoomRegion),
+    /// After a step, another allowed app is in front than the one whose
+    /// tree the model last saw.
+    Moved(reflex_types::AppId),
 }
 
 /// What a goal check found.
@@ -612,6 +715,9 @@ enum GoalCheck {
     Holds,
     /// No goal, or a step was not run, so it cannot be checked.
     Unknown,
+    /// The tree was read in part and the goal can be neither proven nor
+    /// refuted on it (nor on its front window).
+    Unreadable,
     /// It does not hold: the evaluator's explanation and the tree it read.
     NotYet {
         seen: String,
@@ -674,11 +780,22 @@ struct Run<'a> {
     /// a step, or with a fresh state): what the screen showed before the
     /// next step.
     screen_mark: Option<u64>,
+    /// The app whose tree the model saw last.
+    shown_app: Option<reflex_types::AppId>,
     /// An invalid line came in this turn: the rest of the turn is skipped.
     skip_turn: bool,
     /// Replies and steps in this turn.
     turn_replies: usize,
     turn_steps: usize,
+    /// The latest tree read and when; dropped when a step is sent.
+    fresh: Option<(Instant, reflex_types::AxTree)>,
+    /// The current turn: its commit, first output, first used line, and
+    /// whether the provider cut it at the output limit.
+    turn_started: Option<Instant>,
+    turn_first_output: Option<u64>,
+    turn_first_line: Option<u64>,
+    turn_truncated: bool,
+    truncated_asks: usize,
 }
 
 /// A delivered step, for the loop guard: what it was and the target's tree
@@ -700,6 +817,26 @@ struct LastSent {
 pub const REPEATED_STEP: &str = "the same step (same action and target) was asked again right \
                                  after it was delivered, and the screen had not changed: \
                                  stopped instead of sending it twice";
+
+/// True for a chord whose key moves a caret, a selection or a view (arrows,
+/// tab, page and line ends), whatever modifiers are held: pressing it again
+/// does something new even when the tree reads the same.
+fn moving_key(chord: &str) -> bool {
+    let key = chord.rsplit('+').next().unwrap_or("").trim();
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "left" | "right" | "up" | "down" | "tab" | "pageup" | "pagedown" | "home" | "end"
+    )
+}
+
+/// Turns with nothing in them answered with one more turn, at most this many
+/// times per request.
+pub const MAX_EMPTY_TURNS: usize = 2;
+
+/// Sent after a turn with no line at all, once steps have run or a goal was
+/// written.
+pub const EMPTY_TURN: &str = "[rejected] your last turn held no line. Write the next lines now, \
+     briefly: the remaining steps, or {\"done\": true}.\n";
 
 /// True when `new` keeps every part of `old` and adds more with `&&`.
 fn strengthens(new: &Predicate, old: &Predicate) -> bool {
@@ -776,6 +913,7 @@ impl Run<'_> {
             match rtt {
                 Ok(d) => {
                     self.stats.transport = Some(d);
+                    self.stats.timings.round_trip_ms = Some(ms(d));
                     self.transport_us = Some(us(d));
                 }
                 Err(LlmError::Closed) => return Err(Fail::Dropped),
@@ -793,6 +931,9 @@ impl Run<'_> {
             Flow::Stop => Ok(true),
             Flow::Done => match self.goal_check() {
                 GoalCheck::Holds | GoalCheck::Unknown => Ok(true),
+                // Asking the model again cannot make a partial read tell:
+                // the request ends, not verified.
+                GoalCheck::Unreadable => Err(self.goal_unreadable()),
                 GoalCheck::NotYet { seen, tree } => {
                     if self.stats.replans >= self.cfg().max_replans
                         || self.stats.turns >= self.cfg().max_turns
@@ -808,6 +949,7 @@ impl Run<'_> {
                     self.stats.replans += 1;
                     let t0 = Instant::now();
                     self.screen_mark = tree_mark(tree.as_deref());
+                    self.shown_app = tree.as_ref().map(|t| t.app.clone());
                     let text = prompt::goal_not_reached_text(
                         &seen,
                         tree.as_deref(),
@@ -840,6 +982,38 @@ impl Run<'_> {
                 self.observation_us = Some(us(t0.elapsed()));
                 Ok(false)
             }
+            Flow::Moved(app) => {
+                if self.stats.turns >= self.cfg().max_turns {
+                    return self.end_of_request();
+                }
+                self.check_cost()?;
+                if self.needs_drain && !self.try_cancel_turn() {
+                    self.drain()?;
+                }
+                let t0 = Instant::now();
+                let tree = self.target_tree();
+                self.screen_mark = tree_mark(tree.as_ref());
+                self.shown_app = tree.as_ref().map(|t| t.app.clone());
+                let limits = self.cfg().limits;
+                let mut text = format!(
+                    "[feedback] {} is in front now. Lines after that step in your last turn \
+                     were not run. Go on from this tree:\n",
+                    app.as_str()
+                );
+                match &tree {
+                    Some(t) => text.push_str(&prompt::untrusted_block(
+                        "tree",
+                        &limits.render(t, &[]),
+                        limits.block_bytes,
+                    )),
+                    None => text.push_str("ACCESSIBILITY TREE: not available\n"),
+                }
+                self.send_text(text)?;
+                self.send_changed_frame()?;
+                self.commit()?;
+                self.observation_us = Some(us(t0.elapsed()));
+                Ok(false)
+            }
             Flow::Zoom(region) => {
                 if self.stats.turns >= self.cfg().max_turns {
                     return self.end_of_request();
@@ -862,6 +1036,7 @@ impl Run<'_> {
                 let t0 = Instant::now();
                 let tree = self.target_tree();
                 self.screen_mark = tree_mark(tree.as_ref());
+                self.shown_app = tree.as_ref().map(|t| t.app.clone());
                 let text = match prompt::delivered_unverified(&why) {
                     // Delivered, not a failure: no re-plan is counted, and
                     // the guard remembers the screen after it.
@@ -905,8 +1080,29 @@ impl Run<'_> {
     /// of the app in front is taken when the planning list
     /// ([`PlannerConfig::plan_apps`]) allows that app too. Without a list,
     /// only the request's app.
-    fn target_tree(&self) -> Option<reflex_types::AxTree> {
-        let tree = self.observer.tree()?;
+    ///
+    /// A tree read since the last step was sent is used again, when it was
+    /// read in full and is at most [`PlannerConfig::tree_reuse_max_age`]
+    /// old: the screen it shows is the one the executor checked.
+    fn target_tree(&mut self) -> Option<reflex_types::AxTree> {
+        let max = self.cfg().tree_reuse_max_age;
+        let reused = self.fresh.as_ref().and_then(|(at, t)| {
+            (!max.is_zero() && !t.partial && at.elapsed() <= max).then(|| t.clone())
+        });
+        let tree = match reused {
+            Some(t) => {
+                self.stats.trees_reused += 1;
+                t
+            }
+            None => {
+                let t0 = Instant::now();
+                let read = self.observer.tree();
+                self.stats.timings.tree_reads_ms.push(ms(t0.elapsed()));
+                let t = read?;
+                self.fresh = Some((Instant::now(), t.clone()));
+                t
+            }
+        };
         match &self.request.app {
             Some(app) if *app != tree.app && !self.other_app_allowed(&tree.app) => None,
             _ => Some(tree),
@@ -943,6 +1139,16 @@ impl Run<'_> {
         if holds {
             return GoalCheck::Holds;
         }
+        let refuted = || {
+            let not = Predicate::Not(Box::new(goal.clone()));
+            tree.as_ref()
+                .is_some_and(|t| crate::scope::proven_scoped(&not, t))
+        };
+        if tree.as_ref().is_some_and(|t| t.partial) && !refuted() {
+            self.stats.goal_reached = None;
+            self.stats.goal_unknown = true;
+            return GoalCheck::Unreadable;
+        }
         let seen = match &tree {
             Some(t) => reflex_ax::explain(&goal, t),
             None => "the target app's tree could not be read".to_owned(),
@@ -962,6 +1168,30 @@ impl Run<'_> {
     /// with nothing at all in the step loop, the model is asked once to
     /// write the plan or say why not. `None`: go on as usual.
     fn after_turn(&mut self, flow: &Flow) -> Result<Option<bool>, Fail> {
+        // A turn the output limit cut: its last line was dropped. Asked for
+        // the rest, a few times per request; neither empty nor invalid.
+        if self.turn_truncated
+            && matches!(flow, Flow::Ended { .. })
+            && self.truncated_asks < MAX_TRUNCATED_TURNS
+            && self.stats.turns < self.cfg().max_turns
+        {
+            self.truncated_asks += 1;
+            return self.send_and_commit(TRUNCATED_TURN).map(Some);
+        }
+        // A turn with no line at all, at any point (seen in real runs: the
+        // output limit spent on thinking before the first line): asked
+        // again, a few times per request.
+        if matches!(flow, Flow::Ended { lines: 0 })
+            && self.stats.empty_turns < MAX_EMPTY_TURNS
+            && self.stats.turns < self.cfg().max_turns
+        {
+            let text = if self.stats.steps == 0 && self.goal.is_none() {
+                prompt::NOTHING_WRITTEN
+            } else {
+                EMPTY_TURN
+            };
+            return self.ask_again(text).map(Some);
+        }
         if !matches!(flow, Flow::Done | Flow::Ended { .. })
             || self.stats.steps > 0
             || self.turn_steps > 0
@@ -982,26 +1212,46 @@ impl Run<'_> {
         if self.cfg().require_goal
             && self.goal.is_none()
             && !self.skip_turn
-            && self.stats.empty_turns == 0
+            && self.stats.empty_turns < MAX_EMPTY_TURNS
             && self.stats.turns < self.cfg().max_turns
         {
-            self.stats.empty_turns += 1;
-            self.check_cost()?;
-            if self.needs_drain && !self.try_cancel_turn() {
-                self.drain()?;
-            }
-            self.send_text(prompt::NOTHING_WRITTEN.to_owned())?;
-            self.commit()?;
-            return Ok(Some(false));
+            return self.ask_again(prompt::NOTHING_WRITTEN).map(Some);
         }
         Ok(None)
+    }
+
+    /// Sends `text` and commits a new turn, counted as an empty turn.
+    fn ask_again(&mut self, text: &str) -> Result<bool, Fail> {
+        self.stats.empty_turns += 1;
+        self.send_and_commit(text)
+    }
+
+    fn send_and_commit(&mut self, text: &str) -> Result<bool, Fail> {
+        self.check_cost()?;
+        if self.needs_drain && !self.try_cancel_turn() {
+            self.drain()?;
+        }
+        self.send_text(text.to_owned())?;
+        self.commit()?;
+        Ok(false)
     }
 
     fn end_of_request(&mut self) -> Result<bool, Fail> {
         match self.goal_check() {
             GoalCheck::Holds | GoalCheck::Unknown => Ok(true),
+            GoalCheck::Unreadable => Err(self.goal_unreadable()),
             GoalCheck::NotYet { .. } => Err(self.goal_failed()),
         }
+    }
+
+    /// The goal could not be read: the request ends with
+    /// [`PlanError::GoalNotReached`], [`PlanStats::goal_unknown`] set and
+    /// `goal_reached` left `None`, so the caller can say "not verified".
+    fn goal_unreadable(&mut self) -> Fail {
+        let fail = self.goal_failed();
+        self.stats.goal_reached = None;
+        self.stats.goal_unknown = true;
+        fail
     }
 
     fn goal_failed(&mut self) -> Fail {
@@ -1108,6 +1358,10 @@ impl Run<'_> {
         self.session()?.commit().map_err(llm)?;
         self.stats.turns += 1;
         self.t_ref = Instant::now();
+        self.turn_started = Some(self.t_ref);
+        self.turn_first_output = None;
+        self.turn_first_line = None;
+        self.turn_truncated = false;
         Ok(())
     }
 
@@ -1242,6 +1496,7 @@ impl Run<'_> {
         let t0 = Instant::now();
         let tree = self.target_tree();
         self.screen_mark = tree_mark(tree.as_ref());
+        self.shown_app = tree.as_ref().map(|t| t.app.clone());
         let words = self
             .context
             .vocabulary
@@ -1320,7 +1575,38 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// Reads one turn and records its times.
     fn read_turn(&mut self) -> Result<Flow, Fail> {
+        let flow = self.read_turn_lines();
+        if let Some(started) = self.turn_started.take() {
+            if self.turn_truncated {
+                self.stats.truncated_turns += 1;
+            }
+            self.stats.timings.turns.push(TurnTimes {
+                first_output_ms: self.turn_first_output,
+                first_line_ms: self.turn_first_line,
+                total_ms: ms(started.elapsed()),
+                output_limit: self.turn_truncated,
+            });
+        }
+        flow
+    }
+
+    /// Notes the time of the first output, and of the first line used.
+    fn note_output(&mut self, line_used: bool) {
+        let Some(started) = self.turn_started else {
+            return;
+        };
+        let at = Some(ms(started.elapsed()));
+        if self.turn_first_output.is_none() {
+            self.turn_first_output = at;
+        }
+        if line_used && self.turn_first_line.is_none() {
+            self.turn_first_line = at;
+        }
+    }
+
+    fn read_turn_lines(&mut self) -> Result<Flow, Fail> {
         if self.cfg().keep_model_output {
             self.stats
                 .model_output
@@ -1355,15 +1641,23 @@ impl Run<'_> {
                         )))));
                     }
                 }
+                Ok(SessionOutput::Delta(d)) if d == OUTPUT_LIMIT_MARK => {
+                    last = Instant::now();
+                    self.turn_truncated = true;
+                }
                 Ok(SessionOutput::Delta(d)) => {
                     last = Instant::now();
+                    self.note_output(false);
                     if let Some(out) = self.stats.model_output.as_mut() {
                         out.push(&d);
                     }
                     for item in self.parser.push(d.as_bytes()) {
                         lines += 1;
                         let skipping = self.skip_turn;
+                        let invalid = self.stats.invalid_lines;
+                        let ok = item.is_ok();
                         let flow = self.handle(item, &mut replan)?;
+                        self.note_output(ok && self.stats.invalid_lines == invalid);
                         // After an invalid line the rest of the turn is
                         // skipped: stop it now if the provider can.
                         if !skipping && self.skip_turn && replan.is_none() && self.try_cancel_turn()
@@ -1383,7 +1677,7 @@ impl Run<'_> {
                             }
                             Some(flow) => {
                                 self.needs_drain = true;
-                                if matches!(flow, Flow::Stop) {
+                                if matches!(flow, Flow::Stop | Flow::Moved(_)) {
                                     self.try_cancel_turn();
                                 }
                                 return Ok(flow);
@@ -1393,6 +1687,11 @@ impl Run<'_> {
                 }
                 Ok(SessionOutput::TurnDone) => {
                     for item in self.parser.finish() {
+                        // The line the output limit cut short is dropped,
+                        // not refused: the model is asked for the rest.
+                        if self.turn_truncated && item.is_err() {
+                            continue;
+                        }
                         lines += 1;
                         if let Some(flow) = self.handle(item, &mut replan)? {
                             self.needs_drain = false;
@@ -1574,6 +1873,14 @@ impl Run<'_> {
                 // on an unchanged screen. The tree is read only for such a
                 // repeat.
                 let key = step_key(&step);
+                // A moving key or a scroll may change what the tree does not
+                // show (a text selection, a caret, a scroll offset): after
+                // `ok` it may be sent again on an unchanged tree.
+                let invisible = match &step.action {
+                    reflex_types::StepAction::Scroll { .. } => true,
+                    reflex_types::StepAction::Press(chord) => moving_key(chord),
+                    _ => false,
+                };
                 if let Some(sent) = self
                     .last_sent
                     .as_ref()
@@ -1602,6 +1909,9 @@ impl Run<'_> {
                 self.stats.steps += 1;
                 self.turn_steps += 1;
                 let index = self.stats.steps;
+                // The screen may change from here: no tree read before
+                // this step is used again.
+                self.fresh = None;
                 let fb = (self.on_event)(PlanEvent::Step { step, timing });
                 self.delivered
                     .push(format!("step {index} {summary}: {}", feedback_word(&fb)));
@@ -1610,14 +1920,22 @@ impl Run<'_> {
                     self.not_run = true;
                 }
                 let before = self.screen_mark.take();
+                let mut moved_to = None;
                 self.last_sent = match &fb {
                     Feedback::Ok => {
-                        let after = tree_mark(self.target_tree().as_ref());
+                        let now = self.target_tree();
+                        let after = tree_mark(now.as_ref());
                         self.screen_mark = after;
+                        moved_to = now
+                            .map(|t| t.app)
+                            .filter(|a| self.shown_app.as_ref().is_some_and(|s| s != a));
                         Some(LastSent {
                             key,
                             tree: after,
-                            progressive: before.is_none() || after.is_none() || before != after,
+                            progressive: invisible
+                                || before.is_none()
+                                || after.is_none()
+                                || before != after,
                         })
                     }
                     // The tree after it is read with the fresh state.
@@ -1648,6 +1966,13 @@ impl Run<'_> {
                             self.cfg().limits,
                         );
                         self.send_text(text)?;
+                        if let Some(app) = moved_to {
+                            // Another app is in front now (a launch, a
+                            // switch): the rest of this turn was written
+                            // for the old one. A new turn with its tree.
+                            self.stats.app_switches += 1;
+                            return Ok(Some(Flow::Moved(app)));
+                        }
                         self.send_changed_frame()?;
                         self.observation_us = Some(us(t0.elapsed()));
                         self.t_ref = Instant::now();

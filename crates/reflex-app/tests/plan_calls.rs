@@ -43,8 +43,8 @@ fn titled(role: &str, title: &str) -> AxNode {
     n
 }
 
-/// The fixture world's tree, plus an open context menu and the marks of
-/// what was done.
+/// The fixture world's tree, plus a row, an open context menu and the
+/// marks of what was done.
 struct Source {
     world: Arc<FixtureWorld>,
     desk: Arc<Desk>,
@@ -59,6 +59,9 @@ impl AxSource for Source {
     }
     fn snapshot(&self, app: &AppId) -> Result<AxTree, AxError> {
         let mut tree = self.world.snapshot(app)?;
+        // The row the context menu opens on: the executor resolves it in
+        // the tree, as a press target.
+        tree.root.children.push(titled("Row", "Maria Garcia"));
         if self.desk.menu_open.load(Ordering::SeqCst) {
             let mut menu = AxNode::new("Menu");
             menu.children.push(titled("MenuItem", "Copy Link"));

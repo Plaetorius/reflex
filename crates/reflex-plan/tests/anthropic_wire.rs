@@ -185,7 +185,8 @@ fn the_request_body_streams_caches_and_caps_output() {
     );
     assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
     assert_eq!(body["output_config"], json!({"effort": "low"}));
-    assert!(body.get("thinking").is_none());
+    // Thinking is off unless asked for: a plan is a few short lines.
+    assert_eq!(body["thinking"], json!({"type": "disabled"}));
     for banned in ["temperature", "top_p", "top_k"] {
         assert!(
             body.get(banned).is_none(),
@@ -198,14 +199,14 @@ fn the_request_body_streams_caches_and_caps_output() {
     );
 
     let cfg = AnthropicConfig {
-        thinking: Thinking::Disabled,
+        thinking: Thinking::Default,
         effort: None,
         cache_system: false,
         cache_conversation: false,
         ..AnthropicConfig::default()
     };
     let body = c.request_body(&cfg, &session());
-    assert_eq!(body["thinking"], json!({"type": "disabled"}));
+    assert!(body.get("thinking").is_none(), "the model's default");
     assert!(body.get("output_config").is_none() && body.get("cache_control").is_none());
     assert!(body["system"][0].get("cache_control").is_none());
 }
@@ -242,7 +243,7 @@ fn history_alternates_roles_and_a_cut_drops_thinking() {
     let body = c.request_body(&AnthropicConfig::default(), &session());
     let msgs = body["messages"].as_array().unwrap();
     assert_eq!(msgs[0]["role"], "user");
-    assert!(!body.to_string().contains("\"thinking\""));
+    assert!(!body["messages"].to_string().contains("\"thinking\""));
 
     // A failed request leaves no user message behind.
     c.drop_last_user();

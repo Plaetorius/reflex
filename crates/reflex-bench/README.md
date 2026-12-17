@@ -445,12 +445,22 @@ reflex-bench compare A.json B.json                           (unchanged: two `re
     run began. Every other document is left open and counted in the
     left-for-human list;
   - quits Safari (only the bench uses it) and System Settings;
+  - closes the settings windows of Notes, Calendar and TextEdit (named
+    Settings or Preferences, or dialogs) through their close buttons; the
+    apps are never quit. The fingerprint counts these windows;
   - closes the Finder windows and empties the bench folder except `Bench
     vault`. Entries are checked under the resolved folder; a link is
     removed, never followed;
   - brings Finder to the front;
   - then waits, at most 10 s (a setting), until a fingerprint shows the
-    state above. If it does not, the run is `setup_failed` with the reason.
+    state above, the bench's TextEdit documents closed, and TextEdit (when
+    it runs) answering an accessibility read. While it waits, the steps
+    that address what is left are sent again every 2 s. TextEdit that
+    keeps a bench document or dialog open for 4 s, or does not answer, is
+    stopped under the rule below. If the state does not hold, the run is
+    `setup_failed` with the reason, and its record still carries the
+    fingerprint of what was left. `compare audit A B` compares only runs
+    that reached their request on both sides.
 
   Notes, Calendar and Obsidian are never quit. After setup, each run
   records its `fingerprint` (front app, window count of each bench app,

@@ -380,9 +380,43 @@ pub struct Fallback {
     /// app's accessibility tree to the provider needs the human's
     /// go-ahead per app.
     pub plan_apps: Vec<String>,
+    /// Whether the step planner's model thinks before it writes: off
+    /// (the default; a plan is a few short lines) or the model's own
+    /// default. Kept as a setting so both can be measured.
+    pub planner_thinking: PlannerThinking,
     /// The OpenAI-compatible server, used when `provider` is
     /// `openai_compatible`.
     pub openai_compatible: OpenAiCompatible,
+}
+
+/// `fallback.planner_thinking`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannerThinking {
+    /// Thinking off (the default).
+    #[default]
+    Off,
+    /// The model's own default.
+    Default,
+}
+
+impl PlannerThinking {
+    /// Reads `off` or `default`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "off" => Some(PlannerThinking::Off),
+            "default" => Some(PlannerThinking::Default),
+            _ => None,
+        }
+    }
+
+    /// The planner's setting.
+    pub fn planner(self) -> reflex_plan::ModelThinking {
+        match self {
+            PlannerThinking::Off => reflex_plan::ModelThinking::Off,
+            PlannerThinking::Default => reflex_plan::ModelThinking::ModelDefault,
+        }
+    }
 }
 
 impl Default for Fallback {
@@ -392,6 +426,7 @@ impl Default for Fallback {
             model: String::new(),
             plan_steps: false,
             plan_apps: Vec::new(),
+            planner_thinking: PlannerThinking::Off,
             openai_compatible: OpenAiCompatible::default(),
         }
     }
@@ -663,6 +698,9 @@ fallback:
   model: \"\"
   plan_steps: false
   plan_apps: []
+  # off (default): the planner's model writes its plan without thinking
+  # first; default: the model's own thinking (slower, more output).
+  planner_thinking: off
   # An OpenAI-compatible server (LM Studio, Ollama, a compatible cloud).
   # A base URL on this Mac (localhost) needs no key and costs nothing.
   # Any other server needs https, both prices (US dollars per million

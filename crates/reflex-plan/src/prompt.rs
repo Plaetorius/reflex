@@ -223,7 +223,18 @@ pub const GLOBAL_CALLS_TEXT: &str =
      Moving a file in Finder without dragging: select it, press cmd+c, open the target folder, \
      press cmd+alt+v.\n\
      A request naming two apps: launch (or switch to) each app explicitly before its steps; \
-     later steps act on the app in front, and the goal is checked in the app the plan ends in.\n";
+     later steps act on the app in front, and the goal is checked in the app the plan ends in.\n\
+     Another app's content (a page in Safari, a Finder window, a note) is not in this tree: write \
+     {\"launch\": \"App\"} as a step and stop; the next turn brings that app's tree. The app \
+     used just before this one: press cmd+tab.\n\
+     Search fields: ax_focus, then type (ax_set does not focus or start a search). In a text \
+     document, cmd+up and cmd+down go to its start and end.\n\
+     A request that only names keys to press: goal frontmost(app), the presses, each with \
+     expect frontmost(app).\n\
+     Nobody can answer you during a request: never ask the user to choose or confirm. Take the \
+     most likely reading (the front window, the main window over a settings window), use another \
+     route when a verb is missing (the Finder keyboard move instead of a drag), and scroll to \
+     bring in what is elided. Reply and stop only when no route can do it.\n";
 
 /// The step loop's system prompt. Kept short: it is sent (cached) with
 /// every turn.

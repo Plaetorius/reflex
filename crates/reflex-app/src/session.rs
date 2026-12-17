@@ -482,6 +482,16 @@ pub struct Parts {
     /// Picks an existing routine for a request nothing else matched (D38,
     /// see [`crate::pick`]). `None`: no pick.
     pub picker: Option<Arc<dyn crate::pick::RoutinePicker>>,
+    /// Whether the per-request cap allows a routine pick (the words sent
+    /// and the routines offered) and the planner's first turn together:
+    /// then both go out at the same time (see
+    /// [`crate::fallback::ParallelSpend`]). `None`: never, one after the
+    /// other.
+    pub parallel_spend: Option<crate::fallback::ParallelSpend>,
+    /// The provider's warm-up: opens its connection and checks the key and
+    /// the model, sending nothing of the user's ([`crate::fallback::Warm`]).
+    /// Called at `serve` start and while a pick runs. `None`: none.
+    pub warm: Option<crate::fallback::Warm>,
     /// A safe pick runs straight away, "Understood as: …" (config
     /// `pick_auto_run`, on by default; see [`crate::pick::auto_run`]).
     /// Off: every pick asks "Did you mean …?".
@@ -805,6 +815,113 @@ pub enum SessionError {
     Matcher(String),
 }
 
+/// The outcome line of a plan whose goal could be neither proven nor
+/// refuted at the end (`PlanStats::goal_unknown`): not verified.
+pub const PLAN_NOT_VERIFIED: &str = "done, not verified: the goal could not be read in full";
+
+/// What one routine pick sends ([`Session::pick_options`]).
+struct PickAsk {
+    picker: Arc<dyn crate::pick::RoutinePicker>,
+    /// The words as heard.
+    sent: String,
+    /// Their phrase, for the user's declines.
+    wording: String,
+    options: Vec<reflex_plan::pick::RoutineOption>,
+}
+
+/// A routine pick sent and not settled yet.
+struct PendingPick {
+    rx: Receiver<Result<reflex_plan::pick::RoutinePick, reflex_plan::pick::PickError>>,
+    options: Vec<reflex_plan::pick::RoutineOption>,
+    wording: String,
+}
+
+/// How waiting for a pick ended.
+enum PickWait {
+    Answer(Result<reflex_plan::pick::RoutinePick, reflex_plan::pick::PickError>),
+    /// A stop request: the pick was cancelled and the request stopped.
+    Stopped,
+    /// The picker's thread ended without an answer.
+    Lost,
+}
+
+/// What [`Session::offer_pick`] would do with a pick.
+enum PickRoute {
+    /// Not offered: the request goes on as for no match.
+    NotOffered,
+    /// Given to the planner, with the line saying why.
+    Planned(String),
+    /// Offered: run straight away or asked about.
+    Offer(Box<Offered>),
+}
+
+/// A pick to offer, with what deciding on it found.
+struct Offered {
+    id: RoutineId,
+    routine: Routine,
+    slots: SlotValues,
+    sentence: String,
+    left_out: Vec<String>,
+    unasked: Result<(), crate::pick::AsksFirst>,
+}
+
+/// Opens the planner's connection: the one place it is opened, ahead of
+/// a request ([`Session::warm`], a prepared connection) or at its start.
+fn open_planner(
+    planner: &dyn Planner,
+    cancel: &CancelToken,
+) -> Result<Duration, reflex_types::PlanError> {
+    planner.connect(cancel)
+}
+
+/// How a pick sent beside the planner was settled.
+enum Beside {
+    /// The planner goes on: the pick answered nothing, or was turned down.
+    Plan,
+    /// The pick is offered: the planner is cancelled.
+    Pick(reflex_plan::pick::RoutinePick),
+    /// The request ended: stopped, or the pick was refused by the budget.
+    Ended,
+}
+
+/// The gate a planner run in parallel with a pick waits at before its
+/// first event: nothing it plans is run or shown before the pick is
+/// settled (see [`Session::fallback_with`]).
+#[derive(Default)]
+struct PlanGate {
+    state: Mutex<Option<bool>>,
+    changed: Condvar,
+}
+
+impl PlanGate {
+    /// Opens (`true`: the planner goes on) or closes (`false`) the gate.
+    fn settle(&self, go: bool) {
+        if let Ok(mut s) = self.state.lock() {
+            s.get_or_insert(go);
+        }
+        self.changed.notify_all();
+    }
+
+    /// Waits until the gate is settled or `cancel` fires; `true` to go on.
+    fn pass(&self, cancel: &CancelToken) -> bool {
+        let Ok(mut s) = self.state.lock() else {
+            return false;
+        };
+        loop {
+            if let Some(go) = *s {
+                return go && !cancel.is_cancelled();
+            }
+            if cancel.is_cancelled() {
+                return false;
+            }
+            s = match self.changed.wait_timeout(s, Duration::from_millis(20)) {
+                Ok((s, _)) => s,
+                Err(_) => return false,
+            };
+        }
+    }
+}
+
 /// One request in progress.
 struct Request {
     id: String,
@@ -898,6 +1015,8 @@ struct Request {
     run_app: Option<AppId>,
     /// When the request began (the talk key went down for speech).
     started: Instant,
+    /// Where its time went, for the timing line ([`crate::timing`]).
+    timing: crate::timing::Stamps,
     /// How long the talk key was held, once released.
     held_ms: Option<u64>,
     /// The press ended with no words ([`is_silent`]): nothing was matched
@@ -1073,6 +1192,8 @@ pub struct Session {
     connecting: Option<JoinHandle<()>>,
     /// Cancels the background connection when the fallback is switched.
     connect_cancel: CancelToken,
+    /// Where the last request's time went ([`Session::last_timing`]).
+    last_timing: Option<crate::timing::RequestTiming>,
     vocab: VocabState,
     /// App queries resolved by an on-demand lookup ("zorb" → the routine
     /// that opens Zorblax Beta), so the same request runs again without
@@ -1481,6 +1602,7 @@ impl Session {
             connected: Arc::new(AtomicBool::new(false)),
             connecting: None,
             connect_cancel: CancelToken::new(),
+            last_timing: None,
             vocab: VocabState::default(),
             found: HashMap::new(),
             found_names: Vec::new(),
@@ -1582,6 +1704,38 @@ impl Session {
     /// The execution mode.
     pub fn mode(&self) -> ExecMode {
         self.mode
+    }
+
+    /// Where the last finished request's time went: milliseconds from its
+    /// start to the match, the pick, the planner's tree and first event,
+    /// the first action and the goal. `None` before any request ended.
+    pub fn last_timing(&self) -> Option<crate::timing::RequestTiming> {
+        self.last_timing
+    }
+
+    /// Opens the planner's connection in the background, ahead of the
+    /// first request (`serve`), and keeps it for the requests that follow.
+    /// Only when a step planner is configured with at least one app it
+    /// may plan in: no provider, or step planning off, connects nothing.
+    /// Opening the connection sends nothing of the user's.
+    pub fn warm(&mut self) {
+        if self.parts.planner.is_some() && !self.parts.plan_apps.is_empty() {
+            self.connect_in_background();
+        }
+        if self.parts.planner.is_some() || self.parts.picker.is_some() {
+            self.warm_provider(self.connect_cancel.clone());
+        }
+    }
+
+    /// The provider's warm-up on a thread of its own: the one place it is
+    /// called ([`Parts::warm`]). Its failure is not shown: a bad key or
+    /// model fails the request's own call, with the same line as before.
+    fn warm_provider(&self, cancel: CancelToken) {
+        if let Some(warm) = self.parts.warm.clone() {
+            std::thread::spawn(move || {
+                let _ = warm(&cancel);
+            });
+        }
     }
 
     /// What the last load found.
@@ -2357,6 +2511,8 @@ impl Session {
                 self.connecting = None;
                 self.parts.planner = f.planner;
                 self.parts.picker = f.picker;
+                self.parts.parallel_spend = f.parallel_spend;
+                self.parts.warm = f.warm;
                 self.parts.plan_apps = f.plan_apps;
                 self.parts.plan_stats = f.plan_stats;
                 self.parts.learn.source = f.learn;
@@ -2367,6 +2523,8 @@ impl Session {
                 if self.vocab.on {
                     self.start_forms_job();
                 }
+                // The new planner's connection, ahead of the next request.
+                self.warm();
             }
         }
     }
@@ -2760,14 +2918,29 @@ impl Session {
     /// `false`: nothing was picked (or it failed), and the caller goes on
     /// as for no match.
     fn try_pick(&mut self, req: &mut Request, d: &Decision) -> bool {
-        use crate::pick::Picked;
         if req.picked || early_hold(req) || !matches!(d.stage, Stage::Final | Stage::Typed) {
             return false;
         }
-        let Some(picker) = self.parts.picker.clone() else {
+        if self.parts.picker.is_none() {
+            return false;
+        }
+        req.picked = true;
+        let Some(ask) = self.pick_options(req) else {
             return false;
         };
-        req.picked = true;
+        let pending = self.send_pick(req, ask);
+        match self.await_pick(req, &pending) {
+            PickWait::Answer(answer) => self.settle_pick(req, d, &pending, answer),
+            PickWait::Stopped => true,
+            PickWait::Lost => false,
+        }
+    }
+
+    /// What one pick sends: the picker, the words as heard, their phrase
+    /// and the routines offered. `None` without a picker or with nothing
+    /// to offer. Sends nothing.
+    fn pick_options(&self, req: &Request) -> Option<PickAsk> {
+        let picker = self.parts.picker.clone()?;
         // Sent: the words as heard. A corrected transcript may hold a term
         // read from the screen or the stored vocabulary: never that form.
         let sent = req
@@ -2787,7 +2960,7 @@ impl Session {
             .cloned()
             .collect();
         if routines.is_empty() {
-            return false;
+            return None;
         }
         // Menu routines: only those of the app in question, after the
         // other routines that share a word with the request.
@@ -2810,29 +2983,71 @@ impl Session {
         };
         let options =
             crate::pick::options_with_menus(&sent, &routines, &menus, self.matcher.app_names());
+        Some(PickAsk {
+            picker,
+            sent,
+            wording,
+            options,
+        })
+    }
+
+    /// Sends the pick, off the session's thread: Esc twice and cancel
+    /// still count while the model answers. The request's cancel stops it.
+    fn send_pick(&self, req: &Request, ask: PickAsk) -> PendingPick {
         self.emit(UiEvent::Notice("Thinking…".into()));
-        // Off the session's thread: Esc twice and cancel still count while
-        // the model answers.
+        // The planner may follow: its connection is warmed meanwhile.
+        if self.parts.planner.is_some() && self.plan_allowed_for(req) {
+            self.warm_provider(req.cancel.clone());
+        }
         let (tx, rx) = std::sync::mpsc::channel();
-        let cancel = req.cancel.clone();
         {
-            let (sent, options, cancel) = (sent.clone(), options.clone(), cancel.clone());
+            let (picker, sent, options, cancel) = (
+                ask.picker.clone(),
+                ask.sent.clone(),
+                ask.options.clone(),
+                req.cancel.clone(),
+            );
             std::thread::spawn(move || {
                 let _ = tx.send(picker.pick(&sent, &options, &cancel));
             });
         }
-        let answer = loop {
+        PendingPick {
+            rx,
+            options: ask.options,
+            wording: ask.wording,
+        }
+    }
+
+    /// Waits for the pick's answer; a stop request stops it.
+    fn await_pick(&self, req: &mut Request, pending: &PendingPick) -> PickWait {
+        loop {
             if self.stop_requested(req) {
-                cancel.cancel();
+                req.cancel.cancel();
                 req.stopped = true;
-                return true;
+                return PickWait::Stopped;
             }
-            match rx.recv_timeout(Duration::from_millis(20)) {
-                Ok(a) => break a,
+            match pending.rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(a) => {
+                    req.timing.pick.get_or_insert_with(Instant::now);
+                    return PickWait::Answer(a);
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return PickWait::Lost,
             }
-        };
+        }
+    }
+
+    /// The pick's answer, as for a pick asked alone: `true` when it ended
+    /// the request (run, asked, declined, stopped, over budget), `false`
+    /// when the request goes on as for no match.
+    fn settle_pick(
+        &mut self,
+        req: &mut Request,
+        d: &Decision,
+        pending: &PendingPick,
+        answer: Result<reflex_plan::pick::RoutinePick, reflex_plan::pick::PickError>,
+    ) -> bool {
+        use crate::pick::Picked;
         match crate::pick::classify(answer) {
             Picked::Cancelled => {
                 req.stopped = true;
@@ -2850,10 +3065,15 @@ impl Session {
             Picked::Nothing => false,
             // Only an offered routine: whatever the picker says beyond the
             // list counts as nothing.
-            Picked::Routine(p) if !options.iter().any(|o| Some(&o.id) == p.routine.as_ref()) => {
+            Picked::Routine(p)
+                if !pending
+                    .options
+                    .iter()
+                    .any(|o| Some(&o.id) == p.routine.as_ref()) =>
+            {
                 false
             }
-            Picked::Routine(p) => self.offer_pick(req, d, &wording, p),
+            Picked::Routine(p) => self.offer_pick(req, d, &pending.wording, p),
         }
     }
 
@@ -2873,66 +3093,21 @@ impl Session {
         wording: &str,
         p: reflex_plan::pick::RoutinePick,
     ) -> bool {
-        let Some(id) = p.routine.clone() else {
-            return false;
-        };
-        let tier1 = self.matcher.tier1();
-        let Some(routine) = tier1.routine(&id).cloned() else {
-            return false;
-        };
-        if !crate::pick::offerable(&routine)
-            || (!crate::menus::first_use_only(&routine) && tier1.irreversible(&id))
-        {
-            return false;
-        }
-        let Some(slots) = self.picked_slots(&routine, &p.slots) else {
-            return false;
-        };
-        let sentence =
-            crate::everyday::sentence(&routine, &slots, self.matcher.app_names(), &req.text);
-        // The words of the request the pick leaves out: a pick that drops
-        // what carries the meaning never runs unasked and is never learned.
-        let left_out = crate::pick::uncovered(
-            &req.text,
-            &routine,
-            &sentence,
-            &p.slots,
-            self.matcher.app_names(),
-        );
-        if !left_out.is_empty() && self.parts.planner.is_some() && self.plan_allowed_here() {
-            // Step planning can do the whole request: the pick was a hint.
-            self.emit(UiEvent::Step(format!(
-                "the suggested routine leaves out \u{201c}{}\u{201d}: working out the steps instead",
-                left_out.join(" ")
-            )));
-            return false;
-        }
-        let unasked = {
-            let installed = self.parts.loader.installed_apps();
-            let known = |b: &str| {
-                installed
-                    .iter()
-                    .any(|a| a.bundle_id.eq_ignore_ascii_case(b))
-            };
-            crate::pick::auto_run(
-                &routine,
-                tier1.irreversible(&id),
-                self.parts.gate.as_ref(),
-                &p.slots,
-                &req.text,
-                &known,
-            )
-        };
-        if let Err(why) = &unasked {
-            if why.plannable() && self.parts.planner.is_some() && self.plan_allowed_here() {
-                // The question would only be whether the pick does what was
-                // said: step planning does what was said, each step gated.
-                self.emit(UiEvent::Step(format!(
-                    "\u{201c}{sentence}\u{201d} would need a yes: working out the steps instead"
-                )));
+        let Offered {
+            id,
+            routine,
+            slots,
+            sentence,
+            left_out,
+            unasked,
+        } = match self.pick_route(req, &p) {
+            PickRoute::NotOffered => return false,
+            PickRoute::Planned(line) => {
+                self.emit(UiEvent::Step(line));
                 return false;
             }
-        }
+            PickRoute::Offer(o) => *o,
+        };
         req.tier = Tier::Plan;
         let auto = self.parts.pick_auto_run && left_out.is_empty() && unasked.is_ok();
         let question = format!("Did you mean: {sentence}?");
@@ -2973,18 +3148,118 @@ impl Session {
         true
     }
 
-    /// True when step planning may run in the app in front
-    /// (`fallback.plan_apps`), as [`Session::fallback`] checks it.
-    fn plan_allowed_here(&self) -> bool {
-        let app = self.parts.source.frontmost().ok();
-        let app_map = app
-            .as_ref()
-            .and_then(|a| self.store.app_map(a).ok().flatten());
+    /// What [`Session::offer_pick`] does with a pick, decided without
+    /// asking, running or showing anything: not offered, given to the
+    /// planner (with the line saying why), or offered.
+    fn pick_route(&self, req: &Request, p: &reflex_plan::pick::RoutinePick) -> PickRoute {
+        let Some(id) = p.routine.clone() else {
+            return PickRoute::NotOffered;
+        };
+        let tier1 = self.matcher.tier1();
+        let Some(routine) = tier1.routine(&id).cloned() else {
+            return PickRoute::NotOffered;
+        };
+        if !crate::pick::offerable(&routine)
+            || (!crate::menus::first_use_only(&routine) && tier1.irreversible(&id))
+        {
+            return PickRoute::NotOffered;
+        }
+        let Some(slots) = self.picked_slots(&routine, &p.slots) else {
+            return PickRoute::NotOffered;
+        };
+        let sentence =
+            crate::everyday::sentence(&routine, &slots, self.matcher.app_names(), &req.text);
+        // The words of the request the pick leaves out: a pick that drops
+        // what carries the meaning never runs unasked and is never learned.
+        let left_out = crate::pick::uncovered(
+            &req.text,
+            &routine,
+            &sentence,
+            &p.slots,
+            self.matcher.app_names(),
+        );
+        if !left_out.is_empty() && self.parts.planner.is_some() && self.plan_allowed_for(req) {
+            // Step planning can do the whole request: the pick was a hint.
+            return PickRoute::Planned(format!(
+                "the suggested routine leaves out \u{201c}{}\u{201d}: working out the steps instead",
+                left_out.join(" ")
+            ));
+        }
+        let unasked = {
+            let installed = self.parts.loader.installed_apps();
+            let known = |b: &str| {
+                installed
+                    .iter()
+                    .any(|a| a.bundle_id.eq_ignore_ascii_case(b))
+            };
+            crate::pick::auto_run(
+                &routine,
+                tier1.irreversible(&id),
+                self.parts.gate.as_ref(),
+                &p.slots,
+                &req.text,
+                &known,
+            )
+        };
+        if let Err(why) = &unasked {
+            if why.plannable() && self.parts.planner.is_some() && self.plan_allowed_for(req) {
+                // The question would only be whether the pick does what was
+                // said: step planning does what was said, each step gated.
+                return PickRoute::Planned(format!(
+                    "\u{201c}{sentence}\u{201d} would need a yes: working out the steps instead"
+                ));
+            }
+        }
+        PickRoute::Offer(Box::new(Offered {
+            id,
+            routine,
+            slots,
+            sentence,
+            left_out,
+            unasked,
+        }))
+    }
+
+    /// True when step planning may run in the app the plan would start in
+    /// ([`Session::plan_start_app`], `fallback.plan_apps`), as
+    /// [`Session::fallback`] checks it.
+    fn plan_allowed_for(&self, req: &Request) -> bool {
+        let app = self.plan_start_app(req);
+        self.plan_allowed_in(app.as_ref())
+    }
+
+    fn plan_allowed_in(&self, app: Option<&AppId>) -> bool {
+        let app_map = app.and_then(|a| self.store.app_map(a).ok().flatten());
         crate::fallback::plan_allowed(
             &self.parts.plan_apps,
-            app.as_ref(),
+            app,
             app_map.as_ref().map(|m| m.bundle_id.as_str()),
         )
+    }
+
+    /// The app a plan starts in: the first app the request names, by its
+    /// name as installed, when step planning is allowed there and it is
+    /// not the app in front ("open notes, then …" with the Finder in
+    /// front starts in Notes); otherwise the app in front.
+    fn plan_start_app(&self, req: &Request) -> Option<AppId> {
+        let front = self.parts.source.frontmost().ok();
+        let front_bundle = front.as_ref().map(|f| {
+            self.store
+                .app_map(f)
+                .ok()
+                .flatten()
+                .map_or_else(|| f.as_str().to_owned(), |m| m.bundle_id)
+        });
+        let named =
+            crate::fallback::first_named_app(&req.text, &self.parts.loader.installed_apps())
+                .map(AppId::from)
+                .filter(|a| {
+                    !front_bundle
+                        .as_deref()
+                        .is_some_and(|f| f.eq_ignore_ascii_case(a.as_str()))
+                })
+                .filter(|a| self.plan_allowed_in(Some(a)));
+        named.or(front)
     }
 
     /// The picked slot values as tier 1 would have filled them: a trigger
@@ -4630,6 +4905,7 @@ impl Session {
             say_as: None,
             run_app: None,
             started: Instant::now(),
+            timing: Default::default(),
             held_ms: None,
             nothing_heard: false,
             locate: None,
@@ -5294,6 +5570,12 @@ impl Session {
     }
 
     fn process(&mut self, req: &mut Request, decisions: Vec<Decision>) {
+        if decisions
+            .iter()
+            .any(|d| matches!(d.stage, Stage::Final | Stage::Typed))
+        {
+            req.timing.matched.get_or_insert_with(Instant::now);
+        }
         let decisions = self.settle_early(req, decisions);
         if let Some(c) = decisions.iter().find_map(|d| d.correction.clone()) {
             if req.corrected.as_ref().map(|x| &x.corrections) != Some(&c.corrections) {
@@ -5402,6 +5684,7 @@ impl Session {
                         || self.refuse_updated(req, &d)
                         || self.try_lookup(req, &d)
                         || self.try_menus(req, &d)
+                        || self.pick_and_plan(req, &d)
                         || self.try_pick(req, &d)
                     {
                         continue;
@@ -6349,7 +6632,7 @@ impl Session {
         let connected = self.connected.clone();
         let cancel = self.connect_cancel.clone();
         self.connecting = Some(std::thread::spawn(move || {
-            if planner.connect(&cancel).is_ok() && !cancel.is_cancelled() {
+            if open_planner(planner.as_ref(), &cancel).is_ok() && !cancel.is_cancelled() {
                 connected.store(true, Ordering::SeqCst);
             }
         }));
@@ -6366,12 +6649,142 @@ impl Session {
         if self.connected.load(Ordering::SeqCst) {
             return Ok(());
         }
-        planner.connect(cancel).map_err(|e| e.to_string())?;
+        open_planner(planner.as_ref(), cancel).map_err(|e| e.to_string())?;
         self.connected.store(true, Ordering::SeqCst);
         Ok(())
     }
 
     fn fallback(&mut self, req: &mut Request, d: &Decision) {
+        self.fallback_with(req, d, None);
+    }
+
+    /// True when the planner could start now for this request with
+    /// nothing asked first: not held for the end of a spoken request, a
+    /// planner, no stop, step planning allowed in the app in front, and no
+    /// correction the user must confirm ([`Session::admit`] would go).
+    fn plan_can_start(&self, req: &Request, d: &Decision) -> bool {
+        !early_hold(req)
+            && self.parts.planner.is_some()
+            && !self.stop_requested(req)
+            && self.plan_allowed_for(req)
+            && matches!(
+                weigh(
+                    d.correction.as_ref(),
+                    d.confirm_correction,
+                    &req.inherited,
+                    true,
+                    false,
+                    &req.text,
+                ),
+                Guard::Go(_)
+            )
+    }
+
+    /// An escalation the routine pick and the planner may both answer:
+    /// the pick, the planner's connection, its tree read and its first
+    /// turn go out at the same time instead of one after the other, when
+    /// the pick may run ([`Session::try_pick`]'s rules), the planner could
+    /// start with nothing asked ([`Session::plan_can_start`]), and the
+    /// per-request cap allows both calls together
+    /// ([`Parts::parallel_spend`]). `false`: none of that holds, nothing
+    /// was sent, and the caller goes on one after the other as before.
+    ///
+    /// Nothing the planner plans is run or shown before the pick is
+    /// settled (see [`Session::fallback_with`]).
+    fn pick_and_plan(&mut self, req: &mut Request, d: &Decision) -> bool {
+        if req.picked || early_hold(req) || !matches!(d.stage, Stage::Final | Stage::Typed) {
+            return false;
+        }
+        let Some(spend) = self.parts.parallel_spend.clone() else {
+            return false;
+        };
+        if !self.plan_can_start(req, d) {
+            return false;
+        }
+        let Some(ask) = self.pick_options(req) else {
+            return false;
+        };
+        if !spend(&ask.sent, &ask.options) {
+            return false;
+        }
+        req.picked = true;
+        let pending = self.send_pick(req, ask);
+        self.fallback_with(req, d, Some(pending));
+        true
+    }
+
+    /// The pick sent beside the planner, settled as [`Session::try_pick`]
+    /// and [`Session::offer_pick`] would settle it, without running,
+    /// asking or offering anything yet.
+    fn pick_beside_plan(&mut self, req: &mut Request, pending: &PendingPick) -> Beside {
+        use crate::pick::Picked;
+        let answer = match self.await_pick(req, pending) {
+            PickWait::Answer(a) => a,
+            PickWait::Stopped => return Beside::Ended,
+            PickWait::Lost => return Beside::Plan,
+        };
+        match crate::pick::classify(answer) {
+            Picked::Cancelled => {
+                req.stopped = true;
+                Beside::Ended
+            }
+            Picked::Budget(line) => {
+                self.emit(UiEvent::Notice(line.into()));
+                req.fail(crate::outcome::NO_MATCH, line);
+                Beside::Ended
+            }
+            Picked::Failed(why) => {
+                self.emit(UiEvent::Notice(format!("could not ask the model: {why}")));
+                Beside::Plan
+            }
+            Picked::Nothing => Beside::Plan,
+            Picked::Routine(p)
+                if !pending
+                    .options
+                    .iter()
+                    .any(|o| Some(&o.id) == p.routine.as_ref()) =>
+            {
+                Beside::Plan
+            }
+            Picked::Routine(p) => match self.pick_route(req, &p) {
+                PickRoute::NotOffered => Beside::Plan,
+                PickRoute::Planned(line) => {
+                    self.emit(UiEvent::Step(line));
+                    Beside::Plan
+                }
+                PickRoute::Offer(_) => Beside::Pick(p),
+            },
+        }
+    }
+
+    /// The fallback; with `pending`, a routine pick sent at the same time
+    /// ([`Session::pick_and_plan`]). Then the planner runs on a thread of
+    /// its own while this one waits for the pick, and every event it sends
+    /// waits at a gate: no step is delivered and nothing is shown before
+    /// the pick answered nothing or was turned down by the usual rules
+    /// (coverage, several parts, another app…). A pick that would be
+    /// offered cancels the planner, and runs or asks exactly as a pick
+    /// asked alone. A stop cancels both.
+    fn fallback_with(&mut self, req: &mut Request, d: &Decision, pending: Option<PendingPick>) {
+        // Anything that would stop the planner before it starts settles
+        // the pick first, as one after the other.
+        let pending = match pending {
+            Some(p) if self.plan_can_start(req, d) => Some(p),
+            Some(p) => {
+                match self.await_pick(req, &p) {
+                    PickWait::Answer(a) => {
+                        if self.settle_pick(req, d, &p, a) {
+                            return;
+                        }
+                    }
+                    PickWait::Stopped => return,
+                    PickWait::Lost => {}
+                }
+                None
+            }
+            None => None,
+        };
+        let parallel = pending.is_some();
         // Nothing goes to the planner before the end of a spoken request:
         // not from an early run, not while the key is held before a final.
         if early_hold(req) {
@@ -6389,9 +6802,10 @@ impl Session {
             return;
         }
         // Step planning sends the app's tree to the provider: only for an
-        // app on `fallback.plan_apps`, checked on the app in front before
-        // anything is asked, connected or sent.
-        let app = self.parts.source.frontmost().ok();
+        // app on `fallback.plan_apps`, checked on the app the plan starts
+        // in (the one the request names first, else the one in front)
+        // before anything is asked, connected or sent.
+        let app = self.plan_start_app(req);
         let app_map = app
             .as_ref()
             .and_then(|a| self.store.app_map(a).ok().flatten());
@@ -6422,12 +6836,24 @@ impl Session {
         let Admission::Go(text) = self.admit(req, d, Target::Plan) else {
             return;
         };
-        req.tier = Tier::Plan;
-        self.intended(req, &format!("Working out: {text}"));
-        let cancel = req.cancel.clone();
-        if let Err(e) = self.ensure_connected(&planner, &cancel) {
-            req.fail(crate::outcome::PLANNER_FAILED, format!("fallback: {e}"));
-            return;
+        // Beside a pick, the planner has a cancel of its own (a pick that
+        // wins cancels it alone), its connection is opened on its thread,
+        // and the request is a planned one only once the pick is settled.
+        let cancel = if parallel {
+            CancelToken::new()
+        } else {
+            req.cancel.clone()
+        };
+        let mut warm = None;
+        if parallel {
+            warm = Some((self.connecting.take(), self.connected.clone()));
+        } else {
+            req.tier = Tier::Plan;
+            self.intended(req, &format!("Working out: {text}"));
+            if let Err(e) = self.ensure_connected(&planner, &cancel) {
+                req.fail(crate::outcome::PLANNER_FAILED, format!("fallback: {e}"));
+                return;
+            }
         }
         let backend = planner.backend();
         let plan_req = PlanRequest {
@@ -6449,10 +6875,13 @@ impl Session {
         // The app the plan acts on: the one in front at the start, then
         // each app the plan moves to, allowed apps only (`step_app`).
         let current = Arc::new(Mutex::new(app.clone()));
+        let handed: Arc<Mutex<Option<(Instant, AxTree)>>> = Arc::default();
         let observer = TreeObserver {
             source: self.parts.source.clone(),
             deep: self.parts.draw.source.clone(),
             app: current.clone(),
+            read: req.timing.tree.clone(),
+            handed: handed.clone(),
         };
         let allowed = {
             let store = self.store.clone();
@@ -6492,13 +6921,19 @@ impl Session {
         }
         // Esc twice cancels the planner too, even while it waits on the
         // network.
+        // The request's own cancel (a new request, the socket's cancel,
+        // hands-free) reaches a planner beside a pick the same way.
         let watching = Arc::new(AtomicBool::new(true));
         let watcher = {
-            let (kill, cancel, watching) =
-                (self.parts.kill.clone(), cancel.clone(), watching.clone());
+            let (kill, cancel, watching, outer) = (
+                self.parts.kill.clone(),
+                cancel.clone(),
+                watching.clone(),
+                req.cancel.clone(),
+            );
             std::thread::spawn(move || {
                 while watching.load(Ordering::SeqCst) {
-                    if kill.stop_requested() {
+                    if kill.stop_requested() || outer.is_cancelled() {
                         cancel.cancel();
                         return;
                     }
@@ -6512,7 +6947,9 @@ impl Session {
         // The plan's slot names, for the resolution record (no value: a
         // plan's slots have no declaration saying what is secret).
         let mut plan_slots: std::collections::BTreeSet<String> = Default::default();
-        req.runs += 1;
+        if !parallel {
+            req.runs += 1;
+        }
         // Learning: the run is traced, only in an allowed app (checked
         // above), never for a request with a restart or a word read on the
         // screen. The executor's records reach the trace through the
@@ -6560,6 +6997,15 @@ impl Session {
                     ..Clocks::default()
                 });
                 let (o, fb) = exec.run_plan_step(&step, &c, steps.len(), &cancel);
+                // The tree the check passed on, read in full: the planner's
+                // next observation, instead of a read of its own.
+                if let (StepStatus::Done, Some(after)) = (&o.status, &o.after) {
+                    if !after.partial {
+                        if let Ok(mut h) = handed.lock() {
+                            *h = Some((Instant::now(), after.clone()));
+                        }
+                    }
+                }
                 events(UiEvent::Step(describe_step(&o)));
                 steps.push(o);
                 fb
@@ -6602,14 +7048,85 @@ impl Session {
             || context.instructions.is_some()
             || context.memory.is_some()
             || context.pointer;
-        let result = match &vocab_planner {
-            Some(vp) if has_context => {
-                vp.plan_with_context(&plan_req, &observer, &cancel, &mut on_event, context)
+        // Every event waits at the gate while a pick beside the planner
+        // is not settled.
+        let gate = PlanGate::default();
+        let first_byte = req.timing.first_byte.clone();
+        let mut gated = |ev: PlanEvent| {
+            let _ = first_byte.set(Instant::now());
+            if parallel && !gate.pass(&cancel) {
+                return Feedback::Stop;
             }
-            _ => planner.plan(&plan_req, &observer, &cancel, &mut on_event),
+            on_event(ev)
+        };
+        let run = |on_event: &mut dyn FnMut(PlanEvent) -> Feedback| match &vocab_planner {
+            Some(vp) if has_context => {
+                vp.plan_with_context(&plan_req, &observer, &cancel, on_event, context)
+            }
+            _ => planner.plan(&plan_req, &observer, &cancel, on_event),
+        };
+        let (result, beside) = match &pending {
+            None => (Ok(run(&mut gated)), Beside::Plan),
+            Some(pending) => std::thread::scope(|scope| {
+                let planning = scope.spawn(|| {
+                    if let Some((connecting, connected)) = warm {
+                        if let Some(h) = connecting {
+                            let _ = h.join();
+                        }
+                        if !connected.load(Ordering::SeqCst) {
+                            open_planner(planner.as_ref(), &cancel).map_err(|e| e.to_string())?;
+                            connected.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    Ok(run(&mut gated))
+                });
+                let beside = self.pick_beside_plan(req, pending);
+                if matches!(beside, Beside::Plan) {
+                    // The request is a planned one from here, as when the
+                    // planner starts after the pick.
+                    req.tier = Tier::Plan;
+                    req.runs += 1;
+                    self.intended(req, &format!("Working out: {text}"));
+                    gate.settle(true);
+                } else {
+                    cancel.cancel();
+                    gate.settle(false);
+                }
+                let result = planning
+                    .join()
+                    .unwrap_or_else(|_| Err("the planner's thread failed".to_owned()));
+                (result, beside)
+            }),
         };
         watching.store(false, Ordering::SeqCst);
         let _ = watcher.join();
+        match beside {
+            Beside::Plan => {}
+            Beside::Ended => {
+                // Stopped, or the pick ended the request (over budget):
+                // nothing of the plan ran.
+                self.capture.set_tap(None);
+                return;
+            }
+            Beside::Pick(p) => {
+                // The pick runs, or asks, as a pick asked alone; the plan
+                // was cancelled before any of it ran.
+                self.capture.set_tap(None);
+                let wording = pending.map(|p| p.wording).unwrap_or_default();
+                if !self.offer_pick(req, d, &wording, p) {
+                    self.fallback(req, d);
+                }
+                return;
+            }
+        }
+        let result = match result {
+            Ok(r) => r,
+            Err(e) => {
+                self.capture.set_tap(None);
+                req.fail(crate::outcome::PLANNER_FAILED, format!("fallback: {e}"));
+                return;
+            }
+        };
         // The plan moved to an app off the list: stopped before that step,
         // nothing of that app read or sent.
         if let Some(app) = refused {
@@ -6656,8 +7173,16 @@ impl Session {
         let traced = tracer
             .and_then(|t| t.finish(reflex_types::LlmUsage::default()))
             .filter(|(trace, _)| trace.verified());
-        if cancel.is_cancelled() || self.parts.kill.stop_requested() {
+        if cancel.is_cancelled() || self.stop_requested(req) {
             req.stopped = true;
+            return;
+        }
+        if result.is_err() && stats.as_ref().is_some_and(|s| s.goal_unknown) {
+            // The goal could be neither proven nor refuted (a partial
+            // read): not verified, never claimed as reached nor as missed.
+            // Kind: a check that did not pass, as for a routine whose goal
+            // went unverified.
+            req.fail(crate::outcome::CHECK_FAILED, PLAN_NOT_VERIFIED);
             return;
         }
         if let Err(e) = result {
@@ -6994,6 +7519,14 @@ impl Session {
             },
         };
         let mut record = merge(&facts, &runs);
+        let elapsed = u64::try_from(req.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_timing = Some(crate::timing::RequestTiming::of(
+            &req.timing,
+            req.started,
+            now_unix_ms().saturating_sub(elapsed),
+            record.first_action_unix_ms,
+            record.done_unix_ms,
+        ));
         if replaced {
             // Whatever its steps ended with: a newer request replaced it.
             // What it had done stays in the record (`steps_run`, and one
@@ -8140,14 +8673,42 @@ struct TreeObserver {
     /// The app the plan acts on now: it moves with the plan, to allowed
     /// apps only (`crate::fallback::step_app`).
     app: Arc<Mutex<Option<AppId>>>,
+    /// When the first read ended, for the request's timing line.
+    read: Arc<std::sync::OnceLock<Instant>>,
+    /// The tree the executor read after the last step that passed, when
+    /// read in full: the next observation, while at most
+    /// [`HANDED_TREE_MAX_AGE`] old and of the app the plan acts on.
+    handed: Arc<Mutex<Option<(Instant, AxTree)>>>,
 }
+
+/// How old a tree the executor read after a step may be to stand for the
+/// planner's next observation ([`TreeObserver::handed`]).
+const HANDED_TREE_MAX_AGE: Duration = Duration::from_millis(1000);
 
 impl Observer for TreeObserver {
     fn tree(&self) -> Option<AxTree> {
+        let tree = self.read_tree();
+        let _ = self.read.set(Instant::now());
+        tree
+    }
+
+    fn changed_frame(&self) -> Option<Frame> {
+        None
+    }
+}
+
+impl TreeObserver {
+    fn read_tree(&self) -> Option<AxTree> {
         let app = match self.app.lock().ok().and_then(|a| a.clone()) {
             Some(a) => a,
             None => self.source.frontmost().ok()?,
         };
+        let handed = self.handed.lock().ok().and_then(|mut h| h.take());
+        if let Some((at, tree)) = handed {
+            if !tree.partial && tree.app == app && at.elapsed() <= HANDED_TREE_MAX_AGE {
+                return Some(tree);
+            }
+        }
         let tree = self.source.snapshot(&app).ok()?;
         if !tree.partial {
             return Some(tree);
@@ -8162,10 +8723,6 @@ impl Observer for TreeObserver {
             }
             _ => Some(tree),
         }
-    }
-
-    fn changed_frame(&self) -> Option<Frame> {
-        None
     }
 }
 
@@ -9211,14 +9768,44 @@ mod early_tests {
             source: Arc::new(OneTree(shallow)),
             deep: deep.map(|t| Arc::new(OneTree(t)) as Arc<dyn AxSource>),
             app: Arc::new(Mutex::new(None)),
+            read: Arc::default(),
+            handed: Arc::default(),
         };
         let o = observer(tree(true, "shallow"), Some(tree(false, "deep")));
+        assert!(o.read.get().is_none());
         assert_eq!(o.tree().unwrap().window_title.as_deref(), Some("deep"));
+        assert!(o.read.get().is_some(), "the first read is stamped");
         // A complete usual read is used as it is.
         let o = observer(tree(false, "shallow"), Some(tree(false, "deep")));
         assert_eq!(o.tree().unwrap().window_title.as_deref(), Some("shallow"));
         // No deeper reader: the partial read.
         let o = observer(tree(true, "shallow"), None);
         assert_eq!(o.tree().unwrap().window_title.as_deref(), Some("shallow"));
+    }
+
+    #[test]
+    fn the_tree_read_after_a_passed_step_is_the_next_observation_once() {
+        let o = TreeObserver {
+            source: Arc::new(OneTree(tree(false, "read"))),
+            deep: None,
+            app: Arc::new(Mutex::new(Some(AppId::from("com.example.notes")))),
+            read: Arc::default(),
+            handed: Arc::default(),
+        };
+        let hand = |t: AxTree, at: Instant| *o.handed.lock().unwrap() = Some((at, t));
+        hand(tree(false, "after step"), Instant::now());
+        assert_eq!(
+            o.tree().unwrap().window_title.as_deref(),
+            Some("after step")
+        );
+        // Used once: the next observation is read.
+        assert_eq!(o.tree().unwrap().window_title.as_deref(), Some("read"));
+        // Partial, or too old: read afresh.
+        hand(tree(true, "after step"), Instant::now());
+        assert_eq!(o.tree().unwrap().window_title.as_deref(), Some("read"));
+        if let Some(old) = Instant::now().checked_sub(Duration::from_secs(5)) {
+            hand(tree(false, "after step"), old);
+            assert_eq!(o.tree().unwrap().window_title.as_deref(), Some("read"));
+        }
     }
 }

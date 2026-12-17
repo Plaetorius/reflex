@@ -51,8 +51,10 @@ pub use context::{
 };
 pub use destinations::{destinations, DataFlowConfig, DataKind, Destination, ProviderSetting};
 pub use engine::{
-    has_secure_field, session_config, usage_diff, FrameRefusal, FrameSent, ModelOutput, PlanStats,
-    PlannerConfig, MAX_ZOOMS, MODEL_OUTPUT_MAX_BYTES, REPEATED_STEP,
+    has_secure_field, session_config, usage_diff, FrameRefusal, FrameSent, ModelOutput,
+    ModelThinking, PhaseTimings, PlanStats, PlannerConfig, TurnTimes, EMPTY_TURN, MAX_EMPTY_TURNS,
+    MAX_TRUNCATED_TURNS, MAX_ZOOMS, MODEL_OUTPUT_MAX_BYTES, OUTPUT_LIMIT_MARK, REPEATED_STEP,
+    TRUNCATED_TURN,
 };
 pub use frames::{
     fingerprint, zoom_frame, zoom_rect, zoomed_size, ChangeGate, GatedObserver, PixelRect,

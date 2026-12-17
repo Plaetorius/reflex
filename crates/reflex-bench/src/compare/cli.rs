@@ -221,10 +221,14 @@ pub fn pair_opts(o: &Opts) -> Result<Option<[Opts; 2]>, String> {
         return Err("--agents takes two different agents".into());
     }
     let one = |name: &str| -> Result<Opts, String> {
-        name.parse::<AgentKind>()
+        let kind = name
+            .parse::<AgentKind>()
             .map_err(|e| format!("--agents: {e}"))?;
         let mut x = o.clone();
-        x.options.retain(|(k, _)| k != "agents");
+        // `--label` names the external agent; Reflex is shown as itself.
+        let reflex = kind == AgentKind::Reflex;
+        x.options
+            .retain(|(k, _)| k != "agents" && !(reflex && k == "label"));
         x.options.push(("agent".into(), Some(name.to_owned())));
         Ok(x)
     };

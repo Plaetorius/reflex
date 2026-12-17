@@ -88,7 +88,7 @@ Each subcommand exists and exits with status 3, saying what it needs. None produ
 
 ## Comparison with Freefall: how to run it
 
-`reflex-bench compare` runs the same typed requests through Reflex and through another agent (Freefall) on the real apps, and times each one until a check on the app's accessibility tree passes. It is built and tested against a fake host only. **It was first run on 2026-12-16 on 7 of the 20 tasks, then on 73 of the 100 exploratory tasks; see the results just below.** Nothing here starts without the human: `compare run` refuses to start without `--i-am-at-the-keyboard`. The 100-task exploratory file and the run directory tools are described at the end of this section.
+`reflex-bench compare` runs the same typed requests through Reflex and through another agent (Freefall) on the real apps, and times each one until a check on the app's accessibility tree passes. It is built and tested against a fake host only. **It was first run on 2026-12-16 on 7 of the 20 tasks, then twice on 73 of the 100 exploratory tasks (the third run interleaved, from one baseline); see the results just below.** Nothing here starts without the human: `compare run` refuses to start without `--i-am-at-the-keyboard`. The 100-task exploratory file and the run directory tools are described at the end of this section.
 
 ### First run, 2026-12-16 (7 of the 20 tasks, 3 repeats, real input)
 
@@ -212,6 +212,122 @@ Seconds run from the agent's process start to the check first answering "holds".
   - `sz-calendar-out`: Freefall zoomed the time scale; the check wants the Year view.
   - `kc-finder-open-bench`: Freefall's check was unknown, probably because other "Reflex Bench" Finder windows were left open.
 - **Windows pile up.** Cleanup steps that only list a window for the human leave it open, so later tasks start among windows from earlier ones.
+
+### Third run, 2026-12-17: 73 tasks, interleaved from one baseline
+
+Measured with `reflex-bench compare run --agents reflex,external` on one Apple silicon laptop (macOS 27.2, release builds). It ran the same 73 tasks as the second run, one repeat each, with timeout 90 s and a check every 250 ms. The two agents took turns task by task, and who went first alternated. Before every task run, each agent's run started from the same baseline:
+- the bench's TextEdit documents were closed unsaved;
+- Safari and System Settings were quit;
+- Finder windows were closed and the bench folder emptied;
+- Finder was put in front.
+
+Freefall's task queue was also emptied before each of its runs (`--external-reset-cmd`). Reflex's model output was kept per run (`--keep-model-output`). Both run directories pass `compare audit`. Every task both agents ran shares one start fingerprint: this is the audit as fixed after the run (see below).
+
+**Read this first:**
+- **One repeat.** Every per-task figure is one run. Most areas have 2 to 5 judged tasks, so a per-area percentage moves by 20 to 50 points with one task.
+- **Times are not quotable.** The 1-minute load was 13.81 at the start and 2.45 at the end, above the runner's idle limit of 5. Times are left out of the tables below.
+- **Reflex**: commit `64e94b5`, step planning on for six apps, learning off (`--no-learn`).
+- **Freefall**: commit `4ddb9ab`, from its command line with `anthropic:claude-haiku-5-5` and its **local** decision model, not its default cloud one. 25 of its 35 runs that ended without the check holding (`agent_error`, `agent_exited`) end with its own gate denying a `type` or `press` action (breakdown below). **Its score here probably understates Freefall as shipped.**
+- **Cost figures are as the report labels them.**
+  - Reflex's comes from its spend ledger.
+  - Freefall's "estimate" row is a hand-given $0.005 per task that started, not a measurement.
+  - Freefall's "from its logs" row is a lower bound (same reasons as in the second run).
+  - **These figures do not show which agent is cheaper.**
+- **Not judged: 5 Reflex runs and 7 Freefall runs** (the reasons are below the tables).
+- **The task file changed between the second and third run:** checks and setups were fixed, Calendar menu names corrected. A task that changed between the runs mixes a change of check with a change of agent.
+
+| | Reflex | Freefall |
+|---|---:|---:|
+| success | 33 of 73 (45.2%) | 31 of 73 (42.5%) |
+| success, judged runs only | 33 of 68 (48.5%) | 31 of 66 (47.0%) |
+| not judged (say nothing about the agent) | setup_failed 4, check_true_before 1 | setup_failed 7 |
+| failures | setup_failed 4, check_true_before 1, agent_error 33, agent_exited 2 | setup_failed 7, agent_error 29, agent_exited 6 |
+| agent cost, total (estimate) | $0.1073 (spend ledger) | $0.3300 ($0.005 per task that started, given by hand) |
+| tokens | from its spend ledger: 161 calls; input 195870 uncached, 368905 cache write, 472219 cache read; output 73766 | from its logs: 411180 in, 27100 out; 133 finished turns in 66 of 73 runs; not counted: 16 unfinished turns, the output of 7 turns |
+| agent cost, total, from its logs (lower bound; listed prices) | - | $0.0547 |
+
+**By area, sorted by gap** (Freefall minus Reflex, in points; judged runs only):
+
+| area | Reflex | Freefall | gap (points) |
+|---|---:|---:|---:|
+| drag | 0 of 3 (0.0%) | 2 of 3 (66.7%) | +66.7 |
+| context_menu | 0 of 2 (0.0%) | 1 of 2 (50.0%) | +50.0 |
+| spatial_reference | 2 of 5 (40.0%) | 4 of 5 (80.0%) | +40.0 |
+| screen_reading | 0 of 4 (0.0%) | 1 of 4 (25.0%) | +25.0 |
+| vague_wording | 1 of 2 (50.0%) | 1 of 2 (50.0%) | +0.0 |
+| state_dependent | 1 of 3 (33.3%) | 1 of 3 (33.3%) | +0.0 |
+| multi_app | 1 of 3 (33.3%) | 1 of 3 (33.3%) | +0.0 |
+| self_correction | 1 of 3 (33.3%) | 1 of 3 (33.3%) | +0.0 |
+| other_language | 3 of 4 (75.0%) | 3 of 4 (75.0%) | +0.0 |
+| dates_numbers | 0 of 1 (0.0%) | 0 of 1 (0.0%) | +0.0 |
+| raw_keys | 2 of 4 (50.0%) | 2 of 4 (50.0%) | +0.0 |
+| scroll_zoom | 0 of 4 (0.0%) | 0 of 3 (0.0%) | +0.0 |
+| text_editing | 1 of 3 (33.3%) | 1 of 3 (33.3%) | +0.0 |
+| question | 5 of 5 (100.0%) | 4 of 4 (100.0%) | +0.0 |
+| long_chain | 0 of 3 (0.0%) | 0 of 3 (0.0%) | +0.0 |
+| window_management | 4 of 5 (80.0%) | 3 of 5 (60.0%) | -20.0 |
+| known_command | 3 of 4 (75.0%) | 2 of 4 (50.0%) | -25.0 |
+| in_app_search | 3 of 4 (75.0%) | 2 of 4 (50.0%) | -25.0 |
+| menu_by_name | 2 of 2 (100.0%) | 1 of 2 (50.0%) | -50.0 |
+| noisy_speech | 4 of 4 (100.0%) | 1 of 4 (25.0%) | -75.0 |
+
+**By difficulty** (all runs):
+
+| difficulty | Reflex | Freefall |
+|---|---:|---:|
+| 1 | 10 of 13 (76.9%) | 8 of 13 (61.5%) |
+| 2 | 12 of 19 (63.2%) | 7 of 19 (36.8%) |
+| 3 | 6 of 22 (27.3%) | 8 of 22 (36.4%) |
+| 4 | 5 of 19 (26.3%) | 8 of 19 (42.1%) |
+
+**By category** (all runs):
+
+| category | Reflex | Freefall |
+|---|---:|---:|
+| no_model | 9 of 11 (81.8%) | 5 of 11 (45.5%) |
+| needs_planning | 23 of 54 (42.6%) | 24 of 54 (44.4%) |
+| multi_step | 1 of 8 (12.5%) | 2 of 8 (25.0%) |
+
+**How Freefall's 35 failed runs ended** (its own result line in each run's output):
+
+| how it ended | runs |
+|---|---:|
+| its gate denied `type` (not confirmed) | 17 |
+| its gate denied `press` (not confirmed) | 8 |
+| said done, the check did not hold | 3 |
+| the planner returned no text | 2 |
+| a network error (TLS) | 2 |
+| the turn limit | 2 |
+| asked the human a question | 1 |
+
+Each gate denial waited on a confirmation prompt that nobody answers in an unattended run. The reasons given were "the focused element is unknown" (16) and "multiline text presses Return" (9). Two more runs passed after a denial (`wm-finder-close-one`, `is-safari-find`).
+
+**Reflex, against the second run** (`compare diff`): 12 tasks fixed, 8 regressed.
+- **Fixed:**
+  - `is-notes-pantry`, `ma-notes-then-safari`, `mb-finder-columns`, `ns-notes-new`;
+  - `ns-notes-search`, `ol-calendar-fr`, `sp-calendar-leftmost`, `sp-settings-under-wifi`;
+  - `wm-finder-close-one`, `wm-safari-new-window`, `wm-settings-minimise`, `wm-textedit-minimise`.
+  - The checks or setups of `ol-calendar-fr`, `wm-finder-close-one` and `wm-textedit-minimise` changed between the runs.
+- **Regressed:**
+  - 3 tasks never reached Reflex, because their setup failed: `te-textedit-word`, `mb-textedit-fonts`, `q-textedit-word`.
+  - `rk-notes-cmd-comma` was already true before the request.
+  - That leaves 4 that are Reflex's own: `is-settings-search`, `kc-finder-open-bench`, `sr-notes-below`, `sz-calendar-in`.
+
+**Found in the run records, and fixed in the runner after the run** (not checked on the real Mac yet):
+- **TextEdit stopped answering**, both sides:
+  - Affected runs: 4 TextEdit tasks on both sides (`te-textedit-word`, `mb-textedit-fonts`, `cm-textedit-spelling`, `q-textedit-word`).
+  - What happened: the baseline held each time. Then the setup's wait for the document window timed out after 15 s, with "TextEdit did not answer (error -25204)".
+  - When it started: every TextEdit task after `te-textedit-bold`. In that task Freefall pressed cmd+b and cmd+s in an RTF document, and the cleanup then removed the file. Whether that caused it is not known.
+  - In the second run, the first three of these tasks failed with the same error, in the check instead of the setup.
+  - Fix: the baseline now waits until the bench's TextEdit documents are closed. Before it holds, it checks that TextEdit answers an accessibility read. When TextEdit keeps a bench document or a dialog open, or does not answer, it is stopped, but only if nothing but bench documents was open (the existing rule). Otherwise the baseline fails and says why.
+- **Safari did not quit within 10 s**:
+  - Affected runs: 3 Freefall runs (`rk-safari-cmd-f`, `sz-safari-see-also`, `q-calendar-view`), each right after a Safari task.
+  - Fix: while the baseline does not hold, the step that addresses what is left (here the quit) is sent again every 2 s, within the same 10 s limit.
+- **A settings window left open**:
+  - `rk-notes-cmd-comma` was already true before Reflex's run, because Notes' Settings window was in front. Notes showed 2 windows in every recorded fingerprint, from the first task on, so the window count did not change and the fingerprint comparison did not catch it.
+  - Fix: the baseline now closes the settings windows of Notes, Calendar and TextEdit (named Settings or Preferences, or dialogs) through their close buttons, without quitting the apps. The fingerprint counts these windows, and two starts that differ in them now differ in the audit.
+- **"A fingerprint on one side only"** (`rk-safari-cmd-f`, `sz-safari-see-also`, `q-calendar-view`): these were the Safari baseline failures above. A run whose baseline or setup fails now records the fingerprint of what it left, and the audit compares only runs that reached their request on both sides.
+- **The report named both sides with `--label`.** With `--agents`, the label now names the external side only. These run directories still carry the label on both sides, so the tables above were renamed by hand.
 
 ### What is measured
 

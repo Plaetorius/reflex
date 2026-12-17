@@ -45,6 +45,9 @@ struct StepCtx<'a> {
     upstream: Clocks,
     /// Whether to pace after this step.
     pace_after: bool,
+    /// No pace after this step when its own check passed: the check
+    /// already waited for the app (a planner's step).
+    no_pace_when_checked: bool,
     /// Whether a step whose postcondition already holds may be skipped:
     /// true in a routine run, false for a streamed plan step.
     may_skip: bool,
@@ -322,7 +325,7 @@ fn gesture_decision(
 ) -> GateDecision {
     let as_click = |sel: &Selector, path: Option<&[usize]>, node: Option<&AxNode>| {
         let context = tree
-            .filter(|t| !t.partial)
+            .filter(|t| crate::scope::read_whole_at(t, path))
             .and_then(|t| dialog_context(&t.root, path));
         let input = gate_input(step, &StepAction::Click(sel.clone()), node, context);
         exec.gate
@@ -420,7 +423,9 @@ fn is_web_area(role: &str) -> bool {
 ///
 /// - `in_web_area`: `Some(true)` when the target or any ancestor on its
 ///   path has a web-area role; `Some(false)` only when the target was found
-///   in a tree read whole (not partial) and no node on its path is one;
+///   in a tree read whole (not partial, or partial only outside the
+///   target's front window, [`crate::scope::read_whole_at`]) and no node
+///   on its path is one;
 ///   `None` otherwise (no tree, no target, or a partial read).
 /// - `bundle_id`: the tree's app when it reads as a bundle identifier
 ///   (reverse-DNS: a dot, no whitespace). The reader names an app it knows
@@ -459,7 +464,7 @@ pub(crate) fn gate_context(
         }
         if web {
             Some(true)
-        } else if tree.partial {
+        } else if !crate::scope::read_whole_at(tree, Some(path)) {
             None
         } else {
             Some(false)
@@ -474,6 +479,10 @@ pub(crate) fn gate_context(
 fn describe_target(action: &StepAction) -> String {
     match (action, selector_of(action)) {
         (StepAction::Choose(label), _) => format!("the item titled {label:?}"),
+        (StepAction::Call { name, args }, _) if name == crate::system::ELEMENT_SHOW_MENU => {
+            crate::system::show_menu_selector(args)
+                .map_or_else(|_| "the target".to_owned(), |s| s.to_string())
+        }
         (_, Some(sel)) => sel.to_string(),
         _ => "the target".to_owned(),
     }
@@ -542,10 +551,12 @@ fn assess(
         let app = app.cloned().unwrap_or_else(|| AppId::from("unknown"));
         return Err(ExecError::NoWindow(app));
     }
-    // `None` when the window could not be read, or was read only in part:
-    // the risk word may sit in the part that was not read.
+    // `None` when the window could not be read, or was read only in part
+    // where the target is: the risk word may sit in the part that was not
+    // read. Cuts outside the target's front window (the menu bar, another
+    // window) leave its window and any dialog over it whole.
     let context = tree
-        .filter(|t| !t.partial)
+        .filter(|t| crate::scope::read_whole_at(t, path.as_deref()))
         .and_then(|t| dialog_context(&t.root, path.as_deref()));
     let gated_action = titled_drop(action, drop.as_ref(), true);
     let input = gate_input(step, &gated_action, node.as_ref(), context);
@@ -2511,7 +2522,8 @@ fn execute_step(
     };
 
     // i. Pace.
-    if status == StepStatus::Done && sc.pace_after {
+    let checked = d.check.as_ref().is_some_and(|c| c.passed);
+    if status == StepStatus::Done && sc.pace_after && !(sc.no_pace_when_checked && checked) {
         let wanted = exec.config.pauses.for_speed(exec.speed);
         if !wanted.is_zero() {
             d.pace = pause(exec, cancel, wanted);
@@ -3197,6 +3209,68 @@ fn probe_partial(
     }
 }
 
+/// How long a goal is waited for on the checker's own read before a
+/// partial read that cannot tell sends the wait to the deeper reader.
+pub(crate) const GOAL_PARTIAL_PROBE: Duration = Duration::from_millis(200);
+
+/// The pause between two deeper reads while a goal is waited for on them.
+const DEEP_GOAL_POLL: Duration = Duration::from_millis(100);
+
+/// Waits for a run's goal. As [`wait_check`], except that with a deeper
+/// reader, when the goal has not held after [`GOAL_PARTIAL_PROBE`] and the
+/// checker's read is partial and cannot tell (whole tree, then front
+/// window), the rest of the wait reads through the deeper reader at once
+/// instead of polling the partial read to the timeout. Only a goal proven
+/// on a read passes; the verdict rules are those of [`wait_check`].
+fn wait_goal(
+    exec: &Executor,
+    app: &AppId,
+    goal: &Predicate,
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> CheckOutcome {
+    if exec.deep.is_none() || free_only(goal) || timeout <= GOAL_PARTIAL_PROBE {
+        return wait_check(exec, app, goal, timeout, cancel);
+    }
+    let start = Instant::now();
+    let deadline = start + timeout;
+    match wait_check(exec, app, goal, GOAL_PARTIAL_PROBE, cancel) {
+        CheckOutcome::TimedOut => {}
+        other => return other,
+    }
+    let partial_unknown = exec.source.snapshot(app).ok().is_some_and(|tree| {
+        tree.partial
+            && scope::judge_scoped(goal, &tree, &running_facts(exec, Some(app), goal))
+                == Truth::Unknown
+    });
+    let left = |now: Instant| deadline.saturating_duration_since(now);
+    if !partial_unknown {
+        return wait_check(exec, app, goal, left(Instant::now()), cancel);
+    }
+    loop {
+        if stop_requested(exec, cancel) {
+            return CheckOutcome::Cancelled;
+        }
+        let read = Instant::now();
+        match deep_judge(exec, app, goal) {
+            Some((Truth::True, _)) => {
+                return CheckOutcome::Passed {
+                    app_response: read.duration_since(start),
+                    feedback: read.elapsed(),
+                }
+            }
+            Some(_) => {}
+            // The deeper reader failed: the checker's own wait goes on.
+            None => return wait_check(exec, app, goal, left(Instant::now()), cancel),
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return CheckOutcome::TimedOut;
+        }
+        thread::sleep(DEEP_GOAL_POLL.min(left(now)));
+    }
+}
+
 /// The app's tree through the deeper reader, and the check judged on it
 /// (whole tree, then front window). `None` without a deeper reader or when
 /// its read fails.
@@ -3608,6 +3682,7 @@ fn run_routine_inner(
                     rung: route.rung(),
                     upstream: ctx.upstream,
                     pace_after: false,
+                    no_pace_when_checked: false,
                     may_skip: true,
                     secure_slots: &secure_slots,
                     target_slots: &target_slots,
@@ -3709,6 +3784,7 @@ fn run_routine_inner(
                 rung,
                 upstream: upstream.unwrap_or_default(),
                 pace_after: i < last,
+                no_pace_when_checked: false,
                 may_skip: !risky_later,
                 secure_slots: &secure_slots,
                 target_slots: &target_slots,
@@ -3810,7 +3886,7 @@ fn run_routine_inner(
                 } else {
                     exec.config.check_timeout
                 };
-                match wait_check(exec, app, goal, timeout, cancel) {
+                match wait_goal(exec, app, goal, timeout, cancel) {
                     CheckOutcome::Passed { .. } if run_state.timed_out.get() => {
                         let done = reflex_types::now_unix_ms();
                         match settled_goal(exec, app, goal, cancel, &mut out.notes) {
@@ -3911,7 +3987,19 @@ fn settled_goal(
         }
         std::thread::sleep(Duration::from_millis(10).min(settle));
     }
-    let truth = truth_now(exec, Some(app), goal);
+    let mut truth = truth_now(exec, Some(app), goal);
+    // A partial read that cannot tell is read again through the deeper
+    // reader, as the goal's own wait does ([`wait_goal`]).
+    if truth == Truth::Unknown
+        && exec
+            .source
+            .snapshot(app)
+            .is_ok_and(|t| scope::partial_where_it_matters(&t))
+    {
+        if let Some((t, _)) = deep_judge(exec, app, goal) {
+            truth = t;
+        }
+    }
     notes.push(format!(
         "a check timed out in this run: the goal was read again after {} ms: {}",
         settle.as_millis(),
@@ -4099,6 +4187,7 @@ pub(crate) fn run_step(
         rung: step.action.rung(),
         upstream: ctx.upstream,
         pace_after: true,
+        no_pace_when_checked: ctx.tier == reflex_types::Tier::Plan,
         may_skip: false,
         secure_slots: &[],
         target_slots: &[],
@@ -4138,7 +4227,7 @@ pub(crate) fn finish_plan(
     let done = match (is_live(exec) && steps_ok, goal, &app) {
         (false, _, _) => None,
         (true, Some(goal), Some(app)) => {
-            let waited = wait_check(exec, app, goal, exec.config.check_timeout, cancel);
+            let waited = wait_goal(exec, app, goal, exec.config.check_timeout, cancel);
             let done = waited.passed().then(reflex_types::now_unix_ms);
             goal_outcome = Some(match waited {
                 CheckOutcome::Passed { .. } => crate::outcome::DONE,

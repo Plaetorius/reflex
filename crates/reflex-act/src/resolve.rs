@@ -207,6 +207,12 @@ pub(crate) fn target_kind(action: &StepAction) -> TargetKind {
         | StepAction::Drag { .. }
         | StepAction::Stroke { .. } => TargetKind::Element,
         StepAction::Press(_) | StepAction::Type(_) => TargetKind::Focused,
+        // A context menu opens on one element: resolved like a press, so a
+        // partial read is read again deeper and the sink acts on the
+        // element the gate judged.
+        StepAction::Call { name, .. } if name == crate::system::ELEMENT_SHOW_MENU => {
+            TargetKind::Element
+        }
         StepAction::Call { .. }
         | StepAction::Open(_)
         | StepAction::Launch(_)
@@ -254,6 +260,10 @@ pub(crate) fn landing_path(root: &AxNode, action: &StepAction) -> Option<Vec<usi
     match action {
         StepAction::Choose(label) => choice_path(root, label),
         StepAction::Press(_) | StepAction::Type(_) => focused_path(root),
+        StepAction::Call { name, args } if name == crate::system::ELEMENT_SHOW_MENU => {
+            let sel = crate::system::show_menu_selector(args).ok()?;
+            root.find_path(&sel)
+        }
         other => {
             let sel = selector_of(other)?;
             // An empty selector would match the root: never a target.
@@ -350,6 +360,12 @@ pub(crate) fn pinned_action(
             target: pinned,
             value: value.clone(),
         },
+        StepAction::Call { name, .. } if name == crate::system::ELEMENT_SHOW_MENU => {
+            StepAction::Call {
+                name: name.clone(),
+                args: crate::system::show_menu_args(&pinned),
+            }
+        }
         other => other.clone(),
     }
 }

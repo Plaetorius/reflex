@@ -99,3 +99,49 @@ fn a_deeper_read_finds_the_target_and_the_step_runs() {
         out.notes
     );
 }
+
+fn show_menu_on_mute(exec: &Executor) -> reflex_act::StepOutcome {
+    let plan = PlanStep {
+        action: StepAction::Call {
+            name: reflex_act::system::ELEMENT_SHOW_MENU.into(),
+            args: [("identifier".to_owned(), ids::MUTE.to_owned())].into(),
+        },
+        slots: Default::default(),
+        expect: None,
+        risk: None,
+        via: None,
+        check: None,
+    };
+    let ctx = RunContext::new("p1", "deep", Tier::Plan).with_app("fixture");
+    exec.run_plan_step(&plan, &ctx, 0, &CancelToken::new()).0
+}
+
+#[test]
+fn a_context_menu_target_is_resolved_like_a_press_target() {
+    // Not in the partial read: unknown, nothing sent.
+    let world = Arc::new(FixtureWorld::new());
+    let out = show_menu_on_mute(&exec(&world, false));
+    assert!(
+        matches!(out.status, StepStatus::Failed(ExecError::TargetUnknown(_))),
+        "{:?}",
+        out.status
+    );
+    assert!(world.action_log().is_empty());
+
+    // Found by the deeper read: the call goes out pinned to that element.
+    let world = Arc::new(FixtureWorld::new());
+    let out = show_menu_on_mute(&exec(&world, true));
+    assert!(
+        out.notes.iter().any(|n| n.contains("raised limits")),
+        "{:?}",
+        out.notes
+    );
+    let log = world.action_log();
+    assert_eq!(log.len(), 1, "{:?}", out.status);
+    assert!(
+        matches!(&log[0].action, StepAction::Call { name, args }
+            if name == reflex_act::system::ELEMENT_SHOW_MENU
+                && args.get("identifier").map(String::as_str) == Some(ids::MUTE)),
+        "{log:?}"
+    );
+}

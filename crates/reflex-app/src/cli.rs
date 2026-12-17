@@ -76,6 +76,10 @@ Options:
                          ({\"turns\": [...], \"truncated\": false}); a new file,
                          mode 0600, never over an existing file or through
                          a link; nothing of it goes to stdout or the logs
+  --planner-thinking off|default
+                         with `run` only: whether the planner's model thinks
+                         before it writes, for this run (default: the
+                         config's fallback.planner_thinking, off)
   --allow-socket-real    with `serve`: a request from the engine socket that
                          asks for real input gets it (default: every request
                          from the socket is a dry run)
@@ -118,6 +122,8 @@ pub struct Options {
     /// `--model-output-file`: `run` keeps the planner's raw output and
     /// writes it there after the request ([`write_model_output`]).
     pub model_output_file: Option<PathBuf>,
+    /// `--planner-thinking`: `run` overrides `fallback.planner_thinking`.
+    pub planner_thinking: Option<crate::config::PlannerThinking>,
     /// The command and its arguments.
     pub command: Vec<String>,
 }
@@ -140,6 +146,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         no_learn: false,
         allow_socket_real: false,
         model_output_file: None,
+        planner_thinking: None,
         command: Vec::new(),
     };
     let mut it = args.iter();
@@ -163,6 +170,12 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 o.model_output_file = Some(PathBuf::from(
                     it.next().ok_or("--model-output-file needs a path")?,
                 ));
+            }
+            "--planner-thinking" => {
+                let v = it.next().map(String::as_str).unwrap_or("");
+                o.planner_thinking = Some(crate::config::PlannerThinking::parse(v).ok_or(
+                    format!("--planner-thinking takes off or default, not {v:?}"),
+                )?);
             }
             "--target" => {
                 o.target = match it.next().map(String::as_str) {
@@ -194,6 +207,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     }
     if o.model_output_file.is_some() && o.command.first().map(String::as_str) != Some("run") {
         return Err("--model-output-file is for `run` only".into());
+    }
+    if o.planner_thinking.is_some() && o.command.first().map(String::as_str) != Some("run") {
+        return Err("--planner-thinking is for `run` only".into());
     }
     Ok(o)
 }
@@ -335,11 +351,19 @@ pub fn recorder_for(target: Target) -> Arc<dyn Recorder> {
     }
 }
 
-/// Prints each request record as it is written, then passes it on.
-struct PrintingRecorder(Arc<dyn Recorder>);
+/// Prints each request record as it is written, then passes it on; keeps
+/// the gate rules behind each confirmation that was not given.
+struct PrintingRecorder(Arc<dyn Recorder>, Arc<std::sync::Mutex<Vec<String>>>);
 
 impl Recorder for PrintingRecorder {
     fn record(&self, record: &ActionRecord) {
+        if let Ok(mut asked) = self.1.lock() {
+            for rule in refused_rules(record.gate.as_ref(), record.confirmation.as_ref()) {
+                if !asked.contains(&rule) {
+                    asked.push(rule);
+                }
+            }
+        }
         self.0.record(record);
     }
 
@@ -347,6 +371,37 @@ impl Recorder for PrintingRecorder {
         println!("{}", record_line(r));
         self.0.record_request(r);
     }
+}
+
+/// A gate reason's rule id: the part before its first `:` (`submit` of
+/// `submit:unknown-effect`, `word` of `word:<the word>`), so no text of the
+/// screen or the request is ever printed with it.
+pub fn rule_id(reason: &str) -> String {
+    reason
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect()
+}
+
+/// The rule ids of a gate decision whose confirmation was not given.
+fn refused_rules(
+    gate: Option<&reflex_types::GateDecision>,
+    confirmation: Option<&reflex_types::ConfirmationRecord>,
+) -> Vec<String> {
+    match (gate, confirmation) {
+        (Some(g), Some(c)) if !c.approved => g.reasons.iter().map(|r| rule_id(r)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The line `reflex run` prints when a confirmation was asked and not
+/// given: the rules that asked, by id only. `None` when none was refused.
+pub fn asked_line(rules: &[String]) -> Option<String> {
+    (!rules.is_empty()).then(|| format!("not confirmed, asked by rule: {}", rules.join(" ")))
 }
 
 /// One line for a request record.
@@ -422,6 +477,8 @@ struct Built {
     last: Arc<std::sync::Mutex<Option<Status>>>,
     /// The step planner's stats, for `--model-output-file`.
     plan_stats: Option<fallback::PlanStatsSource>,
+    /// The gate rules behind confirmations not given (see [`rule_id`]).
+    asked: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Built, String> {
@@ -430,10 +487,11 @@ fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Bui
         lines.clone(),
         Duration::from_millis(config.confirm_countdown_ms),
     ));
-    let recorder: Arc<dyn Recorder> = Arc::new(PrintingRecorder(crate::record::for_logs(
-        recorder_for(o.target),
-        config.log_text,
-    )));
+    let asked: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let recorder: Arc<dyn Recorder> = Arc::new(PrintingRecorder(
+        crate::record::for_logs(recorder_for(o.target), config.log_text),
+        asked.clone(),
+    ));
     let last = Arc::new(std::sync::Mutex::new(None));
     let sink = {
         let last = last.clone();
@@ -475,8 +533,12 @@ fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Bui
             return Err("--target mac needs macOS".into());
         }
     };
+    let mut fallback_config = config.fallback.clone();
+    if let Some(t) = o.planner_thinking {
+        fallback_config.planner_thinking = t;
+    }
     let fb = fallback::build_with(
-        &config.fallback,
+        &fallback_config,
         parts.loader.store(),
         o.model_output_file.is_some(),
     );
@@ -488,6 +550,8 @@ fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Bui
     let plan_stats = parts.plan_stats.clone();
     parts.plan_apps = config.fallback.plan_apps.clone();
     parts.picker = fb.picker.clone();
+    parts.parallel_spend = fb.parallel_spend.clone();
+    parts.warm = fb.warm.clone();
     parts.pick_auto_run = config.pick_auto_run;
     parts.preferences = preference_parts(o.target);
     parts.ocr_locate = config.ocr_locate;
@@ -511,6 +575,7 @@ fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Bui
         world,
         last,
         plan_stats,
+        asked,
     })
 }
 
@@ -618,6 +683,17 @@ pub fn main(args: &[String]) -> i32 {
             };
             println!("{}", mode_banner(b.session.mode()));
             let done = one_request(&mut b, &text);
+            // Where the time went, and the plan's counts: numbers only.
+            if let Some(t) = b.session.last_timing() {
+                println!("{}", t.line());
+            }
+            // Nobody answered (an unattended run): which rules asked.
+            if let Some(line) = b.asked.lock().ok().and_then(|a| asked_line(&a)) {
+                println!("{line}");
+            }
+            if let Some(s) = b.plan_stats.as_ref().map(|f| f()).filter(|s| s.turns > 0) {
+                println!("{}", crate::timing::plan_line(&s));
+            }
             if let Some(path) = &o.model_output_file {
                 let stats = b.plan_stats.as_ref().map(|f| f());
                 let out = stats.as_ref().and_then(|s| s.model_output.as_ref());
@@ -1263,6 +1339,8 @@ fn serve_command(o: &Options) -> i32 {
     let plan_stats = fb.step_stats(&config.fallback);
     let plan_apps = config.fallback.plan_apps.clone();
     let picker = fb.picker.clone();
+    let parallel_spend = fb.parallel_spend.clone();
+    let warm = fb.warm.clone();
     let learn = crate::learn::LearnParts {
         enabled: config.learn.enabled,
         source: fb.learn.clone(),
@@ -1365,6 +1443,8 @@ fn serve_command(o: &Options) -> i32 {
         parts.plan_stats = plan_stats;
         parts.plan_apps = plan_apps;
         parts.picker = picker;
+        parts.parallel_spend = parallel_spend;
+        parts.warm = warm;
         parts.pick_auto_run = pick_auto_run;
         parts.preferences = preference_parts(target);
         parts.ocr_locate = ocr_locate;
@@ -1950,6 +2030,15 @@ mod tests {
         assert!(parse(&args(&["serve", "--model-output-file", "x.json"])).is_err());
         assert!(parse(&args(&["repl", "--model-output-file", "x.json"])).is_err());
         assert!(parse(&args(&["run", "x", "--model-output-file"])).is_err());
+        // The planner's thinking, for one run.
+        let o = parse(&args(&["run", "--planner-thinking", "default", "x"])).unwrap();
+        assert_eq!(
+            o.planner_thinking,
+            Some(crate::config::PlannerThinking::Default)
+        );
+        assert_eq!(o.command, args(&["run", "x"]));
+        assert!(parse(&args(&["run", "--planner-thinking", "high", "x"])).is_err());
+        assert!(parse(&args(&["serve", "--planner-thinking", "off"])).is_err());
     }
 
     #[test]
@@ -1969,6 +2058,33 @@ mod tests {
         assert_eq!(one_shot_mode(&o), ExecMode::DryRun);
         let o = parse(&args(&["--real", "run", "x"])).unwrap();
         assert_eq!(one_shot_mode(&o), ExecMode::Drive);
+    }
+
+    #[test]
+    fn a_refused_confirmation_is_named_by_its_rule_ids_only() {
+        assert_eq!(rule_id("submit:unknown-effect"), "submit");
+        assert_eq!(rule_id("word:Delete everything"), "word");
+        assert_eq!(rule_id("unknown-target"), "unknown-target");
+        let gate = reflex_types::GateDecision {
+            verdict: reflex_types::Verdict::Confirm,
+            reasons: vec!["submit:unknown-effect".into(), "word:Remove all".into()],
+            countdown_ms: 0,
+        };
+        let no = reflex_types::ConfirmationRecord {
+            approved: false,
+            answered_after_ms: None,
+        };
+        let rules = refused_rules(Some(&gate), Some(&no));
+        assert_eq!(
+            asked_line(&rules).as_deref(),
+            Some("not confirmed, asked by rule: submit word")
+        );
+        let yes = reflex_types::ConfirmationRecord {
+            approved: true,
+            answered_after_ms: Some(1),
+        };
+        assert!(refused_rules(Some(&gate), Some(&yes)).is_empty());
+        assert_eq!(asked_line(&[]), None);
     }
 
     #[test]

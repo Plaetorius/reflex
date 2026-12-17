@@ -84,6 +84,8 @@ pub enum Change {
     OcrLocate(bool),
     /// `fallback.provider`.
     FallbackProvider(FallbackProvider),
+    /// `fallback.planner_thinking`.
+    PlannerThinking(crate::config::PlannerThinking),
     /// `fallback.openai_compatible.*`.
     OpenAi(OpenAiField),
 }
@@ -215,6 +217,14 @@ impl Change {
                 }
                 Change::AppNote(id.to_owned(), text.to_owned())
             }
+            "planner_thinking" => Change::PlannerThinking(
+                value
+                    .as_str()
+                    .and_then(crate::config::PlannerThinking::parse)
+                    .ok_or_else(|| {
+                        format!("set_setting: planner_thinking takes off or default, not {value}")
+                    })?,
+            ),
             "fallback_provider" => Change::FallbackProvider(match value.as_str() {
                 Some("none") => FallbackProvider::None,
                 Some("anthropic") => FallbackProvider::Anthropic,
@@ -334,6 +344,14 @@ impl Change {
             Change::PickAutoRun(v) => (&["pick_auto_run"], v.to_string()),
             Change::OcrLocate(v) => (&["ocr_locate"], v.to_string()),
             Change::FallbackProvider(p) => (&["fallback", "provider"], p.name().to_owned()),
+            Change::PlannerThinking(t) => (
+                &["fallback", "planner_thinking"],
+                match t {
+                    crate::config::PlannerThinking::Off => "off",
+                    crate::config::PlannerThinking::Default => "default",
+                }
+                .to_owned(),
+            ),
             Change::KeepAudio(v) => (&["keep_audio"], v.to_string()),
             Change::LogText(v) => (&["log_text"], v.to_string()),
             Change::MenusEnabled(v) => (&["menus", "enabled"], v.to_string()),
@@ -393,6 +411,7 @@ impl Change {
             Change::PickAutoRun(v) => c.pick_auto_run = v,
             Change::OcrLocate(v) => c.ocr_locate = v,
             Change::FallbackProvider(p) => c.fallback.provider = p,
+            Change::PlannerThinking(t) => c.fallback.planner_thinking = t,
             Change::OpenAi(f) => {
                 let o = &mut c.fallback.openai_compatible;
                 match f {
@@ -809,6 +828,10 @@ pub struct FallbackSwap {
     pub plan_apps: Vec<String>,
     /// The step planner's stats.
     pub plan_stats: Option<crate::fallback::PlanStatsSource>,
+    /// Whether a pick and the planner's first turn may go out together.
+    pub parallel_spend: Option<crate::fallback::ParallelSpend>,
+    /// The provider's warm-up.
+    pub warm: Option<crate::fallback::Warm>,
     /// The provider learning calls (see [`crate::learn`]).
     pub learn: Option<crate::learn::LearnSource>,
 }
@@ -824,6 +847,8 @@ impl FallbackSwap {
             plan_apps: cfg.plan_apps.clone(),
             plan_stats: fb.step_stats(cfg),
             learn: fb.learn.clone(),
+            parallel_spend: fb.parallel_spend.clone(),
+            warm: fb.warm.clone(),
         }
     }
 }
@@ -1074,6 +1099,10 @@ impl SettingsHost {
             }
             Change::FallbackProvider(p) => {
                 self.values.fallback_enabled = p != FallbackProvider::None;
+                self.fallback_config = written.fallback.clone();
+                self.rebuild_fallback(&mut applied);
+            }
+            Change::PlannerThinking(_) => {
                 self.fallback_config = written.fallback.clone();
                 self.rebuild_fallback(&mut applied);
             }
@@ -1397,5 +1426,24 @@ mod tests {
         assert!(Change::parse("x", &j(true))
             .unwrap_err()
             .contains("set_setting"));
+    }
+
+    #[test]
+    fn the_planners_thinking_is_a_setting_written_under_fallback() {
+        use crate::config::PlannerThinking;
+        let c = Change::parse("planner_thinking", &serde_json::json!("default")).unwrap();
+        assert_eq!(c, Change::PlannerThinking(PlannerThinking::Default));
+        assert_eq!(
+            c.yaml(),
+            (
+                vec!["fallback".to_owned(), "planner_thinking".to_owned()],
+                "default".to_owned()
+            )
+        );
+        let mut config = Config::default();
+        assert_eq!(config.fallback.planner_thinking, PlannerThinking::Off);
+        c.apply_to(&mut config);
+        assert_eq!(config.fallback.planner_thinking, PlannerThinking::Default);
+        assert!(Change::parse("planner_thinking", &serde_json::json!("high")).is_err());
     }
 }

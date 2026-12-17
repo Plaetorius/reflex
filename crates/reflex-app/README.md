@@ -833,6 +833,45 @@ off the list that comes to the front is neither read nor acted on (the
 plan stays on the last allowed app). The goal is judged in the app the
 plan ended in.
 
+The plan starts in the first allowed app the request names, by its
+installed name as whole words ("open notes, then …" with the Finder in
+front starts in Notes; `fallback::first_named_app`); otherwise in the app
+in front. A goal the planner could neither prove nor refute (a partial
+read, `PlanStats::goal_unknown`) ends "done, not verified: the goal could
+not be read in full" (outcome `check_failed`, as a routine whose goal went
+unverified), never "goal not reached". The tree the executor read after a
+step whose check passed, when read in full, is handed back as the
+planner's next observation (at most 1 s old, used once).
+
+### The pick and the planner at the same time
+
+When the request escalates, step planning is allowed where the plan
+would start, nothing needs a correction confirmed, and the spend guard
+allows both calls together (`Parts::parallel_spend`,
+`fallback::ParallelSpend`: the pick's worst case from its real body plus a
+first planner turn of `fallback::FIRST_TURN_BYTES` must fit the
+per-request cap, the planner's own request cap and the day and month),
+the routine pick, the planner's connection, its tree read and its first
+turn go out at once. The planner runs on a thread of its own and every
+event it sends waits at a gate: nothing is delivered or shown before the
+pick answered nothing or was turned down by the usual rules (coverage,
+several parts, another app…). A pick that would be offered cancels the
+planner and runs or asks exactly as before. A stop (Esc twice, a new
+request, the socket's cancel) cancels both. When the cap does not allow
+both, the order stays one after the other. Only Claude has a picker, so
+an OpenAI-compatible fallback keeps the old order.
+
+The provider's connection is warmed (`fallback::Warm`, the provider's
+`warm`: opens the connection and checks the key and the model, sends
+nothing of the user's) when `serve` starts, after a fallback switch, and
+while a pick runs; never without a provider. A bad key or model still
+fails the request with the same "fallback: …" line.
+
+`fallback.planner_thinking` (`off`, the default, or `default`: the
+model's own thinking; also the Settings key `planner_thinking`, and
+`reflex run --planner-thinking off|default` for one run) reaches Claude
+through `AnthropicConfig::for_planner`.
+
 ## Window commands
 
 "minimise this TextEdit window", "put Notes in full screen", "move the
@@ -1448,6 +1487,24 @@ reply as its reason instead of "the fallback proposed no action".
 Every planner the app builds (`fallback::planner_config`, serve and run
 alike) carries `plan_apps`, so a plan that moves to another allowed app
 reads that app's tree.
+
+### The timing and plan lines of `reflex run`
+
+After the request, `reflex run` prints numbers only:
+
+```text
+timing ms: match 3 pick 905 tree 410 first_byte 2100 first_action 2350 goal 2900
+plan ms: turns 2 truncated_turns 0 trees_reused 1 app_switches 0 connect - rtt 210 turn 1 first_output 640 first_line 700 total 900 tree_reads 310,280
+```
+
+Milliseconds from the start of the request to the match, the pick's
+answer, the planner's first tree read, its first event, the first action
+delivered and the goal held (`-`: not reached; `timing::RequestTiming`,
+also `Session::last_timing`). The plan line, when a plan ran, carries
+`PlanStats::turns`, `truncated_turns`, `trees_reused`, `app_switches` and
+the phase durations (`timing::plan_line`). When a confirmation was asked
+and not given (an unattended run), one more line names the gate rules
+that asked, by rule id only (`not confirmed, asked by rule: submit`).
 
 ### `--no-speech`
 

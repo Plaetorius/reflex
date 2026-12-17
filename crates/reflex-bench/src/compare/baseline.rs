@@ -7,12 +7,18 @@
 //!    began), never saving; every other document is left open and
 //!    reported;
 //! 2. quit Safari (only the bench uses it) and System Settings;
-//! 3. close the Finder windows;
-//! 4. empty the bench folder, except `Bench vault`;
-//! 5. bring Finder to the front;
+//! 3. close the settings windows of Notes, Calendar and TextEdit (never
+//!    quitting them);
+//! 4. close the Finder windows;
+//! 5. empty the bench folder, except `Bench vault`;
+//! 6. bring Finder to the front;
 //!
 //! then waits, at most [`BASELINE_WAIT`], until a fingerprint shows it
-//! held. Notes, Calendar and Obsidian are never quit (the human may be
+//! held. While it does not, the steps that address what is left are sent
+//! again every [`AGAIN_EVERY`] (an app busy loading a page may let a quit
+//! pass). TextEdit must have closed the bench's documents, and must answer
+//! an accessibility read; when it does not, it is stopped under the rule
+//! of [`BaseStep::StopTextEdit`]. Notes, Calendar and Obsidian are never quit (the human may be
 //! using them). `compare tidy`, and the end of `compare run` and
 //! `check-tasks`, apply the same steps and also hide Notes and Calendar.
 //!
@@ -46,6 +52,24 @@ pub const BENCH_APPS: [&str; 7] = [
 /// The neutral app put in front.
 pub const FRONT: &str = "com.apple.finder";
 
+/// TextEdit.
+pub const TEXTEDIT: &str = "com.apple.TextEdit";
+
+/// The apps whose settings windows the baseline closes (never quit).
+pub const SETTINGS_WINDOW_APPS: [&str; 3] = ["com.apple.Notes", "com.apple.iCal", TEXTEDIT];
+
+/// A read that holds in any TextEdit that answers: an error means it does
+/// not answer.
+pub const TEXTEDIT_PROBE: &str = "count(role=Window) >= 0";
+
+/// How often the steps that address what is left are sent again.
+pub const AGAIN_EVERY: Duration = Duration::from_secs(2);
+
+/// How long the bench's TextEdit documents may take to close before
+/// TextEdit is taken as hung (also a TextEdit dialog that does not
+/// close).
+pub const TEXTEDIT_GRACE: Duration = Duration::from_secs(4);
+
 /// One fixed baseline step. Never read from a task file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BaseStep {
@@ -64,23 +88,33 @@ pub enum BaseStep {
     FrontFinder,
     /// Hide Notes and Calendar (tidy only; never quit).
     HideNotesAndCalendar,
+    /// Close the settings windows of [`SETTINGS_WINDOW_APPS`] through their
+    /// close buttons; the apps keep running.
+    CloseSettingsWindows,
+    /// TextEdit does not answer or keeps the bench's documents open: stop
+    /// it, only when the last reading showed nothing but the bench's
+    /// documents open (else an error). Never in a step list: the wait sends
+    /// it.
+    StopTextEdit,
 }
 
 /// The baseline before every task run, in order.
-pub const BASELINE: [BaseStep; 6] = [
+pub const BASELINE: [BaseStep; 7] = [
     BaseStep::CloseBenchDocuments,
     BaseStep::QuitSafari,
     BaseStep::QuitSettings,
+    BaseStep::CloseSettingsWindows,
     BaseStep::CloseFinderWindows,
     BaseStep::ClearBenchFolder,
     BaseStep::FrontFinder,
 ];
 
 /// `compare tidy`: the baseline, then Notes and Calendar hidden.
-pub const TIDY: [BaseStep; 7] = [
+pub const TIDY: [BaseStep; 8] = [
     BaseStep::CloseBenchDocuments,
     BaseStep::QuitSafari,
     BaseStep::QuitSettings,
+    BaseStep::CloseSettingsWindows,
     BaseStep::CloseFinderWindows,
     BaseStep::ClearBenchFolder,
     BaseStep::FrontFinder,
@@ -98,6 +132,10 @@ impl BaseStep {
             BaseStep::ClearBenchFolder => "empty the bench folder but Bench vault",
             BaseStep::FrontFinder => "bring Finder to the front",
             BaseStep::HideNotesAndCalendar => "hide Notes and Calendar",
+            BaseStep::CloseSettingsWindows => {
+                "close the settings windows of Notes, Calendar and TextEdit"
+            }
+            BaseStep::StopTextEdit => "stop TextEdit (only bench documents were open)",
         }
     }
 }
@@ -118,6 +156,14 @@ pub struct Fingerprint {
     /// agent only, so it is left out when two agents' starts are compared).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_reset: Option<i32>,
+    /// Settings windows (named Settings or Preferences, or dialogs) of
+    /// [`SETTINGS_WINDOW_APPS`], per app, when any.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settings: BTreeMap<String, usize>,
+    /// The bench's TextEdit documents still open (the baseline's wait
+    /// only; not recorded).
+    #[serde(skip)]
+    pub textedit_pending: Option<usize>,
 }
 
 impl Fingerprint {
@@ -149,6 +195,12 @@ impl Fingerprint {
                 return Some(format!("{b} still has {} window(s)", wins(b)));
             }
         }
+        if let Some((b, n)) = self.settings.iter().find(|(_, n)| **n > 0) {
+            return Some(format!("{b} still has {n} settings window(s)"));
+        }
+        if let Some(n) = self.textedit_pending.filter(|n| *n > 0) {
+            return Some(format!("TextEdit still has {n} bench document(s) open"));
+        }
         if let Some(e) = self.bench.iter().find(|e| *e != KEEP) {
             return Some(format!("the bench folder still holds {e:?}"));
         }
@@ -158,7 +210,10 @@ impl Fingerprint {
     /// The same ground as another start: app in front, windows, bench
     /// folder (the external reset's status is the external agent's own).
     pub fn same_ground(&self, other: &Fingerprint) -> bool {
-        self.front == other.front && self.windows == other.windows && self.bench == other.bench
+        self.front == other.front
+            && self.windows == other.windows
+            && self.bench == other.bench
+            && self.settings == other.settings
     }
 
     /// One line, for reports.
@@ -169,15 +224,26 @@ impl Fingerprint {
             .filter(|(_, n)| **n > 0)
             .map(|(b, n)| format!("{}={n}", b.rsplit('.').next().unwrap_or(b)))
             .collect();
+        let settings: Vec<String> = self
+            .settings
+            .iter()
+            .filter(|(_, n)| **n > 0)
+            .map(|(b, n)| format!(" {}={n}", b.rsplit('.').next().unwrap_or(b)))
+            .collect();
         format!(
-            "front {}; windows {}; bench [{}]",
+            "front {}; windows {}; bench [{}]{}",
             self.front.as_deref().unwrap_or("?"),
             if w.is_empty() {
                 "none".into()
             } else {
                 w.join(" ")
             },
-            self.bench.join(", ")
+            self.bench.join(", "),
+            if settings.is_empty() {
+                String::new()
+            } else {
+                format!("; settings windows{}", settings.concat())
+            }
         )
     }
 }
@@ -198,11 +264,40 @@ pub fn apply(
         notes.extend(n);
     }
     let t0 = host.now();
+    let mut sent = t0;
+    let mut stopped = false;
     loop {
         let why = match host.fingerprint() {
             Ok(fp) => match fp.baseline_holds() {
-                None => return Ok(notes),
-                Some(why) => why,
+                None if stopped || !fp.windows.contains_key(TEXTEDIT) => return Ok(notes),
+                None => match host.check(TEXTEDIT, TEXTEDIT_PROBE) {
+                    Ok(_) => return Ok(notes),
+                    Err(e) => {
+                        stopped = true;
+                        notes.extend(host.base_step(BaseStep::StopTextEdit).map_err(|x| {
+                            format!("baseline: TextEdit does not answer ({e}); {x}")
+                        })?);
+                        "TextEdit did not answer and was stopped".to_owned()
+                    }
+                },
+                Some(why) => {
+                    let now = host.now();
+                    let textedit_stuck = fp.textedit_pending.is_some_and(|n| n > 0)
+                        || fp.settings.get(TEXTEDIT).is_some_and(|n| *n > 0);
+                    if textedit_stuck && !stopped && now.saturating_sub(t0) >= TEXTEDIT_GRACE {
+                        stopped = true;
+                        notes.extend(host.base_step(BaseStep::StopTextEdit).map_err(|x| {
+                            format!("baseline: TextEdit kept the bench's documents open; {x}")
+                        })?);
+                    } else if now.saturating_sub(sent) >= AGAIN_EVERY {
+                        sent = now;
+                        for s in again(&fp, steps) {
+                            // The reading after says whether it worked.
+                            let _ = host.base_step(s);
+                        }
+                    }
+                    why
+                }
             },
             Err(e) => e,
         };
@@ -216,6 +311,37 @@ pub fn apply(
     }
 }
 
+/// The steps of `steps` that address what `fp` shows is left.
+fn again(fp: &Fingerprint, steps: &[BaseStep]) -> Vec<BaseStep> {
+    let wins = |b: &str| fp.windows.get(b).copied().unwrap_or(0);
+    let mut out = Vec::new();
+    let mut want = |s: BaseStep, needed: bool| {
+        if needed && steps.contains(&s) {
+            out.push(s);
+        }
+    };
+    want(
+        BaseStep::CloseBenchDocuments,
+        fp.textedit_pending.is_some_and(|n| n > 0),
+    );
+    want(BaseStep::QuitSafari, wins("com.apple.Safari") > 0);
+    want(
+        BaseStep::QuitSettings,
+        wins("com.apple.systempreferences") > 0,
+    );
+    want(
+        BaseStep::CloseSettingsWindows,
+        fp.settings.values().any(|n| *n > 0),
+    );
+    want(BaseStep::CloseFinderWindows, wins(FRONT) > 0);
+    want(
+        BaseStep::ClearBenchFolder,
+        fp.bench.iter().any(|e| e != KEEP),
+    );
+    want(BaseStep::FrontFinder, fp.front.as_deref() != Some(FRONT));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,9 +352,24 @@ mod tests {
             front: Some(FRONT.into()),
             windows: BTreeMap::from([("com.apple.Notes".into(), 2)]),
             bench: vec![KEEP.into()],
-            external_reset: None,
+            ..Fingerprint::default()
         };
         assert_eq!(fp.baseline_holds(), None, "Notes may keep its windows");
+        fp.settings.insert("com.apple.Notes".into(), 1);
+        assert!(fp.baseline_holds().unwrap().contains("settings window"));
+        let other = Fingerprint {
+            settings: BTreeMap::new(),
+            ..fp.clone()
+        };
+        assert!(
+            !fp.same_ground(&other),
+            "a settings window left open differs"
+        );
+        assert!(fp.describe().contains("settings windows Notes=1"));
+        fp.settings.clear();
+        fp.textedit_pending = Some(1);
+        assert!(fp.baseline_holds().unwrap().contains("bench document"));
+        fp.textedit_pending = Some(0);
         fp.windows.insert("com.apple.Safari".into(), 1);
         assert!(fp.baseline_holds().unwrap().contains("Safari"));
         fp.windows.clear();
@@ -253,5 +394,142 @@ mod tests {
         .unmarked("E1-0001");
         assert_eq!(a, b);
         assert_eq!(a.bench, ["Bench a {mark}.txt", "Bench b {mark}"]);
+    }
+
+    use super::super::run::{AgentStatus, Host};
+    use super::super::tasks::Step;
+
+    /// A scripted host: what each fingerprint shows, step by step.
+    #[derive(Default)]
+    struct Script {
+        clock: Duration,
+        log: Vec<String>,
+        /// Safari keeps its window until this many quits were sent.
+        safari_quits_needed: usize,
+        quits: usize,
+        /// TextEdit runs, and answers reads.
+        textedit: Option<bool>,
+        /// The bench's TextEdit documents that do not close.
+        stuck_docs: usize,
+        /// Only bench documents were open (TextEdit may be stopped).
+        only_bench: bool,
+    }
+
+    impl Host for Script {
+        fn now(&self) -> Duration {
+            self.clock
+        }
+        fn unix_ms(&self) -> u64 {
+            self.clock.as_millis() as u64
+        }
+        fn sleep(&mut self, d: Duration) {
+            self.clock += d;
+        }
+        fn start_agent(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn agent_status(&mut self) -> AgentStatus {
+            AgentStatus::Exited { ok: true }
+        }
+        fn stop_agent(&mut self) {}
+        fn check(&mut self, app: &str, _: &str) -> Result<Option<bool>, String> {
+            self.log.push(format!("probe {app}"));
+            match self.textedit {
+                Some(false) => Err("com.apple.TextEdit did not answer".into()),
+                _ => Ok(Some(true)),
+            }
+        }
+        fn step(&mut self, _: &Step) -> Result<(), String> {
+            Ok(())
+        }
+        fn reflex_spend(&mut self, _: u64, _: u64) -> Result<f64, String> {
+            Ok(0.0)
+        }
+        fn base_step(&mut self, step: BaseStep) -> Result<Vec<String>, String> {
+            self.log.push(format!("{step:?}"));
+            match step {
+                BaseStep::QuitSafari => self.quits += 1,
+                BaseStep::StopTextEdit if self.only_bench => {
+                    self.textedit = None;
+                    self.stuck_docs = 0;
+                    return Ok(vec!["TextEdit stopped".into()]);
+                }
+                BaseStep::StopTextEdit => return Err("other documents may be open".into()),
+                _ => {}
+            }
+            Ok(Vec::new())
+        }
+        fn fingerprint(&mut self) -> Result<Fingerprint, String> {
+            let mut fp = Fingerprint {
+                front: Some(FRONT.into()),
+                bench: vec![KEEP.into()],
+                ..Fingerprint::default()
+            };
+            if self.quits < self.safari_quits_needed {
+                fp.windows.insert("com.apple.Safari".into(), 1);
+            }
+            if self.textedit.is_some() {
+                fp.windows.insert(TEXTEDIT.into(), self.stuck_docs);
+                fp.textedit_pending = Some(self.stuck_docs);
+            }
+            Ok(fp)
+        }
+    }
+
+    const POLL: Duration = Duration::from_millis(250);
+
+    #[test]
+    fn a_quit_that_did_not_take_is_sent_again_within_the_limit() {
+        let mut h = Script {
+            safari_quits_needed: 3,
+            ..Script::default()
+        };
+        assert!(apply(&mut h, &BASELINE, POLL).is_ok(), "{:?}", h.log);
+        assert_eq!(h.quits, 3);
+        assert!(h.clock < BASELINE_WAIT);
+        // A Safari that never quits still fails, with the reason.
+        let mut h = Script {
+            safari_quits_needed: 100,
+            ..Script::default()
+        };
+        let e = apply(&mut h, &BASELINE, POLL).unwrap_err();
+        assert!(e.contains("com.apple.Safari still has 1 window"), "{e}");
+    }
+
+    #[test]
+    fn textedit_must_answer_and_close_the_bench_documents() {
+        // Answers, nothing open: holds after one read.
+        let mut h = Script {
+            textedit: Some(true),
+            ..Script::default()
+        };
+        assert!(apply(&mut h, &BASELINE, POLL).is_ok());
+        assert!(h.log.iter().any(|l| l == "probe com.apple.TextEdit"));
+        assert!(!h.log.iter().any(|l| l == "StopTextEdit"));
+        // Does not answer: stopped (only bench documents), then it holds.
+        let mut h = Script {
+            textedit: Some(false),
+            only_bench: true,
+            ..Script::default()
+        };
+        let notes = apply(&mut h, &BASELINE, POLL).unwrap();
+        assert_eq!(notes, ["TextEdit stopped"]);
+        // A bench document that does not close: stopped after the grace.
+        let mut h = Script {
+            textedit: Some(true),
+            stuck_docs: 1,
+            only_bench: true,
+            ..Script::default()
+        };
+        assert!(apply(&mut h, &BASELINE, POLL).is_ok());
+        assert!(h.clock >= TEXTEDIT_GRACE && h.clock < BASELINE_WAIT);
+        assert!(h.log.iter().filter(|l| *l == "CloseBenchDocuments").count() >= 2);
+        // Other documents may be open: never stopped; the baseline fails.
+        let mut h = Script {
+            textedit: Some(false),
+            ..Script::default()
+        };
+        let e = apply(&mut h, &BASELINE, POLL).unwrap_err();
+        assert!(e.contains("does not answer"), "{e}");
     }
 }
