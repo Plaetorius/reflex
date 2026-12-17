@@ -1,7 +1,7 @@
 //! `compare report`: one or two results files as a Markdown table.
 
-use super::run::{CompareResults, FailureKind, StopReason};
-use super::tasks::Category;
+use super::run::{AgentKind, CompareResults, FailureKind, StopReason};
+use super::tasks::{Area, Category};
 use crate::stats::{nearest_rank, LOW_SAMPLE_MARK};
 use std::collections::BTreeMap;
 
@@ -183,6 +183,108 @@ fn stopped(r: &CompareResults) -> String {
     }
 }
 
+/// One area's success rate in one file, `None` when it had no run.
+fn area_rate(r: &CompareResults, a: Option<Area>) -> Option<(f64, Figures)> {
+    let f = Figures::of(r.runs.iter().filter(|x| x.area == a));
+    (f.runs > 0).then(|| (f.successes as f64 / f.runs as f64, f))
+}
+
+/// The per-area table. With two files it is sorted by the gap: the other
+/// agent's success rate minus Reflex's (or the second file's minus the
+/// first's when neither or both are Reflex), biggest lead of the other
+/// agent first. With one file, weakest area first.
+pub fn area_table(files: &[(String, CompareResults)]) -> String {
+    let mut areas: Vec<Option<Area>> = files
+        .iter()
+        .flat_map(|(_, r)| r.runs.iter().map(|x| x.area))
+        .collect();
+    areas.sort_unstable();
+    areas.dedup();
+    if areas.iter().all(Option::is_none) {
+        return String::new();
+    }
+    let name = |a: Option<Area>| a.map_or("unrated", Area::name);
+    let mut s = String::new();
+    match files {
+        [(_, one)] => {
+            s.push_str(
+                "\n### By area (weakest first)\n\n| area | success | median s |\n|---|---:|---:|\n",
+            );
+            let mut rows: Vec<(Option<Area>, f64, Figures)> = areas
+                .into_iter()
+                .filter_map(|a| area_rate(one, a).map(|(r, f)| (a, r, f)))
+                .collect();
+            rows.sort_by(|x, y| x.1.total_cmp(&y.1).then(x.0.cmp(&y.0)));
+            for (a, _, f) in rows {
+                s.push_str(&format!(
+                    "| {} | {} | {} |\n",
+                    name(a),
+                    f.rate(),
+                    f.median()
+                ));
+            }
+        }
+        [(_, x), (_, y)] => {
+            // `base` is Reflex when exactly one file is Reflex's.
+            let (base, other) = match (x.agent, y.agent) {
+                (AgentKind::External, AgentKind::Reflex) => (y, x),
+                _ => (x, y),
+            };
+            let label = |r: &CompareResults| {
+                r.label.clone().map_or(r.agent.name().to_owned(), |l| {
+                    format!("{} ({l})", r.agent.name())
+                })
+            };
+            s.push_str(&format!(
+                "\n### By area, sorted by gap ({} minus {}; biggest lead of {} first)\n\n| area | {} | {} | gap (points) | median s {} | median s {} |\n|---|---:|---:|---:|---:|---:|\n",
+                label(other),
+                label(base),
+                label(other),
+                label(base),
+                label(other),
+                label(base),
+                label(other)
+            ));
+            let mut rows: Vec<AreaRow> = areas
+                .into_iter()
+                .map(|a| {
+                    let b = area_rate(base, a);
+                    let o = area_rate(other, a);
+                    let gap = match (&b, &o) {
+                        (Some((rb, _)), Some((ro, _))) => Some(100.0 * (ro - rb)),
+                        _ => None,
+                    };
+                    let rate = |v: &Option<(f64, Figures)>| {
+                        v.as_ref().map_or("not run".into(), |(_, f)| f.rate())
+                    };
+                    let med = |v: &Option<(f64, Figures)>| {
+                        v.as_ref().map_or("-".into(), |(_, f)| f.median())
+                    };
+                    (a, gap, rate(&b), rate(&o), med(&b), med(&o))
+                })
+                .collect();
+            rows.sort_by(|p, q| {
+                q.1.unwrap_or(f64::NEG_INFINITY)
+                    .total_cmp(&p.1.unwrap_or(f64::NEG_INFINITY))
+                    .then(p.0.cmp(&q.0))
+            });
+            for (a, gap, rb, ro, mb, mo) in rows {
+                s.push_str(&format!(
+                    "| {} | {rb} | {ro} | {} | {mb} | {mo} |\n",
+                    name(a),
+                    gap.map_or("-".into(), |g| format!("{g:+.1}"))
+                ));
+            }
+        }
+        _ => {}
+    }
+    s
+}
+
+/// One row of the area table: area, gap, then the rates and medians of
+/// the base and the other agent.
+type AreaRow = (Option<Area>, Option<f64>, String, String, String, String);
+
 /// The report of one or two results files, given with the names to show.
 pub fn report(files: &[(String, CompareResults)]) -> Result<String, String> {
     if files.is_empty() || files.len() > 2 {
@@ -298,6 +400,31 @@ pub fn report(files: &[(String, CompareResults)]) -> Result<String, String> {
         "load average, 1 min",
         files.iter().map(|(_, r)| load(r)).collect(),
     );
+
+    s.push_str(&area_table(files));
+
+    s.push_str("\n### By difficulty\n\n");
+    header(&mut s, "difficulty");
+    let mut diffs: Vec<Option<u8>> = files
+        .iter()
+        .flat_map(|(_, r)| r.runs.iter().map(|x| x.difficulty))
+        .collect();
+    diffs.sort_unstable();
+    diffs.dedup();
+    for d in diffs {
+        let cells = files
+            .iter()
+            .map(|(_, r)| {
+                let f = Figures::of(r.runs.iter().filter(|x| x.difficulty == d));
+                format!("{}, median {} s", f.rate(), f.median())
+            })
+            .collect();
+        row(
+            &mut s,
+            &d.map_or("unrated".into(), |d| d.to_string()),
+            cells,
+        );
+    }
 
     s.push_str("\n### By category\n\n");
     header(&mut s, "category");

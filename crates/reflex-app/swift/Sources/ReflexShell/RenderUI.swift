@@ -103,6 +103,7 @@ enum RenderUI {
                 ("speech-off", false, "",
                  DisplayLine(text: "Speech: off (the speech helper stopped 3 times); typing works. Click to restart Reflex.",
                              style: .failure, hideAfter: nil, action: .restartReflex), false, .real, nil),
+                ("understood", false, "", line("Mute the sound", said: Said("make it quiet")), false, .real, nil),
                 ("which-one", false, "", line("Which one? 1. Archive (Inbox) or 2. Archive (Drafts)?"), false, .real, nil),
                 ("confirm-long", false, "", nil, false, .real,
                  ("Send the message \u{201C}Running ten minutes late, start without me and I will catch up\u{201D} to Alex in Messages?",
@@ -344,6 +345,23 @@ enum RenderUI {
                                     appName: { names[$0] }, change: { _ in }), "instructions-empty")
             row(InstructionsSection(settings: nil, runningApps: [], ownBundleId: nil,
                                     appName: { _ in nil }, change: { _ in }), "instructions-unknown")
+            row(SettingsRow(symbol: "checkmark.circle", tint: Color(red: 0.25, green: 0.62, blue: 0.40),
+                            title: SettingsText.pickAutoRunTitle, detail: SettingsText.pickAutoRunDetail) {
+                Toggle("", isOn: .constant(true)).toggleStyle(.switch).labelsHidden()
+            }, "pick-auto-run-on")
+            row(SettingsRow(symbol: "text.viewfinder", tint: Color(red: 0.35, green: 0.50, blue: 0.85),
+                            title: SettingsText.ocrLocateTitle, detail: SettingsText.ocrLocateDetail) {
+                Toggle("", isOn: .constant(false)).toggleStyle(.switch).labelsHidden()
+            }, "ocr-locate-off")
+            let prefNames = ["com.apple.iCal": "Calendar", "com.apple.Safari": "Safari"]
+            row(PreferencesSection(preferences: RememberedPreferences(
+                                       nicknames: ["cal": "com.apple.iCal"], defaults: ["browser": "com.apple.Safari"],
+                                       notes: ["prefer keyboard shortcuts"]),
+                                   engineKnown: true, appName: { prefNames[$0] }, forget: { _ in }), "preferences")
+            row(PreferencesSection(preferences: RememberedPreferences(), engineKnown: true, appName: { _ in nil },
+                                   forget: { _ in }), "preferences-empty")
+            row(PreferencesSection(preferences: nil, engineKnown: true, appName: { _ in nil }, forget: { _ in }),
+                "preferences-unknown")
             row(DestinationsSection(items: nil), "destinations-unknown")
             row(DestinationsSection(items: []), "destinations-empty")
             row(DestinationsSection(items: [

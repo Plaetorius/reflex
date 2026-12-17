@@ -49,6 +49,11 @@ pub enum WireLine {
     /// The goal predicate of the request, as written. Not yet parsed: the
     /// planner parses it and refuses one it cannot evaluate.
     Goal(String),
+    /// A request for a closer look at a region of the screen, as fractions
+    /// of the frame. Honoured only where frames may be sent (see
+    /// `PlannerConfig::allow_frames`); refused with a fixed message
+    /// otherwise.
+    Zoom(crate::frames::ZoomRegion),
 }
 
 /// A line of model output could not be used.
@@ -151,7 +156,7 @@ pub fn parse_line(line: &str) -> Result<WireLine, LineError> {
     if map.len() != 1 {
         let keys: Vec<&str> = map.keys().map(String::as_str).collect();
         return Err(LineError::Shape(detail(format!(
-            "expected one of action, goal, reply, annotate, done; got keys {keys:?}"
+            "expected one of action, goal, reply, annotate, zoom, done; got keys {keys:?}"
         ))));
     }
     let Some((key, value)) = map.into_iter().next() else {
@@ -169,6 +174,26 @@ pub fn parse_line(line: &str) -> Result<WireLine, LineError> {
             Value::String(s) => Ok(WireLine::Goal(s)),
             _ => Err(LineError::Shape("goal must be a predicate string".into())),
         },
+        "zoom" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Region {
+                x: f64,
+                y: f64,
+                width: f64,
+                height: f64,
+            }
+            serde_json::from_value::<Region>(value)
+                .map(|r| {
+                    WireLine::Zoom(crate::frames::ZoomRegion {
+                        x: r.x,
+                        y: r.y,
+                        width: r.width,
+                        height: r.height,
+                    })
+                })
+                .map_err(|e| LineError::Shape(detail(format!("zoom: {e}"))))
+        }
         "done" => match value {
             Value::Bool(true) => Ok(WireLine::Done),
             _ => Err(LineError::Shape("done must be true".into())),

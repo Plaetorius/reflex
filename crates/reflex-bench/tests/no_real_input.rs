@@ -125,6 +125,7 @@ fn the_manifest_has_no_platform_dependency() {
         "thiserror",
         // The comparison task file's parser.
         "serde_yaml_ng",
+        "regex",
     ];
     for d in &deps {
         assert!(allowed.contains(d), "unexpected dependency {d}");

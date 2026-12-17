@@ -94,6 +94,8 @@ open target/reflex-app/Reflex.app              # runs from the build folder; not
 
 - `NO_SPEECH=1` skips the speech helper. Reflex still starts and typed
   requests work; the menu shows speech as off.
+- `NO_OCR=1` builds the engine without screen capture (the `ocr` cargo
+  feature): `ocr_locate` is then not offered (see "Draw around").
 - `PROFILE=debug` builds a debug bundle. `bundle.sh` takes an output folder
   as its argument (default `target/reflex-app`).
 - To quit, choose Quit Reflex in its menu. That also stops the engine.
@@ -702,6 +704,7 @@ instructions: ""              # custom instructions for the planner (see "What t
 app_notes:                    # a note per app for the planner, by bundle id: com.apple.Notes: "..."
 plan_memory: false            # true: the planner sees the last few requests made in plan_apps apps (no slot values)
 pick_auto_run: true           # a safe model pick runs without "Did you mean ...?"; false: every pick asks
+ocr_locate: false             # true: "draw around ..." reads the front window's text when the tree has nothing (Screen Recording)
 act_early_stable_ms: 300      # how long the same match must hold on the words heard so far (a target value, not measured)
 speed_mode: balanced          # pause after each passed step: deliberate 0.6 s | balanced 0.15 s | fast none; checks unchanged
 background_mode: false        # true: real input acts inside the app (pointer and front app left alone) where it can
@@ -968,7 +971,7 @@ Engine to shell:
 | `pointer` | `x`, `y`, `w`, `h` (global screen points, origin top left of the main display), `action` (`press`/`click`), `label` (the control's title, or null) | a live step is about to press or click an on-screen control (see "The drawn cursor") |
 | `pointer_hide` | | the request that sent a `pointer` ended, whatever its outcome |
 | `automation` | `targets` [{`bundle_id`, `name`, `state` (`granted`/`denied`/`not_asked`/`unknown`)}] | answer to `check_automation` and `request_automation` (see "Automation") |
-| `settings` | `settings` {`keep_audio`, `log_text`, `menus_enabled`, `fallback_enabled`, `confirm_countdown_ms`, `show_cursor`, `learn_enabled`, `speed_mode`?, `background_mode`?, `tier2_enabled`? (only in a build with tier 2), `show_me`?, `sound_match_enabled`?, `act_early`?, `mic_device`?, `mic_muted`?, `hands_free`?, `instructions`?, `app_notes`? {bundle id: note}, `plan_memory`?, `pick_auto_run`?, `fallback_provider`?, `openai`? {`label`, `base_url`, `model`, `output`, `input_usd_per_mtok`, `output_usd_per_mtok`, `local`, `key_account`, `built_in`}, `recordings`?, `spend_today_usd`?, `spend_month_usd`?} | answer to `get_settings` and to every `set_setting`, applied or not: always the full state. `recordings` is the count of kept presses, the spend figures come from the spend guard's ledger; each is absent when it cannot be read |
+| `settings` | `settings` {`keep_audio`, `log_text`, `menus_enabled`, `fallback_enabled`, `confirm_countdown_ms`, `show_cursor`, `learn_enabled`, `speed_mode`?, `background_mode`?, `tier2_enabled`? (only in a build with tier 2), `show_me`?, `sound_match_enabled`?, `act_early`?, `mic_device`?, `mic_muted`?, `hands_free`?, `instructions`?, `app_notes`? {bundle id: note}, `plan_memory`?, `pick_auto_run`?, `preferences`? {`nicknames`, `defaults`, `notes`} (read only, see "Things to remember"), `ocr_locate`? (only in a build that can read the screen), `fallback_provider`?, `openai`? {`label`, `base_url`, `model`, `output`, `input_usd_per_mtok`, `output_usd_per_mtok`, `local`, `key_account`, `built_in`}, `recordings`?, `spend_today_usd`?, `spend_month_usd`?} | answer to `get_settings` and to every `set_setting`, applied or not: always the full state. `recordings` is the count of kept presses, the spend figures come from the spend guard's ledger; each is absent when it cannot be read |
 
 Shell to engine: `hello` {`protocol`} (optional), `typed` {`text`},
 `talk_down`, `talk_up`, `talk_cancel`, `speaking` {`on`} (see "Reflex's own voice"), `confirm` {`id`, `yes`},
@@ -1006,7 +1009,8 @@ is the same as `quit`.
 `fallback_enabled`, `show_cursor`, `learn_enabled`, `background_mode`,
 `show_me`, `sound_match_enabled`, `act_early`, `tier2_enabled` (only in a
 build with tier 2), `mic_muted`, `hands_free`, `plan_memory`,
-`pick_auto_run` (booleans),
+`pick_auto_run`, `ocr_locate` (only in a build with the `ocr` feature)
+(booleans),
 `mic_device` (a device id string, empty for
 the system default; one line, at most 256 bytes; applies at the next
 start), `speed_mode` (`deliberate`, `balanced` or `fast`), `confirm_countdown_ms` (a whole number,
@@ -1049,8 +1053,9 @@ no audio kept). Only then is the change applied, without a restart:
 - `mic_muted`, `hands_free`: at once, in the recognizer (Mac target).
   Hands-free that turns itself off (it could not record) is shown as off
   in `settings`, with a `notice`; the file keeps what the user chose.
-- `instructions`, `app_note`, `plan_memory`, `pick_auto_run`: between
-  requests (turning the memory off forgets it).
+- `instructions`, `app_note`, `plan_memory`, `pick_auto_run`,
+  `ocr_locate`: between requests (turning the memory off forgets it;
+  turning `ocr_locate` on warms the text recogniser once).
 - `fallback_provider` and the `openai_*` keys: the fallback is built again
   as at start (an `openai_*` change only while the provider is
   `openai_compatible`), with a `notice`.
@@ -1197,6 +1202,33 @@ other reads (`draw::LOCATE_MAX_DEPTH` 96 levels, 8000 elements, 200 rows
 a list, 3 s), as web and Electron windows nest far below the default 40
 levels.
 
+**Text on screen** (`ocr_locate`, off by default; `src/ocr_locate.rs`).
+When the tree has nothing that fits, and only then, the front window is
+captured once (ScreenCaptureKit through `reflex-ocr`, cut to the display
+it is mostly on), its text recognised on this Mac (Apple Vision), and the
+best match drawn round (`circle`, labelled with the user's own words). The
+picture is dropped right after recognition; neither it nor the text read
+is sent, logged or stored. Never for a socket request, never in a dry run,
+never for a window that shows a password field ("… and I don't read the
+screen while a password field is showing."). Without Screen Recording
+nothing is captured: "… Reading the text on screen needs the Screen
+Recording permission, which Reflex does not have, so nothing was read."
+The text in several places: "I see “…” in 2 places in Mail's window. Say
+a few more words of it." Not there either: "I can't find … in Mail: not in
+its front window, nor in the text on screen." The recogniser is warmed
+once at start when the setting is on (its first call is slow). The real
+capture exists only in a build with the `ocr` cargo feature
+(`scripts/bundle.sh` turns it on); without it the setting is not offered.
+Not yet run on a real screen.
+
+**Several displays.** Accessibility frames, `CGDisplayBounds` and the
+shell's drawings share one space: global points, origin top left of the
+main display, so a display to the left has negative x and one above
+negative y. An element is cut to the display it overlaps most
+(`locate::display_of`), and an arrow (`shapes::arrow_at`) comes from the
+side with room on that display, its tail kept on it. The pixel route
+(reflex-act) clicks at global points too, with no conversion.
+
 ### Drawing shapes
 
 "Put a box around the send button", "point an arrow at the search field",
@@ -1235,6 +1267,34 @@ dropped), as does Reflex speaking or practice; while a prompt is open
 hands-free words are dropped, so a confirmation is never answered
 hands-free. A run that cannot record turns hands-free off; the shell is
 told (`notice`, `settings`).
+
+### Things to remember (preferences)
+
+Typed or spoken, at the keyboard only, all on this machine with no model
+(`src/prefs.rs`, `Session::try_preference`):
+
+- "remember that diary means Calendar", "remember that call Calendar
+  'cal'": a nickname for an installed app. A request then says the app's name in its place
+  after an app word ("open diary", "switch to diary"), and the matcher
+  knows it.
+- "remember that my browser is Safari", "remember that when I say music
+  I mean Spotify", "remember that always open links in Safari": the
+  default app for `browser`, `music`, `mail` or `notes`,
+  used when a request names the category ("open my browser").
+- Anything else ("remember that I prefer short replies") is kept as text
+  and only passed to the planner below its custom instructions (same
+  rules as `instructions`).
+- "what do you remember" lists them; "forget that diary means Calendar"
+  (or "forget that diary") removes one, "forget everything you remember"
+  or "forget my preferences" all.
+
+They live in `preferences.yaml` next to `config.yaml` (written through a
+temporary file and a rename, owner-only; at most 50 nicknames and 20
+notes of 200 bytes). An unreadable file is left alone and none are used.
+`get_settings` lists them for the shell (read only); the engine socket
+never gets them, and a socket request to remember, list or forget is
+refused with fixed words ("Preferences are only available at the
+keyboard.").
 
 ### What the planner is told
 
@@ -1362,8 +1422,9 @@ messages carry fixed words only.
 | `mode`, `bye` | as they are |
 | everything else | withheld: `notice`, `heard`, `partial`, `corrected`, `spend`, `settings`, prompts, drawings, pointers, annotations, speech, permissions, destinations, practice |
 
-`get_settings` answers without `instructions`, `app_notes` and the key's
-Keychain account (`openai.key_account` empty).
+`get_settings` answers without `instructions`, `app_notes`,
+`preferences` and `mic_device`, and with `openai.label`,
+`openai.base_url` and `openai.key_account` empty.
 
 ### One engine at a time
 
@@ -1636,6 +1697,16 @@ swift test --package-path crates/reflex-app/swift --scratch-path target/reflex-a
   calendar, a tree deeper than the default limit, and partial matches.
   `tests/locate.rs` has the ranking, the tie
   rules, the answer to "Which one?" and the visibility geometry.
+- `tests/ocr_locate.rs`: the text-on-screen fallback with a
+  `FakeScreenSource` (a main display and one to the left) and a fake text
+  finder: drawn round when the tree has nothing, the capture cut to the
+  window's display, the label the user's words and the text read in no
+  event or record, off by default, no capture when the tree has it, no
+  Screen Recording, a password field, a socket request, a dry run, text
+  in several places or nowhere, a build without a screen, and the warm-up.
+- `tests/prefs.rs`: nicknames and default apps remembered, used, listed
+  and forgotten; free text; an unknown app; kept across starts; refused
+  over the socket with the file unchanged; an unreadable file left alone.
 - `tests/barge.rs`: barge-in with a fake app control and transcriber: a
   typed request replaces one waiting on its prompt (declined, nothing sent
   twice, `replaced` with what it delivered), a new press replaces one

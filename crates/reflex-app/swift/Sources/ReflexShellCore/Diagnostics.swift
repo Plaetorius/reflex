@@ -83,6 +83,7 @@ public struct DiagnosticsLog: Equatable, Sendable {
             case .progress: return "notice progress"
             case .found: return "notice found"
             case .learned: return "notice learned"
+            case .understood: return "notice understood"
             case .other: return MicrophoneLine.saysPermissionMissing(t) ? "notice microphone" : "notice"
             }
         case .mode(let m): return "mode \(m.rawValue)"

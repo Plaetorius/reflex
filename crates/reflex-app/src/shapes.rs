@@ -231,29 +231,43 @@ fn text_after_as(text: &str) -> Option<String> {
 }
 
 /// An arrow at `frame`: its tail (a point, as a frame with no size) to the
-/// left of the element when there is room, else to its right, and its head
-/// at the element's near edge. The shell moves both by the same amount when
-/// the element moves.
-pub fn arrow_at(frame: CircleFrame) -> (CircleFrame, (f64, f64)) {
+/// left of the element when there is room on its display, else to its
+/// right when there is, else on the side with more room; its head at the
+/// element's near edge. The tail stays on that display (`display`, global
+/// points, origin at the top left of the main display: a display to the
+/// left has a negative `x`, one above a negative `y`). `None`: the display
+/// is not known, and the left edge of the main display (`x` 0) is the only
+/// bound. The shell moves both by the same amount when the element moves.
+pub fn arrow_at(frame: CircleFrame, display: Option<CircleFrame>) -> (CircleFrame, (f64, f64)) {
     let mid = frame.y + frame.h / 2.0;
-    if frame.x >= ARROW_REACH + 10.0 {
-        let tail = CircleFrame {
-            x: frame.x - ARROW_REACH,
-            y: mid - ARROW_REACH / 2.0,
-            w: 0.0,
-            h: 0.0,
-        };
-        (tail, (frame.x, mid))
+    let need = ARROW_REACH + 10.0;
+    let edge = frame.x + frame.w;
+    let (left_room, right_room) = match display {
+        Some(d) => (frame.x - d.x, d.x + d.w - edge),
+        None => (frame.x, f64::INFINITY),
+    };
+    let left = left_room >= need || (right_room < need && left_room > right_room);
+    let (x, head) = if left {
+        (
+            frame.x - ARROW_REACH.min(left_room.max(0.0)),
+            (frame.x, mid),
+        )
     } else {
-        let edge = frame.x + frame.w;
-        let tail = CircleFrame {
-            x: edge + ARROW_REACH,
-            y: mid - ARROW_REACH / 2.0,
+        (edge + ARROW_REACH.min(right_room.max(0.0)), (edge, mid))
+    };
+    let mut y = mid - ARROW_REACH / 2.0;
+    if let Some(d) = display {
+        y = y.clamp(d.y, (d.y + d.h).max(d.y));
+    }
+    (
+        CircleFrame {
+            x,
+            y,
             w: 0.0,
             h: 0.0,
-        };
-        (tail, (edge, mid))
-    }
+        },
+        head,
+    )
 }
 
 #[cfg(test)]
@@ -314,12 +328,72 @@ mod tests {
             w: 80.0,
             h: 20.0,
         };
-        let (tail, head) = arrow_at(f);
+        let (tail, head) = arrow_at(f, None);
         assert!(tail.x < f.x);
         assert_eq!(head, (400.0, 110.0));
         let near = CircleFrame { x: 5.0, ..f };
-        let (tail, head) = arrow_at(near);
+        let (tail, head) = arrow_at(near, None);
         assert!(tail.x > near.x + near.w);
         assert_eq!(head, (85.0, 110.0));
+    }
+
+    /// Two displays: the main one, and one to its left (negative `x`) or
+    /// above it (negative `y`).
+    const MAIN: CircleFrame = CircleFrame {
+        x: 0.0,
+        y: 0.0,
+        w: 1440.0,
+        h: 900.0,
+    };
+    const LEFT: CircleFrame = CircleFrame {
+        x: -1920.0,
+        y: -180.0,
+        w: 1920.0,
+        h: 1080.0,
+    };
+    const ABOVE: CircleFrame = CircleFrame {
+        x: 0.0,
+        y: -1080.0,
+        w: 1920.0,
+        h: 1080.0,
+    };
+
+    #[test]
+    fn an_arrow_stays_on_the_display_of_its_element() {
+        let at = |x: f64, y: f64| CircleFrame {
+            x,
+            y,
+            w: 80.0,
+            h: 20.0,
+        };
+        let on = |tail: CircleFrame, d: CircleFrame| {
+            tail.x >= d.x && tail.x <= d.x + d.w && tail.y >= d.y && tail.y <= d.y + d.h
+        };
+        // In the middle of the display on the left: from its left, as on
+        // the main display (the old rule saw a negative x as "no room").
+        let mid_left = at(-1000.0, 300.0);
+        let (tail, head) = arrow_at(mid_left, Some(LEFT));
+        assert!(tail.x < mid_left.x && on(tail, LEFT), "{tail:?}");
+        assert_eq!(head, (-1000.0, 310.0));
+        // At the right edge of the left display: from its left still, never
+        // across onto the main display.
+        let edge = at(-85.0, 300.0);
+        let (tail, _) = arrow_at(edge, Some(LEFT));
+        assert!(on(tail, LEFT), "{tail:?}");
+        // At the left edge of the main display, a display to its left: from
+        // the right, on the main display.
+        let first = at(5.0, 300.0);
+        let (tail, head) = arrow_at(first, Some(MAIN));
+        assert!(tail.x > first.x + first.w && on(tail, MAIN), "{tail:?}");
+        assert_eq!(head, (85.0, 310.0));
+        // Near the top of the display above: the tail is not put on the
+        // display under it... nor above every display.
+        let top = at(500.0, -1078.0);
+        let (tail, _) = arrow_at(top, Some(ABOVE));
+        assert!(on(tail, ABOVE), "{tail:?}");
+        // Near the top of the main display, with a display above: stays on
+        // the main display.
+        let (tail, _) = arrow_at(at(500.0, 2.0), Some(MAIN));
+        assert!(on(tail, MAIN), "{tail:?}");
     }
 }

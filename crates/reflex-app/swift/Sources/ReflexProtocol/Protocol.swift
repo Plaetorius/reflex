@@ -150,6 +150,12 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
     public var appNotes: [String: String]?
     /// The planner sees the last few requests (`plan_memory`).
     public var planMemory: Bool?
+    /// Run a safe model pick without asking (`pick_auto_run`).
+    public var pickAutoRun: Bool?
+    /// Find text on screen when an element has no name (`ocr_locate`).
+    public var ocrLocate: Bool?
+    /// What the user asked Reflex to remember (`preferences`), read only.
+    public var preferences: RememberedPreferences?
     /// Who plans when no routine fits (`fallback_provider`); nil from an
     /// engine that does not say, or a provider this shell does not know.
     public var fallbackProvider: FallbackProvider?
@@ -180,6 +186,9 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         case instructions
         case appNotes = "app_notes"
         case planMemory = "plan_memory"
+        case pickAutoRun = "pick_auto_run"
+        case ocrLocate = "ocr_locate"
+        case preferences
         case fallbackProvider = "fallback_provider"
         case openai
         case recordings
@@ -193,7 +202,8 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
                 showMe: Bool? = nil, soundMatchEnabled: Bool? = nil, actEarly: Bool? = nil,
                 micDevice: String? = nil, micMuted: Bool? = nil, handsFree: Bool? = nil,
                 instructions: String? = nil, appNotes: [String: String]? = nil, planMemory: Bool? = nil,
-                fallbackProvider: FallbackProvider? = nil, openai: OpenAIServer? = nil, recordings: UInt64? = nil,
+                fallbackProvider: FallbackProvider? = nil, openai: OpenAIServer? = nil,
+                pickAutoRun: Bool? = nil, ocrLocate: Bool? = nil, preferences: RememberedPreferences? = nil, recordings: UInt64? = nil,
                 spendTodayUsd: Double? = nil, spendMonthUsd: Double? = nil) {
         self.showCursor = showCursor
         self.speedMode = speedMode
@@ -209,6 +219,9 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         self.instructions = instructions
         self.appNotes = appNotes
         self.planMemory = planMemory
+        self.pickAutoRun = pickAutoRun
+        self.ocrLocate = ocrLocate
+        self.preferences = preferences
         self.fallbackProvider = fallbackProvider
         self.openai = openai
         self.keepAudio = keepAudio
@@ -250,6 +263,9 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         instructions = try? c.decodeIfPresent(String.self, forKey: .instructions)
         appNotes = try? c.decodeIfPresent([String: String].self, forKey: .appNotes)
         planMemory = try? c.decodeIfPresent(Bool.self, forKey: .planMemory)
+        pickAutoRun = try? c.decodeIfPresent(Bool.self, forKey: .pickAutoRun)
+        ocrLocate = try? c.decodeIfPresent(Bool.self, forKey: .ocrLocate)
+        preferences = try? c.decodeIfPresent(RememberedPreferences.self, forKey: .preferences)
         fallbackProvider = (try? c.decodeIfPresent(String.self, forKey: .fallbackProvider))
             .flatMap { $0.flatMap(FallbackProvider.init(rawValue:)) }
         openai = try? c.decodeIfPresent(OpenAIServer.self, forKey: .openai)
@@ -285,6 +301,8 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
             notes[bundle] = text.isEmpty ? nil : text
             s.appNotes = notes
         case .planMemory(let v): s.planMemory = v
+        case .pickAutoRun(let v): s.pickAutoRun = v
+        case .ocrLocate(let v): s.ocrLocate = v
         case .fallbackProvider(let v): s.fallbackProvider = v
         case .openaiLabel(let v): s.openai?.label = v
         case .openaiBaseURL(let v): s.openai?.baseURL = v
@@ -334,6 +352,10 @@ public enum SettingChange: Equatable, Sendable {
     case appNote(bundleId: String, text: String)
     /// Settings, "Remember recent requests for the planner".
     case planMemory(Bool)
+    /// Settings, "Run what I clearly meant without asking".
+    case pickAutoRun(Bool)
+    /// Settings, "Find text on screen when an element has no name".
+    case ocrLocate(Bool)
     /// Settings, "Planner".
     case fallbackProvider(FallbackProvider)
     case openaiLabel(String)
@@ -366,6 +388,8 @@ public enum SettingChange: Equatable, Sendable {
         case .instructions: return "instructions"
         case .appNote: return "app_note"
         case .planMemory: return "plan_memory"
+        case .pickAutoRun: return "pick_auto_run"
+        case .ocrLocate: return "ocr_locate"
         case .fallbackProvider: return "fallback_provider"
         case .openaiLabel: return "openai_label"
         case .openaiBaseURL: return "openai_base_url"
@@ -375,6 +399,34 @@ public enum SettingChange: Equatable, Sendable {
         case .openaiOutputPrice: return "openai_output_usd_per_mtok"
         }
     }
+}
+
+/// What the user asked Reflex to remember (`settings.preferences`; the
+/// engine's `prefs::Preferences`). A missing or malformed part is empty.
+public struct RememberedPreferences: Decodable, Equatable, Sendable {
+    /// Nickname (lowercase words) → bundle id.
+    public var nicknames: [String: String]
+    /// Category (`browser`, `music`, `mail`, `notes`) → bundle id.
+    public var defaults: [String: String]
+    /// Anything else, as said.
+    public var notes: [String]
+
+    enum CodingKeys: String, CodingKey { case nicknames, defaults, notes }
+
+    public init(nicknames: [String: String] = [:], defaults: [String: String] = [:], notes: [String] = []) {
+        self.nicknames = nicknames
+        self.defaults = defaults
+        self.notes = notes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        nicknames = (try? c.decodeIfPresent([String: String].self, forKey: .nicknames)) ?? [:]
+        defaults = (try? c.decodeIfPresent([String: String].self, forKey: .defaults)) ?? [:]
+        notes = (try? c.decodeIfPresent([String].self, forKey: .notes)) ?? []
+    }
+
+    public var isEmpty: Bool { nicknames.isEmpty && defaults.isEmpty && notes.isEmpty }
 }
 
 /// Who plans when no routine fits (`fallback_provider`).
@@ -1269,7 +1321,7 @@ public enum ShellMessage: Equatable, Sendable {
             case .micDevice(let id): v = .string(id)
             case .instructions(let t), .openaiLabel(let t), .openaiBaseURL(let t), .openaiModel(let t): v = .string(t)
             case .appNote(let b, let t): v = .object(["bundle_id": b, "text": t])
-            case .planMemory(let b): v = .bool(b)
+            case .planMemory(let b), .pickAutoRun(let b), .ocrLocate(let b): v = .bool(b)
             case .fallbackProvider(let p): v = .string(p.rawValue)
             case .openaiOutput(let o): v = .string(o.rawValue)
             case .openaiInputPrice(let d), .openaiOutputPrice(let d): v = d.map { .decimal($0) } ?? .null

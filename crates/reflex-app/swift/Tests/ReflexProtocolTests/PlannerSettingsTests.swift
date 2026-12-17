@@ -56,3 +56,34 @@ final class PlannerSettingsTests: XCTestCase {
         XCTAssertEqual(s.applying(.fallbackProvider(.anthropic)).fallbackProvider, .anthropic)
     }
 }
+
+final class AutoRunOcrPreferencesTests: XCTestCase {
+    private let base = #""keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":true,"confirm_countdown_ms":15000"#
+
+    func testDecodedWhenPresentAbsentOtherwise() throws {
+        guard case .settings(let s) = try EngineMessage.decode(#"{"type":"settings","settings":{"# + base + #","pick_auto_run":true,"ocr_locate":false,"preferences":{"nicknames":{"cal":"com.apple.iCal"},"defaults":{"browser":"com.apple.Safari"},"notes":["prefer keyboard shortcuts"]}}}"#)
+        else { return XCTFail() }
+        XCTAssertEqual(s.pickAutoRun, true)
+        XCTAssertEqual(s.ocrLocate, false)
+        XCTAssertEqual(s.preferences, RememberedPreferences(nicknames: ["cal": "com.apple.iCal"],
+                                                            defaults: ["browser": "com.apple.Safari"],
+                                                            notes: ["prefer keyboard shortcuts"]))
+        // A part missing or malformed is empty; the rest still reads.
+        guard case .settings(let part) = try EngineMessage.decode(#"{"type":"settings","settings":{"# + base + #","preferences":{"notes":["x"],"defaults":7}}}"#)
+        else { return XCTFail() }
+        XCTAssertEqual(part.preferences, RememberedPreferences(notes: ["x"]))
+        guard case .settings(let old) = try EngineMessage.decode(#"{"type":"settings","settings":{"# + base + #","preferences":"x"}}"#)
+        else { return XCTFail() }
+        XCTAssertNil(old.pickAutoRun)
+        XCTAssertNil(old.ocrLocate)
+        XCTAssertNil(old.preferences)
+    }
+
+    func testEncoded() {
+        XCTAssertEqual(ShellMessage.setSetting(.pickAutoRun(false)).encoded(),
+                       #"{"key":"pick_auto_run","type":"set_setting","value":false}"#)
+        XCTAssertEqual(ShellMessage.setSetting(.ocrLocate(true)).encoded(),
+                       #"{"key":"ocr_locate","type":"set_setting","value":true}"#)
+        XCTAssertEqual(SettingChange.ocrLocate(true).key, "ocr_locate")
+    }
+}

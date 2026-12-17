@@ -294,6 +294,11 @@ pub struct PlanContext<'a> {
     pub instructions: Option<&'a CustomInstructions>,
     /// Recent requests.
     pub memory: Option<&'a ShortMemory>,
+    /// The pixel route is on for this request: the pointer gestures
+    /// `pointer_click`, `drag` and `stroke` are offered in the turn and
+    /// accepted by the validator. False by default: they are not mentioned
+    /// and any such step is refused.
+    pub pointer: bool,
 }
 
 #[cfg(test)]

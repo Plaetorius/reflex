@@ -3,10 +3,10 @@
 
 use reflex_bench::compare::report::{report, Figures};
 use reflex_bench::compare::run::{
-    run, AgentKind, AgentStatus, CompareResults, FailureKind, Host, RunConfig, RunRecord,
-    StopReason, SCHEMA,
+    run, AgentKind, AgentOutput, AgentStatus, CompareResults, FailureKind, Host, Poll, RunConfig,
+    RunRecord, StopReason, SCHEMA,
 };
-use reflex_bench::compare::tasks::{Category, CompareFile, Step};
+use reflex_bench::compare::tasks::{Area, Category, CompareFile, FileCheck, Step};
 use reflex_bench::provenance::{Commit, LoadRecord, Machine};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -29,6 +29,8 @@ struct Behaviour {
     setup_fails: bool,
     /// The cleanup fails.
     cleanup_fails: bool,
+    /// What the agent prints once its check would hold.
+    says: &'static str,
 }
 
 #[derive(Default)]
@@ -59,6 +61,13 @@ impl FakeHost {
 
     /// The behaviour of the task whose check is being read: the one
     /// started, or the next one (found through the predicate's text).
+    fn holds_now(&self, key: &str) -> bool {
+        match self.current {
+            Some((b, t0)) if !self.stopped => b.true_after.is_some_and(|a| self.clock - t0 >= a),
+            _ => self.pending(key).true_before,
+        }
+    }
+
     fn pending(&self, predicate: &str) -> Behaviour {
         self.behaviours
             .iter()
@@ -143,6 +152,31 @@ impl Host for FakeHost {
             .map(|(_, c)| c)
             .sum())
     }
+    fn files(&mut self, checks: &[FileCheck]) -> Result<bool, String> {
+        self.log.push("files".into());
+        let key = checks.first().map(|c| c.path.clone()).unwrap_or_default();
+        Ok(self.holds_now(&key))
+    }
+    fn output_so_far(&mut self) -> String {
+        match self.current {
+            Some((b, _)) if self.holds_now("") => b.says.to_owned(),
+            _ => String::new(),
+        }
+    }
+    fn take_output(&mut self) -> AgentOutput {
+        let says = match self.current {
+            Some((b, _)) if b.true_after.is_some() => b.says.to_owned(),
+            _ => String::new(),
+        };
+        AgentOutput {
+            stdout: format!("{says}\nkey sk-abcdefghijklmnop1234\n").into_bytes(),
+            stderr: b"Authorization: Bearer abcdefghijklmnopqrstuv\n".to_vec(),
+            exit_code: Some(0),
+        }
+    }
+    fn snapshot(&mut self, app: &str) -> Option<String> {
+        Some(format!("tree of {app}"))
+    }
 }
 
 /// Two tasks. Each task's setup and cleanup name the task so a behaviour
@@ -219,7 +253,7 @@ fn empty(agent: AgentKind) -> CompareResults {
 
 fn go(host: &mut FakeHost, c: &RunConfig) -> Result<CompareResults, String> {
     let mut seen = 0;
-    run(&file(), c, host, empty(c.agent), &mut |r| {
+    run(&file(), c, host, empty(c.agent), None, &mut |r| {
         seen += 1;
         assert_eq!(r.runs.len(), seen, "after_each sees every run once");
     })
@@ -523,7 +557,7 @@ fn outside_d29_tasks_run_only_when_allowed() {
     let mut c = config(AgentKind::External);
     c.timeout = Duration::from_millis(250);
     c.settle = Duration::from_millis(0);
-    let r = run(&f, &c, &mut host, empty(c.agent), &mut |_| {}).unwrap();
+    let r = run(&f, &c, &mut host, empty(c.agent), None, &mut |_| {}).unwrap();
     assert!(r.runs.iter().all(|x| !x.task.starts_with("settings-")));
     assert!(!host
         .log
@@ -535,6 +569,7 @@ fn outside_d29_tasks_run_only_when_allowed() {
         &c,
         &mut FakeHost::default(),
         empty(c.agent),
+        None,
         &mut |_| {},
     )
     .unwrap();
@@ -553,6 +588,18 @@ fn rec(task: &str, cat: Category, ok: bool, secs: Option<f64>, cost: Option<f64>
         overhead_usd: 0.0,
         failure: (!ok).then_some(FailureKind::Timeout),
         cleanup_ok: true,
+        area: None,
+        difficulty: None,
+        app: String::new(),
+        request: String::new(),
+        setup_start_ms: None,
+        setup_end_ms: None,
+        agent_start_ms: None,
+        agent_exit_ms: None,
+        first_true_ms: None,
+        polls: Vec::new(),
+        exit_code: None,
+        artifacts: None,
     }
 }
 
@@ -649,4 +696,547 @@ fn results_round_trip_and_hold_no_absolute_path() {
     assert_eq!(back, r);
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(!text.contains(&home));
+}
+
+// ---------------------------------------------------------------- phase 2/3
+
+use reflex_bench::compare::cli::{self, Opts, RunRequest};
+use reflex_bench::compare::rundir::{self, Loaded};
+use std::path::{Path, PathBuf};
+
+/// Three tagged tasks: a tree check, an expected answer, a file check.
+const TAGGED: &str = r#"
+tasks:
+  - id: alpha
+    app: com.apple.Notes
+    category: no_model
+    area: known_command
+    difficulty: 1
+    request: "alpha Bench {mark}"
+    setup:
+      - open: com.apple.Notes
+    check: 'value(role=TextArea) contains "alpha {mark}"'
+    cleanup:
+      - leave: "alpha note {mark}"
+  - id: beta
+    app: com.apple.iCal
+    category: needs_planning
+    area: question
+    difficulty: 2
+    request: "beta which view is this"
+    setup:
+      - open: com.apple.iCal
+    expect_output: '(?i)\bmonth\b'
+    cleanup:
+      - wait_ms: 0
+  - id: gamma
+    app: com.apple.finder
+    category: needs_planning
+    area: drag
+    difficulty: 3
+    request: "gamma drag it into Bench box {mark} in Reflex Bench"
+    setup:
+      - bench_dir: "Bench box {mark}"
+      - bench_file: {path: "Bench it {mark}.txt", text: "it"}
+    files:
+      - path: "Bench box {mark}/Bench it {mark}.txt"
+        contains: "it"
+    cleanup:
+      - remove_bench: "Bench box {mark}"
+      - remove_bench: "Bench it {mark}.txt"
+"#;
+
+fn tagged() -> CompareFile {
+    CompareFile::parse(TAGGED).unwrap()
+}
+
+fn answers() -> Behaviour {
+    Behaviour {
+        says: "reply: it is on the month view",
+        ..ok_quickly()
+    }
+}
+
+fn all_ok() -> FakeHost {
+    FakeHost::default()
+        .behave("alpha", ok_quickly())
+        .behave("beta", answers())
+        .behave("gamma", ok_quickly())
+}
+
+#[test]
+fn expected_output_and_file_checks_decide_success() {
+    let c = config(AgentKind::Reflex);
+    let mut host = all_ok();
+    let r = run(&tagged(), &c, &mut host, empty(c.agent), None, &mut |_| {}).unwrap();
+    assert_eq!(r.runs.len(), 3);
+    assert!(r.runs.iter().all(|x| x.success), "{:?}", r.runs);
+    // The file task is checked through the host's file reader, not a tree.
+    assert!(host.log.iter().any(|l| l == "files"));
+    // Each record carries its tags, request and timeline.
+    let g = &r.runs[2];
+    assert_eq!(g.area, Some(Area::Drag));
+    assert_eq!(g.difficulty, Some(3));
+    assert!(g.request.starts_with("gamma drag it into Bench box R1-"));
+    assert!(g.setup_end_ms <= g.agent_start_ms);
+    assert_eq!(g.polls.first().and_then(|p| p.holds), Some(false));
+    assert!(g.first_true_ms.is_some());
+
+    // An agent that never says the answer fails the question task.
+    let mut host = FakeHost::default().behave(
+        "beta",
+        Behaviour {
+            says: "reply: no idea",
+            ..ok_quickly()
+        },
+    );
+    let r = run(&tagged(), &c, &mut host, empty(c.agent), None, &mut |_| {}).unwrap();
+    assert!(!r.runs[1].success);
+}
+
+#[test]
+fn only_and_difficulty_filter_and_resume_skips_what_ran() {
+    let mut c = config(AgentKind::Reflex);
+    c.only = Some(vec!["gamma".into(), "alpha".into()]);
+    let r = run(
+        &tagged(),
+        &c,
+        &mut all_ok(),
+        empty(c.agent),
+        None,
+        &mut |_| {},
+    )
+    .unwrap();
+    let ids: Vec<&str> = r.runs.iter().map(|x| x.task.as_str()).collect();
+    assert_eq!(ids, vec!["alpha", "gamma"], "file order is kept");
+    c.only = Some(vec!["nope".into()]);
+    assert!(run(
+        &tagged(),
+        &c,
+        &mut all_ok(),
+        empty(c.agent),
+        None,
+        &mut |_| {}
+    )
+    .is_err());
+    c.only = None;
+    c.difficulty = Some(2);
+    let r = run(
+        &tagged(),
+        &c,
+        &mut all_ok(),
+        empty(c.agent),
+        None,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(r.runs.len(), 1);
+    assert_eq!(r.runs[0].task, "beta");
+
+    // Resume: runs already recorded are not run again.
+    c.difficulty = None;
+    let mut first = empty(c.agent);
+    first.runs = r.runs.clone();
+    let mut host = all_ok();
+    let r = run(&tagged(), &c, &mut host, first, None, &mut |_| {}).unwrap();
+    assert_eq!(r.runs.len(), 3);
+    assert!(!host.log.iter().any(|l| l.starts_with("start beta")));
+    assert!(host.log.iter().any(|l| l.starts_with("start alpha")));
+}
+
+fn opts(tasks: &Path, extra: &[&str]) -> Opts {
+    let mut v: Vec<String> = [
+        "--agent",
+        "external",
+        "--external-cmd",
+        "freefall-test {request}",
+        "--check-cmd",
+        "checker {app} {predicate}",
+        "--i-am-at-the-keyboard",
+        "--budget-usd",
+        "1",
+        "--external-cost-usd",
+        "0.01",
+        "--timeout-s",
+        "5",
+        "--poll-ms",
+        "250",
+        "--settle-ms",
+        "500",
+        "--external-commit",
+        "abc123",
+        "--models",
+        "model-a, model-b",
+    ]
+    .map(String::from)
+    .to_vec();
+    v.push("--tasks".into());
+    v.push(tasks.display().to_string());
+    v.extend(extra.iter().map(|s| s.to_string()));
+    Opts::parse(v).unwrap()
+}
+
+/// A finished run directory of the tagged tasks.
+fn run_dir(root: &Path, name: &str, host: &mut FakeHost, extra: &[&str]) -> PathBuf {
+    let tasks = root.join("tagged.yaml");
+    if !tasks.exists() {
+        std::fs::write(&tasks, TAGGED).unwrap();
+    }
+    let o = opts(&tasks, extra);
+    let s = cli::setup(&o).unwrap();
+    let dir = root.join(name);
+    cli::run_into_dir(
+        RunRequest {
+            setup: &s,
+            opts: &o,
+            run_dir: &dir,
+            resume: false,
+            parent: None,
+            out: None,
+        },
+        host,
+        &mut |_| {},
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn a_run_directory_holds_manifest_runs_and_masked_artifacts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = run_dir(tmp.path(), "a", &mut all_ok(), &[]);
+    let d = Loaded::read(&dir).unwrap();
+    let m = &d.manifest;
+    assert_eq!(m.agent, AgentKind::External);
+    assert_eq!(m.agent_command, vec!["freefall-test", "{request}"]);
+    assert_eq!(m.models, vec!["model-a", "model-b"]);
+    assert_eq!(m.external_commit.as_deref(), Some("abc123"));
+    assert_eq!(
+        m.tasks_sha256,
+        reflex_bench::compare::sha256::hex(TAGGED.as_bytes())
+    );
+    assert!(m.finished_unix_ms >= m.started_unix_ms);
+    assert!((m.spent_usd - 0.03).abs() < 1e-9, "{}", m.spent_usd);
+    assert!(!m.args.iter().any(|a| a == "--i-am-at-the-keyboard"));
+    assert_eq!(d.runs.len(), 3);
+    let a = dir.join(d.runs[1].artifacts.as_ref().unwrap());
+    let out = std::fs::read_to_string(a.join("stdout.txt")).unwrap();
+    assert!(out.contains("month view"), "{out}");
+    assert!(
+        out.contains("sk-***") && !out.contains("abcdefghijklmnop1234"),
+        "{out}"
+    );
+    let err = std::fs::read_to_string(a.join("stderr.txt")).unwrap();
+    assert!(!err.contains("abcdefghijklmnopqrstuv"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(a.join("snapshot-before.txt")).unwrap(),
+        "tree of com.apple.iCal"
+    );
+    assert!(dir.join(rundir::RESULTS).is_file());
+    assert_eq!(
+        std::fs::read_to_string(dir.join(rundir::TASKS_COPY)).unwrap(),
+        TAGGED
+    );
+    // A second run into the same directory is refused without --resume.
+    let o = opts(&tmp.path().join("tagged.yaml"), &[]);
+    let s = cli::setup(&o).unwrap();
+    let again = cli::run_into_dir(
+        RunRequest {
+            setup: &s,
+            opts: &o,
+            run_dir: &dir,
+            resume: false,
+            parent: None,
+            out: None,
+        },
+        &mut all_ok(),
+        &mut |_| {},
+    );
+    assert!(again.unwrap_err().contains("--resume"));
+    // With it, nothing is run again.
+    let mut host = all_ok();
+    let r = cli::run_into_dir(
+        RunRequest {
+            setup: &s,
+            opts: &o,
+            run_dir: &dir,
+            resume: true,
+            parent: None,
+            out: None,
+        },
+        &mut host,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(r.runs.len(), 3);
+    assert!(!host.log.iter().any(|l| l.starts_with("start")));
+    assert!(rundir::audit(&dir).is_empty(), "{:?}", rundir::audit(&dir));
+}
+
+#[test]
+fn a_refused_run_makes_no_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tasks = tmp.path().join("t.yaml");
+    std::fs::write(&tasks, TAGGED).unwrap();
+    let mut o = opts(&tasks, &[]);
+    o.options.retain(|(k, _)| k != "i-am-at-the-keyboard");
+    let s = cli::setup(&o).unwrap();
+    let dir = tmp.path().join("never");
+    let e = cli::run_into_dir(
+        RunRequest {
+            setup: &s,
+            opts: &o,
+            run_dir: &dir,
+            resume: false,
+            parent: None,
+            out: None,
+        },
+        &mut all_ok(),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(e.contains("--i-am-at-the-keyboard"), "{e}");
+    assert!(!dir.exists());
+}
+
+#[test]
+fn audit_finds_each_kind_of_problem() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = run_dir(tmp.path(), "a", &mut all_ok(), &[]);
+    assert!(rundir::audit(&dir).is_empty());
+    let has = |needle: &str| {
+        let p = rundir::audit(&dir);
+        assert!(p.iter().any(|x| x.contains(needle)), "{needle}: {p:?}");
+    };
+
+    // A changed task copy.
+    std::fs::write(
+        dir.join(rundir::TASKS_COPY),
+        format!("{TAGGED}\n# edited\n"),
+    )
+    .unwrap();
+    has("SHA-256");
+    std::fs::write(dir.join(rundir::TASKS_COPY), TAGGED).unwrap();
+
+    // A missing artifact.
+    let d = Loaded::read(&dir).unwrap();
+    let a = dir.join(d.runs[0].artifacts.as_ref().unwrap());
+    std::fs::remove_file(a.join("stdout.txt")).unwrap();
+    has("stdout.txt is missing");
+
+    // A run that started before its setup ended, and a success with no
+    // false reading before the request.
+    let runs = std::fs::read_to_string(dir.join(rundir::RUNS)).unwrap();
+    let mut recs: Vec<RunRecord> = runs
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    recs[1].setup_end_ms = recs[1].agent_start_ms.map(|t| t + 5);
+    recs[2].polls = vec![Poll {
+        at_ms: recs[2].agent_start_ms.unwrap() + 10,
+        holds: Some(true),
+    }];
+    recs[2].cost_usd = Some(5.0);
+    let text: String = recs
+        .iter()
+        .map(|r| serde_json::to_string(r).unwrap() + "\n")
+        .collect();
+    std::fs::write(dir.join(rundir::RUNS), text).unwrap();
+    has("before setup ended");
+    has("false before the request");
+    has("over the budget");
+
+    // No manifest at all.
+    std::fs::remove_file(dir.join(rundir::MANIFEST)).unwrap();
+    has("manifest.json");
+}
+
+#[test]
+fn triage_diff_and_rerun_between_two_run_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    // A: alpha fails; B: gamma fails.
+    let mut ha = all_ok().behave("alpha", Behaviour::default());
+    let a = run_dir(tmp.path(), "a", &mut ha, &[]);
+    let mut hb = all_ok().behave("gamma", Behaviour::default());
+    let b = run_dir(tmp.path(), "b", &mut hb, &["--label", "other"]);
+    let (la, lb) = (Loaded::read(&a).unwrap(), Loaded::read(&b).unwrap());
+
+    let t = rundir::triage(&la, Some(&lb));
+    assert!(t.contains("| timeout | 1 |"), "{t}");
+    assert!(t.contains("| known_command | 1 |"), "{t}");
+    let a_won = t.split("## external passed, other failed").nth(1).unwrap();
+    assert!(a_won.contains("`gamma`"), "{t}");
+    let b_won = t.split("## other passed, external failed").nth(1).unwrap();
+    assert!(b_won.contains("`alpha`"), "{t}");
+    assert!(t.contains("artifacts/alpha-1"), "{t}");
+
+    let diff = rundir::diff_tasks(&la.runs, &lb.runs);
+    assert_eq!(diff["alpha"].0, rundir::Change::Fixed);
+    assert_eq!(diff["gamma"].0, rundir::Change::Regressed);
+    assert_eq!(diff["beta"].0, rundir::Change::StillPassing);
+    let md = rundir::diff(&la, &lb);
+    assert!(
+        md.contains("- fixed: 1") && md.contains("- regressed: 1"),
+        "{md}"
+    );
+
+    // Rerun of A's failures: same task copy, only the failed id, the
+    // parent's options without the one-off flags.
+    let ro = cli::rerun_opts(&la, true, &Opts::default()).unwrap();
+    assert_eq!(ro.get("only"), Some("alpha"));
+    assert_eq!(ro.get("agent"), Some("external"));
+    assert!(!ro.flag("i-am-at-the-keyboard"));
+    assert!(ro.get("tasks").unwrap().ends_with(rundir::TASKS_COPY));
+    // Switching the agent drops the external command.
+    let extra = Opts::parse(["--agent", "reflex"].map(String::from)).unwrap();
+    let ro2 = cli::rerun_opts(&la, true, &extra).unwrap();
+    assert_eq!(ro2.get("agent"), Some("reflex"));
+    assert_eq!(ro2.get("external-cmd"), None);
+    assert!(cli::rerun_opts(&la, false, &Opts::default()).is_err());
+
+    // The rerun itself, into a new directory with its parent recorded.
+    let mut ro = ro;
+    ro.options.push(("i-am-at-the-keyboard".into(), None));
+    let s = cli::setup(&ro).unwrap();
+    let child = tmp.path().join("child");
+    let r = cli::run_into_dir(
+        RunRequest {
+            setup: &s,
+            opts: &ro,
+            run_dir: &child,
+            resume: false,
+            parent: Some(la.name()),
+            out: None,
+        },
+        &mut all_ok(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(r.runs.len(), 1);
+    let lc = Loaded::read(&child).unwrap();
+    assert_eq!(lc.manifest.parent, Some(la.name()));
+    assert_eq!(lc.manifest.tasks_sha256, la.manifest.tasks_sha256);
+}
+
+#[test]
+fn exported_cases_load_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = run_dir(tmp.path(), "a", &mut all_ok(), &[]);
+    let out = tmp.path().join("cases");
+    let d = Loaded::read(&dir).unwrap();
+    assert_eq!(rundir::export_cases(&d, &out).unwrap(), 3);
+    let cases = rundir::load_cases(&out).unwrap();
+    assert_eq!(cases.len(), 3);
+    let g = cases.iter().find(|c| c.task == "gamma").unwrap();
+    assert_eq!(g.area, Some(Area::Drag));
+    assert!(g.files[0].path.starts_with("Bench box "));
+    assert!(!g.files[0].path.contains("{mark}"));
+    assert_eq!(
+        g.before_snapshot.as_deref(),
+        Some("tree of com.apple.finder")
+    );
+    assert!(g.outcome.success);
+    let b = cases.iter().find(|c| c.task == "beta").unwrap();
+    assert_eq!(b.expect_output.as_deref(), Some("(?i)\\bmonth\\b"));
+    // A case of another schema is refused.
+    let text = std::fs::read_to_string(out.join(format!("{}.json", g.id))).unwrap();
+    std::fs::write(
+        out.join("zz.json"),
+        text.replace("\"schema\": 1", "\"schema\": 9"),
+    )
+    .unwrap();
+    assert!(rundir::load_cases(&out).is_err());
+}
+
+fn tagged_rec(task: &str, area: Area, diff: u8, ok: bool) -> RunRecord {
+    RunRecord {
+        area: Some(area),
+        difficulty: Some(diff),
+        ..rec(
+            task,
+            Category::NeedsPlanning,
+            ok,
+            ok.then_some(2.0),
+            Some(0.0),
+        )
+    }
+}
+
+#[test]
+fn the_area_table_puts_the_biggest_external_lead_first() {
+    let mut reflex = empty(AgentKind::Reflex);
+    reflex.runs = vec![
+        tagged_rec("d", Area::Drag, 3, false),
+        tagged_rec("k", Area::KnownCommand, 1, true),
+        tagged_rec("q", Area::Question, 2, true),
+        tagged_rec("v", Area::VagueWording, 2, false),
+    ];
+    let mut ext = empty(AgentKind::External);
+    ext.runs = vec![
+        tagged_rec("d", Area::Drag, 3, true),
+        tagged_rec("k", Area::KnownCommand, 1, false),
+        tagged_rec("q", Area::Question, 2, true),
+        tagged_rec("v", Area::VagueWording, 2, false),
+    ];
+    // Ties (vague_wording and question, both 0) keep the area order. Either order of files gives the same table: Reflex is the base.
+    for files in [
+        vec![
+            ("r".to_owned(), reflex.clone()),
+            ("e".to_owned(), ext.clone()),
+        ],
+        vec![
+            ("e".to_owned(), ext.clone()),
+            ("r".to_owned(), reflex.clone()),
+        ],
+    ] {
+        let md = report(&files).unwrap();
+        let at = |s: &str| md.find(s).unwrap_or_else(|| panic!("{s}: {md}"));
+        assert!(md.contains("external minus reflex"), "{md}");
+        assert!(
+            md.contains("| drag | 0 of 1 (0.0%) | 1 of 1 (100.0%) | +100.0 |"),
+            "{md}"
+        );
+        assert!(at("| drag |") < at("| vague_wording |"));
+        assert!(at("| vague_wording |") < at("| question |"));
+        assert!(at("| question |") < at("| known_command |"));
+        assert!(md.contains("| known_command | 1 of 1 (100.0%) | 0 of 1 (0.0%) | -100.0 |"));
+        // By difficulty: 2 is one of two for each.
+        assert!(md.contains("### By difficulty"), "{md}");
+        let by_d = md.split("### By difficulty").nth(1).unwrap();
+        assert!(by_d.contains("| 2 | 1 of 2 (50.0%)"), "{md}");
+    }
+    // One file: the weakest area first.
+    let md = report(&[("r".into(), reflex)]).unwrap();
+    let w = md.split("### By area (weakest first)").nth(1).unwrap();
+    assert!(w.find("| drag |").unwrap() < w.find("| known_command |").unwrap());
+}
+
+#[test]
+fn a_report_of_run_directories_shows_no_absolute_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = run_dir(tmp.path(), "a", &mut all_ok(), &[]);
+    let md = cli::report(std::slice::from_ref(&a)).unwrap();
+    let abs = tmp.path().canonicalize().unwrap();
+    for p in [tmp.path(), abs.as_path()] {
+        assert!(!md.contains(&p.display().to_string()), "{md}");
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/nonexistent-home".into());
+    assert!(!md.contains(&home), "{md}");
+    assert!(md.contains("### By area"), "{md}");
+    // Triage and diff print shortened paths as well.
+    let d = Loaded::read(&a).unwrap();
+    let t = rundir::triage(&d, None) + &rundir::diff(&d, &d);
+    assert!(!t.contains(&tmp.path().display().to_string()), "{t}");
+}
+
+#[test]
+fn the_hundred_tasks_plan_cleanly() {
+    let f = CompareFile::parse(reflex_bench::compare::tasks::HUNDRED).unwrap();
+    let mut c = RunConfig::new(AgentKind::External);
+    c.tasks_name = reflex_bench::compare::tasks::HUNDRED_NAME.into();
+    let plan = reflex_bench::compare::run::plan(&f, &c);
+    assert!(plan.contains("100"), "{plan}");
+    for t in &f.tasks {
+        assert!(plan.contains(&t.id), "{}", t.id);
+    }
 }

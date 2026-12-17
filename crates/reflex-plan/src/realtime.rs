@@ -61,6 +61,14 @@ impl RealtimePlanner {
         self
     }
 
+    /// Uses this source for closer looks (`{"zoom": ...}` lines). Without
+    /// one, a zoom is answered with a fixed "no capture is available".
+    /// Frames rules apply to every closer look as to any frame.
+    pub fn with_zoom_source(mut self, source: Arc<dyn crate::frames::ZoomSource>) -> Self {
+        self.core.zoom = Some(source);
+        self
+    }
+
     /// Opens the warm session at PREPARE time, on a partial transcript,
     /// before the request is known. It sends the fixed session setup (the
     /// system prompt) and nothing of the request: no text, audio, tree or

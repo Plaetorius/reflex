@@ -153,6 +153,17 @@ public enum SettingsText {
         "Picks between close matches on this Mac. Uses memory: it loads a model of about 1.4 to 3.1 GB "
         + "(file size). Off by default."
 
+    public static let pickAutoRunTitle = "Run what I clearly meant without asking"
+    public static let pickAutoRunDetail =
+        "Only undoable commands with no risky step run at once; anything else still asks. On by default."
+    public static let ocrLocateTitle = "Find text on screen when an element has no name"
+    public static let ocrLocateDetail =
+        "Reads the screen on this Mac only, and needs Screen Recording. Nothing is sent or stored. Off by default."
+    public static let preferencesTitle = "Preferences Reflex remembers"
+    public static let preferencesEmpty = "Nothing remembered yet."
+    public static let preferencesUnknown = "This engine does not report what it remembers."
+
+
     /// The menu's and Settings' item.
     public static let muteTitle = "Mute microphone"
     /// Under "Mute microphone".
@@ -225,6 +236,56 @@ public enum DestinationsText {
     public static func note(_ items: [Destination]?) -> String? {
         guard let items else { return unknown }
         return items.isEmpty ? empty : nil
+    }
+}
+
+/// One remembered preference as Settings lists it, with the typed request
+/// that forgets it (a form the engine's `prefs::forget` takes: "forget that
+/// <nickname>", "forget that <category>", "forget that <note as said>").
+public struct PreferenceRow: Equatable, Sendable, Identifiable {
+    public enum Kind: Equatable, Sendable { case nickname, defaultApp, note }
+    public let id: String
+    public let kind: Kind
+    public let text: String
+    public let forget: ShellMessage
+}
+
+public enum PreferencesList {
+    /// The engine's categories, in its order, with their names.
+    static let categories: [(key: String, name: String)] = [
+        ("browser", "Browser"), ("music", "Music"), ("mail", "Mail"), ("notes", "Notes"),
+    ]
+
+    private static func forget(_ words: String) -> ShellMessage {
+        .typed("forget that " + words.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// Nicknames ("\u{201C}cal\u{201D} means Calendar"), then default apps
+    /// ("Browser: Safari"), then notes as said. `appName` names a bundle id
+    /// (the bundle id is shown when it gives none).
+    public static func rows(_ p: RememberedPreferences?, appName: (String) -> String?) -> [PreferenceRow] {
+        guard let p else { return [] }
+        var rows: [PreferenceRow] = []
+        for (nick, bundle) in p.nicknames.sorted(by: { $0.key < $1.key }) {
+            let n = nick.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !n.isEmpty else { continue }
+            rows.append(PreferenceRow(id: "nickname:" + n, kind: .nickname,
+                                      text: "\u{201C}\(n)\u{201D} means \(appName(bundle) ?? bundle)", forget: forget(n)))
+        }
+        let known = Set(categories.map(\.key))
+        let ordered = categories.filter { p.defaults[$0.key] != nil }
+            + p.defaults.keys.filter { !known.contains($0) }.sorted().map { ($0, $0.prefix(1).uppercased() + $0.dropFirst()) }
+        for (key, name) in ordered {
+            guard let bundle = p.defaults[key] else { continue }
+            rows.append(PreferenceRow(id: "default:" + key, kind: .defaultApp,
+                                      text: "\(name): \(appName(bundle) ?? bundle)", forget: forget(key)))
+        }
+        for (i, note) in p.notes.enumerated() {
+            let t = note.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { continue }
+            rows.append(PreferenceRow(id: "note:\(i):" + t, kind: .note, text: t, forget: forget(t)))
+        }
+        return rows
     }
 }
 

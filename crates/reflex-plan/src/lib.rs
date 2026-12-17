@@ -38,6 +38,7 @@ mod scripted;
 pub mod spoken;
 mod text;
 mod trace;
+pub mod tree_budget;
 mod validate;
 pub mod vocabulary;
 pub mod wire;
@@ -49,11 +50,12 @@ pub use context::{
 };
 pub use destinations::{destinations, DataFlowConfig, DataKind, Destination, ProviderSetting};
 pub use engine::{
-    has_secure_field, session_config, usage_diff, FrameRefusal, FrameSent, PlanStats, PlannerConfig,
+    has_secure_field, session_config, usage_diff, FrameRefusal, FrameSent, PlanStats,
+    PlannerConfig, MAX_ZOOMS,
 };
 pub use frames::{
     fingerprint, zoom_frame, zoom_rect, zoomed_size, ChangeGate, GatedObserver, PixelRect,
-    ZoomError, ZoomRegion, DEFAULT_MAX_SIDE, RAW_FORMATS,
+    ZoomError, ZoomRegion, ZoomSource, DEFAULT_MAX_SIDE, RAW_FORMATS,
 };
 #[cfg(target_os = "macos")]
 pub use keys::KeychainKeySource;
@@ -67,7 +69,8 @@ pub use scripted::{split_text, LogEntry, Reactor, ScriptItem, ScriptedProvider, 
 pub use text::TextPlanner;
 pub use trace::{Execution, TraceBuilder, TraceError, REDACTED};
 pub use validate::{
-    is_invisible_format, slot_values, url_scheme, Rejection, Validator, DENIED_SCHEMES, WEB_SCHEMES,
+    is_invisible_format, slot_values, url_scheme, Rejection, Validator, DENIED_SCHEMES,
+    MAX_HOLD_MS, MAX_STROKE_POINTS, POINTER_OFF, WEB_SCHEMES,
 };
 pub use vocabulary::{OnScreenTerms, Vocabulary, VocabularyLimits};
 pub use wire::{line_schema, parse_line, LineError, WireLine};

@@ -23,6 +23,8 @@
 #                      itself unavailable)
 #   NO_ANTHROPIC=1     build the engine without the fallback's Anthropic transport
 #   NO_OPENAI=1        build the engine without the OpenAI-compatible transport
+#   NO_OCR=1           build the engine without screen capture (`ocr_locate`
+#                      is then not offered)
 #
 # Nothing is installed. To install: cp -R target/reflex-app/Reflex.app /Applications/
 # To start at login: System Settings > General > Login Items > add Reflex.
@@ -41,6 +43,7 @@ cargo_flags=()
 if [ "$profile" = "release" ]; then cargo_flags+=(--release); fi
 if [ -z "${NO_ANTHROPIC:-}" ]; then cargo_flags+=(--features anthropic); fi
 if [ -z "${NO_OPENAI:-}" ]; then cargo_flags+=(--features openai); fi
+if [ -z "${NO_OCR:-}" ]; then cargo_flags+=(--features ocr); fi
 (cd "$workspace" && CARGO_TARGET_DIR="$target_dir" cargo build -p reflex-app --bin reflex ${cargo_flags[@]+"${cargo_flags[@]}"})
 engine="$target_dir/$profile/reflex"
 [ -x "$engine" ] || { echo "bundle.sh: missing engine $engine" >&2; exit 1; }

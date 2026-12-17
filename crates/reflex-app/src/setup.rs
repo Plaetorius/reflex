@@ -557,6 +557,8 @@ pub fn fixture_parts(
         app_finder: None,
         picker: None,
         pick_auto_run: true,
+        ocr_locate: false,
+        ocr: Default::default(),
         confirm_memory: None,
         menus: crate::menus::MenuParts::default(),
         phrases: None,
@@ -574,6 +576,7 @@ pub fn fixture_parts(
         draw: Default::default(),
         early: Default::default(),
         plan_context: Default::default(),
+        preferences: Default::default(),
     })
 }
 
@@ -771,6 +774,8 @@ pub fn mac_parts(
         app_finder: Some(Arc::new(crate::lookup::SystemApps)),
         picker: None,
         pick_auto_run: true,
+        ocr_locate: false,
+        ocr: Default::default(),
         confirm_memory: crate::confirms::ConfirmMemory::default_location()
             .map(|p| Arc::new(crate::confirms::ConfirmMemory::at(p))),
         menus: crate::menus::MenuParts {
@@ -808,6 +813,7 @@ pub fn mac_parts(
         // Off until the configuration says so (`act_early`).
         early: Default::default(),
         plan_context: Default::default(),
+        preferences: Default::default(),
     }
 }
 

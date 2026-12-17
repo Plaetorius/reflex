@@ -38,6 +38,9 @@ thiserror.workspace = true
 serde_yaml_ng = "0.10"
 # The local time of a spoken "what time is it" (localtime_r).
 libc = "0.2"
+# Text on screen as the last resort of a locate request (`ocr_locate`, off
+# by default). Real capture is the `ocr` feature below.
+reflex-ocr = { path = "../reflex-ocr" }
 
 
 [features]
@@ -51,6 +54,10 @@ openai = ["reflex-plan/openai"]
 # The local tier 2 runtime (llama.cpp, needs cmake to build). Off by default:
 # without it `tier2_enabled` is not offered and tier 2 never loads.
 tier2 = ["reflex-decide/llama"]
+# Real screen capture for `ocr_locate` (ScreenCaptureKit, needs Screen
+# Recording). Off by default; scripts/bundle.sh turns it on. Without it the
+# setting is not offered and the screen is never read.
+ocr = ["reflex-ocr/capture"]
 
 [dev-dependencies]
 tempfile = "3"

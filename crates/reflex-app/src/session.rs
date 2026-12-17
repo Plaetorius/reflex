@@ -272,6 +272,10 @@ pub const SAY_AGAIN: &str = "say that again";
 /// The most phrases the recognizer is given.
 pub const MAX_PHRASES: usize = 2000;
 
+/// The reply to a preference command from the engine socket: preferences
+/// are neither changed nor listed for another program.
+pub const REMOTE_PREFERENCES_REFUSED: &str = "Preferences are only available at the keyboard.";
+
 /// The reply to a drawing or "where is" request from the engine socket:
 /// it never runs (no tree is read, nothing is drawn).
 pub const REMOTE_DRAWING_REFUSED: &str = "Drawing on screen is only available at the keyboard.";
@@ -544,6 +548,16 @@ pub struct Parts {
     /// What the planner is told besides the request (config
     /// `instructions`, `app_notes`, `plan_memory`).
     pub plan_context: PlanContextParts,
+    /// Preferences stated in words, "remember that …" (see
+    /// [`crate::prefs`]).
+    pub preferences: crate::prefs::PreferenceParts,
+    /// When a locate request finds nothing in the accessibility tree, read
+    /// the front window's text on this machine (config `ocr_locate`, off by
+    /// default; see [`crate::ocr_locate`]).
+    pub ocr_locate: bool,
+    /// The screen and the recogniser for [`Parts::ocr_locate`]. Default:
+    /// no screen, so nothing is ever captured.
+    pub ocr: crate::ocr_locate::OcrParts,
 }
 
 /// What a planner call carries besides the request: the user's custom
@@ -1123,6 +1137,8 @@ pub struct Session {
     replies: u64,
     /// The sentence of the last request that ran, for "what did you do".
     last_done: Option<String>,
+    /// What the user asked to remember (see [`crate::prefs`]).
+    prefs: crate::prefs::Preferences,
 }
 
 /// The line of a request whose command is held back because its app was
@@ -1384,6 +1400,7 @@ impl Session {
             .map(|_| Arc::new(Vocabulary::build(Vec::new())));
         // Tier 2 loads once, at start when it is on. A failure is said and
         // the session runs without it.
+        let parts_prefs = parts.preferences.loaded.clone();
         let mut tier2_note = None;
         let decider = match (&parts.tier2.load, parts.tier2.enabled) {
             (Some(load), true) => match load() {
@@ -1469,6 +1486,7 @@ impl Session {
             decider,
             replies: 0,
             last_done: None,
+            prefs: parts_prefs,
         };
         if let Some(note) = tier2_note {
             session.emit(UiEvent::Notice(note));
@@ -1481,6 +1499,11 @@ impl Session {
         }
         session.start_vocabulary();
         session.scan_in_background();
+        // The first recognition is slow (Vision loads its models): warmed
+        // once at start when the fallback is on. No screen is read.
+        if session.parts.ocr_locate {
+            session.parts.ocr.warm_in_background();
+        }
         Ok(session)
     }
 
@@ -2201,6 +2224,12 @@ impl Session {
         match s {
             SessionSetting::Instructions(i) => self.parts.plan_context.instructions = i,
             SessionSetting::PickAutoRun(on) => self.parts.pick_auto_run = on,
+            SessionSetting::OcrLocate(on) => {
+                if on && !self.parts.ocr_locate {
+                    self.parts.ocr.warm_in_background();
+                }
+                self.parts.ocr_locate = on;
+            }
             SessionSetting::PlanMemory(on) => {
                 self.parts.plan_context.memory = on;
                 if !on {
@@ -3146,6 +3175,183 @@ impl Session {
     /// Answers a request that asks rather than acts, from what the
     /// session knows (see [`crate::reply`]): a spoken `reply`, nothing
     /// matched or run. False for any other request.
+    /// `text` with a nickname or a category word standing for its app (see
+    /// [`crate::prefs`]); as said when nothing applies, and for a
+    /// preference command itself.
+    fn with_preferences(&self, text: &str) -> String {
+        if crate::prefs::command(text).is_some() {
+            return text.to_owned();
+        }
+        let installed = self.parts.loader.installed_apps();
+        let name_of = |bundle: &str| {
+            installed
+                .iter()
+                .find(|a| a.bundle_id.eq_ignore_ascii_case(bundle))
+                .map(|a| a.name.clone())
+        };
+        self.prefs
+            .rewrite(text, &name_of)
+            .unwrap_or_else(|| text.to_owned())
+    }
+
+    /// A transcript event with [`Session::with_preferences`] applied to its
+    /// words.
+    fn event_with_preferences(
+        &self,
+        mut ev: reflex_types::TranscriptEvent,
+    ) -> reflex_types::TranscriptEvent {
+        if self.prefs.nicknames.is_empty() && self.prefs.defaults.is_empty() {
+            return ev;
+        }
+        match &mut ev.update {
+            TranscriptUpdate::Partial(t) | TranscriptUpdate::Final { text: t, .. } => {
+                *t = self.with_preferences(t);
+            }
+            TranscriptUpdate::EndOfUtterance | TranscriptUpdate::Heard(_) => {}
+        }
+        ev
+    }
+
+    /// The installed app `said` names, as its bundle id.
+    fn installed_bundle(&self, said: &str) -> Option<String> {
+        let said = said.trim();
+        let installed = self.parts.loader.installed_apps();
+        let plain = |n: &str| {
+            n.to_lowercase()
+                .trim_start_matches("apple ")
+                .trim_end_matches(" app")
+                .trim()
+                .to_owned()
+        };
+        let want = plain(said);
+        if let Some(a) = installed
+            .iter()
+            .find(|a| plain(&a.name) == want || a.bundle_id.eq_ignore_ascii_case(said))
+        {
+            return Some(a.bundle_id.clone());
+        }
+        let id = self.app_named_by(said)?;
+        installed
+            .iter()
+            .find(|a| a.bundle_id.eq_ignore_ascii_case(id.as_str()))
+            .map(|a| a.bundle_id.clone())
+    }
+
+    /// The display name of an installed app's bundle id.
+    fn bundle_name(&self, bundle: &str) -> String {
+        self.parts
+            .loader
+            .installed_apps()
+            .iter()
+            .find(|a| a.bundle_id.eq_ignore_ascii_case(bundle))
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| {
+                self.matcher
+                    .app_display_name(&AppId::from(bundle.to_owned()))
+            })
+    }
+
+    /// "remember that …", "forget that …", "what do you remember": handled
+    /// here, with no model (see [`crate::prefs`]). A request from the
+    /// engine socket neither changes nor lists them. True when it was one.
+    fn try_preference(&mut self, req: &mut Request, said: &str) -> bool {
+        use crate::prefs::{command, statement, Command, Statement};
+        let Some(cmd) = command(said) else {
+            return false;
+        };
+        if req.remote {
+            self.reply(req, REMOTE_PREFERENCES_REFUSED.to_owned());
+            req.fail(crate::outcome::REFUSED_BY_GATE, REMOTE_PREFERENCES_REFUSED);
+            return true;
+        }
+        let mut prefs = self.prefs.clone();
+        let line = match cmd {
+            Command::List => {
+                let line = prefs.listing(&|b| self.bundle_name(b));
+                self.reply(req, line);
+                return true;
+            }
+            Command::ForgetAll => {
+                if prefs.is_empty() {
+                    "There was nothing to forget.".to_owned()
+                } else {
+                    prefs = crate::prefs::Preferences::default();
+                    "Forgotten: everything you asked me to remember.".to_owned()
+                }
+            }
+            Command::Forget(what) => {
+                if prefs.forget(&what, &|a| self.installed_bundle(a)) {
+                    format!("Forgotten: \u{201c}{what}\u{201d}.")
+                } else {
+                    format!("I don't remember \u{201c}{what}\u{201d}.")
+                }
+            }
+            Command::Remember(what) => match statement(&what) {
+                Statement::Nickname { nickname, app } => match self.installed_bundle(&app) {
+                    Some(b) if prefs.set_nickname(&nickname, &b) => format!(
+                        "OK: \u{201c}{nickname}\u{201d} means {}.",
+                        self.bundle_name(&b)
+                    ),
+                    Some(_) => "I keep enough nicknames already; forget one first.".to_owned(),
+                    None => {
+                        self.reply(
+                            req,
+                            format!("I can't find an app called {app}, so nothing was remembered."),
+                        );
+                        return true;
+                    }
+                },
+                Statement::Default { category, app } => match self.installed_bundle(&app) {
+                    Some(b) => {
+                        prefs.set_default(category, &b);
+                        format!(
+                            "OK: your {} app is {}.",
+                            category.key(),
+                            self.bundle_name(&b)
+                        )
+                    }
+                    None => {
+                        self.reply(
+                            req,
+                            format!("I can't find an app called {app}, so nothing was remembered."),
+                        );
+                        return true;
+                    }
+                },
+                Statement::Note(n) => {
+                    if prefs.add_note(&n) {
+                        format!("OK, I'll remember: \u{201c}{n}\u{201d}.")
+                    } else {
+                        "I keep enough of those already; forget one first.".to_owned()
+                    }
+                }
+            },
+        };
+        if prefs != self.prefs {
+            if let Some(path) = self.parts.preferences.path.clone() {
+                if let Err(e) = prefs.save(&path) {
+                    self.reply(req, format!("I couldn't save that ({e}); nothing changed."));
+                    req.fail(crate::outcome::ENGINE_ERROR, "preferences not saved");
+                    return true;
+                }
+            }
+            self.prefs = prefs;
+        }
+        self.reply(req, line);
+        true
+    }
+
+    /// A reply, not an action.
+    fn reply(&mut self, req: &mut Request, text: String) {
+        self.replies += 1;
+        self.emit(UiEvent::Reply {
+            id: self.replies,
+            text,
+            speak: true,
+        });
+        req.replied = true;
+    }
+
     fn try_reply(&mut self, req: &mut Request) -> bool {
         use crate::reply::{self, Ask};
         let Some(ask) = reply::ask_of(&req.text) else {
@@ -3534,7 +3740,12 @@ impl Session {
                 });
                 self.emit(UiEvent::Ask(q));
             }
-            _ => {
+            (tree, _) => {
+                if let Some(tree) = tree.filter(|_| self.parts.ocr_locate && !dry && !req.remote) {
+                    if self.locate_by_text(req, &request, &app, &tree) {
+                        return;
+                    }
+                }
                 let line = format!(
                     "I can't find {} in {name}. I looked in {name}'s front window for: {}.",
                     request.spoken.join(" "),
@@ -3542,6 +3753,90 @@ impl Session {
                 );
                 self.locate_reply(req, Some(app), line, crate::outcome::UNLOCATED);
             }
+        }
+    }
+
+    /// The last resort of a locate request (see [`crate::ocr_locate`]): the
+    /// front window's text, recognised on this machine. True when it
+    /// answered (drew, or said why it could not); false leaves the usual
+    /// "I can't find" to the caller. The overlay's label is the user's own
+    /// words: no recognised text leaves this function.
+    fn locate_by_text(
+        &mut self,
+        req: &mut Request,
+        request: &crate::locate::LocateRequest,
+        app: &AppId,
+        tree: &AxTree,
+    ) -> bool {
+        use crate::ocr_locate::{front_window, holds_secure, look, Looked};
+        if self.parts.ocr.screen.is_none() || request.words.is_empty() {
+            return false;
+        }
+        let Some(frames) = self.parts.pointer.frames.clone() else {
+            return false;
+        };
+        let Some(index) = front_window(tree) else {
+            return false;
+        };
+        let name = self.matcher.app_display_name(app);
+        let said = request.spoken.join(" ");
+        if holds_secure(tree, index) {
+            let line = format!(
+                "I can't find {said} in {name}, and I don't read the screen while a password field is showing."
+            );
+            self.locate_reply(req, Some(app.clone()), line, crate::outcome::UNLOCATED);
+            return true;
+        }
+        let window = frames
+            .frame(&reflex_ax::FrameTarget::Path {
+                tree,
+                path: &[index],
+            })
+            .ok()
+            .flatten()
+            .filter(|f| f.w > 0.0 && f.h > 0.0);
+        let Some(window) = window else {
+            return false;
+        };
+        let displays = self.parts.draw.displays();
+        match look(&self.parts.ocr, window, &displays, &request.words) {
+            Looked::Found(frame) => {
+                self.emit(UiEvent::Intended(said.clone()));
+                let hold_ms = self.parts.draw.hold_ms;
+                self.emit(UiEvent::Circle {
+                    frame: crate::events::CircleFrame::of(frame),
+                    label: Some(said.clone()),
+                    hold_ms,
+                });
+                req.locate = Some(Located {
+                    app: Some(app.clone()),
+                    outcome: None,
+                    what: Some(format!("{} {said}", gesture_words(request.gesture))),
+                });
+                true
+            }
+            Looked::Several(n) => {
+                let line = format!(
+                    "I see “{said}” in {n} places in {name}'s window. Say a few more words of it."
+                );
+                self.locate_reply(req, Some(app.clone()), line, crate::outcome::UNLOCATED);
+                true
+            }
+            Looked::NotFound => {
+                let line = format!(
+                    "I can't find {said} in {name}: not in its front window, nor in the text on screen."
+                );
+                self.locate_reply(req, Some(app.clone()), line, crate::outcome::UNLOCATED);
+                true
+            }
+            Looked::NoPermission => {
+                let line = format!(
+                    "I can't find {said} in {name}. Reading the text on screen needs the Screen Recording permission, which Reflex does not have, so nothing was read."
+                );
+                self.locate_reply(req, Some(app.clone()), line, crate::outcome::PERMISSION);
+                true
+            }
+            Looked::Unavailable | Looked::Failed => false,
         }
     }
 
@@ -3785,12 +4080,16 @@ impl Session {
         };
         let hold_ms = self.parts.draw.hold_ms;
         let mut drawn = 0;
+        // Read once for every shape of the request: an arrow stays on the
+        // display of its element, whichever display that is.
+        let displays = self.parts.draw.displays();
         for (i, (path, label)) in picked.into_iter().enumerate() {
             let target = crate::draw::Target::new(tree.clone(), path);
-            let crate::draw::Seen::Visible(frame) =
-                target.read(frames.as_ref(), &self.parts.draw.displays())
-            else {
+            let crate::draw::Seen::Visible(frame) = target.read(frames.as_ref(), &displays) else {
                 continue;
+            };
+            let on = |f: reflex_ax::Frame, displays: &[reflex_ax::Frame]| {
+                crate::locate::display_of(f, displays).map(crate::events::CircleFrame::of)
             };
             let id = format!("{}-{}", req.id, i + 1);
             let number = numbered.then(|| u32::try_from(i + 1).unwrap_or(u32::MAX));
@@ -3798,7 +4097,7 @@ impl Session {
             let kind = drawing.kind;
             let (shape_frame, to) = match kind {
                 crate::events::ShapeKind::Arrow => {
-                    let (tail, head) = crate::shapes::arrow_at(seen);
+                    let (tail, head) = crate::shapes::arrow_at(seen, on(frame, &displays));
                     (tail, Some(head))
                 }
                 _ => (seen, None),
@@ -3818,10 +4117,13 @@ impl Session {
                 hold_ms,
             }));
             let move_id = id.clone();
+            let shown_on = displays.clone();
             let on_move: crate::draw::OnMove = Box::new(move |f| {
                 let seen = crate::events::CircleFrame::of(f);
                 let frame = match kind {
-                    crate::events::ShapeKind::Arrow => crate::shapes::arrow_at(seen).0,
+                    crate::events::ShapeKind::Arrow => {
+                        crate::shapes::arrow_at(seen, on(f, &shown_on)).0
+                    }
                     _ => seen,
                 };
                 UiEvent::ShapeMove {
@@ -4230,10 +4532,13 @@ impl Session {
     }
 
     fn typed(&mut self, text: &str, inherit: Vec<MCorrected>) {
-        let text = text.trim();
-        if text.is_empty() {
+        let said = text.trim();
+        if said.is_empty() {
             return;
         }
+        // A nickname or a category stands for its app (see `crate::prefs`).
+        let rewritten = self.with_preferences(said);
+        let text = rewritten.as_str();
         // Barge-in: a typed request replaces a spoken one in progress.
         self.replace_current();
         self.apply_menus();
@@ -4254,10 +4559,13 @@ impl Session {
         req.reached = true;
         // The words as typed, before anything decided on them.
         self.emit(UiEvent::Heard {
-            text: text.to_owned(),
+            text: said.to_owned(),
             parts: Vec::new(),
         });
-        if self.try_reply(&mut req) || self.try_locate(&mut req) {
+        if self.try_preference(&mut req, said)
+            || self.try_reply(&mut req)
+            || self.try_locate(&mut req)
+        {
             self.finish(req);
             return;
         }
@@ -4567,6 +4875,7 @@ impl Session {
     }
 
     fn transcript(&mut self, ev: reflex_types::TranscriptEvent) {
+        let ev = self.event_with_preferences(ev);
         let Some(mut req) = self.current.take() else {
             // A stray event after the request ended: let the matcher see a
             // final so its utterance state is clean, run nothing.
@@ -4643,7 +4952,11 @@ impl Session {
                 text: req.text.clone(),
                 parts,
             });
-            if self.try_reply(&mut req) || self.try_locate(&mut req) {
+            let said = req.text.clone();
+            if self.try_preference(&mut req, &said)
+                || self.try_reply(&mut req)
+                || self.try_locate(&mut req)
+            {
                 req.held.clear();
                 self.finish(req);
                 return;
@@ -5978,16 +6291,31 @@ impl Session {
             PlanEvent::Annotate(_) => Feedback::Ok,
         };
         // Custom instructions and the short memory: on planner calls only.
-        let instructions = &self.parts.plan_context.instructions;
+        // The user's free-text preferences go with the custom instructions,
+        // under the same rules (D59).
+        let mut with_prefs = self.parts.plan_context.instructions.clone();
+        let notes = self.prefs.planner_text();
+        if !notes.is_empty() {
+            let global = with_prefs.global().trim().to_owned();
+            with_prefs.set_global(&if global.is_empty() {
+                notes
+            } else {
+                format!("{global}\n\n{notes}")
+            });
+        }
+        let instructions = &with_prefs;
         let memory = self.allowed_memory();
         let context = reflex_plan::PlanContext {
             vocabulary: vocabulary.as_ref(),
             instructions: (!instructions.is_empty()).then_some(instructions),
             memory: (self.parts.plan_context.memory && !memory.is_empty()).then_some(&memory),
+            // Pointer gestures only when this executor may send them.
+            pointer: self.exec.pixel_route(),
         };
         let has_context = context.vocabulary.is_some()
             || context.instructions.is_some()
-            || context.memory.is_some();
+            || context.memory.is_some()
+            || context.pointer;
         let result = match &vocab_planner {
             Some(vp) if has_context => {
                 vp.plan_with_context(&plan_req, &observer, &cancel, &mut on_event, context)

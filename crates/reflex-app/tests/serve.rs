@@ -1299,11 +1299,17 @@ fn settings_are_read_changed_kept_and_applied_to_the_next_prompt() {
     } else {
         ""
     };
+    // `ocr_locate` only in a build that can read the screen.
+    let ocr = if reflex_app::ocr_locate::AVAILABLE {
+        r#""ocr_locate":false,"#
+    } else {
+        ""
+    };
     let openai = reflex_app::fallback::OPENAI_BUILT_IN;
     assert_eq!(
         line,
         format!(
-            r#"{{"type":"settings","settings":{{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":false,"confirm_countdown_ms":15000,"show_cursor":true,"learn_enabled":false,"speed_mode":"balanced","background_mode":false,{tier2}"show_me":false,"sound_match_enabled":false,"act_early":false,"mic_device":"","mic_muted":false,"hands_free":false,"instructions":"","app_notes":{{}},"plan_memory":false,"pick_auto_run":true,"fallback_provider":"none","openai":{{"label":"lm-studio","base_url":"http://localhost:1234/v1","model":"","output":"lines","input_usd_per_mtok":null,"output_usd_per_mtok":null,"local":true,"key_account":"openai-compatible.lm-studio","built_in":{openai}}},"recordings":2,"spend_today_usd":0.0,"spend_month_usd":0.5}}}}"#
+            r#"{{"type":"settings","settings":{{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":false,"confirm_countdown_ms":15000,"show_cursor":true,"learn_enabled":false,"speed_mode":"balanced","background_mode":false,{tier2}"show_me":false,"sound_match_enabled":false,"act_early":false,"mic_device":"","mic_muted":false,"hands_free":false,"instructions":"","app_notes":{{}},"plan_memory":false,"pick_auto_run":true,{ocr}"preferences":{{"nicknames":{{}},"defaults":{{}},"notes":[]}},"fallback_provider":"none","openai":{{"label":"lm-studio","base_url":"http://localhost:1234/v1","model":"","output":"lines","input_usd_per_mtok":null,"output_usd_per_mtok":null,"local":true,"key_account":"openai-compatible.lm-studio","built_in":{openai}}},"recordings":2,"spend_today_usd":0.0,"spend_month_usd":0.5}}}}"#
         )
     );
     let t0 = std::time::Instant::now();
@@ -2200,6 +2206,11 @@ fn get_settings_on_the_socket_keeps_instructions_notes_and_key_account_back() {
         path: path.clone(),
         allow_real: false,
     });
+    std::fs::write(
+        dir.path().join(reflex_app::prefs::PREFERENCES_FILE),
+        "nicknames: {}\ndefaults: {}\nnotes:\n- Falcon project first\n",
+    )
+    .unwrap();
     let mut p = start_with(ExecMode::Drive, i);
     p.until("hello", |_| true);
     p.raw(r#"{"type":"set_setting","key":"instructions","value":"Always mention Project Falcon"}"#);
@@ -2209,6 +2220,10 @@ fn get_settings_on_the_socket_keeps_instructions_notes_and_key_account_back() {
     assert!(shell.instructions.as_deref().unwrap().contains("Falcon"));
     assert!(!shell.app_notes.as_ref().unwrap().is_empty());
     assert!(!shell.openai.as_ref().unwrap().key_account.is_empty());
+    assert_eq!(
+        shell.preferences.as_ref().unwrap().notes,
+        ["Falcon project first"]
+    );
     let mut s = SocketPeer::connect(&path);
     socket_hello(&s);
     s.send(serde_json::json!({"type": "get_settings"}));
@@ -2221,6 +2236,10 @@ fn get_settings_on_the_socket_keeps_instructions_notes_and_key_account_back() {
         "{line}"
     );
     assert_eq!(r["settings"]["openai"]["key_account"], "", "{line}");
+    assert_eq!(r["settings"]["openai"]["label"], "", "{line}");
+    assert_eq!(r["settings"]["openai"]["base_url"], "", "{line}");
+    assert!(r["settings"].get("mic_device").is_none(), "{line}");
+    assert!(r["settings"].get("preferences").is_none(), "{line}");
     assert_eq!(
         r["settings"]["keep_audio"], false,
         "the rest is there: {line}"

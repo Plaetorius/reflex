@@ -300,9 +300,10 @@ Percentiles: nearest-rank method (value at rank ceil(p/100*n), no interpolation)
 
 ## Comparison with Freefall (`compare`)
 
-Ready to run, **not run**. It drives real apps, so it starts only when the
-human gives `--i-am-at-the-keyboard`; the steps are in
-`docs/BENCHMARKS.md`, "Comparison with Freefall: how to run it".
+It drives real apps, so it starts only when the human gives
+`--i-am-at-the-keyboard`; the steps are in `docs/BENCHMARKS.md`,
+"Comparison with Freefall: how to run it". Every command here is tested
+against a fake host only.
 
 ```
 reflex-bench compare plan   [same options as run]            prints what run would do; runs nothing
@@ -311,45 +312,124 @@ reflex-bench compare run    --agent reflex|external --repeats N --budget-usd X
                             [--external-cmd "<cmd> {request}"] [--external-cost-usd X | --cost-unknown]
                             [--reflex-bin PATH] [--timeout-s 60] [--poll-ms 250] [--settle-ms 3000]
                             [--tasks FILE] [--label TEXT] [--machine LABEL] [--allow-outside-d29]
+                            [--only ID,ID,...] [--difficulty 1-4] [--run-dir DIR] [--resume]
+                            [--models "a,b"] [--external-commit SHA]
+                            [--snapshot-cmd "<cmd> {app}"] [--reflex-log-dir DIR]
+                            [--external-log-glob "DIR/*.log"]
                             [--require-idle] [--out FILE] --i-am-at-the-keyboard
-reflex-bench compare report A.json [B.json] [--out FILE]
+reflex-bench compare rerun  RUN_DIR --failed | --only ID,... [--agent ...] [--run-dir DIR] --i-am-at-the-keyboard
+reflex-bench compare report RUN_DIR|A.json [RUN_DIR|B.json] [--out FILE]
+reflex-bench compare audit  RUN_DIR                          exit 1 on any problem
+reflex-bench compare triage RUN_DIR [OTHER_RUN_DIR]          Markdown
+reflex-bench compare diff   RUN_DIR_A RUN_DIR_B              Markdown
+reflex-bench compare export-cases RUN_DIR --out DIR
 reflex-bench compare A.json B.json                           (unchanged: two `results` files)
 ```
 
-- **Tasks**: `compare/tasks.yaml`, 20 tasks (Notes, Obsidian, Calendar,
-  app switching, System Settings), each with a category (`no_model`,
-  `needs_planning`, `multi_step`), a typed request, setup and cleanup steps
-  (`open -b`, a Reflex tier 1 routine, a wait, or `leave`: listed for the
-  human, never run), and a model-free check (a `reflex_types::Predicate`
-  on the app's tree). `{mark}` makes each run's text unique. Loading
-  refuses an app outside D29 (System Settings only when marked
-  `outside_d29`, run only with `--allow-outside-d29`), a request or Reflex
-  step with a word that deletes, sends, shares, moves or makes an event,
-  and a check that does not parse.
-- **Run**: repeat 1 of every task in file order, then repeat 2. Per run:
-  setup; the check must be false (else `check_true_before`, not sent);
-  the agent's command starts and the clock with it; the check is polled
-  until it holds (success, seconds), the timeout passes (`timeout`, the
-  agent is stopped) or the agent has ended and the settle time passed
+- **Task files**: `compare/tasks.yaml` (20 tasks, D29) and
+  `compare/tasks-100.yaml` (100 exploratory tasks, D64). A task has an id,
+  the app its check reads, other apps it `involves`, a category
+  (`no_model`, `needs_planning`, `multi_step`), an `area` (one of 20, such
+  as `vague_wording`, `screen_reading`, `drag` or `question`), a
+  `difficulty` (1 one command, 2 two or three steps, 3 several steps in
+  one app, 4 across apps or reading the screen first), a typed request,
+  setup and cleanup steps, and at least one model-free check:
+  - `check`: a `reflex_types::Predicate` on the app's tree, read by the
+    human's `--check-cmd`;
+  - `files`: a file under the bench folder exists, or not, and its text
+    contains or ends with a string; read by the runner itself;
+  - `expect_output`: a regex on the agent's output, for questions (for
+    Reflex, its `reply:` line). It may not match empty output.
+  Every check must be false right after setup. `{mark}` makes each run's
+  text unique. The 100-task file's header lists which tree predicates are
+  guesses about real app trees; none has been run against a real app.
+- **Steps**: `open` (`open -b`), `open_url` (Safari, public pages of a
+  fixed host list), `reflex` (a Reflex tier 1 routine), `wait_ms`,
+  `leave` (listed for the human, never run), and inside the bench folder
+  (`~/Desktop/Reflex Bench`, resolved at run time): `bench_file` and
+  `bench_dir` (setup only), `open_bench`, `reveal_bench`, and
+  `remove_bench` (cleanup only, a path the task itself made and carrying
+  `{mark}`, checked under the folder after symlinks are resolved; a
+  symlinked bench folder is refused).
+- **Refused on load** (`src/compare/tasks.rs`): an app outside D64; the
+  words delete, remove, trash, send, share and the like, in English and
+  French; "move", "rename" and "duplicate" unless the text names the
+  Reflex Bench folder; "event" unless it is a "Bench" event on the Reflex
+  Bench calendar; any change word in a System Settings task; log-in,
+  submit or download words in a Safari task; a URL off the host list; a
+  Finder-only task or a TextEdit save that does not name the bench folder;
+  absolute or `..` bench paths; a check that does not parse or holds
+  before the request. Each refusal has a test.
+- **Run**: repeat 1 of every selected task in file order, then repeat 2.
+  Per run: setup; the checks must be false (else `check_true_before`, not
+  sent); the agent's command starts and the clock with it; the checks are
+  polled until all hold (success, seconds), the timeout passes (`timeout`,
+  the agent is stopped) or the agent has ended and the settle time passed
   (`agent_exited`, or `agent_error` on a non-zero exit); then cleanup. A
   failed cleanup or an unreadable spend ledger stops the run.
 - **Cost and budget**: Reflex's cost is read from its spend ledger
   (`reflex-plan`, `tier3-spend.tsv`) for the run's time window; setup and
   cleanup spend is counted apart. The external agent's is the human's
   `--external-cost-usd` per task, or unknown with `--cost-unknown`. Before
-  each run it stops when the spend so far, plus the next run's estimate
-  (the external figure, or Reflex's dearest run so far), would pass
-  `--budget-usd`.
-- **Output**: a JSON file written after every run (per run: task,
-  category, repeat, success, seconds, cost, failure kind) with the commit,
-  machine and load; `report` turns one or two into a Markdown table
-  (success rate, median and p90 seconds, cost; by category and by task).
-- **Missing piece**: the check needs a read-only command that evaluates a
-  predicate on a real app's accessibility tree and exits 0 or 1. This
-  crate does not read real trees (see "No real input") and none of the
-  repository's commands does this yet; `reflex-trials` has the reader.
+  each run it stops when the spend so far, plus the next run's estimate,
+  would pass `--budget-usd`.
+- **Run directory** (`--run-dir`; default
+  `target/reflex-bench/compare/runs/<UTC time>-<agent>/`), self-contained:
+  - `manifest.json`: tool version and commit, the task file's SHA-256,
+    the agent and its exact command, the check and snapshot commands,
+    `--models`, `--external-commit`, the options, machine, load at start
+    and end, start and end times, budget and spend, `parent` for a rerun;
+  - `tasks.yaml`: the task file as run;
+  - `runs.jsonl`: one line per run, appended and synced as it ends: task,
+    area, difficulty, repeat, request, setup start and end, agent start
+    and exit, first time the check held, every check reading (time and
+    true, false or unknown), exit code, failure kind, seconds, cost and
+    the artifacts folder;
+  - `results.json`: the same runs in the `compare report` format;
+  - `artifacts/<task>-<repeat>/`: the agent's stdout and stderr, the
+    check command's last output, the before and after tree snapshots
+    (`--snapshot-cmd`), Reflex's request-log lines from the run's window
+    (`--reflex-log-dir`) and the external agent's log files changed during
+    the run (`--external-log-glob`, file names matched with `*` and `?`).
+    Each is capped at 256 KiB with `sk-...`, bearer and API key strings
+    masked. No screenshots.
+  `--resume` continues a run directory: runs already in `runs.jsonl` are
+  skipped; a different agent or a changed task file is refused.
+- **audit** checks the manifest is there, the task copy matches its
+  hash, no run is recorded twice or names an unknown task, every run has
+  its artifacts, no agent started before its setup ended, every success
+  has a reading false before the request and one true after, and the
+  spend is within the budget and matches the manifest.
+- **report**: success rate, median and p90 seconds, cost; then **by
+  area**: with two inputs, sorted by the gap in points (the other agent's
+  success rate minus Reflex's), the biggest external lead first; with one,
+  the weakest area first. Then by difficulty, by category and by task.
+  Paths are shown relative or shortened, never absolute.
+- **triage**: failures by kind and by area, each failed run with its
+  artifacts folder; with two directories, the tasks one passed on every
+  repeat and the other failed on every repeat, both ways, and the flaky
+  ones.
+- **rerun**: the parent's options (without the one-off ones) and its task
+  copy, `--only` the failed or given ids, into a new run directory whose
+  manifest names the parent. Changing `--agent` drops the parent's
+  `--external-cmd`.
+- **diff**: per task fixed, regressed, still failing, still passing, and
+  the change in median seconds.
+- **export-cases**: one JSON case per run (request, app, area, difficulty,
+  the checks with the marker filled, the before snapshot, the outcome);
+  `rundir::load_cases` reads them back. An offline replayer would still
+  need: a parser from the snapshot text to a `reflex_types` tree fixture,
+  a harness that feeds the request and that tree to Reflex's matcher and
+  planner with no real input, a predicate evaluator on the tree after the
+  planned steps (an executor simulation), and the file and output checks
+  simulated too. None of that exists yet.
+- **Privacy**: these commands write only into the run directory, the
+  `--out` file and the `export-cases` folder; nothing goes into the
+  repository unless one of those points there.
 - Tests: `tests/compare.rs` (fake host: order, timeout, settle, budget
-  stops, refusal, cleanup stop), unit tests in `src/compare/`.
+  stops, refusal, cleanup stop, filters, resume, file and output checks,
+  run directory and masking, audit, triage, diff, rerun, export, the area
+  table), unit tests in `src/compare/`.
 
 ## Commands
 
@@ -564,11 +644,13 @@ This crate never builds a real sink. `tests/no_real_input.rs` checks that:
   `CGEvent`, Keychain or `unsafe`;
 - no source file starts a process except `src/compare/process.rs`, the
   real host of `compare run`: it starts `reflex run --real`, the human's
-  agent and check commands and `open -b`, with no stdin and output
-  discarded, and only after `--i-am-at-the-keyboard`;
+  agent, check and snapshot commands, `open -b` and `open -R`, with no
+  stdin and output kept in a scratch file for the run's artifacts, and
+  only after `--i-am-at-the-keyboard`;
 - the manifest has no platform dependency (`reflex-match` is allowed: the
   results command runs the real matcher on text, with no decision model;
-  `serde_yaml_ng` reads the comparison task file);
+  `serde_yaml_ng` reads the comparison task file, `regex` matches
+  expected answers and masks secrets in artifacts);
 - the only `InputSink` and `Target` implementations are the in-memory
   decorators (`StampSink`, `FlakySink`, `CostSink`) and `FixtureTarget`.
 

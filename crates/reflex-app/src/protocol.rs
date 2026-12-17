@@ -221,6 +221,15 @@ pub struct SettingsInfo {
     /// `pick_auto_run`: a safe model pick runs without "Did you mean …?".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pick_auto_run: Option<bool>,
+    /// `ocr_locate`: read the front window's text when a locate request
+    /// finds nothing. Absent in a build that cannot read the screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_locate: Option<bool>,
+    /// What the user asked Reflex to remember (`preferences.yaml`, see
+    /// [`crate::prefs`]): nicknames, default apps, free text. Never sent
+    /// over the engine socket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferences: Option<Box<crate::prefs::Preferences>>,
     /// `fallback_provider`: `none`, `anthropic` or `openai_compatible`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_provider: Option<String>,

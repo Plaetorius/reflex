@@ -80,6 +80,8 @@ pub enum Change {
     PlanMemory(bool),
     /// `pick_auto_run`.
     PickAutoRun(bool),
+    /// `ocr_locate` (only in a build with the `ocr` feature).
+    OcrLocate(bool),
     /// `fallback.provider`.
     FallbackProvider(FallbackProvider),
     /// `fallback.openai_compatible.*`.
@@ -172,6 +174,10 @@ impl Change {
             "hands_free" => Change::HandsFree(flag()?),
             "plan_memory" => Change::PlanMemory(flag()?),
             "pick_auto_run" => Change::PickAutoRun(flag()?),
+            "ocr_locate" if crate::ocr_locate::AVAILABLE => Change::OcrLocate(flag()?),
+            "ocr_locate" => {
+                return Err("set_setting: ocr_locate: this build cannot read the screen".into())
+            }
             "instructions" => {
                 let text = value.as_str().ok_or_else(|| {
                     format!("set_setting: instructions takes a string, not {value}")
@@ -326,6 +332,7 @@ impl Change {
             }
             Change::PlanMemory(v) => (&["plan_memory"], v.to_string()),
             Change::PickAutoRun(v) => (&["pick_auto_run"], v.to_string()),
+            Change::OcrLocate(v) => (&["ocr_locate"], v.to_string()),
             Change::FallbackProvider(p) => (&["fallback", "provider"], p.name().to_owned()),
             Change::KeepAudio(v) => (&["keep_audio"], v.to_string()),
             Change::LogText(v) => (&["log_text"], v.to_string()),
@@ -384,6 +391,7 @@ impl Change {
             }
             Change::PlanMemory(v) => c.plan_memory = v,
             Change::PickAutoRun(v) => c.pick_auto_run = v,
+            Change::OcrLocate(v) => c.ocr_locate = v,
             Change::FallbackProvider(p) => c.fallback.provider = p,
             Change::OpenAi(f) => {
                 let o = &mut c.fallback.openai_compatible;
@@ -889,6 +897,9 @@ pub enum SessionSetting {
     /// Run a safe model pick straight away or always ask (see
     /// [`crate::pick::auto_run`]).
     PickAutoRun(bool),
+    /// Read the text of the front window when a locate request finds
+    /// nothing (see [`crate::ocr_locate`]).
+    OcrLocate(bool),
 }
 
 /// The planner's custom instructions in `config`.
@@ -1011,6 +1022,17 @@ impl SettingsHost {
             ),
             plan_memory: Some(self.config.plan_memory),
             pick_auto_run: Some(self.config.pick_auto_run),
+            // Offered only when this build can read the screen.
+            ocr_locate: crate::ocr_locate::AVAILABLE.then_some(self.config.ocr_locate),
+            preferences: self
+                .config_path
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .and_then(|d| {
+                    crate::prefs::Preferences::load(&d.join(crate::prefs::PREFERENCES_FILE))
+                        .ok()
+                        .map(Box::new)
+                }),
             fallback_provider: Some(self.config.fallback.provider.name().to_owned()),
             openai: Some(crate::protocol::OpenAiInfo::of(
                 &self.config.fallback.openai_compatible,
@@ -1046,6 +1068,9 @@ impl SettingsHost {
             }
             Change::PickAutoRun(on) => {
                 applied.session = Some(Input::Setting(SessionSetting::PickAutoRun(on)));
+            }
+            Change::OcrLocate(on) => {
+                applied.session = Some(Input::Setting(SessionSetting::OcrLocate(on)));
             }
             Change::FallbackProvider(p) => {
                 self.values.fallback_enabled = p != FallbackProvider::None;
@@ -1281,6 +1306,24 @@ mod tests {
             change.apply_to(&mut want);
             assert_eq!(Config::parse(&out).unwrap(), want);
         }
+    }
+
+    #[test]
+    fn ocr_locate_is_offered_only_in_a_build_that_can_read_the_screen() {
+        let parsed = Change::parse("ocr_locate", &serde_json::json!(true));
+        if crate::ocr_locate::AVAILABLE {
+            assert_eq!(parsed.unwrap(), Change::OcrLocate(true));
+        } else {
+            assert!(parsed.unwrap_err().contains("cannot read the screen"));
+        }
+        // Written in place either way, on its own line of the default file.
+        let change = Change::OcrLocate(true);
+        let (path, v) = change.yaml();
+        let path: Vec<&str> = path.iter().map(String::as_str).collect();
+        let out = edit(DEFAULT_FILE, &path, &v);
+        assert_eq!(out.lines().count(), DEFAULT_FILE.lines().count());
+        assert!(Config::parse(&out).unwrap().ocr_locate);
+        assert!(!Config::default().ocr_locate, "off by default");
     }
 
     #[test]

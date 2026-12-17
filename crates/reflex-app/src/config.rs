@@ -559,6 +559,11 @@ pub struct Config {
     /// allowed by the gate, every slot value in the user's own words. Any
     /// other pick still asks. On by default.
     pub pick_auto_run: bool,
+    /// When a locate request finds nothing in the accessibility tree, look
+    /// for the words in the text of the front window, recognised on this
+    /// machine (see [`crate::ocr_locate`]). Needs Screen Recording and a
+    /// build with the `ocr` feature. Off by default.
+    pub ocr_locate: bool,
 }
 
 /// A key written with no value (`app_notes:`) reads as empty.
@@ -615,6 +620,7 @@ impl Default for Config {
             app_notes: Default::default(),
             plan_memory: false,
             pick_auto_run: true,
+            ocr_locate: false,
         }
     }
 }
@@ -761,6 +767,12 @@ plan_memory: false
 # nothing typed, no unknown app launched, every slot value in your own
 # words. Anything else asks \"Did you mean ...?\" first. false: always ask.
 pick_auto_run: true
+
+# When \"draw around ...\" finds nothing in the app's accessibility tree,
+# read the text of the front window on this Mac (Screen Recording needed)
+# and draw round the words. The picture is dropped at once; nothing is sent
+# or kept. Never for a window showing a password field. Off by default.
+ocr_locate: false
 
 # Routines read from each app's menu bar, so a request works in an app with
 # no hand-written map. Off until it has run on real apps: when false, no

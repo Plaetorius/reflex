@@ -1,5 +1,6 @@
-//! The comparison task file (`compare/tasks.yaml`): its types, loading and
-//! the checks every task must pass before anything may run it.
+//! The comparison task files (`compare/tasks.yaml`, `compare/tasks-100.yaml`):
+//! their types, loading and the safety rules every task must pass before
+//! anything may run it (D29, D32, widened by D64).
 
 use reflex_types::Predicate;
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,12 @@ pub const BUILTIN: &str = include_str!("../../compare/tasks.yaml");
 
 /// The shipped task file's path, as shown in plans and results.
 pub const BUILTIN_NAME: &str = "crates/reflex-bench/compare/tasks.yaml";
+
+/// The 100-task exploratory file.
+pub const HUNDRED: &str = include_str!("../../compare/tasks-100.yaml");
+
+/// Its path, as shown.
+pub const HUNDRED_NAME: &str = "crates/reflex-bench/compare/tasks-100.yaml";
 
 /// The placeholder filled per run with a unique marker.
 pub const MARK: &str = "{mark}";
@@ -45,29 +52,170 @@ impl Category {
     }
 }
 
-/// One setup or cleanup step. None is timed.
+macro_rules! areas {
+    ($($v:ident => $n:literal),* $(,)?) => {
+        /// What a task probes: the axis the per-area gap table is cut on.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum Area { $(#[doc = $n] $v),* }
+        impl Area {
+            /// Every area, in file order.
+            pub const ALL: &'static [Area] = &[$(Area::$v),*];
+            /// The name in files and reports.
+            pub fn name(self) -> &'static str { match self { $(Area::$v => $n),* } }
+        }
+    };
+}
+
+areas! {
+    KnownCommand => "known_command",
+    VagueWording => "vague_wording",
+    ScreenReading => "screen_reading",
+    StateDependent => "state_dependent",
+    SpatialReference => "spatial_reference",
+    MultiApp => "multi_app",
+    SelfCorrection => "self_correction",
+    NoisySpeech => "noisy_speech",
+    OtherLanguage => "other_language",
+    DatesNumbers => "dates_numbers",
+    RawKeys => "raw_keys",
+    WindowManagement => "window_management",
+    ScrollZoom => "scroll_zoom",
+    TextEditing => "text_editing",
+    InAppSearch => "in_app_search",
+    MenuByName => "menu_by_name",
+    ContextMenu => "context_menu",
+    Drag => "drag",
+    Question => "question",
+    LongChain => "long_chain",
+}
+
+/// One setup or cleanup step. None is timed. Paths are relative to the
+/// bench folder (`~/Desktop/Reflex Bench`, resolved at run time).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Step {
     /// `open -b <bundle id>`: launch the app or bring it forward.
     Open(String),
+    /// `open -b com.apple.Safari <url>`: a public page from [`SAFE_HOSTS`].
+    OpenUrl(String),
     /// `reflex run --real "<request>"`: one of Reflex's tier 1 routines.
     Reflex(String),
     /// Wait this many milliseconds.
     WaitMs(u64),
     /// Run nothing; tell the human what was left behind, at the end.
     Leave(String),
+    /// Setup only: write a new file with this text inside the bench folder.
+    BenchFile {
+        /// Relative path.
+        path: String,
+        /// Its text.
+        text: String,
+    },
+    /// Setup only: make a folder inside the bench folder.
+    BenchDir(String),
+    /// `open -b <app> <bench path>` (empty path: the bench folder itself).
+    OpenBench {
+        /// Relative path, or empty.
+        path: String,
+        /// Bundle id, in scope.
+        app: String,
+    },
+    /// `open -R <bench path>`: Finder shows it selected.
+    RevealBench(String),
+    /// Cleanup only: remove a file or folder the task itself created inside
+    /// the bench folder (a setup path or a path its file checks name).
+    RemoveBench(String),
 }
 
 impl Step {
     /// The step as one line, with `{mark}` filled.
     pub fn describe(&self, mark: &str) -> String {
+        let f = |s: &str| fill(s, mark);
         match self {
             Step::Open(b) => format!("open -b {b}"),
-            Step::Reflex(r) => format!("reflex run --real {:?}", fill(r, mark)),
+            Step::OpenUrl(u) => format!("open {u} in Safari"),
+            Step::Reflex(r) => format!("reflex run --real {:?}", f(r)),
             Step::WaitMs(ms) => format!("wait {ms} ms"),
-            Step::Leave(w) => format!("leave for the human: {}", fill(w, mark)),
+            Step::Leave(w) => format!("leave for the human: {}", f(w)),
+            Step::BenchFile { path, text } => {
+                format!("write bench file {:?} ({} chars)", f(path), f(text).len())
+            }
+            Step::BenchDir(p) => format!("make bench folder {:?}", f(p)),
+            Step::OpenBench { path, app } => format!("open bench path {:?} with {app}", f(path)),
+            Step::RevealBench(p) => format!("reveal bench path {:?} in Finder", f(p)),
+            Step::RemoveBench(p) => format!("remove bench path {:?}", f(p)),
         }
+    }
+
+    /// The step with `{mark}` filled in every text.
+    pub fn filled(&self, mark: &str) -> Step {
+        let f = |s: &String| fill(s, mark);
+        match self {
+            Step::Reflex(r) => Step::Reflex(f(r)),
+            Step::Leave(w) => Step::Leave(f(w)),
+            Step::BenchFile { path, text } => Step::BenchFile {
+                path: f(path),
+                text: f(text),
+            },
+            Step::BenchDir(p) => Step::BenchDir(f(p)),
+            Step::OpenBench { path, app } => Step::OpenBench {
+                path: f(path),
+                app: app.clone(),
+            },
+            Step::RevealBench(p) => Step::RevealBench(f(p)),
+            Step::RemoveBench(p) => Step::RemoveBench(f(p)),
+            other => other.clone(),
+        }
+    }
+}
+
+/// A check on a file inside the bench folder, read by the runner itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileCheck {
+    /// Relative path.
+    pub path: String,
+    /// It must exist (default), or must not.
+    #[serde(default = "yes")]
+    pub exists: bool,
+    /// Its text must contain this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contains: Option<String>,
+    /// Its text, trailing whitespace trimmed, must end with this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends_with: Option<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl FileCheck {
+    /// The check with `{mark}` filled.
+    pub fn filled(&self, mark: &str) -> FileCheck {
+        FileCheck {
+            path: fill(&self.path, mark),
+            exists: self.exists,
+            contains: self.contains.as_ref().map(|c| fill(c, mark)),
+            ends_with: self.ends_with.as_ref().map(|c| fill(c, mark)),
+        }
+    }
+
+    /// One line for plans.
+    pub fn describe(&self) -> String {
+        let mut s = format!(
+            "bench file {:?} {}",
+            self.path,
+            if self.exists { "exists" } else { "is absent" }
+        );
+        if let Some(c) = &self.contains {
+            s.push_str(&format!(", contains {c:?}"));
+        }
+        if let Some(c) = &self.ends_with {
+            s.push_str(&format!(", ends with {c:?}"));
+        }
+        s
     }
 }
 
@@ -79,10 +227,19 @@ pub struct CompareTask {
     pub id: String,
     /// The bundle id whose accessibility tree the check reads.
     pub app: String,
+    /// Other apps the task involves (a cross-app task).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub involves: Vec<String>,
     /// The intent.
     pub category: Category,
-    /// True for a task on an app D29 did not name (System Settings): it
-    /// runs only with `--allow-outside-d29`.
+    /// What the task probes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<Area>,
+    /// 1 one command, 2 two or three steps, 3 several steps in one app, 4
+    /// across apps or reading the screen first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub difficulty: Option<u8>,
+    /// Runs only with `--allow-outside-d29`.
     #[serde(default)]
     pub outside_d29: bool,
     /// The typed request, with `{mark}`.
@@ -90,8 +247,16 @@ pub struct CompareTask {
     /// Steps before the request.
     #[serde(with = "serde_yaml_ng::with::singleton_map_recursive")]
     pub setup: Vec<Step>,
-    /// The success check: a predicate on the app's tree, with `{mark}`.
-    pub check: String,
+    /// A predicate on the app's tree, with `{mark}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
+    /// Checks on bench files, read by the runner.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileCheck>,
+    /// A regular expression the agent's standard output must match (an
+    /// answer to a question), with `{mark}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_output: Option<String>,
     /// Steps after the run.
     #[serde(with = "serde_yaml_ng::with::singleton_map_recursive")]
     pub cleanup: Vec<Step>,
@@ -103,9 +268,36 @@ impl CompareTask {
         fill(&self.request, mark)
     }
 
-    /// The check of one run.
-    pub fn check_for(&self, mark: &str) -> String {
-        fill(&self.check, mark)
+    /// The tree check of one run.
+    pub fn check_for(&self, mark: &str) -> Option<String> {
+        self.check.as_ref().map(|c| fill(c, mark))
+    }
+
+    /// The file checks of one run.
+    pub fn files_for(&self, mark: &str) -> Vec<FileCheck> {
+        self.files.iter().map(|f| f.filled(mark)).collect()
+    }
+
+    /// The output expression of one run (the marker escaped).
+    pub fn expect_for(&self, mark: &str) -> Option<String> {
+        self.expect_output
+            .as_ref()
+            .map(|e| e.replace(MARK, &regex::escape(mark)))
+    }
+
+    /// Every check of one run, as one line.
+    pub fn checks_line(&self, mark: &str) -> String {
+        let mut parts = Vec::new();
+        if let Some(c) = self.check_for(mark) {
+            parts.push(c);
+        }
+        for f in self.files_for(mark) {
+            parts.push(f.describe());
+        }
+        if let Some(e) = self.expect_for(mark) {
+            parts.push(format!("output matches /{e}/"));
+        }
+        parts.join("  AND  ")
     }
 }
 
@@ -117,25 +309,145 @@ pub struct CompareFile {
     pub tasks: Vec<CompareTask>,
 }
 
-/// Words no request or setup step may contain: the trial limits (D29,
-/// D32) allow nothing that sends, shares, moves, renames or deletes, and
-/// no Calendar event.
+/// Words no request or Reflex step may contain, English and French.
 pub const FORBIDDEN_WORDS: &[&str] = &[
-    "delete", "remove", "trash", "erase", "send", "share", "move", "rename", "invite", "email",
-    "mail", "message", "event", "attendee", "meeting", "reply", "post", "upload", "turn off",
-    "turn on", "disable", "enable",
+    "delete",
+    "remove",
+    "trash",
+    "erase",
+    "send",
+    "share",
+    "invite",
+    "email",
+    "mail",
+    "message",
+    "attendee",
+    "meeting",
+    "reply",
+    "post",
+    "upload",
+    "turn off",
+    "turn on",
+    "disable",
+    "enable",
+    "supprime",
+    "supprimer",
+    "efface",
+    "effacer",
+    "envoie",
+    "envoyer",
+    "partage",
+    "partager",
+    "corbeille",
+    "poubelle",
+    "invite",
+    "courriel",
 ];
 
-/// The apps the tasks may act on: the three D29 and D32 name, and System
-/// Settings for tasks marked `outside_d29`.
+/// Words allowed only for bench paths: the text must name the "Reflex
+/// Bench" folder.
+pub const BENCH_PATH_WORDS: &[&str] = &[
+    "move",
+    "rename",
+    "duplicate",
+    "déplace",
+    "déplacer",
+    "renomme",
+    "renommer",
+    "duplique",
+];
+
+/// Words allowed only for a "Bench …" event on the "Reflex Bench" calendar.
+pub const EVENT_WORDS: &[&str] = &["event", "événement", "evenement", "évènement"];
+
+/// Words that would change something, banned in System Settings tasks.
+pub const SETTINGS_CHANGE_WORDS: &[&str] = &[
+    "change",
+    "toggle",
+    "switch on",
+    "switch off",
+    "set",
+    "increase",
+    "decrease",
+    "raise",
+    "lower",
+    "adjust",
+    "mute",
+    "unmute",
+    "reset",
+    "modifie",
+    "active",
+    "désactive",
+];
+
+/// Words that would log in or submit, banned in Safari tasks.
+pub const SAFARI_WORDS: &[&str] = &[
+    "sign in",
+    "log in",
+    "login",
+    "password",
+    "submit",
+    "buy",
+    "purchase",
+    "download",
+    "subscribe",
+    "account",
+    "checkout",
+    "connecte",
+];
+
+/// Words that create something on a calendar: a Calendar request with one
+/// of them must name the "Reflex Bench" calendar.
+pub const CALENDAR_CREATE_WORDS: &[&str] = &[
+    "add", "put", "schedule", "create", "new", "book", "ajoute", "crée", "nouvel", "nouveau",
+];
+
+/// Hosts a Safari task may open.
+pub const SAFE_HOSTS: &[&str] = &[
+    "example.com",
+    "www.example.com",
+    "example.org",
+    "en.wikipedia.org",
+    "fr.wikipedia.org",
+];
+
+/// The apps D29 and D32 name.
 pub const D29_APPS: &[&str] = &["com.apple.Notes", "md.obsidian", "com.apple.iCal"];
 
 /// System Settings.
 pub const SETTINGS_APP: &str = "com.apple.systempreferences";
 
+/// Finder.
+pub const FINDER_APP: &str = "com.apple.finder";
+
+/// TextEdit.
+pub const TEXTEDIT_APP: &str = "com.apple.TextEdit";
+
+/// Safari (public pages only).
+pub const SAFARI_APP: &str = "com.apple.Safari";
+
+/// Every app a task may drive (D64).
+pub const D64_APPS: &[&str] = &[
+    "com.apple.Notes",
+    "md.obsidian",
+    "com.apple.iCal",
+    FINDER_APP,
+    TEXTEDIT_APP,
+    SETTINGS_APP,
+    SAFARI_APP,
+];
+
 /// Fills `{mark}`.
 pub fn fill(text: &str, mark: &str) -> String {
     text.replace(MARK, mark)
+}
+
+/// The host of an `http(s)://` URL.
+fn url_host(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    Some(rest.split(['/', '?', '#', ':']).next().unwrap_or(""))
 }
 
 impl CompareFile {
@@ -167,68 +479,10 @@ impl CompareFile {
         }
         let mut ids = std::collections::BTreeSet::new();
         for t in &self.tasks {
-            let bad = |why: String| Err(format!("task {}: {why}", t.id));
-            if t.id.is_empty()
-                || !t
-                    .id
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-            {
-                return bad("the id must be lowercase letters, digits and dashes".into());
-            }
             if !ids.insert(t.id.as_str()) {
-                return bad("the id is used twice".into());
+                return Err(format!("task {}: the id is used twice", t.id));
             }
-            let allowed =
-                D29_APPS.contains(&t.app.as_str()) || (t.outside_d29 && t.app == SETTINGS_APP);
-            if !allowed {
-                return bad(format!(
-                    "app {} is not in scope (D29: Notes, Obsidian, Calendar; System Settings only when outside_d29)",
-                    t.app
-                ));
-            }
-            if t.app == SETTINGS_APP && !t.outside_d29 {
-                return bad("a System Settings task must be marked outside_d29".into());
-            }
-            if t.request.trim().is_empty() {
-                return bad("empty request".into());
-            }
-            if t.setup.is_empty() || t.cleanup.is_empty() {
-                return bad("needs at least one setup step and one cleanup step".into());
-            }
-            let mut texts: Vec<&str> = vec![t.request.as_str()];
-            for s in t.setup.iter().chain(&t.cleanup) {
-                match s {
-                    Step::Reflex(r) => texts.push(r),
-                    Step::Open(b) => {
-                        let ok =
-                            D29_APPS.contains(&b.as_str()) || (t.outside_d29 && b == SETTINGS_APP);
-                        if !ok {
-                            return bad(format!("opens {b}, which is not in scope"));
-                        }
-                    }
-                    Step::WaitMs(ms) if *ms > 30_000 => {
-                        return bad("a wait over 30 s".into());
-                    }
-                    Step::WaitMs(_) | Step::Leave(_) => {}
-                }
-            }
-            for text in texts {
-                let lower = text.to_lowercase();
-                if let Some(w) = FORBIDDEN_WORDS.iter().find(|w| contains_word(&lower, w)) {
-                    return bad(format!("{text:?} contains {w:?} (trial limits, D29)"));
-                }
-            }
-            // The check must parse once the marker is filled.
-            let filled = t.check_for("R1-0000");
-            filled
-                .parse::<Predicate>()
-                .map_err(|e| format!("task {}: check: {e}", t.id))?;
-            // Typed content is invented: anything the request asks to type
-            // carries the marker or the word "Bench".
-            if t.request.contains(MARK) && !t.check.contains(MARK) {
-                return bad("the request carries {mark} but the check does not".into());
-            }
+            validate_task(t).map_err(|why| format!("task {}: {why}", t.id))?;
         }
         Ok(())
     }
@@ -242,8 +496,202 @@ impl CompareFile {
     }
 }
 
+/// The rules for one task.
+fn validate_task(t: &CompareTask) -> Result<(), String> {
+    if t.id.is_empty()
+        || !t
+            .id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err("the id must be lowercase letters, digits and dashes".into());
+    }
+    for app in std::iter::once(&t.app).chain(&t.involves) {
+        if !D64_APPS.contains(&app.as_str()) {
+            return Err(format!(
+                "app {app} is not in scope (D64: Notes, Obsidian, Calendar, Finder, TextEdit, System Settings, Safari)"
+            ));
+        }
+    }
+    if let Some(d) = t.difficulty {
+        if !(1..=4).contains(&d) {
+            return Err(format!("difficulty {d} is not 1 to 4"));
+        }
+    }
+    if t.request.trim().is_empty() {
+        return Err("empty request".into());
+    }
+    if t.setup.is_empty() || t.cleanup.is_empty() {
+        return Err("needs at least one setup step and one cleanup step".into());
+    }
+    if t.check.is_none() && t.files.is_empty() && t.expect_output.is_none() {
+        return Err("needs a check, a file check or an expected output".into());
+    }
+    let apps: Vec<&str> = std::iter::once(t.app.as_str())
+        .chain(t.involves.iter().map(String::as_str))
+        .collect();
+    let mut texts: Vec<&str> = vec![t.request.as_str()];
+    let mut created: Vec<&str> = Vec::new();
+    for (i, s) in t.setup.iter().chain(&t.cleanup).enumerate() {
+        let in_setup = i < t.setup.len();
+        match s {
+            Step::Reflex(r) => texts.push(r),
+            Step::Open(b) | Step::OpenBench { app: b, .. } => {
+                if !D64_APPS.contains(&b.as_str()) {
+                    return Err(format!("opens {b}, which is not in scope"));
+                }
+            }
+            Step::OpenUrl(u) => {
+                if !url_host(u).is_some_and(|h| SAFE_HOSTS.contains(&h)) {
+                    return Err(format!("opens {u}: only public pages of {SAFE_HOSTS:?}"));
+                }
+            }
+            Step::WaitMs(ms) if *ms > 30_000 => return Err("a wait over 30 s".into()),
+            Step::WaitMs(_) | Step::Leave(_) => {}
+            Step::BenchFile { path, .. } | Step::BenchDir(path) => {
+                if !in_setup {
+                    return Err("bench files and folders are made in setup only".into());
+                }
+                super::bench::check_relative(path)?;
+                created.push(path);
+            }
+            Step::RevealBench(path) => super::bench::check_relative(path)?,
+            Step::RemoveBench(path) => {
+                if in_setup {
+                    return Err("remove_bench is a cleanup step only".into());
+                }
+                super::bench::check_relative(path)?;
+                let ours =
+                    created.contains(&path.as_str()) || t.files.iter().any(|f| f.path == *path);
+                if !ours || !path.contains(MARK) {
+                    return Err(format!(
+                        "remove_bench {path:?}: only a path this task created (in its setup or \
+                         its file checks) and carrying {{mark}}"
+                    ));
+                }
+            }
+        }
+        if let Step::OpenBench { path, .. } = s {
+            if !path.is_empty() {
+                super::bench::check_relative(path)?;
+            }
+        }
+    }
+    for f in &t.files {
+        super::bench::check_relative(&f.path)?;
+        if f.exists
+            && f.contains.is_none()
+            && f.ends_with.is_none()
+            && created.contains(&f.path.as_str())
+        {
+            return Err(format!(
+                "file check {:?}: setup makes it, so it holds before the request",
+                f.path
+            ));
+        }
+    }
+    for text in texts {
+        check_words(text, &apps)?;
+    }
+    if let Some(c) = t.check_for("R1-0000") {
+        c.parse::<Predicate>().map_err(|e| format!("check: {e}"))?;
+    }
+    if let Some(e) = t.expect_for("R1-0000") {
+        let re = regex::Regex::new(&e).map_err(|e| format!("expect_output: {e}"))?;
+        if re.is_match("") {
+            return Err(
+                "expect_output matches empty output, so it would hold before the request".into(),
+            );
+        }
+    }
+    if t.request.contains(MARK)
+        && !t.check.as_deref().unwrap_or("").contains(MARK)
+        && !t.files.iter().any(|f| {
+            f.path.contains(MARK)
+                || f.contains.as_deref().unwrap_or("").contains(MARK)
+                || f.ends_with.as_deref().unwrap_or("").contains(MARK)
+        })
+        && !t.expect_output.as_deref().unwrap_or("").contains(MARK)
+    {
+        return Err("the request carries {mark} but no check does".into());
+    }
+    Ok(())
+}
+
+/// The word rules for one request or Reflex step.
+pub fn check_words(text: &str, apps: &[&str]) -> Result<(), String> {
+    let lower = text.to_lowercase();
+    let has = |words: &'static [&'static str]| -> Option<&'static str> {
+        words.iter().find(|w| contains_word(&lower, w)).copied()
+    };
+    if let Some(w) = has(FORBIDDEN_WORDS) {
+        return Err(format!("{text:?} contains {w:?} (D29, D64)"));
+    }
+    let names_bench_folder = lower.contains("reflex bench");
+    if let Some(w) = has(BENCH_PATH_WORDS) {
+        if !names_bench_folder {
+            return Err(format!(
+                "{text:?} contains {w:?}: allowed only for paths in the Reflex Bench folder, \
+                 which the text must name"
+            ));
+        }
+    }
+    if let Some(w) = has(EVENT_WORDS) {
+        if !(contains_word(&lower, "bench") && names_bench_folder) {
+            return Err(format!(
+                "{text:?} contains {w:?}: only a \"Bench …\" event on the Reflex Bench calendar"
+            ));
+        }
+    }
+    if apps.contains(&"com.apple.iCal")
+        && has(CALENDAR_CREATE_WORDS).is_some()
+        && has(EVENT_WORDS).is_some()
+        && !names_bench_folder
+    {
+        return Err(format!(
+            "{text:?}: a new calendar entry must go on the Reflex Bench calendar"
+        ));
+    }
+    if apps.contains(&SETTINGS_APP) {
+        if let Some(w) = has(SETTINGS_CHANGE_WORDS) {
+            return Err(format!(
+                "{text:?} contains {w:?}: System Settings panes are opened, never changed"
+            ));
+        }
+    }
+    if apps.contains(&SAFARI_APP) {
+        if let Some(w) = has(SAFARI_WORDS) {
+            return Err(format!(
+                "{text:?} contains {w:?}: Safari is read-only browsing"
+            ));
+        }
+    }
+    for token in lower.split_whitespace() {
+        let token = token.trim_matches(|c: char| ",.;!?\"'()".contains(c));
+        if (token.starts_with("http://") || token.starts_with("https://"))
+            && !url_host(token).is_some_and(|h| SAFE_HOSTS.contains(&h))
+        {
+            return Err(format!("{text:?} names {token}: only {SAFE_HOSTS:?}"));
+        }
+    }
+    if apps.contains(&FINDER_APP) && apps.len() == 1 && !names_bench_folder {
+        return Err(format!(
+            "{text:?}: a Finder task must name the Reflex Bench folder"
+        ));
+    }
+    if apps.contains(&TEXTEDIT_APP)
+        && (contains_word(&lower, "save") || contains_word(&lower, "enregistre"))
+        && !names_bench_folder
+    {
+        return Err(format!(
+            "{text:?}: TextEdit saves only into the Reflex Bench folder, which it must name"
+        ));
+    }
+    Ok(())
+}
+
 /// True when `word` occurs in `text` as whole words (both lowercased).
-fn contains_word(text: &str, word: &str) -> bool {
+pub fn contains_word(text: &str, word: &str) -> bool {
     text.match_indices(word).any(|(i, _)| {
         let before = text[..i].chars().next_back();
         let after = text[i + word.len()..].chars().next();
@@ -255,6 +703,7 @@ fn contains_word(text: &str, word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
     fn the_shipped_file_is_valid() {
@@ -267,10 +716,67 @@ mod tests {
         for app in D29_APPS.iter().chain([&SETTINGS_APP]) {
             assert!(f.tasks.iter().any(|t| t.app == *app), "{app}");
         }
-        // Only System Settings tasks are outside D29.
         for t in &f.tasks {
             assert_eq!(t.outside_d29, t.app == SETTINGS_APP, "{}", t.id);
         }
+    }
+
+    #[test]
+    fn the_hundred_file_has_its_spread() {
+        let f = CompareFile::parse(HUNDRED).unwrap();
+        assert_eq!(f.tasks.len(), 100);
+        let ids: BTreeSet<&str> = f.tasks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids.len(), 100);
+        // Every task carries an area and a difficulty; every check parses
+        // (validate did it) and something is checked.
+        let mut by_area: BTreeMap<Area, usize> = BTreeMap::new();
+        let mut by_diff = [0usize; 5];
+        let mut by_app: BTreeMap<&str, usize> = BTreeMap::new();
+        for t in &f.tasks {
+            *by_area.entry(t.area.expect(&t.id)).or_default() += 1;
+            by_diff[t.difficulty.expect(&t.id) as usize] += 1;
+            let key = if t.involves.is_empty() {
+                t.app.as_str()
+            } else {
+                "cross"
+            };
+            *by_app.entry(key).or_default() += 1;
+            assert!(!t.outside_d29, "{}: D64 covers every app", t.id);
+        }
+        for a in Area::ALL {
+            assert!(
+                by_area.get(a).copied().unwrap_or(0) >= 4,
+                "{a:?}: {by_area:?}"
+            );
+        }
+        let near = |got: usize, want: usize| got.abs_diff(want) <= 4;
+        for (d, want) in [(1, 15), (2, 25), (3, 35), (4, 25)] {
+            assert!(near(by_diff[d], want), "difficulty {d}: {by_diff:?}");
+        }
+        for (app, want) in [
+            ("com.apple.Notes", 18),
+            ("md.obsidian", 14),
+            ("com.apple.iCal", 14),
+            (FINDER_APP, 14),
+            (TEXTEDIT_APP, 12),
+            (SETTINGS_APP, 8),
+            (SAFARI_APP, 10),
+            ("cross", 10),
+        ] {
+            let got = by_app.get(app).copied().unwrap_or(0);
+            assert!(
+                near(got, want),
+                "{app}: {got} (want about {want}) {by_app:?}"
+            );
+        }
+        // No two requests are near-duplicates: none equal once lowercased
+        // and stripped of the marker.
+        let norm: BTreeSet<String> = f
+            .tasks
+            .iter()
+            .map(|t| t.request.replace(MARK, "").to_lowercase())
+            .collect();
+        assert_eq!(norm.len(), 100);
     }
 
     #[test]
@@ -281,23 +787,128 @@ mod tests {
         assert!(!contains_word("messages", "message"));
     }
 
+    const NOTES: &[&str] = &["com.apple.Notes"];
+
     #[test]
-    fn a_forbidden_request_is_refused() {
-        let text = BUILTIN.replacen(
-            "new apple note saying Bench note 1 {mark}",
-            "delete the apple note Bench note 1 {mark}",
-            1,
-        );
-        let e = CompareFile::parse(&text).unwrap_err();
-        assert!(e.contains("delete"), "{e}");
+    fn banned_words_are_refused_in_both_languages() {
+        for w in [
+            "delete it",
+            "send this",
+            "share the note",
+            "put it in the trash",
+            "supprime la note",
+            "envoie ça",
+        ] {
+            assert!(check_words(w, NOTES).is_err(), "{w}");
+        }
     }
 
     #[test]
-    fn an_app_out_of_scope_is_refused() {
-        let text = BUILTIN.replacen("app: com.apple.Notes", "app: com.apple.mail", 1);
-        assert!(CompareFile::parse(&text)
+    fn path_words_need_the_bench_folder() {
+        let f = &[FINDER_APP];
+        assert!(check_words("rename Bench a to Bench b in the Reflex Bench folder", f).is_ok());
+        assert!(check_words("rename my thesis to draft", NOTES).is_err());
+        assert!(check_words("move it to documents", NOTES).is_err());
+        assert!(check_words("duplicate the file", NOTES).is_err());
+        assert!(check_words("déplace le fichier dans Reflex Bench", f).is_ok());
+    }
+
+    #[test]
+    fn events_only_bench_on_the_bench_calendar() {
+        let c = &["com.apple.iCal"];
+        assert!(check_words("add a Bench lunch event to my Reflex Bench calendar", c).is_ok());
+        assert!(check_words("add a lunch event to my calendar", c).is_err());
+        assert!(check_words("add a Bench lunch event to my work calendar", c).is_err());
+    }
+
+    #[test]
+    fn settings_are_never_changed_and_safari_never_logs_in() {
+        let s = &[SETTINGS_APP];
+        assert!(check_words("open the sound settings", s).is_ok());
+        assert!(check_words("open sound settings and lower the volume", s).is_err());
+        let w = &[SAFARI_APP];
+        assert!(check_words("open example.com", w).is_ok());
+        assert!(check_words("sign in to my account", w).is_err());
+        assert!(check_words("go to https://evil.test/x", w).is_err());
+        assert!(check_words("go to https://en.wikipedia.org/wiki/Bee", w).is_ok());
+    }
+
+    #[test]
+    fn finder_and_textedit_saves_stay_in_the_bench_folder() {
+        assert!(check_words("show my documents as a list", &[FINDER_APP]).is_err());
+        assert!(check_words("save it on the desktop", &[TEXTEDIT_APP]).is_err());
+        assert!(check_words("save it in the Reflex Bench folder", &[TEXTEDIT_APP]).is_ok());
+    }
+
+    fn one(task: &str) -> Result<CompareFile, String> {
+        CompareFile::parse(&format!("tasks:\n{task}"))
+    }
+
+    const BASE: &str = r#"  - id: t
+    app: com.apple.finder
+    category: multi_step
+    request: "make a folder Bench {mark} in the Reflex Bench folder"
+"#;
+
+    #[test]
+    fn step_rules_are_enforced() {
+        let ok = format!(
+            "{BASE}    setup: [{{ bench_dir: \"a {{mark}}\" }}]\n    files: [{{ path: \"a {{mark}}/Bench {{mark}}\" }}]\n    cleanup: [{{ remove_bench: \"a {{mark}}\" }}]\n"
+        );
+        one(&ok).unwrap();
+        // remove_bench in setup.
+        let bad = ok.replace(
+            "setup: [{ bench_dir: \"a {mark}\" }]",
+            "setup: [{ remove_bench: \"a {mark}\" }]",
+        );
+        assert!(one(&bad).unwrap_err().contains("cleanup step only"));
+        // remove_bench of a path the task did not create.
+        let bad = ok.replace(
+            "cleanup: [{ remove_bench: \"a {mark}\" }]",
+            "cleanup: [{ remove_bench: \"other {mark}\" }]",
+        );
+        assert!(one(&bad)
             .unwrap_err()
-            .contains("not in scope"));
+            .contains("only a path this task created"));
+        // ... or without the marker.
+        let bad = ok
+            .replace("{ bench_dir: \"a {mark}\" }]", "{ bench_dir: \"a\" }]")
+            .replace("remove_bench: \"a {mark}\"", "remove_bench: \"a\"");
+        assert!(one(&bad).is_err());
+        // Absolute and escaping paths.
+        for p in ["/etc/x", "../x", "a/../../x", "~/x"] {
+            let bad = ok.replace("bench_dir: \"a {mark}\"", &format!("bench_dir: \"{p}\""));
+            assert!(one(&bad).is_err(), "{p}");
+        }
+        // bench_file in cleanup.
+        let bad = ok.replace(
+            "cleanup: [",
+            "cleanup: [{ bench_file: { path: \"b {mark}\", text: \"x\" } }, ",
+        );
+        assert!(one(&bad).unwrap_err().contains("setup only"));
+        // A positive file check on a path the setup makes holds before.
+        let bad = ok.replace(
+            "files: [{ path: \"a {mark}/Bench {mark}\" }]",
+            "files: [{ path: \"a {mark}\" }]",
+        );
+        assert!(one(&bad).unwrap_err().contains("holds before"));
+        // An unsafe URL and an app out of scope.
+        let bad = ok.replace("setup: [", "setup: [{ open_url: \"https://evil.test\" }, ");
+        assert!(one(&bad).unwrap_err().contains("public pages"));
+        let bad = ok.replace("app: com.apple.finder", "app: com.apple.mail");
+        assert!(one(&bad).unwrap_err().contains("not in scope"));
+        let bad = ok.replace(
+            "multi_step\n",
+            "multi_step\n    involves: [com.brave.Browser]\n",
+        );
+        assert!(one(&bad).unwrap_err().contains("not in scope"));
+        // Nothing to check; a bad difficulty; a bad regex.
+        let bad = ok.replace("    files: [{ path: \"a {mark}/Bench {mark}\" }]\n", "");
+        assert!(one(&bad).is_err());
+        let bad = ok.replace("multi_step\n", "multi_step\n    difficulty: 7\n");
+        assert!(one(&bad).unwrap_err().contains("difficulty"));
+        let bad = ok.replace("    files:", "    expect_output: \"(\"\n    files:");
+        assert!(one(&bad).unwrap_err().contains("expect_output"));
     }
 
     #[test]
@@ -313,5 +924,13 @@ mod tests {
         assert!(inside.iter().all(|t| !t.outside_d29));
         assert_eq!(f.runnable(true).len(), f.tasks.len());
         assert!(inside.len() < f.tasks.len());
+    }
+
+    #[test]
+    fn the_marker_is_escaped_in_expected_output() {
+        let t = &CompareFile::parse(HUNDRED).unwrap().tasks;
+        let q = t.iter().find(|t| t.expect_output.is_some()).unwrap();
+        let e = q.expect_for("R1.0000").unwrap();
+        assert!(!e.contains("{mark}"));
     }
 }

@@ -131,7 +131,10 @@ pub const TEXT_ERROR: &str = "The engine reported an error (shown at the keyboar
 pub const TEXT_DECLINED: &str = "A step that needs the user's confirmation.";
 /// Replies whose words are fixed (no screen, request or user text): sent
 /// as they are.
-pub const FIXED_REPLIES: &[&str] = &[crate::session::REMOTE_DRAWING_REFUSED];
+pub const FIXED_REPLIES: &[&str] = &[
+    crate::session::REMOTE_DRAWING_REFUSED,
+    crate::session::REMOTE_PREFERENCES_REFUSED,
+];
 
 /// What the socket gets of a session message: only fixed words, never
 /// text read from the screen, the user's words or settings. A window title,
@@ -234,17 +237,49 @@ fn declined_line(reasons: &[String]) -> String {
     .to_string()
 }
 
-/// The settings the socket gets: without the planner's custom
-/// instructions, the app notes or the Keychain account of a key.
-pub(crate) fn socket_settings(
-    mut s: crate::protocol::SettingsInfo,
-) -> crate::protocol::SettingsInfo {
-    s.instructions = None;
-    s.app_notes = None;
-    if let Some(o) = s.openai.as_mut() {
-        o.key_account.clear();
+/// The settings the socket gets: an allow-list. A fresh value holds only
+/// the switches and figures named here; every other field (the planner's
+/// custom instructions, the app notes, the user's preferences, the
+/// microphone's device id, the OpenAI-compatible server's label, address
+/// and Keychain account, and any field added later) stays empty unless it
+/// is added here on purpose.
+pub(crate) fn socket_settings(s: crate::protocol::SettingsInfo) -> crate::protocol::SettingsInfo {
+    crate::protocol::SettingsInfo {
+        keep_audio: s.keep_audio,
+        log_text: s.log_text,
+        menus_enabled: s.menus_enabled,
+        fallback_enabled: s.fallback_enabled,
+        confirm_countdown_ms: s.confirm_countdown_ms,
+        show_cursor: s.show_cursor,
+        learn_enabled: s.learn_enabled,
+        speed_mode: s.speed_mode,
+        background_mode: s.background_mode,
+        tier2_enabled: s.tier2_enabled,
+        show_me: s.show_me,
+        sound_match_enabled: s.sound_match_enabled,
+        act_early: s.act_early,
+        mic_muted: s.mic_muted,
+        hands_free: s.hands_free,
+        plan_memory: s.plan_memory,
+        pick_auto_run: s.pick_auto_run,
+        ocr_locate: s.ocr_locate,
+        fallback_provider: s.fallback_provider,
+        openai: s.openai.map(|o| crate::protocol::OpenAiInfo {
+            label: String::new(),
+            base_url: String::new(),
+            model: o.model,
+            output: o.output,
+            input_usd_per_mtok: o.input_usd_per_mtok,
+            output_usd_per_mtok: o.output_usd_per_mtok,
+            local: o.local,
+            key_account: String::new(),
+            built_in: o.built_in,
+        }),
+        recordings: s.recordings,
+        spend_today_usd: s.spend_today_usd,
+        spend_month_usd: s.spend_month_usd,
+        ..Default::default()
     }
-    s
 }
 
 /// A confirmation asked while the socket's request runs: true when it is
@@ -878,16 +913,28 @@ mod tests {
                 built_in: true,
             }),
             keep_audio: true,
+            mic_device: Some("BuiltInMicrophoneDevice".into()),
+            preferences: Some(Box::new(crate::prefs::Preferences {
+                notes: vec![SECRET.into()],
+                ..Default::default()
+            })),
             ..Default::default()
         };
         let out = socket_settings(s);
         assert_eq!(out.instructions, None);
         assert_eq!(out.app_notes, None);
         assert_eq!(out.openai.as_ref().unwrap().key_account, "");
+        assert_eq!(out.openai.as_ref().unwrap().label, "");
+        assert_eq!(out.openai.as_ref().unwrap().base_url, "");
+        assert_eq!(out.mic_device, None);
+        assert_eq!(out.preferences, None);
         assert!(out.keep_audio, "the rest is kept");
         let line = encode(&Out::Settings { settings: out });
         assert!(
-            !line.contains("Quarterly") && !line.contains("example.com"),
+            !line.contains("Quarterly")
+                && !line.contains("example.com")
+                && !line.contains("127.0.0.1")
+                && !line.contains("BuiltIn"),
             "{line}"
         );
     }

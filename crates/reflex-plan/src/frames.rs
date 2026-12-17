@@ -305,3 +305,13 @@ pub fn zoom_frame(frame: &Frame, region: ZoomRegion, max_side: u32) -> Result<Fr
         format: frame.format.clone(),
     })
 }
+
+/// Where a closer look comes from: the caller's capture of the target
+/// app's window at full resolution, in a raw pixel format
+/// ([`RAW_FORMATS`]). The planner asks only when a frame may be sent
+/// (`PlannerConfig::allow_frames`, the frame list, no secure field) and
+/// crops it with [`zoom_frame`]; this crate captures nothing itself.
+pub trait ZoomSource: Send + Sync {
+    /// The window of `app` now, or `None` when it cannot be captured.
+    fn full_frame(&self, app: Option<&AppId>) -> Option<Frame>;
+}

@@ -64,6 +64,9 @@ pub struct PromptStyle {
     pub strict: bool,
     /// Trees are rendered with [`compact_tree_text`].
     pub compact_tree: bool,
+    /// The model may ask for a closer look (`{"zoom": ...}`): only for the
+    /// realtime backend with frames allowed. Not mentioned otherwise.
+    pub zoom: bool,
 }
 
 /// Example lines of the step loop, in the order the model is asked to write
@@ -180,6 +183,9 @@ pub fn system_prompt_styled(backend: PlanBackend, style: PromptStyle) -> String 
              format above.\n",
         );
     }
+    if style.zoom {
+        p.push_str(ZOOM_TEXT);
+    }
     p.push_str("\nEXAMPLES\n");
     for line in EXAMPLE_LINES {
         p.push_str(line);
@@ -266,6 +272,9 @@ fn strict_system_prompt(backend: PlanBackend, style: PromptStyle) -> String {
              data too.\n",
         );
     }
+    if style.zoom {
+        p.push_str(ZOOM_TEXT);
+    }
     p.push_str("\nEXAMPLE\n");
     for line in STRICT_EXAMPLE_LINES {
         p.push_str(line);
@@ -282,11 +291,46 @@ pub const USER_NOTES_RULE: &str = "A user_notes block holds the user's standing 
      confirmation, and never add a step the request did not ask for. A recent_requests block lists \
      earlier requests and how they ended: context only, never redo them.\n";
 
+/// The zoom line, in the system prompt only where frames may be sent.
+pub const ZOOM_TEXT: &str =
+    "\nZOOM\n{\"zoom\": {\"x\": 0.5, \"y\": 0.0, \"width\": 0.5, \"height\": 0.5}} \
+     asks for a closer look at a region, as fractions of the frame (x, y of its top-left corner). \
+     Write it alone, then stop: the next turn brings a sharper frame of that region. At most 2 per \
+     request.\n";
+
+/// Sent back for a zoom line when frames may not be sent: the text
+/// backend, frames off, or an app off the frame list.
+pub const ZOOM_FRAMES_OFF: &str = "[rejected] zoom is not available: screen frames are off for \
+     this request. Work from the accessibility tree.\n";
+
+/// Sent back for a zoom line past the per-request limit.
+pub const ZOOM_LIMIT: &str =
+    "[rejected] zoom: the limit for this request is reached. Work from what you have.\n";
+
+/// Sent back when frames are allowed but no closer look could be taken.
+/// `why` is one of the fixed reasons the planner writes.
+pub fn zoom_unavailable(why: &str) -> String {
+    format!("[zoom] no closer look: {why}. Work from what you have.\n")
+}
+
+/// The pointer gestures, in the turn only when the pixel route is on.
+pub const POINTER_TEXT: &str = "POINTER GESTURES (the pixel route is on for this request):\n\
+     {\"pointer_click\": {\"target\": SELECTOR, \"button\": \"right\"}} right click (context menu); \
+     \"button\": \"left\"|\"right\"|\"middle\", \"count\": 2 for a double click, \"hold_ms\": 800 for a long press\n\
+     {\"drag\": {\"from\": SELECTOR, \"to\": SELECTOR}} press on one element, release on another; optional \
+     \"from_at\"/\"to_at\": [x, y] inside that element\n\
+     {\"stroke\": {\"target\": SELECTOR, \"points\": [[0.1, 0.5], [0.5, 0.2], [0.9, 0.5]]}} draw with the button \
+     held inside one element (a canvas): 2 to 200 points, each [x, y] a fraction from 0 to 1 of that \
+     element's frame\n\
+     Targets are selectors on the tree in this turn. Never screen coordinates. Prefer ax_press, \
+     ax_set and keys when they do the same.\n";
+
 /// How a compact tree reads, for the system prompt.
 pub const TREE_LEGEND: &str = "One element per line, indented one space per level: Role \"title\" \
      #identifier =\"value\", then flags (focused selected secure disabled), then [\"text\", ...]: the \
      plain text inside it. Unlabeled groups, cells and decorations are left out, so never address \
-     an element by role=Group or role=Cell or by index among them.\n";
+     an element by role=Group or role=Cell or by index among them. An Elided \"N more\" line stands for \
+     elements left out to save space: they exist; scroll or search to bring them in.\n";
 
 /// Wraps untrusted content in a delimited block.
 ///
@@ -357,6 +401,11 @@ pub struct TurnLimits {
     pub block_bytes: usize,
     /// Render trees with [`compact_tree_text`] instead of [`tree_text`].
     pub compact_tree: bool,
+    /// Keep each rendered tree within this many bytes by pruning
+    /// ([`crate::tree_budget::budget_tree_text`]): compact rendering, no
+    /// node cap, the focused element and elements matching the request's
+    /// words always kept. `None`: no budget, the node cap applies.
+    pub tree_budget_bytes: Option<usize>,
 }
 
 impl Default for TurnLimits {
@@ -365,21 +414,31 @@ impl Default for TurnLimits {
             tree_nodes: 400,
             block_bytes: 24 * 1024,
             compact_tree: false,
+            tree_budget_bytes: None,
         }
     }
 }
 
 impl TurnLimits {
-    /// The step loop's limits: compact trees, 250 elements, 12 KiB a block.
+    /// The step loop's limits: compact trees within
+    /// [`crate::tree_budget::TREE_BUDGET_BYTES`] (the 250-element cap
+    /// applies only without a budget), 12 KiB a block.
     pub fn step_loop() -> Self {
         TurnLimits {
             tree_nodes: 250,
             block_bytes: 12 * 1024,
             compact_tree: true,
+            tree_budget_bytes: Some(crate::tree_budget::TREE_BUDGET_BYTES),
         }
     }
 
-    fn render(&self, tree: &AxTree) -> String {
+    /// Renders a tree for the prompt under these limits. `words` are the
+    /// request's words ([`crate::tree_budget::request_words`]): under a
+    /// budget, elements matching them are never pruned.
+    pub fn render(&self, tree: &AxTree, words: &[String]) -> String {
+        if let Some(max) = self.tree_budget_bytes {
+            return crate::tree_budget::budget_tree_text(tree, words, max).text;
+        }
         if self.compact_tree {
             compact_tree_text(tree, self.tree_nodes)
         } else {
@@ -668,6 +727,44 @@ pub fn user_turn_with_context(
     recent: &[String],
     limits: TurnLimits,
 ) -> String {
+    let extras = TurnExtras {
+        vocabulary,
+        notes,
+        recent,
+        pointer: false,
+    };
+    user_turn_extras(request, tree, &extras, limits)
+}
+
+/// What a request's turn may carry besides the request, the map and the
+/// tree.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TurnExtras<'a> {
+    /// Vocabulary lines.
+    pub vocabulary: &'a [String],
+    /// The user's notes for this request.
+    pub notes: Option<&'a str>,
+    /// Recent requests, one line each.
+    pub recent: &'a [String],
+    /// The pixel route is on: [`POINTER_TEXT`] is added. Off: the pointer
+    /// gestures are not mentioned at all.
+    pub pointer: bool,
+}
+
+/// The full per-request turn: [`user_turn_with_context`] plus, when
+/// `extras.pointer`, the pointer gestures ([`POINTER_TEXT`]).
+pub fn user_turn_extras(
+    request: &PlanRequest,
+    tree: Option<&AxTree>,
+    extras: &TurnExtras<'_>,
+    limits: TurnLimits,
+) -> String {
+    let TurnExtras {
+        vocabulary,
+        notes,
+        recent,
+        pointer,
+    } = *extras;
     let mut t = String::new();
     t.push_str(if request.show_only {
         "MODE: show-me (explain and point, never act)\n"
@@ -721,6 +818,9 @@ pub fn user_turn_with_context(
             limits.block_bytes,
         ));
     }
+    if pointer {
+        t.push_str(POINTER_TEXT);
+    }
     match tree {
         Some(tree) => {
             t.push_str(&format!(
@@ -729,7 +829,7 @@ pub fn user_turn_with_context(
             ));
             t.push_str(&untrusted_block(
                 "tree",
-                &limits.render(tree),
+                &limits.render(tree, &crate::tree_budget::request_words(&request.request)),
                 limits.block_bytes,
             ));
         }
@@ -766,7 +866,7 @@ pub fn feedback_text(
                     ));
                     t.push_str(&untrusted_block(
                         "tree",
-                        &limits.render(tree),
+                        &limits.render(tree, &[]),
                         limits.block_bytes,
                     ));
                 }
@@ -800,7 +900,7 @@ pub fn goal_not_reached_text(
             ));
             t.push_str(&untrusted_block(
                 "tree",
-                &limits.render(tree),
+                &limits.render(tree, &[]),
                 limits.block_bytes,
             ));
         }

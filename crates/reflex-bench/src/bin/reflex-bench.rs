@@ -23,8 +23,12 @@
 //! reflex-bench compare plan  [compare options]
 //! reflex-bench compare run   --agent reflex|external --repeats N --budget-usd X
 //!                            --check-cmd "<cmd> {app} {predicate}" [--external-cmd "<cmd> {request}"]
-//!                            [--external-cost-usd X | --cost-unknown] --i-am-at-the-keyboard
-//! reflex-bench compare report A.json [B.json] [--out FILE]
+//!                            [--external-cost-usd X | --cost-unknown] [--only IDS] [--difficulty N]
+//!                            [--run-dir DIR] [--resume] --i-am-at-the-keyboard
+//! reflex-bench compare rerun RUN_DIR --failed|--only IDS [--agent ...] --i-am-at-the-keyboard
+//! reflex-bench compare report RUN_DIR|A.json [RUN_DIR|B.json] [--out FILE]
+//! reflex-bench compare audit RUN_DIR | triage RUN_DIR [RUN_DIR] | diff RUN_DIR RUN_DIR
+//! reflex-bench compare export-cases RUN_DIR --out DIR
 //! reflex-bench voice | real-use | real-apps | tier2 | tier3 | freefall
 //! ```
 //!
@@ -78,11 +82,19 @@ const USAGE: &str = "usage: reflex-bench <results|compare|suite|summarize|confir
                 [--external-cmd CMD] [--external-cost-usd X | --cost-unknown]
                 [--reflex-bin PATH] [--timeout-s S] [--poll-ms MS] [--settle-ms MS] [--tasks FILE]
                 [--label TEXT] [--machine LABEL] [--allow-outside-d29] [--require-idle] [--out FILE]
-                --i-am-at-the-keyboard
+                [--only ID,ID] [--difficulty 1-4] [--run-dir DIR] [--resume] [--models LIST]
+                [--external-commit SHA] [--snapshot-cmd CMD] [--reflex-log-dir DIR]
+                [--external-log-glob GLOB] --i-am-at-the-keyboard
                 drives REAL apps through other programs; refuses without the last flag.
                 --check-cmd: a template with {app} and {predicate}, exit 0 = holds, 1 = not;
-                --external-cmd: a template with {request}. No shell is involved.
-  compare report A.json [B.json] [--out FILE]
+                --external-cmd: a template with {request}; --snapshot-cmd: with {app}.
+                No shell is involved. Writes a run directory (default under target/).
+  compare rerun RUN_DIR --failed|--only ID,ID [--agent ...] [--run-dir DIR] --i-am-at-the-keyboard
+  compare report RUN_DIR|A.json [RUN_DIR|B.json] [--out FILE]
+  compare audit RUN_DIR          exit 1 on any problem
+  compare triage RUN_DIR [RUN_DIR]
+  compare diff RUN_DIR RUN_DIR
+  compare export-cases RUN_DIR --out DIR
   voice | real-use | real-apps | tier2 | tier3 | freefall
                 specified, not built: says what each needs and exits with status 3
   suite         [--tasks FILE] [--runs N] [--out LOG] [--tier t1|t3] [--delay-ms MS]
@@ -114,6 +126,8 @@ const FLAGS: &[&str] = &[
     "i-am-at-the-keyboard",
     "cost-unknown",
     "allow-outside-d29",
+    "resume",
+    "failed",
 ];
 
 impl Args {
@@ -699,12 +713,12 @@ fn cmd_results(args: &Args) -> Result<ExitCode, String> {
 /// Exit status of `results --require-idle` on a busy machine.
 const EXIT_BUSY: u8 = 4;
 
-fn cmd_compare(args: &Args) -> Result<ExitCode, String> {
-    match args.positional.first().map(String::as_str) {
-        Some("plan") => return cmd_compare_plan(args),
-        Some("run") => return cmd_compare_run(args),
-        Some("report") => return cmd_compare_report(args),
-        _ => {}
+fn cmd_compare(args: &Args, raw: &[String]) -> Result<ExitCode, String> {
+    if let Some(sub) = args.positional.first().map(String::as_str) {
+        if COMPARE_SUBCOMMANDS.contains(&sub) {
+            let opts = compare::cli::Opts::parse(raw.iter().skip(2).cloned())?;
+            return cmd_compare_sub(sub, &opts);
+        }
     }
     args.check(&["json"])?;
     let [a, b] = args.positional.as_slice() else {
@@ -727,135 +741,128 @@ fn cmd_compare(args: &Args) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Options `compare plan` and `compare run` share.
-const COMPARE_OPTIONS: &[&str] = &[
-    "tasks",
-    "agent",
-    "repeats",
-    "budget-usd",
-    "external-cmd",
-    "external-cost-usd",
-    "cost-unknown",
-    "check-cmd",
-    "reflex-bin",
-    "timeout-s",
-    "poll-ms",
-    "settle-ms",
-    "label",
-    "machine",
-    "allow-outside-d29",
-    "require-idle",
-    "out",
-    "i-am-at-the-keyboard",
+const COMPARE_SUBCOMMANDS: &[&str] = &[
+    "plan",
+    "run",
+    "rerun",
+    "report",
+    "audit",
+    "triage",
+    "diff",
+    "export-cases",
 ];
 
-/// What `compare plan` and `compare run` work from.
-struct CompareSetup {
-    file: compare::tasks::CompareFile,
-    config: compare::run::RunConfig,
-    reflex: Vec<String>,
-    agent: Option<Vec<String>>,
-    checker: Option<Vec<String>>,
-}
-
-fn compare_setup(args: &Args) -> Result<CompareSetup, String> {
-    use compare::run::{shown_command, split_template, AgentKind, RunConfig};
-    use compare::tasks::{CompareFile, BUILTIN_NAME};
-    args.check(COMPARE_OPTIONS)?;
-    let (file, tasks_name) = match args.get("tasks") {
-        Some(p) => {
-            let path = std::path::Path::new(p);
-            (CompareFile::load(path)?, shown_path(path))
-        }
-        None => (CompareFile::builtin(), BUILTIN_NAME.to_owned()),
-    };
-    let agent: AgentKind = args
-        .get("agent")
-        .unwrap_or("reflex")
-        .parse()
-        .map_err(|e| format!("--agent: {e}"))?;
-    let reflex = vec![args.get("reflex-bin").unwrap_or("reflex").to_owned()];
-    let agent_argv = match agent {
-        AgentKind::Reflex => {
-            let mut v = reflex.clone();
-            v.extend(["run", "--real", "{request}"].map(str::to_owned));
-            Some(v)
-        }
-        AgentKind::External => match args.get("external-cmd") {
-            None => None,
-            Some(t) => {
-                let v = split_template(t).map_err(|e| format!("--external-cmd: {e}"))?;
-                if !v.iter().any(|a| a.contains("{request}")) {
-                    return Err("--external-cmd must contain {request}".into());
-                }
-                Some(v)
+fn cmd_compare_sub(sub: &str, o: &compare::cli::Opts) -> Result<ExitCode, String> {
+    use compare::cli;
+    use compare::rundir::{self, Loaded};
+    let paths = || -> Vec<PathBuf> { o.positional.iter().map(PathBuf::from).collect() };
+    match sub {
+        "plan" => {
+            let s = cli::setup(o)?;
+            s.config.selected(&s.file)?;
+            print!("{}", compare::run::plan(&s.file, &s.config));
+            if let Some(why) = s.config.refusal() {
+                println!("`compare run` with these options would refuse: {why}");
             }
-        },
-    };
-    let checker = match args.get("check-cmd") {
-        None => None,
-        Some(t) => {
-            let v = split_template(t).map_err(|e| format!("--check-cmd: {e}"))?;
-            for k in ["{app}", "{predicate}"] {
-                if !v.iter().any(|a| a.contains(k)) {
-                    return Err(format!("--check-cmd must contain {k}"));
-                }
-            }
-            Some(v)
+            Ok(ExitCode::SUCCESS)
         }
-    };
-    let mut config = RunConfig::new(agent);
-    config.label = args.get("label").map(str::to_owned);
-    config.agent_command = agent_argv
-        .as_deref()
-        .map_or("not given (--external-cmd)".into(), shown_command);
-    config.check_command = checker
-        .as_deref()
-        .map_or("not given (--check-cmd)".into(), shown_command);
-    config.tasks_name = tasks_name;
-    config.repeats = args.num("repeats", 1)?;
-    config.budget_usd = args.num("budget-usd", 0.0)?;
-    config.external_cost_usd = match args.get("external-cost-usd") {
-        Some(_) => Some(args.num("external-cost-usd", 0.0)?),
-        None => None,
-    };
-    config.cost_unknown_ok = args.flag("cost-unknown");
-    config.timeout = Duration::from_secs_f64(args.num::<f64>("timeout-s", 60.0)?.max(0.0));
-    config.poll = args.ms("poll-ms", 250)?;
-    config.settle = args.ms("settle-ms", 3000)?;
-    config.at_keyboard = args.flag("i-am-at-the-keyboard");
-    config.allow_outside_d29 = args.flag("allow-outside-d29");
-    config.session = format!("{:04}", (reflex_types::now_unix_ms() / 1000) % 10_000);
-    Ok(CompareSetup {
-        file,
-        config,
-        reflex,
-        agent: agent_argv,
-        checker,
-    })
-}
-
-fn cmd_compare_plan(args: &Args) -> Result<ExitCode, String> {
-    let s = compare_setup(args)?;
-    print!("{}", compare::run::plan(&s.file, &s.config));
-    if let Some(why) = s.config.refusal() {
-        println!("`compare run` with these options would refuse: {why}");
+        "run" => compare_run(o, None),
+        "rerun" => {
+            let [dir] = o.positional.as_slice() else {
+                return Err("compare rerun takes one run directory".into());
+            };
+            let parent = Loaded::read(std::path::Path::new(dir))?;
+            let extra = compare::cli::Opts {
+                positional: Vec::new(),
+                options: o.options.clone(),
+            };
+            let opts = cli::rerun_opts(&parent, o.flag("failed"), &extra)?;
+            println!(
+                "rerun of {}: {}",
+                parent.name(),
+                opts.get("only").unwrap_or("")
+            );
+            compare_run(&opts, Some(parent.name()))
+        }
+        "report" => {
+            o.check(&["out"])?;
+            let p = paths();
+            if p.is_empty() || p.len() > 2 {
+                return Err(
+                    "compare report takes one or two run directories or results files".into(),
+                );
+            }
+            let md = cli::report(&p)?;
+            match o.get("out") {
+                Some(f) => {
+                    let path = std::path::Path::new(f);
+                    std::fs::write(path, &md).map_err(|e| format!("{}: {e}", shown_path(path)))?;
+                    println!("written: {}", shown_path(path));
+                }
+                None => print!("{md}"),
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "audit" => {
+            o.check(&[])?;
+            let [dir] = o.positional.as_slice() else {
+                return Err("compare audit takes one run directory".into());
+            };
+            let problems = rundir::audit(std::path::Path::new(dir));
+            if problems.is_empty() {
+                println!("{}: sound", shown_path(std::path::Path::new(dir)));
+                Ok(ExitCode::SUCCESS)
+            } else {
+                for p in &problems {
+                    println!("problem: {p}");
+                }
+                Ok(ExitCode::from(1))
+            }
+        }
+        "triage" => {
+            o.check(&[])?;
+            let p = paths();
+            if p.is_empty() || p.len() > 2 {
+                return Err("compare triage takes one or two run directories".into());
+            }
+            let a = Loaded::read(&p[0])?;
+            let b = p.get(1).map(|x| Loaded::read(x)).transpose()?;
+            print!("{}", rundir::triage(&a, b.as_ref()));
+            Ok(ExitCode::SUCCESS)
+        }
+        "diff" => {
+            o.check(&[])?;
+            let [a, b] = o.positional.as_slice() else {
+                return Err("compare diff takes two run directories".into());
+            };
+            let a = Loaded::read(std::path::Path::new(a))?;
+            let b = Loaded::read(std::path::Path::new(b))?;
+            print!("{}", rundir::diff(&a, &b));
+            Ok(ExitCode::SUCCESS)
+        }
+        "export-cases" => {
+            o.check(&["out"])?;
+            let [dir] = o.positional.as_slice() else {
+                return Err("compare export-cases takes one run directory".into());
+            };
+            let out = o.get("out").ok_or("--out DIR is required")?;
+            let d = Loaded::read(std::path::Path::new(dir))?;
+            let n = rundir::export_cases(&d, std::path::Path::new(out))?;
+            println!(
+                "{n} case(s) written to {}",
+                shown_path(std::path::Path::new(out))
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        other => Err(format!("unknown compare subcommand {other:?}")),
     }
-    Ok(ExitCode::SUCCESS)
 }
 
-fn write_compare(path: &std::path::Path, r: &compare::run::CompareResults) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", shown_path(dir)))?;
-    }
-    std::fs::write(path, json(r)).map_err(|e| format!("{}: {e}", shown_path(path)))
-}
-
-fn cmd_compare_run(args: &Args) -> Result<ExitCode, String> {
-    use compare::process::ProcessHost;
-    use compare::run::{self as crun, CompareResults};
-    use reflex_bench::provenance::{self, Commit, LoadRecord, Machine};
-    let s = compare_setup(args)?;
+/// `compare run`, and `compare rerun` with its parent.
+fn compare_run(o: &compare::cli::Opts, parent: Option<String>) -> Result<ExitCode, String> {
+    use compare::cli::{self, RunRequest};
+    use compare::process::{Extras, ProcessHost};
+    let s = cli::setup(o)?;
     // The refusal comes first: without the flag nothing else is looked at.
     if let Some(why) = s.config.refusal() {
         eprintln!("reflex-bench compare run: {why}");
@@ -871,88 +878,46 @@ fn cmd_compare_run(args: &Args) -> Result<ExitCode, String> {
                 .into(),
         );
     };
-    if args.flag("require-idle") {
+    if o.flag("require-idle") {
         if let Err(why) = measure::check_idle() {
             eprintln!("reflex-bench compare run: refused, the machine is {why}");
             return Ok(ExitCode::from(EXIT_BUSY));
         }
     }
-    let out = match args.get("out") {
+    let run_dir = match o.get("run-dir") {
         Some(p) => PathBuf::from(p),
-        None => std::env::temp_dir().join("reflex-bench").join(format!(
-            "compare-{}-{}.json",
-            s.config.agent.name(),
-            reflex_types::now_unix_ms()
-        )),
+        None => cli::default_run_dir(s.config.agent, reflex_types::now_unix_ms()),
     };
-    print!("{}", crun::plan(&s.file, &s.config));
+    print!("{}", compare::run::plan(&s.file, &s.config));
     println!(
         "\nREAL INPUT in 5 s. Ctrl-C stops this runner (the running agent is stopped with it); \
-         Esc twice stops Reflex. Results: {}",
-        shown_path(&out)
+         Esc twice stops Reflex. Run directory: {}",
+        shown_path(&run_dir)
     );
     std::thread::sleep(Duration::from_secs(5));
-    let threads = std::thread::available_parallelism().ok().map(|n| n.get());
-    let load_start = provenance::load_average();
-    let results = CompareResults {
-        schema: crun::SCHEMA,
-        agent: s.config.agent,
-        label: s.config.label.clone(),
-        agent_command: s.config.agent_command.clone(),
-        check_command: s.config.check_command.clone(),
-        tasks_file: s.config.tasks_name.clone(),
-        tasks_per_repeat: 0,
-        repeats: s.config.repeats,
-        budget_usd: s.config.budget_usd,
-        external_cost_usd: s.config.external_cost_usd,
-        timeout_s: s.config.timeout.as_secs_f64(),
-        poll_ms: s.config.poll.as_millis() as u64,
-        settle_ms: s.config.settle.as_millis() as u64,
-        commit: std::env::current_dir()
-            .map(|d| Commit::find(&d))
-            .unwrap_or_default(),
-        machine: Machine::current(args.get("machine").map(str::to_owned)),
-        load: LoadRecord::judge(load_start, None, threads),
-        started_unix_ms: reflex_types::now_unix_ms(),
-        finished_unix_ms: 0,
-        stopped: None,
-        spent_usd: 0.0,
-        runs: Vec::new(),
-        left_for_human: Vec::new(),
+    let extras = Extras {
+        snapshot: s.snapshot.clone(),
+        reflex_log_dir: o.get("reflex-log-dir").map(PathBuf::from),
+        external_log_glob: o.get("external-log-glob").map(str::to_owned),
+        bench_root: compare::bench::default_root(),
     };
     let mut host = ProcessHost::new(
         s.reflex.clone(),
         agent,
         checker,
         reflex_plan::anthropic::SpendGuard::default_ledger_path(),
+        extras,
     );
-    let mut write_error = None;
-    let mut results = crun::run(&s.file, &s.config, &mut host, results, &mut |r| {
-        let last = r.runs.last();
-        if let Some(x) = last {
-            println!(
-                "{} #{}: {}{}",
-                x.task,
-                x.repeat,
-                if x.success { "ok" } else { "failed" },
-                match (x.seconds, x.failure) {
-                    (Some(sec), _) => format!(" in {sec:.3} s"),
-                    (None, Some(k)) => format!(" ({})", k.name()),
-                    _ => String::new(),
-                }
-            );
-        }
-        if let Err(e) = write_compare(&out, r) {
-            write_error = Some(e);
-        }
-    })?;
+    let req = RunRequest {
+        setup: &s,
+        opts: o,
+        run_dir: &run_dir,
+        resume: o.flag("resume"),
+        parent,
+        out: o.get("out").map(PathBuf::from),
+    };
+    let results = cli::run_into_dir(req, &mut host, &mut |line| println!("{line}"))?;
     drop(host);
-    results.finished_unix_ms = reflex_types::now_unix_ms();
-    results.load = LoadRecord::judge(load_start, provenance::load_average(), threads);
-    write_compare(&out, &results)?;
-    if let Some(e) = write_error {
-        eprintln!("a partial results write failed: {e}");
-    }
     let f = compare::report::Figures::of(&results.runs);
     println!(
         "\n{}: success {}, median {} s, spent ${:.4} (estimate){}",
@@ -971,39 +936,14 @@ fn cmd_compare_run(args: &Args) -> Result<ExitCode, String> {
             println!("  - {l}");
         }
     }
-    println!("written: {}", shown_path(&out));
+    println!("run directory: {}", shown_path(&run_dir));
     Ok(
-        if results.stopped == Some(crun::StopReason::CleanupFailed) {
+        if results.stopped == Some(compare::run::StopReason::CleanupFailed) {
             ExitCode::from(1)
         } else {
             ExitCode::SUCCESS
         },
     )
-}
-
-fn cmd_compare_report(args: &Args) -> Result<ExitCode, String> {
-    args.check(&["out"])?;
-    let files = &args.positional[1..];
-    if files.is_empty() || files.len() > 2 {
-        return Err("compare report takes one or two results files".into());
-    }
-    let loaded = files
-        .iter()
-        .map(|p| {
-            let path = std::path::Path::new(p);
-            compare::run::CompareResults::load(path).map(|r| (shown_path(path), r))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let md = compare::report::report(&loaded)?;
-    match args.get("out") {
-        Some(p) => {
-            let path = std::path::Path::new(p);
-            std::fs::write(path, &md).map_err(|e| format!("{}: {e}", shown_path(path)))?;
-            println!("written: {}", shown_path(path));
-        }
-        None => print!("{md}"),
-    }
-    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_pending(id: &str) -> ExitCode {
@@ -1017,12 +957,12 @@ fn cmd_pending(id: &str) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let mut raw = std::env::args().skip(1);
-    let Some(command) = raw.next() else {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(command) = raw_args.first().cloned() else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    let args = match Args::parse(raw) {
+    let args = match Args::parse(raw_args.iter().skip(1).cloned()) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}\n{USAGE}");
@@ -1034,7 +974,7 @@ fn main() -> ExitCode {
     }
     let result = match command.as_str() {
         "results" => cmd_results(&args),
-        "compare" => cmd_compare(&args),
+        "compare" => cmd_compare(&args, &raw_args),
         "suite" => cmd_suite(&args),
         "summarize" => cmd_summarize(&args),
         "confirmations" => cmd_confirmations(&args),

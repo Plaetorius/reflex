@@ -37,6 +37,50 @@ use reflex_types::{
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+/// Why a pointer gesture is refused when the pixel route is off.
+pub const POINTER_OFF: &str = "pointer gestures (pointer_click, drag, stroke) are off for this \
+     request: the pixel route is not on. Use ax_press, ax_set, keys or a URL";
+
+/// Most points in one `stroke`.
+pub const MAX_STROKE_POINTS: usize = 200;
+
+/// Longest hold of a pointer gesture, in milliseconds.
+pub const MAX_HOLD_MS: u32 = 5_000;
+
+/// Bounds of a pointer gesture: a stroke has 2 to [`MAX_STROKE_POINTS`]
+/// points (each already a fraction from 0 to 1 of the element's frame: a
+/// point outside fails to parse), a click 1 to 3 clicks, a hold at most
+/// [`MAX_HOLD_MS`], and a held click is a single click.
+fn check_gesture(action: &StepAction) -> Result<(), Rejection> {
+    let reject = |m: &str| Err(Rejection(m.to_owned()));
+    match action {
+        StepAction::Stroke { points, .. } => {
+            if points.len() < 2 {
+                return reject("stroke: at least two points");
+            }
+            if points.len() > MAX_STROKE_POINTS {
+                return reject("stroke: at most 200 points");
+            }
+        }
+        StepAction::PointerClick { count, hold_ms, .. } => {
+            if !(1..=3).contains(count) {
+                return reject("pointer_click: count is 1, 2 or 3");
+            }
+            if *hold_ms > MAX_HOLD_MS {
+                return reject("pointer_click: hold_ms is at most 5000");
+            }
+            if *hold_ms > 0 && *count != 1 {
+                return reject("pointer_click: a held click is a single click");
+            }
+        }
+        StepAction::Drag { hold_ms, .. } if *hold_ms > MAX_HOLD_MS => {
+            return reject("drag: hold_ms is at most 5000");
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Schemes never allowed in an `open` step, whatever a map or store says.
 pub const DENIED_SCHEMES: &[&str] = &["file", "javascript", "data", "vbscript", "about", "blob"];
 
@@ -65,6 +109,7 @@ pub struct Validator {
     bundle: Option<String>,
     store: Option<Arc<dyn Store>>,
     strict: bool,
+    pointer: bool,
 }
 
 impl std::fmt::Debug for Validator {
@@ -75,6 +120,7 @@ impl std::fmt::Debug for Validator {
             .field("bundle", &self.bundle)
             .field("store", &self.store.is_some())
             .field("strict", &self.strict)
+            .field("pointer", &self.pointer)
             .finish()
     }
 }
@@ -134,6 +180,7 @@ impl Validator {
             bundle,
             store: None,
             strict: false,
+            pointer: false,
         }
     }
 
@@ -143,6 +190,14 @@ impl Validator {
     /// model-free checker decides whether a step worked.
     pub fn strict(mut self, on: bool) -> Self {
         self.strict = on;
+        self
+    }
+
+    /// Accepts the pointer gestures `pointer_click`, `drag` and `stroke`:
+    /// only when the pixel route is on for this request. Off by default:
+    /// every such step is refused.
+    pub fn pointer(mut self, on: bool) -> Self {
+        self.pointer = on;
         self
     }
 
@@ -206,6 +261,12 @@ impl Validator {
                 );
             }
         }
+        if step.action.is_pointer_gesture() {
+            if !self.pointer {
+                return reject(POINTER_OFF.into());
+            }
+            check_gesture(&step.action)?;
+        }
         if let StepAction::Press(chord) = &step.action {
             if let Err(e) = chord.parse::<KeyChord>() {
                 return reject(format!("press: {}", key_error_kind(&e)));
@@ -250,6 +311,9 @@ impl Validator {
             | StepAction::AxSet { target: s, .. }
                 if s.is_empty() =>
             {
+                return reject("the target selector is empty".into());
+            }
+            a if a.is_pointer_gesture() && a.selectors().iter().any(|s| s.is_empty()) => {
                 return reject("the target selector is empty".into());
             }
             _ => {}

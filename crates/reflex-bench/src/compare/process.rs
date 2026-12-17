@@ -8,26 +8,45 @@
 //! - the check: the human's `--check-cmd` template with `{app}` and
 //!   `{predicate}` filled; exit status 0 means the predicate holds, 1 that
 //!   it does not, anything else is an error;
-//! - setup and cleanup: `open -b <bundle id>` and `reflex run --real
-//!   <request>`.
+//! - the snapshot, when asked: `--snapshot-cmd` with `{app}` filled;
+//! - setup and cleanup: `open -b <bundle id> [path or url]`, `open -R
+//!   <bench path>` and `reflex run --real <request>`.
+//!
+//! It also writes, reads and removes files inside the bench folder
+//! (`super::bench`, which refuses any path outside it).
 //!
 //! Every child gets no stdin (a confirmation prompt reads end of input and
-//! declines) and its output is discarded, so nothing an app shows is
-//! recorded. Nothing is passed through a shell.
+//! declines). The agent's and the check's output go to scratch files in the
+//! system temp folder, read back for `expect_output` and the run
+//! directory's artifacts. Nothing is passed through a shell.
 //!
 //! Only `compare run` builds one, and only after `--i-am-at-the-keyboard`.
 
-use super::run::{fill_template, AgentStatus, Host};
-use super::tasks::Step;
-use std::path::PathBuf;
+use super::run::{fill_template, AgentOutput, AgentStatus, Host};
+use super::tasks::{FileCheck, Step, SAFARI_APP};
+use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// How long one check may take before it counts as an error.
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long one `reflex run` setup or cleanup step may take.
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Optional extras of a real host.
+#[derive(Debug, Clone, Default)]
+pub struct Extras {
+    /// `--snapshot-cmd`, split, with `{app}`.
+    pub snapshot: Option<Vec<String>>,
+    /// `--reflex-log-dir`.
+    pub reflex_log_dir: Option<PathBuf>,
+    /// `--external-log-glob`: a folder and a file-name pattern (`*`, `?`).
+    pub external_log_glob: Option<String>,
+    /// The bench folder.
+    pub bench_root: Option<PathBuf>,
+}
 
 /// Starts the agent, the checker and the setup steps as processes.
 pub struct ProcessHost {
@@ -36,8 +55,10 @@ pub struct ProcessHost {
     agent: Vec<String>,
     checker: Vec<String>,
     ledger: Option<PathBuf>,
+    extras: Extras,
+    scratch: PathBuf,
     child: Option<Child>,
-    status: Option<bool>,
+    status: Option<(bool, Option<i32>)>,
 }
 
 impl ProcessHost {
@@ -49,35 +70,56 @@ impl ProcessHost {
         agent: Vec<String>,
         checker: Vec<String>,
         ledger: Option<PathBuf>,
+        extras: Extras,
     ) -> ProcessHost {
+        let scratch =
+            std::env::temp_dir().join(format!("reflex-bench-compare-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&scratch);
         ProcessHost {
             start: Instant::now(),
             reflex,
             agent,
             checker,
             ledger,
+            extras,
+            scratch,
             child: None,
             status: None,
         }
     }
 
-    fn command(argv: &[String]) -> Result<Command, String> {
+    fn scratch(&self, name: &str) -> PathBuf {
+        self.scratch.join(name)
+    }
+
+    fn command(argv: &[String], out: Option<(&Path, &Path)>) -> Result<Command, String> {
         let (prog, args) = argv.split_first().ok_or("empty command")?;
         let mut c = Command::new(prog);
-        c.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        c.args(args).stdin(Stdio::null());
+        match out {
+            Some((o, e)) => {
+                let o = File::create(o).map_err(|x| x.to_string())?;
+                let e = File::create(e).map_err(|x| x.to_string())?;
+                c.stdout(o).stderr(e);
+            }
+            None => {
+                c.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+        }
         Ok(c)
     }
 
     /// Runs a command to its end, killing it after `limit`. `Ok(code)`.
-    fn run_to_end(argv: &[String], limit: Duration) -> Result<Option<i32>, String> {
+    fn run_to_end(
+        argv: &[String],
+        limit: Duration,
+        out: Option<(&Path, &Path)>,
+    ) -> Result<Option<i32>, String> {
         let name = argv
             .first()
-            .map(|p| crate::log::shown_path(std::path::Path::new(p)))
+            .map(|p| crate::log::shown_path(Path::new(p)))
             .unwrap_or_default();
-        let mut child = Self::command(argv)?
+        let mut child = Self::command(argv, out)?
             .spawn()
             .map_err(|e| format!("{name}: {e}"))?;
         let t = Instant::now();
@@ -93,6 +135,22 @@ impl ProcessHost {
                 Err(e) => return Err(format!("{name}: {e}")),
             }
         }
+    }
+
+    fn open(args: Vec<String>) -> Result<(), String> {
+        let mut argv = vec!["/usr/bin/open".to_owned()];
+        argv.extend(args);
+        match Self::run_to_end(&argv, STEP_TIMEOUT, None)? {
+            Some(0) => Ok(()),
+            other => Err(format!("open exited with {other:?}")),
+        }
+    }
+
+    fn bench(&self) -> Result<&Path, String> {
+        self.extras
+            .bench_root
+            .as_deref()
+            .ok_or_else(|| "no bench folder (HOME is not set)".to_owned())
     }
 }
 
@@ -112,7 +170,8 @@ impl Host for ProcessHost {
     fn start_agent(&mut self, request: &str) -> Result<(), String> {
         self.stop_agent();
         let argv = fill_template(&self.agent, &[("request", request)]);
-        let child = Self::command(&argv)?
+        let (o, e) = (self.scratch("agent.out"), self.scratch("agent.err"));
+        let child = Self::command(&argv, Some((&o, &e)))?
             .spawn()
             .map_err(|e| format!("the agent did not start: {e}"))?;
         self.child = Some(child);
@@ -121,7 +180,7 @@ impl Host for ProcessHost {
     }
 
     fn agent_status(&mut self) -> AgentStatus {
-        if let Some(ok) = self.status {
+        if let Some((ok, _)) = self.status {
             return AgentStatus::Exited { ok };
         }
         let Some(child) = self.child.as_mut() else {
@@ -130,12 +189,12 @@ impl Host for ProcessHost {
         match child.try_wait() {
             Ok(None) => AgentStatus::Running,
             Ok(Some(s)) => {
-                self.status = Some(s.success());
+                self.status = Some((s.success(), s.code()));
                 self.child = None;
                 AgentStatus::Exited { ok: s.success() }
             }
             Err(_) => {
-                self.status = Some(false);
+                self.status = Some((false, None));
                 self.child = None;
                 AgentStatus::Exited { ok: false }
             }
@@ -153,7 +212,8 @@ impl Host for ProcessHost {
 
     fn check(&mut self, app: &str, predicate: &str) -> Result<bool, String> {
         let argv = fill_template(&self.checker, &[("app", app), ("predicate", predicate)]);
-        match Self::run_to_end(&argv, CHECK_TIMEOUT)? {
+        let (o, e) = (self.scratch("check.out"), self.scratch("check.err"));
+        match Self::run_to_end(&argv, CHECK_TIMEOUT, Some((&o, &e)))? {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
             other => Err(format!("check command exited with {other:?}")),
@@ -162,17 +222,12 @@ impl Host for ProcessHost {
 
     fn step(&mut self, step: &Step) -> Result<(), String> {
         match step {
-            Step::Open(bundle) => {
-                let argv = vec!["/usr/bin/open".to_owned(), "-b".to_owned(), bundle.clone()];
-                match Self::run_to_end(&argv, STEP_TIMEOUT)? {
-                    Some(0) => Ok(()),
-                    other => Err(format!("open -b {bundle} exited with {other:?}")),
-                }
-            }
+            Step::Open(bundle) => Self::open(vec!["-b".into(), bundle.clone()]),
+            Step::OpenUrl(url) => Self::open(vec!["-b".into(), SAFARI_APP.into(), url.clone()]),
             Step::Reflex(request) => {
                 let mut argv = self.reflex.clone();
                 argv.extend(["run".to_owned(), "--real".to_owned(), request.clone()]);
-                match Self::run_to_end(&argv, STEP_TIMEOUT)? {
+                match Self::run_to_end(&argv, STEP_TIMEOUT, None)? {
                     Some(0) => Ok(()),
                     other => Err(format!("reflex run {request:?} exited with {other:?}")),
                 }
@@ -182,6 +237,17 @@ impl Host for ProcessHost {
                 Ok(())
             }
             Step::Leave(_) => Ok(()),
+            Step::BenchFile { path, text } => super::bench::write_file(self.bench()?, path, text),
+            Step::BenchDir(path) => super::bench::make_dir(self.bench()?, path),
+            Step::RemoveBench(path) => super::bench::remove(self.bench()?, path),
+            Step::OpenBench { path, app } => {
+                let p = super::bench::open_path(self.bench()?, path)?;
+                Self::open(vec!["-b".into(), app.clone(), p.display().to_string()])
+            }
+            Step::RevealBench(path) => {
+                let p = super::bench::resolve(self.bench()?, path)?;
+                Self::open(vec!["-R".into(), p.display().to_string()])
+            }
         }
     }
 
@@ -197,10 +263,111 @@ impl Host for ProcessHost {
         };
         super::run::ledger_spend(&text, from_unix_ms, to_unix_ms)
     }
+
+    fn files(&mut self, checks: &[FileCheck]) -> Result<bool, String> {
+        super::bench::files_hold(self.bench()?, checks)
+    }
+
+    fn output_so_far(&mut self) -> String {
+        String::from_utf8_lossy(&std::fs::read(self.scratch("agent.out")).unwrap_or_default())
+            .into_owned()
+    }
+
+    fn take_output(&mut self) -> AgentOutput {
+        let out = AgentOutput {
+            stdout: std::fs::read(self.scratch("agent.out")).unwrap_or_default(),
+            stderr: std::fs::read(self.scratch("agent.err")).unwrap_or_default(),
+            exit_code: self.status.and_then(|(_, c)| c),
+        };
+        let _ = std::fs::remove_file(self.scratch("agent.out"));
+        let _ = std::fs::remove_file(self.scratch("agent.err"));
+        out
+    }
+
+    fn last_check_output(&mut self) -> String {
+        let read = |n: &str| std::fs::read(self.scratch(n)).unwrap_or_default();
+        let mut s = String::from_utf8_lossy(&read("check.out")).into_owned();
+        let err = read("check.err");
+        if !err.is_empty() {
+            s.push_str("\n--- stderr ---\n");
+            s.push_str(&String::from_utf8_lossy(&err));
+        }
+        s
+    }
+
+    fn snapshot(&mut self, app: &str) -> Option<String> {
+        let argv = fill_template(self.extras.snapshot.as_ref()?, &[("app", app)]);
+        let (o, e) = (self.scratch("snap.out"), self.scratch("snap.err"));
+        let code = Self::run_to_end(&argv, CHECK_TIMEOUT, Some((&o, &e)));
+        let text = String::from_utf8_lossy(&std::fs::read(&o).unwrap_or_default()).into_owned();
+        Some(match code {
+            Ok(Some(0)) => text,
+            other => format!("(snapshot command: {other:?})\n{text}"),
+        })
+    }
+
+    fn reflex_log(&mut self, from_unix_ms: u64, to_unix_ms: u64) -> Option<String> {
+        let dir = self.extras.reflex_log_dir.as_ref()?;
+        let mut out = String::new();
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .ok()?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+            .collect();
+        entries.sort();
+        for p in entries {
+            let Ok(text) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let lines = super::rundir::lines_in_window(&text, from_unix_ms, to_unix_ms);
+            if !lines.is_empty() {
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                out.push_str(&format!("# {name}\n{lines}"));
+            }
+        }
+        Some(out)
+    }
+
+    fn external_logs(&mut self, from_unix_ms: u64, to_unix_ms: u64) -> Vec<(String, Vec<u8>)> {
+        let Some(glob) = &self.extras.external_log_glob else {
+            return Vec::new();
+        };
+        let p = Path::new(glob);
+        let (Some(dir), Some(pattern)) = (p.parent(), p.file_name()) else {
+            return Vec::new();
+        };
+        let pattern = pattern.to_string_lossy();
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !super::rundir::glob_match(&pattern, &name) {
+                continue;
+            }
+            let Ok(m) = e.metadata() else { continue };
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis() as u64);
+            if m.is_file() && (from_unix_ms..=to_unix_ms.saturating_add(2000)).contains(&mtime) {
+                if let Ok(bytes) = std::fs::read(e.path()) {
+                    out.push((name, bytes));
+                }
+            }
+        }
+        out
+    }
 }
 
 impl Drop for ProcessHost {
     fn drop(&mut self) {
         self.stop_agent();
+        let _ = std::fs::remove_dir_all(&self.scratch);
     }
 }

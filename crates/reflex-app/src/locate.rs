@@ -718,7 +718,7 @@ fn subrole_is(node: &AxNode, subroles: &[&str]) -> bool {
         .is_some_and(|s| subroles.iter().any(|x| s.eq_ignore_ascii_case(x)))
 }
 
-fn is_secure(node: &AxNode) -> bool {
+pub(crate) fn is_secure(node: &AxNode) -> bool {
     node.secure || role_is(node, &["SecureTextField"]) || subrole_is(node, &["SecureTextField"])
 }
 
@@ -2441,18 +2441,32 @@ pub fn clip_paths(tree: &AxTree, path: &[usize]) -> Vec<Vec<usize>> {
 /// overlaps most. `displays` empty: displays unknown, not checked. `None`
 /// when no part, or a part thinner than [`MIN_VISIBLE`], is on screen:
 /// the element is scrolled out of view or off every display.
+///
+/// Frames and displays are in global points (origin at the top left of
+/// the main display, as accessibility frames and `CGDisplayBounds` are): a
+/// display to the left of the main one has a negative `x`, one above it a
+/// negative `y`, and nothing here assumes the main display.
 pub fn visible_part(frame: Frame, clips: &[Frame], displays: &[Frame]) -> Option<Frame> {
     let mut part = frame;
     for c in clips {
         part = intersect(part, *c)?;
     }
     if !displays.is_empty() {
-        part = displays
-            .iter()
-            .filter_map(|d| intersect(part, *d))
-            .max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))?;
+        let d = display_of(part, displays)?;
+        part = intersect(part, d)?;
     }
     (part.w >= MIN_VISIBLE && part.h >= MIN_VISIBLE).then_some(part)
+}
+
+/// The display `frame` overlaps most, in global points (see
+/// [`visible_part`]). `None` when it overlaps none (or `displays` is
+/// empty).
+pub fn display_of(frame: Frame, displays: &[Frame]) -> Option<Frame> {
+    displays
+        .iter()
+        .filter_map(|d| intersect(frame, *d).map(|i| (*d, i.w * i.h)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(d, _)| d)
 }
 
 fn intersect(a: Frame, b: Frame) -> Option<Frame> {

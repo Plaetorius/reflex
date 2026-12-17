@@ -41,6 +41,9 @@ thiserror.workspace = true
 # The comparison task file (`compare/tasks.yaml`). Already in the lockfile
 # through reflex-trials.
 serde_yaml_ng = "0.10"
+# Expected answers of question tasks and secret masking in run artifacts.
+# Already in the lockfile.
+regex = "1"
 
 [lints]
 workspace = true

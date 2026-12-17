@@ -455,6 +455,9 @@ fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Bui
     parts.plan_apps = config.fallback.plan_apps.clone();
     parts.picker = fb.picker.clone();
     parts.pick_auto_run = config.pick_auto_run;
+    parts.preferences = preference_parts(o.target);
+    parts.ocr_locate = config.ocr_locate;
+    parts.ocr = ocr_parts(o.target);
     parts.menus.enabled = config.menus.enabled;
     parts.learn.enabled = config.learn.enabled;
     parts.learn.source = fb.learn.clone();
@@ -979,6 +982,30 @@ fn pixel_parts(target: Target, enabled: bool) -> crate::session::PixelParts {
     crate::session::PixelParts::default()
 }
 
+/// The user's preferences ("remember that …") for `target`: read from the
+/// support folder on this Mac; in memory only for the fixture target.
+fn preference_parts(target: Target) -> crate::prefs::PreferenceParts {
+    match (target, paths::support_dir()) {
+        (Target::Mac, Some(dir)) => {
+            let (parts, err) = crate::prefs::PreferenceParts::in_dir(&dir);
+            if let Some(e) = err {
+                eprintln!("warning: {e}; no preferences are used");
+            }
+            parts
+        }
+        _ => crate::prefs::PreferenceParts::default(),
+    }
+}
+
+/// The screen for `ocr_locate`: this Mac's (in a build with the `ocr`
+/// feature) only for the real target; never for the fixture world.
+fn ocr_parts(target: Target) -> crate::ocr_locate::OcrParts {
+    match target {
+        Target::Mac => crate::ocr_locate::OcrParts::system(),
+        _ => crate::ocr_locate::OcrParts::default(),
+    }
+}
+
 /// When speech starts, shown in the hello and by `doctor`.
 pub const SPEECH_GAP: &str = "speech start: the microphone starts at key down; see the reflex-voice capture line for the time to the first sample";
 
@@ -993,6 +1020,7 @@ fn serve_command(o: &Options) -> i32 {
         stable_ms: config.act_early_stable_ms,
     };
     let pick_auto_run = config.pick_auto_run;
+    let ocr_locate = config.ocr_locate;
     let plan_context = crate::session::PlanContextParts {
         instructions: crate::settings::instructions_of(&config),
         memory: config.plan_memory,
@@ -1255,6 +1283,9 @@ fn serve_command(o: &Options) -> i32 {
         parts.plan_apps = plan_apps;
         parts.picker = picker;
         parts.pick_auto_run = pick_auto_run;
+        parts.preferences = preference_parts(target);
+        parts.ocr_locate = ocr_locate;
+        parts.ocr = ocr_parts(target);
         parts.menus.enabled = menus_enabled;
         parts.learn = learn;
         parts.speed = speed_mode;

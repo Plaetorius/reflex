@@ -532,8 +532,12 @@ fn an_arrow_points_at_the_element_and_a_label_says_its_text() {
     h.typed("point an arrow at the send button");
     let s = shapes(&h);
     assert_eq!(s[0].kind, ShapeKind::Arrow);
-    let (tail, head) = reflex_app::shapes::arrow_at(CircleFrame::of(SEND_AT));
+    // Kept on the display the element is on (its tail does not go above
+    // the top of the screen).
+    let display = CircleFrame::of(f(0.0, 0.0, 1440.0, 900.0));
+    let (tail, head) = reflex_app::shapes::arrow_at(CircleFrame::of(SEND_AT), Some(display));
     assert_eq!((s[0].frame, s[0].to), (tail, Some(head)));
+    assert!(tail.y >= 0.0, "{tail:?}");
     h.typed("label the send button as Step One");
     let s = shapes(&h);
     assert_eq!(s.last().unwrap().kind, ShapeKind::Label);

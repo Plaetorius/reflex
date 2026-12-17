@@ -5,7 +5,7 @@
 //! host is [`super::process::ProcessHost`]; tests use a fake. The runner
 //! itself starts nothing.
 
-use super::tasks::{Category, CompareFile, CompareTask, Step};
+use super::tasks::{Area, Category, CompareFile, CompareTask, FileCheck, Step};
 use crate::provenance::{Commit, LoadRecord, Machine};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -85,6 +85,73 @@ pub trait Host {
     /// Reflex's estimated spend between two times (Unix ms, inclusive),
     /// from its spend ledger. `Err` when the ledger cannot be read.
     fn reflex_spend(&mut self, from_unix_ms: u64, to_unix_ms: u64) -> Result<f64, String>;
+    /// Evaluates checks on bench files.
+    fn files(&mut self, _checks: &[FileCheck]) -> Result<bool, String> {
+        Err("this host has no bench folder".into())
+    }
+    /// The agent's standard output so far (for `expect_output`).
+    fn output_so_far(&mut self) -> String {
+        String::new()
+    }
+    /// The agent's output and exit code, once it has ended or been stopped.
+    fn take_output(&mut self) -> AgentOutput {
+        AgentOutput::default()
+    }
+    /// What the check command printed last time.
+    fn last_check_output(&mut self) -> String {
+        String::new()
+    }
+    /// The app's accessibility tree as the snapshot command prints it;
+    /// `None` without `--snapshot-cmd`.
+    fn snapshot(&mut self, _app: &str) -> Option<String> {
+        None
+    }
+    /// Reflex's request log lines written between two times; `None` when
+    /// unreadable or not asked for.
+    fn reflex_log(&mut self, _from_unix_ms: u64, _to_unix_ms: u64) -> Option<String> {
+        None
+    }
+    /// External log files changed between two times: (file name, bytes).
+    fn external_logs(&mut self, _from_unix_ms: u64, _to_unix_ms: u64) -> Vec<(String, Vec<u8>)> {
+        Vec::new()
+    }
+}
+
+/// What the agent printed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentOutput {
+    /// Standard output.
+    pub stdout: Vec<u8>,
+    /// Standard error.
+    pub stderr: Vec<u8>,
+    /// Exit code, when it ended on its own.
+    pub exit_code: Option<i32>,
+}
+
+/// Everything kept for one run besides its record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Artifacts {
+    /// The agent's output.
+    pub output: AgentOutput,
+    /// The check command's last output.
+    pub check_output: String,
+    /// The tree before the request.
+    pub snapshot_before: Option<String>,
+    /// The tree after the run.
+    pub snapshot_after: Option<String>,
+    /// Reflex's request log lines of the run's window.
+    pub reflex_log: Option<String>,
+    /// External log files changed during the run.
+    pub external_logs: Vec<(String, Vec<u8>)>,
+}
+
+/// Where each run's record and artifacts go (a run directory).
+pub trait RunSink {
+    /// Saves the artifacts; returns their path relative to the run
+    /// directory.
+    fn artifacts(&mut self, record: &RunRecord, artifacts: &Artifacts) -> Result<String, String>;
+    /// Appends the finished record (flushed).
+    fn append(&mut self, record: &RunRecord) -> Result<(), String>;
 }
 
 /// Settings of one `compare run`.
@@ -122,6 +189,10 @@ pub struct RunConfig {
     pub allow_outside_d29: bool,
     /// Suffix of every marker, unique per session.
     pub session: String,
+    /// Only these task ids (`--only`).
+    pub only: Option<Vec<String>>,
+    /// Only tasks of this difficulty (`--difficulty`).
+    pub difficulty: Option<u8>,
 }
 
 impl RunConfig {
@@ -143,7 +214,27 @@ impl RunConfig {
             at_keyboard: false,
             allow_outside_d29: false,
             session: "0000".into(),
+            only: None,
+            difficulty: None,
         }
+    }
+
+    /// The tasks this configuration runs, in file order. `Err` names an
+    /// `--only` id that is not in the file.
+    pub fn selected<'a>(&self, file: &'a CompareFile) -> Result<Vec<&'a CompareTask>, String> {
+        if let Some(only) = &self.only {
+            for id in only {
+                if !file.tasks.iter().any(|t| &t.id == id) {
+                    return Err(format!("--only: no task {id:?} in the task file"));
+                }
+            }
+        }
+        Ok(file
+            .runnable(self.allow_outside_d29)
+            .into_iter()
+            .filter(|t| self.only.as_ref().is_none_or(|o| o.contains(&t.id)))
+            .filter(|t| self.difficulty.is_none_or(|d| t.difficulty == Some(d)))
+            .collect())
     }
 
     /// Why this configuration may not start, if it may not.
@@ -257,6 +348,51 @@ pub struct RunRecord {
     pub failure: Option<FailureKind>,
     /// Every cleanup step ran without error.
     pub cleanup_ok: bool,
+    /// The task's area.
+    #[serde(default)]
+    pub area: Option<Area>,
+    /// The task's difficulty.
+    #[serde(default)]
+    pub difficulty: Option<u8>,
+    /// The app the check reads.
+    #[serde(default)]
+    pub app: String,
+    /// The request as sent.
+    #[serde(default)]
+    pub request: String,
+    /// When setup started and ended, Unix ms.
+    #[serde(default)]
+    pub setup_start_ms: Option<u64>,
+    /// See `setup_start_ms`.
+    #[serde(default)]
+    pub setup_end_ms: Option<u64>,
+    /// When the agent started, Unix ms.
+    #[serde(default)]
+    pub agent_start_ms: Option<u64>,
+    /// When the agent ended or was stopped, Unix ms.
+    #[serde(default)]
+    pub agent_exit_ms: Option<u64>,
+    /// When the check first held, Unix ms.
+    #[serde(default)]
+    pub first_true_ms: Option<u64>,
+    /// Every check reading: the one before the request, then each poll.
+    #[serde(default)]
+    pub polls: Vec<Poll>,
+    /// The agent's exit code, when it ended on its own.
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    /// The artifacts' folder, relative to the run directory.
+    #[serde(default)]
+    pub artifacts: Option<String>,
+}
+
+/// One check reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Poll {
+    /// When it returned, Unix ms.
+    pub at_ms: u64,
+    /// Held, did not hold, or could not be read.
+    pub holds: Option<bool>,
 }
 
 /// One `compare run`, as written to its JSON file.
@@ -335,21 +471,31 @@ pub fn mark(agent: AgentKind, repeat: u32, session: &str) -> String {
 ///
 /// Refuses before touching the host when [`RunConfig::refusal`] says so.
 /// Order: repeat 1 of every task in file order, then repeat 2, and so on.
+/// A run already in `results` (from `--resume`) is skipped.
 pub fn run(
     file: &CompareFile,
     config: &RunConfig,
     host: &mut dyn Host,
     mut results: CompareResults,
+    mut sink: Option<&mut dyn RunSink>,
     after_each: &mut dyn FnMut(&CompareResults),
 ) -> Result<CompareResults, String> {
     if let Some(why) = config.refusal() {
         return Err(why);
     }
-    let tasks = file.runnable(config.allow_outside_d29);
+    let tasks = config.selected(file)?;
     results.tasks_per_repeat = tasks.len();
+    let done: std::collections::BTreeSet<(String, u32)> = results
+        .runs
+        .iter()
+        .map(|r| (r.task.clone(), r.repeat))
+        .collect();
     let mut max_reflex_cost = 0.0_f64;
     'repeats: for repeat in 1..=config.repeats {
         for task in &tasks {
+            if done.contains(&(task.id.clone(), repeat)) {
+                continue;
+            }
             let estimate = match config.agent {
                 AgentKind::External => config.external_cost_usd.unwrap_or(0.0),
                 AgentKind::Reflex => max_reflex_cost,
@@ -362,10 +508,18 @@ pub fn run(
             }
             let m = mark(config.agent, repeat, &config.session);
             let outcome = run_one(task, repeat, &m, config, host);
-            let (record, spend_ok) = match outcome {
+            let ((mut record, artifacts), spend_ok) = match outcome {
                 Ok(r) => (r, true),
-                Err(r) => (r, false),
+                Err(r) => (*r, false),
             };
+            if let Some(sink) = sink.as_deref_mut() {
+                match sink.artifacts(&record, &artifacts) {
+                    Ok(rel) => record.artifacts = Some(rel),
+                    Err(e) => return Err(format!("run directory: {e}")),
+                }
+                sink.append(&record)
+                    .map_err(|e| format!("run directory: {e}"))?;
+            }
             if let Some(c) = record.cost_usd {
                 results.spent_usd += c;
                 if config.agent == AgentKind::Reflex {
@@ -402,7 +556,7 @@ fn run_one(
     mark: &str,
     config: &RunConfig,
     host: &mut dyn Host,
-) -> Result<RunRecord, RunRecord> {
+) -> Result<(RunRecord, Artifacts), Box<(RunRecord, Artifacts)>> {
     let begin_unix = host.unix_ms();
     let mut record = RunRecord {
         task: task.id.clone(),
@@ -415,30 +569,53 @@ fn run_one(
         overhead_usd: 0.0,
         failure: None,
         cleanup_ok: true,
+        area: task.area,
+        difficulty: task.difficulty,
+        app: task.app.clone(),
+        request: task.request_for(mark),
+        setup_start_ms: Some(begin_unix),
+        setup_end_ms: None,
+        agent_start_ms: None,
+        agent_exit_ms: None,
+        first_true_ms: None,
+        polls: Vec::new(),
+        exit_code: None,
+        artifacts: None,
     };
+    let mut art = Artifacts::default();
+    let checks = Checks::of(task, mark);
     let mut agent_window = None;
     record.failure = 'attempt: {
         for s in &task.setup {
-            if matches!(s, Step::Leave(_)) {
+            if matches!(s, Step::Leave(_) | Step::RemoveBench(_)) {
                 continue;
             }
-            if host.step(&fill_step(s, mark)).is_err() {
+            if host.step(&s.filled(mark)).is_err() {
+                record.setup_end_ms = Some(host.unix_ms());
                 break 'attempt Some(FailureKind::SetupFailed);
             }
         }
-        let check = task.check_for(mark);
-        match host.check(&task.app, &check) {
+        record.setup_end_ms = Some(host.unix_ms());
+        let before = checks.eval(host, true);
+        record.polls.push(Poll {
+            at_ms: host.unix_ms(),
+            holds: before.as_ref().ok().copied(),
+        });
+        match before {
             Ok(false) => {}
             Ok(true) => break 'attempt Some(FailureKind::CheckTrueBefore),
             Err(_) => break 'attempt Some(FailureKind::CheckError),
         }
+        art.snapshot_before = host.snapshot(&task.app);
         let start_unix = host.unix_ms();
+        record.agent_start_ms = Some(start_unix);
         let t0 = host.now();
-        if host.start_agent(&task.request_for(mark)).is_err() {
+        if host.start_agent(&record.request.clone()).is_err() {
             agent_window = Some((start_unix, host.unix_ms()));
+            record.agent_exit_ms = Some(host.unix_ms());
             break 'attempt Some(FailureKind::AgentError);
         }
-        let failure = poll(task, &check, t0, config, host, &mut record);
+        let failure = poll(task, &checks, t0, config, host, &mut record);
         // A finished agent gets the settle time to end on its own.
         let wait_from = host.now();
         while host.agent_status() == AgentStatus::Running
@@ -447,19 +624,29 @@ fn run_one(
             host.sleep(config.poll);
         }
         host.stop_agent();
-        agent_window = Some((start_unix, host.unix_ms()));
+        let end = host.unix_ms();
+        record.agent_exit_ms = Some(end);
+        agent_window = Some((start_unix, end));
+        art.output = host.take_output();
+        record.exit_code = art.output.exit_code;
+        art.snapshot_after = host.snapshot(&task.app);
         failure
     };
+    art.check_output = host.last_check_output();
     for s in &task.cleanup {
         if matches!(s, Step::Leave(_)) {
             continue;
         }
-        if host.step(&fill_step(s, mark)).is_err() {
+        if host.step(&s.filled(mark)).is_err() {
             record.cleanup_ok = false;
             break;
         }
     }
     let end_unix = host.unix_ms();
+    if let Some((a, b)) = agent_window {
+        art.reflex_log = host.reflex_log(a, b);
+        art.external_logs = host.external_logs(a, b);
+    }
     let total = host.reflex_spend(begin_unix, end_unix);
     let agent_reflex = match (config.agent, agent_window) {
         (AgentKind::Reflex, Some((a, b))) => Some(host.reflex_spend(a, b)),
@@ -475,22 +662,70 @@ fn run_one(
                 // Only an external agent reaches here once it was sent.
                 config.external_cost_usd
             };
-            Ok(record)
+            Ok((record, art))
         }
         (Ok(total), Some(Ok(agent))) => {
             record.cost_usd = Some(agent);
             record.overhead_usd = (total - agent).max(0.0);
-            Ok(record)
+            Ok((record, art))
         }
-        _ => Err(record),
+        _ => Err(Box::new((record, art))),
+    }
+}
+
+/// The checks of one run: tree predicate, bench files, expected output.
+/// All given must hold.
+struct Checks {
+    app: String,
+    tree: Option<String>,
+    files: Vec<FileCheck>,
+    output: Option<regex::Regex>,
+}
+
+impl Checks {
+    fn of(task: &CompareTask, mark: &str) -> Checks {
+        Checks {
+            app: task.app.clone(),
+            tree: task.check_for(mark),
+            files: task.files_for(mark),
+            // Validated on load; an expression that no longer compiles
+            // matches nothing.
+            output: task.expect_for(mark).map(|e| {
+                regex::Regex::new(&e).unwrap_or_else(|_| regex::Regex::new("$^").unwrap())
+            }),
+        }
+    }
+
+    /// `before`: the reading before the request, when the agent has
+    /// printed nothing yet.
+    fn eval(&self, host: &mut dyn Host, before: bool) -> Result<bool, String> {
+        if let Some(t) = &self.tree {
+            if !host.check(&self.app, t)? {
+                return Ok(false);
+            }
+        }
+        if !self.files.is_empty() && !host.files(&self.files)? {
+            return Ok(false);
+        }
+        if let Some(re) = &self.output {
+            let out = if before {
+                String::new()
+            } else {
+                host.output_so_far()
+            };
+            if !re.is_match(&out) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
 /// Polls the check until it holds, the timeout passes, or the agent has
 /// ended and the settle time passed. Sets `seconds` and `success`.
 fn poll(
-    task: &CompareTask,
-    check: &str,
+    _task: &CompareTask,
+    checks: &Checks,
     t0: Duration,
     config: &RunConfig,
     host: &mut dyn Host,
@@ -499,11 +734,16 @@ fn poll(
     let mut errors = 0;
     let mut exited: Option<(Duration, bool)> = None;
     loop {
-        let result = host.check(&task.app, check);
+        let result = checks.eval(host, false);
         let elapsed = host.now().saturating_sub(t0);
+        record.polls.push(Poll {
+            at_ms: host.unix_ms(),
+            holds: result.as_ref().ok().copied(),
+        });
         match result {
             Ok(true) if elapsed <= config.timeout => {
                 record.success = true;
+                record.first_true_ms = Some(host.unix_ms());
                 record.seconds = Some(elapsed.as_millis() as f64 / 1000.0);
                 return None;
             }
@@ -535,13 +775,6 @@ fn poll(
             }
         }
         host.sleep(config.poll);
-    }
-}
-
-fn fill_step(s: &Step, mark: &str) -> Step {
-    match s {
-        Step::Reflex(r) => Step::Reflex(super::tasks::fill(r, mark)),
-        other => other.clone(),
     }
 }
 
@@ -650,8 +883,12 @@ pub fn shown_command(argv: &[String]) -> String {
 
 /// The plan: what `compare run` would do, without doing any of it.
 pub fn plan(file: &CompareFile, config: &RunConfig) -> String {
-    let tasks = file.runnable(config.allow_outside_d29);
-    let skipped = file.tasks.len() - tasks.len();
+    let tasks = match config.selected(file) {
+        Ok(t) => t,
+        Err(e) => return format!("compare plan: {e}\n"),
+    };
+    let outside = file.tasks.iter().filter(|t| t.outside_d29).count();
+    let skipped = if config.allow_outside_d29 { 0 } else { outside };
     let mut s = String::new();
     let m = mark(config.agent, 1, &config.session);
     s.push_str(&format!(
@@ -670,6 +907,13 @@ pub fn plan(file: &CompareFile, config: &RunConfig) -> String {
     if skipped > 0 {
         s.push_str(&format!(
             "{skipped} task(s) marked outside_d29 left out (add --allow-outside-d29 to run them)\n"
+        ));
+    }
+    if config.only.is_some() || config.difficulty.is_some() {
+        s.push_str(&format!(
+            "filters: only {}, difficulty {}\n",
+            config.only.as_ref().map_or("all".into(), |o| o.join(",")),
+            config.difficulty.map_or("any".into(), |d| d.to_string())
         ));
     }
     s.push_str(&format!("agent command: {}\n", config.agent_command));
@@ -695,17 +939,28 @@ pub fn plan(file: &CompareFile, config: &RunConfig) -> String {
     ));
     for t in &tasks {
         s.push_str(&format!(
-            "{} [{}] {}{}\n  request: {:?}\n",
+            "{} [{}{}{}] {}{}{}\n  request: {:?}\n",
             t.id,
             t.category.name(),
+            t.area
+                .map(|a| format!(", {}", a.name()))
+                .unwrap_or_default(),
+            t.difficulty
+                .map(|d| format!(", difficulty {d}"))
+                .unwrap_or_default(),
             t.app,
+            if t.involves.is_empty() {
+                String::new()
+            } else {
+                format!(" + {}", t.involves.join(" + "))
+            },
             if t.outside_d29 { " (outside D29)" } else { "" },
             t.request_for(&m)
         ));
         for st in &t.setup {
             s.push_str(&format!("  setup:   {}\n", st.describe(&m)));
         }
-        s.push_str(&format!("  check:   {}\n", t.check_for(&m)));
+        s.push_str(&format!("  check:   {}\n", t.checks_line(&m)));
         for st in &t.cleanup {
             s.push_str(&format!("  cleanup: {}\n", st.describe(&m)));
         }

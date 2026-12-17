@@ -71,6 +71,8 @@ final class SettingsModel: ObservableObject {
     var onChooseMode: (Mode) -> Void = { _ in }
     var onChange: (SettingChange) -> Void = { _ in }
     var onPress: (Permission) -> Void = { _ in }
+    /// "Forget" on a remembered preference: the typed request to send.
+    var onForget: (ShellMessage) -> Void = { _ in }
     /// Voice practice… next to the recordings count.
     var onPractice: () -> Void = {}
     /// Preview the yarn ball (shell only: no engine, no app, no input).
@@ -135,6 +137,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         set { model.onChooseMode = newValue }
     }
     var onChange: (SettingChange) -> Void = { _ in }
+    var onForget: (ShellMessage) -> Void {
+        get { model.onForget }
+        set { model.onForget = newValue }
+    }
     var onPractice: () -> Void {
         get { model.onPractice }
         set { model.onPractice = newValue }
@@ -311,6 +317,8 @@ struct SettingsView: View {
             InstructionsSection(settings: engineValues, runningApps: model.runningApps,
                                 ownBundleId: Bundle.main.bundleIdentifier, appName: RunningApps.name,
                                 change: { model.onChange($0) })
+            PreferencesSection(preferences: engineValues?.preferences, engineKnown: engineValues != nil,
+                               appName: RunningApps.name, forget: { model.onForget($0) })
             DestinationsSection(items: model.destinations)
             permissions
         }
@@ -408,6 +416,17 @@ struct SettingsView: View {
             SettingsRow(symbol: "forward", tint: Color(red: 0.30, green: 0.55, blue: 0.90),
                         title: "Start before I finish speaking", detail: SettingsText.actEarlyDetail) {
                 toggle(s?.actEarly) { .actEarly($0) }
+            }
+            SettingsRow(symbol: "checkmark.circle", tint: Color(red: 0.25, green: 0.62, blue: 0.40),
+                        title: SettingsText.pickAutoRunTitle, detail: SettingsText.pickAutoRunDetail) {
+                toggle(s?.pickAutoRun) { .pickAutoRun($0) }
+            }
+            // Only in a build with on-screen text reading: absent otherwise.
+            if s?.ocrLocate != nil {
+                SettingsRow(symbol: "text.viewfinder", tint: Color(red: 0.35, green: 0.50, blue: 0.85),
+                            title: SettingsText.ocrLocateTitle, detail: SettingsText.ocrLocateDetail) {
+                    toggle(s?.ocrLocate) { .ocrLocate($0) }
+                }
             }
             SettingsRow(symbol: "waveform", tint: Color(red: 0.96, green: 0.45, blue: 0.30),
                         title: "Keep my voice recordings on this Mac",
@@ -550,6 +569,44 @@ struct HandsFreeRow: View {
             }
         }
     }
+}
+
+/// "Preferences Reflex remembers": read only, from `settings`; Forget sends
+/// a typed "forget that …", the same request the user could type.
+struct PreferencesSection: View {
+    let preferences: RememberedPreferences?
+    let engineKnown: Bool
+    let appName: (String) -> String?
+    let forget: (ShellMessage) -> Void
+
+    var body: some View {
+        let list = PreferencesList.rows(preferences, appName: appName)
+        SettingsSection(title: SettingsText.preferencesTitle,
+                        note: !engineKnown ? nil
+                            : preferences == nil ? SettingsText.preferencesUnknown
+                            : list.isEmpty ? SettingsText.preferencesEmpty : nil) {
+            ForEach(list) { p in
+                HStack(spacing: 10) {
+                    Image(systemName: p.kind == .nickname ? "character.bubble"
+                                      : p.kind == .defaultApp ? "app.badge.checkmark" : "heart.text.square")
+                        .foregroundStyle(Color(red: 0.85, green: 0.45, blue: 0.55))
+                    Text(p.text).font(.system(size: 12.5)).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button("Forget") { forget(p.forget) }
+                        .buttonStyle(SmallCapsule(prominent: false))
+                        .help(forgetHelp(p.forget))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.primary.opacity(0.05)))
+            }
+        }
+    }
+}
+
+private func forgetHelp(_ m: ShellMessage) -> String {
+    if case .typed(let t) = m { return "Sends \u{201C}\(t)\u{201D}, as if you typed it." }
+    return "Forget this."
 }
 
 /// "Where data can go": read only, from the engine's `destinations`.

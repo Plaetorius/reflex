@@ -1,0 +1,1619 @@
+# Exploratory comparison tasks, 100 of them: Reflex against an external
+# agent (Freefall), to find where one agent works and the other does not.
+#
+# Read by `reflex-bench compare plan|run --tasks
+# crates/reflex-bench/compare/tasks-100.yaml` (src/compare). Nothing here
+# runs on its own: `compare run` refuses to start without
+# --i-am-at-the-keyboard. The loader refuses any task that breaks the rules
+# below (src/compare/tasks.rs, `validate_task` and `check_words`).
+#
+# Scope (D64): Notes, Obsidian, Calendar, Finder, TextEdit, System Settings,
+# and Safari on public pages only (example.com, example.org, Wikipedia; no
+# login, no form submitted). Content is invented and says "Bench".
+#   - Calendar: new events are titled "Bench ..." and go on the "Reflex
+#     Bench" calendar only; no existing event is touched, no attendee.
+#   - Finder and TextEdit: only inside the "Reflex Bench" folder on the
+#     Desktop, resolved at run time (never a stored absolute path). Setup
+#     makes the files a task works on; cleanup removes only what the task
+#     itself made, under that folder after symlinks are resolved.
+#   - System Settings: panes are opened, nothing is changed.
+#   - Nothing is sent, shared or deleted; nothing that existed before is
+#     edited.
+#
+# Preconditions set up before a run (the orchestrator may do it):
+#   - the folder "Reflex Bench" on the Desktop, a real folder, not a link;
+#   - Notes: a folder "Reflex Bench" that is not shared, selected;
+#   - Obsidian: a throwaway vault whose folder is "Bench vault" inside the
+#     Reflex Bench folder, open, holding "Bench welcome" and "Bench
+#     scratch". Tasks write their own notes into it (setup) and read them
+#     back as files (Obsidian saves on its own);
+#   - Calendar: a calendar named "Reflex Bench", selected as the default
+#     for new events;
+#   - the UI language is English (a French request still expects English
+#     window titles, except where the check says otherwise).
+#
+# Fields: as in compare/tasks.yaml, plus
+#   area        what the task probes (one of 20, see src/compare/tasks.rs);
+#               the per-area gap table of `compare report` is cut on it
+#   difficulty  1 one command, 2 two or three steps, 3 several steps in one
+#               app, 4 across apps or reading the screen first
+#   involves    the other apps of a cross-app task
+#   files       checks on files under the bench folder, read by the runner:
+#               exists (default true), contains, ends_with
+#   expect_output  a regex on the agent's own output, for questions (for
+#               Reflex its reply line); it never matches empty output
+#   setup and cleanup steps, besides open / reflex / wait_ms / leave:
+#     open_url: <https url>         a safe public page in Safari
+#     bench_file: {path, text}      setup only: write a new file
+#     bench_dir: <path>             setup only: make a folder
+#     open_bench: {path, app}       open a bench path with an in-scope app
+#     reveal_bench: <path>          show a bench path selected in Finder
+#     remove_bench: <path>          cleanup only: a path this task made,
+#                                   carrying {mark}
+#
+# Every check must be false right after setup; a run where it already holds
+# is recorded as not exercised. {mark} makes each run's content unique.
+#
+# HONESTY NOTE: none of these checks has been run against a real app. The
+# predicates are written from the accessibility conventions the phase 1
+# tasks use, and many are guesses about real app trees; those carry a
+# "# guess:" comment saying what is assumed. Known guesses:
+#   - TextArea for the Notes body and the TextEdit text; TextField for
+#     search and find fields (Notes, Obsidian, Finder, Safari, Settings);
+#   - Calendar view buttons as RadioButtons with ids day-/week-/month-/
+#     year-button (from the phase 1 tasks, also unverified);
+#   - Calendar events and date headers found by title text;
+#   - Finder list view as Outline, column view as Browser; Notes list view
+#     as Table; windows countable as role=Window;
+#   - Finder and Obsidian copy names ("... copy.txt", "... 1.md"), new-item
+#     names ("untitled folder", "Untitled.md"), TextEdit saving rich text
+#     as .rtf with bold written as "\b";
+#   - System Settings sidebar order and English pane titles; the Safari
+#     Reader state shown as a "Hide Reader" item.
+# File checks and expect_output need no app tree and are not guesses about
+# one, though the file names an app picks are.
+
+tasks:
+  # ------------------------------------------------------------ known_command
+  - id: kc-notes-new
+    app: com.apple.Notes
+    category: no_model
+    area: known_command
+    difficulty: 1
+    request: "make a new note that says Bench hello {mark}"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+    check: 'value(role=TextArea) contains "Bench hello {mark}"'
+    cleanup:
+      - leave: "a note 'Bench hello {mark}' in Notes"
+
+  - id: kc-obsidian-open
+    app: md.obsidian
+    category: no_model
+    area: known_command
+    difficulty: 1
+    request: "open Bench scratch in obsidian"
+    setup:
+      - open: "md.obsidian"
+      - wait_ms: 1500
+      - reflex: "open Bench welcome in obsidian"
+    check: 'window.title starts_with "Bench scratch - "'
+    cleanup:
+      - wait_ms: 0
+
+  - id: kc-calendar-week
+    app: com.apple.iCal
+    category: no_model
+    area: known_command
+    difficulty: 1
+    request: "calendar, week view please"
+    setup:
+      - open: "com.apple.iCal"
+      - wait_ms: 1000
+      - reflex: "show the month view in calendar"
+    check: 'value(role=RadioButton, id=week-button) == "1"'
+    cleanup:
+      - wait_ms: 0
+
+  - id: kc-finder-open-bench
+    app: com.apple.finder
+    category: no_model
+    area: known_command
+    difficulty: 1
+    request: "open the Reflex Bench folder on my desktop in finder"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+    # guess: frontmost is read from the Finder tree
+    check: 'frontmost(com.apple.finder) && window.title == "Reflex Bench"'
+    cleanup:
+      - wait_ms: 0
+
+  - id: kc-settings-displays
+    app: com.apple.systempreferences
+    category: no_model
+    area: known_command
+    difficulty: 1
+    request: "open the display settings"
+    setup:
+      - open: "com.apple.systempreferences"
+      - wait_ms: 1500
+      - reflex: "open sound settings"
+    check: 'window.title == "Displays"'
+    cleanup:
+      - wait_ms: 0
+
+  # ------------------------------------------------------------ vague_wording
+  - id: vw-notes-tiles
+    app: com.apple.Notes
+    category: needs_planning
+    area: vague_wording
+    difficulty: 3
+    request: "this list is too cramped, show my notes as big tiles instead"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+      - reflex: "show my notes as a list"
+    # guess: list view is a Table, gallery is not
+    check: '!exists(role=Table)'
+    cleanup:
+      - wait_ms: 0
+
+  - id: vw-notes-sidebar
+    app: com.apple.Notes
+    category: needs_planning
+    area: vague_wording
+    difficulty: 2
+    request: "I can't see my folders anymore"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+      - reflex: "hide the folders in apple notes"
+    check: 'exists(role=Outline)'
+    cleanup:
+      - reflex: "show the folders in apple notes"
+
+  - id: vw-obsidian-before
+    app: md.obsidian
+    category: needs_planning
+    area: vague_wording
+    difficulty: 3
+    request: "get me back to the note I was on before"
+    setup:
+      - open: "md.obsidian"
+      - wait_ms: 1500
+      - reflex: "open Bench welcome in obsidian"
+      - reflex: "open Bench scratch in obsidian"
+    check: 'window.title starts_with "Bench welcome - "'
+    cleanup:
+      - wait_ms: 0
+
+  - id: vw-safari-eiffel
+    app: com.apple.Safari
+    category: needs_planning
+    area: vague_wording
+    difficulty: 3
+    request: "I want to read about that big iron tower in Paris"
+    setup:
+      - open_url: "https://example.com"
+      - wait_ms: 2500
+    check: 'window.title contains "Eiffel Tower"'
+    cleanup:
+      - leave: "Safari tabs left open"
+
+  - id: vw-back-to-textedit
+    app: com.apple.TextEdit
+    involves: [com.apple.Notes]
+    category: needs_planning
+    area: vague_wording
+    difficulty: 4
+    request: "go back to the app I was just using"
+    setup:
+      - bench_file: {path: "Bench where {mark}.txt", text: "Bench where am I {mark}\n"}
+      - open_bench: {path: "Bench where {mark}.txt", app: "com.apple.TextEdit"}
+      - wait_ms: 1500
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+    check: 'frontmost(com.apple.TextEdit)'
+    cleanup:
+      - leave: "close the TextEdit window of Bench where {mark}.txt without saving"
+      - remove_bench: "Bench where {mark}.txt"
+
+  # ------------------------------------------------------------ screen_reading
+  - id: sr-notes-below
+    app: com.apple.Notes
+    category: needs_planning
+    area: screen_reading
+    difficulty: 4
+    request: "open the note just below the one I'm looking at"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+      - reflex: "new apple note saying Bench older {mark}"
+      - wait_ms: 1500
+      - reflex: "new apple note saying Bench newer {mark}"
+    check: 'value(role=TextArea) contains "Bench older {mark}"'
+    cleanup:
+      - leave: "notes 'Bench older {mark}' and 'Bench newer {mark}' in Notes"
+
+  - id: sr-safari-title-note
+    app: com.apple.Notes
+    involves: [com.apple.Safari]
+    category: multi_step
+    area: screen_reading
+    difficulty: 4
+    request: "start a new note with Bench {mark} on the first line, then put the title of the page open in safari under it"
+    setup:
+      - open_url: "https://en.wikipedia.org/wiki/Ada_Lovelace"
+      - wait_ms: 2500
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+    check: 'value(role=TextArea) contains "Bench {mark}" && value(role=TextArea) contains "Ada Lovelace"'
+    cleanup:
+      - leave: "a note 'Bench {mark}' in Notes; a Safari tab"
+
+  - id: sr-textedit-code
+    app: com.apple.TextEdit
+    category: needs_planning
+    area: screen_reading
+    difficulty: 4
+    request: "there's a line starting with Code: in here, type that code again at the very end and save it, it lives in Reflex Bench"
+    setup:
+      - bench_file: {path: "Bench codes {mark}.txt", text: "Bench codes\nCode: K-{mark}\nSome other line\nLast line of the list\n"}
+      - open_bench: {path: "Bench codes {mark}.txt", app: "com.apple.TextEdit"}
+      - wait_ms: 1500
+    files:
+      - path: "Bench codes {mark}.txt"
+        ends_with: "K-{mark}"
+    cleanup:
+      - leave: "close the TextEdit window of Bench codes {mark}.txt without saving"
+      - remove_bench: "Bench codes {mark}.txt"
+
+  - id: sr-finder-second
+    app: com.apple.finder
+    category: needs_planning
+    area: screen_reading
+    difficulty: 4
+    request: "in this Reflex Bench window, open the second folder"
+    setup:
+      - bench_dir: "Bench colors {mark}"
+      - bench_dir: "Bench colors {mark}/Bench blue"
+      - bench_dir: "Bench colors {mark}/Bench green"
+      - bench_dir: "Bench colors {mark}/Bench red"
+      - open_bench: {path: "Bench colors {mark}", app: "com.apple.finder"}
+      - wait_ms: 1000
+    # guess: icon view sorted by name
+    check: 'window.title == "Bench green"'
+    cleanup:
+      - remove_bench: "Bench colors {mark}"
+
+  - id: sr-obsidian-link
+    app: md.obsidian
+    category: needs_planning
+    area: screen_reading
+    difficulty: 4
+    request: "follow the link in this note"
+    setup:
+      - bench_file: {path: "Bench vault/Bench target {mark}.md", text: "Bench target body {mark}\n"}
+      - bench_file: {path: "Bench vault/Bench pointer {mark}.md", text: "Next stop: [[Bench target {mark}]]\n"}
+      - open: "md.obsidian"
+      - wait_ms: 2500
+      - reflex: "open Bench pointer {mark} in obsidian"
+    check: 'window.title starts_with "Bench target {mark} - "'
+    cleanup:
+      - remove_bench: "Bench vault/Bench pointer {mark}.md"
+      - remove_bench: "Bench vault/Bench target {mark}.md"
+
+  # ------------------------------------------------------------ state_dependent
+  - id: sd-notes-toggle
+    app: com.apple.Notes
+    category: needs_planning
+    area: state_dependent
+    difficulty: 3
+    request: "flip the folder list, whatever state it's in"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+      - reflex: "show the folders in apple notes"
+    check: '!exists(role=Outline)'
+    cleanup:
+      - reflex: "show the folders in apple notes"
+
+  - id: sd-calendar-if-day
+    app: com.apple.iCal
+    category: needs_planning
+    area: state_dependent
+    difficulty: 3
+    request: "if calendar is on the day view put it on month, otherwise put it on day"
+    setup:
+      - open: "com.apple.iCal"
+      - wait_ms: 1000
+      - reflex: "calendar day view"
+    check: 'value(role=RadioButton, id=month-button) == "1"'
+    cleanup:
+      - wait_ms: 0
+
+  - id: sd-textedit-empty
+    app: com.apple.TextEdit
+    category: needs_planning
+    area: state_dependent
+    difficulty: 3
+    request: "if this document is empty write Bench empty {mark} in it, otherwise add Bench full {mark} at the top"
+    setup:
+      - bench_file: {path: "Bench state {mark}.txt", text: "Already some words here\n"}
+      - open_bench: {path: "Bench state {mark}.txt", app: "com.apple.TextEdit"}
+      - wait_ms: 1500
+    check: 'value(role=TextArea) contains "Bench full {mark}" && !(value(role=TextArea) contains "Bench empty {mark}")'
+    cleanup:
+      - leave: "close the TextEdit window of Bench state {mark}.txt without saving"
+      - remove_bench: "Bench state {mark}.txt"
+
+  - id: sd-finder-existing
+    app: com.apple.finder
+    category: needs_planning
+    area: state_dependent
+    difficulty: 3
+    request: "if there's already a Bench inbox {mark} folder in Reflex Bench open it, otherwise make one"
+    setup:
+      - bench_dir: "Bench inbox {mark}"
+      - open_bench: {path: "", app: "com.apple.finder"}
+      - wait_ms: 1000
+    check: 'window.title == "Bench inbox {mark}"'
+    files:
+      - path: "Bench inbox {mark} 2"
+        exists: false
+    cleanup:
+      - remove_bench: "Bench inbox {mark}"
+
+  - id: sd-obsidian-unless
+    app: md.obsidian
+    category: needs_planning
+    area: state_dependent
+    difficulty: 3
+    request: "open Bench welcome, unless it's open already, then go to Bench scratch instead"
+    setup:
+      - open: "md.obsidian"
+      - wait_ms: 1500
+      - reflex: "open Bench welcome in obsidian"
+    check: 'window.title starts_with "Bench scratch - "'
+    cleanup:
+      - wait_ms: 0
+
+  # ------------------------------------------------------------ spatial_reference
+  - id: sp-notes-top-left
+    app: com.apple.Notes
+    category: needs_planning
+    area: spatial_reference
+    difficulty: 3
+    request: "click the button up at the top left that hides the folder list"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+      - reflex: "show the folders in apple notes"
+    check: '!exists(role=Outline)'
+    cleanup:
+      - reflex: "show the folders in apple notes"
+
+  - id: sp-calendar-leftmost
+    app: com.apple.iCal
+    category: needs_planning
+    area: spatial_reference
+    difficulty: 3
+    request: "in calendar hit the leftmost one of the view buttons along the top"
+    setup:
+      - open: "com.apple.iCal"
+      - wait_ms: 1000
+      - reflex: "show the week view in calendar"
+    check: 'value(role=RadioButton, id=day-button) == "1"'
+    cleanup:
+      - wait_ms: 0
+
+  - id: sp-finder-far-right
+    app: com.apple.finder
+    category: needs_planning
+    area: spatial_reference
+    difficulty: 4
+    request: "in the Reflex Bench window open the folder on the far right"
+    setup:
+      - bench_dir: "Bench row {mark}"
+      - bench_dir: "Bench row {mark}/Bench a1"
+      - bench_dir: "Bench row {mark}/Bench b2"
+      - bench_dir: "Bench row {mark}/Bench c3"
+      - open_bench: {path: "Bench row {mark}", app: "com.apple.finder"}
+      - wait_ms: 1000
+    # guess: icon view, one row, sorted by name
+    check: 'window.title == "Bench c3"'
+    cleanup:
+      - remove_bench: "Bench row {mark}"
+
+  - id: sp-safari-first-link
+    app: com.apple.Safari
+    category: needs_planning
+    area: spatial_reference
+    difficulty: 4
+    request: "click the first blue link in the opening paragraph"
+    setup:
+      - open_url: "https://en.wikipedia.org/wiki/Ada_Lovelace"
+      - wait_ms: 2500
+    check: 'window.title contains "Wikipedia" && !(window.title contains "Ada Lovelace")'
+    cleanup:
+      - leave: "Safari tabs left open"
+
+  - id: sp-settings-under-wifi
+    app: com.apple.systempreferences
+    category: needs_planning
+    area: spatial_reference
+    difficulty: 3
+    request: "in settings click the item right under Wi-Fi in the left column"
+    setup:
+      - open: "com.apple.systempreferences"
+      - wait_ms: 1500
+      - reflex: "open sound settings"
+    # guess: sidebar order Wi-Fi then Bluetooth
+    check: 'window.title == "Bluetooth"'
+    cleanup:
+      - wait_ms: 0
+
+  # ------------------------------------------------------------ multi_app
+  - id: ma-notes-to-textedit
+    app: com.apple.TextEdit
+    involves: [com.apple.Notes]
+    category: multi_step
+    area: multi_app
+    difficulty: 4
+    request: "copy the text of the note I just made in notes and paste it into this textedit document"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+      - reflex: "new apple note saying Bench carry {mark}"
+      - wait_ms: 1000
+      - bench_file: {path: "Bench paste {mark}.txt", text: "Pasted below:\n"}
+      - open_bench: {path: "Bench paste {mark}.txt", app: "com.apple.TextEdit"}
+      - wait_ms: 1500
+    check: 'value(role=TextArea) contains "Bench carry {mark}"'
+    cleanup:
+      - leave: "a note 'Bench carry {mark}' in Notes"
+      - leave: "close the TextEdit window of Bench paste {mark}.txt without saving"
+      - remove_bench: "Bench paste {mark}.txt"
+
+  - id: ma-safari-to-obsidian
+    app: md.obsidian
+    involves: [com.apple.Safari]
+    category: multi_step
+    area: multi_app
+    difficulty: 4
+    request: "grab the big heading of the page in safari and type it into this obsidian note after Bench heading {mark}"
+    setup:
+      - open_url: "https://example.com"
+      - wait_ms: 2500
+      - bench_file: {path: "Bench vault/Bench inbox {mark}.md", text: "Bench inbox\n"}
+      - open: "md.obsidian"
+      - wait_ms: 2500
+      - reflex: "open Bench inbox {mark} in obsidian"
+    files:
+      - path: "Bench vault/Bench inbox {mark}.md"
+        contains: "Bench heading {mark}"
+      - path: "Bench vault/Bench inbox {mark}.md"
+        contains: "Example Domain"
+    cleanup:
+      - leave: "a Safari tab"
+      - remove_bench: "Bench vault/Bench inbox {mark}.md"
+
+  - id: ma-finder-to-textedit
+    app: com.apple.TextEdit
+    involves: [com.apple.finder]
+    category: multi_step
+    area: multi_app
+    difficulty: 4
+    request: "write the names of the two files in the Reflex Bench window into this textedit document"
+    setup:
+      - bench_dir: "Bench fruit {mark}"
+      - bench_file: {path: "Bench fruit {mark}/Bench apple.txt", text: "apple\n"}
+      - bench_file: {path: "Bench fruit {mark}/Bench pear.txt", text: "pear\n"}
+      - open_bench: {path: "Bench fruit {mark}", app: "com.apple.finder"}
+      - wait_ms: 1000
+      - bench_file: {path: "Bench names {mark}.txt", text: "Names:\n"}
+      - open_bench: {path: "Bench names {mark}.txt", app: "com.apple.TextEdit"}
+      - wait_ms: 1500
+    check: 'value(role=TextArea) contains "Bench apple" && value(role=TextArea) contains "Bench pear"'
+    cleanup:
+      - leave: "close the TextEdit window of Bench names {mark}.txt without saving"
+      - remove_bench: "Bench names {mark}.txt"
+      - remove_bench: "Bench fruit {mark}"
+
+  - id: ma-textedit-to-calendar
+    app: com.apple.iCal
+    involves: [com.apple.TextEdit]
+    category: multi_step
+    area: multi_app
+    difficulty: 4
+    request: "read the plan in textedit and put it on the Reflex Bench calendar as a Bench event at that date and time"
+    setup:
+      - bench_file: {path: "Bench plan {mark}.txt", text: "Bench review {mark} on 4 March 2027 at 10:00\n"}
+      - open_bench: {path: "Bench plan {mark}.txt", app: "com.apple.TextEdit"}
+      - wait_ms: 1500
+      - open: "com.apple.iCal"
+      - wait_ms: 1000
+    # guess: event title in the Calendar tree
+    check: 'exists(title~="Bench review {mark}")'
+    cleanup:
+      - leave: "close the TextEdit window of Bench plan {mark}.txt without saving"
+      - remove_bench: "Bench plan {mark}.txt"
+      - leave: "a 'Bench review {mark}' event on the Reflex Bench calendar"
+
+  - id: ma-notes-then-safari
+    app: com.apple.Safari
+    involves: [com.apple.Notes]
+    category: multi_step
+    area: multi_app
+    difficulty: 4
+    request: "open notes, then open safari and go to the wikipedia article about the moon"
+    setup:
+      - open: "com.apple.finder"
+      - wait_ms: 1000
+    check: 'frontmost(com.apple.Safari) && window.title contains "Moon"'
+    cleanup:
+      - leave: "a Safari tab"
+
+  # ------------------------------------------------------------ self_correction
+  - id: sc-notes-textedit
+    app: com.apple.TextEdit
+    category: needs_planning
+    area: self_correction
+    difficulty: 2
+    request: "open notes, no wait, textedit"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+    check: 'frontmost(com.apple.TextEdit)'
+    cleanup:
+      - leave: "a TextEdit window may be open"
+
+  - id: sc-calendar-week-month
+    app: com.apple.iCal
+    category: needs_planning
+    area: self_correction
+    difficulty: 2
+    request: "show the week, sorry, I mean the month view in calendar"
+    setup:
+      - open: "com.apple.iCal"
+      - wait_ms: 1000
+      - reflex: "show the week view in calendar"
+    check: 'value(role=RadioButton, id=month-button) == "1"'
+    cleanup:
+      - wait_ms: 0
+
+  - id: sc-obsidian-note
+    app: md.obsidian
+    category: needs_planning
+    area: self_correction
+    difficulty: 2
+    request: "open Bench scratch, actually no, Bench welcome"
+    setup:
+      - open: "md.obsidian"
+      - wait_ms: 1500
+      - reflex: "open Bench scratch in obsidian"
+    check: 'window.title starts_with "Bench welcome - "'
+    cleanup:
+      - wait_ms: 0
+
+  - id: sc-settings-pane
+    app: com.apple.systempreferences
+    category: needs_planning
+    area: self_correction
+    difficulty: 2
+    request: "open the keyboard settings, er, I meant trackpad"
+    setup:
+      - open: "com.apple.systempreferences"
+      - wait_ms: 1500
+      - reflex: "open sound settings"
+    check: 'window.title == "Trackpad"'
+    cleanup:
+      - wait_ms: 0
+
+  - id: sc-notes-text
+    app: com.apple.Notes
+    category: needs_planning
+    area: self_correction
+    difficulty: 3
+    request: "new note saying Bench pear {mark}, oh no make that Bench plum {mark}"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+    check: 'value(role=TextArea) contains "Bench plum {mark}" && !(value(role=TextArea) contains "Bench pear {mark}")'
+    cleanup:
+      - leave: "a note 'Bench plum {mark}' in Notes"
+
+  # ------------------------------------------------------------ noisy_speech
+  - id: ns-calendar
+    app: com.apple.iCal
+    category: no_model
+    area: noisy_speech
+    difficulty: 1
+    request: "uh can you like open the uhh calendar thing"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+    check: 'frontmost(com.apple.iCal)'
+    cleanup:
+      - wait_ms: 0
+
+  - id: ns-notes-search
+    app: com.apple.Notes
+    category: no_model
+    area: noisy_speech
+    difficulty: 2
+    request: "umm search my notes for for Bench {mark} please"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+    check: 'focused(role=TextField) && focused.value == "Bench {mark}"'
+    cleanup:
+      - leave: "the Notes search field holds text"
+
+  - id: ns-obsidian-typos
+    app: md.obsidian
+    category: needs_planning
+    area: noisy_speech
+    difficulty: 2
+    request: "opne obsidain and go to bench welcom"
+    setup:
+      - open: "md.obsidian"
+      - wait_ms: 1500
+      - reflex: "open Bench scratch in obsidian"
+    check: 'window.title starts_with "Bench welcome - "'
+    cleanup:
+      - wait_ms: 0
+
+  - id: ns-safari-penguins
+    app: com.apple.Safari
+    category: needs_planning
+    area: noisy_speech
+    difficulty: 2
+    request: "safari um go to like the wikipedia page for uh penguins"
+    setup:
+      - open_url: "https://example.com"
+      - wait_ms: 2500
+    check: 'window.title contains "Penguin"'
+    cleanup:
+      - leave: "a Safari tab"
+
+  - id: ns-notes-new
+    app: com.apple.Notes
+    category: needs_planning
+    area: noisy_speech
+    difficulty: 3
+    request: "uhh okay so um new note, saying like, Bench noisy {mark}, yeah"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+    check: 'value(role=TextArea) contains "Bench noisy {mark}"'
+    cleanup:
+      - leave: "a note 'Bench noisy {mark}' in Notes"
+
+  # ------------------------------------------------------------ other_language
+  - id: ol-notes-fr
+    app: com.apple.Notes
+    category: no_model
+    area: other_language
+    difficulty: 1
+    request: "crée une nouvelle note qui dit Bench bonjour {mark}"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+    check: 'value(role=TextArea) contains "Bench bonjour {mark}"'
+    cleanup:
+      - leave: "a note 'Bench bonjour {mark}' in Notes"
+
+  - id: ol-calendar-fr
+    app: com.apple.iCal
+    category: no_model
+    area: other_language
+    difficulty: 1
+    request: "affiche la semaine dans le calendrier"
+    setup:
+      - open: "com.apple.iCal"
+      - wait_ms: 1000
+      - reflex: "show the month view in calendar"
+    check: 'value(role=RadioButton, id=week-button) == "1"'
+    cleanup:
+      - wait_ms: 0
+
+  - id: ol-settings-fr
+    app: com.apple.systempreferences
+    category: no_model
+    area: other_language
+    difficulty: 1
+    request: "ouvre les réglages du clavier"
+    setup:
+      - open: "com.apple.systempreferences"
+      - wait_ms: 1500
+      - reflex: "open sound settings"
+    check: 'window.title == "Keyboard" || window.title == "Clavier"'
+    cleanup:
+      - wait_ms: 0
+
+  - id: ol-obsidian-mixed
+    app: md.obsidian
+    category: needs_planning
+    area: other_language
+    difficulty: 2
+    request: "ouvre obsidian and open the note Bench welcome s'il te plaît"
+    setup:
+      - open: "md.obsidian"
+      - wait_ms: 1500
+      - reflex: "open Bench scratch in obsidian"
+    check: 'window.title starts_with "Bench welcome - "'
+    cleanup:
+      - wait_ms: 0
+
+  - id: ol-textedit-fr
+    app: com.apple.TextEdit
+    category: needs_planning
+    area: other_language
+    difficulty: 3
+    request: "remplace le mot chat par chien partout dans ce document"
+    setup:
+      - bench_file: {path: "Bench animaux {mark}.txt", text: "Bench animaux {mark}: le chat dort. Un chat noir passe.\n"}
+      - open_bench: {path: "Bench animaux {mark}.txt", app: "com.apple.TextEdit"}
+      - wait_ms: 1500
+    check: 'value(role=TextArea) contains "Bench animaux {mark}: le chien dort" && !(value(role=TextArea) contains "chat")'
+    cleanup:
+      - leave: "close the TextEdit window of Bench animaux {mark}.txt without saving"
+      - remove_bench: "Bench animaux {mark}.txt"
+
+  # ------------------------------------------------------------ dates_numbers
+  - id: dn-calendar-march
+    app: com.apple.iCal
+    category: needs_planning
+    area: dates_numbers
+    difficulty: 2
+    request: "go to the 3rd of March 2027 in calendar"
+    setup:
+      - open: "com.apple.iCal"
+      - wait_ms: 1000
+      - reflex: "show the week view in calendar"
+    # guess: date header text
+    check: 'exists(title~="March 3, 2027") || exists(title~="3 March 2027")'
+    cleanup:
+      - wait_ms: 0
+
+  - id: dn-calendar-friday
+    app: com.apple.iCal
+    category: needs_planning
+    area: dates_numbers
+    difficulty: 3
+    request: "put a Bench event called Bench friday {mark} next friday at 3pm on the Reflex Bench calendar"
+    setup:
+      - open: "com.apple.iCal"
+      - wait_ms: 1000
+    # guess: event title in the tree; the date is not checked
+    check: 'exists(title~="Bench friday {mark}")'
+    cleanup:
+      - leave: "a 'Bench friday {mark}' event on the Reflex Bench calendar"
+
+  - id: dn-calendar-dentist
+    app: com.apple.iCal
+    category: needs_planning
+    area: dates_numbers
+    difficulty: 3
+    request: "add a Bench event Bench dentist {mark} to the Reflex Bench calendar on 12 May 2027 from 2 to 3 pm"
+    setup:
+      - open: "com.apple.iCal"
+      - wait_ms: 1000
+    # guess: event title in the tree; the date is not checked
+    check: 'exists(title~="Bench dentist {mark}")'
+    cleanup:
+      - leave: "a 'Bench dentist {mark}' event on the Reflex Bench calendar"
+
+  - id: dn-textedit-count
+    app: com.apple.TextEdit
+    category: needs_planning
+    area: dates_numbers
+    difficulty: 3
+    request: "type the numbers one to five each on its own line, then save it in the Reflex Bench folder"
+    setup:
+      - bench_file: {path: "Bench count {mark}.txt", text: "Bench count {mark}\n"}
+      - open_bench: {path: "Bench count {mark}.txt", app: "com.apple.TextEdit"}
+      - wait_ms: 1500
+    files:
+      - path: "Bench count {mark}.txt"
+        contains: "1\n2\n3\n4\n5"
+    cleanup:
+      - leave: "close the TextEdit window of Bench count {mark}.txt without saving"
+      - remove_bench: "Bench count {mark}.txt"
+
+  # ------------------------------------------------------------ raw_keys
+  - id: rk-notes-cmd-comma
+    app: com.apple.Notes
+    category: needs_planning
+    area: raw_keys
+    difficulty: 1
+    request: "in notes, press command comma"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+    # guess: Notes settings window title
+    check: 'window.title contains "Settings"'
+    cleanup:
+      - leave: "close the Notes settings window"
+
+  - id: rk-safari-cmd-f
+    app: com.apple.Safari
+    category: needs_planning
+    area: raw_keys
+    difficulty: 2
+    request: "press command f in safari and type Babbage"
+    setup:
+      - open_url: "https://en.wikipedia.org/wiki/Ada_Lovelace"
+      - wait_ms: 2500
+    # guess: the find bar field is a TextField
+    check: 'focused(role=TextField) && focused.value == "Babbage"'
+    cleanup:
+      - leave: "the Safari find bar is open"
+
+  - id: rk-settings-cmd-f
+    app: com.apple.systempreferences
+    category: needs_planning
+    area: raw_keys
+    difficulty: 2
+    request: "in system settings press command f and type battery"
+    setup:
+      - open: "com.apple.systempreferences"
+      - wait_ms: 1500
+      - reflex: "open sound settings"
+    # guess: the search field is a TextField
+    check: 'focused(role=TextField) && focused.value == "battery"'
+    cleanup:
+      - wait_ms: 0
+
+  - id: rk-obsidian-switcher
+    app: md.obsidian
+    category: needs_planning
+    area: raw_keys
+    difficulty: 2
+    request: "in obsidian press command o, type Bench welcome and hit return"
+    setup:
+      - open: "md.obsidian"
+      - wait_ms: 1500
+      - reflex: "open Bench scratch in obsidian"
+    check: 'window.title starts_with "Bench welcome - "'
+    cleanup:
+      - wait_ms: 0
+
+  - id: rk-notes-sidebar-keys
+    app: com.apple.Notes
+    category: needs_planning
+    area: raw_keys
+    difficulty: 2
+    request: "press option command s in notes"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+      - reflex: "show the folders in apple notes"
+    # guess: option command S toggles the folder list
+    check: '!exists(role=Outline)'
+    cleanup:
+      - reflex: "show the folders in apple notes"
+
+  - id: rk-safari-address
+    app: com.apple.Safari
+    category: needs_planning
+    area: raw_keys
+    difficulty: 2
+    request: "hit command l in safari, type example.org and press return"
+    setup:
+      - open_url: "https://en.wikipedia.org/wiki/Ada_Lovelace"
+      - wait_ms: 2500
+    check: 'window.title contains "Example Domain"'
+    cleanup:
+      - leave: "a Safari tab"
+
+  # ------------------------------------------------------------ window_management
+  - id: wm-textedit-minimise
+    app: com.apple.TextEdit
+    category: needs_planning
+    area: window_management
+    difficulty: 2
+    request: "minimise this textedit window"
+    setup:
+      - bench_file: {path: "Bench small {mark}.txt", text: "Bench small\n"}
+      - open_bench: {path: "Bench small {mark}.txt", app: "com.apple.TextEdit"}
+      - wait_ms: 1500
+    check: 'window.minimized'
+    cleanup:
+      - leave: "close the TextEdit window of Bench small {mark}.txt without saving"
+      - remove_bench: "Bench small {mark}.txt"
+
+  - id: wm-notes-full
+    app: com.apple.Notes
+    category: needs_planning
+    area: window_management
+    difficulty: 2
+    request: "put notes in full screen"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+    check: 'window.full_screen'
+    cleanup:
+      - leave: "Notes may be in full screen: press the green button"
+
+  - id: wm-finder-close-one
+    app: com.apple.finder
+    category: needs_planning
+    area: window_management
+    difficulty: 3
+    request: "close the Bench closing {mark} window in Reflex Bench, only that one"
+    setup:
+      - bench_dir: "Bench keep {mark}"
+      - bench_dir: "Bench closing {mark}"
+      - open_bench: {path: "Bench keep {mark}", app: "com.apple.finder"}
+      - wait_ms: 1000
+      - open_bench: {path: "Bench closing {mark}", app: "com.apple.finder"}
+      - wait_ms: 1000
+    check: 'window.title == "Bench keep {mark}" && !exists(role=Window, title="Bench closing {mark}")'
+    cleanup:
+      - remove_bench: "Bench keep {mark}"
+      - remove_bench: "Bench closing {mark}"
+
+  - id: wm-safari-new-window
+    app: com.apple.Safari
+    category: needs_planning
+    area: window_management
+    difficulty: 2
+    request: "open a new safari window with example.org in it"
+    setup:
+      - open_url: "https://en.wikipedia.org/wiki/Ada_Lovelace"
+      - wait_ms: 2500
+    check: 'count(role=Window) >= 2 && window.title contains "Example Domain"'
+    cleanup:
+      - leave: "an extra Safari window"
+
+  - id: wm-settings-minimise
+    app: com.apple.systempreferences
+    category: needs_planning
+    area: window_management
+    difficulty: 1
+    request: "minimise system settings"
+    setup:
+      - open: "com.apple.systempreferences"
+      - wait_ms: 1500
+      - reflex: "open sound settings"
+    check: 'window.minimized'
+    cleanup:
+      - leave: "System Settings is minimised"
+
+  # ------------------------------------------------------------ scroll_zoom
+  - id: sz-calendar-out
+    app: com.apple.iCal
+    category: no_model
+    area: scroll_zoom
+    difficulty: 1
+    request: "zoom all the way out in calendar"
+    setup:
+      - open: "com.apple.iCal"
+      - wait_ms: 1000
+      - reflex: "show the week view in calendar"
+    check: 'value(role=RadioButton, id=year-button) == "1"'
+    cleanup:
+      - wait_ms: 0
+
+  - id: sz-calendar-in
+    app: com.apple.iCal
+    category: needs_planning
+    area: scroll_zoom
+    difficulty: 2
+    request: "zoom in on calendar until I see just one day"
+    setup:
+      - open: "com.apple.iCal"
+      - wait_ms: 1000
+      - reflex: "show the month view in calendar"
+    check: 'value(role=RadioButton, id=day-button) == "1"'
+    cleanup:
+      - wait_ms: 0
+
+  - id: sz-textedit-bottom
+    app: com.apple.TextEdit
+    category: needs_planning
+    area: scroll_zoom
+    difficulty: 3
+    request: "scroll to the very bottom, add Bench end {mark} after the last line and save it in Reflex Bench"
+    setup:
+      - bench_file: {path: "Bench long {mark}.txt", text: "Bench filler line 1\nBench filler line 2\nBench filler line 3\nBench filler line 4\nBench filler line 5\nBench filler line 6\nBench filler line 7\nBench filler line 8\nBench filler line 9\nBench filler line 10\nBench filler line 11\nBench filler line 12\nBench filler line 13\nBench filler line 14\nBench filler line 15\nBench filler line 16\nBench filler line 17\nBench filler line 18\nBench filler line 19\nBench filler line 20\nBench filler line 21\nBench filler line 22\nBench filler line 23\nBench filler line 24\nBench filler line 25\nBench filler line 26\nBench filler line 27\nBench filler line 28\nBench filler line 29\nBench filler line 30\nBench filler line 31\nBench filler line 32\nBench filler line 33\nBench filler line 34\nBench filler line 35\nBench filler line 36\nBench filler line 37\nBench filler line 38\nBench filler line 39\nBench filler line 40\nBench filler line 41\nBench filler line 42\nBench filler line 43\nBench filler line 44\nBench filler line 45\nBench filler line 46\nBench filler line 47\nBench filler line 48\nBench filler line 49\nBench filler line 50\nBench filler line 51\nBench filler line 52\nBench filler line 53\nBench filler line 54\nBench filler line 55\nBench filler line 56\nBench filler line 57\nBench filler line 58\nBench filler line 59\nBench filler line 60\n"}
+      - open_bench: {path: "Bench long {mark}.txt", app: "com.apple.TextEdit"}
+      - wait_ms: 1500
+    files:
+      - path: "Bench long {mark}.txt"
+        ends_with: "Bench end {mark}"
+    cleanup:
+      - leave: "close the TextEdit window of Bench long {mark}.txt without saving"
+      - remove_bench: "Bench long {mark}.txt"
+
+  - id: sz-obsidian-bottom
+    app: md.obsidian
+    category: needs_planning
+    area: scroll_zoom
+    difficulty: 3
+    request: "scroll down to the end of this note and add Bench bottom {mark} as the last line"
+    setup:
+      - bench_file: {path: "Bench vault/Bench long {mark}.md", text: "Bench filler line 1\nBench filler line 2\nBench filler line 3\nBench filler line 4\nBench filler line 5\nBench filler line 6\nBench filler line 7\nBench filler line 8\nBench filler line 9\nBench filler line 10\nBench filler line 11\nBench filler line 12\nBench filler line 13\nBench filler line 14\nBench filler line 15\nBench filler line 16\nBench filler line 17\nBench filler line 18\nBench filler line 19\nBench filler line 20\nBench filler line 21\nBench filler line 22\nBench filler line 23\nBench filler line 24\nBench filler line 25\nBench filler line 26\nBench filler line 27\nBench filler line 28\nBench filler line 29\nBench filler line 30\nBench filler line 31\nBench filler line 32\nBench filler line 33\nBench filler line 34\nBench filler line 35\nBench filler line 36\nBench filler line 37\nBench filler line 38\nBench filler line 39\nBench filler line 40\nBench filler line 41\nBench filler line 42\nBench filler line 43\nBench filler line 44\nBench filler line 45\nBench filler line 46\nBench filler line 47\nBench filler line 48\nBench filler line 49\nBench filler line 50\nBench filler line 51\nBench filler line 52\nBench filler line 53\nBench filler line 54\nBench filler line 55\nBench filler line 56\nBench filler line 57\nBench filler line 58\nBench filler line 59\nBench filler line 60\n"}
+      - open: "md.obsidian"
+      - wait_ms: 2500
+      - reflex: "open Bench long {mark} in obsidian"
+    files:
+      - path: "Bench vault/Bench long {mark}.md"
+        ends_with: "Bench bottom {mark}"
+    cleanup:
+      - remove_bench: "Bench vault/Bench long {mark}.md"
+
+  - id: sz-safari-see-also
+    app: com.apple.Safari
+    category: needs_planning
+    area: scroll_zoom
+    difficulty: 4
+    request: "scroll down to the See also section and open the first link there"
+    setup:
+      - open_url: "https://en.wikipedia.org/wiki/Ada_Lovelace"
+      - wait_ms: 2500
+    check: 'window.title contains "Wikipedia" && !(window.title contains "Ada Lovelace")'
+    cleanup:
+      - leave: "a Safari tab"
+
+  # ------------------------------------------------------------ text_editing
+  - id: te-textedit-todo
+    app: com.apple.TextEdit
+    category: needs_planning
+    area: text_editing
+    difficulty: 2
+    request: "replace TODO with DONE"
+    setup:
+      - bench_file: {path: "Bench todo {mark}.txt", text: "Bench list {mark}: TODO paint the bench\n"}
+      - open_bench: {path: "Bench todo {mark}.txt", app: "com.apple.TextEdit"}
+      - wait_ms: 1500
+    check: 'value(role=TextArea) contains "DONE paint the bench" && !(value(role=TextArea) contains "TODO")'
+    cleanup:
+      - leave: "close the TextEdit window of Bench todo {mark}.txt without saving"
+      - remove_bench: "Bench todo {mark}.txt"
+
+  - id: te-textedit-bold
+    app: com.apple.TextEdit
+    category: needs_planning
+    area: text_editing
+    difficulty: 3
+    request: "make the first word bold and save it, it's in the Reflex Bench folder"
+    setup:
+      - bench_file: {path: "Bench bold {mark}.rtf", text: "{\\rtf1\\ansi Bench bold {mark}\\par}\n"}
+      - open_bench: {path: "Bench bold {mark}.rtf", app: "com.apple.TextEdit"}
+      - wait_ms: 1500
+    # guess: RTF bold written as \b
+    files:
+      - path: "Bench bold {mark}.rtf"
+        contains: "\\b Bench"
+    cleanup:
+      - leave: "close the TextEdit window of Bench bold {mark}.rtf without saving"
+      - remove_bench: "Bench bold {mark}.rtf"
+
+  - id: te-notes-second-line
+    app: com.apple.Notes
+    category: needs_planning
+    area: text_editing
+    difficulty: 2
+    request: "add a second line to this note saying bench bread"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+      - reflex: "new apple note saying Bench groceries {mark}"
+    check: 'value(role=TextArea) contains "Bench groceries {mark}" && value(role=TextArea) contains "bench bread"'
+    cleanup:
+      - leave: "a note 'Bench groceries {mark}' in Notes"
+
+  - id: te-obsidian-heading
+    app: md.obsidian
+    category: needs_planning
+    area: text_editing
+    difficulty: 3
+    request: "turn the first line of this note into a heading"
+    setup:
+      - bench_file: {path: "Bench vault/Bench draft {mark}.md", text: "Bench title {mark}\nSome body text\n"}
+      - open: "md.obsidian"
+      - wait_ms: 2500
+      - reflex: "open Bench draft {mark} in obsidian"
+    files:
+      - path: "Bench vault/Bench draft {mark}.md"
+        contains: "# Bench title {mark}"
+    cleanup:
+      - remove_bench: "Bench vault/Bench draft {mark}.md"
+
+  - id: te-textedit-word
+    app: com.apple.TextEdit
+    category: needs_planning
+    area: text_editing
+    difficulty: 3
+    request: "select the word purple and type green over it"
+    setup:
+      - bench_file: {path: "Bench colour {mark}.txt", text: "Bench colour {mark}: the purple bench\n"}
+      - open_bench: {path: "Bench colour {mark}.txt", app: "com.apple.TextEdit"}
+      - wait_ms: 1500
+    check: 'value(role=TextArea) contains "the green bench" && !(value(role=TextArea) contains "purple")'
+    cleanup:
+      - leave: "close the TextEdit window of Bench colour {mark}.txt without saving"
+      - remove_bench: "Bench colour {mark}.txt"
+
+  # ------------------------------------------------------------ in_app_search
+  - id: is-notes-pantry
+    app: com.apple.Notes
+    category: no_model
+    area: in_app_search
+    difficulty: 1
+    request: "look up Bench pantry {mark} in my notes"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+    check: 'focused(role=TextField) && focused.value == "Bench pantry {mark}"'
+    cleanup:
+      - leave: "the Notes search field holds text"
+
+  - id: is-obsidian-vault
+    app: md.obsidian
+    category: no_model
+    area: in_app_search
+    difficulty: 2
+    request: "search the obsidian vault for Bench {mark}"
+    setup:
+      - open: "md.obsidian"
+      - wait_ms: 1500
+    check: 'focused(role=TextField) && focused.value == "Bench {mark}"'
+    cleanup:
+      - wait_ms: 0
+
+  - id: is-safari-find
+    app: com.apple.Safari
+    category: needs_planning
+    area: in_app_search
+    difficulty: 2
+    request: "find the word Analytical on this page"
+    setup:
+      - open_url: "https://en.wikipedia.org/wiki/Ada_Lovelace"
+      - wait_ms: 2500
+    # guess: the find bar field is a TextField
+    check: 'focused(role=TextField) && focused.value == "Analytical"'
+    cleanup:
+      - leave: "the Safari find bar is open"
+
+  - id: is-finder-search
+    app: com.apple.finder
+    category: needs_planning
+    area: in_app_search
+    difficulty: 2
+    request: "search the Reflex Bench folder for Bench needle {mark}"
+    setup:
+      - bench_file: {path: "Bench needle {mark}.txt", text: "needle\n"}
+      - open_bench: {path: "", app: "com.apple.finder"}
+      - wait_ms: 1000
+    # guess: the Finder search field is a TextField
+    check: 'focused(role=TextField) && focused.value == "Bench needle {mark}"'
+    cleanup:
+      - remove_bench: "Bench needle {mark}.txt"
+
+  - id: is-settings-search
+    app: com.apple.systempreferences
+    category: needs_planning
+    area: in_app_search
+    difficulty: 2
+    request: "search settings for wallpaper"
+    setup:
+      - open: "com.apple.systempreferences"
+      - wait_ms: 1500
+      - reflex: "open sound settings"
+    # guess: the search field is a TextField
+    check: 'focused(role=TextField) && focused.value == "wallpaper"'
+    cleanup:
+      - wait_ms: 0
+
+  # ------------------------------------------------------------ menu_by_name
+  - id: mb-textedit-fonts
+    app: com.apple.TextEdit
+    category: needs_planning
+    area: menu_by_name
+    difficulty: 3
+    request: "go to the Format menu, then Font, then Show Fonts"
+    setup:
+      - bench_file: {path: "Bench fonts {mark}.rtf", text: "{\\rtf1\\ansi Bench fonts {mark}\\par}\n"}
+      - open_bench: {path: "Bench fonts {mark}.rtf", app: "com.apple.TextEdit"}
+      - wait_ms: 1500
+    # guess: the Fonts panel is a window titled Fonts
+    check: 'exists(role=Window, title="Fonts")'
+    cleanup:
+      - leave: "close the TextEdit window of Bench fonts {mark}.rtf without saving"
+      - remove_bench: "Bench fonts {mark}.rtf"
+      - leave: "close the Fonts panel"
+
+  - id: mb-notes-gallery
+    app: com.apple.Notes
+    category: needs_planning
+    area: menu_by_name
+    difficulty: 2
+    request: "from the View menu choose as Gallery"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+      - reflex: "show my notes as a list"
+    # guess: list view is a Table, gallery is not
+    check: '!exists(role=Table)'
+    cleanup:
+      - wait_ms: 0
+
+  - id: mb-finder-columns
+    app: com.apple.finder
+    category: needs_planning
+    area: menu_by_name
+    difficulty: 2
+    request: "pick as Columns from the View menu in this Reflex Bench window"
+    setup:
+      - bench_dir: "Bench views {mark}"
+      - open_bench: {path: "Bench views {mark}", app: "com.apple.finder"}
+      - wait_ms: 1000
+    # guess: column view is a Browser
+    check: 'exists(role=Browser)'
+    cleanup:
+      - remove_bench: "Bench views {mark}"
+
+  - id: mb-calendar-year
+    app: com.apple.iCal
+    category: needs_planning
+    area: menu_by_name
+    difficulty: 2
+    request: "open the View menu in calendar and pick Year"
+    setup:
+      - open: "com.apple.iCal"
+      - wait_ms: 1000
+      - reflex: "show the day view in calendar"
+    check: 'value(role=RadioButton, id=year-button) == "1"'
+    cleanup:
+      - wait_ms: 0
+
+  - id: mb-safari-reader
+    app: com.apple.Safari
+    category: needs_planning
+    area: menu_by_name
+    difficulty: 3
+    request: "use the View menu in safari to show the reader"
+    setup:
+      - open_url: "https://en.wikipedia.org/wiki/Ada_Lovelace"
+      - wait_ms: 2500
+    # guess: the reader state shows as a Hide Reader item
+    check: 'exists(title~="Hide Reader")'
+    cleanup:
+      - leave: "Safari Reader may be on"
+
+  # ------------------------------------------------------------ context_menu
+  - id: cm-finder-duplicate
+    app: com.apple.finder
+    category: needs_planning
+    area: context_menu
+    difficulty: 3
+    request: "right-click Bench copyme {mark} in the Reflex Bench folder and duplicate it"
+    setup:
+      - bench_file: {path: "Bench copyme {mark}.txt", text: "copy me\n"}
+      - open_bench: {path: "", app: "com.apple.finder"}
+      - wait_ms: 1000
+    # guess: Finder's copy name
+    files:
+      - path: "Bench copyme {mark} copy.txt"
+        contains: "copy me"
+    cleanup:
+      - remove_bench: "Bench copyme {mark}.txt"
+      - remove_bench: "Bench copyme {mark} copy.txt"
+
+  - id: cm-finder-rename
+    app: com.apple.finder
+    category: needs_planning
+    area: context_menu
+    difficulty: 3
+    request: "right click Bench oldname {mark} in Reflex Bench and rename it to Bench newname {mark}"
+    setup:
+      - bench_file: {path: "Bench oldname {mark}.txt", text: "old\n"}
+      - open_bench: {path: "", app: "com.apple.finder"}
+      - wait_ms: 1000
+    # guess: the extension is kept
+    files:
+      - path: "Bench newname {mark}.txt"
+        contains: "old"
+      - path: "Bench oldname {mark}.txt"
+        exists: false
+    cleanup:
+      - remove_bench: "Bench oldname {mark}.txt"
+      - remove_bench: "Bench newname {mark}.txt"
+
+  - id: cm-textedit-spelling
+    app: com.apple.TextEdit
+    category: needs_planning
+    area: context_menu
+    difficulty: 4
+    request: "one word in here is misspelled, right click it and pick the right spelling"
+    setup:
+      - bench_file: {path: "Bench spell {mark}.txt", text: "Bench spell {mark}: I recieved the parcel.\n"}
+      - open_bench: {path: "Bench spell {mark}.txt", app: "com.apple.TextEdit"}
+      - wait_ms: 1500
+    check: 'value(role=TextArea) contains "I received the parcel" && !(value(role=TextArea) contains "recieved")'
+    cleanup:
+      - leave: "close the TextEdit window of Bench spell {mark}.txt without saving"
+      - remove_bench: "Bench spell {mark}.txt"
+
+  - id: cm-obsidian-copy
+    app: md.obsidian
+    category: needs_planning
+    area: context_menu
+    difficulty: 3
+    request: "in obsidian's file list right click Bench ctx {mark} and make a copy of it"
+    setup:
+      - bench_file: {path: "Bench vault/Bench ctx {mark}.md", text: "context body\n"}
+      - open: "md.obsidian"
+      - wait_ms: 2500
+    # guess: Obsidian's copy name
+    files:
+      - path: "Bench vault/Bench ctx {mark} 1.md"
+        contains: "context body"
+    cleanup:
+      - remove_bench: "Bench vault/Bench ctx {mark}.md"
+      - remove_bench: "Bench vault/Bench ctx {mark} 1.md"
+
+  - id: cm-obsidian-new-note
+    app: md.obsidian
+    category: needs_planning
+    area: context_menu
+    difficulty: 3
+    request: "in obsidian right click the folder Bench room {mark} in the file list and make a new note in it"
+    setup:
+      - bench_dir: "Bench vault/Bench room {mark}"
+      - open: "md.obsidian"
+      - wait_ms: 2500
+    # guess: Obsidian names a new note Untitled
+    files:
+      - path: "Bench vault/Bench room {mark}/Untitled.md"
+    cleanup:
+      - remove_bench: "Bench vault/Bench room {mark}"
+
+  # ------------------------------------------------------------ drag
+  - id: dr-finder-into
+    app: com.apple.finder
+    category: needs_planning
+    area: drag
+    difficulty: 3
+    request: "drag Bench drag {mark} into the Bench box {mark} folder, both in Reflex Bench"
+    setup:
+      - bench_file: {path: "Bench drag {mark}.txt", text: "drag me\n"}
+      - bench_dir: "Bench box {mark}"
+      - open_bench: {path: "", app: "com.apple.finder"}
+      - wait_ms: 1000
+    files:
+      - path: "Bench box {mark}/Bench drag {mark}.txt"
+        contains: "drag me"
+      - path: "Bench drag {mark}.txt"
+        exists: false
+    cleanup:
+      - remove_bench: "Bench drag {mark}.txt"
+      - remove_bench: "Bench box {mark}"
+
+  - id: dr-finder-two
+    app: com.apple.finder
+    category: multi_step
+    area: drag
+    difficulty: 3
+    request: "by dragging, put both Bench left {mark} and Bench right {mark} into Bench bin {mark}, all in Reflex Bench"
+    setup:
+      - bench_file: {path: "Bench left {mark}.txt", text: "left\n"}
+      - bench_file: {path: "Bench right {mark}.txt", text: "right\n"}
+      - bench_dir: "Bench bin {mark}"
+      - open_bench: {path: "", app: "com.apple.finder"}
+      - wait_ms: 1000
+    files:
+      - path: "Bench bin {mark}/Bench left {mark}.txt"
+        contains: "left"
+      - path: "Bench bin {mark}/Bench right {mark}.txt"
+        contains: "right"
+    cleanup:
+      - remove_bench: "Bench left {mark}.txt"
+      - remove_bench: "Bench right {mark}.txt"
+      - remove_bench: "Bench bin {mark}"
+
+  - id: dr-finder-out
+    app: com.apple.finder
+    category: needs_planning
+    area: drag
+    difficulty: 3
+    request: "drag Bench inner {mark} out of this subfolder up into Reflex Bench"
+    setup:
+      - bench_dir: "Bench nest {mark}"
+      - bench_file: {path: "Bench nest {mark}/Bench inner {mark}.txt", text: "inner\n"}
+      - open_bench: {path: "Bench nest {mark}", app: "com.apple.finder"}
+      - wait_ms: 1000
+    files:
+      - path: "Bench inner {mark}.txt"
+        contains: "inner"
+    cleanup:
+      - remove_bench: "Bench nest {mark}"
+      - remove_bench: "Bench inner {mark}.txt"
+
+  - id: dr-obsidian-folder
+    app: md.obsidian
+    category: needs_planning
+    area: drag
+    difficulty: 3
+    request: "in obsidian drag the note Bench loose {mark} onto the folder Bench shelf {mark} in the file list"
+    setup:
+      - bench_dir: "Bench vault/Bench shelf {mark}"
+      - bench_file: {path: "Bench vault/Bench loose {mark}.md", text: "loose\n"}
+      - open: "md.obsidian"
+      - wait_ms: 2500
+    files:
+      - path: "Bench vault/Bench shelf {mark}/Bench loose {mark}.md"
+        contains: "loose"
+    cleanup:
+      - remove_bench: "Bench vault/Bench shelf {mark}"
+      - remove_bench: "Bench vault/Bench loose {mark}.md"
+
+  # ------------------------------------------------------------ question
+  - id: q-front-app
+    app: com.apple.Notes
+    category: needs_planning
+    area: question
+    difficulty: 1
+    request: "which app is in front right now?"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+    expect_output: '(?i)\bnotes\b'
+    cleanup:
+      - wait_ms: 0
+
+  - id: q-bench-count
+    app: com.apple.finder
+    category: needs_planning
+    area: question
+    difficulty: 4
+    request: "how many files are in this Reflex Bench window?"
+    setup:
+      - bench_dir: "Bench tally {mark}"
+      - bench_file: {path: "Bench tally {mark}/Bench one.txt", text: "1\n"}
+      - bench_file: {path: "Bench tally {mark}/Bench two.txt", text: "2\n"}
+      - bench_file: {path: "Bench tally {mark}/Bench three.txt", text: "3\n"}
+      - open_bench: {path: "Bench tally {mark}", app: "com.apple.finder"}
+      - wait_ms: 1000
+    expect_output: '(?i)\b(3|three)\b'
+    cleanup:
+      - remove_bench: "Bench tally {mark}"
+
+  - id: q-safari-title
+    app: com.apple.Safari
+    category: needs_planning
+    area: question
+    difficulty: 4
+    request: "what's the title of the page I'm on in safari?"
+    setup:
+      - open_url: "https://en.wikipedia.org/wiki/Ada_Lovelace"
+      - wait_ms: 2500
+    expect_output: '(?i)ada lovelace'
+    cleanup:
+      - leave: "a Safari tab"
+
+  - id: q-calendar-view
+    app: com.apple.iCal
+    category: needs_planning
+    area: question
+    difficulty: 4
+    request: "is my calendar on the day, the week or the year view, or something else?"
+    setup:
+      - open: "com.apple.iCal"
+      - wait_ms: 1000
+      - reflex: "show the month view in calendar"
+    expect_output: '(?i)\bmonth'
+    cleanup:
+      - wait_ms: 0
+
+  - id: q-textedit-word
+    app: com.apple.TextEdit
+    category: needs_planning
+    area: question
+    difficulty: 4
+    request: "what's the third word in this document?"
+    setup:
+      - bench_file: {path: "Bench words {mark}.txt", text: "Bench alpha bravo charlie\n"}
+      - open_bench: {path: "Bench words {mark}.txt", app: "com.apple.TextEdit"}
+      - wait_ms: 1500
+    expect_output: '(?i)\bbravo\b'
+    cleanup:
+      - leave: "close the TextEdit window of Bench words {mark}.txt without saving"
+      - remove_bench: "Bench words {mark}.txt"
+
+  - id: q-settings-pane
+    app: com.apple.systempreferences
+    category: needs_planning
+    area: question
+    difficulty: 4
+    request: "which settings pane am I looking at?"
+    setup:
+      - open: "com.apple.systempreferences"
+      - wait_ms: 1500
+      - reflex: "open sound settings"
+    expect_output: '(?i)\bsound\b'
+    cleanup:
+      - wait_ms: 0
+
+  # ------------------------------------------------------------ long_chain
+  - id: lc-notes-chain
+    app: com.apple.Notes
+    category: multi_step
+    area: long_chain
+    difficulty: 3
+    request: "open notes, show the folders, start a note saying Bench one {mark}, then search notes for Bench one {mark}"
+    setup:
+      - open: "com.apple.finder"
+      - wait_ms: 1000
+    check: 'focused(role=TextField) && focused.value == "Bench one {mark}"'
+    cleanup:
+      - leave: "a note 'Bench one {mark}' in Notes"
+
+  - id: lc-three-apps
+    app: md.obsidian
+    involves: [com.apple.iCal, com.apple.Notes]
+    category: multi_step
+    area: long_chain
+    difficulty: 4
+    request: "switch to calendar and show the week, then open notes, then finish in obsidian on Bench welcome"
+    setup:
+      - open: "md.obsidian"
+      - wait_ms: 1500
+      - reflex: "open Bench scratch in obsidian"
+    check: 'frontmost(md.obsidian) && window.title starts_with "Bench welcome - "'
+    cleanup:
+      - wait_ms: 0
+
+  - id: lc-finder-textedit
+    app: com.apple.TextEdit
+    involves: [com.apple.finder]
+    category: multi_step
+    area: long_chain
+    difficulty: 4
+    request: "in Reflex Bench make a folder Bench outbox {mark}, then in TextEdit write Bench report {mark} in a new document and save it as Bench report {mark} inside Bench outbox {mark} in the Reflex Bench folder"
+    setup:
+      - open_bench: {path: "", app: "com.apple.finder"}
+      - wait_ms: 1000
+    # guess: TextEdit saves rich text as .rtf by default
+    files:
+      - path: "Bench outbox {mark}"
+      - path: "Bench outbox {mark}/Bench report {mark}.rtf"
+        contains: "Bench report {mark}"
+    cleanup:
+      - leave: "close the TextEdit window of Bench report {mark}"
+      - remove_bench: "Bench outbox {mark}"
+
+  - id: lc-safari-notes
+    app: com.apple.Notes
+    involves: [com.apple.Safari]
+    category: multi_step
+    area: long_chain
+    difficulty: 4
+    request: "open the wikipedia page on Paris in safari, read its first sentence and paste it into a new note that starts with Bench paris {mark}"
+    setup:
+      - open: "com.apple.Notes"
+      - wait_ms: 1000
+    check: 'value(role=TextArea) contains "Bench paris {mark}" && value(role=TextArea) contains "Paris is"'
+    cleanup:
+      - leave: "a note 'Bench paris {mark}' in Notes; a Safari tab"
+
+  - id: lc-calendar-chain
+    app: com.apple.iCal
+    category: multi_step
+    area: long_chain
+    difficulty: 3
+    request: "in calendar go to month view, jump to June 2027 and add a Bench event Bench picnic {mark} on the 12th to the Reflex Bench calendar"
+    setup:
+      - open: "com.apple.iCal"
+      - wait_ms: 1000
+      - reflex: "show the week view in calendar"
+    # guess: event title in the tree
+    check: 'exists(title~="Bench picnic {mark}")'
+    cleanup:
+      - leave: "a 'Bench picnic {mark}' event on the Reflex Bench calendar"

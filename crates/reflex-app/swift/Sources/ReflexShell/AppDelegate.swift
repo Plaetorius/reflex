@@ -226,6 +226,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.applyCircle(self.circleShow.clear())
             if self.engineUp { self.send(.drawingsClosed) }
         }
+        // "Forget" on a remembered preference: a typed request.
+        settingsWindow.onForget = { [weak self] m in
+            guard let self, self.engineUp else { return }
+            self.send(m)
+        }
         // Read replies aloud turned off: stop the voice now.
         settingsWindow.onReadAloud = { [weak self] on in
             guard let self, !on else { return }

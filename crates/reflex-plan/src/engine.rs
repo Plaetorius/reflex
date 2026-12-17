@@ -253,7 +253,15 @@ pub struct PlanStats {
     pub budget_stops: usize,
     /// Frames not captured or not sent, and why, in order (realtime only).
     pub frames_refused: Vec<FrameRefusal>,
+    /// Closer looks sent (zoomed frames).
+    pub zooms: usize,
+    /// Zoom lines refused: frames off, over the limit, or no closer look
+    /// could be taken.
+    pub zooms_refused: usize,
 }
+
+/// Most closer looks in one request.
+pub const MAX_ZOOMS: usize = 2;
 
 /// The warm session and its state, kept between requests.
 #[derive(Default)]
@@ -273,6 +281,7 @@ pub fn session_config(backend: PlanBackend, config: &PlannerConfig) -> SessionCo
     let style = prompt::PromptStyle {
         strict: config.require_goal && config.require_expect,
         compact_tree: config.limits.compact_tree,
+        zoom: backend == PlanBackend::Realtime && config.allow_frames,
     };
     SessionConfig {
         system: prompt::system_prompt_styled(backend, style),
@@ -326,6 +335,8 @@ pub(crate) struct Core {
     pub config: PlannerConfig,
     pub backend: PlanBackend,
     pub store: Option<Arc<dyn Store>>,
+    /// Where closer looks come from (realtime only).
+    pub zoom: Option<Arc<dyn crate::frames::ZoomSource>>,
     pub slot: Mutex<Slot>,
     pub stats: Mutex<PlanStats>,
     /// Held for the whole of a request, so requests on one planner run one
@@ -344,6 +355,7 @@ impl Core {
             config,
             backend,
             store: None,
+            zoom: None,
             slot: Mutex::new(Slot::default()),
             stats: Mutex::new(PlanStats::default()),
             run_lock: Mutex::new(()),
@@ -450,7 +462,7 @@ impl Core {
             observer,
             cancel,
             on_event,
-            validator: self.validator(request),
+            validator: self.validator(request).pointer(context.pointer),
             parser: LineParser::new(self.config.max_line_bytes, self.config.max_steps),
             stats: PlanStats::default(),
             needs_drain,
@@ -494,6 +506,8 @@ enum Flow {
     Ended { lines: usize },
     /// A check failed: re-plan with this explanation.
     Replan(String),
+    /// The model asked for a closer look at this region.
+    Zoom(crate::frames::ZoomRegion),
 }
 
 /// What a goal check found.
@@ -659,6 +673,20 @@ impl Run<'_> {
                 self.check_cost()?;
                 let t0 = Instant::now();
                 self.send_changed_frame()?;
+                self.commit()?;
+                self.observation_us = Some(us(t0.elapsed()));
+                Ok(false)
+            }
+            Flow::Zoom(region) => {
+                if self.stats.turns >= self.cfg().max_turns {
+                    return self.end_of_request();
+                }
+                self.check_cost()?;
+                if self.needs_drain && !self.try_cancel_turn() {
+                    self.drain()?;
+                }
+                let t0 = Instant::now();
+                self.send_zoom(region)?;
                 self.commit()?;
                 self.observation_us = Some(us(t0.elapsed()));
                 Ok(false)
@@ -909,6 +937,69 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// Whether a zoom line may be honoured at all: the realtime backend
+    /// with frames allowed. Otherwise it is refused with
+    /// [`prompt::ZOOM_FRAMES_OFF`].
+    fn zoom_allowed(&self) -> bool {
+        self.realtime() && self.cfg().allow_frames
+    }
+
+    /// Sends a closer look at `region`: the window from the zoom source,
+    /// cropped and scaled under the frame cap, under the same rules as any
+    /// frame (checked before the capture and again after it). When none
+    /// can be taken, a fixed reason is sent instead.
+    fn send_zoom(&mut self, region: crate::frames::ZoomRegion) -> Result<(), Fail> {
+        let why = match self.zoomed(region) {
+            Ok(frame) => {
+                self.stats.zooms += 1;
+                let captured = frame.captured_unix_ms;
+                self.send_text(format!(
+                    "[zoom] closer look at x={:.3} y={:.3} width={:.3} height={:.3} of the \
+                     window, captured {captured} Unix ms; the frame follows.\n",
+                    region.x, region.y, region.width, region.height
+                ))?;
+                self.session()?
+                    .send(SessionInput::Frame(frame))
+                    .map_err(llm)?;
+                self.stats.frames.push(FrameSent {
+                    captured_unix_ms: captured,
+                    capture_to_sent_us: now_unix_us().saturating_sub(captured.saturating_mul(1000)),
+                });
+                return Ok(());
+            }
+            Err(why) => why,
+        };
+        self.stats.zooms_refused += 1;
+        self.send_text(prompt::zoom_unavailable(why))
+    }
+
+    fn zoomed(
+        &mut self,
+        region: crate::frames::ZoomRegion,
+    ) -> Result<reflex_types::Frame, &'static str> {
+        if let Err(r) = self.frame_permission() {
+            self.stats.frames_refused.push(r);
+            return Err("frames are not allowed for this window now");
+        }
+        let source = self.core.zoom.clone().ok_or("no capture is available")?;
+        let full = source
+            .full_frame(self.request.app.as_ref())
+            .ok_or("the window could not be captured")?;
+        if let Err(r) = self.frame_permission() {
+            self.stats.frames_refused.push(r);
+            return Err("frames are not allowed for this window now");
+        }
+        crate::frames::zoom_frame(&full, region, crate::frames::DEFAULT_MAX_SIDE).map_err(|e| {
+            match e {
+                crate::frames::ZoomError::BadRegion => "the region is not inside the frame",
+                crate::frames::ZoomError::Encoded(_) => "the capture is not in a raw pixel format",
+                crate::frames::ZoomError::EmptyFrame | crate::frames::ZoomError::BadData => {
+                    "the capture is not usable"
+                }
+            }
+        })
+    }
+
     fn start_turn(&mut self, note: Option<String>) -> Result<(), Fail> {
         let t0 = Instant::now();
         let tree = self.target_tree();
@@ -930,14 +1021,14 @@ impl Run<'_> {
             i.for_request(self.request.app.as_ref(), bundle.as_deref())
         });
         let recent = self.context.memory.map(|m| m.lines()).unwrap_or_default();
-        let mut text = prompt::user_turn_with_context(
-            self.request,
-            tree.as_ref(),
-            &words,
-            notes.as_deref(),
-            &recent,
-            self.cfg().limits,
-        );
+        let extras = prompt::TurnExtras {
+            vocabulary: &words,
+            notes: notes.as_deref(),
+            recent: &recent,
+            pointer: self.context.pointer,
+        };
+        let mut text =
+            prompt::user_turn_extras(self.request, tree.as_ref(), &extras, self.cfg().limits);
         if let Some(note) = note.filter(|n| !n.is_empty()) {
             text.push_str(&note);
         }
@@ -1134,6 +1225,24 @@ impl Run<'_> {
                 self.goal = Some(goal);
                 self.stats.goal = Some(text);
                 Ok(None)
+            }
+            WireLine::Zoom(region) => {
+                if !self.zoom_allowed() {
+                    self.stats.zooms_refused += 1;
+                    // Asking again and again is an invalid line.
+                    if self.stats.zooms_refused > MAX_ZOOMS {
+                        let m = "zoom is not available for this request".to_owned();
+                        return self.invalid(m.clone(), m);
+                    }
+                    self.send_text(prompt::ZOOM_FRAMES_OFF.to_owned())?;
+                    return Ok(None);
+                }
+                if self.stats.zooms + self.stats.zooms_refused >= MAX_ZOOMS {
+                    self.stats.zooms_refused += 1;
+                    self.send_text(prompt::ZOOM_LIMIT.to_owned())?;
+                    return Ok(None);
+                }
+                Ok(Some(Flow::Zoom(region)))
             }
             WireLine::Reply(text) => Ok(self.show(PlanEvent::Reply(text))),
             WireLine::Annotate(a) => match self.validator.annotation(&a) {

@@ -88,7 +88,7 @@ Each subcommand exists and exits with status 3, saying what it needs. None produ
 
 ## Comparison with Freefall: how to run it
 
-`reflex-bench compare` runs the same typed requests through Reflex and through another agent (Freefall) on the real apps, and times each one until a check on the app's accessibility tree passes. It is built and tested against a fake host only. **It was first run on 2026-12-16 on 7 of the 20 tasks; see the results just below.** Nothing here starts without the human: `compare run` refuses to start without `--i-am-at-the-keyboard`.
+`reflex-bench compare` runs the same typed requests through Reflex and through another agent (Freefall) on the real apps, and times each one until a check on the app's accessibility tree passes. It is built and tested against a fake host only. **It was first run on 2026-12-16 on 7 of the 20 tasks; see the results just below.** Nothing here starts without the human: `compare run` refuses to start without `--i-am-at-the-keyboard`. The 100-task exploratory file and the run directory tools are described at the end of this section.
 
 ### First run, 2026-12-16 (7 of the 20 tasks, 3 repeats, real input)
 
@@ -186,3 +186,49 @@ Measured with `reflex-bench compare run` on one Apple silicon laptop. Only the f
 - Results are written after every run, so a stopped run keeps what it did.
 
 **Settings.** The defaults are a 60 s timeout per task, a check every 250 ms and a 3 s settle time after the agent's process ends. These are settings, not measurements.
+
+### The 100 exploratory tasks (D64): where does one agent work and the other not?
+
+`crates/reflex-bench/compare/tasks-100.yaml` holds 100 tasks written to find gaps, not to score either agent overall. **Not run yet.**
+
+- **Apps (D64)**: Notes, Obsidian, Calendar, Finder, TextEdit, System Settings, and Safari on public pages only. Finder and TextEdit work only inside the `Reflex Bench` folder on the Desktop. New Calendar events are titled "Bench …" and go on a `Reflex Bench` calendar. System Settings panes are opened and never changed. Nothing is sent or deleted, and nothing that existed before is edited.
+- **Area**: each task has one of 20 areas: known_command, vague_wording, screen_reading, state_dependent, spatial_reference, multi_app, self_correction, noisy_speech, other_language (French and mixed), dates_numbers, raw_keys, window_management, scroll_zoom, text_editing, in_app_search, menu_by_name, context_menu, drag, question, long_chain. Each area has at least 4 tasks.
+- **Difficulty**: each task also has a difficulty from 1 to 4: one command; two or three steps; several steps in one app; across apps or reading the screen first.
+- **Checks**: no check uses a model. A check is a predicate on the app's tree, a file check under the bench folder (read by the runner), or, for questions, a regex on the agent's output (Reflex's `reply:` line). Every check must be false right after setup.
+- **Guesses**: none of these checks has been run against a real app. Many tree predicates are guesses about real app trees. They are marked `# guess:` in the file and listed in its header. Expect some `check_true_before` or always-failing tasks on a first run. Fix the predicate, not the agent.
+- **Before a run**:
+  - make the `Reflex Bench` folder on the Desktop (a real folder, not a link);
+  - make the Notes folder;
+  - make the Obsidian vault as the folder `Bench vault` inside the bench folder, holding `Bench welcome` and `Bench scratch`;
+  - make a `Reflex Bench` calendar and set it as the default for new events;
+  - set the system language to English.
+  The orchestrator may do all of this itself (D64).
+- **Spend**: D64 allows $5 for the 100-task run, both agents together. Give each agent its share with `--budget-usd`.
+- **Main output**: the per-area table of `compare report`, sorted by gap: the other agent's success rate minus Reflex's, in points, biggest Freefall lead first.
+
+### Run directories, audit, triage and replay
+
+- **Run directory**: every `compare run` writes a self-contained run directory. Pass `--run-dir` to put it outside the repository; the default is `target/reflex-bench/compare/runs/<UTC time>-<agent>/`. It holds:
+  - `manifest.json`: version and commit, the task file's SHA-256, the exact agent command, models, the Freefall commit, options, machine, load, times, budget and spend;
+  - a copy of the task file;
+  - `runs.jsonl`: one line per run, written as each run ends, with its timeline and every check reading;
+  - `results.json`;
+  - `artifacts/<task>-<repeat>/`: stdout and stderr, the check output, and optionally tree snapshots (`--snapshot-cmd "<cmd> {app}"`), Reflex's request-log lines (`--reflex-log-dir`) and Freefall's changed log files (`--external-log-glob`). Each artifact is capped, with API keys and bearer tokens masked. There are no screenshots.
+- **Choosing tasks**: `--only id,id`, `--difficulty N` and `--resume` (continue a stopped run directory) choose what runs.
+- **Example run**:
+  ```
+  target/release/reflex-bench compare run --agent external --label "freefall <commit> <model>" \
+    --tasks crates/reflex-bench/compare/tasks-100.yaml --run-dir <outside the repo>/ff-1 \
+    --external-cmd "<freefall command> {request}" --external-commit <commit> --models "<model>" \
+    --external-log-glob "<freefall log dir>/*.log" --snapshot-cmd "<tree dump command> {app}" \
+    --check-cmd "<check command> {app} {predicate}" --reflex-bin target/release/reflex \
+    --cost-unknown --budget-usd <share of $5> --require-idle --i-am-at-the-keyboard
+  ```
+- **After a run**:
+  - `compare audit <run-dir>` exits 1 if the directory does not prove what it claims: the manifest or artifacts are missing, the task file hash does not match, an agent started before its setup ended, a success has no reading that was false before and true after, or spend is over budget.
+  - `compare report <reflex-dir> <freefall-dir>` gives the comparison, with the per-area gap table.
+  - `compare triage <reflex-dir> <freefall-dir>` lists failures by kind and area, and the tasks one agent passed and the other failed, with artifact paths.
+  - `compare rerun <run-dir> --failed --i-am-at-the-keyboard` runs only the failures again into a new directory linked to its parent.
+  - `compare diff <a> <b>` shows what was fixed or regressed.
+  - `compare export-cases <run-dir> --out <dir>` writes one JSON case per run, for a future offline replayer. What the replayer would still need is listed in `crates/reflex-bench/README.md`.
+- **Privacy**: these commands write nothing into the repository unless you point `--run-dir`, `--out` or `export-cases` there. Reports show paths shortened, never absolute.

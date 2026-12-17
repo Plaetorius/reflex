@@ -196,8 +196,20 @@ public enum MicrophoneLine {
 /// engine's fixed notice texts (reflex-app session).
 public enum NoticeKind: Equatable, Sendable {
     case progress, found, learned, other
+    /// "Understood as: <command>": a safe pick about to run without asking.
+    case understood
+
+    public static let understoodPrefix = "Understood as: "
+
+    /// The command of an "Understood as: …" note, or nil.
+    public static func understoodCommand(_ text: String) -> String? {
+        guard text.hasPrefix(understoodPrefix) else { return nil }
+        let c = text.dropFirst(understoodPrefix.count).trimmingCharacters(in: .whitespacesAndNewlines)
+        return c.isEmpty ? nil : c
+    }
 
     public static func of(_ text: String) -> NoticeKind {
+        if understoodCommand(text) != nil { return .understood }
         if text.hasPrefix("Looking for ") || text == "Thinking…" { return .progress }
         if text.hasPrefix("Found ") { return .found }
         if text.hasPrefix("Learned: ") { return .learned }
@@ -319,6 +331,8 @@ public struct RequestDisplay: Equatable, Sendable {
         switch NoticeKind.of(text) {
         case .progress where busy: return show(text, .progress, nil, said: said)
         case .learned: return show(text, .subtle, RequestDisplay.learnedTime)
+        // What was understood, beside the user's words, as `intended` is.
+        case .understood: return intendedOutcome(NoticeKind.understoodCommand(text) ?? text)
         default: return show(text, .normal, hold(linger), said: busy ? said : nil)
         }
     }
