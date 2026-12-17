@@ -476,7 +476,9 @@ full. A cut inside the front window still gives unknown.
   `title` and `title_contains` too (`resolve::unnamed_for_gate`, for the
   element, `element.show_menu`'s arguments and a drag's drop target), so
   the gate reads the value nowhere and asks (an editable field or an
-  untitled button reading "Cancel" is never a "Cancel" button). The
+  untitled button reading "Cancel" is never a "Cancel" button). The gate
+  also judges the action as written and the stricter verdict stands, so a
+  risk word in the value ("Delete all") still asks with its reason. The
   identity compared before delivery holds the node as read plus the value
   it was matched by (for the target and a drag's drop target; its `Debug`
   form shows `<redacted>`): another file now in that row is gated again.
@@ -547,10 +549,20 @@ any other error refuses. The frame the gated tree read for that node
 found the live element but cannot tell it from look-alike siblings
 (`reflex_ax::Refusal::Ambiguous`). Every point taken from such a snapshot
 frame is hit-tested first (`Pointer::elements_at`; `MacPointer` asks
-`AXUIElementCopyElementAtPosition` on the target's app): the element under
-it, or one of its three nearest ancestors, must have the gated node's role
-and the label the gate judged (its title, or for a name held as a value,
-the value); no answer or another element refuses. The window under every
+`AXUIElementCopyElementAtPosition` on the target's app and reads role,
+title, identifier, frame and, unless secure, the value; a role or subrole
+of `AXSecureTextField`, or a subrole it could not read, is secure, and a
+title it could not read is reported as unread). The hit is judged
+innermost first: the innermost element must be the gated one, or a passive
+part of it (`StaticText`, `Image`, `Cell`, an untitled `Group`, and one of
+the roles the snapshot read under it when it read its children) with the
+gated element among its three nearest ancestors; anything secure,
+interactive or unread on top refuses. Matching takes the role, and the
+label the gate judged (its title, or for a name held as a value, the
+value); nothing read may contradict the gated node (identifier, the name
+held as a value, the frame within 2 points), and an element the gate
+judged with no label is accepted only when its identifier, value or frame
+tells it apart. No answer refuses. The window under every
 point is checked either way. The point is handed to the
 pointer and dropped: never stored, never in a note, record or trace. The
 step's note says only that a pixel click was used. Nothing is clicked, and

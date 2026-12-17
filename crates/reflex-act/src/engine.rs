@@ -604,8 +604,10 @@ fn assess(
         )),
         _ => None,
     };
-    // A value-matched element left unlabeled above also loses the
-    // selector's title: the gate reads that value nowhere.
+    // A value-matched element left unlabeled above is judged twice: with
+    // the selector's title taken out (so the value earns no allowance,
+    // "Cancel" is no back-out) and as written (so a risk word in it,
+    // "Delete", still asks); the stricter verdict stands.
     let judged = match tree {
         Some(t) => unnamed_for_gate(
             &t.root,
@@ -616,27 +618,33 @@ fn assess(
         None => action.clone(),
     };
     let original = action;
-    let action = &judged;
-    let gated_action = titled_drop(action, gate_drop.as_ref(), true);
-    let input = gate_input(step, &gated_action, gate_node.as_ref(), context);
     let surface = gate_context(tree, path.as_deref(), exec.apps.as_deref());
-    let mut decision = exec.gate.assess_in(&input, &surface);
-    let as_written = titled_drop(action, gate_drop.as_ref(), false);
-    if gated_action != as_written {
-        // The drop as written is read too: the selector's own text.
-        let written = gate_input(step, &as_written, gate_node.as_ref(), input.context.clone());
-        decision = stricter(decision, exec.gate.assess_in(&written, &surface));
-    }
-    if action.is_pointer_gesture() {
-        decision = gesture_decision(
-            exec,
-            step,
-            action,
-            tree,
-            (path.as_deref(), gate_node.as_ref()),
-            gate_drop.as_ref(),
-            decision,
-        );
+    let judge = |action: &StepAction, context: Option<String>| {
+        let gated_action = titled_drop(action, gate_drop.as_ref(), true);
+        let input = gate_input(step, &gated_action, gate_node.as_ref(), context);
+        let mut decision = exec.gate.assess_in(&input, &surface);
+        let as_written = titled_drop(action, gate_drop.as_ref(), false);
+        if gated_action != as_written {
+            // The drop as written is read too: the selector's own text.
+            let written = gate_input(step, &as_written, gate_node.as_ref(), input.context.clone());
+            decision = stricter(decision, exec.gate.assess_in(&written, &surface));
+        }
+        if action.is_pointer_gesture() {
+            decision = gesture_decision(
+                exec,
+                step,
+                action,
+                tree,
+                (path.as_deref(), gate_node.as_ref()),
+                gate_drop.as_ref(),
+                decision,
+            );
+        }
+        (input, decision)
+    };
+    let (input, mut decision) = judge(&judged, context.clone());
+    if judged != *original {
+        decision = stricter(decision, judge(original, context).1);
     }
     let identity = Identity {
         frontmost: frontmost_matters.then_some(front),
@@ -3045,35 +3053,100 @@ fn plain_label(title: Option<&str>) -> Option<&str> {
     title.map(str::trim).filter(|t| !t.is_empty())
 }
 
-/// True when `hit` is the element the gate judged (`view`, the gate's
-/// reading of the gated node): the same role, and the same label: its
-/// title, or for a node the gate named by its value, the hit element's own
-/// value read the same way (`AxNode::value_label`).
-fn hit_is(hit: &crate::HitElement, view: &AxNode) -> bool {
-    let role = |r: &str| bare_role(r.trim()).to_ascii_lowercase();
-    if hit.secure || role(&hit.role) != role(&view.role) {
-        return false;
-    }
-    let judged = plain_label(view.title.as_deref());
-    let title = plain_label(hit.title.as_deref());
-    if title == judged {
-        return true;
-    }
-    if title.is_some() || judged.is_none() {
-        return false;
-    }
-    let mut node = AxNode::new(&hit.role);
-    node.value = hit.value.clone();
-    plain_label(node.value_label()) == judged
+/// Most points a live frame may differ from the snapshot's, per edge (the
+/// snapshot rounds to whole points).
+const FRAME_SLACK: f64 = 2.0;
+
+/// Roles a hit test may find over the gated element without refusing: a
+/// passive part of it (its text, picture or cell). A `Group` counts only
+/// with no title.
+const PASSIVE_ROLES: [&str; 4] = ["StaticText", "Image", "Cell", "Group"];
+
+fn same_role(a: &str, b: &str) -> bool {
+    bare_role(a.trim()).eq_ignore_ascii_case(bare_role(b.trim()))
 }
 
-/// Before posting at `point` taken from a snapshot's frame: the element of
-/// the target process under it, or one of its three nearest ancestors,
-/// must be the element the gate judged ([`hit_is`]). No answer refuses.
+/// The hit element as a node, for `AxNode::value_label`.
+fn hit_node(hit: &crate::HitElement) -> AxNode {
+    let mut n = AxNode::new(&hit.role);
+    n.title = hit.title.clone();
+    n.value = hit.value.clone();
+    n.secure = hit.secure;
+    n
+}
+
+/// True when the live frame and the snapshot's agree within
+/// [`FRAME_SLACK`] on every edge.
+fn frames_agree(live: &reflex_ax::Frame, snap: &reflex_types::NodeFrame) -> bool {
+    let near = |a: f64, b: i32| (a - f64::from(b)).abs() <= FRAME_SLACK;
+    near(live.x, snap.x) && near(live.y, snap.y) && near(live.w, snap.w) && near(live.h, snap.h)
+}
+
+/// True when `hit` is the element the gate judged: `view` is the gate's
+/// reading of it (its title is the judged label), `node` the gated node as
+/// read. Never for a secure element or one whose title could not be read.
+/// The role must match, and nothing read may contradict the gated node: an
+/// identifier, the name held as a value (`AxNode::value_label`), the frame
+/// (within [`FRAME_SLACK`]). With a judged label, the hit's title (or, with
+/// no title, its value read as a name) must be that label. With none, the
+/// hit must have no title either, and something must tell it apart: the
+/// same identifier, the same value read as a name, or the same frame.
+fn hit_is(hit: &crate::HitElement, view: &AxNode, node: &AxNode) -> bool {
+    if hit.secure || hit.title_unread || !same_role(&hit.role, &view.role) {
+        return false;
+    }
+    let ident = node.identifier.as_deref().filter(|i| !i.is_empty());
+    if ident.is_some_and(|i| hit.identifier.as_deref() != Some(i)) {
+        return false;
+    }
+    let frame_known = match (&hit.frame, &node.frame) {
+        (Some(live), Some(snap)) if !frames_agree(live, snap) => return false,
+        (Some(_), Some(_)) => true,
+        _ => false,
+    };
+    let live_value = hit_node(hit);
+    let live_value = plain_label(live_value.value_label());
+    let raw_value = plain_label(node.value_label());
+    if raw_value.is_some() && live_value != raw_value {
+        return false;
+    }
+    let title = plain_label(hit.title.as_deref());
+    match plain_label(view.title.as_deref()) {
+        Some(judged) => title == Some(judged) || (title.is_none() && live_value == Some(judged)),
+        None => title.is_none() && (ident.is_some() || raw_value.is_some() || frame_known),
+    }
+}
+
+/// True when `hit` may sit over the gated element: a passive part of it
+/// ([`PASSIVE_ROLES`], a `Group` only untitled), never secure or with an
+/// unread title, and, when the snapshot read the gated node's children, a
+/// role found among them.
+fn passive_over(hit: &crate::HitElement, node: &AxNode) -> bool {
+    if hit.secure || hit.title_unread || !PASSIVE_ROLES.iter().any(|r| same_role(&hit.role, r)) {
+        return false;
+    }
+    if same_role(&hit.role, "Group") && plain_label(hit.title.as_deref()).is_some() {
+        return false;
+    }
+    fn under(n: &AxNode, role: &str) -> bool {
+        n.children
+            .iter()
+            .any(|c| same_role(&c.role, role) || under(c, role))
+    }
+    node.children.is_empty() || under(node, &hit.role)
+}
+
+/// Before posting at `point` taken from a snapshot's frame: the hit test
+/// is judged innermost first. The innermost element must be the element
+/// the gate judged ([`hit_is`]); one of its three nearest ancestors may be
+/// instead, only when every element below it is a passive part of it
+/// ([`passive_over`]). A secure, interactive or any other element on top
+/// refuses, and so does no answer. `judged` is the gate's view of the
+/// element and the element as read.
 fn pixel_hit(
     aim: &Aim<'_>,
     point: crate::pixel::ScreenPoint,
-    view: Option<&AxNode>,
+    judged: Option<(&AxNode, &AxNode)>,
     app: &AppId,
 ) -> Result<(), Pixel> {
     let refused = |why| {
@@ -3082,13 +3155,37 @@ fn pixel_hit(
             ActError::NotFound(format!("the element under the point in {app}")).into(),
         ))
     };
-    let Some(view) = view else {
+    let Some((view, node)) = judged else {
         return refused("the element the gate judged is not known");
     };
-    match aim.pointer.elements_at(aim.pid, point) {
-        None => refused("the element under the point could not be read"),
-        Some(hits) if hits.iter().take(4).any(|h| hit_is(h, view)) => Ok(()),
-        Some(_) => refused("the element under the point is not the one the gate judged"),
+    let Some(hits) = aim.pointer.elements_at(aim.pid, point) else {
+        return refused("the element under the point could not be read");
+    };
+    for (i, hit) in hits.iter().take(4).enumerate() {
+        if hit_is(hit, view, node) {
+            return Ok(());
+        }
+        if !passive_over(hit, node) {
+            return refused(if i == 0 {
+                "the element under the point is not the one the gate judged"
+            } else {
+                "another element sits over the one the gate judged"
+            });
+        }
+    }
+    refused("the element under the point is not the one the gate judged")
+}
+
+/// The gate's view of the gated element and the element as read (`drop`:
+/// a drag's drop target), for [`pixel_hit`].
+fn judged_pair(gated: &Gated, drop: bool) -> Option<(&AxNode, &AxNode)> {
+    if drop {
+        gated
+            .drop_view
+            .as_ref()
+            .zip(gated.drop.as_ref().map(|(_, n)| n))
+    } else {
+        gated.view.as_ref().zip(gated.node.as_ref())
     }
 }
 
@@ -3161,7 +3258,7 @@ fn pixel_click(
         return p;
     }
     if from == FrameFrom::Snapshot {
-        if let Err(p) = pixel_hit(&aim, point, gated.view.as_ref(), app) {
+        if let Err(p) = pixel_hit(&aim, point, judged_pair(gated, false), app) {
             return p;
         }
     }
@@ -3225,7 +3322,7 @@ fn pixel_gesture(
     };
     // Points taken from a snapshot's frame, each with the element the gate
     // judged there: hit-tested before anything is posted.
-    let mut hits: Vec<(crate::pixel::ScreenPoint, Option<&AxNode>)> = Vec::new();
+    let mut hits: Vec<(crate::pixel::ScreenPoint, Option<(&AxNode, &AxNode)>)> = Vec::new();
     let mut hit = |from: FrameFrom, point, view| {
         if from == FrameFrom::Snapshot {
             hits.push((point, view));
@@ -3246,7 +3343,7 @@ fn pixel_gesture(
             hit(
                 from,
                 frame_point(&frame, FramePoint::CENTRE),
-                gated.view.as_ref(),
+                judged_pair(gated, false),
             ),
         ),
         StepAction::Drag {
@@ -3266,12 +3363,12 @@ fn pixel_gesture(
                 hit(
                     from,
                     frame_point(&frame, from_at.unwrap_or(FramePoint::CENTRE)),
-                    gated.view.as_ref(),
+                    judged_pair(gated, false),
                 ),
                 hit(
                     end_from,
                     frame_point(&end, to_at.unwrap_or(FramePoint::CENTRE)),
-                    gated.drop_view.as_ref(),
+                    judged_pair(gated, true),
                 ),
                 ms(*hold_ms),
             )
@@ -3279,7 +3376,7 @@ fn pixel_gesture(
         StepAction::Stroke { points, .. } => {
             let points: Vec<_> = points
                 .iter()
-                .map(|p| hit(from, frame_point(&frame, *p), gated.view.as_ref()))
+                .map(|p| hit(from, frame_point(&frame, *p), judged_pair(gated, false)))
                 .collect();
             stroke_events(&points)
         }
@@ -4755,5 +4852,147 @@ mod judged_label_tests {
         let sel = Selector::role("TextField").with_title("Name");
         assert_eq!(judged_label(&root, &[0, 0], Some(&sel)), None);
         assert_eq!(judged_label(&root, &[0, 0], None), None);
+    }
+}
+
+#[cfg(test)]
+mod hit_test_tests {
+    use super::*;
+    use crate::HitElement;
+
+    const SNAP: reflex_types::NodeFrame = reflex_types::NodeFrame {
+        x: 100,
+        y: 200,
+        w: 80,
+        h: 20,
+    };
+
+    fn live(dx: f64) -> reflex_ax::Frame {
+        reflex_ax::Frame {
+            x: 100.0 + dx,
+            y: 200.0,
+            w: 80.0,
+            h: 20.0,
+        }
+    }
+
+    fn hit(role: &str, title: Option<&str>) -> HitElement {
+        HitElement {
+            role: format!("AX{role}"),
+            title: title.map(str::to_owned),
+            ..HitElement::default()
+        }
+    }
+
+    fn button(title: Option<&str>) -> AxNode {
+        let mut b = AxNode::new("Button");
+        b.title = title.map(str::to_owned);
+        b
+    }
+
+    #[test]
+    fn a_labelled_node_matches_on_role_and_label() {
+        let b = button(Some("Bench tab"));
+        assert!(hit_is(&hit("Button", Some("Bench tab")), &b, &b));
+        assert!(!hit_is(&hit("Button", Some("Other")), &b, &b));
+        assert!(!hit_is(&hit("Link", Some("Bench tab")), &b, &b));
+    }
+
+    #[test]
+    fn a_secure_element_or_an_unread_title_never_matches() {
+        let b = button(Some("Bench tab"));
+        let mut h = hit("Button", Some("Bench tab"));
+        h.secure = true;
+        assert!(!hit_is(&h, &b, &b));
+        let mut h = hit("Button", None);
+        h.title_unread = true;
+        let unlabeled = button(None);
+        assert!(!hit_is(&h, &unlabeled, &unlabeled));
+    }
+
+    #[test]
+    fn an_unlabelled_node_is_never_matched_on_its_role_alone() {
+        let b = button(None);
+        assert!(!hit_is(&hit("Button", None), &b, &b));
+    }
+
+    #[test]
+    fn an_unlabelled_node_matches_on_its_identifier() {
+        let mut b = button(None);
+        b.identifier = Some("bench-go".into());
+        let mut h = hit("Button", None);
+        h.identifier = Some("bench-go".into());
+        assert!(hit_is(&h, &b, &b));
+        h.identifier = Some("bench-stop".into());
+        assert!(!hit_is(&h, &b, &b));
+        h.identifier = None;
+        assert!(!hit_is(&h, &b, &b), "an identifier the hit lacks");
+    }
+
+    #[test]
+    fn an_unlabelled_node_matches_on_its_frame_and_not_on_a_moved_one() {
+        let mut b = button(None);
+        b.frame = Some(SNAP);
+        let mut h = hit("Button", None);
+        h.frame = Some(live(1.0));
+        assert!(hit_is(&h, &b, &b));
+        h.frame = Some(live(40.0));
+        assert!(!hit_is(&h, &b, &b));
+        // A labelled node whose frame moved is refused too.
+        let mut t = button(Some("Bench tab"));
+        t.frame = Some(SNAP);
+        let mut h = hit("Button", Some("Bench tab"));
+        h.frame = Some(live(40.0));
+        assert!(!hit_is(&h, &t, &t));
+    }
+
+    #[test]
+    fn an_unlabelled_node_matches_on_its_value_read_as_a_name() {
+        let mut f = AxNode::new("TextField");
+        f.value = Some("Bench box".into());
+        let view = f.clone();
+        let mut h = hit("TextField", None);
+        h.value = Some("Bench box".into());
+        assert!(hit_is(&h, &view, &f));
+        h.value = Some("Bench other".into());
+        assert!(!hit_is(&h, &view, &f));
+    }
+
+    #[test]
+    fn only_passive_untitled_parts_may_sit_over_the_node() {
+        let b = button(Some("Bench tab"));
+        assert!(passive_over(&hit("StaticText", Some("Bench tab")), &b));
+        assert!(passive_over(&hit("Image", None), &b));
+        assert!(passive_over(&hit("Group", None), &b));
+        assert!(!passive_over(&hit("Group", Some("Panel")), &b));
+        for role in [
+            "Button",
+            "Link",
+            "CheckBox",
+            "RadioButton",
+            "MenuButton",
+            "PopUpButton",
+            "MenuItem",
+            "TextField",
+            "TextArea",
+            "ComboBox",
+            "Slider",
+        ] {
+            assert!(!passive_over(&hit(role, None), &b), "{role}");
+        }
+        let mut secure = hit("StaticText", None);
+        secure.secure = true;
+        assert!(!passive_over(&secure, &b));
+        let mut unread = hit("Image", None);
+        unread.title_unread = true;
+        assert!(!passive_over(&unread, &b));
+    }
+
+    #[test]
+    fn a_passive_part_must_be_under_the_node_when_the_snapshot_read_its_children() {
+        let mut b = button(Some("Bench tab"));
+        b.children.push(AxNode::new("Image"));
+        assert!(passive_over(&hit("Image", None), &b));
+        assert!(!passive_over(&hit("StaticText", None), &b));
     }
 }

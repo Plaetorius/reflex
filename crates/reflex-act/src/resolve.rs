@@ -380,7 +380,9 @@ fn unlabeled_by_value(root: &AxNode, path: &[usize], sel: Option<&Selector>) -> 
 /// identifier and index stay), so the gate reads no label anywhere and
 /// asks (`unknown-target`, `drop:unknown-target`): a free-standing field or
 /// an untitled button whose value reads "Cancel" is never allowed as a
-/// "Cancel" button. Any other action is returned as it is.
+/// "Cancel" button. The engine also judges the action as written and keeps
+/// the stricter verdict, so a risk word in the value ("Delete") still
+/// asks with its own reason. Any other action is returned as it is.
 pub(crate) fn unnamed_for_gate(
     root: &AxNode,
     action: &StepAction,

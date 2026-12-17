@@ -43,15 +43,23 @@ pub struct WindowAt {
 /// by [`Pointer::elements_at`]: what the pixel route compares with the
 /// node the gate judged before it posts at a point taken from a snapshot.
 /// Its `Debug` form shows the role only: no title or value is printed.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct HitElement {
     /// `AXRole`.
     pub role: String,
     /// `AXTitle`, when it has one.
     pub title: Option<String>,
+    /// True when `AXTitle` could not be read (an error, not an absent
+    /// title): such an element is never taken for the gated one.
+    pub title_unread: bool,
     /// `AXValue` when it is a string; never read for a secure field.
     pub value: Option<String>,
-    /// True for a secure text field (`AXSecureTextField`).
+    /// `AXIdentifier`, when it has one.
+    pub identifier: Option<String>,
+    /// Its frame (`AXPosition`, `AXSize`), when both could be read.
+    pub frame: Option<reflex_ax::Frame>,
+    /// True for a secure text field (`AXSecureTextField` as its role or
+    /// subrole), and when its subrole could not be read.
     pub secure: bool,
 }
 

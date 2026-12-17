@@ -17,6 +17,11 @@ use reflex_types::ActError;
 const AX_ATTRIBUTE_UNSUPPORTED: ffi::AXErrorCode = -25205;
 /// `kAXErrorNoValue`: the attribute has no value.
 const AX_NO_VALUE: ffi::AXErrorCode = -25212;
+/// Not an accessibility code: a value that is not readable text, reported
+/// as a failed read by [`Element::read_string`].
+const AX_NOT_TEXT: ffi::AXErrorCode = i32::MIN;
+/// The role or subrole of a secure text field.
+const SECURE_TEXT_FIELD: &str = "AXSecureTextField";
 
 /// One accessibility element, owned.
 pub struct Element(Owned);
@@ -75,9 +80,20 @@ impl Element {
 
     /// A string attribute; `None` when it is missing or not a string.
     fn string_attr(&self, name: &str) -> Option<String> {
-        let v = self.copy_attr(name).ok().flatten()?;
+        self.read_string(name).ok().flatten()
+    }
+
+    /// A string attribute with a failed read visible: `Ok(None)` when the
+    /// element has no such attribute or no value, `Err` when it did not
+    /// answer or the value is not readable text.
+    fn read_string(&self, name: &str) -> Result<Option<String>, ffi::AXErrorCode> {
+        let Some(v) = self.copy_attr(name)? else {
+            return Ok(None);
+        };
         // SAFETY: `v` is a valid CF object held for the call.
         unsafe { ffi::rust_string(v.get()) }
+            .map(Some)
+            .ok_or(AX_NOT_TEXT)
     }
 
     /// The element's parent (`AXParent`).
@@ -358,8 +374,9 @@ pub fn app_flags(pid: i32, timeout_s: f32) -> (Option<bool>, Option<bool>) {
 /// The element of process `pid` under the global point (`x`, `y`)
 /// (`AXUIElementCopyElementAtPosition` on the app's element, so only that
 /// process's elements are found), then up to `ancestors` of its parents,
-/// innermost first: role, title, and a string value unless the element is a
-/// secure text field. `None` when nothing could be read there.
+/// innermost first: role, title, identifier, frame, and a string value
+/// unless the element is a secure text field ([`hit_element`]). `None` when
+/// nothing could be read there or a role could not be read.
 pub fn elements_at(
     pid: i32,
     x: f64,
@@ -383,18 +400,7 @@ pub fn elements_at(
     el.set_timeout(timeout_s);
     let mut out = Vec::new();
     loop {
-        let role = el.string_attr("AXRole")?;
-        let secure = el.string_attr("AXSubrole").as_deref() == Some("AXSecureTextField");
-        out.push(crate::pixel::HitElement {
-            role,
-            title: el.string_attr("AXTitle"),
-            value: if secure {
-                None
-            } else {
-                el.string_attr("AXValue")
-            },
-            secure,
-        });
+        out.push(hit_element(&el)?);
         if out.len() > ancestors {
             break;
         }
@@ -407,4 +413,67 @@ pub fn elements_at(
         }
     }
     Some(out)
+}
+
+/// True for a secure text field: `AXSecureTextField` as its role or its
+/// subrole, or a subrole that could not be read (fail closed: it may be a
+/// secure field's). Only an absent subrole or one read as something else
+/// counts as not secure.
+fn is_secure<E>(role: &str, subrole: &Result<Option<String>, E>) -> bool {
+    role == SECURE_TEXT_FIELD
+        || match subrole {
+            Ok(sub) => sub.as_deref() == Some(SECURE_TEXT_FIELD),
+            Err(_) => true,
+        }
+}
+
+/// One element of a hit test. A role or subrole of `AXSecureTextField`, or
+/// a subrole that could not be read, makes it secure, and its value is
+/// then never read; a title that could not be read is reported as unread,
+/// not as absent. `None` when its role could not be read.
+fn hit_element(el: &Element) -> Option<crate::pixel::HitElement> {
+    let role = el.read_string("AXRole").ok().flatten()?;
+    let secure = is_secure(&role, &el.read_string("AXSubrole"));
+    let (title, title_unread) = match el.read_string("AXTitle") {
+        Ok(t) => (t, false),
+        Err(_) => (None, true),
+    };
+    Some(crate::pixel::HitElement {
+        role,
+        title,
+        title_unread,
+        value: if secure {
+            None
+        } else {
+            el.string_attr("AXValue")
+        },
+        identifier: el.string_attr("AXIdentifier"),
+        frame: el.frame(),
+        secure,
+    })
+}
+
+#[cfg(test)]
+mod secure_tests {
+    use super::is_secure;
+
+    #[test]
+    fn a_failed_subrole_read_or_a_secure_role_is_secure() {
+        let unread: Result<Option<String>, i32> = Err(-25204);
+        assert!(is_secure("AXTextField", &unread));
+        assert!(is_secure("AXSecureTextField", &Ok::<_, i32>(None)));
+        assert!(is_secure(
+            "AXTextField",
+            &Ok::<_, i32>(Some("AXSecureTextField".into()))
+        ));
+    }
+
+    #[test]
+    fn only_an_absent_or_other_subrole_is_not_secure() {
+        assert!(!is_secure("AXTextField", &Ok::<_, i32>(None)));
+        assert!(!is_secure(
+            "AXTextField",
+            &Ok::<_, i32>(Some("AXSearchField".into()))
+        ));
+    }
 }

@@ -234,64 +234,102 @@ fn every_kind(sel: &Selector) -> Vec<StepAction> {
     ]
 }
 
-/// The gate's verdict for `action` on `target` (dry run), and whether
-/// "Cancel" reached the gate anywhere: as a label or in a selector title.
-fn judged(target: AxNode, action: StepAction) -> (Verdict, bool) {
+/// What the gate made of `action` on `target` (dry run).
+struct Judged {
+    decision: GateDecision,
+    /// The value reached the gate as the target's label.
+    labeled: bool,
+    /// The gate also read the action with the value in no selector title.
+    unnamed_seen: bool,
+}
+
+fn judged(target: AxNode, value: &str, action: StepAction) -> Judged {
     let t = tree(vec![target, titled("Button", "Archive")]);
     let rig = Rig::new(Scripted::new(move |_| t.clone()));
     let out = run(&rig.exec(ExecMode::DryRun, false), action.clone(), None);
-    let gate = out
+    let decision = out
         .record
         .gate
         .unwrap_or_else(|| panic!("{action:?} was not gated: {:?}", out.status));
     let inputs = rig.spy.0.lock().unwrap().clone();
-    let cancel = |s: &Selector| {
+    let named = |s: &Selector| {
         [&s.title, &s.title_contains]
             .into_iter()
             .flatten()
-            .any(|t| t.contains("Cancel"))
+            .any(|t| t.contains(value))
     };
-    let leaked = inputs.iter().any(|i| {
-        i.target_label
-            .as_deref()
-            .is_some_and(|l| l.contains("Cancel"))
-            || match &i.action {
-                StepAction::AxPress(s)
-                | StepAction::Click(s)
-                | StepAction::PointerClick { target: s, .. }
-                | StepAction::Stroke { target: s, .. } => cancel(s),
-                StepAction::Drag { from, to, .. } => cancel(from) || cancel(to),
-                _ => false,
-            }
-    });
-    (gate.verdict, leaked)
+    let names = |a: &StepAction| match a {
+        StepAction::AxPress(s)
+        | StepAction::Click(s)
+        | StepAction::PointerClick { target: s, .. }
+        | StepAction::Stroke { target: s, .. } => named(s),
+        StepAction::Drag { from, to, .. } => named(from) || named(to),
+        _ => false,
+    };
+    Judged {
+        decision,
+        labeled: inputs
+            .iter()
+            .any(|i| i.target_label.as_deref().is_some_and(|l| l.contains(value))),
+        unnamed_seen: inputs.iter().any(|i| !names(&i.action)),
+    }
 }
 
 #[test]
 fn a_titled_cancel_button_is_allowed_as_a_back_out() {
     // The allowance the fix keeps out of reach of a value.
-    let (verdict, _) = judged(
+    let j = judged(
         titled("Button", "Cancel"),
+        "Cancel",
         StepAction::AxPress(by_name("Button", "Cancel")),
     );
-    assert_eq!(verdict, Verdict::Allow);
+    assert_eq!(j.decision.verdict, Verdict::Allow);
+}
+
+/// Every action kind on `target` named by `value` is confirmed, the value
+/// is never its label, and the gate also read it with no title.
+fn confirmed_for_every_kind(role: &str, value: &str) -> Vec<GateDecision> {
+    every_kind(&by_name(role, value))
+        .into_iter()
+        .map(|action| {
+            let j = judged(with_value(role, value), value, action.clone());
+            assert_eq!(j.decision.verdict, Verdict::Confirm, "{action:?}");
+            assert!(!j.labeled, "the value was the label: {action:?}");
+            assert!(j.unnamed_seen, "never judged unnamed: {action:?}");
+            j.decision
+        })
+        .collect()
 }
 
 #[test]
 fn a_free_standing_field_whose_value_is_cancel_is_confirmed_for_every_action_kind() {
-    for action in every_kind(&by_name("TextField", "Cancel")) {
-        let (verdict, leaked) = judged(with_value("TextField", "Cancel"), action.clone());
-        assert_eq!(verdict, Verdict::Confirm, "{action:?}");
-        assert!(!leaked, "the value reached the gate: {action:?}");
-    }
+    confirmed_for_every_kind("TextField", "Cancel");
 }
 
 #[test]
 fn an_untitled_button_whose_value_is_cancel_is_confirmed_for_every_action_kind() {
-    for action in every_kind(&by_name("Button", "Cancel")) {
-        let (verdict, leaked) = judged(with_value("Button", "Cancel"), action.clone());
-        assert_eq!(verdict, Verdict::Confirm, "{action:?}");
-        assert!(!leaked, "the value reached the gate: {action:?}");
+    confirmed_for_every_kind("Button", "Cancel");
+}
+
+#[test]
+fn a_free_standing_field_whose_value_is_delete_all_keeps_the_risk_reason() {
+    for d in confirmed_for_every_kind("TextField", "Delete all") {
+        assert!(
+            d.reasons.iter().any(|r| r.contains("delete")),
+            "the risk word is a reason: {:?}",
+            d.reasons
+        );
+    }
+}
+
+#[test]
+fn an_untitled_button_whose_value_is_delete_all_keeps_the_risk_reason() {
+    for d in confirmed_for_every_kind("Button", "Delete all") {
+        assert!(
+            d.reasons.iter().any(|r| r.contains("delete")),
+            "{:?}",
+            d.reasons
+        );
     }
 }
 
@@ -312,8 +350,8 @@ fn a_drop_target_whose_value_is_cancel_is_confirmed() {
     let out = run(&rig.exec(ExecMode::DryRun, false), drag, None);
     assert_eq!(out.record.gate.unwrap().verdict, Verdict::Confirm);
     let inputs = rig.spy.0.lock().unwrap().clone();
-    assert!(inputs.iter().all(|i| !matches!(&i.action,
-        StepAction::Drag { to, .. } if to.title.is_some() || to.title_contains.is_some())));
+    assert!(inputs.iter().any(|i| matches!(&i.action,
+        StepAction::Drag { to, .. } if to.title.is_none() && to.title_contains.is_none())));
 }
 
 // ----- 2. The judged name is part of the identity -----
@@ -644,4 +682,74 @@ fn a_check_naming_an_element_found_in_no_tree_is_not_recorded() {
         "{}",
         check.predicate
     );
+}
+
+// ----- The hit test, innermost first -----
+
+fn el(role: &str, title: Option<&str>) -> HitElement {
+    HitElement {
+        role: format!("AX{role}"),
+        title: title.map(str::to_owned),
+        ..HitElement::default()
+    }
+}
+
+/// The hit test answers `chain` (innermost first) under every point; the
+/// frame reader reports look-alikes, so the tree's frame is used.
+fn click_over(chain: Vec<HitElement>) -> (Rig, StepOutcome) {
+    let mut rig = framed_button();
+    frames(&mut rig).set_failure(Some(look_alikes()));
+    rig.pointer
+        .set_elements_at(Some(Arc::new(move |_| Some(chain.clone()))));
+    let out = run(&rig.exec(ExecMode::Drive, true), click_tab(), None);
+    (rig, out)
+}
+
+#[test]
+fn a_passive_text_over_the_judged_button_is_accepted() {
+    let (rig, out) = click_over(vec![
+        el("StaticText", Some("Bench tab")),
+        el("Button", Some("Bench tab")),
+    ]);
+    assert_eq!(out.status, StepStatus::Done, "{:?}", out.notes);
+    assert!(clicked(&rig));
+}
+
+#[test]
+fn an_interactive_element_over_the_judged_button_is_refused() {
+    let (rig, out) = click_over(vec![
+        el("StaticText", None),
+        el("Link", Some("Bench tab")),
+        el("Button", Some("Bench tab")),
+    ]);
+    refused(
+        &rig,
+        &out,
+        "another element sits over the one the gate judged",
+    );
+}
+
+#[test]
+fn a_secure_element_over_the_judged_button_is_refused() {
+    let mut secure = el("StaticText", None);
+    secure.secure = true;
+    let (rig, out) = click_over(vec![secure, el("Button", Some("Bench tab"))]);
+    refused(&rig, &out, "not the one the gate judged");
+}
+
+#[test]
+fn a_titled_group_over_the_judged_button_is_refused() {
+    let (rig, out) = click_over(vec![
+        el("Group", Some("Overlay")),
+        el("Button", Some("Bench tab")),
+    ]);
+    refused(&rig, &out, "not the one the gate judged");
+}
+
+#[test]
+fn a_button_whose_title_could_not_be_read_is_refused() {
+    let mut unread = el("Button", None);
+    unread.title_unread = true;
+    let (rig, out) = click_over(vec![unread]);
+    refused(&rig, &out, "not the one the gate judged");
 }
