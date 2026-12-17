@@ -408,3 +408,39 @@ The human's second amendment (2026-12-15). It wins over the specification and am
 - **Local:** the element is found on this machine from the app's accessibility tree, with no model and no network call. When it cannot be found, Reflex says so. Sending a real app's tree to the cloud planner still needs the human's go-ahead.
 - **Never:** the menu bar or a menu (D50), a password field's value, a stored or logged position. The frame is read when the loop is drawn.
 - **Calendar:** "next meeting" is the event with the earliest start at or after now, read from the event elements on screen. Events are never edited.
+- **Descriptions (the human, 2026-12-16):** a description such as "my latest message" is resolved by local rules only (ordinals over list items, partial word scoring, numbered choices when unsure). No model picks an element, local or cloud, until the human says otherwise. The human's first live try failed on 2026-12-16; a fix is installed and not yet confirmed.
+
+## D56. Pointer gestures sit behind the pixel switch, with fixed gate rules (orchestrator, 2026-12-16; extends D30, D52)
+
+- **What:** right, middle, double and held click, drag, and a free-hand stroke inside one element. All behind `pixel_route`, off by default, with every refusal of a pixel click.
+- **Gate, fixed rules, no model:** a right click on a native surface is allowed even on a risky label (the item then chosen is judged on its own). A drag is judged on the element found at both ends; dropping on Trash, Junk, Outbox or AirDrop asks. A stroke is allowed only on a canvas or layout-area role on a native surface, never on an image.
+- **Cost accepted:** three false confirmations by design (a right click on a risky label on a web page, a stroke on a web canvas, a stroke on an image).
+
+## D57. Other agents reach Reflex through `reflex-mcp`, as a lesser principal (orchestrator, 2026-12-16)
+
+- **What:** an MCP server over stdio. It uses the running engine's socket (user-only, peer user checked) or starts its own engine with no speech.
+- **Limits:** dry run unless the engine was started with `--allow-socket-real`. The session itself declines every confirmation for a socket request, and such a request never uses a remembered yes, never reaches a model, never replaces the human's press, and never runs draw-around or returns text read from the screen.
+
+## D58. An OpenAI-compatible planner, counted like Claude (orchestrator, 2026-12-16; extends D3, D31)
+
+- **What:** any server speaking the chat-completions format. A server on this machine needs no key, spends nothing and ignores proxy settings, so "local" stays local.
+- **Spend:** a cloud turn is always counted, at the worst case when the server reports no usage. A model with no listed price refuses before anything is sent.
+- **State:** provider `none` by default. Not yet run against a real server.
+
+## D59. Notes and memory for the planner (orchestrator, 2026-12-16)
+
+- **Custom instructions and per-app notes** go only with a step-planning call, only the target app's note, ranked below every safety rule.
+- **Short memory** is off by default. It keeps a request's words and outcome only for apps on the plan list, never dictated text, never screen text, and is filtered again at send time.
+
+## D60. Hands-free listening is off by default and needs a wake phrase (orchestrator, 2026-12-16)
+
+- **What:** with the switch on, Reflex acts only on speech that starts with the wake phrase ("reflex"), matched on the local transcript. Anything else is dropped on this machine. A key press wins. Words heard while a confirmation is open are dropped, so a confirmation is never answered hands-free. It never starts early.
+- **Why an exception to push-to-talk first:** Freefall has it; it stays opt-in. Not yet tried with a real voice.
+
+## D61. One engine at a time (orchestrator, 2026-12-16)
+
+- **What:** `reflex serve` and any real run take a lock file in the support folder; a second engine refuses with `already_running`. Dry runs need no lock.
+
+## D62. The clipboard's contents are never read (orchestrator, 2026-12-16)
+
+- **What:** copy and cut are checked only by the pasteboard's change count. Paste, select all, undo and redo stay shadow because nothing can check them.
