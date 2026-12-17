@@ -444,3 +444,9 @@ The human's second amendment (2026-12-15). It wins over the specification and am
 ## D62. The clipboard's contents are never read (orchestrator, 2026-12-16)
 
 - **What:** copy and cut are checked only by the pasteboard's change count. Paste, select all, undo and redo stay shadow because nothing can check them.
+
+## D63. A safe routine the model picks runs without asking (the human, 2026-12-16; changes D38)
+
+- **What:** when the model picks an existing routine and that routine is undoable, declares no risk, has no step the gate would not allow outright, and takes no value the model invented, it runs straight away. Reflex shows what it understood, and undo works as for any run. Any other pick still asks "Did you mean …?".
+- **Why:** in the first head-to-head run against Freefall (2026-12-16, 7 tasks, 3 repeats, real input), Reflex picked the right routine on all 6 runs that needed a pick and then waited on the prompt, so all 6 counted as failures; Freefall acted and passed 6 of 6.
+- **Cost accepted:** a wrong pick runs without asking. It is limited to undoable routines with no risky step.
