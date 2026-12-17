@@ -105,8 +105,9 @@ pub use engine::GATE_INPUTS_NOTE;
 pub use error::{ExecError, Unlocated};
 pub use executor::{Executor, ExecutorBuilder};
 pub use pixel::{
-    ClickHook, EventHook, FakePointer, MouseButton, Pointer, PointerEvent, ScreenPoint, WindowAt,
-    WindowFn, DRAG_SETTLE, MAX_CLICKS, MAX_HOLD_MS, MAX_STROKE_POINTS, MOVE_STEP, WAIT_SLICE,
+    ClickHook, EventHook, FakePointer, HitElement, HitFn, MouseButton, Pointer, PointerEvent,
+    ScreenPoint, WindowAt, WindowFn, DRAG_SETTLE, MAX_CLICKS, MAX_HOLD_MS, MAX_STROKE_POINTS,
+    MOVE_STEP, WAIT_SLICE,
 };
 pub use prepare::{
     no_launch_reason, AppControl, AppProcess, Preparation, PrepareFor, Prepared, RECENT_QUIT,

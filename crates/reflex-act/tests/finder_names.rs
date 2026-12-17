@@ -8,8 +8,8 @@
 //! with the frames the tree read. Scripted trees and fakes only.
 
 use reflex_act::{
-    AutoConfirmer, ExecConfig, Executor, FakePointer, ManualKillSwitch, PointerEvent, RunContext,
-    StepStatus,
+    AutoConfirmer, ExecConfig, Executor, FakePointer, HitElement, ManualKillSwitch, PointerEvent,
+    RunContext, StepStatus,
 };
 use reflex_ax::EventChecker;
 use reflex_gate::WordGate;
@@ -315,20 +315,101 @@ fn with_no_menu_open_the_menu_bar_item_is_found_as_before() {
     );
 }
 
-#[test]
-fn a_drag_between_two_named_rows_uses_the_frames_the_tree_read() {
-    let rig = Rig::new();
-    // No frame reader is set: the frames come from the tree.
-    let exec = rig.exec(ExecMode::Drive, true);
-    let drag = StepAction::Drag {
+/// Answers the hit test as the list would: the name field under a point
+/// in a row's frame, with `names` (file row, folder row) as their values,
+/// then its cell and row.
+fn list_under_points(rig: &Rig, names: (&'static str, &'static str)) {
+    rig.pointer
+        .set_elements_at(Some(Arc::new(move |p: reflex_act::ScreenPoint| {
+            let inside = |f: NodeFrame| {
+                p.x > f64::from(f.x)
+                    && p.x < f64::from(f.x + f.w)
+                    && p.y > f64::from(f.y)
+                    && p.y < f64::from(f.y + f.h)
+            };
+            let name = if inside(FILE_FRAME) {
+                names.0
+            } else if inside(FOLDER_FRAME) {
+                names.1
+            } else {
+                return None;
+            };
+            let el = |role: &str, value: Option<&str>| HitElement {
+                role: format!("AX{role}"),
+                value: value.map(str::to_owned),
+                ..HitElement::default()
+            };
+            Some(vec![
+                el("TextField", Some(name)),
+                el("Cell", None),
+                el("Row", None),
+            ])
+        })));
+}
+
+fn drag_file_to_folder() -> StepAction {
+    StepAction::Drag {
         from: by_name("Bench old.txt"),
         to: by_name("Bench box"),
         from_at: None,
         to_at: None,
         hold_ms: 0,
-    };
-    let out = run(&exec, drag, 0);
+    }
+}
+
+#[test]
+fn a_drag_from_tree_frames_is_refused_when_another_name_is_under_the_point() {
+    let rig = Rig::new();
+    // The folder row now shows another name than the one the gate judged.
+    list_under_points(&rig, ("Bench old.txt", "Bench other"));
+    let exec = rig.exec(ExecMode::Drive, true);
+    let out = run(&exec, drag_file_to_folder(), 0);
+    assert!(
+        matches!(out.status, StepStatus::Failed(_)),
+        "{:?}",
+        out.status
+    );
+    assert!(
+        out.notes
+            .iter()
+            .any(|n| n.contains("not the one the gate judged") && n.contains("nothing posted")),
+        "{:?}",
+        out.notes
+    );
+    assert!(rig.pointer.posted().is_empty());
+    assert!(rig.pointer.hit_reads() >= 2);
+}
+
+#[test]
+fn a_drag_from_tree_frames_is_refused_when_nothing_answers_the_hit_test() {
+    let rig = Rig::new();
+    let exec = rig.exec(ExecMode::Drive, true);
+    let out = run(&exec, drag_file_to_folder(), 0);
+    assert!(
+        matches!(out.status, StepStatus::Failed(_)),
+        "{:?}",
+        out.status
+    );
+    assert!(
+        out.notes
+            .iter()
+            .any(|n| n.contains("the element under the point could not be read")),
+        "{:?}",
+        out.notes
+    );
+    assert!(rig.pointer.posted().is_empty());
+}
+
+#[test]
+fn a_drag_between_two_named_rows_uses_the_frames_the_tree_read() {
+    let rig = Rig::new();
+    list_under_points(&rig, ("Bench old.txt", "Bench box"));
+    // No frame reader is set: the frames come from the tree, and each
+    // point is hit-tested first.
+    let exec = rig.exec(ExecMode::Drive, true);
+    let out = run(&exec, drag_file_to_folder(), 0);
     assert_eq!(out.status, StepStatus::Done, "{:?}", out.notes);
+    assert_eq!(rig.pointer.hit_reads(), 2, "the start and the drop");
     assert!(
         out.notes.iter().any(|n| n.contains("pixel route")),
         "{:?}",

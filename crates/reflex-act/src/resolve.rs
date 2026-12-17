@@ -363,6 +363,59 @@ pub(crate) fn gate_view(root: &AxNode, path: &[usize], sel: Option<&Selector>) -
     Some(out)
 }
 
+/// True when `sel` matched the node at `path` only through its value and
+/// [`gate_view`] leaves it unlabeled: the selector's own `title` and
+/// `title_contains` are then that value, and must not reach the gate either.
+fn unlabeled_by_value(root: &AxNode, path: &[usize], sel: Option<&Selector>) -> bool {
+    root.at_path(path)
+        .zip(sel)
+        .is_some_and(|(n, s)| s.by_value(n))
+        && gate_view(root, path, sel).is_some_and(|v| v.title.is_none())
+}
+
+/// The action as the gate judges it: when the source (`path`, for an
+/// element-targeting action or `element.show_menu`) or a drag's drop target
+/// (`drop`) was matched only by its value and is not a static name holder
+/// ([`gate_view`]), its selector loses `title` and `title_contains` (role,
+/// identifier and index stay), so the gate reads no label anywhere and
+/// asks (`unknown-target`, `drop:unknown-target`): a free-standing field or
+/// an untitled button whose value reads "Cancel" is never allowed as a
+/// "Cancel" button. Any other action is returned as it is.
+pub(crate) fn unnamed_for_gate(
+    root: &AxNode,
+    action: &StepAction,
+    path: Option<&[usize]>,
+    drop: Option<&[usize]>,
+) -> StepAction {
+    let mut out = action.clone();
+    let unname = |s: &mut Selector| {
+        s.title = None;
+        s.title_contains = None;
+    };
+    if path.is_some_and(|p| unlabeled_by_value(root, p, element_selector(action).as_ref())) {
+        match &mut out {
+            StepAction::Call { name, args } if name == crate::system::ELEMENT_SHOW_MENU => {
+                args.remove("title");
+                args.remove("title_contains");
+            }
+            StepAction::AxPress(s)
+            | StepAction::AxFocus(s)
+            | StepAction::Click(s)
+            | StepAction::AxSet { target: s, .. }
+            | StepAction::PointerClick { target: s, .. }
+            | StepAction::Stroke { target: s, .. }
+            | StepAction::Drag { from: s, .. } => unname(s),
+            _ => {}
+        }
+    }
+    if drop.is_some_and(|p| unlabeled_by_value(root, p, drop_selector(action))) {
+        if let StepAction::Drag { to, .. } = &mut out {
+            unname(to);
+        }
+    }
+    out
+}
+
 /// The selector naming an element-targeting action's element, the
 /// arguments of `element.show_menu` included.
 pub(crate) fn element_selector(action: &StepAction) -> Option<Selector> {
@@ -642,17 +695,28 @@ pub(crate) fn map_selectors(
     }
 }
 
-/// `sel` as it may be recorded against `tree`: when it finds its element
-/// only through the element's value (`Selector::by_value`: a file name in
-/// a list, the user's content), its title and `title_contains` are
-/// replaced by [`crate::results::REDACTED`]. Any other selector is
-/// returned as it is.
-pub(crate) fn hide_value_title(sel: &Selector, tree: &AxNode) -> Selector {
-    let by_value = tree
-        .find_path(sel)
-        .and_then(|p| tree.at_path(&p))
-        .is_some_and(|n| sel.by_value(n));
-    if !by_value {
+/// `sel` as it may be recorded against the trees read for its step
+/// (before and after delivery). Its title and `title_contains` are
+/// replaced by [`crate::results::REDACTED`] when it finds its element only
+/// through the element's value (`Selector::by_value`: a file name in a
+/// list, the user's content) in any of `trees`, and also, failing closed,
+/// when it finds its element in none of them or no tree was read: a title
+/// that cannot be shown to be a title is not recorded. A selector with no
+/// title and no `title_contains` is returned as it is.
+pub(crate) fn hide_value_title(sel: &Selector, trees: &[&AxNode]) -> Selector {
+    if sel.title.is_none() && sel.title_contains.is_none() {
+        return sel.clone();
+    }
+    let mut found = false;
+    let mut by_value = false;
+    for tree in trees {
+        let paths = [find_target(tree, sel), tree.find_path(sel)];
+        for node in paths.iter().flatten().filter_map(|p| tree.at_path(p)) {
+            found = true;
+            by_value |= sel.by_value(node);
+        }
+    }
+    if found && !by_value {
         return sel.clone();
     }
     let mut out = sel.clone();
@@ -740,5 +804,64 @@ mod menu_item_tests {
             Some(vec![1, 0, 0, 1])
         );
         assert_eq!(menu_item_titled(&root, "Close Window"), None);
+    }
+}
+
+#[cfg(test)]
+mod value_title_tests {
+    use super::hide_value_title;
+    use crate::results::REDACTED;
+    use reflex_types::{AxNode, Selector};
+
+    /// An app with one row whose name field shows `value`, and a button.
+    fn app(value: Option<&str>) -> AxNode {
+        let mut root = AxNode::new("Application");
+        let mut button = AxNode::new("Button");
+        button.title = Some("Create".into());
+        root.children.push(button);
+        if let Some(v) = value {
+            let mut field = AxNode::new("TextField");
+            field.value = Some(v.into());
+            let mut row = AxNode::new("Row");
+            row.children.push(field);
+            root.children.push(row);
+        }
+        root
+    }
+
+    fn named(role: &str, title: &str) -> Selector {
+        Selector::role(role).with_title(title)
+    }
+
+    #[test]
+    fn a_title_matched_by_value_only_after_delivery_is_hidden() {
+        let (before, after) = (app(None), app(Some("Bench new")));
+        let out = hide_value_title(&named("TextField", "Bench new"), &[&before, &after]);
+        assert_eq!(out.title.as_deref(), Some(REDACTED));
+        // And the other way round.
+        let out = hide_value_title(&named("TextField", "Bench new"), &[&after, &before]);
+        assert_eq!(out.title.as_deref(), Some(REDACTED));
+    }
+
+    #[test]
+    fn a_title_found_in_no_tree_or_with_no_tree_is_hidden() {
+        let tree = app(None);
+        let sel = Selector {
+            title_contains: Some("Bench".into()),
+            ..Selector::role("TextField")
+        };
+        let out = hide_value_title(&sel, &[&tree, &tree]);
+        assert_eq!(out.title_contains.as_deref(), Some(REDACTED));
+        let out = hide_value_title(&named("Button", "Create"), &[]);
+        assert_eq!(out.title.as_deref(), Some(REDACTED));
+    }
+
+    #[test]
+    fn a_title_matched_by_title_is_kept_and_a_titleless_selector_untouched() {
+        let (before, after) = (app(None), app(Some("Bench new")));
+        let sel = named("Button", "Create");
+        assert_eq!(hide_value_title(&sel, &[&before, &after]), sel);
+        let role_only = Selector::role("Row");
+        assert_eq!(hide_value_title(&role_only, &[]), role_only);
     }
 }

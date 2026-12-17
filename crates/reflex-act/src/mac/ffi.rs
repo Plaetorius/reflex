@@ -142,6 +142,16 @@ extern "C" {
         is_external_representation: Boolean,
     ) -> CFStringRef;
 
+    pub fn CFStringGetTypeID() -> CFTypeID;
+    pub fn CFStringGetLength(s: CFStringRef) -> CFIndex;
+    pub fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
+    pub fn CFStringGetCString(
+        s: CFStringRef,
+        buffer: *mut u8,
+        buffer_size: CFIndex,
+        encoding: u32,
+    ) -> Boolean;
+
     pub fn CFArrayGetCount(a: CFArrayRef) -> CFIndex;
     pub fn CFArrayGetValueAtIndex(a: CFArrayRef, idx: CFIndex) -> *const c_void;
     pub fn CFDictionaryGetValue(d: CFDictionaryRef, key: *const c_void) -> *const c_void;
@@ -174,6 +184,12 @@ extern "C" {
         value: CFTypeRef,
     ) -> AXErrorCode;
     pub fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXErrorCode;
+    pub fn AXUIElementCopyElementAtPosition(
+        application: AXUIElementRef,
+        x: f32,
+        y: f32,
+        element: *mut AXUIElementRef,
+    ) -> AXErrorCode;
     pub fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, seconds: f32) -> AXErrorCode;
     pub fn AXValueCreate(kind: AXValueType, value: *const c_void) -> CFTypeRef;
     pub fn AXValueGetValue(value: CFTypeRef, kind: AXValueType, out: *mut c_void) -> Boolean;
@@ -276,6 +292,31 @@ impl Drop for Owned {
 }
 
 /// A new CFString holding `s`.
+/// The text of a CFString, `None` for another type or text that cannot be
+/// read as UTF-8.
+///
+/// # Safety
+/// `r` must be a valid CF object for the call.
+pub unsafe fn rust_string(r: CFTypeRef) -> Option<String> {
+    // SAFETY: `r` is valid; its type is checked before any string call, the
+    // buffer is as large as the encoding can need plus the terminator, and
+    // only the bytes before the terminator are kept.
+    unsafe {
+        if r.is_null() || CFGetTypeID(r) != CFStringGetTypeID() {
+            return None;
+        }
+        let len = CFStringGetLength(r);
+        let size = CFStringGetMaximumSizeForEncoding(len, kCFStringEncodingUTF8).checked_add(1)?;
+        let mut buf = vec![0u8; usize::try_from(size).ok()?];
+        if CFStringGetCString(r, buf.as_mut_ptr(), size, kCFStringEncodingUTF8) == 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        buf.truncate(end);
+        String::from_utf8(buf).ok()
+    }
+}
+
 pub fn cf_string(s: &str) -> Owned {
     let len = CFIndex::try_from(s.len()).unwrap_or(CFIndex::MAX);
     // SAFETY: the pointer and length describe the bytes of `s`, which are

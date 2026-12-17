@@ -13,7 +13,7 @@
 use crate::resolve::{
     action_for_record, bare_role, control_char_problem, drop_path, drop_selector, element_selector,
     gate_view, has_open_menu, landing_path, map_predicate_selectors, map_selectors, pinned_action,
-    press_label, selector_of, target_kind, TargetKind,
+    press_label, selector_of, target_kind, unnamed_for_gate, TargetKind,
 };
 use crate::results::{secrets_of, REDACTED};
 use crate::scope;
@@ -261,6 +261,33 @@ struct Identity {
     pid: Option<i32>,
     /// For a drag: the path and identity of the element it ends on.
     drop: Option<(Vec<usize>, NodeIdentity)>,
+    /// The name the gate judged the target on when the selector matched it
+    /// by its value ([`judged_label`]): a different file now in that row
+    /// is another target, though its title (none) is the same.
+    judged: Option<Judged>,
+    /// The same for a drag's drop target.
+    drop_judged: Option<Judged>,
+}
+
+/// A value-derived label kept only to be compared: its `Debug` form never
+/// shows it, so a printed or logged identity carries no user content.
+#[derive(Clone, PartialEq, Eq)]
+struct Judged(String);
+
+impl std::fmt::Debug for Judged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(REDACTED)
+    }
+}
+
+/// The value the selector matched the node at `path` by
+/// (`Selector::by_value`, `AxNode::value_label`): what the gate read as
+/// the node's name, or (for a node it left unlabeled) the content that
+/// made it the target. `None` for a node matched by its title.
+fn judged_label(root: &AxNode, path: &[usize], sel: Option<&Selector>) -> Option<Judged> {
+    let node = root.at_path(path)?;
+    sel.filter(|s| s.by_value(node))?;
+    Some(Judged(node.value_label()?.to_owned()))
 }
 
 /// One gate decision and everything it was made on.
@@ -269,6 +296,11 @@ struct Gated {
     node: Option<AxNode>,
     /// For a drag: where it ends, and that element.
     drop: Option<(Vec<usize>, AxNode)>,
+    /// The target as the gate read it (`resolve::gate_view`): its title is
+    /// the label the gate judged.
+    view: Option<AxNode>,
+    /// The same for a drag's drop target.
+    drop_view: Option<AxNode>,
     input: GateInput,
     decision: GateDecision,
     identity: Identity,
@@ -572,6 +604,19 @@ fn assess(
         )),
         _ => None,
     };
+    // A value-matched element left unlabeled above also loses the
+    // selector's title: the gate reads that value nowhere.
+    let judged = match tree {
+        Some(t) => unnamed_for_gate(
+            &t.root,
+            action,
+            path.as_deref(),
+            drop.as_ref().map(|(p, _)| p.as_slice()),
+        ),
+        None => action.clone(),
+    };
+    let original = action;
+    let action = &judged;
     let gated_action = titled_drop(action, gate_drop.as_ref(), true);
     let input = gate_input(step, &gated_action, gate_node.as_ref(), context);
     let surface = gate_context(tree, path.as_deref(), exec.apps.as_deref());
@@ -604,11 +649,19 @@ fn assess(
             None => pid_hint,
         },
         drop: drop.as_ref().map(|(p, n)| (p.clone(), node_identity(n))),
+        judged: tree
+            .zip(path.as_deref())
+            .and_then(|(t, p)| judged_label(&t.root, p, element_selector(original).as_ref())),
+        drop_judged: tree
+            .zip(drop.as_ref())
+            .and_then(|(t, (p, _))| judged_label(&t.root, p, drop_selector(original))),
     };
     Ok(Gated {
         path,
         node,
         drop,
+        view: gate_node,
+        drop_view: gate_drop.map(|(_, n)| n),
         input,
         decision,
         identity,
@@ -1191,6 +1244,9 @@ struct Draft<'a> {
     confirmation: Option<ConfirmationRecord>,
     clocks: Clocks,
     check: Option<CheckRecord>,
+    /// The predicate behind `check`: its recorded text is written again in
+    /// [`Draft::finish`], once the tree after delivery is known.
+    checked: Option<Predicate>,
     retries: u32,
     deliveries: u32,
     before: Option<AxTree>,
@@ -1261,6 +1317,7 @@ impl<'a> Draft<'a> {
                 ..Clocks::default()
             },
             check: None,
+            checked: None,
             retries: 0,
             deliveries: 0,
             before: None,
@@ -1330,28 +1387,40 @@ impl<'a> Draft<'a> {
     /// How a selector is recorded. With a tree read for this step (before
     /// delivery, else after; else, in a dry run, the run's), an identifier
     /// is hidden when [`reflex_ax::hide_unsafe_identifier`] says so against
-    /// that tree's texts, and a title that finds its element only through
-    /// the element's value is hidden (`resolve::hide_value_title`). With none (a step that read no tree), it fails
-    /// closed: an identifier is kept only when it is a literal of the step
-    /// as written (no slot in it), and safe by its form; any other is
-    /// hidden, as it may be slot or screen text.
+    /// that tree's texts. A title is hidden when it finds its element only
+    /// through the element's value in the tree before or after delivery,
+    /// or finds it in neither, or no tree was read
+    /// (`resolve::hide_value_title`). With no tree (a step that read none),
+    /// it fails closed: an identifier is kept only when it is a literal of
+    /// the step as written (no slot in it), and safe by its form; any other
+    /// is hidden, as it may be slot or screen text.
     fn record_hider(&self) -> Box<dyn Fn(&Selector) -> Selector + '_> {
         // A targeted read holds the menu bar only: its texts vouch for no
         // identifier, so it counts as no tree here.
+        let before = self.before.clone().filter(|_| !self.targeted);
+        let after = self.after.clone();
+        let run = || self.sc.run.read_before_input(self.sc.app);
+        // Every tree read for the step: a title is kept only when it finds
+        // its element by its title in one of them and by its value in none.
+        let trees: Vec<AxTree> = match (before, after) {
+            (None, None) => run().into_iter().collect(),
+            (b, a) => b.into_iter().chain(a).collect(),
+        };
+        let values = move |sel: &Selector| {
+            let roots: Vec<&AxNode> = trees.iter().map(|t| &t.root).collect();
+            crate::resolve::hide_value_title(sel, &roots)
+        };
         let tree = self
             .before
             .clone()
             .filter(|_| !self.targeted)
             .or_else(|| self.after.clone())
-            .or_else(|| self.sc.run.read_before_input(self.sc.app));
+            .or_else(run);
         if let Some(tree) = tree {
             let shown = reflex_ax::ShownTexts::of(&tree);
             // A title that names its element only through the element's
             // value is the user's content (a file name): never recorded.
-            return Box::new(move |sel| {
-                let out = crate::resolve::hide_value_title(sel, &tree.root);
-                reflex_ax::hide_unsafe_identifier(&out, &shown)
-            });
+            return Box::new(move |sel| reflex_ax::hide_unsafe_identifier(&values(sel), &shown));
         }
         let found = std::cell::RefCell::new(Vec::<String>::new());
         let keep = |sel: &Selector| {
@@ -1371,7 +1440,8 @@ impl<'a> Draft<'a> {
         let literals = found.into_inner();
         let none = reflex_ax::ShownTexts::none();
         Box::new(move |sel| {
-            let mut out = reflex_ax::hide_unsafe_identifier(sel, &none);
+            // No tree: no title can be shown to be one (`values` hides it).
+            let mut out = reflex_ax::hide_unsafe_identifier(&values(sel), &none);
             if out
                 .identifier
                 .as_ref()
@@ -1447,6 +1517,11 @@ impl<'a> Draft<'a> {
             shown
         };
         let action = map_selectors(&action, &self.record_hider());
+        // The check's predicate as recorded, against every tree now read.
+        let checked = self.checked.as_ref().map(|p| self.predicate_text(p));
+        if let (Some(check), Some(text)) = (self.check.as_mut(), checked) {
+            check.predicate = text;
+        }
         // A targeted read is partial by design; it is noted as such below.
         let partial = (!self.targeted && self.before.as_ref().is_some_and(|t| t.partial))
             || self.after.as_ref().is_some_and(|t| t.partial);
@@ -2272,6 +2347,7 @@ fn execute_step(
             };
         if proven {
             d.before = state;
+            d.checked = Some(predicate.clone());
             d.check = Some(CheckRecord {
                 predicate: d.predicate_text(predicate),
                 kind: CheckKind::Predicate,
@@ -2674,6 +2750,7 @@ fn execute_step(
                         .to_owned(),
                 );
             }
+            d.checked = prepared.predicate.clone();
             d.check = Some(CheckRecord {
                 predicate: prepared
                     .predicate
@@ -2811,7 +2888,8 @@ fn in_menu(tree: &AxTree, path: &[usize]) -> bool {
 /// and a gesture has passed.
 struct Aim<'a> {
     pointer: &'a dyn crate::Pointer,
-    reader: &'a dyn reflex_ax::FrameReader,
+    /// `None` when the executor has no frame reader.
+    reader: Option<&'a dyn reflex_ax::FrameReader>,
     tree: &'a AxTree,
     path: &'a [usize],
     pid: i32,
@@ -2820,7 +2898,7 @@ struct Aim<'a> {
 /// The refusals every pixel input shares: the route off, no pointer, not
 /// drive mode, a step the gate did not allow outright, an unknown, secure
 /// or menu target, an unknown process. Without a frame reader only the
-/// frames the tree read are used ([`pixel_frame`]).
+/// frames the tree read are used, each point hit-tested ([`pixel_frame`]).
 fn pixel_aim<'a>(
     exec: &'a Executor,
     gated: &'a Gated,
@@ -2855,47 +2933,63 @@ fn pixel_aim<'a>(
     let Some(pid) = gated.identity.pid else {
         return Err(Pixel::NotUsed("the target's process is not known"));
     };
-    let reader: &dyn reflex_ax::FrameReader = match exec.frames.as_deref() {
-        Some(r) => r,
-        // Without a reader, only the frames the tree read.
-        None => &NO_FRAMES,
-    };
     Ok(Aim {
         pointer,
-        reader,
+        reader: exec.frames.as_deref(),
         tree,
         path,
         pid,
     })
 }
 
-/// A frame reader that never answers: the pixel route then uses the
-/// frames the tree itself read ([`pixel_frame`]).
-struct NoFrames;
+/// Where a pixel frame came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameFrom {
+    /// Read live now by the frame reader.
+    Live,
+    /// The frame the gated tree read: every point taken from it is
+    /// hit-tested before anything is posted ([`pixel_hit`]).
+    Snapshot,
+}
 
-impl reflex_ax::FrameReader for NoFrames {
-    fn frame(
-        &self,
-        _target: &reflex_ax::FrameTarget<'_>,
-    ) -> Result<Option<reflex_ax::Frame>, reflex_ax::FrameError> {
-        Ok(None)
+/// True when a frame reader's refusal is the one documented ambiguous
+/// case: the live element was found again but look-alike siblings
+/// (`reflex_ax::Refusal::Ambiguous`) stop the reader from telling which.
+fn ambiguous_look_alike(e: &reflex_ax::FrameError) -> bool {
+    match e {
+        reflex_ax::FrameError::Unreachable(msg) => {
+            let probe = reflex_ax::Refusal::Ambiguous {
+                depth: 0,
+                candidates: 0,
+            }
+            .to_string();
+            // "<n> live elements at depth <d> cannot be told apart ...":
+            // compare the fixed tail.
+            let tail = probe.split_once(" at depth 0").map_or("", |(_, t)| t);
+            !tail.is_empty() && msg.ends_with(tail) && msg.contains(" live elements at depth ")
+        }
+        reflex_ax::FrameError::Unreadable(_) => false,
     }
 }
 
-static NO_FRAMES: NoFrames = NoFrames;
-
-/// The frame of the element at `path`, read now: finite and not empty.
-/// When the frame reader cannot answer (it finds the live element again
-/// from the tree's path, and two look-alike siblings stop it), the frame
-/// the gated tree itself read for that node (`AxNode::frame`, read with
-/// the tree the gate judged and the re-read before delivery confirmed) is
-/// used instead. Either way every point is still checked against the
-/// window under it before anything is posted.
+/// The frame of the element at `path`, finite and not empty, and where it
+/// came from.
+///
+/// With a frame reader, its answer decides: a usable frame read now is
+/// used; a missing, empty or unusable frame, a changed app, an unreadable
+/// element or any other error refuses, with one exception: when the reader
+/// finds the live element again but cannot tell it from look-alike siblings
+/// ([`ambiguous_look_alike`]), the frame the gated tree read for that node
+/// (`AxNode::frame`, read with the tree the gate judged and the re-read
+/// before delivery confirmed) is used. Without a frame reader, only that
+/// snapshot frame. A snapshot frame is never posted at blindly: every point
+/// taken from it is hit-tested first ([`pixel_hit`]). Either way every
+/// point is still checked against the window under it.
 fn pixel_frame(
     aim: &Aim<'_>,
     path: &[usize],
     action: &StepAction,
-) -> Result<reflex_ax::Frame, Pixel> {
+) -> Result<(reflex_ax::Frame, FrameFrom), Pixel> {
     let usable = |f: &reflex_ax::Frame| {
         f.x.is_finite()
             && f.y.is_finite()
@@ -2904,13 +2998,28 @@ fn pixel_frame(
             && f.w > 0.0
             && f.h > 0.0
     };
-    let target = reflex_ax::FrameTarget::Path {
-        tree: aim.tree,
-        path,
+    let refused = |why| {
+        Err(Pixel::Refused(
+            why,
+            ActError::NotFound(format!("no frame for {}", describe_target(action))).into(),
+        ))
     };
-    if let Ok(Some(f)) = aim.reader.frame(&target) {
-        if usable(&f) {
-            return Ok(f);
+    if let Some(reader) = aim.reader {
+        let target = reflex_ax::FrameTarget::Path {
+            tree: aim.tree,
+            path,
+        };
+        match reader.frame(&target) {
+            Ok(Some(f)) if usable(&f) => return Ok((f, FrameFrom::Live)),
+            Ok(Some(_)) => return refused("the target's frame read now is empty"),
+            Ok(None) => return refused("the target has no frame now"),
+            Err(e) if ambiguous_look_alike(&e) => {}
+            Err(reflex_ax::FrameError::Unreachable(_)) => {
+                return refused("the target could not be found again to read its frame")
+            }
+            Err(reflex_ax::FrameError::Unreadable(_)) => {
+                return refused("the target's frame could not be read")
+            }
         }
     }
     let read = aim
@@ -2925,11 +3034,61 @@ fn pixel_frame(
             h: f64::from(f.h),
         });
     match read {
-        Some(f) if usable(&f) => Ok(f),
-        _ => Err(Pixel::Refused(
-            "the target's frame could not be read or is empty",
-            ActError::NotFound(format!("no frame for {}", describe_target(action))).into(),
-        )),
+        Some(f) if usable(&f) => Ok((f, FrameFrom::Snapshot)),
+        _ => refused("the target's frame could not be read or is empty"),
+    }
+}
+
+/// The label of a node as the pixel route compares it: its title, else
+/// nothing; blank is nothing.
+fn plain_label(title: Option<&str>) -> Option<&str> {
+    title.map(str::trim).filter(|t| !t.is_empty())
+}
+
+/// True when `hit` is the element the gate judged (`view`, the gate's
+/// reading of the gated node): the same role, and the same label: its
+/// title, or for a node the gate named by its value, the hit element's own
+/// value read the same way (`AxNode::value_label`).
+fn hit_is(hit: &crate::HitElement, view: &AxNode) -> bool {
+    let role = |r: &str| bare_role(r.trim()).to_ascii_lowercase();
+    if hit.secure || role(&hit.role) != role(&view.role) {
+        return false;
+    }
+    let judged = plain_label(view.title.as_deref());
+    let title = plain_label(hit.title.as_deref());
+    if title == judged {
+        return true;
+    }
+    if title.is_some() || judged.is_none() {
+        return false;
+    }
+    let mut node = AxNode::new(&hit.role);
+    node.value = hit.value.clone();
+    plain_label(node.value_label()) == judged
+}
+
+/// Before posting at `point` taken from a snapshot's frame: the element of
+/// the target process under it, or one of its three nearest ancestors,
+/// must be the element the gate judged ([`hit_is`]). No answer refuses.
+fn pixel_hit(
+    aim: &Aim<'_>,
+    point: crate::pixel::ScreenPoint,
+    view: Option<&AxNode>,
+    app: &AppId,
+) -> Result<(), Pixel> {
+    let refused = |why| {
+        Err(Pixel::Refused(
+            why,
+            ActError::NotFound(format!("the element under the point in {app}")).into(),
+        ))
+    };
+    let Some(view) = view else {
+        return refused("the element the gate judged is not known");
+    };
+    match aim.pointer.elements_at(aim.pid, point) {
+        None => refused("the element under the point could not be read"),
+        Some(hits) if hits.iter().take(4).any(|h| hit_is(h, view)) => Ok(()),
+        Some(_) => refused("the element under the point is not the one the gate judged"),
     }
 }
 
@@ -2990,7 +3149,7 @@ fn pixel_click(
     if stop_requested(exec, cancel) {
         return Pixel::Stopped;
     }
-    let frame = match pixel_frame(&aim, aim.path, action) {
+    let (frame, from) = match pixel_frame(&aim, aim.path, action) {
         Ok(f) => f,
         Err(p) => return p,
     };
@@ -3000,6 +3159,11 @@ fn pixel_click(
     };
     if let Err(p) = pixel_front(&aim, app).and_then(|()| pixel_window(&aim, point, app)) {
         return p;
+    }
+    if from == FrameFrom::Snapshot {
+        if let Err(p) = pixel_hit(&aim, point, gated.view.as_ref(), app) {
+            return p;
+        }
     }
     if stop_requested(exec, cancel) {
         return Pixel::Stopped;
@@ -3055,9 +3219,18 @@ fn pixel_gesture(
     if stop_requested(exec, cancel) {
         return Pixel::Stopped;
     }
-    let frame = match pixel_frame(&aim, aim.path, action) {
+    let (frame, from) = match pixel_frame(&aim, aim.path, action) {
         Ok(f) => f,
         Err(p) => return p,
+    };
+    // Points taken from a snapshot's frame, each with the element the gate
+    // judged there: hit-tested before anything is posted.
+    let mut hits: Vec<(crate::pixel::ScreenPoint, Option<&AxNode>)> = Vec::new();
+    let mut hit = |from: FrameFrom, point, view| {
+        if from == FrameFrom::Snapshot {
+            hits.push((point, view));
+        }
+        point
     };
     let ms = |n: u32| Duration::from_millis(u64::from(n));
     let events = match action {
@@ -3070,7 +3243,11 @@ fn pixel_gesture(
             *button,
             *count,
             ms(*hold_ms),
-            frame_point(&frame, FramePoint::CENTRE),
+            hit(
+                from,
+                frame_point(&frame, FramePoint::CENTRE),
+                gated.view.as_ref(),
+            ),
         ),
         StepAction::Drag {
             from_at,
@@ -3081,18 +3258,29 @@ fn pixel_gesture(
             let Some(drop) = drop else {
                 return Pixel::NotUsed("the element the drag ends on is not known");
             };
-            let end = match pixel_frame(&aim, drop, action) {
+            let (end, end_from) = match pixel_frame(&aim, drop, action) {
                 Ok(f) => f,
                 Err(p) => return p,
             };
             drag_events(
-                frame_point(&frame, from_at.unwrap_or(FramePoint::CENTRE)),
-                frame_point(&end, to_at.unwrap_or(FramePoint::CENTRE)),
+                hit(
+                    from,
+                    frame_point(&frame, from_at.unwrap_or(FramePoint::CENTRE)),
+                    gated.view.as_ref(),
+                ),
+                hit(
+                    end_from,
+                    frame_point(&end, to_at.unwrap_or(FramePoint::CENTRE)),
+                    gated.drop_view.as_ref(),
+                ),
                 ms(*hold_ms),
             )
         }
         StepAction::Stroke { points, .. } => {
-            let points: Vec<_> = points.iter().map(|p| frame_point(&frame, *p)).collect();
+            let points: Vec<_> = points
+                .iter()
+                .map(|p| hit(from, frame_point(&frame, *p), gated.view.as_ref()))
+                .collect();
             stroke_events(&points)
         }
         _ => return Pixel::NotUsed("not a pointer gesture"),
@@ -3102,6 +3290,11 @@ fn pixel_gesture(
     }
     if let Err(p) = pixel_front(&aim, app) {
         return p;
+    }
+    for (point, view) in hits {
+        if let Err(p) = pixel_hit(&aim, point, view, app) {
+            return p;
+        }
     }
     let mut last = None;
     for point in points_of(&events) {
@@ -3155,6 +3348,7 @@ fn check_and_recover(
         .map(Duration::from_millis)
         .unwrap_or_else(|| default_check_timeout(exec, &step.action));
     d.check_timeout = Some(timeout);
+    d.checked = Some(predicate.clone());
     let record = |d: &Draft<'_>, passed: bool| CheckRecord {
         predicate: d.predicate_text(predicate),
         kind: CheckKind::Predicate,
@@ -4522,5 +4716,44 @@ mod effective_risk_tests {
             effective_risk(Some("send"), &press).as_deref(),
             Some("send")
         );
+    }
+}
+
+#[cfg(test)]
+mod judged_label_tests {
+    use super::*;
+
+    fn row_with(value: &str) -> AxNode {
+        let mut field = AxNode::new("TextField");
+        field.value = Some(value.into());
+        let mut row = AxNode::new("Row");
+        row.children.push(field);
+        let mut root = AxNode::new("Application");
+        root.children.push(row);
+        root
+    }
+
+    #[test]
+    fn a_name_matched_by_value_is_in_the_identity_and_never_printed() {
+        let sel = Selector {
+            title_contains: Some("Bench".into()),
+            ..Selector::role("TextField")
+        };
+        let a = judged_label(&row_with("Bench box"), &[0, 0], Some(&sel));
+        let b = judged_label(&row_with("Bench old box"), &[0, 0], Some(&sel));
+        assert!(a.is_some() && b.is_some());
+        assert_ne!(a, b, "another name is another target");
+        let printed = format!("{a:?}");
+        assert!(!printed.contains("Bench"), "{printed}");
+        assert!(printed.contains(REDACTED), "{printed}");
+    }
+
+    #[test]
+    fn a_node_matched_by_its_title_has_no_judged_label() {
+        let mut root = row_with("Bench box");
+        root.children[0].children[0].title = Some("Name".into());
+        let sel = Selector::role("TextField").with_title("Name");
+        assert_eq!(judged_label(&root, &[0, 0], Some(&sel)), None);
+        assert_eq!(judged_label(&root, &[0, 0], None), None);
     }
 }

@@ -472,10 +472,20 @@ full. A cut inside the front window still gives unknown.
   (`resolve::gate_view`: a `StaticText`, or a `TextField` directly in a
   `Row`, `Cell` or outline row), so a drag onto a folder row is judged on
   the folder's name; any other node matched only by its value goes to the
-  gate unlabeled and the gate asks (an editable field reading "Cancel" is
-  never a "Cancel" button). The identity compared before delivery stays
-  the node as read, and the sink gets the node pinned by role and
-  position.
+  gate unlabeled, and the action the gate judges loses the selector's
+  `title` and `title_contains` too (`resolve::unnamed_for_gate`, for the
+  element, `element.show_menu`'s arguments and a drag's drop target), so
+  the gate reads the value nowhere and asks (an editable field or an
+  untitled button reading "Cancel" is never a "Cancel" button). The
+  identity compared before delivery holds the node as read plus the value
+  it was matched by (for the target and a drag's drop target; its `Debug`
+  form shows `<redacted>`): another file now in that row is gated again.
+  The sink gets the node pinned by role and position.
+- **Records.** A selector title is recorded only when it finds its
+  element by its title in the tree read before or after delivery and by
+  its value in neither; found by value in either, found in neither, or no
+  tree read, it is recorded as `<redacted>`. A check's predicate is
+  written into the record once the tree after delivery is known.
 - **Open menus first.** With a context menu open (a `Menu` outside the
   menu bar, `has_open_menu`) and no `index`, a selector's match inside it
   comes before the menu bar's ("Rename" of the context menu, not File >
@@ -530,11 +540,18 @@ nothing changes: the step keeps its own failure and no pointer event is
 ever posted.
 
 When on, one left click goes to the centre of the target element's frame,
-read through the `FrameReader` at that moment; when the reader cannot
-answer (none is set, or it cannot find the live element again, as with two
-look-alike siblings), the frame the gated tree read for that node
-(`AxNode::frame`) is used. The window under every point is checked either
-way. The point is handed to the
+read through the `FrameReader` at that moment. Its answer decides: a
+missing, empty or unusable frame, a changed app, an unreadable element or
+any other error refuses. The frame the gated tree read for that node
+(`AxNode::frame`) is used only when no reader is set, or when the reader
+found the live element but cannot tell it from look-alike siblings
+(`reflex_ax::Refusal::Ambiguous`). Every point taken from such a snapshot
+frame is hit-tested first (`Pointer::elements_at`; `MacPointer` asks
+`AXUIElementCopyElementAtPosition` on the target's app): the element under
+it, or one of its three nearest ancestors, must have the gated node's role
+and the label the gate judged (its title, or for a name held as a value,
+the value); no answer or another element refuses. The window under every
+point is checked either way. The point is handed to the
 pointer and dropped: never stored, never in a note, record or trace. The
 step's note says only that a pixel click was used. Nothing is clicked, and
 the step fails visibly with a note, when:
@@ -545,7 +562,8 @@ the step fails visibly with a note, when:
   included);
 - the element is secure, unknown, or in the menu bar or a menu, or the
   window server places the point at the menu bar's level (D50);
-- no frame can be read, or it is empty (`NotFound`);
+- no frame can be read, or it is empty, or a snapshot frame's hit test
+  does not find the gated element (`NotFound`);
 - the target is not the app in front, or the topmost window under the
   point is not the target process's own (`NotFrontmost`; `MacPointer`
   reads `CGWindowListCopyWindowInfo`, front to back, transparent windows

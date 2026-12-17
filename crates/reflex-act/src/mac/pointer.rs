@@ -4,9 +4,14 @@
 //! sink's own event code (tagged with `REFLEX_EVENT_TAG`).
 
 use super::ffi;
-use crate::pixel::{Pointer, PointerEvent, ScreenPoint, WindowAt};
+use crate::pixel::{HitElement, Pointer, PointerEvent, ScreenPoint, WindowAt};
 use reflex_types::ActError;
 use std::ffi::c_void;
+
+/// Parents read above the element under a point, for the hit test.
+const HIT_ANCESTORS: usize = 3;
+/// The accessibility messaging timeout of a hit test, in seconds.
+const HIT_TIMEOUT_S: f32 = 0.5;
 
 /// A [`Pointer`] over Quartz events and the window server's window list.
 ///
@@ -119,5 +124,9 @@ impl Pointer for MacPointer {
 
     fn post(&self, event: &PointerEvent) -> Result<(), ActError> {
         super::input::post_pointer_event(event)
+    }
+
+    fn elements_at(&self, pid: i32, point: ScreenPoint) -> Option<Vec<HitElement>> {
+        super::ax::elements_at(pid, point.x, point.y, HIT_ANCESTORS, HIT_TIMEOUT_S)
     }
 }

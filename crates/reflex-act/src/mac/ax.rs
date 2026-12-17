@@ -6,7 +6,9 @@
 //! Elements inside an app are never found here: the sink reaches the node
 //! the gate judged through `reflex_ax::MacAx::element_at`. No value
 //! (`AXValue`) is read, but a window's `AXPosition` and `AXSize` for the
-//! placement calls ([`Frames`]).
+//! placement calls ([`Frames`]), and the role, title and string value of
+//! the element under a point for the pixel route's hit test
+//! ([`elements_at`]: compared with the gated node, never kept or printed).
 
 use super::ffi::{self, cf_string, Owned};
 use reflex_types::ActError;
@@ -69,6 +71,19 @@ impl Element {
                 None
             }
         }
+    }
+
+    /// A string attribute; `None` when it is missing or not a string.
+    fn string_attr(&self, name: &str) -> Option<String> {
+        let v = self.copy_attr(name).ok().flatten()?;
+        // SAFETY: `v` is a valid CF object held for the call.
+        unsafe { ffi::rust_string(v.get()) }
+    }
+
+    /// The element's parent (`AXParent`).
+    fn parent(&self) -> Option<Element> {
+        let v = self.copy_attr("AXParent").ok().flatten()?;
+        Some(Element(v))
     }
 
     /// The elements of an array attribute; empty when it is not an array.
@@ -338,4 +353,58 @@ pub fn app_flags(pid: i32, timeout_s: f32) -> (Option<bool>, Option<bool>) {
         Ok(app) => (app.bool_attr("AXHidden"), app.bool_attr("AXFrontmost")),
         Err(_) => (None, None),
     }
+}
+
+/// The element of process `pid` under the global point (`x`, `y`)
+/// (`AXUIElementCopyElementAtPosition` on the app's element, so only that
+/// process's elements are found), then up to `ancestors` of its parents,
+/// innermost first: role, title, and a string value unless the element is a
+/// secure text field. `None` when nothing could be read there.
+pub fn elements_at(
+    pid: i32,
+    x: f64,
+    y: f64,
+    ancestors: usize,
+    timeout_s: f32,
+) -> Option<Vec<crate::pixel::HitElement>> {
+    let app = Element::application(pid, timeout_s).ok()?;
+    let mut raw: ffi::AXUIElementRef = std::ptr::null();
+    // Screen points fit an f32 with room to spare.
+    #[allow(clippy::cast_possible_truncation)]
+    let (fx, fy) = (x as f32, y as f32);
+    // SAFETY: `app` is a valid AXUIElement and `raw` a valid out-pointer;
+    // on success it holds an owned (+1) element, per the Copy rule.
+    let err = unsafe { ffi::AXUIElementCopyElementAtPosition(app.0.get(), fx, fy, &mut raw) };
+    if err != ffi::kAXErrorSuccess {
+        return None;
+    }
+    // SAFETY: `raw` was returned by a Copy function.
+    let mut el = Element(unsafe { Owned::from_create(raw) }?);
+    el.set_timeout(timeout_s);
+    let mut out = Vec::new();
+    loop {
+        let role = el.string_attr("AXRole")?;
+        let secure = el.string_attr("AXSubrole").as_deref() == Some("AXSecureTextField");
+        out.push(crate::pixel::HitElement {
+            role,
+            title: el.string_attr("AXTitle"),
+            value: if secure {
+                None
+            } else {
+                el.string_attr("AXValue")
+            },
+            secure,
+        });
+        if out.len() > ancestors {
+            break;
+        }
+        match el.parent() {
+            Some(p) => {
+                p.set_timeout(timeout_s);
+                el = p;
+            }
+            None => break,
+        }
+    }
+    Some(out)
 }

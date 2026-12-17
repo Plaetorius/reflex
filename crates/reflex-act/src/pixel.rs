@@ -39,6 +39,30 @@ pub struct WindowAt {
     pub menu_bar: bool,
 }
 
+/// The accessibility element under a point, or one of its ancestors, read
+/// by [`Pointer::elements_at`]: what the pixel route compares with the
+/// node the gate judged before it posts at a point taken from a snapshot.
+/// Its `Debug` form shows the role only: no title or value is printed.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct HitElement {
+    /// `AXRole`.
+    pub role: String,
+    /// `AXTitle`, when it has one.
+    pub title: Option<String>,
+    /// `AXValue` when it is a string; never read for a secure field.
+    pub value: Option<String>,
+    /// True for a secure text field (`AXSecureTextField`).
+    pub secure: bool,
+}
+
+impl std::fmt::Debug for HitElement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HitElement")
+            .field("role", &self.role)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One pointer event of a gesture, in global points.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PointerEvent {
@@ -96,6 +120,14 @@ pub trait Pointer: Send + Sync {
     /// Waits `d` within a gesture.
     fn wait(&self, d: Duration) {
         std::thread::sleep(d);
+    }
+    /// The accessibility element of process `pid` under `point`, then its
+    /// ancestors, innermost first (a hit test). `None` when it cannot be
+    /// read; a pointer that cannot hit-test answers `None`, and the pixel
+    /// route then never posts at a point taken from a snapshot's frame.
+    fn elements_at(&self, pid: i32, point: ScreenPoint) -> Option<Vec<HitElement>> {
+        let _ = (pid, point);
+        None
     }
 }
 
@@ -358,6 +390,9 @@ pub type EventHook = Arc<dyn Fn(&PointerEvent) + Send + Sync>;
 /// Answers the window under one point, for [`FakePointer::set_window_at`].
 pub type WindowFn = Arc<dyn Fn(ScreenPoint) -> Option<WindowAt> + Send + Sync>;
 
+/// Answers the elements under one point, for [`FakePointer::set_elements_at`].
+pub type HitFn = Arc<dyn Fn(ScreenPoint) -> Option<Vec<HitElement>> + Send + Sync>;
+
 /// A [`Pointer`] for tests: a settable front process and window under
 /// every point (or per point), a count of clicks and the points clicked,
 /// every gesture event in order (waits included, adjacent waits merged),
@@ -369,6 +404,8 @@ pub struct FakePointer {
     window: Mutex<Option<WindowAt>>,
     window_fn: Mutex<Option<WindowFn>>,
     window_reads: AtomicUsize,
+    hit_fn: Mutex<Option<HitFn>>,
+    hit_reads: AtomicUsize,
     clicks: AtomicUsize,
     points: Mutex<Vec<ScreenPoint>>,
     events: Mutex<Vec<PointerEvent>>,
@@ -418,6 +455,17 @@ impl FakePointer {
     /// Windows looked up so far.
     pub fn window_reads(&self) -> usize {
         self.window_reads.load(Ordering::SeqCst)
+    }
+
+    /// Answers the hit test under each point with `f`
+    /// ([`Pointer::elements_at`]); `None` (the default) answers nothing.
+    pub fn set_elements_at(&self, f: Option<HitFn>) {
+        *lock(&self.hit_fn) = f;
+    }
+
+    /// Hit tests made so far.
+    pub fn hit_reads(&self) -> usize {
+        self.hit_reads.load(Ordering::SeqCst)
     }
 
     /// Runs `hook` on every gesture event recorded.
@@ -477,6 +525,12 @@ impl Pointer for FakePointer {
             Some(f) => f(point),
             None => *lock(&self.window),
         }
+    }
+
+    fn elements_at(&self, _pid: i32, point: ScreenPoint) -> Option<Vec<HitElement>> {
+        self.hit_reads.fetch_add(1, Ordering::SeqCst);
+        let f = lock(&self.hit_fn).clone();
+        f.and_then(|f| f(point))
     }
 
     fn post(&self, event: &PointerEvent) -> Result<(), ActError> {
