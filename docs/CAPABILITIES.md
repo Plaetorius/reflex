@@ -24,7 +24,7 @@ How much is known:
 - How it finds things on screen, its frame rate, multi-monitor support and how it handles ambiguity are **not published**.
 - "unknown" in the Skydive column means not found in these sources.
 
-**Reflex.** The column was checked by searching the code in this repository. "Behind a switch" means built but off by default. Some D55 work is not committed yet (`crates/reflex-app/src/locate.rs`, `YarnCircle.swift`).
+**Reflex.** The column was checked by searching the code in this repository. "Behind a switch" means built but off by default. Updated after the D55 work landed. "Built, not yet tried live" means tested in this repo but never run on the human's Mac.
 
 **Rules column.**
 - **fits**: works on the local fast path, keeps the safety gate free of models, and sends nothing off the machine unless the user switched it on.
@@ -125,12 +125,14 @@ This section answers the question: "Draw around my next meeting in my calendar".
 
 ### Reflex today
 
-The code is uncommitted and not yet called from `session.rs`.
+Built and wired into the session; not yet tried live (D55).
 - **Finding** (`crates/reflex-app/src/locate.rs`):
   - It uses the accessibility tree only, with no model and no network call.
   - It parses English and French and understands ordinals.
   - "Next meeting" is the event with the earliest start at or after now (`next_event`).
-  - When several elements match equally, it lists up to 5 labels to ask about.
+  - When several elements match equally, it lists up to 5 labels and asks which one; the answer draws.
+  - On a tie, an element in a sheet or dialog is preferred (`prefer_in_front`).
+  - Before "not found", the app is read again every 0.25 s for up to 1 s (`crates/reflex-app/src/draw.rs` `RETRY_EVERY`, `RETRIES`).
   - Menus and the menu bar are never returned (D50), and a password field's value is never read.
 - **Frames:**
   - They are accessibility global points, read when the loop is drawn and never stored (`crates/reflex-ax/src/frame.rs`).
@@ -138,15 +140,13 @@ The code is uncommitted and not yet called from `session.rs`.
 - **The loop** (`crates/reflex-app/swift/Sources/ReflexShellCore/YarnCircle.swift`):
   - It is a rounded rectangle with margin 7, at least 36 pt across, kept 14 pt inside the screen.
   - It draws in 0.8 s and fades out in 0.3 s.
-  - The Settings preview holds it for 3,000 ms.
-- **Gap found:**
-  - Only zero-size elements are dropped.
-  - A row scrolled out of its scroll area keeps a non-zero frame.
-  - `ScreenSpace.clamp` (`GhostCursor.swift`) would then put the loop at the edge of the screen, in the wrong place.
+  - The Settings preview holds it for 3,000 ms; a request holds it 6 s (`draw.rs` `HOLD_MS`).
+- **Visibility check:** the frame is cut to its scroll areas, its window and the display (`locate.rs` `visible_part`). An element scrolled out of view or off every display is said, not drawn. This closes the gap an earlier reading found (a scrolled-out row drawn at the screen's edge).
+- **Following:** while the loop is held, the frame is read about 8 times a second (`FOLLOW_EVERY`, 125 ms). A change moves the loop (`circle_move`); it is cleared when the element goes away or leaves the screen, on Esc, on Esc twice, or at the next request (`crates/reflex-app/tests/draw.rs`).
 
 ### Recommendation for Reflex's version
 
-**Copy, all local:**
+**Copy, all local** (items 1 to 5 and 7 are now built; 6 is not done):
 1. **Visibility check.** Intersect the element's frame with its scroll-area and window ancestors and with the display. If the element is not visible, say so ("it is in Calendar, scrolled out of view") instead of drawing.
 2. **Short re-read before "not found".** Read the tree again every 0.25 s for up to about 1 s, for apps that are still loading.
 3. **On-top preference.** On a tie, prefer the element in a sheet, dialog or popover. Menus stay excluded (D50).
@@ -179,8 +179,8 @@ Key:
 |---|---|---|---|---|---|---|
 | 1 | Push-to-talk key | yes, ⌃Space (`app/Sources/FreefallCore/Shortcuts.swift`) | yes, ⌃Space [H] | done, Right Option (`swift/Sources/ReflexShell/TalkKeyMonitor.swift`) | – | fits |
 | 2 | Typed request box | yes (`FreefallCore/CommandBox.swift`) | yes; ⌘D switches between voice and typing [H] | done (`swift/Sources/ReflexShell/TypePanel.swift`, D36) | – | fits |
-| 3 | Acts before speech ends | partial: CLI `--voice` and Live only (`audio/voice.py`) | yes [L][H] | not built; acts on key release | feed streaming partials to tier 1, commit only on a clear match | fits |
-| 4 | New instruction mid-task (barge-in) | Live mode (`live/agent.py`) | yes [L] | not built | cancel and replan on a new press | fits |
+| 3 | Acts before speech ends | partial: CLI `--voice` and Live only (`audio/voice.py`) | yes [L][H] | built behind `act_early`, off: a clear, safe, undoable tier 1 match starts before the key is released; an early run never calls a model (`crates/reflex-app/src/early.rs`); built, not yet tried live | a live try | fits |
+| 4 | New instruction mid-task (barge-in) | Live mode (`live/agent.py`) | yes [L] | built: a new press or typed request replaces the running one, outcome `replaced` (`crates/reflex-app/tests/barge.rs`); built, not yet tried live | a live try | fits |
 | 5 | Always-on voice and screen session | partial preview: Gemini Live, OpenAI Realtime untested (`live/*.py`) | yes, the core product [L] | partial: provider-neutral realtime layer, no provider adapter (`crates/reflex-plan/src/realtime_wire.rs`) | adapter, keys, screen capture | conflicts by default; switch |
 | 6 | Wake word | no | no (not documented) | not built | local keyword model | fits; low value |
 | 7 | MCP server for other agents | yes (`src/freefall/mcp/__init__.py`) | no | not built | stdio server over `reflex serve` | fits |
@@ -197,7 +197,7 @@ Key:
 | 13 | Prefers known command phrases | no | unknown | done (D44) | – | fits |
 | 14 | Spoken replies | yes: AVSpeech or OpenAI TTS (`FreefallClient/Speech.swift`) | yes [L] | done, local (`swift/Sources/ReflexShell/ReplyVoice.swift`) | – | fits |
 | 15 | Languages | speech-to-text language hint; risk words in 11 languages (`decide/local.py`) | unknown | partial: English and French in the gate and locate; speech models are English (`parakeet-tdt-0.6b-v2`) | multilingual local speech model | fits |
-| 16 | Microphone choice and mute | yes (`FreefallClient/Companion.swift`) | mute [H] | partial: microphone test window (`MicTestWindow.swift`); no device picker found | device picker | fits |
+| 16 | Microphone choice and mute | yes (`FreefallClient/Companion.swift`) | mute [H] | partial: microphone test window (`MicTestWindow.swift`); device picker in progress | device picker | fits |
 
 ### Deciding and planning
 
@@ -208,7 +208,7 @@ Key:
 | 19 | Cloud text planner | yes, 12 providers (`providers/`) | n/a | done: Claude, used only on a miss, spend caps (`crates/reflex-plan/src/anthropic`) | real-app trees need a go-ahead | switch |
 | 20 | Several providers or a local model server | yes: OpenRouter, Ollama, LM Studio, vLLM… | no, GPT-6.1 Terra only [M] | partial: Anthropic only; provider-neutral trait (D3) | OpenAI-compatible adapter, including local servers | fits for local; switch for cloud |
 | 21 | Use a ChatGPT plan through the Codex CLI | yes (`providers/chatgpt.py`) | n/a | not built | human's account | switch |
-| 22 | Screenshot sent to a vision planner each turn | yes, 1 frame per turn (`brain/prompt.py`) | yes, continuous video [L] | behind a switch: refuses unless `allow_frames`; no macOS capture source (`crates/reflex-plan/src/realtime.rs`) | ScreenCaptureKit source | switch |
+| 22 | Screenshot sent to a vision planner each turn | yes, 1 frame per turn (`brain/prompt.py`) | yes, continuous video [L] | behind a switch: refuses unless `allow_frames` (`crates/reflex-plan/src/realtime.rs`); a ScreenCaptureKit source exists in `reflex-ocr` behind a feature that is off, not wired | wiring and the human's go-ahead | switch |
 | 23 | Computer-use model adapter | Gemini computer use (`providers/gemini_computer_use.py`) | own model [L] | not built | adapter | switch |
 | 24 | Replan when the screen changes unexpectedly | yes (`brain/loop.py` `_replan_watch`) | implied | partial: step loop with feedback and checks (`crates/reflex-plan`) | – | fits |
 | 25 | Step checked without a model | partial: `step_done` asks the decider | unknown | done: postconditions on the accessibility tree (`crates/reflex-ax/src/checker.rs`) | – | fits |
@@ -222,7 +222,7 @@ Key:
 | # | Capability | FF | Sky | Reflex today | What it would take | Rules |
 |---|---|---|---|---|---|---|
 | 30 | Press an element through accessibility | yes, `press #N` (`FreefallClient/Executor.swift`) | unknown | done, `AxPress`/`AxFocus`/`AxSet` (`crates/reflex-types/src/routine.rs`) | – | fits |
-| 31 | Click at coordinates | yes | yes [L] | behind a switch, off (`crates/reflex-act/src/pixel.rs`, D30) | – | fits |
+| 31 | Click at coordinates | yes | yes [L] | behind `pixel_route`, off: a pixel click as the last fallback for a press (`crates/reflex-act/src/pixel.rs`, `crates/reflex-act/tests/pixel_route.rs`, D30); built, not yet tried live | a live try | fits |
 | 32 | Right, double or middle click | yes (`commands.py`) | unknown | not built | add to the pixel route | fits |
 | 33 | Type text | yes, up to 2,000 chars | yes [L] | done (`crates/reflex-act/src/mac/input.rs`) | – | fits |
 | 34 | Key chords through the keyboard layout | yes (`FreefallClient/KeyboardLayout.swift`) | unknown | done (`crates/reflex-act/src/mac/layout.rs`) | – | fits |
@@ -235,7 +235,7 @@ Key:
 | 41 | Window control (minimize, full screen, new or close window) | no, key chords only | unknown | done or in shadow: system routes (`docs/PLAN.md` section 4) | live runs | fits |
 | 42 | Open a URL or mailto | yes (`open_links.py`) | yes, browser demos [M] | done, `open` for known schemes (`input.rs`) | – | fits |
 | 43 | Menu commands read from the menu bar | no (keyboard advice in the prompt) | unknown | behind a switch: menu scanner (`crates/reflex-app/src/menus.rs`, D41) | one real run | fits |
-| 44 | System settings (volume, dark mode, Focus…) | no | unknown | done: system calls and routes (`crates/reflex-act/src/mac/system.rs`) | – | fits |
+| 44 | System settings (volume, dark mode, Focus…) | no | unknown | done: system calls and routes (`crates/reflex-act/src/mac/system.rs`); System Settings panes open by voice; "do not disturb" opens the Focus pane, since no public way turns a Focus on or off (`maps/system-settings.yaml`) | – | fits |
 | 45 | Clipboard | partial: copies a screenshot crop | unknown | not built | copy and paste routes | fits |
 | 46 | File actions | opens folders only | "edits files" [D], third-party only | not built | Finder routes plus gate | fits |
 | 47 | Shell commands | no (deny list) | not documented | not built | – | skip |
@@ -246,8 +246,8 @@ Key:
 | # | Capability | FF | Sky | Reflex today | What it would take | Rules |
 |---|---|---|---|---|---|---|
 | 49 | Accessibility tree | yes, but only in Private mode (`FreefallApp/AppState.swift`) | not documented | done, every request (`crates/reflex-ax`) | – | fits |
-| 50 | Screenshots or video | yes: ScreenCaptureKit, 1280 px JPEG (`FreefallClient/Capture.swift`) | yes, continuous [L] | partial: change gate with a 1024 px cap (`crates/reflex-plan/src/frames.rs`); no capture source | capture source | switch |
-| 51 | OCR | no | not documented | not built | Apple Vision, on the machine | fits |
+| 50 | Screenshots or video | yes: ScreenCaptureKit, 1280 px JPEG (`FreefallClient/Capture.swift`) | yes, continuous [L] | partial: change gate with a 1024 px cap (`crates/reflex-plan/src/frames.rs`); capture source in `reflex-ocr` behind a feature that is off, not wired | wiring and the human's go-ahead | switch |
+| 51 | OCR | no | not documented | built as a crate, not wired: Apple Vision text recognition and text locating on the machine (`crates/reflex-ocr`) | wire it in as a locate fallback | fits |
 | 52 | Password fields kept out of frames | blacked out on macOS (`FreefallClient/SecureFieldMask.swift`) | not documented | done differently: refuses frames of a window with a secure field (`realtime.rs`) | – | fits |
 | 53 | Several displays | partial: one display captured per session | not documented | partial: overlay covers all screens (`ReflexShellCore/GhostCursor.swift`) | – | fits |
 | 54 | Zoom into a region | yes, `inspect` (`brain/prompt.py`) | unknown | not built | with #50 | switch |
@@ -262,7 +262,7 @@ Key:
 | 58 | Esc twice stops everything | yes, within 1 s (`safety/killswitch.py`) | yes, within 1 s [H] | done, within 600 ms (`crates/reflex-act/src/mac/killswitch.rs`) | – | fits |
 | 59 | User input takes over | yes | yes, may take the pointer back [H] | done (`crates/reflex-act/src/engine.rs` `user_active_within`) | – | fits |
 | 60 | Dry run | yes | no | done (README, D42) | – | fits |
-| 61 | Only one agent acts at a time | yes, file lock (`safety/acting.py`) | n/a | not found | lock in `serve` | fits |
+| 61 | Only one agent acts at a time | yes, file lock (`safety/acting.py`) | n/a | in progress | lock in `serve` | fits |
 | 62 | List of places data may go | yes (`safety/egress.py`) | n/a | partial: frames off by default, `frame_apps` allowlist (`realtime.rs`) | one allowlist setting | fits |
 | 63 | Spend caps | no | usage allowance, pauses at 50% [H] | done: per request, day and month (`realtime_wire.rs`, D31) | – | fits |
 | 64 | Misuse monitoring (bio, cyber) | no | yes [S] | not built | – | skip |
@@ -273,19 +273,19 @@ Key:
 |---|---|---|---|---|---|---|
 | 65 | Record and replay routines | brain only, no client uses it (`tasks/routines.py`) | no | done (`crates/reflex-learn`, `crates/reflex-store`) | – | fits |
 | 66 | History window | yes (`FreefallApp/HistoryView.swift`) | chat history in ChatGPT [H] | done (`swift/Sources/ReflexShell/HistoryWindow.swift`) | – | fits |
-| 67 | Replay a past task as a dry run | yes (`HistoryView.swift`) | no | not built | History button | fits |
-| 68 | Learned phrases and sound exemplars | no | no | done or behind a switch (D38, D44) | – | fits |
+| 67 | Replay a past task as a dry run | yes (`HistoryView.swift`) | no | in progress | History button | fits |
+| 68 | Learned phrases and sound exemplars | no | no | learned phrases done (D38, D44); sound exemplars behind a switch, off, built, not yet tried live (`crates/reflex-app/tests/press.rs`) | a live try | fits |
 
 ### Overlay and feedback
 
 | # | Capability | FF | Sky | Reflex today | What it would take | Rules |
 |---|---|---|---|---|---|---|
 | 69 | Animated companion cursor | yes, the Drop (`UI/Flight.swift`) | own cursor [L] | done: cat and yarn-ball pointer (`swift/Sources/ReflexShell/GhostCursorWindow.swift`, D50) | – | fits |
-| 70 | Point and guide without acting | yes, Guide mode (`brain/prompt.py` `GUIDE_PROMPT`) | yes [H] | partial: show-me shell side done, engine in progress (`docs/TODO.md` G) | finish the engine side | fits |
-| 71 | Shapes: box, circle, arrow, numbered steps, labels | yes, 15 verbs (`src/freefall/draw.py`) | yes, drawings and annotations [L] | partial: loop round one element, uncommitted (D55) | arrows and steps for multi-step answers | fits |
+| 70 | Point and guide without acting | yes, Guide mode (`brain/prompt.py` `GUIDE_PROMPT`) | yes [H] | done behind a setting: show-me annotates a press and names the full menu path, never points into a menu (`crates/reflex-app/tests/show_me.rs`); built, not yet tried live | a live try | fits |
+| 71 | Shapes: box, circle, arrow, numbered steps, labels | yes, 15 verbs (`src/freefall/draw.py`) | yes, drawings and annotations [L] | partial: loop round one element on request (D55, `crates/reflex-app/src/draw.rs`, `YarnCircle.swift`), built, not yet tried live; arrows, numbered steps and labels in progress | finish arrows and steps | fits |
 | 72 | Written answer card | yes, `answer` (`draw.py`) | yes, text [L] | done: short replies in the pill (`crates/reflex-app/tests/reply.rs`) | – | fits |
-| 73 | Drawings follow a moving window or element | yes, 8 Hz (`UI/DrawOverlay.swift`) | unknown | not built | re-read the frame while the loop is held | fits |
-| 74 | Close a drawing with an X | yes | yes [H] | partial: Esc or a new request clears it | hover X | fits |
+| 73 | Drawings follow a moving window or element | yes, 8 Hz (`UI/DrawOverlay.swift`) | unknown | done: about 8 reads a second while the loop is held; cleared when the element goes away (`draw.rs`); built, not yet tried live | a live try | fits |
+| 74 | Close a drawing with an X | yes | yes [H] | partial: Esc, Esc twice or a new request clears it | hover X | fits |
 | 75 | Action speed setting | pointer speed setting (`UI/Theme.swift`) | Deliberate, Balanced, Fast [H] | done, speed modes (`crates/reflex-app/src/settings.rs`) | – | fits |
 | 76 | Onboarding with permissions | yes | yes [H] | done (`OnboardingView.swift`) | – | fits |
 | 77 | Practice or demo mode | demo model plus practice dry run | no | done, Practice window | – | fits |
@@ -323,21 +323,23 @@ Most valuable first, within each group.
 
 ### Usable now with small work (local, fits the rules)
 
-1. **Locate: visibility check.** Do not draw a loop around a row that is scrolled out of view; say so instead (see above).
-2. **Locate: re-read the frame about 8 times a second while the loop is held,** and fade it out if the element goes away.
-3. **Wire `locate.rs` into `session.rs`, and finish show-me on the engine side** (#70).
-4. **Locate: re-read the tree every 0.25 s for up to about 1 s before saying "not found",** and prefer elements in a sheet or dialog.
-5. **Act on streaming partials when tier 1 is sure** (#3), so Reflex starts before the key is released.
-6. **Barge-in** (#4): a new press cancels and replaces the running request.
-7. **Arrows, numbered steps and labels on the overlay** (#71), for multi-step "show me how".
+State as of the D55 work. "Built, not yet tried live" means tested in this repo, never run on the human's Mac.
+
+1. **Done. Locate: visibility check.** An element scrolled out of view or off every display is said, not drawn (`locate.rs` `visible_part`). Built, not yet tried live.
+2. **Done. Locate: re-read the frame about 8 times a second while the loop is held,** and clear it when the element goes away (`draw.rs`). Built, not yet tried live.
+3. **Done. `locate.rs` wired into `session.rs`, and show-me finished on the engine side** (#70). Built, not yet tried live.
+4. **Done. Locate: re-read the tree every 0.25 s for up to 1 s before saying "not found",** and prefer elements in a sheet or dialog. Built, not yet tried live.
+5. **Done. Act on streaming partials when tier 1 is sure** (#3), behind `act_early`, off (`early.rs`). Built, not yet tried live.
+6. **Done. Barge-in** (#4): a new press cancels and replaces the running request, outcome `replaced`. Built, not yet tried live.
+7. **In progress. Arrows, numbered steps and labels on the overlay** (#71), for multi-step "show me how".
 8. **Per-app notes or custom instructions** (#27), sent only with a planner call.
-9. **OCR with Apple Vision on the machine** (#51), as a locate fallback when there is no accessibility node.
+9. **Built as a crate, not wired. OCR with Apple Vision on the machine** (#51): `crates/reflex-ocr` recognizes and locates text; screen capture sits behind a feature that is off. Still to do: wire it in as a locate fallback when there is no accessibility node.
 10. **MCP server over `reflex serve`** (#7), so other agents can call Reflex's local routines.
-11. **Lock so only one Reflex acts at a time** (#61).
+11. **In progress. Lock so only one Reflex acts at a time** (#61).
 12. **Right-click and double-click on the pixel route** (#32), still behind its switch.
-13. **Replay a past request as a dry run from History** (#67).
+13. **In progress. Replay a past request as a dry run from History** (#67).
 14. **Clipboard and Finder file routes** (#45, #46), through the gate.
-15. **Microphone picker** (#16).
+15. **In progress. Microphone picker** (#16).
 
 ### Needs the human's go-ahead (keys, apps, spend)
 

@@ -11,19 +11,20 @@ Legend: `[x]` done, `[ ]` open, `[~]` in work.
 - [x] Tier 1 matching with verb frames, vocabulary correction, restart rule
 - [x] 7.4 matching scope (global routes, front app, named app)
 - [x] Follow-up answers to a missing slot
-- [ ] 9.4 system routes: log out, restart and shut down added; do not disturb and System Settings panes as system routes still missing
+- [x] 9.4 system routes: log out, restart and shut down added; System Settings panes open by voice from any app, and "do not disturb" opens the Focus pane (no public way turns a Focus on or off, so nothing claims to) (maps/system-settings.yaml, crates/reflex-match/tests/front_app.rs, crates/reflex-store/tests/startup.rs)
 - [x] 9.4 "previous app" from activation history
 - [x] 8.3 key chords through the active keyboard layout
 - [x] 8.3 user's own shortcut bindings read: exists for system shortcuts (Show Desktop, Spotlight, Mission Control, selection screenshot) from the symbolic hotkeys preference; per-app user key equivalents are not read (crates/reflex-act/src/mac/system.rs, crates/reflex-act/tests/system_calls.rs)
 - [x] 6.1 input trait for sources without text: `IntentSource` and `IntentCandidate` in the shared types; no source uses it yet (crates/reflex-types/src/input.rs)
 - [x] Section 12 logging: intents and retries in a resolution record per request (crates/reflex-log/tests/resolutions.rs, crates/reflex-app/tests/resolution.rs)
-- [ ] 8.5 gate word list audit against v2's list: no audit record found
+- [x] 8.5 gate word list audit: 80 more irreversible labels caught, English and French; 0 missed of 255 (crates/reflex-gate/tests/role_and_eval.rs, crates/reflex-gate/README.md)
 - [x] Gate clearing rules only on native surfaces, D52 (crates/reflex-gate/tests/assess_in.rs)
 - [x] Gate context in the executor, D52; the app's menu gate passes it on (crates/reflex-act/tests/gate_context.rs, crates/reflex-app/src/menus.rs)
 - [x] Retry only steps whose second send equals one, D51; a late open is no longer sent again (crates/reflex-act/tests/late_input.rs)
 - [x] Window predicates (`window.minimized`, `window.full_screen`, `hidden(app)`) (crates/reflex-ax/tests/window_predicates.rs)
 - [x] Plan errors: "goal not reached", "plan not allowed for this app" (crates/reflex-plan/tests/step_loop.rs)
 - [x] Automation permission step for Apple Event calls (crates/reflex-app/tests/automation.rs)
+- [x] Outcome `replaced` for a request a new press or typed request replaced (crates/reflex-app/src/outcome.rs; its move into the shared outcome list is in the working tree, not yet committed)
 - [ ] Menu-bar click reported dead on the human's Mac: now handled directly by the shell; not yet confirmed on the human's Mac — needs the human
 - [ ] Menu scanner on by default (`menus.enabled`) — needs the human: one real menu command
 - [ ] Spoken "yes" to a prompt — needs the human
@@ -36,9 +37,11 @@ Legend: `[x]` done, `[ ]` open, `[~]` in work.
 - [x] Front-app phrase bias
 - [x] Practice mode with labels; per-press audio keep and discard
 - [x] Tests free of fixed holds (CI stability)
-- [~] Ask when unsure for short commands: in progress
-- [~] Personal sound exemplars behind a switch: in progress
-- [~] Short-commands practice set: in progress
+- [x] Ask when unsure for short commands (crates/reflex-app/tests/press.rs)
+- [x] Personal sound exemplars behind a switch, off; undo removes the exemplar; built, not yet tried live (crates/reflex-app/tests/press.rs)
+- [x] Short-commands practice set (crates/reflex-app/tests/press.rs)
+- [x] Barge-in: a new press or typed request replaces the running one (outcome `replaced`); built, not yet tried live (crates/reflex-app/tests/barge.rs)
+- [x] Early start for safe, undoable commands, behind `act_early`, off; an early run never calls a model; built, not yet tried live (crates/reflex-app/tests/early.rs)
 - [ ] 6.3 100-command benchmark on real recordings — needs the human (a practice pass)
 
 ## C. Measure (M3)
@@ -72,7 +75,13 @@ Legend: `[x]` done, `[ ]` open, `[~]` in work.
 - [x] Cat mascot, menu-bar cat, app icon, Dock menu
 - [x] Yarn ball pointer for presses and clicks, tied to the pill; preview
 - [x] Overlay replies (short answers in the pill), engine side (crates/reflex-app/tests/reply.rs)
-- [~] Pointing and "show me": shell side done; engine side in progress
+- [x] Show-me mode behind a setting: annotates a press, names the full menu path, never points into a menu; built, not yet tried live (crates/reflex-app/tests/show_me.rs)
+- [x] Draw around an element on request (D55): local locate, visibility check, re-read for a second before "not found", the loop follows the element, asks when two match; built, not yet tried live (crates/reflex-app/tests/locate.rs, crates/reflex-app/tests/draw.rs)
+- [ ] First live tries of draw-around, barge-in, early start, show-me, pixel route and sound exemplars — needs the human (a go-ahead for each run)
+- [~] Arrows, numbered steps and labels on the overlay: in progress
+- [~] Replay a past request as a dry run from History: in progress
+- [~] Lock so only one Reflex acts at a time: in progress
+- [~] Microphone picker: in progress
 - [x] Spoken replies (local, optional): microphone stays closed while Reflex speaks (crates/reflex-app/tests/speaking.rs)
 - [x] Background mode and speed modes in Settings, engine side (crates/reflex-app/tests/speaking.rs)
 - [x] Yarn string never drawn over the pill (crates/reflex-app/swift/Tests/ReflexShellCoreTests/YarnTetherTests.swift)
@@ -87,7 +96,10 @@ Legend: `[x]` done, `[ ]` open, `[~]` in work.
 
 ## I. Pixels and vision
 
-- [~] Pixel clicking and vision route behind a switch (off by decision D30): in progress
+- [x] Pixel click as a last fallback for a press, behind `pixel_route`, off (D30); built, not yet tried live (crates/reflex-act/tests/pixel_route.rs)
+- [x] `reflex-ocr`: on-device text recognition and text locating (crates/reflex-ocr/tests/recognize.rs); screen capture behind a feature that is off
+- [ ] `reflex-ocr` wired into the app as a locate fallback: not wired
+- [ ] Screen capture switched on — needs the human (Screen Recording permission and go-ahead)
 
 ## J. Compare (M9)
 
@@ -96,6 +108,8 @@ Legend: `[x]` done, `[ ]` open, `[~]` in work.
 ## Open, needs the human
 
 - Menu-bar click: confirm on the human's Mac that it now works
+- First live tries of draw-around, barge-in, early start, show-me, pixel route and sound exemplars: a go-ahead for each run
+- Screen capture for `reflex-ocr`: Screen Recording permission and go-ahead
 - Menu scanner on by default: one real menu command
 - Spoken "yes" to a prompt
 - Discord message to the test chat (one supervised run)

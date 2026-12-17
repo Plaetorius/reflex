@@ -37,8 +37,8 @@ Decisions the human made explicitly after the text v2 consolidates still stand. 
 | `reflex-plan` | One tier 3 backend as the fallback | built: Claude text backend (D28, D30), spend cap (D31), model pick among routines (D38) | unknown; measured only on fixture requests |
 | `reflex-act` | Launch by bundle id, URL open, menu command via accessibility, keyboard, dry-run and live, kill switch | built. Since: system calls, chords through the active layout, target hints with the element's frame read on demand and never stored | launch, switch, quit: yes. Keyboard: trials. Menu command on a real app: not yet (D48) |
 | `reflex-ax` | Tree reader, events, predicate checks, installed-app list | built | trials on Notes, Obsidian, Calendar; in the app: yes |
-| `reflex-gate` | Word rules, normalization, confirmation | built; v2 8.5 list audit in work (D49) | runs on every real request of the app; false-confirmation rate on real use: not measured |
-| `reflex-store` | Hand-edited routes, routines, entities, system routes, vocabulary | built; system routes partly (section 4) | yes: start-up loading in the app. Entities: none written (people deferred, D32) |
+| `reflex-gate` | Word rules, normalization, confirmation | built; v2 8.5 list audit done, 0 missed of 255 | runs on every real request of the app; false-confirmation rate on real use: not measured |
+| `reflex-store` | Hand-edited routes, routines, entities, system routes, vocabulary | built; system routes including System Settings panes (section 4) | yes: start-up loading in the app. Entities: none written (people deferred, D32) |
 | `reflex-log` | Section 12 logging | built; section 12 intents and retries in a resolution record per request. Since: confirmations per task in the report; hashed log mode drops action text | the app logs its requests; the labeled week is not done (D28) |
 | `reflex-voice` | Benchmark first, then the local setup | local two-model setup built (provisional, D28). Measured on 10 labeled real presses only (`docs/HYPOTHESES.md`); the 100-command benchmark not done. Since: keep audio decided per press, practice takes kept with their label, a dropped press discarded | yes: real presses (D43). Phrase preference on real speech: not yet (D48) |
 | `fixture-app` | Native test app with known elements | built | not applicable |
@@ -47,17 +47,23 @@ Owed from the MVP before it counts as used for real (D48): the phrase preference
 
 Other crates: `reflex-decide` (tier 2, wired into the app behind a switch, off; model not chosen, D54), `reflex-learn` (learner, wired into the app behind `learn.enabled`), `reflex-bench` (in work), `reflex-trials` (real-app trial runner).
 
-Open, in no order: the menu-bar click (handled directly, unconfirmed on the human's Mac), tier 2 model choice, realtime tier 3 provider, pixel clicking (in progress behind a switch), show-me engine side (in progress), verifier runs on real apps, the benchmark suite (in work).
+Also: `reflex-ocr` (on-device text recognition and text locating; not wired into the app; screen capture behind a feature that is off).
+
+Built, not yet tried live: draw-around (D55), barge-in (outcome `replaced`), early start (`act_early`, off), show-me, the pixel route (`pixel_route`, off), sound exemplars (behind a switch, off).
+
+In progress: arrows, numbered steps and labels on the overlay; replay of a past request as a dry run from History; a lock so only one Reflex acts at a time; a microphone picker.
+
+Open, in no order: the menu-bar click (handled directly, unconfirmed on the human's Mac), tier 2 model choice, realtime tier 3 provider, wiring `reflex-ocr` into the app, first live tries of the items above, verifier runs on real apps, the benchmark suite (in work).
 
 ## 4. Gaps against v2
 
 - [x] **7.4 Matching scope.** Candidates are global system routes plus the frontmost app's routes, narrowed by the verb frame; other apps only when named. Built and measured on the hand-written set (`docs/HYPOTHESES.md`, H2). Real use: not measured.
-- [ ] **9.4 System routes.** v2 asks for about 40 intents (v2's count). Exist, active: switch back, hide, minimize, restore, full screen and exit, web search, volume up and down, mute and unmute, play/pause, next and previous track, dark mode, Spotlight, Mission Control, show desktop, brightness up and down. Exist, shadow until a live run: close window, new window, new tab, lock, screenshot, selection screenshot, sleep, empty trash. Direct calls first, keyboard as fallback where the app is known. Missing: do not disturb, System Settings panes as system routes (the panes exist in the System Settings map, shadow). Log out, restart and shut down now exist as routes, and the gate asks for them. None of the system calls has run on a real machine yet (`reflex-act` README).
+- [x] **9.4 System routes.** v2 asks for about 40 intents (v2's count). Exist, active: switch back, hide, minimize, restore, full screen and exit, web search, volume up and down, mute and unmute, play/pause, next and previous track, dark mode, Spotlight, Mission Control, show desktop, brightness up and down. Exist, shadow until a live run: close window, new window, new tab, lock, screenshot, selection screenshot, sleep, empty trash. Direct calls first, keyboard as fallback where the app is known. System Settings panes are system routes: fourteen open by voice from any app (`maps/system-settings.yaml`), two stay shadow. "Do not disturb" opens the Focus pane: no public URL, call or command turns a Focus on or off, so nothing claims to. Log out, restart and shut down now exist as routes, and the gate asks for them. None of the system calls has run on a real machine yet (`reflex-act` README).
 - [x] **9.4 "Previous app"** from app activation notifications: the shell forwards activations and the engine keeps a history. Real use: unknown.
 - [ ] **8.3 Keyboard layout and shortcut bindings.** Layout: built; chords go through the active layout (`UCKeyTranslate`), the ANSI table only when no layout can be read. An app's own menu shortcuts are read by the menu scanner. The user's system shortcut bindings: read from the symbolic hotkeys preference for Show Desktop, Spotlight, Mission Control and selection screenshot (`reflex-act`); per-app user key equivalents are not read.
 - [x] **6.1 Input trait for sources without text.** `IntentSource` and `IntentCandidate` in `reflex-types` (`input.rs`): a source emits intent candidates with confidence. No source uses it yet.
 - [x] **Section 12 logging fields.** Resolved intents with slots and retries are in a resolution record per request (`resolutions.jsonl`); confirmations per task and action clocks landed: raw and corrected text, rule fired, resolved intents with slots, tier, route, time-to-done, retries, confirmations, outcome, tier 3 fall-through flag, pooled speech vectors.
-- [ ] **8.5 Gate word list** against v2's list. Log out, restart, shut down and lock now ask. D26 measured 4 blind misses on its set; re-run the evaluation after the dialog-text rule.
+- [x] **8.5 Gate word list** against v2's list. Log out, restart, shut down and lock now ask. The audit added 80 irreversible labels, English and French: 0 missed of 255 (`crates/reflex-gate/README.md`).
 - [ ] **6.3 The 100-command benchmark on the human's own recordings.** Not done. 10 labeled real presses are measured (`docs/HYPOTHESES.md`); that sample cannot rank the speech options. Practice mode and `keep_audio` (D43) can supply the recordings.
 
 ## 5. Order of work
@@ -69,8 +75,8 @@ Open, in no order: the menu-bar click (handled directly, unconfirmed on the huma
 | 1 | Tier 2 local decision model | wired into the app behind a switch, off by default (D54); model choice and the yes to switch it on wait for the human; waits for the logged week at M3 (D49) |
 | 2 | Learner | done out of order: `reflex-learn` wired into the app behind `learn.enabled`. Phrases for existing routines live since D38 |
 | 3 | Realtime tier 3 | `RealtimePlanner` against the trait and a scripted provider; no provider chosen (D28); frames off by default |
-| 4 | Overlay replies, pointing, show-me, spoken replies | out of order: a drawn pointer (yarn ball tied to the pill) shows only for a press or click of an on-screen control (D50), with a Preview in Settings. Replies (engine side), annotations (shell side) and spoken replies built; show-me engine side in progress |
-| 5 | Pixel clicking and vision | off (D30); a route behind a switch in progress |
+| 4 | Overlay replies, pointing, show-me, spoken replies | out of order: a drawn pointer (yarn ball tied to the pill) shows only for a press or click of an on-screen control (D50), with a Preview in Settings. Replies, annotations, spoken replies and show-me built; draw around an element on request built (D55). Show-me and draw-around not yet tried live. Arrows, numbered steps and labels in progress |
+| 5 | Pixel clicking and vision | off (D30); pixel click as a last fallback built behind `pixel_route`, off, not yet tried live; `reflex-ocr` built, not wired, capture off |
 | 6 | Route registry | menu-bar scanner only, out of order, switchable (D41); mining (stored only, D53), verifier and re-verification on app update built; verifier runs on real apps wait for the human |
 | 7 | Benchmark suite | in work; fixture task suite, reaction test and H10 injection exist in `reflex-bench`; no real-app target |
 | 8 | Polish: background mode, speed modes, settings, signed build | Settings and History windows, launch at login, cat menu-bar icon and app icon, Dock menu built out of order (D48). Background and speed modes in Settings, engine side built. Signed release build: unknown |
@@ -85,7 +91,7 @@ Open, in no order: the menu-bar click (handled directly, unconfirmed on the huma
 | M4 Decide | wired into the app behind a switch, off; no model chosen (D54) | model choice and the yes to switch it on |
 | M5 Plan complete | text backend only | realtime provider and keys; go-ahead before streaming real screen frames; spend above normal use |
 | M6 Learn | wired into the app behind `learn.enabled` | API spend within D31 caps |
-| M7 Product | Settings, History, launch at login, icons, Dock menu, drawn pointer (D50), replies, annotations, spoken replies, speed and background modes built; show-me engine side in progress | signing identity; product name before anything public (default Reflex, D2) |
+| M7 Product | Settings, History, launch at login, icons, Dock menu, drawn pointer (D50), replies, annotations, spoken replies, speed and background modes built; show-me and draw-around built, not yet tried live | signing identity; product name before anything public (default Reflex, D2) |
 | M8 Registry | scanner, mining (stored only), verifier and re-verification built | test accounts before verifying apps that need sign-in; go-ahead for verifier runs on real apps |
 | M9 Compare | not started | real apps, keys, go-ahead to send real input |
 
