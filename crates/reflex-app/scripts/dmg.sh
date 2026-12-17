@@ -58,7 +58,7 @@ if [ -n "${NOTARY_PROFILE:-}" ]; then
         exit 1
     fi
     if ! codesign -dv "$app" 2>&1 | grep -q 'flags=.*runtime'; then
-        echo "dmg.sh: warning: the app is not signed with the hardened runtime; notarization will likely be refused" >&2
+        echo "dmg.sh: warning: the app is not signed with the hardened runtime (build with HARDENED=1); notarization will likely be refused" >&2
     fi
     xcrun notarytool submit "$dmg" --keychain-profile "$NOTARY_PROFILE" --wait
     xcrun stapler staple "$dmg"

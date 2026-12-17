@@ -51,4 +51,4 @@ Optional environment: `SIGN_IDENTITY` (a code-signing identity, name or hash)
 signs the app and the image; `NOTARY_PROFILE` (a keychain profile from
 `xcrun notarytool store-credentials`) notarizes and staples the image.
 Without them the image is unsigned and the script says so. Notarization also
-needs a Developer ID identity and the hardened runtime on the app.
+needs a Developer ID identity and the hardened runtime on the app. Build it with `HARDENED=1 SIGN_IDENTITY=... bash crates/reflex-app/scripts/bundle.sh`.

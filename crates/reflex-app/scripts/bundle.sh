@@ -21,7 +21,8 @@
 #   PROFILE=debug      debug engine and shell (default: release)
 #   NO_SPEECH=1        skip building the speech helper (speech then reports
 #                      itself unavailable)
-#   NO_ANTHROPIC=1     build the engine without the fallback's network transport
+#   NO_ANTHROPIC=1     build the engine without the fallback's Anthropic transport
+#   NO_OPENAI=1        build the engine without the OpenAI-compatible transport
 #
 # Nothing is installed. To install: cp -R target/reflex-app/Reflex.app /Applications/
 # To start at login: System Settings > General > Login Items > add Reflex.
@@ -39,6 +40,7 @@ swift_scratch="$target_dir/swift"
 cargo_flags=()
 if [ "$profile" = "release" ]; then cargo_flags+=(--release); fi
 if [ -z "${NO_ANTHROPIC:-}" ]; then cargo_flags+=(--features anthropic); fi
+if [ -z "${NO_OPENAI:-}" ]; then cargo_flags+=(--features openai); fi
 (cd "$workspace" && CARGO_TARGET_DIR="$target_dir" cargo build -p reflex-app --bin reflex ${cargo_flags[@]+"${cargo_flags[@]}"})
 engine="$target_dir/$profile/reflex"
 [ -x "$engine" ] || { echo "bundle.sh: missing engine $engine" >&2; exit 1; }
@@ -124,9 +126,18 @@ plutil -lint "$app/Contents/Info.plist" >/dev/null
 # `security find-identity -v -p codesigning` (its name or hash) to keep the
 # grants across rebuilds. The identity is never written anywhere.
 sign="${SIGN_IDENTITY:--}"
+# HARDENED=1 signs with the hardened runtime, a secure timestamp and the
+# microphone and Apple Events entitlements: what Apple's notary service
+# needs. It is off by default so a development build is unchanged, and it
+# needs a real identity (not ad hoc).
+sign_args=(--force --sign "$sign")
+if [ "${HARDENED:-0}" = 1 ]; then
+    [ "$sign" != "-" ] || { echo "bundle.sh: HARDENED=1 needs SIGN_IDENTITY" >&2; exit 2; }
+    sign_args+=(--options runtime --timestamp --entitlements "$(dirname "$0")/Reflex.entitlements")
+fi
 for bin in "$app/Contents/MacOS/reflex" "$app/Contents/MacOS/reflex-voice-coreml"; do
-    if [ -e "$bin" ]; then codesign --force --sign "$sign" "$bin"; fi
+    if [ -e "$bin" ]; then codesign "${sign_args[@]}" "$bin"; fi
 done
-codesign --force --sign "$sign" "$app"
+codesign "${sign_args[@]}" "$app"
 echo "$app"
 echo "bundle.sh: launch with: open \"$app\" (nothing was installed)" >&2
