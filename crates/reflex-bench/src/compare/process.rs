@@ -52,45 +52,67 @@ pub const OSA_TIMEOUT: Duration = Duration::from_secs(10);
 /// `/`, the mode, then the untitled document names to keep.
 /// Modes: `list` (close nothing; print `untitled<TAB>name` lines and
 /// `other N`), `close` (also close untitled documents not kept), `files`
-/// (close bench files only; untitled documents count as others). Does not
-/// start TextEdit.
+/// (close bench files only; untitled documents count as others). Goes
+/// through System Events only: TextEdit itself may not answer Apple
+/// events, and asking it would start it. Does not start TextEdit.
 pub const TEXTEDIT_SCRIPT: &str = r#"on run argv
   set benchRoot to item 2 of argv
   set mode to item 3 of argv
   set keepNames to {}
   if (count of argv) > 3 then set keepNames to items 4 thru -1 of argv
-  tell application "System Events"
-    if (count of (processes whose bundle identifier is "com.apple.TextEdit")) is 0 then return "closed 0" & linefeed & "other 0"
-  end tell
+  set oldDelims to AppleScript's text item delimiters
+  set AppleScript's text item delimiters to " "
+  set parts to text items of benchRoot
+  set AppleScript's text item delimiters to "%20"
+  set benchUrl to "file://" & (parts as text)
+  set AppleScript's text item delimiters to oldDelims
   set closed to 0
   set other to 0
   set out to ""
-  tell application id "com.apple.TextEdit"
-    repeat with i from (count of documents) to 1 by -1
-      set d to document i
-      set p to missing value
-      try
-        set p to path of d
-      end try
-      if p is missing value then
-        set n to name of d
-        if mode is "list" then
-          set out to out & "untitled" & tab & n & linefeed
-        else if mode is "close" and keepNames does not contain n then
-          close d saving no
-          set closed to closed + 1
+  tell application "System Events"
+    set ps to (processes whose bundle identifier is "com.apple.TextEdit")
+    if (count of ps) is 0 then return "closed 0" & linefeed & "other 0"
+    tell item 1 of ps
+      repeat with i from (count of windows) to 1 by -1
+        set w to window i
+        set u to missing value
+        try
+          set u to value of attribute "AXDocument" of w
+        end try
+        set n to name of w
+        set shut to false
+        if u is missing value then
+          if mode is "list" then
+            set out to out & "untitled" & tab & n & linefeed
+          else if mode is "close" and keepNames does not contain n then
+            set shut to true
+          else
+            set other to other + 1
+          end if
+        else if u starts with benchUrl then
+          if mode is not "list" then set shut to true
         else
           set other to other + 1
         end if
-      else if p starts with benchRoot then
-        if mode is not "list" then
-          close d saving no
+        if shut then
+          click (first button of w whose subrole is "AXCloseButton")
+          delay 0.4
+          try
+            if exists sheet 1 of w then
+              tell sheet 1 of w
+                if exists button "Delete" then
+                  click button "Delete"
+                else
+                  click (first button whose name starts with "Don")
+                end if
+              end tell
+              delay 0.3
+            end if
+          end try
           set closed to closed + 1
         end if
-      else
-        set other to other + 1
-      end if
-    end repeat
+      end repeat
+    end tell
   end tell
   return out & "closed " & closed & linefeed & "other " & other
 end run"#;
@@ -508,6 +530,8 @@ impl ProcessHost {
     }
 
     /// The bench folder's entries, sorted; empty when it does not exist.
+    /// Dot files are left out: Finder writes `.DS_Store` when it shows the
+    /// folder, and no task or check looks at one.
     fn bench_entries(&self) -> Vec<String> {
         let Ok(root) = self.bench() else {
             return Vec::new();
@@ -516,6 +540,7 @@ impl ProcessHost {
             .map(|d| {
                 d.flatten()
                     .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| !n.starts_with('.'))
                     .collect()
             })
             .unwrap_or_default();
@@ -939,12 +964,14 @@ mod tests {
 
     #[test]
     fn baseline_scripts_never_save_and_never_hang() {
-        // Every close of a TextEdit document says "saving no", so no save
-        // sheet can be raised; every script reads data from argv only,
-        // skipping the fixed first argument.
-        let closes = TEXTEDIT_SCRIPT.matches("close d").count();
-        assert_eq!(closes, TEXTEDIT_SCRIPT.matches("close d saving no").count());
-        assert!(closes >= 2);
+        // TextEdit is never sent an Apple event itself (it may not answer,
+        // and asking would start it): windows are closed through System
+        // Events, and a sheet is answered only with its discard button,
+        // never with Save.
+        assert!(!TEXTEDIT_SCRIPT.contains("tell application id"));
+        assert!(TEXTEDIT_SCRIPT.contains("AXCloseButton"));
+        assert!(TEXTEDIT_SCRIPT.contains("button \"Delete\""));
+        assert!(!TEXTEDIT_SCRIPT.contains("\"Save"));
         for script in [
             TEXTEDIT_SCRIPT,
             QUIT_SCRIPT,
@@ -961,9 +988,7 @@ mod tests {
         }
         // TextEdit is never started by the baseline, and only Safari and
         // System Settings are ever quit (the bundle ids are constants).
-        assert!(TEXTEDIT_SCRIPT.contains(
-            "processes whose bundle identifier is \"com.apple.TextEdit\")) is 0 then return"
-        ));
+        assert!(TEXTEDIT_SCRIPT.contains("if (count of ps) is 0 then return"));
         assert!(OSA_TIMEOUT <= Duration::from_secs(10));
     }
 

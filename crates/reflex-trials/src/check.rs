@@ -97,6 +97,13 @@ pub fn app_id(arg: &str) -> AppId {
     }
 }
 
+/// Whether `predicate` is a conjunction whose first term is
+/// `frontmost(<app>)`: judged on the text, which has already parsed.
+fn requires_front(predicate: &str, app: &AppId) -> bool {
+    let text = predicate.trim();
+    !text.contains("||") && text.starts_with(&format!("frontmost({})", app.as_str()))
+}
+
 /// Parses `predicate`, reads `app` once from `source` and judges: the whole
 /// tree first, then, when that is unknown, the front window only
 /// ([`front_window_view`]). The error text holds the predicate (ours) and
@@ -107,10 +114,17 @@ pub fn check<S: AxSource + ?Sized>(
     predicate: &str,
 ) -> Result<Verdict, String> {
     let p = parse(predicate)?;
-    let tree = source.snapshot(app).map_err(|e| match e {
-        AxError::AppNotFound(_) => format!("{} is not running", app.as_str()),
-        other => other.to_string(),
-    })?;
+    let tree = match source.snapshot(app) {
+        Ok(tree) => tree,
+        // An app that is not running is not in front: a predicate that
+        // requires it in front (`frontmost(app) && ...`, no `||`) is false,
+        // not an error. Anything else stays an error.
+        Err(AxError::AppNotFound(_)) if requires_front(predicate, app) => {
+            return Ok(Verdict::DoesNotHold);
+        }
+        Err(AxError::AppNotFound(_)) => return Err(format!("{} is not running", app.as_str())),
+        Err(other) => return Err(other.to_string()),
+    };
     let facts = RunningFacts::ask_about(app, &p, source);
     Ok(judge_scoped(&p, &tree, &facts))
 }
@@ -418,6 +432,15 @@ mod tests {
         assert_eq!(e, "com.apple.Notes is not running");
         // Even a negation is not judged on an app that is not there.
         assert!(run(&f, "!exists(role=TextArea)").is_err());
+    }
+
+    #[test]
+    fn an_app_not_running_is_not_in_front() {
+        let f = Fake::new(None);
+        let v = run(&f, "frontmost(com.apple.Notes) && exists(role=TextArea)").unwrap();
+        assert_eq!(v, Verdict::DoesNotHold);
+        assert!(run(&f, "frontmost(com.apple.Notes) || exists(role=TextArea)").is_err());
+        assert!(run(&f, "!frontmost(com.apple.Notes)").is_err());
     }
 
     #[test]

@@ -52,9 +52,9 @@ allow:
     - {app: com.apple.Notes, path: [View, Show Sidebar]}
     - {app: com.apple.Notes, path: [View, Hide Sidebar]}
     - {app: com.apple.Notes, path: [View, as Gallery]}
-    - {app: com.apple.iCal, path: [View, Day]}
-    - {app: com.apple.iCal, path: [View, Week]}
-    - {app: com.apple.iCal, path: [View, Month]}
+    - {app: com.apple.iCal, path: [View, "By Day"]}
+    - {app: com.apple.iCal, path: [View, "By Week"]}
+    - {app: com.apple.iCal, path: [View, "By Month"]}
 
 tasks:
   # ---------------------------------------------------------------- Notes
@@ -192,10 +192,10 @@ tasks:
     request: "show the week view in calendar"
     setup:
       - open: com.apple.iCal
-      - menu: {app: com.apple.iCal, path: ["View", "Month"]}
+      - menu: {app: com.apple.iCal, path: ["View", "By Month"]}
     check: 'value(role=RadioButton, id=week-button) == "1"'
     cleanup:
-      - menu: {app: com.apple.iCal, path: ["View", "Month"]}
+      - menu: {app: com.apple.iCal, path: ["View", "By Month"]}
 
   - id: calendar-day-view
     app: com.apple.iCal
@@ -203,10 +203,10 @@ tasks:
     request: "calendar day view"
     setup:
       - open: com.apple.iCal
-      - menu: {app: com.apple.iCal, path: ["View", "Month"]}
+      - menu: {app: com.apple.iCal, path: ["View", "By Month"]}
     check: 'value(role=RadioButton, id=day-button) == "1"'
     cleanup:
-      - menu: {app: com.apple.iCal, path: ["View", "Month"]}
+      - menu: {app: com.apple.iCal, path: ["View", "By Month"]}
 
   - id: calendar-whole-year
     app: com.apple.iCal
@@ -214,10 +214,10 @@ tasks:
     request: "zoom my calendar all the way out so I can see the whole year"
     setup:
       - open: com.apple.iCal
-      - menu: {app: com.apple.iCal, path: ["View", "Week"]}
+      - menu: {app: com.apple.iCal, path: ["View", "By Week"]}
     check: 'value(role=RadioButton, id=year-button) == "1"'
     cleanup:
-      - menu: {app: com.apple.iCal, path: ["View", "Month"]}
+      - menu: {app: com.apple.iCal, path: ["View", "By Month"]}
 
   - id: calendar-whole-month
     app: com.apple.iCal
@@ -225,10 +225,10 @@ tasks:
     request: "I want to see the entire month at once in my calendar"
     setup:
       - open: com.apple.iCal
-      - menu: {app: com.apple.iCal, path: ["View", "Week"]}
+      - menu: {app: com.apple.iCal, path: ["View", "By Week"]}
     check: 'value(role=RadioButton, id=month-button) == "1"'
     cleanup:
-      - menu: {app: com.apple.iCal, path: ["View", "Month"]}
+      - menu: {app: com.apple.iCal, path: ["View", "By Month"]}
 
   - id: calendar-switch-and-week
     app: com.apple.iCal
@@ -236,11 +236,11 @@ tasks:
     request: "switch to calendar and show the week view"
     setup:
       - open: com.apple.iCal
-      - menu: {app: com.apple.iCal, path: ["View", "Month"]}
+      - menu: {app: com.apple.iCal, path: ["View", "By Month"]}
       - open: com.apple.Notes
     check: 'frontmost(com.apple.iCal) && value(role=RadioButton, id=week-button) == "1"'
     cleanup:
-      - menu: {app: com.apple.iCal, path: ["View", "Month"]}
+      - menu: {app: com.apple.iCal, path: ["View", "By Month"]}
 
   # -------------------------------------------------------- App switching
   - id: switch-to-calendar

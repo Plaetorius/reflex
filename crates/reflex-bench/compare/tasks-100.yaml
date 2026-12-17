@@ -110,10 +110,10 @@ allow:
     - {app: com.apple.Notes, path: [View, Hide Sidebar]}
     - {app: com.apple.Notes, path: [View, as List]}
     - {app: com.apple.Notes, path: [View, as Gallery]}
-    - {app: com.apple.iCal, path: [View, Day]}
-    - {app: com.apple.iCal, path: [View, Week]}
-    - {app: com.apple.iCal, path: [View, Month]}
-    - {app: com.apple.iCal, path: [View, Year]}
+    - {app: com.apple.iCal, path: [View, "By Day"]}
+    - {app: com.apple.iCal, path: [View, "By Week"]}
+    - {app: com.apple.iCal, path: [View, "By Month"]}
+    - {app: com.apple.iCal, path: [View, "By Year"]}
   keys:
     - {app: com.apple.iCal, chord: "cmd+1"}
     - {app: com.apple.iCal, chord: "cmd+2"}
@@ -163,7 +163,7 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - menu: {app: "com.apple.iCal", path: ["View", "Month"]}
+      - menu: {app: "com.apple.iCal", path: ["View", "By Month"]}
       - wait_until: {check: "value(role=RadioButton, id=month-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     check: 'value(role=RadioButton, id=week-button) == "1"'
     cleanup:
@@ -392,7 +392,7 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - menu: {app: "com.apple.iCal", path: ["View", "Day"]}
+      - menu: {app: "com.apple.iCal", path: ["View", "By Day"]}
       - wait_until: {check: "value(role=RadioButton, id=day-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     check: 'value(role=RadioButton, id=month-button) == "1"'
     cleanup:
@@ -471,7 +471,7 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - menu: {app: "com.apple.iCal", path: ["View", "Week"]}
+      - menu: {app: "com.apple.iCal", path: ["View", "By Week"]}
       - wait_until: {check: "value(role=RadioButton, id=week-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     check: 'value(role=RadioButton, id=day-button) == "1"'
     cleanup:
@@ -649,7 +649,7 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - menu: {app: "com.apple.iCal", path: ["View", "Week"]}
+      - menu: {app: "com.apple.iCal", path: ["View", "By Week"]}
       - wait_until: {check: "value(role=RadioButton, id=week-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     check: 'value(role=RadioButton, id=month-button) == "1"'
     cleanup:
@@ -796,7 +796,7 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - menu: {app: "com.apple.iCal", path: ["View", "Month"]}
+      - menu: {app: "com.apple.iCal", path: ["View", "By Month"]}
       - wait_until: {check: "value(role=RadioButton, id=month-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     check: 'value(role=RadioButton, id=week-button) == "1"'
     cleanup:
@@ -858,7 +858,7 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - menu: {app: "com.apple.iCal", path: ["View", "Week"]}
+      - menu: {app: "com.apple.iCal", path: ["View", "By Week"]}
       - wait_until: {check: "value(role=RadioButton, id=week-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     check: 'unverifiable'
     excluded: "the date shows only as text in a large grid; its absence before the request cannot be read whole, so the check came back unknown"
@@ -1086,7 +1086,7 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - menu: {app: "com.apple.iCal", path: ["View", "Week"]}
+      - menu: {app: "com.apple.iCal", path: ["View", "By Week"]}
       - wait_until: {check: "value(role=RadioButton, id=week-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     check: 'value(role=RadioButton, id=year-button) == "1"'
     cleanup:
@@ -1101,7 +1101,7 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - menu: {app: "com.apple.iCal", path: ["View", "Month"]}
+      - menu: {app: "com.apple.iCal", path: ["View", "By Month"]}
       - wait_until: {check: "value(role=RadioButton, id=month-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     check: 'value(role=RadioButton, id=day-button) == "1"'
     cleanup:
@@ -1364,7 +1364,7 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - menu: {app: "com.apple.iCal", path: ["View", "Day"]}
+      - menu: {app: "com.apple.iCal", path: ["View", "By Day"]}
       - wait_until: {check: "value(role=RadioButton, id=day-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     check: 'value(role=RadioButton, id=year-button) == "1"'
     cleanup:
@@ -1604,7 +1604,7 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - menu: {app: "com.apple.iCal", path: ["View", "Month"]}
+      - menu: {app: "com.apple.iCal", path: ["View", "By Month"]}
       - wait_until: {check: "value(role=RadioButton, id=month-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     expect_output: '(?i)\bmonth'
     cleanup:
@@ -1714,7 +1714,7 @@ tasks:
     setup:
       - open: "com.apple.iCal"
       - wait_ms: 1000
-      - menu: {app: "com.apple.iCal", path: ["View", "Week"]}
+      - menu: {app: "com.apple.iCal", path: ["View", "By Week"]}
       - wait_until: {check: "value(role=RadioButton, id=week-button) == \"1\"", app: "com.apple.iCal", timeout_ms: 5000}
     # guess: event title in the tree
     check: 'exists(title~="Bench picnic {mark}")'
